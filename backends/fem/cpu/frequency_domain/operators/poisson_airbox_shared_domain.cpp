@@ -1302,12 +1302,19 @@ bool validate_interactions_extension(
         FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DAMPING_PERTURBATIVE_FIRST_ORDER |
         FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE |
         FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE |
-        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN;
+        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN |
+        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2 |
+        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P1;
     if (ext->abi_version != FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_ABI_VERSION ||
         ext->struct_size < sizeof(FullmagFemModalInteractionsExtensionV1) ||
         ext->reserved0 != 0u ||
         (ext->flags & ~kKnownFlags) != 0u) {
         copy_error(error_message, "interactions_extension_v1_header_invalid");
+        return false;
+    }
+    if ((ext->flags & FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2) != 0u &&
+        (ext->flags & FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P1) != 0u) {
+        copy_error(error_message, "conflicting_potential_order_flags");
         return false;
     }
     const auto finite_opt_span = [&](const double *ptr, std::uint64_t count, std::uint64_t expected) {
@@ -2013,10 +2020,12 @@ bool validate_canonical_reduction_map(
     return true;
 }
 
-// Note 0830, eq-k0-consistent-static-demag: static P1 demag of m0 realized with
-// the same scalar space, scalar classes and static outer boundary as the dynamic
-// shared-domain block, recovered by magnetic-class-reduced lumped projection
-// (R-1 / R-14). For dynamic DtN Robin, static k=0 demag uses pure_neumann (C-1).
+// Note 0830, eq-k0-consistent-static-demag & eq-open-airbox-p1-p2-coupling:
+// static demag of m0 realized with the same scalar potential space V_phi
+// (P1 or P2), scalar classes and static outer boundary as the dynamic
+// shared-domain block, recovered onto nodal P1 magnetization DOFs by
+// magnetic-class-reduced lumped projection (R-1 / R-14). For dynamic DtN Robin,
+// static k=0 demag uses pure_neumann (C-1).
 bool recompute_shared_domain_static_demag_p1(
     mfem::FiniteElementSpace &scalar_space,
     const std::vector<std::uint8_t> &magnetic_element_mask,
@@ -2036,11 +2045,18 @@ bool recompute_shared_domain_static_demag_p1(
     std::vector<double> &h_demag_xyz,
     std::string &error,
     const double *dg0_ms_per_element = nullptr,
-    std::uint64_t dg0_ms_element_count = 0u)
+    std::uint64_t dg0_ms_element_count = 0u,
+    mfem::FiniteElementSpace *potential_space = nullptr)
 {
     mfem::Mesh *mesh = scalar_space.GetMesh();
     const int node_count = scalar_space.GetVSize();
-    if (mesh == nullptr || m0_xyz == nullptr || scalar_reduced_node == nullptr ||
+    mfem::FiniteElementSpace &phi_space =
+        potential_space != nullptr ? *potential_space : scalar_space;
+    const int phi_dof_count = phi_space.GetVSize();
+    const int phi_order = phi_space.GetFE(0)->GetOrder();
+    const bool is_mixed_p2 = phi_order > 1;
+    if (mesh == nullptr || phi_space.GetMesh() != mesh ||
+        m0_xyz == nullptr || scalar_reduced_node == nullptr ||
         scalar_reduced_node_count == 0u ||
         scalar_reduced_node_count > static_cast<std::uint64_t>(node_count) ||
         magnetic_element_mask.size() != static_cast<std::size_t>(mesh->GetNE()) ||
@@ -2051,8 +2067,20 @@ bool recompute_shared_domain_static_demag_p1(
         error = "consistent static demag requires one mesh, m0 and scalar classes";
         return false;
     }
-    const int reduced_count = static_cast<int>(scalar_reduced_node_count);
+    if (is_mixed_p2 && scalar_reduced_node_count != static_cast<std::uint64_t>(node_count)) {
+        error = "consistent static demag P2 potential requires open non-periodic scalar classes";
+        return false;
+    }
+    const int reduced_count = is_mixed_p2
+        ? phi_dof_count
+        : static_cast<int>(scalar_reduced_node_count);
     const auto node_of = [](int dof) { return dof >= 0 ? dof : -1 - dof; };
+    const auto dof_sign_of = [](int dof) { return dof >= 0 ? 1.0 : -1.0; };
+    const auto phi_reduced_of = [&](int phi_dof) -> int {
+        return is_mixed_p2
+            ? phi_dof
+            : static_cast<int>(scalar_reduced_node[static_cast<std::size_t>(phi_dof)]);
+    };
     const auto ms_at = [&](int node) {
         return saturation_magnetization.empty()
             ? uniform_saturation_magnetization
@@ -2066,7 +2094,7 @@ bool recompute_shared_domain_static_demag_p1(
             ? PoissonAirboxBoundaryKind::pure_neumann
             : static_boundary_kind;
 
-    mfem::BilinearForm form(&scalar_space);
+    mfem::BilinearForm form(&phi_space);
     form.AddDomainIntegrator(new mfem::DiffusionIntegrator());
     std::unique_ptr<mfem::ConstantCoefficient> robin_coefficient;
     if (effective_bc == PoissonAirboxBoundaryKind::robin) {
@@ -2091,9 +2119,9 @@ bool recompute_shared_domain_static_demag_p1(
             ? robin_origin_xyz
             : compute_magnetic_domain_centroid(
                   *mesh, magnetic_element_mask.data(), magnetic_element_mask.size());
-        mfem::SparseMatrix local_robin_mat(node_count, node_count);
+        mfem::SparseMatrix local_robin_mat(phi_dof_count, phi_dof_count);
         assemble_local_robin_boundary_matrix(
-            scalar_space, boundary_marker, origin, robin_local_scale, local_robin_mat);
+            phi_space, boundary_marker, origin, robin_local_scale, local_robin_mat);
         p_full_storage.reset(mfem::Add(1.0, form.SpMat(), 1.0, local_robin_mat));
         p_full_ptr = p_full_storage.get();
     }
@@ -2104,11 +2132,11 @@ bool recompute_shared_domain_static_demag_p1(
         const int *columns = p_full.HostReadJ();
         const double *values = p_full.HostReadData();
         for (int row = 0; row < p_full.Height(); ++row) {
-            const int reduced_row = static_cast<int>(scalar_reduced_node[row]);
+            const int reduced_row = phi_reduced_of(row);
             for (int cursor = row_offsets[row]; cursor < row_offsets[row + 1]; ++cursor) {
                 p_reduced.Add(
                     reduced_row,
-                    static_cast<int>(scalar_reduced_node[columns[cursor]]),
+                    phi_reduced_of(columns[cursor]),
                     values[cursor]);
             }
         }
@@ -2118,9 +2146,10 @@ bool recompute_shared_domain_static_demag_p1(
     mfem::Vector rhs(reduced_count);
     double *rhs_host = rhs.HostWrite();
     std::fill_n(rhs_host, reduced_count, 0.0);
-    mfem::Array<int> dofs;
-    mfem::Vector shape;
-    mfem::DenseMatrix dshape;
+    mfem::Array<int> mag_dofs;
+    mfem::Array<int> phi_dofs;
+    mfem::Vector mag_shape;
+    mfem::DenseMatrix phi_dshape;
     for (int element = 0; element < mesh->GetNE(); ++element) {
         if (magnetic_element_mask[static_cast<std::size_t>(element)] == 0u) {
             continue;
@@ -2132,50 +2161,59 @@ bool recompute_shared_domain_static_demag_p1(
             error = "consistent static demag DG0 Ms must be positive on magnetic elements";
             return false;
         }
-        scalar_space.GetElementDofs(element, dofs);
-        const mfem::FiniteElement *finite_element = scalar_space.GetFE(element);
+        scalar_space.GetElementDofs(element, mag_dofs);
+        phi_space.GetElementDofs(element, phi_dofs);
+        const mfem::FiniteElement *mag_fe = scalar_space.GetFE(element);
+        const mfem::FiniteElement *phi_fe = phi_space.GetFE(element);
         mfem::ElementTransformation *transformation = mesh->GetElementTransformation(element);
-        const mfem::IntegrationRule &rule = frequency_domain_p1_quadrature(*finite_element);
-        shape.SetSize(dofs.Size());
-        dshape.SetSize(dofs.Size(), 3);
+        const mfem::IntegrationRule &rule = is_mixed_p2
+            ? mfem::IntRules.Get(
+                  phi_fe->GetGeomType(),
+                  std::max(frequency_domain_p1_quadrature_order(mag_fe->GetGeomType()),
+                           2 * phi_fe->GetOrder()))
+            : frequency_domain_p1_quadrature(*mag_fe);
+        mag_shape.SetSize(mag_dofs.Size());
+        phi_dshape.SetSize(phi_dofs.Size(), 3);
         for (int point_index = 0; point_index < rule.GetNPoints(); ++point_index) {
             const mfem::IntegrationPoint &point = rule.IntPoint(point_index);
             transformation->SetIntPoint(&point);
-            finite_element->CalcShape(point, shape);
-            finite_element->CalcPhysDShape(*transformation, dshape);
+            mag_fe->CalcShape(point, mag_shape);
+            phi_fe->CalcPhysDShape(*transformation, phi_dshape);
             const double weight = transformation->Weight() * point.weight;
             double ms_q = elem_dg0_ms;
             if (dg0_ms_per_element == nullptr) {
                 ms_q = 0.0;
-                for (int local = 0; local < dofs.Size(); ++local) {
-                    ms_q += shape[local] * ms_at(node_of(dofs[local]));
+                for (int local = 0; local < mag_dofs.Size(); ++local) {
+                    ms_q += mag_shape[local] * ms_at(node_of(mag_dofs[local]));
                 }
             }
             double magnetization[3] = {0.0, 0.0, 0.0};
-            for (int local = 0; local < dofs.Size(); ++local) {
-                const int node = node_of(dofs[local]);
+            for (int local = 0; local < mag_dofs.Size(); ++local) {
+                const int node = node_of(mag_dofs[local]);
+                const double m_sign = dof_sign_of(mag_dofs[local]);
                 for (int axis = 0; axis < 3; ++axis) {
                     magnetization[axis] +=
-                        shape[local] * ms_q * m0_xyz[3 * static_cast<std::size_t>(node) + axis];
+                        m_sign * mag_shape[local] * ms_q *
+                        m0_xyz[3 * static_cast<std::size_t>(node) + axis];
                 }
             }
-            for (int local = 0; local < dofs.Size(); ++local) {
-                const int node = node_of(dofs[local]);
-                rhs_host[static_cast<int>(scalar_reduced_node[node])] += weight *
-                    (magnetization[0] * dshape(local, 0) +
-                     magnetization[1] * dshape(local, 1) +
-                     magnetization[2] * dshape(local, 2));
+            for (int local = 0; local < phi_dofs.Size(); ++local) {
+                const int phi_dof = node_of(phi_dofs[local]);
+                const double p_sign = dof_sign_of(phi_dofs[local]);
+                rhs_host[phi_reduced_of(phi_dof)] += weight * p_sign *
+                    (magnetization[0] * phi_dshape(local, 0) +
+                     magnetization[1] * phi_dshape(local, 1) +
+                     magnetization[2] * phi_dshape(local, 2));
             }
         }
     }
 
     if (effective_bc == PoissonAirboxBoundaryKind::dirichlet) {
         mfem::Array<int> essential;
-        scalar_space.GetEssentialTrueDofs(boundary_marker, essential);
+        phi_space.GetEssentialTrueDofs(boundary_marker, essential);
         std::set<int> reduced_essential;
         for (int index = 0; index < essential.Size(); ++index) {
-            reduced_essential.insert(
-                static_cast<int>(scalar_reduced_node[essential[index]]));
+            reduced_essential.insert(phi_reduced_of(essential[index]));
         }
         // Compute mean interior diagonal for conditioned Dirichlet diagonal scaling.
         double diag_sum = 0.0;
@@ -2219,35 +2257,43 @@ bool recompute_shared_domain_static_demag_p1(
         const double elem_dg0_ms = dg0_ms_per_element != nullptr
             ? dg0_ms_per_element[static_cast<std::size_t>(element)]
             : 0.0;
-        scalar_space.GetElementDofs(element, dofs);
-        const mfem::FiniteElement *finite_element = scalar_space.GetFE(element);
+        scalar_space.GetElementDofs(element, mag_dofs);
+        phi_space.GetElementDofs(element, phi_dofs);
+        const mfem::FiniteElement *mag_fe = scalar_space.GetFE(element);
+        const mfem::FiniteElement *phi_fe = phi_space.GetFE(element);
         mfem::ElementTransformation *transformation = mesh->GetElementTransformation(element);
-        const mfem::IntegrationRule &rule = frequency_domain_p1_quadrature(*finite_element);
-        shape.SetSize(dofs.Size());
-        dshape.SetSize(dofs.Size(), 3);
+        const mfem::IntegrationRule &rule = is_mixed_p2
+            ? mfem::IntRules.Get(
+                  phi_fe->GetGeomType(),
+                  std::max(frequency_domain_p1_quadrature_order(mag_fe->GetGeomType()),
+                           2 * phi_fe->GetOrder()))
+            : frequency_domain_p1_quadrature(*mag_fe);
+        mag_shape.SetSize(mag_dofs.Size());
+        phi_dshape.SetSize(phi_dofs.Size(), 3);
         for (int point_index = 0; point_index < rule.GetNPoints(); ++point_index) {
             const mfem::IntegrationPoint &point = rule.IntPoint(point_index);
             transformation->SetIntPoint(&point);
-            finite_element->CalcShape(point, shape);
-            finite_element->CalcPhysDShape(*transformation, dshape);
+            mag_fe->CalcShape(point, mag_shape);
+            phi_fe->CalcPhysDShape(*transformation, phi_dshape);
             const double weight = transformation->Weight() * point.weight;
             double gradient[3] = {0.0, 0.0, 0.0};
-            for (int local = 0; local < dofs.Size(); ++local) {
+            for (int local = 0; local < phi_dofs.Size(); ++local) {
+                const double p_sign = dof_sign_of(phi_dofs[local]);
                 const double value =
-                    potential_host[scalar_reduced_node[node_of(dofs[local])]];
+                    p_sign * potential_host[phi_reduced_of(node_of(phi_dofs[local]))];
                 for (int axis = 0; axis < 3; ++axis) {
-                    gradient[axis] += value * dshape(local, axis);
+                    gradient[axis] += value * phi_dshape(local, axis);
                 }
             }
-            for (int local = 0; local < dofs.Size(); ++local) {
-                const int node_idx = node_of(dofs[local]);
+            for (int local = 0; local < mag_dofs.Size(); ++local) {
+                const int node_idx = node_of(mag_dofs[local]);
                 const std::size_t node = static_cast<std::size_t>(node_idx);
                 const double ms_w = dg0_ms_per_element != nullptr ? elem_dg0_ms : ms_at(node_idx);
                 for (int axis = 0; axis < 3; ++axis) {
                     field_accumulator[3u * node + static_cast<std::size_t>(axis)] -=
-                        ms_w * shape[local] * gradient[axis] * weight;
+                        ms_w * mag_shape[local] * gradient[axis] * weight;
                 }
-                mass_accumulator[node] += ms_w * shape[local] * weight;
+                mass_accumulator[node] += ms_w * mag_shape[local] * weight;
             }
         }
     }
@@ -5183,6 +5229,62 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                        "shared-domain assembly requires a three-dimensional nodal P1 FE space");
             return out_result->status;
         }
+        mfem::FiniteElementSpace &phi_space =
+            request.potential_space != nullptr ? *request.potential_space : *request.scalar_space;
+        if (phi_space.GetMesh() != request.scalar_space->GetMesh()) {
+            copy_error(out_result->error_message,
+                       "shared-domain potential space must share the exact MFEM mesh as scalar_space");
+            return out_result->status;
+        }
+        const int phi_order = phi_space.GetFE(0)->GetOrder();
+        if (phi_order != 1 && phi_order != 2) {
+            copy_error(out_result->error_message,
+                       "shared-domain potential space supports only H1 order 1 or 2");
+            return out_result->status;
+        }
+        const bool is_mixed_p2 = phi_order > 1;
+        const std::uint64_t full_phi_count =
+            static_cast<std::uint64_t>(phi_space.GetVSize());
+        if (is_mixed_p2) {
+            if (request.magnetic_phase_constraint != nullptr) {
+                copy_error(out_result->error_message,
+                           "shared-domain P2 potential space is unsupported for nonzero-k Floquet phase reduction");
+                return out_result->status;
+            }
+            mfem::Mesh *check_mesh = request.scalar_space->GetMesh();
+            for (int elem = 0; elem < check_mesh->GetNE(); ++elem) {
+                if (check_mesh->GetElementBaseGeometry(elem) == mfem::Geometry::PYRAMID) {
+                    copy_error(out_result->error_message,
+                               "shared-domain P2 potential space is unsupported on meshes containing pyramid elements");
+                    return out_result->status;
+                }
+            }
+            if (request.scalar_reduced_node_count != node_count ||
+                request.scalar_reduced_node == nullptr) {
+                copy_error(out_result->error_message,
+                           "shared-domain P2 potential space requires open non-periodic scalar classes");
+                return out_result->status;
+            }
+            for (std::uint64_t idx = 0u; idx < node_count; ++idx) {
+                if (request.scalar_reduced_node[idx] != static_cast<std::uint32_t>(idx)) {
+                    copy_error(out_result->error_message,
+                               "shared-domain P2 potential space requires identity scalar equivalence classes");
+                    return out_result->status;
+                }
+            }
+        }
+        const std::uint64_t reduced_phi_count =
+            is_mixed_p2 ? full_phi_count : request.scalar_reduced_node_count;
+        std::vector<std::uint32_t> identity_phi_reduced;
+        if (is_mixed_p2) {
+            identity_phi_reduced.resize(static_cast<std::size_t>(full_phi_count));
+            for (std::uint64_t idx = 0u; idx < full_phi_count; ++idx) {
+                identity_phi_reduced[static_cast<std::size_t>(idx)] =
+                    static_cast<std::uint32_t>(idx);
+            }
+        }
+        const std::uint32_t *phi_reduced_map =
+            is_mixed_p2 ? identity_phi_reduced.data() : request.scalar_reduced_node;
         if (!request.equivalence_classes_complete) {
             copy_error(out_result->error_message,
                        "shared-domain assembly requires complete scalar and magnetic equivalence classes");
@@ -5431,9 +5533,9 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
             probe.global_z_observable = global_z_consistent &&
                 global_z_norm_squared > 1.0e-24L;
             probe.h_functional_global_y.assign(
-                static_cast<std::size_t>(request.scalar_reduced_node_count), 0.0);
+                static_cast<std::size_t>(reduced_phi_count), 0.0);
             probe.h_functional_global_z.assign(
-                static_cast<std::size_t>(request.scalar_reduced_node_count), 0.0);
+                static_cast<std::size_t>(reduced_phi_count), 0.0);
         }
 
         mfem::Mesh *mesh = request.scalar_space->GetMesh();
@@ -5442,7 +5544,7 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
         // production sparse Floquet operator (Floquet builds its own complex blocks).
         if (!skip_k0_blocks) {
             std::unique_ptr<mfem::ConstantCoefficient> robin_coefficient;
-            mfem::BilinearForm scalar_form(request.scalar_space);
+            mfem::BilinearForm scalar_form(&phi_space);
             scalar_form.AddDomainIntegrator(new mfem::DiffusionIntegrator());
             if (request.boundary_kind == PoissonAirboxBoundaryKind::robin ||
                 request.boundary_kind == PoissonAirboxBoundaryKind::dtn_robin) {
@@ -5463,9 +5565,9 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                           request.magnetic_element_mask,
                           request.magnetic_element_count);
                 mfem::SparseMatrix local_robin_mat(
-                    static_cast<int>(node_count), static_cast<int>(node_count));
+                    static_cast<int>(full_phi_count), static_cast<int>(full_phi_count));
                 assemble_local_robin_boundary_matrix(
-                    *request.scalar_space,
+                    phi_space,
                     *request.robin_boundary_marker,
                     origin,
                     request.robin_local_scale,
@@ -5479,21 +5581,21 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                 // eliminated diagonals to the mean interior diagonal so P has
                 // no 1e8 scale jump against h ~ 1e-8.
                 mfem::Array<int> raw_essential;
-                request.scalar_space->GetEssentialTrueDofs(
+                phi_space.GetEssentialTrueDofs(
                     *request.robin_boundary_marker,
                     raw_essential);
                 for (int index = 0; index < raw_essential.Size(); ++index) {
                     const int dof = raw_essential[index];
-                    if (dof >= 0 && static_cast<std::uint64_t>(dof) < node_count) {
+                    if (dof >= 0 && static_cast<std::uint64_t>(dof) < full_phi_count) {
                         reduced_dirichlet_dofs.insert(
-                            request.scalar_reduced_node[static_cast<std::size_t>(dof)]);
+                            phi_reduced_map[static_cast<std::size_t>(dof)]);
                     }
                 }
                 double diag_sum = 0.0;
                 std::size_t diag_count = 0u;
-                for (std::uint64_t node = 0u; node < node_count; ++node) {
-                    if (reduced_dirichlet_dofs.count(request.scalar_reduced_node[node]) == 0u) {
-                        const double d = (*p_full)(static_cast<int>(node), static_cast<int>(node));
+                for (std::uint64_t dof = 0u; dof < full_phi_count; ++dof) {
+                    if (reduced_dirichlet_dofs.count(phi_reduced_map[dof]) == 0u) {
+                        const double d = (*p_full)(static_cast<int>(dof), static_cast<int>(dof));
                         if (std::isfinite(d) && d > 0.0) {
                             diag_sum += d;
                             ++diag_count;
@@ -5503,23 +5605,23 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                 const double diag_scale = diag_count > 0u
                     ? (diag_sum / static_cast<double>(diag_count))
                     : 1.0;
-                for (std::uint64_t node = 0u; node < node_count; ++node) {
-                    if (reduced_dirichlet_dofs.count(request.scalar_reduced_node[node]) != 0u) {
-                        p_full->EliminateRowCol(static_cast<int>(node), mfem::Operator::DIAG_ZERO);
-                        p_full->Set(static_cast<int>(node), static_cast<int>(node), diag_scale);
+                for (std::uint64_t dof = 0u; dof < full_phi_count; ++dof) {
+                    if (reduced_dirichlet_dofs.count(phi_reduced_map[dof]) != 0u) {
+                        p_full->EliminateRowCol(static_cast<int>(dof), mfem::Operator::DIAG_ZERO);
+                        p_full->Set(static_cast<int>(dof), static_cast<int>(dof), diag_scale);
                     }
                 }
             }
 
             SparseAccumulator p_reduced(
-                request.scalar_reduced_node_count,
-                request.scalar_reduced_node_count);
+                reduced_phi_count,
+                reduced_phi_count);
             add_mfem_matrix(
                 *p_full,
-                request.scalar_reduced_node,
-                request.scalar_reduced_node_count,
-                request.scalar_reduced_node,
-                request.scalar_reduced_node_count,
+                phi_reduced_map,
+                reduced_phi_count,
+                phi_reduced_map,
+                reduced_phi_count,
                 1u,
                 1u,
                 p_reduced);
@@ -5540,7 +5642,7 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
 
         std::unique_ptr<SparseAccumulator> a_phiq_full;
         if (!skip_k0_blocks) {
-            a_phiq_full = std::make_unique<SparseAccumulator>(node_count, full_q_count);
+            a_phiq_full = std::make_unique<SparseAccumulator>(full_phi_count, full_q_count);
         }
         SparseAccumulator b_qq_full(full_q_count, full_q_count);
         std::unique_ptr<SparseAccumulator> d_qq_full;
@@ -5576,19 +5678,26 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                 return out_result->status;
             }
             mfem::Array<int> dofs;
+            mfem::Array<int> phi_dofs;
             request.scalar_space->GetElementDofs(element, dofs);
+            phi_space.GetElementDofs(element, phi_dofs);
             const mfem::FiniteElement *finite_element = request.scalar_space->GetFE(element);
+            const mfem::FiniteElement *phi_element = phi_space.GetFE(element);
             mfem::ElementTransformation *transformation =
                 mesh->GetElementTransformation(element);
-            const mfem::IntegrationRule &rule =
-                frequency_domain_p1_quadrature(*finite_element);
+            const mfem::IntegrationRule &rule = is_mixed_p2
+                ? mfem::IntRules.Get(
+                      phi_element->GetGeomType(),
+                      std::max(frequency_domain_p1_quadrature_order(finite_element->GetGeomType()),
+                               2 * phi_element->GetOrder()))
+                : frequency_domain_p1_quadrature(*finite_element);
             for (int point_index = 0; point_index < rule.GetNPoints(); ++point_index) {
                 const mfem::IntegrationPoint &point = rule.IntPoint(point_index);
                 transformation->SetIntPoint(&point);
                 mfem::Vector shape(dofs.Size());
-                mfem::DenseMatrix physical_dshape(dofs.Size(), 3);
+                mfem::DenseMatrix phi_physical_dshape(phi_dofs.Size(), 3);
                 finite_element->CalcShape(point, shape);
-                finite_element->CalcPhysDShape(*transformation, physical_dshape);
+                phi_element->CalcPhysDShape(*transformation, phi_physical_dshape);
                 const double weight = transformation->Weight() * point.weight;
                 if (!finite_positive(weight)) {
                     copy_error(out_result->error_message,
@@ -5692,12 +5801,16 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                             ms_delta_m_z[axis] +=
                                 shape[local] * local_ms * dof_sign * local_z[axis];
                         }
-                        const std::uint32_t scalar_class =
-                            request.scalar_reduced_node[node];
+                    }
+                    for (int local_phi = 0; local_phi < phi_dofs.Size(); ++local_phi) {
+                        const std::uint64_t phi_dof = static_cast<std::uint64_t>(
+                            phi_dofs[local_phi] >= 0 ? phi_dofs[local_phi] : -1 - phi_dofs[local_phi]);
+                        const double phi_sign = phi_dofs[local_phi] >= 0 ? 1.0 : -1.0;
+                        const std::uint32_t scalar_class = phi_reduced_map[phi_dof];
                         probe.h_functional_global_y[scalar_class] +=
-                            -dof_sign * physical_dshape(local, 1) * weight;
+                            -phi_sign * phi_physical_dshape(local_phi, 1) * weight;
                         probe.h_functional_global_z[scalar_class] +=
-                            -dof_sign * physical_dshape(local, 2) * weight;
+                            -phi_sign * phi_physical_dshape(local_phi, 2) * weight;
                     }
                     const double ms_delta_y_norm_squared =
                         ms_delta_m_y[0] * ms_delta_m_y[0] +
@@ -5717,19 +5830,19 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                     probe.magnetic_energy_scale_global_z_j +=
                         request.mu0_T_m_A * ms_delta_z_norm_squared * weight;
                 }
-                for (int local_test = 0; local_test < dofs.Size(); ++local_test) {
-                    const std::uint64_t test_node = static_cast<std::uint64_t>(
-                        dofs[local_test] >= 0 ? dofs[local_test] : -1 - dofs[local_test]);
-                    const double test_sign = dofs[local_test] >= 0 ? 1.0 : -1.0;
-                    for (int local_trial = 0; local_trial < dofs.Size(); ++local_trial) {
-                        const std::uint64_t trial_node = static_cast<std::uint64_t>(
-                            dofs[local_trial] >= 0 ? dofs[local_trial] : -1 - dofs[local_trial]);
-                        const double trial_sign = dofs[local_trial] >= 0 ? 1.0 : -1.0;
-                        if (!skip_k0_blocks) {
-                            double grad_test[3] = {
-                                physical_dshape(local_test, 0),
-                                physical_dshape(local_test, 1),
-                                physical_dshape(local_test, 2)};
+                if (!skip_k0_blocks) {
+                    for (int local_test = 0; local_test < phi_dofs.Size(); ++local_test) {
+                        const std::uint64_t test_phi_dof = static_cast<std::uint64_t>(
+                            phi_dofs[local_test] >= 0 ? phi_dofs[local_test] : -1 - phi_dofs[local_test]);
+                        const double test_sign = phi_dofs[local_test] >= 0 ? 1.0 : -1.0;
+                        const double grad_test[3] = {
+                            phi_physical_dshape(local_test, 0),
+                            phi_physical_dshape(local_test, 1),
+                            phi_physical_dshape(local_test, 2)};
+                        for (int local_trial = 0; local_trial < dofs.Size(); ++local_trial) {
+                            const std::uint64_t trial_node = static_cast<std::uint64_t>(
+                                dofs[local_trial] >= 0 ? dofs[local_trial] : -1 - dofs[local_trial]);
+                            const double trial_sign = dofs[local_trial] >= 0 ? 1.0 : -1.0;
                             for (std::uint32_t component = 0; component < 2u; ++component) {
                                 const double *trial_frame = component == 0u
                                     ? request.tangent_frames[trial_node].e1
@@ -5742,9 +5855,19 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                                     -test_sign * trial_sign * ms * shape[local_trial] *
                                     source_projection * weight;
                                 const std::uint64_t magnetic_dof = 2u * trial_node + component;
-                                a_phiq_full->add(test_node, magnetic_dof, source_entry);
+                                a_phiq_full->add(test_phi_dof, magnetic_dof, source_entry);
                             }
                         }
+                    }
+                }
+                for (int local_test = 0; local_test < dofs.Size(); ++local_test) {
+                    const std::uint64_t test_node = static_cast<std::uint64_t>(
+                        dofs[local_test] >= 0 ? dofs[local_test] : -1 - dofs[local_test]);
+                    const double test_sign = dofs[local_test] >= 0 ? 1.0 : -1.0;
+                    for (int local_trial = 0; local_trial < dofs.Size(); ++local_trial) {
+                        const std::uint64_t trial_node = static_cast<std::uint64_t>(
+                            dofs[local_trial] >= 0 ? dofs[local_trial] : -1 - dofs[local_trial]);
+                        const double trial_sign = dofs[local_trial] >= 0 ? 1.0 : -1.0;
                         if (!request.include_lumped_mass) {
                             // Assemble all four tangent-component entries.  The
                             // gyrotropic block is skew-symmetric only after the
@@ -5896,14 +6019,14 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
 
         if (!skip_k0_blocks) {
             SparseAccumulator a_phiq_reduced(
-                request.scalar_reduced_node_count,
+                reduced_phi_count,
                 2u * request.magnetic_reduced_node_count);
             SparseAccumulator a_qphi_reduced(
                 2u * request.magnetic_reduced_node_count,
-                request.scalar_reduced_node_count);
+                reduced_phi_count);
             add_csr_rectangular(
                 *a_phiq_full,
-                request.scalar_reduced_node,
+                phi_reduced_map,
                 request.magnetic_reduced_node,
                 1u,
                 2u,
@@ -5987,14 +6110,14 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
             request.pure_neumann_gauge_policy ==
                 PoissonAirboxPureNeumannGaugePolicy::mean_zero_augmented) {
             mfem::ConstantCoefficient one(1.0);
-            mfem::LinearForm mean_form(request.scalar_space);
+            mfem::LinearForm mean_form(&phi_space);
             mean_form.AddDomainIntegrator(new mfem::DomainLFIntegrator(one));
             mean_form.Assemble();
             out_result->phi_mean_weights.assign(
-                static_cast<std::size_t>(request.scalar_reduced_node_count), 0.0);
-            for (std::uint64_t node = 0; node < node_count; ++node) {
+                static_cast<std::size_t>(reduced_phi_count), 0.0);
+            for (std::uint64_t dof = 0; dof < full_phi_count; ++dof) {
                 out_result->phi_mean_weights[
-                    request.scalar_reduced_node[node]] += mean_form[static_cast<int>(node)];
+                    phi_reduced_map[dof]] += mean_form[static_cast<int>(dof)];
             }
             long double weight_sum = 0.0L;
             for (double weight : out_result->phi_mean_weights) {
@@ -6059,10 +6182,13 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
             sizeof(out_result->damping_mode) - 1u);
 
         CanonicalDigestBuilder digest("poisson_airbox_shared_domain.assembly.v1");
-        digest.add_u64("full_phi_dof_count", node_count);
+        digest.add_u64("full_phi_dof_count", full_phi_count);
         digest.add_u64("full_q_dof_count", full_q_count);
-        digest.add_u64("phi_dof_count", request.scalar_reduced_node_count);
+        digest.add_u64("phi_dof_count", reduced_phi_count);
         digest.add_u64("q_dof_count", 2u * request.magnetic_reduced_node_count);
+        if (is_mixed_p2) {
+            digest.add_u64("potential_order", static_cast<std::uint64_t>(phi_order));
+        }
         digest.add_string("boundary_kind", boundary);
         digest.add_string("gauge_policy", gauge);
         digest.add_string("quadrature_policy", kFrequencyDomainP1QuadraturePolicy);
@@ -6169,9 +6295,11 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
         std::strncpy(out_result->operator_digest, hex.c_str(), sizeof(out_result->operator_digest) - 1u);
 
         out_result->full_q_dof_count = full_q_count;
-        out_result->full_phi_dof_count = node_count;
+        out_result->full_phi_dof_count = full_phi_count;
         out_result->q_dof_count = 2u * request.magnetic_reduced_node_count;
-        out_result->phi_dof_count = request.scalar_reduced_node_count;
+        out_result->phi_dof_count = reduced_phi_count;
+        out_result->magnetization_order = 1u;
+        out_result->potential_order = static_cast<std::uint32_t>(phi_order);
         out_result->status = FrequencyDomainStatus::ok;
         return out_result->status;
     } catch (const std::exception &exception) {
@@ -6338,6 +6466,34 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
         }
         mfem::H1_FECollection collection(1, mesh->Dimension());
         mfem::FiniteElementSpace scalar_space(mesh.get(), &collection);
+        const bool request_p2_potential = interactions_ext != nullptr &&
+            ((interactions_ext->flags & FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2) != 0u);
+        std::unique_ptr<mfem::H1_FECollection> potential_collection;
+        std::unique_ptr<mfem::FiniteElementSpace> potential_space;
+        int resolved_potential_order = 1;
+        if (request_p2_potential) {
+            if (floquet_k_rad_per_m != nullptr ||
+                payload.magnetic_pair_count != 0u ||
+                payload.airbox_pair_count != 0u ||
+                payload.scalar_reduced_node_count != node_count) {
+                copy_error(out_result->error_message,
+                           "shared-domain P2 potential requires open non-periodic k=0 geometry");
+                return out_result->status;
+            }
+            for (int elem = 0; elem < mesh->GetNE(); ++elem) {
+                if (mesh->GetElementBaseGeometry(elem) == mfem::Geometry::PYRAMID) {
+                    copy_error(out_result->error_message,
+                               "shared-domain P2 potential is unsupported on meshes containing pyramid elements");
+                    return out_result->status;
+                }
+            }
+            potential_collection = std::make_unique<mfem::H1_FECollection>(2, mesh->Dimension());
+            potential_space = std::make_unique<mfem::FiniteElementSpace>(
+                mesh.get(), potential_collection.get());
+            resolved_potential_order = 2;
+        }
+        mfem::FiniteElementSpace *effective_potential_space =
+            potential_space != nullptr ? potential_space.get() : &scalar_space;
         std::vector<std::uint8_t> magnetic_node_mask(static_cast<std::size_t>(node_count), 0u);
         for (std::uint32_t element = 0; element < source.n_elements; ++element) {
             if (magnetic_element_mask[element] == 0u) {
@@ -6604,6 +6760,7 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
         }
         PoissonAirboxSharedDomainAssemblyRequest request{};
         request.scalar_space = &scalar_space;
+        request.potential_space = effective_potential_space;
         request.tangent_frames = tangent_frames.data();
         request.tangent_frame_count = node_count;
         request.magnetic_element_mask = magnetic_element_mask.data();
@@ -6720,6 +6877,8 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
         std::vector<double> consistent_h_eff0_xyz;
         std::vector<double> consistent_volume_h_eff0_xyz;
         double static_demag_p1_max_transverse_torque = 0.0;
+        std::uint64_t static_demag_max_torque_node = 0u;
+        std::array<double, 3> static_demag_max_torque_xyz{0.0, 0.0, 0.0};
         bool static_demag_p1_computed = false;
         bool static_demag_p1_cache_hit = false;
         const double accepted_max_transverse_field_a_per_m =
@@ -6746,6 +6905,11 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
             cache_key_builder.add_u64("scalar_reduced_count", payload.scalar_reduced_node_count);
             cache_key_builder.add_u64("magnetic_reduced_count", payload.magnetic_reduced_node_count);
             cache_key_builder.add_u64("static_bc", static_cast<std::uint64_t>(static_bc));
+            if (resolved_potential_order > 1) {
+                cache_key_builder.add_u64(
+                    "potential_order",
+                    static_cast<std::uint64_t>(resolved_potential_order));
+            }
             cache_key_builder.add_double(
                 "static_robin_beta",
                 static_bc == PoissonAirboxBoundaryKind::robin ? payload.robin_beta : 0.0);
@@ -6783,7 +6947,8 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                         static_demag_p1,
                         error,
                         request.dg0_ms_per_element_a_per_m,
-                        request.dg0_element_count)) {
+                        request.dg0_element_count,
+                        effective_potential_space)) {
                     copy_error(out_result->error_message, error.c_str());
                     return out_result->status;
                 }
@@ -6828,9 +6993,14 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                 const double ty = m_hat[2] * h_full_p1[0] - m_hat[0] * h_full_p1[2];
                 const double tz = m_hat[0] * h_full_p1[1] - m_hat[1] * h_full_p1[0];
                 const double torque_norm = std::sqrt(tx * tx + ty * ty + tz * tz);
-                if (std::isfinite(torque_norm)) {
-                    static_demag_p1_max_transverse_torque = std::max(
-                        static_demag_p1_max_transverse_torque, torque_norm);
+                if (std::isfinite(torque_norm) &&
+                    torque_norm > static_demag_p1_max_transverse_torque) {
+                    static_demag_p1_max_transverse_torque = torque_norm;
+                    static_demag_max_torque_node = node;
+                    if (static_cast<int>(node) < mesh->GetNV()) {
+                        const double *vx = mesh->GetVertex(static_cast<int>(node));
+                        static_demag_max_torque_xyz = {vx[0], vx[1], vx[2]};
+                    }
                 }
                 for (std::size_t axis = 0; axis < 3u; ++axis) {
                     consistent_h_eff0_xyz[3u * node + axis] += shift * m_hat[axis];
@@ -6849,9 +7019,10 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
             }
             std::fprintf(
                 stderr,
-                "[fullmag-fem] k0 consistent static demag: boundary=%s cache_hit=%d nodes=%llu "
+                "[fullmag-fem] k0 consistent static demag: potential_order=%d boundary=%s cache_hit=%d nodes=%llu "
                 "mean_parallel_shift_a_per_m=%.6e max_abs_parallel_shift_a_per_m=%.6e "
-                "max_transverse_torque_p1_a_per_m=%.6e\n",
+                "max_transverse_torque_a_per_m=%.6e worst_node=%llu\n",
+                resolved_potential_order,
                 payload.boundary_kind,
                 static_demag_p1_cache_hit ? 1 : 0,
                 static_cast<unsigned long long>(shifted_nodes),
@@ -6859,7 +7030,8 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                     ? static_cast<double>(parallel_shift_sum / shifted_nodes)
                     : 0.0,
                 max_parallel_shift,
-                static_demag_p1_max_transverse_torque);
+                static_demag_p1_max_transverse_torque,
+                static_cast<unsigned long long>(static_demag_max_torque_node));
             if (interactions_ext != nullptr &&
                 ((interactions_ext->flags &
                   FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE) != 0u)) {
@@ -6868,6 +7040,18 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                         ? interactions_ext->static_demag_p1_transverse_torque_tolerance_a_per_m
                         : accepted_max_transverse_field_a_per_m;
                 if (torque_tol > 0.0 && static_demag_p1_max_transverse_torque > torque_tol) {
+                    out_result->magnetization_order = 1u;
+                    out_result->potential_order =
+                        static_cast<std::uint32_t>(resolved_potential_order);
+                    out_result->static_demag_p1_computed = static_demag_p1_computed;
+                    out_result->static_demag_p1_cache_hit = static_demag_p1_cache_hit;
+                    out_result->static_demag_p1_max_transverse_torque_a_per_m =
+                        static_demag_p1_max_transverse_torque;
+                    out_result->static_demag_max_transverse_torque_node =
+                        static_demag_max_torque_node;
+                    out_result->static_demag_max_transverse_torque_xyz =
+                        static_demag_max_torque_xyz;
+                    out_result->status = FrequencyDomainStatus::validation_error;
                     copy_error(out_result->error_message,
                                "static_demag_p1_transverse_torque_exceeded");
                     return FrequencyDomainStatus::validation_error;
@@ -6937,6 +7121,10 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                 assemble_poisson_airbox_shared_domain(request, out_result);
             out_result->static_demag_p1_max_transverse_torque_a_per_m =
                 static_demag_p1_max_transverse_torque;
+            out_result->static_demag_max_transverse_torque_node =
+                static_demag_max_torque_node;
+            out_result->static_demag_max_transverse_torque_xyz =
+                static_demag_max_torque_xyz;
             out_result->static_demag_p1_computed = static_demag_p1_computed;
             out_result->static_demag_p1_cache_hit = static_demag_p1_cache_hit;
             return st;

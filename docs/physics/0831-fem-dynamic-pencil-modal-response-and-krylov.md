@@ -6229,3 +6229,66 @@ kwalifikacji dynamic demag, DE/BV lub A1.
 | `docs/physics/0831-fem-dynamic-pencil-modal-response-and-krylov.md` | `DOC-ANCHOR:g5-sparse-recovery-dense-bridge-boundary` | Zatwierdzony kontrakt; runtime do oddzielnej weryfikacji |
 | `backends/fem/tests/frequency_domain/modal_eigen_contract_test.cpp` | `void modal_shared_domain_floquet_mixed_dense_real_split_contract` | Oddzielny sparse recovery i caller-dense descriptor validation |
 | `backends/fem/tests/frequency_domain/modal_eigen_contract_test.cpp` | `void modal_certified_recovery_controlled_breakdown_contract` | Deterministyczny rzeczywisty sparse-owner recovery i niezależny residual |
+
+(localized-rf-and-finite-fourier-projection)=
+### Lokalny profil RF i ilościowa projekcja Fouriera dla skończonej warstwy
+
+Status: kontrakt źródłowy i implementacja Python/IR/Runner/API/UI; pełna kwalifikacja runtime Docker DEV i porównanie z przebiegiem czasowym **NOT VERIFIED** do czasu wykonania buildu w kontenerze.
+
+Dla przestrzennego wymuszenia RF z obwiednią $g(\mathbf r-\mathbf r_s)$, kierunkiem polaryzacji $\hat{\mathbf p}_{\mathrm{src}}$, wektorem nośnym $\mathbf k_{\mathrm{src}}$ i fazą $\theta$:
+
+```{math}
+:label: eq-fem-localized-rf-source
+\mathbf h_\omega(\mathbf r)
+= h_0\,g(\mathbf r-\mathbf r_s)\,\hat{\mathbf p}_{\mathrm{src}}\,
+\exp\!\left(\mathrm i\bigl[\mathbf k_{\mathrm{src}}\cdot(\mathbf r-\mathbf r_s)+\theta\bigr]\right),
+\qquad
+\mathbf h_\omega = \frac{\mathbf B_{\mathrm{rf}}}{\mu_0},
+```
+
+gdzie obwiednia Gaussa ma postać $g(\Delta\mathbf r)=\exp\!\left(-\|\Delta\mathbf r\|^2/(2\sigma_s^2)\right)$ (dla $\mathbf k_{\mathrm{src}}=\mathbf 0$ punktowe źródło szerokopasmowe; przy braku profilu układ redukuje się do jednorodnego pola RF). Prawy człon $b = J_h \mathbf h_\omega$ zachowuje konwencję LLG `b = T^T[-gamma0 * (m0 x delta_h)]` i metrykę wierszy właściciela operatora `A_omega = +i omega B_alpha - L`:
+
+```{math}
+:label: eq-fem-localized-rf-driven-response
+q_{\mathrm{drive}}(\omega) = (\mathrm i\omega B_\alpha - L)^{-1} b,
+\qquad
+\delta\mathbf m_{\mathrm{drive}}(\mathbf r,\omega) = T_h q_{\mathrm{drive}}(\omega),
+\qquad
+I_{\mathrm{drive}}(\mathbf k, f) = \left|\mathcal F_{\mathbf r,R,w,p}\!\left[\delta\mathbf m_{\mathrm{drive}}(2\pi f)\right](\mathbf k)\right|^2.
+```
+
+Dla diagonalizowalnego ołówka z lewymi i prawymi wektorami własnymi znormalizowanymi przez $u_n^{\mathsf H} B_\alpha v_m = \delta_{nm}$ rozwinięcie modalne ma postać $q_{\mathrm{drive}}(\omega) = \sum_n v_n (u_n^{\mathsf H} b)/(\mathrm i\omega - \lambda_n)$ z koherentnym sumowaniem amplitud przed obliczeniem modułu kwadratowego.
+
+Ilościowa projekcja Fouriera v2 na dowolny wektor $\mathbf k\in\mathbb R^3$ w obszarze $R\subseteq\Omega_m$ z oknem $w(\mathbf r)\ge 0$ i początkiem fazy $\mathbf r_\ast$ jest znormalizowana miarą $W_R=\int_R w(\mathbf r)\,\mathrm dV > 0$:
+
+```{math}
+:label: eq-fem-fourier-projection-v2
+F_{n,p}(\mathbf k) = \frac{1}{W_R}\int_R w(\mathbf r)\,\hat{\mathbf p}\cdot\delta\mathbf m_n(\mathbf r)\,
+\exp\!\left(-\mathrm i\mathbf k\cdot(\mathbf r-\mathbf r_\ast)\right)\,\mathrm dV,
+\qquad
+I_{n,p}(\mathbf k) = |F_{n,p}(\mathbf k)|^2.
+```
+
+Dla zdegenerowanego klastra o bazie $V=[v_1,\dots,v_r]$, macierzy Grama w metryce masy magnetycznej $G = V^{\mathsf H} M V$ oraz wierszu projekcji $a = F_{\mathbf k_\ast,p} V$, niezmiennicza względem obrotu bazy waga podprzestrzeni wynosi $W_{\mathrm{cluster}}(\mathbf k_\ast) = a G^{-1} a^{\mathsf H}$, a reprezentant maksymalizujący projekcję ma współczynniki $c \propto G^{-1} a^{\mathsf H}$ przy normie masowej $c^{\mathsf H} G c = 1$.
+
+| Symbol | Znaczenie | Jednostka SI |
+| --- | --- | --- |
+| $h_0$, $\mathbf B_{\mathrm{rf}}$ | Amplituda pola wzbudzającego RF oraz odpowiadająca indukcja | $\mathrm{A\,m^{-1}}$, $\mathrm T$ |
+| $\mathbf r_s$, $\sigma_s$ | Środek oraz szerokość przestrzenna obwiedni źródła | $\mathrm m$ |
+| $\mathbf k_{\mathrm{src}}$, $\theta$ | Wektor fali nośnej oraz faza źródła RF | $\mathrm{rad\,m^{-1}}$, $\mathrm{rad}$ |
+| $R$, $w(\mathbf r)$, $W_R$, $\mathbf r_\ast$ | Obszar projekcji, okno bezwymiarowe, objętość ważona i początek fazy | $\mathrm m^3$, $1$, $\mathrm m^3$, $\mathrm m$ |
+| $F_{n,p}(\mathbf k)$, $I_{n,p}(\mathbf k)$ | Znormalizowana amplituda zespolona i moc projekcji Fouriera | $1$ (dla $\delta\mathbf m$) lub $\mathrm{A\,m^{-1}}$ (dla $\delta\mathbf M$) |
+| $G$, $W_{\mathrm{cluster}}$ | Macierz Grama podprzestrzeni klastra oraz niezmiennicza waga projekcji | $\mathrm m^3$, $1$ |
+
+| Solver | Urządzenie | Stan | Uzasadnienie |
+| --- | --- | --- | --- |
+| FEM | CPU | `source_visible / unvalidated` | Rozszerzenie schematu `FrequencyResponse`, projekcja v2 i ranking klastrów w źródłach; runtime w Docker DEV oczekuje na build |
+| FEM | GPU | `source_visible / unvalidated` | Wspólny kontrakt IR/projekcji i napędu; brak dowodu wykonania CUDA |
+| FDM | CPU | nie dotyczy | Odrębny właściciel odpowiedzi częstotliwościowej FDM |
+| FDM | GPU | nie dotyczy | Odrębny właściciel odpowiedzi częstotliwościowej FDM |
+
+| Źródło | Symbol / anchor | Zakres |
+|---|---|---|
+| `docs/physics/0831-fem-dynamic-pencil-modal-response-and-krylov.md` | `DOC-ANCHOR:localized-rf-and-finite-fourier-projection` | Kontrakt lokalnego źródła RF oraz projekcji v2 i klastrów |
+| `crates/fullmag-runner/src/fem/eigen_output.rs` | `StreamingFourierProjector` | Projekcja Fouriera v1/v2, normowanie $1/W_R$ i niezmiennicza waga klastra |
+| `crates/fullmag-runner/src/frequency_response.rs` | `evaluate_localized_rf_source_field` | Przestrzenny profil RF i projekcja w konwencji LLG |

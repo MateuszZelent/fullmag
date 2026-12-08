@@ -594,6 +594,53 @@
         "source-cudss-window-inertia-cache",
         "source-cudss-window-owner"
       ]
+    },
+    {
+      "id": "eq-open-airbox-p1-p2-coupling",
+      "symbols": [
+        "potential",
+        "Ms",
+        "domains",
+        "gradient"
+      ],
+      "sources": [
+        "source-finite-layer-p1-p2-payload",
+        "source-finite-layer-p1-p2-flags"
+      ]
+    },
+    {
+      "id": "eq-open-airbox-p1-p2-blocks",
+      "symbols": [
+        "P",
+        "magnetic_to_potential",
+        "potential_to_magnetic",
+        "Aqq"
+      ],
+      "sources": [
+        "source-finite-layer-p1-p2-payload"
+      ]
+    },
+    {
+      "id": "eq-open-airbox-stationary-torque-gate",
+      "symbols": [
+        "magnetization",
+        "demag_field"
+      ],
+      "sources": [
+        "source-finite-layer-p1-p2-static",
+        "source-finite-layer-p1-p2-runner"
+      ]
+    },
+    {
+      "id": "eq-open-airbox-central-diff-hessian",
+      "symbols": [
+        "q",
+        "Aqq",
+        "P"
+      ],
+      "sources": [
+        "source-finite-layer-p1-p2-payload"
+      ]
     }
   ],
   "symbols": [
@@ -948,133 +995,133 @@
     {
       "id": "modal_geometry_mass",
       "latex": "$M_g$",
-      "meaning": "geometryczna metryka masy pełnego 3D",
+      "meaning": "geometryczna metryka masy pe\u0142nego 3D",
       "si_unit": "$\\mathrm{m^3}$"
     },
     {
       "id": "modal_norm_intervals",
       "latex": "$Q$, $Q_{\\mathrm{fl}}$",
-      "meaning": "dokładna i obliczona norma kwadratowa raw shape",
+      "meaning": "dok\u0142adna i obliczona norma kwadratowa raw shape",
       "si_unit": "$\\mathrm{m^3}$"
     },
     {
       "id": "modal_volume_l2_scale",
       "latex": "$s_{L2}$",
-      "meaning": "wspólna skala raw shape full3D",
+      "meaning": "wsp\u00f3lna skala raw shape full3D",
       "si_unit": "$\\mathrm{m^{3/2}}$"
     },
     {
       "id": "modal_interval_endpoints",
       "latex": "$a$, $b$, $c$, $d$",
-      "meaning": "końce lokalnych przedziałów; wymiar zależy od operandu",
+      "meaning": "ko\u0144ce lokalnych przedzia\u0142\u00f3w; wymiar zale\u017cy od operandu",
       "si_unit": "$1\\ \\text{lub}\\ \\mathrm{m^3}$"
     },
     {
       "id": "modal_interval_operations",
       "latex": "$\\oplus$, $\\ominus$, $\\otimes$",
-      "meaning": "outward-rounded operacje przedziałowe",
+      "meaning": "outward-rounded operacje przedzia\u0142owe",
       "si_unit": "$1$"
     },
     {
       "id": "modal_norm_indices",
       "latex": "$i$, $j$",
-      "meaning": "indeksy współczynników",
+      "meaning": "indeksy wsp\u00f3\u0142czynnik\u00f3w",
       "si_unit": "$1$"
     },
     {
       "id": "modal_norm_ranges",
       "latex": "$I_R$, $I_I$",
-      "meaning": "przedziały części rzeczywistej i urojonej Q",
+      "meaning": "przedzia\u0142y cz\u0119\u015bci rzeczywistej i urojonej Q",
       "si_unit": "$\\mathrm{m^3}$"
     },
     {
       "id": "modal_norm_bounds",
       "latex": "$r_-$, $r_+$, $s_-$, $s_+$",
-      "meaning": "granice przedziałów normy",
+      "meaning": "granice przedzia\u0142\u00f3w normy",
       "si_unit": "$\\mathrm{m^3}$"
     },
     {
       "id": "modal_interval_neighbors",
       "latex": "$\\operatorname{nextDown}$, $\\operatorname{nextUp}$",
-      "meaning": "sąsiednie binary64; jednostka wyniku zgodna z argumentem",
+      "meaning": "s\u0105siednie binary64; jednostka wyniku zgodna z argumentem",
       "si_unit": "$1$"
     },
     {
       "id": "magnetic_replay_volume",
       "latex": "$w_i^{(m)}$",
-      "meaning": "lumped volume magnetycznych tetraedrów przypisany węzłowi i",
+      "meaning": "lumped volume magnetycznych tetraedr\u00f3w przypisany w\u0119z\u0142owi i",
       "si_unit": "$\\mathrm{m^3}$"
     },
     {
       "id": "magnetic_replay_support",
       "latex": "$\\mathcal I_m$",
-      "meaning": "niepusty zbiór węzłów nośnika magnetycznego",
+      "meaning": "niepusty zbi\u00f3r w\u0119z\u0142\u00f3w no\u015bnika magnetycznego",
       "si_unit": "$1$"
     },
     {
       "id": "magnetic_replay_stored_field",
       "latex": "$H^{\\mathrm{stored}}_{\\mathrm{eff},0,i\\alpha}$",
-      "meaning": "składowa pola efektywnego w certyfikacie",
+      "meaning": "sk\u0142adowa pola efektywnego w certyfikacie",
       "si_unit": "$\\mathrm{A\\,m^{-1}}$"
     },
     {
       "id": "magnetic_replay_recomputed_field",
       "latex": "$H^{\\mathrm{recomputed}}_{\\mathrm{eff},0,i\\alpha}$",
-      "meaning": "odpowiadająca składowa odtworzona z tego samego modelu",
+      "meaning": "odpowiadaj\u0105ca sk\u0142adowa odtworzona z tego samego modelu",
       "si_unit": "$\\mathrm{A\\,m^{-1}}$"
     },
     {
       "id": "magnetic_replay_error",
       "latex": "$\\epsilon_H$",
-      "meaning": "największa różnica na nośniku magnetycznym",
+      "meaning": "najwi\u0119ksza r\u00f3\u017cnica na no\u015bniku magnetycznym",
       "si_unit": "$\\mathrm{A\\,m^{-1}}$"
     },
     {
       "id": "magnetic_replay_indices",
       "latex": "$i,\\alpha$",
-      "meaning": "indeks węzła i składowa kartezjańska x, y albo z",
+      "meaning": "indeks w\u0119z\u0142a i sk\u0142adowa kartezja\u0144ska x, y albo z",
       "si_unit": "$1$"
     },
     {
       "id": "floquet_operator_normalization_scale",
       "latex": "$\\kappa_{\\mathrm{op}}$",
-      "meaning": "akumulowany czynnik `operator_normalization_scale` wspólny dla bloków operatora Schura",
+      "meaning": "akumulowany czynnik `operator_normalization_scale` wsp\u00f3lny dla blok\u00f3w operatora Schura",
       "si_unit": "$\\mathrm{s\\,m^{-3}}$"
     },
     {
       "id": "floquet_normalized_schur_action",
       "latex": "$\\widehat{\\mathcal S}_{\\sigma}$",
-      "meaning": "znormalizowane, obrócone działanie operatora Schura obserwowane przez MatShell",
+      "meaning": "znormalizowane, obr\u00f3cone dzia\u0142anie operatora Schura obserwowane przez MatShell",
       "si_unit": "$1$"
     },
     {
       "id": "floquet_phase_rotation",
       "latex": "$\\mathcal R_{\\sigma}$",
-      "meaning": "normozachowująca rotacja real-split zależna od znaku fazy",
+      "meaning": "normozachowuj\u0105ca rotacja real-split zale\u017cna od znaku fazy",
       "si_unit": "$1$"
     },
     {
       "id": "floquet_cancellation_ratio",
       "latex": "$\\rho_{\\mathrm{cancel}}$",
-      "meaning": "współczynnik kasowania dla jednego wejścia diagnostycznego; nie jest testem akceptacji",
+      "meaning": "wsp\u00f3\u0142czynnik kasowania dla jednego wej\u015bcia diagnostycznego; nie jest testem akceptacji",
       "si_unit": "$1$"
     },
     {
       "id": "floquet_magnetic_component",
       "latex": "$\\mathbf y_{\\mathrm{mag}}$",
-      "meaning": "znormalizowane składowe magnetyczna i sprzężenia zwrotnego przed rotacją",
+      "meaning": "znormalizowane sk\u0142adowe magnetyczna i sprz\u0119\u017cenia zwrotnego przed rotacj\u0105",
       "si_unit": "$1$"
     },
     {
       "id": "floquet_feedback_component",
       "latex": "$\\mathbf y_{\\mathrm{feedback}}$",
-      "meaning": "znormalizowane składowe magnetyczna i sprzężenia zwrotnego przed rotacją",
+      "meaning": "znormalizowane sk\u0142adowe magnetyczna i sprz\u0119\u017cenia zwrotnego przed rotacj\u0105",
       "si_unit": "$1$"
     },
     {
       "id": "floquet_float_minimum_normal",
       "latex": "$\\delta_{\\mathrm{fp}}$",
-      "meaning": "`std::numeric_limits<double>::min()` po normalizacji; wyłącznie numeryczny floor mianownika",
+      "meaning": "`std::numeric_limits<double>::min()` po normalizacji; wy\u0142\u0105cznie numeryczny floor mianownika",
       "si_unit": "$1$"
     },
     {
@@ -1092,7 +1139,7 @@
     {
       "id": "air_h_inner",
       "latex": "$h_{\\mathrm{inner}}$",
-      "meaning": "zadany rozmiar początkowy, tu 5 nm",
+      "meaning": "zadany rozmiar pocz\u0105tkowy, tu 5 nm",
       "si_unit": "$\\mathrm{m}$"
     },
     {
@@ -1104,31 +1151,31 @@
     {
       "id": "air_growth_r",
       "latex": "$r$",
-      "meaning": "współczynnik wzrostu, 1,3 lub 1,15",
+      "meaning": "wsp\u00f3\u0142czynnik wzrostu, 1,3 lub 1,15",
       "si_unit": "$1$"
     },
     {
       "id": "air_layer_j",
       "latex": "$j$",
-      "meaning": "indeks zewnętrznej warstwy, nie indeks materiału",
+      "meaning": "indeks zewn\u0119trznej warstwy, nie indeks materia\u0142u",
       "si_unit": "$1$"
     },
     {
       "id": "air_refinement_growth",
       "latex": "$r_n$",
-      "meaning": "zadany współczynnik wzrostu warstw powietrza na poziomie kontrolnej sekwencji",
+      "meaning": "zadany wsp\u00f3\u0142czynnik wzrostu warstw powietrza na poziomie kontrolnej sekwencji",
       "si_unit": "$1$"
     },
     {
       "id": "air_refinement_index",
       "latex": "$n$",
-      "meaning": "indeks poziomu diagnostycznego, nie stopień wielomianu FEM",
+      "meaning": "indeks poziomu diagnostycznego, nie stopie\u0144 wielomianu FEM",
       "si_unit": "$1$"
     },
     {
       "id": "lu_factors",
       "latex": "$L$, $U$",
-      "meaning": "trójkątne czynniki faktoryzacji LU bloku $P$",
+      "meaning": "tr\u00f3jk\u0105tne czynniki faktoryzacji LU bloku $P$",
       "si_unit": "$1$, $\\mathrm{m}$"
     },
     {
@@ -1140,31 +1187,31 @@
     {
       "id": "augmented_shift_matrix",
       "latex": "$K_{\\hat\\tau}$",
-      "meaning": "rzadka macierz rozszerzona (q, φ) przesunięta o $\\hat\\tau$",
+      "meaning": "rzadka macierz rozszerzona (q, \u03c6) przesuni\u0119ta o $\\hat\\tau$",
       "si_unit": "$1$, $\\mathrm{A^{-1}}$, $\\mathrm{A\\,m}$, $\\mathrm{m}$"
     },
     {
       "id": "scaled_shift",
       "latex": "$\\hat\\tau$",
-      "meaning": "przeskalowane przesunięcie widmowe $\\omega_{\\mathrm{target}}/a$",
+      "meaning": "przeskalowane przesuni\u0119cie widmowe $\\omega_{\\mathrm{target}}/a$",
       "si_unit": "$1$"
     },
     {
       "id": "descriptor_scales",
       "latex": "$s$, $m_s$, $a$",
-      "meaning": "skale deskryptora: operatora, masy i częstości",
+      "meaning": "skale deskryptora: operatora, masy i cz\u0119sto\u015bci",
       "si_unit": "$\\mathrm{s\\,m^{-3}}$, $\\mathrm{m^{-3}}$, $\\mathrm{s^{-1}}$"
     },
     {
       "id": "rotated_split_mass",
       "latex": "$J(B_{qq})$, $\\mathcal B$",
-      "meaning": "obrócony blok masy real-split",
+      "meaning": "obr\u00f3cony blok masy real-split",
       "si_unit": "$\\mathrm{m^3}$"
     },
     {
       "id": "gauge_poisson_block",
       "latex": "$P_{g}$",
-      "meaning": "blok Poissona z wierszem i kolumną cechowania",
+      "meaning": "blok Poissona z wierszem i kolumn\u0105 cechowania",
       "si_unit": "$\\mathrm{m}$, $\\mathrm{m^3}$"
     },
     {
@@ -1188,85 +1235,85 @@
     {
       "id": "robin_factor",
       "latex": "$c_\\beta$",
-      "meaning": "bezwymiarowy współczynnik Robina",
+      "meaning": "bezwymiarowy wsp\u00f3\u0142czynnik Robina",
       "si_unit": "$1$"
     },
     {
       "id": "robin_radius",
       "latex": "$R_\\ast$",
-      "meaning": "promień odniesienia Robina",
+      "meaning": "promie\u0144 odniesienia Robina",
       "si_unit": "$\\mathrm{m}$"
     },
     {
       "id": "identity_classes",
       "latex": "$\\kappa_\\phi$, $\\kappa_m$",
-      "meaning": "odwzorowania węzłów na klasy skalarne i magnetyczne",
+      "meaning": "odwzorowania w\u0119z\u0142\u00f3w na klasy skalarne i magnetyczne",
       "si_unit": "$1$"
     },
     {
       "id": "sphere_frequency",
       "latex": "$f_{\\mathrm{sph}}$",
-      "meaning": "częstotliwość modu jednorodnego kuli",
+      "meaning": "cz\u0119stotliwo\u015b\u0107 modu jednorodnego kuli",
       "si_unit": "$\\mathrm{Hz}$"
     },
     {
       "id": "film_thickness",
       "latex": "$t$",
-      "meaning": "grubość filmu",
+      "meaning": "grubo\u015b\u0107 filmu",
       "si_unit": "$\\mathrm m$"
     },
     {
       "id": "air_layer",
       "latex": "$d$",
-      "meaning": "grubość warstwy powietrza",
+      "meaning": "grubo\u015b\u0107 warstwy powietrza",
       "si_unit": "$\\mathrm m$"
     },
     {
       "id": "robin_film_demag",
       "latex": "$N_{zz}^{\\mathrm{Robin}}$",
-      "meaning": "współczynnik odmagnesowania z brzegiem Robina",
+      "meaning": "wsp\u00f3\u0142czynnik odmagnesowania z brzegiem Robina",
       "si_unit": "$1$"
     },
     {
       "id": "static_potential_p1",
       "latex": "$\\phi_0^{\\mathrm{P1}}$",
-      "meaning": "statyczny potencjał P1 dla $\\mathbf m_0$",
+      "meaning": "statyczny potencja\u0142 P1 dla $\\mathbf m_0$",
       "si_unit": "$\\mathrm A$"
     },
     {
       "id": "static_source",
       "latex": "$\\mathbf b$",
-      "meaning": "wektor źródła ładunków magnetycznych",
+      "meaning": "wektor \u017ar\u00f3d\u0142a \u0142adunk\u00f3w magnetycznych",
       "si_unit": "$\\mathrm{A\\,m}$"
     },
     {
       "id": "static_demag_p1",
       "latex": "$\\mathbf H^{\\mathrm{P1}}_{d,0,i}$",
-      "meaning": "węzłowe statyczne pole demag P1",
+      "meaning": "w\u0119z\u0142owe statyczne pole demag P1",
       "si_unit": "$\\mathrm{A\\,m^{-1}}$"
     },
     {
       "id": "static_demag_producer",
       "latex": "$\\mathbf H^{\\mathrm{prod}}_{d,0,i}$",
-      "meaning": "pole demag producenta równowagi",
+      "meaning": "pole demag producenta r\u00f3wnowagi",
       "si_unit": "$\\mathrm{A\\,m^{-1}}$"
     },
     {
       "id": "film_half_height",
       "latex": "$L$",
-      "meaning": "połowa wysokości komórki filmu, $t/2+d$",
+      "meaning": "po\u0142owa wysoko\u015bci kom\u00f3rki filmu, $t/2+d$",
       "si_unit": "$\\mathrm m$"
     },
     {
       "id": "static_source_entry",
       "latex": "$b_i$",
-      "meaning": "składowa statycznej prawej strony Poissona $\\int M_s\\mathbf m\\cdot\\nabla N_i\\,\\mathrm dV$",
+      "meaning": "sk\u0142adowa statycznej prawej strony Poissona $\\int M_s\\mathbf m\\cdot\\nabla N_i\\,\\mathrm dV$",
       "si_unit": "$\\mathrm{A\\,m}$"
     },
     {
       "id": "gauge_pin_dof",
       "latex": "$i_\\star$",
-      "meaning": "indeks stopnia swobody potencjału przypiętego do cechowania",
+      "meaning": "indeks stopnia swobody potencja\u0142u przypi\u0119tego do cechowania",
       "si_unit": "$1$"
     },
     {
@@ -1413,13 +1460,13 @@
       "id": "source-shared-assembly",
       "path": "backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.hpp",
       "symbol": "assemble_poisson_airbox_shared_domain",
-      "responsibility": "Składa bloki mieszane z jednego interpolowanego pola stycznego, a także bloki Poissona, masy i warunku cechowania."
+      "responsibility": "Sk\u0142ada bloki mieszane z jednego interpolowanego pola stycznego, a tak\u017ce bloki Poissona, masy i warunku cechowania."
     },
     {
       "id": "source-k0-nonuniform-reciprocity-regression",
       "path": "backends/fem/tests/frequency_domain/poisson_airbox_shared_domain_test.cpp",
       "symbol": "main",
-      "responsibility": "Sprawdza wzajemność bloków mieszanych dla niejednorodnej równowagi P1 z warunkiem Robina."
+      "responsibility": "Sprawdza wzajemno\u015b\u0107 blok\u00f3w mieszanych dla niejednorodnej r\u00f3wnowagi P1 z warunkiem Robina."
     },
     {
       "id": "source-cpu-schur",
@@ -1664,49 +1711,49 @@
       "id": "source-floquet-operator-normalization",
       "path": "backends/fem/cpu/frequency_domain/modal/floquet_modal_solver.cpp",
       "symbol": "normalize_native_floquet_pencil",
-      "responsibility": "Skaluje wspólnie bloki magnetyczne Schura i gyrotropiczną prawą stronę; zapisuje akumulowany czynnik operatora.",
+      "responsibility": "Skaluje wsp\u00f3lnie bloki magnetyczne Schura i gyrotropiczn\u0105 praw\u0105 stron\u0119; zapisuje akumulowany czynnik operatora.",
       "lane": "FEM CPU",
-      "evidence_status": "review źródłowy; kompilacja/runtime NOT VERIFIED"
+      "evidence_status": "review \u017ar\u00f3d\u0142owy; kompilacja/runtime NOT VERIFIED"
     },
     {
       "id": "source-floquet-schur-components",
       "path": "backends/fem/cpu/frequency_domain/modal/floquet_modal_solver.cpp",
       "symbol": "apply_native_floquet_schur_components",
-      "responsibility": "Oblicza znormalizowaną składową magnetyczną i sprzężenie zwrotne przez scalar Poisson KSP.",
+      "responsibility": "Oblicza znormalizowan\u0105 sk\u0142adow\u0105 magnetyczn\u0105 i sprz\u0119\u017cenie zwrotne przez scalar Poisson KSP.",
       "lane": "FEM CPU",
-      "evidence_status": "review źródłowy; kompilacja/runtime NOT VERIFIED"
+      "evidence_status": "review \u017ar\u00f3d\u0142owy; kompilacja/runtime NOT VERIFIED"
     },
     {
       "id": "source-floquet-action-probe",
       "path": "backends/fem/cpu/frequency_domain/modal/floquet_modal_solver.cpp",
       "symbol": "run_floquet_schur_action_diagnostic",
-      "responsibility": "Wykonuje ograniczoną sondę przed EPSSolve na prywatnych wektorach; wynik w typie FloquetSchurActionDiagnostic zadeklarowanym w backends/fem/cpu/frequency_domain/slepc_modal_eigen.hpp.",
+      "responsibility": "Wykonuje ograniczon\u0105 sond\u0119 przed EPSSolve na prywatnych wektorach; wynik w typie FloquetSchurActionDiagnostic zadeklarowanym w backends/fem/cpu/frequency_domain/slepc_modal_eigen.hpp.",
       "lane": "FEM CPU",
-      "evidence_status": "review źródłowy; kompilacja/runtime NOT VERIFIED"
+      "evidence_status": "review \u017ar\u00f3d\u0142owy; kompilacja/runtime NOT VERIFIED"
     },
     {
       "id": "source-floquet-diagnostic-initialization",
       "path": "backends/fem/cpu/frequency_domain/modal/floquet_modal_solver.cpp",
       "symbol": "solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context",
-      "responsibility": "Przed setupem wywołuje initialize_floquet_schur_action_diagnostic i zachowuje requested/unavailable także przy wcześniejszych return.",
+      "responsibility": "Przed setupem wywo\u0142uje initialize_floquet_schur_action_diagnostic i zachowuje requested/unavailable tak\u017ce przy wcze\u015bniejszych return.",
       "lane": "FEM CPU",
-      "evidence_status": "review źródłowy; kompilacja/runtime NOT VERIFIED"
+      "evidence_status": "review \u017ar\u00f3d\u0142owy; kompilacja/runtime NOT VERIFIED"
     },
     {
       "id": "source-floquet-diagnostic-serialization",
       "path": "backends/fem/cpu/frequency_domain/production_cpu_modal_eigen.cpp",
       "symbol": "solve_sparse_production_modal_payload",
-      "responsibility": "Wynik diagnostyczny jest serializowany przez floquet_schur_action_diagnostic_json_field i dołączany do success/error JSON.",
+      "responsibility": "Wynik diagnostyczny jest serializowany przez floquet_schur_action_diagnostic_json_field i do\u0142\u0105czany do success/error JSON.",
       "lane": "FEM CPU",
-      "evidence_status": "review źródłowy; kompilacja/runtime NOT VERIFIED"
+      "evidence_status": "review \u017ar\u00f3d\u0142owy; kompilacja/runtime NOT VERIFIED"
     },
     {
       "id": "source-floquet-pre-eps-query",
       "path": "backends/fem/cpu/frequency_domain/modal/floquet_modal_solver.cpp",
       "symbol": "solve_floquet_shared_domain_sparse_modal_spectrum",
-      "responsibility": "Odczytuje rzeczywiste PC side i KSP norm type tuż przed EPSSolve, osobno od telemetry ostatniego solve.",
+      "responsibility": "Odczytuje rzeczywiste PC side i KSP norm type tu\u017c przed EPSSolve, osobno od telemetry ostatniego solve.",
       "lane": "FEM CPU",
-      "evidence_status": "review źródłowy; kompilacja/runtime NOT VERIFIED"
+      "evidence_status": "review \u017ar\u00f3d\u0142owy; kompilacja/runtime NOT VERIFIED"
     },
     {
       "id": "source-floquet-pre-eps-query-json",
@@ -1714,7 +1761,7 @@
       "symbol": "floquet_shifted_ksp_configuration_json_field",
       "responsibility": "Publikuje oba skopiowane enumy tylko przy udanym odczycie; null zachowuje brak obserwacji.",
       "lane": "FEM CPU",
-      "evidence_status": "review źródłowy; kompilacja/runtime NOT VERIFIED"
+      "evidence_status": "review \u017ar\u00f3d\u0142owy; kompilacja/runtime NOT VERIFIED"
     },
     {
       "id": "source-floquet-native-regressions",
@@ -2183,6 +2230,34 @@
       "symbol": "load_case",
       "responsibility": "Load the archived exact K0 sphere case with its accepted checkpoint identity.",
       "evidence_status": "fixture_archive_validated; solver_rerun_pending"
+    },
+    {
+      "id": "source-finite-layer-p1-p2-payload",
+      "path": "backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp",
+      "symbol": "assemble_poisson_airbox_shared_domain_payload",
+      "responsibility": "Constructs independent P2 potential FE space on non-pyramid open meshes, recomputes matching static demag, assembles mixed P1/P2 blocks, and enforces the stationary transverse-torque certificate gate.",
+      "evidence_status": "source_visible / unvalidated"
+    },
+    {
+      "id": "source-finite-layer-p1-p2-static",
+      "path": "backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp",
+      "symbol": "recompute_shared_domain_static_demag_p1",
+      "responsibility": "Recomputes static demagnetizing field in V_phi (P1 or P2) projected onto P1 magnetization DOFs with lumped mass.",
+      "evidence_status": "source_visible / unvalidated"
+    },
+    {
+      "id": "source-finite-layer-p1-p2-runner",
+      "path": "crates/fullmag-runner/src/fem/eigen_shared_domain.rs",
+      "symbol": "build_native_shared_domain_modal_problem",
+      "responsibility": "Selects P2/P1 potential order matching relaxation lifecycle policy and forwards stationary torque acceptance tolerance to native assembly.",
+      "evidence_status": "source_visible / unvalidated"
+    },
+    {
+      "id": "source-finite-layer-p1-p2-flags",
+      "path": "crates/fullmag-fem-sys/src/lib.rs",
+      "symbol": "FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2",
+      "responsibility": "Append-only FFI interaction flags selecting V_phi order (P2 vs P1) in FullmagFemModalInteractionsExtensionV1.",
+      "evidence_status": "source_visible / unvalidated"
     }
   ],
   "public_api": {

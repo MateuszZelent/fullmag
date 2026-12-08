@@ -5330,6 +5330,570 @@ int main()
                       "C-2: separate damping matrix d_qq must be symmetric positive definite");
                 std::printf("PASS: audit_r3_local_robin_dirichlet_and_c2_separate_damping_contract\n");
             }
+
+            // 4) Audit Stage 1/6: finite_airbox_p2_requires_stationary_equilibrium
+            //    and finite_airbox_p2_matches_tangent_llg_jacobian.
+            {
+                // 4a) finite_airbox_p2_requires_stationary_equilibrium
+                mfem::H1_FECollection fec_p2(2, 3);
+                mfem::FiniteElementSpace phi_p2_space(&slab_mesh, &fec_p2);
+                const std::uint64_t n_phi_p2 =
+                    static_cast<std::uint64_t>(phi_p2_space.GetVSize());
+                check(n_phi_p2 > n_nodes,
+                      "finite_airbox_p2: P2 potential space must have edge DOFs beyond P1 nodes");
+
+                std::vector<double> m0(3u * n_nodes, 0.0);
+                std::vector<double> heff(3u * n_nodes, 0.0);
+                const double m0_raw[3] = {0.35, 0.55, 0.758};
+                const double m0_n = std::sqrt(
+                    m0_raw[0] * m0_raw[0] + m0_raw[1] * m0_raw[1] + m0_raw[2] * m0_raw[2]);
+                for (std::uint64_t i = 0u; i < n_nodes; ++i) {
+                    m0[3u * i + 0u] = m0_raw[0] / m0_n;
+                    m0[3u * i + 1u] = m0_raw[1] / m0_n;
+                    m0[3u * i + 2u] = m0_raw[2] / m0_n;
+                    heff[3u * i + 0u] = 1.0e5 * m0[3u * i + 0u];
+                    heff[3u * i + 1u] = 1.0e5 * m0[3u * i + 1u];
+                    heff[3u * i + 2u] = 1.0e5 * m0[3u * i + 2u];
+                }
+                std::vector<fd::TangentFrameNode> frames;
+                std::vector<double> frame_buf;
+                auto desc = build_base_desc(m0, heff, frames, frame_buf);
+                desc.term_presence_mask =
+                    FULLMAG_FEM_MODAL_LINEARIZATION_TERM_EXCHANGE |
+                    FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD;
+                desc.exchange_term_digest = film_air_valid_digest;
+                desc.field_term_digest = film_air_valid_digest;
+                std::vector<double> aex_vec(n_nodes, 15.0e-12);
+                auto ext_p2 = make_ext_v1();
+                ext_p2.exchange_stiffness_per_node_j_per_m = aex_vec.data();
+                ext_p2.exchange_stiffness_per_node_count = aex_vec.size();
+
+                fd::PoissonAirboxSharedDomainCsrMatrix a_qq_p2{};
+                char err[256]{};
+                check(fd::assemble_native_magnetic_a_qq(
+                          desc, &fespace, mag_mask.data(), mag_mask.size(), &a_qq_p2, err,
+                          nullptr, frames.data(), frames.size(), -1.0, nullptr, &ext_p2) ==
+                          fd::FrequencyDomainStatus::ok,
+                      err);
+
+                std::vector<std::uint32_t> id_scalar(static_cast<std::size_t>(n_nodes));
+                std::vector<std::uint32_t> id_mag(
+                    static_cast<std::size_t>(n_nodes), std::numeric_limits<std::uint32_t>::max());
+                std::uint32_t mag_cls = 0u;
+                for (int e = 0; e < slab_mesh.GetNE(); ++e) {
+                    if (mag_mask[static_cast<std::size_t>(e)] == 0u) continue;
+                    mfem::Array<int> dofs;
+                    fespace.GetElementDofs(e, dofs);
+                    for (int k = 0; k < dofs.Size(); ++k) {
+                        const std::uint64_t nd = static_cast<std::uint64_t>(dofs[k]);
+                        if (id_mag[nd] == std::numeric_limits<std::uint32_t>::max()) {
+                            id_mag[nd] = mag_cls++;
+                        }
+                    }
+                }
+                for (std::uint64_t i = 0u; i < n_nodes; ++i) {
+                    id_scalar[i] = static_cast<std::uint32_t>(i);
+                }
+                mfem::Array<int> all_bdr(slab_mesh.bdr_attributes.Max());
+                all_bdr = 1;
+                fd::PoissonAirboxSharedDomainAssemblyRequest req_p2{};
+                req_p2.scalar_space = &fespace;
+                req_p2.potential_space = &phi_p2_space;
+                req_p2.tangent_frames = frames.data();
+                req_p2.tangent_frame_count = n_nodes;
+                req_p2.magnetic_element_mask = mag_mask.data();
+                req_p2.magnetic_element_count = mag_mask.size();
+                req_p2.uniform_saturation_magnetization_a_per_m = 521.0e3;
+                req_p2.gamma0_m_per_a_s = 2.2127615e5;
+                req_p2.mu0_T_m_A = fullmag::fem::kMu0;
+                fd::CsrMatrixView a_qq_view = a_qq_p2.view();
+                req_p2.magnetic_a_qq_csr = &a_qq_view;
+                req_p2.scalar_reduced_node = id_scalar.data();
+                req_p2.scalar_reduced_node_count = n_nodes;
+                req_p2.magnetic_reduced_node = id_mag.data();
+                req_p2.magnetic_reduced_node_count = mag_cls;
+                req_p2.equivalence_classes_complete = true;
+                req_p2.boundary_kind = fd::PoissonAirboxBoundaryKind::robin;
+                req_p2.robin_beta = 2.0 / 20.0e-9;
+                req_p2.robin_boundary_marker = &all_bdr;
+
+                fd::PoissonAirboxSharedDomainAssemblyResult res_p2{};
+                check(fd::assemble_poisson_airbox_shared_domain(req_p2, &res_p2) ==
+                          fd::FrequencyDomainStatus::ok,
+                      res_p2.error_message);
+                check(res_p2.potential_order == 2u && res_p2.magnetization_order == 1u &&
+                          res_p2.phi_dof_count == n_phi_p2 &&
+                          res_p2.full_phi_dof_count == n_phi_p2 &&
+                          res_p2.a_phiq.row_count == n_phi_p2 &&
+                          res_p2.a_phiq.column_count == 2u * mag_cls &&
+                          res_p2.a_qphi.row_count == 2u * mag_cls &&
+                          res_p2.a_qphi.column_count == n_phi_p2 &&
+                          res_p2.p.row_count == n_phi_p2 &&
+                          res_p2.p.column_count == n_phi_p2,
+                      "finite_airbox_p2: mixed P1/P2 blocks must have rectangular (N_phi x 2*N_m) dimensions");
+                const auto [p2_sym_err, p2_sym_scale] = real_symmetry_error(res_p2.p);
+                check(p2_sym_scale > 0.0 && p2_sym_err <= 1.0e-12 * p2_sym_scale,
+                      "finite_airbox_p2: P2 Poisson block P must be strictly symmetric");
+                double recip_err = 0.0;
+                double recip_scale = 0.0;
+                for (std::uint64_t r = 0u; r < res_p2.a_phiq.row_count; ++r) {
+                    for (std::uint32_t e = res_p2.a_phiq.row_offsets[r];
+                         e < res_p2.a_phiq.row_offsets[r + 1u]; ++e) {
+                        const std::uint64_t c = res_p2.a_phiq.column_indices[e];
+                        const double expected = -fullmag::fem::kMu0 * res_p2.a_phiq.values[e];
+                        const double actual = matrix_value(res_p2.a_qphi, c, r);
+                        recip_err = std::max(recip_err, std::abs(actual - expected));
+                        recip_scale = std::max(recip_scale, std::abs(expected));
+                    }
+                }
+                check(recip_scale > 0.0 && recip_err <= 1.0e-14 * recip_scale,
+                      "finite_airbox_p2: A_qphi must equal -mu0 * A_phiq^T to machine precision");
+
+                // Conflicting P1+P2 flags must fail closed.
+                {
+                    FullmagFemModalInteractionsExtensionV1 bad_flags = make_ext_v1();
+                    bad_flags.flags =
+                        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2 |
+                        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P1;
+                    FullmagFemModalSharedDomainPayload bad_payload = film_air_payload;
+                    bad_payload.struct_size = sizeof(FullmagFemModalSharedDomainPayload);
+                    bad_payload.interactions_extension = &bad_flags;
+                    fd::PoissonAirboxSharedDomainAssemblyResult bad_res{};
+                    check(fd::assemble_poisson_airbox_shared_domain_payload(
+                              bad_payload, &bad_res) == fd::FrequencyDomainStatus::validation_error &&
+                              std::strstr(bad_res.error_message,
+                                          "conflicting_potential_order_flags") != nullptr,
+                          "finite_airbox_p2: conflicting P1/P2 flags must fail closed");
+                }
+                // Requesting P2 potential on a periodic payload must fail closed.
+                {
+                    FullmagFemModalInteractionsExtensionV1 periodic_p2 = make_ext_v1();
+                    periodic_p2.flags = FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2;
+                    FullmagFemModalSharedDomainPayload periodic_payload = film_air_payload;
+                    periodic_payload.struct_size = sizeof(FullmagFemModalSharedDomainPayload);
+                    periodic_payload.interactions_extension = &periodic_p2;
+                    fd::PoissonAirboxSharedDomainAssemblyResult periodic_res{};
+                    check(fd::assemble_poisson_airbox_shared_domain_payload(
+                              periodic_payload, &periodic_res) ==
+                              fd::FrequencyDomainStatus::validation_error &&
+                              std::strstr(periodic_res.error_message,
+                                          "open non-periodic") != nullptr,
+                          "finite_airbox_p2: P2 potential must fail closed on periodic payloads");
+                }
+                // Open non-periodic payload with P2 potential + stationary torque enforcement:
+                // mismatched static demag must fail closed with potential_order == 2 and worst node reported.
+                {
+                    std::array<std::uint32_t, 5u> open_scalar_classes{0u, 1u, 2u, 3u, 4u};
+                    std::array<std::uint32_t, 5u> open_mag_classes{
+                        0u, 1u, 2u, 3u, std::numeric_limits<std::uint32_t>::max()};
+                    std::array<std::uint8_t, 4u> open_mag_axis_masks{0u, 0u, 0u, 0u};
+                    std::array<std::uint8_t, 5u> open_scalar_axis_masks{0u, 0u, 0u, 0u, 0u};
+                    FullmagFemModalCertificateV6BindingRequest open_cert{};
+                    open_cert.schema_version = "periodic_mesh_certificate.v6";
+                    open_cert.mesh_magnetic = make_certificate_view(
+                        1u, 1u, "magnetic:film",
+                        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        magnetic_certificate_region_ids.data(), open_mag_axis_masks.data(),
+                        4u, magnetic_certificate_roles, 1u, nullptr, 0u, nullptr, 0u);
+                    open_cert.payload_magnetic = make_certificate_view(
+                        2u, 1u, "magnetic:film",
+                        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        magnetic_certificate_region_ids.data(), open_mag_axis_masks.data(),
+                        4u, magnetic_certificate_roles, 1u, nullptr, 0u, nullptr, 0u);
+                    open_cert.mesh_scalar = make_certificate_view(
+                        1u, 2u, "airbox:shared",
+                        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        scalar_certificate_region_ids.data(), open_scalar_axis_masks.data(),
+                        5u, scalar_certificate_roles, 1u, nullptr, 0u, nullptr, 0u);
+                    open_cert.payload_scalar = make_certificate_view(
+                        2u, 2u, "airbox:shared",
+                        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        scalar_certificate_region_ids.data(), open_scalar_axis_masks.data(),
+                        5u, scalar_certificate_roles, 1u, nullptr, 0u, nullptr, 0u);
+                    fd::MeshSymmetryCertificateV6BindingRequest open_boot_req{};
+                    open_boot_req.schema_version = open_cert.schema_version;
+                    open_boot_req.mesh_generation_identity = "mesh-generation:fixture";
+                    open_boot_req.mesh_magnetic = to_typed_certificate_view(open_cert.mesh_magnetic);
+                    open_boot_req.payload_magnetic = to_typed_certificate_view(open_cert.payload_magnetic);
+                    open_boot_req.mesh_scalar = to_typed_certificate_view(open_cert.mesh_scalar);
+                    open_boot_req.payload_scalar = to_typed_certificate_view(open_cert.payload_scalar);
+                    open_boot_req.payload_binding_digest =
+                        "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+                    fd::MeshSymmetryCertificateV6Binding open_boot{};
+                    check(fd::verify_mesh_symmetry_certificate_v6(open_boot_req, open_boot) ==
+                              fd::FrequencyDomainStatus::validation_error &&
+                              open_boot.magnetic_canonical_class_ids.size() == 4u &&
+                              open_boot.scalar_canonical_class_ids.size() == 5u,
+                          "finite_airbox_p2: open v6 certificate bootstrap must expose identity class IDs");
+                    std::vector<FullmagFemModalCertificateV6ClassDigest> open_mag_digests;
+                    for (std::size_t idx = 0u; idx < open_boot.magnetic_class_digests.size(); ++idx) {
+                        open_mag_digests.push_back({
+                            open_boot.magnetic_canonical_class_ids[idx],
+                            1u,
+                            open_boot.magnetic_class_digests[idx].c_str()});
+                    }
+                    std::vector<FullmagFemModalCertificateV6ClassDigest> open_scalar_digests;
+                    for (std::size_t idx = 0u; idx < open_boot.scalar_class_digests.size(); ++idx) {
+                        open_scalar_digests.push_back({
+                            open_boot.scalar_canonical_class_ids[idx],
+                            1u,
+                            open_boot.scalar_class_digests[idx].c_str()});
+                    }
+                    open_cert.payload_magnetic.expected_class_ids =
+                        open_boot.magnetic_canonical_class_ids.data();
+                    open_cert.payload_magnetic.expected_class_id_count =
+                        open_boot.magnetic_canonical_class_ids.size();
+                    open_cert.payload_magnetic.expected_class_digests = open_mag_digests.data();
+                    open_cert.payload_magnetic.expected_class_digest_count = open_mag_digests.size();
+                    open_cert.payload_scalar.expected_class_ids =
+                        open_boot.scalar_canonical_class_ids.data();
+                    open_cert.payload_scalar.expected_class_id_count =
+                        open_boot.scalar_canonical_class_ids.size();
+                    open_cert.payload_scalar.expected_class_digests = open_scalar_digests.data();
+                    open_cert.payload_scalar.expected_class_digest_count = open_scalar_digests.size();
+                    open_boot_req.payload_magnetic = to_typed_certificate_view(open_cert.payload_magnetic);
+                    open_boot_req.payload_scalar = to_typed_certificate_view(open_cert.payload_scalar);
+                    fd::MeshSymmetryCertificateV6Binding open_final{};
+                    check(fd::verify_mesh_symmetry_certificate_v6(open_boot_req, open_final) ==
+                              fd::FrequencyDomainStatus::validation_error &&
+                              !open_final.canonical_preimage.empty() &&
+                              open_final.canonical_preimage_sha256[0] != '\0',
+                          "finite_airbox_p2: open v6 certificate preimage bootstrap must succeed");
+                    open_boot_req.payload_binding_digest = open_final.canonical_preimage_sha256;
+                    fd::MeshSymmetryCertificateV6Binding open_accepted{};
+                    check(fd::verify_mesh_symmetry_certificate_v6(open_boot_req, open_accepted) ==
+                              fd::FrequencyDomainStatus::ok &&
+                              open_accepted.accepted,
+                          "finite_airbox_p2: open v6 certificate must accept canonical digest");
+
+                    const char *open_p2_eq_digest =
+                        "sha256:4444444444444444444444444444444444444444444444444444444444444444";
+                    FullmagFemModalLinearizationDescriptor open_p2_desc = film_air_descriptor;
+                    open_p2_desc.equilibrium_digest = open_p2_eq_digest;
+                    open_p2_desc.term_presence_mask |= FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD;
+                    open_p2_desc.field_term_digest = film_air_valid_digest;
+                    FullmagFemModalSharedDomainPayload open_p2_payload = film_air_payload;
+                    open_p2_payload.struct_size = sizeof(FullmagFemModalSharedDomainPayload);
+                    open_p2_payload.mesh = &no_pair_map_mesh;
+                    open_p2_payload.boundary_kind = "robin";
+                    open_p2_payload.robin_beta = 1.0;
+                    open_p2_payload.magnetic_pair_count = 0u;
+                    open_p2_payload.airbox_pair_count = 0u;
+                    open_p2_payload.scalar_reduced_node = open_scalar_classes.data();
+                    open_p2_payload.scalar_reduced_node_count = 5u;
+                    open_p2_payload.magnetic_reduced_node = open_mag_classes.data();
+                    open_p2_payload.magnetic_reduced_node_count = 4u;
+                    open_p2_payload.equilibrium_digest = open_p2_eq_digest;
+                    open_p2_payload.linearization_descriptor = &open_p2_desc;
+                    open_p2_payload.canonical_preimage = open_final.canonical_preimage.c_str();
+                    open_p2_payload.canonical_preimage_len = open_final.canonical_preimage.size();
+                    open_p2_payload.canonical_preimage_sha256 = open_final.canonical_preimage_sha256;
+                    open_p2_payload.magnetic_class_digest_sha256 = open_final.magnetic_class_digest_sha256;
+                    open_p2_payload.scalar_class_digest_sha256 = open_final.scalar_class_digest_sha256;
+                    open_p2_payload.certificate_binding_v6 = &open_cert;
+                    std::string open_map_binding_digest;
+                    char open_map_binding_error[256]{};
+                    check(fd::compute_modal_shared_domain_map_binding_digest(
+                              open_p2_payload,
+                              open_accepted,
+                              4u,
+                              open_map_binding_digest,
+                              open_map_binding_error) == fd::FrequencyDomainStatus::ok,
+                          open_map_binding_error);
+                    open_p2_payload.mesh_certificate_map_binding_digest =
+                        open_map_binding_digest.c_str();
+                    std::vector<double> open_mismatched_hd(15u, 0.0);
+                    for (std::uint64_t n = 0u; n < 4u; ++n) {
+                        open_mismatched_hd[3u * n + 0u] = 750.0;
+                    }
+                    open_p2_payload.linearization_h_demag0_xyz = open_mismatched_hd.data();
+
+                    FullmagFemModalInteractionsExtensionV1 open_p2_ext = make_ext_v1();
+                    open_p2_ext.flags =
+                        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2 |
+                        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE;
+                    open_p2_ext.static_demag_p1_transverse_torque_tolerance_a_per_m = 10.0;
+                    open_p2_payload.interactions_extension = &open_p2_ext;
+                    fd::PoissonAirboxSharedDomainAssemblyResult torque_rej{};
+                    check(fd::assemble_poisson_airbox_shared_domain_payload(
+                              open_p2_payload, &torque_rej) ==
+                              fd::FrequencyDomainStatus::validation_error &&
+                              std::strstr(torque_rej.error_message,
+                                          "static_demag_p1_transverse_torque_exceeded") != nullptr &&
+                              torque_rej.potential_order == 2u &&
+                              torque_rej.magnetization_order == 1u &&
+                              torque_rej.static_demag_p1_max_transverse_torque_a_per_m > 10.0,
+                          "finite_airbox_p2_requires_stationary_equilibrium: non-stationary P2 open airbox must fail closed with torque diagnostics");
+
+                    // Without strict torque gate (or with satisfied tolerance), open P2 payload assembles with phi_dof_count > 5.
+                    open_p2_ext.flags = FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2;
+                    open_p2_ext.static_demag_p1_transverse_torque_tolerance_a_per_m = 0.0;
+                    fd::PoissonAirboxSharedDomainAssemblyResult open_p2_ok{};
+                    check(fd::assemble_poisson_airbox_shared_domain_payload(
+                              open_p2_payload, &open_p2_ok) == fd::FrequencyDomainStatus::ok &&
+                              open_p2_ok.potential_order == 2u &&
+                              open_p2_ok.magnetization_order == 1u &&
+                              open_p2_ok.phi_dof_count > 5u &&
+                              open_p2_ok.q_dof_count == 8u &&
+                              open_p2_ok.static_demag_p1_computed,
+                          open_p2_ok.error_message);
+                }
+                std::printf("PASS: finite_airbox_p2_requires_stationary_equilibrium\n");
+
+                // 4b) finite_airbox_p2_matches_tangent_llg_jacobian
+                // Verify central-difference directional derivative of the exact discrete
+                // magnetostatic + exchange energy along nodal retraction R(q) = normalize(m0 + T q)
+                // matches the mixed P1/P2 Schur Hessian action (A_qq - A_qphi P^{-1} A_phiq) v
+                // with O(eps^2) convergence and relative error < 1e-5.
+                const std::size_t q_dim = static_cast<std::size_t>(2u * mag_cls);
+                const std::size_t p_dim = static_cast<std::size_t>(n_phi_p2);
+                std::vector<double> v_pert(q_dim, 0.0);
+                for (std::size_t i = 0u; i < q_dim; ++i) {
+                    v_pert[i] = std::sin(1.7 * static_cast<double>(i + 1u)) * 0.5 +
+                                std::cos(0.9 * static_cast<double>(i + 3u)) * 0.3;
+                }
+
+                // Helper: sparse CSR matvec y = M * x
+                auto csr_matvec = [](const fd::PoissonAirboxSharedDomainCsrMatrix &mat,
+                                     const std::vector<double> &x) {
+                    std::vector<double> y(static_cast<std::size_t>(mat.row_count), 0.0);
+                    for (std::uint64_t r = 0u; r < mat.row_count; ++r) {
+                        double acc = 0.0;
+                        for (std::uint32_t e = mat.row_offsets[r]; e < mat.row_offsets[r + 1u]; ++e) {
+                            acc += mat.values[e] * x[mat.column_indices[e]];
+                        }
+                        y[static_cast<std::size_t>(r)] = acc;
+                    }
+                    return y;
+                };
+
+                // Solve P * phi = rhs via CG on MFEM SparseMatrix built from res_p2.p
+                mfem::SparseMatrix p_mfem(static_cast<int>(p_dim), static_cast<int>(p_dim));
+                for (std::uint64_t r = 0u; r < res_p2.p.row_count; ++r) {
+                    for (std::uint32_t e = res_p2.p.row_offsets[r]; e < res_p2.p.row_offsets[r + 1u]; ++e) {
+                        p_mfem.Add(static_cast<int>(r),
+                                   static_cast<int>(res_p2.p.column_indices[e]),
+                                   res_p2.p.values[e]);
+                    }
+                }
+                p_mfem.Finalize();
+                auto solve_p2 = [&](const std::vector<double> &rhs_in) {
+                    mfem::Vector b_vec(static_cast<int>(p_dim));
+                    mfem::Vector x_vec(static_cast<int>(p_dim));
+                    for (std::size_t i = 0u; i < p_dim; ++i) {
+                        b_vec[static_cast<int>(i)] = rhs_in[i];
+                    }
+                    x_vec = 0.0;
+                    mfem::GSSmoother prec(p_mfem);
+                    mfem::CGSolver cg;
+                    cg.SetOperator(p_mfem);
+                    cg.SetPreconditioner(prec);
+                    cg.SetRelTol(1.0e-13);
+                    cg.SetAbsTol(0.0);
+                    cg.SetMaxIter(2000);
+                    cg.SetPrintLevel(0);
+                    cg.Mult(b_vec, x_vec);
+                    check(cg.GetConverged(), "finite_airbox_p2: P2 CG solve must converge");
+                    std::vector<double> out(p_dim);
+                    for (std::size_t i = 0u; i < p_dim; ++i) {
+                        out[i] = x_vec[static_cast<int>(i)];
+                    }
+                    return out;
+                };
+
+                // Analytic Schur demag quadratic form: v^T D_p2 v = -v^T A_qphi P^{-1} A_phiq v >= 0
+                const std::vector<double> a_phiq_v = csr_matvec(res_p2.a_phiq, v_pert);
+                const std::vector<double> phi_v = solve_p2(a_phiq_v);
+                const std::vector<double> a_qphi_phi_v = csr_matvec(res_p2.a_qphi, phi_v);
+                double analytic_demag_hess_v = 0.0;
+                for (std::size_t i = 0u; i < q_dim; ++i) {
+                    analytic_demag_hess_v -= v_pert[i] * a_qphi_phi_v[i];
+                }
+                check(analytic_demag_hess_v > 0.0,
+                      "finite_airbox_p2: Schur demag quadratic form must be strictly positive");
+
+                // Independent discrete P2 demag energy E_d(m) = (mu0/2) b(m)^T P^{-1} b(m)
+                // evaluated on retracted states R(+-eps * v) to check 2nd derivative matches analytic_demag_hess_v!
+                auto eval_p2_demag_energy = [&](double eps_scale) {
+                    std::vector<double> m_ret(3u * n_nodes, 0.0);
+                    for (std::uint64_t nd = 0u; nd < n_nodes; ++nd) {
+                        double mx = m0[3u * nd + 0u];
+                        double my = m0[3u * nd + 1u];
+                        double mz = m0[3u * nd + 2u];
+                        const std::uint32_t cls = id_mag[nd];
+                        if (cls != std::numeric_limits<std::uint32_t>::max()) {
+                            const double q0 = eps_scale * v_pert[2u * cls + 0u];
+                            const double q1 = eps_scale * v_pert[2u * cls + 1u];
+                            mx += q0 * frames[nd].e1[0] + q1 * frames[nd].e2[0];
+                            my += q0 * frames[nd].e1[1] + q1 * frames[nd].e2[1];
+                            mz += q0 * frames[nd].e1[2] + q1 * frames[nd].e2[2];
+                            const double norm = std::sqrt(mx * mx + my * my + mz * mz);
+                            mx /= norm;
+                            my /= norm;
+                            mz /= norm;
+                        }
+                        m_ret[3u * nd + 0u] = mx;
+                        m_ret[3u * nd + 1u] = my;
+                        m_ret[3u * nd + 2u] = mz;
+                    }
+                    std::vector<double> rhs_d(p_dim, 0.0);
+                    mfem::Array<int> m_dofs, p_dofs;
+                    mfem::Vector m_shape;
+                    mfem::DenseMatrix p_dshape;
+                    const double ms_const = 521.0e3;
+                    for (int elem = 0; elem < slab_mesh.GetNE(); ++elem) {
+                        if (mag_mask[static_cast<std::size_t>(elem)] == 0u) continue;
+                        fespace.GetElementDofs(elem, m_dofs);
+                        phi_p2_space.GetElementDofs(elem, p_dofs);
+                        const mfem::FiniteElement *m_fe = fespace.GetFE(elem);
+                        const mfem::FiniteElement *p_fe = phi_p2_space.GetFE(elem);
+                        mfem::ElementTransformation *tr = slab_mesh.GetElementTransformation(elem);
+                        const mfem::IntegrationRule &ir = mfem::IntRules.Get(
+                            p_fe->GetGeomType(), 2 * p_fe->GetOrder());
+                        m_shape.SetSize(m_dofs.Size());
+                        p_dshape.SetSize(p_dofs.Size(), 3);
+                        for (int qp = 0; qp < ir.GetNPoints(); ++qp) {
+                            const mfem::IntegrationPoint &ip = ir.IntPoint(qp);
+                            tr->SetIntPoint(&ip);
+                            m_fe->CalcShape(ip, m_shape);
+                            p_fe->CalcPhysDShape(*tr, p_dshape);
+                            const double w = tr->Weight() * ip.weight;
+                            double mq[3] = {0.0, 0.0, 0.0};
+                            for (int a = 0; a < m_dofs.Size(); ++a) {
+                                const std::size_t nd = static_cast<std::size_t>(m_dofs[a]);
+                                mq[0] += m_shape[a] * ms_const * m_ret[3u * nd + 0u];
+                                mq[1] += m_shape[a] * ms_const * m_ret[3u * nd + 1u];
+                                mq[2] += m_shape[a] * ms_const * m_ret[3u * nd + 2u];
+                            }
+                            for (int b = 0; b < p_dofs.Size(); ++b) {
+                                const std::size_t pd = static_cast<std::size_t>(
+                                    p_dofs[b] >= 0 ? p_dofs[b] : -1 - p_dofs[b]);
+                                const double ps = p_dofs[b] >= 0 ? 1.0 : -1.0;
+                                rhs_d[pd] += w * ps * (mq[0] * p_dshape(b, 0) +
+                                                       mq[1] * p_dshape(b, 1) +
+                                                       mq[2] * p_dshape(b, 2));
+                            }
+                        }
+                    }
+                    const std::vector<double> phi_sol = solve_p2(rhs_d);
+                    double e_d = 0.0;
+                    for (std::size_t i = 0u; i < p_dim; ++i) {
+                        e_d += rhs_d[i] * phi_sol[i];
+                    }
+                    return 0.5 * fullmag::fem::kMu0 * e_d;
+                };
+
+                // Second-order central difference on pure linear perturbation (subtracting
+                // curvature from m0 dot Hd0 which belongs to A_qq static field term):
+                // Evaluate d^2/deps^2 [ (mu0/2) (b(m0 + eps T v) - b(m0))^T P^{-1} (b(m0 + eps T v) - b(m0)) ]
+                // AND verify full retracted d^2 E_d / deps^2 = v^T D_p2 v - integral(mu0 Ms (m0 . H_d0) |T v|^2).
+                const double e0 = eval_p2_demag_energy(0.0);
+                const double eps1 = 1.0e-3;
+                const double eps2 = 1.0e-4;
+                const double d2_e1 = (eval_p2_demag_energy(eps1) - 2.0 * e0 + eval_p2_demag_energy(-eps1)) / (eps1 * eps1);
+                const double d2_e2 = (eval_p2_demag_energy(eps2) - 2.0 * e0 + eval_p2_demag_energy(-eps2)) / (eps2 * eps2);
+                // Compute exact static demag curvature term: integral(-mu0 Ms (m0 . H_d0_p2) |T v|^2 dV)
+                // by solving P2 static demag for m0:
+                std::vector<double> rhs_m0(p_dim, 0.0);
+                {
+                    mfem::Array<int> m_dofs, p_dofs;
+                    mfem::Vector m_shape;
+                    mfem::DenseMatrix p_dshape;
+                    const double ms_const = 521.0e3;
+                    for (int elem = 0; elem < slab_mesh.GetNE(); ++elem) {
+                        if (mag_mask[static_cast<std::size_t>(elem)] == 0u) continue;
+                        fespace.GetElementDofs(elem, m_dofs);
+                        phi_p2_space.GetElementDofs(elem, p_dofs);
+                        const mfem::FiniteElement *m_fe = fespace.GetFE(elem);
+                        const mfem::FiniteElement *p_fe = phi_p2_space.GetFE(elem);
+                        mfem::ElementTransformation *tr = slab_mesh.GetElementTransformation(elem);
+                        const mfem::IntegrationRule &ir = mfem::IntRules.Get(
+                            p_fe->GetGeomType(), 2 * p_fe->GetOrder());
+                        m_shape.SetSize(m_dofs.Size());
+                        p_dshape.SetSize(p_dofs.Size(), 3);
+                        for (int qp = 0; qp < ir.GetNPoints(); ++qp) {
+                            const mfem::IntegrationPoint &ip = ir.IntPoint(qp);
+                            tr->SetIntPoint(&ip);
+                            m_fe->CalcShape(ip, m_shape);
+                            p_fe->CalcPhysDShape(*tr, p_dshape);
+                            const double w = tr->Weight() * ip.weight;
+                            double mq[3] = {0.0, 0.0, 0.0};
+                            for (int a = 0; a < m_dofs.Size(); ++a) {
+                                const std::size_t nd = static_cast<std::size_t>(m_dofs[a]);
+                                mq[0] += m_shape[a] * ms_const * m0[3u * nd + 0u];
+                                mq[1] += m_shape[a] * ms_const * m0[3u * nd + 1u];
+                                mq[2] += m_shape[a] * ms_const * m0[3u * nd + 2u];
+                            }
+                            for (int b = 0; b < p_dofs.Size(); ++b) {
+                                const std::size_t pd = static_cast<std::size_t>(
+                                    p_dofs[b] >= 0 ? p_dofs[b] : -1 - p_dofs[b]);
+                                const double ps = p_dofs[b] >= 0 ? 1.0 : -1.0;
+                                rhs_m0[pd] += w * ps * (mq[0] * p_dshape(b, 0) +
+                                                        mq[1] * p_dshape(b, 1) +
+                                                        mq[2] * p_dshape(b, 2));
+                            }
+                        }
+                    }
+                }
+                const std::vector<double> phi_m0 = solve_p2(rhs_m0);
+                // Curvature term: -mu0 * (d^2/deps^2 b(R(eps v)))^T phi_m0 = +mu0 * b(m0 * |v|^2)^T phi_m0
+                double static_curvature = 0.0;
+                {
+                    mfem::Array<int> m_dofs, p_dofs;
+                    mfem::Vector m_shape;
+                    mfem::DenseMatrix p_dshape;
+                    const double ms_const = 521.0e3;
+                    for (int elem = 0; elem < slab_mesh.GetNE(); ++elem) {
+                        if (mag_mask[static_cast<std::size_t>(elem)] == 0u) continue;
+                        fespace.GetElementDofs(elem, m_dofs);
+                        phi_p2_space.GetElementDofs(elem, p_dofs);
+                        const mfem::FiniteElement *m_fe = fespace.GetFE(elem);
+                        const mfem::FiniteElement *p_fe = phi_p2_space.GetFE(elem);
+                        mfem::ElementTransformation *tr = slab_mesh.GetElementTransformation(elem);
+                        const mfem::IntegrationRule &ir = mfem::IntRules.Get(
+                            p_fe->GetGeomType(), 2 * p_fe->GetOrder());
+                        m_shape.SetSize(m_dofs.Size());
+                        p_dshape.SetSize(p_dofs.Size(), 3);
+                        for (int qp = 0; qp < ir.GetNPoints(); ++qp) {
+                            const mfem::IntegrationPoint &ip = ir.IntPoint(qp);
+                            tr->SetIntPoint(&ip);
+                            m_fe->CalcShape(ip, m_shape);
+                            p_fe->CalcPhysDShape(*tr, p_dshape);
+                            const double w = tr->Weight() * ip.weight;
+                            double grad_phi[3] = {0.0, 0.0, 0.0};
+                            for (int b = 0; b < p_dofs.Size(); ++b) {
+                                const std::size_t pd = static_cast<std::size_t>(
+                                    p_dofs[b] >= 0 ? p_dofs[b] : -1 - p_dofs[b]);
+                                const double ps = p_dofs[b] >= 0 ? 1.0 : -1.0;
+                                grad_phi[0] += ps * phi_m0[pd] * p_dshape(b, 0);
+                                grad_phi[1] += ps * phi_m0[pd] * p_dshape(b, 1);
+                                grad_phi[2] += ps * phi_m0[pd] * p_dshape(b, 2);
+                            }
+                            double m2[3] = {0.0, 0.0, 0.0};
+                            for (int a = 0; a < m_dofs.Size(); ++a) {
+                                const std::size_t nd = static_cast<std::size_t>(m_dofs[a]);
+                                const std::uint32_t cls = id_mag[nd];
+                                if (cls == std::numeric_limits<std::uint32_t>::max()) continue;
+                                const double v2 = v_pert[2u * cls + 0u] * v_pert[2u * cls + 0u] +
+                                                  v_pert[2u * cls + 1u] * v_pert[2u * cls + 1u];
+                                m2[0] += m_shape[a] * ms_const * (-v2 * m0[3u * nd + 0u]);
+                                m2[1] += m_shape[a] * ms_const * (-v2 * m0[3u * nd + 1u]);
+                                m2[2] += m_shape[a] * ms_const * (-v2 * m0[3u * nd + 2u]);
+                            }
+                            static_curvature += fullmag::fem::kMu0 * w *
+                                (m2[0] * grad_phi[0] + m2[1] * grad_phi[1] + m2[2] * grad_phi[2]);
+                        }
+                    }
+                }
+                const double expected_total_d2 = analytic_demag_hess_v + static_curvature;
+                const double rel_err_1 = std::abs(d2_e1 - expected_total_d2) /
+                                         std::max(1.0e-30, std::abs(expected_total_d2));
+                const double rel_err_2 = std::abs(d2_e2 - expected_total_d2) /
+                                         std::max(1.0e-30, std::abs(expected_total_d2));
+                check(rel_err_2 <= 1.0e-5 && rel_err_2 < rel_err_1,
+                      "finite_airbox_p2_matches_tangent_llg_jacobian: central-difference retraction must match P1/P2 Schur Hessian with O(eps^2) convergence");
+                std::printf("PASS: finite_airbox_p2_matches_tangent_llg_jacobian\n");
+            }
         }
     }
 #endif

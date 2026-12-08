@@ -896,12 +896,26 @@ std::string shared_domain_operator_provenance_json(
         "\"operator_digest\":\"" +
         escape_json_string(assembly.operator_digest) +
         "\",\"damping_mode\":\"" + escape_json_string(damping_mode) +
-        "\",\"static_demag_p1_computed\":" +
+        "\",\"magnetization_order\":" +
+        std::to_string(assembly.magnetization_order) +
+        ",\"potential_order\":" +
+        std::to_string(assembly.potential_order) +
+        ",\"q_dof_count\":" +
+        std::to_string(assembly.q_dof_count) +
+        ",\"phi_dof_count\":" +
+        std::to_string(assembly.phi_dof_count) +
+        ",\"static_demag_p1_computed\":" +
         std::string(assembly.static_demag_p1_computed ? "true" : "false") +
         ",\"static_demag_p1_cache_hit\":" +
         std::string(assembly.static_demag_p1_cache_hit ? "true" : "false") +
         ",\"static_demag_p1_max_transverse_torque_a_per_m\":" +
         format_double(assembly.static_demag_p1_max_transverse_torque_a_per_m) +
+        ",\"static_demag_max_transverse_torque_node\":" +
+        std::to_string(assembly.static_demag_max_transverse_torque_node) +
+        ",\"static_demag_max_transverse_torque_xyz\":[" +
+        format_double(assembly.static_demag_max_transverse_torque_xyz[0]) + "," +
+        format_double(assembly.static_demag_max_transverse_torque_xyz[1]) + "," +
+        format_double(assembly.static_demag_max_transverse_torque_xyz[2]) + "]" +
         ",\"quadrature\":" + assembly.quadrature_provenance_json + "}";
 }
 #endif

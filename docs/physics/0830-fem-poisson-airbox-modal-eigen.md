@@ -3028,3 +3028,83 @@ certyfikaty zbieżne.
 | --- | --- | --- |
 | source-k0-forced-acceptance | crates/fullmag-runner/src/fem/eigen_equilibrium_contract.rs + forced_equilibrium_criterion | Wymuszony certyfikat momentu z prawdziwym stanem zbieżności |
 | source-k0-forced-acceptance-cli | crates/fullmag-cli/src/orchestrator.rs + forced_relax_acceptance_requests | Handoff niezbieżnej relaksacji tylko dla żądającego etapu eigen |
+
+(finite-layer-p1-p2-equilibrium-and-operator)=
+## Skończona warstwa otwarta: rozdzielone przestrzenie $V_m$ (P1) i $V_\phi$ (P2) oraz kontrola stacjonarności
+
+Status: źródło C++/Rust zaktualizowane; wykonanie w Docker DEV, testy C++/Rust i kwalifikacja GPU/zbieżności **NOT VERIFIED** do czasu uruchomienia buildu w kontenerze.
+
+### Problem fizyczny i niespójność P1/P2
+
+W skończonej warstwie bez periodyczności (`open_airbox_k0`) relaksacja FEM (`demag_poisson_lifecycle.cpp`) wyznacza statyczny potencjał rozproszony w przestrzeni kwadratowej $V_\phi = \mathrm H^1_2(D)$ (na siatkach bez piramid), zachowując węzłowe namagnesowanie $V_m = \mathrm H^1_1(\Omega_m)$. Złożenie operatora modalnego w przestrzeni P1 dla potencjału wprowadza rozbieżność pola statycznego i dynamicznego demagu oraz niespójny moment poprzeczny $\max_{i\in\Omega_m}\|\mathbf m_{0,i}\times\mathbf H_{\mathrm{eff},0,i}^{\mathrm{modal}}\|_2$.
+
+Rozdzielenie przestrzeni na poziomie operatora zachowuje ten sam układ blokowy bez podnoszenia magnetyzacji do P2:
+
+```{math}
+:label: eq-open-airbox-p1-p2-coupling
+\int_D \nabla v \cdot \nabla \delta\phi\,\mathrm dV
++ \int_{\partial D} \beta v\,\delta\phi\,\mathrm dS
+= \int_{\Omega_m} M_s\,(T_h q)\cdot\nabla v\,\mathrm dV,
+\qquad
+v,\delta\phi \in V_\phi = \mathrm H^1_{p_\phi}(D),
+\qquad
+q \in \mathbb C^{2N_m},\quad p_\phi\in\{1,2\}.
+```
+
+Blok sprzężenia $C_{\phi q}\in\mathbb R^{N_\phi\times 2N_m}$ jest prostokątny ($N_\phi = \dim V_\phi \ge N_D$), a bloki układu zachowują ścisłą wzajemność energetyczną:
+
+```{math}
+:label: eq-open-airbox-p1-p2-blocks
+A_{\phi q} = -C_{\phi q},
+\qquad
+A_{q\phi} = \mu_0 C_{\phi q}^{\mathsf T} = -\mu_0 A_{\phi q}^{\mathsf T},
+\qquad
+L = A_{qq} - A_{q\phi} P^{-1} A_{\phi q} = A_{qq} + \mu_0 C_{\phi q}^{\mathsf T} P^{-1} C_{\phi q}.
+```
+
+### Spójne pole statyczne, bramka stacjonarności i test różnicy centralnej
+
+Statyczny demag równowagi odtwarza się w tej samej przestrzeni $V_\phi$ i z tym samym warunkiem brzegowym $\partial D$ co blok dynamiczny $P$, rzutując $-\nabla\phi_0^{V_\phi}$ na węzły $V_m$ tą samą masą skupioną co relaksacja. Dla każdego węzła magnetycznego mierzy się pełny moment poprzeczny
+
+```{math}
+:label: eq-open-airbox-stationary-torque-gate
+\tau_{\max}^{V_\phi}
+= \max_{i\in\Omega_m}
+\left\lVert \mathbf m_{0,i} \times \bigl(\mathbf H_{\mathrm{eff},0,i}
++ \mathbf H_{d,0,i}^{V_\phi} - \mathbf H_{d,0,i}^{\mathrm{prod}}\bigr)\right\rVert_2
+\le \tau_{\mathrm{cert}},
+```
+
+rejestrując wartość maksymalną i indeks węzła. Przy nie-wymuszonym certyfikacie typu `torque` flaga `FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE` przerywa złożenie fail-closed, gdy $\tau_{\max}^{V_\phi} > \tau_{\mathrm{cert}}$.
+
+Zgodność dyskretnego Hesjanu Schura $L$ weryfikuje różnica centralna po lokalnej retrakcji węzłowej $\mathcal R(q) = \operatorname{normalize}(\mathbf m_0 + T_h q)$ dla rzeczywistych perturbacji $v$:
+
+```{math}
+:label: eq-open-airbox-central-diff-hessian
+\frac{T_h^{\mathsf T}\!\left[\nabla_{\mathbf m}E_h(\mathcal R(+\epsilon v)) - \nabla_{\mathbf m}E_h(\mathcal R(-\epsilon v))\right]}{2\epsilon}
+= L v + \mathcal O(\epsilon^2).
+```
+
+| Symbol | Znaczenie | Jednostka SI |
+| --- | --- | --- |
+| $V_m$, $V_\phi$ | Przestrzeń węzłowa P1 namagnesowania oraz przestrzeń potencjału P1/P2 | $1$ |
+| $p_\phi$ | Rząd przestrzeni potencjału (`potential_order` $\in\{1,2\}$) | $1$ |
+| $N_\phi$ | Liczba stopni swobody przestrzeni potencjału $V_\phi$ | $1$ |
+| $C_{\phi q}$ | Prostokątna macierz sprzężenia magnetostatycznego P1/P2 | $\mathrm{A\,m}$ |
+| $\tau_{\max}^{V_\phi}$, $\tau_{\mathrm{cert}}$ | Maksymalny moment poprzeczny w operatorze modalnym i próg certyfikatu | $\mathrm{A\,m^{-1}}$ |
+| $\mathcal R(q)$ | Lokalna retrakcja na sferę jednostkową $|\mathbf m|=1$ | $1$ |
+| $\epsilon$ | Krok bezwymiarowy różnicy centralnej | $1$ |
+
+| Solver | Urządzenie | Stan | Uzasadnienie |
+| --- | --- | --- | --- |
+| FEM | CPU | `source_visible / unvalidated` | Rozdzielone $V_m$ (P1) / $V_\phi$ (P2) w `poisson_airbox_shared_domain.cpp` oraz Schur `poisson_airbox_schur_matshell.cpp`; brak uruchomionego buildu Docker DEV w bieżącej sesji |
+| FEM | GPU | `source_visible / unvalidated` | Układ powiększony `modal_petsc_slepc.cpp` konsumuje niezależne `phi_dof_count`; brak dowodu wykonania CUDA |
+| FDM | CPU | nie dotyczy | Odrębna dyskretyzacja FDM bez przestrzeni FEM $V_\phi$ |
+| FDM | GPU | nie dotyczy | Odrębna dyskretyzacja FDM bez przestrzeni FEM $V_\phi$ |
+
+| Source ID | Path + symbol | Odpowiedzialność i dowód |
+| --- | --- | --- |
+| source-finite-layer-p1-p2-payload | backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp + assemble_poisson_airbox_shared_domain_payload | Rozdzielone przestrzenie $V_m$ (P1) i $V_\phi$ (P1/P2), prostokątne $A_{\phi q}$, ścisła transpozycja $A_{q\phi}=-\mu_0 A_{\phi q}^{\mathsf T}$ i bramka stacjonarności |
+| source-finite-layer-p1-p2-static | backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp + recompute_shared_domain_static_demag_p1 | Odtwarzanie statycznego pola demagnetyzującego w przestrzeni $V_\phi$ (P1/P2) z rzutem masowym na $V_m$ |
+| source-finite-layer-p1-p2-runner | crates/fullmag-runner/src/fem/eigen_shared_domain.rs + build_native_shared_domain_modal_problem | Wybór `potential_order` zgodny z relaksacją oraz egzekwowanie bramki stacjonarności |
+| source-finite-layer-p1-p2-flags | crates/fullmag-fem-sys/src/lib.rs + FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2 | Append-only flagi wyboru rzędu potencjału P2/P1 w ABI rozszerzenia interakcji |
