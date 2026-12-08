@@ -309,6 +309,9 @@ export function App() {
     }
   }, [centerTab, selectedScenario?.scenario_id, selectedRunId]);
 
+  const runsRef = useRef(runs);
+  runsRef.current = runs;
+
   const loadScenarioDetail = useCallback(
     async (
       scenarioId: string,
@@ -327,8 +330,11 @@ export function App() {
         setSelectedRunVersion(null);
         if (options?.subTab) {
           setScenarioCardSubTab(options.subTab);
+        } else if (isPhysicalSolverStudy(detail)) {
+          const hasAnyRuns = runsRef.current.some((r) => r.scenario_id === detail.scenario_id);
+          setScenarioCardSubTab(hasAnyRuns ? "dag" : "definition");
         } else {
-          setScenarioCardSubTab(isPhysicalSolverStudy(detail) ? "dag" : "overview");
+          setScenarioCardSubTab("overview");
         }
         if (options?.openCardTab !== false) {
           setCenterTab("card");
@@ -704,9 +710,10 @@ export function App() {
         setSelectedVersionId(linkedVersion || detail.latest_version_id);
         setSelectedRunId(null);
         if (
+          linkedTab === "definition" ||
+          linkedTab === "variants" ||
           linkedTab === "dag" ||
           linkedTab === "results" ||
-          linkedTab === "definition" ||
           linkedTab === "overview" ||
           linkedTab === "history" ||
           linkedTab === "assertions" ||
@@ -714,7 +721,7 @@ export function App() {
         ) {
           setScenarioCardSubTab(linkedTab);
         } else {
-          setScenarioCardSubTab(isPhysicalSolverStudy(detail) ? "dag" : "overview");
+          setScenarioCardSubTab(isPhysicalSolverStudy(detail) ? "definition" : "overview");
         }
         setCenterTab("card");
       } catch {
@@ -2075,6 +2082,13 @@ export function App() {
                                 )}
                                 selectedCampaignId={selectedCampaignId}
                                 onSelectCampaignId={setSelectedCampaignId}
+                                onCampaignCreated={(campaign) => {
+                                  setCampaignRefreshNonce((n) => n + 1);
+                                  setBannerNotice(
+                                    `Zakolejkowano kampanię ${campaign.campaign_id} (${campaign.execution_summary.total} zadań).`,
+                                  );
+                                  void refreshPortal();
+                                }}
                                 onScenarioUpdated={(updated, newVerId) => {
                                   setScenarios((prev) => upsertScenarioRecord(prev, updated));
                                   setSelectedScenario(updated);

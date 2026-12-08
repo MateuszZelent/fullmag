@@ -1,8 +1,10 @@
 import {
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
   Clock,
   ExternalLink,
+  FileCode2,
   GitBranch,
   Layers,
   Play,
@@ -10,6 +12,7 @@ import {
   Server,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   XCircle,
   Zap,
 } from "lucide-react";
@@ -47,6 +50,8 @@ export interface SweepDagGraphProps {
   readonly checkouts: readonly ProvisionerCheckoutInfo[];
   readonly refreshNonce?: number;
   readonly onOpenRun: (labRunId: string) => void;
+  readonly onConfigureCampaign?: () => void;
+  readonly onOpenDefinition?: () => void;
 }
 
 function nodeStatusStroke(node: CampaignDagNodeRecord): string {
@@ -208,20 +213,46 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
               Graf sweepów i postęp wykonania (Live DAG)
             </h3>
             <p className="tl-surface-card__subtitle" style={{ marginTop: 4 }}>
-              To badanie nie ma jeszcze uruchomionej kampanii wielowariantowej. Uruchom serię
-              porównawczą (FDM/FEM/MuMax3), aby zobaczyć graficzne drzewo postępu i zbieżność.
+              To badanie nie ma jeszcze uruchomionej kampanii wielowariantowej. Wybierz warianty
+              FDM / FEM / MuMax3, podejrzyj wygenerowane skrypty i uruchom kolejkę z zakładki
+              „2. Warianty FDM/FEM i start”.
             </p>
           </div>
-          <button
-            type="button"
-            className="fm-button fm-button--primary"
-            disabled={launching}
-            onClick={() => void handleLaunchCampaign()}
-            data-testid="dag-launch-first-campaign"
-          >
-            <Play size={14} aria-hidden="true" />
-            <span>{launching ? "Kolejkowanie…" : "Uruchom kampanię wariantów"}</span>
-          </button>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {props.onConfigureCampaign ? (
+              <button
+                type="button"
+                className="fm-button fm-button--primary"
+                onClick={props.onConfigureCampaign}
+                data-testid="dag-configure-campaign-btn"
+              >
+                <SlidersHorizontal size={14} aria-hidden="true" />
+                <span>Skonfiguruj warianty FDM/FEM i uruchom</span>
+                <ArrowRight size={13} aria-hidden="true" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="fm-button fm-button--primary"
+                disabled={launching}
+                onClick={() => void handleLaunchCampaign()}
+                data-testid="dag-launch-first-campaign"
+              >
+                <Play size={14} aria-hidden="true" />
+                <span>{launching ? "Kolejkowanie…" : "Uruchom kampanię wariantów"}</span>
+              </button>
+            )}
+            {props.onOpenDefinition ? (
+              <button
+                type="button"
+                className="fm-button fm-button--secondary"
+                onClick={props.onOpenDefinition}
+              >
+                <FileCode2 size={13} aria-hidden="true" />
+                <span>Edytuj skrypt i translację</span>
+              </button>
+            ) : null}
+          </div>
         </div>
         {error ? (
           <div className="tl-alert tl-alert--danger" role="alert" style={{ marginTop: 10 }}>
@@ -251,13 +282,13 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
       {/* Campaign Header + 3-Part Orthogonal Verdict Strip */}
       <div className="tl-surface-card">
         <div className="tl-dag-toolbar">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
-            <GitBranch size={15} style={{ color: "var(--fm-hue-physics)" }} aria-hidden="true" />
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0, flex: "1 1 320px" }}>
+            <GitBranch size={15} style={{ color: "var(--fm-hue-physics)", flex: "none" }} aria-hidden="true" />
             <label className="sr-only" htmlFor="dag-campaign-select">Wybierz kampanię</label>
             <select
               id="dag-campaign-select"
               className="tl-select"
-              style={{ width: "auto", minWidth: 240, maxWidth: 380, height: 30, fontSize: 12 }}
+              style={{ width: "auto", minWidth: 240, maxWidth: "min(520px, 100%)", flex: "0 1 auto", height: 30, fontSize: 12 }}
               value={activeCampaign.campaign_id}
               onChange={(e) => props.onSelectCampaignId(e.target.value)}
             >
@@ -274,7 +305,7 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
             ) : null}
           </div>
 
-          <div style={{ display: "flex", gap: 8 }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button
               type="button"
               className="fm-button fm-button--secondary"
@@ -284,17 +315,30 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
               <RefreshCw size={12} aria-hidden="true" />
               <span>Odśwież</span>
             </button>
-            <button
-              type="button"
-              className="fm-button fm-button--primary"
-              style={{ fontSize: 12, paddingInline: 12 }}
-              disabled={launching}
-              onClick={() => void handleLaunchCampaign()}
-              data-testid="dag-rerun-campaign-btn"
-            >
-              <Play size={13} aria-hidden="true" />
-              <span>{launching ? "Kolejkowanie…" : "Nowa kampania wariantów"}</span>
-            </button>
+            {props.onConfigureCampaign ? (
+              <button
+                type="button"
+                className="fm-button fm-button--primary"
+                style={{ fontSize: 12, paddingInline: 12 }}
+                onClick={props.onConfigureCampaign}
+                data-testid="dag-configure-new-campaign-btn"
+              >
+                <SlidersHorizontal size={13} aria-hidden="true" />
+                <span>Nowa kampania (wybierz warianty)</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="fm-button fm-button--primary"
+                style={{ fontSize: 12, paddingInline: 12 }}
+                disabled={launching}
+                onClick={() => void handleLaunchCampaign()}
+                data-testid="dag-rerun-campaign-btn"
+              >
+                <Play size={13} aria-hidden="true" />
+                <span>{launching ? "Kolejkowanie…" : "Nowa kampania wariantów"}</span>
+              </button>
+            )}
           </div>
         </div>
 

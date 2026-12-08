@@ -1366,7 +1366,7 @@ export function StudyWizard(props: StudyWizardProps) {
                     <input
                       id="wiz-ab-pad"
                       type="number"
-                      step="0.5"
+                      step="any"
                       min="1.5"
                       max="10"
                       className="tl-input tl-input--mono"
@@ -1379,7 +1379,7 @@ export function StudyWizard(props: StudyWizardProps) {
                     <input
                       id="wiz-ab-hmax"
                       type="number"
-                      step="0.5"
+                      step="any"
                       min="0.5"
                       className="tl-input tl-input--mono"
                       value={airbox.hmax_nm}
@@ -1391,7 +1391,7 @@ export function StudyWizard(props: StudyWizardProps) {
                     <input
                       id="wiz-ab-hmin"
                       type="number"
-                      step="0.5"
+                      step="any"
                       min="0.2"
                       className="tl-input tl-input--mono"
                       value={airbox.hmin_nm ?? 2}
@@ -1403,7 +1403,7 @@ export function StudyWizard(props: StudyWizardProps) {
                     <input
                       id="wiz-ab-grow"
                       type="number"
-                      step="0.05"
+                      step="any"
                       min="1.05"
                       max="2.5"
                       className="tl-input tl-input--mono"

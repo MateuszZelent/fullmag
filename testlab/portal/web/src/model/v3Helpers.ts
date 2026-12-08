@@ -135,6 +135,92 @@ export function createDefaultStudyVariants(): StudyVariantConfigRecord[] {
   ];
 }
 
+function solverVariantSignature(v: StudyVariantConfigRecord): string {
+  const s = v.spec;
+  return [
+    s.engine,
+    s.discretization ?? "fdm",
+    s.device,
+    s.precision,
+    s.fem_demag ?? "",
+  ].join("|");
+}
+
+/**
+ * Merges a study version's saved default_variants with the full 6-variant
+ * FDM/FEM catalog so the user can always inspect and toggle any legal solver
+ * lane (CPU/GPU, FP64/FP32, FEM Poisson-Robin+Airbox, FEM Fredkin-Koehler)
+ * without duplicating equivalent solver lanes that use an alias variant_id
+ * (e.g. `fem-gpu-fp64-robin` vs `fem-gpu-robin`).
+ */
+export function mergeStudyVariantsWithDefaults(
+  savedVariants?: readonly StudyVariantConfigRecord[] | null,
+): StudyVariantConfigRecord[] {
+  const catalog = createDefaultStudyVariants();
+  if (!savedVariants || savedVariants.length === 0) {
+    return catalog;
+  }
+  const remaining = savedVariants.map((saved, idx) => ({ saved, idx, used: false }));
+
+  const merged: StudyVariantConfigRecord[] = catalog.map((base) => {
+    const baseSig = solverVariantSignature(base);
+    const exactMatch = remaining.find((entry) => !entry.used && entry.saved.variant_id === base.variant_id);
+    const sigMatch =
+      exactMatch ??
+      remaining.find((entry) => !entry.used && solverVariantSignature(entry.saved) === baseSig);
+    if (!sigMatch) {
+      return { ...base, enabled: false };
+    }
+    sigMatch.used = true;
+    const match = sigMatch.saved;
+    return {
+      ...base,
+      ...match,
+      spec: {
+        ...base.spec,
+        ...match.spec,
+      },
+    };
+  });
+  for (const entry of remaining) {
+    if (!entry.used) {
+      merged.push(entry.saved);
+    }
+  }
+  return merged;
+}
+
+export interface ParsedSweepPoint {
+  readonly label: string;
+  readonly value: number;
+}
+
+/**
+ * Parses a comma/semicolon/whitespace-separated list of numeric sweep values
+ * for any arbitrary physical parameter (e.g. "40, 20, 10" with unit "fs").
+ */
+export function parseCustomSweepPoints(
+  rawValues: string,
+  unit: string,
+): ParsedSweepPoint[] {
+  const cleanUnit = unit.trim();
+  const tokens = rawValues
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const out: ParsedSweepPoint[] = [];
+  const seen = new Set<string>();
+  for (const tok of tokens) {
+    const num = Number(tok);
+    if (!Number.isFinite(num)) continue;
+    const label = cleanUnit ? `${tok}${cleanUnit}` : tok;
+    if (seen.has(label)) continue;
+    seen.add(label);
+    out.push({ label, value: num });
+  }
+  return out;
+}
+
 export interface StudyFamilyGroup {
   readonly familyKey: string;
   readonly label: string;

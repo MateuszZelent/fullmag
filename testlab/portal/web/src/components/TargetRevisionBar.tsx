@@ -40,6 +40,8 @@ export interface TargetRevisionBarProps {
   readonly provisionMode?: "reuse_or_build" | "rebuild";
   readonly onSelectProvisionMode?: (mode: "reuse_or_build" | "rebuild") => void;
   readonly compact?: boolean;
+  /** When true (physical studies with multi-variant campaign tab), hides legacy single-env / single-lane dropdowns. */
+  readonly hideExecutionControls?: boolean;
 }
 
 const TARGET_MODES: readonly {
@@ -316,7 +318,7 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
 
       {/* Execution environment, solver lane, provision mode & force_rerun */}
       <div className="tl-revision-bar__exec-row">
-        {props.environments && props.onSelectEnvironment ? (
+        {!props.hideExecutionControls && props.environments && props.onSelectEnvironment ? (
           <label className="tl-inline-control">
             <span>Środowisko:</span>
             <select
@@ -335,7 +337,7 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
           </label>
         ) : null}
 
-        {props.showLaneSelector ? (
+        {!props.hideExecutionControls && props.showLaneSelector ? (
           <label className="tl-inline-control">
             <Cpu size={12} aria-hidden="true" />
             <span>Tor:</span>
@@ -359,7 +361,7 @@ export function TargetRevisionBar(props: TargetRevisionBarProps) {
           </label>
         ) : null}
 
-        {usesFullmagProvision && props.onSelectProvisionMode ? (
+        {!props.hideExecutionControls && usesFullmagProvision && props.onSelectProvisionMode ? (
           <label className="tl-inline-control">
             <span>Kontener:</span>
             <select
