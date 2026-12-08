@@ -347,6 +347,7 @@ use utoipa::OpenApi;
         crate::router_v2::handlers::analysis::frequency_domain::get_frequency_domain_eigen_field_sweep,
         crate::router_v2::handlers::analysis::frequency_domain::get_frequency_domain_eigen_dispersion,
         crate::router_v2::handlers::analysis::frequency_domain::get_frequency_domain_eigen_diagnostics_v2,
+        crate::router_v2::handlers::analysis::frequency_domain::get_frequency_domain_eigen_solver_diagnostics_v1,
         crate::router_v2::handlers::analysis::frequency_domain::get_frequency_domain_eigen_mode,
         crate::router_v2::handlers::analysis::frequency_domain::get_frequency_domain_eigen_mode_field_meta,
         crate::router_v2::handlers::analysis::frequency_domain::get_frequency_domain_fmr_peaks,

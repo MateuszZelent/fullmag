@@ -1125,6 +1125,60 @@ pub async fn get_sessionless_run_eigen_fourier_spectrum_v1(
     .await
 }
 
+/// `GET /v2/analysis/runs/:run_id/frequency-domain/eigen/spectrum.v2`
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/frequency-domain/eigen/spectrum.v2",
+    params(("run_id" = String, Path), RunScopedFolderQuery),
+    responses(
+        (status = 200, description = "Run-scoped eigen spectrum v2 resource", body = FrequencyDomainJsonArtifactResource),
+        (status = 404, description = "Run or eigen spectrum v2 not found"),
+    ),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_run_eigen_spectrum_v2(
+    State(state): State<Arc<AppState>>,
+    AxumPath(run_id): AxumPath<String>,
+    Query(query): Query<RunScopedFolderQuery>,
+) -> Result<Json<FrequencyDomainJsonArtifactResource>, ApiError> {
+    read_run_scoped_frequency_domain_json(
+        &state,
+        &run_id,
+        &query,
+        "frequency_domain_eigen_spectrum.v1",
+        &["eigen/spectrum.v2.json"],
+        "frequency-domain/eigen/spectrum.v2",
+    )
+    .await
+}
+
+/// `GET /v2/analysis/runs/:run_id/frequency-domain/eigen/diagnostics/solver.v1`
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/frequency-domain/eigen/diagnostics/solver.v1",
+    params(("run_id" = String, Path), RunScopedFolderQuery),
+    responses(
+        (status = 200, description = "Run-scoped modal solver diagnostics v1 resource", body = FrequencyDomainJsonArtifactResource),
+        (status = 404, description = "Run or modal solver diagnostics not found"),
+    ),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_run_eigen_solver_diagnostics_v1(
+    State(state): State<Arc<AppState>>,
+    AxumPath(run_id): AxumPath<String>,
+    Query(query): Query<RunScopedFolderQuery>,
+) -> Result<Json<FrequencyDomainJsonArtifactResource>, ApiError> {
+    read_run_scoped_frequency_domain_json(
+        &state,
+        &run_id,
+        &query,
+        "frequency_domain_eigen_solver_diagnostics.v1",
+        &["eigen/diagnostics/solver.v1.json"],
+        "frequency-domain/eigen/diagnostics/solver.v1",
+    )
+    .await
+}
+
 /// `GET /v2/analysis/runs/:run_id/frequency-domain/response/magnetic-sweep`
 #[utoipa::path(
     get,
@@ -1878,5 +1932,178 @@ mod tests {
             gc_plan.candidates.iter().any(|h| h == &manifest_object_ref),
             "Modal manifest v2 CAS object must be reclaimable after deleting run"
         );
+    }
+
+    #[tokio::test]
+    async fn cas_modal_runs_serve_spectrum_v2_and_solver_diagnostics_v1_from_cas() {
+        use crate::accepted_study_worker::recovered_modal_publication::tests::setup_failed_modal_attempt;
+        use fullmag_runner::artifact_generation::{publish_immutable, PublicationOwner};
+        use fullmag_session::frequency_domain_artifact_generation::GENERATION_DIRECTORY;
+
+        let fixture = setup_failed_modal_attempt(false);
+        let gen_hex = fixture
+            .generation_id
+            .strip_prefix("sha256:")
+            .expect("prefixed generation id");
+        let gen_dir = fixture
+            .generation_root
+            .join(GENERATION_DIRECTORY)
+            .join(gen_hex);
+
+        let mut solver_diag: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(gen_dir.join("eigen/diagnostics/solver.v1.json")).unwrap(),
+        )
+        .unwrap();
+        solver_diag["schema_version"] =
+            json!("frequency_domain_modal_solver_diagnostics.v1");
+        solver_diag["window_complete"] = json!(false);
+        solver_diag["frequency_window_complete"] = json!(false);
+        solver_diag["truncated_by_requested_count"] = json!(true);
+        solver_diag["certified_mode_count"] = json!(230);
+        solver_diag["accepted_mode_count"] = json!(160);
+        solver_diag["requested_mode_count"] = json!(160);
+        solver_diag["spectrum_completeness"] = json!("incomplete_window");
+        solver_diag["mode_count"] = json!(160);
+
+        let mut spectrum_v2: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(gen_dir.join("eigen/spectrum.v2.json")).unwrap(),
+        )
+        .unwrap();
+        spectrum_v2["window_complete"] = json!(false);
+        spectrum_v2["spectrum_completeness"] = json!("incomplete_window");
+        spectrum_v2["mode_count"] = json!(160);
+
+        let owner = PublicationOwner {
+            run_id: fixture.run_id.clone(),
+            stage_id: fixture.step_id.clone(),
+            stage_kind: "eigenmodes".into(),
+        };
+        let commit = publish_immutable(
+            &fixture.generation_root,
+            Some(owner),
+            vec![
+                (
+                    "frequency_domain/manifest.v1.json".into(),
+                    std::fs::read(gen_dir.join("frequency_domain/manifest.v1.json")).unwrap(),
+                ),
+                (
+                    "eigen/diagnostics/solver.v1.json".into(),
+                    serde_json::to_vec(&solver_diag).unwrap(),
+                ),
+                (
+                    "eigen/spectrum.v2.json".into(),
+                    serde_json::to_vec(&spectrum_v2).unwrap(),
+                ),
+            ],
+        )
+        .expect("republish modal generation with incomplete-window diagnostics");
+
+        let recovery = recover_modal_publication(
+            &fixture.store,
+            &fixture.run_id,
+            &RecoverModalPublicationRequest {
+                task_id: fixture.task_id.clone(),
+                attempt_id: fixture.attempt_id.clone(),
+                ownership_epoch: fixture.ownership_epoch,
+                reason: "recover incomplete-window modal generation".into(),
+            },
+        )
+        .expect("recover modal publication");
+        assert_eq!(recovery.generation_id, commit.generation_id);
+
+        std::fs::remove_dir_all(
+            fixture
+                .store
+                .root()
+                .join("runs")
+                .join(&fixture.run_id)
+                .join("worker-attempts"),
+        )
+        .expect("delete worker-attempts directory");
+
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let state = {
+            let mut s = (*state).clone();
+            s.submit_store_root = Some(fixture.store.root().to_path_buf());
+            let mut snap = state.current_live_state.read().await.clone().unwrap();
+            snap.session.session_id = fixture.session_id.clone();
+            snap.session.run_id = fixture.run_id.clone();
+            snap.run = Some(crate::types::RunManifest {
+                run_id: fixture.run_id.clone(),
+                session_id: fixture.session_id.clone(),
+                status: "failed".into(),
+                total_steps: 0,
+                final_time: None,
+                final_e_ex: None,
+                final_e_demag: None,
+                final_e_ext: None,
+                final_e_ani: None,
+                final_e_dmi: None,
+                final_e_rotated_dmi: None,
+                final_e_total: None,
+                artifact_dir: String::new(),
+            });
+            *s.current_live_state.write().await = Some(snap);
+            Arc::new(s)
+        };
+        let app = build_v2_router().with_state(state);
+
+        let run_spec_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/v2/analysis/runs/{}/frequency-domain/eigen/spectrum.v2",
+                        fixture.run_id
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_spec_resp.status(), StatusCode::OK);
+        let run_spec_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(run_spec_resp.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(run_spec_json["status"], "ready");
+        assert_eq!(run_spec_json["payload"]["window_complete"], false);
+        assert_eq!(
+            run_spec_json["payload"]["spectrum_completeness"],
+            "incomplete_window"
+        );
+        assert_eq!(run_spec_json["payload"]["mode_count"], 160);
+
+        for uri in [
+            format!(
+                "/v2/analysis/runs/{}/frequency-domain/eigen/diagnostics/solver.v1",
+                fixture.run_id
+            ),
+            "/v2/sessions/current/analysis/frequency-domain/eigen/diagnostics/solver.v1"
+                .to_string(),
+        ] {
+            let diag_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(&uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(diag_resp.status(), StatusCode::OK, "GET {uri} should return 200");
+            let diag_json: serde_json::Value = serde_json::from_slice(
+                &to_bytes(diag_resp.into_body(), 1024 * 1024).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(diag_json["status"], "ready");
+            assert_eq!(diag_json["payload"]["window_complete"], false);
+            assert_eq!(diag_json["payload"]["truncated_by_requested_count"], true);
+            assert_eq!(diag_json["payload"]["certified_mode_count"], 230);
+            assert_eq!(diag_json["payload"]["accepted_mode_count"], 160);
+        }
     }
 }

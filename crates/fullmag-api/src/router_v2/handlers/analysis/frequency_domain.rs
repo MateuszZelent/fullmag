@@ -1397,6 +1397,24 @@ pub async fn get_frequency_domain_eigen_diagnostics_v2(
 
 #[utoipa::path(
     get,
+    path = "/v2/sessions/current/analysis/frequency-domain/eigen/diagnostics/solver.v1",
+    responses((status = 200, description = "Frequency-domain eigen solver diagnostics v1 resource", body = FrequencyDomainJsonArtifactResource)),
+    tag = "analysis"
+)]
+pub async fn get_frequency_domain_eigen_solver_diagnostics_v1(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<FrequencyDomainJsonArtifactResource>, ApiError> {
+    json_artifact_resource(
+        &state,
+        "frequency_domain_eigen_solver_diagnostics.v1",
+        "eigen/diagnostics/solver.v1.json",
+        "/v2/sessions/current/analysis/frequency-domain/eigen/diagnostics/solver.v1",
+    )
+    .await
+}
+
+#[utoipa::path(
+    get,
     path = "/v2/sessions/current/analysis/frequency-domain/eigen/modes/{sample_index}/{mode_index}",
     params(
         ("sample_index" = u32, Path, description = "K-path sample index"),
@@ -2672,13 +2690,21 @@ pub(crate) fn decode_frequency_domain_artifact_payload(
             serde_json::from_value::<FrequencyDomainFieldSweepArtifactPayload>(value)
                 .map(FrequencyDomainJsonArtifactPayload::FieldSweep),
         )
-    } else if artifact_path == "eigen/diagnostics.v2.json"
-        || artifact_path == "eigen/diagnostics/solver.v1.json"
-    {
+    } else if artifact_path == "eigen/diagnostics.v2.json" {
         (
             &[
                 "frequency_domain_modal_solver_diagnostics.v1",
                 "frequency_domain_modal_solver_diagnostics.v2",
+            ][..],
+            serde_json::from_value::<FrequencyDomainDiagnosticsArtifactPayload>(value)
+                .map(FrequencyDomainJsonArtifactPayload::Diagnostics),
+        )
+    } else if artifact_path == "eigen/diagnostics/solver.v1.json" {
+        (
+            &[
+                "frequency_domain_modal_solver_diagnostics.v1",
+                "frequency_domain_modal_solver_diagnostics.v2",
+                "eigen_solver_diagnostics.v1",
             ][..],
             serde_json::from_value::<FrequencyDomainDiagnosticsArtifactPayload>(value)
                 .map(FrequencyDomainJsonArtifactPayload::Diagnostics),

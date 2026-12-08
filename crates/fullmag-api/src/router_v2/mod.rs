@@ -282,6 +282,14 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             get(handlers::analysis::get_sessionless_run_eigen_fourier_spectrum_v1),
         )
         .route(
+            "/v2/analysis/runs/:run_id/frequency-domain/eigen/spectrum.v2",
+            get(handlers::analysis::get_sessionless_run_eigen_spectrum_v2),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/frequency-domain/eigen/diagnostics/solver.v1",
+            get(handlers::analysis::get_sessionless_run_eigen_solver_diagnostics_v1),
+        )
+        .route(
             "/v2/analysis/runs/:run_id/frequency-domain/response/magnetic-sweep",
             get(handlers::analysis::get_sessionless_run_response_magnetic_sweep),
         )
@@ -1345,6 +1353,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
         .route(
             "/v2/sessions/current/analysis/frequency-domain/eigen/diagnostics.v2",
             get(handlers::analysis::get_frequency_domain_eigen_diagnostics_v2),
+        )
+        .route(
+            "/v2/sessions/current/analysis/frequency-domain/eigen/diagnostics/solver.v1",
+            get(handlers::analysis::get_frequency_domain_eigen_solver_diagnostics_v1),
         )
         .route(
             "/v2/sessions/current/analysis/frequency-domain/eigen/modes/:sample_index/:mode_index",
