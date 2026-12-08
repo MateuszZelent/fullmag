@@ -5,6 +5,7 @@ import { Badge } from "@/shared/ui/Badge";
 import {
   deriveModalPublicationUiState,
   formatRecoveredRunTooltip,
+  isModalCatalogRun,
   type ModalPublicationUiState,
   type ModalWindowCompletenessInfo,
 } from "./FrequencyDomainPublishedState";
@@ -32,12 +33,13 @@ export function ModalPublicationStatusBanner({
   hasAnalyticOverlayFallback = false,
   showWhenIdle = false,
 }: ModalPublicationStatusBannerProps) {
+  const modalCatalogRun = isModalCatalogRun(catalogRun) ? catalogRun : null;
   const uiState: ModalPublicationUiState = deriveModalPublicationUiState(
-    catalogRun,
+    modalCatalogRun,
     modeCount,
   );
   const hasDiagnosticsWarning = Boolean(windowCompleteness?.warningLabel);
-  const hasCatalogContext = Boolean(catalogRun || windowCompleteness);
+  const hasCatalogContext = Boolean(modalCatalogRun || windowCompleteness);
 
   if (
     !showWhenIdle &&

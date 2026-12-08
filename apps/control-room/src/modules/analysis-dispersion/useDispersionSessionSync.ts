@@ -49,6 +49,9 @@ export function useDispersionSessionSync(): void {
   const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
     findCatalogRunForSource(s.runs, activeSource),
   );
+  const activeCatalogRunLifecycle = activeCatalogRun?.lifecycle ?? "";
+  const activeCatalogRunRecoveryStatus = activeCatalogRun?.recovery_status ?? "";
+  const activeCatalogRunRecoveredGenId = activeCatalogRun?.recovered_generation_id ?? "";
   const activeSessionScopeKey = useSyncExternalStore(
     useCallback(
       (cb) =>
@@ -72,7 +75,8 @@ export function useDispersionSessionSync(): void {
 
     const apiBaseUrl =
       typeof kernelApi.getBaseUrl === "function" ? kernelApi.getBaseUrl() : "";
-    const sourceKey = `${apiBaseUrl}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}::${activeSourceRunId ?? ""}::r${catalogRevision}`;
+    const recoveryStateKey = `${activeCatalogRunLifecycle}:${activeCatalogRunRecoveryStatus}:${activeCatalogRunRecoveredGenId}`;
+    const sourceKey = `${apiBaseUrl}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}::${activeSourceRunId ?? ""}::${recoveryStateKey}`;
     const currentSpectrum = dispersionModuleStore.get().nativeFourierSpectrum;
     if (
       (activeSyncedSpectrumKey === sourceKey && currentSpectrum !== null) ||
@@ -207,23 +211,30 @@ export function useDispersionSessionSync(): void {
       }
     };
   }, [
+    activeCatalogRunLifecycle,
+    activeCatalogRunRecoveredGenId,
+    activeCatalogRunRecoveryStatus,
     activeSessionScopeKey,
     activeSourceFolderPath,
     activeSourceId,
     activeSourceKind,
     activeSourceProjectId,
     activeSourceRunId,
-    catalogRevision,
     kernelApi,
   ]);
 
   useEffect(() => {
+    const isNonModalExternalSource = Boolean(
+      activeSource &&
+        activeSourceKind !== "saved-run" &&
+        activeSourceKind !== "active-study",
+    );
     const isActiveSessionStudy = Boolean(
       !activeSource ||
         activeSourceKind === "active-study" ||
         activeCatalogRun?.is_active_session_run,
     );
-    if (!kernelApi || (!activeSource && !activeCatalogRun)) {
+    if (!kernelApi || isNonModalExternalSource || (!activeSource && !activeCatalogRun)) {
       dispersionModuleStore.patchState({
         windowDiagnostics: INITIAL_DISPERSION_WINDOW_DIAGNOSTICS_STATE,
       });
@@ -232,9 +243,16 @@ export function useDispersionSessionSync(): void {
 
     const apiBaseUrl =
       typeof kernelApi.getBaseUrl === "function" ? kernelApi.getBaseUrl() : "";
-    const diagSourceKey = `${apiBaseUrl}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}::${activeSourceRunId ?? ""}::r${catalogRevision}`;
-    if (dispersionModuleStore.get().windowDiagnostics.sourceKey === diagSourceKey) {
+    const diagBaseKey = `${apiBaseUrl}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}::${activeSourceRunId ?? ""}`;
+    const diagSourceKey = `${diagBaseKey}::r${catalogRevision}`;
+    const prevDiag = dispersionModuleStore.get().windowDiagnostics;
+    if (prevDiag.sourceKey === diagSourceKey) {
       return;
+    }
+    if (!prevDiag.sourceKey || !prevDiag.sourceKey.startsWith(`${diagBaseKey}::r`)) {
+      dispersionModuleStore.patchState({
+        windowDiagnostics: INITIAL_DISPERSION_WINDOW_DIAGNOSTICS_STATE,
+      });
     }
 
     const controller = new AbortController();

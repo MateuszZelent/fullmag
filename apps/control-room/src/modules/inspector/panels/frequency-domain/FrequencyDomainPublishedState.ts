@@ -21,6 +21,7 @@ export interface ModalWindowCompletenessInfo {
   readonly requestedModeCount: number | null;
   readonly truncatedByRequestedCount: boolean;
   readonly spectrumCompleteness: string | null;
+  readonly spectrumSampleCount: number | null;
   readonly warningLabel: string | null;
 }
 
@@ -328,6 +329,9 @@ export function deriveModalWindowCompleteness(input: {
   const spectrumCompleteness =
     stringValue(solver?.spectrum_completeness) ??
     stringValue(spectrum?.spectrum_completeness);
+  const spectrumSampleCount = Array.isArray(spectrum?.samples)
+    ? spectrum.samples.length
+    : null;
 
   const isIncomplete =
     solverWindowComplete === false ||
@@ -369,8 +373,31 @@ export function deriveModalWindowCompleteness(input: {
     requestedModeCount,
     truncatedByRequestedCount,
     spectrumCompleteness,
+    spectrumSampleCount,
     warningLabel,
   };
+}
+
+/**
+ * Returns true when a catalog run represents a modal/eigen/fourier solve rather than
+ * an unrelated non-modal task (e.g., hysteresis or scalar time tables).
+ */
+export function isModalCatalogRun(run: AnalysisRunCatalogItem | null): boolean {
+  if (!run) return false;
+  if (run.capabilities.has_eigenmodes || run.capabilities.has_fourier_spectrum) {
+    return true;
+  }
+  if (run.recovery_status === "recovered") {
+    return true;
+  }
+  if ((run.mode_count ?? 0) > 0 || (run.saved_mode_count ?? 0) > 0) {
+    return true;
+  }
+  return (
+    !run.capabilities.has_hysteresis &&
+    !run.capabilities.has_tables &&
+    !run.capabilities.has_response
+  );
 }
 
 export function extractArtifactJsonRecord(
@@ -378,8 +405,14 @@ export function extractArtifactJsonRecord(
 ): Record<string, unknown> | null {
   const root = objectRecord(resource);
   if (!root) return null;
-  const payload = objectRecord(root.payload);
-  return payload ?? root;
+  const status = normalizedOptionalStatus(root.status);
+  if (status === "missing" || status === "not_found" || status === "unavailable") {
+    return null;
+  }
+  if ("payload" in root) {
+    return objectRecord(root.payload);
+  }
+  return root;
 }
 
 export interface ModalWindowDiagnosticsApiLike {
@@ -413,7 +446,7 @@ export async function fetchModalWindowCompletenessForSource(input: {
 }): Promise<{
   solverDiagnosticsPayload: Record<string, unknown> | null;
   spectrumPayload: Record<string, unknown> | null;
-  completeness: ModalWindowCompletenessInfo;
+  completeness: ModalWindowCompletenessInfo | null;
 }> {
   const { api, runId, isActiveSessionStudy, query, fallbackModeCount, signal } = input;
   const hasBaseUrlApi = Boolean(api && typeof api.getBaseUrl === "function");
@@ -458,6 +491,14 @@ export async function fetchModalWindowCompletenessForSource(input: {
     if (!spectrumPayload && currentSpectrumRes.status === "fulfilled" && currentSpectrumRes.value) {
       spectrumPayload = extractArtifactJsonRecord(currentSpectrumRes.value);
     }
+  }
+
+  if (!solverDiagnosticsPayload && !spectrumPayload) {
+    return {
+      solverDiagnosticsPayload: null,
+      spectrumPayload: null,
+      completeness: null,
+    };
   }
 
   return {

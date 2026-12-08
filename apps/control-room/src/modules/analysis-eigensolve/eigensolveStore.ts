@@ -9,6 +9,7 @@ import {
 } from "@/shared/domain/analysis/magnonicsPhysics";
 import type { ControlRoomApiTargetLike } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import {
+  buildModeVectorCacheKey,
   DEFAULT_BULK_MODE_MAX_BYTES,
   DEFAULT_BULK_MODE_MAX_MODES,
   type BulkModeLoadProgress,
@@ -316,6 +317,43 @@ export function resolveEigensolveSelectionForOwner(
     selectedModeId: state.selectedModeId,
     comparePairIds: state.comparePairIds,
   };
+}
+
+/**
+ * Resolves the canonical Eigensolve cache/selection key including optional dataset & stage focus,
+ * guarding `api.getBaseUrl` safely when test/smoke mocks omit it.
+ */
+export function resolveEigensolveSourceKeys(input: {
+  readonly activeSourceId: string | null;
+  readonly api?: Pick<ControlRoomApiTargetLike, "getBaseUrl"> | null;
+  readonly activeSessionId: string | null;
+  readonly activeSessionScopeKey: string | null;
+  readonly focusDatasetId?: string | null;
+  readonly focusStageId?: string | null;
+  readonly catalogRevision?: number;
+}): {
+  readonly apiBaseUrl: string | null;
+  readonly baseSourceKey: string | null;
+  readonly pinnedSourceId: string | null;
+  readonly diagSourceKey: string;
+} {
+  const apiBaseUrl =
+    input.api && typeof input.api.getBaseUrl === "function"
+      ? input.api.getBaseUrl()
+      : null;
+  const baseSourceKey = input.activeSourceId
+    ? buildModeVectorCacheKey(input.activeSourceId, {
+        apiBaseUrl,
+        sessionId: input.activeSessionId,
+        sessionScopeKey: input.activeSessionScopeKey,
+      })
+    : null;
+  const pinnedSourceId =
+    baseSourceKey && (input.focusDatasetId || input.focusStageId)
+      ? `${baseSourceKey}::ds=${input.focusDatasetId ?? ""}::st=${input.focusStageId ?? ""}`
+      : baseSourceKey;
+  const diagSourceKey = `${baseSourceKey ?? "__current_session__"}::r${input.catalogRevision ?? 0}`;
+  return { apiBaseUrl, baseSourceKey, pinnedSourceId, diagSourceKey };
 }
 
 export function useEigensolveApiScope(api?: ControlRoomApiTargetLike | null): {

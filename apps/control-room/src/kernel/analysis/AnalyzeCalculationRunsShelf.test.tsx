@@ -364,4 +364,45 @@ describe("AnalyzeCalculationRunsShelf", () => {
       catalogItemToAnalysisSource({ ...failedRun, is_active_session_run: true }, "Run #1"),
     ).toMatchObject({ kind: "active-study", status: "failed" });
   });
+
+  it("forwards contextStore and moduleId when clicking the Refresh button", async () => {
+    const contextStore = new AnalysisContextStore();
+    const catalogStore = new AnalysisRunCatalogStore();
+    catalogStore.setRunsForTesting(MOCK_RUNS, "run-live-newer");
+    const refreshSpy = vi
+      .spyOn(catalogStore, "refresh")
+      .mockResolvedValue(MOCK_RUNS);
+
+    const mockApi = {
+      getBaseUrl: () => "http://127.0.0.1:8765",
+    };
+
+    const host = mount(
+      <KernelContext.Provider
+        value={{ analysisContext: contextStore, api: mockApi } as never}
+      >
+        <AnalyzeCalculationRunsShelf
+          catalogStore={catalogStore}
+          moduleId="analysis.eigensolve"
+          title="Eigensolve Runs"
+        />
+      </KernelContext.Provider>,
+    );
+
+    const refreshBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Refresh calculation runs"]',
+    );
+    expect(refreshBtn).toBeTruthy();
+
+    await act(async () => {
+      refreshBtn!.click();
+      await Promise.resolve();
+    });
+
+    expect(refreshSpy).toHaveBeenCalledWith(mockApi, {
+      force: true,
+      contextStore,
+      moduleId: "analysis.eigensolve",
+    });
+  });
 });

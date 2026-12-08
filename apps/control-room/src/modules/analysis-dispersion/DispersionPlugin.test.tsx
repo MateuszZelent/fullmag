@@ -1023,6 +1023,7 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
                 window_complete: false,
                 spectrum_completeness: "incomplete_window",
                 mode_count: 160,
+                samples: [{ sample_index: 0, k_point: [0, 0, 0] }],
               },
             }),
             { status: 200, headers: { "content-type": "application/json" } },
@@ -1065,7 +1066,8 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
       },
       mode_count: 160,
       saved_mode_count: 160,
-      k_point_count: 1,
+      // Real CoFeB backend sets k_point_count = k_vectors_rad_per_m.length (161), not samples.length (1).
+      k_point_count: 161,
       tasks: [],
     };
 
@@ -1132,6 +1134,60 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
       expect(host.textContent).toContain(
         "Spatial FT of k=0 Eigenmodes — 161 k-projection points",
       );
+
+      // Routine catalog refresh keeps nativeFourierSpectrum, selection, and zoom intact.
+      await act(async () => {
+        dispersionModuleStore.patchState({
+          fourierKMinRadPerUm: -12,
+          fourierKMaxRadPerUm: 12,
+          selectedFourierMode: {
+            modeIndex: 0,
+            frequencyGHz: 11.2,
+            kCoordRadPerUm: 0,
+            peakIntensity: 1,
+          },
+        });
+        analysisRunCatalogStore.setRunsForTesting([{ ...recoveredRun }], "cofeb-disp-160");
+      });
+      await flush();
+      expect(dispersionModuleStore.get().nativeFourierSpectrum).not.toBeNull();
+      expect(dispersionModuleStore.get().fourierKMinRadPerUm).toBe(-12);
+      expect(dispersionModuleStore.get().fourierKMaxRadPerUm).toBe(12);
+      expect(dispersionModuleStore.get().selectedFourierMode?.modeIndex).toBe(0);
+
+      // Non-modal folder-batch / missing source does not show false "0 modes found in window".
+      await act(async () => {
+        dispersionModuleStore.reset();
+        analysisRunCatalogStore.setRunsForTesting([], null);
+        store.setActiveSource({
+          kind: "folder-batch",
+          id: "folder-batch:/tmp/hyst",
+          rootPath: "/tmp/hyst",
+          label: "Hyst Batch",
+          memberPaths: [],
+          discoveryRevision: 1,
+        });
+      });
+      await flush();
+      expect(host.textContent).not.toContain("0 modes found in window");
+
+      // Re-restore recovered run before failed transition check.
+      await act(async () => {
+        analysisRunCatalogStore.setRunsForTesting([recoveredRun], "cofeb-disp-160");
+        store.setActiveSource({
+          kind: "saved-run",
+          id: "saved-run:cofeb-disp-160",
+          runId: "cofeb-disp-160",
+          label: "Dispersion #1",
+          discretization: "fem",
+          status: "completed",
+          capabilities: {
+            hasFourierSpectrum: true,
+            hasEigenmodes: true,
+          },
+        });
+      });
+      await flush();
 
       // Publication failed run explicitly banners failure AND tags analytic curves explicitly.
       await act(async () => {

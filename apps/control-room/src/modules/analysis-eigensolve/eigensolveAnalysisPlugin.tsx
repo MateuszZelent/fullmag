@@ -14,7 +14,7 @@ import {
   type AnalyzeModuleWorkspaceProps,
 } from "@/kernel/analysis";
 import { ModalPublicationStatusBanner } from "@/modules/inspector/public";
-import { buildModeVectorCacheKey, eigensolveBulkModeLoader } from "./bulkModeLoader";
+import { eigensolveBulkModeLoader } from "./bulkModeLoader";
 import { EigensolveLeftPanel } from "./components/EigensolveLeftPanel";
 import { EIGENSOLVE_RIGHT_TOOL_PANELS } from "./components/EigensolveRightToolPanels";
 import { ModeThumbnailStrip } from "./components/ModeThumbnailStrip";
@@ -24,6 +24,7 @@ import { resolveEigensolveBundle } from "./eigensolveModel";
 import {
   eigensolveModuleStore,
   resolveEigensolveSelectionForOwner,
+  resolveEigensolveSourceKeys,
   useEigensolveApiScope,
   useEigensolveSelector,
 } from "./eigensolveStore";
@@ -35,6 +36,8 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
   const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
+  const focusDatasetId = useAnalysisContextSelector((s) => s.focus?.datasetId ?? null);
+  const focusStageId = useAnalysisContextSelector((s) => s.focus?.stageId ?? null);
   const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
   const [rev, setRev] = useState(0);
 
@@ -47,23 +50,21 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     };
   }, [derivedRegistry]);
 
-  const apiBaseUrl =
-    kernelApi && typeof kernelApi.getBaseUrl === "function"
-      ? kernelApi.getBaseUrl()
-      : null;
-  const scopedSourceKey = activeSource
-    ? buildModeVectorCacheKey(activeSource.id, {
-        apiBaseUrl,
-        sessionId: activeSessionId,
-        sessionScopeKey: activeSessionScopeKey,
-      })
-    : null;
+  const catalogRevision = useAnalysisRunCatalogSelector((s) => s.revision);
+  const { pinnedSourceId: scopedSourceKey, diagSourceKey: expectedDiagSourceKey } =
+    resolveEigensolveSourceKeys({
+      activeSourceId: activeSource?.id ?? null,
+      api: kernelApi,
+      activeSessionId,
+      activeSessionScopeKey,
+      focusDatasetId,
+      focusStageId,
+      catalogRevision,
+    });
   const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
     findCatalogRunForSource(s.runs, activeSource),
   );
-  const catalogRevision = useAnalysisRunCatalogSelector((s) => s.revision);
   const windowDiagnostics = useEigensolveSelector((s) => s.windowDiagnostics);
-  const expectedDiagSourceKey = `${scopedSourceKey ?? "__current_session__"}::r${catalogRevision}`;
   const scopedWindowCompleteness =
     windowDiagnostics.sourceKey === expectedDiagSourceKey
       ? windowDiagnostics.completeness

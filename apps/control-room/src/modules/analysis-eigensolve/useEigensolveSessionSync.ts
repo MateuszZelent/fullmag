@@ -12,7 +12,6 @@ import {
 import { KernelContext } from "@/kernel/KernelContext";
 import { fetchModalWindowCompletenessForSource } from "@/modules/inspector/public";
 import { extractScenePhysicsMaterialPatch } from "@/shared/domain/analysis/sceneMaterialSync";
-import { buildModeVectorCacheKey } from "./bulkModeLoader";
 import {
   loadNativeEigenModesForSource,
   selectEigenModeIntoContext,
@@ -21,6 +20,7 @@ import {
   eigensolveModuleStore,
   INITIAL_NATIVE_EIGEN_MODES_STATE,
   INITIAL_WINDOW_DIAGNOSTICS_STATE,
+  resolveEigensolveSourceKeys,
   useEigensolveApiScope,
 } from "./eigensolveStore";
 
@@ -55,18 +55,16 @@ export function useEigensolveSessionSync(
   );
   const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
 
-  const apiBaseUrl =
-    kernelApi && typeof kernelApi.getBaseUrl === "function"
-      ? kernelApi.getBaseUrl()
-      : null;
-
-  const scopedSourceKey = activeSource
-    ? buildModeVectorCacheKey(activeSource.id, {
-        apiBaseUrl,
-        sessionId: activeSessionId,
-        sessionScopeKey: activeSessionScopeKey,
-      })
-    : null;
+  const { apiBaseUrl, pinnedSourceId, diagSourceKey } =
+    resolveEigensolveSourceKeys({
+      activeSourceId,
+      api: kernelApi,
+      activeSessionId,
+      activeSessionScopeKey,
+      focusDatasetId,
+      focusStageId,
+      catalogRevision,
+    });
 
   // Sync scene physics parameters (Ms, H0, alpha, D_int, Aex, d_nm) into the
   // right-hand Mode & Stiffness panel instead of keeping Permalloy defaults.
@@ -119,17 +117,9 @@ export function useEigensolveSessionSync(
       return;
     }
 
-    const baseSourceId =
-      scopedSourceKey ??
-      buildModeVectorCacheKey(activeSource.id, {
-        apiBaseUrl,
-        sessionId: activeSessionId,
-        sessionScopeKey: activeSessionScopeKey,
-      });
-    const pinnedSourceId =
-      focusDatasetId || focusStageId
-        ? `${baseSourceId}::ds=${focusDatasetId ?? ""}::st=${focusStageId ?? ""}`
-        : baseSourceId;
+    if (!pinnedSourceId) {
+      return;
+    }
 
     const current = eigensolveModuleStore.get().nativeModes;
     if (
@@ -221,28 +211,31 @@ export function useEigensolveSessionSync(
     activeSessionScopeKey,
     activeSource,
     analysisContext,
-    apiBaseUrl,
     focusDatasetId,
     focusStageId,
     kernelApi,
-    scopedSourceKey,
+    pinnedSourceId,
   ]);
 
   useEffect(() => {
+    const isNonModalExternalSource = Boolean(
+      activeSource &&
+        activeSource.kind !== "saved-run" &&
+        activeSource.kind !== "active-study",
+    );
     const runId = extractRunIdFromAnalysisSource(activeSource);
     const isActiveSessionStudy = Boolean(
       !activeSource ||
         activeSource.kind === "active-study" ||
         activeCatalogRun?.is_active_session_run,
     );
-    if (!kernelApi || (!activeSource && !activeCatalogRun)) {
+    if (!kernelApi || isNonModalExternalSource || (!activeSource && !activeCatalogRun)) {
       eigensolveModuleStore.patchState({
         windowDiagnostics: INITIAL_WINDOW_DIAGNOSTICS_STATE,
       });
       return;
     }
 
-    const diagSourceKey = `${scopedSourceKey ?? "__current_session__"}::r${catalogRevision}`;
     if (eigensolveModuleStore.get().windowDiagnostics.sourceKey === diagSourceKey) {
       return;
     }
@@ -280,5 +273,5 @@ export function useEigensolveSessionSync(
       alive = false;
       controller.abort();
     };
-  }, [activeCatalogRun, activeSource, catalogRevision, kernelApi, scopedSourceKey]);
+  }, [activeCatalogRun, activeSource, diagSourceKey, kernelApi]);
 }

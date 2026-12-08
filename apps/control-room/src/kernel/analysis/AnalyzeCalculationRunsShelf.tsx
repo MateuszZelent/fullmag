@@ -193,8 +193,10 @@ export function AnalyzeCalculationRunsShelf({
 
   const handleRefresh = useCallback(() => {
     if (!api) return;
-    void catalogStore.refresh(api, { force: true });
-  }, [api, catalogStore]);
+    void catalogStore
+      .refresh(api, { force: true, contextStore, moduleId })
+      .catch(() => undefined);
+  }, [api, catalogStore, contextStore, moduleId]);
 
   const handleSelectRun = useCallback(
     (run: AnalysisRunCatalogItem) => {

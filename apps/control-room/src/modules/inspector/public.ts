@@ -35,8 +35,10 @@ export { FormField } from "./primitives/FormField";
 export {
   deriveModalPublicationUiState,
   deriveModalWindowCompleteness,
+  extractArtifactJsonRecord,
   fetchModalWindowCompletenessForSource,
   formatRecoveredRunTooltip,
+  isModalCatalogRun,
   type ModalPublicationUiState,
   type ModalWindowCompletenessInfo,
   type ModalWindowDiagnosticsApiLike,

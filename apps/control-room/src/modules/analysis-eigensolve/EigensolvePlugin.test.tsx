@@ -1777,4 +1777,178 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
       dom.restore();
     }
   });
+
+  it("supports stage/dataset-focused eigensolve views and mocked kernelApi without getBaseUrl in LeftPanel and CenterWorkspace", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const originalCreateElement = dom.document.createElement.bind(dom.document);
+    dom.document.createElement = ((tagName: string) => {
+      const el = originalCreateElement(tagName);
+      if (tagName.toLowerCase() === "canvas") {
+        (el as unknown as { getContext?: () => null }).getContext = () => null;
+      }
+      return el;
+    }) as typeof dom.document.createElement;
+
+    const api = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "https://eigen-focus.example/api",
+      expectedApiInstance: null,
+      sessionId: "S-focus",
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/datasets")) {
+          return new Response(
+            JSON.stringify({
+              schema_version: "analysis_result_dataset_catalog.v1",
+              run_id: "focus-run",
+              items: [
+                {
+                  dataset_id: "modal-eigen-focused",
+                  stage_id: "stage-eigen-focused",
+                  dataset_revision: "rev-1",
+                  product_kind: "modal_eigen",
+                  title: "Focused Eigenmodes",
+                  run_id: "focus-run",
+                  item_count: 2,
+                  sample_count: 1,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/items")) {
+          return new Response(
+            JSON.stringify({
+              dataset_id: "modal-eigen-focused",
+              items: [
+                {
+                  item_id: "sample-0000/mode-0000",
+                  item_kind: "eigen_mode",
+                  sample_id: "sample-0000",
+                  mode_index: 0,
+                  frequency_hz: 11.1e9,
+                },
+                {
+                  item_id: "sample-0000/mode-0001",
+                  item_kind: "eigen_mode",
+                  sample_id: "sample-0000",
+                  mode_index: 1,
+                  frequency_hz: 13.7e9,
+                },
+              ],
+              next_cursor: null,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      },
+    });
+
+    const store = createAnalysisContextStore();
+    const derived = createDerivedDatasetRegistry();
+    store.setActiveSource({
+      kind: "saved-run",
+      id: "saved-run:focus-run",
+      runId: "focus-run",
+      label: "Focused Eigen",
+      discretization: "fem",
+      status: "completed",
+    });
+    store.patchFocus({
+      datasetId: "modal-eigen-focused",
+      stageId: "stage-eigen-focused",
+    });
+
+    const host = dom.document.createElement("div");
+    dom.document.body.appendChild(host);
+    const root = createRoot(host);
+    const LeftPanel = eigensolveAnalysisPlugin.LeftPanel;
+    const CenterWorkspace = eigensolveAnalysisPlugin.CenterWorkspace;
+
+    const flush = async () => {
+      for (let i = 0; i < 6; i += 1) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 10));
+        });
+      }
+    };
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider
+            value={
+              {
+                api,
+                analysisContext: store,
+                derivedDatasets: derived,
+                commands: {
+                  execute: vi.fn(),
+                  subscribe: () => () => undefined,
+                  getSessionScopeKey: () => null,
+                },
+                session: { activeSessionId: "S-focus" },
+                project: null,
+              } as unknown as KernelApi
+            }
+          >
+            <LeftPanel store={store} datasetRegistry={derived} isActive={true} />
+            <CenterWorkspace store={store} datasetRegistry={derived} isActive={true} />
+          </KernelContext.Provider>,
+        );
+      });
+      await flush();
+
+      expect(host.textContent).toContain("2 modes");
+      expect(host.textContent).toContain("11.10");
+      expect(host.textContent).toContain("13.70");
+      expect(host.textContent).not.toContain("0 modes found in window");
+
+      // Re-render with a mocked kernelApi omitting getBaseUrl() -> must not throw TypeError.
+      const bareApi = {
+        getActiveSessionId: () => "S-focus",
+        getSessionScopeKey: () => null,
+      } as unknown as KernelApi["api"];
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider
+            value={
+              {
+                api: bareApi,
+                analysisContext: store,
+                derivedDatasets: derived,
+                commands: {
+                  execute: vi.fn(),
+                  subscribe: () => () => undefined,
+                  getSessionScopeKey: () => null,
+                },
+                session: { activeSessionId: "S-focus" },
+                project: null,
+              } as unknown as KernelApi
+            }
+          >
+            <LeftPanel store={store} datasetRegistry={derived} isActive={true} />
+            <CenterWorkspace store={store} datasetRegistry={derived} isActive={true} />
+          </KernelContext.Provider>,
+        );
+      });
+      await flush();
+      expect(host.textContent).toContain("Visual Mode Thumbnail Strip");
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      analysisRunCatalogStore.reset();
+      eigensolveModuleStore.reset();
+      dom.restore();
+    }
+  });
 });

@@ -5,7 +5,10 @@ import type { FrequencyDomainJsonArtifactResource } from "@/kernel/api/apiTypes"
 import {
   deriveModalPublicationUiState,
   deriveModalWindowCompleteness,
+  extractArtifactJsonRecord,
+  fetchModalWindowCompletenessForSource,
   frequencyDomainPublishedState,
+  isModalCatalogRun,
 } from "./FrequencyDomainPublishedState";
 import type { AnalysisRunCatalogItem } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
@@ -293,6 +296,7 @@ describe("frequencyDomainPublishedState", () => {
           window_complete: false,
           spectrum_completeness: "incomplete_window",
           mode_count: 160,
+          samples: [{ sample_index: 0, k_point: [0, 0, 0] }],
         },
       }),
     ).toEqual({
@@ -302,6 +306,7 @@ describe("frequencyDomainPublishedState", () => {
       requestedModeCount: 160,
       truncatedByRequestedCount: true,
       spectrumCompleteness: "incomplete_window",
+      spectrumSampleCount: 1,
       warningLabel: "Incomplete window: 160 / 230 certified modes",
     });
 
@@ -326,5 +331,49 @@ describe("frequencyDomainPublishedState", () => {
         },
       }).warningLabel,
     ).toBeNull();
+  });
+
+  it("rejects missing json wrappers and returns null completeness on 404/missing sources without falsely marking non-modal runs", async () => {
+    expect(
+      extractArtifactJsonRecord({ status: "missing", payload: null }),
+    ).toBeNull();
+    expect(
+      extractArtifactJsonRecord({ status: "ready", payload: null }),
+    ).toBeNull();
+
+    const missingResult = await fetchModalWindowCompletenessForSource({
+      api: {
+        analysis: {
+          eigen: {
+            eigenSolverDiagnosticsV1: async () => artifact({ status: "missing", payload: null }),
+            eigenSpectrumV2: async () => artifact({ status: "missing", payload: null }),
+          },
+        },
+      },
+      runId: "current",
+      isActiveSessionStudy: true,
+    });
+    expect(missingResult.solverDiagnosticsPayload).toBeNull();
+    expect(missingResult.spectrumPayload).toBeNull();
+    expect(missingResult.completeness).toBeNull();
+
+    expect(
+      isModalCatalogRun({
+        run_id: "hyst-only",
+        label: "Hysteresis Run",
+        lifecycle: "succeeded",
+        is_active_session_run: false,
+        can_delete: true,
+        capabilities: {
+          has_fourier_spectrum: false,
+          has_eigenmodes: false,
+          has_response: false,
+          has_hysteresis: true,
+          has_tables: true,
+        },
+        mode_count: 0,
+        tasks: [],
+      }),
+    ).toBe(false);
   });
 });
