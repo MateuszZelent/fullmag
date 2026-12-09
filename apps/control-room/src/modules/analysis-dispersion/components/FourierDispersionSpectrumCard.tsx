@@ -648,6 +648,35 @@ export function FourierDispersionSpectrumCard({
   const [queried, setQueried] = useState<{ result: QueryResult; source: typeof activeSource;
     spectrum: typeof payload; component: string } | null>(null);
   useEffect(() => setQueryNotice(""), [payload, activeSource, effectiveComponent]);
+  const pickRevision = useRef(0);
+  const selectRankedMode = (mode: SelectedFourierMode) => {
+    const revision = ++pickRevision.current;
+    const commit = (selection: SelectedFourierMode) => {
+      dispersionModuleStore.setSelectedFourierMode(selection);
+      syncFourierModeFieldSelection(selection, analysisContext, { expectedGenerationId: payload.generationId });
+    };
+    if (mode.fieldAvailable !== undefined || !queryAtK || !mode.kVectorRadPerM) {
+      commit(mode);
+      return;
+    }
+    const frequencyHz = mode.frequencyGHz * 1e9;
+    // Allow roundoff from Hz -> GHz -> Hz when selecting a legacy spectrum row.
+    const delta = Math.max(1e-6, frequencyHz * Number.EPSILON * 4);
+    setQueryNotice("");
+    void queryAtK(mode.kVectorRadPerM, frequencyHz - delta, frequencyHz + delta)
+      .then((result) => {
+        if (!result || revision !== pickRevision.current) return;
+        const candidate = result.candidates.find((item) => item.mode_index === mode.modeIndex);
+        if (!candidate) {
+          setQueryNotice("The selected mode is absent from the queried spectrum.");
+          return;
+        }
+        commit({ ...mode, fieldAvailable: candidate.field_available, phaseAlignmentRad: candidate.phase_alignment_rad,
+          runId: result.run_id ?? mode.runId, generationId: result.generation_id ?? mode.generationId });
+      }).catch(() => {
+        if (revision === pickRevision.current) setQueryNotice("Could not retrieve the selected mode.");
+      });
+  };
   const findNearestModeAt = useCallback(
     (k: number, f: number): SelectedFourierMode | null =>
       pickNearestFourierMode(grid, k, f, {
@@ -755,6 +784,7 @@ export function FourierDispersionSpectrumCard({
       if (hit && hit.inPlot) {
         const nearest = findNearestModeAt(hit.k, hit.f);
         if (!nearest) return;
+        const revision = ++pickRevision.current;
         const commit = (mode: SelectedFourierMode) => {
           dispersionModuleStore.setSelectedFourierMode(mode);
           syncFourierModeFieldSelection(mode, analysisContext);
@@ -772,7 +802,7 @@ export function FourierDispersionSpectrumCard({
         setQueryNotice("");
         void queryAtK(requested, (hit.f - halfWidth) * 1e9, (hit.f + halfWidth) * 1e9)
           .then((result) => {
-            if (!result) return;
+            if (!result || revision !== pickRevision.current) return;
             const candidate = result.candidates[0];
             if (!candidate) {
               setQueryNotice("No mode in the selected frequency window.");
@@ -793,7 +823,9 @@ export function FourierDispersionSpectrumCard({
               runId: result.run_id ?? payload.runId, generationId: result.generation_id ?? payload.generationId,
             });
           })
-          .catch(() => setQueryNotice("Could not retrieve modes at the selected wavevector."));
+          .catch(() => {
+            if (revision === pickRevision.current) setQueryNotice("Could not retrieve modes at the selected wavevector.");
+          });
 
       }
     },
@@ -1069,12 +1101,7 @@ export function FourierDispersionSpectrumCard({
                     ...(payload.runId ? { runId: payload.runId } : {}),
                     ...(payload.generationId ? { generationId: payload.generationId } : {}),
                   };
-                  dispersionModuleStore.setSelectedFourierMode(next);
-                  syncFourierModeFieldSelection(next, analysisContext, {
-                    ...(payload.generationId
-                      ? { expectedGenerationId: payload.generationId }
-                      : {}),
-                  });
+                  selectRankedMode(next);
                 }}
                 size="sm"
                 variant={selectedMode?.modeIndex === cand.modeIndex ? "primary" : "secondary"}
@@ -1234,7 +1261,7 @@ export function FourierDispersionSpectrumCard({
             </Button>
             <Button
               aria-label="Clear selected mode"
-              onClick={() => dispersionModuleStore.setSelectedFourierMode(null)}
+              onClick={() => { pickRevision.current++; dispersionModuleStore.setSelectedFourierMode(null); }}
               size="sm"
               title="Clear selected mode"
               variant="ghost"
@@ -1280,12 +1307,7 @@ export function FourierDispersionSpectrumCard({
                   ...(payload.runId ? { runId: payload.runId } : {}),
                   ...(payload.generationId ? { generationId: payload.generationId } : {}),
                 };
-                dispersionModuleStore.setSelectedFourierMode(next);
-                syncFourierModeFieldSelection(next, analysisContext, {
-                  ...(payload.generationId
-                    ? { expectedGenerationId: payload.generationId }
-                    : {}),
-                });
+                selectRankedMode(next);
               }}
               size="sm"
               variant={selectedMode.modeIndex === cand.modeIndex ? "primary" : "ghost"}

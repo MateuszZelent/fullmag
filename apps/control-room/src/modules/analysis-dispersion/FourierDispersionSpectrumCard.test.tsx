@@ -162,6 +162,30 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
     expect(host.textContent).toContain("Exact k from mode fields");
   });
 
+  it("checks a legacy single-k spectrum row against the saved generation", async () => {
+    const source = { kind: "saved-run", id: "saved-run:strip", runId: "strip", label: "Strip", discretization: "fem" } as const;
+    const contextStore = new AnalysisContextStore({ activeSource: source });
+    const mode = { modeIndex: 35, modeId: "mode-0035", frequencyGHz: 1.2, intensityTotal: [1], intensityByComponent: {} };
+    const payload = { ...MOCK_PAYLOAD, runId: "strip", generationId: "gen-a",
+      kVectorsRadPerM: [[0, 0, 0]] as const, modes: [mode] };
+    const api = {
+      getSessionScopeKey: () => null,
+      analysis: { eigen: { fourierQuery: async () => ({
+        status: "ready", run_id: "strip", generation_id: "gen-a",
+        candidates: [{ mode_index: 35, field_available: true, phase_alignment_rad: 1.1 }],
+      }) } },
+    };
+    const host = mount(
+      <KernelContext.Provider value={{ analysisContext: contextStore, api } as never}>
+        <FourierDispersionSpectrumCard material={DEFAULT_DISPERSION_MATERIAL} payload={payload} physicsRegime="de" />
+      </KernelContext.Provider>,
+    );
+    const row = host.querySelector<HTMLButtonElement>('[data-testid="fourier-single-point-list"] button')!;
+    await act(async () => { row.click(); });
+    expect(contextStore.get().activeResultFieldRef).toMatchObject({ modeIndex: 35, phaseAlignmentRad: 1.1 });
+    expect(host.textContent).toContain("3D Field Ready");
+  });
+
   it("jumps from a selected dispersion mode directly to 2D/3D spatial visualization", () => {
     const contextStore = new AnalysisContextStore({
       activeSource: {
