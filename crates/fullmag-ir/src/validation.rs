@@ -1178,7 +1178,7 @@ pub(crate) fn validate_physics_object_problem(problem: &ProblemIRV04) -> Result<
     {
         if matches!(
             problem.backend_policy.requested_backend,
-            BackendTarget::Fdm | BackendTarget::Hybrid
+            crate::BackendTarget::Fdm | crate::BackendTarget::Hybrid
         ) {
             errors.push("mesh_semantics.requested_policy.automatic requires FEM execution".to_string());
         }
