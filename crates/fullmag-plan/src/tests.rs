@@ -21791,14 +21791,36 @@ fn cuda_centered_embedding_is_exact_and_rejects_resampling_or_displacement() {
 }
 
 #[test]
-fn cuda_centered_embedding_restricts_execution_without_changing_identity_support() {
-    let plan = centered_cuda_embedding_fixture();
-    let mut single = plan.clone(); single.precision = fullmag_ir::ExecutionPrecision::Single;
-    let mut rk4 = plan.clone(); rk4.integrator = fullmag_ir::IntegratorChoice::Rk4;
-    let mut variable = plan.clone(); variable.fixed_timestep = None;
-    for unsupported in [single, rk4, variable] {
-        assert!(fdm_multilayer_cuda_aligned_embedding_error(&unsupported).is_some());
+fn cuda_centered_embedding_admits_fixed_step_rk_and_rejects_unsupported_controls() {
+    use fullmag_ir::{ExecutionPrecision, IntegratorChoice};
+
+    let mut plan = centered_cuda_embedding_fixture();
+    for precision in [ExecutionPrecision::Single, ExecutionPrecision::Double] {
+        plan.precision = precision;
+        for integrator in [
+            IntegratorChoice::Heun,
+            IntegratorChoice::Rk4,
+            IntegratorChoice::Rk23,
+        ] {
+            plan.integrator = integrator;
+            assert_eq!(
+                fdm_multilayer_cuda_aligned_embedding_error(&plan),
+                None,
+                "fixed-step {precision:?} {integrator:?}"
+            );
+        }
     }
+
+    for integrator in [IntegratorChoice::Rk45, IntegratorChoice::Abm3] {
+        plan.integrator = integrator;
+        assert!(
+            fdm_multilayer_cuda_aligned_embedding_error(&plan).is_some(),
+            "unexpected admission of {integrator:?}"
+        );
+    }
+    plan.integrator = IntegratorChoice::Heun;
+    plan.fixed_timestep = None;
+    assert!(fdm_multilayer_cuda_aligned_embedding_error(&plan).is_some());
 }
 mod material_audit_fdm;
 mod material_audit_fem;
