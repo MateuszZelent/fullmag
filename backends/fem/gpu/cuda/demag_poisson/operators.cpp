@@ -19,8 +19,6 @@
 #include "fem_common.hpp"
 #include "fem_memory_trace.hpp"
 #include "gpu/cuda/demag_poisson/mixed_operator_assembly.hpp"
-#include <algorithm>
-#include <map>
 
 #include <algorithm>
 #include <cmath>
@@ -33,6 +31,10 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace fullmag::fem {
 
@@ -301,6 +303,184 @@ bool copy_sparse_matrix_to_device_csr(
     return true;
 }
 
+template <typename ClassLookup>
+bool reduce_sparse_matrix_by_class_map_to_device_csr(
+    const mfem::SparseMatrix &matrix,
+    uint64_t full_rows,
+    uint64_t reduced_rows,
+    ClassLookup &&class_of,
+    DeviceCsrScalar &op,
+    const char *label,
+    const char *kind_label,
+    const char *shape_suffix,
+    std::string &error)
+{
+    if (matrix.Height() != static_cast<int>(full_rows) ||
+        matrix.Width() != static_cast<int>(full_rows)) {
+        error = std::string(label) + shape_suffix;
+        return false;
+    }
+    if (reduced_rows == 0 || reduced_rows > std::numeric_limits<uint32_t>::max()) {
+        error = std::string(label) + " " + kind_label + " reduced row count is invalid";
+        return false;
+    }
+
+    const size_t red_count = static_cast<size_t>(reduced_rows);
+    std::vector<uint32_t> row_map(static_cast<size_t>(full_rows));
+    for (uint64_t row = 0; row < full_rows; ++row) {
+        const uint32_t r = class_of(static_cast<uint32_t>(row));
+        if (r >= reduced_rows) {
+            error = std::string(label) + " " + kind_label + " reduced row index is invalid";
+            return false;
+        }
+        row_map[static_cast<size_t>(row)] = r;
+    }
+
+    std::vector<uint64_t> offsets(red_count + 1u, 0u);
+    const bool finalized =
+        matrix.Finalized() && matrix.GetI() != nullptr && matrix.GetJ() != nullptr && matrix.GetData() != nullptr;
+    if (finalized) {
+        const int *mi = matrix.GetI();
+        const int *mj = matrix.GetJ();
+        for (uint64_t row = 0; row < full_rows; ++row) {
+            const uint32_t reduced_row = row_map[static_cast<size_t>(row)];
+            const int begin = mi[static_cast<int>(row)];
+            const int end = mi[static_cast<int>(row) + 1];
+            for (int k = begin; k < end; ++k) {
+                if (mj[k] < 0 || static_cast<uint64_t>(mj[k]) >= full_rows) {
+                    error = std::string(label) + " full matrix column index is invalid";
+                    return false;
+                }
+                if (row_map[static_cast<size_t>(mj[k])] >= reduced_rows) {
+                    error = std::string(label) + " " + kind_label + " reduced column index is invalid";
+                    return false;
+                }
+            }
+            offsets[static_cast<size_t>(reduced_row) + 1u] += static_cast<uint64_t>(end - begin);
+        }
+    } else {
+        mfem::Array<int> cols;
+        mfem::Vector vals;
+        for (uint64_t row = 0; row < full_rows; ++row) {
+            const uint32_t reduced_row = row_map[static_cast<size_t>(row)];
+            matrix.GetRow(static_cast<int>(row), cols, vals);
+            for (int k = 0; k < cols.Size(); ++k) {
+                if (cols[k] < 0 || static_cast<uint64_t>(cols[k]) >= full_rows) {
+                    error = std::string(label) + " full matrix column index is invalid";
+                    return false;
+                }
+                if (row_map[static_cast<size_t>(cols[k])] >= reduced_rows) {
+                    error = std::string(label) + " " + kind_label + " reduced column index is invalid";
+                    return false;
+                }
+            }
+            offsets[static_cast<size_t>(reduced_row) + 1u] += static_cast<uint64_t>(cols.Size());
+        }
+    }
+    for (size_t r = 1; r <= red_count; ++r) {
+        offsets[r] += offsets[r - 1u];
+    }
+
+    struct ColVal {
+        uint32_t col;
+        double val;
+    };
+    std::vector<ColVal> buckets(static_cast<size_t>(offsets.back()));
+    {
+        std::vector<uint64_t> cursor(offsets.begin(), offsets.end() - 1);
+        if (finalized) {
+            const int *mi = matrix.GetI();
+            const int *mj = matrix.GetJ();
+            const double *md = matrix.GetData();
+            for (uint64_t row = 0; row < full_rows; ++row) {
+                const uint32_t reduced_row = row_map[static_cast<size_t>(row)];
+                uint64_t &dst = cursor[static_cast<size_t>(reduced_row)];
+                for (int k = mi[static_cast<int>(row)]; k < mi[static_cast<int>(row) + 1]; ++k) {
+                    buckets[static_cast<size_t>(dst++)] = ColVal{
+                        row_map[static_cast<size_t>(mj[k])],
+                        md[k],
+                    };
+                }
+            }
+        } else {
+            mfem::Array<int> cols;
+            mfem::Vector vals;
+            for (uint64_t row = 0; row < full_rows; ++row) {
+                const uint32_t reduced_row = row_map[static_cast<size_t>(row)];
+                matrix.GetRow(static_cast<int>(row), cols, vals);
+                uint64_t &dst = cursor[static_cast<size_t>(reduced_row)];
+                for (int k = 0; k < cols.Size(); ++k) {
+                    buckets[static_cast<size_t>(dst++)] = ColVal{
+                        row_map[static_cast<size_t>(cols[k])],
+                        vals[k],
+                    };
+                }
+            }
+        }
+    }
+
+    std::vector<uint32_t> unique_counts(red_count, 0u);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 256) num_threads(std::min(omp_get_max_threads(), 8)) if (buckets.size() >= 250000u)
+#endif
+    for (ptrdiff_t r_idx = 0; r_idx < static_cast<ptrdiff_t>(red_count); ++r_idx) {
+        const size_t r = static_cast<size_t>(r_idx);
+        const uint64_t begin = offsets[r];
+        const uint64_t end = offsets[r + 1u];
+        if (begin == end) {
+            continue;
+        }
+        std::stable_sort(
+            buckets.data() + begin,
+            buckets.data() + end,
+            [](const ColVal &a, const ColVal &b) { return a.col < b.col; });
+        uint64_t write = begin;
+        uint64_t read = begin;
+        while (read < end) {
+            const uint32_t col = buckets[static_cast<size_t>(read)].col;
+            double sum = 0.0;
+            while (read < end && buckets[static_cast<size_t>(read)].col == col) {
+                sum += buckets[static_cast<size_t>(read++)].val;
+            }
+            buckets[static_cast<size_t>(write++)] = ColVal{col, sum};
+        }
+        unique_counts[r] = static_cast<uint32_t>(write - begin);
+    }
+
+    uint64_t nnz = 0;
+    op.rows = reduced_rows;
+    op.row_offsets.assign(red_count + 1u, 0u);
+    for (size_t r = 0; r < red_count; ++r) {
+        nnz += unique_counts[r];
+        if (nnz > std::numeric_limits<uint32_t>::max()) {
+            error = std::string(label) + " " + kind_label + " reduced CSR exceeds 32-bit capacity";
+            return false;
+        }
+        op.row_offsets[r + 1u] = static_cast<uint32_t>(nnz);
+    }
+    op.nnz = nnz;
+    op.col_indices.resize(static_cast<size_t>(nnz));
+    op.values.resize(static_cast<size_t>(nnz));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 256) num_threads(std::min(omp_get_max_threads(), 8)) if (nnz >= 250000u)
+#endif
+    for (ptrdiff_t r_idx = 0; r_idx < static_cast<ptrdiff_t>(red_count); ++r_idx) {
+        const size_t r = static_cast<size_t>(r_idx);
+        const uint32_t count = unique_counts[r];
+        if (count == 0u) {
+            continue;
+        }
+        const uint64_t src_base = offsets[r];
+        const uint32_t dst_base = op.row_offsets[r];
+        for (uint32_t k = 0; k < count; ++k) {
+            const auto &entry = buckets[static_cast<size_t>(src_base + k)];
+            op.col_indices[dst_base + k] = entry.col;
+            op.values[dst_base + k] = entry.val;
+        }
+    }
+    return true;
+}
+
 bool reduce_sparse_matrix_by_periodic_classes(
     const mfem::SparseMatrix &matrix,
     const Context &ctx,
@@ -312,65 +492,16 @@ bool reduce_sparse_matrix_by_periodic_classes(
         ? static_cast<uint64_t>(ctx.poisson_demag.periodic_potential_reduced_dof.size())
         : static_cast<uint64_t>(ctx.mesh.n_nodes);
     const uint64_t reduced_rows = periodic_scalar_row_count(ctx);
-    if (matrix.Height() != static_cast<int>(full_rows) ||
-        matrix.Width() != static_cast<int>(full_rows)) {
-        error = std::string(label) + " full matrix shape does not match periodic potential DOFs";
-        return false;
-    }
-    if (reduced_rows == 0 || reduced_rows > std::numeric_limits<uint32_t>::max()) {
-        error = std::string(label) + " periodic reduced row count is invalid";
-        return false;
-    }
-
-    std::vector<std::map<uint32_t, double>> rows(static_cast<size_t>(reduced_rows));
-    mfem::Array<int> cols;
-    mfem::Vector vals;
-    for (uint64_t row = 0; row < full_rows; ++row) {
-        const uint32_t reduced_row =
-            periodic_scalar_column(ctx, static_cast<uint32_t>(row));
-        if (reduced_row >= reduced_rows) {
-            error = std::string(label) + " periodic reduced row index is invalid";
-            return false;
-        }
-        matrix.GetRow(static_cast<int>(row), cols, vals);
-        for (int k = 0; k < cols.Size(); ++k) {
-            if (cols[k] < 0 || static_cast<uint64_t>(cols[k]) >= full_rows) {
-                error = std::string(label) + " full matrix column index is invalid";
-                return false;
-            }
-            const uint32_t col = static_cast<uint32_t>(cols[k]);
-            const uint32_t reduced_col = periodic_scalar_column(ctx, col);
-            if (reduced_col >= reduced_rows) {
-                error = std::string(label) + " periodic reduced column index is invalid";
-                return false;
-            }
-            rows[static_cast<size_t>(reduced_row)][reduced_col] += vals[k];
-        }
-    }
-
-    uint64_t nnz = 0;
-    op.rows = reduced_rows;
-    op.row_offsets.assign(static_cast<size_t>(reduced_rows) + 1u, 0u);
-    for (uint64_t row = 0; row < reduced_rows; ++row) {
-        nnz += rows[static_cast<size_t>(row)].size();
-        if (nnz > std::numeric_limits<uint32_t>::max()) {
-            error = std::string(label) + " periodic reduced CSR exceeds 32-bit capacity";
-            return false;
-        }
-        op.row_offsets[static_cast<size_t>(row) + 1u] = static_cast<uint32_t>(nnz);
-    }
-    op.nnz = nnz;
-    op.col_indices.clear();
-    op.values.clear();
-    op.col_indices.reserve(static_cast<size_t>(nnz));
-    op.values.reserve(static_cast<size_t>(nnz));
-    for (uint64_t row = 0; row < reduced_rows; ++row) {
-        for (const auto &[col, val] : rows[static_cast<size_t>(row)]) {
-            op.col_indices.push_back(col);
-            op.values.push_back(val);
-        }
-    }
-    return true;
+    return reduce_sparse_matrix_by_class_map_to_device_csr(
+        matrix,
+        full_rows,
+        reduced_rows,
+        [&](uint32_t col) { return periodic_scalar_column(ctx, col); },
+        op,
+        label,
+        "periodic",
+        " full matrix shape does not match periodic potential DOFs",
+        error);
 }
 
 bool reduce_sparse_matrix_by_tie_classes_to_device_csr(
@@ -382,66 +513,16 @@ bool reduce_sparse_matrix_by_tie_classes_to_device_csr(
 {
     const uint64_t full_rows = ctx.mesh.n_nodes;
     const uint64_t reduced_rows = demag_operator_assembly::tie_scalar_row_count(ctx);
-    if (matrix.Height() != static_cast<int>(full_rows) ||
-        matrix.Width() != static_cast<int>(full_rows)) {
-        error = std::string(label) + " full matrix shape does not match mesh nodes";
-        return false;
-    }
-    if (reduced_rows == 0 || reduced_rows > std::numeric_limits<uint32_t>::max()) {
-        error = std::string(label) + " tie reduced row count is invalid";
-        return false;
-    }
-
-    std::vector<std::map<uint32_t, double>> rows(static_cast<size_t>(reduced_rows));
-    mfem::Array<int> cols;
-    mfem::Vector vals;
-    for (uint64_t row = 0; row < full_rows; ++row) {
-        const uint32_t reduced_row =
-            demag_operator_assembly::tie_scalar_column(ctx, static_cast<uint32_t>(row));
-        if (reduced_row >= reduced_rows) {
-            error = std::string(label) + " tie reduced row index is invalid";
-            return false;
-        }
-        matrix.GetRow(static_cast<int>(row), cols, vals);
-        for (int k = 0; k < cols.Size(); ++k) {
-            if (cols[k] < 0 || static_cast<uint64_t>(cols[k]) >= full_rows) {
-                error = std::string(label) + " full matrix column index is invalid";
-                return false;
-            }
-            const uint32_t col = static_cast<uint32_t>(cols[k]);
-            const uint32_t reduced_col =
-                demag_operator_assembly::tie_scalar_column(ctx, col);
-            if (reduced_col >= reduced_rows) {
-                error = std::string(label) + " tie reduced column index is invalid";
-                return false;
-            }
-            rows[static_cast<size_t>(reduced_row)][reduced_col] += vals[k];
-        }
-    }
-
-    uint64_t nnz = 0;
-    op.rows = reduced_rows;
-    op.row_offsets.assign(static_cast<size_t>(reduced_rows) + 1u, 0u);
-    for (uint64_t row = 0; row < reduced_rows; ++row) {
-        nnz += rows[static_cast<size_t>(row)].size();
-        if (nnz > std::numeric_limits<uint32_t>::max()) {
-            error = std::string(label) + " tie reduced CSR exceeds 32-bit capacity";
-            return false;
-        }
-        op.row_offsets[static_cast<size_t>(row) + 1u] = static_cast<uint32_t>(nnz);
-    }
-    op.nnz = nnz;
-    op.col_indices.clear();
-    op.values.clear();
-    op.col_indices.reserve(static_cast<size_t>(nnz));
-    op.values.reserve(static_cast<size_t>(nnz));
-    for (const auto &row_entries : rows) {
-        for (const auto &entry : row_entries) {
-            op.col_indices.push_back(entry.first);
-            op.values.push_back(entry.second);
-        }
-    }
-    return true;
+    return reduce_sparse_matrix_by_class_map_to_device_csr(
+        matrix,
+        full_rows,
+        reduced_rows,
+        [&](uint32_t node) { return demag_operator_assembly::tie_scalar_column(ctx, node); },
+        op,
+        label,
+        "tie",
+        " full matrix shape does not match mesh nodes",
+        error);
 }
 
 uint32_t p1_cell_type_for_geometry(mfem::Geometry::Type geometry)
@@ -879,9 +960,9 @@ bool build_mixed_demag_operators_impl(
         return false;
     }
 
-    // Periodic and tie node-class reductions stay on the row-map assembly (P1/P1).
-    const bool use_row_maps =
-        periodic_node_class_reduction || tie_node_class_reduction || row_map_reference;
+    // All production lanes (nonperiodic, periodic P1/P2, and tie) use the flat
+    // two-pass CSR assembly; row-map assembly remains as the byte-exact A/B oracle.
+    const bool use_row_maps = row_map_reference;
     fem_memory_trace_stat(
         "gpu_demag:operator_assembly", "row_maps", use_row_maps ? 1u : 0u);
     demag_operator_assembly::MixedDemagAssemblyInput assembly_input;

@@ -14,8 +14,15 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #if FULLMAG_HAS_MFEM_STACK
 #include <mfem.hpp>
@@ -93,20 +100,131 @@ mfem::SparseMatrix *reduce_sparse_matrix_by_periodic_classes(
 {
     const auto &dof_map = ctx.poisson_demag.periodic_potential_reduced_dof;
     const int nred = static_cast<int>(ctx.poisson_demag.periodic_potential_reduced_dof_count);
-    auto *R = new mfem::SparseMatrix(nred, nred);
+    const int full_rows = A.Height();
+    if (nred <= 0) {
+        return new mfem::SparseMatrix(nred, nred);
+    }
 
-    mfem::Array<int> cols;
-    mfem::Vector vals;
-    for (int i = 0; i < A.Height(); ++i) {
-        const int ri = static_cast<int>(dof_map[static_cast<size_t>(i)]);
-        A.GetRow(i, cols, vals);
-        for (int k = 0; k < cols.Size(); ++k) {
-            const int rj = static_cast<int>(dof_map[static_cast<size_t>(cols[k])]);
-            R->Add(ri, rj, vals[k]);
+    const size_t red_count = static_cast<size_t>(nred);
+    std::vector<uint64_t> offsets(red_count + 1u, 0u);
+    const bool finalized = A.Finalized() && A.GetI() != nullptr && A.GetJ() != nullptr && A.GetData() != nullptr;
+    if (finalized) {
+        const int *ai = A.GetI();
+        for (int i = 0; i < full_rows; ++i) {
+            const size_t ri = static_cast<size_t>(dof_map[static_cast<size_t>(i)]);
+            offsets[ri + 1u] += static_cast<uint64_t>(ai[i + 1] - ai[i]);
+        }
+    } else {
+        mfem::Array<int> cols;
+        mfem::Vector vals;
+        for (int i = 0; i < full_rows; ++i) {
+            const size_t ri = static_cast<size_t>(dof_map[static_cast<size_t>(i)]);
+            A.GetRow(i, cols, vals);
+            offsets[ri + 1u] += static_cast<uint64_t>(cols.Size());
         }
     }
-    R->Finalize();
-    return R;
+    for (size_t r = 1; r <= red_count; ++r) {
+        offsets[r] += offsets[r - 1u];
+    }
+
+    struct ColVal {
+        int col;
+        double val;
+    };
+    std::vector<ColVal> buckets(static_cast<size_t>(offsets.back()));
+    {
+        std::vector<uint64_t> cursor(offsets.begin(), offsets.end() - 1);
+        if (finalized) {
+            const int *ai = A.GetI();
+            const int *aj = A.GetJ();
+            const double *ad = A.GetData();
+            for (int i = 0; i < full_rows; ++i) {
+                const size_t ri = static_cast<size_t>(dof_map[static_cast<size_t>(i)]);
+                uint64_t &dst = cursor[ri];
+                for (int k = ai[i]; k < ai[i + 1]; ++k) {
+                    buckets[static_cast<size_t>(dst++)] = ColVal{
+                        static_cast<int>(dof_map[static_cast<size_t>(aj[k])]),
+                        ad[k],
+                    };
+                }
+            }
+        } else {
+            mfem::Array<int> cols;
+            mfem::Vector vals;
+            for (int i = 0; i < full_rows; ++i) {
+                const size_t ri = static_cast<size_t>(dof_map[static_cast<size_t>(i)]);
+                A.GetRow(i, cols, vals);
+                uint64_t &dst = cursor[ri];
+                for (int k = 0; k < cols.Size(); ++k) {
+                    buckets[static_cast<size_t>(dst++)] = ColVal{
+                        static_cast<int>(dof_map[static_cast<size_t>(cols[k])]),
+                        vals[k],
+                    };
+                }
+            }
+        }
+    }
+
+    std::vector<int> row_nnz(red_count, 0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 256) num_threads(std::min(omp_get_max_threads(), 8)) if (buckets.size() >= 250000u)
+#endif
+    for (ptrdiff_t r_idx = 0; r_idx < static_cast<ptrdiff_t>(red_count); ++r_idx) {
+        const size_t r = static_cast<size_t>(r_idx);
+        const uint64_t begin = offsets[r];
+        const uint64_t end = offsets[r + 1u];
+        if (begin == end) {
+            continue;
+        }
+        std::stable_sort(
+            buckets.data() + begin,
+            buckets.data() + end,
+            [](const ColVal &a, const ColVal &b) { return a.col < b.col; });
+        uint64_t write = begin;
+        uint64_t read = begin;
+        while (read < end) {
+            const int col = buckets[static_cast<size_t>(read)].col;
+            double sum = 0.0;
+            while (read < end && buckets[static_cast<size_t>(read)].col == col) {
+                sum += buckets[static_cast<size_t>(read++)].val;
+            }
+            if (sum != 0.0 || col == static_cast<int>(r)) {
+                buckets[static_cast<size_t>(write++)] = ColVal{col, sum};
+            }
+        }
+        row_nnz[r] = static_cast<int>(write - begin);
+    }
+
+    std::unique_ptr<int[]> I(new int[red_count + 1u]);
+    I[0] = 0;
+    uint64_t total_nnz = 0;
+    for (size_t r = 0; r < red_count; ++r) {
+        total_nnz += static_cast<uint64_t>(row_nnz[r]);
+        if (total_nnz > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+            throw std::overflow_error("periodic reduced Poisson matrix exceeds MFEM int nnz range");
+        }
+        I[r + 1u] = static_cast<int>(total_nnz);
+    }
+    std::unique_ptr<int[]> J(new int[static_cast<size_t>(total_nnz)]);
+    std::unique_ptr<double[]> data(new double[static_cast<size_t>(total_nnz)]);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 256) num_threads(std::min(omp_get_max_threads(), 8)) if (total_nnz >= 250000u)
+#endif
+    for (ptrdiff_t r_idx = 0; r_idx < static_cast<ptrdiff_t>(red_count); ++r_idx) {
+        const size_t r = static_cast<size_t>(r_idx);
+        const int count = row_nnz[r];
+        if (count <= 0) {
+            continue;
+        }
+        const uint64_t src_base = offsets[r];
+        const int dst_base = I[r];
+        for (int k = 0; k < count; ++k) {
+            const auto &entry = buckets[static_cast<size_t>(src_base + static_cast<uint64_t>(k))];
+            J[dst_base + k] = entry.col;
+            data[dst_base + k] = entry.val;
+        }
+    }
+    return new mfem::SparseMatrix(I.release(), J.release(), data.release(), nred, nred, true, true, true);
 }
 
 void reduce_vector_by_periodic_classes(

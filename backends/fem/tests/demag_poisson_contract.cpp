@@ -3188,6 +3188,63 @@ void mixed_operator_csr_assembly_matches_row_maps_bytewise() {
         check_operator_assembly_paths_match(ctx, false, "periodic operator A/B build");
         fullmag::fem::context_destroy_poisson(ctx);
     }
+    {
+        // Periodic all-tet H1(P2) CSR assembly must match row-map reference byte-for-byte.
+        mfem::Mesh mesh = refined_all_tet_airbox_operator_mesh();
+        mfem::H1_FECollection state_fec(1, 3);
+        mfem::FiniteElementSpace state_fes(&mesh, &state_fec);
+        fullmag::fem::Context ctx;
+        mixed_poisson_context(ctx, mesh, state_fes, element_mask_for_attribute(mesh, 7));
+        const int n_nodes = state_fes.GetNDofs();
+        ctx.mesh.periodic_reduced_node.resize(static_cast<size_t>(n_nodes));
+        std::vector<int> x0_nodes;
+        std::vector<int> x1_nodes;
+        for (int node = 0; node < n_nodes; ++node) {
+            const double *v = mesh.GetVertex(node);
+            if (std::abs(v[0]) < 1.0e-12) {
+                x0_nodes.push_back(node);
+            } else if (std::abs(v[0] - 1.0) < 1.0e-12) {
+                x1_nodes.push_back(node);
+            }
+        }
+        std::vector<int> partner(static_cast<size_t>(n_nodes), -1);
+        for (int a : x0_nodes) {
+            const double *va = mesh.GetVertex(a);
+            for (int b : x1_nodes) {
+                const double *vb = mesh.GetVertex(b);
+                if (std::abs(va[1] - vb[1]) < 1.0e-12 && std::abs(va[2] - vb[2]) < 1.0e-12) {
+                    partner[static_cast<size_t>(b)] = a;
+                    ctx.mesh.periodic_node_pairs.push_back(static_cast<uint32_t>(a));
+                    ctx.mesh.periodic_node_pairs.push_back(static_cast<uint32_t>(b));
+                    break;
+                }
+            }
+        }
+        uint32_t next_class = 0u;
+        std::vector<uint32_t> class_of(static_cast<size_t>(n_nodes), UINT32_MAX);
+        for (int node = 0; node < n_nodes; ++node) {
+            if (partner[static_cast<size_t>(node)] >= 0) {
+                continue;
+            }
+            class_of[static_cast<size_t>(node)] = next_class++;
+            ctx.mesh.periodic_representative_nodes.push_back(static_cast<uint32_t>(node));
+        }
+        for (int node = 0; node < n_nodes; ++node) {
+            const int rep = partner[static_cast<size_t>(node)] >= 0
+                ? partner[static_cast<size_t>(node)]
+                : node;
+            ctx.mesh.periodic_reduced_node[static_cast<size_t>(node)] =
+                class_of[static_cast<size_t>(rep)];
+        }
+        ctx.mesh.periodic_reduced_node_count = next_class;
+        std::string error;
+        check_result(fullmag::fem::context_initialize_poisson(ctx, error), error,
+                     "periodic all-tet P2 operator A/B Poisson initialization");
+        check(ctx.poisson_demag.potential_order == 2,
+              "periodic all-tet operator A/B fixture must resolve the P2 potential space");
+        check_operator_assembly_paths_match(ctx, true, "periodic all-tet P2 operator A/B build");
+        fullmag::fem::context_destroy_poisson(ctx);
+    }
 }
 
 #if FULLMAG_HAS_CUDA_RUNTIME && defined(MFEM_USE_MPI)
