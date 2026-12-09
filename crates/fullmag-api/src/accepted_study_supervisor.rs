@@ -3157,6 +3157,43 @@ fn promote_owned_wait_observation(
     }
 }
 
+/// Reuse the supervisor's immutable failure evidence when projecting a failed
+/// first step whose dependent steps never ran. This path does not reconcile
+/// processes, write state or release leases.
+pub fn released_native_failure_matches_catalog(
+    store: &SessionStore,
+    catalog: &fullmag_session::FmsRunCatalog,
+    task: &fullmag_session::FmsTaskCatalogEntry,
+) -> Result<bool> {
+    let run_id = &catalog.run_id;
+    if task.lifecycle != fullmag_session::FmsTaskLifecycle::Failed
+        || !catalog.tasks.iter().any(|entry| entry == task)
+        || store.read_run_catalog(run_id)?.as_ref() != Some(catalog)
+    {
+        return Ok(false);
+    }
+    let Some(receipt) = worker_process_exit_receipt_for_current_task(store, run_id, &task.task_id)? else {
+        return Ok(false);
+    };
+    let Some(mut lease) = store.read_resource_lease(run_id, &receipt.resource_id, &receipt.lease_token)? else {
+        return Ok(false);
+    };
+    if lease.state != fullmag_session::FmsResourceLeaseState::Released || lease.released_at.is_none() {
+        return Ok(false);
+    }
+    // Reconstruct the receipted pre-release identity in memory only.
+    lease.state = fullmag_session::FmsResourceLeaseState::Active;
+    lease.released_at = None;
+    let claim = claim_from_worker_process_exit(&receipt, &lease)?;
+    let recovered = fullmag_runtime_control::recover_coordinator(store, &claim)?;
+    let inbox = fullmag_runtime_control::recover_worker_inbox(store, &claim)?.checkpoint();
+    let Some(decision) = reported_nonretryable_failure(store, &claim, &lease, &receipt, &recovered, &inbox)? else {
+        return Ok(false);
+    };
+    Ok(store.list_retry_decisions(run_id)?.iter().any(|stored| stored == &decision)
+        && store.read_run_catalog(run_id)?.as_ref() == Some(catalog))
+}
+
 fn reconcile_durable_worker_exit_before_spawn(
     store: &SessionStore,
     run_id: &str,
@@ -3177,23 +3214,8 @@ fn reconcile_durable_worker_exit_before_spawn(
             .find(|task| task.task_id == task_id)
             .context("reconciled process exit task is missing")?;
         if task.lifecycle == fullmag_session::FmsTaskLifecycle::Failed {
-            let lease = store.read_resource_lease(run_id, &receipt.resource_id, &receipt.lease_token)?
-                .context("reported failure replay requires its retained lease")?;
-            if lease.state != fullmag_session::FmsResourceLeaseState::Released || lease.released_at.is_none() {
-                bail!("reported failure replay requires the exact released lease");
-            }
-            // Validate the receipted pre-release identity without rewriting
-            // the durable Released record or minting another allocation.
-            let mut before_release = lease.clone();
-            before_release.state = fullmag_session::FmsResourceLeaseState::Active;
-            before_release.released_at = None;
-            let claim = claim_from_worker_process_exit(&receipt, &before_release)?;
-            let recovered = fullmag_runtime_control::recover_coordinator(store, &claim)?;
-            let inbox = fullmag_runtime_control::recover_worker_inbox(store, &claim)?.checkpoint();
-            let decision = reported_nonretryable_failure(store, &claim, &before_release, &receipt, &recovered, &inbox)?
-                .context("released failure has no authenticated nonretryable report")?;
-            if !store.list_retry_decisions(run_id)?.iter().any(|stored| stored == &decision) {
-                bail!("released worker failure has no exact durable DoNotRetry");
+            if !released_native_failure_matches_catalog(store, &catalog, task)? {
+                bail!("released worker failure has no authenticated terminal report and durable DoNotRetry");
             }
             return Ok(Some(reported_failure_result(&receipt)));
         }
@@ -3935,7 +3957,13 @@ mod tests {
             }
             assert!(proof.unwrap().is_some(), "previous task output must not block this failure");
             store.commit_worker_process_exit_receipt(&exit).unwrap();
+            let catalog = store.read_run_catalog(&lease.run_id).unwrap().unwrap();
+            let failed_task = catalog.tasks.iter().find(|task| task.task_id == lease.task_id).unwrap();
+            assert!(!released_native_failure_matches_catalog(&store, &catalog, failed_task).unwrap());
             reconcile_worker_exit(&store, &claim, &lease, &exit, None, 0).unwrap();
+            let catalog = store.read_run_catalog(&lease.run_id).unwrap().unwrap();
+            let failed_task = catalog.tasks.iter().find(|task| task.task_id == lease.task_id).unwrap();
+            assert!(released_native_failure_matches_catalog(&store, &catalog, failed_task).unwrap());
             let replay = reconcile_durable_worker_exit_before_spawn(&store, &lease.run_id, &lease.task_id, 0).unwrap().unwrap();
             assert!(!replay.retry_scheduled);
             assert_eq!(store.read_artifact_catalog(&lease.run_id).unwrap().unwrap().entries, vec![artifact]);
