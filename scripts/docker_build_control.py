@@ -774,10 +774,10 @@ class BuildControl:
                   f"t=$(mktemp '{parent}/.publish.XXXXXXXX'); "
                   "trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; sync \"$t\"; "
                   f"mv -T -- \"$t\" '{path}'; sync '{parent}'")
-        operation = self._active_operation
-        leased_cache = (operation is not None and operation["receipt"].get("phase") == "development"
-                        and (relative == "backend/group-storage.json"
-                             or re.fullmatch(r"development/attempts/[0-9a-f]{32}/backend-cache\.json", relative)))
+        cache_record = (relative == "backend/group-storage.json"
+                        or re.fullmatch(r"development/attempts/[0-9a-f]{32}/backend-cache\.json", relative) is not None)
+        operation = self._active_operation if cache_record else None
+        leased_cache = operation is not None and operation["receipt"].get("phase") == "development"
         if leased_cache:
             identifier = self._assert_live_operation_helper(operation)
             token = operation["receipt"].get("attempt")
