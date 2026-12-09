@@ -3230,6 +3230,9 @@ pub(crate) fn execute_fem_with_context_in_mode_and_vortex<'a>(
             next_revision = next_revision.saturating_add(1);
             snapshot.revision = next_revision;
         }
+        for module in &mut bundle.provenance {
+            module.record_fem_oersted_stage_execution(&executed.provenance.execution_engine);
+        }
         executed
             .provenance
             .transport_modules
@@ -4239,6 +4242,10 @@ fn execute_native_fem(
         } else {
             backend.install_stage_oersted_provider(Box::new(provider))?;
         }
+    } else if crate::native_fem::plan_requests_stage_oersted_callback(plan) {
+        return Err(RunError {
+            message: "FEM stage Oersted source was requested but no provider could be materialized".into(),
+        });
     }
     if let Some(provider) = crate::native_fem::StageTransportProvider::from_plan_with_coupled(
         plan,

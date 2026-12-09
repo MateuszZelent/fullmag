@@ -4366,7 +4366,15 @@ mod tests {
 
         source.requested_execution.device = ExecutionDevice::Cpu;
         assert!(explicit_cpu_oersted_basis(source));
-        assert_eq!(transport_provenance(source).unwrap().resolved_device, "cpu");
+        let mut provenance = transport_provenance(source).unwrap();
+        provenance.record_fem_oersted_stage_execution("fem_cpu_native");
+        assert_eq!(provenance.stage_coupling, "fem_stage_oersted_callback.v1");
+        provenance.record_fem_oersted_stage_execution("fem_native_gpu");
+        assert_eq!(provenance.stage_coupling, "fem_gpu_scaled_oersted_basis.v1");
+        assert_eq!(provenance.resolved_device, "cpu");
+        provenance.stage_coupling = "none".into();
+        provenance.record_fem_oersted_stage_execution("fem_native_gpu");
+        assert_eq!(provenance.stage_coupling, "none");
         source.requested_execution.device = ExecutionDevice::Auto;
         assert!(!explicit_cpu_oersted_basis(source));
         source.requested_execution.device = ExecutionDevice::Gpu;

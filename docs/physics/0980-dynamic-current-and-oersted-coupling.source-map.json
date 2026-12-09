@@ -1229,6 +1229,12 @@
       "responsibility": "Certify connected volume cells and a single closed spherical boundary before CPU or GPU OE-F2 setup."
     },
     {
+      "id": "fem-oersted-stage-execution-provenance",
+      "path": "crates/fullmag-runner/src/native_fem/steady_transport/provenance.rs",
+      "symbol": "record_fem_oersted_stage_execution",
+      "responsibility": "Publish the realized CPU callback or GPU RK basis scaling alongside the device of the solved transport module."
+    },
+    {
       "id": "fem-explicit-cpu-oersted-basis",
       "path": "crates/fullmag-runner/src/fem/engine.rs",
       "symbol": "explicit_cpu_oersted_basis",

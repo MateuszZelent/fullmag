@@ -263,6 +263,14 @@ callback trajectories for Heun, RK4, RK23 and RK45. ABM3 is not a supported
 native FEM integrator and fails closed. Public Python-fixture execution,
 device-resident execution and production qualification remain separate gates.
 
+For a completed GPU RK run with explicitly requested one-way CPU transport,
+`transport_modules[].stage_coupling` records `fem_gpu_scaled_oersted_basis.v1`.
+Charge, the RT0 reconstruction and the unit field are computed on CPU. The host
+samples the scalar envelope at each RK stage time and the CUDA kernel scales
+the uploaded nodal field. The transport module therefore retains
+`resolved_device=cpu`. A CPU run using the callback records
+`fem_stage_oersted_callback.v1`.
+
 The native CPU path exposes an append-only stage-provider hook outside the
 legacy plan ABI. Its evaluator receives the exact `m_stage`, `t_stage`, and a
 deterministic `stage_identity`, and must return a complete nodal `H_oe [A/m]`
@@ -2725,6 +2733,7 @@ evidence that the approximation is accurate.
 | `examples/fem_external_lead_oersted_public.py` | `cube_parts` | bounded public Python fixture for an imported tet4 device joined to two volumetric external leads and a dynamic Oersted LLG stage |
 | `scripts/validate_fem_external_lead_oersted_runtime.py` | `validate_runtime_log` | fail-closed public-runtime artifact gate for strict FEM CPU/double provenance, external-lead callback commits/digests and finite changed magnetization |
 | `scripts/test_validate_fem_external_lead_oersted_runtime.py` | `test_accepts_complete_external_lead_callback_artifacts` | synthetic positive and negative tests for missing callback, uncommitted observation, execution mismatch and unchanged state |
+| `crates/fullmag-runner/src/native_fem/steady_transport/provenance.rs` | `record_fem_oersted_stage_execution` | Record the stage realization of a completed native run alongside the transport device. |
 | `crates/fullmag-runner/src/fem/relax/finalize.rs` | `stage_transport_telemetry` | persist reciprocal stage-transport callback telemetry artifact |
 | `crates/fullmag-runner/src/fem/relax/finalize.rs` | `finalize_native_fem_relaxation` | append-only callback provenance artifact with accepted/last stage observation and field digest |
 | `backends/fem/tests/steady_transport_rt0_contract.cpp` | `main` | managed RT0/OE-F1 contract |
