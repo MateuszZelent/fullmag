@@ -3371,6 +3371,32 @@ int main()
     check(std::strcmp(pure_neumann_result.gauge_policy, "mean_zero_augmented") == 0,
           "pure-Neumann assembly publishes the mean-zero gauge policy");
 
+    mfem::H1_FECollection pure_neumann_p2_fec(
+        2, pure_neumann.scalar_space->GetMesh()->Dimension());
+    mfem::FiniteElementSpace pure_neumann_p2_space(
+        pure_neumann.scalar_space->GetMesh(), &pure_neumann_p2_fec);
+    fd::PoissonAirboxSharedDomainAssemblyRequest pure_neumann_p2 = pure_neumann;
+    pure_neumann_p2.potential_space = &pure_neumann_p2_space;
+    fd::PoissonAirboxSharedDomainAssemblyResult pure_neumann_p2_result{};
+    check(
+        fd::assemble_poisson_airbox_shared_domain(pure_neumann_p2, &pure_neumann_p2_result) ==
+            fd::FrequencyDomainStatus::ok,
+        pure_neumann_p2_result.error_message);
+    check(pure_neumann_p2_result.phi_dof_count > node_count,
+          "pure-Neumann H1(P2) assembly allocates higher-order potential DOFs");
+    check(pure_neumann_p2_result.phi_mean_weights.size() == pure_neumann_p2_result.phi_dof_count,
+          "pure-Neumann H1(P2) publishes one positive gauge weight per potential DOF");
+    double p2_weight_sum = 0.0;
+    for (double value : pure_neumann_p2_result.phi_mean_weights) {
+        check(std::isfinite(value) && value > 0.0,
+              "pure-Neumann H1(P2) gauge weights remain strictly positive on tetrahedra");
+        p2_weight_sum += value;
+    }
+    check(std::abs(p2_weight_sum - 1.0) <= 1.0e-12,
+          "pure-Neumann H1(P2) gauge vector is normalized to unit measure");
+    check(std::strcmp(pure_neumann_p2_result.gauge_policy, "mean_zero_augmented") == 0,
+          "pure-Neumann H1(P2) publishes the mean-zero gauge policy");
+
     fd::PoissonAirboxSharedDomainAssemblyRequest floquet_gauge = pure_neumann;
     floquet_gauge.pure_neumann_gauge_policy =
         fd::PoissonAirboxPureNeumannGaugePolicy::require_invertible;

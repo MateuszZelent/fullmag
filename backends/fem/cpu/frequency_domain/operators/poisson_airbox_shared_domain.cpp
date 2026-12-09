@@ -6257,15 +6257,44 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
         if (request.boundary_kind == PoissonAirboxBoundaryKind::pure_neumann &&
             request.pure_neumann_gauge_policy ==
                 PoissonAirboxPureNeumannGaugePolicy::mean_zero_augmented) {
-            mfem::ConstantCoefficient one(1.0);
-            mfem::LinearForm mean_form(&phi_space);
-            mean_form.AddDomainIntegrator(new mfem::DomainLFIntegrator(one));
-            mean_form.Assemble();
             out_result->phi_mean_weights.assign(
                 static_cast<std::size_t>(reduced_phi_count), 0.0);
-            for (std::uint64_t dof = 0; dof < full_phi_count; ++dof) {
-                out_result->phi_mean_weights[
-                    phi_reduced_map[dof]] += mean_form[static_cast<int>(dof)];
+            if (!is_mixed_p2) {
+                mfem::ConstantCoefficient one(1.0);
+                mfem::LinearForm mean_form(&phi_space);
+                mean_form.AddDomainIntegrator(new mfem::DomainLFIntegrator(one));
+                mean_form.Assemble();
+                for (std::uint64_t dof = 0; dof < full_phi_count; ++dof) {
+                    out_result->phi_mean_weights[
+                        phi_reduced_map[dof]] += mean_form[static_cast<int>(dof)];
+                }
+            } else {
+                // On H1(P2) tetrahedra, vertex basis functions have negative
+                // integral (-V/20 < 0), whereas diagonal L2 mass int phi_i^2 dV
+                // is strictly positive for every DOF on every cell type and
+                // normalizes to w^T * 1 = 1, removing only the constant
+                // pure-Neumann shift without affecting grad(phi) or eigenvalues.
+                mfem::ConstantCoefficient one(1.0);
+                mfem::MassIntegrator mass_integrator(one);
+                mfem::Array<int> element_dofs;
+                mfem::DenseMatrix element_mass;
+                const int element_count = mesh->GetNE();
+                for (int element = 0; element < element_count; ++element) {
+                    phi_space.GetElementDofs(element, element_dofs);
+                    const mfem::FiniteElement *fe = phi_space.GetFE(element);
+                    mfem::ElementTransformation *tr =
+                        mesh->GetElementTransformation(element);
+                    mass_integrator.AssembleElementMatrix(*fe, *tr, element_mass);
+                    for (int a = 0; a < element_dofs.Size(); ++a) {
+                        const int raw_dof = element_dofs[a];
+                        const int dof = raw_dof >= 0 ? raw_dof : (-1 - raw_dof);
+                        if (dof >= 0 &&
+                            static_cast<std::uint64_t>(dof) < full_phi_count) {
+                            out_result->phi_mean_weights[phi_reduced_map[dof]] +=
+                                element_mass(a, a);
+                        }
+                    }
+                }
             }
             long double weight_sum = 0.0L;
             for (double weight : out_result->phi_mean_weights) {
