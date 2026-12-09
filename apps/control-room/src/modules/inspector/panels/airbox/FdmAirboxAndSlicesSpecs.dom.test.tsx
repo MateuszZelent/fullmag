@@ -355,6 +355,7 @@ vi.mock("@/kernel/resources/geometryLifecycleResources", () => {
     useMeshBuildHistoryResource: () => ready({ history: [], revision: 1 }),
     useMeshBuildLatestSuccessful: () => ready(mockState.buildLatest),
     useMeshSharedDomainManifestResource: () => ready(mockState.manifest),
+    useMeshSharedDomainReportResource: () => ready({ report: null }),
     useMeshSharedDomainQualityGatesResource: () =>
       ready(mockState.qualityGatesShared),
     useMeshSharedDomainQualityResource: () => ready(mockState.quality),
@@ -896,6 +897,11 @@ describe("Wave 5 Slice 3 — Airbox & Boundary Faces 100% Feature-Parity Suite",
 
     expect(harness.container.textContent).toContain("Load Effective Defaults");
     expect(harness.container.textContent).toContain("Backend-effective Values");
+    const automatic = [...harness.container.querySelectorAll('[role="switch"]')].find((control) => {
+      const id = control.getAttribute("id");
+      return id && harness.container.querySelector(`label[for="${id}"]`)?.textContent === "Automatic airbox sizing";
+    });
+    expect(automatic?.getAttribute("aria-checked")).toBe("false");
     assertCleanInspectorDom(harness.container);
 
     // When backend effective_config reports zero padding [0, 0, 0] in FEM mode,
