@@ -4927,7 +4927,7 @@ fn compute_spatial_window_weights(
         .collect()
 }
 
-fn region_lumped_tet4_volumes(
+fn region_lumped_volumes(
     mesh: &fullmag_ir::MeshIR,
     object_segments: &[fullmag_ir::FemObjectSegmentIR],
     mesh_parts: &[fullmag_ir::FemMeshPartIR],
@@ -4944,7 +4944,7 @@ fn region_lumped_tet4_volumes(
     for seg in object_segments {
         if seg.object_id == trimmed || seg.geometry_id.as_deref() == Some(trimmed) {
             matched = true;
-            let start = seg.element_start as usize;
+            let start = (seg.element_start as usize).min(cell_mask.len());
             let end = start
                 .saturating_add(seg.element_count as usize)
                 .min(cell_mask.len());
@@ -4962,7 +4962,7 @@ fn region_lumped_tet4_volumes(
             matched = true;
             match &part.element_selector {
                 fullmag_ir::FemMeshPartSelector::ElementRange { start, count } => {
-                    let s = *start as usize;
+                    let s = (*start as usize).min(cell_mask.len());
                     let e = s.saturating_add(*count as usize).min(cell_mask.len());
                     for slot in &mut cell_mask[s..e] {
                         *slot = true;
@@ -4987,52 +4987,10 @@ fn region_lumped_tet4_volumes(
             ),
         });
     }
-    let mut volumes = vec![0.0_f64; mesh.nodes.len()];
-    let has_mixed_magnetic_and_air_markers = mesh.element_markers.iter().any(|&marker| marker == 0)
-        && mesh.element_markers.iter().any(|&marker| marker != 0);
-    for (cell_idx, &selected) in cell_mask.iter().enumerate() {
-        if !selected {
-            continue;
-        }
-        // Match MeshTopology's established marker fallback: zero marks air when
-        // magnetic and air markers coexist; otherwise an unpartitioned mesh is
-        // wholly magnetic.
-        if has_mixed_magnetic_and_air_markers
-            && mesh.element_markers.get(cell_idx).copied().unwrap_or(0) == 0
-        {
-            continue;
-        }
-        let Some(nodes) = mesh.cells.item_nodes(cell_idx) else {
-            continue;
-        };
-        if nodes.len() != 4 {
-            continue;
-        }
-        let p0 = mesh.nodes[nodes[0] as usize];
-        let p1 = mesh.nodes[nodes[1] as usize];
-        let p2 = mesh.nodes[nodes[2] as usize];
-        let p3 = mesh.nodes[nodes[3] as usize];
-        let ax = p1[0] - p0[0];
-        let ay = p1[1] - p0[1];
-        let az = p1[2] - p0[2];
-        let bx = p2[0] - p0[0];
-        let by = p2[1] - p0[1];
-        let bz = p2[2] - p0[2];
-        let cx = p3[0] - p0[0];
-        let cy = p3[1] - p0[1];
-        let cz = p3[2] - p0[2];
-        let det = ax * (by * cz - bz * cy)
-            - ay * (bx * cz - bz * cx)
-            + az * (bx * cy - by * cx);
-        let vol = det.abs() / 6.0;
-        if vol.is_finite() && vol > 0.0 {
-            let q = 0.25 * vol;
-            for &nid in nodes {
-                volumes[nid as usize] += q;
-            }
-        }
-    }
-    Ok(volumes)
+    MeshTopology::magnetic_lumped_node_volumes(mesh, |index| cell_mask[index])
+        .map_err(|error| RunError {
+            message: format!("invalid Fourier region geometry for '{trimmed}': {error}"),
+        })
 }
 
 impl StreamingFourierProjector {
@@ -5118,7 +5076,7 @@ impl StreamingFourierProjector {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(region) => std::borrow::Cow::Owned(region_lumped_tet4_volumes(
+            Some(region) => std::borrow::Cow::Owned(region_lumped_volumes(
                 mesh,
                 object_segments,
                 mesh_parts,
@@ -5157,7 +5115,6 @@ impl StreamingFourierProjector {
         let window_weights = compute_spatial_window_weights(&raw_nodes, &window_name);
         let mut total_v2_weight = 0.0_f64;
         let mut centroid_num = [0.0_f64; 3];
-        let mut magnetic_nodes = Vec::with_capacity(raw_nodes.len());
         let mut projection_node_weights_m3 = vec![0.0; mesh.nodes.len()];
         let mut observable_scale_by_node = vec![1.0; mesh.nodes.len()];
         for ((node_idx, vol, pos), win_w) in raw_nodes.into_iter().zip(window_weights.into_iter()) {
@@ -5188,7 +5145,6 @@ impl StreamingFourierProjector {
             for axis in 0..3 {
                 centroid_num[axis] += v2_w * pos[axis];
             }
-            magnetic_nodes.push((node_idx, vol, v2_w, pos, obs_scale));
         }
         if !(total_v2_weight.is_finite() && total_v2_weight > 0.0) {
             return Err(RunError {
@@ -5197,6 +5153,21 @@ impl StreamingFourierProjector {
                 ),
             });
         }
+        // v1 integrates delta_m over the full magnetic mesh. The v2 weights are
+        // zero outside its requested region, even at shared interface nodes.
+        let magnetic_nodes = magnetic_node_volumes
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, volume)| volume > 0.0)
+            .map(|(index, volume)| (
+                index,
+                volume,
+                projection_node_weights_m3[index],
+                mesh.nodes[index],
+                observable_scale_by_node[index],
+            ))
+            .collect();
         let phase_origin_m = config.phase_origin_m.unwrap_or([
             centroid_num[0] / total_v2_weight,
             centroid_num[1] / total_v2_weight,
@@ -5238,7 +5209,9 @@ impl StreamingFourierProjector {
         let mut v1_im = vec![vec![0.0_f64; nk]; nc];
         let mut v2_re = vec![vec![0.0_f64; nk]; nc];
         let mut v2_im = vec![vec![0.0_f64; nk]; nc];
-        let uniform_window = self.window_name == "uniform";
+        let same_measure = self.window_name == "uniform"
+            && self.config.region_id.is_none()
+            && self.observable_name == "delta_m";
 
         match &self.config.k_grid {
             fullmag_ir::EigenFourierKGridIR::Line { count, .. } => {
@@ -5259,8 +5232,8 @@ impl StreamingFourierProjector {
                     let mut w2_im = [0.0_f64; 3];
                     let mut nonzero = false;
                     for (ci, &comp) in self.component_indices.iter().enumerate() {
-                        w1_re[ci] = vol * obs_scale * r_vec[comp];
-                        w1_im[ci] = vol * obs_scale * i_vec[comp];
+                        w1_re[ci] = vol * r_vec[comp];
+                        w1_im[ci] = vol * i_vec[comp];
                         w2_re[ci] = v2_w * obs_scale * r_vec[comp];
                         w2_im[ci] = v2_w * obs_scale * i_vec[comp];
                         nonzero |= w1_re[ci] != 0.0 || w1_im[ci] != 0.0;
@@ -5289,7 +5262,7 @@ impl StreamingFourierProjector {
                         for ci in 0..nc {
                             v1_re[ci][j] += w1_re[ci] * p_re - w1_im[ci] * p_im;
                             v1_im[ci][j] += w1_re[ci] * p_im + w1_im[ci] * p_re;
-                            if !uniform_window {
+                            if !same_measure {
                                 v2_re[ci][j] += w2_re[ci] * p_re - w2_im[ci] * p_im;
                                 v2_im[ci][j] += w2_re[ci] * p_im + w2_im[ci] * p_re;
                             }
@@ -5308,8 +5281,8 @@ impl StreamingFourierProjector {
                     let mut w2_im = [0.0_f64; 3];
                     let mut nonzero = false;
                     for (ci, &comp) in self.component_indices.iter().enumerate() {
-                        w1_re[ci] = vol * obs_scale * r_vec[comp];
-                        w1_im[ci] = vol * obs_scale * i_vec[comp];
+                        w1_re[ci] = vol * r_vec[comp];
+                        w1_im[ci] = vol * i_vec[comp];
                         w2_re[ci] = v2_w * obs_scale * r_vec[comp];
                         w2_im[ci] = v2_w * obs_scale * i_vec[comp];
                         nonzero |= w1_re[ci] != 0.0 || w1_im[ci] != 0.0;
@@ -5323,7 +5296,7 @@ impl StreamingFourierProjector {
                         for ci in 0..nc {
                             v1_re[ci][j] += w1_re[ci] * p_re - w1_im[ci] * p_im;
                             v1_im[ci][j] += w1_re[ci] * p_im + w1_im[ci] * p_re;
-                            if !uniform_window {
+                            if !same_measure {
                                 v2_re[ci][j] += w2_re[ci] * p_re - w2_im[ci] * p_im;
                                 v2_im[ci][j] += w2_re[ci] * p_im + w2_im[ci] * p_re;
                             }
@@ -5345,8 +5318,8 @@ impl StreamingFourierProjector {
                 k[0] * self.phase_origin_m[0] + k[1] * self.phase_origin_m[1] + k[2] * self.phase_origin_m[2];
             let (sh_im, sh_re) = shift_angle.sin_cos();
             for ci in 0..nc {
-                let raw_re = if uniform_window { v1_re[ci][j] } else { v2_re[ci][j] };
-                let raw_im = if uniform_window { v1_im[ci][j] } else { v2_im[ci][j] };
+                let raw_re = if same_measure { v1_re[ci][j] } else { v2_re[ci][j] };
+                let raw_im = if same_measure { v1_im[ci][j] } else { v2_im[ci][j] };
                 v2_re[ci][j] = inv_w * (raw_re * sh_re - raw_im * sh_im);
                 v2_im[ci][j] = inv_w * (raw_re * sh_im + raw_im * sh_re);
             }
@@ -6541,6 +6514,71 @@ mod fourier_projection_tests {
     }
 
     #[test]
+    fn mixed_cell_fourier_projection_preserves_legacy_volume_and_regional_observable() {
+        use fullmag_ir::{EigenFourierKGridIR, FemCellTypeIR, FemConnectivityIR, FemObjectSegmentIR};
+
+        // Disconnected reference tet, unit-height prism, and cube with known volumes.
+        let mut mesh = fullmag_ir::MeshIR::default();
+        mesh.nodes = vec![
+            [0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.],
+            [2., 0., 0.], [3., 0., 0.], [2., 1., 0.], [2., 0., 1.], [3., 0., 1.], [2., 1., 1.],
+            [4., 0., 0.], [5., 0., 0.], [5., 1., 0.], [4., 1., 0.],
+            [4., 0., 1.], [5., 0., 1.], [5., 1., 1.], [4., 1., 1.],
+        ];
+        mesh.cells = FemConnectivityIR {
+            types: vec![FemCellTypeIR::Tet4, FemCellTypeIR::Prism6, FemCellTypeIR::Hex8],
+            offsets: vec![0, 4, 10, 18],
+            nodes: (0..18).collect(),
+            global_ordinals: vec![0, 1, 2],
+            mesh_parts: Vec::new(),
+        };
+        mesh.element_markers = vec![1, 2, 3];
+        let region = FemObjectSegmentIR {
+            object_id: "prism-and-cube".into(), geometry_id: None,
+            node_start: 4, node_count: 14, element_start: 1, element_count: 2,
+            boundary_face_start: 0, boundary_face_count: 0,
+        };
+        let regional = region_lumped_volumes(&mesh, std::slice::from_ref(&region), &[], &region.object_id).unwrap();
+        assert_eq!(&regional[..4], &[0.; 4]);
+        assert!(regional[4..10].iter().all(|v| (v - 1.0 / 12.0).abs() < 1e-12));
+        assert!(regional[10..].iter().all(|v| (v - 1.0 / 8.0).abs() < 1e-12));
+        let volumes = MeshTopology::magnetic_lumped_node_volumes(&mesh, |_| true).unwrap();
+        let mut material = fullmag_ir::MaterialIR::default();
+        material.saturation_magnetisation = 5.0;
+        let mut real = vec![[0., 0., 1.]; mesh.nodes.len()];
+        real[..4].fill([0., 0., 3.]);
+        let imag = vec![[0.; 3]; mesh.nodes.len()];
+        for grid in [
+            EigenFourierKGridIR::Line {
+                direction: [1., 0., 0.], k_min_rad_per_m: 0., k_max_rad_per_m: 1., count: 2,
+            },
+            EigenFourierKGridIR::Explicit { k_vectors_rad_per_m: vec![[0.; 3]] },
+        ] {
+            let outputs = [OutputIR::EigenSpectrum {
+                quantity: "eigenfrequency".into(),
+                scope: None,
+                fourier_projection: Some(fullmag_ir::EigenFourierProjectionIR {
+                    k_grid: grid, components: vec!["z".into()], weighting: "fem_volume".into(),
+                    include_complex_amplitudes: true, observable: Some("delta_M".into()),
+                    normalization: Some("v2_volume_weighted_mean".into()), window: Some("uniform".into()),
+                    region_id: Some(region.object_id.clone()), phase_origin_m: None,
+                }),
+            }];
+            let mut projector = StreamingFourierProjector::from_outputs_with_context(
+                &outputs, &mesh, &volumes, Some(&material), std::slice::from_ref(&region), &[], 0,
+            ).unwrap().unwrap();
+            projector.project_mode(0, 1e9, 0., &real, &imag, true);
+            // Legacy integral: 3 * V_tet + V_prism + V_cube = 2.
+            let v1 = projector.modes_v1[0]["amplitudes_real_by_component"]["z"][0].as_f64().unwrap();
+            assert!((v1 - 2.).abs() < 1e-12);
+            // Normalized regional v2: Ms * (V_prism + V_cube) / (V_prism + V_cube).
+            let v2 = projector.modes_v2[0]["amplitudes_real_by_component"]["z"][0].as_f64().unwrap();
+            assert!((v2 - 5.).abs() < 1e-12);
+            assert!((projector.total_v2_weight - 1.5).abs() < 1e-12);
+        }
+    }
+
+    #[test]
     fn region_projection_excludes_marker_zero_air_but_keeps_nonzero_magnetic_markers() {
         let mut mesh = fullmag_ir::MeshIR::default();
         mesh.mesh_name = "magnetic-plus-air-tetrahedra".to_string();
@@ -6566,11 +6604,11 @@ mod fourier_projection_tests {
             boundary_face_start: 0,
             boundary_face_count: 0,
         };
-        let volumes = region_lumped_tet4_volumes(&mesh, &[segment], &[], "whole-domain").unwrap();
+        let volumes = region_lumped_volumes(&mesh, &[segment], &[], "whole-domain").unwrap();
         assert!(volumes[..4].iter().all(|volume| (*volume - 1.0 / 24.0).abs() < 1.0e-12));
         assert!(volumes[4..].iter().all(|volume| *volume == 0.0));
         mesh.element_markers = vec![0, 0];
-        let volumes = region_lumped_tet4_volumes(
+        let volumes = region_lumped_volumes(
             &mesh,
             &[fullmag_ir::FemObjectSegmentIR {
                 object_id: "whole-domain".to_string(),

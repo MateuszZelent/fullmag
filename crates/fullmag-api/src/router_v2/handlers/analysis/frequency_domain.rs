@@ -1490,58 +1490,15 @@ fn try_load_generation_mesh_volumes(
     if mesh.nodes.is_empty() || mesh.cells.is_empty() {
         return Ok(None);
     }
-    if mesh.cells.require_tet4().is_err() {
+    let unmarked_magnetic_mesh = mesh.element_markers.is_empty()
+        && domain_mesh_mode.as_deref() == Some("merged_magnetic_mesh");
+    if mesh.element_markers.len() != mesh.cells.len() && !unmarked_magnetic_mesh {
         return Ok(None);
     }
-    let magnetic_cells: Vec<bool> = if mesh.element_markers.len() == mesh.cells.len() {
-        let has_air = mesh.element_markers.iter().any(|&marker| marker == 0);
-        let has_magnetic = mesh.element_markers.iter().any(|&marker| marker != 0);
-        if has_air && has_magnetic {
-            mesh.element_markers.iter().map(|&marker| marker != 0).collect()
-        } else {
-            // Match MeshTopology: without a mixed magnetic/air partition, the
-            // mesh is treated as wholly magnetic, including uniform marker zero.
-            vec![true; mesh.cells.len()]
-        }
-    } else if mesh.element_markers.is_empty()
-        && domain_mesh_mode.as_deref() == Some("merged_magnetic_mesh")
-    {
-        vec![true; mesh.cells.len()]
-    } else {
+    let Ok(volumes) = fullmag_runner::MeshTopology::magnetic_lumped_node_volumes(&mesh, |_| true)
+    else {
         return Ok(None);
     };
-    let mut volumes = vec![0.0_f64; mesh.nodes.len()];
-    for (cell_index, cell) in mesh.cells.iter().enumerate() {
-        if !magnetic_cells[cell_index] {
-            continue;
-        }
-        let nodes = cell.nodes;
-        if nodes.len() != 4 || nodes.iter().any(|&node| node as usize >= mesh.nodes.len()) {
-            return Ok(None);
-        }
-        let p0 = mesh.nodes[nodes[0] as usize];
-        let p1 = mesh.nodes[nodes[1] as usize];
-        let p2 = mesh.nodes[nodes[2] as usize];
-        let p3 = mesh.nodes[nodes[3] as usize];
-        let ax = p1[0] - p0[0];
-        let ay = p1[1] - p0[1];
-        let az = p1[2] - p0[2];
-        let bx = p2[0] - p0[0];
-        let by = p2[1] - p0[1];
-        let bz = p2[2] - p0[2];
-        let cx = p3[0] - p0[0];
-        let cy = p3[1] - p0[1];
-        let cz = p3[2] - p0[2];
-        let vol = (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx))
-            .abs()
-            / 6.0;
-        if vol.is_finite() && vol > 0.0 {
-            let q = 0.25 * vol;
-            for &node in nodes {
-                volumes[node as usize] += q;
-            }
-        }
-    }
     if volumes.iter().any(|&v| v > 0.0) {
         Ok(Some((mesh, topology_fingerprint, volumes)))
     } else {
@@ -1661,17 +1618,20 @@ fn mode_field_layout_supported(
     let Some(array_metadata) = source.read_json(&array_metadata_path)? else {
         return Ok(false);
     };
-    let shape_matches = array_metadata
-        .get("shape")
-        .and_then(Value::as_array)
-        .is_some_and(|shape| {
+    let matches_field_shape = |value: &Value| {
+        value.as_array().is_some_and(|shape| {
             shape.len() == expected_shape.len()
                 && shape
                     .iter()
                     .zip(expected_shape)
                     .all(|(actual, expected)| actual.as_u64() == Some(expected))
-        });
-    Ok(shape_matches
+        })
+    };
+    Ok(array_metadata.get("shape").is_some_and(matches_field_shape)
+        && array_metadata.get("chunks").is_none_or(matches_field_shape)
+        && array_metadata.get("filters").is_none_or(|filters| {
+            filters.is_null() || filters.as_array().is_some_and(Vec::is_empty)
+        })
         && array_metadata.get("dtype").and_then(Value::as_str) == Some("<f8")
         && array_metadata
             .get("compressor")
@@ -1943,7 +1903,7 @@ fn load_exact_fourier_projection_context(
     let Some((mesh, topology_fingerprint, magnetic_node_volumes_m3)) =
         try_load_generation_mesh_volumes(source, sample_index)?
     else {
-        return Ok((None, Some("this generation has no verifiable tetrahedral magnetic mesh".to_string())));
+        return Ok((None, Some("this generation has no verifiable magnetic mesh".to_string())));
     };
     let total_volume = magnetic_node_volumes_m3.iter().sum::<f64>();
     if !total_volume.is_finite() || total_volume <= 0.0 {
@@ -2254,7 +2214,7 @@ pub(crate) fn evaluate_fourier_k_query_from_source(
             &source_schema_version,
             sample_index,
         )?;
-    let mut exact_fields = BTreeMap::<u64, FourierKModeField>::new();
+    let mut mode_inputs = Vec::new();
     if let Some(projection) = projection_context.as_ref() {
         for mode in raw_modes.iter().filter(|mode| mode.field_available) {
             let Some(mode_index) = u32::try_from(mode.mode_index).ok() else {
@@ -2286,7 +2246,14 @@ pub(crate) fn evaluate_fourier_k_query_from_source(
                 ));
                 continue;
             }
-            exact_fields.insert(mode.mode_index, field);
+            mode_inputs.push(fullmag_runner::FourierKQueryModeInput {
+                mode_index: mode_index as usize,
+                mode_id: mode.mode_id.clone(),
+                frequency_hz: mode.frequency_hz,
+                frequency_imag_hz: mode.frequency_imag_hz,
+                real: field.real,
+                imag: field.imag,
+            });
         }
     }
     if raw_modes.is_empty() {
@@ -2295,28 +2262,9 @@ pub(crate) fn evaluate_fourier_k_query_from_source(
         exact_unavailable_reason = Some("the generation has no exact Fourier projection geometry".to_string());
     }
 
-    let all_fields_available = !raw_modes.is_empty()
-        && raw_modes
-            .iter()
-            .all(|mode| exact_fields.contains_key(&mode.mode_index));
+    let all_fields_available = !raw_modes.is_empty() && mode_inputs.len() == raw_modes.len();
     if all_fields_available {
         if let Some(projection) = projection_context.as_ref() {
-            let mode_inputs = raw_modes
-                .iter()
-                .map(|mode| {
-                    let field = exact_fields
-                        .get(&mode.mode_index)
-                        .expect("all exact fields were checked");
-                    fullmag_runner::FourierKQueryModeInput {
-                        mode_index: mode.mode_index as usize,
-                        mode_id: mode.mode_id.clone(),
-                        frequency_hz: mode.frequency_hz,
-                        frequency_imag_hz: mode.frequency_imag_hz,
-                        real: field.real.clone(),
-                        imag: field.imag.clone(),
-                    }
-                })
-                .collect::<Vec<_>>();
             let configured_projection = fullmag_runner::FourierKQueryProjection {
                 node_weights_m3: &projection.projection_node_weights_m3,
                 observable_scale_by_node: &projection.observable_scale_by_node,
@@ -2399,6 +2347,11 @@ pub(crate) fn evaluate_fourier_k_query_from_source(
         exact_unavailable_reason = Some("not every filtered mode has a matching saved spatial field".to_string());
     }
 
+    let mut fields_by_mode = mode_inputs
+        .into_iter()
+        .map(|mode| (mode.mode_index as u64, mode))
+        .collect::<BTreeMap<_, _>>();
+
     // Group near-degenerate modes by frequency within cluster_tol_hz
     let mut freq_order: Vec<usize> = (0..raw_modes.len()).collect();
     freq_order.sort_by(|&a, &b| {
@@ -2432,27 +2385,11 @@ pub(crate) fn evaluate_fourier_k_query_from_source(
         let mut gram_weight: Option<f64> = None;
         if r > 1 {
             if let Some(projection) = projection_context.as_ref() {
-                if group
+                let cluster_inputs: Vec<_> = group
                     .iter()
-                    .all(|&idx| exact_fields.contains_key(&raw_modes[idx].mode_index))
-                {
-                    let cluster_inputs = group
-                        .iter()
-                        .map(|&idx| {
-                            let mode = &raw_modes[idx];
-                            let field = exact_fields
-                                .get(&mode.mode_index)
-                                .expect("cluster field availability was checked");
-                            fullmag_runner::FourierKQueryModeInput {
-                                mode_index: mode.mode_index as usize,
-                                mode_id: mode.mode_id.clone(),
-                                frequency_hz: mode.frequency_hz,
-                                frequency_imag_hz: mode.frequency_imag_hz,
-                                real: field.real.clone(),
-                                imag: field.imag.clone(),
-                            }
-                        })
-                        .collect::<Vec<_>>();
+                    .filter_map(|&idx| fields_by_mode.remove(&raw_modes[idx].mode_index))
+                    .collect();
+                if cluster_inputs.len() == r {
                     let configured_projection = fullmag_runner::FourierKQueryProjection {
                         node_weights_m3: &projection.projection_node_weights_m3,
                         observable_scale_by_node: &projection.observable_scale_by_node,
@@ -6703,6 +6640,27 @@ mod fourier_k_query_generation_tests {
                 "invalid {field} declaration must disable exact Fourier reads"
             );
         }
+        for (field, invalid_value) in [
+            ("chunks", serde_json::json!([2, 3, 2])),
+            ("filters", serde_json::json!([{"id": "delta", "dtype": "<f8"}])),
+        ] {
+            let mut array = zarray.clone();
+            array[field] = invalid_value;
+            let root = tempfile::tempdir().unwrap();
+            let generation = super::super::results::write_immutable_result_generation_for_test(
+                root.path(),
+                [(format!("{array_path}/.zarray"), serde_json::to_vec(&array).unwrap())],
+                None,
+            );
+            let source = LocalFourierKQueryArtifactSource {
+                artifact_dir: root.path(),
+                generation: Some(&generation),
+            };
+            assert!(
+                !mode_field_layout_supported(&source, &chunk_path, Some(&metadata), 4).unwrap(),
+                "invalid array {field} must disable exact Fourier reads"
+            );
+        }
     }
 
     #[test]
@@ -6887,6 +6845,46 @@ mod fourier_k_query_generation_tests {
                 assert!(response.candidates[0].field_available);
             }
         }
+    }
+
+    #[test]
+    fn legacy_query_uses_the_magnetic_part_of_a_mixed_mesh() {
+        let mesh = fullmag_ir::MeshIR {
+            mesh_name: "prism-and-air".into(),
+            nodes: vec![
+                [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0],
+                [2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0], [2.0, 0.0, 1.0],
+            ],
+            cells: fullmag_ir::FemConnectivityIR {
+                types: vec![fullmag_ir::FemCellTypeIR::Prism6, fullmag_ir::FemCellTypeIR::Tet4],
+                offsets: vec![0, 6, 10],
+                nodes: (0..10).collect(),
+                global_ordinals: vec![0, 1],
+                mesh_parts: vec![],
+            },
+            element_markers: vec![1, 0],
+            ..Default::default()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let generation = super::super::results::write_immutable_result_generation_for_test(
+            root.path(),
+            [("eigen/source_mesh.json".to_string(), serde_json::to_vec(&mesh).unwrap())],
+            None,
+        );
+        let source = LocalFourierKQueryArtifactSource {
+            artifact_dir: root.path(),
+            generation: Some(&generation),
+        };
+        let (_, fingerprint, weights) = try_load_generation_mesh_volumes(&source, 0)
+            .unwrap()
+            .expect("legacy generation contains a magnetic prism");
+        assert_eq!(fingerprint, mesh.mixed_topology_fingerprint_v3().unwrap());
+        assert_eq!(weights.len(), 10);
+        for weight in &weights[..6] {
+            assert!((*weight - 1.0 / 12.0).abs() < 1.0e-12);
+        }
+        assert!(weights[6..].iter().all(|weight| *weight == 0.0));
     }
 
     #[test]

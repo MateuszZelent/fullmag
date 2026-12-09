@@ -29,6 +29,12 @@ jobs:
           grep -F "multi_stage_hysteresis_manifests_preserve_resolved_source_paths_and_revisions ... ok" "$RUNNER_TEMP/result-datasets.log"
           grep -F "resolved_hysteresis_source_ref_rejects_parent_components ... ok" "$RUNNER_TEMP/result-datasets.log"
           grep -F "generation_binding_replaces_every_payload_generation_query_without_changing_legacy_keys ... ok" "$RUNNER_TEMP/result-datasets.log"
+      - name: Verify generation-bound Fourier queries and run-scoped field selection
+        run: |
+          cargo test --locked -p fullmag-api --bin fullmag-api fourier_k_query_generation_tests
+          cargo test --locked -p fullmag-api --bin fullmag-api run_scoped_fourier_k_query
+      - name: Verify finite Fourier projections on tetrahedra, prisms and hexahedra
+        run: cargo test --locked -p fullmag-runner --lib fourier_projection_tests --no-fail-fast
       - name: Run captured artifact generation and field binary contracts
         run: |
           set -o pipefail

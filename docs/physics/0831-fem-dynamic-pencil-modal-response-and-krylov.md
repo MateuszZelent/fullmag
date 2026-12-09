@@ -6323,7 +6323,8 @@ Dla zdegenerowanego klastra o bazie $V=[v_1,\dots,v_r]$, macierzy Grama w metryc
 | $\mathbf r_s$, $\sigma_s$ | Środek oraz szerokość przestrzenna obwiedni źródła | $\mathrm m$ |
 | $\mathbf k_{\mathrm{src}}$, $\theta$ | Wektor fali nośnej oraz faza źródła RF | $\mathrm{rad\,m^{-1}}$, $\mathrm{rad}$ |
 | $R$, $w(\mathbf r)$, $W_R$, $\mathbf r_\ast$ | Obszar projekcji, okno bezwymiarowe, objętość ważona i początek fazy | $\mathrm m^3$, $1$, $\mathrm m^3$, $\mathrm m$ |
-| $F_{n,p}(\mathbf k)$, $I_{n,p}(\mathbf k)$ | Znormalizowana amplituda zespolona i moc projekcji Fouriera | $1$ (dla $\delta\mathbf m$) lub $\mathrm{A\,m^{-1}}$ (dla $\delta\mathbf M$) |
+| $F_{n,p}(\mathbf k)$ | Znormalizowana amplituda zespolona projekcji Fouriera | $1$ dla $\delta\mathbf m$, $\mathrm{A\,m^{-1}}$ dla $\delta\mathbf M$ |
+| $I_{n,p}(\mathbf k)$ | Intensywność projekcji Fouriera, $\lvert F_{n,p}(\mathbf k)\rvert^2$ | $1$ dla $\delta\mathbf m$, $\mathrm{A^2\,m^{-2}}$ dla $\delta\mathbf M$ |
 | $G$, $W_{\mathrm{cluster}}$ | Macierz Grama podprzestrzeni klastra oraz niezmiennicza waga projekcji | $\mathrm m^3$, $1$ |
 
 | Solver | Urządzenie | Stan | Uzasadnienie |
