@@ -6,6 +6,7 @@ import fullmag as fm
 from fullmag import world
 from fullmag.runtime.loader import load_problem_from_script
 from fullmag.runtime.scene_document import build_scene_document_from_builder
+from fullmag.runtime.scene_document_ir import scene_document_to_execution_config
 from fullmag.runtime.script_builder import (
     export_builder_draft,
     render_loaded_problem_as_script,
@@ -53,6 +54,25 @@ def test_script_and_scene_roundtrip(tmp_path):
         assert 'study.objects.mesh.by_id("layer-a").auto(True)' in exported
         path.write_text(exported)
         assert load(path)[1] == expected
+
+
+def test_managed_scene_preserves_automatic_mesh_intent(tmp_path):
+    path = tmp_path / "study.py"
+    path.write_text(SCRIPT)
+    loaded, expected = load(path)
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+    config = scene_document_to_execution_config(
+        scene,
+        requested_backend="fem",
+        requested_device="cpu",
+        requested_precision="double",
+        requested_mode="strict",
+        source_root=tmp_path,
+    )
+    metadata = config["ir"]["problem_meta"]["runtime_metadata"]
+    assert metadata["mesh_workflow"]["automatic"] == expected
+    assert config["study_pipeline"]
+    assert config["ir"].get("geometry_assets") is None
 
 
 def test_disable_removes_only_the_selected_policy():

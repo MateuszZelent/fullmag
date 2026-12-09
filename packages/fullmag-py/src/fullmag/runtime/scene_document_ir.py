@@ -102,6 +102,7 @@ _STUDY_FIELDS = frozenset(
         "shared_domain_mesh",
         "shared_domain_mesh_source",
         "fem_domain_mesh",
+        "automatic_mesh",
         "mesh_defaults",
         "mesh_interfaces",
         "stages",
