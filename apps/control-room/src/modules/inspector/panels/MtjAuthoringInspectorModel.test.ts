@@ -188,6 +188,26 @@ describe("MTJ authoring inspector model parity and accessibility", () => {
     expect(voronoi.gb_exchange_scale).toBe(0.25);
   });
 
+  it("serializes new MTJ resources with the solver schema and constitutive formula for each model", () => {
+    expect(buildTunnelBarrier(tunnelBarrierDraft(null))).toMatchObject({
+      schema_version: "mtj_tunnel_barrier.v1",
+      formula_version: "tunnel_barrier_bdr_torkance.fullmag.v1",
+    });
+    expect(buildInterfacialAnisotropy(interfacialAnisotropyDraft(null))).toMatchObject({
+      schema_version: "mtj_interfacial_anisotropy.v1",
+      formula_version: "interfacial_pma_vcma.fullmag.v1",
+    });
+    expect(buildExternalCircuit(externalCircuitDraft(null)).schema_version).toBe("mtj_external_circuit.v1");
+    const bias = exchangeBiasDraft(null);
+    expect(buildExchangeBias(bias)).toMatchObject({
+      schema_version: "mtj_exchange_bias.v1",
+      formula_version: "exchange_bias_unidirectional.fullmag.v1",
+    });
+    for (const afModel of ["mauri_domain_wall", "granular_thermal_af"] as const) {
+      expect(buildExchangeBias({ ...bias, afModel }).formula_version).toBe("exchange_bias_rotatable_af.fullmag.v1");
+    }
+  });
+
   it("locks UnsupportedAuthoringRecord as read-only and never claims validated capability", () => {
     const unsupported = { kind: "unsupported", raw: { future_field: 42 } };
     expect(isUnsupportedMtjRecord(unsupported)).toBe(true);
