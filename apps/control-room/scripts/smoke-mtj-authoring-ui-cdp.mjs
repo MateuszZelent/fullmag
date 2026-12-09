@@ -137,7 +137,7 @@ export async function startMtjFixtureServer(options = {}) {
       torkance_fl_b1: 0,
       torkance_fl_b2: 0,
       schema_version: "mtj_tunnel_barrier.v1",
-      formula_version: "bdr_slonczewski.v1",
+      formula_version: "tunnel_barrier_bdr_torkance.fullmag.v1",
     },
     {
       id: "future-tunnel",
@@ -150,12 +150,7 @@ export async function startMtjFixtureServer(options = {}) {
     {
       id: "known-eb",
       enabled: true,
-      surface_selector: {
-        kind: "multilayer_face_pair",
-        axis: "z",
-        lower_object_id: "pinned_layer",
-        upper_object_id: "free_layer",
-      },
+      surface_selector: { kind: "box_face", object_id: "pinned_layer", face: "bottom" },
       J_eb: 1.5e-4,
       K_rot: 0,
       direction: [1, 0, 0],
@@ -164,27 +159,22 @@ export async function startMtjFixtureServer(options = {}) {
       af_anisotropy_Jpm3: null,
       af_grain_size_m: null,
       af_seed: null,
-      schema_version: "exchange_bias.v1",
-      formula_version: "exchange_bias.fullmag.v1",
+      schema_version: "mtj_exchange_bias.v1",
+      formula_version: "exchange_bias_unidirectional.fullmag.v1",
     },
   ];
   const interfacialAnisotropies = [
     {
       id: "known-pma",
       enabled: true,
-      surface_selector: {
-        kind: "multilayer_face_pair",
-        axis: "z",
-        lower_object_id: "pinned_layer",
-        upper_object_id: "free_layer",
-      },
+      surface_selector: { kind: "box_face", object_id: "free_layer", face: "bottom" },
       K_s: 1.1e-3,
       vcma_xi: 3e-14,
       barrier_thickness: 1.1e-9,
       tunnel_barrier_id: "known-tunnel",
       normal: [0, 0, 1],
-      schema_version: "interfacial_anisotropy.v1",
-      formula_version: "ipma_vcma.fullmag.v1",
+      schema_version: "mtj_interfacial_anisotropy.v1",
+      formula_version: "interfacial_pma_vcma.fullmag.v1",
     },
   ];
   const externalCircuits = [
@@ -199,7 +189,7 @@ export async function startMtjFixtureServer(options = {}) {
       r_series: 10,
       r_shunt: null,
       c_pad: 1e-13,
-      l_field_line: 1e-10,
+      l_field_line: 0,
       bias_tee_c: null,
       bias_tee_l: null,
       r_load: null,
@@ -210,7 +200,7 @@ export async function startMtjFixtureServer(options = {}) {
       rf_phase_rad: 0,
       field_line_drive: null,
       dc_envelope: null,
-      schema_version: "external_circuit.v1",
+      schema_version: "mtj_external_circuit.v1",
     },
   ];
 
@@ -1310,14 +1300,24 @@ async function ensureModelExplorerOpen() {
   await waitForVisible(".fm-explorer");
 }
 
-async function clickSelector(selector) {
-  await waitForVisible(selector);
-  await evaluate(`() => {
-    const node = document.querySelector(${JSON.stringify(selector)});
-    node.scrollIntoView({ block: "center", inline: "center" });
-    node.click();
-    return true;
-  }`);
+async function clickExplorerRow(selector) {
+  const point = await waitForEvaluate(`() => {
+    const row = document.querySelector(${JSON.stringify(selector)});
+    const label = row?.querySelector(".fm-explorer-tree-row__label");
+    if (!label) return null;
+    label.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const rect = label.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    return row.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+  }`, `pointer target ${selector}`);
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await cdp.send("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 }, sessionId);
+  }
+  await waitForEvaluate(
+    `() => document.querySelector(${JSON.stringify(selector)})?.getAttribute("aria-selected") === "true"`,
+    `selected Explorer row ${selector}`,
+  );
 }
 
 async function clickTabByText(text) {
@@ -1576,7 +1576,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       await waitForVisible('[data-node-id="model:physics:global:module:known-circuit"]');
 
       // unsupported variant must be read-only.
-      await clickSelector('[data-node-id="model:physics:cross-object:module:future-tunnel"]');
+      await clickExplorerRow('[data-node-id="model:physics:cross-object:module:future-tunnel"]');
       await waitForVisible('.fm-inspector [data-slot="opaque-readonly-payload"]');
       const unsupportedButtons = await evaluate(`() => Array.from(document.querySelectorAll('.fm-inspector button'))
         .map((b) => (b.textContent || "").replace(/\\s+/g, " ").trim())
@@ -1586,7 +1586,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       }
 
       // Inspect known tunnel barrier and verify clone-only validation does not mutate sceneRevision.
-      await clickSelector('[data-node-id="model:physics:cross-object:module:known-tunnel"]');
+      await clickExplorerRow('[data-node-id="model:physics:cross-object:module:known-tunnel"]');
       await waitForText(".fm-inspector", "known-tunnel");
       await waitForText(".fm-inspector", "Capability: semantic_only (unvalidated)");
       const revBeforeValidate = fixtureServer.sceneRevision();
@@ -1605,6 +1605,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         throw new Error("Clone-only MTJ validation incremented sceneRevision.");
       }
 
+      await clickEnabledInspectorButton("Revert");
+
       // Open Ribbon -> Physics -> Add Physics -> verify all 4 MTJ items & create new barrier.
       await clickTabByText("Physics");
       await openVisibleMenuButton("Add Physics");
@@ -1619,13 +1621,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       await setControl("Tunnel barrier ID", "added-tb");
       await clickEnabledInspectorButton("Create");
       await waitForCondition(
-        async () => fixtureServer.requests.some((r) => r.method === "POST" && r.path === "/v2/sessions/current/model/tunnel-barriers"),
-        "POST /v2/sessions/current/model/tunnel-barriers",
+        async () => fixtureServer.requests.some((r) => r.method === "POST"
+          && r.path === "/v2/sessions/current/model/tunnel-barriers"
+          && r.body?.resource?.id === "added-tb"
+          && r.body.resource.formula_version === "tunnel_barrier_bdr_torkance.fullmag.v1"),
+        "POST the new tunnel barrier with its solver formula version",
       );
       await waitForText(".fm-inspector", "added-tb");
 
       // Verify HTTP 409 conflict surfacing on stale replace.
-      await clickSelector('[data-node-id="model:physics:cross-object:module:known-tunnel"]');
+      await clickExplorerRow('[data-node-id="model:physics:cross-object:module:known-tunnel"]');
       await waitForText(".fm-inspector", "known-tunnel");
       await waitForText(".fm-inspector", "Capability: semantic_only (unvalidated)");
       await waitForEvaluate(`() => {
@@ -1641,7 +1646,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       }
 
       // Verify WebGL 3D <canvas> is visible, not lost, and has non-zero drawing buffer.
-      const canvasMetrics = await waitForEvaluate(`() => {
+      const readCanvas = `() => {
         const canvases = Array.from(document.querySelectorAll("canvas"));
         for (const c of canvases) {
           const rect = c.getBoundingClientRect();
@@ -1657,23 +1662,30 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
           };
         }
         return null;
-      }`, "WebGL 3D canvas visible with non-zero drawing buffer");
-      if (!canvasMetrics || canvasMetrics.isContextLost || canvasMetrics.drawingBufferWidth <= 0 || canvasMetrics.drawingBufferHeight <= 0) {
-        throw new Error(`Invalid WebGL canvas metrics: ${JSON.stringify(canvasMetrics)}`);
-      }
-
-      // Verify responsive width 900px + dark/light toggle without overflow or WebGL loss.
-      for (const width of [900, 1440]) {
+      }`;
+      const canvasMetrics = [];
+      for (const [width, theme] of [[900, "light"], [1440, "dark"]]) {
         await cdp.send("Emulation.setDeviceMetricsOverride", {
           deviceScaleFactor: 1,
           height: 900,
           mobile: false,
           width,
         }, sessionId);
+        await evaluate(`() => {
+          if (document.documentElement.dataset.theme !== ${JSON.stringify(theme)}) {
+            window.dispatchEvent(new Event("fullmag:theme-toggle"));
+          }
+        }`);
         await waitForEvaluate(`() => {
           const inspector = document.querySelector(".fm-inspector");
-          return Boolean(inspector && inspector.getBoundingClientRect().width > 0);
-        }`, "wait for inspector after viewport resize");
+          return document.documentElement.dataset.theme === ${JSON.stringify(theme)}
+            && inspector?.getBoundingClientRect().width > 0;
+        }`, `${width}px Inspector in ${theme} theme`);
+        const canvas = await waitForEvaluate(readCanvas, `WebGL canvas at ${width}px in ${theme} theme`);
+        if (canvas.isContextLost || canvas.drawingBufferWidth <= 0 || canvas.drawingBufferHeight <= 0) {
+          throw new Error(`Invalid WebGL canvas at ${width}px in ${theme} theme: ${JSON.stringify(canvas)}`);
+        }
+        canvasMetrics.push({ width, theme, ...canvas });
         const overflow = await evaluate(`() => {
           const inspector = document.querySelector(".fm-inspector");
           return inspector ? { cw: inspector.clientWidth, sw: inspector.scrollWidth } : { cw: 0, sw: 0 };
@@ -1682,13 +1694,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
           throw new Error(`Inspector horizontal overflow at ${width}px: ${JSON.stringify(overflow)}`);
         }
       }
-      await evaluate(`() => {
-        const root = document.documentElement;
-        const prev = root.getAttribute("data-theme") || "dark";
-        root.setAttribute("data-theme", prev === "dark" ? "light" : "dark");
-        root.setAttribute("data-theme", prev);
-        return true;
-      }`);
 
       const failure = mtjAuthoringSmokeFailure(browserErrors, fixtureServer.unhandledRequests);
       if (failure !== null) throw new Error(failure);
