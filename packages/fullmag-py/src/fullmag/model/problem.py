@@ -1058,6 +1058,7 @@ def build_geometry_assets_for_request(
     _realized_object_mesh_sink: dict[str, object] | None = None,
     _coincident_closures: Mapping[str, object] | None = None,
     _frozen_source_meshes: Mapping[str, dict] | None = None,
+    _automatic_mesh_inputs: dict[str, object] | None = None,
 ) -> dict[str, Any] | None:
     if discretization is None:
         if any(isinstance(entry, Mapping) and entry.get("source") is not None
@@ -1071,6 +1072,13 @@ def build_geometry_assets_for_request(
         and discretization.fem is None
     )
     from fullmag.meshing._mesh_targets import _scope_per_geometry_entries
+
+    if _automatic_mesh_inputs is not None:
+        if fdm_only or discretization.fem is None:
+            raise ValueError("automatic mesh preparation requires an executable FEM discretization")
+        # A provisional envelope enables the shared builder even with no
+        # authored universe. Its final bounds are resolved in preparation.
+        study_universe = dict(study_universe or {"mode": "auto"})
 
     owner_geometry_names = tuple(dict.fromkeys(
         [*(geometry_object_ids or ()), *(geometry.geometry_name for geometry in geometries)]
@@ -1111,6 +1119,19 @@ def build_geometry_assets_for_request(
     )
     if _frozen_source_meshes:
         asset_cache_key += json.dumps(_frozen_source_meshes, sort_keys=True, allow_nan=False)
+    if _automatic_mesh_inputs is not None:
+        asset_cache_key += json.dumps(_automatic_mesh_inputs, sort_keys=True, allow_nan=False)
+        if (
+            explicit_object_sources or _frozen_source_meshes
+            or (mesh_workflow or {}).get("domain_mesh_source")
+            or (mesh_workflow or {}).get("frozen_magnetic_submesh_source")
+            or (mesh_workflow or {}).get("operations")
+            or object_regions
+        ):
+            raise ValueError(
+                "automatic FEM mesh requires generated CAD geometry without pinned meshes, "
+                "explicit remeshing operations, or separately processed object regions"
+            )
     if _coincident_closures:
         from fullmag.runtime.transport_identity import tagged_json_digest
         asset_cache_key += tagged_json_digest({name: closure.to_ir() for name, closure in _coincident_closures.items()})
@@ -1215,7 +1236,8 @@ def build_geometry_assets_for_request(
         or (
             requested_backend == BackendTarget.AUTO
             and discretization.fem is not None
-            and (discretization.fem.mesh is not None or bool(explicit_object_sources))
+            and (discretization.fem.mesh is not None or bool(explicit_object_sources)
+                 or _automatic_mesh_inputs is not None)
         )
     )
 
@@ -1522,6 +1544,11 @@ def build_geometry_assets_for_request(
                     spacer_kinds_by_pair=spacer_kinds_by_pair,
                     vcma_interface_hints=vcma_interface_hints,
                 )
+                if _automatic_mesh_inputs is not None:
+                    from fullmag.meshing.persistence import _document_sha256
+
+                    shared_cache_document["automatic_mesh_inputs"] = _automatic_mesh_inputs
+                    shared_cache_key = _document_sha256(shared_cache_document)
                 shared_cache_dir = fem_mesh_cache_dir / (
                     "shared_domains-v2" if v2_cache_enabled else "shared_domains"
                 )
@@ -1618,12 +1645,12 @@ def build_geometry_assets_for_request(
                     )
 
             if not cached_shared_domain:
-                domain_mesh, region_markers, build_report = (
-                    realize_fem_domain_mesh_asset_from_components_with_report(
+                def build_shared_domain(universe, workflow):
+                    return realize_fem_domain_mesh_asset_from_components_with_report(
                         list(geometries),
                         discretization.fem,
-                        study_universe=study_universe,
-                        mesh_workflow=mesh_workflow,
+                        study_universe=universe,
+                        mesh_workflow=workflow,
                         per_object_recipes=dict(per_object_recipes or {}),
                         object_regions=authored_regions,
                         body_material_fields=body_material_fields,
@@ -1632,7 +1659,18 @@ def build_geometry_assets_for_request(
                         spacer_kinds_by_pair=spacer_kinds_by_pair,
                         vcma_interface_hints=vcma_interface_hints,
                     )
-                )
+
+                if _automatic_mesh_inputs is None:
+                    domain_mesh, region_markers, build_report = build_shared_domain(study_universe, mesh_workflow)
+                else:
+                    from fullmag.meshing._automatic_mesh import realize_automatic_mesh
+
+                    domain_mesh, region_markers, build_report = realize_automatic_mesh(
+                        list(geometries), discretization.fem, universe=study_universe,
+                        workflow=mesh_workflow, source_inputs=_automatic_mesh_inputs,
+                        materials=body_material_fields or {}, object_ids=geometry_object_ids or {},
+                        build=build_shared_domain,
+                    )
                 if shared_cache_path is not None:
                     from fullmag.meshing.persistence import save_mesh_artifact
 
@@ -4179,6 +4217,48 @@ class Problem:
                 target_source = Path(source_root or Path.cwd()) / target_source
             geometry_mesh_workflow["domain_mesh_source"] = str(target_source)
         geometry_assets = None
+        automatic_mesh = (mesh_workflow or {}).get("automatic")
+        automatic_inputs = None
+        if automatic_mesh:
+            if runtime.backend_target in {BackendTarget.FDM, BackendTarget.HYBRID} or (
+                runtime.backend_target == BackendTarget.AUTO
+                and (discretization is None or discretization.fdm is not None)
+            ):
+                raise ValueError("automatic mesh preparation requires the FEM backend")
+            if pbc_ir is not None and "periodic" in pbc_ir.get("axes", ()):
+                raise ValueError("automatic FEM mesh is currently qualified for isolated open geometries")
+            demag = next((term for term in self.energy if isinstance(term, Demag)), None)
+            mode = demag.to_ir()["realization"] if demag is not None else None
+            if mode not in {None, "auto", "poisson_robin", "poisson_dirichlet"}:
+                raise ValueError("automatic mesh preparation supports isolated Poisson demag or exchange only")
+            if automatic_mesh.get("airbox") is not None:
+                if mode is None:
+                    raise ValueError("study.airbox.auto requires enabled Poisson demagnetization")
+                policy = self.air_box_policy
+                if policy is not None and (
+                    policy.shape not in {None, "bbox"}
+                    or (mode != "poisson_dirichlet" and (
+                        policy.robin_beta_mode not in {None, "dipole"}
+                        or policy.robin_beta_factor not in {None, 2.0}
+                    ))
+                ):
+                    raise ValueError("study.airbox.auto requires a rectangular domain with dipole Robin or Dirichlet")
+            if include_geometry_assets:
+                from fullmag.meshing._automatic_mesh import ALGORITHM
+                from fullmag.model.domain_frame import geometry_bounds
+
+                automatic_inputs = {
+                    "algorithm": ALGORITHM,
+                    "boundary": ("dirichlet" if mode == "poisson_dirichlet" else "robin" if mode else None),
+                    "textures": {
+                        magnet.geometry.geometry_name: {
+                            "spec": magnet.to_ir()["initial_magnetization"],
+                            "transform": _object_transform_for_magnet_geometry(magnet.geometry),
+                            "bounds": geometry_bounds(magnet.geometry, source_root=source_root),
+                        }
+                        for magnet in self.magnets
+                    },
+                }
         if include_geometry_assets:
             per_object_recipes = {
                 magnet.geometry.geometry_name: magnet.mesh
@@ -4236,7 +4316,11 @@ class Problem:
                 asset_cache=effective_asset_cache,
                 _copy_cached_assets=_copy_cached_geometry_assets,
                 _frozen_source_meshes={name: item["document"]["source_mesh"] for name, item in source_preparations.items()},
+                _automatic_mesh_inputs=automatic_inputs,
             )
+            if automatic_inputs is not None and geometry_assets is not None:
+                report = geometry_assets["fem_domain_mesh_asset"]["build_report"]["automatic_mesh"]
+                runtime_metadata["automatic_mesh_result"] = copy.deepcopy(report)
         magnets_ir = [magnet.to_ir() for magnet in self.magnets]
         fdm_hints = discretization.fdm if discretization is not None else None
         demag_strategy = (

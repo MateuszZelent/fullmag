@@ -124,6 +124,9 @@ def _entity_bounds(
     )
 
 
+AUTOMATIC_AIR_OWNER = "__fullmag_airbox__"
+
+
 def is_occ_compatible(geometries: list[Geometry]) -> bool:
     """Check if all geometries are standard shapes compatible with native OCC pipeline."""
     for geometry in geometries:
@@ -978,6 +981,15 @@ def generate_shared_domain_mesh_via_occ(
             )
             preexisting.extend(clamp_max_fields)
             airbox_lower_bound_field_ids.extend(clamp_min_fields)
+        size_field_volumes = component_volume_tags
+        if any(
+            field.get("automatic") is True
+            and field.get("params", {}).get("GeometryName") == AUTOMATIC_AIR_OWNER
+            for field in opts.size_fields
+        ):
+            if not air_vols or AUTOMATIC_AIR_OWNER in component_volume_tags:
+                raise ValueError("automatic mesh requires an unambiguous air volume")
+            size_field_volumes = {**component_volume_tags, AUTOMATIC_AIR_OWNER: air_vols}
         report = _apply_mesh_options(
             gmsh,
             hmax * SCALE,
@@ -986,7 +998,7 @@ def generate_shared_domain_mesh_via_occ(
             hscale=SCALE,
             preexisting_field_ids=preexisting,
             preexisting_lower_bound_field_ids=airbox_lower_bound_field_ids,
-            component_volume_tags=component_volume_tags,
+            component_volume_tags=size_field_volumes,
             component_surface_tags=component_surface_tags,
             airbox_maximum_element_size=(
                 airbox_scaled.maximum_element_size
