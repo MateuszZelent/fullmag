@@ -8720,18 +8720,18 @@ mod tests {
             "total_steps": 0,
             "artifact_dir": ""
         })).unwrap());
-        state.current_command_ledger.lock().await.extend([
-            serde_json::from_value(json!({
-                "command":{"seq":1,"command_id":"stop-current","kind":"stop","created_at_unix_ms":1,
-                    "target":{"kind":"run","run_id":run_id}},
-                "status":"accepted"
-            })).unwrap(),
-            serde_json::from_value(json!({
-                "command":{"seq":2,"command_id":"stop-other","kind":"stop","created_at_unix_ms":1,
-                    "target":{"kind":"run","run_id":"another-run"}},
-                "status":"accepted"
-            })).unwrap(),
-        ]);
+        for (seq, id, target) in [
+            (1, "stop-current", run_id.as_str()),
+            (2, "stop-other", "another-run"),
+        ] {
+            state.current_command_ledger.lock().await.push_back(serde_json::from_value(json!({
+                "command": {
+                    "seq": seq, "command_id": id, "kind": "stop", "created_at_unix_ms": 1,
+                    "target": {"kind": "run", "run_id": target}
+                },
+                "status": "accepted"
+            })).unwrap());
+        }
 
         complete_bound_command(&state, &snapshot, None, &[], "failed").await.unwrap();
 
