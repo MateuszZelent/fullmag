@@ -493,13 +493,7 @@ try {
   if (fixture.materialBoundaryAuditEnabled) {
     const requestStart = fixture.requests.length;
     try {
-      const simulationMethod = page.locator(".fm-status-bar [data-method]").first();
-      await simulationMethod.waitFor({ state: "visible", timeout: 30_000 });
-      await page.waitForFunction(() =>
-        document.querySelector(".fm-status-bar [data-method]")?.getAttribute("data-method") === "fem",
-      );
-      assert(/\bFEM\b/.test((await simulationMethod.innerText()).trim()),
-        "The focused Inspector fixture must identify the FEM session before visualization qualification.");
+      await requireFemStatusBar(page);
 
       // Qualify Object/Airbox against the fresh visualization topology before
       // the region metadata PATCH advances the fixture scene revision.
@@ -575,19 +569,13 @@ try {
     process.exit(0);
   }
   const screenshotFiles = [];
-  const simulationMethod = page.locator(".fm-status-bar [data-method]").first();
-  await simulationMethod.waitFor({ state: "visible", timeout: 30_000 });
-  await page.waitForFunction(() =>
-    document.querySelector(".fm-status-bar [data-method]")?.getAttribute("data-method") === "fem",
-  );
-  assert(/\bFEM\b/.test((await simulationMethod.innerText()).trim()), "The bottom-right method indicator must identify the FEM session.");
+  const simulationMethod = await requireFemStatusBar(page);
   const methodScreenshot = "simulation-method-status-bar.png";
   await page.locator(".fm-status-bar").screenshot({ path: resolve(outputDir, methodScreenshot) });
   screenshotFiles.push(methodScreenshot);
   await writeFile(resolve(outputDir, "simulation-method-status-bar-proof.json"), JSON.stringify({
     schema: "fullmag_simulation_method_browser_proof_v1",
-    method: await simulationMethod.getAttribute("data-method"),
-    visibleLabel: await simulationMethod.innerText(),
+    ...simulationMethod,
     qualification: "production_status_bar_with_mock_api_legacy_fem_status",
     real_backend_verified: false,
   }, null, 2));
@@ -2145,6 +2133,32 @@ async function qualifyPlanarLayerListStability(page, inspector, fixture) {
   }
 }
 
+async function requireFemStatusBar(page) {
+  // The compact button can show engine metadata in place of the method text.
+  // Read the resolved method in its accessible details as well as on the
+  // compact control, not the label of the retired standalone badge.
+  const method = page.locator('.fm-status-bar .fm-status-bar__engine[data-method="fem"]');
+  await method.waitFor({ state: "visible", timeout: 30_000 });
+  const trigger = page.getByRole("button", { name: "Session status details", exact: true });
+  await trigger.click();
+  const details = page.locator('.fm-status-bar__details[aria-label="Session status details"]');
+  await details.waitFor({ state: "visible", timeout: 10_000 });
+  const methodValue = details.getByText("Method", { exact: true })
+    .locator("..").locator("dd");
+  await methodValue.waitFor({ state: "visible", timeout: 10_000 });
+  const visibleLabel = await methodValue.evaluate((element) =>
+    [...element.childNodes]
+      .filter((node) => node.nodeType === Node.TEXT_NODE)
+      .map((node) => node.textContent)
+      .join("").trim(),
+  );
+  assert(visibleLabel === "FEM", `Status details must identify the FEM method, found: ${visibleLabel}`);
+  const result = { method: await method.getAttribute("data-method"), visibleLabel };
+  await page.keyboard.press("Escape");
+  await details.waitFor({ state: "hidden", timeout: 10_000 });
+  return result;
+}
+
 async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, screenshotFiles) {
   const fixtureSnapshot = structuredClone({
     manifest: fixture.manifest,
@@ -2183,6 +2197,39 @@ async function qualifyObjectMoveGestureAndSharedApply(page, inspector, fixture, 
     const distance = Math.hypot(...position.map((value, index) => value - target[index]));
     return Number.isFinite(distance) && distance > 0 && distance < maximumDistance;
   }, axisLength * 100, { timeout: 10_000 });
+  // Fit frames the scene, not just the Film. OrbitControls applies one
+  // 0.95x dolly step per wheel event, independent of the delta magnitude.
+  // Wait on a measured decrease in camera distance for each native event.
+  const projectedShaftRadius = (diagnostics) => {
+    const distance = Math.hypot(...diagnostics.cameraPosition.map(
+      (coordinate, axis) => coordinate - diagnostics.cameraTarget[axis]));
+    return (axisLength * 0.035 * diagnostics.canvasRect.height) /
+      (2 * Math.tan(42 * Math.PI / 360) * distance);
+  };
+  const minimumShaftRadius = 2;
+  let framed = await readViewportProjectionDiagnostics(page);
+  const initialRadius = projectedShaftRadius(framed);
+  let wheelCount = 0;
+  while (projectedShaftRadius(framed) < minimumShaftRadius && wheelCount < 40) {
+    const rect = framed.canvasRect;
+    const distance = Math.hypot(...framed.cameraPosition.map(
+      (coordinate, axis) => coordinate - framed.cameraTarget[axis]));
+    await page.mouse.move(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    await page.mouse.wheel(0, -100);
+    wheelCount += 1;
+    await page.waitForFunction((previous) => {
+      const viewport = document.querySelector(".fm-viewport-3d");
+      const position = viewport?.getAttribute("data-camera-position")?.trim().split(/\s+/).map(Number);
+      const target = viewport?.getAttribute("data-camera-target")?.trim().split(/\s+/).map(Number);
+      if (position?.length !== 3 || target?.length !== 3) return false;
+      return Math.hypot(...position.map((coordinate, axis) => coordinate - target[axis])) <
+        previous * 0.99;
+    }, distance, { timeout: 5_000 });
+    framed = await readViewportProjectionDiagnostics(page);
+  }
+  assert(projectedShaftRadius(framed) >= minimumShaftRadius,
+    `The production X-axis handle is too small for a stable native pointer hit: ` +
+      `${initialRadius.toFixed(2)} → ${projectedShaftRadius(framed).toFixed(2)} CSS px after ${wheelCount} steps.`);
   const moveAction = page.locator('button[data-action-id="builder-tool-move"]');
   await moveAction.waitFor({ state: "visible", timeout: 60_000 });
   await moveAction.click();

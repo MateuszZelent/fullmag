@@ -1746,8 +1746,10 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC)
         DEPENDS fem_floquet_modal_solver_contract)
     add_test(NAME fem_floquet_forced_inner_failure_contract
         COMMAND fem_floquet_modal_solver_contract --forced-inner-failure)
+    # Exercise the inexact magnetic preconditioner specifically. The exact
+    # augmented solve can legitimately converge in one Krylov iteration.
     set_tests_properties(fem_floquet_forced_inner_failure_contract
-        PROPERTIES TIMEOUT 120)
+        PROPERTIES TIMEOUT 120 ENVIRONMENT "FULLMAG_FLOQUET_AUGMENTED_SHIFT=0")
     add_custom_target(modal_eigen_live_pc_apply_fault_quarantine
         DEPENDS fem_modal_eigen_contract)
     add_test(NAME modal_eigen_live_pc_apply_fault_quarantine

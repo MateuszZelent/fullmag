@@ -1,4 +1,4 @@
-import { openAppMenu } from "./app-menu-browser.mjs";
+import { switchThemeThroughUi } from "./app-menu-browser.mjs";
 import { ensureViewportSettingsSection, getViewportSettingsRegion, readViewportInspectorState, restoreViewportInspectorState, selectViewportInspectorContext } from "./viewport-export-browser-qa.mjs";
 import { createHash } from "node:crypto";
 import { visitSequentially } from "./visitSequentially.mjs";
@@ -841,38 +841,6 @@ async function readAndAssertHudDomLayout(page) {
       height: round(rect.height),
     })),
   };
-}
-
-async function switchThemeThroughUi(page, targetTheme, timeout) {
-  const currentPreference = await page.locator("html").getAttribute("data-theme-preference");
-  if (currentPreference === targetTheme) return;
-  const label = { dark: "Dark", light: "Light", system: "System" }[targetTheme];
-  const group = page.getByRole("radiogroup", { name: /^Color theme:/ });
-  if (await group.count() > 0 && await group.first().isVisible()) {
-    if (await group.count() !== 1) throw new Error("Expected one visible color theme control");
-    await group.getByRole("radio", { name: label, exact: true }).click({ timeout });
-  } else {
-    // Theme selection lives under View -> Color Theme in the streamlined header menu bar.
-    await openAppMenu(page, "View", { timeout });
-    const themeSubTrigger = page.getByRole("menuitem", { name: "Color Theme", exact: true });
-    await themeSubTrigger.waitFor({ state: "visible", timeout });
-    await themeSubTrigger.hover({ timeout });
-    const option = page.getByRole("menuitemcheckbox", { name: label, exact: true });
-    try {
-      await option.waitFor({ state: "visible", timeout: Math.min(timeout, 3000) });
-    } catch {
-      await themeSubTrigger.click({ timeout });
-      await option.waitFor({ state: "visible", timeout });
-    }
-    await option.click({ timeout });
-  }
-  await page.waitForFunction(
-    (theme) => document.documentElement.dataset.themePreference === theme &&
-      document.documentElement.dataset.theme === (theme === "system"
-        ? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : theme),
-    targetTheme,
-    { timeout },
-  );
 }
 
 async function readThemeMode(page) {
