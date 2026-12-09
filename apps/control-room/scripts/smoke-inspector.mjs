@@ -5702,6 +5702,7 @@ async function installInspectorFixtureApi(page, fixture) {
       sessions: [{ current: true, name: "Inspector routing smoke", session_id: "inspector-routing-smoke", status: "active" }],
     });
     if (path === "/v2/sessions/current/status") return fulfillJson(route, inspectorSessionStatus(fixture));
+    if (path === "/v2/sessions/current/workspace/limit-approvals") return fulfillJson(route, []);
     if (path === "/v2/sessions/current/data/quantities") return fulfillJson(route, {
       quantities: [{
         capability_state: "supported",

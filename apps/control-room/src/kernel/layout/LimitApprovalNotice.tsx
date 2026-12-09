@@ -20,9 +20,15 @@ function approvalRevision(data: LimitApprovalResource[]) {
 
 export function LimitApprovalNotice() {
   const { api, resources } = useKernel();
-  const { resourceKey, sessionIdentity } = useSessionScopedResourceKey(SESSION_LIMIT_APPROVALS_PATH);
+  const { resourceKey: sessionResourceKey, sessionIdentity } =
+    useSessionScopedResourceKey(SESSION_LIMIT_APPROVALS_PATH);
   const scope = sessionRequestScopeKey(sessionIdentity) ?? undefined;
-  const active = sessionIdentity !== null && scope !== undefined;
+  const runId = useSessionStatusSelector(
+    (status) => status.data?.run?.run_id ?? null,
+    { enabled: scope !== undefined },
+  );
+  const active = scope !== undefined && runId !== null;
+  const resourceKey = runId === null ? sessionResourceKey : `${sessionResourceKey}:${runId}`;
   const solverState = useSessionStatusSelector(
     (status) => status.data?.solver.state ?? "",
     { enabled: active },
