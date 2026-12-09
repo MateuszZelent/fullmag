@@ -1196,7 +1196,7 @@ mod tests {
         if large {
             use crate::resource_limit_approval::{
                 decide_limit_approval, find_limit_approval_binding, list_limit_approvals,
-                LimitApprovalStatus, LimitDecisionAction,
+                workspace_limit_database, LimitApprovalStatus, LimitDecisionAction,
             };
             assert!(manifest.logical_bytes > fullmag_application::MODAL_EIGEN_BUNDLE_MAX_BYTES as u64);
             assert!(manifest.unique_cas_bytes < 256 * 1024 * 1024);
@@ -1208,7 +1208,7 @@ mod tests {
                 Some(Duration::ZERO),
             )
             .unwrap();
-            let db = store.root().join("workspace-limit-test.db");
+            let db = workspace_limit_database(&store).unwrap();
             let records = list_limit_approvals(&db, &context.identity.session_id, &active_claim.run_id).unwrap();
             let notice = records.first().unwrap();
             assert_eq!(notice.status, LimitApprovalStatus::AwaitingLimitConfirmation);

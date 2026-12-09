@@ -392,7 +392,15 @@ pub(crate) fn emit_limit_warnings(warnings: &[LimitWarning]) {
 
 pub(crate) fn workspace_limit_database(_store: &SessionStore) -> anyhow::Result<PathBuf> {
     #[cfg(test)]
-    return Ok(_store.root().join("workspace-limit-test.db"));
+    {
+        let root = _store.root();
+        let mut database_name = root
+            .file_name()
+            .context("test session store must have a directory name")?
+            .to_os_string();
+        database_name.push(".workspace-limit-test.db");
+        return Ok(root.with_file_name(database_name));
+    }
     #[cfg(not(test))]
     return fullmag_workspace::default_database_path()
         .context("resolve workspace limit settings for worker");
