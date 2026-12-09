@@ -874,6 +874,31 @@ if test "$verify_only" -eq 1; then
   test "$fresh_runtime_state" = complete
 fi
 
+if test -n "$ledger_rel"; then
+  ledger_guard_root="$ledger"
+  if test "$ledger_archived" -eq 1; then ledger_guard_root="$archived_ledger"; fi
+  # The writer and inventory files are stable lock descriptors. Keep both
+  # open across the two directory moves and creation of the fresh roots.
+  writer_lock="$ledger_guard_root/WRITER.lock"
+  test ! -L "$writer_lock"
+  if test -e "$writer_lock"; then
+    test -f "$writer_lock"
+    test "$(stat -c %h "$writer_lock")" = 1
+    exec 13< "$writer_lock"
+    flock -n -x 13
+    test "$(stat -Lc '%d:%i' /proc/self/fd/13)" = "$(stat -c '%d:%i' "$writer_lock")"
+  fi
+  inventory_lock="$ledger_guard_root/HOST_INVENTORY_OWNER.lock"
+  test ! -L "$inventory_lock"
+  if test -e "$inventory_lock"; then
+    test -f "$inventory_lock"
+    test "$(stat -c %h "$inventory_lock")" = 1
+    exec 14< "$inventory_lock"
+    flock -n -x 14
+    test "$(stat -Lc '%d:%i' /proc/self/fd/14)" = "$(stat -c '%d:%i' "$inventory_lock")"
+  fi
+fi
+
 held_locks=
 owner_lock="$old_services/OWNER.lock"
 if test -L "$owner_lock"; then exit 72; fi

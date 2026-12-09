@@ -79,6 +79,7 @@ python -B scripts/test_docker_volume_no_spawn_loader_reconcile.py -v
 python -B scripts/test_docker_volume_linux_supervision_stop.py -v
 python -B scripts/test_docker_volume_cancelled_recovery_archive.py -v
 python -B scripts/test_docker_volume_cold_budget_restore.py -v
+python -B scripts/test_docker_volume_drained_writer.py -v
 python -B scripts/test_docker_terminal_observation_lifecycle.py -v
 python -B scripts/test_docker_terminal_observation_producer.py -v
 python -B scripts/test_docker_terminal_observation_exit.py -v

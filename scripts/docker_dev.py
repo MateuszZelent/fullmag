@@ -2880,7 +2880,9 @@ def _parser() -> argparse.ArgumentParser:
     preowner_policy.add_argument("--apply", action="store_true")
     preowner_policy.add_argument("--expected-plan-sha256")
     preowner_policy.add_argument(
-        "--variant", choices=("legacy", "cold-memory-increase-restore-stored-budget", "cold-resume-restore-stored-budget"), default="legacy")
+        "--variant", choices=("legacy", "cold-memory-increase-restore-stored-budget", "cold-resume-restore-stored-budget",
+                              "post-drain-foreign-writer"), default="legacy")
+    preowner_policy.add_argument("--writer-owner-sha256", help="Exact bytes of the retired supervisor's private ledger writer")
     preowner_policy.add_argument("--resume-attempt", help="exact failed resume for the resumed stored-budget variant")
     preowner_policy.add_argument("--recreate-attempt", help="completed recreate bridging the historical drain")
     preowner_policy.add_argument("--drain-attempt", help="exact historical successful idle-drain iteration")
@@ -2979,6 +2981,7 @@ def _parser() -> argparse.ArgumentParser:
     recreate_volume.add_argument("--prelaunch-failure-stop", help="Fresh-state only: exact prelaunch-failure stop attempt")
     recreate_volume.add_argument("--prelaunch-failure-stop-sha256", help="SHA-256 of the exact prelaunch-failure stop terminal receipt")
     recreate_volume.add_argument("--terminal-observation-stop", help="Exact stop-only attempt containing the terminal observation capture")
+    recreate_volume.add_argument("--drained-writer-stop-sha256", help="Exact stopped diagnostic journal for a fresh archive of a post-drain private ledger writer")
     recreate_volume.add_argument("--abandoned-diagnostic-proof", help="Exact control-volume proof of a stopped, abandoned diagnostic guest; fresh state only")
     recreate_volume.add_argument("--abandoned-diagnostic-proof-sha256", help="SHA-256 of the abandoned diagnostic proof")
     recreate_volume.add_argument(
@@ -3276,7 +3279,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.action == "stop-preowner-policy-volume":
             if bool(args.proof_path) != bool(args.proof_sha256):
                 raise _fail("Terminal observation successor requires paired proof path and digest")
-            if args.variant in {"cold-memory-increase-restore-stored-budget", "cold-resume-restore-stored-budget"}:
+            if args.variant == "post-drain-foreign-writer":
+                if (not args.writer_owner_sha256 or not args.drain_attempt or not args.recreate_attempt
+                        or args.proof_path or args.resume_attempt or args.continue_intent_sha256):
+                    raise _fail("Post-drain writer stop requires its exact writer, drain and recreate pins")
+                from docker_volume_stop_preowner_policy import stop
+            elif args.writer_owner_sha256:
+                raise _fail("Writer SHA-256 is only valid for a post-drain writer stop")
+            elif args.variant in {"cold-memory-increase-restore-stored-budget", "cold-resume-restore-stored-budget"}:
                 if args.proof_path or not args.drain_attempt:
                     raise _fail("Cold stored-budget restore requires drain attempt without terminal observation proof")
                 from docker_volume_cold_budget_restore import stop

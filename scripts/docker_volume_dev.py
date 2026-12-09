@@ -8395,6 +8395,9 @@ def _retained_operation(
             or getattr(args, "saved_authoring_checkpoint", None)
             or getattr(args, "saved_authoring_checkpoint_sha256", None)):
         raise BuildControlError("Terminal observation capture requires a plain managed stop-only operation")
+    writer_stop_pin = getattr(args, "drained_writer_stop_sha256", None)
+    if writer_stop_pin is not None and (not retire_only or not _SHA256.fullmatch(writer_stop_pin)):
+        raise BuildControlError("A post-drain writer stop may authorize only a pinned fresh archive")
     if retire_only and (not recreate_services or restart_idle_service or stop_after_drain
             or resume_recreation_id is not None or refresh_frontend_service
             or getattr(args, "fresh_state", False) is not True
@@ -8642,8 +8645,12 @@ def _retained_operation(
     if abandoned_diagnostic is not None:
         validate_context(control, abandoned_diagnostic, actual, selected)
     retirement_drain_raw = None
+    retirement_writer = None
     if retire_only:
         _require_retirement_stopped_pair(actual)
+        if writer_stop_pin is not None:
+            from docker_volume_drained_writer import verify_retirement
+            retirement_writer = verify_retirement(control, args, actual)
         from docker_volume_stop_unadmitted import _read_terminal_process_receipt
         retirement_drain_raw, _ = _read_terminal_process_receipt(actual["backend"], control)
     if legacy_oom_recreation:
@@ -9767,6 +9774,10 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                 leased_drain_raw, _ = _read_terminal_process_receipt(actual["backend"], control)
                 if leased_drain_raw != retirement_drain_raw:
                     raise BuildControlError("Retirement native drain changed under the operation lease")
+                if retirement_writer is not None:
+                    if verify_retirement(control, args, actual) != retirement_writer:
+                        raise BuildControlError("Retired ledger writer changed under the operation lease")
+                    operation["receipt"]["post_drain_ledger_writer"] = retirement_writer
                 control.write_bytes(operation["root"] + "/retirement-native-drain.json", leased_drain_raw)
                 operation["receipt"].update(retire_only=True,
                     retirement_native_drain_sha256=hashlib.sha256(leased_drain_raw).hexdigest())
@@ -9861,6 +9872,9 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                     source_root=str(selected),
                     removed_containers=list(ids.values()),
                 )
+                if retirement_writer is not None:
+                    from docker_volume_drained_writer import verify_archive
+                    verify_archive(control, operation["receipt"]["attempt"], retirement_writer)
                 from docker_volume_linux_supervision_stop import pin_prepared_fresh_archive
                 pin_prepared_fresh_archive(control, operation, prepared_fresh_archive)
             operation["daemon_pending"] = False

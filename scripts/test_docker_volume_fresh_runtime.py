@@ -152,6 +152,25 @@ class ArchiveShellTests(unittest.TestCase):
             "preserved_group_ledger_role_mode": "750",
         }
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "native ledger archive locks require Linux")
+    def test_existing_ledger_guard_prevents_either_root_from_moving(self):
+        import fcntl
+        for name in ("WRITER.lock", "HOST_INVENTORY_OWNER.lock"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                intent = self._fixture(root)
+                ledger = root / "private/ledger/ledger"
+                guard = ledger / name
+                guard.touch()
+                with guard.open("rb") as held:
+                    fcntl.flock(held, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    outcome = self._run_script(root, intent)
+                    self.assertNotEqual(outcome.returncode, 0)
+                    self.assertTrue((root / "runtime-control/runtime-services/prior.json").is_file())
+                    self.assertTrue((ledger / "reservation.json").is_file())
+                    self.assertFalse((root / "runtime-archives" / TOKEN).exists())
+                self.assertEqual(self._run_script(root, intent).returncode, 0)
+
     def test_private_archive_moves_both_roots_once_and_verify_only_is_read_only(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
