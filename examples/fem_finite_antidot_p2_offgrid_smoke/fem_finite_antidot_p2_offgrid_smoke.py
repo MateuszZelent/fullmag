@@ -81,7 +81,7 @@ study.fem_demag_solver(
     rtol=1e-12,
     max_iterations=1000,
 )
-study.solver(fix_dt=1e-11, g=2.115)
+study.solver(fix_dt=1e-13, g=2.115)
 study.build_domain_mesh()
 study.save(
     "spectrum",
@@ -110,8 +110,10 @@ study.runtime_metadata(
 
 study.stages.add_relax(
     stage_id="relax",
-    algorithm="projected_gradient_bb",
-    max_steps=25000,
+    algorithm="llg_overdamped",
+    relax_alpha=1.0,
+    dt=1e-13,
+    max_steps=150000,
     tolT=1.0e-6,
 ).tableautosave(every_steps=100, quantities=["step", "max_torque_T", "E_total"])
 study.stages.add_eigenmodes(
