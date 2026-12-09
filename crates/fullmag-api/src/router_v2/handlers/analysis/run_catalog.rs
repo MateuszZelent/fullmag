@@ -1679,6 +1679,27 @@ mod tests {
         )
         .unwrap();
 
+        let mode_dir = eigen_dir.join("mode_fields/sample_0000/mode_0000");
+        std::fs::create_dir_all(&mode_dir).unwrap();
+        let vector: Vec<u8> = [1.0_f64, 0.0, 0.0, 0.0, 0.0, 0.0]
+            .into_iter()
+            .flat_map(f64::to_le_bytes)
+            .collect();
+        std::fs::write(mode_dir.join("vector.bin"), vector).unwrap();
+        let metadata_dir = eigen_dir.join("modes/sample_0000");
+        std::fs::create_dir_all(&metadata_dir).unwrap();
+        std::fs::write(
+            metadata_dir.join("mode_0000.json"),
+            serde_json::to_vec(&json!({
+                "value_kind": "complex_spatial_vector",
+                "component_basis": "global_xyz",
+                "component_count": 3,
+                "complex_pair_count": 3,
+                "payload_value_count": 6,
+                "compatibility_binary_payload_path": "eigen/mode_fields/sample_0000/mode_0000/vector.bin"
+            })).unwrap(),
+        ).unwrap();
+
         let mut state = crate::router_v2::tests::test_app_state();
         Arc::get_mut(&mut state).unwrap().submit_store_root = Some(store_path.clone());
         let app = build_v2_router().with_state(state);

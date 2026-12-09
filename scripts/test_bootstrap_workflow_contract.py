@@ -306,6 +306,25 @@ jobs:
                 exec(source, {})
             output.assert_not_called()
 
+    def test_spectrum_scope_contracts_resolve_storage_before_runner_tests(self) -> None:
+        workflows = ROOT / ".github/workflows"
+        spectrum = yaml.safe_load(
+            (workflows / "eigensolve-spectrum-scope-contracts.yml").read_text()
+        )["jobs"]["scope-source-contracts"]["steps"]
+        method = yaml.safe_load(
+            (workflows / "eigensolve-method-contracts.yml").read_text()
+        )["jobs"]["source-contracts"]["steps"]
+        name = "Resolve storage for runner artifact fixtures"
+        index = next(i for i, step in enumerate(spectrum) if step.get("name") == name)
+        reference = next(step for step in method if step.get("name") == name)
+        self.assertEqual(spectrum[index]["run"], reference["run"])
+        runner_steps = [
+            i for i, step in enumerate(spectrum)
+            if "cargo test --locked -p fullmag-runner" in step.get("run", "")
+        ]
+        self.assertTrue(runner_steps, "Runner contracts must be present")
+        self.assertLess(index, min(runner_steps))
+
     def test_cuda_wait_mode_provenance_contracts_run_in_rust_receipt_gate(self) -> None:
         workflow = yaml.safe_load((ROOT / ".github/workflows/bootstrap-rust.yml").read_text())
         steps = workflow["jobs"]["rust-contracts"]["steps"]

@@ -25,6 +25,10 @@ STORAGE_CLI = REPO_ROOT / "scripts" / "fullmag_storage.py"
 DOCKERFILE = REPO_ROOT / "docker" / "fem-cpu" / "Dockerfile"
 DOCKERIGNORE = REPO_ROOT / ".dockerignore"
 STORAGE_PROFILE = "linux-host"
+# GitHub Actions uses its main checkout and disposes of the VM itself. Keep
+# the registered evidence for upload; "completed" would trigger Docker
+# retirement for a checkout that must never be retired by the storage tool.
+HOSTED_OWNER_FINAL_STATE = "review"
 DOCKER_BUILD_JOBS = 2
 NATIVE_BUILD_JOBS = 2
 WORKFLOW_TIMEOUT_MINUTES = 180
@@ -1712,7 +1716,7 @@ def _orchestrate(contract_profile: str) -> int:
                         "GitHub Actions contract orchestration exited before its terminal receipt; "
                         "next step: inspect the workflow logs and reconcile the receipt."
                     ),
-                    state="review",
+                    state=HOSTED_OWNER_FINAL_STATE,
                 )
                 owner_finished[0] = True
             except Exception as error:
@@ -1741,7 +1745,7 @@ def _orchestrate(contract_profile: str) -> int:
                 try:
                     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
                     receipt.setdefault("storage", {}).update(
-                        owner_state="completed" if owner_finished[0] and receipt.get("status") == "passed" else "review",
+                        owner_state=HOSTED_OWNER_FINAL_STATE,
                         owner_finish_recorded=owner_finished[0],
                     )
                     if receipt.get("status") == "queued":
@@ -1922,7 +1926,6 @@ def _orchestrate(contract_profile: str) -> int:
         and receipt.get("status") == "passed"
         and post_run_identity_error is None
     )
-    owner_state = "completed" if passed else "review"
     owner_finish_recorded = False
     finish_error = None
     finish_exception: Exception | None = None
@@ -1936,7 +1939,7 @@ def _orchestrate(contract_profile: str) -> int:
                 f"GitHub Actions source-contract status={receipt.get('status', 'failed')}; "
                 "next step: retain the uploaded receipt and act on its test result."
             ),
-            state=owner_state,
+            state=HOSTED_OWNER_FINAL_STATE,
         )
         owner_finish_recorded = True
         owner_finished[0] = True
@@ -1944,9 +1947,8 @@ def _orchestrate(contract_profile: str) -> int:
         finish_exception = error
         finish_error = f"{type(error).__name__}: {error}"
         passed = False
-        owner_state = "review"
     receipt.setdefault("storage", {}).update(
-        owner_state=owner_state,
+        owner_state=HOSTED_OWNER_FINAL_STATE,
         owner_finish_recorded=owner_finish_recorded,
     )
     if finish_error:

@@ -2601,7 +2601,7 @@ impl LiveDomainPublicationFence {
             }
         }
         current.field_publication_bundles.retain(|_, bundle| bundle.field.artifact_field_locator.is_some());
-        current.preview_cache = CachedPreviewFields::default();
+        current.preview_cache.retire_domain_payloads();
         current.authored_initial_state = None;
         current.preview = None;
         current.live_state = None;
@@ -8092,7 +8092,7 @@ mod tests {
 
     #[test]
     fn runtime_mesh_change_does_not_carry_an_accepted_m_preview() {
-        let (mut current, _) = current_with_accepted_fem_m_preview();
+        let (mut current, old_preview) = current_with_accepted_fem_m_preview();
         let mut incoming = live_state_with_magnetization(7, vec![0.75; 12]);
         incoming.latest_step.grid = [4, 1, 1];
         incoming.latest_step.fem_mesh_generation_id =
@@ -8119,12 +8119,13 @@ mod tests {
             .latest_step
             .preview_field
             .is_none());
-        let cached_preview = current
+        assert!(current.preview_cache.get("m").is_none());
+        let retired_source = current
             .preview_cache
-            .get("m")
-            .expect("old preview data remains auditable in cache");
-        assert_eq!(cached_preview.source_step, 7);
-        assert!(!preview_field_source_is_qualified(&current, cached_preview));
+            .accepted_source_frame(&old_preview)
+            .expect("old domain provenance is retained without the payload");
+        assert!(!accepted_m_frame_matches_current_domain(&current, retired_source));
+        assert!(!preview_field_source_is_qualified(&current, &old_preview));
     }
 
     #[test]
@@ -8135,13 +8136,13 @@ mod tests {
         incoming.latest_step.fem_mesh_generation_id =
             Some("mesh-generation-2".to_string());
         incoming.latest_step.fem_mesh = Some(domain_fem_mesh("mesh-generation-2"));
-        incoming.latest_step.preview_field = Some(old_preview);
+        incoming.latest_step.preview_field = Some(old_preview.clone());
 
         let result = apply_current_live_runtime_frame(
             &mut current,
             CurrentLiveRuntimeFrameRequest {
                 session_id: "test-session".to_string(),
-                live_state: Some(incoming),
+                live_state: Some(incoming.clone()),
                 frozen_spins_runtime_status: None,
                 engine_log: None,
                 solver_profile: None,
@@ -8158,6 +8159,32 @@ mod tests {
             preview_field_source_is_qualified(
                 &current,
                 current.preview_cache.get("m").expect("original accepted preview")
+            )
+        );
+
+        let mut fresh_preview = old_preview;
+        fresh_preview.source_revision += 1;
+        incoming.latest_step.preview_field = Some(fresh_preview);
+        apply_current_live_runtime_frame(
+            &mut current,
+            CurrentLiveRuntimeFrameRequest {
+                session_id: "test-session".to_string(),
+                live_state: Some(incoming),
+                frozen_spins_runtime_status: None,
+                engine_log: None,
+                solver_profile: None,
+                fem_mesh: None,
+            },
+        )
+        .expect("the new domain can publish a fresh preview");
+        assert_eq!(
+            current.fem_mesh.as_ref().and_then(|mesh| mesh.generation_id.as_deref()),
+            Some("mesh-generation-2")
+        );
+        assert!(
+            preview_field_source_is_qualified(
+                &current,
+                current.preview_cache.get("m").expect("fresh accepted preview")
             )
         );
     }
