@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -530,6 +531,86 @@ class BuildAttemptWindowTests(unittest.TestCase):
                             if call.args[0].endswith("/terminal.json")]
                 self.assertEqual(len(terminal), 1)
                 self.assertEqual(terminal[0]["attempt_limit"], limit)
+
+
+class DevelopmentCachePublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.control = object.__new__(control.BuildControl)
+        self.control.namespace = ""
+        self.token, self.helper = "a" * 32, "b" * 64
+        self.root = "development/attempts/" + self.token
+        logger = mock.Mock()
+        logger.poll.return_value = None
+        self.operation = {"root": self.root, "receipt": {"phase": "development", "attempt": self.token},
+                          "helper_container_id": self.helper, "logger": logger, "lease_ready": True}
+        self.control._active_operation = self.operation
+        self.control.helper_args = mock.Mock(return_value=["ordinary-helper"])
+        self.capture = self.enter_patch(control, "bounded_capture")
+        self.capture.return_value = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+        self.enter_patch(control, "docker_argv").side_effect = lambda *args: ["docker", *args]
+
+    def enter_patch(self, owner, name):
+        handle = mock.patch.object(owner, name)
+        self.addCleanup(handle.stop)
+        return handle.start()
+
+    def test_only_the_two_early_cache_publications_exec_in_the_existing_lease(self):
+        for path in (self.root + "/backend-cache.json", "backend/group-storage.json"):
+            self.control.write_bytes(path, b"cache profile\n")
+            cmd = self.capture.call_args.args[0]
+            self.assertEqual(cmd[:-1], ["docker", "exec", "-i", "--user", "65532:65532", self.helper,
+                                        "/bin/bash", "-euo", "pipefail", "-c"])
+            self.assertEqual(self.capture.call_args.kwargs["data"], b"cache profile\n")
+            self.assertEqual(self.capture.call_args.kwargs["timeout"], 90)
+            self.assertIn("sync ", cmd[-1])
+        self.control.helper_args.assert_not_called()
+        for path in (self.root + "/terminal.json", "development/verified.json", "development/current.json"):
+            self.control.write_bytes(path, b"ordinary publication\n")
+            self.assertEqual(self.capture.call_args.args[0], ["ordinary-helper"])
+        self.control._active_operation = None
+        self.control.write_bytes("backend/group-storage.json", b"outside the operation\n")
+        self.assertEqual(self.capture.call_args.args[0], ["ordinary-helper"])
+
+    def test_lost_or_malformed_lease_cannot_fall_back_to_a_new_writer(self):
+        self.operation["logger"].poll.return_value = 0
+        with self.assertRaises(control.ControlOutcomeUnknown):
+            self.control.write_bytes("backend/group-storage.json", b"cache\n")
+        self.operation["logger"].poll.return_value = None
+        self.operation["root"] = "development/attempts/" + "0" * 32
+        with self.assertRaises(control.ControlOutcomeUnknown):
+            self.control.write_bytes("backend/group-storage.json", b"cache\n")
+        self.capture.assert_not_called()
+        self.control.helper_args.assert_not_called()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses Linux advisory directory locks")
+    def test_late_cache_write_cannot_cross_locked_or_terminal_development(self):
+        import fcntl
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            attempt = base / self.root
+            attempt.mkdir(parents=True)
+            (base / "active").write_text(self.token + "\n")
+            self.control.path = lambda p: str(base / p)
+            target = base / "backend/group-storage.json"
+            def execute(cmd, *, data, timeout):
+                self.assertEqual(cmd[1], "exec")
+                return subprocess.run(cmd[-5:], input=data, capture_output=True, timeout=timeout)
+            self.capture.side_effect = execute
+            self.control.write_bytes("backend/group-storage.json", b"first\n")
+            self.assertEqual(target.read_bytes(), b"first\n")
+            fd = os.open(attempt, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(control.BuildControlError):
+                    self.control.write_bytes("backend/group-storage.json", b"late\n")
+            finally:
+                os.close(fd)
+            (attempt / "terminal.json").write_text("{}")
+            with self.assertRaises(control.BuildControlError):
+                self.control.write_bytes("backend/group-storage.json", b"late\n")
+            self.assertEqual(target.read_bytes(), b"first\n")
+            self.control.helper_args.assert_not_called()
 
 
 if __name__ == "__main__":
