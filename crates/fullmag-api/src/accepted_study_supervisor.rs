@@ -3165,6 +3165,7 @@ pub fn released_native_failure_matches_catalog(
     catalog: &fullmag_session::FmsRunCatalog,
     task: &fullmag_session::FmsTaskCatalogEntry,
 ) -> Result<bool> {
+    let transaction = store.read_transaction()?;
     let run_id = &catalog.run_id;
     if task.lifecycle != fullmag_session::FmsTaskLifecycle::Failed
         || !catalog.tasks.iter().any(|entry| entry == task)
@@ -3185,9 +3186,12 @@ pub fn released_native_failure_matches_catalog(
     lease.state = fullmag_session::FmsResourceLeaseState::Active;
     lease.released_at = None;
     let claim = claim_from_worker_process_exit(&receipt, &lease)?;
-    let recovered = fullmag_runtime_control::recover_coordinator(store, &claim)?;
-    let inbox = fullmag_runtime_control::recover_worker_inbox(store, &claim)?.checkpoint();
-    let Some(decision) = reported_nonretryable_failure(store, &claim, &lease, &receipt, &recovered, &inbox)? else {
+    let (recovered, inbox) = fullmag_runtime_control::recover_coordinator_with_inbox_readonly(
+        store, &claim, &transaction,
+    )?;
+    let Some(decision) = reported_nonretryable_failure(
+        store, &claim, &lease, &receipt, &recovered, &inbox.checkpoint(),
+    )? else {
         return Ok(false);
     };
     Ok(store.list_retry_decisions(run_id)?.iter().any(|stored| stored == &decision)
@@ -3963,7 +3967,14 @@ mod tests {
             reconcile_worker_exit(&store, &claim, &lease, &exit, None, 0).unwrap();
             let catalog = store.read_run_catalog(&lease.run_id).unwrap().unwrap();
             let failed_task = catalog.tasks.iter().find(|task| task.task_id == lease.task_id).unwrap();
-            assert!(released_native_failure_matches_catalog(&store, &catalog, failed_task).unwrap());
+            {
+                let observer = SessionStore::open_existing(store.root()).unwrap();
+                let _reader = observer.read_transaction().unwrap();
+                let owner_path = store.root().join("WRITER.owner.json");
+                let owner_before = fs::read(&owner_path).unwrap();
+                assert!(released_native_failure_matches_catalog(&store, &catalog, failed_task).unwrap());
+                assert_eq!(fs::read(owner_path).unwrap(), owner_before);
+            }
             let replay = reconcile_durable_worker_exit_before_spawn(&store, &lease.run_id, &lease.task_id, 0).unwrap().unwrap();
             assert!(!replay.retry_scheduled);
             assert_eq!(store.read_artifact_catalog(&lease.run_id).unwrap().unwrap().entries, vec![artifact]);
