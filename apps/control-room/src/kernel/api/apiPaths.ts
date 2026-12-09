@@ -164,6 +164,13 @@ export const ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SPECTRUM_V3_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/frequency-domain/eigen/spectrum.v3",
 );
 
+export const RUN_EIGEN_FOURIER_QUERY_PATH = openApiV2Path(
+  "/v2/analysis/runs/{run_id}/frequency-domain/eigen/fourier-query",
+);
+export const SESSION_EIGEN_FOURIER_QUERY_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-query",
+);
+
 export const ANALYSIS_FREQUENCY_DOMAIN_EIGEN_FOURIER_SPECTRUM_V1_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1",
 );

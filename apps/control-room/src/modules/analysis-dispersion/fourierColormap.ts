@@ -186,6 +186,7 @@ export function buildCanonicalEigenModeFieldRef(
     kVectorRadPerM,
     wavevectorLabel,
     kProvenance: "fourier-peak",
+    phaseAlignmentRad: mode.phaseAlignmentRad,
     representation: preserveEigenView ? existingRef.representation : "amplitude",
     showNodes: preserveEigenView ? existingRef.showNodes : true,
     showArrows: preserveEigenView ? existingRef.showArrows : false,
@@ -218,6 +219,10 @@ export function syncFourierModeFieldSelection(
     mode.generationId &&
     mode.generationId !== options.expectedGenerationId
   ) {
+    return null;
+  }
+  if (mode.fieldAvailable === false) {
+    if (state.activeResultFieldRef?.sourceKind === "eigen-mode") analysisContext.setActiveResultFieldRef(null);
     return null;
   }
   const ref = buildCanonicalEigenModeFieldRef(
@@ -408,13 +413,4 @@ export function jumpToBlochModeVisualization(
   analysisContext.setViewSurface("charts");
   analysisContext.setSplitMode(target);
   return ref;
-}
-
-export function getSavedModeCountForActiveRun(activeSource: AnalysisSource | null): number | null {
-  const catalog = analysisRunCatalogStore.get();
-  const runId =
-    extractRunIdFromAnalysisSource(activeSource) ?? catalog.activeSessionRunId ?? null;
-  if (!runId) return null;
-  const match = catalog.runs.find((r) => r.run_id === runId);
-  return match?.saved_mode_count ?? null;
 }

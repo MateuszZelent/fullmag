@@ -122,6 +122,46 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
     expect(dispersionModuleStore.get().fourierColormap).toBe("viridis");
   });
 
+  it("uses the generation-pinned query at the clicked k and opens the returned sparse field", async () => {
+    const source = { kind: "saved-run", id: "saved-run:strip", runId: "strip", label: "Strip", discretization: "fem" } as const;
+    const contextStore = new AnalysisContextStore({ activeSource: source });
+    const payload = { ...MOCK_PAYLOAD, runId: "strip", generationId: "gen-a" };
+    const calls: number[] = [];
+    const api = {
+      getSessionScopeKey: () => null,
+      analysis: { eigen: { fourierQuery: async (runId: string, query: { kx: number; generation_id?: string }) => {
+        expect(runId).toBe("strip");
+        expect(query.generation_id).toBe("gen-a");
+        calls.push(query.kx);
+        return {
+          status: "ready", run_id: "strip", generation_id: "gen-a", sampling_mode: "exact_from_mode_fields",
+          requested_k_rad_per_m: [query.kx, 0, 0], resolved_k_rad_per_m: [query.kx, 0, 0],
+          candidates: [{ mode_index: 35, mode_id: "mode-0035", frequency_hz: 1.2e9,
+            weight: 0.32, field_available: true, phase_alignment_rad: -0.75, cluster_size: 1 }],
+        };
+      } } },
+    };
+    const host = mount(
+      <KernelContext.Provider value={{ analysisContext: contextStore, api } as never}>
+        <FourierDispersionSpectrumCard material={DEFAULT_DISPERSION_MATERIAL} payload={payload} physicsRegime="de" />
+      </KernelContext.Provider>,
+    );
+    const canvas = host.querySelector("canvas")!;
+    Object.defineProperty(canvas, "getBoundingClientRect", {
+      value: () => ({ left: 0, top: 0, width: 640, height: 360 }),
+    });
+    const pointer = { bubbles: true, button: 0, clientX: 359, clientY: 165 };
+    act(() => { canvas.dispatchEvent(new MouseEvent("mousedown", pointer)); });
+    await act(async () => { canvas.dispatchEvent(new MouseEvent("mouseup", pointer)); });
+    expect(calls).toHaveLength(1);
+    expect(payload.kVectorsRadPerM.map((k) => k[0])).not.toContain(calls[0]);
+    expect(contextStore.get().activeResultFieldRef).toMatchObject({
+      modeIndex: 35, generationId: "gen-a", runId: "strip", phaseAlignmentRad: -0.75,
+      kVectorRadPerM: [calls[0], 0, 0],
+    });
+    expect(host.textContent).toContain("Exact k from mode fields");
+  });
+
   it("jumps from a selected dispersion mode directly to 2D/3D spatial visualization", () => {
     const contextStore = new AnalysisContextStore({
       activeSource: {
@@ -402,9 +442,8 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
     act(() => {
       firstBtn!.click();
     });
-    expect(contextStore.get().activeResultFieldRef?.runId).toBe("run-alpha");
-    expect(contextStore.get().activeResultFieldRef?.generationId).toBe("gen-alpha-1");
-    expect(contextStore.get().activeResultFieldRef?.modeId).toBe("mode-0004");
+    expect(dispersionModuleStore.get().selectedFourierMode?.modeId).toBe("mode-0004");
+    expect(contextStore.get().activeResultFieldRef).toBeNull();
     expect(
       host.querySelector('[data-testid="dispersion-selected-mode-bar"]')?.textContent,
     ).toContain("Spectrum only");

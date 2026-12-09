@@ -36,6 +36,8 @@ import {
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SPECTRUM_V3_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_FOURIER_SPECTRUM_V1_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_FOURIER_SPECTRUM_V2_PATH,
+  RUN_EIGEN_FOURIER_QUERY_PATH,
+  SESSION_EIGEN_FOURIER_QUERY_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_FMR_KITTEL_FIT_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_FMR_PEAKS_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_FMR_RESONANCE_FITS_PATH,
@@ -2434,6 +2436,19 @@ export class ControlRoomApi {
           ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SPECTRUM_V3_PATH,
           options,
         ),
+      fourierQuery: (
+        runId: string | null,
+        query: {
+          kx: number; ky: number; kz: number; component: string;
+          generation_id?: string; folder_path?: string; project_id?: string;
+          f_min_hz?: number; f_max_hz?: number;
+        },
+        options?: RequestOptions,
+      ) => this.requestJson<components["schemas"]["EigenFourierKQueryResponse"]>(
+        runId ? RUN_EIGEN_FOURIER_QUERY_PATH : SESSION_EIGEN_FOURIER_QUERY_PATH,
+        options,
+        runId ? { path: { run_id: runId }, query } : { query },
+      ),
       eigenFourierSpectrumV1: (options?: RequestOptions) =>
         this.requestJson<FrequencyDomainJsonArtifactResource>(
           ANALYSIS_FREQUENCY_DOMAIN_EIGEN_FOURIER_SPECTRUM_V1_PATH,

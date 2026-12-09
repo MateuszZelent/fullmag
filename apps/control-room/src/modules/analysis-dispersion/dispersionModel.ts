@@ -2595,7 +2595,7 @@ export interface RankedFourierKModeCandidate {
   readonly clusterId: number;
   readonly clusterSize: number;
   readonly clusterSubspaceWeight: number;
-  readonly fieldAvailable: boolean;
+  readonly fieldAvailable?: boolean;
 }
 
 export interface RankedFourierKCluster {
@@ -3115,7 +3115,6 @@ export function rankFourierModesAtK(
     readonly fMinGHz?: number | null;
     readonly fMaxGHz?: number | null;
     readonly clusterTolGHz?: number;
-    readonly savedModeCount?: number | null;
   } = {},
 ): FourierKRankingResult | null {
   const kVecs = payload.kVectorsRadPerM;
@@ -3153,7 +3152,7 @@ export function rankFourierModesAtK(
     readonly frequencyImagGHz: number | null;
     readonly weight: number;
     readonly phaseAlignmentRad: number;
-    readonly fieldAvailable: boolean;
+    readonly fieldAvailable?: boolean;
   }[] = [];
 
   for (let i = 0; i < payload.modes.length; i++) {
@@ -3165,17 +3164,20 @@ export function rankFourierModesAtK(
         ? m.intensityByComponent[comp]!
         : m.intensityTotal;
     const weight = Math.max(0, series[bestIdx] ?? 0);
-    const ampKey = comp === "total" ? (payload.components[0] ?? "z") : comp;
-    const ampRe = m.amplitudesRealByComponent?.[ampKey]?.[bestIdx];
-    const ampIm = m.amplitudesImagByComponent?.[ampKey]?.[bestIdx];
-    const phaseAlignmentRad =
-      ampRe !== undefined && ampIm !== undefined && Math.hypot(ampRe, ampIm) > 1e-15
-        ? -Math.atan2(ampIm, ampRe)
-        : 0;
+    let phaseAlignmentRad = 0;
+    let largestAmplitude = 1e-15;
+    for (const axis of comp === "total" ? ["x", "y", "z"] : [comp]) {
+      const re = m.amplitudesRealByComponent?.[axis]?.[bestIdx];
+      const im = m.amplitudesImagByComponent?.[axis]?.[bestIdx];
+      if (re === undefined || im === undefined) continue;
+      const amplitude = Math.hypot(re, im);
+      if (amplitude > largestAmplitude) {
+        largestAmplitude = amplitude;
+        phaseAlignmentRad = -Math.atan2(im, re);
+      }
+    }
     const fieldAvailable =
-      typeof m.fieldAvailable === "boolean"
-        ? m.fieldAvailable
-        : options.savedModeCount == null || m.modeIndex < options.savedModeCount;
+      m.fieldAvailable;
     filtered.push({
       modeIndex: m.modeIndex,
       modeId:

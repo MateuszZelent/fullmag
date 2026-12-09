@@ -41,7 +41,8 @@ export interface SelectedFourierMode {
   readonly generationId?: string;
   readonly fieldAvailable?: boolean;
   readonly phaseAlignmentRad?: number;
-  readonly samplingMode?: "exact_grid_sample" | "nearest_grid_sample";
+  readonly requestedKRadPerM?: readonly [number, number, number];
+  readonly samplingMode?: "exact_grid_sample" | "nearest_grid_sample" | "exact_from_mode_fields";
   readonly axisLabel?: WavevectorAxisLabel;
   readonly kVectorRadPerM?: readonly [number, number, number];
   /** Opposite-sign twin peak `-k` (rad/μm) when this `k=0` standing mode has symmetric `±k` spectral weight. */

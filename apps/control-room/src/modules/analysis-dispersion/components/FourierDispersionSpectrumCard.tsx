@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import {
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -23,7 +24,6 @@ import {
 import {
   useAnalysisContextSelector,
   useAnalysisContextStore,
-  useAnalysisRunCatalogSelector,
 } from "@/kernel/analysis";
 import {
   classifyWavevectorAxis,
@@ -32,6 +32,8 @@ import {
   evalDispersionFreqGHz,
   type DispersionRegime,
 } from "@/shared/domain/analysis/magnonicsPhysics";
+import { KernelContext } from "@/kernel/KernelContext";
+import { useFourierModeQuery } from "@/kernel/resources/useFourierModeQuery";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
@@ -52,7 +54,6 @@ import {
   type SelectedFourierMode,
 } from "../dispersionStore";
 import {
-  getSavedModeCountForActiveRun,
   jumpToFourierModeVisualization,
   sampleFourierLut,
   syncFourierModeFieldSelection,
@@ -119,9 +120,8 @@ export function FourierDispersionSpectrumCard({
   physicsRegime,
 }: FourierDispersionSpectrumCardProps): JSX.Element {
   const analysisContext = useAnalysisContextStore();
+  const api = useContext(KernelContext)?.api;
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
-  // Subscribe to run catalog revision so saved_mode_count badge stays fresh
-  useAnalysisRunCatalogSelector((s) => s.revision);
 
   const scale = useDispersionSelector((s) => s.fourierScale);
   const kernel = useDispersionSelector((s) => s.fourierKernel);
@@ -642,6 +642,12 @@ export function FourierDispersionSpectrumCard({
     );
   }, [payload.kVectorsRadPerM]);
 
+  const queryAtK = useFourierModeQuery(api, activeSource, payload, effectiveComponent);
+  const [queryNotice, setQueryNotice] = useState("");
+  type QueryResult = NonNullable<Awaited<ReturnType<NonNullable<typeof queryAtK>>>>;
+  const [queried, setQueried] = useState<{ result: QueryResult; source: typeof activeSource;
+    spectrum: typeof payload; component: string } | null>(null);
+  useEffect(() => setQueryNotice(""), [payload, activeSource, effectiveComponent]);
   const findNearestModeAt = useCallback(
     (k: number, f: number): SelectedFourierMode | null =>
       pickNearestFourierMode(grid, k, f, {
@@ -748,15 +754,53 @@ export function FourierDispersionSpectrumCard({
       // already-open 2D/3D spatial split pane updates live to the clicked wavevector mode.
       if (hit && hit.inPlot) {
         const nearest = findNearestModeAt(hit.k, hit.f);
-        if (nearest) {
-          dispersionModuleStore.setSelectedFourierMode(nearest);
-          syncFourierModeFieldSelection(nearest, analysisContext);
+        if (!nearest) return;
+        const commit = (mode: SelectedFourierMode) => {
+          dispersionModuleStore.setSelectedFourierMode(mode);
+          syncFourierModeFieldSelection(mode, analysisContext);
+        };
+        if (!queryAtK) {
+          commit(nearest);
+          return;
         }
+        const axis = projectionAxis.axisUnit;
+        const origin = payload.kVectorsRadPerM[0]!;
+        const originProjection = origin.reduce((sum, value, i) => sum + value * axis[i]!, 0);
+        const delta = hit.k * 1e6 - originProjection;
+        const requested = [origin[0] + delta * axis[0], origin[1] + delta * axis[1], origin[2] + delta * axis[2]] as const;
+        const halfWidth = Math.max(broadeningGHz, Math.abs(hit.f - nearest.frequencyGHz) + 1e-9);
+        setQueryNotice("");
+        void queryAtK(requested, (hit.f - halfWidth) * 1e9, (hit.f + halfWidth) * 1e9)
+          .then((result) => {
+            if (!result) return;
+            const candidate = result.candidates[0];
+            if (!candidate) {
+              setQueryNotice("No mode in the selected frequency window.");
+              return;
+            }
+            const [kx, ky, kz] = result.resolved_k_rad_per_m;
+            if (kx == null || ky == null || kz == null) return;
+            const resolved = (kx * axis[0] + ky * axis[1] + kz * axis[2]) * 1e-6;
+            const sampling = result.sampling_mode;
+            if (sampling !== "exact_grid_sample" && sampling !== "exact_from_mode_fields" && sampling !== "nearest_grid_sample") return;
+            setQueried({ result, spectrum: payload, source: activeSource, component: effectiveComponent });
+            commit({
+              modeIndex: candidate.mode_index, modeId: candidate.mode_id,
+              frequencyGHz: candidate.frequency_hz * 1e-9, peakIntensity: candidate.weight,
+              axisLabel: projectionAxis.axisLabel, kCoordRadPerUm: resolved,
+              kVectorRadPerM: [kx, ky, kz], requestedKRadPerM: requested, samplingMode: sampling,
+              fieldAvailable: candidate.field_available, phaseAlignmentRad: candidate.phase_alignment_rad,
+              runId: result.run_id ?? payload.runId, generationId: result.generation_id ?? payload.generationId,
+            });
+          })
+          .catch(() => setQueryNotice("Could not retrieve modes at the selected wavevector."));
+
       }
     },
     [
       analysisContext,
       dragBox,
+      queryAtK, payload, activeSource, effectiveComponent, projectionAxis, broadeningGHz,
       findNearestModeAt,
       mapPointerToPhysical,
       viewFMax,
@@ -792,7 +836,6 @@ export function FourierDispersionSpectrumCard({
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }, [effectiveComponent, grid.modePeaks]);
 
-  const savedModeCount = getSavedModeCountForActiveRun(activeSource);
   const isSinglePointK = payload.kVectorsRadPerM.length === 1;
   const activeKTargetRadPerM = useMemo<readonly [number, number, number]>(() => {
     if (selectedMode?.kVectorRadPerM) return selectedMode.kVectorRadPerM;
@@ -800,22 +843,28 @@ export function FourierDispersionSpectrumCard({
     return payload.kVectorsRadPerM[0] ?? [0, 0, 0];
   }, [payload.kVectorsRadPerM, selectedMode]);
 
-  const kRanking = useMemo(
+  const gridRanking = useMemo(
     () =>
       rankFourierModesAtK(payload, activeKTargetRadPerM, {
         component: effectiveComponent,
-        savedModeCount,
       }),
-    [activeKTargetRadPerM, effectiveComponent, payload, savedModeCount],
+    [activeKTargetRadPerM, effectiveComponent, payload],
   );
 
-  const selectedModeLikelySaved =
-    selectedMode !== null &&
-    (selectedMode.fieldAvailable === false
-      ? false
-      : selectedMode.fieldAvailable === true
-        ? true
-        : savedModeCount === null || selectedMode.modeIndex < savedModeCount);
+  const queryResult = queried?.spectrum === payload && queried.source === activeSource &&
+    queried.component === effectiveComponent && selectedMode?.requestedKRadPerM &&
+    queried.result.requested_k_rad_per_m.every((v, i) => v === selectedMode.requestedKRadPerM?.[i])
+    ? queried.result : null;
+  const kRanking = queryResult && selectedMode?.samplingMode && selectedMode.kVectorRadPerM
+    ? {
+      samplingMode: selectedMode.samplingMode,
+      resolvedKRadPerM: selectedMode.kVectorRadPerM,
+      candidates: queryResult.candidates.map((c) => ({
+        modeIndex: c.mode_index, modeId: c.mode_id, frequencyGHz: c.frequency_hz * 1e-9,
+        weight: c.weight, clusterSize: c.cluster_size, fieldAvailable: c.field_available,
+        phaseAlignmentRad: c.phase_alignment_rad,
+      })),
+    } : gridRanking;
 
   return (
     <section
@@ -824,6 +873,7 @@ export function FourierDispersionSpectrumCard({
       data-testid="fourier-dispersion-spectrum-card"
       style={{ display: "flex", flexDirection: "column", minInlineSize: 0 }}
     >
+      {queryNotice && <span role="status">{queryNotice}</span>}
       <header
         className="fm-analysis-plots__header"
         style={{ flexWrap: "wrap", gap: "var(--fm-space-2)" }}
@@ -1032,7 +1082,7 @@ export function FourierDispersionSpectrumCard({
                 <span>
                   {cand.modeId} · {cand.frequencyGHz.toFixed(3)} GHz
                   {cand.clusterSize > 1 ? ` (cluster ×${cand.clusterSize})` : ""}
-                  {!cand.fieldAvailable ? " [no 3D field]" : ""}
+                  {cand.fieldAvailable === false ? " [no 3D field]" : ""}
                 </span>
               </Button>
             ))}
@@ -1107,22 +1157,21 @@ export function FourierDispersionSpectrumCard({
                 ? `k = ±${Math.abs(selectedMode.kCoordRadPerUm).toFixed(2)}\u2009rad/μm`
                 : `k = ${formatScientificNumber(selectedMode.kCoordRadPerUm, 2, "rad/μm")}`}
             </span>
+            {selectedMode.samplingMode === "nearest_grid_sample" && selectedMode.requestedKRadPerM && (
+              <span>Requested k ({selectedMode.requestedKRadPerM.map((v) => (v * 1e-6).toFixed(2)).join(", ")}) rad/μm</span>
+            )}
             {selectedMode.isSymmetricStandingWave ? (
               <Badge variant="secondary">Standing mode (±k twin)</Badge>
             ) : null}
-            {!selectedModeLikelySaved ? (
-              <Badge variant="warning">
-                {savedModeCount !== null
-                  ? `Spectrum only (3D saved: #1–#${savedModeCount})`
-                  : "Spectrum only (3D field unavailable)"}
-              </Badge>
-            ) : (
+            {selectedMode.fieldAvailable === false ? (
+              <Badge variant="warning">Spectrum only (3D field unavailable)</Badge>
+            ) : selectedMode.fieldAvailable === true ? (
               <Badge variant="success">3D Field Ready</Badge>
-            )}
+            ) : null}
             {kRanking ? (
               <Badge variant="secondary">
-                {kRanking.samplingMode === "exact_grid_sample"
-                  ? "Exact grid k"
+                {selectedMode.samplingMode === "exact_from_mode_fields" ? "Exact k from mode fields"
+                  : (selectedMode.samplingMode ?? kRanking.samplingMode) === "exact_grid_sample" ? "Exact grid k"
                   : "Nearest grid sample"}
               </Badge>
             ) : null}
@@ -1137,6 +1186,7 @@ export function FourierDispersionSpectrumCard({
             }}
           >
             <Button
+              disabled={selectedMode.fieldAvailable === false}
               onClick={() =>
                 jumpToFourierModeVisualization(selectedMode, "split-2d", analysisContext)
               }
@@ -1148,6 +1198,7 @@ export function FourierDispersionSpectrumCard({
               <span>+2D</span>
             </Button>
             <Button
+              disabled={selectedMode.fieldAvailable === false}
               onClick={() =>
                 jumpToFourierModeVisualization(selectedMode, "split-3d", analysisContext)
               }
@@ -1159,6 +1210,7 @@ export function FourierDispersionSpectrumCard({
               <span>+3D</span>
             </Button>
             <Button
+              disabled={selectedMode.fieldAvailable === false}
               onClick={() =>
                 jumpToFourierModeVisualization(selectedMode, "pin-b", analysisContext)
               }
@@ -1208,7 +1260,7 @@ export function FourierDispersionSpectrumCard({
             fontVariantNumeric: "tabular-nums",
           }}
         >
-          <span style={{ color: "var(--fm-text-muted)" }}>Top candidates at k*:</span>
+          <span style={{ color: "var(--fm-text-muted)" }}>Candidates at selected k:</span>
           {kRanking.candidates.slice(0, 6).map((cand) => (
             <Button
               key={cand.modeId}
@@ -1217,7 +1269,9 @@ export function FourierDispersionSpectrumCard({
                   modeIndex: cand.modeIndex,
                   modeId: cand.modeId,
                   frequencyGHz: cand.frequencyGHz,
-                  kCoordRadPerUm: selectedMode.kCoordRadPerUm,
+                  kCoordRadPerUm: kRanking.resolvedKRadPerM.reduce((n, v, i) => n + v * projectionAxis.axisUnit[i]!, 0) * 1e-6,
+                  axisLabel: projectionAxis.axisLabel,
+                  requestedKRadPerM: selectedMode.requestedKRadPerM,
                   peakIntensity: cand.weight,
                   kVectorRadPerM: kRanking.resolvedKRadPerM,
                   fieldAvailable: cand.fieldAvailable,
@@ -1239,7 +1293,7 @@ export function FourierDispersionSpectrumCard({
               <span>
                 {cand.modeId} ({cand.frequencyGHz.toFixed(3)} GHz
                 {cand.clusterSize > 1 ? ` · ×${cand.clusterSize}` : ""}
-                {!cand.fieldAvailable ? " · no field" : ""})
+                {cand.fieldAvailable === false ? " · no field" : ""})
               </span>
             </Button>
           ))}

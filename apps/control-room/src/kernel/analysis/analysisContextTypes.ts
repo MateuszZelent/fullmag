@@ -179,6 +179,8 @@ export interface ActiveResultFieldRef {
   readonly frequencyHz?: number;
   readonly fieldValueT?: number;
   readonly kVectorRadPerM?: readonly [number, number, number];
+  /** Complex phase rotation relative to the selected Fourier amplitude (radians). */
+  readonly phaseAlignmentRad?: number;
   /** Optional formatted wavevector label (e.g. `k_x = 12.5 rad/μm` or `FT k_x* = −23.0 rad/μm`). */
   readonly wavevectorLabel?: string;
   /** Whether `kVectorRadPerM` comes from an exact Bloch solve or a spatial Fourier peak of a `k = 0` mode. */

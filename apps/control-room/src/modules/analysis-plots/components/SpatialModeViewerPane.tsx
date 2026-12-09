@@ -121,6 +121,7 @@ import {
   resolveDominantVectorComponent,
   resolveSpatialFieldDataFromPayload,
   resolveSpatialThemeColors,
+  rotateModeVectorPhase,
   spatialFieldFromDecodedComplex,
   spatialFieldFromDecodedRealVector,
   toComplexMode3DSource,
@@ -493,14 +494,19 @@ function useResolvedSpatialField(
     };
   }, [activeLiveRunId, api, datasetRegistry, fetchKey, ref]);
 
+  const rawData = cachedSync ?? (fetchKey && fetched.key === fetchKey ? fetched.data : null);
+  const phase = ref?.phaseAlignmentRad ?? 0;
+  const aligned = useMemo(() => rawData && phase !== 0
+    ? { ...rawData, vector: rotateModeVectorPhase(rawData.vector, phase) }
+    : rawData, [rawData, phase]);
   if (cachedSync) {
-    return { data: cachedSync, loading: false, error: null };
+    return { data: aligned, loading: false, error: null };
   }
   if (!fetchKey) {
     return { data: null, loading: false, error: null };
   }
   if (fetched.key === fetchKey) {
-    return { data: fetched.data, loading: fetched.loading, error: fetched.error };
+    return { data: aligned, loading: fetched.loading, error: fetched.error };
   }
   return { data: null, loading: true, error: null };
 }
