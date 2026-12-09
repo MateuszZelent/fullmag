@@ -54,6 +54,7 @@ import {
   MeshQualityStatisticsSpecView,
   sanitizeMeshDisplayText,
 } from "./MeshQualityAndHistorySpecViews";
+import { AutomaticMeshPreparationControl } from "./AutomaticMeshPreparationControl";
 import { SpecInspectorHost } from "./SpecInspectorHost";
 
 function safeModField<M extends object, K extends keyof M>(
@@ -1012,6 +1013,11 @@ export function ObjectMeshInspectorSpecPanel({
               id: "policy-mode",
               modeTabId: "policy",
               rows: [
+                ...(femMode && sceneObject?.role === "magnet" ? [{
+                  type: "custom" as const,
+                  wide: true,
+                  render: () => <AutomaticMeshPreparationControl bodyId={objectId} scene={scene.data} sessionScopeKey={sessionScopeKey} />,
+                }] : []),
                 {
                   key: "policyMode",
                   label: "Policy ownership",
@@ -1815,6 +1821,8 @@ export function ObjectMeshInspectorSpecPanel({
     kernel.selection,
     objectId,
     objectName,
+    femMode,
+    sceneObject?.role,
     persistObjectPolicy,
     qualityRes.data,
     qualityStatistics,
@@ -1822,6 +1830,7 @@ export function ObjectMeshInspectorSpecPanel({
     resource,
     runMeshBuildCommand,
     scene.data,
+    sessionScopeKey,
     setStatusFeedback,
     sizeFieldKinds,
     statusFeedback,

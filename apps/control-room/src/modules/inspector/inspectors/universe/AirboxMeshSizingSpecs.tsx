@@ -26,6 +26,7 @@ import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdenti
 import { SESSION_STATUS_RESOURCE_KEY, useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
 import type { InspectorPanelProps } from "../../inspectorTypes";
 import type { InspectorNotice, InspectorSpec } from "../../template";
+import { AutomaticMeshPreparationControl } from "../../panels/mesh-details/AutomaticMeshPreparationControl";
 import { SpecInspectorHost } from "../../panels/mesh-details/SpecInspectorHost";
 import {
   resolveAirboxInspectorAuthoringLane,
@@ -503,15 +504,27 @@ export function AirboxMeshParametersInspectorSpecPanel({
         }
         return list;
       },
-      sections: buildAirboxMeshSizingSections({
-        effectiveEntries,
-        effectiveLane,
-        expandDraftToFitObjects,
-        kernel,
-        loadEffectiveDefaultsIntoDraft,
-        onResetDraftToSaved: () => setRestoredBanner(null),
-        outsideUniverseDiagnostics,
-      }),
+      sections: [
+        ...(effectiveLane === "fem" ? [{
+          icon: Sparkles,
+          id: "automatic-sizing",
+          title: "FEM preparation",
+          rows: [{
+            type: "custom" as const,
+            wide: true,
+            render: () => <AutomaticMeshPreparationControl scene={scene.data} sessionScopeKey={sessionScopeKey} />,
+          }],
+        }] : []),
+        ...buildAirboxMeshSizingSections({
+          effectiveEntries,
+          effectiveLane,
+          expandDraftToFitObjects,
+          kernel,
+          loadEffectiveDefaultsIntoDraft,
+          onResetDraftToSaved: () => setRestoredBanner(null),
+          outsideUniverseDiagnostics,
+        }),
+      ],
       commitBar: {
         allowCleanApply: () =>
           restoredBanner !== null ||
@@ -548,6 +561,7 @@ export function AirboxMeshParametersInspectorSpecPanel({
       policyRes,
       restoredBanner,
       runtimeStatus,
+      scene.data,
       seedGeneration,
       sessionScopeKey,
     ],
