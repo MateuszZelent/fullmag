@@ -350,6 +350,20 @@ impl GenerationCapture {
 
     /// Reject oversized control-plane members before allocating their contents.
     pub fn read_member_bounded(&self, root: &Path, relative: &str, maximum: u64) -> io::Result<Vec<u8>> {
+        let bytes = self.read_member_bounded_unchecked_current(root, relative, maximum)?;
+        self.ensure_current(root)?;
+        Ok(bytes)
+    }
+
+    /// Read and SHA-256-verify one bounded member against the captured commit
+    /// without re-reading the generation marker. Callers iterating in batches
+    /// must invoke `ensure_current(root)?` once after the batch completes.
+    pub fn read_member_bounded_unchecked_current(
+        &self,
+        root: &Path,
+        relative: &str,
+        maximum: u64,
+    ) -> io::Result<Vec<u8>> {
         let expected = self.commit.content.members.get(relative)
             .ok_or_else(|| invalid("artifact is not a member of the captured generation"))?;
         if expected.byte_length > maximum {
@@ -371,7 +385,6 @@ impl GenerationCapture {
         if bytes.len() as u64 != expected.byte_length || digest(&bytes) != expected.sha256 {
             return Err(invalid("frequency-domain generation member changed"));
         }
-        self.ensure_current(root)?;
         Ok(bytes)
     }
 }
@@ -546,6 +559,80 @@ mod tests {
         captured.ensure_current(&tmp.0).unwrap();
 
         write_v2(&tmp.0, "metadata.json", b"newer!");
+        assert!(captured.ensure_current(&tmp.0).is_err());
+    }
+
+    #[test]
+    fn generation_capture_batch_read_verifies_hash_without_reparsing_marker_each_file() {
+        let tmp = Temp::new();
+        let mut members_data = BTreeMap::new();
+        let mut commit_members = BTreeMap::new();
+        for index in 0..10 {
+            let relative = format!("eigen/modes/mode_{index:04}.json");
+            let payload = format!("{{\"mode\":{index}}}").into_bytes();
+            commit_members.insert(
+                relative.clone(),
+                GenerationMember {
+                    byte_length: payload.len() as u64,
+                    sha256: digest(&payload),
+                },
+            );
+            members_data.insert(relative, payload);
+        }
+        let body = GenerationBody {
+            schema_version: IMMUTABLE_SCHEMA.to_string(),
+            producer: Some(PublicationOwner {
+                run_id: "run-batch".into(),
+                stage_id: "eigen".into(),
+                stage_kind: "eigenmodes".into(),
+            }),
+            members: commit_members,
+        };
+        let first = GenerationCommit {
+            generation_id: generation_id(&body).unwrap(),
+            content: body,
+        };
+        let generation_name = first.generation_id.strip_prefix("sha256:").unwrap();
+        let gen_root = tmp.0.join(GENERATION_DIRECTORY).join(generation_name);
+        for (relative, payload) in &members_data {
+            let path = gen_root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, payload).unwrap();
+        }
+        write_marker(&tmp.0, IMMUTABLE_COMMIT_PATH, &first);
+
+        let captured = capture(&tmp.0).unwrap().unwrap();
+        for (relative, expected) in &members_data {
+            assert_eq!(
+                captured
+                    .read_member_bounded_unchecked_current(&tmp.0, relative, 1024)
+                    .unwrap(),
+                *expected
+            );
+        }
+        captured.ensure_current(&tmp.0).unwrap();
+
+        let tampered_path = gen_root.join("eigen/modes/mode_0005.json");
+        let original_5 = members_data.get("eigen/modes/mode_0005.json").unwrap().clone();
+        let mut tampered = original_5.clone();
+        tampered[0] ^= 1;
+        fs::write(&tampered_path, &tampered).unwrap();
+        assert!(
+            captured
+                .read_member_bounded_unchecked_current(&tmp.0, "eigen/modes/mode_0005.json", 1024)
+                .is_err()
+        );
+        fs::write(&tampered_path, &original_5).unwrap();
+
+        // Replace generation.v2.json marker with a newer valid commit while keeping the old generation's files intact.
+        // Batch reads do not re-parse the marker on each file, and ensure_current() catches the marker change.
+        write_v2(&tmp.0, "metadata.json", b"newer-generation");
+        assert_eq!(
+            captured
+                .read_member_bounded_unchecked_current(&tmp.0, "eigen/modes/mode_0000.json", 1024)
+                .unwrap(),
+            *members_data.get("eigen/modes/mode_0000.json").unwrap()
+        );
         assert!(captured.ensure_current(&tmp.0).is_err());
     }
 }

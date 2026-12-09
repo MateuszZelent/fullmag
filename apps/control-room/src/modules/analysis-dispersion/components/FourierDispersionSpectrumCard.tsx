@@ -122,6 +122,13 @@ export function FourierDispersionSpectrumCard({
   const analysisContext = useAnalysisContextStore();
   const api = useContext(KernelContext)?.api;
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
+  const windowDiagnostics = useDispersionSelector((s) => s.windowDiagnostics);
+  const spectrumSampleCount =
+    windowDiagnostics.completeness?.spectrumSampleCount ?? null;
+  const kProjectionCount = payload.kVectorsRadPerM.length;
+  const isSingleK0Fourier =
+    kProjectionCount > 0 &&
+    (spectrumSampleCount !== null ? spectrumSampleCount <= 1 : true);
 
   const scale = useDispersionSelector((s) => s.fourierScale);
   const kernel = useDispersionSelector((s) => s.fourierKernel);
@@ -931,6 +938,11 @@ export function FourierDispersionSpectrumCard({
           <Badge variant="secondary">
             {payload.normalization ?? payload.weighting}
           </Badge>
+          {isSingleK0Fourier ? (
+            <Badge variant="secondary">
+              {`Spatial FT of k=0 Eigenmodes — ${kProjectionCount} k-projection points`}
+            </Badge>
+          ) : null}
         </div>
 
         <div

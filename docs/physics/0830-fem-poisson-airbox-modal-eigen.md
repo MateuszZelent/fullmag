@@ -1,3 +1,57 @@
+<!-- modal-consistent-static-exchange-r2-20261208 -->
+(modal-consistent-static-exchange-r2)=
+## Consistent Static Exchange (R-2) Wiring and MTJ Lumped-Mass Guard
+
+For non-MTJ shared-domain FEM modal solves with exchange enabled (`plan.enable_exchange == true` and
+`!mtj_interfaces_require_modal_extension(plan)`), `build_native_shared_domain_modal_problem` in
+`crates/fullmag-runner/src/fem/eigen_shared_domain.rs` now sets
+`MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE` (`1 << 4`, matching
+`FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE` in `fullmag-fem-sys`).
+
+### Discrete operator formulation (SI units)
+
+Let $K^{\mathrm{ex}}_{ij} = \int_{\Omega_m} 2 A_{\mathrm{ex}}(\mathbf{r}) \nabla N_i \cdot \nabla N_j\,\mathrm{d}V$
+($[\mathrm{J}]$) denote the $P_1$ exchange stiffness matrix, $R_{\mathrm{ex},i} = \sum_j K^{\mathrm{ex}}_{ij}\mathbf{m}_{0,j}$
+($[\mathrm{J}]$) the nodal exchange residual, and $V_i = \int_{\Omega_m} N_i\,\mathrm{d}V$ ($[\mathrm{m}^3]$)
+the lumped nodal volume (summed over periodic equivalence classes $c$ on periodic meshes). The exact
+second variation of the discrete $P_1$ exchange energy $E_{\mathrm{ex}} = \tfrac{1}{2}\sum_{i,j} K^{\mathrm{ex}}_{ij} (\mathbf{m}_i\cdot\mathbf{m}_j)$
+on $(S^2)^N$ adds the exact diagonal restoring term
+
+```{math}
+:label: eq-modal-r2-consistent-static-exchange
+\Delta A_{qq,ii}^{\mathrm{ex,stat}} = -(\mathbf{m}_{0,i}\cdot R_{\mathrm{ex},i})\,\mathbf{I}_2,
+```
+
+while subtracting the corresponding lumped static exchange field
+$\mathbf{H}_{\mathrm{ex},i}^0 = -R_{\mathrm{ex},c(i)} / (\mu_0 M_{s,i} V_{c(i)})$ ($[\mathrm{A/m}]$)
+from the static effective field entering the consistent $N_i N_j$ static field integral
+$\int_{\Omega_m} \mu_0 M_s (\mathbf{m}_0\cdot\mathbf{H}_{\mathrm{non\text{-}ex}}^0) N_i N_j (\mathbf{e}_{i,\alpha}\cdot\mathbf{e}_{j,\beta})\,\mathrm{d}V$.
+For uniform textures $R_{\mathrm{ex},i} = \mathbf{0}$ identically (no-op); for curved nonuniform textures
+(e.g., antidot rims, vortices, domain walls), discrete exchange Goldstone invariance is preserved to
+machine precision.
+
+### MTJ lumped-mass / DG0 double-counting guard
+
+In `backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp`
+(`assemble_native_magnetic_a_qq`), `consistent_static_exchange` is explicitly gated on
+`!use_lumped_mass && dg0_ms == nullptr` (and the consistent-mass branch initializes
+`field_integral_h_eff0` from `mtj_extension->volume_only_h_eff0_xyz` when present). Because lumped-mass
+MTJ assembly already evaluates $\mu_0 M_s V_i (\mathbf{m}_{0,i}\cdot \mathbf{H}_{\mathrm{eff},i}^0)$
+lumped at each node, suppressing `consistent_static_exchange` under `FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS`
+prevents double-counting static exchange.
+
+### Verification summary (2026-12-08)
+
+- **Rust unit suite (`fullmag-runner`):** `408/408` `fem::eigen` tests pass, including
+  `shared_domain_modal_payload_wires_consistent_static_exchange_flag` (exchange-on, exchange-off, and MTJ guard).
+- **C++ contract test (`fem_poisson_airbox_shared_domain_contract`, CUDA `sm_89` + MFEM + SLEPc):**
+  all assertions pass, including `audit_r2_consistent_static_exchange_goldstone_zero_mode` and the new
+  lumped-mass MTJ no-double-counting check (`<= 1e-12` relative difference).
+- **A/B Py antidot FMR benchmark (`k0_poisson_airbox_cpu_schur_slepc`, `f64`, 28 modes):**
+  - `h_edge = 30 nm` (`1L`): M1 edge doublet shifts `5.4136 / 5.4361 → 5.3314 / 5.3597 GHz` (`-82.2 / -76.4 MHz`, `-1.5%`) toward FEM-TD (`3.871 GHz`), bulk M3 shifts `< 5 MHz` (`<= 3.10e-13` max residual, `8.9–9.0e-16` on M1).
+  - `h_edge = 10 nm` (`1L`): M1 edge doublet shifts `4.7060 / 4.7382 → 4.6628 / 4.6945 GHz` (`-43.2 / -43.7 MHz`, `-0.92%`) toward FEM-TD (`4.257 GHz`), bulk M3 shifts `< 4 MHz`, all 28 modes `6.39e-16–3.36e-15` coupled residual.
+- **Scope boundary:** Applies to FEM shared-domain `k = 0` and Floquet modal assembly (CPU SLEPc/MUMPS and GPU cuDSS share `assemble_native_magnetic_a_qq`). FDM solvers are unaffected.
+
 <!-- scene-pbc-roundtrip-contract-20261005 -->
 (scene-pbc-roundtrip-contract)=
 ## Zachowanie jawnej periodyczności podczas eksportu dokumentu sceny

@@ -16,7 +16,7 @@ import {
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
-import { buildModeVectorCacheKey, eigensolveBulkModeLoader } from "../bulkModeLoader";
+import { eigensolveBulkModeLoader } from "../bulkModeLoader";
 import {
   formatEigenNumber,
   resolveEigensolveBundle,
@@ -26,6 +26,7 @@ import {
 import {
   eigensolveModuleStore,
   resolveEigensolveSelectionForOwner,
+  resolveEigensolveSourceKeys,
   useEigensolveApiScope,
   useEigensolveSelector,
 } from "../eigensolveStore";
@@ -56,6 +57,8 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
   const activeResultFieldRef = useAnalysisContextSelector((s) => s.activeResultFieldRef);
+  const focusDatasetId = useAnalysisContextSelector((s) => s.focus?.datasetId ?? null);
+  const focusStageId = useAnalysisContextSelector((s) => s.focus?.stageId ?? null);
   const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
   const [, setRev] = useState(0);
 
@@ -77,13 +80,14 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
   const material = useEigensolveSelector((s) => s.material);
   const nativeModes = useEigensolveSelector((s) => s.nativeModes);
 
-  const scopedSourceKey = activeSource
-    ? buildModeVectorCacheKey(activeSource.id, {
-        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
-        sessionId: activeSessionId,
-        sessionScopeKey: activeSessionScopeKey,
-      })
-    : null;
+  const { pinnedSourceId: scopedSourceKey } = resolveEigensolveSourceKeys({
+    activeSourceId: activeSource?.id ?? null,
+    api: kernelApi,
+    activeSessionId,
+    activeSessionScopeKey,
+    focusDatasetId,
+    focusStageId,
+  });
   const { selectedModeId } = resolveEigensolveSelectionForOwner(
     {
       selectionOwnerKey,

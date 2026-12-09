@@ -1,0 +1,30 @@
+# Optional GPU + host MuMax3 Oracle overlay for Linux/WSL GPU workstations.
+# Usage:
+#   docker compose --env-file testlab/deploy/remote-runner/.env \
+#     -f testlab/deploy/remote-runner/compose.yaml \
+#     -f testlab/deploy/remote-runner/compose.mumax3-gpu.yaml \
+#     --profile all up -d --build
+#
+# Security: mounts host mumax3 binary and CUDA FFT/RAND shared libs read-only;
+# NEVER mounts /var/run/docker.sock inside the worker container.
+services:
+  runner-solver:
+    environment:
+      FULLMAGVALID_MUMAX3_BIN: /usr/local/bin/mumax3
+      FULLMAGVALID_MUMAX3_CACHE_DIR: /var/cache/mumax3
+      LD_LIBRARY_PATH: /usr/local/lib
+    volumes:
+      - ${FMV_MUMAX3_HOST_BIN:-/usr/bin/mumax3}:/usr/local/bin/mumax3:ro
+      - ${FMV_CUDA_CUFFT_LIB:-/lib/x86_64-linux-gnu/libcufft.so.10}:/usr/local/lib/libcufft.so.10:ro
+      - ${FMV_CUDA_CURAND_LIB:-/lib/x86_64-linux-gnu/libcurand.so.10}:/usr/local/lib/libcurand.so.10:ro
+      - mumax3_kernel_cache:/var/cache/mumax3
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  mumax3_kernel_cache:

@@ -2,6 +2,7 @@
 
 import { useCallback, useRef, useSyncExternalStore } from "react";
 
+import type { ModalWindowCompletenessInfo } from "@/modules/inspector/public";
 import type { PlotExportMode } from "@/shared/export-3d";
 import type {
   BlochDispersionModePoint,
@@ -30,6 +31,17 @@ export type FourierColormapId =
   | "plasma"
   | "cividis"
   | "turbo";
+
+export interface DispersionWindowDiagnosticsState {
+  readonly sourceKey: string | null;
+  readonly completeness: ModalWindowCompletenessInfo | null;
+}
+
+export const INITIAL_DISPERSION_WINDOW_DIAGNOSTICS_STATE: DispersionWindowDiagnosticsState =
+  Object.freeze({
+    sourceKey: null,
+    completeness: null,
+  });
 
 export interface SelectedFourierMode {
   readonly modeIndex: number;
@@ -83,6 +95,7 @@ export interface DispersionModuleState {
   readonly nativeFourierSpectrum: NativeEigenFourierSpectrumPayload | null;
   readonly nativeBlochDispersion: NativeBlochDispersionPayload | null;
   readonly selectedBlochMode: BlochDispersionModePoint | null;
+  readonly windowDiagnostics: DispersionWindowDiagnosticsState;
   // Interactive Fourier I(k, f) plot & colorbar controls (shared by plot card + right inspector)
   readonly fourierScale: "log" | "linear";
   readonly fourierKernel: "gaussian" | "lorentzian";
@@ -156,6 +169,7 @@ export const DEFAULT_DISPERSION_MODULE_STATE: DispersionModuleState = {
   fourierShowGrid: true,
   fourierShowK0Line: true,
   selectedFourierMode: null,
+  windowDiagnostics: INITIAL_DISPERSION_WINDOW_DIAGNOSTICS_STATE,
 };
 
 type Listener = () => void;

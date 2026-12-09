@@ -142,6 +142,7 @@ study.save(
     field="mode",
     indices=mode_field_indices,
     sample_indices=mode_field_samples,
+    profile="qualification",
 )
 
 study.runtime_metadata("de_100nm_numeric_pilot", {

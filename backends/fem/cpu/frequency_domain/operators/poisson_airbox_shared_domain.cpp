@@ -3683,7 +3683,15 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
         const bool has_any_anisotropy = has_legacy_uniaxial || ext_has_uniaxial || ext_has_cubic;
         const bool ext_has_spatial_aex = interactions_extension != nullptr &&
             interactions_extension->exchange_stiffness_per_node_j_per_m != nullptr;
-        const bool consistent_static_exchange = interactions_extension != nullptr &&
+        const bool use_lumped_mass =
+            (mtj_extension != nullptr &&
+             (mtj_extension->mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS) != 0u) ||
+            (interactions_extension != nullptr &&
+             (interactions_extension->flags &
+              FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_LUMPED_NODAL_LLG) != 0u);
+        const bool consistent_static_exchange = !use_lumped_mass &&
+            dg0_ms == nullptr &&
+            interactions_extension != nullptr &&
             ((interactions_extension->flags &
               FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE) != 0u);
         const bool has_exchange_material_view = exchange_material_view != nullptr;
@@ -4054,13 +4062,18 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
         // the lumped P1 exchange field H_ex0 = -R_ex / (mu0 * Ms * V) so it is
         // not double-counted alongside the exact discrete diagonal term above.
         std::vector<double> residual_h_eff0_storage;
-        const double *field_integral_h_eff0 = descriptor.effective_field_h_eff0_xyz;
+        const double *base_field_integral_h_eff0 =
+            (mtj_extension != nullptr &&
+             mtj_extension->volume_only_h_eff0_xyz != nullptr)
+            ? mtj_extension->volume_only_h_eff0_xyz
+            : descriptor.effective_field_h_eff0_xyz;
+        const double *field_integral_h_eff0 = base_field_integral_h_eff0;
         if (has_consistent_ex_data &&
             ((descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD) != 0u ||
              has_any_anisotropy)) {
             residual_h_eff0_storage.assign(
-                descriptor.effective_field_h_eff0_xyz,
-                descriptor.effective_field_h_eff0_xyz + 3u * node_count);
+                base_field_integral_h_eff0,
+                base_field_integral_h_eff0 + 3u * node_count);
             std::vector<double> class_r_ex;
             std::vector<double> class_vol;
             const bool reduce_classes =
@@ -4134,12 +4147,6 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
         const bool has_mtj_surface_terms =
             mtj_extension != nullptr &&
             (descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_MTJ_SURFACE_TERMS) != 0u;
-        const bool use_lumped_mass =
-            (mtj_extension != nullptr &&
-             (mtj_extension->mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS) != 0u) ||
-            (interactions_extension != nullptr &&
-             (interactions_extension->flags &
-              FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_LUMPED_NODAL_LLG) != 0u);
         if (has_mtj_surface_terms && !use_lumped_mass) {
             copy_error(error_message,
                        "native magnetic A_qq MTJ surface terms require FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS");
@@ -4670,11 +4677,7 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
                     }
                 }
             } else {
-                const double *consistent_h_eff0 =
-                    (mtj_extension != nullptr &&
-                     mtj_extension->volume_only_h_eff0_xyz != nullptr)
-                    ? mtj_extension->volume_only_h_eff0_xyz
-                    : field_integral_h_eff0;
+                const double *consistent_h_eff0 = field_integral_h_eff0;
                 constexpr double kDefaultAxisZ[3] = {0.0, 0.0, 1.0};
                 constexpr double kDefaultAxisX[3] = {1.0, 0.0, 0.0};
                 constexpr double kDefaultAxisY[3] = {0.0, 1.0, 0.0};

@@ -913,29 +913,58 @@
     {
       "id": "eq-fem-localized-rf-source",
       "symbols": [
-        "tracking_assignment_rotation"
+        "effective_fields",
+        "mu0",
+        "localized_rf_source_amplitude",
+        "localized_rf_source_geometry",
+        "localized_rf_source_carrier_phase"
       ],
       "sources": [
+        "source-python-frequency-response",
         "source-localized-rf-source-field"
       ]
     },
     {
       "id": "eq-fem-localized-rf-driven-response",
       "symbols": [
-        "tracking_assignment_rotation"
+        "q",
+        "magnetization",
+        "effective_fields",
+        "gamma",
+        "mass_operators",
+        "restoring_operators",
+        "harmonic_operator",
+        "drive",
+        "omega",
+        "lambda_shift",
+        "profile_wavevector",
+        "localized_rf_projection_domain",
+        "localized_rf_fourier_quantity"
       ],
       "sources": [
+        "source-python-frequency-response",
+        "source-localized-rf-source-field",
         "source-localized-rf-tangent-rhs",
-        "source-localized-rf-modal-response"
+        "source-localized-rf-modal-response",
+        "source-finite-fourier-v2-projector",
+        "source-localized-rf-payload-sign-regression",
+        "source-localized-rf-strip-time-regression"
       ]
     },
     {
       "id": "eq-fem-fourier-projection-v2",
       "symbols": [
-        "tracking_assignment_rotation"
+        "magnetization",
+        "profile_wavevector",
+        "localized_rf_projection_domain",
+        "localized_rf_fourier_quantity"
       ],
       "sources": [
-        "source-finite-fourier-v2-projector"
+        "source-finite-fourier-v2-projector",
+        "source-fourier-projection-nodes-writer",
+        "source-fourier-exact-projection-query",
+        "source-fourier-api-exact-query",
+        "source-fourier-v2-sample-generation-regression"
       ]
     }
   ],
@@ -2181,6 +2210,36 @@
       "latex": "\\eta",
       "meaning": "Punktowa sk\u0142adowa normalna interpolowanej perturbacji",
       "si_unit": "$1$"
+    },
+    {
+      "id": "localized_rf_source_amplitude",
+      "latex": "$h_0$, $\\mathbf B_{\\mathrm{rf}}$",
+      "meaning": "Amplituda pola wzbudzaj\u0105cego RF oraz odpowiadaj\u0105ca indukcja",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$, $\\mathrm T$"
+    },
+    {
+      "id": "localized_rf_source_geometry",
+      "latex": "$\\mathbf r_s$, $\\sigma_s$",
+      "meaning": "\u015arodek oraz szeroko\u015b\u0107 przestrzenna obwiedni \u017ar\u00f3d\u0142a",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "localized_rf_source_carrier_phase",
+      "latex": "$\\mathbf k_{\\mathrm{src}}$, $\\theta$",
+      "meaning": "Wektor fali no\u015bnej oraz faza \u017ar\u00f3d\u0142a RF",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$, $\\mathrm{rad}$"
+    },
+    {
+      "id": "localized_rf_projection_domain",
+      "latex": "$R$, $w(\\mathbf r)$, $W_R$, $\\mathbf r_\\ast$",
+      "meaning": "Obszar projekcji, okno bezwymiarowe, obj\u0119to\u015b\u0107 wa\u017cona i pocz\u0105tek fazy",
+      "si_unit": "$\\mathrm m^3$, $1$, $\\mathrm m^3$, $\\mathrm m$"
+    },
+    {
+      "id": "localized_rf_fourier_quantity",
+      "latex": "$F_{n,p}(\\mathbf k)$, $I_{n,p}(\\mathbf k)$",
+      "meaning": "Znormalizowana amplituda zespolona i moc projekcji Fouriera",
+      "si_unit": "$1$ (dla $\\delta\\mathbf m$) lub $\\mathrm{A\\,m^{-1}}$ (dla $\\delta\\mathbf M$)"
     }
   ],
   "sources": [
@@ -4247,14 +4306,14 @@
     {
       "id": "source-r2-selected-window-cpu",
       "path": "backends/fem/cpu/frequency_domain/poisson_airbox_schur_matshell.cpp",
-      "symbol": "solve_poisson_airbox_modal_eigen_cpu_schur",
-      "responsibility": "Separate selected two-pass search stability from independent whole-window eigenvalue count in newly emitted v2 certificates."
+      "symbol": "FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur",
+      "responsibility": "CPU produkcyjnego Schura dla selekcji widma w oknie i emisji certyfikatu stabilno\u015bci search; niezale\u017cny count ca\u0142ego okna pozostaje osobn\u0105 bramk\u0105."
     },
     {
       "id": "source-r2-selected-window-gpu",
       "path": "backends/fem/gpu/frequency_domain/modal_petsc_slepc.cpp",
-      "symbol": "solve_gpu_frequency_window",
-      "responsibility": "Separate selected two-pass search stability from independent whole-window eigenvalue count in newly emitted v2 certificates."
+      "symbol": "FrequencyDomainStatus solve_gpu_frequency_window_locked",
+      "responsibility": "GPU helper dw\u00f3ch przebieg\u00f3w selekcji widma w oknie i emisji certyfikatu stabilno\u015bci search; niezale\u017cny count ca\u0142ego okna i kwalifikacja runtime pozostaj\u0105 osobne."
     },
     {
       "id": "source-r2-modal-damping-observables",
@@ -4672,6 +4731,48 @@
       "path": "crates/fullmag-runner/src/frequency_response.rs",
       "symbol": "evaluate_modal_expansion_driven_response",
       "responsibility": "Evaluates modal-expansion driven response q_drive(omega) = sum_n v_n (u_n^H b)/(i omega - lambda_n).",
+      "evidence_status": "source_visible / unvalidated"
+    },
+    {
+      "id": "source-localized-rf-payload-sign-regression",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "production_rf_payload_matches_macrospin_gyromagnetic_susceptibility",
+      "responsibility": "Test \u017ar\u00f3d\u0142owy polaryzacji i znaku pola w payloadzie RF wobec relacji makrospinowej.",
+      "evidence_status": "source_visible / unvalidated"
+    },
+    {
+      "id": "source-localized-rf-strip-time-regression",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "localized_rf_matches_linear_time_response",
+      "responsibility": "Por\u00f3wnanie zespolonej odpowiedzi modalnej z RK4 dla bezpo\u015bredniego liniowego LLG w pe\u0142nym dyskretnym widmie sko\u0144czonego paska.",
+      "evidence_status": "source_visible / unvalidated"
+    },
+    {
+      "id": "source-fourier-projection-nodes-writer",
+      "path": "crates/fullmag-runner/src/fem/eigen_output.rs",
+      "symbol": "projection_nodes_artifact",
+      "responsibility": "Zapisuje sample-scoped sidecar geometrii Fouriera: pozycje, pe\u0142n\u0105 obj\u0119to\u015b\u0107 magnetyczn\u0105, efektywn\u0105 wag\u0119 projekcji i skal\u0119 obserwabli w rekordach f64le.",
+      "evidence_status": "source_visible / unvalidated"
+    },
+    {
+      "id": "source-fourier-exact-projection-query",
+      "path": "crates/fullmag-runner/src/fem/eigen_output.rs",
+      "symbol": "evaluate_exact_fourier_k_query_with_projection",
+      "responsibility": "Oblicza exact Fourier query z przekazan\u0105 geometri\u0105, miar\u0105 regionu/okna, skal\u0105 obserwabli i pocz\u0105tkiem fazy.",
+      "evidence_status": "source_visible / unvalidated"
+    },
+    {
+      "id": "source-fourier-api-exact-query",
+      "path": "crates/fullmag-api/src/router_v2/handlers/analysis/frequency_domain.rs",
+      "symbol": "evaluate_fourier_k_query_from_source",
+      "responsibility": "Wi\u0105\u017ce spektrum, sidecar projekcji i pe\u0142ne pola mod\u00f3w po sample_index, topologii i generacji; rozr\u00f3\u017cnia query z p\u00f3l, pr\u00f3bk\u0119 dok\u0142adn\u0105 z siatki i najbli\u017csz\u0105 pr\u00f3bk\u0119.",
+      "evidence_status": "source_visible / unvalidated"
+    },
+    {
+      "id": "source-fourier-v2-sample-generation-regression",
+      "path": "crates/fullmag-api/src/router_v2/handlers/analysis/frequency_domain.rs",
+      "symbol": "v2_exact_query_reads_sample_scoped_projection_and_field_from_generation",
+      "responsibility": "Regresja exact v2: czyta sidecar projekcji i pole modu z tej samej sample-scoped immutable generation.",
       "evidence_status": "source_visible / unvalidated"
     }
   ],

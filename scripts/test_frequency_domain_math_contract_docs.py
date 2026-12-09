@@ -341,7 +341,7 @@ def test_t1_k0_production_scope_is_scalable_future_only_and_source_mapped() -> N
             "eigen_mode_field_metadata",
         ),
         (
-            "apps/control-room/src/modules/inspector/panels/frequency-domain/FrequencyDomainResultInspectors.tsx",
+            "apps/control-room/src/modules/inspector/inspectors/results/frequency-domain/FrequencyDomainResourceSpecs.tsx",
             "EigenModeFieldResourceInspectorPanel",
         ),
         (
@@ -449,3 +449,101 @@ def test_component_participation_publication_contract_is_mass_consistent_and_map
         "scripts/test_frequency_domain_math_contract_docs.py",
         "test_component_participation_publication_contract_is_mass_consistent_and_mapped",
     ) in source_identities
+
+
+def test_localized_rf_equation_source_map_uses_rf_symbols_and_sources() -> None:
+    source_map = read_json(
+        REPO_ROOT
+        / "docs/physics/0831-fem-dynamic-pencil-modal-response-and-krylov.source-map.json"
+    )
+    equations = source_map["equations"]
+    assert isinstance(equations, list)
+    equations_by_id = {
+        equation["id"]: equation
+        for equation in equations
+        if isinstance(equation, dict) and isinstance(equation.get("id"), str)
+    }
+
+    expected_symbols = {
+        "eq-fem-localized-rf-source": {
+            "effective_fields",
+            "mu0",
+            "localized_rf_source_amplitude",
+            "localized_rf_source_geometry",
+            "localized_rf_source_carrier_phase",
+        },
+        "eq-fem-localized-rf-driven-response": {
+            "q",
+            "magnetization",
+            "effective_fields",
+            "gamma",
+            "mass_operators",
+            "restoring_operators",
+            "harmonic_operator",
+            "drive",
+            "omega",
+            "lambda_shift",
+            "profile_wavevector",
+            "localized_rf_projection_domain",
+            "localized_rf_fourier_quantity",
+        },
+        "eq-fem-fourier-projection-v2": {
+            "magnetization",
+            "profile_wavevector",
+            "localized_rf_projection_domain",
+            "localized_rf_fourier_quantity",
+        },
+    }
+    expected_sources = {
+        "eq-fem-localized-rf-source": {
+            "source-python-frequency-response",
+            "source-localized-rf-source-field",
+        },
+        "eq-fem-localized-rf-driven-response": {
+            "source-python-frequency-response",
+            "source-localized-rf-source-field",
+            "source-localized-rf-tangent-rhs",
+            "source-localized-rf-modal-response",
+            "source-finite-fourier-v2-projector",
+            "source-localized-rf-payload-sign-regression",
+            "source-localized-rf-strip-time-regression",
+        },
+        "eq-fem-fourier-projection-v2": {
+            "source-finite-fourier-v2-projector",
+            "source-fourier-projection-nodes-writer",
+            "source-fourier-exact-projection-query",
+            "source-fourier-api-exact-query",
+            "source-fourier-v2-sample-generation-regression",
+        },
+    }
+    for equation_id, required_symbols in expected_symbols.items():
+        equation = equations_by_id[equation_id]
+        assert required_symbols <= set(equation["symbols"])
+        assert "tracking_assignment_rotation" not in equation["symbols"]
+    for equation_id, required_sources in expected_sources.items():
+        assert required_sources <= set(equations_by_id[equation_id]["sources"])
+
+
+def test_fourier_projection_sidecar_and_sampling_modes_are_documented() -> None:
+    contract = read(
+        REPO_ROOT
+        / "docs/physics/0831-fem-dynamic-pencil-modal-response-and-krylov.md"
+    )
+    normalized = " ".join(contract.split())
+    for required in (
+        "eigen/fourier_projection_nodes/sample_NNNN.v1.bin",
+        "sześć wartości `f64le`",
+        "pełną magnetyczną objętość lumped",
+        "efektywną wagę projekcji regionu i okna",
+        "lokalne $M_{s,i}$",
+        "`sample_index`",
+        "`phase_origin_m`",
+        "`exact_from_mode_fields`",
+        "`exact_grid_sample`",
+        "`nearest_grid_sample`",
+        "`requested_k_rad_per_m`",
+        "`resolved_k_rad_per_m`",
+        "Legacy v1",
+        "nienormalizowaną sumę FEM-volume",
+    ):
+        assert required in normalized

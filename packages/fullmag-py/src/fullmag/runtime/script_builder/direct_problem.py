@@ -3493,7 +3493,7 @@ def _apply_stage(
                 if capture_k0_modes and not any(
                     isinstance(output, SaveMode) for output in state._outputs
                 ):
-                    study.save("mode", all_modes=True)
+                    study.save("mode", all_modes=True, profile="scientific")
             _apply_solver(study, stage)
             spec = world.eigenmodes_stage(**e_kw)  # type: ignore[arg-type]
             study.stages.add_stage(spec, **stage_id_kw)

@@ -162,7 +162,7 @@ from fullmag.model.mechanics import (
     coupling_to_catalog_properties,
     elasticity_to_catalog_properties,
 )
-from fullmag.model.outputs import FourierProjection, SaveEigenDiagnostics, SaveField, SaveScalar, SaveSpectrum, SaveMode, SaveDispersion, SaveResponse, Snapshot, parse_snapshot_quantity
+from fullmag.model.outputs import FourierProjection, ModalStorageProfile, SaveEigenDiagnostics, SaveField, SaveScalar, SaveSpectrum, SaveMode, SaveDispersion, SaveResponse, Snapshot, parse_snapshot_quantity, validate_modal_storage_profile
 from fullmag.model.planar_monitor import (
     PlanarMonitor,
     StudyMonitorRegistry,
@@ -8769,6 +8769,8 @@ class StudyBuilder:
         sample_indices: Sequence[int] | None = None,
         sample_labels: Sequence[str] | None = None,
         field: str = "mode",
+        profile: ModalStorageProfile = "scientific",
+        legacy_export: bool = False,
         name: str = "dispersion",
         include_branch_table: bool = True,
         spectrum_quantity: str = "eigenfrequency",
@@ -8789,6 +8791,8 @@ class StudyBuilder:
             sample_indices=sample_indices,
             sample_labels=sample_labels,
             field=field,
+            profile=profile,
+            legacy_export=legacy_export,
             name=name,
             include_branch_table=include_branch_table,
             spectrum_quantity=spectrum_quantity,
@@ -11720,6 +11724,8 @@ def save(
     sample_indices: Sequence[int] | None = None,
     sample_labels: Sequence[str] | None = None,
     field: str = "mode",
+    profile: ModalStorageProfile = "scientific",
+    legacy_export: bool = False,
     name: str = "dispersion",
     include_branch_table: bool = True,
     spectrum_quantity: str = "eigenfrequency",
@@ -11750,6 +11756,12 @@ def save(
         combined with indices or branches; does not request extra eigenpairs.
     sample_indices, sample_labels : sequence, optional
         Optional sample selectors for ``"mode"`` output.
+    profile : {"visualization", "scientific", "qualification"}, optional
+        Modal artifact storage profile for ``"mode"`` output (default
+        ``"scientific"``).
+    legacy_export : bool, optional
+        Emit legacy per-mode JSON and ``vector.bin`` compatibility files when
+        ``True`` for ``"mode"`` output (default ``False``).
     fourier_projection : FourierProjection or dict, optional
         Optional FEM-volume-weighted Fourier projection specification for
         ``"spectrum"`` output (computes ``I(k, f_n)`` without saving full 3D
@@ -11759,6 +11771,13 @@ def save(
         raise ValueError("all_modes must be a boolean")
     if all_modes and quantity != "mode":
         raise ValueError("all_modes applies only to mode output")
+    validate_modal_storage_profile(profile)
+    if type(legacy_export) is not bool:
+        raise ValueError("legacy_export must be a boolean")
+    if profile != "scientific" and quantity != "mode":
+        raise ValueError("profile applies only to mode output")
+    if legacy_export and quantity != "mode":
+        raise ValueError("legacy_export applies only to mode output")
     if fourier_projection is not None and quantity != "spectrum":
         raise ValueError("fourier_projection applies only to spectrum output")
     if quantity == "spectrum":
@@ -11800,6 +11819,8 @@ def save(
                     sample_labels=(
                         tuple(sample_labels) if sample_labels is not None else ()
                     ),
+                    profile=profile,
+                    legacy_export=legacy_export,
                 )
             )
         elif quantity == "dispersion":

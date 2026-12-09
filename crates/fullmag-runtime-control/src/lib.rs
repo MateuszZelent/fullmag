@@ -880,6 +880,7 @@ pub use scheduler::{
 mod solution_set;
 pub use solution_set::retained_current_tensor::{read_saved_retained_current_geometry_parent, SavedRetainedCurrentGeometryParent};
 pub use solution_set::publish_recovered_inspection_solution;
+pub use solution_set::{publish_recovered_modal_solution, MODAL_PUBLICATION_RECOVERY_SCHEMA};
 mod study_field_tensor;
 pub use study_field_tensor::{
     read_pinned_study_tensor_snapshot, verify_pinned_native_fem_snapshot,

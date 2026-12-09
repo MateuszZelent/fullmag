@@ -193,6 +193,10 @@ export const ANALYSIS_FREQUENCY_DOMAIN_EIGEN_DISPERSION_PATH = openApiV2Path(
 export const ANALYSIS_FREQUENCY_DOMAIN_EIGEN_DIAGNOSTICS_V2_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/frequency-domain/eigen/diagnostics.v2",
 );
+export const ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SOLVER_DIAGNOSTICS_V1_PATH =
+  openApiV2Path(
+    "/v2/sessions/current/analysis/frequency-domain/eigen/diagnostics/solver.v1",
+  );
 
 export const ANALYSIS_FREQUENCY_DOMAIN_EIGEN_MODE_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/frequency-domain/eigen/modes/{sample_index}/{mode_index}",
@@ -1296,6 +1300,9 @@ export const PROJECT_STUDY_RESULT_SCALARS_PATH = `${PROJECT_STUDY_RESULT_STATE_P
 export const WORKSPACE_BROWSE_PATH = "/v2/workspace/browse";
 export const ANALYSIS_SESSIONLESS_TRAJECTORIES_BASE_PATH = "/v2/analysis/postprocessing/trajectories";
 export const ANALYSIS_SESSIONLESS_RUNS_BASE_PATH = "/v2/analysis/runs";
+export const ANALYSIS_RUN_RECOVER_MODAL_PUBLICATION_PATH = openApiV2Path(
+  "/v2/analysis/runs/{run_id}/recover-modal-publication",
+);
 export const ANALYSIS_SIDECAR_PERSISTENCE_PATH = "/v2/analysis/persistence/sidecar";
 
 export const PROJECT_SOLUTION_SET_DISCOVERY_PATH = openApiV2Path(

@@ -2,6 +2,7 @@ use super::eigen_certificate::{
     build_owned_modal_certificate_v6_binding, modal_v6_error, MODAL_CERTIFICATE_BINDING_ACCEPTED,
 };
 use super::eigen_constants::{
+    MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE,
     MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN,
     MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE,
     MODAL_INTERACTIONS_FLAG_HAS_ROBIN_ORIGIN, MODAL_INTERACTIONS_FLAG_LOCAL_ROBIN,
@@ -40,6 +41,10 @@ const _: () = {
             == ffi::mtj_eigen::FULLMAG_FEM_MODAL_LINEARIZATION_TERM_LINEARIZED_STT
     );
     assert!(MODAL_MTJ_FLAG_LUMPED_MASS == ffi::mtj_eigen::FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS);
+    assert!(
+        MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE
+            == ffi::FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE
+    );
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1700,6 +1705,17 @@ pub(super) fn build_native_shared_domain_modal_problem<'a>(
     } else {
         0.0
     };
+    // R-2: Enable exact discrete static-exchange restoring term -(m0_i . R_ex_i)
+    // and subtract lumped H_ex0 from the consistent N_i N_j static field integral
+    // so nonuniform textures (antidot rims, domain walls, vortices) preserve exact
+    // exchange Goldstone invariance without artificial consistent-mass stiffening.
+    // MTJ modal solves use lumped mass or DG0 Ms and already match lumped H_ex0.
+    if plan.enable_exchange
+        && !mtj_interfaces_require_modal_extension(plan)
+        && extension_flags & MODAL_INTERACTIONS_FLAG_LUMPED_NODAL_LLG == 0
+    {
+        extension_flags |= MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE;
+    }
 
     let need_interactions_extension = extension_flags != 0
         || !a_field_values.is_empty()

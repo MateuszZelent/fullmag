@@ -5352,6 +5352,51 @@ int main()
                 check(q_rot_norm2 > 0.0 && a_scale > 0.0 &&
                           std::abs(goldstone_energy) <= 1.0e-12 * a_scale * q_rot_norm2,
                       "R-2: consistent static exchange must give exact Goldstone zero mode on twisted texture");
+
+                // R-2 safety guard: when MTJ lumped mass is active, CONSISTENT_STATIC_EXCHANGE
+                // must be suppressed so static exchange is never double-counted alongside lumped H_eff0.
+                std::vector<double> heff_par(3u * n_nodes, 0.0);
+                for (std::uint64_t i = 0u; i < n_nodes; ++i) {
+                    heff_par[3u * i + 0u] = 2.5e4 * m0[3u * i + 0u];
+                    heff_par[3u * i + 1u] = 2.5e4 * m0[3u * i + 1u];
+                    heff_par[3u * i + 2u] = 2.5e4 * m0[3u * i + 2u];
+                }
+                std::vector<fd::TangentFrameNode> frames_lumped;
+                std::vector<double> frame_buf_lumped;
+                auto desc_lumped = build_base_desc(m0, heff_par, frames_lumped, frame_buf_lumped);
+                desc_lumped.term_presence_mask =
+                    FULLMAG_FEM_MODAL_LINEARIZATION_TERM_EXCHANGE |
+                    FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD;
+                desc_lumped.exchange_term_digest = film_air_valid_digest;
+                desc_lumped.field_term_digest = film_air_valid_digest;
+
+                FullmagFemModalMtjExtensionV1 mtj_lumped{};
+                mtj_lumped.prefix.abi_version = FULLMAG_MTJ_ABI_V1;
+                mtj_lumped.prefix.struct_version = FULLMAG_MTJ_STRUCT_VERSION_V1;
+                mtj_lumped.prefix.struct_size = sizeof(mtj_lumped);
+                mtj_lumped.mtj_flags = FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS;
+                mtj_lumped.schema_version = FULLMAG_FEM_MODAL_MTJ_EXTENSION_V1_SCHEMA;
+                mtj_lumped.mtj_extension_digest = film_air_valid_digest;
+
+                auto ext_no_flag = ext_gold;
+                ext_no_flag.flags = 0u;
+                fd::PoissonAirboxSharedDomainCsrMatrix a_lumped_ref{};
+                fd::PoissonAirboxSharedDomainCsrMatrix a_lumped_with_flag{};
+                check(fd::assemble_native_magnetic_a_qq(
+                          desc_lumped, &fespace, mag_mask.data(), mag_mask.size(), &a_lumped_ref, err,
+                          nullptr, frames_lumped.data(), frames_lumped.size(), -1.0, &mtj_lumped, &ext_no_flag) ==
+                          fd::FrequencyDomainStatus::ok,
+                      err);
+                check(fd::assemble_native_magnetic_a_qq(
+                          desc_lumped, &fespace, mag_mask.data(), mag_mask.size(), &a_lumped_with_flag, err,
+                          nullptr, frames_lumped.data(), frames_lumped.size(), -1.0, &mtj_lumped, &ext_gold) ==
+                          fd::FrequencyDomainStatus::ok,
+                      err);
+                const double e_lumped_ref = quad_form_real(a_lumped_ref, q_rot);
+                const double e_lumped_flag = quad_form_real(a_lumped_with_flag, q_rot);
+                check(std::abs(e_lumped_flag - e_lumped_ref) <=
+                          1.0e-12 * std::max(1.0, std::abs(e_lumped_ref)),
+                      "R-2 guard: lumped-mass MTJ path must not double-count CONSISTENT_STATIC_EXCHANGE");
                 std::printf("PASS: audit_r2_consistent_static_exchange_goldstone_zero_mode\n");
             }
 

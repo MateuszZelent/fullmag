@@ -583,6 +583,8 @@ fn resolve_available_outputs(available: AvailableModes, outputs: &[OutputIR]) ->
                 indices,
                 branches,
                 sample_selector,
+                profile: _,
+                legacy_export: _,
             } => {
                 if field.trim().is_empty() {
                     return Err(OutputSelectionError::EmptyEigenModeField);
@@ -933,6 +935,8 @@ mod tests {
                 sample_indices: vec![10],
                 sample_labels: vec![],
             }),
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         };
         let baseline = select_eigen_outputs(
             &result(),
@@ -1128,6 +1132,8 @@ mod tests {
                     sample_indices: vec![20],
                     sample_labels: vec!["Gamma".to_string()],
                 }),
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             }],
         )
         .expect("valid union selector");
@@ -1163,6 +1169,8 @@ mod tests {
                         sample_indices: vec![10],
                         sample_labels: vec![],
                     }),
+                    profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                    legacy_export: false,
                 },
                 OutputIR::EigenMode {
                     field: "mode_complex".to_string(),
@@ -1173,6 +1181,8 @@ mod tests {
                         sample_indices: vec![20],
                         sample_labels: vec![],
                     }),
+                    profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                    legacy_export: false,
                 },
             ],
         )
@@ -1211,6 +1221,8 @@ mod tests {
                 sample_indices,
                 sample_labels: vec![],
             }),
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         };
         let planned_mode = output(vec![99], vec![], vec![30]);
         let planned_selection = select_eigen_outputs_with_planned_samples(
@@ -1276,6 +1288,8 @@ mod tests {
                 indices: vec![2],
                 branches: vec![],
                 sample_selector: None,
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             }],
             &planned_sample_ids,
         )
@@ -1337,6 +1351,8 @@ mod tests {
                 sample_indices: vec![99],
                 sample_labels: vec![],
             }),
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         };
         assert_eq!(
             select_eigen_outputs_with_planned_samples(
@@ -1390,6 +1406,8 @@ mod tests {
                 sample_indices: vec![],
                 sample_labels: vec![label.to_string()],
             }),
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         };
 
         let pending = select_eigen_outputs_with_planned_sample_descriptors(
@@ -1425,6 +1443,8 @@ mod tests {
                 indices: vec![2],
                 branches: vec![],
                 sample_selector: None,
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             }],
         )
         .expect_err("unpublished mode field identifiers must fail closed");
@@ -1437,8 +1457,13 @@ mod tests {
     #[test]
     fn all_modes_uses_returned_sparse_ids_and_preserves_sample_selection() {
         let output = OutputIR::EigenMode {
-            field: "mode".to_string(), all_modes: true, indices: vec![], branches: vec![],
+            field: "mode".to_string(),
+            all_modes: true,
+            indices: vec![],
+            branches: vec![],
             sample_selector: Some(SampleSelectorIR { sample_indices: vec![10], sample_labels: vec![] }),
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         };
         let selection = select_eigen_outputs(&result(), &[output.clone()]).unwrap();
         assert_eq!(selection.field_modes_for_sample(10).collect::<Vec<_>>(), vec![2, 9]);
@@ -1467,6 +1492,8 @@ mod tests {
                     sample_indices: vec![],
                     sample_labels: vec![" Gamma ".to_string()],
                 }),
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             }],
         )
         .expect("repeated path labels are valid");
@@ -1611,8 +1638,13 @@ mod tests {
             SampleSelectorIR { sample_indices: vec![], sample_labels: vec!["X".into()] },
         ] {
             let request = OutputIR::EigenMode {
-                field: "mode".into(), all_modes: false, indices: vec![9],
-                branches: vec![], sample_selector: Some(sample_selector),
+                field: "mode".into(),
+                all_modes: false,
+                indices: vec![9],
+                branches: vec![],
+                sample_selector: Some(sample_selector),
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             };
             assert_eq!(select_eigen_outputs(&result(), &[request]),
                 Err(OutputSelectionError::UnknownRawModeIndex(9)));
@@ -1620,10 +1652,15 @@ mod tests {
         // Multiple selected samples form a union, including sparse returned IDs.
         // A mode need not occur at every k; absent points are not fabricated.
         let selection = select_eigen_outputs(&result(), &[OutputIR::EigenMode {
-            field: "mode".into(), all_modes: false, indices: vec![9], branches: vec![],
+            field: "mode".into(),
+            all_modes: false,
+            indices: vec![9],
+            branches: vec![],
             sample_selector: Some(SampleSelectorIR {
                 sample_indices: vec![10, 20], sample_labels: vec![],
             }),
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         }]).unwrap();
         assert_eq!(selection.field_mode_ids(), &[SampleModeId::new(10, 9)].into_iter().collect());
         assert!(!selection.contains_field_mode(20, 9));
@@ -1642,6 +1679,8 @@ mod tests {
                         sample_indices: vec![],
                         sample_labels: vec!["Y".to_string()],
                     }),
+                    profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                    legacy_export: false,
                 },
                 OutputSelectionError::UnknownSampleLabel("Y".to_string()),
             ),
@@ -1655,6 +1694,8 @@ mod tests {
                         sample_indices: vec![99],
                         sample_labels: vec![],
                     }),
+                    profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                    legacy_export: false,
                 },
                 OutputSelectionError::UnknownSampleIndex(99),
             ),
@@ -1665,6 +1706,8 @@ mod tests {
                     indices: vec![],
                     branches: vec![99],
                     sample_selector: None,
+                    profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                    legacy_export: false,
                 },
                 OutputSelectionError::UnknownBranch(99),
             ),
@@ -1675,6 +1718,8 @@ mod tests {
                     indices: vec![99],
                     branches: vec![],
                     sample_selector: None,
+                    profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                    legacy_export: false,
                 },
                 OutputSelectionError::UnknownRawModeIndex(99),
             ),
@@ -1693,6 +1738,8 @@ mod tests {
             indices: vec![],
             branches: vec![],
             sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         };
         assert_eq!(
             select_eigen_outputs(&result(), &[empty_mode]),
@@ -1705,6 +1752,8 @@ mod tests {
             indices: vec![2],
             branches: vec![],
             sample_selector: Some(SampleSelectorIR::default()),
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         };
         assert_eq!(
             select_eigen_outputs(&result(), &[empty_samples]),

@@ -5,11 +5,14 @@ import { useCallback, useContext, useEffect, useState, useSyncExternalStore, typ
 import { KernelContext } from "@/kernel/KernelContext";
 import {
   AnalyzeCalculationRunsShelf,
+  findCatalogRunForSource,
   useAnalysisContextSelector,
   useAnalysisContextStore,
+  useAnalysisRunCatalogSelector,
   useDerivedDatasetRegistry,
   type AnalyzeModulePanelProps,
 } from "@/kernel/analysis";
+import { deriveModalPublicationUiState, isModalCatalogRun } from "@/modules/inspector/public";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import {
@@ -87,6 +90,19 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
     sessionScopeKey: activeSessionScopeKey,
   });
 
+  const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
+    findCatalogRunForSource(s.runs, activeSource),
+  );
+  const modalCatalogRun = isModalCatalogRun(activeCatalogRun) ? activeCatalogRun : null;
+  const publicationUiState = deriveModalPublicationUiState(
+    modalCatalogRun,
+    nativeFourierSpectrum ? nativeFourierSpectrum.modes.length : (modalCatalogRun?.mode_count ?? 0),
+  );
+  const analyticBadgeOverride =
+    publicationUiState === "publication_failed" && bundle.isAnalyticModel
+      ? "ANALYTIC MODEL (no published simulation modes)"
+      : null;
+
   return (
     <div
       style={{
@@ -99,7 +115,7 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
         overscrollBehavior: "contain",
       }}
     >
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--fm-space-2)" }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--fm-space-2)", flexWrap: "wrap" }}>
         <strong style={{ fontSize: "var(--fm-font-size-sm)", color: "var(--fm-text-primary)" }}>
           Dispersion
         </strong>
@@ -112,7 +128,7 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
               : "warning"
           }
         >
-          {bundle.provenanceBadge}
+          {analyticBadgeOverride ?? bundle.provenanceBadge}
         </Badge>
       </div>
 
@@ -185,7 +201,8 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
               }}
             >
               No 2D/1D dispersion datasets registered yet — displaying{" "}
-              <strong>{bundle.modelMeta.shortName}</strong> <strong>ANALYTIC MODEL</strong>.
+              <strong>{bundle.modelMeta.shortName}</strong>{" "}
+              <strong>{analyticBadgeOverride ?? "ANALYTIC MODEL"}</strong>.
             </div>
           )
         ) : (

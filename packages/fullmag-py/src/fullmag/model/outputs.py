@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from numbers import Integral
-from typing import Mapping, Sequence
+from typing import Literal, Mapping, Sequence
 
 from fullmag._validation import (
     SamplingPeriod,
@@ -735,6 +735,18 @@ class SaveSpectrum:
         return payload
 
 
+SUPPORTED_MODAL_STORAGE_PROFILES = ("visualization", "scientific", "qualification")
+ModalStorageProfile = Literal["visualization", "scientific", "qualification"]
+
+
+def validate_modal_storage_profile(profile: object) -> ModalStorageProfile:
+    """Validate and return a canonical modal storage profile identifier."""
+    if not isinstance(profile, str) or profile not in SUPPORTED_MODAL_STORAGE_PROFILES:
+        supported = ", ".join(SUPPORTED_MODAL_STORAGE_PROFILES)
+        raise ValueError(f"profile must be one of: {supported}; got {profile!r}")
+    return profile  # type: ignore[return-value]
+
+
 @dataclass(frozen=True, slots=True)
 class SaveMode:
     field: str = "mode"
@@ -743,11 +755,16 @@ class SaveMode:
     sample_indices: Sequence[int] = ()
     sample_labels: Sequence[str] = ()
     all_modes: bool = False
+    profile: ModalStorageProfile = "scientific"
+    legacy_export: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "field", require_non_empty(self.field, "field"))
         if type(self.all_modes) is not bool:
             raise ValueError("all_modes must be a boolean")
+        validate_modal_storage_profile(self.profile)
+        if type(self.legacy_export) is not bool:
+            raise ValueError("legacy_export must be a boolean")
         normalized = _normalize_nonnegative_indices(self.indices, "mode indices")
         if len(set(normalized)) != len(normalized):
             raise ValueError("mode indices must be unique")
@@ -804,6 +821,10 @@ class SaveMode:
                 "sample_indices": list(self.sample_indices),
                 "sample_labels": list(self.sample_labels),
             }
+        if self.profile != "scientific":
+            payload["profile"] = self.profile
+        if self.legacy_export:
+            payload["legacy_export"] = True
         return payload
 
 

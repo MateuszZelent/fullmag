@@ -1061,6 +1061,8 @@ fn generic_manifest_reports_the_union_of_requested_spectrum_scopes() {
         indices: vec![0],
         branches: Vec::new(),
         sample_selector: None,
+        profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+        legacy_export: false,
     };
     let cases: Vec<(&str, Vec<fullmag_ir::OutputIR>, Value)> = vec![
         (

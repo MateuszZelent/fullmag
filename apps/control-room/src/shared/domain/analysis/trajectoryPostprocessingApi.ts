@@ -650,6 +650,10 @@ export interface AnalysisRunCatalogItem {
   label: string;
   accepted_at?: string | null;
   lifecycle: string;
+  recovery_status?: "recovered" | string | null;
+  recovered_generation_id?: string | null;
+  failure_reason?: string | null;
+  stage_kinds?: readonly string[] | null;
   backend?: string | null;
   device?: string | null;
   precision?: string | null;
@@ -794,6 +798,16 @@ export interface TrajectoryPostprocessingClient {
     options?: TrajectoryRequestOptions,
   ): Promise<RunScopedFrequencyDomainResource>;
   fetchRunScopedFourierSpectrumV2(
+    runId: string,
+    query?: RunScopedDatasetsQuery,
+    options?: TrajectoryRequestOptions,
+  ): Promise<RunScopedFrequencyDomainResource>;
+  fetchRunScopedEigenSpectrumV2(
+    runId: string,
+    query?: RunScopedDatasetsQuery,
+    options?: TrajectoryRequestOptions,
+  ): Promise<RunScopedFrequencyDomainResource>;
+  fetchRunScopedEigenSolverDiagnosticsV1(
     runId: string,
     query?: RunScopedDatasetsQuery,
     options?: TrajectoryRequestOptions,
@@ -1129,6 +1143,32 @@ function buildRunScopedFourierSpectrumPath(runId: string): string {
 
 function buildRunScopedFourierSpectrumV2Path(runId: string): string {
   return `${ANALYSIS_SESSIONLESS_PATHS.runsBase}/${encodeURIComponent(runId)}/frequency-domain/eigen/fourier-spectrum.v2`;
+}
+
+function buildRunScopedEigenSpectrumV2Path(runId: string): string {
+  return `${ANALYSIS_SESSIONLESS_PATHS.runsBase}/${encodeURIComponent(runId)}/frequency-domain/eigen/spectrum.v2`;
+}
+
+function buildRunScopedEigenSolverDiagnosticsV1Path(runId: string): string {
+  return `${ANALYSIS_SESSIONLESS_PATHS.runsBase}/${encodeURIComponent(runId)}/frequency-domain/eigen/diagnostics/solver.v1`;
+}
+
+function requestRunScopedFrequencyDomainJson(
+  transport: TrajectoryApiTransport,
+  path: string,
+  query?: RunScopedDatasetsQuery,
+  reqOptions?: TrajectoryRequestOptions,
+): Promise<RunScopedFrequencyDomainResource> {
+  return transport.requestJson<RunScopedFrequencyDomainResource>(path, {
+    method: "GET",
+    query: query
+      ? {
+          folder_path: query.folder_path,
+          project_id: query.project_id,
+        }
+      : undefined,
+    signal: reqOptions?.signal,
+  });
 }
 
 function buildRunScopedMagneticResponseSweepPath(runId: string): string {
@@ -1583,18 +1623,37 @@ export function createTrajectoryPostprocessingClient(
       query?: RunScopedDatasetsQuery,
       reqOptions?: TrajectoryRequestOptions,
     ): Promise<RunScopedFrequencyDomainResource> {
-      return transport.requestJson<RunScopedFrequencyDomainResource>(
+      return requestRunScopedFrequencyDomainJson(
+        transport,
         buildRunScopedFourierSpectrumPath(runId),
-        {
-          method: "GET",
-          query: query
-            ? {
-                folder_path: query.folder_path,
-                project_id: query.project_id,
-              }
-            : undefined,
-          signal: reqOptions?.signal,
-        },
+        query,
+        reqOptions,
+      );
+    },
+
+    async fetchRunScopedEigenSpectrumV2(
+      runId: string,
+      query?: RunScopedDatasetsQuery,
+      reqOptions?: TrajectoryRequestOptions,
+    ): Promise<RunScopedFrequencyDomainResource> {
+      return requestRunScopedFrequencyDomainJson(
+        transport,
+        buildRunScopedEigenSpectrumV2Path(runId),
+        query,
+        reqOptions,
+      );
+    },
+
+    async fetchRunScopedEigenSolverDiagnosticsV1(
+      runId: string,
+      query?: RunScopedDatasetsQuery,
+      reqOptions?: TrajectoryRequestOptions,
+    ): Promise<RunScopedFrequencyDomainResource> {
+      return requestRunScopedFrequencyDomainJson(
+        transport,
+        buildRunScopedEigenSolverDiagnosticsV1Path(runId),
+        query,
+        reqOptions,
       );
     },
 
@@ -1887,6 +1946,36 @@ export async function fetchRunScopedFourierSpectrumV2(
     ? clientOrOptions
     : createTrajectoryPostprocessingClient(clientOrOptions);
   return client.fetchRunScopedFourierSpectrumV2(runId, query, reqOptions);
+}
+
+/**
+ * Fetches run-scoped `eigen/spectrum.v2.json` metadata including window-completeness flags.
+ */
+export async function fetchRunScopedEigenSpectrumV2(
+  runId: string,
+  query?: RunScopedDatasetsQuery,
+  clientOrOptions?: TrajectoryPostprocessingClient | TrajectoryPostprocessingClientOptions,
+  reqOptions?: TrajectoryRequestOptions,
+): Promise<RunScopedFrequencyDomainResource> {
+  const client = isClient(clientOrOptions)
+    ? clientOrOptions
+    : createTrajectoryPostprocessingClient(clientOrOptions);
+  return client.fetchRunScopedEigenSpectrumV2(runId, query, reqOptions);
+}
+
+/**
+ * Fetches run-scoped `eigen/diagnostics/solver.v1.json` including `certified_mode_count`.
+ */
+export async function fetchRunScopedEigenSolverDiagnosticsV1(
+  runId: string,
+  query?: RunScopedDatasetsQuery,
+  clientOrOptions?: TrajectoryPostprocessingClient | TrajectoryPostprocessingClientOptions,
+  reqOptions?: TrajectoryRequestOptions,
+): Promise<RunScopedFrequencyDomainResource> {
+  const client = isClient(clientOrOptions)
+    ? clientOrOptions
+    : createTrajectoryPostprocessingClient(clientOrOptions);
+  return client.fetchRunScopedEigenSolverDiagnosticsV1(runId, query, reqOptions);
 }
 
 export async function fetchRunScopedMagneticResponseSweep(

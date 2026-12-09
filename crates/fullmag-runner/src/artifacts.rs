@@ -2671,10 +2671,26 @@ fn validate_immutable_generation_references(
                 ));
             }
         };
+        let coefficients_zarr_store_path = match artifacts.get("coefficients_zarr_store_path") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(relative)) => {
+                require_safe_store_path(relative, "manifest.artifacts.coefficients_zarr_store_path")?;
+                Some(relative.as_str())
+            }
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "manifest.artifacts.coefficients_zarr_store_path must be a directory path or null",
+                ));
+            }
+        };
         for (name, value) in artifacts {
-            if name == "mode_field_zarr_store_path" {
-                // This field identifies a Zarr directory, not a single member.
-                // Its concrete closure is checked below against the supplied bytes.
+            if matches!(
+                name.as_str(),
+                "mode_field_zarr_store_path" | "coefficients_zarr_store_path"
+            ) {
+                // These fields identify Zarr directories, not single members.
+                // Their concrete closures are checked below against the supplied bytes.
                 continue;
             }
             if name.ends_with("_path") {
@@ -2717,6 +2733,63 @@ fn validate_immutable_generation_references(
             }
         }
 
+        let validate_zarr_array_closure =
+            |store_path: &str,
+             array_path: &str,
+             chunk_path: &str,
+             context: &str|
+             -> std::io::Result<()> {
+                let store_prefix = format!("{store_path}/");
+                let array_relative = array_path.strip_prefix(&store_prefix).ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::InvalidData,
+                        format!("{context} array path is outside its Zarr store"),
+                    )
+                })?;
+                let array_components = array_relative.split('/').collect::<Vec<_>>();
+                if array_components.is_empty()
+                    || array_components.iter().any(|component| {
+                        component.is_empty()
+                            || matches!(*component, "." | "..")
+                            || component.contains('\\')
+                    })
+                {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        format!("{context} has a non-canonical Zarr array path"),
+                    ));
+                }
+                let mut group_path = store_path.to_string();
+                for component in array_components.iter().take(array_components.len() - 1) {
+                    group_path.push('/');
+                    group_path.push_str(component);
+                    require_member(
+                        &format!("{group_path}/.zgroup"),
+                        &format!("{context} Zarr group"),
+                    )?;
+                }
+                for suffix in [".zarray", ".zattrs"] {
+                    let relative = format!("{array_path}/{suffix}");
+                    require_member(&relative, context)?;
+                }
+                if !chunk_path.starts_with(&format!("{array_path}/")) {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        format!("{context} chunk path is outside its Zarr array"),
+                    ));
+                }
+                require_member(chunk_path, context)?;
+                Ok(())
+            };
+        if let Some(coeff_store_path) = coefficients_zarr_store_path {
+            for suffix in [".zgroup", ".zattrs"] {
+                let relative = format!("{coeff_store_path}/{suffix}");
+                require_member(
+                    &relative,
+                    "manifest.artifacts.coefficients_zarr_store_path",
+                )?;
+            }
+        }
         if let Some(store_path) = zarr_store_path {
             for suffix in [".zgroup", ".zattrs"] {
                 let relative = format!("{store_path}/{suffix}");
@@ -2734,7 +2807,6 @@ fn validate_immutable_generation_references(
                         "Zarr mode-field store requires manifest.artifacts.mode_metadata_paths",
                     )
                 })?;
-            let store_prefix = format!("{store_path}/");
             for (index, mode_path) in mode_metadata_paths.iter().enumerate() {
                 let mode_path = mode_path.as_str().ok_or_else(|| {
                     Error::new(
@@ -2772,36 +2844,6 @@ fn validate_immutable_generation_references(
                             format!("mode metadata '{mode_path}' is missing zarr_array_path"),
                         )
                     })?;
-                let array_relative = array_path.strip_prefix(&store_prefix).ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::InvalidData,
-                        format!("mode metadata '{mode_path}' array path is outside its Zarr store"),
-                    )
-                })?;
-                let array_components = array_relative.split('/').collect::<Vec<_>>();
-                if array_components.is_empty()
-                    || array_components
-                        .iter()
-                        .any(|component| component.is_empty() || matches!(*component, "." | "..") || component.contains('\\'))
-                {
-                    return Err(Error::new(
-                        ErrorKind::InvalidData,
-                        format!("mode metadata '{mode_path}' has a non-canonical Zarr array path"),
-                    ));
-                }
-                let mut group_path = store_path.to_string();
-                for component in array_components.iter().take(array_components.len() - 1) {
-                    group_path.push('/');
-                    group_path.push_str(component);
-                    require_member(
-                        &format!("{group_path}/.zgroup"),
-                        &format!("mode metadata '{mode_path}' Zarr group"),
-                    )?;
-                }
-                for suffix in [".zarray", ".zattrs"] {
-                    let relative = format!("{array_path}/{suffix}");
-                    require_member(&relative, &format!("mode metadata '{mode_path}'"))?;
-                }
                 let chunk_path = mode
                     .get("zarr_chunk_path")
                     .and_then(serde_json::Value::as_str)
@@ -2811,23 +2853,166 @@ fn validate_immutable_generation_references(
                             format!("mode metadata '{mode_path}' is missing zarr_chunk_path"),
                         )
                     })?;
-                if !chunk_path.starts_with(&format!("{array_path}/")) {
-                    return Err(Error::new(
-                        ErrorKind::InvalidData,
-                        format!("mode metadata '{mode_path}' chunk path is outside its Zarr array"),
-                    ));
+                validate_zarr_array_closure(
+                    store_path,
+                    array_path,
+                    chunk_path,
+                    &format!("mode metadata '{mode_path}'"),
+                )?;
+                if let Some(compat_value) = mode.get("compatibility_binary_payload_path") {
+                    if let Some(compatibility_path) = compat_value.as_str() {
+                        require_member(compatibility_path, &format!("mode metadata '{mode_path}'"))?;
+                    } else if !compat_value.is_null() {
+                        return Err(Error::new(
+                            ErrorKind::InvalidData,
+                            format!(
+                                "mode metadata '{mode_path}' has non-string compatibility_binary_payload_path"
+                            ),
+                        ));
+                    }
                 }
-                require_member(chunk_path, &format!("mode metadata '{mode_path}'"))?;
-                let compatibility_path = mode
-                    .get("compatibility_binary_payload_path")
+                if let Some(coefficients) = mode
+                    .get("coefficients")
+                    .and_then(serde_json::Value::as_object)
+                {
+                    let coeff_store = coefficients_zarr_store_path.ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::InvalidData,
+                            format!(
+                                "mode metadata '{mode_path}' references coefficients without manifest.artifacts.coefficients_zarr_store_path"
+                            ),
+                        )
+                    })?;
+                    for (array_key, chunk_key) in [
+                        ("mass_weights_zarr_array_path", "mass_weights_zarr_chunk_path"),
+                        ("q_complex_zarr_array_path", "q_complex_zarr_chunk_path"),
+                        (
+                            "phi_reduced_complex_zarr_array_path",
+                            "phi_reduced_complex_zarr_chunk_path",
+                        ),
+                    ] {
+                        let array_path = coefficients
+                            .get(array_key)
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(|| {
+                                Error::new(
+                                    ErrorKind::InvalidData,
+                                    format!("mode metadata '{mode_path}' coefficients is missing {array_key}"),
+                                )
+                            })?;
+                        let chunk_path = coefficients
+                            .get(chunk_key)
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(|| {
+                                Error::new(
+                                    ErrorKind::InvalidData,
+                                    format!("mode metadata '{mode_path}' coefficients is missing {chunk_key}"),
+                                )
+                            })?;
+                        validate_zarr_array_closure(
+                            coeff_store,
+                            array_path,
+                            chunk_path,
+                            &format!("mode metadata '{mode_path}' coefficients"),
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    for (relative, bytes) in member_bytes {
+        if !relative.starts_with("eigen/mode_fields/") {
+            continue;
+        }
+        if relative.ends_with("/physical_potential.v1.json") {
+            let manifest: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
+                Error::new(
+                    ErrorKind::InvalidData,
+                    format!("physical potential manifest '{relative}' is invalid JSON: {error}"),
+                )
+            })?;
+            for field in ["potential", "demag_field"] {
+                let target = manifest
+                    .get(field)
+                    .and_then(|v| v.get("path"))
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| {
                         Error::new(
                             ErrorKind::InvalidData,
-                            format!("mode metadata '{mode_path}' is missing compatibility_binary_payload_path"),
+                            format!("physical potential manifest '{relative}' is missing {field}.path"),
                         )
                     })?;
-                require_member(compatibility_path, &format!("mode metadata '{mode_path}'"))?;
+                require_member(target, &format!("physical potential manifest '{relative}'"))?;
+            }
+        } else if relative.ends_with("/physical_potential.v2.json") {
+            let manifest: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
+                Error::new(
+                    ErrorKind::InvalidData,
+                    format!("physical potential v2 manifest '{relative}' is invalid JSON: {error}"),
+                )
+            })?;
+            if manifest
+                .get("schema_version")
+                .and_then(serde_json::Value::as_str)
+                != Some("fem_modal_physical_potential.v2")
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    format!("physical potential v2 manifest '{relative}' has unsupported schema_version"),
+                ));
+            }
+            let potential = manifest
+                .get("potential")
+                .and_then(serde_json::Value::as_object)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::InvalidData,
+                        format!("physical potential v2 manifest '{relative}' is missing potential"),
+                    )
+                })?;
+            let target = potential
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::InvalidData,
+                        format!("physical potential v2 manifest '{relative}' is missing potential.path"),
+                    )
+                })?;
+            require_member(target, &format!("physical potential v2 manifest '{relative}'"))?;
+            if let Some(expected_len) = potential
+                .get("byte_length")
+                .and_then(serde_json::Value::as_u64)
+            {
+                let actual_len = member_payload(target)
+                    .map(|payload| payload.len() as u64)
+                    .unwrap_or(0);
+                if actual_len != expected_len {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        format!(
+                            "physical potential v2 manifest '{relative}' potential byte_length {expected_len} disagrees with '{target}' ({actual_len} bytes)"
+                        ),
+                    ));
+                }
+            }
+            if let Some(demag) = manifest.get("demag_field").and_then(serde_json::Value::as_object) {
+                let storage = demag.get("storage").and_then(serde_json::Value::as_str);
+                if matches!(
+                    storage,
+                    Some("on_demand_p1_gradient" | "on_demand_mfem_h1_p2_volume_average_gradient")
+                ) {
+                    if demag.get("path").is_some_and(|v| !v.is_null()) {
+                        return Err(Error::new(
+                            ErrorKind::InvalidData,
+                            format!(
+                                "physical potential v2 manifest '{relative}' must not declare eager demag_field.path for on-demand storage"
+                            ),
+                        ));
+                    }
+                } else if let Some(path) = demag.get("path").and_then(serde_json::Value::as_str) {
+                    require_member(path, &format!("physical potential v2 manifest '{relative}'"))?;
+                }
             }
         }
     }
@@ -9855,7 +10040,10 @@ mod tests {
             .as_object()
             .expect("manifest artifacts are an object");
         for (name, value) in artifacts {
-            if name == "mode_field_zarr_store_path" {
+            if matches!(
+                name.as_str(),
+                "mode_field_zarr_store_path" | "coefficients_zarr_store_path"
+            ) {
                 if let Some(store) = value.as_str() {
                     for suffix in [".zgroup", ".zattrs"] {
                         capture
@@ -9914,6 +10102,292 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn validate_immutable_generation_accepts_scientific_zarr_and_coefficients_without_vector_bin() {
+        let mut members: std::collections::BTreeMap<String, Vec<u8>> = test_fem_eigen_generation_artifacts(b"spectrum")
+            .into_iter()
+            .filter(|a| a.relative_path != "eigen/mode_fields/sample_0000/mode_0000/vector.bin")
+            .map(|a| (a.relative_path, a.bytes))
+            .collect();
+        let coeff_store = "eigen/coefficients.zarr";
+        let coeff_mass_arr = "eigen/coefficients.zarr/basis/mass_weights";
+        let coeff_mass_chunk = "eigen/coefficients.zarr/basis/mass_weights/0";
+        let coeff_q_arr = "eigen/coefficients.zarr/sample_0000/mode_0000/q_complex";
+        let coeff_q_chunk = "eigen/coefficients.zarr/sample_0000/mode_0000/q_complex/0.0";
+        let coeff_phi_arr = "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex";
+        let coeff_phi_chunk = "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex/0.0";
+        for path in [
+            format!("{coeff_store}/.zgroup"),
+            format!("{coeff_store}/basis/.zgroup"),
+            format!("{coeff_store}/sample_0000/.zgroup"),
+            format!("{coeff_store}/sample_0000/mode_0000/.zgroup"),
+            format!("{coeff_mass_arr}/.zarray"),
+            format!("{coeff_q_arr}/.zarray"),
+            format!("{coeff_phi_arr}/.zarray"),
+        ] {
+            members.insert(path, br#"{"zarr_format":2}"#.to_vec());
+        }
+        for path in [
+            format!("{coeff_store}/.zattrs"),
+            format!("{coeff_mass_arr}/.zattrs"),
+            format!("{coeff_q_arr}/.zattrs"),
+            format!("{coeff_phi_arr}/.zattrs"),
+        ] {
+            members.insert(path, br#"{}"#.to_vec());
+        }
+        members.insert(coeff_mass_chunk.to_string(), vec![0_u8; 8]);
+        members.insert(coeff_q_chunk.to_string(), vec![0_u8; 16]);
+        members.insert(coeff_phi_chunk.to_string(), vec![]);
+        members.insert(
+            "frequency_domain/manifest.v1.json".to_string(),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": "frequency_domain_manifest.v1",
+                "artifacts": {
+                    "solver_diagnostics_path": "eigen/diagnostics/solver.v1.json",
+                    "spectrum_v2_path": "eigen/spectrum.v2.json",
+                    "mode_field_zarr_store_path": "eigen/mode_fields.zarr",
+                    "coefficients_zarr_store_path": coeff_store,
+                    "mode_metadata_paths": ["eigen/modes/sample_0000/mode_0000.json"],
+                }
+            }))
+            .unwrap(),
+        );
+        let scientific_mode = serde_json::json!({
+            "storage_format": "zarr",
+            "zarr_store_path": "eigen/mode_fields.zarr",
+            "zarr_array_path": "eigen/mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex",
+            "zarr_chunk_path": "eigen/mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex/0.0.0",
+            "coefficients": {
+                "mass_weights_zarr_array_path": coeff_mass_arr,
+                "mass_weights_zarr_chunk_path": coeff_mass_chunk,
+                "q_complex_zarr_array_path": coeff_q_arr,
+                "q_complex_zarr_chunk_path": coeff_q_chunk,
+                "phi_reduced_complex_zarr_array_path": coeff_phi_arr,
+                "phi_reduced_complex_zarr_chunk_path": coeff_phi_chunk,
+            }
+        });
+        members.insert(
+            "metadata.json".to_string(),
+            br#"{"material_field_assets":[]}"#.to_vec(),
+        );
+        members.insert(
+            "eigen/modes/sample_0000/mode_0000.json".to_string(),
+            serde_json::to_vec(&scientific_mode).unwrap(),
+        );
+        let to_vec_pairs = |map: &std::collections::BTreeMap<String, Vec<u8>>| {
+            map.iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<Vec<(String, Vec<u8>)>>()
+        };
+        validate_immutable_generation_references(&to_vec_pairs(&members))
+            .expect("Scientific Zarr + coefficients.zarr without vector.bin must validate");
+
+        // When compatibility_binary_payload_path IS declared, its target remains mandatory.
+        let mut with_dangling_compat = scientific_mode.clone();
+        with_dangling_compat["compatibility_binary_payload_path"] =
+            serde_json::json!("eigen/mode_fields/sample_0000/mode_0000/vector.bin");
+        members.insert(
+            "eigen/modes/sample_0000/mode_0000.json".to_string(),
+            serde_json::to_vec(&with_dangling_compat).unwrap(),
+        );
+        let err = validate_immutable_generation_references(&to_vec_pairs(&members))
+            .expect_err("declared compatibility_binary_payload_path without target must fail");
+        assert!(err.to_string().contains("vector.bin"));
+
+        // Missing coefficients chunk must also fail closed.
+        members.insert(
+            "eigen/modes/sample_0000/mode_0000.json".to_string(),
+            serde_json::to_vec(&scientific_mode).unwrap(),
+        );
+        members.remove(coeff_q_chunk);
+        let err = validate_immutable_generation_references(&to_vec_pairs(&members))
+            .expect_err("missing coefficients chunk must fail");
+        assert!(err.to_string().contains("q_complex/0.0"));
+    }
+
+    #[test]
+    fn validate_immutable_generation_accepts_physical_potential_v2_and_v1_and_rejects_dangling() {
+        let mut base_members: std::collections::BTreeMap<String, Vec<u8>> =
+            test_fem_eigen_generation_artifacts(b"spectrum")
+                .into_iter()
+                .filter(|a| a.relative_path != "eigen/mode_fields/sample_0000/mode_0000/vector.bin")
+                .map(|a| (a.relative_path, a.bytes))
+                .collect();
+        let coeff_store = "eigen/coefficients.zarr";
+        let coeff_mass_arr = "eigen/coefficients.zarr/basis/mass_weights";
+        let coeff_mass_chunk = "eigen/coefficients.zarr/basis/mass_weights/0";
+        let coeff_q_arr = "eigen/coefficients.zarr/sample_0000/mode_0000/q_complex";
+        let coeff_q_chunk = "eigen/coefficients.zarr/sample_0000/mode_0000/q_complex/0.0";
+        let coeff_phi_arr = "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex";
+        let coeff_phi_chunk = "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex/0.0";
+        for path in [
+            format!("{coeff_store}/.zgroup"),
+            format!("{coeff_store}/basis/.zgroup"),
+            format!("{coeff_store}/sample_0000/.zgroup"),
+            format!("{coeff_store}/sample_0000/mode_0000/.zgroup"),
+            format!("{coeff_mass_arr}/.zarray"),
+            format!("{coeff_q_arr}/.zarray"),
+            format!("{coeff_phi_arr}/.zarray"),
+        ] {
+            base_members.insert(path, br#"{"zarr_format":2}"#.to_vec());
+        }
+        for path in [
+            format!("{coeff_store}/.zattrs"),
+            format!("{coeff_mass_arr}/.zattrs"),
+            format!("{coeff_q_arr}/.zattrs"),
+            format!("{coeff_phi_arr}/.zattrs"),
+        ] {
+            base_members.insert(path, br#"{}"#.to_vec());
+        }
+        base_members.insert(coeff_mass_chunk.to_string(), vec![0_u8; 8]);
+        base_members.insert(coeff_q_chunk.to_string(), vec![0_u8; 16]);
+        base_members.insert(coeff_phi_chunk.to_string(), vec![0_u8; 64]);
+        base_members.insert(
+            "metadata.json".to_string(),
+            br#"{"material_field_assets":[]}"#.to_vec(),
+        );
+        base_members.insert(
+            "frequency_domain/manifest.v1.json".to_string(),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": "frequency_domain_manifest.v1",
+                "artifacts": {
+                    "solver_diagnostics_path": "eigen/diagnostics/solver.v1.json",
+                    "spectrum_v2_path": "eigen/spectrum.v2.json",
+                    "mode_field_zarr_store_path": "eigen/mode_fields.zarr",
+                    "coefficients_zarr_store_path": coeff_store,
+                    "mode_metadata_paths": ["eigen/modes/sample_0000/mode_0000.json"],
+                }
+            }))
+            .unwrap(),
+        );
+        base_members.insert(
+            "eigen/modes/sample_0000/mode_0000.json".to_string(),
+            serde_json::to_vec(&serde_json::json!({
+                "storage_format": "zarr",
+                "zarr_store_path": "eigen/mode_fields.zarr",
+                "zarr_array_path": "eigen/mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex",
+                "zarr_chunk_path": "eigen/mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex/0.0.0",
+                "coefficients": {
+                    "mass_weights_zarr_array_path": coeff_mass_arr,
+                    "mass_weights_zarr_chunk_path": coeff_mass_chunk,
+                    "q_complex_zarr_array_path": coeff_q_arr,
+                    "q_complex_zarr_chunk_path": coeff_q_chunk,
+                    "phi_reduced_complex_zarr_array_path": coeff_phi_arr,
+                    "phi_reduced_complex_zarr_chunk_path": coeff_phi_chunk,
+                }
+            }))
+            .unwrap(),
+        );
+        let to_vec_pairs = |map: &std::collections::BTreeMap<String, Vec<u8>>| {
+            map.iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<Vec<(String, Vec<u8>)>>()
+        };
+
+        // 1. Scientific open-k0 v2 referencing coefficients.zarr phi_reduced_complex/0.0.
+        let mut open_k0_members = base_members.clone();
+        open_k0_members.insert(
+            "eigen/mode_fields/sample_0000/mode_0000/physical_potential.v2.json".to_string(),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": "fem_modal_physical_potential.v2",
+                "potential": {
+                    "path": coeff_phi_chunk,
+                    "byte_length": 64,
+                    "storage_format": "zarr_chunk",
+                    "representation_identity": "open_k0_identity_map",
+                },
+                "demag_field": {
+                    "storage": "on_demand_p1_gradient",
+                    "reconstruction": "-grad(phi_full)",
+                    "recovery": "none",
+                    "count": 1,
+                    "unit": "A/m",
+                }
+            }))
+            .unwrap(),
+        );
+        validate_immutable_generation_references(&to_vec_pairs(&open_k0_members))
+            .expect("Scientific open-k0 physical_potential.v2.json must validate");
+
+        // Dangling potential path in v2 must fail.
+        let manifest_path = "eigen/mode_fields/sample_0000/mode_0000/physical_potential.v2.json";
+        let mut p2: serde_json::Value =
+            serde_json::from_slice(&open_k0_members[manifest_path]).unwrap();
+        p2["potential"]["representation_identity"] = "open_k0_identity_map_h1_p2".into();
+        p2["demag_field"]["storage"] = "on_demand_mfem_h1_p2_volume_average_gradient".into();
+        open_k0_members.insert(manifest_path.into(), serde_json::to_vec(&p2).unwrap());
+        validate_immutable_generation_references(&to_vec_pairs(&open_k0_members))
+            .expect("P2 on-demand field references its stored potential");
+        p2["demag_field"]["path"] = coeff_phi_chunk.into();
+        open_k0_members.insert(manifest_path.into(), serde_json::to_vec(&p2).unwrap());
+        let err = validate_immutable_generation_references(&to_vec_pairs(&open_k0_members))
+            .expect_err("P2 on-demand field must not claim an eager payload");
+        assert!(err.to_string().contains("eager demag_field.path"));
+
+        let mut dangling_v2 = base_members.clone();
+        dangling_v2.insert(
+            "eigen/mode_fields/sample_0000/mode_0000/physical_potential.v2.json".to_string(),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": "fem_modal_physical_potential.v2",
+                "potential": {
+                    "path": "eigen/mode_fields/sample_0000/mode_0000/potential_full.bin",
+                    "byte_length": 64,
+                    "storage_format": "raw_binary",
+                    "representation_identity": "expanded_full_potential",
+                },
+                "demag_field": {
+                    "storage": "on_demand_p1_gradient",
+                    "reconstruction": "-grad(phi_full)",
+                    "recovery": "none",
+                    "count": 1,
+                    "unit": "A/m",
+                }
+            }))
+            .unwrap(),
+        );
+        let err = validate_immutable_generation_references(&to_vec_pairs(&dangling_v2))
+            .expect_err("dangling potential_full.bin in v2 must fail");
+        assert!(err.to_string().contains("potential_full.bin"));
+
+        // 2. Scientific Floquet v2 with potential_full.bin (no demag_element_full.bin).
+        dangling_v2.insert(
+            "eigen/mode_fields/sample_0000/mode_0000/potential_full.bin".to_string(),
+            vec![0_u8; 64],
+        );
+        validate_immutable_generation_references(&to_vec_pairs(&dangling_v2))
+            .expect("Scientific Floquet v2 with potential_full.bin must validate");
+
+        // 3. Phase 1A Qualification v1 with missing demag_element_full.bin must fail, complete v1 passes.
+        let mut v1_members = base_members;
+        v1_members.insert(
+            "eigen/mode_fields/sample_0000/mode_0000/potential_full.bin".to_string(),
+            vec![0_u8; 64],
+        );
+        v1_members.insert(
+            "eigen/mode_fields/sample_0000/mode_0000/physical_potential.v1.json".to_string(),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": "fem_modal_physical_potential.v1",
+                "potential": {
+                    "path": "eigen/mode_fields/sample_0000/mode_0000/potential_full.bin",
+                },
+                "demag_field": {
+                    "path": "eigen/mode_fields/sample_0000/mode_0000/demag_element_full.bin",
+                }
+            }))
+            .unwrap(),
+        );
+        let err = validate_immutable_generation_references(&to_vec_pairs(&v1_members))
+            .expect_err("v1 missing demag_element_full.bin must fail");
+        assert!(err.to_string().contains("demag_element_full.bin"));
+        v1_members.insert(
+            "eigen/mode_fields/sample_0000/mode_0000/demag_element_full.bin".to_string(),
+            vec![0_u8; 48],
+        );
+        validate_immutable_generation_references(&to_vec_pairs(&v1_members))
+            .expect("complete Phase 1A Qualification v1 must validate");
+    }
+
     #[test]
     fn fem_eigen_writer_publishes_two_immutable_generations_and_preserves_legacy_root() {
         let suffix = SystemTime::now()

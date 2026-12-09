@@ -54,6 +54,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/analysis/runs/{run_id}/recover-modal-publication": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_analysis_runs_run_id_recover_modal_publication"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/persistence/imports/inspections": {
         parameters: {
             query?: never;
@@ -1166,6 +1182,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["analysis_get_sessions_current_analysis_frequency_domain_eigen_diagnostics_v2"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/analysis/frequency-domain/eigen/diagnostics/solver.v1": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_current_analysis_frequency_domain_eigen_diagnostics_solver_v1"];
         put?: never;
         post?: never;
         delete?: never;
@@ -5893,6 +5925,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["analysis_get_sessions_session_id_analysis_frequency_domain_eigen_diagnostics_v2"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/diagnostics/solver.v1": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_session_id_analysis_frequency_domain_eigen_diagnostics_solver_v1"];
         put?: never;
         post?: never;
         delete?: never;
@@ -13437,6 +13485,7 @@ export interface components {
             cluster_subspace_weight_kind?: string | null;
             clusters: components["schemas"]["EigenFourierKQueryCluster"][];
             component: string;
+            exact_evaluation_unavailable_reason?: string | null;
             generation_id?: string | null;
             /** Format: double */
             k_distance_rad_per_m: number;
@@ -20740,6 +20789,26 @@ export interface components {
             op_index: number;
             reason: string;
         };
+        RecoverModalPublicationRequest: {
+            attempt_id: string;
+            /** Format: int64 */
+            ownership_epoch: number;
+            reason: string;
+            task_id: string;
+        };
+        RecoverModalPublicationResponse: {
+            already_recovered: boolean;
+            generation_id: string;
+            /** Format: int64 */
+            logical_bytes: number;
+            member_count: number;
+            mode_count: number;
+            run_id: string;
+            schema_version: string;
+            solution_set_id: string;
+            /** Format: int64 */
+            unique_cas_bytes: number;
+        };
         RecoveryClearResponse: {
             cleared: number;
         };
@@ -25870,23 +25939,23 @@ export interface operations {
     };
     analysis_get_analysis_runs_run_id_frequency_domain_eigen_fourier_query: {
         parameters: {
-            query?: {
+            query: {
                 /** @description Optional explicit absolute host directory for standalone/external simulation folders. */
                 folder_path?: string;
                 /** @description Optional project identifier when resolving a durable project run. */
                 project_id?: string;
+                kx: number;
+                ky: number;
+                kz: number;
+                f_min_hz?: number;
+                f_max_hz?: number;
+                component?: string;
+                cluster_tol_hz?: number;
+                generation_id?: string;
             };
             header?: never;
             path: {
                 run_id: string;
-                kx: number;
-                ky: number;
-                kz: number;
-                f_min_hz: number | null;
-                f_max_hz: number | null;
-                component: string | null;
-                cluster_tol_hz: number | null;
-                generation_id: string | null;
             };
             cookie?: never;
         };
@@ -25966,6 +26035,65 @@ export interface operations {
             };
             /** @description Run or Fourier spectrum v2 not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_post_analysis_runs_run_id_recover_modal_publication: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Target accepted analysis run ID */
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecoverModalPublicationRequest"];
+            };
+        };
+        responses: {
+            /** @description Recovered modal generation published or replayed as closed failed SolutionSet */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecoverModalPublicationResponse"];
+                };
+            };
+            /** @description Invalid run_id or recovery request parameters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Persistent session store or run_id not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Recovery preconditions failed, lease or generation verification failed, or conflicting recovery exists */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -30258,6 +30386,40 @@ export interface operations {
             };
         };
     };
+    analysis_get_sessions_current_analysis_frequency_domain_eigen_diagnostics_solver_v1: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Frequency-domain eigen solver diagnostics v1 resource */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     analysis_get_sessions_current_analysis_frequency_domain_eigen_dispersion: {
         parameters: {
             query?: never;
@@ -30332,11 +30494,11 @@ export interface operations {
                 kx: number;
                 ky: number;
                 kz: number;
-                f_min_hz?: number | null;
-                f_max_hz?: number | null;
-                component?: string | null;
-                cluster_tol_hz?: number | null;
-                generation_id?: string | null;
+                f_min_hz?: number;
+                f_max_hz?: number;
+                component?: string;
+                cluster_tol_hz?: number;
+                generation_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
@@ -49904,6 +50066,43 @@ export interface operations {
             };
         };
     };
+    analysis_get_sessions_session_id_analysis_frequency_domain_eigen_diagnostics_solver_v1: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Frequency-domain eigen solver diagnostics v1 resource */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     analysis_get_sessions_session_id_analysis_frequency_domain_eigen_dispersion: {
         parameters: {
             query?: never;
@@ -49984,11 +50183,11 @@ export interface operations {
                 kx: number;
                 ky: number;
                 kz: number;
-                f_min_hz?: number | null;
-                f_max_hz?: number | null;
-                component?: string | null;
-                cluster_tol_hz?: number | null;
-                generation_id?: string | null;
+                f_min_hz?: number;
+                f_max_hz?: number;
+                component?: string;
+                cluster_tol_hz?: number;
+                generation_id?: string;
             };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */

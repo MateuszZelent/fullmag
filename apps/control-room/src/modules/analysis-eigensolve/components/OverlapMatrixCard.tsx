@@ -57,7 +57,11 @@ export function OverlapMatrixCard({
     bundle.cacheScope.sessionScopeKey ||
     kernelApi
       ? buildModeVectorCacheKey(bundle.cacheScope.sourceId ?? "__workspace__", {
-          apiBaseUrl: bundle.cacheScope.apiBaseUrl ?? kernelApi?.getBaseUrl() ?? null,
+          apiBaseUrl:
+            bundle.cacheScope.apiBaseUrl ??
+            (kernelApi && typeof kernelApi.getBaseUrl === "function"
+              ? kernelApi.getBaseUrl()
+              : null),
           sessionId: bundle.cacheScope.sessionId ?? kernelApi?.getActiveSessionId() ?? null,
           sessionScopeKey:
             bundle.cacheScope.sessionScopeKey ?? kernelApi?.getSessionScopeKey() ?? null,

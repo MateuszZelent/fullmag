@@ -7,6 +7,7 @@ import {
   ANALYSIS_MTJ_IV_SWEEP_PATH,
   ANALYSIS_MTJ_RF_FREQUENCY_SWEEP_PATH,
   ANALYSIS_MTJ_SPATIAL_FFT_PATH,
+  ANALYSIS_SESSIONLESS_RUNS_BASE_PATH,
   ANALYSIS_SPIN_WAVE_GAMMA_V1_PATH,
   ANALYSIS_POSTPROCESSING_DEFINITIONS_PATH,
   ANALYSIS_OBJECT_TOPOLOGICAL_CHARGE_PATH,
@@ -674,6 +675,7 @@ export class RealtimeInvalidationBridge {
             }
           }
         } else if (change.resource === "artifacts") {
+          this.queueResourceInvalidation(ANALYSIS_SESSIONLESS_RUNS_BASE_PATH, change.revision);
           this.queuePrefixInvalidation(`${DATA_FIELDS_PATH}?stage_id=`, change.revision);
           this.queuePrefixInvalidation(`${DATA_QUANTITIES_PATH}?stage_id=`, change.revision);
           this.queueResourceInvalidation(ANALYSIS_DYNAMIC_STRUCTURE_FACTOR_V1_PATH, change.revision);
@@ -760,6 +762,9 @@ export class RealtimeInvalidationBridge {
     }
 
     this.invalidateResource(resourceKey, revision);
+    if (canonicalFrequencyDomainResourceKey(normalizedResourceKey)) {
+      this.invalidateResource(ANALYSIS_SESSIONLESS_RUNS_BASE_PATH, revision);
+    }
     return true;
   }
 
@@ -813,6 +818,7 @@ export class RealtimeInvalidationBridge {
 
   private invalidateSessionScope(revision: ResourceRevision): void {
     this.resources.invalidate(SESSIONS_PATH, revision);
+    this.resources.invalidate(ANALYSIS_SESSIONLESS_RUNS_BASE_PATH, revision);
     this.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, revision);
     this.resources.invalidate(PLATFORM_GPUS_PATH, revision);
     this.resources.invalidatePrefix(SESSION_CURRENT_PATH, revision);

@@ -5186,8 +5186,8 @@ Wdrożenie independent count i kwalifikacja P4 pozostają otwarte.
 
 | Source ID | Path | Symbol | Odpowiedzialność |
 |---|---|---|---|
-| source-r2-selected-window-cpu | backends/fem/cpu/frequency_domain/poisson_airbox_schur_matshell.cpp | solve_poisson_airbox_modal_eigen_cpu_schur | Nowa emisja two-pass search stability bez count claim |
-| source-r2-selected-window-gpu | backends/fem/gpu/frequency_domain/modal_petsc_slepc.cpp | solve_gpu_frequency_window | Odpowiedni kontrakt GPU bez promocji runtime qualification |
+| source-r2-selected-window-cpu | backends/fem/cpu/frequency_domain/poisson_airbox_schur_matshell.cpp | FrequencyDomainStatus solve_poisson_airbox_modal_eigen_cpu_schur | CPU produkcyjnego Schura dla selekcji widma w oknie i emisji certyfikatu stabilności; niezależny count całego okna pozostaje osobną bramką |
+| source-r2-selected-window-gpu | backends/fem/gpu/frequency_domain/modal_petsc_slepc.cpp | FrequencyDomainStatus solve_gpu_frequency_window_locked | GPU helper dwóch przebiegów selekcji widma w oknie i emisji certyfikatu stabilności; niezależny count całego okna i kwalifikacja runtime pozostają osobne |
 
 Regresje native hosted wymagają zachowanych częstotliwości/liczby modów,
 obu schedules, ranks, overlap i margins, a równocześnie false complete i
@@ -6282,6 +6282,39 @@ F_{n,p}(\mathbf k) = \frac{1}{W_R}\int_R w(\mathbf r)\,\hat{\mathbf p}\cdot\delt
 I_{n,p}(\mathbf k) = |F_{n,p}(\mathbf k)|^2.
 ```
 
+Dokładne odtworzenie v2 zapisuje sample-scoped geometrię projekcji w
+`eigen/fourier_projection_nodes/sample_NNNN.v1.bin`. Każdy rekord zawiera sześć
+wartości `f64le`: współrzędne węzła $x,y,z$ w metrach, pełną magnetyczną
+objętość lumped $V_i$ w $\mathrm{m^3}$ używaną przez metrykę Grama, efektywną
+wagę projekcji regionu i okna $W_i$ w $\mathrm{m^3}$ (zero poza regionem) oraz
+skalę obserwabli $s_i$: $1$ dla `delta_m` albo lokalne $M_{s,i}$ w $\mathrm{A/m}$
+dla `delta_M`. Sidecar i widmo v2 zapisują ten sam `sample_index`; metadane
+wiążą ścieżkę, kodowanie, liczbę węzłów i fingerprint topologii, całkowitą
+wagę, komponenty, obserwablę, okno/region, normalizację, konwencję fazy i
+`phase_origin_m`. Sidecar oraz pola modów muszą pochodzić z tej samej
+niezmiennej generacji, a pola każdego modu muszą zgadzać się z tym samym
+`sample_index`, liczbą węzłów i topologią. Dokładne obliczenie zachowuje
+komponenty oraz początek fazy zapisane dla projekcji.
+
+`exact_from_mode_fields` oznacza ponowne obliczenie dla żądanego $\mathbf k$ z
+pól wszystkich modów pozostałych po filtrach częstotliwości, przy dostępnej i
+zgodnej geometrii, mierze projekcji, skali obserwabli i początku fazy. Jeżeli
+któregoś z tych danych albo któregokolwiek pola brakuje, API nie może
+przedstawiać off-grid wyniku jako exact. Wtedy `exact_grid_sample` oznacza
+bezpośrednio zapisaną próbkę, gdy żądane $\mathbf k$ pokrywa się z punktem
+siatki w granicy tolerancji $16\epsilon\max(\lVert\mathbf k_{\rm req}\rVert,\lVert\mathbf k_{\rm grid}\rVert,1)$;
+`nearest_grid_sample` zwraca najbliższy punkt siatki dla pozostałych zapytań.
+API nie interpoluje między punktami i zwraca osobno
+`requested_k_rad_per_m`, `resolved_k_rad_per_m`, indeks punktu oraz odległość.
+
+Legacy v1 zachowuje historyczną, nienormalizowaną sumę FEM-volume; nie stosuje
+normalizacji v2 przez $1/W_R$. Odtworzenie dowolnego $\mathbf k$ z v1 wymaga
+zweryfikowanej geometrii magnetycznej i zgodnych pól z tej samej generacji oraz
+możliwości odtworzenia wyłącznie legacy miary `uniform`/`fem_volume`/`delta_m`.
+Brak geometrii, pól lub parametrów potrzebnych do odtworzenia tej miary oznacza
+brak wyniku `exact_from_mode_fields`; można użyć jedynie zapisanej dokładnej
+próbki siatki albo jawnie najbliższej próbki.
+
 Dla zdegenerowanego klastra o bazie $V=[v_1,\dots,v_r]$, macierzy Grama w metryce masy magnetycznej $G = V^{\mathsf H} M V$ oraz wierszu projekcji $a = F_{\mathbf k_\ast,p} V$, niezmiennicza względem obrotu bazy waga podprzestrzeni wynosi $W_{\mathrm{cluster}}(\mathbf k_\ast) = a G^{-1} a^{\mathsf H}$, a reprezentant maksymalizujący projekcję ma współczynniki $c \propto G^{-1} a^{\mathsf H}$ przy normie masowej $c^{\mathsf H} G c = 1$.
 
 | Symbol | Znaczenie | Jednostka SI |
@@ -6303,6 +6336,10 @@ Dla zdegenerowanego klastra o bazie $V=[v_1,\dots,v_r]$, macierzy Grama w metryc
 | Source ID | Path + symbol | Odpowiedzialność i dowód |
 | --- | --- | --- |
 | source-finite-fourier-v2-projector | crates/fullmag-runner/src/fem/eigen_output.rs + evaluate_exact_fourier_k_query | Projekcja Fouriera v2 z normowaniem $1/W_R$, zachowaniem znaku $\mathbf k$ i niezmienniczą wagą klastra $aG^{-1}a^{\mathsf H}$ |
+| source-fourier-projection-nodes-writer | crates/fullmag-runner/src/fem/eigen_output.rs + projection_nodes_artifact | Sample-scoped binary sidecar 6×f64le z geometrią, magnetyczną objętością lumped, wagą projekcji i skalą obserwabli |
+| source-fourier-exact-projection-query | crates/fullmag-runner/src/fem/eigen_output.rs + evaluate_exact_fourier_k_query_with_projection | Dokładne obliczenie z pełnych pól modów oraz zapisanej miary projekcji i początku fazy |
+| source-fourier-api-exact-query | crates/fullmag-api/src/router_v2/handlers/analysis/frequency_domain.rs + evaluate_fourier_k_query_from_source | Generation-scoped replay oraz jawne rozróżnienie exact-from-fields, exact-grid i nearest-grid z requested/resolved $\mathbf k$ |
+| source-fourier-v2-sample-generation-regression | crates/fullmag-api/src/router_v2/handlers/analysis/frequency_domain.rs + v2_exact_query_reads_sample_scoped_projection_and_field_from_generation | Sprawdza sidecar projekcji i pole modu przypięte do tego samego sample i tej samej immutable generation |
 | source-localized-rf-python-si-conversion | packages/fullmag-py/src/fullmag/model/study.py + FrequencyResponse.__post_init__ | Konwersja `excitation_field_t` z T do `field_au_per_m` w A/m; test `test_spatial_rf_profile_and_frequency_response_ir_roundtrip` |
 | source-localized-rf-source-field | crates/fullmag-runner/src/frequency_response.rs + evaluate_localized_rf_source_field | Ewaluacja przestrzennego pola RF $\mathbf h_\omega(\mathbf r)$ z obwiednią Gaussa i nośną $\mathbf k_{\mathrm{src}}$ |
 | source-localized-rf-tangent-rhs | crates/fullmag-runner/src/frequency_response.rs + assemble_llg_tangent_rf_rhs | Kanoniczne składanie prawego członu LLG $b_i = V_i T_i^{\mathsf T}[-\gamma_0(\mathbf m_{0,i}\times\mathbf h_\omega)]$ |

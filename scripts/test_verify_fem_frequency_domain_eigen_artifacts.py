@@ -7273,7 +7273,16 @@ def test_field_sweep_envelope_rejects_complete_downgrade_of_visualizable_mode(tm
         validate_field_sweep_envelope_fixture(tmp_path, artifact)
 
 
-def write_fourier_v2_semantic_fixture(root: Path, *, observable: str = "delta_m", window: str = "uniform", region_id=None) -> None:
+def write_fourier_v2_semantic_fixture(
+    root: Path,
+    *,
+    observable: str = "delta_m",
+    window: str = "uniform",
+    region_id=None,
+    include_v1: bool = True,
+    include_v2_amplitudes: bool = True,
+    v1_power_scale: float = 1.0,
+) -> None:
     total_weight = 2.0
     k_vectors = [[-1.0e7, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0e7, 0.0, 0.0]]
     real = [1.0, 2.0, -3.0]
@@ -7281,7 +7290,7 @@ def write_fourier_v2_semantic_fixture(root: Path, *, observable: str = "delta_m"
     power = [re * re + im * im for re, im in zip(real, imag)]
     # V1 has no observable/window/region metadata, so its values are kept self-consistent
     # but are not used as a physical oracle for the v2 projection.
-    v1_power = [value * total_weight * total_weight for value in power]
+    v1_power = [value * total_weight * total_weight * v1_power_scale for value in power]
     common = {"mode_index": 3, "frequency_hz": 2.4e9, "frequency_imag_hz": 1.0e5}
     v1 = {
         "schema_version": "eigen_fourier_spectrum.v1",
@@ -7294,6 +7303,15 @@ def write_fourier_v2_semantic_fixture(root: Path, *, observable: str = "delta_m"
             "intensity_by_component": {"x": v1_power},
         }],
     }
+    v2_mode = {
+        **common,
+        "mode_id": "mode-0003",
+        "intensity_total": power,
+        "intensity_by_component": {"x": power},
+    }
+    if include_v2_amplitudes:
+        v2_mode["amplitudes_real_by_component"] = {"x": real}
+        v2_mode["amplitudes_imag_by_component"] = {"x": imag}
     v2 = {
         "schema_version": "eigen_fourier_spectrum.v2",
         "phase_convention": "exp_minus_i_k_dot_r_minus_r0",
@@ -7314,21 +7332,25 @@ def write_fourier_v2_semantic_fixture(root: Path, *, observable: str = "delta_m"
         },
         "components": ["x"],
         "k_vectors_rad_per_m": k_vectors,
-        "modes": [{
-            **common,
-            "mode_id": "mode-0003",
-            "intensity_total": power,
-            "intensity_by_component": {"x": power},
-            "amplitudes_real_by_component": {"x": real},
-            "amplitudes_imag_by_component": {"x": imag},
-        }],
+        "modes": [v2_mode],
     }
-    (root / "eigen" / "fourier_spectrum.v1.json").write_text(json.dumps(v1))
+    if include_v1:
+        (root / "eigen" / "fourier_spectrum.v1.json").write_text(json.dumps(v1))
     (root / "eigen" / "fourier_spectrum.v2.json").write_text(json.dumps(v2))
 
 
 class FourierV2SemanticValidationTests(unittest.TestCase):
-    def run_case(self, mutate=None, *, observable="delta_m", window="uniform", region_id=None):
+    def run_case(
+        self,
+        mutate=None,
+        *,
+        observable="delta_m",
+        window="uniform",
+        region_id=None,
+        include_v1=True,
+        include_v2_amplitudes=True,
+        v1_power_scale=1.0,
+    ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             write_eigen_fixture(root, solver_diagnostics_override={
@@ -7336,18 +7358,37 @@ class FourierV2SemanticValidationTests(unittest.TestCase):
                 "phi_dof_count": 2, "static_demag_p1_max_transverse_torque_a_per_m": 0.0,
             })
             write_fourier_v2_semantic_fixture(
-                root, observable=observable, window=window, region_id=region_id
+                root,
+                observable=observable,
+                window=window,
+                region_id=region_id,
+                include_v1=include_v1,
+                include_v2_amplitudes=include_v2_amplitudes,
+                v1_power_scale=v1_power_scale,
             )
             if mutate is not None:
                 mutate(root)
             return run_validator(root, "--require-finite-layer-p2-fourier-v2")
 
-    def test_accepts_coherent_v2_and_v1_without_optional_complex_amplitudes(self) -> None:
+    def test_accepts_coherent_v2_and_v1_without_v1_complex_amplitudes(self) -> None:
         result = self.run_case()
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
 
-    def test_accepts_windowed_region_delta_m_observable_without_v1_cross_comparison(self) -> None:
-        result = self.run_case(observable="delta_M", window="hann", region_id="cofeb-film")
+    def test_accepts_v2_only_projection(self) -> None:
+        result = self.run_case(include_v1=False)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+    def test_accepts_windowed_region_delta_m_without_v1_intensity_comparison(self) -> None:
+        result = self.run_case(
+            observable="delta_M",
+            window="hann",
+            region_id="cofeb-film",
+            v1_power_scale=17.0,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+    def test_accepts_projection_without_optional_v2_complex_amplitudes(self) -> None:
+        result = self.run_case(include_v2_amplitudes=False)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
 
     def test_rejects_k_grid_that_disagrees_with_emitted_vectors(self) -> None:
@@ -7383,3 +7424,466 @@ class FourierV2SemanticValidationTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("components", result.stderr + result.stdout)
         self.assertNotIn("TypeError", result.stderr + result.stdout)
+def _install_scientific_coefficients_and_v2_potential(
+    root: Path,
+    *,
+    remove_vector_bin: bool = True,
+    remove_compat_field: bool = True,
+    compatibility_binary_exports_attr: bool = False,
+    include_v2_demag_path: bool = False,
+    tamper_coeff_digest: bool = False,
+    set_manifest_coefficients_format: bool = True,
+    omit_mode_coefficients: bool = False,
+) -> None:
+    import struct
+
+    zattrs_path = root / "eigen" / "mode_fields.zarr" / ".zattrs"
+    zattrs = json.loads(zattrs_path.read_text())
+    zattrs["compatibility_binary_exports"] = compatibility_binary_exports_attr
+    zattrs_path.write_text(json.dumps(zattrs))
+
+    mode_path = root / "eigen" / "modes" / "sample_0000" / "mode_0000.json"
+    mode = json.loads(mode_path.read_text())
+    if remove_compat_field:
+        mode.pop("compatibility_binary_payload_path", None)
+    vector_bin = root / "eigen" / "mode_fields" / "sample_0000" / "mode_0000" / "vector.bin"
+    if remove_vector_bin and vector_bin.exists():
+        vector_bin.unlink()
+
+    if set_manifest_coefficients_format:
+        manifest_path = root / "frequency_domain" / "manifest.v1.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["artifacts"]["coefficients_storage_format"] = "zarr"
+        manifest["artifacts"]["coefficients_zarr_store_path"] = "eigen/coefficients.zarr"
+        manifest_path.write_text(json.dumps(manifest))
+
+    coeff_store = root / "eigen" / "coefficients.zarr"
+    (coeff_store / "basis" / "mass_weights").mkdir(parents=True, exist_ok=True)
+    mode_group = coeff_store / "sample_0000" / "mode_0000"
+    (mode_group / "q_complex").mkdir(parents=True, exist_ok=True)
+    (mode_group / "phi_reduced_complex").mkdir(parents=True, exist_ok=True)
+    (coeff_store / ".zgroup").write_text(json.dumps({"zarr_format": 2}))
+    (coeff_store / ".zattrs").write_text(
+        json.dumps(
+            {
+                "fullmag_kind": "frequency_domain_modal_coefficients_store",
+                "schema_version": 1,
+                "preferred_container": "zarr",
+                "complex_order": ["real", "imag"],
+            }
+        )
+    )
+    (coeff_store / "basis" / ".zgroup").write_text(json.dumps({"zarr_format": 2}))
+    (coeff_store / "sample_0000" / ".zgroup").write_text(json.dumps({"zarr_format": 2}))
+    (mode_group / ".zgroup").write_text(json.dumps({"zarr_format": 2}))
+
+    mass_bytes = struct.pack("<1d", 1.0)
+    (coeff_store / "basis" / "mass_weights" / ".zarray").write_text(
+        json.dumps(
+            {
+                "zarr_format": 2,
+                "shape": [1],
+                "chunks": [1],
+                "dtype": "<f8",
+                "compressor": None,
+                "fill_value": 0.0,
+                "order": "C",
+                "filters": None,
+                "dimension_separator": ".",
+            }
+        )
+    )
+    (coeff_store / "basis" / "mass_weights" / "0").write_bytes(mass_bytes)
+    mass_sha = "sha256:" + hashlib.sha256(mass_bytes).hexdigest()
+
+    q_bytes = struct.pack("<4d", 1.0, 0.0, 0.0, 1.0)
+    (mode_group / "q_complex" / ".zarray").write_text(
+        json.dumps(
+            {
+                "zarr_format": 2,
+                "shape": [2, 2],
+                "chunks": [2, 2],
+                "dtype": "<f8",
+                "compressor": None,
+                "fill_value": 0.0,
+                "order": "C",
+                "filters": None,
+                "dimension_separator": ".",
+            }
+        )
+    )
+    (mode_group / "q_complex" / "0.0").write_bytes(q_bytes)
+    q_sha = "sha256:" + ("0" * 64 if tamper_coeff_digest else hashlib.sha256(q_bytes).hexdigest())
+
+    phi_bytes = struct.pack("<2d", 0.25, -0.5)
+    (mode_group / "phi_reduced_complex" / ".zarray").write_text(
+        json.dumps(
+            {
+                "zarr_format": 2,
+                "shape": [1, 2],
+                "chunks": [1, 2],
+                "dtype": "<f8",
+                "compressor": None,
+                "fill_value": 0.0,
+                "order": "C",
+                "filters": None,
+                "dimension_separator": ".",
+            }
+        )
+    )
+    (mode_group / "phi_reduced_complex" / "0.0").write_bytes(phi_bytes)
+    phi_sha = "sha256:" + hashlib.sha256(phi_bytes).hexdigest()
+
+    if not omit_mode_coefficients:
+        mode["coefficients"] = {
+            "storage_format": "zarr",
+            "zarr_store_path": "eigen/coefficients.zarr",
+            "zarr_dtype": "<f8",
+            "zarr_compressor": None,
+            "complex_order": ["real", "imag"],
+            "mass_weights_zarr_array_path": "eigen/coefficients.zarr/basis/mass_weights",
+            "mass_weights_zarr_chunk_path": "eigen/coefficients.zarr/basis/mass_weights/0",
+            "mass_weights_sha256": mass_sha,
+            "mass_weights_shape": [1],
+            "mass_weights_count": 1,
+            "q_dof_count": 2,
+            "q_complex_zarr_array_path": "eigen/coefficients.zarr/sample_0000/mode_0000/q_complex",
+            "q_complex_zarr_chunk_path": "eigen/coefficients.zarr/sample_0000/mode_0000/q_complex/0.0",
+            "q_complex_sha256": q_sha,
+            "q_complex_shape": [2, 2],
+            "phi_dof_count": 1,
+            "phi_reduced_complex_zarr_array_path": "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex",
+            "phi_reduced_complex_zarr_chunk_path": "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex/0.0",
+            "phi_reduced_complex_sha256": phi_sha,
+            "phi_reduced_complex_shape": [1, 2],
+        }
+
+    demag_field: dict[str, object] = {
+        "storage": "on_demand_p1_gradient",
+        "reconstruction": "-grad(phi_full)",
+        "recovery": "none",
+        "count": 1,
+        "unit": "A/m",
+    }
+    if include_v2_demag_path:
+        demag_field["path"] = "eigen/mode_fields/sample_0000/mode_0000/demag_element_full.bin"
+
+    v2_manifest_rel = "eigen/mode_fields/sample_0000/mode_0000/physical_potential.v2.json"
+    v2_manifest = {
+        "schema_version": "fem_modal_physical_potential.v2",
+        "sample_index": 0,
+        "mode_index": 0,
+        "representation": "full_physical_phasor",
+        "phasor_convention": "exp_i_omega_t",
+        "potential": {
+            "path": "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex/0.0",
+            "sha256": phi_sha,
+            "byte_length": len(phi_bytes),
+            "storage_format": "zarr_chunk",
+            "representation_identity": "open_k0_identity_map",
+            "dtype": "float64",
+            "byte_order": "little",
+            "layout": "node_major_real_imag",
+            "association": "source_mesh_nodes",
+            "count": 1,
+            "unit": "A",
+        },
+        "demag_field": demag_field,
+    }
+    v2_path = root / v2_manifest_rel
+    v2_path.parent.mkdir(parents=True, exist_ok=True)
+    v2_path.write_text(json.dumps(v2_manifest))
+    mode["physical_potential_manifest_path"] = v2_manifest_rel
+    mode_path.write_text(json.dumps(mode))
+
+
+def test_scientific_zarr_coefficients_and_physical_potential_v2_without_vector_bin_passes(
+    tmp_path: Path,
+) -> None:
+    write_eigen_fixture(tmp_path)
+    _install_scientific_coefficients_and_v2_potential(tmp_path)
+
+    result = run_validator(tmp_path)
+
+    assert result.returncode == 0, result.stderr + result.stdout
+
+
+def test_validator_rejects_declared_compatibility_binary_payload_when_vector_bin_missing(
+    tmp_path: Path,
+) -> None:
+    write_eigen_fixture(tmp_path)
+    (tmp_path / "eigen" / "mode_fields" / "sample_0000" / "mode_0000" / "vector.bin").unlink()
+
+    result = run_validator(tmp_path)
+
+    assert result.returncode != 0
+    assert "vector.bin" in (result.stderr + result.stdout)
+
+
+def test_validator_rejects_bad_coefficients_digest_and_eager_v2_demag_path(
+    tmp_path: Path,
+) -> None:
+    bad_coeff = tmp_path / "bad_coeff"
+    write_eigen_fixture(bad_coeff)
+    _install_scientific_coefficients_and_v2_potential(bad_coeff, tamper_coeff_digest=True)
+    coeff_result = run_validator(bad_coeff)
+    assert coeff_result.returncode != 0
+    assert "q_complex" in (coeff_result.stderr + coeff_result.stdout)
+
+    bad_v2 = tmp_path / "bad_v2"
+    write_eigen_fixture(bad_v2)
+    _install_scientific_coefficients_and_v2_potential(bad_v2, include_v2_demag_path=True)
+    v2_result = run_validator(bad_v2)
+    assert v2_result.returncode != 0
+    assert "demag_field" in (v2_result.stderr + v2_result.stdout)
+
+
+def test_qualification_physical_potential_v1_without_byte_length_passes_and_rejects_mismatch(
+    tmp_path: Path,
+) -> None:
+    import struct
+
+    good_dir = tmp_path / "good_v1"
+    write_eigen_fixture(good_dir)
+    mode_field_dir = good_dir / "eigen" / "mode_fields" / "sample_0000" / "mode_0000"
+    phi_bytes = struct.pack("<2d", 1.25, -0.75)
+    demag_bytes = struct.pack("<6d", 0.1, 0.2, 0.3, -0.1, -0.2, -0.3)
+    (mode_field_dir / "potential_full.bin").write_bytes(phi_bytes)
+    (mode_field_dir / "demag_element_full.bin").write_bytes(demag_bytes)
+    # Match exact schema emitted by crates/fullmag-runner/src/fem/eigen_physical_potential.rs:271-277 (no byte_length!)
+    v1_manifest = {
+        "schema_version": "fem_modal_physical_potential.v1",
+        "sample_index": 0,
+        "mode_index": 0,
+        "representation": "full_physical_phasor",
+        "phasor_convention": "exp(+i*omega*t)",
+        "reconstruction": "phi_full[node] = C_phi[node,class] * phi_reduced[class]",
+        "normalization": "same_complex_scale_as_published_magnetization_mode",
+        "source_mesh_topology_sha256": SOURCE_MESH_TOPOLOGY_SHA256,
+        "operator_input_signature_sha256": "sha256:" + ("1" * 64),
+        "phase_constraint_sha256": "sha256:" + ("2" * 64),
+        "potential": {
+            "path": "eigen/mode_fields/sample_0000/mode_0000/potential_full.bin",
+            "sha256": "sha256:" + hashlib.sha256(phi_bytes).hexdigest(),
+            "dtype": "float64",
+            "byte_order": "little",
+            "layout": "node_major_real_imag",
+            "association": "source_mesh_nodes",
+            "count": 1,
+            "unit": "A",
+        },
+        "demag_field": {
+            "path": "eigen/mode_fields/sample_0000/mode_0000/demag_element_full.bin",
+            "sha256": "sha256:" + hashlib.sha256(demag_bytes).hexdigest(),
+            "dtype": "float64",
+            "byte_order": "little",
+            "layout": "element_major_xyz_real_imag",
+            "association": "source_mesh_tet4_elements",
+            "count": 1,
+            "unit": "A/m",
+            "reconstruction": "-grad(phi_full)",
+            "recovery": "none",
+        },
+    }
+    (mode_field_dir / "physical_potential.v1.json").write_text(json.dumps(v1_manifest))
+    good_result = run_validator(good_dir)
+    assert good_result.returncode == 0, good_result.stderr + good_result.stdout
+
+    # Now truncate demag_element_full.bin -> derived length check fails cleanly
+    (mode_field_dir / "demag_element_full.bin").write_bytes(demag_bytes[:-8])
+    bad_len_result = run_validator(good_dir)
+    assert bad_len_result.returncode != 0
+    assert "demag_field" in (bad_len_result.stderr + bad_len_result.stdout)
+
+    # Restore length, corrupt SHA-256 -> digest check fails cleanly
+    (mode_field_dir / "demag_element_full.bin").write_bytes(b"\x00" * len(demag_bytes))
+    bad_sha_result = run_validator(good_dir)
+    assert bad_sha_result.returncode != 0
+    assert "sha256" in (bad_sha_result.stderr + bad_sha_result.stdout)
+
+
+def test_validator_enforces_manifest_coefficients_storage_format_zarr_and_none(
+    tmp_path: Path,
+) -> None:
+    missing_mode_coeff = tmp_path / "missing_mode_coeff"
+    write_eigen_fixture(missing_mode_coeff)
+    _install_scientific_coefficients_and_v2_potential(
+        missing_mode_coeff,
+        set_manifest_coefficients_format=True,
+        omit_mode_coefficients=True,
+    )
+    res_missing = run_validator(missing_mode_coeff)
+    assert res_missing.returncode != 0
+    assert "coefficients" in (res_missing.stderr + res_missing.stdout)
+
+    none_with_coeff = tmp_path / "none_with_coeff"
+    write_eigen_fixture(none_with_coeff)
+    _install_scientific_coefficients_and_v2_potential(
+        none_with_coeff,
+        set_manifest_coefficients_format=False,
+        omit_mode_coefficients=False,
+    )
+    m_path = none_with_coeff / "frequency_domain" / "manifest.v1.json"
+    m = json.loads(m_path.read_text())
+    m["artifacts"]["coefficients_storage_format"] = "none"
+    m["artifacts"]["coefficients_zarr_store_path"] = None
+    m_path.write_text(json.dumps(m))
+    res_none = run_validator(none_with_coeff)
+    assert res_none.returncode != 0
+    assert "coefficients" in (res_none.stderr + res_none.stdout)
+
+
+def _install_scientific_h1_p2_potential_v2(root: Path) -> None:
+    import struct
+
+    _install_scientific_coefficients_and_v2_potential(root)
+    mode_path = root / "eigen" / "modes" / "sample_0000" / "mode_0000.json"
+    mode = json.loads(mode_path.read_text())
+    coefficients = mode["coefficients"]
+    chunk_rel = coefficients["phi_reduced_complex_zarr_chunk_path"]
+    chunk_path = root / chunk_rel
+    p2_bytes = struct.pack("<4d", 0.25, -0.5, 0.125, 0.75)
+    chunk_path.write_bytes(p2_bytes)
+    array_path = root / coefficients["phi_reduced_complex_zarr_array_path"]
+    zarray = json.loads((array_path / ".zarray").read_text())
+    zarray["shape"] = [2, 2]
+    zarray["chunks"] = [2, 2]
+    (array_path / ".zarray").write_text(json.dumps(zarray))
+    p2_sha = "sha256:" + hashlib.sha256(p2_bytes).hexdigest()
+    coefficients["phi_dof_count"] = 2
+    coefficients["phi_reduced_complex_shape"] = [2, 2]
+    coefficients["phi_reduced_complex_sha256"] = p2_sha
+    mode_path.write_text(json.dumps(mode))
+
+    node_count = mode["source_mesh_identity"]["node_count"]
+    topology_sha = mode["source_mesh_identity"]["topology_fingerprint"]
+    operator_sha = "sha256:" + ("1" * 64)
+    phase_sha = "sha256:" + ("2" * 64)
+    manifest_rel = "eigen/mode_fields/sample_0000/mode_0000/physical_potential.v2.json"
+    manifest = {
+        "schema_version": "fem_modal_physical_potential.v2",
+        "sample_index": 0,
+        "mode_index": 0,
+        "representation": "full_physical_phasor",
+        "phasor_convention": "exp(+i*omega*t)",
+        "reconstruction": "phi(x) = sum_i phi_i * N_i^MFEM_H1_P2(x)",
+        "normalization": "same_complex_scale_as_published_magnetization_mode",
+        "scalar_class_count": node_count,
+        "node_count": node_count,
+        "element_count": 1,
+        "source_mesh_topology_sha256": topology_sha,
+        "operator_input_signature_sha256": operator_sha,
+        "phase_constraint_sha256": phase_sha,
+        "provenance": {
+            "source_mesh_topology_sha256": topology_sha,
+            "operator_input_signature_sha256": operator_sha,
+            "phase_constraint_sha256": phase_sha,
+        },
+        "potential_summary": {"count": 2},
+        "potential": {
+            "path": chunk_rel,
+            "sha256": p2_sha,
+            "byte_length": len(p2_bytes),
+            "storage_format": "zarr_chunk",
+            "representation_identity": "open_k0_identity_map_h1_p2",
+            "dtype": "float64",
+            "byte_order": "little",
+            "layout": "dof_major_real_imag",
+            "association": "native_mfem_h1_p2_true_dofs",
+            "basis": "native_mfem_h1_p2",
+            "dof_layout": "native_mfem_h1_p2_true_dof_order",
+            "count": 2,
+            "vertex_trace_count": node_count,
+            "vertex_trace_layout": "source_mesh_node_order",
+            "unit": "A",
+        },
+        "demag_field": {
+            "storage": "on_demand_mfem_h1_p2_volume_average_gradient",
+            "reconstruction": "-MFEM_volume_average(grad(phi_h1_p2))",
+            "recovery": "MFEM_IntRules_order_8",
+            "association": "source_mesh_elements",
+            "count": 1,
+            "unit": "A/m",
+        },
+    }
+    manifest_path = root / manifest_rel
+    manifest_path.write_text(json.dumps(manifest))
+    mode["physical_potential_manifest_path"] = manifest_rel
+    mode_path.write_text(json.dumps(mode))
+
+
+def test_scientific_h1_p2_potential_v2_matches_true_dofs_and_vertex_trace(
+    tmp_path: Path,
+) -> None:
+    write_eigen_fixture(tmp_path)
+    _install_scientific_h1_p2_potential_v2(tmp_path)
+
+    result = run_validator(tmp_path)
+
+    assert result.returncode == 0, result.stderr + result.stdout
+
+
+def test_validator_rejects_mixed_h1_p1_and_h1_p2_physical_potential_v2(
+    tmp_path: Path,
+) -> None:
+    mutations = {
+        "p1-identity-with-p2-payload": lambda manifest: manifest["potential"].update(
+            representation_identity="open_k0_identity_map"
+        ),
+        "p2-identity-with-p1-payload": lambda manifest: (
+            manifest["potential"].update(
+                layout="node_major_real_imag",
+                association="source_mesh_nodes",
+                basis=None,
+                dof_layout=None,
+            ),
+            manifest["demag_field"].update(
+                storage="on_demand_p1_gradient",
+                reconstruction="-grad(phi_full)",
+                recovery="none",
+            ),
+        ),
+    }
+    for label, mutate in mutations.items():
+        case_root = tmp_path / label
+        write_eigen_fixture(case_root)
+        _install_scientific_h1_p2_potential_v2(case_root)
+        manifest_path = case_root / "eigen/mode_fields/sample_0000/mode_0000/physical_potential.v2.json"
+        manifest = json.loads(manifest_path.read_text())
+        mutate(manifest)
+        manifest_path.write_text(json.dumps(manifest))
+
+        result = run_validator(case_root)
+
+        assert result.returncode != 0, label
+        assert "potential" in (result.stderr + result.stdout), label
+
+
+def test_validator_rejects_scientific_h1_p2_sha_count_and_vertex_trace_drift(
+    tmp_path: Path,
+) -> None:
+    mutations = {
+        "sha": ("potential.sha256", lambda manifest: manifest["potential"].update(sha256="sha256:" + "0" * 64)),
+        "count": ("count * 16", lambda manifest: manifest["potential"].update(count=3)),
+        "topology-sha": (
+            "source_mesh_topology_sha256 vs",
+            lambda manifest: manifest.update(source_mesh_topology_sha256="sha256:" + "0" * 64),
+        ),
+        "vertex-trace": (
+            "vertex_trace_count",
+            lambda manifest: manifest["potential"].update(vertex_trace_count=2),
+        ),
+    }
+    for label, (error_context, mutate) in mutations.items():
+        case_root = tmp_path / label
+        write_eigen_fixture(case_root)
+        _install_scientific_h1_p2_potential_v2(case_root)
+        manifest_path = case_root / "eigen/mode_fields/sample_0000/mode_0000/physical_potential.v2.json"
+        manifest = json.loads(manifest_path.read_text())
+        mutate(manifest)
+        manifest_path.write_text(json.dumps(manifest))
+
+        result = run_validator(case_root)
+
+        assert result.returncode != 0, f"{label}: {result.stderr}{result.stdout}"
+        assert error_context in (result.stderr + result.stdout), label

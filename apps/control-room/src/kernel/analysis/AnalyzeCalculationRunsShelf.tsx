@@ -24,10 +24,16 @@ import {
   extractRunIdFromAnalysisSource,
   formatBytesCompact,
   isRunCompatibleWithModule,
+  isRunRecovered,
   useAnalysisRunCatalogSelector,
   type AnalysisRunCatalogStore,
 } from "./analysisRunCatalogStore";
 import { KernelContext } from "@/kernel/KernelContext";
+import {
+  ANALYSIS_SESSIONLESS_RUNS_BASE_PATH,
+  SIMULATION_STAGES_EXECUTION_PATH,
+} from "@/kernel/api/apiPaths";
+import { SESSION_STATUS_RESOURCE_KEY } from "@/kernel/resources/useSessionStatus";
 import type { AnalysisRunCatalogItem } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
@@ -126,13 +132,75 @@ export function AnalyzeCalculationRunsShelf({
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
 
+  const refreshInFlightRef = useRef(false);
+  const refreshQueuedRef = useRef(false);
+
   useEffect(() => {
     if (!api || typeof api.getBaseUrl !== "function") return;
     if (loaded) return;
     const controller = new AbortController();
-    void catalogStore.refresh(api, { signal: controller.signal }).catch(() => undefined);
+    void catalogStore
+      .refresh(api, { signal: controller.signal, contextStore, moduleId })
+      .catch(() => undefined);
     return () => controller.abort();
-  }, [api, catalogStore, loaded]);
+  }, [api, catalogStore, contextStore, loaded, moduleId]);
+
+  useEffect(() => {
+    if (!api || typeof api.getBaseUrl !== "function") return;
+    const resources = kernel?.resources;
+    if (!resources || typeof resources.subscribe !== "function") return;
+
+    let alive = true;
+    let activeController: AbortController | null = null;
+
+    const triggerRefresh = (): void => {
+      if (!alive) return;
+      if (refreshInFlightRef.current) {
+        refreshQueuedRef.current = true;
+        return;
+      }
+      refreshInFlightRef.current = true;
+      refreshQueuedRef.current = false;
+      const controller = new AbortController();
+      activeController = controller;
+      void catalogStore
+        .refresh(api, { signal: controller.signal, contextStore, moduleId })
+        .catch(() => undefined)
+        .finally(() => {
+          refreshInFlightRef.current = false;
+          if (activeController === controller) {
+            activeController = null;
+          }
+          if (alive && refreshQueuedRef.current) {
+            refreshQueuedRef.current = false;
+            triggerRefresh();
+          }
+        });
+    };
+
+    const unsubRuns = resources.subscribe(
+      ANALYSIS_SESSIONLESS_RUNS_BASE_PATH,
+      triggerRefresh,
+    );
+    const unsubStatus = resources.subscribe(
+      SESSION_STATUS_RESOURCE_KEY,
+      triggerRefresh,
+    );
+    const unsubStages = resources.subscribe(
+      SIMULATION_STAGES_EXECUTION_PATH,
+      triggerRefresh,
+    );
+
+    return () => {
+      alive = false;
+      unsubRuns();
+      unsubStatus();
+      unsubStages();
+      activeController?.abort();
+      refreshInFlightRef.current = false;
+      refreshQueuedRef.current = false;
+    };
+  }, [api, catalogStore, contextStore, kernel?.resources, moduleId]);
 
   // Open / close native `<dialog>` imperatively (Modern Web Guidance dialog pattern).
   useEffect(() => {
@@ -190,13 +258,17 @@ export function AnalyzeCalculationRunsShelf({
 
   const handleRefresh = useCallback(() => {
     if (!api) return;
-    void catalogStore.refresh(api, { force: true });
-  }, [api, catalogStore]);
+    void catalogStore
+      .refresh(api, { force: true, contextStore, moduleId })
+      .catch(() => undefined);
+  }, [api, catalogStore, contextStore, moduleId]);
 
   const handleSelectRun = useCallback(
     (run: AnalysisRunCatalogItem) => {
       const displayLabel = labelsByRunId.get(run.run_id) ?? run.label;
-      const source = catalogItemToAnalysisSource(run, displayLabel, api?.getBaseUrl());
+      const baseUrl =
+        api && typeof api.getBaseUrl === "function" ? api.getBaseUrl() : undefined;
+      const source = catalogItemToAnalysisSource(run, displayLabel, baseUrl);
       contextStore.setActiveSource(source);
       onSelectRun?.(run, displayLabel);
     },
@@ -213,7 +285,9 @@ export function AnalyzeCalculationRunsShelf({
         return;
       }
       const displayLabel = labelsByRunId.get(run.run_id) ?? run.label;
-      const source = catalogItemToAnalysisSource(run, displayLabel, api?.getBaseUrl());
+      const baseUrl =
+        api && typeof api.getBaseUrl === "function" ? api.getBaseUrl() : undefined;
+      const source = catalogItemToAnalysisSource(run, displayLabel, baseUrl);
       contextStore.pinCompareSource(source);
     },
     [api, contextStore, labelsByRunId, pinnedCompareSources],
@@ -338,13 +412,26 @@ export function AnalyzeCalculationRunsShelf({
                       {run.is_active_session_run ? (
                         <Badge variant="accent">Live</Badge>
                       ) : null}
-                      <Badge variant={lifecycleBadgeVariant(run.lifecycle)}>
-                        {run.lifecycle === "succeeded" ? "Done" : run.lifecycle}
-                      </Badge>
+                      {isRunRecovered(run) ? (
+                        <Badge
+                          variant="accent"
+                          title={`Original execution status: ${run.lifecycle || "failed"}; verified modal outputs recovered${run.recovered_generation_id ? ` (generation ${run.recovered_generation_id})` : ""}.`}
+                          aria-label={`Recovered run (original execution status ${run.lifecycle || "failed"}${run.recovered_generation_id ? `, generation ${run.recovered_generation_id}` : ""})`}
+                        >
+                          Recovered
+                        </Badge>
+                      ) : (
+                        <Badge variant={lifecycleBadgeVariant(run.lifecycle)}>
+                          {run.lifecycle === "succeeded" ? "Done" : run.lifecycle}
+                        </Badge>
+                      )}
                     </span>
                   </div>
                   {run.parameter_summary ? (
                     <span className="fm-runs-shelf__summary">{run.parameter_summary}</span>
+                  ) : null}
+                  {!isRunRecovered(run) && run.lifecycle === "failed" && run.failure_reason ? (
+                    <span className="fm-runs-shelf__summary">{run.failure_reason}</span>
                   ) : null}
                   <span className="fm-runs-shelf__meta">
                     <span>{shortId}</span>
