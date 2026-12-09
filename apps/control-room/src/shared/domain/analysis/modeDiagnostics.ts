@@ -601,8 +601,9 @@ export function computeModeLocalization(
 export function computeGlobalModeMetrics(
   input: GlobalModeMetricsInput,
 ): GlobalModeMetrics {
-  const alpha = Math.max(1e-6, input.alpha ?? 0.008);
-  const fGHz = Math.max(1e-6, Math.abs(input.frequencyGHz));
+  const alpha = input.alpha ?? 0.008;
+  const validAlpha = Number.isFinite(alpha) && alpha >= 0;
+  const fGHz = Math.abs(input.frequencyGHz);
   const ellipticityFactor = computeVerbaKorberEllipticity(
     input.vector,
     input.m0Dir ?? [0, 0, 1],
@@ -611,10 +612,10 @@ export function computeGlobalModeMetrics(
   const loc = computeModeLocalization(input.vector, input.weights);
 
   const hasExplicitImag =
-    input.imaginaryFrequencyGHz != null && Number.isFinite(input.imaginaryFrequencyGHz);
+    fGHz > 0 && input.imaginaryFrequencyGHz != null && Number.isFinite(input.imaginaryFrequencyGHz);
   const alphaEff = hasExplicitImag
     ? Math.abs(input.imaginaryFrequencyGHz!) / fGHz
-    : Number.isFinite(ellipticityFactor)
+    : validAlpha && Number.isFinite(ellipticityFactor)
       ? alpha * ellipticityFactor
       : Number.NaN;
 

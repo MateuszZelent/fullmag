@@ -41,6 +41,16 @@
       "id": "eq-0700-floquet-phase",
       "symbols": ["k", "delta_r"],
       "sources": ["source-python-stage", "source-runner-response"]
+    },
+    {
+      "id": "eq-0700-modal-width-provenance",
+      "symbols": ["delta_f_nu_fwhm", "f_nu", "alpha_eff_nu", "alpha", "E_nu", "re_f_nu", "im_f_nu"],
+      "sources": ["source-eigensolve-parse", "source-mode-diagnostics", "test-eigensolve-fmr", "test-mode-diagnostics-linewidth"]
+    },
+    {
+      "id": "eq-0700-qualitative-modal-envelope",
+      "symbols": ["E_rel", "eta_nu", "Gamma_nu", "f", "f_nu", "f_prime", "delta_f_nu_fwhm", "M_plus", "F"],
+      "sources": ["source-eigensolve-ui", "test-eigensolve-fmr"]
     }
   ],
   "symbols": [
@@ -51,7 +61,22 @@
     {"id": "b", "latex": "$b$", "meaning": "projected RF drive", "si_unit": "$\\mathrm{m^3\\,s^{-1}}$"},
     {"id": "k", "latex": "$k$", "meaning": "Bloch wave vector", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"},
     {"id": "delta_r", "latex": "$\\Delta\\mathbf r$", "meaning": "pair translation", "si_unit": "$\\mathrm{m}$"},
-    {"id": "lambda", "latex": "$\\lambda$", "meaning": "modal eigenvalue", "si_unit": "$\\mathrm{s^{-1}}$"}
+    {"id": "lambda", "latex": "$\\lambda$", "meaning": "modal eigenvalue", "si_unit": "$\\mathrm{s^{-1}}$"},
+    {"id": "eta_nu", "latex": "$\\eta_\\nu$", "meaning": "source-reported dimensionless modal weight", "si_unit": "$1$"},
+    {"id": "f", "latex": "$f$", "meaning": "frequency on the qualitative display grid", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "f_nu", "latex": "$f_\\nu$", "meaning": "resonance frequency of mode $\\nu$", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "f_prime", "latex": "$f'$", "meaning": "frequency used when normalizing the displayed curve", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "delta_f_nu_fwhm", "latex": "$\\Delta f_{\\nu,\\mathrm{FWHM}}$", "meaning": "modal full width at half maximum with recorded provenance", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "Gamma_nu", "latex": "$\\Gamma_\\nu$", "meaning": "half-width used by the illustrative modal shape", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "M_plus", "latex": "$\\mathcal{M}_+$", "meaning": "set of modes with positive reported $\\eta_\\nu$", "si_unit": "$1$"},
+    {"id": "F", "latex": "$\\mathcal{F}$", "meaning": "finite set of sampled frequencies in the displayed curve", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "E_rel", "latex": "$\\mathcal{E}_{\\mathrm{rel}}$", "meaning": "maximum-normalized illustrative modal envelope", "si_unit": "$1$"},
+    {"id": "nu", "latex": "$\\nu$", "meaning": "mode index", "si_unit": "$1$"},
+    {"id": "alpha", "latex": "$\\alpha$", "meaning": "material Gilbert damping parameter", "si_unit": "$1$"},
+    {"id": "E_nu", "latex": "$E_\\nu$", "meaning": "Verba-Korber modal ellipticity factor used by the Gilbert estimate", "si_unit": "$1$"},
+    {"id": "alpha_eff_nu", "latex": "$\\alpha_{\\mathrm{eff},\\nu}$", "meaning": "effective modal damping", "si_unit": "$1$"},
+    {"id": "re_f_nu", "latex": "$\\operatorname{Re}f_\\nu$", "meaning": "real part of the complex modal frequency", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "im_f_nu", "latex": "$\\operatorname{Im}f_\\nu$", "meaning": "imaginary part of the complex modal frequency", "si_unit": "$\\mathrm{Hz}$"}
   ],
   "sources": [
     {
@@ -77,6 +102,44 @@
       "path": "crates/fullmag-runner/src/frequency_response.rs",
       "symbol": "try_execute_fem_frequency_response_native_production_cpu",
       "responsibility": "Dispatch the native FEM CPU response lane."
+    },
+    {
+      "id": "source-eigensolve-ui",
+      "path": "apps/control-room/src/modules/analysis-eigensolve/eigensolveModel.ts",
+      "symbol": "buildQualitativeFmrEnvelope",
+      "responsibility": "Build a unitless modal illustration only from complete reported weights and positive provenance-tagged widths."
+    },
+    {
+      "id": "source-eigensolve-card",
+      "path": "apps/control-room/src/modules/analysis-eigensolve/components/EigenmodeSpectrumCard.tsx",
+      "symbol": "EigenmodeSpectrumCard",
+      "responsibility": "Show reported modal-weight coverage and distinguish the illustrative envelope from driven susceptibility or absorbed power."
+    },
+    {
+      "id": "test-eigensolve-fmr",
+      "path": "apps/control-room/src/modules/analysis-eigensolve/FmrProvenance.test.ts",
+      "symbol": "it",
+      "responsibility": "Regress source-only eta, partial coverage, linewidth provenance, and qualitative-envelope admission.",
+      "evidence_status": "source_test"
+    },
+    {
+      "id": "source-mode-diagnostics",
+      "path": "apps/control-room/src/shared/domain/analysis/modeDiagnostics.ts",
+      "symbol": "computeGlobalModeMetrics",
+      "responsibility": "Derive the complex-frequency width or estimate modal damping and FWHM from Gilbert alpha and computed ellipticity, preserving zero damping exactly."
+    },
+    {
+      "id": "source-eigensolve-parse",
+      "path": "apps/control-room/src/modules/analysis-eigensolve/eigensolveModel.ts",
+      "symbol": "parseSingleNativeModeRecord",
+      "responsibility": "Preserve raw modal FWHM or derive a tagged width from complex eigenfrequency or effective damping."
+    },
+    {
+      "id": "test-mode-diagnostics-linewidth",
+      "path": "apps/control-room/src/shared/domain/analysis/modeDiagnostics.test.ts",
+      "symbol": "preservesZeroGilbertDampingWithoutManufacturingPositiveLinewidth",
+      "responsibility": "Verify zero material damping remains zero in effective damping, FWHM, quality factor, and lifetime.",
+      "evidence_status": "source_test"
     }
   ],
   "public_api": {

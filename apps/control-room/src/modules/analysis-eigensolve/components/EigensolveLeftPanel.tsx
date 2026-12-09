@@ -38,7 +38,7 @@ import {
 const SORT_OPTIONS: readonly { label: string; accessibleLabel: string; value: EigenModeSortKey }[] = [
   { label: "f", accessibleLabel: "Sort by frequency f", value: "frequency" },
   { label: "k", accessibleLabel: "Sort by wavevector k", value: "wavevector" },
-  { label: "η", accessibleLabel: "Sort by RF coupling efficiency eta", value: "eta" },
+  { label: "η", accessibleLabel: "Sort by source-reported modal weight eta", value: "eta" },
   { label: "Vₑ", accessibleLabel: "Sort by effective mode volume ratio V_eff/V", value: "veff" },
   { label: "αₑ", accessibleLabel: "Sort by effective damping alpha_eff", value: "alpha_eff" },
 ];

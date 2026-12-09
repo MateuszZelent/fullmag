@@ -48,10 +48,8 @@ import {
 import {
   buildBulkLoadRequestsFromModes,
   buildEigenModeVectorCacheScope,
-  buildModalLorentzianEnvelope,
   buildModeFieldRef,
   buildModeThumbnailPixels,
-  computeUniformRfCouplingEta,
   formatEigenNumber,
   generateEigensolvePythonSnippet,
   loadNativeEigenModesForSource,
@@ -2164,34 +2162,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
     }
   });
 
-  it("classifies k=0 (FMR) vs multi-k Dispersion, enriches spectrum.v3 metadata, and computes airbox-safe uniform FMR coupling eta", async () => {
-    const nMag = 8;
-    const nAir = 20;
-    const nTot = nMag + nAir;
-    const uniformVec: ComplexModeVector = {
-      reX: new Float64Array(nTot),
-      imX: new Float64Array(nTot),
-      reY: new Float64Array(nTot),
-      imY: new Float64Array(nTot),
-      reZ: new Float64Array(nTot),
-      imZ: new Float64Array(nTot),
-    };
-    const oddVec: ComplexModeVector = {
-      reX: new Float64Array(nTot),
-      imX: new Float64Array(nTot),
-      reY: new Float64Array(nTot),
-      imY: new Float64Array(nTot),
-      reZ: new Float64Array(nTot),
-      imZ: new Float64Array(nTot),
-    };
-    for (let i = 0; i < nMag; i += 1) {
-      uniformVec.reY[i] = 1;
-      uniformVec.imZ[i] = 0.5;
-      oddVec.reY[i] = i < nMag / 2 ? 1 : -1;
-    }
-    expect(computeUniformRfCouplingEta(uniformVec)).toBeCloseTo(1.0, 6);
-    expect(computeUniformRfCouplingEta(oddVec)).toBeCloseTo(0.0, 6);
-
+  it("classifies k=0 and multi-k dispersion and enriches spectrum.v3 metadata", async () => {
     const loaded = await loadNativeEigenModesForSource(
       {
         kind: "active-study",
@@ -2298,19 +2269,6 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
     expect(dispCtx.kind).toBe("dispersion");
     expect(dispCtx.shortBadge).toBe("Dispersion f(k)");
 
-    const env = buildModalLorentzianEnvelope(
-      [
-        { ...loaded.modes[0]!, eta: 0.05 },
-        { ...loaded.modes[1]!, eta: 0.92 },
-      ],
-      0.008,
-    );
-    expect(env).not.toBeNull();
-    let bestIdx = 0;
-    for (let i = 1; i < env!.chiImag.length; i += 1) {
-      if (env!.chiImag[i]! > env!.chiImag[bestIdx]!) bestIdx = i;
-    }
-    expect(env!.freqsGHz[bestIdx]!).toBeCloseTo(8.86, 1);
   });
 
   it("enriches k=0 modes with Fourier peak wavevectors, sorts by k, and preserves sampleIndex/kVectorRadPerM in field refs", async () => {

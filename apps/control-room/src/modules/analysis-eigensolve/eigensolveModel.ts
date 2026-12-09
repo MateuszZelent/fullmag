@@ -133,8 +133,10 @@ export interface EigenModeEntry {
   readonly modeIndex: number;
   readonly label: string;
   readonly frequencyGHz: number;
-  /** Virtual antenna coupling weight eta_nu in [0, 1]. */
+  /** Source-reported modal weight eta_nu in [0, 1], when present. */
   readonly eta: number;
+  /** Whether eta_nu was included in the source artifact; unavailable values remain NaN. */
+  readonly etaProvenance?: "reported" | "unavailable";
   /** Normalized effective mode volume V_eff / V in (0, 1]. */
   readonly veffRatio: number;
   /** Inverse participation ratio IPR = V / V_eff >= 1. */
@@ -144,6 +146,7 @@ export interface EigenModeEntry {
   /** Effective modal damping alpha_eff = alpha * E_nu. */
   readonly alphaEff: number;
   readonly linewidthFwhmGHz: number;
+  readonly linewidthProvenance?: EigenModeLinewidthProvenance;
   readonly qualityFactor: number;
   /** Amplitude relaxation lifetime tau_nu in ns. */
   readonly lifetimeNs: number;
@@ -192,6 +195,13 @@ export interface EigenModeEntry {
   readonly thumbnailGrid?: EigenModeThumbnailGrid | null;
 }
 
+export type EigenModeLinewidthProvenance =
+  | "solver_reported"
+  | "complex_eigenfrequency"
+  | "effective_damping"
+  | "gilbert_estimate"
+  | "unavailable";
+
 export type SignedStiffnessStatus = "solver" | "unsupported" | "shape_diagnostics";
 
 export interface ClientVectorShapeDiagnostics {
@@ -229,103 +239,54 @@ export interface ResolvedEigensolveBundle {
 const MU0_SI = 4 * Math.PI * 1e-7;
 const EIGEN_ZERO_K_TOL = 1e-12;
 
-/**
- * Computes the normalized uniform-RF FMR coupling efficiency `eta_nu` in `[0, 1]`
- * from a complex mode eigenvector. Only active (non-zero amplitude) magnetic
- * nodes are included in `sum_i w_i` so zero-padded airbox nodes do not dilute
- * the magnetic-volume coupling weight.
- */
-export function computeUniformRfCouplingEta(
-  vector: ComplexModeVector,
-  weights?: ArrayLike<number> | null,
-): number {
-  const n = Math.min(
-    vector.reX.length,
-    vector.imX.length,
-    vector.reY.length,
-    vector.imY.length,
-    vector.reZ.length,
-    vector.imZ.length,
-  );
-  if (n <= 0) return Number.NaN;
+export interface ReportedModeEtaCoverage {
+  readonly reported: number;
+  readonly total: number;
+  readonly complete: boolean;
+}
 
-  let maxAmpSq = 0;
-  for (let i = 0; i < n; i += 1) {
-    const rx = vector.reX[i]!;
-    const ix = vector.imX[i]!;
-    const ry = vector.reY[i]!;
-    const iy = vector.imY[i]!;
-    const rz = vector.reZ[i]!;
-    const iz = vector.imZ[i]!;
-    const a2 = rx * rx + ix * ix + ry * ry + iy * iy + rz * rz + iz * iz;
-    if (a2 > maxAmpSq) maxAmpSq = a2;
-  }
-  if (!(maxAmpSq > 0)) return 0;
-  const activeThreshold = maxAmpSq * 1e-24;
+export function getReportedModeEtaCoverage(
+  modes: readonly EigenModeEntry[],
+): ReportedModeEtaCoverage {
+  const reported = modes.reduce((count, mode) => count + (Number.isFinite(mode.eta) ? 1 : 0), 0);
+  return { reported, total: modes.length, complete: modes.length > 0 && reported === modes.length };
+}
 
-  let sumReX = 0;
-  let sumImX = 0;
-  let sumReY = 0;
-  let sumImY = 0;
-  let sumReZ = 0;
-  let sumImZ = 0;
-  let sumEnergy = 0;
-  let sumW = 0;
-
-  for (let i = 0; i < n; i += 1) {
-    const rx = vector.reX[i]!;
-    const ix = vector.imX[i]!;
-    const ry = vector.reY[i]!;
-    const iy = vector.imY[i]!;
-    const rz = vector.reZ[i]!;
-    const iz = vector.imZ[i]!;
-    const a2 = rx * rx + ix * ix + ry * ry + iy * iy + rz * rz + iz * iz;
-    if (a2 <= activeThreshold) continue;
-    const w = weights && i < weights.length ? Math.max(0, weights[i]!) : 1;
-    if (!(w > 0)) continue;
-    sumReX += w * rx;
-    sumImX += w * ix;
-    sumReY += w * ry;
-    sumImY += w * iy;
-    sumReZ += w * rz;
-    sumImZ += w * iz;
-    sumEnergy += w * a2;
-    sumW += w;
-  }
-
-  const denom = sumW * sumEnergy;
-  if (!(denom > 1e-30)) return 0;
-  const netSq =
-    sumReX * sumReX +
-    sumImX * sumImX +
-    sumReY * sumReY +
-    sumImY * sumImY +
-    sumReZ * sumReZ +
-    sumImZ * sumImZ;
-  return Math.max(0, Math.min(1, netSq / denom));
+export function getReportedModeEtaForPlot(eta: number): number | null {
+  return Number.isFinite(eta) ? eta : null;
 }
 
 /**
- * Evaluates a normalized Lorentzian FMR absorption envelope from discrete
- * eigenmodes that have finite uniform RF coupling weights `eta_nu`.
+ * Builds an illustrative, unitless modal envelope. This is not a driven
+ * susceptibility or absorbed-power response: it requires complete source-
+ * reported modal weights and positive, provenance-tagged linewidths, and it
+ * normalizes the resulting shape to one.
  */
-export function buildModalLorentzianEnvelope(
+export function buildQualitativeFmrEnvelope(
   modes: readonly EigenModeEntry[],
-  alphaFallback = 0.01,
   pointCount = 280,
-): { readonly freqsGHz: readonly number[]; readonly chiImag: readonly number[] } | null {
-  const active = modes.filter(
-    (m) => Number.isFinite(m.frequencyGHz) && Number.isFinite(m.eta) && m.eta > 0,
-  );
-  if (active.length === 0) return null;
+): { readonly freqsGHz: readonly number[]; readonly relativeAmplitude: readonly number[] } | null {
+  if (!getReportedModeEtaCoverage(modes).complete) return null;
+  const active = modes.filter((m) => m.eta > 0);
+  if (
+    active.length === 0 ||
+    active.some(
+      (mode) =>
+        !Number.isFinite(mode.frequencyGHz) ||
+        !Number.isFinite(mode.linewidthFwhmGHz) ||
+        mode.linewidthFwhmGHz <= 0 ||
+        !mode.linewidthProvenance ||
+        mode.linewidthProvenance === "unavailable",
+    )
+  ) {
+    return null;
+  }
 
   let minF = Number.POSITIVE_INFINITY;
   let maxF = Number.NEGATIVE_INFINITY;
-  let maxEta = 0;
-  for (const m of active) {
-    if (m.frequencyGHz < minF) minF = m.frequencyGHz;
-    if (m.frequencyGHz > maxF) maxF = m.frequencyGHz;
-    if (m.eta > maxEta) maxEta = m.eta;
+  for (const mode of active) {
+    if (mode.frequencyGHz < minF) minF = mode.frequencyGHz;
+    if (mode.frequencyGHz > maxF) maxF = mode.frequencyGHz;
   }
   const span = Math.max(0.5, maxF - minF);
   const pad = Math.max(0.25, span * 0.08);
@@ -339,23 +300,20 @@ export function buildModalLorentzianEnvelope(
   for (let i = 0; i < nPts; i += 1) {
     const f = fStart + ((fEnd - fStart) * i) / (nPts - 1);
     let val = 0;
-    for (const m of active) {
-      const hwhm =
-        Number.isFinite(m.linewidthFwhmGHz) && m.linewidthFwhmGHz > 0.01
-          ? m.linewidthFwhmGHz * 0.5
-          : Math.max(0.035, Math.max(0.005, alphaFallback) * Math.max(1, m.frequencyGHz));
-      const df = f - m.frequencyGHz;
-      val += m.eta * ((hwhm * hwhm) / (df * df + hwhm * hwhm));
+    for (const mode of active) {
+      const hwhm = mode.linewidthFwhmGHz * 0.5;
+      const df = f - mode.frequencyGHz;
+      val += mode.eta * ((hwhm * hwhm) / (df * df + hwhm * hwhm));
     }
     freqsGHz.push(f);
     raw.push(val);
     if (val > rawMax) rawMax = val;
   }
 
-  const scale = rawMax > 1e-30 && maxEta > 0 ? maxEta / rawMax : 1;
+  if (!(rawMax > 0)) return null;
   return {
     freqsGHz,
-    chiImag: raw.map((v) => v * scale),
+    relativeAmplitude: raw.map((value) => value / rawMax),
   };
 }
 
@@ -988,25 +946,35 @@ function parseSingleNativeModeRecord(
         ? raw.frequency_imag_hz * 1e-9
         : null;
 
-  const alphaEff =
+  const rawAlphaEff =
     typeof raw.alphaEff === "number" && Number.isFinite(raw.alphaEff)
       ? raw.alphaEff
       : typeof raw.alpha_eff === "number" && Number.isFinite(raw.alpha_eff)
         ? raw.alpha_eff
         : typeof raw.effective_damping === "number" && Number.isFinite(raw.effective_damping)
           ? raw.effective_damping
-          : imagFreq != null && freqGHz > 0
-            ? Math.abs(imagFreq) / freqGHz
-            : Number.NaN;
+          : null;
+  const alphaEff = imagFreq != null && freqGHz > 0
+    ? Math.abs(imagFreq) / freqGHz
+    : rawAlphaEff ?? Number.NaN;
 
-  const lw =
+  const reportedLinewidth =
     typeof raw.linewidthFwhmGHz === "number" && Number.isFinite(raw.linewidthFwhmGHz)
       ? raw.linewidthFwhmGHz
       : typeof raw.linewidth_ghz === "number" && Number.isFinite(raw.linewidth_ghz)
         ? raw.linewidth_ghz
-        : Number.isFinite(alphaEff)
-          ? 2 * alphaEff * freqGHz
-          : Number.NaN;
+        : null;
+  const lw = reportedLinewidth ?? (
+    imagFreq != null ? 2 * Math.abs(imagFreq) : 2 * alphaEff * freqGHz
+  );
+  const linewidthProvenance: EigenModeLinewidthProvenance =
+    reportedLinewidth != null
+      ? "solver_reported"
+      : imagFreq != null
+        ? "complex_eigenfrequency"
+        : rawAlphaEff != null
+          ? "effective_damping"
+          : "unavailable";
 
   const gammaRadPerNs = Number.isFinite(alphaEff) ? 2 * Math.PI * freqGHz * alphaEff : Number.NaN;
   const qualityFactor = !Number.isFinite(lw)
@@ -1262,12 +1230,15 @@ function parseSingleNativeModeRecord(
       ? raw.discretization
       : (ctx.discretization ?? "fem");
 
+  const reportedEta = typeof raw.eta === "number" && Number.isFinite(raw.eta);
+
   return {
     id,
     modeIndex,
     label,
     frequencyGHz: freqGHz,
-    eta: typeof raw.eta === "number" && Number.isFinite(raw.eta) ? raw.eta : Number.NaN,
+    eta: reportedEta ? (raw.eta as number) : Number.NaN,
+    etaProvenance: reportedEta ? "reported" : "unavailable",
     veffRatio:
       typeof raw.veffRatio === "number" && Number.isFinite(raw.veffRatio)
         ? raw.veffRatio
@@ -1279,6 +1250,7 @@ function parseSingleNativeModeRecord(
         : Number.NaN,
     alphaEff,
     linewidthFwhmGHz: lw,
+    linewidthProvenance,
     qualityFactor,
     lifetimeNs,
     decayLengthUm:
@@ -2035,20 +2007,26 @@ export function resolveEigensolveBundle(input: {
       ...(mode.weights ? { weights: mode.weights } : {}),
     });
     const thumb = mode.thumbnailGrid ?? buildThumbnailGridFromVector(vec);
-    const computedEta = Number.isFinite(mode.eta)
-      ? mode.eta
-      : computeUniformRfCouplingEta(vec, mode.weights);
     const keepOr = (published: number, computed: number) =>
       Number.isFinite(published) ? published : computed;
+    const linewidthProvenance = Number.isFinite(mode.linewidthFwhmGHz)
+      ? (mode.linewidthProvenance ?? "solver_reported")
+      : Number.isFinite(metrics.linewidthFwhmGHz)
+        ? mode.imaginaryFrequencyGHz != null
+          ? "complex_eigenfrequency"
+          : "gilbert_estimate"
+        : "unavailable";
 
     return {
       ...mode,
-      eta: computedEta,
+      eta: Number.isFinite(mode.eta) ? mode.eta : Number.NaN,
+      etaProvenance: Number.isFinite(mode.eta) ? (mode.etaProvenance ?? "reported") : "unavailable",
       ellipticityFactor: keepOr(mode.ellipticityFactor, metrics.ellipticityFactor),
       ipr: keepOr(mode.ipr, metrics.ipr),
       veffRatio: keepOr(mode.veffRatio, metrics.veffRatio),
       alphaEff: keepOr(mode.alphaEff, metrics.alphaEff),
       linewidthFwhmGHz: keepOr(mode.linewidthFwhmGHz, metrics.linewidthFwhmGHz),
+      linewidthProvenance,
       qualityFactor: keepOr(mode.qualityFactor, metrics.qualityFactor),
       lifetimeNs: keepOr(mode.lifetimeNs, metrics.lifetimeNs),
       decayLengthUm: mode.decayLengthUm ?? metrics.decayLengthUm,

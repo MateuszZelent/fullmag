@@ -1,7 +1,7 @@
 "use client";
 
 import type { EChartsOption } from "echarts";
-import { useCallback, useContext, useEffect, useMemo, useRef, useState, type JSX } from "react";
+import { useCallback, useContext, useMemo, useState, type JSX } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import { analysisContextStore } from "@/kernel/analysis";
@@ -15,27 +15,23 @@ import {
   formatSignedWavevectorScalar,
 } from "@/shared/domain/analysis/eigenWavevector";
 import { Badge } from "@/shared/ui/Badge";
-import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import {
   buildModeVectorCacheKey,
-  eigensolveBulkModeLoader,
   type BoundedModeLruLoader,
 } from "../bulkModeLoader";
 import {
   buildEigenDispersionChartData,
-  buildBulkLoadRequestsFromModes,
-  buildModalLorentzianEnvelope,
+  buildQualitativeFmrEnvelope,
   formatEigenNumber,
+  getReportedModeEtaCoverage,
+  getReportedModeEtaForPlot,
   selectEigenModeIntoContext,
   type EigenModeEntry,
+  type EigenModeLinewidthProvenance,
   type ResolvedEigensolveBundle,
 } from "../eigensolveModel";
-import {
-  eigensolveModuleStore,
-  resolveBulkLoadProgressForOwner,
-  useEigensolveSelector,
-} from "../eigensolveStore";
+import { eigensolveModuleStore } from "../eigensolveStore";
 
 export interface EigenmodeSpectrumCardProps {
   readonly bundle: ResolvedEigensolveBundle;
@@ -52,6 +48,21 @@ function formatSci(val: number | null | undefined): string {
   return Math.abs(val) < 1e-3 || Math.abs(val) >= 1e4 ? val.toExponential(1) : val.toFixed(3);
 }
 
+function linewidthProvenanceLabel(source: EigenModeLinewidthProvenance | undefined): string {
+  switch (source) {
+    case "solver_reported":
+      return "solver-reported";
+    case "complex_eigenfrequency":
+      return "from Im(f)";
+    case "effective_damping":
+      return "from effective damping";
+    case "gilbert_estimate":
+      return "Gilbert-model estimate";
+    default:
+      return "unavailable";
+  }
+}
+
 /**
  * Interactive Eigenmode Spectrum & Dispersion card for `analysis.eigensolve`.
  *
@@ -62,7 +73,6 @@ function formatSci(val: number | null | undefined): string {
  */
 export function EigenmodeSpectrumCard({
   bundle,
-  loader = eigensolveBulkModeLoader,
   ownerScopeKey = null,
   onSelectMode,
 }: EigenmodeSpectrumCardProps): JSX.Element {
@@ -90,38 +100,12 @@ export function EigenmodeSpectrumCard({
         })
       : null);
 
-  const activeTransferRef = useRef<{
-    readonly ownerScopeKey: string | null;
-    readonly transferId: number;
-  } | null>(null);
-
-  const material = useEigensolveSelector((s) => s.material);
-  const rawProgress = useEigensolveSelector((s) => s.bulkLoadProgress);
-  const progress = resolveBulkLoadProgressForOwner(rawProgress, effectiveOwnerScopeKey);
-  const maxModesCap = useEigensolveSelector((s) => s.maxModesCap);
-  const maxBytesCap = useEigensolveSelector((s) => s.maxBytesCap);
-
-  useEffect(() => {
-    return () => {
-      const active = activeTransferRef.current;
-      if (active && active.ownerScopeKey === effectiveOwnerScopeKey) {
-        eigensolveModuleStore.cancelBulkLoadTransfer(
-          active.ownerScopeKey,
-          active.transferId,
-        );
-        activeTransferRef.current = null;
-      }
-    };
-  }, [effectiveOwnerScopeKey]);
-
   const isDispersion = spectrumContext.kind === "dispersion";
+  const isFmrSpectrum = spectrumContext.kind === "k0_fmr" || spectrumContext.kind === "finite_fmr";
   const hasFourierK = !isDispersion && spectrumContext.hasFourierProjection;
-  const hasEta = spectrumContext.hasEta;
+  const etaCoverage = useMemo(() => getReportedModeEtaCoverage(modes), [modes]);
+  const hasEta = etaCoverage.reported > 0;
   const hasComp = spectrumContext.hasComponentParticipation;
-  const hasSpatialVectors = useMemo(
-    () => modes.some((m) => m.hasSpatialVector || Boolean(m.inlineVector)),
-    [modes],
-  );
 
   const [userView, setUserView] = useState<SpectrumChartView | null>(null);
 
@@ -151,7 +135,7 @@ export function EigenmodeSpectrumCard({
     }
     if (hasEta && hasComp) {
       base.push(
-        { label: "FMR η", value: "spectrum" },
+      { label: "Reported η", value: "spectrum" },
         { label: "Components", value: "components" },
         { label: "Ladder", value: "ladder" },
       );
@@ -187,69 +171,10 @@ export function EigenmodeSpectrumCard({
     [freqOrderedModes],
   );
 
-  const lorentzian = useMemo(
-    () => (hasEta ? buildModalLorentzianEnvelope(freqOrderedModes, material.alpha) : null),
-    [freqOrderedModes, hasEta, material.alpha],
+  const modalEnvelope = useMemo(
+    () => (isFmrSpectrum ? buildQualitativeFmrEnvelope(freqOrderedModes) : null),
+    [freqOrderedModes, isFmrSpectrum],
   );
-
-  const handleComputeFmrWeights = useCallback(() => {
-    const { transferId, controller } = eigensolveModuleStore.startBulkLoadTransfer(
-      effectiveOwnerScopeKey,
-    );
-    activeTransferRef.current = {
-      ownerScopeKey: effectiveOwnerScopeKey,
-      transferId,
-    };
-    loader.configureCaps({
-      maxModes: Math.max(maxModesCap, freqOrderedModes.length),
-      maxBytes: maxBytesCap,
-    });
-    const requests = buildBulkLoadRequestsFromModes(freqOrderedModes, bundle.cacheScope);
-    void loader
-      .loadModes(requests, {
-        ...(kernelApi
-          ? {
-              clientOptions: {
-                api: kernelApi,
-                ...(bundle.cacheScope.sessionScopeKey
-                  ? { sessionScopeKey: bundle.cacheScope.sessionScopeKey }
-                  : {}),
-                sessionless: true,
-              },
-            }
-          : {}),
-        cacheScope: bundle.cacheScope,
-        signal: controller.signal,
-        onProgress: (p) => {
-          eigensolveModuleStore.reportBulkLoadProgress(
-            effectiveOwnerScopeKey,
-            transferId,
-            p,
-          );
-        },
-      })
-      .finally(() => {
-        eigensolveModuleStore.finishBulkLoadTransfer(transferId);
-        if (activeTransferRef.current?.transferId === transferId) {
-          activeTransferRef.current = null;
-        }
-      });
-  }, [
-    bundle.cacheScope,
-    effectiveOwnerScopeKey,
-    freqOrderedModes,
-    kernelApi,
-    loader,
-    maxBytesCap,
-    maxModesCap,
-  ]);
-
-  const handleCancelLoad = useCallback(() => {
-    eigensolveModuleStore.cancelBulkLoadTransfer(
-      effectiveOwnerScopeKey,
-      progress?.transferId ?? activeTransferRef.current?.transferId,
-    );
-  }, [effectiveOwnerScopeKey, progress?.transferId]);
 
   const selectMode = useCallback(
     (mode: EigenModeEntry | undefined) => {
@@ -321,7 +246,7 @@ export function EigenmodeSpectrumCard({
                 );
               }
               if (Number.isFinite(m.eta)) {
-                lines.push(`FMR η<sub>ν</sub> = ${formatEigenNumber(m.eta, 3)}`);
+                lines.push(`Reported modal η<sub>ν</sub> = ${formatEigenNumber(m.eta, 3)}`);
               }
               return lines.join("<br/>");
             },
@@ -477,7 +402,7 @@ export function EigenmodeSpectrumCard({
                 includeK0Context: true,
               });
               if (kTxt) lines.push(`k: ${kTxt}`);
-              if (Number.isFinite(m.eta)) lines.push(`FMR η = ${formatEigenNumber(m.eta, 3)}`);
+              if (Number.isFinite(m.eta)) lines.push(`Reported modal η = ${formatEigenNumber(m.eta, 3)}`);
               if (m.componentParticipation) {
                 lines.push(
                   `|δm|²: x ${(m.componentParticipation.x * 100).toFixed(0)}% · y ${(m.componentParticipation.y * 100).toFixed(0)}% · z ${(m.componentParticipation.z * 100).toFixed(0)}%`,
@@ -600,7 +525,7 @@ export function EigenmodeSpectrumCard({
                 );
               }
               if (Number.isFinite(m.eta)) {
-                lines.push(`FMR η<sub>ν</sub> = ${formatEigenNumber(m.eta, 3)}`);
+                lines.push(`Reported modal η<sub>ν</sub> = ${formatEigenNumber(m.eta, 3)}`);
               }
               if (m.residualRelativeL2 != null) {
                 lines.push(`Residual: ${formatSci(m.residualRelativeL2)}`);
@@ -690,25 +615,25 @@ export function EigenmodeSpectrumCard({
       }
 
       const series: EChartsOption["series"] = [];
-      if (lorentzian) {
+      if (modalEnvelope) {
         series.push({
-          name: "Lorentzian χ″(f)",
+          name: "Illustrative modal envelope",
           type: "line",
           smooth: true,
           showSymbol: false,
           lineStyle: { width: 2, color: palette.accent },
           areaStyle: { color: palette.accent, opacity: 0.14 },
-          data: lorentzian.freqsGHz.map((f, i) => [f, lorentzian.chiImag[i] ?? 0]),
+          data: modalEnvelope.freqsGHz.map((f, i) => [f, modalEnvelope.relativeAmplitude[i] ?? 0]),
           z: 2,
         });
       }
 
       series.push({
-        name: hasEta ? "FMR weight η" : "Eigenmode lines",
+        name: hasEta ? "Reported modal weight η" : "Eigenmode lines",
         type: "bar",
         barWidth: 4,
         data: freqOrderedModes.map((m) => {
-          const yVal = hasEta ? (Number.isFinite(m.eta) ? m.eta : 0) : 1;
+          const yVal = hasEta ? getReportedModeEtaForPlot(m.eta) : 1;
           const isSel = m.id === selectedId;
           return {
             value: [m.frequencyGHz, yVal],
@@ -727,7 +652,7 @@ export function EigenmodeSpectrumCard({
         type: "scatter",
         z: 6,
         data: freqOrderedModes.map((m) => {
-          const yVal = hasEta ? (Number.isFinite(m.eta) ? m.eta : 0) : 1;
+          const yVal = hasEta ? getReportedModeEtaForPlot(m.eta) : 1;
           const isSel = m.id === selectedId;
           return {
             value: [m.frequencyGHz, yVal],
@@ -752,7 +677,7 @@ export function EigenmodeSpectrumCard({
           textStyle: { color: palette.textPrimary, fontFamily: palette.fontFamily, fontSize: 11 },
           formatter: (raw: unknown) => {
             const p = raw as { seriesName?: string; dataIndex?: number };
-            if (p?.seriesName === "Lorentzian χ″(f)") return "";
+            if (p?.seriesName === "Illustrative modal envelope") return "";
             const m = typeof p?.dataIndex === "number" ? freqOrderedModes[p.dataIndex] : undefined;
             if (!m) return "";
             const kTxt =
@@ -771,7 +696,12 @@ export function EigenmodeSpectrumCard({
               `f = ${formatEigenNumber(m.frequencyGHz, 3, "GHz")}`,
             ];
             if (Number.isFinite(m.eta)) {
-              lines.push(`FMR η<sub>ν</sub> = ${formatEigenNumber(m.eta, 3)}`);
+              lines.push(`Reported modal η<sub>ν</sub> = ${formatEigenNumber(m.eta, 3)}`);
+            }
+            if (Number.isFinite(m.linewidthFwhmGHz)) {
+              lines.push(
+                `Modal FWHM = ${formatEigenNumber(m.linewidthFwhmGHz, 3, "GHz")} (${linewidthProvenanceLabel(m.linewidthProvenance)})`,
+              );
             }
             if (Number.isFinite(m.veffRatio)) {
               lines.push(`V<sub>eff</sub>/V = ${formatEigenNumber(m.veffRatio, 3)}`);
@@ -807,7 +737,7 @@ export function EigenmodeSpectrumCard({
           type: "value",
           min: 0,
           max: hasEta ? undefined : 1.15,
-          name: hasEta ? "FMR coupling η" : "Mode line",
+          name: hasEta ? "Reported modal weight η" : "Mode line",
           nameLocation: "middle",
           nameGap: 38,
           nameTextStyle: { color: palette.textMuted, fontFamily: palette.symbolFontFamily, fontStyle: "italic" },
@@ -825,7 +755,7 @@ export function EigenmodeSpectrumCard({
       hasComp,
       hasEta,
       isDispersion,
-      lorentzian,
+      modalEnvelope,
       modes,
       selectedMode,
       spectrumContext.fourierAxisLabel,
@@ -845,12 +775,12 @@ export function EigenmodeSpectrumCard({
         selectMode(fourierOrderedModes[params.dataIndex]);
         return;
       }
-      if (effectiveView === "spectrum" && lorentzian && params.seriesIndex === 0) {
+      if (effectiveView === "spectrum" && modalEnvelope && params.seriesIndex === 0) {
         return;
       }
       selectMode(freqOrderedModes[params.dataIndex]);
     },
-    [dispersionIndexMap, effectiveView, fourierOrderedModes, freqOrderedModes, lorentzian, selectMode],
+    [dispersionIndexMap, effectiveView, fourierOrderedModes, freqOrderedModes, modalEnvelope, selectMode],
   );
 
   return (
@@ -875,17 +805,6 @@ export function EigenmodeSpectrumCard({
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", flexWrap: "wrap" }}>
-          {!isDispersion && !hasEta && hasSpatialVectors ? (
-            progress?.running ? (
-              <Button size="sm" variant="danger" onClick={handleCancelLoad}>
-                Cancel ({progress.loaded}/{progress.requestedWithinCap})
-              </Button>
-            ) : (
-              <Button size="sm" variant="secondary" onClick={handleComputeFmrWeights}>
-                Compute FMR η
-              </Button>
-            )
-          ) : null}
           <SegmentedControl<SpectrumChartView>
             aria-label="Eigenmode spectrum chart view"
             options={viewOptions}
@@ -907,6 +826,24 @@ export function EigenmodeSpectrumCard({
           onPointSelect={handlePointSelect}
           optionBuilder={optionBuilder}
         />
+
+        {isFmrSpectrum ? (
+          <div
+            role="note"
+            style={{
+              marginTop: "var(--fm-space-2)",
+              fontSize: "var(--fm-font-size-xs)",
+              color: "var(--fm-text-muted)",
+            }}
+          >
+            {hasEta
+              ? `Source-reported η coverage: ${etaCoverage.reported}/${etaCoverage.total} modes. Missing values are omitted, not treated as zero. A reported η alone does not establish an RF drive or detection normalization, so the curve is illustrative and is not χ″ or absorbed power.`
+              : "No source-reported η is available. The UI does not infer it from eigenvectors because RF polarization, magnetic-domain mask, and detection normalization are not represented here."}
+            {hasEta && !modalEnvelope
+              ? " The illustrative envelope is unavailable until every mode has a reported η and each contributing mode has a positive linewidth with provenance."
+              : ""}
+          </div>
+        ) : null}
 
         {selectedMode ? (() => {
           const selectedKText = formatModeWavevectorBadge({
@@ -951,15 +888,9 @@ export function EigenmodeSpectrumCard({
                   ? ` · res ${formatSci(selectedMode.residualRelativeL2)}`
                   : ""}
               </span>
-              {!hasEta && !isDispersion && hasSpatialVectors ? (
-                <span style={{ color: "var(--fm-text-muted)" }}>
-                  Click any mode to inspect 3D/2D field · Compute FMR η for uniform-RF absorption envelope
-                </span>
-              ) : (
-                <span style={{ color: "var(--fm-text-muted)" }}>
-                  Click any spectral line to inspect its 3D/2D eigenmode
-                </span>
-              )}
+              <span style={{ color: "var(--fm-text-muted)" }}>
+                Click any spectral line to inspect its 3D/2D eigenmode
+              </span>
             </div>
           );
         })() : null}
