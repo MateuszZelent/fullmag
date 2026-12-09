@@ -7876,25 +7876,43 @@ def validate_finite_layer_p2_and_fourier_v2(
         fail("eigen/fourier_spectrum.v1.json must have schema_version == 'eigen_fourier_spectrum.v1'")
     if not isinstance(v2, dict) or v2.get("schema_version") != "eigen_fourier_spectrum.v2":
         fail("eigen/fourier_spectrum.v2.json must have schema_version == 'eigen_fourier_spectrum.v2'")
-    if v2.get("normalization") != "v2_volume_weighted_mean":
-        fail(f"fourier_spectrum.v2.json unexpected normalization: {v2.get('normalization')!r}")
-    if v2.get("phase_convention") != "exp_minus_i_k_dot_r_minus_r0":
-        fail(f"fourier_spectrum.v2.json unexpected phase_convention: {v2.get('phase_convention')!r}")
-    total_w = v2.get("total_weight_m3")
-    if isinstance(total_w, bool) or not isinstance(total_w, (int, float)) or not math.isfinite(float(total_w)) or float(total_w) <= 0.0:
-        fail(f"fourier_spectrum.v2.json requires positive finite total_weight_m3, got {total_w!r}")
-    k_vecs = v2.get("k_vectors_rad_per_m")
-    modes_v2 = v2.get("modes")
-    if not isinstance(k_vecs, list) or len(k_vecs) < 1:
-        fail("fourier_spectrum.v2.json requires non-empty k_vectors_rad_per_m")
-    if not isinstance(modes_v2, list) or len(modes_v2) < 1:
+    components, _window = _fourier_metadata(v1, v2)
+    k_vecs = _fourier_k_vectors(v2.get("k_vectors_rad_per_m"), "fourier_spectrum.v2.json.k_vectors_rad_per_m")
+    k_v1 = _fourier_k_vectors(v1.get("k_vectors_rad_per_m"), "fourier_spectrum.v1.json.k_vectors_rad_per_m")
+    if len(k_vecs) != len(k_v1):
+        fail("fourier_spectrum.v1/v2 k_vectors_rad_per_m length mismatch")
+    _fourier_compare_k_vectors(k_v1, k_vecs, "fourier_spectrum.v1/v2 k_vectors_rad_per_m")
+    resolved_k = _fourier_resolve_k_grid(v2.get("k_grid"), len(k_vecs))
+    _fourier_compare_k_vectors(
+        resolved_k,
+        k_vecs,
+        "fourier_spectrum.v2.json k_grid vs k_vectors_rad_per_m",
+    )
+
+    modes_v1 = _fourier_mode_list(v1.get("modes"), "fourier_spectrum.v1.json.modes")
+    modes_v2 = _fourier_mode_list(v2.get("modes"), "fourier_spectrum.v2.json.modes")
+    if not modes_v2:
         fail("fourier_spectrum.v2.json requires non-empty modes array")
-    for idx, mode in enumerate(modes_v2):
-        if not isinstance(mode, dict) or not isinstance(mode.get("mode_id"), str) or not mode["mode_id"]:
-            fail(f"fourier_spectrum.v2.json modes[{idx}] missing stable mode_id")
-        intens = mode.get("intensity_total")
-        if not isinstance(intens, list) or len(intens) != len(k_vecs):
-            fail(f"fourier_spectrum.v2.json modes[{idx}].intensity_total length mismatch")
+    if len(modes_v1) != len(modes_v2):
+        fail("fourier_spectrum.v1/v2 mode count mismatch")
+    seen_mode_indices: set[int] = set()
+    for idx, (mode_v1, mode_v2) in enumerate(zip(modes_v1, modes_v2)):
+        prefix_v1 = f"fourier_spectrum.v1.json.modes[{idx}]"
+        prefix_v2 = f"fourier_spectrum.v2.json.modes[{idx}]"
+        mode_index_v1 = require_non_negative_int(mode_v1.get("mode_index"), f"{prefix_v1}.mode_index")
+        mode_index_v2 = require_non_negative_int(mode_v2.get("mode_index"), f"{prefix_v2}.mode_index")
+        require_equal(mode_index_v2, mode_index_v1, f"{prefix_v2}.mode_index")
+        if mode_index_v2 in seen_mode_indices:
+            fail(f"{prefix_v2}.mode_index duplicates a prior Fourier mode")
+        seen_mode_indices.add(mode_index_v2)
+        require_equal(mode_v2.get("mode_id"), f"mode-{mode_index_v2:04d}", f"{prefix_v2}.mode_id")
+        for field in ("frequency_hz", "frequency_imag_hz"):
+            f1 = require_finite_number(mode_v1.get(field), f"{prefix_v1}.{field}")
+            f2 = require_finite_number(mode_v2.get(field), f"{prefix_v2}.{field}")
+            _fourier_close(f2, f1, f"{prefix_v2}.{field}")
+
+        _fourier_validate_mode(mode_v2, components, len(k_vecs), prefix_v2, v2=True)
+        _fourier_validate_mode(mode_v1, components, len(k_vecs), prefix_v1, v2=False)
     return {
         "magnetization_order": mag_order,
         "potential_order": pot_order,
@@ -7905,5 +7923,144 @@ def validate_finite_layer_p2_and_fourier_v2(
     }
 
 
+def _fourier_vector3(value: object, name: str) -> list[float]:
+    if not isinstance(value, list) or len(value) != 3:
+        fail(f"{name} must be a three-element array")
+    return [require_finite_number(item, f"{name}[{axis}]") for axis, item in enumerate(value)]
+
+
+def _fourier_k_vectors(value: object, name: str) -> list[list[float]]:
+    if not isinstance(value, list) or not value:
+        fail(f"{name} must be a non-empty array")
+    return [_fourier_vector3(item, f"{name}[{index}]") for index, item in enumerate(value)]
+
+
+def _fourier_mode_list(value: object, name: str) -> list[dict]:
+    if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+        fail(f"{name} must be an object array")
+    return value
+
+
+def _fourier_resolve_k_grid(grid: object, count: int) -> list[list[float]]:
+    name = "fourier_spectrum.v2.json.k_grid"
+    if not isinstance(grid, dict):
+        fail(f"{name} must be an object")
+    kind = grid.get("kind")
+    if kind == "explicit":
+        vectors = _fourier_k_vectors(grid.get("k_vectors_rad_per_m"), f"{name}.k_vectors_rad_per_m")
+        if len(vectors) != count:
+            fail(f"{name} vector count disagrees with emitted k vectors")
+        return vectors
+    if kind == "line":
+        direction = _fourier_vector3(grid.get("direction"), f"{name}.direction")
+        norm = math.hypot(*direction)
+        lo = require_finite_number(grid.get("k_min_rad_per_m"), f"{name}.k_min_rad_per_m")
+        hi = require_finite_number(grid.get("k_max_rad_per_m"), f"{name}.k_max_rad_per_m")
+        n = require_non_negative_int(grid.get("count"), f"{name}.count")
+        if norm <= 1.0e-15 or lo > hi or n != count or n < 1:
+            fail(f"{name} has invalid direction, bounds, or count")
+        unit = [x / norm for x in direction]
+        scalars = [0.5 * (lo + hi)] if n == 1 else [lo + i * (hi - lo) / (n - 1) for i in range(n)]
+        return [[x * k for x in unit] for k in scalars]
+    if kind == "plane":
+        origin = _fourier_vector3(grid.get("origin_rad_per_m"), f"{name}.origin_rad_per_m")
+        e1, e2 = _fourier_vector3(grid.get("e1"), f"{name}.e1"), _fourier_vector3(grid.get("e2"), f"{name}.e2")
+        n1, n2 = (require_non_negative_int(grid.get(key), f"{name}.{key}") for key in ("n1", "n2"))
+        bounds = [require_finite_number(grid.get(key), f"{name}.{key}") for key in (
+            "k1_min_rad_per_m", "k1_max_rad_per_m", "k2_min_rad_per_m", "k2_max_rad_per_m"
+        )]
+        norm1, norm2 = math.hypot(*e1), math.hypot(*e2)
+        cross = [e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0]]
+        if (n1 < 1 or n2 < 1 or n1*n2 != count or n1*n2 > 1_000_000
+                or norm1 <= 1.0e-15 or norm2 <= 1.0e-15
+                or math.hypot(*cross) <= 1.0e-9*norm1*norm2
+                or bounds[0] > bounds[1] or bounds[2] > bounds[3]):
+            fail(f"{name} has invalid axes, bounds, or sample counts")
+        u1, u2 = ([x/norm1 for x in e1], [x/norm2 for x in e2])
+        at = lambda i, n, lo, hi: 0.5*(lo+hi) if n == 1 else lo+i*(hi-lo)/(n-1)
+        return [[origin[a] + at(i,n1,bounds[0],bounds[1])*u1[a] + at(j,n2,bounds[2],bounds[3])*u2[a]
+                 for a in range(3)] for j in range(n2) for i in range(n1)]
+    fail(f"{name}.kind must be line, explicit, or plane")
+
+
+def _fourier_compare_k_vectors(actual: list[list[float]], expected: list[list[float]], name: str) -> None:
+    if len(actual) != len(expected):
+        fail(f"{name} length mismatch")
+    for i, (left, right) in enumerate(zip(actual, expected)):
+        for axis, (a, b) in enumerate(zip(left, right)):
+            if not math.isclose(a, b, rel_tol=1.0e-12, abs_tol=1.0e-12):
+                fail(f"{name}[{i}][{axis}] disagrees: {a!r} vs {b!r}")
+
+
+def _fourier_metadata(v1: dict, v2: dict) -> tuple[list[str], str]:
+    prefix = "fourier_spectrum.v2.json"
+    require_equal(v1.get("weighting"), "fem_volume", "fourier_spectrum.v1.json.weighting")
+    require_equal(v2.get("weighting"), "fem_volume", f"{prefix}.weighting")
+    require_equal(v2.get("normalization"), "v2_volume_weighted_mean", f"{prefix}.normalization")
+    require_equal(v2.get("phase_convention"), "exp_minus_i_k_dot_r_minus_r0", f"{prefix}.phase_convention")
+    observable = require_non_empty_string(v2.get("observable"), f"{prefix}.observable")
+    unit = {"delta_m": "1", "delta_M": "A/m"}.get(observable)
+    if unit is None:
+        fail(f"{prefix}.observable must be delta_m or delta_M")
+    require_equal(v2.get("observable_unit"), unit, f"{prefix}.observable_unit")
+    window = require_non_empty_string(v2.get("window"), f"{prefix}.window")
+    if window not in {"uniform", "hann", "tukey"}:
+        fail(f"{prefix}.window is unsupported")
+    region = v2.get("region_id")
+    if region is not None and (not isinstance(region, str) or not region.strip()):
+        fail(f"{prefix}.region_id must be null or a non-empty string")
+    _fourier_vector3(v2.get("phase_origin_m"), f"{prefix}.phase_origin_m")
+    if require_finite_number(v2.get("total_weight_m3"), f"{prefix}.total_weight_m3") <= 0.0:
+        fail(f"{prefix}.total_weight_m3 must be positive")
+    components = v2.get("components")
+    if (not isinstance(components, list) or not components
+            or any(not isinstance(c, str) or c not in {"x", "y", "z"} for c in components)
+            or len(set(components)) != len(components)):
+        fail(f"{prefix}.components must be a unique non-empty subset of x, y, z")
+    require_equal(v1.get("components"), components, f"{prefix}.components")
+    return components, window
+
+
+def _fourier_arrays(mode: dict, field: str, components: list[str], nk: int, name: str) -> dict[str, list[float]]:
+    payload = mode.get(field)
+    if not isinstance(payload, dict) or set(payload) != set(components):
+        fail(f"{name}.{field} keys must exactly match components")
+    result = {}
+    for component in components:
+        values = payload[component]
+        if not isinstance(values, list) or len(values) != nk:
+            fail(f"{name}.{field}.{component} length mismatch")
+        result[component] = [require_finite_number(v, f"{name}.{field}.{component}[{i}]") for i, v in enumerate(values)]
+    return result
+
+
+def _fourier_close(actual: float, expected: float, name: str) -> None:
+    if not math.isclose(actual, expected, rel_tol=1.0e-9, abs_tol=1.0e-300):
+        fail(f"{name}: got {actual!r}, expected {expected!r}")
+
+
+def _fourier_validate_mode(mode: dict, components: list[str], nk: int, name: str, *, v2: bool) -> None:
+    total = mode.get("intensity_total")
+    if not isinstance(total, list) or len(total) != nk:
+        fail(f"{name}.intensity_total length mismatch")
+    total = [require_finite_number(v, f"{name}.intensity_total[{i}]") for i, v in enumerate(total)]
+    by_component = _fourier_arrays(mode, "intensity_by_component", components, nk, name)
+    for i, value in enumerate(total):
+        powers = [by_component[c][i] for c in components]
+        if value < 0.0 or any(power < 0.0 for power in powers):
+            fail(f"{name}.intensity_total and component intensities must be non-negative")
+        _fourier_close(value, sum(powers), f"{name}.intensity_total[{i}]")
+    real, imag = mode.get("amplitudes_real_by_component"), mode.get("amplitudes_imag_by_component")
+    if (real is None) != (imag is None):
+        fail(f"{name} must publish both real and imaginary component amplitudes")
+    if real is None:
+        if v2:
+            fail(f"{name} requires complex component amplitudes")
+        return
+    real = _fourier_arrays(mode, "amplitudes_real_by_component", components, nk, name)
+    imag = _fourier_arrays(mode, "amplitudes_imag_by_component", components, nk, name)
+    for c in components:
+        for i, (re, im) in enumerate(zip(real[c], imag[c])):
+            _fourier_close(by_component[c][i], re*re + im*im, f"{name}.intensity_by_component.{c}[{i}]")
 if __name__ == "__main__":
     raise SystemExit(main())

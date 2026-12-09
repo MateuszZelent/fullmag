@@ -7271,3 +7271,115 @@ def test_field_sweep_envelope_rejects_complete_downgrade_of_visualizable_mode(tm
     mode["field_status"] = "spectrum-only"
     with unittest.TestCase().assertRaisesRegex(SystemExit, "every visualizable spectrum mode"):
         validate_field_sweep_envelope_fixture(tmp_path, artifact)
+
+
+def write_fourier_v2_semantic_fixture(root: Path, *, observable: str = "delta_m", window: str = "uniform", region_id=None) -> None:
+    total_weight = 2.0
+    k_vectors = [[-1.0e7, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0e7, 0.0, 0.0]]
+    real = [1.0, 2.0, -3.0]
+    imag = [2.0, -1.0, 0.5]
+    power = [re * re + im * im for re, im in zip(real, imag)]
+    # V1 has no observable/window/region metadata, so its values are kept self-consistent
+    # but are not used as a physical oracle for the v2 projection.
+    v1_power = [value * total_weight * total_weight for value in power]
+    common = {"mode_index": 3, "frequency_hz": 2.4e9, "frequency_imag_hz": 1.0e5}
+    v1 = {
+        "schema_version": "eigen_fourier_spectrum.v1",
+        "weighting": "fem_volume",
+        "components": ["x"],
+        "k_vectors_rad_per_m": k_vectors,
+        "modes": [{
+            **common,
+            "intensity_total": v1_power,
+            "intensity_by_component": {"x": v1_power},
+        }],
+    }
+    v2 = {
+        "schema_version": "eigen_fourier_spectrum.v2",
+        "phase_convention": "exp_minus_i_k_dot_r_minus_r0",
+        "observable": observable,
+        "observable_unit": "A/m" if observable == "delta_M" else "1",
+        "normalization": "v2_volume_weighted_mean",
+        "weighting": "fem_volume",
+        "window": window,
+        "region_id": region_id,
+        "phase_origin_m": [1.0e-8, -2.0e-9, 0.0],
+        "total_weight_m3": total_weight,
+        "k_grid": {
+            "kind": "line",
+            "direction": [2.0, 0.0, 0.0],
+            "k_min_rad_per_m": -1.0e7,
+            "k_max_rad_per_m": 1.0e7,
+            "count": 3,
+        },
+        "components": ["x"],
+        "k_vectors_rad_per_m": k_vectors,
+        "modes": [{
+            **common,
+            "mode_id": "mode-0003",
+            "intensity_total": power,
+            "intensity_by_component": {"x": power},
+            "amplitudes_real_by_component": {"x": real},
+            "amplitudes_imag_by_component": {"x": imag},
+        }],
+    }
+    (root / "eigen" / "fourier_spectrum.v1.json").write_text(json.dumps(v1))
+    (root / "eigen" / "fourier_spectrum.v2.json").write_text(json.dumps(v2))
+
+
+class FourierV2SemanticValidationTests(unittest.TestCase):
+    def run_case(self, mutate=None, *, observable="delta_m", window="uniform", region_id=None):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_eigen_fixture(root, solver_diagnostics_override={
+                "magnetization_order": 1, "potential_order": 2, "q_dof_count": 2,
+                "phi_dof_count": 2, "static_demag_p1_max_transverse_torque_a_per_m": 0.0,
+            })
+            write_fourier_v2_semantic_fixture(
+                root, observable=observable, window=window, region_id=region_id
+            )
+            if mutate is not None:
+                mutate(root)
+            return run_validator(root, "--require-finite-layer-p2-fourier-v2")
+
+    def test_accepts_coherent_v2_and_v1_without_optional_complex_amplitudes(self) -> None:
+        result = self.run_case()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+    def test_accepts_windowed_region_delta_m_observable_without_v1_cross_comparison(self) -> None:
+        result = self.run_case(observable="delta_M", window="hann", region_id="cofeb-film")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+    def test_rejects_k_grid_that_disagrees_with_emitted_vectors(self) -> None:
+        def mutate(root: Path) -> None:
+            path = root / "eigen" / "fourier_spectrum.v2.json"
+            artifact = json.loads(path.read_text())
+            artifact["k_grid"]["k_max_rad_per_m"] = 2.0e7
+            path.write_text(json.dumps(artifact))
+
+        result = self.run_case(mutate)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("k_grid", result.stderr + result.stdout)
+
+    def test_rejects_component_intensity_that_disagrees_with_amplitudes(self) -> None:
+        def mutate(root: Path) -> None:
+            path = root / "eigen" / "fourier_spectrum.v2.json"
+            artifact = json.loads(path.read_text())
+            artifact["modes"][0]["intensity_total"][0] *= 2.0
+            path.write_text(json.dumps(artifact))
+
+        result = self.run_case(mutate)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("intensity_total", result.stderr + result.stdout)
+
+    def test_rejects_unhashable_component_with_validator_error(self) -> None:
+        def mutate(root: Path) -> None:
+            path = root / "eigen" / "fourier_spectrum.v2.json"
+            artifact = json.loads(path.read_text())
+            artifact["components"] = [["x"]]
+            path.write_text(json.dumps(artifact))
+
+        result = self.run_case(mutate)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("components", result.stderr + result.stdout)
+        self.assertNotIn("TypeError", result.stderr + result.stdout)

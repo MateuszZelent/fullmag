@@ -810,7 +810,13 @@ def test_stage6_convergence_and_p2_fourier_v2_verifiers(tmp_path) -> None:
                 "weighting": "fem_volume",
                 "components": ["z"],
                 "k_vectors_rad_per_m": [[0.0, 0.0, 0.0]],
-                "modes": [{"mode_index": 0, "frequency_hz": 0.96e9, "intensity_total": [1.0]}],
+                "modes": [{
+                    "mode_index": 0,
+                    "frequency_hz": 0.96e9,
+                    "frequency_imag_hz": 0.0,
+                    "intensity_total": [1.0],
+                    "intensity_by_component": {"z": [1.0]},
+                }],
             }
         ),
         encoding="utf-8",
@@ -820,8 +826,18 @@ def test_stage6_convergence_and_p2_fourier_v2_verifiers(tmp_path) -> None:
             {
                 "schema_version": "eigen_fourier_spectrum.v2",
                 "phase_convention": "exp_minus_i_k_dot_r_minus_r0",
+                "observable": "delta_m",
+                "observable_unit": "1",
                 "normalization": "v2_volume_weighted_mean",
+                "weighting": "fem_volume",
+                "window": "uniform",
+                "region_id": None,
+                "phase_origin_m": [0.0, 0.0, 0.0],
                 "total_weight_m3": 2.737e-21,
+                "k_grid": {
+                    "kind": "explicit",
+                    "k_vectors_rad_per_m": [[0.0, 0.0, 0.0]],
+                },
                 "components": ["z"],
                 "k_vectors_rad_per_m": [[0.0, 0.0, 0.0]],
                 "modes": [
@@ -829,7 +845,11 @@ def test_stage6_convergence_and_p2_fourier_v2_verifiers(tmp_path) -> None:
                         "mode_index": 0,
                         "mode_id": "mode-0000",
                         "frequency_hz": 0.96e9,
+                        "frequency_imag_hz": 0.0,
                         "intensity_total": [1.0],
+                        "intensity_by_component": {"z": [1.0]},
+                        "amplitudes_real_by_component": {"z": [1.0]},
+                        "amplitudes_imag_by_component": {"z": [0.0]},
                     }
                 ],
             }
