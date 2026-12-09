@@ -13153,6 +13153,94 @@
           "unit": "m"
         },
         {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Origin rad per m parameter for FourierProjection (m).",
+          "name": "origin_rad_per_m",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "E1 parameter for FourierProjection (tuple[float, float, float] | None).",
+          "name": "e1",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "E2 parameter for FourierProjection (tuple[float, float, float] | None).",
+          "name": "e2",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "K1 min rad per m parameter for FourierProjection (m).",
+          "name": "k1_min_rad_per_m",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "K1 max rad per m parameter for FourierProjection (m).",
+          "name": "k1_max_rad_per_m",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "N1 parameter for FourierProjection (int | None).",
+          "name": "n1",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "K2 min rad per m parameter for FourierProjection (m).",
+          "name": "k2_min_rad_per_m",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "K2 max rad per m parameter for FourierProjection (m).",
+          "name": "k2_max_rad_per_m",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "N2 parameter for FourierProjection (int | None).",
+          "name": "n2",
+          "required": false
+        },
+        {
           "annotation": "tuple[str, ...]",
           "control": "string_list",
           "default": [
@@ -13185,6 +13273,52 @@
           "meaning": "Include complex amplitudes parameter for FourierProjection (bool).",
           "name": "include_complex_amplitudes",
           "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Observable parameter for FourierProjection (str | None).",
+          "name": "observable",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Mode or drive normalization convention.",
+          "name": "normalization",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Window parameter for FourierProjection (str | None).",
+          "name": "window",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Region id parameter for FourierProjection (str | None).",
+          "name": "region_id",
+          "required": false
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Phase origin m parameter for FourierProjection (m).",
+          "name": "phase_origin_m",
+          "required": false,
+          "unit": "m"
         }
       ],
       "summary": "FEM-volume-weighted Fourier dispersion projection I(k, f_n).",
@@ -13254,6 +13388,24 @@
           "required": false,
           "unit": "rad",
           "validation": "Finite"
+        },
+        {
+          "annotation": "SpatialRfProfile | Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Excitation spatial profile parameter for FrequencyResponse (SpatialRfProfile | Mapping[str, object] | None).",
+          "name": "excitation_spatial_profile",
+          "required": false
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Excitation field t parameter for FrequencyResponse (tuple[float, float, float] | None).",
+          "name": "excitation_field_t",
+          "required": false
         },
         {
           "annotation": "str",
@@ -26352,6 +26504,77 @@
         "build_fn"
       ]
     },
+    "fm.SpatialRfProfile": {
+      "aliases": [
+        "SpatialRfProfile"
+      ],
+      "domain": "stages",
+      "id": "fm.SpatialRfProfile",
+      "name": "SpatialRfProfile",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "uniform",
+          "default_repr": "'uniform'",
+          "kind": "positional_or_keyword",
+          "meaning": "Kind parameter for SpatialRfProfile (str).",
+          "name": "kind",
+          "required": false
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Center m parameter for SpatialRfProfile (m).",
+          "name": "center_m",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Sigma m parameter for SpatialRfProfile (m).",
+          "name": "sigma_m",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "tuple[float, float, float]",
+          "control": "vec3",
+          "default": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "default_repr": "(0.0, 0.0, 0.0)",
+          "kind": "positional_or_keyword",
+          "meaning": "K src rad per m parameter for SpatialRfProfile (m).",
+          "name": "k_src_rad_per_m",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Region id parameter for SpatialRfProfile (str | None).",
+          "name": "region_id",
+          "required": false
+        }
+      ],
+      "summary": "Typed spatial profile for localized RF excitation in FrequencyResponse studies.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.SpecifiedSpinFlux": {
       "aliases": [
         "SpecifiedSpinFlux"
@@ -32998,6 +33221,24 @@
           "unit": "rad"
         },
         {
+          "annotation": "SpatialRfProfile | Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Excitation spatial profile parameter for fm.frequency_response (SpatialRfProfile | Mapping[str, object] | None).",
+          "name": "excitation_spatial_profile",
+          "required": false
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Excitation field t parameter for fm.frequency_response (tuple[float, float, float] | None).",
+          "name": "excitation_field_t",
+          "required": false
+        },
+        {
           "annotation": "str | None",
           "control": "text",
           "default_repr": "None",
@@ -33236,6 +33477,24 @@
           "name": "excitation_phase_rad",
           "required": false,
           "unit": "rad"
+        },
+        {
+          "annotation": "SpatialRfProfile | Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Excitation spatial profile parameter for fm.frequency_response_stage (SpatialRfProfile | Mapping[str, object] | None).",
+          "name": "excitation_spatial_profile",
+          "required": false
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Excitation field t parameter for fm.frequency_response_stage (tuple[float, float, float] | None).",
+          "name": "excitation_field_t",
+          "required": false
         },
         {
           "annotation": "str | None",
@@ -47614,6 +47873,24 @@
           "unit": "rad"
         },
         {
+          "annotation": "SpatialRfProfile | Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Excitation spatial profile parameter for study.stages.add_frequency_response (SpatialRfProfile | Mapping[str, object] | None).",
+          "name": "excitation_spatial_profile",
+          "required": false
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Excitation field t parameter for study.stages.add_frequency_response (tuple[float, float, float] | None).",
+          "name": "excitation_field_t",
+          "required": false
+        },
+        {
           "annotation": "str | None",
           "control": "text",
           "default_repr": "None",
@@ -50269,7 +50546,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:1897",
+      "description": "Enum choices from fullmag/model/problem.py:1898",
       "id": "BackendTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -50325,7 +50602,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2091",
+      "description": "Enum choices from fullmag/model/problem.py:2092",
       "id": "DeviceTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -50355,7 +50632,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:1891",
+      "description": "Enum choices from fullmag/model/problem.py:1892",
       "id": "ExecutionMode",
       "labels": {
         "extended": "Extended",
@@ -50369,7 +50646,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:1904",
+      "description": "Enum choices from fullmag/model/problem.py:1905",
       "id": "ExecutionPrecision",
       "labels": {
         "double": "Double (FP64)",
@@ -50381,7 +50658,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:255",
+      "description": "Promoted choices from fullmag/world.py:256",
       "id": "FIELD_COMPONENT",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -50397,7 +50674,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:1909",
+      "description": "Enum choices from fullmag/model/problem.py:1910",
       "id": "FdmPrecisionPolicy",
       "labels": {
         "full_double": "Full Double (FP64)",
@@ -50425,7 +50702,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:252",
+      "description": "Promoted choices from fullmag/world.py:253",
       "id": "GEOMETRY_SCOPE",
       "labels": {
         "full": "Full boundary correction",
@@ -50935,7 +51212,7 @@
       ]
     },
     "SUPPORTED_MODAL_STORAGE_PROFILES": {
-      "description": "Promoted choices from fullmag/model/outputs.py:521",
+      "description": "Promoted choices from fullmag/model/outputs.py:738",
       "id": "SUPPORTED_MODAL_STORAGE_PROFILES",
       "labels": {
         "qualification": "Qualification",
@@ -51233,7 +51510,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:243",
+      "description": "Promoted choices from fullmag/world.py:244",
       "id": "SURFACE_COLOR_SOURCE",
       "labels": {
         "colormap": "Colormap",
@@ -51255,7 +51532,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:254",
+      "description": "Promoted choices from fullmag/world.py:255",
       "id": "VECTOR_COLOR_MODE",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -51275,7 +51552,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:253",
+      "description": "Promoted choices from fullmag/world.py:254",
       "id": "VECTOR_DOMAIN",
       "labels": {
         "airbox_only": "Airbox Only",
@@ -51291,7 +51568,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:242",
+      "description": "Promoted choices from fullmag/world.py:243",
       "id": "VISUALIZATION_MODE",
       "labels": {
         "points": "Point Cloud",
@@ -51596,6 +51873,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "af838439198db81994bd84ae24c8390532cbf72c23f637173d782c323bfce2e3",
+  "schema_sha256": "ae211f211ac6f36855104fe39827f08de7143c975f14dccff80607119744d2d8",
   "schema_version": "dsl_schema.v1"
 }
