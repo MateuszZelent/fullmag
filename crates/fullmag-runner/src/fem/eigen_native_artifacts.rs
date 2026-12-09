@@ -887,6 +887,7 @@ pub(super) fn native_modal_artifacts_with_selection_binding(
             Some(&plan.material),
             &plan.object_segments,
             &plan.mesh_parts,
+            sample_index,
         )?
     } else {
         None
@@ -959,6 +960,9 @@ pub(super) fn native_modal_artifacts_with_selection_binding(
                 frequency_imag_hz,
                 &real,
                 &imag,
+                u32::try_from(mode_index)
+                    .ok()
+                    .is_some_and(|index| requested_modes.contains(&index)),
             );
         }
         let has_native_q_phi_payload = !mode.q_vector.is_empty() || !mode.phi_vector.is_empty();

@@ -2599,6 +2599,7 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
         Some(&plan.material),
         &plan.object_segments,
         &plan.mesh_parts,
+        artifact_sample_index,
     )?;
 
     for mode_index in 0..total_modes {
@@ -2721,7 +2722,16 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
         let frequency_hz = angular_frequency_real / (2.0 * std::f64::consts::PI);
         let frequency_imag_hz = angular_frequency_imag / (2.0 * std::f64::consts::PI);
         if let Some(projector) = fourier_projector.as_mut() {
-            projector.project_mode(mode_index, frequency_hz, frequency_imag_hz, &real, &imag);
+            projector.project_mode(
+                mode_index,
+                frequency_hz,
+                frequency_imag_hz,
+                &real,
+                &imag,
+                u32::try_from(mode_index)
+                    .ok()
+                    .is_some_and(|index| requested_modes.contains(&index)),
+            );
         }
         let damping_included = matches!(plan.damping_policy, EigenDampingPolicyIR::Include);
         let phasor_convention = if damping_included {

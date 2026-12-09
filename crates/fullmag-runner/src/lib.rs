@@ -178,8 +178,11 @@ pub fn validate_accepted_fdm_multilayer_execution_lane(
 #[allow(dead_code)]
 pub(crate) mod fem;
 pub use fem::{
-    evaluate_exact_fourier_k_query, FourierKClusterSummary, FourierKQueryModeInput,
-    FourierKQueryResult, FourierKRankedCandidate,
+    evaluate_exact_fourier_k_query, evaluate_exact_fourier_k_query_with_projection,
+    fourier_projection_nodes_path, FourierKClusterSummary, FourierKQueryModeInput, FourierKQueryProjection,
+    FourierKQueryResult, FourierKRankedCandidate, FOURIER_PROJECTION_NODE_RECORD_BYTES,
+    FOURIER_PROJECTION_NODES_ENCODING, FOURIER_PROJECTION_NODES_PATH,
+    FOURIER_PROJECTION_NODES_SCHEMA,
 };
 #[path = "fem_reference.rs"]
 mod fem_baseline;
