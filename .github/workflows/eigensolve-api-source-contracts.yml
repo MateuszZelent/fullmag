@@ -33,6 +33,8 @@ jobs:
         run: |
           cargo test --locked -p fullmag-api --bin fullmag-api fourier_k_query_generation_tests
           cargo test --locked -p fullmag-api --bin fullmag-api run_scoped_fourier_k_query
+          cargo test --locked -p fullmag-api --bin fullmag-api live_accepted_projection::tests::failed_run_fails_only_its_bound_stop_command -- --exact | tee "$RUNNER_TEMP/failed-run-stop.log"
+          grep -F "failed_run_fails_only_its_bound_stop_command ... ok" "$RUNNER_TEMP/failed-run-stop.log"
       - name: Verify FEM startup uses enabled modal tasks in the canonical study plan
         run: cargo test --locked -p fullmag-api --bin fullmag-api fem_modal_startup_follows_enabled_tasks_in_the_canonical_plan
       - name: Verify finite Fourier projections on tetrahedra, prisms and hexahedra
