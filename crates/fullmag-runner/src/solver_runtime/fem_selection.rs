@@ -229,12 +229,13 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
         .iter()
         .any(|p| {
             p.fem_tier2_broken_h1.is_none()
-                && p.resolved_device != fullmag_ir::ExecutionDevice::Gpu
+                && (crate::solver_runtime::selection::all_in_gpu_fem_env_requested()
+                    || !crate::fem::engine::explicit_cpu_oersted_basis(p))
         })
     {
         let policy = std::env::var("FULLMAG_FEM_EXECUTION")
             .unwrap_or_else(|_| runtime_fem_policy(problem).to_string());
-        if fem_policy_requires_gpu(&policy) {
+        if fem_policy_requires_gpu(&policy) || fem_policy_requires_gpu(&requested_device) {
             return Err(RunError {
                 message: "FEM steady spin transport is qualified only for CPU-double; an explicit GPU execution request cannot fall back before provenance".to_string(),
             });

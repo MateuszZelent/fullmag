@@ -33,15 +33,12 @@ pub(crate) fn preflight_transport_plans(
             message: "FEM M1 steady transport supports exactly one module because v2 field resource identity is quantity-scoped; refusing artifact overwrite".into(),
         });
     }
-    let all_gpu_oersted_admitted = plan
-        .spin_transport_plans
-        .iter()
-        .all(|resolved| resolved.resolved_device == fullmag_ir::ExecutionDevice::Gpu);
     if plan
         .mfem_device_string
         .as_deref()
         .is_some_and(|device| device != "cpu")
-        && !all_gpu_oersted_admitted
+        && (crate::solver_runtime::selection::all_in_gpu_fem_env_requested()
+            || !plan.spin_transport_plans.iter().all(crate::fem::engine::explicit_cpu_oersted_basis))
     {
         return Err(RunError {
             message: "FEM M1 steady transport resolved CPU but the enclosing plan requests a non-CPU MFEM device; refusing hidden fallback before provenance".into(),
@@ -774,16 +771,6 @@ fn resolved_fem_descriptor_contradiction(
         .iter()
         .map(String::as_str)
         .collect::<BTreeSet<_>>();
-    let gpu_oersted_admitted = !reciprocal
-        && descriptor.oersted_source_bound
-        && descriptor.torque_target.is_none();
-    let requested_device_valid = matches!(
-        resolved.requested_execution.device,
-        fullmag_ir::ExecutionDevice::Cpu | fullmag_ir::ExecutionDevice::Auto
-    ) || (gpu_oersted_admitted
-        && resolved.requested_execution.device == fullmag_ir::ExecutionDevice::Gpu);
-    let resolved_device_valid = resolved.resolved_device == fullmag_ir::ExecutionDevice::Cpu
-        || (gpu_oersted_admitted && resolved.resolved_device == fullmag_ir::ExecutionDevice::Gpu);
     resolved.fdm_cpu_double.is_some()
         || resolved.fdm_cpu_double_reciprocal.is_some()
         || resolved.requested_execution.execution_mode != fullmag_ir::ExecutionMode::Strict
@@ -791,10 +778,13 @@ fn resolved_fem_descriptor_contradiction(
             resolved.requested_execution.discretization,
             fullmag_ir::BackendTarget::Fem | fullmag_ir::BackendTarget::Auto
         )
-        || !requested_device_valid
+        || !matches!(
+            resolved.requested_execution.device,
+            fullmag_ir::ExecutionDevice::Cpu | fullmag_ir::ExecutionDevice::Auto
+        )
         || resolved.requested_execution.precision != fullmag_ir::ExecutionPrecision::Double
         || resolved.resolved_discretization != fullmag_ir::BackendTarget::Fem
-        || !resolved_device_valid
+        || resolved.resolved_device != fullmag_ir::ExecutionDevice::Cpu
         || resolved.resolved_precision != fullmag_ir::ExecutionPrecision::Double
         || resolved.constitutive_version != expected_constitutive
         || resolved.operator_version != expected_operator

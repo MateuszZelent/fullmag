@@ -82,9 +82,35 @@ void require(bool condition, const std::string &message)
     }
 }
 
-int euler_characteristic(const mfem::Mesh &mesh)
+// Negative entries hold component sizes. Volume cells join across faces and
+// boundary faces join across edges, so a shared vertex cannot connect shells.
+int component_root(std::vector<int> &parents, int node)
 {
-    return mesh.GetNV() - mesh.GetNEdges() + mesh.GetNFaces() - mesh.GetNE();
+    int root = node;
+    while (parents[root] >= 0) {
+        root = parents[root];
+    }
+    while (node != root) {
+        const int next = parents[node];
+        parents[node] = root;
+        node = next;
+    }
+    return root;
+}
+
+bool join_components(std::vector<int> &parents, int left, int right)
+{
+    left = component_root(parents, left);
+    right = component_root(parents, right);
+    if (left == right) {
+        return false;
+    }
+    if (parents[left] > parents[right]) {
+        std::swap(left, right);
+    }
+    parents[left] += parents[right];
+    parents[right] = left;
+    return true;
 }
 
 void validate_options(
@@ -113,8 +139,6 @@ void validate_options(
         "OE-F2 source view and airbox must use the same mesh");
     require(mesh.Dimension() == 3,
         "OE-F2 exact-sequence baseline requires a three-dimensional mesh");
-    require(euler_characteristic(mesh) == 1,
-        "OE-F2 topology certificate rejected a nontrivial harmonic domain");
     require(source.field().FESpace() != nullptr &&
             source.field().FESpace()->FEColl() != nullptr &&
             source.field().FESpace()->FEColl()->Name() ==
@@ -1692,6 +1716,8 @@ std::shared_ptr<CachedVpEntry> build_cached_vp_entry(
     entry->owned_mesh = std::make_unique<mfem::Mesh>(input_mesh);
     entry->bounds = bounds;
     mfem::Mesh &mesh = *entry->owned_mesh;
+    require(has_trivial_vector_potential_topology(mesh),
+        "OE-F2 topology certificate requires one connected domain with a closed spherical boundary");
 
     entry->nd_fec = std::make_unique<mfem::ND_FECollection>(1, 3);
     entry->h1_fec = std::make_unique<mfem::H1_FECollection>(1, 3);
@@ -2061,6 +2087,67 @@ std::vector<double> project_compatible_h_to_nodes_cached(
 }
 
 } // namespace
+
+bool has_trivial_vector_potential_topology(const mfem::Mesh &mesh)
+{
+    if (mesh.Dimension() != 3 || mesh.SpaceDimension() != 3 || mesh.Nonconforming() ||
+        mesh.GetNE() == 0 || static_cast<int64_t>(mesh.GetNV()) - mesh.GetNEdges() +
+            mesh.GetNFaces() - mesh.GetNE() != 1) {
+        return false;
+    }
+
+    std::vector<int> cells(mesh.GetNE(), -1);
+    std::vector<int> surface(mesh.GetNFaces(), -1);
+    // Each boundary edge has exactly two incident boundary faces. Store the
+    // first face until paired (-2); -1 denotes an edge outside the boundary.
+    std::vector<int> edge_face(mesh.GetNEdges(), -1);
+    std::vector<bool> boundary_vertex(mesh.GetNV());
+    mfem::Array<int> edges, orientations, vertices;
+    int cell_components = mesh.GetNE();
+    int boundary_components = 0;
+    int64_t boundary_faces = 0, boundary_edges = 0, boundary_vertices = 0;
+    for (int face = 0; face < mesh.GetNFaces(); ++face) {
+        int first, second;
+        mesh.GetFaceElements(face, &first, &second);
+        if (second >= 0) {
+            if (join_components(cells, first, second)) {
+                --cell_components;
+            }
+            continue;
+        }
+        ++boundary_components;
+        ++boundary_faces;
+        mesh.GetFaceVertices(face, vertices);
+        for (int vertex : vertices) {
+            if (!boundary_vertex[vertex]) {
+                boundary_vertex[vertex] = true;
+                ++boundary_vertices;
+            }
+        }
+        mesh.GetFaceEdges(face, edges, orientations);
+        for (int edge : edges) {
+            int &incident = edge_face[edge];
+            if (incident == -2) {
+                return false;
+            }
+            if (incident == -1) {
+                incident = face;
+                ++boundary_edges;
+            } else {
+                if (join_components(surface, incident, face)) {
+                    --boundary_components;
+                }
+                incident = -2;
+            }
+        }
+    }
+
+    // A connected closed boundary of Euler characteristic two bounds a ball
+    // for the conforming polyhedral domains embedded in R^3 accepted here.
+    return cell_components == 1 && boundary_components == 1 &&
+        boundary_vertices - boundary_edges + boundary_faces == 2 &&
+        std::none_of(edge_face.begin(), edge_face.end(), [](int face) { return face >= 0; });
+}
 
 VectorPotentialResult VectorPotentialSolver::Evaluate(
     const fullmag::fem::transport::ConservativeCurrentView &source,

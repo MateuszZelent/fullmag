@@ -1942,7 +1942,8 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
         .iter()
         .any(|p| {
             p.fem_tier2_broken_h1.is_none()
-                && p.resolved_device != fullmag_ir::ExecutionDevice::Gpu
+                && (crate::solver_runtime::selection::all_in_gpu_fem_env_requested()
+                    || !crate::fem::engine::explicit_cpu_oersted_basis(p))
         })
     {
         if fem_gpu_execution_forced() || strict_fem_gpu_requested(problem) {
@@ -3045,19 +3046,14 @@ pub(crate) fn execute_fem_with_context_in_mode_and_vortex<'a>(
             }
         }
         if has_conforming_spin_transport || !normalized_plan.charge_transport_plans.is_empty() {
-            let gpu_oersted_transport_admitted = engine == FemEngine::NativeGpu
-                && normalized_plan
-                    .charge_transport_plans
-                    .iter()
-                    .all(|p| p.resolved_device == fullmag_ir::ExecutionDevice::Gpu)
-                && normalized_plan
-                    .spin_transport_plans
-                    .iter()
-                    .filter(|p| p.fem_tier2_broken_h1.is_none())
-                    .all(|p| p.resolved_device == fullmag_ir::ExecutionDevice::Gpu);
-            if engine != FemEngine::CpuNative && !gpu_oersted_transport_admitted {
+            let explicit_cpu_basis = normalized_plan.charge_transport_plans.is_empty()
+                && !all_in_gpu_fem_env_requested()
+                && normalized_plan.spin_transport_plans.iter()
+                    .filter(|plan| plan.fem_tier2_broken_h1.is_none())
+                    .all(crate::fem::engine::explicit_cpu_oersted_basis);
+            if engine != FemEngine::CpuNative && !explicit_cpu_basis {
                 return Err(RunError {
-                    message: "FEM charge/spin transport resolved CPU-double, but runtime selected GPU; refusing hidden fallback before provenance".to_string(),
+                    message: "FEM charge/spin transport requires CPU-double. GPU RK accepts only an explicitly requested CPU one-way Oersted basis.".into(),
                 });
             }
             let charge =
@@ -4227,7 +4223,6 @@ fn execute_native_fem(
     if engine == FemEngine::NativeGpu {
         backend.set_gpu_execution_request(execution_mode == ExecutionMode::Strict)?;
     }
-    let mut gpu_rk_plan_info = backend.gpu_rk_plan_info()?;
     if let Some(mut provider) =
         StageOerstedProvider::from_plan_with_coupled(plan, coupled_stage_provider.clone())?
     {
@@ -4241,7 +4236,6 @@ fn execute_native_fem(
                 });
             };
             backend.set_oersted_scaled_field(&unit_field, envelope.as_ref())?;
-            gpu_rk_plan_info = backend.gpu_rk_plan_info()?;
         } else {
             backend.install_stage_oersted_provider(Box::new(provider))?;
         }
@@ -4261,6 +4255,7 @@ fn execute_native_fem(
             message: "FEM stage transport callback was requested by the planner but no provider could be materialized".into(),
         });
     }
+    let gpu_rk_plan_info = backend.gpu_rk_plan_info()?;
     let strict_gpu_preflight = strict_native_fem_gpu_stage_preflight(
         engine,
         execution_mode,

@@ -13,7 +13,7 @@
       "solver": "FEM",
       "device": "GPU",
       "status": "semantic_only",
-      "reason": "No device-resident solved-current Oersted realization is qualified; FEM transport/Oersted requests fail closed instead of falling back."
+      "reason": "A mixed request can select CPU conforming charge/RT0/unit-field preparation and GPU RK stage scaling. The CUDA/cuDSS unit-field primitive accepts a separately prepared device RT0 vector. End-to-end GPU current production and scientific qualification remain open."
     },
     {
       "solver": "FDM",
@@ -1221,6 +1221,30 @@
       "path": "crates/fullmag-runner/src/native_fem/stage_oersted.rs",
       "symbol": "from_plan",
       "responsibility": "Bind the public one-way closed_geometry or complete external_lead RT0 descriptor to the native CPU callback, evaluate OE-F1/OE-F2 at exact RK stage time/identity, and fail closed for missing view or invalid fields."
+    },
+    {
+      "id": "fem-oersted-harmonic-topology",
+      "path": "backends/fem/cpu/mfem/interactions/oersted/vector_potential.cpp",
+      "symbol": "has_trivial_vector_potential_topology",
+      "responsibility": "Certify connected volume cells and a single closed spherical boundary before CPU or GPU OE-F2 setup."
+    },
+    {
+      "id": "fem-explicit-cpu-oersted-basis",
+      "path": "crates/fullmag-runner/src/fem/engine.rs",
+      "symbol": "explicit_cpu_oersted_basis",
+      "responsibility": "Admit only explicitly CPU, one-way RT0 sources for stage scaling on GPU RK."
+    },
+    {
+      "id": "fem-gpu-scaled-oersted",
+      "path": "backends/fem/gpu/cuda/integrators/rk/rk_oersted_field.cu",
+      "symbol": "gpu_rk_prepare_oersted_heff_term",
+      "responsibility": "Apply the dimensionless stage multiplier to the uploaded nodal unit-current field."
+    },
+    {
+      "id": "fem-gpu-rt0-vector-potential",
+      "path": "backends/fem/gpu/cuda/interactions/oersted/vector_potential_gpu.cu",
+      "symbol": "csr_spmv_3comp_kernel",
+      "responsibility": "Assemble the three device-side nodal projection right-hand sides from an already prepared RT0 current solve."
     },
     {
       "id": "fem-stage-oersted-external-lead-managed-test",

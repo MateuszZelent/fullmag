@@ -26,6 +26,7 @@
     defined(FULLMAG_HAS_MFEM_STACK) && FULLMAG_HAS_MFEM_STACK
 #define FULLMAG_GPU_OEF2_ENABLED 1
 #include "cpu/mfem/common/sparse_linear_solver.hpp"
+#include "cpu/mfem/interactions/oersted/vector_potential.hpp"
 #include <cuda_runtime.h>
 #include <cudss.h>
 #include <mfem.hpp>
@@ -494,6 +495,18 @@ struct CudssSystem {
             destroy();
             return false;
         }
+        int info = -1;
+        size_t written = 0;
+        if (!cudss_ok(cudssDataGet(handle, data, CUDSS_DATA_INFO, &info, sizeof(info), &written),
+                      "query factorization status", error)) {
+            destroy();
+            return false;
+        }
+        if (written != sizeof(info) || info != 0) {
+            error = "OE-F2 cuDSS factorization reported invalid status: " + std::to_string(info);
+            destroy();
+            return false;
+        }
         return true;
     }
 
@@ -518,6 +531,7 @@ struct CudssSystem {
 } // namespace
 
 struct GpuVectorPotentialSolver::Impl {
+    cudaStream_t stream = nullptr;
     GpuVectorPotentialDiagnostics diag{};
     bool trivial_zero = false;
     DeviceCsrMatrix l_j;
@@ -595,6 +609,11 @@ std::unique_ptr<GpuVectorPotentialSolver> GpuVectorPotentialSolver::create(
         return nullptr;
     }
 
+    if (!has_trivial_vector_potential_topology(mesh)) {
+        error = "OE-F2 topology certificate requires one connected domain with a closed spherical boundary";
+        return nullptr;
+    }
+
     mfem::Vector bb_min(3), bb_max(3);
     mesh.GetBoundingBox(bb_min, bb_max);
     const double dx = bb_max[0] - bb_min[0];
@@ -658,6 +677,7 @@ std::unique_ptr<GpuVectorPotentialSolver> GpuVectorPotentialSolver::create(
     auto solver = std::unique_ptr<GpuVectorPotentialSolver>(new GpuVectorPotentialSolver());
     solver->impl_ = std::make_unique<Impl>();
     auto &impl = *solver->impl_;
+    impl.stream = stream;
     impl.diag.nd_dofs = nd_dofs;
     impl.diag.h1_dofs = h1_dofs;
     impl.diag.rt_dofs = rt_dofs;
@@ -805,6 +825,10 @@ bool GpuVectorPotentialSolver::evaluate_device(
         return false;
     }
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream_ptr);
+    if (stream != impl.stream) {
+        error = "GpuVectorPotentialSolver must be evaluated on its setup stream";
+        return false;
+    }
     if (impl.trivial_zero) {
         const size_t bytes = static_cast<size_t>(n_nodes) * sizeof(double);
         if (!cuda_ok(cudaMemsetAsync(d_h_oe_x, 0, bytes, stream), "zero h_oe_x", error) ||
@@ -875,11 +899,13 @@ bool GpuVectorPotentialSolver::save_accepted_field_device(
     void *cuda_stream_ptr,
     std::string &error)
 {
-    if (!impl_ || n_nodes != impl_->diag.h1_dofs) {
-        error = "GpuVectorPotentialSolver::save_accepted_field_device invalid state or size";
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream_ptr);
+    if (!impl_ || n_nodes != impl_->diag.h1_dofs || stream != impl_->stream ||
+        d_h_oe_x == nullptr || d_h_oe_y == nullptr || d_h_oe_z == nullptr) {
+        error = "OE-F2 snapshot requires valid field buffers, size and setup stream";
         return false;
     }
-    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream_ptr);
+    impl_->has_saved_snapshot = false;
     const size_t bytes = static_cast<size_t>(n_nodes) * sizeof(double);
     if (!cuda_ok(cudaMemcpyAsync(impl_->d_saved_x, d_h_oe_x, bytes, cudaMemcpyDeviceToDevice, stream),
                  "save h_oe_x D2D", error) ||
@@ -901,11 +927,12 @@ bool GpuVectorPotentialSolver::restore_accepted_field_device(
     void *cuda_stream_ptr,
     std::string &error)
 {
-    if (!impl_ || !impl_->has_saved_snapshot || n_nodes != impl_->diag.h1_dofs) {
-        error = "GpuVectorPotentialSolver::restore_accepted_field_device has no accepted snapshot";
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream_ptr);
+    if (!impl_ || !impl_->has_saved_snapshot || n_nodes != impl_->diag.h1_dofs ||
+        stream != impl_->stream || d_h_oe_x == nullptr || d_h_oe_y == nullptr || d_h_oe_z == nullptr) {
+        error = "OE-F2 restore requires an accepted snapshot, valid field buffers, size and setup stream";
         return false;
     }
-    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream_ptr);
     const size_t bytes = static_cast<size_t>(n_nodes) * sizeof(double);
     if (!cuda_ok(cudaMemcpyAsync(d_h_oe_x, impl_->d_saved_x, bytes, cudaMemcpyDeviceToDevice, stream),
                  "restore h_oe_x D2D", error) ||

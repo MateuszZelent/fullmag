@@ -120,6 +120,16 @@ H_oe(x,t)=a(t)H_oe0(x),
 so the base maps may be cached. Magnetization-dependent conductivity, iSHE, or
 nonseparable electrodes require refresh under the selected coupling policy.
 
+W sprzężeniu jednokierunkowym autor może jawnie wybrać
+`TransportExecution(device="cpu")` oraz `study.device("gpu")`.
+Solver CPU wyznacza zachowawczy prąd RT0 i pole jednostkowe
+$\mathbf H_{\mathrm{oe},0}$ w A/m. Integrator GPU otrzymuje bazę raz
+i mnoży ją przez bezwymiarową amplitudę $a(t)$ w każdym stadium RK.
+Provenance modułu transportu zapisuje `fem_cpu_native`. Oddzielny operator
+`GpuVectorPotentialSolver` przyjmuje gotowe współczynniki RT0 w pamięci CUDA.
+Pełna ścieżka wytwarzania prądu RT0 na GPU pozostaje otwarta. Jawne żądanie
+transportu GPU dla tego modułu oraz tryb `all_in_gpu` kończą się błędem.
+
 The one-way steady FEM `closed_geometry` slice has an explicit, narrower cache
 policy, `steady_source_invariant.v1`. It may reuse an immutable RT0/OE-F1 view
 only when the complete source identity is unchanged: source and conductivity
@@ -1619,7 +1629,12 @@ Both variants require a topology certificate. The planner either supplies a
 versioned basis and constraints for the relevant harmonic fields or rejects a
 domain whose discrete de Rham cohomology is nontrivial. A scalar gauge alone
 does not remove harmonic null modes on a multiply connected airbox/conductor
-complex.
+complex. Dla zgodnej siatki objętościowej osadzonej w $\mathbb{R}^3$
+obie realizacje OE-F2 wymagają jednej składowej elementów połączonych ścianami
+i jednej zamkniętej składowej brzegu połączonej krawędziami. Każda krawędź
+brzegowa należy do dwóch ścian. Charakterystyki Eulera objętości i brzegu
+muszą wynosić odpowiednio 1 i 2. Test obejmuje również bryłę z tunelem i
+wewnętrzną wnęką, dla której charakterystyka objętości nadal wynosi 1.
 
 The baseline outer condition `n x A=0` is only a finite-airbox truncation, not
 an exact open boundary. Qualification requires at least three geometrically
@@ -1641,9 +1656,9 @@ weak Ampere/current residual and compatible RT0 divergence are measured before
 projection; differentiating the nodal display/LLG field is not a Maxwell or
 gauge residual.
 Matrix caching is allowed only for unchanged geometry and `mu0`. The CPU target
-uses MFEM plus block solver/AMS. A future device target would require
-device-owned hypre/libCEED operators and state, but this publication makes no
-GPU executable claim. Assembly, BC, solve, projection, and telemetry have
+uses MFEM plus block solver/AMS. A native CUDA/cuDSS operator consumes an
+already resident RT0 vector. Qualification of the complete GPU current source
+requires a device-owned charge solve, current reconstruction and source certificate. Assembly, BC, solve, projection, and telemetry have
 separate owners; `mfem_bridge.cpp` is an adapter. Any later strict GPU target
 must have no CPU vector-potential solve or hidden transfer fallback.
 
@@ -2717,6 +2732,10 @@ evidence that the approximation is accurate.
 | `backends/fem/tests/steady_transport_contract.cpp` | `main` | managed transport contract |
 | `backends/fem/tests/conservative_current_view_contract.cpp` | `main` | OE-T0 contract |
 | `backends/fem/tests/oersted_direct_tetra_contract.cpp` | `main` | OE-F1 contract |
+| `crates/fullmag-runner/src/fem/engine.rs` | `explicit_cpu_oersted_basis` | jawna realizacja CPU dla źródła RT0 zasilającego RK na GPU |
+| `backends/fem/gpu/cuda/integrators/rk/rk_oersted_field.cu` | `gpu_rk_prepare_oersted_heff_term` | skaluje pole jednostkowe dla czasu stadium RK |
+| `backends/fem/gpu/cuda/interactions/oersted/vector_potential_gpu.cu` | `csr_spmv_3comp_kernel` | trzy prawe strony rzutu pola na węzły po rozwiązaniu RT0 na GPU |
+| `backends/fem/cpu/mfem/interactions/oersted/vector_potential.cpp` | `has_trivial_vector_potential_topology` | wspólny certyfikat topologii obszaru OE-F2 dla CPU i GPU |
 | `backends/fem/tests/oersted_vector_potential_contract.cpp` | `main` | OE-F2 contract (including stream-ordered GPU cuDSS `GpuVectorPotentialSolver` CPU/GPU parity and D2D rollback) |
 | `backends/fem/gpu/cuda/interactions/oersted/vector_potential_gpu.cu` | `GpuVectorPotentialSolver` | stream-ordered device-resident OE-F2 H_0(curl) x H^1_0 cuDSS LU/SPD solver writing directly into device SoA `H_oe` with zero hot-loop host transfers |
 | `native/include/fullmag_fem.h` | `fullmag_fem_backend_set_oersted_scaled_field_v1` | separable time-envelope GPU/CPU Oersted basis field ABI (`H_oe(t) = I(t) H_0`) with zero hot-loop host transfers |

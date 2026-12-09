@@ -915,6 +915,38 @@ void vector_potential_operator_cache_reuses_factorization_and_preserves_parity()
     }
 }
 
+void vector_potential_topology_rejects_a_handle_and_cavity_with_unit_euler_characteristic()
+{
+    using fullmag::fem::oersted::has_trivial_vector_potential_topology;
+    auto mesh = mfem::Mesh::MakeCartesian3D(5, 3, 3, mfem::Element::TETRAHEDRON, 5.0, 3.0, 3.0);
+    require(has_trivial_vector_potential_topology(mesh), "the unperforated airbox must pass");
+    mfem::Vector center(3);
+    for (int element = 0; element < mesh.GetNE(); ++element) {
+        mesh.GetElementCenter(element, center);
+        const int x = static_cast<int>(center[0]), y = static_cast<int>(center[1]);
+        const int z = static_cast<int>(center[2]);
+        const bool through_hole = x == 1 && y == 1;
+        const bool interior_cavity = x == 3 && y == 1 && z == 1;
+        mesh.GetElement(element)->SetAttribute(through_hole || interior_cavity ? 2 : 1);
+    }
+    mesh.SetAttributes();
+    mfem::Array<int> keep(1);
+    keep[0] = 1;
+    auto perforated = mfem::SubMesh::CreateFromDomain(mesh, keep);
+    require(perforated.GetNV() - perforated.GetNEdges() + perforated.GetNFaces() -
+            perforated.GetNE() == 1, "the connected handle/cavity fixture must have Euler characteristic one");
+    require(!has_trivial_vector_potential_topology(perforated),
+        "the canceling handle and cavity require harmonic constraints");
+
+    using fullmag::fem::oersted::GpuVectorPotentialSolver;
+    if (GpuVectorPotentialSolver::available()) {
+        std::string error;
+        require(!GpuVectorPotentialSolver::create(perforated, {}, nullptr, error) &&
+                error.find("topology") != std::string::npos,
+            "GPU setup must reject the same handle/cavity before factorization");
+    }
+}
+
 void vector_potential_gpu_device_resident_parity_and_rollback()
 {
     using fullmag::fem::oersted::GpuVectorPotentialOptions;
@@ -967,6 +999,12 @@ void vector_potential_gpu_device_resident_parity_and_rollback()
                 cudaMalloc(&d_hz, static_cast<size_t>(n_nodes) * sizeof(double)) == cudaSuccess,
             "cudaMalloc failed in OE-F2 GPU parity test");
 
+        require(!gpu_solver->restore_accepted_field_device(d_hx, d_hy, d_hz, n_nodes, stream, error),
+            "restoring before the first accepted snapshot must fail");
+        require(!gpu_solver->evaluate_device(d_j, rt_len, d_hx, d_hy, d_hz, n_nodes, nullptr, error),
+            "evaluating on another stream must fail before queuing work");
+        require(!gpu_solver->save_accepted_field_device(d_hx, nullptr, d_hz, n_nodes, stream, error),
+            "an incomplete snapshot must fail before queuing copies");
         // Evaluate current A on device
         require(cudaMemcpy(d_j, current_a->field().HostRead(),
                            static_cast<size_t>(rt_len) * sizeof(double),
@@ -1027,6 +1065,8 @@ void vector_potential_gpu_device_resident_parity_and_rollback()
             "D2H readback of H_oe (B) failed");
         check_parity(ref_b, "state B");
 
+        require(!gpu_solver->restore_accepted_field_device(d_hx, d_hy, d_hz, n_nodes, nullptr, error),
+            "restoring on another stream must fail before queuing copies");
         // Rollback to accepted state A on device (pure D2D)
         require(gpu_solver->restore_accepted_field_device(d_hx, d_hy, d_hz, n_nodes, stream, error),
             "restore_accepted_field_device failed: " + error);
@@ -1051,8 +1091,29 @@ void vector_potential_gpu_device_resident_parity_and_rollback()
         cudaFree(d_hx);
         cudaFree(d_hy);
         cudaFree(d_hz);
+        gpu_solver.reset();
         cudaStreamDestroy(stream);
     };
+
+    // Two disconnected tetrahedra have Euler characteristic 2 and no free
+    // interior edge DOFs. Reject topology even on the trivial-zero path.
+    mfem::Mesh disconnected(3, 8, 2, 0, 3);
+    const double vertices[][3] = {
+        {0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1},
+        {2, 0, 0}, {3, 0, 0}, {2, 1, 0}, {2, 0, 1},
+    };
+    for (const auto &vertex : vertices) {
+        disconnected.AddVertex(vertex);
+    }
+    int first_tet[] = {0, 1, 2, 3};
+    int second_tet[] = {4, 5, 6, 7};
+    disconnected.AddTet(first_tet, 1);
+    disconnected.AddTet(second_tet, 1);
+    disconnected.FinalizeTetMesh(1, 0, true);
+    std::string topology_error;
+    require(!GpuVectorPotentialSolver::create(disconnected, {}, nullptr, topology_error) &&
+            topology_error.find("topology") != std::string::npos,
+        "OE-F2 GPU must reject unsupported topology before a zero-field shortcut");
 
     verify_mesh(1, "spd_interior_only_cudss");
     verify_mesh(3, "saddle_point_lu_cudss");
@@ -1073,6 +1134,7 @@ int main()
         vector_potential_nanometer_scale_equilibration();
         vector_potential_coarse_mesh_zero_interior_h1_and_cap_rejection();
         vector_potential_operator_cache_reuses_factorization_and_preserves_parity();
+        vector_potential_topology_rejects_a_handle_and_cavity_with_unit_euler_characteristic();
         vector_potential_gpu_device_resident_parity_and_rollback();
         std::cout << "fem mixed vector-potential Oersted contract: PASS\n";
         return 0;

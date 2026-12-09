@@ -67,6 +67,24 @@ pub fn availability() -> GpuAvailability {
     native_availability()
 }
 
+/// A conforming CPU charge solve may supply the unit field for GPU RK only
+/// when the author chose CPU transport and the field is independent of m.
+pub(crate) fn explicit_cpu_oersted_basis(plan: &fullmag_ir::ResolvedSpinTransportPlanIR) -> bool {
+    plan.requested_execution.device == fullmag_ir::ExecutionDevice::Cpu
+        && plan.resolved_device == fullmag_ir::ExecutionDevice::Cpu
+        && plan.resolved_coupling == fullmag_ir::TransportCouplingIR::OneWay
+        && plan.fem_tier2_broken_h1.is_none()
+        && plan.fem_cpu_double.as_ref().is_some_and(|descriptor| {
+            descriptor.oersted_source_bound
+                && descriptor.conservative_current_view.is_some()
+                && descriptor.stage_coupling == "fem_stage_oersted_callback.v1"
+                && descriptor.torque_target.is_none()
+                && descriptor.interfaces.is_empty()
+                && descriptor.polarization_p == 0.0
+                && descriptor.theta_sh == 0.0
+        })
+}
+
 /// Returns the first plan-level reason why the native device-resident explicit
 /// RK path cannot execute `plan`.
 ///

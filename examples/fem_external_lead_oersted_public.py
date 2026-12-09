@@ -216,7 +216,9 @@ study.spin_transport(
         ),
         requested_execution=fm.TransportExecution(
             discretization="fem",
-            device=DEVICE,
+            # Charge, conservative RT0 current and the unit Oersted field use CPU.
+            # The study device selects the LLG integrator that consumes this field.
+            device="cpu",
             precision="double",
             execution_mode="strict",
         ),

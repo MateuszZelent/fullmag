@@ -1049,20 +1049,12 @@ pub(crate) fn resolve_fem_charge_only_transport(
         if problem.validation_profile.execution_mode != fullmag_ir::ExecutionMode::Strict {
             errors.push(format!("{prefix} requires execution_mode=strict"));
         }
-        let oersted_source_bound = problem.energy_terms.iter().any(|term| {
-            matches!(
-                term,
-                fullmag_ir::EnergyTermIR::OerstedField { source, .. } if source == name
-            )
-        });
         let requested_device = match crate::util::runtime_device_request(problem) {
             Some("cpu") => ExecutionDevice::Cpu,
             Some("gpu" | "cuda") => {
-                if !oersted_source_bound {
-                    errors.push(format!(
-                        "{prefix} requested GPU, but charge-only FEM has no GPU realization and cannot fall back silently"
-                    ));
-                }
+                errors.push(format!(
+                    "{prefix} requested GPU, but charge-only FEM has no GPU realization and cannot fall back silently"
+                ));
                 ExecutionDevice::Gpu
             }
             _ => ExecutionDevice::Auto,
@@ -1070,6 +1062,13 @@ pub(crate) fn resolve_fem_charge_only_transport(
         if errors.iter().any(|reason| reason.starts_with(&prefix)) {
             continue;
         }
+
+        let oersted_source_bound = problem.energy_terms.iter().any(|term| {
+            matches!(
+                term,
+                fullmag_ir::EnergyTermIR::OerstedField { source, .. } if source == name
+            )
+        });
         match materialize_fem_charge_components(
             charge,
             mesh,
@@ -1102,13 +1101,7 @@ pub(crate) fn resolve_fem_charge_only_transport(
                         execution_mode: problem.validation_profile.execution_mode,
                     },
                     resolved_discretization: BackendTarget::Fem,
-                    resolved_device: if oersted_source_bound
-                        && requested_device == ExecutionDevice::Gpu
-                    {
-                        ExecutionDevice::Gpu
-                    } else {
-                        ExecutionDevice::Cpu
-                    },
+                    resolved_device: ExecutionDevice::Cpu,
                     resolved_precision: ExecutionPrecision::Double,
                     resolved_execution_mode: problem.validation_profile.execution_mode,
                     operator_version: charge.solver.operator_version.clone(),
@@ -1226,26 +1219,6 @@ pub(crate) fn resolve_m1_fem_spin_transport_with_cert(
             ));
             continue;
         }
-        let oersted_only_one_way_gpu_eligible = problem.energy_terms.iter().any(|term| {
-            matches!(
-                term,
-                fullmag_ir::EnergyTermIR::OerstedField { source, .. }
-                    if source == &module.current_source_id
-            )
-        }) && problem.current_modules.iter().any(|current| {
-            matches!(
-                current,
-                fullmag_ir::CurrentModuleIR::CurrentTransport {
-                    name,
-                    model: fullmag_ir::CurrentTransportModelIR::OhmicPoisson,
-                    coupling: fullmag_ir::TransportCouplingIR::OneWay,
-                    ..
-                } if name == &module.current_source_id
-            )
-        }) && module.interfaces.is_empty()
-            && module.materials.iter().all(|assignment| {
-                assignment.material.polarization_p == 0.0 && assignment.material.theta_sh == 0.0
-            });
         let requested = &module.requested_execution;
         if !matches!(
             requested.discretization,
@@ -1256,8 +1229,7 @@ pub(crate) fn resolve_m1_fem_spin_transport_with_cert(
         if !matches!(
             requested.device,
             ExecutionDevice::Cpu | ExecutionDevice::Auto
-        ) && !oersted_only_one_way_gpu_eligible
-        {
+        ) {
             errors.push(format!("{prefix} requested GPU, but bounded FEM steady transport has no GPU realization and cannot fall back silently"));
         }
         if requested.precision != ExecutionPrecision::Double
@@ -1417,17 +1389,7 @@ pub(crate) fn resolve_m1_fem_spin_transport_with_cert(
                 resolved_coupling: coupling,
                 requested_execution: requested.clone(),
                 resolved_discretization: BackendTarget::Fem,
-                resolved_device: if oersted_only_one_way_gpu_eligible
-                    && (requested.device == ExecutionDevice::Gpu
-                        || matches!(
-                            crate::util::runtime_device_request(problem),
-                            Some("gpu" | "cuda")
-                        ))
-                {
-                    ExecutionDevice::Gpu
-                } else {
-                    ExecutionDevice::Cpu
-                },
+                resolved_device: ExecutionDevice::Cpu,
                 resolved_precision: ExecutionPrecision::Double,
                 resolved_execution_mode: problem.validation_profile.execution_mode,
                 constitutive_version: module.constitutive_version.clone(),
@@ -9339,6 +9301,44 @@ mod tests {
             .reasons
             .iter()
             .any(|reason| reason.contains("execution_mode=strict")));
+    }
+
+    #[test]
+    fn oersted_binding_does_not_make_cpu_charge_or_spin_transport_a_gpu_solver() {
+        let (mesh, segments, parts) = fem_mesh_fixture();
+        let mut problem = fem_problem();
+        problem.backend_policy.requested_backend = BackendTarget::Fem;
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".into(),
+            serde_json::json!({"device": "gpu"}),
+        );
+        problem.energy_terms.push(EnergyTermIR::OerstedField {
+            id: Some("oersted:charge".into()),
+            model: OerstedFieldModelIR::FromCurrentSolution,
+            source: "charge".into(),
+            realization: None,
+        });
+        let CurrentModuleIR::CurrentTransport { definition: Some(charge), .. } =
+            &mut problem.current_modules[0] else { panic!("charge fixture") };
+        charge.conservative_current_view = Some(cube_closed_current_view(&mesh));
+        for assignment in &mut problem.spin_transport_modules[0].materials {
+            assignment.material.polarization_p = 0.0;
+            assignment.material.theta_sh = 0.0;
+        }
+        let resolve_spin = |p: &ProblemIR| {
+            resolve_m1_fem_spin_transport(p, &mesh, &segments, &parts, &[[0.0, 0.0, 1.0]; 8], 8.0e5, 2.211e5)
+        };
+        problem.spin_transport_modules[0].requested_execution.device = ExecutionDevice::Cpu;
+        let split = resolve_spin(&problem).expect("explicit CPU source in a GPU RK study");
+        assert_eq!(split[0].requested_execution.device, ExecutionDevice::Cpu);
+        assert_eq!(split[0].resolved_device, ExecutionDevice::Cpu);
+        problem.spin_transport_modules[0].requested_execution.device = ExecutionDevice::Gpu;
+        let spin_error = resolve_spin(&problem).expect_err("no GPU conforming charge/spin solver");
+        assert!(spin_error.reasons.iter().any(|reason| reason.contains("requested GPU")));
+        problem.spin_transport_modules.clear();
+        let charge_error = resolve_fem_charge_only_transport(&problem, &mesh, &segments, &parts, false)
+            .expect_err("standalone charge follows the requested GPU study device");
+        assert!(charge_error.reasons.iter().any(|reason| reason.contains("requested GPU")));
     }
 
     #[test]

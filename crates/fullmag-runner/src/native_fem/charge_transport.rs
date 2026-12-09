@@ -840,24 +840,19 @@ fn validate_resolved_descriptor(
     } else {
         "fem_charge_once.v1"
     };
-    let gpu_oersted_admitted = descriptor.oersted_source_bound;
-    let requested_device_valid = matches!(
-        resolved.requested_execution.device,
-        ExecutionDevice::Cpu | ExecutionDevice::Auto
-    ) || (gpu_oersted_admitted
-        && resolved.requested_execution.device == ExecutionDevice::Gpu);
-    let resolved_device_valid = resolved.resolved_device == ExecutionDevice::Cpu
-        || (gpu_oersted_admitted && resolved.resolved_device == ExecutionDevice::Gpu);
     let contradictory = resolved.resolved_coupling != TransportCouplingIR::OneWay
         || !matches!(
             resolved.requested_execution.discretization,
             fullmag_ir::BackendTarget::Fem | fullmag_ir::BackendTarget::Auto
         )
-        || !requested_device_valid
+        || !matches!(
+            resolved.requested_execution.device,
+            ExecutionDevice::Cpu | ExecutionDevice::Auto
+        )
         || resolved.requested_execution.precision != ExecutionPrecision::Double
         || resolved.requested_execution.execution_mode != ExecutionMode::Strict
         || resolved.resolved_discretization != fullmag_ir::BackendTarget::Fem
-        || !resolved_device_valid
+        || resolved.resolved_device != ExecutionDevice::Cpu
         || resolved.resolved_precision != ExecutionPrecision::Double
         || resolved.resolved_execution_mode != ExecutionMode::Strict
         || resolved.operator_version != OPERATOR_VERSION
