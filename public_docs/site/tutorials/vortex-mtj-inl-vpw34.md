@@ -4,8 +4,8 @@ status: implemented
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
-last_updated: 2026-12-08
-reviewed_revision: dcf914c366f231750616d9140c1118d06aec3545
+last_updated: 2026-12-09
+reviewed_revision: ba7168104e292d17d91440e9896fcb6349f6f4d9
 ---
 
 (public-docs-tutorials-vortex-mtj-inl-vpw34)=
@@ -38,6 +38,7 @@ import fullmag as fm
 study = fm.study("inl_vpw34_tj8562_d300")
 study.engine("fem")
 study.device("cpu", precision="double")
+study.mode("strict")
 study.objects.mesh.defaults(maximum_element_size=12.0e-9, minimum_element_size=4.0e-9)
 
 # 1. Nanopillar cylinders stacked along +z (radius = 150 nm -> d = 300 nm)
@@ -110,6 +111,15 @@ study.add(
         id="eb_irmn_cofe",
     )
 )
+# Relax the conservative stack before enabling voltage-dependent terms or circuit drive.
+free_surface = fm.SurfaceSelector.axial_cap(free_cofeb, "bottom")
+study.add(
+    fm.InterfacialAnisotropy(
+        target=free_cofeb, K_s=1.20e-3, surface_selector=free_surface, id="ipma_mgo_free"
+    )
+)
+study.stages.add_relax(stage_id="relax_vortex", dt=5.0e-13, max_steps=10_000)
+
 barrier = fm.TunnelBarrierInterface(
     reference_side=saf_rl,
     free_side=free_cofeb,
@@ -128,12 +138,12 @@ study.add(barrier)
 study.add(
     fm.InterfacialAnisotropy(
         target=free_cofeb,
-        K_s=1.20e-3,
+        K_s=0.0,
         vcma_xi=35.0e-15,
         barrier_thickness=1.0e-9,
         tunnel_barrier_id=barrier.id,
-        surface_selector=fm.SurfaceSelector.axial_cap(free_cofeb, "bottom"),
-        id="ipma_mgo_free",
+        surface_selector=free_surface,
+        id="vcma_mgo_free",
     )
 )
 circuit = fm.ExternalCircuit(
@@ -152,8 +162,7 @@ circuit = fm.ExternalCircuit(
 )
 study.add(circuit)
 
-# %% Five-stage characterization pipeline (relax -> R(H) -> I(V) -> I_dc PSD -> RF spin diode)
-study.stages.add_relax(stage_id="relax_vortex", dt=5.0e-13, max_steps=1)
+# %% Electrical characterization after magnetic relaxation
 study.stages.add_hysteresis_sweep(
     field_min_mT=-80.0,
     field_max_mT=80.0,
@@ -187,8 +196,8 @@ study.stages.add_rf_frequency_sweep(
 )
 ```
 
-## 3. Running from the Repository Workflow Script
+## 3. Inspect and run the repository example
 
-The complete parameterized script is available at `examples/vortex_mtj_inl_vpw34_workflow.py`:
-- Running `python3 -B examples/vortex_mtj_inl_vpw34_workflow.py` validates ProblemIR and prints the declared MTJ stack summary without launching solver binaries.
-- Passing `--run` executes the stage sequence via the selected FullMag engine (`--engine fem|fdm`, `--device cpu|gpu`).
+From the repository root, `python3 -B examples/vortex_mtj_inl_vpw34_workflow.py` prints the requested engine and device, four magnetic bodies, two interlayer couplings and five stage kinds. Use `--engine fem|fdm`, `--device cpu|gpu` and `--diameter-nm` for parameterized capture. The first stage contains the static exchange bias and surface anisotropy. The four electrical stages also contain the MgO barrier, the voltage-dependent part of the anisotropy, and the driven circuit.
+
+To submit the default FEM CPU study, open `examples/vortex_mtj_inl_vpw34_workflow.py` in a configured Fullmag workspace or use `fullmag examples/vortex_mtj_inl_vpw34_workflow.py` in its managed runtime. FEM transport needs a shared mesh with matched barrier interfaces. Inspect the mesh evidence and stage stop reasons before interpreting the sweep curves. The parameter values and stage budgets here illustrate the authoring workflow. Device-level validation uses the B1–B6 cases in {doc}`../validation/qualification-status`.

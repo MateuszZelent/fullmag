@@ -223,6 +223,37 @@ class PublicPythonApiDocumentationTests(unittest.TestCase):
                 failures[str(relative_page)] = errors
         self.assertEqual(failures, {})
 
+    @unittest.skipIf(fm is None, "requires fullmag runtime dependencies")
+    def test_vortex_mtj_tutorial_loads_as_a_conservative_then_driven_sequence(self) -> None:
+        from fullmag.runtime.loader import load_problem_from_script
+
+        tutorial = (PUBLIC_DOCS_ROOT / "tutorials/vortex-mtj-inl-vpw34.md").read_text()
+        blocks = re.findall(r"^```python\n(.*?)^```$", tutorial, re.MULTILINE | re.DOTALL)
+        self.assertTrue(blocks)
+        with tempfile.TemporaryDirectory() as tmp:
+            extracted = Path(tmp) / "tutorial.py"
+            extracted.write_text("\n".join(blocks), encoding="utf-8")
+            example = REPOSITORY_ROOT / "examples/vortex_mtj_inl_vpw34_workflow.py"
+            for script in (example, extracted):
+                with self.subTest(script=script.name):
+                    loaded = load_problem_from_script(script, lightweight_assets=True)
+                    self.assertEqual(
+                        [stage.entrypoint_kind for stage in loaded.stages],
+                        ["flat_relax", "flat_hysteresis", "flat_iv_sweep",
+                         "flat_bias_current_sweep", "flat_rf_frequency_sweep"],
+                    )
+                    equilibrium, *measurements = loaded.stages
+                    self.assertFalse(equilibrium.problem.tunnel_barriers)
+                    self.assertFalse(equilibrium.problem.external_circuits)
+                    static = equilibrium.problem.interfacial_anisotropies
+                    self.assertEqual([(i.K_s, i.vcma_xi) for i in static], [(1.2e-3, 0.0)])
+                    for stage in measurements:
+                        ir = stage.problem.to_ir(include_geometry_assets=False)
+                        self.assertEqual(ir["external_circuits"][0]["tunnel_barrier_id"], "mgo_barrier")
+                        self.assertEqual(ir["tunnel_barriers"][0]["id"], "mgo_barrier")
+                        self.assertEqual(sum(i["K_s"] for i in ir["interfacial_anisotropies"]), 1.2e-3)
+                        self.assertEqual(sum(i["vcma_xi"] for i in ir["interfacial_anisotropies"]), 35e-15)
+
     def test_documentation_workflow_guards_python_api_contracts(self) -> None:
         publisher = WORKFLOW.read_text(encoding="utf-8")
         builder = WORKFLOW.with_name("documentation-build.yml").read_text(encoding="utf-8")

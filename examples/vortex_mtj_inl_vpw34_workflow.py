@@ -6,8 +6,8 @@ spacers, exchange bias, interfacial PMA+VCMA, tunnel barrier transport, and
 external circuit, and declares relax / R(H) / I(V) / I_dc / RF spin-diode
 stages.
 
-By default this script validates ProblemIR capture and prints a summary; pass
-``--run`` to execute the study against a configured FullMag backend runtime.
+Run this file with Python to inspect the requested study. The Fullmag script
+launcher loads build() and schedules the declared stages in a configured runtime.
 """
 
 from __future__ import annotations
@@ -19,14 +19,13 @@ import fullmag as fm
 from fullmag.world import begin_script_capture, capture_declared_stages, finish_script_capture
 
 
-def build_inl_vpw34_study(*, engine: str = "fem", device: str = "cpu", diameter_nm: float = 300.0) -> None:
+def build(*, engine: str = "fem", device: str = "cpu", diameter_nm: float = 300.0) -> fm.Problem:
     radius_m = 0.5 * diameter_nm * 1.0e-9
     study = fm.study(f"inl_vpw34_tj8562_d{int(round(diameter_nm))}")
     study.engine(engine)
     study.device(device, precision="double")
-    if engine == "fdm":
-        study.cell(5.0e-9, 5.0e-9, 2.0e-9)
-    else:
+    study.mode("strict")
+    if engine == "fem":
         study.objects.mesh.defaults(maximum_element_size=12.0e-9, minimum_element_size=4.0e-9)
 
     saf_pl = study.geometry(
@@ -45,6 +44,12 @@ def build_inl_vpw34_study(*, engine: str = "fem", device: str = "cpu", diameter_
         fm.Translate(fm.Cylinder(radius=radius_m, height=80.0e-9), (0.0, 0.0, 48.635e-9)),
         name="free_cofesib",
     )
+
+    if engine == "fdm":
+        study.universe.mesh(cell_size=(5.0e-9, 5.0e-9, 2.0e-9))
+        # Match the reference layer's thickness exactly while resolving the thick free layer in z.
+        for magnet, dz in ((saf_pl, 2.0e-9), (saf_rl, 2.6e-9), (free_cofeb, 2.0e-9), (free_cfsb, 2.0e-9)):
+            magnet.mesh(cell_size=(5.0e-9, 5.0e-9, dz))
 
     saf_pl.Ms, saf_pl.Aex, saf_pl.alpha = 1.10e6, 1.5e-11, 0.02
     saf_pl.m = fm.texture.uniform(0.0, 1.0, 0.0)
@@ -95,6 +100,15 @@ def build_inl_vpw34_study(*, engine: str = "fem", device: str = "cpu", diameter_
             id="eb_irmn_cofe",
         )
     )
+    # Relax the conservative stack before enabling voltage-dependent terms or circuit drive.
+    free_surface = fm.SurfaceSelector.axial_cap(free_cofeb, "bottom")
+    study.add(
+        fm.InterfacialAnisotropy(
+            target=free_cofeb, K_s=1.20e-3, surface_selector=free_surface, id="ipma_mgo_free"
+        )
+    )
+    study.stages.add_relax(stage_id="relax_vortex", dt=5.0e-13, max_steps=10_000)
+
     barrier = fm.TunnelBarrierInterface(
         reference_side=saf_rl,
         free_side=free_cofeb,
@@ -113,12 +127,12 @@ def build_inl_vpw34_study(*, engine: str = "fem", device: str = "cpu", diameter_
     study.add(
         fm.InterfacialAnisotropy(
             target=free_cofeb,
-            K_s=1.20e-3,
+            K_s=0.0,
             vcma_xi=35.0e-15,
             barrier_thickness=1.0e-9,
             tunnel_barrier_id=barrier.id,
-            surface_selector=fm.SurfaceSelector.axial_cap(free_cofeb, "bottom"),
-            id="ipma_mgo_free",
+            surface_selector=free_surface,
+            id="vcma_mgo_free",
         )
     )
     circuit = fm.ExternalCircuit(
@@ -137,7 +151,6 @@ def build_inl_vpw34_study(*, engine: str = "fem", device: str = "cpu", diameter_
     )
     study.add(circuit)
 
-    study.stages.add_relax(stage_id="relax_vortex", dt=5.0e-13, max_steps=1)
     study.stages.add_hysteresis_sweep(
         field_min_mT=-80.0,
         field_max_mT=80.0,
@@ -170,30 +183,24 @@ def build_inl_vpw34_study(*, engine: str = "fem", device: str = "cpu", diameter_
         field_vector_T=(0.0, 3.0e-3, 0.0),
     )
 
+    return study.to_problem()
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", choices=("fem", "fdm"), default="fem")
     parser.add_argument("--device", choices=("cpu", "gpu"), default="cpu")
     parser.add_argument("--diameter-nm", type=float, default=300.0)
-    parser.add_argument("--run", action="store_true", help="Execute declared stages via fm.run_study()")
     args = parser.parse_args()
-
-    fm.reset()
-    if args.run:
-        build_inl_vpw34_study(engine=args.engine, device=args.device, diameter_nm=args.diameter_nm)
-        result = fm.run_study()
-        print(f"Executed INL VPW34-TJ8562 study: status={getattr(result, 'status', 'completed')}")
-        return 0
 
     begin_script_capture()
     try:
-        build_inl_vpw34_study(engine=args.engine, device=args.device, diameter_nm=args.diameter_nm)
+        build(engine=args.engine, device=args.device, diameter_nm=args.diameter_nm)
         stages = capture_declared_stages()
     finally:
         finish_script_capture()
 
-    ir = stages[0].problem.to_ir(include_geometry_assets=False)
+    ir = stages[-1].problem.to_ir(include_geometry_assets=False)
     meta = ir.get("problem_meta", {})
     runtime_sel = meta.get("runtime_metadata", {}).get("runtime_selection", {})
     summary = {
