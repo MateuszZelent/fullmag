@@ -347,16 +347,17 @@ describe("analysis-hysteresis sessionless model & #82 fix", () => {
       viewStore,
     });
 
-    expect(ref.sourceKind).toBe("hysteresis-step");
-    expect(ref.pointId).toBe(2);
-    expect(ref.snapshotId).toBe("snap-002");
-    expect(ref.folderPath).toBe("/data/hyst-42");
-    expect(ref.fieldValueT).toBeCloseTo(-0.025, 6);
-    expect(ref.label).toContain("\u221225.00\u2009mT");
+    expect(ref).not.toBeNull();
+    expect(ref!.sourceKind).toBe("hysteresis-step");
+    expect(ref!.pointId).toBe(2);
+    expect(ref!.snapshotId).toBe("snap-002");
+    expect(ref!.folderPath).toBe("/data/hyst-42");
+    expect(ref!.fieldValueT).toBeCloseTo(-0.025, 6);
+    expect(ref!.label).toContain("\u221225.00\u2009mT");
 
     // Must remain inside Analyze (activeModuleId unchanged, activeResultFieldRef & focus updated)
     expect(store.get().activeModuleId).toBe("analysis.hysteresis");
-    expect(store.get().activeResultFieldRef?.id).toBe(ref.id);
+    expect(store.get().activeResultFieldRef?.id).toBe(ref!.id);
     expect(store.get().focus?.pointIndex).toBe(2);
     expect(viewStore.get().activePointId).toBe(2);
 
@@ -368,6 +369,23 @@ describe("analysis-hysteresis sessionless model & #82 fix", () => {
       settings: { ...DEFAULT_HYSTERESIS_VIEW_SETTINGS, fieldUnit: "kA/m" },
     });
     expect(refKam.label).toContain("kA/m");
+
+    // P0-02 regression: a hysteresis point WITHOUT snapshot_id MUST NOT emit a snapshot-less
+    // field ref (which would fall back to `fields/m/latest.json` and mislabel the final state).
+    const noSnapshotPoint = { ...clickedPoint, point_id: 99, snapshot_id: null };
+    const missingRef = selectHysteresisPointIntoContext({
+      point: noSnapshotPoint,
+      source,
+      stageId: "stage-0",
+      settings: viewStore.get(),
+      revision: 7,
+      store,
+      viewStore,
+    });
+    expect(missingRef).toBeNull();
+    expect(store.get().activeResultFieldRef).toBeNull();
+    expect(store.get().analyticOnlyNotice).toBe(true);
+    expect(store.get().analyticOnlyNoticeMessage).toContain("pt #99");
   });
 
   it("converts mT <-> kA/m accurately, formats metrics with Unicode minus, builds loop options with compare overlays, and renders non-live archived E(t)/<m(t)> traces", () => {

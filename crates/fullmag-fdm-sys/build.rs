@@ -24,7 +24,15 @@ fn cargo_makeflags_for_unix_makefiles(
     Ok(makeflags)
 }
 
+#[path = "../../scripts/rust/cargo_target_guard.rs"]
+mod cargo_target_guard;
+
 fn main() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("fullmag-fdm-sys must live below the workspace crates directory");
+    cargo_target_guard::enforce_external_target_dir(repo_root);
     println!("cargo:rerun-if-changed=build.rs");
     generate_plan_desc_layout_assertions();
     generate_execution_receipt_layout_assertions();

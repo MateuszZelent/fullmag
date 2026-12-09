@@ -4,9 +4,10 @@ This fixture keeps the physical workload from
 ``external_solvers/3/test/standardproblem5.mx3`` explicit: a 100 nm x 100 nm
 x 10 nm Permalloy plate, a (circulation=1, polarity=1) vortex, exchange and
 free-boundary Poisson--Robin demagnetization, followed by a 1 ns CIP
-Zhang--Li drive.  FEM uses its canonical ``zhang_li.fullmag.v1`` realization;
-the MuMax3-compatible FDM realization is deliberately rejected on FEM by the
-planner and must not be silently substituted.
+Zhang--Li drive.  FEM uses its canonical ``zhang_li.fullmag.v2`` realization
+by default (matching physical electron-drift direction opposite to conventional
+charge current ``J``); the MuMax3-compatible FDM realization is deliberately
+rejected on FEM by the planner and must not be silently substituted.
 
 The environment variables make a short managed probe possible without
 changing the source contract:
@@ -78,6 +79,9 @@ DEMAG_RTOL = float(
 )
 FIXED_DT_ENV = os.environ.get("FULLMAG_SP5_FEM_FIXED_DT", "").strip()
 FIXED_DT = float(FIXED_DT_ENV) if FIXED_DT_ENV else None
+FORMULA_VERSION = os.environ.get(
+    "FULLMAG_SP5_FEM_FORMULA_VERSION", "zhang_li.fullmag.v2"
+).strip()
 
 if DEVICE not in {"cpu", "gpu"}:
     raise ValueError("FULLMAG_SP5_FEM_DEVICE must be cpu or gpu")
@@ -100,6 +104,10 @@ if RELAX_ALGORITHM not in {"llg_overdamped", "projected_gradient_bb", "nonlinear
     )
 if FIXED_DT is not None and FIXED_DT <= 0.0:
     raise ValueError("FULLMAG_SP5_FEM_FIXED_DT must be positive")
+if FORMULA_VERSION not in {"zhang_li.fullmag.v1", "zhang_li.fullmag.v2"}:
+    raise ValueError(
+        "FULLMAG_SP5_FEM_FORMULA_VERSION must be zhang_li.fullmag.v1 or zhang_li.fullmag.v2"
+    )
 
 
 study = fm.study("mumax_standard_problem_5_fem")
@@ -181,9 +189,9 @@ relax_stage.tableautosave(
 )
 
 # MuMax3 assigns J/Pol/xi after relax(), so the equilibrium stage is
-# conservative.  FEM deliberately uses the canonical fullmag realization for
-# the following dynamic stage; the FDM MuMax3-compatibility realization has a
-# different public lane and is rejected by the planner on FEM.
+# conservative.  FEM defaults to zhang_li.fullmag.v2 (electron-drift sign for
+# conventional charge current J_c, matching Najafi SP5 / MuMax3 sign) while
+# keeping zhang_li.fullmag.v1 selectable via FULLMAG_SP5_FEM_FORMULA_VERSION.
 study.spin_torque(
     fm.ZhangLiSTT(
         current_density=CURRENT_DENSITY,
@@ -193,6 +201,7 @@ study.spin_torque(
         target=fm.RegionRef("plate"),
         lande_g=2.0,
         operator_version="zl_central_reference_v1",
+        formula_version=FORMULA_VERSION,
     )
 )
 study.stages.add_run(RUN_UNTIL, stage_id="current_run")

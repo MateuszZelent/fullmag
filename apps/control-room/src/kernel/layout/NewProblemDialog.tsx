@@ -329,7 +329,7 @@ export function NewProblemDialog({
         confirmedReplaceTarget.sessionId === targetSessionId &&
         confirmedReplaceTarget.sessionEpoch === currentReplaceEpoch));
   const gpuReservationOwnerId = replaceCurrent ? targetSessionId : null;
-  const mustConfirmReplacement = replaceCurrent || hasDirtyProject;
+  const mustConfirmReplacement = replaceCurrent || (!hasActiveSession && hasDirtyProject);
   const disabled = pending || browsing || creationAccepted;
   const execution = resolveNewProblemExecution(
     backend,

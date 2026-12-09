@@ -138,6 +138,7 @@ export function buildSpatialMode3DExportTargets(
   options: {
     readonly includeVectors: boolean;
     readonly includeWireframe: boolean;
+    readonly forcePhasorForAnimation?: boolean;
   },
 ): Export3DTargetInput[] {
   const { data, geometry } = input;
@@ -178,7 +179,9 @@ export function buildSpatialMode3DExportTargets(
       realValues,
       imagValues,
       phasorConvention,
-      complexRepresentation: resolveComplexRepresentation(input.representation),
+      complexRepresentation: options.forcePhasorForAnimation
+        ? "phase_rotated_real"
+        : resolveComplexRepresentation(input.representation),
       complexPhaseRad: input.phaseRad,
     };
   } else if (hasVectors && geometry.vectorValues) {
@@ -293,17 +296,25 @@ export async function buildSpatialMode3DExportResult(
   input: SpatialMode3DExportInput,
   request: SpatialMode3DExportRequest,
 ): Promise<Export3DResult> {
-  const targets = buildSpatialMode3DExportTargets(input, {
+  const initialTargets = buildSpatialMode3DExportTargets(input, {
     includeVectors: request.includeVectors,
     includeWireframe: request.includeWireframe,
   });
-  if (targets.length === 0) {
+  if (initialTargets.length === 0) {
     throw new Error("No exportable 3D spatial geometry is available.");
   }
-  const caps = summarizeExport3DCapabilities(targets);
+  const caps = summarizeExport3DCapabilities(initialTargets);
   const canAnimate =
     request.format !== "vtu" &&
     caps.supportedAnimationModes.includes("phase_cycle");
+  const shouldAnimate = request.animate && canAnimate;
+  const targets = shouldAnimate
+    ? buildSpatialMode3DExportTargets(input, {
+        includeVectors: request.includeVectors,
+        includeWireframe: request.includeWireframe,
+        forcePhasorForAnimation: true,
+      })
+    : initialTargets;
 
   let plotAnnotations: Export3DPlotAnnotations | null = null;
   if (

@@ -628,6 +628,38 @@ export type SelectionRef =
       type: "oersted-field";
     }
   | {
+      draft?: boolean;
+      exchangeBiasId?: string;
+      exchangeBiasIndex?: number;
+      kind: "physics.exchange-bias";
+      nodeId: string;
+      type: "exchange-bias";
+    }
+  | {
+      draft?: boolean;
+      externalCircuitId?: string;
+      externalCircuitIndex?: number;
+      kind: "physics.external-circuit";
+      nodeId: string;
+      type: "external-circuit";
+    }
+  | {
+      draft?: boolean;
+      interfacialAnisotropyId?: string;
+      interfacialAnisotropyIndex?: number;
+      kind: "physics.interfacial-anisotropy";
+      nodeId: string;
+      type: "interfacial-anisotropy";
+    }
+  | {
+      draft?: boolean;
+      kind: "physics.tunnel-barrier";
+      nodeId: string;
+      tunnelBarrierId?: string;
+      tunnelBarrierIndex?: number;
+      type: "tunnel-barrier";
+    }
+  | {
       kind: "physics.module";
       nodeId: string;
       physicsActivation?: string;
@@ -1369,6 +1401,42 @@ export function selectionRefEquals(
         left.regionId === right.regionId &&
         left.spinTransportId === right.spinTransportId &&
         left.spinTransportIndex === right.spinTransportIndex
+      );
+    case "tunnel-barrier":
+      return (
+        right.type === "tunnel-barrier" &&
+        left.draft === right.draft &&
+        left.kind === right.kind &&
+        left.nodeId === right.nodeId &&
+        left.tunnelBarrierId === right.tunnelBarrierId &&
+        left.tunnelBarrierIndex === right.tunnelBarrierIndex
+      );
+    case "exchange-bias":
+      return (
+        right.type === "exchange-bias" &&
+        left.draft === right.draft &&
+        left.kind === right.kind &&
+        left.nodeId === right.nodeId &&
+        left.exchangeBiasId === right.exchangeBiasId &&
+        left.exchangeBiasIndex === right.exchangeBiasIndex
+      );
+    case "interfacial-anisotropy":
+      return (
+        right.type === "interfacial-anisotropy" &&
+        left.draft === right.draft &&
+        left.kind === right.kind &&
+        left.nodeId === right.nodeId &&
+        left.interfacialAnisotropyId === right.interfacialAnisotropyId &&
+        left.interfacialAnisotropyIndex === right.interfacialAnisotropyIndex
+      );
+    case "external-circuit":
+      return (
+        right.type === "external-circuit" &&
+        left.draft === right.draft &&
+        left.kind === right.kind &&
+        left.nodeId === right.nodeId &&
+        left.externalCircuitId === right.externalCircuitId &&
+        left.externalCircuitIndex === right.externalCircuitIndex
       );
     case "current-transport":
       return (

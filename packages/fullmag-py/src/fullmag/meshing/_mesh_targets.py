@@ -415,6 +415,16 @@ def _parse_per_geometry_overrides(
 # Single-object preview resolution
 # ===================================================================
 
+def _entry_hmax(entry: Mapping[str, object] | None) -> float | None:
+    if not isinstance(entry, Mapping):
+        return None
+    for key in ("hmax", "maximum_element_size", "bulk_hmax"):
+        value = _coerce_positive_float(entry.get(key))
+        if value is not None:
+            return value
+    return None
+
+
 def resolve_object_preview_target(
     geometry: Geometry,
     hints: FEM,
@@ -453,7 +463,7 @@ def resolve_object_preview_target(
     if isinstance(mesh_workflow, Mapping):
         default_mesh = mesh_workflow.get("default_mesh")
         if isinstance(default_mesh, Mapping):
-            v = _coerce_positive_float(default_mesh.get("hmax"))
+            v = _entry_hmax(default_mesh)
             if v is not None:
                 hmax = v
                 source = "workflow_default"
@@ -467,7 +477,7 @@ def resolve_object_preview_target(
         )
         entry = per_geometry_by_owner.get(geometry_owner)
         override_hmax = (
-            _coerce_positive_float(entry.get("hmax"))
+            _entry_hmax(entry)
             if isinstance(entry, Mapping)
             else None
         )
@@ -525,7 +535,7 @@ def _resolve_requested_partition_hmaxs(
     if isinstance(mesh_workflow, Mapping):
         default_mesh = mesh_workflow.get("default_mesh")
         if isinstance(default_mesh, Mapping):
-            default_object_hmax = _coerce_positive_float(default_mesh.get("hmax"))
+            default_object_hmax = _entry_hmax(default_mesh)
 
     owner_names, alias_candidates, current_geometries = _geometry_owner_alias_index(
         geometries
@@ -564,7 +574,7 @@ def _resolve_requested_partition_hmaxs(
         if recipe_hmax is not None and float(recipe_hmax) > 0.0:
             requested = float(recipe_hmax)
         elif isinstance(per_geometry_entry, Mapping):
-            requested = _coerce_positive_float(per_geometry_entry.get("hmax"))
+            requested = _entry_hmax(per_geometry_entry)
         if requested is None:
             requested = default_object_hmax
         if requested is None:
@@ -707,16 +717,12 @@ def resolve_shared_domain_targets(
             and recipe.maximum_element_size is not None
             else recipe.hmax if isinstance(recipe, PerObjectMeshRecipe) else None
         )
-        workflow_hmax = (
-            _coerce_positive_float(workflow_entry.get("hmax"))
-            if isinstance(workflow_entry, Mapping)
-            else None
-        )
+        workflow_hmax = _entry_hmax(workflow_entry)
         workflow_default_hmax = None
         if isinstance(mesh_workflow, Mapping):
             default_mesh = mesh_workflow.get("default_mesh")
             if isinstance(default_mesh, Mapping):
-                workflow_default_hmax = _coerce_positive_float(default_mesh.get("hmax"))
+                workflow_default_hmax = _entry_hmax(default_mesh)
 
         source = "study_default"
         if recipe_hmax is not None:

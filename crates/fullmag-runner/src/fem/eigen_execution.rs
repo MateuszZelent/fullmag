@@ -42,9 +42,9 @@ use super::eigen_output::{
     dispersion_v2_csv, equilibrium_source_json, json_artifact, k_vector_json,
     merge_modal_transport_diagnostics, modal_sample_id, modal_tangent_transport_diagnostics,
     normalization_label, reference_modal_method_evidence, requested_mode_indices_for_result,
-    solver_capabilities, solver_kind_label,
-    solver_limitations, solver_notes, spin_wave_bc_json, spin_wave_bc_label,
-    write_eigen_v2_bundle_with_outputs, StreamingFourierProjector,
+    resolve_modal_storage_profile, solver_capabilities, solver_kind_label, solver_limitations,
+    solver_notes, spin_wave_bc_json, spin_wave_bc_label, write_eigen_v2_bundle_typed,
+    StreamingFourierProjector, TypedModalEmissionMode,
 };
 use super::eigen_policy::{
     native_modal_damping_policy, native_modal_effective_alpha,
@@ -771,10 +771,12 @@ fn validate_planned_execution(
     let resolution_engine = execution
         .resolution()
         .map(|resolution| resolution.resolved_engine);
-    let explicit_gpu_floquet_resolution = execution.resolution().is_some_and(|resolution| {
-        resolution.selection_reason
-            == "fem_eigen.floquet_airbox_dynamic_demag.explicit_gpu"
-            && resolution.requested_device == fullmag_ir::ExecutionDevice::Gpu
+    let gpu_floquet_resolution = execution.resolution().is_some_and(|resolution| {
+        ((resolution.selection_reason == "fem_eigen.floquet_airbox_dynamic_demag.explicit_gpu"
+            && resolution.requested_device == fullmag_ir::ExecutionDevice::Gpu)
+            || (resolution.selection_reason
+                == "fem_eigen.floquet_airbox_dynamic_demag.auto_runtime_gpu"
+                && resolution.requested_device == fullmag_ir::ExecutionDevice::Auto))
             && resolution.resolved_device == fullmag_ir::ExecutionDevice::Gpu
             && bounded_floquet_gpu
     });
@@ -784,7 +786,7 @@ fn validate_planned_execution(
             bounded_floquet || (bounded_k0 && dynamic_resolution_scope)
         }
         Some(fullmag_ir::FemEigenEngineIR::GpuModalDeviceKrylov) => {
-            bounded_k0 || explicit_gpu_floquet_resolution
+            bounded_k0 || gpu_floquet_resolution
         }
         Some(fullmag_ir::FemEigenEngineIR::Auto) | None => false,
     };
@@ -2597,6 +2599,19 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
     let mut fourier_projector =
         StreamingFourierProjector::from_outputs(outputs, &plan.mesh, &topology.magnetic_node_volumes)?;
 
+    let (storage_profile, legacy_export) = resolve_modal_storage_profile(outputs);
+    let emit_legacy_compat =
+        legacy_export || storage_profile == fullmag_ir::ModalStorageProfileIR::Qualification;
+    struct PreparedReferenceModalMode {
+        raw_mode_index: u64,
+        summary_index: usize,
+        real: Vec<[f64; 3]>,
+        imag: Vec<[f64; 3]>,
+        amplitude: Vec<f64>,
+        legacy_payload_if_requested: Option<serde_json::Value>,
+    }
+    let mut prepared_typed_modes = Vec::with_capacity(requested_modes.len());
+
     for mode_index in 0..total_modes {
         let (
             eigenvalue_real,
@@ -2821,68 +2836,79 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
                 );
             }
         }
+        let summary_index = modes_summary.len();
         modes_summary.push(mode_summary.clone());
 
         if requested_modes.contains(&(mode_index as u32)) {
-            let mut payload = serde_json::json!({
-                "index": mode_index,
-                "frequency_hz": frequency_hz,
-                "frequency_real_hz": frequency_hz,
-                "frequency_imag_hz": frequency_imag_hz,
-                "angular_frequency_rad_per_s": angular_frequency_real,
-                "omega_rad_s": angular_frequency_real,
-                "angular_frequency_imag_rad_per_s": angular_frequency_imag,
-                "eigenvalue_real": eigenvalue_real,
-                "eigenvalue_imag": eigenvalue_imag,
-                "phasor_convention": phasor_convention,
-                "eigenvalue_mapping": "omega_rad_s_eq_gamma0_rad_s_per_A_m_times_effective_field_lambda_A_per_m",
-                "max_amplitude": max_amplitude,
-                "residual_norm": residual_absolute_l2,
-                "residual_absolute_l2": residual_absolute_l2,
-                "residual_relative_l2": residual_relative_l2,
-                "residual_linf": residual_linf,
-                "mass_norm": mass_norm,
-                "tangent_leakage_mean_abs": tangent_leakage_mean_abs,
-                "tangent_leakage_max_abs": tangent_leakage_max_abs,
-                "tangent_leakage_weighted_relative_l2": tangent_leakage_weighted_relative_l2,
-                "gamma_rad_s_T": gamma_rad_s_t,
-                "gamma0_rad_s_per_A_m": gamma0_rad_s_per_a_m,
-                "mu0_T_m_per_A": mu0_t_m_per_a,
-                "normalization": normalization_label(plan.normalization),
-                "damping_policy": damping_policy_label(plan.damping_policy),
-                "solver_backend": "cpu_baseline_fem_eigen",
-                "solver_kind": solver_kind,
-                "solver_notes": solver_notes(plan, complex_reduction, use_sparse),
-                "solver_capabilities": solver_capabilities(plan, complex_reduction, use_sparse),
-                "solver_limitations": solver_limitations(plan, complex_reduction, use_sparse),
-                "dominant_polarization": dominant_polarization,
-                "k_vector": k_vector_json(plan.k_sampling.as_ref()),
-                "real": real,
-                "imag": imag,
-                "amplitude": amplitude,
-                "phase": phase,
-                "component_participation": component_participation,
-            });
-            if damping_included {
-                if let Some(object) = payload.as_object_mut() {
-                    object.insert(
-                        "complex_frequency_convention".to_string(),
-                        serde_json::json!("omega_complex = omega_r + i Gamma for exp(i omega t)"),
-                    );
-                    object.insert(
-                        "damping_rate_hz".to_string(),
-                        serde_json::json!(frequency_imag_hz),
-                    );
-                    object.insert(
-                        "linewidth_fwhm_hz".to_string(),
-                        serde_json::json!(linewidth_fwhm_hz),
-                    );
+            let legacy_payload_if_requested = if emit_legacy_compat {
+                let mut payload = serde_json::json!({
+                    "index": mode_index,
+                    "frequency_hz": frequency_hz,
+                    "frequency_real_hz": frequency_hz,
+                    "frequency_imag_hz": frequency_imag_hz,
+                    "angular_frequency_rad_per_s": angular_frequency_real,
+                    "omega_rad_s": angular_frequency_real,
+                    "angular_frequency_imag_rad_per_s": angular_frequency_imag,
+                    "eigenvalue_real": eigenvalue_real,
+                    "eigenvalue_imag": eigenvalue_imag,
+                    "phasor_convention": phasor_convention,
+                    "eigenvalue_mapping": "omega_rad_s_eq_gamma0_rad_s_per_A_m_times_effective_field_lambda_A_per_m",
+                    "max_amplitude": max_amplitude,
+                    "residual_norm": residual_absolute_l2,
+                    "residual_absolute_l2": residual_absolute_l2,
+                    "residual_relative_l2": residual_relative_l2,
+                    "residual_linf": residual_linf,
+                    "mass_norm": mass_norm,
+                    "tangent_leakage_mean_abs": tangent_leakage_mean_abs,
+                    "tangent_leakage_max_abs": tangent_leakage_max_abs,
+                    "tangent_leakage_weighted_relative_l2": tangent_leakage_weighted_relative_l2,
+                    "gamma_rad_s_T": gamma_rad_s_t,
+                    "gamma0_rad_s_per_A_m": gamma0_rad_s_per_a_m,
+                    "mu0_T_m_per_A": mu0_t_m_per_a,
+                    "normalization": normalization_label(plan.normalization),
+                    "damping_policy": damping_policy_label(plan.damping_policy),
+                    "solver_backend": "cpu_baseline_fem_eigen",
+                    "solver_kind": solver_kind,
+                    "solver_notes": solver_notes(plan, complex_reduction, use_sparse),
+                    "solver_capabilities": solver_capabilities(plan, complex_reduction, use_sparse),
+                    "solver_limitations": solver_limitations(plan, complex_reduction, use_sparse),
+                    "dominant_polarization": dominant_polarization,
+                    "k_vector": k_vector_json(plan.k_sampling.as_ref()),
+                    "real": real,
+                    "imag": imag,
+                    "amplitude": amplitude,
+                    "phase": phase,
+                    "component_participation": component_participation,
+                });
+                if damping_included {
+                    if let Some(object) = payload.as_object_mut() {
+                        object.insert(
+                            "complex_frequency_convention".to_string(),
+                            serde_json::json!("omega_complex = omega_r + i Gamma for exp(i omega t)"),
+                        );
+                        object.insert(
+                            "damping_rate_hz".to_string(),
+                            serde_json::json!(frequency_imag_hz),
+                        );
+                        object.insert(
+                            "linewidth_fwhm_hz".to_string(),
+                            serde_json::json!(linewidth_fwhm_hz),
+                        );
+                    }
                 }
-            }
-            auxiliary_artifacts.push(json_artifact(
-                format!("eigen/modes/mode_{mode_index:04}.json"),
-                &payload,
-            )?);
+                Some(payload)
+            } else {
+                let _ = phase;
+                None
+            };
+            prepared_typed_modes.push(PreparedReferenceModalMode {
+                raw_mode_index: mode_index as u64,
+                summary_index,
+                real,
+                imag,
+                amplitude,
+                legacy_payload_if_requested,
+            });
         }
     }
 
@@ -3054,15 +3080,37 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
         )?);
     }
 
-    write_eigen_v2_bundle_with_outputs(
-        plan,
-        &summary_payload,
-        &requested_modes,
-        &mut auxiliary_artifacts,
-        artifact_sample_index,
-        outputs,
-        potential_publication.is_some(),
-    )?;
+    {
+        let summary_modes = summary_payload["modes"]
+            .as_array()
+            .ok_or_else(|| RunError {
+                message: "summary_payload missing modes array".to_string(),
+            })?;
+        let typed_modes: Vec<TypedModalEmissionMode<'_>> = prepared_typed_modes
+            .iter()
+            .map(|entry| TypedModalEmissionMode {
+                raw_mode_index: entry.raw_mode_index,
+                summary: &summary_modes[entry.summary_index],
+                real: &entry.real,
+                imag: &entry.imag,
+                amplitude: &entry.amplitude,
+                q_vector: &[],
+                phi_vector: &[],
+                legacy_payload_if_requested: entry.legacy_payload_if_requested.clone(),
+            })
+            .collect();
+        write_eigen_v2_bundle_typed(
+            plan,
+            &summary_payload,
+            &typed_modes,
+            Some(&tangent_leakage_mass_weights),
+            &requested_modes,
+            &mut auxiliary_artifacts,
+            artifact_sample_index,
+            outputs,
+            potential_publication.is_some(),
+        )?;
+    }
 
     let stats = StepStats {
         step: relaxation_steps,

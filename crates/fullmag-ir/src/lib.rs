@@ -4205,6 +4205,8 @@ for output in &study.sampling().outputs {
             indices,
             branches,
             sample_selector,
+            profile: _,
+            legacy_export: _,
         } => {
             if field.trim().is_empty() {
                 errors.push("eigen_mode field must not be empty".to_string());

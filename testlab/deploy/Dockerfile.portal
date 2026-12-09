@@ -20,6 +20,8 @@ COPY workers/ui/package.json ./workers/ui/
 RUN npm ci --no-audit --no-fund
 
 COPY contracts ./contracts
+COPY catalog ./catalog
+COPY adapters/fullmag-scenarios ./adapters/fullmag-scenarios
 COPY portal ./portal
 COPY workers ./workers
 COPY authoring ./authoring
@@ -47,6 +49,8 @@ COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/contracts/package.json ./contracts/package.json
 COPY --from=builder /app/contracts/scenario-v1.schema.json ./contracts/scenario-v1.schema.json
 COPY --from=builder /app/contracts/dist ./contracts/dist
+COPY --from=builder /app/catalog ./catalog
+COPY --from=builder /app/adapters/fullmag-scenarios ./adapters/fullmag-scenarios
 COPY --from=builder /app/portal/verification/package.json ./portal/verification/package.json
 COPY --from=builder /app/portal/verification/dist ./portal/verification/dist
 COPY --from=builder /app/portal/orchestration/package.json ./portal/orchestration/package.json

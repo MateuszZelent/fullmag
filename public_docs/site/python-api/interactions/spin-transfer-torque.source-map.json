@@ -237,6 +237,16 @@
         "problem_ir": "operator_version"
       },
       {
+        "python": "formula_version",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "`\"zhang_li.fullmag.v1\"`, `\"zhang_li.fullmag.v2\"`, `\"zhang_li.mumax3.v1\"`, or `\"zhang_li.legacy_fullmag.v0\"`",
+        "meaning": "explicit Zhang–Li formula version (`v2` uses physically aligned electron-drift sign for conventional $\\mathbf{J}_c$)",
+        "backend_support": "FEM CPU/GPU: `v1`/`v2` executable; FDM CPU/GPU: `mumax3.v1`/`v0` executable",
+        "problem_ir": "formula_version"
+      },
+      {
         "python": "interface_normal",
         "type": "Sequence[float]",
         "default": "(0.0, 0.0, 1.0)",

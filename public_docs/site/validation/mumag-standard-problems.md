@@ -16,6 +16,13 @@ diagnostic FEM), and the **COMSOL-aligned nonzero-$k$ spin-wave dispersion harne
 
 ## µMAG Standard Problem 4 (SP4)
 
+> **Dedicated comparative article:** For the complete publication-grade comparative analysis of
+> **FullMag FDM GPU** (`2.5 nm` Newell FFT) versus **FullMag FEM GPU** (`3.0 nm` and `2.0 nm`
+> `all_tet` $P_2$ `cuDSS`) against the **NIST OOMMF** (`1 nm`), **NIST Albuquerque** (`2 nm`–`4 nm`),
+> and **MuMax3** corpora — including governing equations, dual-theme reversal trajectories, 2D
+> midplane spatial snapshots, $P_1 \to P_2$ thin-film convergence, and RTX 4080 SUPER benchmarks —
+> see {doc}`mumag-sp4-fem-fdm-study`.
+
 ### Problem definition
 
 SP4 is a $500 \times 125 \times 3\;\mathrm{nm}$ Permalloy film with saturation magnetization

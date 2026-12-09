@@ -17,10 +17,13 @@ import {
   CurrentTransportInspectorPanel,
   ElectricBoundaryConditionInspectorPanel,
   ElectricBoundaryConditionsInspectorPanel,
+  ExchangeBiasInspectorPanel,
+  ExternalCircuitInspectorPanel,
   FieldDriveInspectorPanel,
   FrozenSpinsInspectorPanel,
   GeometryNodeInspectorPanel,
   GeometryObjectInspectorPanel,
+  InterfacialAnisotropyInspectorPanel,
   MechanicalBoundaryConditionInspectorPanel,
   MechanicalBoundaryConditionsInspectorPanel,
   MechanicalInterfaceInspectorPanel,
@@ -41,6 +44,7 @@ import {
   StructuredCurrentClosureInspectorPanel,
   StructuredCurrentSourceCutInspectorPanel,
   TopologicalChargeExtensionPanel,
+  TunnelBarrierInspectorPanel,
 } from "../inspectors/objects";
 
 import { defineInspectorRoute, type InspectorRoute } from "./routeTypes";
@@ -187,6 +191,30 @@ export const MODEL_PHYSICS_ROUTES: readonly InspectorRoute[] = [
     id: "physics-oersted-field",
     selectionKinds: ["physics.oersted-field"],
     title: "Oersted Field",
+  }),
+  defineInspectorRoute({
+    component: TunnelBarrierInspectorPanel,
+    id: "physics-tunnel-barrier",
+    selectionKinds: ["physics.tunnel-barrier"],
+    title: "Tunnel Barrier",
+  }),
+  defineInspectorRoute({
+    component: ExchangeBiasInspectorPanel,
+    id: "physics-exchange-bias",
+    selectionKinds: ["physics.exchange-bias"],
+    title: "Exchange Bias",
+  }),
+  defineInspectorRoute({
+    component: InterfacialAnisotropyInspectorPanel,
+    id: "physics-interfacial-anisotropy",
+    selectionKinds: ["physics.interfacial-anisotropy"],
+    title: "Interfacial Anisotropy",
+  }),
+  defineInspectorRoute({
+    component: ExternalCircuitInspectorPanel,
+    id: "physics-external-circuit",
+    selectionKinds: ["physics.external-circuit"],
+    title: "External Circuit",
   }),
   defineInspectorRoute({
     component: FieldDrivesInspectorPanel,

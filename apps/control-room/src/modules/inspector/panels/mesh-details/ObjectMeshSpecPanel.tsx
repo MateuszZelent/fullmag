@@ -28,6 +28,7 @@ import { normalizeMeshQualityStatistics } from "@/shared/domain/mesh/qualityStat
 import { Button } from "@/shared/ui/Button";
 
 import type { InspectorPanelProps } from "../../inspectorTypes";
+import { LENGTH_UNITS } from "../../inspectors/mesh/meshShared";
 import type { InspectorNotice, InspectorSpec } from "../../template";
 import {
   resolveFdmObjectMeshInspectorModel,
@@ -133,15 +134,62 @@ function formatLengthSmartLocal(meters: number | null | undefined): string | nul
   return `${Number(meters.toFixed(4))} m`;
 }
 
-export interface ObjectMeshSpecDraft extends ObjectMeshPolicyDraft {
+const OBJECT_MESH_LENGTH_KEYS = [
+  "maximumElementSize",
+  "minimumElementSize",
+  "boundaryLayerThickness",
+  "interfaceMaximumElementSize",
+  "interfaceThickness",
+  "coreRelaxationMaximumElementSize",
+  "coreRelaxationSurfaceMaximumElementSize",
+  "coreRelaxationSurfaceDistance",
+  "coreRelaxationEdgeMaximumElementSize",
+  "coreRelaxationEdgeDistance",
+  "manualBoxSizeFieldVIn",
+  "manualBoxSizeFieldVOut",
+  "manualBoxSizeFieldXMin",
+  "manualBoxSizeFieldXMax",
+  "manualBoxSizeFieldYMin",
+  "manualBoxSizeFieldYMax",
+  "manualBoxSizeFieldZMin",
+  "manualBoxSizeFieldZMax",
+  "edgeMaximumElementSize",
+  "edgeThickness",
+  "cornerMaximumElementSize",
+  "cornerExtent",
+] as const;
+
+type ObjectMeshLengthKey = (typeof OBJECT_MESH_LENGTH_KEYS)[number];
+const OBJECT_MESH_LENGTH_KEY_SET = new Set<string>(OBJECT_MESH_LENGTH_KEYS);
+
+export type ObjectMeshSpecDraft = Omit<ObjectMeshPolicyDraft, ObjectMeshLengthKey> & {
+  [K in ObjectMeshLengthKey]: number | null;
+} & {
   policyMode: "inherit" | "custom";
-}
+};
 
 function toSpecDraft(draft: ObjectMeshPolicyDraft): ObjectMeshSpecDraft {
-  return {
+  const next: Record<string, unknown> = {
     ...draft,
     policyMode: draft.present ? "custom" : "inherit",
   };
+  for (const key of OBJECT_MESH_LENGTH_KEYS) {
+    next[key] = asNumber(draft[key]);
+  }
+  return next as unknown as ObjectMeshSpecDraft;
+}
+
+function toPolicyDraft(draft: ObjectMeshSpecDraft): ObjectMeshPolicyDraft {
+  const next: Record<string, unknown> = {
+    ...draft,
+    present: draft.policyMode === "custom",
+  };
+  delete next.policyMode;
+  for (const key of OBJECT_MESH_LENGTH_KEYS) {
+    const val = draft[key];
+    next[key] = typeof val === "number" && Number.isFinite(val) ? String(val) : "";
+  }
+  return next as unknown as ObjectMeshPolicyDraft;
 }
 
 const MESH_SIZE_CALIBRATIONS: readonly { label: string; value: string }[] = [
@@ -393,10 +441,7 @@ export function ObjectMeshInspectorSpecPanel({
   const persistObjectPolicy = useCallback(
     async (draft: ObjectMeshSpecDraft): Promise<boolean> => {
       if (!objectId) return false;
-      const synced: ObjectMeshPolicyDraft = {
-        ...draft,
-        present: draft.policyMode === "custom",
-      };
+      const synced = toPolicyDraft(draft);
       if (synced.present) {
         const capErr = validateObjectMeshTopologyCapabilities(
           synced,
@@ -524,10 +569,11 @@ export function ObjectMeshInspectorSpecPanel({
         patchDraft: (partial: Partial<ObjectMeshSpecDraft>) => void;
       },
     ) => {
+      const basePolicyDraft = toPolicyDraft(helpers.draft);
       if (key === "policyMode") {
         const present = value === "custom";
         const updated = updateObjectMeshPolicyDraft(
-          { ...helpers.draft, present },
+          { ...basePolicyDraft, present },
           { present },
         );
         helpers.patchDraft(toSpecDraft(updated));
@@ -563,16 +609,35 @@ export function ObjectMeshInspectorSpecPanel({
                 topology: "",
                 transitionPolicy: "",
               };
-        const updated = updateObjectMeshPolicyDraft(
-          { ...helpers.draft, present: helpers.draft.policyMode === "custom" },
-          strategyPatch,
-        );
+        const updated = updateObjectMeshPolicyDraft(basePolicyDraft, strategyPatch);
         helpers.patchDraft(toSpecDraft(updated));
         return;
       }
+      if (key === "configText") {
+        const updated = updateObjectMeshPolicyDraft(basePolicyDraft, {
+          configText: String(value ?? ""),
+        });
+        const nextSpec = toSpecDraft(updated);
+        const diff: Partial<ObjectMeshSpecDraft> = {};
+        for (const fieldKey of Object.keys(nextSpec) as (keyof ObjectMeshSpecDraft)[]) {
+          if (fieldKey === "configText" || fieldKey === "policyMode") continue;
+          if (!Object.is(nextSpec[fieldKey], helpers.draft[fieldKey])) {
+            (diff as Record<string, unknown>)[fieldKey] = nextSpec[fieldKey];
+          }
+        }
+        if (Object.keys(diff).length > 0) {
+          helpers.patchDraft(diff);
+        }
+        return;
+      }
+      const policyPatchValue = OBJECT_MESH_LENGTH_KEY_SET.has(key)
+        ? typeof value === "number" && Number.isFinite(value)
+          ? String(value)
+          : ""
+        : value;
       const updated = updateObjectMeshPolicyDraft(
-        { ...helpers.draft, present: helpers.draft.policyMode === "custom" },
-        { [key]: value } as Partial<ObjectMeshPolicyDraft>,
+        basePolicyDraft,
+        { [key]: policyPatchValue } as Partial<ObjectMeshPolicyDraft>,
       );
       if (updated.configText !== helpers.draft.configText) {
         helpers.patchDraft({
@@ -712,7 +777,7 @@ export function ObjectMeshInspectorSpecPanel({
           {
             id: "hmax",
             label: "Max element h_max",
-            value: formatLengthSmartLocal(asNumber(d.maximumElementSize)),
+            value: formatLengthSmartLocal(d.maximumElementSize),
           },
           {
             id: "elements",
@@ -755,7 +820,7 @@ export function ObjectMeshInspectorSpecPanel({
         }
         if (!fdmMode && d.policyMode === "custom") {
           const capErr = validateObjectMeshTopologyCapabilities(
-            { ...d, present: true },
+            toPolicyDraft(d),
             topologyCapabilities,
           );
           if (capErr) {
@@ -996,30 +1061,38 @@ export function ObjectMeshInspectorSpecPanel({
               modeTabId: "policy",
               rows: [
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   disabledReason: customDisabled,
                   key: "maximumElementSize",
-                  label: "Maximum element size (m)",
-                  mono: true,
-                  placeholder: "e.g. 4e-9",
+                  label: "Maximum element size",
+                  min: 0,
+                  minExclusive: true,
+                  placeholder: "Inherit",
                   symbol: (
                     <>
                       h<sub>max</sub>
                     </>
                   ),
-                  type: "text",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   disabledReason: customDisabled,
                   key: "minimumElementSize",
-                  label: "Minimum element size (m)",
-                  mono: true,
-                  placeholder: "e.g. 2e-9",
+                  label: "Minimum element size",
+                  min: 0,
+                  minExclusive: true,
+                  placeholder: "Inherit",
                   symbol: (
                     <>
                       h<sub>min</sub>
                     </>
                   ),
-                  type: "text",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
                   disabledReason: customDisabled,
@@ -1219,11 +1292,16 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   disabledReason: customDisabled,
                   key: "boundaryLayerThickness",
-                  label: "Boundary-layer thickness (m)",
-                  mono: true,
-                  type: "text",
+                  label: "Boundary-layer thickness",
+                  min: 0,
+                  minExclusive: true,
+                  placeholder: "Inherit",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
                   disabledReason: customDisabled,
@@ -1293,18 +1371,28 @@ export function ObjectMeshInspectorSpecPanel({
               modeTabId: "refinement",
               rows: [
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   disabledReason: customDisabled,
                   key: "interfaceMaximumElementSize",
-                  label: "Interface max element size (m)",
-                  mono: true,
-                  type: "text",
+                  label: "Interface max element size",
+                  min: 0,
+                  minExclusive: true,
+                  placeholder: "Inherit",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   disabledReason: customDisabled,
                   key: "interfaceThickness",
-                  label: "Interface thickness (m)",
-                  mono: true,
-                  type: "text",
+                  label: "Interface thickness",
+                  min: 0,
+                  minExclusive: true,
+                  placeholder: "Inherit",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
                   disabledReason: customDisabled,
@@ -1345,39 +1433,59 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   key: "coreRelaxationMaximumElementSize",
-                  label: "Core max element size (m)",
-                  mono: true,
+                  label: "Core max element size",
+                  min: 0,
+                  minExclusive: true,
                   showWhen: (d) => d.coreRelaxationEnabled,
-                  type: "text",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   key: "coreRelaxationSurfaceMaximumElementSize",
-                  label: "Surface max element size (m)",
-                  mono: true,
+                  label: "Surface max element size",
+                  min: 0,
+                  minExclusive: true,
                   showWhen: (d) => d.coreRelaxationEnabled,
-                  type: "text",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   key: "coreRelaxationSurfaceDistance",
-                  label: "Surface distance (m)",
-                  mono: true,
+                  label: "Surface distance",
+                  min: 0,
+                  minExclusive: true,
                   showWhen: (d) => d.coreRelaxationEnabled,
-                  type: "text",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   key: "coreRelaxationEdgeMaximumElementSize",
-                  label: "Edge max element size (m)",
-                  mono: true,
+                  label: "Edge max element size",
+                  min: 0,
+                  minExclusive: true,
                   showWhen: (d) => d.coreRelaxationEnabled,
-                  type: "text",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   key: "coreRelaxationEdgeDistance",
-                  label: "Edge distance (m)",
-                  mono: true,
+                  label: "Edge distance",
+                  min: 0,
+                  minExclusive: true,
                   showWhen: (d) => d.coreRelaxationEnabled,
-                  type: "text",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
                   key: "coreRelaxationSamplingSurface",
@@ -1410,60 +1518,80 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "switch",
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   key: "manualBoxSizeFieldVIn",
-                  label: "Box VIn (m)",
-                  mono: true,
+                  label: "Box VIn",
+                  min: 0,
+                  minExclusive: true,
                   showWhen: (d) => d.manualBoxSizeFieldEnabled,
-                  type: "text",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   key: "manualBoxSizeFieldVOut",
-                  label: "Box VOut (m)",
-                  mono: true,
+                  label: "Box VOut",
+                  min: 0,
+                  minExclusive: true,
                   showWhen: (d) => d.manualBoxSizeFieldEnabled,
-                  type: "text",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   key: "manualBoxSizeFieldXMin",
-                  label: "Box X min (m)",
-                  mono: true,
+                  label: "Box X min",
                   showWhen: (d) => d.manualBoxSizeFieldEnabled,
-                  type: "text",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   key: "manualBoxSizeFieldXMax",
-                  label: "Box X max (m)",
-                  mono: true,
+                  label: "Box X max",
                   showWhen: (d) => d.manualBoxSizeFieldEnabled,
-                  type: "text",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   key: "manualBoxSizeFieldYMin",
-                  label: "Box Y min (m)",
-                  mono: true,
+                  label: "Box Y min",
                   showWhen: (d) => d.manualBoxSizeFieldEnabled,
-                  type: "text",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   key: "manualBoxSizeFieldYMax",
-                  label: "Box Y max (m)",
-                  mono: true,
+                  label: "Box Y max",
                   showWhen: (d) => d.manualBoxSizeFieldEnabled,
-                  type: "text",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   key: "manualBoxSizeFieldZMin",
-                  label: "Box Z min (m)",
-                  mono: true,
+                  label: "Box Z min",
                   showWhen: (d) => d.manualBoxSizeFieldEnabled,
-                  type: "text",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   key: "manualBoxSizeFieldZMax",
-                  label: "Box Z max (m)",
-                  mono: true,
+                  label: "Box Z max",
                   showWhen: (d) => d.manualBoxSizeFieldEnabled,
-                  type: "text",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
               ],
               title: "Manual Box Size Field",
@@ -1475,18 +1603,28 @@ export function ObjectMeshInspectorSpecPanel({
               modeTabId: "refinement",
               rows: [
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   disabledReason: customDisabled,
                   key: "edgeMaximumElementSize",
-                  label: "Edge max element size (m)",
-                  mono: true,
-                  type: "text",
+                  label: "Edge max element size",
+                  min: 0,
+                  minExclusive: true,
+                  placeholder: "Inherit",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   disabledReason: customDisabled,
                   key: "edgeThickness",
-                  label: "Edge thickness (m)",
-                  mono: true,
-                  type: "text",
+                  label: "Edge thickness",
+                  min: 0,
+                  minExclusive: true,
+                  placeholder: "Inherit",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
                   disabledReason: customDisabled,
@@ -1497,18 +1635,28 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "text",
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   disabledReason: customDisabled,
                   key: "cornerMaximumElementSize",
-                  label: "Corner max element size (m)",
-                  mono: true,
-                  type: "text",
+                  label: "Corner max element size",
+                  min: 0,
+                  minExclusive: true,
+                  placeholder: "Inherit",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
+                  allowEmpty: true,
+                  defaultDisplayUnit: "nm",
                   disabledReason: customDisabled,
                   key: "cornerExtent",
-                  label: "Corner extent (m)",
-                  mono: true,
-                  type: "text",
+                  label: "Corner extent",
+                  min: 0,
+                  minExclusive: true,
+                  placeholder: "Inherit",
+                  type: "quantity",
+                  units: LENGTH_UNITS,
                 },
                 {
                   disabledReason: customDisabled,

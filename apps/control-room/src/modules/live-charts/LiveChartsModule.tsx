@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 
+import { analysisContextStore, buildActiveStudySourceId } from "@/kernel/analysis";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import {
   useFrequencyDomainManifestResource,
@@ -160,6 +161,40 @@ export default function LiveChartsModule({ kernel }: ModuleProps) {
         range: { fromSI: lo, toSI: hi },
         selectedSeriesIds: [],
       });
+      const activeStage =
+        stageExecution.data?.stages?.find(
+          (stage) => stage.index === stageExecution.data?.active_stage_index,
+        )?.stage_id ?? undefined;
+      const ctxStore = kernel.analysisContext ?? analysisContextStore;
+      const currentSource = ctxStore.get().activeSource;
+      const sessionId = kernel.api?.getActiveSessionId?.() ?? "current";
+      const apiBaseUrl =
+        typeof kernel.api?.getBaseUrl === "function" ? kernel.api.getBaseUrl() : null;
+      const sessionScopeKey = kernel.api?.getSessionScopeKey?.() ?? null;
+      const targetSource = currentSource ?? {
+        kind: "active-study" as const,
+        id: buildActiveStudySourceId({
+          apiBaseUrl,
+          sessionId,
+          sessionScopeKey,
+          runId: "current",
+        }),
+        sessionId,
+        runId: "current",
+        status: "running" as const,
+        label: "Active Study",
+      };
+      ctxStore.applyOpenTarget({
+        source: targetSource,
+        moduleId: "analysis.postprocess",
+        viewSurface: "charts",
+        focus: {
+          datasetId: "table:default",
+          ...(activeStage ? { stageId: activeStage } : {}),
+          timeWindowS: [lo, hi],
+          timeWindowSeriesId: activeDescriptorId,
+        },
+      });
       void kernel.commands.execute(
         "analysis-plots.open",
         createCommandContext("live-charts", kernel, {
@@ -172,7 +207,7 @@ export default function LiveChartsModule({ kernel }: ModuleProps) {
         }),
       );
     },
-    [kernel],
+    [activeDescriptorId, kernel, stageExecution.data],
   );
 
   const handleOpen2dSplit = useCallback(() => {

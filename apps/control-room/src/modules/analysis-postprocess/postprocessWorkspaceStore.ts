@@ -835,6 +835,27 @@ export class PostprocessWorkspaceController {
       };
     }
 
+    const contextTimeWindow = ctx.focus?.timeWindowS;
+    if (
+      Array.isArray(contextTimeWindow) &&
+      contextTimeWindow.length === 2 &&
+      Number.isFinite(contextTimeWindow[0]) &&
+      Number.isFinite(contextTimeWindow[1]) &&
+      contextTimeWindow[1] > contextTimeWindow[0]
+    ) {
+      const [loS, hiS] = contextTimeWindow;
+      if (
+        this.state.spec.t_start_s !== loS ||
+        this.state.spec.t_end_s !== hiS
+      ) {
+        nextPatch.spec = {
+          ...(nextPatch.spec ?? this.state.spec),
+          t_start_s: loS,
+          t_end_s: hiS,
+        };
+      }
+    }
+
     const source = ctx.activeSource;
     if (source?.kind === "standalone-file") {
       if (this.state.selectedTrajectoryPath !== source.path) {
@@ -907,16 +928,52 @@ export class PostprocessWorkspaceController {
       }
 
       const trajectories = response.trajectories ?? [];
+      const activeSource = this.getContextStore().get().activeSource;
       const currentSelected = this.state.selectedTrajectoryPath;
       const selectedStillInList =
         currentSelected !== null &&
         trajectories.some((item) => item.path === currentSelected);
+
+      // P1-09: Only auto-select a trajectory that provably belongs to the active source's
+      // run or folder; never silently adopt an unrelated run's trajectory by mtime alone.
+      const findOwnedTrajectory = (): TrajectoryFileSummary | null => {
+        if (!activeSource) return trajectories[0] ?? null;
+        if (activeSource.kind === "standalone-file") {
+          return trajectories.find((item) => item.path === activeSource.path) ?? null;
+        }
+        if (activeSource.kind === "folder-batch") {
+          return (
+            trajectories.find(
+              (item) =>
+                item.path.startsWith(activeSource.rootPath) ||
+                activeSource.memberPaths.includes(item.path),
+            ) ?? null
+          );
+        }
+        const runId = activeSource.runId?.trim() ?? "";
+        const folderPath = activeSource.kind === "saved-run" ? activeSource.folderPath?.trim() : "";
+        if (folderPath) {
+          const byFolder = trajectories.find((item) => item.path.startsWith(folderPath));
+          if (byFolder) return byFolder;
+        }
+        if (runId && runId !== "current" && runId !== "run:current") {
+          return (
+            trajectories.find(
+              (item) =>
+                item.run_id === runId ||
+                item.path.includes(`/${runId}/`) ||
+                item.path.endsWith(`/${runId}`),
+            ) ?? null
+          );
+        }
+        return trajectories[0] ?? null;
+      };
+
       const selected = selectedStillInList
         ? currentSelected
-        : (trajectories[0]?.path ?? null);
+        : (findOwnedTrajectory()?.path ?? null);
 
       const currentSpecPath = this.state.spec.path.trim();
-      const activeSource = this.getContextStore().get().activeSource;
       const specMatchesActiveStandalone =
         activeSource?.kind === "standalone-file" &&
         activeSource.path === currentSpecPath;

@@ -318,7 +318,9 @@ void add_zhang_li_stt_rhs_aos(
     const double beta = ctx.stt.beta;
     const bool canonical_v1 =
         ctx.stt.formula_version == FULLMAG_FEM_STT_FORMULA_ZHANG_LI_V1;
-    const double drift_scalar = canonical_v1
+    const bool canonical_v2 =
+        ctx.stt.formula_version == FULLMAG_FEM_STT_FORMULA_ZHANG_LI_V2;
+    const double drift_scalar = (canonical_v1 || canonical_v2)
         ? (ctx.stt.lande_g * MU_B * ctx.stt.degree) / (2.0 * E_CHARGE_EXACT)
         : (ctx.stt.degree * MU_B) / (E_CHARGE_LEGACY * (1.0 + beta * beta));
     const double jx_scaled = ctx.stt.current_density_am2[0] * drift_scalar;
@@ -331,6 +333,9 @@ void add_zhang_li_stt_rhs_aos(
     ensure_zhang_li_stencil_cache(ctx, workspace);
 
     const auto &cache = workspace.stencil;
+    // zhang_li.fullmag.v1 preserves the historical -1 sign; zhang_li.fullmag.v2
+    // uses the physically correct +1 electron-drift sign for conventional J_c
+    // (u_e = -(g mu_B P / (2 e Ms)) J_c, matching Zhang-Li 2004 / Thiaville 2005 / Najafi SP5).
     const double direction = canonical_v1 ? -1.0 : 1.0;
     const double uniform_alpha = ctx.material_fields.material.damping;
     const auto &alpha_field = ctx.material_fields.alpha_field;

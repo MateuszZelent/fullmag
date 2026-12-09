@@ -680,7 +680,7 @@ fn required_storage_nullable<'de, D: serde::Deserializer<'de>>(deserializer: D)
     <Option<Value> as serde::Deserialize>::deserialize(deserializer)
 }
 
-pub(crate) const MAX_FROZEN_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_FROZEN_OUTPUT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Read common output bindings under the original manifest version. New V4
 /// observation/history closure must be traversed separately, never erased.

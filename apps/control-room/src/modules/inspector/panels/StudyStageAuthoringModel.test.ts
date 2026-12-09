@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ActiveLaneCapabilitySnapshot } from "@/kernel/resources/useActiveLaneCapabilities";
 import { toEigenmodesStudyStageDraft } from "../inspectors/study/stages/spectralStageShared";
 import {
+  buildEigenmodesStageNotices,
   buildHydratedEigenmodesBaseline,
   createFallbackEigenmodesBaseline,
 } from "../inspectors/study/stages/spectralStageModels";
@@ -11,6 +12,7 @@ import {
   createDefaultStudyStageDraft,
   createStudyStageDraft,
   createStudyStageDrafts,
+  isPeriodicSpinWaveBc,
   relaxationAlgorithmAvailability,
   studyStageDraftToSceneStage,
   validateStudyStageDraft,
@@ -960,6 +962,79 @@ describe("StudyStageAuthoringModel", () => {
       include_demag: true,
       magnetostatic_bc: "periodic_airbox_k0",
     });
+  });
+
+  it("accepts canonical periodic spin-wave BC JSON objects and strings for periodic_airbox_k0", () => {
+    expect(
+      isPeriodicSpinWaveBc('{"kind":"periodic","pair_ids":["x_faces","y_faces"]}'),
+    ).toBe(true);
+    expect(
+      isPeriodicSpinWaveBc({ kind: "periodic", pair_ids: ["x_faces", "y_faces"] }),
+    ).toBe(true);
+    expect(isPeriodicSpinWaveBc("periodic")).toBe(true);
+    expect(isPeriodicSpinWaveBc("periodic_1d")).toBe(true);
+    expect(isPeriodicSpinWaveBc("periodic_2d")).toBe(true);
+    expect(isPeriodicSpinWaveBc("free")).toBe(false);
+    expect(isPeriodicSpinWaveBc("floquet")).toBe(false);
+    expect(isPeriodicSpinWaveBc('{"kind":"free"}')).toBe(false);
+
+    const canonicalStageDraft = createStudyStageDraft(
+      {
+        kind: "eigenmodes",
+        stage_id: "eigen_2",
+        calculation_mode: "fmr_modal",
+        equilibrium_source: "relax",
+        include_demag: true,
+        damping_policy: "ignore",
+        magnetostatic_bc: "periodic_airbox_k0",
+        k_vector: [0, 0, 0],
+        bc: { kind: "periodic", pair_ids: ["x_faces", "y_faces"] },
+        count: 28,
+      },
+      1,
+    );
+
+    expect(validateStudyStageDraft(canonicalStageDraft)).toEqual([]);
+
+    const hydrated = buildHydratedEigenmodesBaseline({
+      requestedDevice: "gpu",
+      requestedPrecision: "double",
+      selectedStageDraft: canonicalStageDraft,
+      selectedStageIndex: 1,
+      selection: {
+        kind: "study.stage.eigenmodes",
+        ref: { type: "study-stage", stageId: "eigen_2", stageIndex: 1 },
+      },
+      stageDrafts: [createDefaultStudyStageDraft("relax", 0), canonicalStageDraft],
+    });
+    expect(hydrated.lateralBc).toBe("custom");
+    expect(hydrated.customBcText).toBe(
+      '{"kind":"periodic","pair_ids":["x_faces","y_faces"]}',
+    );
+    expect(
+      buildEigenmodesStageNotices({
+        d: hydrated,
+        lastAuthoringError: null,
+      }),
+    ).toEqual([]);
+
+    // periodic_2d and periodic_1d also pass periodic_airbox_k0 validation cleanly
+    for (const bc of ["periodic", "periodic_1d", "periodic_2d"]) {
+      const issues = validateStudyStageDraft({
+        ...canonicalStageDraft,
+        bc,
+      });
+      expect(issues).toEqual([]);
+    }
+
+    // Non-periodic spin-wave BCs still report the error
+    for (const bc of ["free", "pinned", "floquet", '{"kind":"free"}']) {
+      const messages = validateStudyStageDraft({
+        ...canonicalStageDraft,
+        bc,
+      }).map((i) => i.message);
+      expect(messages).toContain("periodic_airbox_k0 requires periodic spin-wave BC.");
+    }
   });
 
   it("requires both static and advertised capability for TPI", () => {

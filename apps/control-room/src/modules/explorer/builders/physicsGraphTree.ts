@@ -540,24 +540,42 @@ function statusForActivation(
 function labelForKind(kind: string): string {
   const labels: Record<string, string> = {
     current_transport: "Charge transport",
+    exchange_bias: "Exchange Bias",
+    external_circuit: "External Circuit",
+    interfacial_anisotropy: "Interfacial Anisotropy",
+    interlayer_exchange: "Interlayer Exchange",
     oersted_field: "Oersted Field",
     regional_field_drive: "Field Drive",
     [MASK_FIELD_DRIVE_MODULE_KIND]: "Mask Antenna",
     spin_interface: "HM/FM interface",
     spin_torque: "Transport torque",
     spin_transport: "Spin transport",
+    tunnel_barrier: "Tunnel Barrier",
+    voronoi_granular: "Voronoi Granular",
   };
   return labels[kind] ?? kind.replaceAll("_", " ");
 }
 
 function iconForKind(kind: string): ExplorerNode["icon"] {
-  if (kind === "current_transport" || kind === "spin_transport") return "activity";
+  if (
+    kind === "current_transport" ||
+    kind === "spin_transport" ||
+    kind === "external_circuit"
+  ) {
+    return "activity";
+  }
   if (
     kind === "oersted_field" ||
     kind === "regional_field_drive" ||
     kind === MASK_FIELD_DRIVE_MODULE_KIND
   ) return "wave";
-  if (kind === "spin_torque") return "magnet";
+  if (
+    kind === "spin_torque" ||
+    kind === "exchange_bias" ||
+    kind === "interfacial_anisotropy"
+  ) {
+    return "magnet";
+  }
   return "layers";
 }
 

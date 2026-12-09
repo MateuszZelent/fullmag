@@ -531,11 +531,28 @@ function FrequencyDomainProgressStrip({
   progress: FooterFrequencyDomainProgress;
 }) {
   const barWidth = progress.percent ?? 100;
+  const modesChip = progress.modesLabel
+    ? progress.modesLabel.includes("/")
+      ? `${progress.modesLabel} modes`
+      : progress.modesLabel.endsWith("requested")
+        ? `${progress.modesLabel.replace(/ requested$/, "")} modes requested`
+        : `${progress.modesLabel} modes`
+    : null;
   const chips = [
     progress.solutionLabel ?? progress.pointLabel,
-    progress.frequencyLabel && progress.frequencyLabel !== "pending" ? progress.frequencyLabel : null,
+    progress.subwindowLabel && progress.subwindowLabel !== progress.pointLabel
+      ? progress.subwindowLabel
+      : null,
+    modesChip,
+    progress.frequencyLabel && progress.frequencyLabel !== "pending"
+      ? progress.frequencyLabel
+      : null,
     progress.modeLabel ?? progress.rangeLabel,
   ].filter((l): l is string => Boolean(l));
+  const ariaValueText =
+    progress.percent === null
+      ? `${progress.phaseLabel ?? progress.title} (${progress.percentLabel})`
+      : `${progress.phaseLabel ?? progress.title}: ${progress.percentLabel}`;
 
   return (
     <div className="fm-footer-telemetry__freq-strip" title={progress.detail}>
@@ -557,6 +574,7 @@ function FrequencyDomainProgressStrip({
         aria-valuemax={100}
         aria-valuemin={0}
         aria-valuenow={progress.percent ?? undefined}
+        aria-valuetext={ariaValueText}
         role="progressbar"
         className={
           progress.percent === null
@@ -1907,12 +1925,18 @@ function EigensolveTelemetryBoard({
   const byId = new Map(metrics.map((metric) => [metric.id, metric]));
   const stateM = byId.get("eigensolve-state");
   const stageM = byId.get("eigensolve-stage");
+  const phaseM = byId.get("eigensolve-phase");
+  const modesM = byId.get("eigensolve-modes");
+  const workloadM = byId.get("eigensolve-workload");
   const progressM = byId.get("eigensolve-progress");
   const solverM = byId.get("eigensolve-solver");
   const residualM = byId.get("eigensolve-residual");
   const elapsedM = byId.get("eigensolve-elapsed");
   const resultsM = byId.get("eigensolve-results");
-  const summaryCopy = metrics.map((metric) => `${metric.label}: ${metric.value}`).join(" · ");
+  const summaryCopy = metrics
+    .filter((metric) => metric.id !== "eigensolve-stage")
+    .map((metric) => `${metric.label}: ${metric.value}`)
+    .join(" · ");
 
   return (
     <div
@@ -1935,15 +1959,18 @@ function EigensolveTelemetryBoard({
             {stateM?.value ?? statusState}
           </span>
         </header>
-        <div className="fm-footer-telemetry__subview-hero" title={progressM?.detail}>
-          {progressM?.value ?? "—"}
+        <div
+          className="fm-footer-telemetry__subview-hero"
+          title={phaseM?.detail ?? progressM?.detail}
+        >
+          {phaseM?.value ?? progressM?.value ?? "—"}
         </div>
         {frequencyDomainProgress ? (
           <FrequencyDomainProgressStrip progress={frequencyDomainProgress} />
         ) : null}
         <div className="fm-footer-telemetry__rows">
-          {stateM ? renderTelemetryMetricRow(stateM, "runtime", clipboard) : null}
-          {stageM ? renderTelemetryMetricRow(stageM, "runtime", clipboard) : null}
+          {modesM ? renderTelemetryMetricRow(modesM, "runtime", clipboard) : null}
+          {workloadM ? renderTelemetryMetricRow(workloadM, "runtime", clipboard) : null}
         </div>
       </section>
 
@@ -1955,7 +1982,7 @@ function EigensolveTelemetryBoard({
         style={{ "--fm-telemetry-rows": 3 } as CSSProperties}
       >
         <header className="fm-footer-telemetry__group-head">
-          <h3 className="fm-footer-telemetry__group-title">Solver &amp; residual</h3>
+          <h3 className="fm-footer-telemetry__group-title">Solver &amp; convergence</h3>
           <CardCopyButton
             ariaLabel="Copy eigensolve telemetry summary"
             clipboard={clipboard}
@@ -1967,8 +1994,8 @@ function EigensolveTelemetryBoard({
         </header>
         <div className="fm-footer-telemetry__rows">
           {solverM ? renderTelemetryMetricRow(solverM, "solver", clipboard) : null}
-          {residualM ? renderTelemetryMetricRow(residualM, "solver", clipboard) : null}
           {progressM ? renderTelemetryMetricRow(progressM, "solver", clipboard) : null}
+          {residualM ? renderTelemetryMetricRow(residualM, "solver", clipboard) : null}
         </div>
       </section>
 

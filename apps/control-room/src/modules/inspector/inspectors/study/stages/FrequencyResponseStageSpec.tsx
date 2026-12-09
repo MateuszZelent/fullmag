@@ -30,6 +30,7 @@ import {
 } from "../../../panels/frequencyDomainInspectorModel";
 import type { StudyStageModel } from "../../../panels/StudyInspectorPanelModel";
 import {
+  isPeriodicSpinWaveBc,
   readStageTextureAssignments,
   validateStudyStageDraft,
 } from "../../../panels/StudyStageAuthoringModel";
@@ -695,9 +696,9 @@ function FrequencyResponseStageInspectorPanelView({
               label: "Periodic boundary pairs",
               type: "readonly",
               showWhen: (d) =>
-                d.lateralBc === "periodic_1d" ||
-                d.lateralBc === "periodic_2d" ||
-                d.magnetostaticBc !== "open",
+                isPeriodicSpinWaveBc(
+                  d.lateralBc === "custom" ? d.customBcText : d.lateralBc,
+                ) || d.magnetostaticBc !== "open",
               format: () => summarizePeriodicPairsResource(periodicPairs),
             },
             {

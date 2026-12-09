@@ -147,6 +147,11 @@ impl SharedBinaryCache {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
 }
 
 #[derive(Clone)]
@@ -228,6 +233,11 @@ impl PlanarSampleCache {
         );
         self.total_bytes += estimated_bytes;
     }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
 }
 
 fn estimate_planar_sample_bytes(result: &PlanarSampleResult) -> usize {
@@ -303,6 +313,10 @@ impl JsonResourceCache {
         self.entries.remove(&key);
         true
     }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 impl BinaryCache {
@@ -356,6 +370,11 @@ impl BinaryCache {
             },
         );
         self.total_bytes += len;
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
     }
 
     /// Invalidate all entries whose key starts with `prefix`.
@@ -561,6 +580,10 @@ impl VerifiedInspectionCache {
         self.entries.insert(key,(value,self.access,entry_bytes));
         Ok(())
     }
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
 }
 
 pub(crate) struct QuantityDataPlaneStore {
@@ -636,6 +659,24 @@ impl QuantityDataPlaneStore {
                 DEFAULT_MAX_PLANAR_OPERATOR_BYTES,
             )),
         }
+    }
+
+    /// Evict all cached projections, slices, topologies, and verified inspection
+    /// views (e.g. after deleting a calculation run so stale modes/meshes cannot
+    /// be served).
+    pub(crate) async fn clear_all(&self) {
+        if let Ok(mut guard) = self.verified_inspection_cache.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.topology_cache.lock() {
+            guard.clear();
+        }
+        self.projection_cache.lock().await.clear();
+        self.scalar_slice_cache.lock().await.clear();
+        self.arrow_slice_cache.lock().await.clear();
+        self.fem_spatial_index_cache.lock().await.clear();
+        self.topological_charge_cache.lock().await.clear();
+        self.planar_sample_cache.lock().await.clear();
     }
 
     pub(crate) async fn get_or_sample_planar<F, Fut>(

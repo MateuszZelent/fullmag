@@ -102,10 +102,12 @@ mod eigen_path_guards;
 mod eigen_path_manifest;
 use eigen_path_artifacts::*;
 pub(super) use eigen_path_artifacts::{
-    eigen_path_candidate_mode_indices_for_sample, eigen_path_tracking_outputs,
+    deduplicate_auxiliary_artifacts_by_path, eigen_path_candidate_mode_indices_for_sample,
+    eigen_path_tracking_outputs, remap_single_k_mode_artifacts,
 };
 pub(super) use eigen_path_guards::eigen_path_single_k_point_plan;
 use eigen_path_guards::*;
+pub(super) use eigen_path_manifest::eigen_path_coefficients_storage_format;
 use eigen_path_manifest::*;
 
 pub(super) struct InterruptedSingleK {
@@ -1437,7 +1439,7 @@ pub(crate) mod test_support {
             "operator_input_signature_sha256": mode_metadata["operator_input_signature_sha256"],
             "phase_constraint_sha256": mode_metadata["phase_constraint_sha256"],
         });
-        crate::fem::eigen_physical_potential::physical_potential_artifacts(
+        crate::fem::eigen_physical_potential::physical_potential_artifacts_for_profile(
             &topology,
             &phi_real,
             scalar_class_count,
@@ -1446,6 +1448,8 @@ pub(crate) mod test_support {
             sample_index,
             raw_mode_index,
             &provenance,
+            fullmag_ir::ModalStorageProfileIR::Scientific,
+            None,
         )
         .expect("test physical potential artifacts are valid")
     }
@@ -1491,6 +1495,8 @@ pub(crate) mod test_support {
                     sample_indices: vec![0],
                     sample_labels: Vec::new(),
                 }),
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
             OutputIR::EigenMode {
                 field: "mode_complex".to_string(),
@@ -1501,6 +1507,8 @@ pub(crate) mod test_support {
                     sample_indices: vec![1],
                     sample_labels: Vec::new(),
                 }),
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
         ];
         assert!(crate::fem::eigen_sweep::bias_field_branch_tracking_requested(
@@ -1749,8 +1757,15 @@ pub(crate) mod test_support {
             let vector_path = format!(
                 "eigen/mode_fields/sample_{sample_index:04}/mode_{raw_mode_index:04}/vector.bin"
             );
+            assert!(
+                artifact_bytes(&merged, &vector_path).is_none(),
+                "Scientific profile without legacy_export must omit {vector_path}"
+            );
+            let zarr_chunk_path = format!(
+                "eigen/mode_fields.zarr/sample_{sample_index:04}/mode_{raw_mode_index:04}/vector_xyz_complex/0.0.0"
+            );
             assert_eq!(
-                artifact_bytes(&merged, &vector_path),
+                artifact_bytes(&merged, &zarr_chunk_path),
                 Some(expected_cartesian_mode_bytes(plan.mesh.nodes.len(), component, scale).as_slice())
             );
             let zarr_attrs_path = format!(
@@ -1847,13 +1862,39 @@ pub(crate) mod test_support {
                 );
             }
             let potential_manifest_path = format!(
-                "eigen/mode_fields/sample_{sample_index:04}/mode_{raw_mode_index:04}/physical_potential.v1.json"
+                "eigen/mode_fields/sample_{sample_index:04}/mode_{raw_mode_index:04}/physical_potential.v2.json"
             );
+            assert!(artifact_bytes(
+                &merged,
+                &format!(
+                    "eigen/mode_fields/sample_{sample_index:04}/mode_{raw_mode_index:04}/physical_potential.v1.json"
+                )
+            )
+            .is_none());
+            assert!(artifact_bytes(
+                &merged,
+                &format!(
+                    "eigen/mode_fields/sample_{sample_index:04}/mode_{raw_mode_index:04}/demag_element_full.bin"
+                )
+            )
+            .is_none());
             let potential_manifest: Value = serde_json::from_slice(
                 artifact_bytes(&merged, &potential_manifest_path)
-                    .expect("selected physical-potential manifest is published"),
+                    .expect("selected physical-potential v2 manifest is published"),
             )
-            .expect("selected physical-potential manifest is valid JSON");
+            .expect("selected physical-potential v2 manifest is valid JSON");
+            assert_eq!(
+                potential_manifest["schema_version"],
+                "fem_modal_physical_potential.v2"
+            );
+            assert_eq!(
+                potential_manifest["potential"]["representation_identity"],
+                "expanded_full_potential"
+            );
+            assert_eq!(
+                potential_manifest["demag_field"]["storage"],
+                "on_demand_p1_gradient"
+            );
             for key in [
                 "source_mesh_topology_sha256",
                 "operator_input_signature_sha256",
@@ -1887,6 +1928,8 @@ pub(crate) mod test_support {
             indices: vec![1],
             branches: Vec::new(),
             sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         }];
         assert!(!crate::fem::eigen_sweep::bias_field_branch_tracking_requested(
             &raw_outputs
@@ -2029,6 +2072,7 @@ pub(crate) mod test_support {
                 || artifact.relative_path.starts_with("eigen/mode_fields/")
                 || artifact.relative_path.starts_with("eigen/mode_fields.zarr/")
                 || artifact.relative_path.ends_with("physical_potential.v1.json")
+                || artifact.relative_path.ends_with("physical_potential.v2.json")
                 || artifact.relative_path.ends_with("potential_full.bin")
                 || artifact.relative_path.ends_with("demag_element_full.bin")
         }));
@@ -2122,6 +2166,8 @@ pub(crate) mod test_support {
             indices: Vec::new(),
             branches: vec![99],
             sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         }];
         let unknown = crate::fem::eigen_sweep::execute_bias_field_sweep_with_publication(
             &plan,
@@ -2506,11 +2552,14 @@ pub(super) fn track_bias_field_sweep_samples(
         .iter()
         .map(|sample| sample.sample.clone())
         .collect::<Vec<_>>();
-    materialize_selected_path_physical_potential_artifacts(
+    let (potential_profile, _) =
+        crate::fem::eigen_output::resolve_modal_storage_profile(outputs);
+    materialize_selected_path_physical_potential_artifacts_for_profile(
         plan,
         &sample_descriptors,
         &actual_mode_ids,
         selection.field_mode_ids(),
+        potential_profile,
         &mut mode_artifacts,
     )?;
     retain_selected_eigen_path_mode_artifacts(&mut mode_artifacts, selection.field_mode_ids());
@@ -2733,6 +2782,7 @@ pub(super) fn track_bias_field_sweep_samples(
                 && !artifact.relative_path.starts_with("eigen/modes/")
                 && !artifact.relative_path.starts_with("eigen/mode_fields/")
                 && !artifact.relative_path.starts_with("eigen/mode_fields.zarr/")
+                && !artifact.relative_path.starts_with("eigen/coefficients.zarr/")
         });
     }
 
@@ -3305,6 +3355,7 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
         progress: std::sync::Mutex<Option<&'p mut fem_eigen::FemEigenProgressCallback<'c>>>,
         execution: PlannedFemEigenExecution<'a>,
         engine: FemEngine,
+        total_samples: usize,
         mode_artifacts: RefCell<Vec<AuxiliaryArtifact>>,
         checkpoint_root: Option<std::path::PathBuf>,
         publication_outputs: Vec<OutputIR>,
@@ -3364,7 +3415,15 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
                         &mut *sink,
                         fem_eigen::FemEigenProgress {
                             phase: "preparing_k_path_sample",
+                            percent: if self.total_samples > 1 {
+                                (sample.sample_index as f64 / self.total_samples as f64) * 100.0
+                            } else {
+                                0.0
+                            },
                             requested_modes: plan.count as usize,
+                            current_sample: u32::try_from(sample.sample_index.saturating_add(1))
+                                .ok(),
+                            total_samples: u32::try_from(self.total_samples.max(1)).ok(),
                             ..Default::default()
                         },
                     ))
@@ -3488,13 +3547,32 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
             let progress_sink = &self.progress;
             // Keep cancellation and native EPS/KSP telemetry connected for every
             // path sample, including the first relax-stage continuation.
-            let mut forward = |event| match progress_sink.lock() {
-                Ok(mut sink) => sink
-                    .as_deref_mut()
-                    .map_or(crate::types::StepAction::Continue, |callback| {
-                        callback(event)
-                    }),
-                Err(_) => crate::types::StepAction::Stop,
+            let total_samples = self.total_samples.max(1);
+            let sample_index = sample.sample_index;
+            let current_sample = u32::try_from(sample_index.saturating_add(1)).ok();
+            let total_samples_u32 = u32::try_from(total_samples).ok();
+            let mut forward = |mut event: fem_eigen::FemEigenProgress| {
+                if event.current_sample.is_none() {
+                    event.current_sample = current_sample;
+                }
+                if event.total_samples.is_none() {
+                    event.total_samples = total_samples_u32;
+                }
+                if total_samples > 1 && event.percent.is_finite() {
+                    let local_fraction = event.percent.clamp(0.0, 100.0) / 100.0;
+                    event.percent = (((sample_index as f64) + local_fraction)
+                        / (total_samples as f64)
+                        * 100.0)
+                        .clamp(0.0, 100.0);
+                }
+                match progress_sink.lock() {
+                    Ok(mut sink) => sink
+                        .as_deref_mut()
+                        .map_or(crate::types::StepAction::Continue, |callback| {
+                            callback(event)
+                        }),
+                    Err(_) => crate::types::StepAction::Stop,
+                }
             };
             let potential_publication = EigenPathPotentialPublication {
                 outputs: self.publication_outputs.clone(),
@@ -3869,6 +3947,10 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
         } else {
             (HashMap::new(), None, None)
         };
+    let total_samples = crate::eigen::expand_k_sampling(plan.k_sampling.as_ref())
+        .map(|samples| samples.len())
+        .unwrap_or(1)
+        .max(1);
     let adapter = KSolverAdapter {
         progress: std::sync::Mutex::new(if pool_interruption.is_some() {
             None
@@ -3877,6 +3959,7 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
         }),
         execution,
         engine,
+        total_samples,
         mode_artifacts: RefCell::new(Vec::new()),
         checkpoint_root,
         publication_outputs: outputs.to_vec(),
@@ -3888,6 +3971,15 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
         periodic_airbox_k0_metrics: RefCell::new(None),
         precomputed: RefCell::new(precomputed),
         parallel_report,
+    };
+    #[cfg(feature = "fem-gpu")]
+    let path_cache = if engine == FemEngine::NativeGpu
+        && total_samples > 1
+        && native_gpu_modal_window_has_floquet_dynamic_demag_path(plan)
+    {
+        crate::native_fem::ModalGpuPathCache::begin()?
+    } else {
+        None
     };
     let path_solve = match pool_interruption {
         Some((_, accepted_prefix_len)) => run_path_prefix_or_single_controlled(
@@ -3906,6 +3998,8 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
             plan.mode_tracking.as_ref(),
         ),
     };
+    #[cfg(feature = "fem-gpu")]
+    drop(path_cache);
     let (mut path_result, direct_interruption) = match path_solve {
         Ok(PathSolveOutcome::Completed(result)) => (result, None),
         Ok(PathSolveOutcome::Interrupted {
@@ -3972,7 +4066,7 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
     }
     if (periodic_airbox_k0_runtime_supported(plan)
         || open_airbox_k0_runtime
-        || native_gpu_modal_window_has_floquet_dynamic_demag_path(plan))
+        || homogeneous_floquet_gpu_cudss_sample_identity(plan, &path_result).is_some())
         && engine == FemEngine::NativeGpu
     {
         path_result.solver_model = crate::eigen::EigenSolverModel::ProductionGpuModalDeviceKrylov;
@@ -4037,11 +4131,14 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
             })
         })
         .collect::<BTreeSet<_>>();
-    materialize_selected_path_physical_potential_artifacts(
+    let (potential_profile, _) =
+        crate::fem::eigen_output::resolve_modal_storage_profile(outputs);
+    materialize_selected_path_physical_potential_artifacts_for_profile(
         plan,
         &sample_descriptors,
         &actual_mode_ids,
         selection.field_mode_ids(),
+        potential_profile,
         &mut mode_artifacts,
     )?;
 

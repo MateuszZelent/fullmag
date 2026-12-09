@@ -1,8 +1,8 @@
 //! Exact accepted FEM Relax output and its typed modal StepOutput consumer.
 use anyhow::{bail, Context, Result};
 use fullmag_application::{
-    decode_fem_relax_stage_handoff, encode_fem_relax_stage_handoff,
-    FemRelaxStageHandoff, FemRelaxStageHandoffProducer, PreparationBinding,
+    decode_fem_relax_stage_handoff, encode_fem_relax_stage_handoff, FemRelaxStageHandoff,
+    FemRelaxStageHandoffProducer, PreparationBinding, ResourceKind,
     FEM_RELAX_STAGE_HANDOFF_CODEC_ID, FEM_RELAX_STAGE_HANDOFF_CODEC_VERSION,
     FEM_RELAX_STAGE_HANDOFF_MAX_BYTES, FEM_RELAX_STAGE_HANDOFF_PORT_ID,
 };
@@ -92,6 +92,22 @@ fn source_fem_plan<'a>(plan: &'a ExecutionPlanIR) -> Result<&'a fullmag_ir::FemP
         bail!("accepted Relax handoff source plan has no relaxation stage");
     }
     Ok(fem)
+}
+
+fn expected_static_pbc_execution_engine_for_device(device: &str) -> Result<&'static str> {
+    match device {
+        "cpu" => Ok("fem_cpu_native"),
+        "gpu" => Ok("fem_native_gpu"),
+        other => bail!("unsupported resolved Relax device `{other}` for static PBC attestation"),
+    }
+}
+
+fn expected_static_pbc_execution_engine_for_lease_kind(kind: &ResourceKind) -> Result<&'static str> {
+    match kind {
+        ResourceKind::Cpu => Ok("fem_cpu_native"),
+        ResourceKind::Gpu => Ok("fem_native_gpu"),
+        other => bail!("unsupported Relax lease resource kind `{other:?}` for static PBC attestation"),
+    }
 }
 
 fn validate_cpu_relax_source(step: &AcceptedWorkerStep, plan: &ExecutionPlanIR) -> Result<()> {
@@ -239,10 +255,12 @@ pub(crate) fn collect_handoff(
             &mut used,
             maximum,
         )?;
+        let expected_execution_engine =
+            expected_static_pbc_execution_engine_for_device(prepared.resolved_device.as_str())?;
         fullmag_runner::decode_and_validate_fem_static_pbc_lane_attestation_v1(
             &bytes,
             source_plan,
-            "fem_cpu_native",
+            expected_execution_engine,
             "double",
         )
         .map_err(|error| anyhow::anyhow!(error.to_string()))
@@ -301,7 +319,7 @@ fn validate_started_source_owner(
     source_step_id: &str,
     source_task_id: &str,
     producer: &FemRelaxStageHandoffProducer,
-) -> Result<()> {
+) -> Result<&'static str> {
     let source_plan = accepted
         .lowered
         .steps
@@ -347,7 +365,7 @@ fn validate_started_source_owner(
     {
         bail!("accepted FEM Relax Started receipt does not bind the exact producer owner and plan");
     }
-    Ok(())
+    expected_static_pbc_execution_engine_for_lease_kind(&claim.lease.kind)
 }
 
 /// Resolve only the explicit accepted StepOutput pinned by modal preparation.
@@ -511,7 +529,7 @@ pub(crate) fn prepare_modal_handoff(
     {
         bail!("accepted FEM Relax handoff producer identity differs from the exact source task owner");
     }
-    validate_started_source_owner(
+    let expected_execution_engine = validate_started_source_owner(
         store,
         accepted,
         source_step_id,
@@ -584,7 +602,7 @@ pub(crate) fn prepare_modal_handoff(
             fullmag_runner::decode_and_validate_fem_static_pbc_lane_attestation_v1(
                 bytes,
                 source_fem,
-                "fem_cpu_native",
+                expected_execution_engine,
                 "double",
             )
             .map_err(|error| anyhow::anyhow!(error.to_string()))
@@ -600,4 +618,32 @@ pub(crate) fn prepare_modal_handoff(
     let _ = PreparationBinding::from_receipt(&source_preparation)
         .context("validate exact accepted FEM Relax preparation binding")?;
     Ok((plan, handoff))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_pbc_execution_engine_maps_cpu_and_gpu_strictly() {
+        assert_eq!(
+            expected_static_pbc_execution_engine_for_device("cpu").unwrap(),
+            "fem_cpu_native"
+        );
+        assert_eq!(
+            expected_static_pbc_execution_engine_for_device("gpu").unwrap(),
+            "fem_native_gpu"
+        );
+        assert!(expected_static_pbc_execution_engine_for_device("auto").is_err());
+
+        assert_eq!(
+            expected_static_pbc_execution_engine_for_lease_kind(&ResourceKind::Cpu).unwrap(),
+            "fem_cpu_native"
+        );
+        assert_eq!(
+            expected_static_pbc_execution_engine_for_lease_kind(&ResourceKind::Gpu).unwrap(),
+            "fem_native_gpu"
+        );
+        assert!(expected_static_pbc_execution_engine_for_lease_kind(&ResourceKind::Meshing).is_err());
+    }
 }

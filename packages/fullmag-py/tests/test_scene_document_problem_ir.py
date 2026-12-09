@@ -1143,3 +1143,185 @@ def test_scene_document_rejects_pinned_fem_mesh_for_explicit_fdm(tmp_path: Path)
             requested_mode="strict",
             source_root=tmp_path,
         )
+
+
+def test_scene_document_k0_eigenmodes_emits_all_modes_field_output(
+    tmp_path: Path,
+) -> None:
+    from fullmag.runtime.scene_document_ir import scene_document_to_execution_config
+
+    scene = _minimal_scene_document(tmp_path)
+    scene["study"]["backend"] = "fem"
+    scene["study"]["requested_backend"] = "fem"
+    scene["study"]["demag_enabled"] = True
+    scene["study"]["pbc"] = {
+        "axes": ["periodic", "periodic", "open"],
+        "demag": "periodic_airbox_k0",
+    }
+    scene["study"]["stages"] = [
+        {
+            "kind": "eigenmodes",
+            "stage_id": "eigen_gamma",
+            "eigen_count": 4,
+            "eigen_operator": "full_2x2",
+            "eigen_include_demag": True,
+            "eigen_damping_policy": "ignore",
+            "eigen_normalization": "unit_l2",
+            "eigen_equilibrium_source": "relax",
+            "eigen_magnetostatic_bc": "periodic_airbox_k0",
+            "eigen_spin_wave_bc": "periodic",
+            "eigen_k_vector": [0.0, 0.0, 0.0],
+            "eigen_target": "frequency_window",
+            "eigen_frequency_min": "4.0e9",
+            "eigen_frequency_max": "12.0e9",
+        }
+    ]
+    scene["study"].pop("study_pipeline", None)
+
+    execution_config = scene_document_to_execution_config(
+        scene,
+        requested_backend="fem",
+        requested_device="cpu",
+        requested_precision="double",
+        requested_mode="strict",
+        source_root=tmp_path,
+    )
+    outputs = execution_config["stages"][0]["ir"]["study"]["sampling"]["outputs"]
+    assert any(
+        out.get("kind") == "eigen_mode"
+        and out.get("field") == "mode"
+        and out.get("all_modes") is True
+        and out.get("profile", "scientific") == "scientific"
+        and out.get("legacy_export", False) is False
+        for out in outputs
+    ), f"expected all_modes eigen_mode output, got {outputs!r}"
+
+
+def test_eigen_mode_save_supports_storage_profile_and_legacy_export(
+    tmp_path: Path,
+) -> None:
+    def _compile_eigen_outputs(save_line: str) -> list[dict[str, object]]:
+        source = tmp_path / "eigen_profile_study.py"
+        source.write_text(
+            f"""import fullmag as fm
+study = fm.study('eigen-profile-study')
+study.engine('fem')
+film = study.geometry(fm.Box(40e-9, 20e-9, 2e-9), name='film', object_id='film')
+film.Ms = 800000
+film.Aex = 13e-12
+film.m = fm.texture.uniform(0, 0, 1)
+{save_line}
+study.eigenmodes(count=2, equilibrium_source='provided')
+""",
+            encoding="utf-8",
+        )
+        loaded = load_problem_from_script(source, lightweight_assets=True)
+        ir = loaded.to_ir(
+            requested_backend=BackendTarget.FEM,
+            execution_mode=ExecutionMode.STRICT,
+            execution_precision=ExecutionPrecision.DOUBLE,
+            include_geometry_assets=False,
+            source_root=tmp_path,
+        )
+        return [
+            out
+            for out in ir["study"]["sampling"]["outputs"]
+            if out.get("kind") == "eigen_mode"
+        ]
+
+    default_modes = _compile_eigen_outputs('study.save("mode", all_modes=True)')
+    assert default_modes == [
+        {
+            "kind": "eigen_mode",
+            "field": "mode",
+            "indices": [],
+            "all_modes": True,
+        }
+    ]
+
+    explicit_scientific = _compile_eigen_outputs(
+        'study.save("mode", all_modes=True, profile="scientific", legacy_export=False)'
+    )
+    assert explicit_scientific == default_modes
+
+    viz_modes = _compile_eigen_outputs(
+        'study.save("mode", all_modes=True, profile="visualization")'
+    )
+    assert viz_modes == [
+        {
+            "kind": "eigen_mode",
+            "field": "mode",
+            "indices": [],
+            "all_modes": True,
+            "profile": "visualization",
+        }
+    ]
+
+    qual_modes = _compile_eigen_outputs(
+        'study.save("mode", all_modes=True, profile="qualification", legacy_export=True)'
+    )
+    assert qual_modes == [
+        {
+            "kind": "eigen_mode",
+            "field": "mode",
+            "indices": [],
+            "all_modes": True,
+            "profile": "qualification",
+            "legacy_export": True,
+        }
+    ]
+    qual_script_path = tmp_path / "qual_roundtrip_source.py"
+    qual_script_path.write_text(
+        """import fullmag as fm
+study = fm.study('eigen-profile-study')
+study.engine('fem')
+film = study.geometry(fm.Box(40e-9, 20e-9, 2e-9), name='film', object_id='film')
+film.Ms = 800000
+film.Aex = 13e-12
+film.m = fm.texture.uniform(0, 0, 1)
+study.save("mode", all_modes=True, profile="qualification", legacy_export=True)
+study.eigenmodes(count=2, equilibrium_source='provided')
+""",
+        encoding="utf-8",
+    )
+    rendered_qual = render_loaded_problem_as_script(
+        load_problem_from_script(qual_script_path, lightweight_assets=True)
+    )
+    assert 'profile="qualification"' in rendered_qual
+    assert "legacy_export=True" in rendered_qual
+
+    flat_modes = _compile_eigen_outputs(
+        'fm.save("mode", indices=[0], profile="qualification", legacy_export=True)'
+    )
+    assert flat_modes == [
+        {
+            "kind": "eigen_mode",
+            "field": "mode",
+            "indices": [0],
+            "profile": "qualification",
+            "legacy_export": True,
+        }
+    ]
+
+    for bad_profile in ("invalid", "Scientific", "", 123, None):
+        with pytest.raises(ValueError, match="profile"):
+            fm.SaveMode(all_modes=True, profile=bad_profile)  # type: ignore[arg-type]
+
+    for bad_legacy in (0, 1, "true", None):
+        with pytest.raises(ValueError, match="legacy_export"):
+            fm.SaveMode(all_modes=True, legacy_export=bad_legacy)  # type: ignore[arg-type]
+
+    fm.reset()
+    try:
+        with pytest.raises(ValueError, match="profile"):
+            fm.save("mode", all_modes=True, profile="bogus")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="only to mode"):
+            fm.save("spectrum", profile="qualification")
+        with pytest.raises(ValueError, match="only to mode"):
+            fm.save("spectrum", legacy_export=True)
+        with pytest.raises(ValueError, match="legacy_export"):
+            fm.save("mode", all_modes=True, legacy_export=1)  # type: ignore[arg-type]
+    finally:
+        fm.reset()
+
+

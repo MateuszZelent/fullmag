@@ -130,6 +130,8 @@ export function modelTreeSnapshotFromScene(
         ? "fem"
         : null;
   const hasLegacyDomainMeta = resources.domainMeta != null;
+  const sceneRevision =
+    numberValue(scene?.revision) ?? numberValue(scene?.scene_revision);
   const objects = Array.isArray(scene?.objects)
     ? scene.objects.reduce<ModelTreeObjectSnapshot[]>((snapshots, object) => {
         if (isSyntheticAirboxSceneObject(object)) return snapshots;
@@ -142,6 +144,7 @@ export function modelTreeSnapshotFromScene(
           resources.domainPresentation,
           resources.meshManifest,
           study,
+          sceneRevision,
         );
         if (snapshot) snapshots.push(snapshot);
         return snapshots;
@@ -518,6 +521,7 @@ function sceneObjectSnapshot(
   domainPresentation: DomainPresentation | null | undefined,
   meshManifest: MeshSharedDomainManifestResource | null | undefined,
   study: unknown,
+  sceneRevision: number | null,
 ): ModelTreeObjectSnapshot | null {
   if (!value || typeof value !== "object") return null;
   const object = value as Record<string, unknown>;
@@ -556,6 +560,7 @@ function sceneObjectSnapshot(
       id,
       meshManifest,
       domainPresentation,
+      sceneRevision,
     ),
     objectRole,
     physicsInteractions: objectRole === "magnet"
@@ -1137,28 +1142,10 @@ function shapeKind(value: unknown): string | null {
   return stringValue(shape?.kind) ?? stringValue(shape?.geometry_kind);
 }
 
-function meshStatusFromTags(
-  value: unknown,
-  objectId: string,
+function manifestOwnsObject(
   meshManifest: MeshSharedDomainManifestResource | null | undefined,
-  domainPresentation: DomainPresentation | null | undefined,
-): ExplorerNodeStatus {
-  const tags: string[] = [];
-  if (Array.isArray(value)) {
-    for (const tag of value) {
-      if (typeof tag === "string") {
-        tags.push(tag);
-      }
-    }
-  }
-  if (tags.includes("mesh:building")) return "mesh-building";
-  if (tags.includes("mesh:failed")) return "mesh-failed";
-  if (tags.includes("mesh:validation-blocked")) return "validation-blocked";
-  if (tags.includes("mesh:dirty")) return "mesh-stale";
-  if (tags.includes("mesh:ready")) return "mesh-ready";
-  if (fdmMembershipOwnsObject(domainPresentation, objectId)) {
-    return "mesh-ready";
-  }
+  objectId: string,
+): boolean {
   const objectAliases = new Set(
     manifestCarrierOwnershipAliases({ object_id: objectId }),
   );
@@ -1171,8 +1158,57 @@ function meshStatusFromTags(
         objectAliases.has(alias),
       )
     ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function manifestMatchesSceneRevision(
+  meshManifest: MeshSharedDomainManifestResource | null | undefined,
+  sceneRevision: number | null,
+): boolean {
+  if (!meshManifest || sceneRevision === null) return false;
+  return (
+    meshManifest.source_scene_revision === sceneRevision ||
+    meshManifest.validated_for_scene_revision === sceneRevision
+  );
+}
+
+function meshStatusFromTags(
+  value: unknown,
+  objectId: string,
+  meshManifest: MeshSharedDomainManifestResource | null | undefined,
+  domainPresentation: DomainPresentation | null | undefined,
+  sceneRevision: number | null,
+): ExplorerNodeStatus {
+  const tags: string[] = [];
+  if (Array.isArray(value)) {
+    for (const tag of value) {
+      if (typeof tag === "string") {
+        tags.push(tag);
+      }
+    }
+  }
+  if (tags.includes("mesh:building")) return "mesh-building";
+  if (tags.includes("mesh:failed")) return "mesh-failed";
+  if (tags.includes("mesh:validation-blocked")) return "validation-blocked";
+  if (tags.includes("mesh:dirty")) {
+    if (
+      (manifestMatchesSceneRevision(meshManifest, sceneRevision) &&
+        manifestOwnsObject(meshManifest, objectId)) ||
+      fdmMembershipOwnsObject(domainPresentation, objectId)
+    ) {
       return "mesh-ready";
     }
+    return "mesh-stale";
+  }
+  if (tags.includes("mesh:ready")) return "mesh-ready";
+  if (fdmMembershipOwnsObject(domainPresentation, objectId)) {
+    return "mesh-ready";
+  }
+  if (manifestOwnsObject(meshManifest, objectId)) {
+    return "mesh-ready";
   }
   return "primitive-only";
 }

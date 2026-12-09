@@ -81,6 +81,10 @@ MAX_EIGEN_RESIDUAL = 1.0e-6
 MAX_PHASE_RESIDUAL = 1.0e-8
 NUMERIC_FREQUENCY_SOURCE = "numeric_modal_solver_with_analytic_comparison"
 PRODUCTION_SOLVER_MODEL = "slepc_multi_shift_invert_production_cpu_dense"
+GPU_CUDSS_SOLVER_MODELS = frozenset({
+    "floquet_airbox_gpu_augmented_cudss",
+    "k0_poisson_airbox_gpu_augmented_cudss",
+})
 PRODUCTION_SOLVER_MODELS = frozenset(
     {
         # Historical public token retained for existing bundles.
@@ -93,8 +97,7 @@ PRODUCTION_SOLVER_MODELS = frozenset(
         "floquet_airbox_cpu_schur_slepc",
         "k0_poisson_airbox_cpu_schur_slepc",
         "k0_poisson_airbox_cpu_full_coupled_slepc",
-        "floquet_airbox_gpu_augmented_cudss",
-        "k0_poisson_airbox_gpu_augmented_cudss",
+        *GPU_CUDSS_SOLVER_MODELS,
     }
 )
 _REQUIRED_ARTIFACTS = (
@@ -161,6 +164,17 @@ def _nested(value: Mapping[str, Any], *keys: str) -> object:
 
 def _is_production_solver_model(value: object) -> bool:
     return isinstance(value, str) and value in PRODUCTION_SOLVER_MODELS
+
+
+def _gpu_solver_evidence_present(diagnostics: Mapping[str, Any]) -> bool:
+    model = diagnostics.get("solver_model")
+    if not isinstance(model, str) or model not in GPU_CUDSS_SOLVER_MODELS:
+        return True
+    return (
+        diagnostics.get("execution_lane") == "production_gpu"
+        and diagnostics.get("fallback_used") is False
+        and diagnostics.get("device_residency_verified") is True
+    )
 
 
 def _number(value: object, label: str, reasons: list[str]) -> float | None:
@@ -3600,6 +3614,7 @@ def _validate_numeric_source(
     solver_model = diagnostics.get("solver_model")
     native_execution = (
         _is_production_solver_model(solver_model)
+        and _gpu_solver_evidence_present(diagnostics)
         and diagnostics.get("production_native_solver_available") is True
         and diagnostics.get("validation_only") is not True
     )
@@ -3614,7 +3629,7 @@ def _validate_numeric_source(
     elif source != NUMERIC_FREQUENCY_SOURCE and not native_attested:
         reasons.append(f"frequency source {source!r} is neither the numeric comparison source nor a native production attestation")
     if not _is_production_solver_model(solver_model):
-        reasons.append(f"solver_model {solver_model!r} is not the managed production SLEPc modal solver")
+        reasons.append(f"solver_model {solver_model!r} is not the managed production modal solver")
     if case in {"c1", "a1"} and dynamic_source != "numeric_modal_solver":
         reasons.append("dynamic demagnetization source is not declared as numeric_modal_solver")
     if case == "c0" and dynamic_source is not None:
@@ -3868,11 +3883,13 @@ def _load_numeric_bundle(
         if not native_attested:
             reasons.append(f"{label} frequency source {source!r} is not the numeric FEM source")
     if not isinstance(diagnostics, Mapping) or not _is_production_solver_model(diagnostics.get("solver_model")):
-        reasons.append(f"{label} does not identify the managed production SLEPc modal solver")
+        reasons.append(f"{label} does not identify the managed production modal solver")
     if not isinstance(diagnostics, Mapping) or diagnostics.get("production_native_solver_available") is not True:
         reasons.append(f"{label} lacks the native production solver attestation")
     if isinstance(diagnostics, Mapping) and diagnostics.get("validation_only") is True:
         reasons.append(f"{label} is marked validation_only and cannot supply numeric evidence")
+    if isinstance(diagnostics, Mapping) and not _gpu_solver_evidence_present(diagnostics):
+        reasons.append(f"{label} lacks GPU device residency or reports CPU fallback")
     if _nested(manifest, "resolved_execution", "reference_or_production") != "production":
         reasons.append(f"{label} is not bound to a production numeric execution")
     if not isinstance(diagnostics, Mapping) or diagnostics.get("schema_version") != "frequency_domain_modal_solver_diagnostics.v1":

@@ -345,11 +345,15 @@ export function WorkspaceDockLayout() {
   );
   const bottomDockHidden = !dockedPanels["panel-bottom"] && !bottomDockFolded;
   const resetInspectorWidth = useCallback(() => {
+    if (surfaceTone === "analyze") {
+      panels.current["panel-right"]?.resize("22%");
+      return;
+    }
     const initial = DEFAULT_WORKSPACE_LAYOUT.columns.find(
       (column) => column.slotId === "panel-right",
     );
     if (initial) panels.current["panel-right"]?.resize(initial.defaultSize);
-  }, []);
+  }, [surfaceTone]);
 
   useEffect(() => {
     const group = columnGroup.current;
@@ -486,11 +490,11 @@ export function WorkspaceDockLayout() {
                   const isAnalyzeSurface = surfaceTone === "analyze";
                   const panelDefaultSize = isAnalyzeSurface
                     ? column.slotId === "panel-left"
-                      ? "19%"
+                      ? "18%"
                       : column.slotId === "viewport-main"
                         ? "60%"
                         : column.slotId === "panel-right"
-                          ? "21%"
+                          ? "22%"
                           : column.defaultSize
                     : column.slotId === "viewport-main" && !hasAuxViewportModule
                       ? "54%"
@@ -498,11 +502,11 @@ export function WorkspaceDockLayout() {
                   const panelMinSize =
                     column.slotId === "panel-right"
                       ? isAnalyzeSurface
-                        ? "210px"
+                        ? "200px"
                         : "240px"
                       : column.slotId === "viewport-main"
-                        ? "36%"
-                        : "176px";
+                        ? "34%"
+                        : "168px";
                   const panelMaxSize =
                     column.slotId === "panel-right"
                       ? isAnalyzeSurface

@@ -3,6 +3,11 @@ import type { EventBus } from "../events/EventBus";
 import type { KernelEventMap } from "../events/eventTypes";
 import {
   ANALYSIS_DYNAMIC_STRUCTURE_FACTOR_V1_PATH,
+  ANALYSIS_MTJ_BIAS_CURRENT_SWEEP_PATH,
+  ANALYSIS_MTJ_IV_SWEEP_PATH,
+  ANALYSIS_MTJ_RF_FREQUENCY_SWEEP_PATH,
+  ANALYSIS_MTJ_SPATIAL_FFT_PATH,
+  ANALYSIS_SESSIONLESS_RUNS_BASE_PATH,
   ANALYSIS_SPIN_WAVE_GAMMA_V1_PATH,
   ANALYSIS_POSTPROCESSING_DEFINITIONS_PATH,
   ANALYSIS_OBJECT_TOPOLOGICAL_CHARGE_PATH,
@@ -61,6 +66,10 @@ import {
   MODEL_REGION_DIAGNOSTICS_PATH,
   MODEL_REGIONS_PATH,
   MODEL_SCENE_PATH,
+  MODEL_TUNNEL_BARRIERS_PATH,
+  MODEL_EXCHANGE_BIAS_INTERFACES_PATH,
+  MODEL_INTERFACIAL_ANISOTROPIES_PATH,
+  MODEL_EXTERNAL_CIRCUITS_PATH,
   MODEL_SCRIPT_PATH,
   MODEL_STUDY_PATH,
   PLATFORM_GPUS_PATH,
@@ -333,14 +342,22 @@ function exactFieldQueriesFromResourceKey(
     });
 }
 
-function resourceFamilyPrefix(pathWithObjectId: string): string {
-  const idx = pathWithObjectId.indexOf("{object_id}");
+function pathTemplatePrefix(pathTemplate: string, token: string): string {
+  const idx = pathTemplate.indexOf(token);
   if (idx === -1 && process.env.NODE_ENV !== "production") {
     throw new Error(
-      `resourceFamilyPrefix: missing {object_id} in "${pathWithObjectId}"`,
+      `pathTemplatePrefix: missing ${token} in "${pathTemplate}"`,
     );
   }
-  return pathWithObjectId.slice(0, idx);
+  return pathTemplate.slice(0, idx);
+}
+
+function resourceFamilyPrefix(pathWithObjectId: string): string {
+  return pathTemplatePrefix(pathWithObjectId, "{object_id}");
+}
+
+function stageFamilyPrefix(pathWithStageId: string): string {
+  return pathTemplatePrefix(pathWithStageId, "{stage_id}");
 }
 
 const stageScopedRegexCache = new Map<string, RegExp>();
@@ -408,6 +425,10 @@ const MODEL_READINESS_DEPENDENCY_PATHS = [
   MODEL_MAGNETIZATION_ASSET_PATH,
   MODEL_OBJECT_GEOMETRY_PATH,
   MODEL_OBJECT_INTERACTION_PATH,
+  MODEL_TUNNEL_BARRIERS_PATH,
+  MODEL_EXCHANGE_BIAS_INTERFACES_PATH,
+  MODEL_INTERFACIAL_ANISOTROPIES_PATH,
+  MODEL_EXTERNAL_CIRCUITS_PATH,
   MESHING_BUILDS_CURRENT_PATH,
 ] as const;
 
@@ -654,10 +675,15 @@ export class RealtimeInvalidationBridge {
             }
           }
         } else if (change.resource === "artifacts") {
+          this.queueResourceInvalidation(ANALYSIS_SESSIONLESS_RUNS_BASE_PATH, change.revision);
           this.queuePrefixInvalidation(`${DATA_FIELDS_PATH}?stage_id=`, change.revision);
           this.queuePrefixInvalidation(`${DATA_QUANTITIES_PATH}?stage_id=`, change.revision);
           this.queueResourceInvalidation(ANALYSIS_DYNAMIC_STRUCTURE_FACTOR_V1_PATH, change.revision);
           this.queueResourceInvalidation(ANALYSIS_SPIN_WAVE_GAMMA_V1_PATH, change.revision);
+          this.queuePrefixInvalidation(stageFamilyPrefix(ANALYSIS_MTJ_IV_SWEEP_PATH), change.revision);
+          this.queuePrefixInvalidation(stageFamilyPrefix(ANALYSIS_MTJ_BIAS_CURRENT_SWEEP_PATH), change.revision);
+          this.queuePrefixInvalidation(stageFamilyPrefix(ANALYSIS_MTJ_RF_FREQUENCY_SWEEP_PATH), change.revision);
+          this.queuePrefixInvalidation(stageFamilyPrefix(ANALYSIS_MTJ_SPATIAL_FFT_PATH), change.revision);
           if (recommendedFetch) {
             this.queueResourceInvalidation(recommendedFetch, change.revision);
           }
@@ -736,6 +762,9 @@ export class RealtimeInvalidationBridge {
     }
 
     this.invalidateResource(resourceKey, revision);
+    if (canonicalFrequencyDomainResourceKey(normalizedResourceKey)) {
+      this.invalidateResource(ANALYSIS_SESSIONLESS_RUNS_BASE_PATH, revision);
+    }
     return true;
   }
 
@@ -789,6 +818,7 @@ export class RealtimeInvalidationBridge {
 
   private invalidateSessionScope(revision: ResourceRevision): void {
     this.resources.invalidate(SESSIONS_PATH, revision);
+    this.resources.invalidate(ANALYSIS_SESSIONLESS_RUNS_BASE_PATH, revision);
     this.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, revision);
     this.resources.invalidate(PLATFORM_GPUS_PATH, revision);
     this.resources.invalidatePrefix(SESSION_CURRENT_PATH, revision);
@@ -1060,6 +1090,10 @@ export class RealtimeInvalidationBridge {
     this.resources.invalidate(MODEL_REALIZED_REGIONS_PATH, dependentRevision);
     this.resources.invalidate(MODEL_REGION_DIAGNOSTICS_PATH, dependentRevision);
     this.resources.invalidate(MODEL_MATERIAL_FIELDS_PATH, dependentRevision);
+    this.resources.invalidate(MODEL_TUNNEL_BARRIERS_PATH, dependentRevision);
+    this.resources.invalidate(MODEL_EXCHANGE_BIAS_INTERFACES_PATH, dependentRevision);
+    this.resources.invalidate(MODEL_INTERFACIAL_ANISOTROPIES_PATH, dependentRevision);
+    this.resources.invalidate(MODEL_EXTERNAL_CIRCUITS_PATH, dependentRevision);
     this.resources.invalidate(MODEL_READINESS_PATH, dependentRevision);
     this.resources.invalidate(MESHING_SHARED_DOMAIN_MANIFEST_PATH, dependentRevision);
     // Mesh policies are projections of the scene document; their revision is

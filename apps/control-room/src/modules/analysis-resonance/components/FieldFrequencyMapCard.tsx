@@ -525,7 +525,14 @@ export function FieldFrequencyMapCard({ bundle }: FieldFrequencyMapCardProps): J
 
       <div
         ref={hostRef}
-        style={{ position: "relative", minHeight: 240, flex: "1 1 auto", minInlineSize: 0 }}
+        style={{
+          position: "relative",
+          height: "clamp(240px, 36vh, 360px)",
+          minHeight: 220,
+          flex: "0 0 auto",
+          minInlineSize: 0,
+          overflow: "hidden",
+        }}
       >
         <canvas
           ref={canvasRef}
@@ -534,7 +541,14 @@ export function FieldFrequencyMapCard({ bundle }: FieldFrequencyMapCardProps): J
           aria-roledescription="2D sweep frequency heatmap"
           onClick={handleClick}
           onKeyDown={handleKeyDown}
-          style={{ width: "100%", height: "100%", display: "block", cursor: "crosshair" }}
+          style={{
+            position: "absolute",
+            inset: 0,
+            width: "100%",
+            height: "100%",
+            display: "block",
+            cursor: "crosshair",
+          }}
           aria-label={`Clickable ${map.isMagneticFieldAxis ? "field" : map.sweepParamName} frequency heatmap canvas. Use arrow keys to step cursor, Enter to select, Escape to clear.`}
         />
       </div>

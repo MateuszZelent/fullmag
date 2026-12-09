@@ -620,6 +620,467 @@ const MIGRATIONS: readonly Migration[] = [
         ON schedule_occurrences(schedule_id, created_at DESC);
     `,
   },
+  {
+    id: "007_fullmagvalid_auth_dedup_github_issues",
+    sql: `
+      CREATE TABLE IF NOT EXISTS users (
+        user_id TEXT PRIMARY KEY,
+        github_id INTEGER NOT NULL UNIQUE,
+        github_login TEXT NOT NULL UNIQUE,
+        display_name TEXT,
+        avatar_url TEXT,
+        role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_login_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        session_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT,
+        created_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_user_sessions_user
+        ON user_sessions(user_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS api_tokens (
+        token_id TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        label TEXT NOT NULL,
+        token_prefix TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        scopes_json TEXT NOT NULL,
+        worker_id TEXT,
+        worker_type TEXT CHECK (worker_type IS NULL OR worker_type IN ('runner-solver', 'runner-ui')),
+        allowed_environments_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        last_used_at TEXT,
+        revoked_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_api_tokens_owner
+        ON api_tokens(owner_user_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS github_issue_links (
+        link_id TEXT PRIMARY KEY,
+        scenario_id TEXT NOT NULL REFERENCES scenarios(scenario_id) ON DELETE CASCADE,
+        profile TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        issue_number INTEGER NOT NULL,
+        issue_url TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'closed')),
+        last_lab_run_id TEXT,
+        last_commit_sha TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_gh_issue_open_unique
+        ON github_issue_links(scenario_id, profile)
+        WHERE state = 'open';
+
+      ALTER TABLE lab_runs ADD COLUMN target_dirty INTEGER NOT NULL DEFAULT 0 CHECK (target_dirty IN (0, 1));
+      ALTER TABLE lab_runs ADD COLUMN validation_key TEXT;
+      ALTER TABLE lab_runs ADD COLUMN machine_id TEXT;
+      ALTER TABLE lab_runs ADD COLUMN triggered_by_user_id TEXT;
+      ALTER TABLE lab_runs ADD COLUMN github_issue_number INTEGER;
+      ALTER TABLE lab_runs ADD COLUMN github_issue_url TEXT;
+
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_validation_key
+        ON lab_runs(validation_key, created_at DESC)
+        WHERE validation_key IS NOT NULL;
+
+      ALTER TABLE run_attempts ADD COLUMN target_dirty INTEGER NOT NULL DEFAULT 0 CHECK (target_dirty IN (0, 1));
+    `,
+  },
+  {
+    id: "008_phase0_soundness_and_frozen_campaigns",
+    sql: `
+      ALTER TABLE lab_runs ADD COLUMN requested_commit_sha TEXT;
+      ALTER TABLE lab_runs ADD COLUMN executed_commit_sha TEXT;
+      ALTER TABLE lab_runs ADD COLUMN commit_mismatch INTEGER NOT NULL DEFAULT 0 CHECK (commit_mismatch IN (0, 1));
+
+      ALTER TABLE run_attempts ADD COLUMN requested_commit_sha TEXT;
+      ALTER TABLE run_attempts ADD COLUMN executed_commit_sha TEXT;
+      ALTER TABLE run_attempts ADD COLUMN commit_mismatch INTEGER NOT NULL DEFAULT 0 CHECK (commit_mismatch IN (0, 1));
+
+      UPDATE lab_runs
+         SET requested_commit_sha = target_commit,
+             executed_commit_sha = target_commit
+       WHERE target_commit IS NOT NULL AND requested_commit_sha IS NULL;
+
+      UPDATE run_attempts
+         SET requested_commit_sha = target_commit,
+             executed_commit_sha = target_commit
+       WHERE target_commit IS NOT NULL AND requested_commit_sha IS NULL;
+
+      ALTER TABLE pipeline_runs ADD COLUMN target_commit TEXT;
+      ALTER TABLE pipeline_runs ADD COLUMN target_dirty INTEGER NOT NULL DEFAULT 0 CHECK (target_dirty IN (0, 1));
+      ALTER TABLE pipeline_runs ADD COLUMN force_rerun INTEGER NOT NULL DEFAULT 0 CHECK (force_rerun IN (0, 1));
+      ALTER TABLE pipeline_runs ADD COLUMN frozen_stages_json TEXT;
+
+      CREATE TABLE IF NOT EXISTS suite_runs (
+        suite_run_id TEXT PRIMARY KEY,
+        suite_id TEXT NOT NULL REFERENCES test_suites(suite_id) ON DELETE CASCADE,
+        suite_version INTEGER NOT NULL,
+        trigger_source TEXT NOT NULL DEFAULT 'portal' CHECK (
+          trigger_source IN ('portal', 'ci', 'schedule', 'verification')
+        ),
+        environment_id TEXT,
+        target_checkout TEXT,
+        target_commit TEXT,
+        target_dirty INTEGER NOT NULL DEFAULT 0 CHECK (target_dirty IN (0, 1)),
+        force_rerun INTEGER NOT NULL DEFAULT 0 CHECK (force_rerun IN (0, 1)),
+        status TEXT NOT NULL DEFAULT 'queued' CHECK (
+          status IN ('queued', 'running', 'completed', 'cancelled')
+        ),
+        verdict TEXT CHECK (
+          verdict IS NULL OR verdict IN ('passed', 'failed', 'incomplete', 'infra_error', 'timed_out', 'cancelled')
+        ),
+        frozen_items_json TEXT NOT NULL DEFAULT '[]',
+        run_ids_json TEXT NOT NULL DEFAULT '[]',
+        total_count INTEGER NOT NULL DEFAULT 0,
+        passed_count INTEGER NOT NULL DEFAULT 0,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        incomplete_count INTEGER NOT NULL DEFAULT 0,
+        requested_by TEXT NOT NULL,
+        idempotency_key TEXT UNIQUE,
+        request_payload_hash TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_suite_runs_created ON suite_runs(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_scenario_created ON lab_runs(scenario_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_executed_commit ON lab_runs(executed_commit_sha, created_at DESC)
+        WHERE executed_commit_sha IS NOT NULL;
+    `,
+  },
+  {
+    id: "009_fullmagvalid_v2_revision_freshness_ingest",
+    sql: `
+      -- 1. Scenario & version taxonomy, evidence tier, execution adapter, lane, and impact watch paths
+      ALTER TABLE scenarios ADD COLUMN test_level TEXT NOT NULL DEFAULT 'integration';
+      ALTER TABLE scenarios ADD COLUMN purposes_json TEXT NOT NULL DEFAULT '["regression"]';
+      ALTER TABLE scenarios ADD COLUMN product_area TEXT NOT NULL DEFAULT 'other';
+      ALTER TABLE scenarios ADD COLUMN evidence_tier TEXT NOT NULL DEFAULT 'legacy_compat';
+      ALTER TABLE scenarios ADD COLUMN execution_adapter TEXT NOT NULL DEFAULT 'fullmag_solver';
+      ALTER TABLE scenarios ADD COLUMN requested_lane TEXT;
+      ALTER TABLE scenarios ADD COLUMN repo_suite_key TEXT;
+      ALTER TABLE scenarios ADD COLUMN watch_paths_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE scenarios ADD COLUMN catalog_managed INTEGER NOT NULL DEFAULT 0 CHECK (catalog_managed IN (0, 1));
+
+      ALTER TABLE scenario_versions ADD COLUMN test_level TEXT NOT NULL DEFAULT 'integration';
+      ALTER TABLE scenario_versions ADD COLUMN purposes_json TEXT NOT NULL DEFAULT '["regression"]';
+      ALTER TABLE scenario_versions ADD COLUMN product_area TEXT NOT NULL DEFAULT 'other';
+      ALTER TABLE scenario_versions ADD COLUMN evidence_tier TEXT NOT NULL DEFAULT 'legacy_compat';
+      ALTER TABLE scenario_versions ADD COLUMN execution_adapter TEXT NOT NULL DEFAULT 'fullmag_solver';
+      ALTER TABLE scenario_versions ADD COLUMN requested_lane TEXT;
+      ALTER TABLE scenario_versions ADD COLUMN repo_suite_key TEXT;
+      ALTER TABLE scenario_versions ADD COLUMN watch_paths_json TEXT NOT NULL DEFAULT '[]';
+
+      -- Backfill existing scenario_versions (Choice 2a: strict evidence for fullmag-* targets, legacy_compat for neutral self-tests)
+      UPDATE scenario_versions
+         SET execution_adapter = CASE
+               WHEN mode = 'ui' THEN 'playwright_ui'
+               ELSE 'fullmag_solver'
+             END,
+             test_level = CASE
+               WHEN mode = 'ui' THEN 'ui_e2e'
+               ELSE 'physics_validation'
+             END,
+             product_area = CASE
+               WHEN target_key LIKE 'fullmag-control-room%' OR mode = 'ui' THEN 'control_room'
+               WHEN target_key LIKE 'fullmag-solver%' THEN 'fdm'
+               ELSE 'other'
+             END,
+             evidence_tier = CASE
+               WHEN target_key LIKE 'fullmag%' AND mode = 'ui' AND ui_scope = 'interface_only' THEN 'runtime_api'
+               WHEN target_key LIKE 'fullmag%' THEN 'runtime_solver'
+               ELSE 'legacy_compat'
+             END;
+
+      UPDATE scenarios
+         SET execution_adapter = COALESCE(
+               (SELECT sv.execution_adapter FROM scenario_versions sv WHERE sv.version_id = scenarios.latest_version_id),
+               CASE WHEN mode = 'ui' THEN 'playwright_ui' ELSE 'fullmag_solver' END
+             ),
+             test_level = COALESCE(
+               (SELECT sv.test_level FROM scenario_versions sv WHERE sv.version_id = scenarios.latest_version_id),
+               CASE WHEN mode = 'ui' THEN 'ui_e2e' ELSE 'physics_validation' END
+             ),
+             product_area = COALESCE(
+               (SELECT sv.product_area FROM scenario_versions sv WHERE sv.version_id = scenarios.latest_version_id),
+               'other'
+             ),
+             evidence_tier = COALESCE(
+               (SELECT sv.evidence_tier FROM scenario_versions sv WHERE sv.version_id = scenarios.latest_version_id),
+               'legacy_compat'
+             );
+
+      -- 2. Provenance, build identity, lanes, target revision intent, and external CI metadata on runs & attempts
+      ALTER TABLE lab_runs ADD COLUMN requested_target_kind TEXT;
+      ALTER TABLE lab_runs ADD COLUMN requested_ref TEXT;
+      ALTER TABLE lab_runs ADD COLUMN requested_node_id TEXT;
+      ALTER TABLE lab_runs ADD COLUMN requested_lane TEXT;
+      ALTER TABLE lab_runs ADD COLUMN executed_commit_date TEXT;
+      ALTER TABLE lab_runs ADD COLUMN executed_worktree_state TEXT;
+      ALTER TABLE lab_runs ADD COLUMN executed_source_snapshot_sha256 TEXT;
+      ALTER TABLE lab_runs ADD COLUMN executed_built_at_utc TEXT;
+      ALTER TABLE lab_runs ADD COLUMN executed_product_version TEXT;
+      ALTER TABLE lab_runs ADD COLUMN resolved_lane TEXT;
+      ALTER TABLE lab_runs ADD COLUMN provenance_completeness TEXT NOT NULL DEFAULT 'legacy';
+      ALTER TABLE lab_runs ADD COLUMN missing_provenance_fields_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE lab_runs ADD COLUMN external_source TEXT;
+      ALTER TABLE lab_runs ADD COLUMN external_run_id TEXT;
+      ALTER TABLE lab_runs ADD COLUMN external_run_attempt INTEGER;
+      ALTER TABLE lab_runs ADD COLUMN external_job_id TEXT;
+      ALTER TABLE lab_runs ADD COLUMN external_job_url TEXT;
+      ALTER TABLE lab_runs ADD COLUMN external_pr_number INTEGER;
+      ALTER TABLE lab_runs ADD COLUMN ingest_idempotency_key TEXT;
+
+      ALTER TABLE run_attempts ADD COLUMN requested_target_kind TEXT;
+      ALTER TABLE run_attempts ADD COLUMN requested_ref TEXT;
+      ALTER TABLE run_attempts ADD COLUMN requested_node_id TEXT;
+      ALTER TABLE run_attempts ADD COLUMN requested_lane TEXT;
+      ALTER TABLE run_attempts ADD COLUMN executed_commit_date TEXT;
+      ALTER TABLE run_attempts ADD COLUMN executed_worktree_state TEXT;
+      ALTER TABLE run_attempts ADD COLUMN executed_source_snapshot_sha256 TEXT;
+      ALTER TABLE run_attempts ADD COLUMN executed_built_at_utc TEXT;
+      ALTER TABLE run_attempts ADD COLUMN executed_product_version TEXT;
+      ALTER TABLE run_attempts ADD COLUMN resolved_lane TEXT;
+      ALTER TABLE run_attempts ADD COLUMN provenance_completeness TEXT NOT NULL DEFAULT 'legacy';
+      ALTER TABLE run_attempts ADD COLUMN missing_provenance_fields_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE run_attempts ADD COLUMN external_source TEXT;
+      ALTER TABLE run_attempts ADD COLUMN external_run_id TEXT;
+      ALTER TABLE run_attempts ADD COLUMN external_run_attempt INTEGER;
+      ALTER TABLE run_attempts ADD COLUMN external_job_id TEXT;
+      ALTER TABLE run_attempts ADD COLUMN external_job_url TEXT;
+      ALTER TABLE run_attempts ADD COLUMN external_pr_number INTEGER;
+
+      -- 3. Multi-node worker binding & campaign target selection metadata
+      ALTER TABLE workers ADD COLUMN node_id TEXT;
+      ALTER TABLE test_suites ADD COLUMN selector_json TEXT;
+
+      ALTER TABLE suite_runs ADD COLUMN target_ref_kind TEXT;
+      ALTER TABLE suite_runs ADD COLUMN target_ref TEXT;
+      ALTER TABLE suite_runs ADD COLUMN target_node_id TEXT;
+
+      ALTER TABLE pipeline_runs ADD COLUMN target_ref_kind TEXT;
+      ALTER TABLE pipeline_runs ADD COLUMN target_ref TEXT;
+      ALTER TABLE pipeline_runs ADD COLUMN target_node_id TEXT;
+
+      ALTER TABLE schedules ADD COLUMN target_ref_kind TEXT;
+      ALTER TABLE schedules ADD COLUMN target_ref TEXT;
+      ALTER TABLE schedules ADD COLUMN target_node_id TEXT;
+
+      -- 4. Multi-node provisioner registry (replaces in-memory provisionerState singleton)
+      CREATE TABLE IF NOT EXISTS runner_nodes (
+        node_id TEXT PRIMARY KEY,
+        hostname TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        main_repo TEXT,
+        checkouts_json TEXT NOT NULL DEFAULT '[]',
+        capabilities_json TEXT NOT NULL DEFAULT '[]',
+        gpu_available INTEGER NOT NULL DEFAULT 0 CHECK (gpu_available IN (0, 1)),
+        gpu_label TEXT,
+        last_heartbeat_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      -- 5. Per-test-case records for unit, contract, repo_command, and CI-ingested suites
+      CREATE TABLE IF NOT EXISTS attempt_test_cases (
+        case_id TEXT PRIMARY KEY,
+        attempt_id TEXT NOT NULL REFERENCES run_attempts(attempt_id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        suite_name TEXT,
+        status TEXT NOT NULL CHECK (status IN ('passed', 'failed', 'skipped', 'error')),
+        duration_ms REAL,
+        message TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      -- 6. Continuous remote ref monitor (origin/master, tracked branches, open PRs)
+      CREATE TABLE IF NOT EXISTS remote_refs (
+        ref_name TEXT PRIMARY KEY,
+        ref_kind TEXT NOT NULL CHECK (ref_kind IN ('branch', 'pr')),
+        commit_sha TEXT NOT NULL,
+        commit_date TEXT,
+        commit_title TEXT,
+        pr_number INTEGER,
+        pr_title TEXT,
+        pr_base_ref TEXT,
+        source TEXT NOT NULL CHECK (source IN ('github_api', 'provisioner_git')),
+        synced_at TEXT NOT NULL
+      );
+
+      -- 7. Cached Git commit diffs (used for impact/staleness analysis AND Git-aware GitHub Issues ancestry)
+      CREATE TABLE IF NOT EXISTS commit_diffs (
+        base_sha TEXT NOT NULL,
+        head_sha TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('ahead', 'behind', 'diverged', 'identical', 'unknown')),
+        ahead_by INTEGER NOT NULL DEFAULT 0,
+        behind_by INTEGER NOT NULL DEFAULT 0,
+        changed_files_json TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL CHECK (source IN ('github_api', 'provisioner_git')),
+        synced_at TEXT NOT NULL,
+        PRIMARY KEY (base_sha, head_sha)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_scenario_verdict_commit
+        ON lab_runs(scenario_id, executed_commit_sha, created_at DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_lab_runs_ingest_key
+        ON lab_runs(ingest_idempotency_key)
+        WHERE ingest_idempotency_key IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_attempt_cases_attempt
+        ON attempt_test_cases(attempt_id, status);
+      CREATE INDEX IF NOT EXISTS idx_remote_refs_kind_synced
+        ON remote_refs(ref_kind, synced_at DESC);
+    `,
+  },
+  {
+    id: "010_fullmagvalid_v3_studies_campaigns_metrics",
+    sql: `
+      -- 1. Study metadata on scenarios and scenario_versions
+      ALTER TABLE scenarios ADD COLUMN source_kind TEXT;
+      ALTER TABLE scenarios ADD COLUMN study_family TEXT;
+
+      ALTER TABLE scenario_versions ADD COLUMN source_kind TEXT;
+      ALTER TABLE scenario_versions ADD COLUMN study_family TEXT;
+      ALTER TABLE scenario_versions ADD COLUMN default_variants_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE scenario_versions ADD COLUMN fidelity_diagnostics_json TEXT NOT NULL DEFAULT '[]';
+
+      -- 2. Structured solver execution spec, 3-part verdict, and campaign membership on runs & attempts
+      ALTER TABLE lab_runs ADD COLUMN solver_engine TEXT;
+      ALTER TABLE lab_runs ADD COLUMN discretization TEXT;
+      ALTER TABLE lab_runs ADD COLUMN device TEXT;
+      ALTER TABLE lab_runs ADD COLUMN precision TEXT;
+      ALTER TABLE lab_runs ADD COLUMN requested_solver_spec_json TEXT;
+      ALTER TABLE lab_runs ADD COLUMN resolved_solver_spec_json TEXT;
+      ALTER TABLE lab_runs ADD COLUMN execution_status TEXT;
+      ALTER TABLE lab_runs ADD COLUMN fidelity_status TEXT;
+      ALTER TABLE lab_runs ADD COLUMN fidelity_checks_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE lab_runs ADD COLUMN physics_verdict TEXT;
+      ALTER TABLE lab_runs ADD COLUMN campaign_id TEXT;
+      ALTER TABLE lab_runs ADD COLUMN campaign_node_id TEXT;
+      ALTER TABLE lab_runs ADD COLUMN sweep_param_name TEXT;
+      ALTER TABLE lab_runs ADD COLUMN sweep_param_value TEXT;
+      ALTER TABLE lab_runs ADD COLUMN progress_pct REAL;
+
+      ALTER TABLE run_attempts ADD COLUMN solver_engine TEXT;
+      ALTER TABLE run_attempts ADD COLUMN discretization TEXT;
+      ALTER TABLE run_attempts ADD COLUMN device TEXT;
+      ALTER TABLE run_attempts ADD COLUMN precision TEXT;
+      ALTER TABLE run_attempts ADD COLUMN requested_solver_spec_json TEXT;
+      ALTER TABLE run_attempts ADD COLUMN resolved_solver_spec_json TEXT;
+      ALTER TABLE run_attempts ADD COLUMN execution_status TEXT;
+      ALTER TABLE run_attempts ADD COLUMN fidelity_status TEXT;
+      ALTER TABLE run_attempts ADD COLUMN fidelity_checks_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE run_attempts ADD COLUMN physics_verdict TEXT;
+      ALTER TABLE run_attempts ADD COLUMN campaign_id TEXT;
+      ALTER TABLE run_attempts ADD COLUMN campaign_node_id TEXT;
+      ALTER TABLE run_attempts ADD COLUMN sweep_param_name TEXT;
+      ALTER TABLE run_attempts ADD COLUMN sweep_param_value TEXT;
+      ALTER TABLE run_attempts ADD COLUMN progress_pct REAL;
+
+      -- 3. Comparison & Convergence Campaigns (DAG orchestration across variants, sweeps & MuMax3 oracle)
+      CREATE TABLE IF NOT EXISTS comparison_campaigns (
+        campaign_id TEXT PRIMARY KEY,
+        scenario_id TEXT NOT NULL REFERENCES scenarios(scenario_id) ON DELETE CASCADE,
+        version_id TEXT NOT NULL REFERENCES scenario_versions(version_id),
+        title TEXT NOT NULL,
+        target_ref_kind TEXT,
+        target_ref TEXT,
+        target_checkout TEXT,
+        target_commit_sha TEXT,
+        target_node_id TEXT,
+        target_dirty INTEGER NOT NULL DEFAULT 0 CHECK (target_dirty IN (0, 1)),
+        baseline_mode TEXT NOT NULL DEFAULT 'baseline_variant' CHECK (
+          baseline_mode IN ('oracle_mumax3', 'baseline_variant', 'analytical')
+        ),
+        baseline_run_id TEXT,
+        sweep_param_name TEXT,
+        sweep_param_unit TEXT,
+        status TEXT NOT NULL DEFAULT 'queued' CHECK (
+          status IN ('queued', 'running', 'completed', 'cancelled')
+        ),
+        plan_nodes_json TEXT NOT NULL DEFAULT '[]',
+        plan_edges_json TEXT NOT NULL DEFAULT '[]',
+        run_ids_json TEXT NOT NULL DEFAULT '[]',
+        requested_by TEXT NOT NULL,
+        idempotency_key TEXT UNIQUE,
+        request_payload_hash TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      -- 4. Indexed numeric metrics per attempt (powers convergence plots & checkout regression trends)
+      CREATE TABLE IF NOT EXISTS attempt_numeric_metrics (
+        metric_id TEXT PRIMARY KEY,
+        attempt_id TEXT NOT NULL REFERENCES run_attempts(attempt_id) ON DELETE CASCADE,
+        lab_run_id TEXT NOT NULL REFERENCES lab_runs(lab_run_id) ON DELETE CASCADE,
+        scenario_id TEXT NOT NULL REFERENCES scenarios(scenario_id) ON DELETE CASCADE,
+        version_id TEXT NOT NULL REFERENCES scenario_versions(version_id),
+        campaign_id TEXT,
+        metric_key TEXT NOT NULL,
+        unit TEXT NOT NULL DEFAULT '1',
+        actual_value REAL NOT NULL,
+        expected_value REAL,
+        abs_error REAL,
+        rel_error REAL,
+        tolerance_budget_pct REAL,
+        solver_engine TEXT NOT NULL DEFAULT 'fullmag',
+        discretization TEXT,
+        device TEXT NOT NULL DEFAULT 'cpu',
+        precision TEXT NOT NULL DEFAULT 'double',
+        variant_label TEXT NOT NULL DEFAULT 'default',
+        sweep_param_name TEXT,
+        sweep_param_numeric REAL,
+        commit_sha TEXT,
+        commit_date TEXT,
+        ref_name TEXT,
+        is_dirty INTEGER NOT NULL DEFAULT 0 CHECK (is_dirty IN (0, 1)),
+        verdict TEXT,
+        duration_ms INTEGER,
+        vram_peak_bytes INTEGER,
+        ram_peak_bytes INTEGER,
+        gpu_label TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE(attempt_id, metric_key)
+      );
+
+      -- 5. Independent MuMax3 Oracle cache (keyed by script SHA + MuMax3 version + GPU arch, NOT Fullmag commit)
+      CREATE TABLE IF NOT EXISTS oracle_result_cache (
+        oracle_cache_key TEXT PRIMARY KEY,
+        script_sha256 TEXT NOT NULL,
+        oracle_version TEXT NOT NULL,
+        gpu_arch TEXT NOT NULL,
+        lab_run_id TEXT NOT NULL REFERENCES lab_runs(lab_run_id) ON DELETE CASCADE,
+        attempt_id TEXT NOT NULL REFERENCES run_attempts(attempt_id) ON DELETE CASCADE,
+        observables_json TEXT NOT NULL DEFAULT '{}',
+        series_json TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_campaign
+        ON lab_runs(campaign_id, created_at ASC)
+        WHERE campaign_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_campaigns_scenario_created
+        ON comparison_campaigns(scenario_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_numeric_metrics_trends
+        ON attempt_numeric_metrics(scenario_id, metric_key, solver_engine, discretization, device, precision, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_numeric_metrics_campaign
+        ON attempt_numeric_metrics(campaign_id, metric_key)
+        WHERE campaign_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_oracle_cache_script
+        ON oracle_result_cache(script_sha256, created_at DESC);
+    `,
+  },
 ];
 
 export function applyMigrations(db: DatabaseSync): void {
@@ -751,7 +1212,7 @@ export function seedDefaultEnvironments(db: DatabaseSync): void {
     },
     {
       environment_id: "env-fullmag-solver",
-      name: "Fullmag Solver (Docker DEV checkout)",
+      name: "Fullmag Solver CPU (Docker DEV checkout)",
       kind: "solver",
       supported_modes_json: JSON.stringify(["solver_headless"]),
       capabilities_json: JSON.stringify([
@@ -768,6 +1229,101 @@ export function seedDefaultEnvironments(db: DatabaseSync): void {
         ram_gib: 32,
         gpu_available: false,
         gpu_label: null,
+      }),
+    },
+    {
+      environment_id: "env-fullmag-solver-gpu",
+      name: "Fullmag Solver GPU (Docker DEV checkout)",
+      kind: "solver",
+      supported_modes_json: JSON.stringify(["solver_headless"]),
+      capabilities_json: JSON.stringify([
+        "python3",
+        "cpu",
+        "gpu",
+        "nvidia-telemetry",
+        "fullmag-checkout-provision",
+      ]),
+      target_key: "fullmag-solver",
+      default_profile: "fullmag-solver-gpu",
+      target_url: null,
+      hardware_profile_json: JSON.stringify({
+        cpu_cores: 8,
+        ram_gib: 32,
+        gpu_available: true,
+        gpu_label: "Fullmag Docker DEV CUDA GPU",
+      }),
+    },
+    {
+      environment_id: "env-fullmag-repo-unit",
+      name: "Fullmag Repo Unit / Contract Runner (Docker izolowany)",
+      kind: "solver",
+      supported_modes_json: JSON.stringify(["solver_headless"]),
+      capabilities_json: JSON.stringify([
+        "repo-suite",
+        "docker-isolated",
+        "fullmag-checkout-provision",
+      ]),
+      target_key: "fullmag-repo-unit",
+      default_profile: "repo-unit-isolated",
+      target_url: null,
+      hardware_profile_json: JSON.stringify({
+        cpu_cores: 4,
+        ram_gib: 8,
+        gpu_available: false,
+        gpu_label: null,
+      }),
+    },
+    {
+      environment_id: "env-github-ubuntu",
+      name: "GitHub Actions (ubuntu-latest)",
+      kind: "solver",
+      supported_modes_json: JSON.stringify(["solver_headless"]),
+      capabilities_json: JSON.stringify(["external-ci", "ubuntu"]),
+      target_key: "github-actions",
+      default_profile: "github-ubuntu-latest",
+      target_url: null,
+      hardware_profile_json: JSON.stringify({
+        cpu_cores: 4,
+        ram_gib: 16,
+        gpu_available: false,
+        gpu_label: null,
+      }),
+    },
+    {
+      environment_id: "env-github-windows",
+      name: "GitHub Actions (windows-latest)",
+      kind: "solver",
+      supported_modes_json: JSON.stringify(["solver_headless"]),
+      capabilities_json: JSON.stringify(["external-ci", "windows"]),
+      target_key: "github-actions",
+      default_profile: "github-windows-latest",
+      target_url: null,
+      hardware_profile_json: JSON.stringify({
+        cpu_cores: 4,
+        ram_gib: 16,
+        gpu_available: false,
+        gpu_label: null,
+      }),
+    },
+    {
+      environment_id: "env-mumax3-oracle",
+      name: "MuMax3 Oracle (CUDA FP32 referencyjny)",
+      kind: "solver",
+      supported_modes_json: JSON.stringify(["solver_headless"]),
+      capabilities_json: JSON.stringify([
+        "mumax3",
+        "gpu",
+        "nvidia-telemetry",
+        "docker-isolated",
+      ]),
+      target_key: "mumax3-oracle",
+      default_profile: "mumax3-cuda-fp32",
+      target_url: null,
+      hardware_profile_json: JSON.stringify({
+        cpu_cores: 8,
+        ram_gib: 32,
+        gpu_available: true,
+        gpu_label: "MuMax3 CUDA FP32 Oracle",
       }),
     },
   ];

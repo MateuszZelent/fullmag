@@ -50,6 +50,7 @@ import {
   DATA_ANTENNA_EXTERNAL_LEAD_INSPECTION_PAYLOAD_PATH,
   DATA_ANTENNA_SOURCE_SPECTRUM_PAYLOAD_PATH,
   DATA_ANTENNA_STAGE_OUTPUT_CATALOG_PATH,
+  MESH_BUILD_CURRENT_CANCEL_PATH,
   SESSIONS_PATH,
   SIMULATION_PREPARATION_MATERIALIZATION_PATH,
   SIMULATION_PREPARATION_PATH,
@@ -8109,6 +8110,41 @@ describe("session deletion scope precondition and active session generation trac
     await expect(
       api.sessions.current.status({ sessionScopeKey: scopeA1 }),
     ).rejects.toThrow(/superseded|retired|aborted/i);
+  });
+
+  it("posts session-scoped mesh build cancellation and exposes source_scene_revision on DomainSummary", async () => {
+    expect(MESH_BUILD_CURRENT_CANCEL_PATH).toBe(
+      "/v2/sessions/current/meshing/builds/current/cancel",
+    );
+    expectTypeOf<LiveStatusResource["domain"]["source_scene_revision"]>().toEqualTypeOf<
+      number | null | undefined
+    >();
+
+    const requests: Array<{ method: string; url: string }> = [];
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      fetchImpl: async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+        requests.push({ method, url });
+        return new Response(JSON.stringify({ cancelled: true }), {
+          headers: { "content-type": "application/json", ...contractHeaders },
+          status: 200,
+        });
+      },
+      sessionId: "sess-tab-2",
+    });
+
+    const result = await api.meshing.builds.cancelCurrent({
+      sessionScopeKey: "session=sess-tab-2&epoch=1",
+    });
+    expect(result).toMatchObject({ cancelled: true });
+    expect(requests).toEqual([
+      {
+        method: "POST",
+        url: "http://127.0.0.1:8765/v2/sessions/sess-tab-2/meshing/builds/current/cancel",
+      },
+    ]);
   });
 });
 

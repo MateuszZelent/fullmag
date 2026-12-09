@@ -1,5 +1,7 @@
 "use client";
 
+import { ResonanceSpinDiodeSection } from "./components/SpinDiodeSpectrumCard";
+
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type JSX } from "react";
 import { Activity } from "lucide-react";
 
@@ -16,6 +18,7 @@ import {
 import {
   fetchRunScopedDatasetItems,
   fetchRunScopedDatasets,
+  fetchRunScopedMagneticResponseSweep,
 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
@@ -53,6 +56,7 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
     (s) => s.analyticOnlyNoticeMessage,
   );
   const nativeEigenModes = useResonanceSelector((s) => s.nativeEigenModes);
+  const nativeResponseSweep = useResonanceSelector((s) => s.nativeResponseSweep);
   const [registryRev, setRegistryRev] = useState(0);
 
   useEffect(() => derivedRegistry.subscribe(() => setRegistryRev((n) => n + 1)), [derivedRegistry]);
@@ -87,6 +91,23 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
     let alive = true;
 
     const clientTarget = { ...(kernelApi ? { api: kernelApi } : {}), sessionless: true };
+    void fetchRunScopedMagneticResponseSweep(runId, query, clientTarget, {
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!alive || controller.signal.aborted) return;
+        const payload = res?.status === "ready" && res.payload ? res.payload : null;
+        resonanceModuleStore.patchState({
+          nativeResponseSweep: { sourceId: pinnedSourceId, payload },
+        });
+      })
+      .catch(() => {
+        if (!alive || controller.signal.aborted) return;
+        resonanceModuleStore.patchState({
+          nativeResponseSweep: { sourceId: pinnedSourceId, payload: null },
+        });
+      });
+
     void fetchRunScopedDatasets(runId, query, clientTarget, { signal: controller.signal })
       .then(async (catalog) => {
         if (!alive || controller.signal.aborted) return;
@@ -139,6 +160,12 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
     activeSource && nativeEigenModes.sourceId === activeSource.id && nativeEigenModes.modes.length > 0
       ? nativeEigenModes.modes
       : undefined;
+  const scopedNativeResponsePayload =
+    activeSource &&
+    nativeResponseSweep.sourceId === activeSource.id &&
+    nativeResponseSweep.payload != null
+      ? nativeResponseSweep.payload
+      : null;
 
   const bundle = useMemo(
     () => {
@@ -158,6 +185,9 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
         api: kernelApi,
         sessionScopeKey: activeSessionScopeKey,
         ...(scopedNativeModes ? { simulatedModes: scopedNativeModes } : {}),
+        ...(scopedNativeResponsePayload != null
+          ? { nativeResponseSweepPayload: scopedNativeResponsePayload }
+          : {}),
       });
     },
     [
@@ -175,6 +205,7 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
       material,
       registryRev,
       scopedNativeModes,
+      scopedNativeResponsePayload,
       useAntennaReweighting,
     ],
   );
@@ -232,6 +263,7 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
         <FieldFrequencyMapCard bundle={bundle} />
         <GilbertLinewidthCard bundle={bundle} />
       </div>
+      <ResonanceSpinDiodeSection />
     </div>
   );
 }
@@ -284,8 +316,10 @@ export const resonanceAnalysisPlugin: AnalyzeModulePlugin = {
       scope: "workspace",
       run: () => {
         const cur = resonanceModuleStore.get().fitModel;
+        const next =
+          cur === "lorentzian" ? "dyson" : cur === "dyson" ? "fano" : "lorentzian";
         resonanceModuleStore.patchState({
-          fitModel: cur === "lorentzian" ? "dyson" : "lorentzian",
+          fitModel: next,
         });
         return { status: "completed" };
       },

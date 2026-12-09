@@ -44,7 +44,7 @@ const MAX_PAGE_LIMIT: usize = 500;
 const MAX_INLINE_AXIS_VALUES: usize = 256;
 // Transitional JSON/CSV adapters have a raw-byte budget. Large datasets belong on
 // the bounded binary data plane; this is not a bound on serde's parsed heap.
-pub(super) const MAX_RESULT_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_RESULT_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1244,14 +1244,14 @@ async fn load_result_indices_for_run_with_project(
 ) -> Result<ResultIndexCollection, ApiError> {
     let active_snapshot = {
         let current = state.current_live_state.read().await;
-        current.as_ref().and_then(|snapshot| {
+        current.as_ref().map(|snapshot| {
             let run_id = snapshot
                 .run
                 .as_ref()
                 .map(|run| run.run_id.clone())
                 .unwrap_or_else(|| snapshot.session.run_id.clone());
-            let artifact_dir = crate::session::current_artifact_dir(snapshot)?;
-            Some((run_id, artifact_dir))
+            let artifact_dir = crate::session::current_artifact_dir(snapshot);
+            (run_id, artifact_dir)
         })
     };
 
@@ -1261,10 +1261,50 @@ async fn load_result_indices_for_run_with_project(
             .as_ref()
             .is_some_and(|(active_id, _)| active_id == requested_run_id);
 
+    let active_dir = active_snapshot
+        .as_ref()
+        .and_then(|(_, dir)| dir.as_deref());
+    let explicit_project_dir = project_id
+        .map(str::trim)
+        .filter(|pid| !pid.is_empty())
+        .and_then(|pid| resolve_explicit_project_saved_run_dir(state, requested_run_id, pid));
+
     let mut collection = if targets_active {
         load_result_indices(state).await?
+    } else if let Some(saved_dir) = explicit_project_dir {
+        let mut loaded = load_result_indices_from_saved_dir(&saved_dir, requested_run_id)?;
+        bridge_session_store_solution_sets_into_collection(
+            state,
+            requested_run_id,
+            &mut loaded.datasets,
+        );
+        loaded
+    } else if let Some(mut cas_loaded) =
+        try_load_cas_modal_result_indices_for_run(state, requested_run_id, project_id).await?
+    {
+        if let Some(saved_dir) = resolve_saved_run_artifact_dir_with_project(
+            state,
+            active_dir,
+            requested_run_id,
+            project_id,
+        ) {
+            if let Ok(local_loaded) =
+                load_result_indices_from_saved_dir(&saved_dir, requested_run_id)
+            {
+                let existing_ids: std::collections::HashSet<String> = cas_loaded
+                    .datasets
+                    .iter()
+                    .map(|d| d.manifest.dataset_id.clone())
+                    .collect();
+                for dataset in local_loaded.datasets {
+                    if !existing_ids.contains(&dataset.manifest.dataset_id) {
+                        cas_loaded.datasets.push(dataset);
+                    }
+                }
+            }
+        }
+        cas_loaded
     } else {
-        let active_dir = active_snapshot.as_ref().map(|(_, dir)| dir.as_path());
         if let Some(saved_dir) = resolve_saved_run_artifact_dir_with_project(
             state,
             active_dir,
@@ -1295,7 +1335,7 @@ async fn load_result_indices_for_run_with_project(
     let available_runs = count_available_result_runs(
         state,
         active_snapshot.as_ref().map(|(id, _)| id.as_str()),
-        active_snapshot.as_ref().map(|(_, dir)| dir.as_path()),
+        active_snapshot.as_ref().and_then(|(_, dir)| dir.as_deref()),
         (!targets_active).then_some(requested_run_id),
     );
     let comparison_available = available_runs > 1;
@@ -1401,20 +1441,22 @@ fn saved_run_container_dirs(state: &AppState, active_artifact_dir: Option<&Path>
     containers
 }
 
-pub(crate) fn dir_has_saved_result_artifacts(dir: &Path) -> bool {
+pub(crate) fn dir_has_direct_result_artifacts(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    const MARKERS: [&str; 11] = [
+    const MARKERS: [&str; 13] = [
         "eigen/field_sweep.v1.json",
         "eigen/spectrum.v3.json",
         "eigen/spectrum.v2.json",
+        "eigen/fourier_spectrum.v1.json",
         "response/magnetic_response_sweep.v3.json",
         "response/magnetic_response_sweep.v2.json",
         "response/magnetic_response_sweep.v1.json",
         "analysis/spin_wave_response.gamma.v1.json",
         "analysis/dynamic_structure_factor.1d.v1.json",
         "frequency_domain/manifest.v1.json",
+        "frequency_domain/generation.v2.json",
         "hysteresis_points.json",
         "frequency_domain/generation.commit.v1.json",
     ];
@@ -1430,6 +1472,89 @@ pub(crate) fn dir_has_saved_result_artifacts(dir: &Path) -> bool {
                 }
             }
         }
+    }
+    false
+}
+
+/// Resolve the restored immutable `analysis/` directory inside an accepted
+/// SessionStore run's `worker-attempts/<task>/<attempt>/epoch-<n>/analysis`
+/// tree (preferring succeeded downstream tasks listed in `run_catalog.json`).
+pub(crate) fn resolve_worker_attempt_analysis_dir(run_dir: &Path) -> Option<PathBuf> {
+    let attempts_root = run_dir.join("worker-attempts");
+    if !attempts_root.is_dir() {
+        return None;
+    }
+
+    // 1. Prefer exact succeeded attempt paths from `run_catalog.json` (reverse order
+    //    so downstream eigenmodes/frequency-response wins over upstream relax).
+    let catalog_path = run_dir.join("run_catalog.json");
+    if let Ok(raw) = std::fs::read(&catalog_path) {
+        if let Ok(catalog) = serde_json::from_slice::<serde_json::Value>(&raw) {
+            if let Some(tasks) = catalog.get("tasks").and_then(serde_json::Value::as_array) {
+                for task in tasks.iter().rev() {
+                    let lifecycle = task
+                        .get("lifecycle")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if lifecycle != "succeeded" {
+                        continue;
+                    }
+                    let (Some(task_id), Some(attempt_id), Some(epoch)) = (
+                        task.get("task_id").and_then(serde_json::Value::as_str),
+                        task.get("attempt_id").and_then(serde_json::Value::as_str),
+                        task.get("ownership_epoch").and_then(serde_json::Value::as_u64),
+                    ) else {
+                        continue;
+                    };
+                    let analysis_dir = attempts_root
+                        .join(task_id)
+                        .join(attempt_id)
+                        .join(format!("epoch-{epoch}"))
+                        .join("analysis");
+                    if dir_has_direct_result_artifacts(&analysis_dir) {
+                        return Some(analysis_dir);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Deterministic fallback scan over worker-attempts/*/*/epoch-*/analysis.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(tasks) = std::fs::read_dir(&attempts_root) {
+        for task_entry in tasks.flatten() {
+            let task_path = task_entry.path();
+            if !task_path.is_dir() {
+                continue;
+            }
+            if let Ok(attempts) = std::fs::read_dir(&task_path) {
+                for attempt_entry in attempts.flatten() {
+                    let attempt_path = attempt_entry.path();
+                    if !attempt_path.is_dir() {
+                        continue;
+                    }
+                    if let Ok(epochs) = std::fs::read_dir(&attempt_path) {
+                        for epoch_entry in epochs.flatten() {
+                            let analysis_dir = epoch_entry.path().join("analysis");
+                            if dir_has_direct_result_artifacts(&analysis_dir) {
+                                candidates.push(analysis_dir);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort();
+    candidates.pop()
+}
+
+pub(crate) fn dir_has_saved_result_artifacts(dir: &Path) -> bool {
+    if dir_has_direct_result_artifacts(dir) {
+        return true;
+    }
+    if resolve_worker_attempt_analysis_dir(dir).is_some() {
+        return true;
     }
     dir_has_persistence_project_results(dir)
 }
@@ -1452,12 +1577,87 @@ fn dir_has_persistence_project_results(dir: &Path) -> bool {
 }
 
 pub(crate) fn resolve_saved_run_candidate(run_dir: &Path) -> Option<PathBuf> {
-    if dir_has_saved_result_artifacts(run_dir) {
+    if dir_has_direct_result_artifacts(run_dir) {
         return Some(run_dir.to_path_buf());
     }
     let nested = run_dir.join("artifacts");
-    if dir_has_saved_result_artifacts(&nested) {
+    if dir_has_direct_result_artifacts(&nested) {
         return Some(nested);
+    }
+    if let Some(analysis_dir) = resolve_worker_attempt_analysis_dir(run_dir) {
+        return Some(analysis_dir);
+    }
+    if dir_has_persistence_project_results(run_dir) {
+        return Some(run_dir.to_path_buf());
+    }
+    None
+}
+
+fn saved_run_dir_matches_project(resolved_dir: &Path, expected_project_id: &str) -> bool {
+    let mut probe = Some(resolved_dir);
+    for _ in 0..5 {
+        let Some(dir) = probe else { break };
+        for candidate in ["manifest.json", "run_intent.json"] {
+            let path = dir.join(candidate);
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let pid = val
+                        .get("project_id")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| {
+                            val.get("specification")
+                                .and_then(|s| s.get("snapshot"))
+                                .and_then(|s| s.get("project_id"))
+                                .and_then(serde_json::Value::as_str)
+                        });
+                    if let Some(pid) = pid {
+                        if !pid.trim().is_empty() {
+                            return pid == expected_project_id;
+                        }
+                    }
+                }
+            }
+        }
+        probe = dir.parent();
+    }
+    // Check if the path is nested inside `projects/<other_project_id>/runs/...`.
+    let parts: Vec<&str> = resolved_dir
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    for window in parts.windows(2) {
+        if window[0] == "projects" {
+            return window[1] == expected_project_id;
+        }
+    }
+    true
+}
+
+pub(crate) fn resolve_explicit_project_saved_run_dir(
+    state: &AppState,
+    requested_run_id: &str,
+    project_id: &str,
+) -> Option<PathBuf> {
+    if !is_safe_saved_run_id(requested_run_id) || !is_safe_saved_run_id(project_id) {
+        return None;
+    }
+    for base in [
+        state.submit_store_root.as_deref(),
+        Some(state.current_workspace_root.as_path()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if base.is_dir() && !is_system_temp_root(base) {
+            let candidate = base
+                .join("projects")
+                .join(project_id)
+                .join("runs")
+                .join(requested_run_id);
+            if let Some(resolved) = resolve_saved_run_candidate(&candidate) {
+                return Some(resolved);
+            }
+        }
     }
     None
 }
@@ -1472,20 +1672,18 @@ pub(crate) fn resolve_saved_run_artifact_dir_with_project(
         return None;
     }
     if let Some(project_id) = project_id.filter(|id| is_safe_saved_run_id(id)) {
-        for base in [
-            state.submit_store_root.as_deref(),
-            Some(state.current_workspace_root.as_path()),
-        ]
-        .into_iter()
-        .flatten()
+        if let Some(resolved) =
+            resolve_explicit_project_saved_run_dir(state, requested_run_id, project_id)
         {
-            if base.is_dir() && !is_system_temp_root(base) {
-                let candidate = base.join("projects").join(project_id).join("runs").join(requested_run_id);
-                if let Some(resolved) = resolve_saved_run_candidate(&candidate) {
-                    return Some(resolved);
-                }
-            }
+            return Some(resolved);
         }
+        // Fallback into SessionStore runs ONLY when the resolved run's manifest does not
+        // belong to a different project (prevents cross-project silent leaks).
+        let fallback = resolve_saved_run_artifact_dir(state, active_artifact_dir, requested_run_id)?;
+        if saved_run_dir_matches_project(&fallback, project_id) {
+            return Some(fallback);
+        }
+        return None;
     }
     resolve_saved_run_artifact_dir(state, active_artifact_dir, requested_run_id)
 }
@@ -2265,7 +2463,203 @@ fn bridge_session_store_solution_sets_into_collection(
     }
 }
 
+async fn try_load_cas_modal_result_indices_for_run(
+    state: &Arc<AppState>,
+    run_id: &str,
+    project_id: Option<&str>,
+) -> Result<Option<ResultIndexCollection>, ApiError> {
+    let Some(store_root) = state.submit_store_root.clone() else {
+        return Ok(None);
+    };
+    let state_for_bridge = Arc::clone(state);
+    let run_id_owned = crate::modal_artifact_source::resolve_run_id_alias(state, run_id).await;
+    let project_id_owned = project_id
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(ToOwned::to_owned);
+    tokio::task::spawn_blocking(move || -> Result<Option<ResultIndexCollection>, ApiError> {
+        let Ok(store) = fullmag_session::SessionStore::open_existing(&store_root) else {
+            return Ok(None);
+        };
+        if let Some(expected_project_id) = project_id_owned.as_deref() {
+            if !crate::modal_artifact_source::cas_run_matches_project_id(
+                &store,
+                &run_id_owned,
+                expected_project_id,
+            ) {
+                return Ok(None);
+            }
+        }
+        let store = Arc::new(store);
+        let Some(resolved) =
+            crate::modal_artifact_source::resolve_cas_modal_source_for_run(&store, &run_id_owned)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            load_cas_modal_result_collection_with_bridged_solution_sets(
+                &state_for_bridge,
+                &resolved.source,
+                &run_id_owned,
+            )?,
+        ))
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("load CAS result indices task failed: {error}")))?
+}
+
+fn load_cas_modal_result_collection_with_bridged_solution_sets(
+    state: &AppState,
+    source: &crate::modal_artifact_source::ModalArtifactSource,
+    run_id: &str,
+) -> Result<ResultIndexCollection, ApiError> {
+    let mut collection = load_modal_result_indices_from_cas_source(source, run_id)?;
+    bridge_session_store_solution_sets_into_collection(state, run_id, &mut collection.datasets);
+    Ok(collection)
+}
+
+fn load_modal_result_indices_from_cas_source(
+    source: &crate::modal_artifact_source::ModalArtifactSource,
+    run_id: &str,
+) -> Result<ResultIndexCollection, ApiError> {
+    let manifest = source.cas_manifest().ok_or_else(|| {
+        ApiError::internal("load_modal_result_indices_from_cas_source requires CasManifest")
+    })?;
+    let generation_id = Some(manifest.generation_id.as_str());
+    let stage_id = manifest.owner.step_id.as_str();
+    let mut datasets = Vec::new();
+
+    if let Some((value, digest)) =
+        source.read_member_json("eigen/field_sweep.v1.json", MAX_RESULT_ARTIFACT_BYTES)?
+    {
+        let payload =
+            match decode_frequency_domain_artifact_payload("eigen/field_sweep.v1.json", value)? {
+                FrequencyDomainJsonArtifactPayload::FieldSweep(payload) => payload,
+                _ => {
+                    return Err(ApiError::internal(
+                        "eigen/field_sweep.v1 artifact decoded to an unexpected payload",
+                    ));
+                }
+            };
+        datasets.push(build_field_sweep_index(
+            payload,
+            digest,
+            run_id,
+            stage_id,
+            generation_id,
+        )?);
+    }
+
+    if let Some((value, digest)) =
+        source.read_member_json("eigen/spectrum.v3.json", MAX_RESULT_ARTIFACT_BYTES)?
+    {
+        let payload =
+            match decode_frequency_domain_artifact_payload("eigen/spectrum.v3.json", value)? {
+                FrequencyDomainJsonArtifactPayload::SpectrumV3(payload) => payload,
+                _ => {
+                    return Err(ApiError::internal(
+                        "eigen/spectrum.v3 artifact decoded to an unexpected payload",
+                    ));
+                }
+            };
+        let scope_metadata = spectrum_output_scope_metadata_from_snapshot(
+            source.read_member_json("frequency_domain/manifest.v1.json", MAX_RESULT_ARTIFACT_BYTES)?,
+        )?;
+        datasets.push(build_spectrum_v3_index_with_generation(
+            payload,
+            digest,
+            run_id,
+            stage_id,
+            scope_metadata,
+            generation_id,
+        )?);
+    } else if let Some((value, digest)) =
+        source.read_member_json("eigen/spectrum.v2.json", MAX_RESULT_ARTIFACT_BYTES)?
+    {
+        let payload =
+            match decode_frequency_domain_artifact_payload("eigen/spectrum.v2.json", value)? {
+                FrequencyDomainJsonArtifactPayload::Spectrum(payload) => payload,
+                _ => {
+                    return Err(ApiError::internal(
+                        "eigen/spectrum.v2 artifact decoded to an unexpected payload",
+                    ));
+                }
+            };
+        let scope_metadata = spectrum_output_scope_metadata_from_snapshot(
+            source.read_member_json("frequency_domain/manifest.v1.json", MAX_RESULT_ARTIFACT_BYTES)?,
+        )?;
+        datasets.push(build_spectrum_v2_index(
+            payload,
+            digest,
+            run_id,
+            stage_id,
+            scope_metadata,
+        )?);
+    }
+
+    Ok(ResultIndexCollection {
+        run_id: run_id.to_string(),
+        datasets,
+    })
+}
+
 async fn load_result_indices(state: &Arc<AppState>) -> Result<ResultIndexCollection, ApiError> {
+    match crate::modal_artifact_source::resolve_current_modal_artifact_source(state).await {
+        Ok((
+            source @ crate::modal_artifact_source::ModalArtifactSource::CasManifest { .. },
+            request_context,
+        )) => {
+            let (run_id, local_artifact_dir) = {
+                let current = state.current_live_state.read().await;
+                let snapshot = current
+                    .as_ref()
+                    .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+                let run_id = snapshot
+                    .run
+                    .as_ref()
+                    .map(|run| run.run_id.clone())
+                    .filter(|id| !id.trim().is_empty())
+                    .unwrap_or_else(|| snapshot.session.run_id.clone());
+                (run_id, crate::session::current_artifact_dir(snapshot))
+            };
+            let state_for_bridge = Arc::clone(state);
+            let collection = tokio::task::spawn_blocking(move || {
+                let mut collection = load_cas_modal_result_collection_with_bridged_solution_sets(
+                    &state_for_bridge,
+                    &source,
+                    &run_id,
+                )?;
+                if let Some(local_dir) = local_artifact_dir.filter(|p| p.is_dir()) {
+                    if let Ok(local_loaded) = load_result_indices_from_saved_dir(&local_dir, &run_id)
+                    {
+                        let existing_ids: std::collections::HashSet<String> = collection
+                            .datasets
+                            .iter()
+                            .map(|d| d.manifest.dataset_id.clone())
+                            .collect();
+                        for dataset in local_loaded.datasets {
+                            if !existing_ids.contains(&dataset.manifest.dataset_id) {
+                                collection.datasets.push(dataset);
+                            }
+                        }
+                    }
+                }
+                Ok::<_, ApiError>(collection)
+            })
+            .await
+            .map_err(|error| {
+                ApiError::internal(format!("load CAS current result indices failed: {error}"))
+            })??;
+            crate::validate_current_live_request_context(state, &request_context).await?;
+            return Ok(collection);
+        }
+        Ok((
+            crate::modal_artifact_source::ModalArtifactSource::LocalDirectory { .. },
+            _,
+        )) => {}
+        Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {}
+        Err(error) => return Err(error),
+    }
     let request_context = crate::capture_current_live_request_context(state).await?;
     let owner_snapshot = capture_result_owner_snapshot(state).await?;
     let artifact_dir = owner_snapshot.artifact_dir;
@@ -5436,7 +5830,7 @@ fn read_result_artifact_snapshot_with_identity_in_generation(
 
 /// Return the exact bounded bytes and digest read from either a committed
 /// generation member or the explicitly unverified legacy directory path.
-pub(super) fn read_result_artifact_bytes_snapshot_in_generation(
+pub(crate) fn read_result_artifact_bytes_snapshot_in_generation(
     artifact_dir: &Path,
     artifact_path: &str,
     generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
@@ -9134,5 +9528,94 @@ mod generation_snapshot_tests {
             manifest.provenance.get("bridge_source").map(String::as_str),
             Some("persistence_solution_sets")
         );
+    }
+
+    #[tokio::test]
+    async fn cas_active_and_non_active_runs_expose_identical_bridged_solution_set_datasets() {
+        use crate::accepted_study_worker::recovered_modal_publication::{
+            recover_modal_publication, tests::setup_failed_modal_attempt,
+            RecoverModalPublicationRequest,
+        };
+
+        let fixture = setup_failed_modal_attempt(false);
+        let recovery = recover_modal_publication(
+            &fixture.store,
+            &fixture.run_id,
+            &RecoverModalPublicationRequest {
+                task_id: fixture.task_id.clone(),
+                attempt_id: fixture.attempt_id.clone(),
+                ownership_epoch: fixture.ownership_epoch,
+                reason: "verify bridged datasets on active vs non-active CAS run".into(),
+            },
+        )
+        .expect("recover modal publication");
+        std::fs::remove_dir_all(&fixture.attempt_dir).expect("delete attempt dir");
+
+        let active_state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let active_state = {
+            let mut snap = active_state.current_live_state.write().await;
+            let s = snap.as_mut().unwrap();
+            s.session.session_id = fixture.session_id.clone();
+            s.session.run_id = fixture.run_id.clone();
+            s.run = Some(crate::types::RunManifest {
+                run_id: fixture.run_id.clone(),
+                session_id: fixture.session_id.clone(),
+                status: "failed".into(),
+                total_steps: 0,
+                final_time: None,
+                final_e_ex: None,
+                final_e_demag: None,
+                final_e_ext: None,
+                final_e_ani: None,
+                final_e_dmi: None,
+                final_e_rotated_dmi: None,
+                final_e_total: None,
+                artifact_dir: String::new(),
+            });
+            drop(snap);
+            let mut app = (*active_state).clone();
+            app.submit_store_root = Some(fixture.store.root().to_path_buf());
+            Arc::new(app)
+        };
+
+        let non_active_state = {
+            let base = crate::router_v2::tests::test_app_state();
+            let mut app = (*base).clone();
+            app.submit_store_root = Some(fixture.store.root().to_path_buf());
+            Arc::new(app)
+        };
+
+        let active_collection = super::load_result_indices_for_run(&active_state, &fixture.run_id)
+            .await
+            .expect("active CAS run /datasets");
+        let non_active_collection =
+            super::load_result_indices_for_run(&non_active_state, &fixture.run_id)
+                .await
+                .expect("non-active CAS run /datasets");
+
+        let mut active_ids: Vec<String> = active_collection
+            .datasets
+            .iter()
+            .map(|d| d.manifest.dataset_id.clone())
+            .collect();
+        let mut non_active_ids: Vec<String> = non_active_collection
+            .datasets
+            .iter()
+            .map(|d| d.manifest.dataset_id.clone())
+            .collect();
+        active_ids.sort();
+        non_active_ids.sort();
+
+        let expected_solution_set_dataset =
+            format!("solution-set:{}:rev-1", recovery.solution_set_id);
+        assert!(
+            non_active_ids.contains(&expected_solution_set_dataset),
+            "non-active CAS collection should bridge solution set dataset: {non_active_ids:?}"
+        );
+        assert!(
+            active_ids.contains(&expected_solution_set_dataset),
+            "active CAS collection MUST include bridged solution set dataset: {active_ids:?}"
+        );
+        assert_eq!(active_ids, non_active_ids);
     }
 }

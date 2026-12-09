@@ -9,7 +9,7 @@ use std::path::{Component, Path};
 pub const MODAL_EIGEN_BUNDLE_CODEC_ID: &str = "fullmag.study.modal_eigen_bundle";
 pub const MODAL_EIGEN_BUNDLE_CODEC_VERSION: &str = "v1";
 pub const MODAL_EIGEN_OUTPUT_PORT: &str = "modal_artifacts";
-pub const MODAL_EIGEN_BUNDLE_MAX_BYTES: usize = 512 * 1024 * 1024;
+pub const MODAL_EIGEN_BUNDLE_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const MAGIC: &[u8; 8] = b"FMMODB01";
 const MAX_COMMIT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MEMBERS: usize = 65_536;

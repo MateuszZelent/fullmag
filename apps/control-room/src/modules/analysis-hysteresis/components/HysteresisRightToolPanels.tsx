@@ -24,7 +24,7 @@ import {
   type AnalyzeSplitMode,
 } from "@/kernel/analysis";
 import type { ModeScalarRepresentation } from "@/shared/domain/analysis/modeDiagnostics";
-import type { YAxisKey } from "@/shared/domain/study/HysteresisChart";
+import { HYSTERESIS_Y_AXIS_OPTIONS, type YAxisKey } from "@/shared/domain/study/HysteresisChart";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
@@ -40,6 +40,7 @@ import { Switch } from "@/shared/ui/Switch";
 
 import {
   buildCompareMetricsDeltas,
+  computeExtendedHysteresisPhysics,
   exportHysteresisPointsCsv,
   formatFieldWithUnit,
   formatMomentValue,
@@ -140,12 +141,11 @@ function LoopAndBranchesToolPanel(_props: AnalyzeModulePanelProps) {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="m_parallel">M∥ (Parallel)</SelectItem>
-              <SelectItem value="m_oop">M_oop (z)</SelectItem>
-              <SelectItem value="m_ip">M_ip (In-plane)</SelectItem>
-              <SelectItem value="m_avg_x">⟨mx⟩</SelectItem>
-              <SelectItem value="m_avg_y">⟨my⟩</SelectItem>
-              <SelectItem value="m_avg_z">⟨mz⟩</SelectItem>
+              {HYSTERESIS_Y_AXIS_OPTIONS.map((option) => (
+                <SelectItem key={option.key} value={option.key}>
+                  {option.label}
+                </SelectItem>
+              ))}
             </SelectContent>
           </Select>
         </label>
@@ -524,7 +524,13 @@ function ExportAndPythonToolPanel(_props: AnalyzeModulePanelProps) {
 
   const downloadCsv = useCallback(() => {
     if (!stageData || typeof document === "undefined" || typeof URL === "undefined") return;
-    const csv = exportHysteresisPointsCsv(stageData.points, settings.fieldUnit);
+    const csv = exportHysteresisPointsCsv(stageData.points, settings.fieldUnit, {
+      runId: stageData.runId,
+      stageId: stageData.stageId,
+      revision: stageData.revision,
+      yAxisKey: settings.yAxisKey,
+      metrics: stageData.metrics,
+    });
     const blob = new Blob([csv], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
@@ -532,7 +538,7 @@ function ExportAndPythonToolPanel(_props: AnalyzeModulePanelProps) {
     anchor.download = `${stageData.runId}-${stageData.stageId}-hysteresis.csv`;
     anchor.click();
     URL.revokeObjectURL(url);
-  }, [settings.fieldUnit, stageData]);
+  }, [settings.fieldUnit, settings.yAxisKey, stageData]);
 
   return (
     <section
@@ -543,7 +549,10 @@ function ExportAndPythonToolPanel(_props: AnalyzeModulePanelProps) {
         Export &amp; Python
       </h3>
 
-      <div className="grid grid-cols-2 gap-1.5">
+      <div
+        className="grid gap-1.5"
+        style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 104px), 1fr))" }}
+      >
         <Button
           disabled={!stageData || stageData.points.length === 0}
           size="sm"
@@ -551,7 +560,13 @@ function ExportAndPythonToolPanel(_props: AnalyzeModulePanelProps) {
           onClick={() => {
             if (!stageData) return;
             void copyText(
-              exportHysteresisPointsCsv(stageData.points, settings.fieldUnit),
+              exportHysteresisPointsCsv(stageData.points, settings.fieldUnit, {
+                runId: stageData.runId,
+                stageId: stageData.stageId,
+                revision: stageData.revision,
+                yAxisKey: settings.yAxisKey,
+                metrics: stageData.metrics,
+              }),
               "csv",
             );
           }}
@@ -575,12 +590,28 @@ function ExportAndPythonToolPanel(_props: AnalyzeModulePanelProps) {
       </div>
 
       <Button
-        disabled={!stageData?.metrics}
+        disabled={!stageData}
         size="sm"
         variant="secondary"
         onClick={() => {
-          if (!stageData?.metrics) return;
-          void copyText(JSON.stringify(stageData.metrics, null, 2), "json");
+          if (!stageData) return;
+          const extended = computeExtendedHysteresisPhysics(
+            stageData.metrics,
+            stageData.points,
+          );
+          const payload = {
+            provenance: {
+              run_id: stageData.runId,
+              stage_id: stageData.stageId,
+              revision: stageData.revision,
+              field_unit: settings.fieldUnit,
+              y_axis_key: settings.yAxisKey,
+              magnetization_normalization: "unit_normalized_m_over_Ms",
+            },
+            server_metrics: stageData.metrics,
+            extended_physics: extended,
+          };
+          void copyText(JSON.stringify(payload, null, 2), "json");
         }}
       >
         {copied === "json" ? (

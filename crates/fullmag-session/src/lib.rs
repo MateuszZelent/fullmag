@@ -44,6 +44,7 @@ pub use host_resource_ledger::{SucceededWorkerNamespaceTeardownRequest, Succeede
 mod host_ledger_registry;
 pub mod materialized_dataset;
 pub mod mesh_operation;
+pub(crate) mod modal_eigen_manifest_refs;
 pub mod reachability;
 pub mod repository_path;
 pub mod runtime_service;
@@ -73,7 +74,7 @@ pub use capture::{
     CaptureRequest, CaptureResult, CheckpointSnapshotProvider, capture_checkpoint,
     determine_restore_class,
 };
-pub use cas::{CasStore, hex_sha256};
+pub use cas::{CasPinScope, CasStore, hex_sha256};
 pub use durability::{
     DirectorySyncCapability, DurabilityCapability, PowerLossCapability, PublicationUncertain,
     WriterReleaseUnconfirmed, durability_capability, publish_directory,
@@ -84,8 +85,9 @@ pub use fms::{
     unpack_fms_for_visualization, unpack_fms_staged, unpack_fms_staged_readonly,
 };
 pub use store::{
-    ACCEPTED_RUN_START_POLICY_KEY, AcceptedRunStartRelease, LiveComputeRequestReceipt, CheckpointStillReferenced, GcPlan,
-    RunBacklogFull, SessionStore, accepted_run_start_policy_is_manual,
+    ACCEPTED_RUN_START_POLICY_KEY, AcceptedRunStartRelease, CheckpointStillReferenced,
+    DeletedRunSummary, GcPlan, LiveComputeRequestReceipt, RunBacklogFull, RunDeletionBlocked,
+    SessionStore, accepted_run_start_policy_is_manual,
 };
 pub use task_cancellation::{
     FMS_TASK_CANCELLATION_INTENT_SCHEMA, FmsTaskCancellationIntent,

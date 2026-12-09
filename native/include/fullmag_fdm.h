@@ -1575,6 +1575,25 @@ int fullmag_fdm_backend_set_multilayer_xy_periodic_v1(
     fullmag_fdm_backend *handle);
 
 /*
+ * Upload exact pre-normalized volume-weighted push CSR (P) and volume-adjoint
+ * pull CSR (P*) for one v2 multilayer layer before the first evaluation.
+ * Pull indices directly address the real-pitched FFT inverse output buffer.
+ */
+int fullmag_fdm_backend_set_multilayer_layer_volume_transfer_v1(
+    fullmag_fdm_backend *handle,
+    uint32_t layer_index,
+    const uint64_t *push_offsets,
+    const uint64_t *push_indices,
+    const double *push_weights,
+    uint64_t push_cell_count,
+    uint64_t push_entry_count,
+    const uint64_t *pull_offsets,
+    const uint64_t *pull_indices,
+    const double *pull_weights,
+    uint64_t pull_cell_count,
+    uint64_t pull_entry_count);
+
+/*
  * Configure rotated interfacial DMI on a v2 multilayer handle.  This must be
  * called after fullmag_fdm_backend_create_v2 and before the first step.  The
  * operation is versioned and self-describing; the v2 multilayer descriptor

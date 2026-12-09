@@ -224,28 +224,104 @@ describe("DiagnosticRecorderController", () => {
     ]);
   });
 
-  it("keeps viewport frame diagnostics in the viewport stream", () => {
+  it("keeps viewport frame diagnostics in the viewport stream without marking idle windows critical", () => {
+    const idleDiagnostics = new RequestDiagnosticsController();
+    const idleController = new DiagnosticRecorderController({
+      config: { enabled: false },
+      diagnostics: idleDiagnostics,
+    });
+    idleDiagnostics.record({
+      channel: "performance",
+      contentType: null,
+      detail: "frames=1;windowMs=189024.8;fps=0.0",
+      direction: "rx",
+      durationMs: 189_024.8,
+      messageType: "viewport-frame-window",
+      method: "SAMPLE",
+      outcome: "ok",
+      path: "fullmag.viewport3d.frame-window",
+      requestId: "viewport3d-frame-window",
+      status: null,
+      timestampMs: 200_000,
+    });
+    expect(idleController.getSnapshot().summary.criticalCount).toBe(0);
+    expect(idleController.getSnapshot().summary.recordCount).toBe(0);
+
+    const activeDiagnostics = new RequestDiagnosticsController();
     const controller = new DiagnosticRecorderController({
       config: { enabled: true },
+      diagnostics: activeDiagnostics,
+    });
+    activeDiagnostics.record({
+      channel: "performance",
+      contentType: null,
+      detail: "frames=1;windowMs=189024.8;fps=0.0",
+      direction: "rx",
+      durationMs: 189_024.8,
+      messageType: "viewport-frame-window",
+      method: "SAMPLE",
+      outcome: "ok",
+      path: "fullmag.viewport3d.frame-window",
+      requestId: "viewport3d-frame-window",
+      status: null,
+      timestampMs: 200_000,
     });
 
-    controller.record(
-      record({
-        durationMs: 1_200,
+    const snapshot = controller.getSnapshot();
+    expect(snapshot.streams.viewport3d).toEqual([
+      expect.objectContaining({
+        detail: expect.objectContaining({ frames: 1, windowMs: 189_024.8 }),
+        durationMs: null,
         kind: "viewport-frame-window",
         lane: "viewport-3d",
         name: "fullmag.viewport3d.frame-window",
-        severity: "critical",
-      }),
-    );
-
-    expect(controller.getSnapshot().streams.viewport3d).toEqual([
-      expect.objectContaining({
-        lane: "viewport-3d",
-        name: "fullmag.viewport3d.frame-window",
+        severity: "info",
       }),
     ]);
-    expect(controller.getSnapshot().streams.timeline).toEqual([]);
+    expect(snapshot.summary.criticalCount).toBe(0);
+    expect(snapshot.summary.slowestRecord).toBeNull();
+    expect(snapshot.streams.timeline).toEqual([]);
+  });
+
+  it("classifies bridged browser longtasks and long animation frames as warning under 1000ms and critical at 1000ms+", () => {
+    const diagnostics = new RequestDiagnosticsController();
+    const controller = new DiagnosticRecorderController({
+      config: { enabled: true },
+      diagnostics,
+    });
+
+    diagnostics.record({
+      channel: "performance",
+      contentType: null,
+      detail: "name=long-animation-frame;source=/_next/static/chunks/app.js",
+      direction: "rx",
+      durationMs: 600,
+      messageType: "long-animation-frame",
+      method: "LOAF",
+      outcome: "ok",
+      path: "fullmag.browser.long-animation-frame",
+      requestId: "browser-long-animation-frame",
+      status: null,
+      timestampMs: 3_000,
+    });
+    diagnostics.record({
+      channel: "performance",
+      contentType: null,
+      detail: "name=self;source=self",
+      direction: "rx",
+      durationMs: 1_100,
+      messageType: "longtask",
+      method: "LONGTASK",
+      outcome: "ok",
+      path: "fullmag.browser.longtask",
+      requestId: "browser-longtask",
+      status: null,
+      timestampMs: 5_000,
+    });
+
+    const snapshot = controller.getSnapshot();
+    expect(snapshot.summary.warningCount).toBe(1);
+    expect(snapshot.summary.criticalCount).toBe(1);
   });
 
   it("keeps viewport 3D build-engine records in a typed artifact stream", () => {

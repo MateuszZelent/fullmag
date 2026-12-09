@@ -676,7 +676,8 @@ function StudyRootInspectorPanelView({
           title: "Pipeline summary",
           icon: Workflow,
           defaultOpen: true,
-          summary: (d) => `${d.activeStageCount} stages`,
+          summary: (d) =>
+            `${d.activeStageCount} ${d.activeStageCount === 1 ? "stage" : "stages"}`,
           rows: [
             {
               type: "custom",

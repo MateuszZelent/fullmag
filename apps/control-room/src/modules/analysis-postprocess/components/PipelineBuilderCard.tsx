@@ -651,7 +651,7 @@ export function PipelineBuilderCard({
           optionBuilder={previewOptionBuilder}
         />
 
-        <div className="grid grid-cols-1 gap-fm-2 sm:grid-cols-[1fr_auto_auto] sm:items-center">
+        <div className="flex min-w-0 flex-col gap-fm-2">
           <Slider
             aria-label="Time window range [t0, t1]"
             disabled={!timeBounds.hasPreview}
@@ -669,41 +669,43 @@ export function PipelineBuilderCard({
             }}
           />
 
-          <label className="flex items-center gap-fm-1 text-fm-2xs text-fm-muted">
-            <span className="font-fm-symbol italic">
-              t<sub>0</sub>
-            </span>
-            <NumericDraftInput
-              aria-label="Start time t0 in nanoseconds"
-              className="w-24 font-fm-mono text-fm-xs tabular-nums"
-              formatValue={(v) => String(Number(v.toFixed(4)))}
-              value={Number.isFinite(activeTStart) ? activeTStart * 1e9 : 0}
-              onCommit={(ns) => {
-                if (ns !== null) {
-                  controller.updateSpec({ t_start_s: ns * 1e-9 });
-                }
-              }}
-            />
-            <span>ns</span>
-          </label>
+          <div className="flex min-w-0 flex-wrap items-center gap-x-fm-3 gap-y-fm-1.5">
+            <label className="flex min-w-0 items-center gap-fm-1 text-fm-2xs text-fm-muted">
+              <span className="font-fm-symbol italic">
+                t<sub>0</sub>
+              </span>
+              <NumericDraftInput
+                aria-label="Start time t0 in nanoseconds"
+                className="w-20 min-w-0 font-fm-mono text-fm-xs tabular-nums"
+                formatValue={(v) => String(Number(v.toFixed(4)))}
+                value={Number.isFinite(activeTStart) ? activeTStart * 1e9 : 0}
+                onCommit={(ns) => {
+                  if (ns !== null) {
+                    controller.updateSpec({ t_start_s: ns * 1e-9 });
+                  }
+                }}
+              />
+              <span>ns</span>
+            </label>
 
-          <label className="flex items-center gap-fm-1 text-fm-2xs text-fm-muted">
-            <span className="font-fm-symbol italic">
-              t<sub>1</sub>
-            </span>
-            <NumericDraftInput
-              aria-label="End time t1 in nanoseconds"
-              className="w-24 font-fm-mono text-fm-xs tabular-nums"
-              formatValue={(v) => String(Number(v.toFixed(4)))}
-              value={Number.isFinite(activeTEnd) ? activeTEnd * 1e9 : 0}
-              onCommit={(ns) => {
-                if (ns !== null) {
-                  controller.updateSpec({ t_end_s: ns * 1e-9 });
-                }
-              }}
-            />
-            <span>ns</span>
-          </label>
+            <label className="flex min-w-0 items-center gap-fm-1 text-fm-2xs text-fm-muted">
+              <span className="font-fm-symbol italic">
+                t<sub>1</sub>
+              </span>
+              <NumericDraftInput
+                aria-label="End time t1 in nanoseconds"
+                className="w-20 min-w-0 font-fm-mono text-fm-xs tabular-nums"
+                formatValue={(v) => String(Number(v.toFixed(4)))}
+                value={Number.isFinite(activeTEnd) ? activeTEnd * 1e9 : 0}
+                onCommit={(ns) => {
+                  if (ns !== null) {
+                    controller.updateSpec({ t_end_s: ns * 1e-9 });
+                  }
+                }}
+              />
+              <span>ns</span>
+            </label>
+          </div>
         </div>
       </div>
 
@@ -741,11 +743,10 @@ export function PipelineBuilderCard({
           </Button>
         </div>
 
-        <div className="flex min-w-0 flex-wrap items-center gap-fm-3">
-          <div className="min-w-0 flex-1 sm:flex-none sm:w-52">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-fm-2">
+          <div className="min-w-0 flex-1" style={{ minInlineSize: "min(100%, 210px)" }}>
             <SegmentedControl<TrajectoryFftMethod>
               aria-label="FFT aggregation method"
-              columns={2}
               options={POSTPROCESS_FFT_METHODS.map((m) => ({
                 value: m.value,
                 label: m.label,
@@ -770,7 +771,14 @@ export function PipelineBuilderCard({
       </div>
 
       {/* Signal Conditioning Controls */}
-      <div className="grid grid-cols-1 gap-fm-3 sm:grid-cols-2">
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 168px), 1fr))",
+          gap: "var(--fm-space-3)",
+          minInlineSize: 0,
+        }}
+      >
         <div className="flex min-w-0 flex-col gap-fm-1">
           <span className="text-fm-2xs font-medium text-fm-muted">Component</span>
           <select
@@ -837,7 +845,6 @@ export function PipelineBuilderCard({
           </span>
           <SegmentedControl<`${1 | 2 | 4 | 8}`>
             aria-label="FFT zero-pad factor"
-            columns={4}
             options={POSTPROCESS_ZERO_PADS.map((p) => ({
               value: `${p.value}` as `${1 | 2 | 4 | 8}`,
               label: p.label,
@@ -912,7 +919,12 @@ export function PipelineBuilderCard({
       <div className="flex min-w-0 flex-col gap-fm-1">
         <span className="text-fm-2xs font-medium text-fm-muted">Transform Operation</span>
         <div
-          className="grid grid-cols-2 gap-fm-2 sm:grid-cols-3 lg:grid-cols-5"
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 108px), 1fr))",
+            gap: "var(--fm-space-2)",
+            minInlineSize: 0,
+          }}
           role="group"
           aria-label="Trajectory transform operation"
         >

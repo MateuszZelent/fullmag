@@ -546,6 +546,8 @@ pub enum PrescribedSotFormulaVersion {
 pub enum ZhangLiFormulaVersion {
     #[serde(rename = "zhang_li.fullmag.v1")]
     FullmagV1,
+    #[serde(rename = "zhang_li.fullmag.v2")]
+    FullmagV2,
     #[serde(rename = "zhang_li.mumax3.v1")]
     Mumax3V1,
     #[default]

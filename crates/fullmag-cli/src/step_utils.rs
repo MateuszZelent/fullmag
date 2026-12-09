@@ -6747,6 +6747,8 @@ mod tests {
                 indices: vec![0, 1],
                 branches: vec![],
                 sample_selector: None,
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
         ];
         target_ir.study = fullmag_ir::StudyIR::Eigenmodes {
@@ -7008,6 +7010,8 @@ mod tests {
                     indices: vec![0, 1, 7],
                     branches: vec![],
                     sample_selector: None,
+                    profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                    legacy_export: false,
                 },
             ];
         }
@@ -7114,6 +7118,8 @@ mod tests {
                 indices: vec![0, 1, 7],
                 branches: vec![],
                 sample_selector: None,
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
         ];
         base.study = fullmag_ir::StudyIR::TimeEvolution {

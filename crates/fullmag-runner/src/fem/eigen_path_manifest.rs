@@ -135,6 +135,12 @@ pub(super) fn build_eigen_path_frequency_domain_manifest(
     } else {
         serde_json::Value::Null
     };
+    let coefficients_storage_format = eigen_path_coefficients_storage_format(mode_artifacts);
+    let coefficients_zarr_store_path = if coefficients_storage_format == "zarr" {
+        serde_json::json!("eigen/coefficients.zarr")
+    } else {
+        serde_json::Value::Null
+    };
     let device = match engine {
         FemEngine::CpuNative => "cpu",
         FemEngine::NativeGpu => "gpu",
@@ -157,9 +163,8 @@ pub(super) fn build_eigen_path_frequency_domain_manifest(
         production_open_airbox_k0 && engine == FemEngine::NativeGpu;
     let production_open_airbox_cpu =
         production_open_airbox_k0 && engine == FemEngine::CpuNative;
-    let production_floquet_gpu =
-        crate::fem::eigen_capability::native_gpu_modal_window_has_floquet_dynamic_demag_path(plan)
-            && engine == FemEngine::NativeGpu;
+    let production_floquet_gpu = engine == FemEngine::NativeGpu
+        && homogeneous_floquet_gpu_cudss_sample_identity(plan, result).is_some();
     let production_native_solver = production_shift_invert
         || production_gpu_k0_kittel
         || production_periodic_airbox_k0
@@ -393,6 +398,8 @@ pub(super) fn build_eigen_path_frequency_domain_manifest(
             "response_cancel_requested_v1_path": null,
             "mode_field_zarr_store_path": mode_field_zarr_store_path,
             "mode_field_storage_format": mode_field_storage_format,
+            "coefficients_zarr_store_path": coefficients_zarr_store_path,
+            "coefficients_storage_format": coefficients_storage_format,
             "mode_metadata_paths": mode_metadata_paths,
             "equilibrium_artifact_v7_paths": equilibrium_artifact_v7_paths,
             "linearization_state_v6_paths": linearization_state_v6_paths,
@@ -459,6 +466,7 @@ pub(super) fn build_eigen_path_frequency_domain_manifest(
                     || production_floquet_gpu,
                 production_periodic_airbox_k0,
                 production_open_airbox_k0,
+                production_floquet_gpu,
             ),
         },
     });
@@ -904,6 +912,7 @@ pub(super) fn eigen_path_dispersion_capabilities(
     production_gpu: bool,
     production_periodic_airbox_k0: bool,
     production_open_airbox_k0: bool,
+    production_floquet_gpu: bool,
 ) -> serde_json::Value {
     let reference_reason =
         "reference/MVP FEM modal k-path dispersion emits spectrum, branches, dispersion.csv, and mode-field artifacts on the CPU reference lane";
@@ -916,7 +925,9 @@ pub(super) fn eigen_path_dispersion_capabilities(
     } else {
         "native CPU selected-spectrum modal k-path is not the resolved lane for this artifact; production evidence must come from the managed selected-spectrum gate"
     };
-    let production_gpu_reason = if production_open_airbox_k0 && production_gpu {
+    let production_gpu_reason = if production_floquet_gpu {
+        "native GPU Floquet k-path uses the cuDSS augmented modal solver at nonzero k and the periodic-airbox cuDSS solver at Gamma"
+    } else if production_open_airbox_k0 && production_gpu {
         "managed native GPU open-airbox K0 selected-spectrum lane uses the device-resident Arnoldi shift-invert engine and the certified exterior Robin identity"
     } else if production_periodic_airbox_k0 && production_gpu {
         "managed native GPU K0 periodic-airbox modal lane uses the device-resident Arnoldi shift-invert engine; executed-device physics and parity qualification remain evidence-gated"
@@ -950,7 +961,7 @@ mod open_airbox_path_tests {
 
     #[test]
     fn open_airbox_path_capability_does_not_claim_periodic_validation() {
-        let capabilities = eigen_path_dispersion_capabilities(true, true, false, true);
+        let capabilities = eigen_path_dispersion_capabilities(true, true, false, true, false);
         let cpu_reason = capabilities["production_cpu"]["reason"]
             .as_str()
             .expect("CPU capability reason must be text");
@@ -977,6 +988,18 @@ pub(super) fn eigen_path_mode_field_storage_format(
             && !artifact.bytes.is_empty()
     }) {
         "binary_compatibility_exports"
+    } else {
+        "none"
+    }
+}
+
+pub(in crate::fem) fn eigen_path_coefficients_storage_format(
+    artifacts: &[crate::types::AuxiliaryArtifact],
+) -> &'static str {
+    if artifacts.iter().any(|artifact| {
+        artifact.relative_path == "eigen/coefficients.zarr/.zgroup" && !artifact.bytes.is_empty()
+    }) {
+        "zarr"
     } else {
         "none"
     }

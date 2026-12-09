@@ -28,6 +28,7 @@ import {
   ANALYSIS_FREQUENCY_DOMAIN_MANIFEST_V1_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_BRANCHES_V2_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_DIAGNOSTICS_V2_PATH,
+  ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SOLVER_DIAGNOSTICS_V1_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_DISPERSION_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_FIELD_SWEEP_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_MODE_PATH,
@@ -58,6 +59,11 @@ import {
   ANALYSIS_RESULT_RELATION_PATH,
   ANALYSIS_RESULT_RELATIONS_PATH,
   ANALYSIS_RESULT_SAMPLES_PATH,
+  ANALYSIS_MTJ_BIAS_CURRENT_SWEEP_PATH,
+  ANALYSIS_MTJ_IV_SWEEP_PATH,
+  ANALYSIS_MTJ_RF_FREQUENCY_SWEEP_PATH,
+  ANALYSIS_MTJ_SPATIAL_FFT_FIELD_PATH,
+  ANALYSIS_MTJ_SPATIAL_FFT_PATH,
   ANALYSIS_SPIN_WAVE_GAMMA_V1_PATH,
   ANALYSIS_OBJECT_TOPOLOGICAL_CHARGE_PATH,
   ANALYSIS_HYSTERESIS_POINTS_PATH,
@@ -137,6 +143,7 @@ import {
   MESHING_CAPABILITIES_PATH,
   MESHING_BUILDS_PATH,
   MESHING_BUILDS_CURRENT_PATH,
+  MESH_BUILD_CURRENT_CANCEL_PATH,
   MESHING_BUILDS_LATEST_SUCCESSFUL_PATH,
   MESHING_HISTOGRAM_BIN_ELEMENTS_PATH,
   MESHING_PERIODIC_PAIRS_PATH,
@@ -189,6 +196,15 @@ import {
   MODEL_SPIN_TRANSPORTS_PATH,
   MODEL_SPIN_INTERFACES_PATH,
   MODEL_TRANSPORT_VALIDATION_PATH,
+  MODEL_TUNNEL_BARRIER_PATH,
+  MODEL_TUNNEL_BARRIERS_PATH,
+  MODEL_EXCHANGE_BIAS_INTERFACE_PATH,
+  MODEL_EXCHANGE_BIAS_INTERFACES_PATH,
+  MODEL_INTERFACIAL_ANISOTROPY_PATH,
+  MODEL_INTERFACIAL_ANISOTROPIES_PATH,
+  MODEL_EXTERNAL_CIRCUIT_PATH,
+  MODEL_EXTERNAL_CIRCUITS_PATH,
+  MODEL_MTJ_VALIDATION_PATH,
   MODEL_MAGNETIZATION_ASSET_PATH,
   MODEL_MATERIAL_FIELDS_PATH,
   MODEL_MATERIAL_PATH,
@@ -580,6 +596,31 @@ import type {
   OerstedFieldMutationRequest,
   OerstedFieldCommitResource,
   SpinAuthoringDeleteRequest,
+  TunnelBarrierCommitResource,
+  TunnelBarrierListResource,
+  TunnelBarrierMutationRequest,
+  SceneTunnelBarrier,
+  ExchangeBiasCommitResource,
+  ExchangeBiasListResource,
+  ExchangeBiasMutationRequest,
+  SceneExchangeBiasInterface,
+  InterfacialAnisotropyCommitResource,
+  InterfacialAnisotropyListResource,
+  InterfacialAnisotropyMutationRequest,
+  SceneInterfacialAnisotropy,
+  ExternalCircuitCommitResource,
+  ExternalCircuitListResource,
+  ExternalCircuitMutationRequest,
+  SceneExternalCircuit,
+  MtjAuthoringDeleteRequest,
+  MtjValidationRequest,
+  MtjValidationResponse,
+  MtjIvSweepResource,
+  MtjBiasCurrentSweepResource,
+  MtjRfFrequencySweepResource,
+  MtjSpatialFftMetadataResource,
+  MtjSpatialFftQuery,
+  DecodedSpatialFftField,
   PhysicsGraphResource,
   DslSchemaResource,
   ScriptAnalyzeRequest,
@@ -1015,6 +1056,54 @@ export interface JsonResponseIdentity<T> {
   requestId: string | null;
 }
 
+/**
+ * Splits interleaved FMVP v2 `[amplitude, phase_rad]` pairs (`nComp === 2`)
+ * served by `/v2/sessions/current/analysis/spatial-fft/{stage_id}/field.bin`.
+ */
+export function decodeSpatialFftAmplitudePhase(
+  field: DecodedFieldVector,
+): DecodedSpatialFftField {
+  if (field.nComp !== 2) {
+    throw new Error(
+      `MTJ spatial-FFT FMVP buffer must have nComp=2 ([amplitude, phase_rad]), got ${field.nComp}`,
+    );
+  }
+  if (field.dtype !== "float64" || !(field.values instanceof Float64Array)) {
+    throw new Error(
+      `MTJ spatial-FFT FMVP buffer must use float64 values, got ${field.dtype}`,
+    );
+  }
+  const pointCount = field.pointCount;
+  if (field.values.length !== pointCount * 2) {
+    throw new Error(
+      `MTJ spatial-FFT FMVP buffer length mismatch: expected ${pointCount * 2}, got ${field.values.length}`,
+    );
+  }
+  const amplitudes = new Float64Array(pointCount);
+  const phasesRad = new Float64Array(pointCount);
+  for (let i = 0; i < pointCount; i++) {
+    amplitudes[i] = field.values[i * 2] ?? 0;
+    phasesRad[i] = field.values[i * 2 + 1] ?? 0;
+  }
+  return {
+    amplitudes,
+    grid: field.grid,
+    nComp: 2,
+    phasesRad,
+    pointCount,
+    quantityId: field.quantityId,
+  };
+}
+
+function mtjSpatialFftQueryParams(query: MtjSpatialFftQuery = {}): QueryParams {
+  return {
+    ...(query.point_index !== undefined ? { point_index: query.point_index } : {}),
+    ...(query.frequency_hz !== undefined ? { frequency_hz: query.frequency_hz } : {}),
+    ...(query.window_function !== undefined ? { window_function: query.window_function } : {}),
+    ...(query.source_component !== undefined ? { source_component: query.source_component } : {}),
+  };
+}
+
 function planarRequestSpec(
   source: PlanarFieldSource,
   quantityId: string,
@@ -1309,9 +1398,13 @@ export interface ScriptApplyOptions extends RequestOptions {
   readonly operatorCapability?: string | null;
 }
 
+export type ControlRoomMutationPath =
+  | OpenApiV2Path
+  | typeof MESH_BUILD_CURRENT_CANCEL_PATH;
+
 export interface BeforeModelMutationContext {
   readonly method: "POST" | "PATCH" | "PUT" | "DELETE";
-  readonly path: OpenApiV2Path;
+  readonly path: ControlRoomMutationPath;
   readonly body?: unknown;
   readonly params?: Record<string, unknown>;
 }
@@ -1325,7 +1418,7 @@ export type BeforeModelMutationGuard = (
 export class ModelMutationCancelledError extends Error {
   readonly code = "model_mutation_cancelled" as const;
   readonly method: BeforeModelMutationContext["method"];
-  readonly path: OpenApiV2Path;
+  readonly path: ControlRoomMutationPath;
 
   constructor(context: BeforeModelMutationContext, message?: string) {
     super(
@@ -1361,6 +1454,15 @@ const MESHING_MUTATION_GUARD_PREFIX = MESHING_SUMMARY_PATH.slice(
 
 const NON_MUTATING_MODEL_PATHS = new Set<string>([
   MODEL_TRANSPORT_VALIDATION_PATH,
+  MODEL_TUNNEL_BARRIER_PATH,
+  MODEL_TUNNEL_BARRIERS_PATH,
+  MODEL_EXCHANGE_BIAS_INTERFACE_PATH,
+  MODEL_EXCHANGE_BIAS_INTERFACES_PATH,
+  MODEL_INTERFACIAL_ANISOTROPY_PATH,
+  MODEL_INTERFACIAL_ANISOTROPIES_PATH,
+  MODEL_EXTERNAL_CIRCUIT_PATH,
+  MODEL_EXTERNAL_CIRCUITS_PATH,
+  MODEL_MTJ_VALIDATION_PATH,
   MODEL_READY_ANTENNA_TERMS_PATH,
   MODEL_FROZEN_SPINS_PREVIEWS_PATH,
 ]);
@@ -2083,6 +2185,52 @@ export class ControlRoomApi {
           options,
         ),
     },
+    mtj: {
+      ivSweep: (stageId: string, options?: RequestOptions) =>
+        this.requestJson<MtjIvSweepResource>(
+          ANALYSIS_MTJ_IV_SWEEP_PATH,
+          options,
+          { path: { stage_id: stageId } },
+        ),
+      biasCurrentSweep: (stageId: string, options?: RequestOptions) =>
+        this.requestJson<MtjBiasCurrentSweepResource>(
+          ANALYSIS_MTJ_BIAS_CURRENT_SWEEP_PATH,
+          options,
+          { path: { stage_id: stageId } },
+        ),
+      rfFrequencySweep: (stageId: string, options?: RequestOptions) =>
+        this.requestJson<MtjRfFrequencySweepResource>(
+          ANALYSIS_MTJ_RF_FREQUENCY_SWEEP_PATH,
+          options,
+          { path: { stage_id: stageId } },
+        ),
+      spatialFftMetadata: (
+        stageId: string,
+        query: MtjSpatialFftQuery = {},
+        options?: RequestOptions,
+      ) =>
+        this.requestJson<MtjSpatialFftMetadataResource>(
+          ANALYSIS_MTJ_SPATIAL_FFT_PATH,
+          options,
+          {
+            path: { stage_id: stageId },
+            query: mtjSpatialFftQueryParams(query),
+          },
+        ),
+      spatialFftField: (
+        stageId: string,
+        query: MtjSpatialFftQuery = {},
+        options?: BinaryRequestOptions,
+      ) =>
+        this.requestBinaryResource<DecodedSpatialFftField>(
+          ANALYSIS_MTJ_SPATIAL_FFT_FIELD_PATH,
+          "field-vector",
+          (buffer) => decodeSpatialFftAmplitudePhase(decodeFieldVector(buffer)),
+          options,
+          { stage_id: stageId },
+          mtjSpatialFftQueryParams(query),
+        ),
+    },
     results: {
       datasets: (
         runId: string,
@@ -2256,6 +2404,11 @@ export class ControlRoomApi {
           ANALYSIS_FREQUENCY_DOMAIN_EIGEN_DIAGNOSTICS_V2_PATH,
           options,
         ),
+      eigenSolverDiagnosticsV1: (options?: RequestOptions) =>
+        this.requestJson<FrequencyDomainJsonArtifactResource>(
+          ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SOLVER_DIAGNOSTICS_V1_PATH,
+          options,
+        ),
       eigenDispersion: (options?: RequestOptions) =>
         this.requestJson<FrequencyDomainTextArtifactResource>(
           ANALYSIS_FREQUENCY_DOMAIN_EIGEN_DISPERSION_PATH,
@@ -2297,6 +2450,8 @@ export class ControlRoomApi {
         this.analysis.eigen.eigenBranchesV2(options),
       eigenDiagnosticsV2: (options?: RequestOptions) =>
         this.analysis.eigen.eigenDiagnosticsV2(options),
+      eigenSolverDiagnosticsV1: (options?: RequestOptions) =>
+        this.analysis.eigen.eigenSolverDiagnosticsV1(options),
       eigenDispersion: (options?: RequestOptions) =>
         this.analysis.eigen.eigenDispersion(options),
       eigenMode: (
@@ -3067,6 +3222,12 @@ export class ControlRoomApi {
           MESHING_BUILDS_CURRENT_PATH,
           options,
         ),
+      cancelCurrent: (options?: RequestOptions) =>
+        this.postJson<JsonObject, Record<string, never>>(
+          MESH_BUILD_CURRENT_CANCEL_PATH,
+          {},
+          options,
+        ),
       latestSuccessful: (options?: RequestOptions) =>
         this.requestJson<MeshLastSuccessfulBuildResource>(
           MESHING_BUILDS_LATEST_SUCCESSFUL_PATH,
@@ -3395,6 +3556,48 @@ export class ControlRoomApi {
       this.patchJson<OerstedFieldCommitResource, OerstedFieldMutationRequest>(MODEL_OERSTED_FIELD_PATH, request, options, { path: { id } }),
     deleteOerstedField: (id: string, request: SpinAuthoringDeleteRequest, options?: RequestOptions) =>
       this.deleteJsonWithBody<OerstedFieldCommitResource, SpinAuthoringDeleteRequest>(MODEL_OERSTED_FIELD_PATH, request, options, { path: { id } }),
+    tunnelBarriers: (options?: RequestOptions) =>
+      this.requestJson<TunnelBarrierListResource>(MODEL_TUNNEL_BARRIERS_PATH, options),
+    tunnelBarrier: (id: string, options?: RequestOptions) =>
+      this.requestJson<SceneTunnelBarrier>(MODEL_TUNNEL_BARRIER_PATH, options, { path: { id } }),
+    createTunnelBarrier: (request: TunnelBarrierMutationRequest, options?: RequestOptions) =>
+      this.postJson<TunnelBarrierCommitResource, TunnelBarrierMutationRequest>(MODEL_TUNNEL_BARRIERS_PATH, request, options),
+    replaceTunnelBarrier: (id: string, request: TunnelBarrierMutationRequest, options?: RequestOptions) =>
+      this.patchJson<TunnelBarrierCommitResource, TunnelBarrierMutationRequest>(MODEL_TUNNEL_BARRIER_PATH, request, options, { path: { id } }),
+    deleteTunnelBarrier: (id: string, request: MtjAuthoringDeleteRequest, options?: RequestOptions) =>
+      this.deleteJsonWithBody<TunnelBarrierCommitResource, MtjAuthoringDeleteRequest>(MODEL_TUNNEL_BARRIER_PATH, request, options, { path: { id } }),
+    exchangeBiasInterfaces: (options?: RequestOptions) =>
+      this.requestJson<ExchangeBiasListResource>(MODEL_EXCHANGE_BIAS_INTERFACES_PATH, options),
+    exchangeBiasInterface: (id: string, options?: RequestOptions) =>
+      this.requestJson<SceneExchangeBiasInterface>(MODEL_EXCHANGE_BIAS_INTERFACE_PATH, options, { path: { id } }),
+    createExchangeBiasInterface: (request: ExchangeBiasMutationRequest, options?: RequestOptions) =>
+      this.postJson<ExchangeBiasCommitResource, ExchangeBiasMutationRequest>(MODEL_EXCHANGE_BIAS_INTERFACES_PATH, request, options),
+    replaceExchangeBiasInterface: (id: string, request: ExchangeBiasMutationRequest, options?: RequestOptions) =>
+      this.patchJson<ExchangeBiasCommitResource, ExchangeBiasMutationRequest>(MODEL_EXCHANGE_BIAS_INTERFACE_PATH, request, options, { path: { id } }),
+    deleteExchangeBiasInterface: (id: string, request: MtjAuthoringDeleteRequest, options?: RequestOptions) =>
+      this.deleteJsonWithBody<ExchangeBiasCommitResource, MtjAuthoringDeleteRequest>(MODEL_EXCHANGE_BIAS_INTERFACE_PATH, request, options, { path: { id } }),
+    interfacialAnisotropies: (options?: RequestOptions) =>
+      this.requestJson<InterfacialAnisotropyListResource>(MODEL_INTERFACIAL_ANISOTROPIES_PATH, options),
+    interfacialAnisotropy: (id: string, options?: RequestOptions) =>
+      this.requestJson<SceneInterfacialAnisotropy>(MODEL_INTERFACIAL_ANISOTROPY_PATH, options, { path: { id } }),
+    createInterfacialAnisotropy: (request: InterfacialAnisotropyMutationRequest, options?: RequestOptions) =>
+      this.postJson<InterfacialAnisotropyCommitResource, InterfacialAnisotropyMutationRequest>(MODEL_INTERFACIAL_ANISOTROPIES_PATH, request, options),
+    replaceInterfacialAnisotropy: (id: string, request: InterfacialAnisotropyMutationRequest, options?: RequestOptions) =>
+      this.patchJson<InterfacialAnisotropyCommitResource, InterfacialAnisotropyMutationRequest>(MODEL_INTERFACIAL_ANISOTROPY_PATH, request, options, { path: { id } }),
+    deleteInterfacialAnisotropy: (id: string, request: MtjAuthoringDeleteRequest, options?: RequestOptions) =>
+      this.deleteJsonWithBody<InterfacialAnisotropyCommitResource, MtjAuthoringDeleteRequest>(MODEL_INTERFACIAL_ANISOTROPY_PATH, request, options, { path: { id } }),
+    externalCircuits: (options?: RequestOptions) =>
+      this.requestJson<ExternalCircuitListResource>(MODEL_EXTERNAL_CIRCUITS_PATH, options),
+    externalCircuit: (id: string, options?: RequestOptions) =>
+      this.requestJson<SceneExternalCircuit>(MODEL_EXTERNAL_CIRCUIT_PATH, options, { path: { id } }),
+    createExternalCircuit: (request: ExternalCircuitMutationRequest, options?: RequestOptions) =>
+      this.postJson<ExternalCircuitCommitResource, ExternalCircuitMutationRequest>(MODEL_EXTERNAL_CIRCUITS_PATH, request, options),
+    replaceExternalCircuit: (id: string, request: ExternalCircuitMutationRequest, options?: RequestOptions) =>
+      this.patchJson<ExternalCircuitCommitResource, ExternalCircuitMutationRequest>(MODEL_EXTERNAL_CIRCUIT_PATH, request, options, { path: { id } }),
+    deleteExternalCircuit: (id: string, request: MtjAuthoringDeleteRequest, options?: RequestOptions) =>
+      this.deleteJsonWithBody<ExternalCircuitCommitResource, MtjAuthoringDeleteRequest>(MODEL_EXTERNAL_CIRCUIT_PATH, request, options, { path: { id } }),
+    validateMtj: (request: MtjValidationRequest, options?: RequestOptions) =>
+      this.postJson<MtjValidationResponse, MtjValidationRequest>(MODEL_MTJ_VALIDATION_PATH, request, options),
     planarMonitors: {
       list: (options?: RequestOptions) =>
         this.requestJson<PlanarMonitorCollectionResource>(
@@ -5171,7 +5374,7 @@ export class ControlRoomApi {
   }
 
   private async postJsonWithResponseMeta<TResponse, TBody>(
-    path: OpenApiV2Path,
+    path: OpenApiV2Path | typeof MESH_BUILD_CURRENT_CANCEL_PATH,
     body: TBody,
     options: RequestOptions = {},
     params?: Record<string, unknown>,
@@ -5200,7 +5403,7 @@ export class ControlRoomApi {
   }
 
   private async postJson<TResponse, TBody>(
-    path: OpenApiV2Path,
+    path: OpenApiV2Path | typeof MESH_BUILD_CURRENT_CANCEL_PATH,
     body: TBody,
     options: RequestOptions = {},
     params?: Record<string, unknown>,

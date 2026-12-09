@@ -103,6 +103,10 @@ function phaseFromRecord(
   };
 }
 
+const CANONICAL_MESH_BUILD_PHASE_IDS = new Set<string>(
+  CANONICAL_MESH_BUILD_PHASES.map((phase) => phase.id),
+);
+
 export function normalizeMeshBuildPhases(
   value: unknown,
 ): NormalizedMeshBuildPhase[] {
@@ -112,6 +116,12 @@ export function normalizeMeshBuildPhases(
         return phase === null ? [] : [phase];
       })
     : [];
+  if (
+    backendPhases.length > 0 &&
+    !backendPhases.some((phase) => CANONICAL_MESH_BUILD_PHASE_IDS.has(phase.id))
+  ) {
+    return backendPhases;
+  }
   const byId = new Map(backendPhases.map((phase) => [phase.id, phase]));
   const phases: NormalizedMeshBuildPhase[] = [];
 

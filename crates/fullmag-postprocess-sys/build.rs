@@ -48,7 +48,15 @@ fn find_nvcc() -> Option<(String, Option<String>)> {
     None
 }
 
+#[path = "../../scripts/rust/cargo_target_guard.rs"]
+mod cargo_target_guard;
+
 fn main() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("fullmag-postprocess-sys must live below the workspace crates directory");
+    cargo_target_guard::enforce_external_target_dir(repo_root);
     println!("cargo::rustc-check-cfg=cfg(fullmag_postprocess_linked)");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../native/include/fullmag_postprocess.h");

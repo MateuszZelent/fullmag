@@ -14,18 +14,10 @@ import {
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
-import {
-  useGeometryDiagnosticsResource,
-  useMeshBuildCurrent,
-  useMeshBuildLatestSuccessful,
-} from "@/kernel/resources/geometryLifecycleResources";
-import { useCommandQueueResource } from "@/kernel/resources/studyRuntimeResources";
-import { useSimulationPreparation } from "@/kernel/resources/useSimulationPreparation";
 import { copyTextToClipboard } from "@/shared/browser/copyTextToClipboard";
 import { Button } from "@/shared/ui/Button";
 
 import {
-  buildProblemsProjection,
   filterProblemRows,
   serializeProblemRow,
   serializeProblemsReport,
@@ -35,29 +27,11 @@ import {
   type ProblemsProjectionModel,
   type ProblemTargetAction,
 } from "./operationsProblemsModel";
+import { useProblemsProjection } from "./useProblemsProjection";
 
 export function ProblemsPanel() {
   const kernel = useContext(KernelContext);
-  const commandQueue = useCommandQueueResource();
-  const geometryDiagnostics = useGeometryDiagnosticsResource();
-  const latestSuccessfulMesh = useMeshBuildLatestSuccessful();
-  const meshBuild = useMeshBuildCurrent();
-  const preparation = useSimulationPreparation();
-
-  const model = buildProblemsProjection({
-    commandQueue: commandQueue.data,
-    geometryDiagnostics: geometryDiagnostics.data,
-    latestSuccessfulMesh: latestSuccessfulMesh.data,
-    meshBuild: meshBuild.data,
-    preparation: preparation.data,
-    resources: [
-      resourceState("Commands", commandQueue),
-      resourceState("Geometry diagnostics", geometryDiagnostics),
-      resourceState("Latest successful mesh", latestSuccessfulMesh),
-      resourceState("Mesh builds", meshBuild),
-      resourceState("Preparation", preparation),
-    ],
-  });
+  const model = useProblemsProjection();
 
   const handleNavigate = kernel
     ? (action: ProblemTargetAction) => {
@@ -87,13 +61,6 @@ export function ProblemsPanel() {
     : undefined;
 
   return <ProblemsPanelView model={model} onNavigate={handleNavigate} />;
-}
-
-function resourceState(
-  label: string,
-  resource: { error: Error | null; status: string },
-) {
-  return { error: resource.error, label, status: resource.status };
 }
 
 function severityTone(

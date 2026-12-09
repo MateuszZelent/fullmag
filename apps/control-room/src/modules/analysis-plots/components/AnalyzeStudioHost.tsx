@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
   type CSSProperties,
@@ -317,15 +318,40 @@ export function AnalyzeStudioHost({
     </div>
   );
 
+  const studioRootRef = useRef<HTMLDivElement | null>(null);
+  const [compactVerticalSplit, setCompactVerticalSplit] = useState(false);
+
+  useEffect(() => {
+    const el = studioRootRef.current;
+    if (!el || typeof ResizeObserver !== "function") return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width ?? 0;
+      if (w <= 0) return;
+      // Stack charts above spatial detail when the center stage is narrower
+      // than 720px so neither pane is crushed into a ~240px sliver.
+      setCompactVerticalSplit((prev) => {
+        if (!prev && w < 700) return true;
+        if (prev && w > 760) return false;
+        return prev;
+      });
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const splitDirection = compactVerticalSplit ? "vertical" : "horizontal";
+
   return (
     <div
       className={cn("fm-analyze-studio", className)}
       data-analyze-layout={layoutPlan.kind}
       data-analyze-module-id={activeModuleId}
+      data-analyze-split-direction={splitDirection}
       data-analyze-split-mode={splitMode}
       data-analyze-view-surface={viewSurface}
       data-webgl-contexts={String(activeWebglContexts)}
       data-workspace-surface="analyze"
+      ref={studioRootRef}
       style={ANALYZE_SURFACE_STYLE}
     >
       <div className="fm-analyze-studio__stage">
@@ -335,24 +361,33 @@ export function AnalyzeStudioHost({
           renderSpatialDetail(layoutPlan.spatialMode)
         ) : (
           <ResizablePanelGroup
-            autoSaveId={`fullmag-analyze-studio:master-detail:v1:${layoutPlan.spatialMode}`}
+            autoSaveId={`fullmag-analyze-studio:master-detail:v2:${splitDirection}:${layoutPlan.spatialMode}`}
             className="fm-analyze-studio__split-group"
-            direction="horizontal"
+            direction={splitDirection}
+            key={splitDirection}
             panelCount={2}
           >
             <ResizablePanel
-              defaultSize={`${layoutPlan.masterDefaultSize}%`}
+              defaultSize={
+                compactVerticalSplit ? "52%" : `${layoutPlan.masterDefaultSize}%`
+              }
               id="analyze-master"
-              minSize="28%"
+              minSize={compactVerticalSplit ? "28%" : "28%"}
             >
               {renderMasterWorkspace()}
             </ResizablePanel>
             <ResizableHandle
               aria-label="Resize charts and spatial viewer"
-              className="fm-resize-handle--vertical fm-analyze-studio__resize-handle"
+              className={cn(
+                compactVerticalSplit
+                  ? "fm-resize-handle--horizontal fm-analyze-studio__resize-handle fm-analyze-studio__resize-handle--horizontal"
+                  : "fm-resize-handle--vertical fm-analyze-studio__resize-handle",
+              )}
             />
             <ResizablePanel
-              defaultSize={`${layoutPlan.detailDefaultSize}%`}
+              defaultSize={
+                compactVerticalSplit ? "48%" : `${layoutPlan.detailDefaultSize}%`
+              }
               id="analyze-spatial-detail"
               minSize="24%"
             >

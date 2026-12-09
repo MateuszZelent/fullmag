@@ -2061,8 +2061,9 @@ export function validateStudyStageDraft(
     );
     if (draft.magnetostaticBc === "periodic_airbox_k0") {
       if (!draft.includeDemag) issues.push({ severity: "error", message: "periodic_airbox_k0 requires demag." });
-      if (draft.bc !== "periodic") issues.push({ severity: "error", message: "periodic_airbox_k0 requires periodic spin-wave BC." });
-      if (draft.kVector !== "0,0,0" && draft.kVector !== "0, 0, 0") issues.push({ severity: "error", message: "periodic_airbox_k0 requires k=(0,0,0)." });
+      if (!isPeriodicSpinWaveBc(draft.bc)) issues.push({ severity: "error", message: "periodic_airbox_k0 requires periodic spin-wave BC." });
+      const kVector = optionalVector3(draft.kVector);
+      if (!kVector || !isZeroVector3(kVector)) issues.push({ severity: "error", message: "periodic_airbox_k0 requires k=(0,0,0)." });
       if (draft.dampingPolicy !== "ignore") issues.push({ severity: "error", message: "periodic_airbox_k0 requires zero damping." });
       if (execution?.sharedDomainMeshReady === false) issues.push({ severity: "error", message: "periodic_airbox_k0 requires a shared-domain mesh." });
       if (execution?.periodicCertificateReady === false) issues.push({ severity: "error", message: "periodic_airbox_k0 requires a periodic certificate." });
@@ -4673,6 +4674,41 @@ function positiveDraftNumberListError(
     return `${label} values must be positive: ${nonPositive.join(", ")}.`;
   }
   return null;
+}
+
+const PERIODIC_SPIN_WAVE_BC_KINDS = new Set([
+  "periodic",
+  "periodic_1d",
+  "periodic_2d",
+]);
+
+/**
+ * Returns true when a spin-wave boundary condition string or canonical JSON/object
+ * represents a periodic spin-wave BC (e.g. `"periodic"`, `"periodic_1d"`,
+ * `"periodic_2d"`, or `{"kind":"periodic","pair_ids":["x_faces","y_faces"]}`).
+ */
+export function isPeriodicSpinWaveBc(value: unknown): boolean {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return false;
+    if (PERIODIC_SPIN_WAVE_BC_KINDS.has(trimmed.toLowerCase())) {
+      return true;
+    }
+    if (!trimmed.startsWith("{")) return false;
+    try {
+      return isPeriodicSpinWaveBc(JSON.parse(trimmed) as unknown);
+    } catch {
+      return false;
+    }
+  }
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const kind = (value as Record<string, unknown>).kind;
+    return (
+      typeof kind === "string" &&
+      PERIODIC_SPIN_WAVE_BC_KINDS.has(kind.trim().toLowerCase())
+    );
+  }
+  return false;
 }
 
 function parseJsonOrString(value: string, fallback: string): JsonObject | string {

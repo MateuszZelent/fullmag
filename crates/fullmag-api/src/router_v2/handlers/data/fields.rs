@@ -1978,6 +1978,41 @@ fn validate_field_vector_generation_precondition(
     Ok(())
 }
 
+fn validate_analysis_artifact_generation_precondition_in_source(
+    query: &FieldVectorQuery,
+    source: &crate::modal_artifact_source::ModalArtifactSource,
+    artifact_path: &str,
+) -> Result<Option<String>, ApiError> {
+    match source {
+        crate::modal_artifact_source::ModalArtifactSource::LocalDirectory {
+            generation, ..
+        } => validate_analysis_artifact_generation_precondition(
+            query,
+            generation.as_ref(),
+            artifact_path,
+        ),
+        crate::modal_artifact_source::ModalArtifactSource::CasManifest { manifest, .. } => {
+            if !manifest.members.contains_key(artifact_path) {
+                return Err(ApiError::conflict(
+                    "frequency_domain_artifact_generation_member_missing",
+                ));
+            }
+            let expected = query
+                .expected_artifact_generation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let actual = manifest.generation_id.as_str();
+            if expected != Some(actual) {
+                return Err(ApiError::conflict(format!(
+                    "stale_artifact_generation_id: expected a metadata-bound generation id, current generation is '{actual}'"
+                )));
+            }
+            Ok(Some(actual.to_string()))
+        }
+    }
+}
+
 fn validate_analysis_artifact_generation_precondition(
     query: &FieldVectorQuery,
     generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
@@ -5462,6 +5497,44 @@ async fn get_field_vector_unfenced(
         .get(HDR_EXPECTED_OBSERVATION_FRAME_ID)
         .map(|value| value.to_str().map_err(|_| ApiError::bad_request("invalid observation frame ID")))
         .transpose()?;
+    if parse_analysis_eigen_mode_field_id(quantity_id).is_some() {
+        let snapshot = {
+            let guard = state.current_live_state.read().await;
+            let Some(snapshot) = guard.as_ref() else {
+                if expected_frame_id.is_some() {
+                    return Err(field_observation_frame_changed());
+                }
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            };
+            validate_field_vector_generation_precondition(query, snapshot)?;
+            let authored_frame_id = authored_vector_frame_id(snapshot, quantity_id, query);
+            if expected_frame_id
+                .is_some_and(|expected| Some(expected) != authored_frame_id.as_deref())
+            {
+                return Err(field_observation_frame_changed());
+            }
+            snapshot.clone()
+        };
+        let (source, _) =
+            crate::modal_artifact_source::resolve_current_modal_artifact_source(state).await?;
+        let quantity_owned = quantity_id.to_owned();
+        let query_cloned = query.clone();
+        let headers_cloned = headers.clone();
+        if let Some(response) = tokio::task::spawn_blocking(move || {
+            analysis_eigen_mode_vector_response_with_source(
+                &snapshot,
+                &source,
+                &quantity_owned,
+                &query_cloned,
+                &headers_cloned,
+            )
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("eigen mode vector task failed: {error}")))??
+        {
+            return Ok(response);
+        }
+    }
     let workspace_selection = if query.scope_kind.as_deref() == Some("selection") {
         Some(state.current_workspace_selection.read().await.clone())
     } else {
@@ -6734,21 +6807,33 @@ fn response_field_data_plane_metadata_from_point_artifact(
     })
 }
 
-fn eigen_mode_data_plane_metadata_from_mode_artifact(
-    artifact_dir: &std::path::Path,
+fn eigen_mode_data_plane_metadata_from_mode_artifact_in_source(
+    source: &crate::modal_artifact_source::ModalArtifactSource,
     sample_index: u32,
     mode_index: u32,
-    generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
 ) -> Result<ResponseFieldDataPlaneMetadata, ApiError> {
     let relative_path = format!("eigen/modes/sample_{sample_index:04}/mode_{mode_index:04}.json");
-    let Some((mode, _)) = crate::router_v2::handlers::analysis::results::
-        read_result_artifact_snapshot_in_generation(artifact_dir, &relative_path, generation)?
-    else {
+    let Some((mode, _)) = source.read_member_json(
+        &relative_path,
+        crate::router_v2::handlers::analysis::results::MAX_RESULT_ARTIFACT_BYTES,
+    )? else {
         return Err(ApiError::internal(format!(
             "eigen mode field payload is present but metadata '{}' is missing",
             relative_path
         )));
     };
+    parse_eigen_mode_data_plane_metadata_from_json(mode, sample_index, mode_index, &relative_path, |path| {
+        Ok(source.contains_member(path))
+    })
+}
+
+fn parse_eigen_mode_data_plane_metadata_from_json(
+    mode: serde_json::Value,
+    sample_index: u32,
+    mode_index: u32,
+    relative_path: &str,
+    mut is_present: impl FnMut(&str) -> Result<bool, ApiError>,
+) -> Result<ResponseFieldDataPlaneMetadata, ApiError> {
     let Some(component_count) = mode
         .get("component_count")
         .and_then(serde_json::Value::as_u64)
@@ -6794,9 +6879,9 @@ fn eigen_mode_data_plane_metadata_from_mode_artifact(
             relative_path
         )));
     }
-    let available_views = validate_response_field_available_views(&mode, &relative_path)?;
-    let default_view = validate_response_field_default_view(&mode, &relative_path)?;
-    let default_phase_rad = validate_response_field_default_phase_rad(&mode, &relative_path)?;
+    let available_views = validate_response_field_available_views(&mode, relative_path)?;
+    let default_view = validate_response_field_default_view(&mode, relative_path)?;
+    let default_phase_rad = validate_response_field_default_phase_rad(&mode, relative_path)?;
     let source_mesh_identity = mode
         .get("source_mesh_identity")
         .cloned()
@@ -6829,14 +6914,34 @@ fn eigen_mode_data_plane_metadata_from_mode_artifact(
                 relative_path
             ))
         })?;
-    let payload_path = eigen_mode_data_plane_payload_path(
-        artifact_dir,
-        &mode,
-        sample_index,
-        mode_index,
-        &relative_path,
-        generation,
-    )?;
+    let mut payload_path = None;
+    for field in ["zarr_chunk_path", "compatibility_binary_payload_path"] {
+        if let Some(path) = mode.get(field).and_then(serde_json::Value::as_str) {
+            if is_present(path)? {
+                payload_path = Some(path.to_string());
+                break;
+            }
+        }
+    }
+    let payload_path = match payload_path {
+        Some(path) => path,
+        None => {
+            let legacy_path = format!(
+                "eigen/mode_fields/sample_{sample_index:04}/mode_{mode_index:04}/vector.bin"
+            );
+            if is_present(&legacy_path)? {
+                legacy_path
+            } else if mode.get("zarr_chunk_path").is_some()
+                || mode.get("compatibility_binary_payload_path").is_some()
+            {
+                return Err(ApiError::not_found(format!(
+                    "analysis eigen mode field payload is missing for metadata: {relative_path}"
+                )));
+            } else {
+                legacy_path
+            }
+        }
+    };
     Ok(ResponseFieldDataPlaneMetadata {
         payload_path,
         component_count: Some(component_count as usize),
@@ -6848,51 +6953,6 @@ fn eigen_mode_data_plane_metadata_from_mode_artifact(
         component_basis,
         object_coverage,
     })
-}
-
-fn eigen_mode_data_plane_payload_path(
-    artifact_dir: &std::path::Path,
-    mode: &serde_json::Value,
-    sample_index: u32,
-    mode_index: u32,
-    mode_metadata_path: &str,
-    generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
-) -> Result<String, ApiError> {
-    for field in ["zarr_chunk_path", "compatibility_binary_payload_path"] {
-        if let Some(path) = mode.get(field).and_then(serde_json::Value::as_str) {
-            if field_artifact_present(artifact_dir, path, generation)? {
-                return Ok(path.to_string());
-            }
-        }
-    }
-    let legacy_path =
-        format!("eigen/mode_fields/sample_{sample_index:04}/mode_{mode_index:04}/vector.bin");
-    if field_artifact_present(artifact_dir, &legacy_path, generation)? {
-        return Ok(legacy_path);
-    }
-    if mode.get("zarr_chunk_path").is_some()
-        || mode.get("compatibility_binary_payload_path").is_some()
-    {
-        return Err(ApiError::not_found(format!(
-            "analysis eigen mode field payload is missing for metadata: {mode_metadata_path}"
-        )));
-    }
-    Ok(legacy_path)
-}
-
-fn field_artifact_present(
-    artifact_dir: &std::path::Path,
-    artifact_path: &str,
-    generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
-) -> Result<bool, ApiError> {
-    if let Some(generation) = generation {
-        return Ok(generation
-            .commit
-            .content
-            .members
-            .contains_key(artifact_path));
-    }
-    Ok(try_resolve_artifact_path(artifact_dir, artifact_path)?.is_some())
 }
 
 fn validate_response_field_available_views(
@@ -7160,8 +7220,62 @@ fn resolve_eigen_mode_scope(
     Ok(Some(scope))
 }
 
+fn validate_frequency_domain_field_artifact_owner_in_source(
+    snapshot: &SessionStateResponse,
+    source: &crate::modal_artifact_source::ModalArtifactSource,
+    relative_path: &str,
+) -> Result<(), ApiError> {
+    match source {
+        crate::modal_artifact_source::ModalArtifactSource::LocalDirectory {
+            generation, ..
+        } => crate::router_v2::handlers::analysis::frequency_domain::
+            validate_frequency_domain_field_artifact_owner(
+                snapshot,
+                relative_path,
+                generation.as_ref(),
+            ),
+        crate::modal_artifact_source::ModalArtifactSource::CasManifest { manifest, .. } => {
+            if !manifest.members.contains_key(relative_path) {
+                return Err(ApiError::conflict(
+                    "frequency_domain_artifact_generation_member_missing",
+                ));
+            }
+            let active_run_id = snapshot
+                .run
+                .as_ref()
+                .map(|run| run.run_id.as_str())
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or_else(|| snapshot.session.run_id.as_str());
+            if manifest.owner.run_id != active_run_id
+                || manifest.owner.session_id != snapshot.session.session_id
+            {
+                return Err(ApiError::conflict(
+                    "frequency_domain_artifact_generation_owner_mismatch",
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 fn analysis_eigen_mode_vector_response(
     snapshot: &SessionStateResponse,
+    field_id: &str,
+    query: &FieldVectorQuery,
+    headers: &HeaderMap,
+) -> Result<Option<axum::response::Response>, ApiError> {
+    let Some(_) = parse_analysis_eigen_mode_field_id(field_id) else {
+        return Ok(None);
+    };
+    let artifact_dir = current_artifact_dir(snapshot)
+        .ok_or_else(|| ApiError::not_found("no artifact directory for analysis field payload"))?;
+    let source = crate::modal_artifact_source::ModalArtifactSource::from_local_root(artifact_dir)?;
+    analysis_eigen_mode_vector_response_with_source(snapshot, &source, field_id, query, headers)
+}
+
+fn analysis_eigen_mode_vector_response_with_source(
+    snapshot: &SessionStateResponse,
+    source: &crate::modal_artifact_source::ModalArtifactSource,
     field_id: &str,
     query: &FieldVectorQuery,
     headers: &HeaderMap,
@@ -7169,25 +7283,18 @@ fn analysis_eigen_mode_vector_response(
     let Some((sample_index, mode_index)) = parse_analysis_eigen_mode_field_id(field_id) else {
         return Ok(None);
     };
-    let artifact_dir = current_artifact_dir(snapshot)
-        .ok_or_else(|| ApiError::not_found("no artifact directory for analysis field payload"))?;
-    let generation = fullmag_runner::artifact_generation::capture(&artifact_dir).map_err(|error| {
-        ApiError::internal(format!("invalid frequency-domain artifact generation: {error}"))
-    })?;
-    let metadata = eigen_mode_data_plane_metadata_from_mode_artifact(
-        &artifact_dir,
+    let metadata = eigen_mode_data_plane_metadata_from_mode_artifact_in_source(
+        source,
         sample_index,
         mode_index,
-        generation.as_ref(),
     )?;
     let relative_path = metadata.payload_path.clone();
-    let artifact_generation_id = validate_analysis_artifact_generation_precondition(
+    let artifact_generation_id = validate_analysis_artifact_generation_precondition_in_source(
         query,
-        generation.as_ref(),
+        source,
         &relative_path,
     )?;
-    crate::router_v2::handlers::analysis::frequency_domain::
-        validate_frequency_domain_field_artifact_owner(snapshot, &relative_path, generation.as_ref())?;
+    validate_frequency_domain_field_artifact_owner_in_source(snapshot, source, &relative_path)?;
     let source_mesh_identity = metadata.source_mesh_identity.as_ref().ok_or_else(|| {
         ApiError::conflict(format!(
             "mode_field_mesh_generation_mismatch: eigen mode payload '{}' has no immutable source mesh identity",
@@ -7206,13 +7313,10 @@ fn analysis_eigen_mode_vector_response(
             relative_path
         )));
     }
-    let Some((bytes, member)) =
-        crate::router_v2::handlers::analysis::results::read_frequency_domain_field_payload_in_generation(
-            &artifact_dir,
-            &relative_path,
-            generation.as_ref(),
-        )?
-    else {
+    let expected_bytes = metadata
+        .payload_value_count
+        .and_then(|count| count.checked_mul(8));
+    let Some((bytes, _member)) = source.read_field_payload(&relative_path, expected_bytes)? else {
         return Err(ApiError::not_found(format!(
             "analysis eigen mode field payload is missing: {relative_path}"
         )));
@@ -7344,15 +7448,12 @@ fn analysis_eigen_mode_vector_response(
     );
     insert_scope_headers(&mut resp, resolved_scope.as_ref());
     insert_artifact_generation_header(&mut resp, artifact_generation_id.as_deref());
-    if artifact_generation_id.is_some() != member.is_some() {
+    if artifact_generation_id.is_some() != source.generation_id().is_some() {
         return Err(ApiError::internal(
             "frequency-domain artifact generation membership was not preserved",
         ));
     }
-    crate::router_v2::handlers::analysis::results::ensure_generation_capture_current(
-        &artifact_dir,
-        generation.as_ref(),
-    )?;
+    source.ensure_current(artifact_generation_id.as_deref())?;
     Ok(Some(resp))
 }
 
@@ -7399,7 +7500,84 @@ fn try_parse_fem_mesh_json(path: &std::path::Path) -> Result<Option<FemMeshPaylo
     Ok(try_parse_fem_mesh_bytes(&bytes))
 }
 
+fn generation_fem_mesh_cache(
+) -> &'static std::sync::Mutex<std::collections::VecDeque<(std::path::PathBuf, String, RunScopedFemMesh)>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<(std::path::PathBuf, String, RunScopedFemMesh)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(4)))
+}
+
+/// Maximum allowed byte length when reading FEM mesh JSON from CAS (256 MiB, covering 41k+ node meshes).
+pub(crate) const MAX_CAS_FEM_MESH_JSON_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Load a FEM mesh directly from a run/folder directory without touching any active live session.
+pub(crate) fn load_run_scoped_fem_mesh_from_source(
+    source: &crate::modal_artifact_source::ModalArtifactSource,
+) -> Result<Option<RunScopedFemMesh>, ApiError> {
+    match source {
+        crate::modal_artifact_source::ModalArtifactSource::LocalDirectory { root, .. } => {
+            load_run_scoped_fem_mesh(root)
+        }
+        crate::modal_artifact_source::ModalArtifactSource::CasManifest {
+            manifest,
+            local_fast_root,
+            ..
+        } => {
+            let gen_id = manifest.generation_id.clone();
+            let cache_dir = std::path::PathBuf::from(format!("cas://{}", manifest.owner.run_id));
+            if let Ok(guard) = generation_fem_mesh_cache().lock() {
+                if let Some((_, _, cached)) = guard
+                    .iter()
+                    .find(|(cached_dir, cached_id, _)| cached_dir == &cache_dir && cached_id == &gen_id)
+                {
+                    return Ok(Some(cached.clone()));
+                }
+            }
+            const CAS_MESH_CANDIDATES: [&str; 7] = [
+                "fem_mesh.json",
+                "mesh.json",
+                "mesh/fem_mesh.json",
+                "mesh/shared_domain.json",
+                "eigen/source_mesh.json",
+                "execution_plan.json",
+                "metadata.json",
+            ];
+            for rel in CAS_MESH_CANDIDATES {
+                if let Some((bytes, _)) =
+                    source.read_member_bytes(rel, MAX_CAS_FEM_MESH_JSON_BYTES)?
+                {
+                    if let Some(payload) = try_parse_fem_mesh_bytes(&bytes) {
+                        let topology_fingerprint =
+                            fullmag_runner::fem_mesh_topology_fingerprint(&payload);
+                        let resolved = RunScopedFemMesh {
+                            payload,
+                            mesh_revision: 1,
+                            topology_fingerprint,
+                        };
+                        if let Ok(mut guard) = generation_fem_mesh_cache().lock() {
+                            if !guard.iter().any(|(cached_dir, cached_id, _)| {
+                                cached_dir == &cache_dir && cached_id == &gen_id
+                            }) {
+                                if guard.len() >= 4 {
+                                    guard.pop_front();
+                                }
+                                guard.push_back((cache_dir, gen_id, resolved.clone()));
+                            }
+                        }
+                        return Ok(Some(resolved));
+                    }
+                }
+            }
+            if let Some(local_root) = local_fast_root {
+                return load_run_scoped_fem_mesh(local_root);
+            }
+            Ok(None)
+        }
+    }
+}
+
 pub(crate) fn load_run_scoped_fem_mesh(
     artifact_dir: &std::path::Path,
 ) -> Result<Option<RunScopedFemMesh>, ApiError> {
@@ -7439,15 +7617,36 @@ pub(crate) fn load_run_scoped_fem_mesh(
         }
         // Fallback to active frequency-domain generation metadata (e.g. live accepted modal worker output).
         if let Ok(Some(generation)) = fullmag_runner::artifact_generation::capture(dir) {
+            let gen_id = generation.commit.generation_id.clone();
+            if let Ok(guard) = generation_fem_mesh_cache().lock() {
+                if let Some((_, _, cached)) = guard
+                    .iter()
+                    .find(|(cached_dir, cached_id, _)| cached_dir == dir && cached_id == &gen_id)
+                {
+                    return Ok(Some(cached.clone()));
+                }
+            }
             if let Ok(bytes) = generation.read_member(dir, "metadata.json") {
                 if let Some(payload) = try_parse_fem_mesh_bytes(&bytes) {
                     let topology_fingerprint =
                         fullmag_runner::fem_mesh_topology_fingerprint(&payload);
-                    return Ok(Some(RunScopedFemMesh {
+                    let resolved = RunScopedFemMesh {
                         payload,
                         mesh_revision: 1,
                         topology_fingerprint,
-                    }));
+                    };
+                    if let Ok(mut guard) = generation_fem_mesh_cache().lock() {
+                        if !guard
+                            .iter()
+                            .any(|(cached_dir, cached_id, _)| cached_dir == dir && cached_id == &gen_id)
+                        {
+                            if guard.len() >= 4 {
+                                guard.pop_front();
+                            }
+                            guard.push_back((dir.clone(), gen_id, resolved.clone()));
+                        }
+                    }
+                    return Ok(Some(resolved));
                 }
             }
         }
@@ -7735,24 +7934,84 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh(
     headers: &HeaderMap,
     active_session_mesh_fallback: Option<RunScopedFemMesh>,
 ) -> Result<axum::response::Response, ApiError> {
+    let source =
+        crate::modal_artifact_source::ModalArtifactSource::from_local_root(artifact_dir.to_path_buf())?;
+    build_run_scoped_field_vector_response_with_fallback_mesh_and_source(
+        &source,
+        run_id,
+        field_id,
+        query,
+        headers,
+        active_session_mesh_fallback,
+    )
+}
+
+pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh_and_source(
+    source: &crate::modal_artifact_source::ModalArtifactSource,
+    run_id: &str,
+    field_id: &str,
+    query: &crate::schemas::analysis_sessionless::RunScopedFieldQuery,
+    headers: &HeaderMap,
+    active_session_mesh_fallback: Option<RunScopedFemMesh>,
+) -> Result<axum::response::Response, ApiError> {
     let run_mesh = match active_session_mesh_fallback {
         Some(mesh) => Some(mesh),
-        None => load_run_scoped_fem_mesh(artifact_dir)?,
+        None => load_run_scoped_fem_mesh_from_source(source)?,
     };
-    let generation = fullmag_runner::artifact_generation::capture(artifact_dir).map_err(|error| {
-        ApiError::internal(format!("invalid frequency-domain artifact generation: {error}"))
-    })?;
     let domain_gen = run_mesh
         .as_ref()
         .and_then(|m| m.payload.generation_id.clone())
+        .or_else(|| source.generation_id().map(ToOwned::to_owned))
         .unwrap_or_else(|| format!("run:{run_id}"));
 
     if let Some((sample_index, mode_index)) = parse_analysis_eigen_mode_field_id(field_id) {
-        let metadata = eigen_mode_data_plane_metadata_from_mode_artifact(
-            artifact_dir,
+        if let Some(expected_stage) = query
+            .stage_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let actual_stage = source
+                .cas_manifest()
+                .map(|m| m.owner.step_id.as_str())
+                .or_else(|| {
+                    source
+                        .local_generation()
+                        .and_then(|g| g.commit.content.producer.as_ref())
+                        .map(|p| p.stage_id.as_str())
+                });
+            if let Some(actual) = actual_stage {
+                if actual != expected_stage {
+                    return Err(ApiError::conflict(format!(
+                        "stale_stage_id: requested modal stage '{expected_stage}', resolved stage is '{actual}'"
+                    )));
+                }
+            }
+        }
+        if let Some(expected_generation_id) = query
+            .artifact_generation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match source.generation_id() {
+                Some(actual) if actual == expected_generation_id => {}
+                Some(actual) => {
+                    return Err(ApiError::conflict(format!(
+                        "stale_artifact_generation_id: expected '{expected_generation_id}', current generation is '{actual}'"
+                    )));
+                }
+                None => {
+                    return Err(ApiError::conflict(format!(
+                        "stale_artifact_generation_id: expected '{expected_generation_id}', resolved modal source has no immutable generation id"
+                    )));
+                }
+            }
+        }
+        let metadata = eigen_mode_data_plane_metadata_from_mode_artifact_in_source(
+            source,
             sample_index,
             mode_index,
-            generation.as_ref(),
         )?;
         let relative_path = metadata.payload_path.clone();
         let source_mesh_identity = metadata.source_mesh_identity.as_ref().ok_or_else(|| {
@@ -7780,12 +8039,10 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh(
                 "mode_field_basis_unsupported: eigen mode field '{relative_path}' must publish a three-component global Cartesian basis"
             )));
         }
-        let Some((bytes, _member)) =
-            crate::router_v2::handlers::analysis::results::read_frequency_domain_field_payload_in_generation(
-                artifact_dir,
-                &relative_path,
-                generation.as_ref(),
-            )?
+        let expected_bytes = metadata
+            .payload_value_count
+            .and_then(|count| count.checked_mul(8));
+        let Some((bytes, _member)) = source.read_field_payload(&relative_path, expected_bytes)?
         else {
             return Err(ApiError::not_found(format!(
                 "analysis eigen mode field payload is missing: {relative_path}"
@@ -7865,8 +8122,16 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh(
             Some(encoded.indexing),
             encoded.node_index_count,
         );
+        insert_artifact_generation_header(&mut resp, source.generation_id());
         return Ok(resp);
     }
+
+    let artifact_dir = source.local_root().ok_or_else(|| {
+        ApiError::not_found(format!(
+            "run_field_not_in_cas_manifest: field '{field_id}' requires local artifacts"
+        ))
+    })?;
+    let generation = source.local_generation().cloned();
 
     if let Some(frequency_index) = parse_analysis_frequency_response_field_id(field_id) {
         let frequency_point_path =
@@ -7981,6 +8246,7 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh(
             Some(encoded.indexing),
             encoded.node_index_count,
         );
+        insert_artifact_generation_header(&mut resp, source.generation_id());
         return Ok(resp);
     }
 
@@ -8058,9 +8324,27 @@ pub(crate) fn build_run_scoped_field_mesh_response_with_fallback_mesh(
     headers: &HeaderMap,
     active_session_mesh_fallback: Option<RunScopedFemMesh>,
 ) -> Result<axum::response::Response, ApiError> {
+    let source =
+        crate::modal_artifact_source::ModalArtifactSource::from_local_root(artifact_dir.to_path_buf())?;
+    build_run_scoped_field_mesh_response_with_fallback_mesh_and_source(
+        &source,
+        run_id,
+        field_id,
+        headers,
+        active_session_mesh_fallback,
+    )
+}
+
+pub(crate) fn build_run_scoped_field_mesh_response_with_fallback_mesh_and_source(
+    source: &crate::modal_artifact_source::ModalArtifactSource,
+    run_id: &str,
+    field_id: &str,
+    headers: &HeaderMap,
+    active_session_mesh_fallback: Option<RunScopedFemMesh>,
+) -> Result<axum::response::Response, ApiError> {
     let run_mesh = match active_session_mesh_fallback {
         Some(mesh) => Some(mesh),
-        None => load_run_scoped_fem_mesh(artifact_dir)?,
+        None => load_run_scoped_fem_mesh_from_source(source)?,
     };
     let Some(run_mesh) = run_mesh else {
         return Err(ApiError::not_found(format!(
@@ -8069,20 +8353,16 @@ pub(crate) fn build_run_scoped_field_mesh_response_with_fallback_mesh(
     };
 
     if let Some((sample_index, mode_index)) = parse_analysis_eigen_mode_field_id(field_id) {
-        let generation = fullmag_runner::artifact_generation::capture(artifact_dir).map_err(|error| {
-            ApiError::internal(format!("invalid frequency-domain artifact generation: {error}"))
-        })?;
-        if let Ok(metadata) = eigen_mode_data_plane_metadata_from_mode_artifact(
-            artifact_dir,
+        if let Ok(metadata) = eigen_mode_data_plane_metadata_from_mode_artifact_in_source(
+            source,
             sample_index,
             mode_index,
-            generation.as_ref(),
         ) {
-            if let Some(source) = metadata.source_mesh_identity.as_ref() {
+            if let Some(source_mesh) = metadata.source_mesh_identity.as_ref() {
                 validate_eigen_mode_source_mesh_identity_against_run_mesh(
                     &run_mesh,
                     &metadata.payload_path,
-                    source,
+                    source_mesh,
                 )?;
             }
         }
@@ -8288,7 +8568,7 @@ fn parse_analysis_frequency_response_field_id(field_id: &str) -> Option<u32> {
         .and_then(|index| index.parse::<u32>().ok())
 }
 
-fn parse_analysis_eigen_mode_field_id(field_id: &str) -> Option<(u32, u32)> {
+pub(crate) fn parse_analysis_eigen_mode_field_id(field_id: &str) -> Option<(u32, u32)> {
     let rest = field_id.strip_prefix("analysis:eigen:sample-")?;
     let (sample_index, mode_index) = rest.split_once(":mode-")?;
     Some((sample_index.parse().ok()?, mode_index.parse().ok()?))
@@ -12965,6 +13245,157 @@ mod tests {
         );
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn load_run_scoped_fem_mesh_reads_and_caches_immutable_generation_metadata() {
+        let root = std::env::temp_dir().join(format!(
+            "run-scoped-fem-mesh-gen-cache-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mesh = FemMeshPayload {
+            mesh_name: "gen-cache-test".to_string(),
+            mesh_id: "mesh:gen-cache-test".to_string(),
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]),
+            element_markers: vec![1],
+            facets: fullmag_ir::FemFacetConnectivityIR::empty(),
+            boundary_markers: Vec::new(),
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            object_segments: Vec::new(),
+            mesh_parts: Vec::new(),
+            domain_mesh_mode: None,
+            domain_frame: None,
+            generation_id: Some("mesh-gen-immutable-1".to_string()),
+            per_domain_quality: std::collections::HashMap::new(),
+            build_report: None,
+        };
+        let expected_fp = fullmag_runner::fem_mesh_topology_fingerprint(&mesh);
+        let mesh_bytes = serde_json::to_vec(&mesh).unwrap();
+        let commit = fullmag_runner::artifact_generation::publish_immutable(
+            &root,
+            None,
+            vec![("metadata.json".to_string(), mesh_bytes)],
+        )
+        .unwrap();
+
+        // First load parses immutable generation metadata.json and populates cache.
+        let loaded = super::load_run_scoped_fem_mesh(&root)
+            .unwrap()
+            .expect("immutable generation metadata.json should resolve RunScopedFemMesh");
+        assert_eq!(loaded.topology_fingerprint, expected_fp);
+        assert_eq!(loaded.payload.nodes.len(), 4);
+
+        // Removing the underlying generation metadata file while preserving the commit
+        // pointer proves a subsequent load is served from the immutable generation cache.
+        let gen_hex = commit
+            .generation_id
+            .strip_prefix("sha256:")
+            .unwrap_or(&commit.generation_id);
+        let stored_metadata = root
+            .join("frequency_domain")
+            .join("generations")
+            .join(gen_hex)
+            .join("metadata.json");
+        assert!(stored_metadata.is_file());
+        std::fs::remove_file(&stored_metadata).unwrap();
+
+        let cached = super::load_run_scoped_fem_mesh(&root)
+            .unwrap()
+            .expect("cached generation mesh must resolve without re-reading metadata.json");
+        assert_eq!(cached.topology_fingerprint, expected_fp);
+        assert_eq!(cached.payload.nodes.len(), 4);
+
+        // Run-scoped FMMT v2 mesh response succeeds using the resolved mesh.
+        let resp = super::build_run_scoped_field_mesh_response_with_fallback_mesh(
+            &root,
+            "current",
+            "analysis:eigen:sample-0000:mode-0000",
+            &axum::http::HeaderMap::new(),
+            None,
+        )
+        .expect("run-scoped mesh response should succeed from cached generation mesh");
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-fullmag-mesh-topology-hash")
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_fp.as_str())
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn load_run_scoped_fem_mesh_from_source_rejects_oversized_member_byte_length() {
+        use crate::accepted_study_worker::recovered_modal_publication::{
+            recover_modal_publication, tests::setup_failed_modal_attempt,
+            RecoverModalPublicationRequest,
+        };
+        use crate::modal_artifact_source::{resolve_cas_modal_source_for_run, ModalArtifactSource};
+        use fullmag_application::ModalEigenManifestMember;
+
+        let fixture = setup_failed_modal_attempt(false);
+        recover_modal_publication(
+            &fixture.store,
+            &fixture.run_id,
+            &RecoverModalPublicationRequest {
+                task_id: fixture.task_id.clone(),
+                attempt_id: fixture.attempt_id.clone(),
+                ownership_epoch: fixture.ownership_epoch,
+                reason: "verify bounded FEM mesh ceiling".into(),
+            },
+        )
+        .expect("recover modal publication");
+        std::fs::remove_dir_all(&fixture.attempt_dir).expect("delete attempt dir");
+
+        let store = std::sync::Arc::new(
+            fullmag_session::SessionStore::open_existing(fixture.store.root()).unwrap(),
+        );
+        let resolved = resolve_cas_modal_source_for_run(&store, &fixture.run_id)
+            .unwrap()
+            .expect("recovered CAS source");
+        let ModalArtifactSource::CasManifest {
+            manifest,
+            local_fast_root,
+            is_recovered,
+            ..
+        } = resolved.source
+        else {
+            panic!("expected CasManifest source");
+        };
+
+        let mut oversized_manifest = (*manifest).clone();
+        oversized_manifest.members.insert(
+            "metadata.json".into(),
+            ModalEigenManifestMember {
+                object_ref: "0".repeat(64),
+                byte_length: super::MAX_CAS_FEM_MESH_JSON_BYTES + 1,
+            },
+        );
+        let forged_source = ModalArtifactSource::CasManifest {
+            store,
+            manifest: std::sync::Arc::new(oversized_manifest),
+            local_fast_root,
+            is_recovered,
+        };
+
+        let err = super::load_run_scoped_fem_mesh_from_source(&forged_source)
+            .expect_err("oversized CAS metadata.json member.byte_length must be rejected");
+        assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
+        assert!(
+            err.message.contains("exceeds byte limit"),
+            "oversized metadata.json must fail byte ceiling check before reading CAS: {}",
+            err.message
+        );
     }
 }
 fn is_airbox_selection_id(id: &str) -> bool {

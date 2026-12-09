@@ -2,17 +2,27 @@
 
 import { useCallback, useContext, useEffect, useSyncExternalStore } from "react";
 
-import { useAnalysisContextSelector } from "@/kernel/analysis";
+import {
+  findCatalogRunForSource,
+  useAnalysisContextSelector,
+  useAnalysisRunCatalogSelector,
+} from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
+import { fetchModalWindowCompletenessForSource } from "@/modules/inspector/public";
 import { extractScenePhysicsMaterialPatch } from "@/shared/domain/analysis/sceneMaterialSync";
+import { fetchRunScopedFourierSpectrumV1 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import {
   extractDispersionMaterialFromScene,
   parseNativeFourierSpectrumPayload,
   type DispersionMaterialConfig,
 } from "./dispersionModel";
-import { dispersionModuleStore } from "./dispersionStore";
+import {
+  dispersionModuleStore,
+  INITIAL_DISPERSION_WINDOW_DIAGNOSTICS_STATE,
+} from "./dispersionStore";
 
-let activeSyncedSourceKey: string | null = null;
+let activeSyncedSpectrumKey: string | null = null;
+let activeSyncedMaterialKey: string | null = null;
 let inFlightSourceKey: string | null = null;
 
 /**
@@ -27,6 +37,21 @@ export function useDispersionSessionSync(): void {
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeSourceId = activeSource?.id ?? null;
   const activeSourceKind = activeSource?.kind ?? null;
+  const activeSourceRunId =
+    activeSource && (activeSource.kind === "saved-run" || activeSource.kind === "active-study")
+      ? activeSource.runId
+      : null;
+  const activeSourceFolderPath =
+    activeSource?.kind === "saved-run" ? activeSource.folderPath : undefined;
+  const activeSourceProjectId =
+    activeSource?.kind === "saved-run" ? activeSource.projectId : undefined;
+  const catalogRevision = useAnalysisRunCatalogSelector((s) => s.revision);
+  const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
+    findCatalogRunForSource(s.runs, activeSource),
+  );
+  const activeCatalogRunLifecycle = activeCatalogRun?.lifecycle ?? "";
+  const activeCatalogRunRecoveryStatus = activeCatalogRun?.recovery_status ?? "";
+  const activeCatalogRunRecoveredGenId = activeCatalogRun?.recovered_generation_id ?? "";
   const activeSessionScopeKey = useSyncExternalStore(
     useCallback(
       (cb) =>
@@ -41,16 +66,20 @@ export function useDispersionSessionSync(): void {
 
   useEffect(() => {
     if (!kernelApi) {
-      activeSyncedSourceKey = null;
+      activeSyncedSpectrumKey = null;
+      activeSyncedMaterialKey = null;
       inFlightSourceKey = null;
       dispersionModuleStore.setNativeFourierSpectrum(null);
       return;
     }
 
-    const sourceKey = `${kernelApi.getBaseUrl()}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}`;
+    const apiBaseUrl =
+      typeof kernelApi.getBaseUrl === "function" ? kernelApi.getBaseUrl() : "";
+    const recoveryStateKey = `${activeCatalogRunLifecycle}:${activeCatalogRunRecoveryStatus}:${activeCatalogRunRecoveredGenId}`;
+    const sourceKey = `${apiBaseUrl}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}::${activeSourceRunId ?? ""}::${recoveryStateKey}`;
     const currentSpectrum = dispersionModuleStore.get().nativeFourierSpectrum;
     if (
-      (activeSyncedSourceKey === sourceKey && currentSpectrum !== null) ||
+      (activeSyncedSpectrumKey === sourceKey && currentSpectrum !== null) ||
       inFlightSourceKey === sourceKey
     ) {
       return;
@@ -59,9 +88,12 @@ export function useDispersionSessionSync(): void {
     const controller = new AbortController();
     let alive = true;
     inFlightSourceKey = sourceKey;
+    if (activeSyncedSpectrumKey !== sourceKey && currentSpectrum !== null) {
+      dispersionModuleStore.setNativeFourierSpectrum(null);
+    }
 
     const syncSceneMaterial = () => {
-      if (activeSyncedSourceKey === sourceKey) return;
+      if (activeSyncedMaterialKey === sourceKey) return;
       if (activeSourceKind === "saved-run") return;
       if (typeof kernelApi.model?.scene !== "function") return;
       if (dispersionModuleStore.get().userEditedMaterial) return;
@@ -69,7 +101,7 @@ export function useDispersionSessionSync(): void {
         .scene({ signal: controller.signal })
         .then((scene) => {
           if (!alive || controller.signal.aborted) return;
-          activeSyncedSourceKey = sourceKey;
+          activeSyncedMaterialKey = sourceKey;
           const sceneDoc =
             scene && typeof scene === "object" && "scene_document" in scene &&
             (scene as Record<string, unknown>).scene_document &&
@@ -107,29 +139,69 @@ export function useDispersionSessionSync(): void {
 
     syncSceneMaterial();
 
-    if (typeof kernelApi.analysis?.frequencyDomain?.eigenFourierSpectrumV1 === "function") {
-      void kernelApi.analysis.frequencyDomain
-        .eigenFourierSpectrumV1({ signal: controller.signal })
-        .then((resource) => {
-          if (!alive || controller.signal.aborted) return;
-          const parsed =
-            resource?.status === "ready"
-              ? parseNativeFourierSpectrumPayload(resource.payload)
-              : null;
-          dispersionModuleStore.setNativeFourierSpectrum(parsed);
-        })
-        .catch(() => {
-          if (!alive || controller.signal.aborted) return;
-          dispersionModuleStore.setNativeFourierSpectrum(null);
-        })
-        .finally(() => {
-          if (inFlightSourceKey === sourceKey) {
-            inFlightSourceKey = null;
+    const loadFourierSpectrum = async () => {
+      const useRunScoped =
+        activeSourceKind === "saved-run" &&
+        activeSourceRunId &&
+        activeSourceRunId !== "current" &&
+        activeSourceRunId !== "run:current";
+      if (useRunScoped) {
+        const query =
+          activeSourceFolderPath || activeSourceProjectId
+            ? {
+                ...(activeSourceFolderPath ? { folder_path: activeSourceFolderPath } : {}),
+                ...(activeSourceProjectId ? { project_id: activeSourceProjectId } : {}),
+              }
+            : undefined;
+        return fetchRunScopedFourierSpectrumV1(
+          activeSourceRunId,
+          query,
+          { api: kernelApi, sessionless: true },
+          { signal: controller.signal },
+        );
+      }
+      if (typeof kernelApi.analysis?.frequencyDomain?.eigenFourierSpectrumV1 === "function") {
+        try {
+          const liveRes = await kernelApi.analysis.frequencyDomain.eigenFourierSpectrumV1({
+            signal: controller.signal,
+          });
+          if (liveRes?.status === "ready" && liveRes.payload) {
+            return liveRes;
           }
-        });
-    } else if (inFlightSourceKey === sourceKey) {
-      inFlightSourceKey = null;
-    }
+        } catch {
+          // Fall through to run-scoped lookup if live session route returns 404.
+        }
+      }
+      if (activeSourceRunId && activeSourceRunId !== "current" && activeSourceRunId !== "run:current") {
+        return fetchRunScopedFourierSpectrumV1(
+          activeSourceRunId,
+          undefined,
+          { api: kernelApi, sessionless: true },
+          { signal: controller.signal },
+        );
+      }
+      return null;
+    };
+
+    void loadFourierSpectrum()
+      .then((resource) => {
+        if (!alive || controller.signal.aborted) return;
+        activeSyncedSpectrumKey = sourceKey;
+        const parsed =
+          resource?.status === "ready"
+            ? parseNativeFourierSpectrumPayload(resource.payload)
+            : null;
+        dispersionModuleStore.setNativeFourierSpectrum(parsed);
+      })
+      .catch(() => {
+        if (!alive || controller.signal.aborted) return;
+        dispersionModuleStore.setNativeFourierSpectrum(null);
+      })
+      .finally(() => {
+        if (inFlightSourceKey === sourceKey) {
+          inFlightSourceKey = null;
+        }
+      });
 
     return () => {
       alive = false;
@@ -138,5 +210,94 @@ export function useDispersionSessionSync(): void {
         inFlightSourceKey = null;
       }
     };
-  }, [activeSessionScopeKey, activeSourceId, activeSourceKind, kernelApi]);
+  }, [
+    activeCatalogRunLifecycle,
+    activeCatalogRunRecoveredGenId,
+    activeCatalogRunRecoveryStatus,
+    activeSessionScopeKey,
+    activeSourceFolderPath,
+    activeSourceId,
+    activeSourceKind,
+    activeSourceProjectId,
+    activeSourceRunId,
+    kernelApi,
+  ]);
+
+  useEffect(() => {
+    const isNonModalExternalSource = Boolean(
+      activeSource &&
+        activeSourceKind !== "saved-run" &&
+        activeSourceKind !== "active-study",
+    );
+    const isActiveSessionStudy = Boolean(
+      !activeSource ||
+        activeSourceKind === "active-study" ||
+        activeCatalogRun?.is_active_session_run,
+    );
+    if (!kernelApi || isNonModalExternalSource || (!activeSource && !activeCatalogRun)) {
+      dispersionModuleStore.patchState({
+        windowDiagnostics: INITIAL_DISPERSION_WINDOW_DIAGNOSTICS_STATE,
+      });
+      return;
+    }
+
+    const apiBaseUrl =
+      typeof kernelApi.getBaseUrl === "function" ? kernelApi.getBaseUrl() : "";
+    const diagBaseKey = `${apiBaseUrl}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}::${activeSourceRunId ?? ""}`;
+    const diagSourceKey = `${diagBaseKey}::r${catalogRevision}`;
+    const prevDiag = dispersionModuleStore.get().windowDiagnostics;
+    if (prevDiag.sourceKey === diagSourceKey) {
+      return;
+    }
+    if (!prevDiag.sourceKey || !prevDiag.sourceKey.startsWith(`${diagBaseKey}::r`)) {
+      dispersionModuleStore.patchState({
+        windowDiagnostics: INITIAL_DISPERSION_WINDOW_DIAGNOSTICS_STATE,
+      });
+    }
+
+    const controller = new AbortController();
+    let alive = true;
+    const query =
+      activeSourceKind === "saved-run" && (activeSourceFolderPath || activeSourceProjectId)
+        ? {
+            ...(activeSourceFolderPath ? { folder_path: activeSourceFolderPath } : {}),
+            ...(activeSourceProjectId ? { project_id: activeSourceProjectId } : {}),
+          }
+        : undefined;
+
+    void fetchModalWindowCompletenessForSource({
+      api: kernelApi,
+      runId: activeSourceRunId ?? activeCatalogRun?.run_id ?? null,
+      isActiveSessionStudy,
+      query,
+      fallbackModeCount: activeCatalogRun?.mode_count ?? null,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!alive || controller.signal.aborted) return;
+        dispersionModuleStore.patchState({
+          windowDiagnostics: {
+            sourceKey: diagSourceKey,
+            completeness: res.completeness,
+          },
+        });
+      })
+      .catch(() => undefined);
+
+    return () => {
+      alive = false;
+      controller.abort();
+    };
+  }, [
+    activeCatalogRun,
+    activeSessionScopeKey,
+    activeSource,
+    activeSourceFolderPath,
+    activeSourceId,
+    activeSourceKind,
+    activeSourceProjectId,
+    activeSourceRunId,
+    catalogRevision,
+    kernelApi,
+  ]);
 }

@@ -172,6 +172,8 @@ pub struct DomainSummary {
     pub generation_id: String,
     pub discretization: String,
     pub cell_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_scene_revision: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -228,6 +230,8 @@ pub struct CapabilityMap {
     pub active_lane: ActiveLaneCapabilitySnapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport_authoring: Option<TransportAuthoringCapabilityMap>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtj_authoring: Option<MtjAuthoringCapabilityMap>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub script_authoring: Option<ScriptAuthoringCapabilityMap>,
 }
@@ -329,6 +333,33 @@ pub struct TransportAuthoringCapabilityMap {
     pub gpu: TransportAuthoringCapability,
     pub single_precision: TransportAuthoringCapability,
     pub hybrid: TransportAuthoringCapability,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MtjAuthoringCapability {
+    pub status: String,
+    pub authoring_allowed: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MtjAuthoringCapabilityMap {
+    pub contract_version: String,
+    /// Authoring parity does not promote scientific runtime qualification (`unvalidated` here).
+    pub validation_state: String,
+    pub interlayer_exchange: MtjAuthoringCapability,
+    pub exchange_bias: MtjAuthoringCapability,
+    pub interfacial_anisotropy: MtjAuthoringCapability,
+    pub voronoi_granular: MtjAuthoringCapability,
+    pub tunnel_barrier: MtjAuthoringCapability,
+    pub external_circuit: MtjAuthoringCapability,
+    pub mtj_sweeps: MtjAuthoringCapability,
+    pub fdm_multilayer_cpu: MtjAuthoringCapability,
+    pub fdm_multilayer_gpu: MtjAuthoringCapability,
+    pub fem_swept_prism_cpu: MtjAuthoringCapability,
+    pub fem_swept_prism_gpu: MtjAuthoringCapability,
+    pub thermal_sllg: MtjAuthoringCapability,
+    pub valet_fert_3d: MtjAuthoringCapability,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

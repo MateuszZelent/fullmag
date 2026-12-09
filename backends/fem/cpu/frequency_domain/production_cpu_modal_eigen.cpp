@@ -2949,7 +2949,8 @@ std::string production_window_diagnostics_json(
     const std::vector<DenseSubwindowSolve> &subwindow_solves,
     const std::vector<SLEPcModalAcceptedMode> &accepted_modes,
     std::size_t accepted_mode_count_before_cap,
-    bool truncated_by_requested_count)
+    bool truncated_by_requested_count,
+    bool floquet_inertia_certified_empty = false)
 {
     if (partition.subwindows.empty()) {
         return "";
@@ -2971,14 +2972,15 @@ std::string production_window_diagnostics_json(
         !native_floquet_certified_count_unavailable &&
         !truncated_by_requested_count &&
         accepted_modes.empty() &&
-        !subwindow_solves.empty() &&
-        std::all_of(
-            subwindow_solves.begin(),
-            subwindow_solves.end(),
-            [](const DenseSubwindowSolve &solve) {
-                return std::strcmp(solve.stop_reason, "window_exhausted") == 0 ||
-                    std::strcmp(solve.stop_reason, "converged") == 0;
-            });
+        (floquet_inertia_certified_empty ||
+         (!subwindow_solves.empty() &&
+          std::all_of(
+              subwindow_solves.begin(),
+              subwindow_solves.end(),
+              [](const DenseSubwindowSolve &solve) {
+                  return std::strcmp(solve.stop_reason, "window_exhausted") == 0 ||
+                      std::strcmp(solve.stop_reason, "converged") == 0;
+              })));
     const bool partial_convergence =
         std::any_of(
             subwindow_solves.begin(),
@@ -4739,7 +4741,8 @@ FrequencyDomainContractResult solve_sparse_production_modal_window_payload(
         request.floquet_shared_domain_operator != nullptr
             ? &floquet_window_context
             : nullptr;
-    for (const FrequencySubwindow &subwindow : partition.subwindows) {
+
+    auto run_subwindow = [&](const FrequencySubwindow &subwindow) {
         SLEPcSparseGyrotropicModalEigenRequest slepc_request{};
         slepc_request.tangent_dof_count =
             static_cast<int>(sparse_modal_tangent_dof_count(request));
@@ -4814,12 +4817,184 @@ FrequencyDomainContractResult solve_sparse_production_modal_window_payload(
                 completed_subwindow.result, request.completeness_policy)) {
             subwindow_hard_failure = true;
             subwindow_failure_reason = completed_subwindow.result.unsupported_reason;
-            break;
+            return false;
         }
         if (completed_subwindow.result.status != nullptr &&
             std::strcmp(completed_subwindow.result.status, "cancelled") == 0) {
             cancellation_interrupted = true;
-            break;
+            return false;
+        }
+        return true;
+    };
+
+    // For large shared-domain Floquet operators above the dense-Schur bound
+    // (2*q > 512), probe MUMPS symmetric indefinite LDL^T Sylvester inertia to
+    // prune empty frequency bands, bisect dense bands to exact leaf counts,
+    // and reuse a single METIS symbolic analysis across the entire window.
+    bool floquet_inertia_used = false;
+    bool floquet_inertia_certified_empty = false;
+    const bool try_floquet_inertia =
+        shared_domain_floquet &&
+        request.completeness_policy == 0 &&
+        request.floquet_shared_domain_operator->q_complex_dof_count > 256u;
+    if (try_floquet_inertia) {
+        std::int64_t n_neg_min = 0;
+        std::int64_t n_neg_max = 0;
+        const bool inertia_bounds_ok =
+            query_floquet_shared_domain_sylvester_inertia(
+                *request.floquet_shared_domain_operator,
+                request.phase_convention,
+                request.frequency_min_hz,
+                reuse_context,
+                &n_neg_min) &&
+            query_floquet_shared_domain_sylvester_inertia(
+                *request.floquet_shared_domain_operator,
+                request.phase_convention,
+                request.frequency_max_hz,
+                reuse_context,
+                &n_neg_max) &&
+            n_neg_max >= n_neg_min;
+        if (inertia_bounds_ok) {
+            floquet_inertia_used = true;
+            const std::uint64_t exact_window_count =
+                static_cast<std::uint64_t>(n_neg_max - n_neg_min);
+            const std::uint64_t requested_count_u64 = request.requested_mode_count > 0
+                ? static_cast<std::uint64_t>(request.requested_mode_count)
+                : exact_window_count;
+            const std::uint64_t target_mode_count =
+                std::min<std::uint64_t>(exact_window_count, requested_count_u64);
+            partition.subwindows.clear();
+            if (exact_window_count == 0u) {
+                floquet_inertia_certified_empty = true;
+                FrequencySubwindow empty_window{};
+                empty_window.index = 0u;
+                empty_window.requested_min_hz = request.frequency_min_hz;
+                empty_window.requested_max_hz = request.frequency_max_hz;
+                empty_window.search_min_hz = request.frequency_min_hz;
+                empty_window.search_max_hz = request.frequency_max_hz;
+                empty_window.shift_hz = 0.5 * (request.frequency_min_hz + request.frequency_max_hz);
+                empty_window.guard_modes_per_shift = 0;
+                partition.subwindows.push_back(empty_window);
+            } else {
+                struct FloquetInertiaInterval {
+                    double f_lo = 0.0;
+                    double f_hi = 0.0;
+                    std::int64_t n_lo = 0;
+                    std::int64_t n_hi = 0;
+                    std::uint32_t depth = 0u;
+                };
+                std::vector<FloquetInertiaInterval> interval_stack;
+                interval_stack.push_back(FloquetInertiaInterval{
+                    request.frequency_min_hz,
+                    request.frequency_max_hz,
+                    n_neg_min,
+                    n_neg_max,
+                    0u});
+                constexpr std::uint64_t kMaxModesPerLeaf = 8u;
+                constexpr std::uint32_t kMaxBisectionDepth = 24u;
+
+                auto unique_certified_count_in = [&](double f_lo, double f_hi) -> std::uint64_t {
+                    std::vector<detail::CertifiedFloquetModalCandidate> slice;
+                    for (const SLEPcModalAcceptedMode &mode : candidate_modes) {
+                        if (mode.frequency_hz >= f_lo && mode.frequency_hz <= f_hi) {
+                            detail::CertifiedFloquetModalCandidate cand{};
+                            cand.mode = mode;
+                            cand.target_distance = 0.0;
+                            slice.push_back(std::move(cand));
+                        }
+                    }
+                    if (slice.size() <= 1u) {
+                        return static_cast<std::uint64_t>(slice.size());
+                    }
+                    const std::size_t cap = slice.size();
+                    const detail::FloquetModalCandidateFinalization merged =
+                        detail::finalize_certified_floquet_candidates(
+                            std::move(slice),
+                            request.floquet_shared_domain_operator->q_complex_dof_count,
+                            request.floquet_shared_domain_operator->positive_tangent_mass,
+                            cap);
+                    return merged.success
+                        ? static_cast<std::uint64_t>(merged.accepted_candidates.size())
+                        : 0u;
+                };
+
+                while (!interval_stack.empty()) {
+                    const FloquetInertiaInterval interval = interval_stack.back();
+                    interval_stack.pop_back();
+                    if (interval.n_hi <= interval.n_lo) {
+                        continue;
+                    }
+                    if (exact_window_count > target_mode_count &&
+                        candidate_modes.size() >= target_mode_count &&
+                        unique_certified_count_in(
+                            request.frequency_min_hz, interval.f_lo) >= target_mode_count) {
+                        break;
+                    }
+                    if (request.cancel_requested != nullptr &&
+                        request.cancel_requested(request.cancel_user_data) != 0) {
+                        cancellation_interrupted = true;
+                        break;
+                    }
+                    const std::uint64_t leaf_count =
+                        static_cast<std::uint64_t>(interval.n_hi - interval.n_lo);
+                    const double width_hz = interval.f_hi - interval.f_lo;
+                    const bool can_bisect =
+                        interval.depth < kMaxBisectionDepth &&
+                        width_hz > 1.0e-7 * std::max(1.0, std::abs(interval.f_hi));
+                    if (leaf_count > kMaxModesPerLeaf && can_bisect) {
+                        const double mid_hz = 0.5 * (interval.f_lo + interval.f_hi);
+                        std::int64_t n_mid = 0;
+                        if (query_floquet_shared_domain_sylvester_inertia(
+                                *request.floquet_shared_domain_operator,
+                                request.phase_convention,
+                                mid_hz,
+                                reuse_context,
+                                &n_mid) &&
+                            n_mid >= interval.n_lo && n_mid <= interval.n_hi) {
+                            if (interval.n_hi > n_mid) {
+                                interval_stack.push_back(FloquetInertiaInterval{
+                                    mid_hz, interval.f_hi, n_mid, interval.n_hi,
+                                    interval.depth + 1u});
+                            }
+                            if (n_mid > interval.n_lo) {
+                                interval_stack.push_back(FloquetInertiaInterval{
+                                    interval.f_lo, mid_hz, interval.n_lo, n_mid,
+                                    interval.depth + 1u});
+                            }
+                            continue;
+                        }
+                    }
+                    if (candidate_modes.size() >= leaf_count &&
+                        unique_certified_count_in(interval.f_lo, interval.f_hi) >= leaf_count) {
+                        continue;
+                    }
+                    const double pad_hz = std::max(1.0e-4 * width_hz, 1.0);
+                    FrequencySubwindow leaf{};
+                    leaf.index = partition.subwindows.size();
+                    leaf.requested_min_hz = interval.f_lo;
+                    leaf.requested_max_hz = interval.f_hi;
+                    leaf.search_min_hz = std::max(
+                        request.frequency_min_hz, interval.f_lo - pad_hz);
+                    leaf.search_max_hz = std::min(
+                        request.frequency_max_hz, interval.f_hi + pad_hz);
+                    leaf.shift_hz = 0.5 * (interval.f_lo + interval.f_hi);
+                    leaf.guard_modes_per_shift = static_cast<int>(std::min<std::uint64_t>(
+                        std::max<std::uint64_t>(leaf_count, 1u),
+                        static_cast<std::uint64_t>(std::numeric_limits<int>::max())));
+                    partition.subwindows.push_back(leaf);
+                    if (!run_subwindow(leaf)) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!floquet_inertia_used) {
+        for (const FrequencySubwindow &subwindow : partition.subwindows) {
+            if (!run_subwindow(subwindow)) {
+                break;
+            }
         }
     }
 
@@ -4914,14 +5089,15 @@ FrequencyDomainContractResult solve_sparse_production_modal_window_payload(
         !native_floquet_certified_count_unavailable &&
         !truncated_by_requested_count &&
         accepted_modes.empty() &&
-        !subwindow_solves.empty() &&
-        std::all_of(
-            subwindow_solves.begin(),
-            subwindow_solves.end(),
-            [](const DenseSubwindowSolve &solve) {
-                return std::strcmp(solve.stop_reason, "window_exhausted") == 0 ||
-                    std::strcmp(solve.stop_reason, "converged") == 0;
-            });
+        (floquet_inertia_certified_empty ||
+         (!subwindow_solves.empty() &&
+          std::all_of(
+              subwindow_solves.begin(),
+              subwindow_solves.end(),
+              [](const DenseSubwindowSolve &solve) {
+                  return std::strcmp(solve.stop_reason, "window_exhausted") == 0 ||
+                      std::strcmp(solve.stop_reason, "converged") == 0;
+              })));
     const bool partial_convergence =
         std::any_of(
             subwindow_solves.begin(),
@@ -4983,7 +5159,8 @@ FrequencyDomainContractResult solve_sparse_production_modal_window_payload(
         subwindow_solves,
         accepted_modes,
         accepted_mode_count_before_cap,
-        truncated_by_requested_count);
+        truncated_by_requested_count,
+        floquet_inertia_certified_empty);
     if (subwindow_hard_failure) {
         const char *failure_reason = subwindow_failure_reason != nullptr
             ? subwindow_failure_reason : "subwindow_solver_failed";

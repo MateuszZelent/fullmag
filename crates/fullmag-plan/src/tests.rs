@@ -9641,18 +9641,10 @@ fn assert_cuda_multilayer_rejects_reason(ir: &ProblemIR, reason_code: &str) {
     );
 }
 
-fn cuda_unqualified_multilayer_operator_cases() -> Vec<(ProblemIR, &'static str)> {
+fn cuda_qualified_extended_multilayer_operator_cases() -> Vec<(ProblemIR, &'static str)> {
     let mut cases = Vec::new();
 
     let mut two_d_stack = cuda_three_d_identity_multilayer_problem();
-    two_d_stack
-        .backend_policy
-        .discretization_hints
-        .as_mut()
-        .and_then(|hints| hints.fdm.as_mut())
-        .and_then(|fdm| fdm.demag.as_mut())
-        .expect("CUDA fixture must provide demag hints")
-        .mode = "two_d_stack".to_string();
     let demag = two_d_stack
         .backend_policy
         .discretization_hints
@@ -9660,9 +9652,10 @@ fn cuda_unqualified_multilayer_operator_cases() -> Vec<(ProblemIR, &'static str)
         .and_then(|hints| hints.fdm.as_mut())
         .and_then(|fdm| fdm.demag.as_mut())
         .expect("CUDA fixture must provide demag hints");
+    demag.mode = "two_d_stack".to_string();
     demag.common_cells = None;
     demag.common_cells_xy = Some([20, 10]);
-    cases.push((two_d_stack, "fdm_cuda_multilayer_two_d_stack_unqualified"));
+    cases.push((two_d_stack, "two_d_stack"));
 
     let mut push_pull = cuda_three_d_identity_multilayer_problem();
     let GeometryEntryIR::Translate { base, .. } = &mut push_pull.geometry.entries[1] else {
@@ -9671,9 +9664,8 @@ fn cuda_unqualified_multilayer_operator_cases() -> Vec<(ProblemIR, &'static str)
     let GeometryEntryIR::Box { size, .. } = base.as_mut() else {
         panic!("stacked fixture reference geometry must be a box");
     };
-    // Half-cell centered padding stays outside the exact embedding contract.
     size[0] = 18e-9;
-    cases.push((push_pull, "fdm_cuda_multilayer_push_pull_unqualified"));
+    cases.push((push_pull, "push_pull"));
 
     let mut heterogeneous_hz = cuda_three_d_identity_multilayer_problem();
     let fdm = heterogeneous_hz
@@ -9696,36 +9688,69 @@ fn cuda_unqualified_multilayer_operator_cases() -> Vec<(ProblemIR, &'static str)
             },
         ),
     ]));
-    cases.push((
-        heterogeneous_hz,
-        "fdm_cuda_multilayer_heterogeneous_native_hz_unqualified",
-    ));
+    cases.push((heterogeneous_hz, "heterogeneous_hz"));
 
     let mut xy_offset = cuda_three_d_identity_multilayer_problem();
     let GeometryEntryIR::Translate { by, .. } = &mut xy_offset.geometry.entries[1] else {
         panic!("stacked fixture reference geometry must be translated");
     };
     by[0] = 10e-9;
-    cases.push((xy_offset, "fdm_cuda_multilayer_xy_offset_unqualified"));
+    cases.push((xy_offset, "xy_offset"));
+
+    let mut fp32 = cuda_three_d_identity_multilayer_problem();
+    fp32.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Single;
+    cases.push((fp32, "cuda_fp32"));
 
     cases
 }
 
 #[test]
-fn cuda_multilayer_containment_rejects_each_unqualified_operator_class() {
-    for (ir, reason_code) in cuda_unqualified_multilayer_operator_cases() {
-        assert_cuda_multilayer_rejects_reason(&ir, reason_code);
+fn cuda_multilayer_admits_two_d_stack_push_pull_heterogeneous_hz_xy_offset_and_fp32() {
+    for (ir, label) in cuda_qualified_extended_multilayer_operator_cases() {
+        let planned = plan(&ir).unwrap_or_else(|error| {
+            panic!(
+                "qualified CUDA multilayer class {label} must now be admitted: {:?}",
+                error.reasons
+            )
+        });
+        let BackendPlanIR::FdmMultilayer(multilayer) = planned.backend_plan else {
+            panic!("forced CUDA multi-body fixture {label} must remain a multilayer plan");
+        };
+        assert!(multilayer.enable_demag, "{label}");
     }
+
+    let mut fp32_spatial = cuda_three_d_identity_multilayer_problem();
+    fp32_spatial.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Single;
+    fp32_spatial
+        .material_parameter_fields
+        .push(fullmag_ir::MaterialParameterAssignmentIR {
+            assignment_id: "free_linear_ms_field".to_string(),
+            owner_object: "free".to_string(),
+            region_id: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::Ms,
+            value: fullmag_ir::MaterialParameterFieldIR::Linear {
+                base: 800e3,
+                gradient: [1.0e10, 0.0, 0.0],
+                frame: fullmag_ir::RegionFrameIR::Object,
+                unit: Some("A/m".to_string()),
+            },
+            priority: 10,
+            conflict_policy: fullmag_ir::RegionConflictPolicyIR::Error,
+        });
+    assert_cuda_multilayer_rejects_reason(
+        &fp32_spatial,
+        "fdm_cuda_multilayer_material_field_unqualified",
+    );
 }
 
 #[test]
-fn forced_cuda_multilayer_without_demag_allows_unqualified_demag_operator_classes() {
-    for (mut ir, reason_code) in cuda_unqualified_multilayer_operator_cases() {
+fn forced_cuda_multilayer_without_demag_allows_extended_operator_classes() {
+    for (mut ir, label) in cuda_qualified_extended_multilayer_operator_cases() {
         ir.energy_terms
             .retain(|term| !matches!(term, fullmag_ir::EnergyTermIR::Demag { .. }));
         let planned = plan(&ir).unwrap_or_else(|error| {
             panic!(
-                "inactive demag must not reject CUDA multilayer class {reason_code}: {:?}",
+                "inactive demag must not reject CUDA multilayer class {label}: {:?}",
                 error.reasons
             )
         });
@@ -9743,17 +9768,19 @@ fn cuda_multilayer_containment_reason_codes_have_stable_order_when_classes_overl
     let BackendPlanIR::FdmMultilayer(mut multilayer) = planned.backend_plan else {
         panic!("qualified CUDA fixture must produce a multilayer plan");
     };
-    multilayer.layers[0].transfer_kind = "push_pull".to_string();
-    multilayer.layers[1].native_cell_size[2] = 1e-9;
-    multilayer.layers[1].native_origin[0] += 2e-9;
+    assert!(
+        fdm_multilayer_cuda_containment_reason_codes(true, "two_d_stack", &multilayer.layers)
+            .is_empty(),
+        "nz==1 two_d_stack with identity/push_pull is now qualified"
+    );
+    multilayer.layers[0].native_grid[2] = 2;
+    multilayer.layers[0].transfer_kind = "unknown_transfer".to_string();
 
     assert_eq!(
         fdm_multilayer_cuda_containment_reason_codes(true, "two_d_stack", &multilayer.layers),
         vec![
             FDM_CUDA_MULTILAYER_TWO_D_STACK_UNQUALIFIED,
             FDM_CUDA_MULTILAYER_PUSH_PULL_UNQUALIFIED,
-            FDM_CUDA_MULTILAYER_HETEROGENEOUS_NATIVE_HZ_UNQUALIFIED,
-            FDM_CUDA_MULTILAYER_XY_OFFSET_UNQUALIFIED,
         ]
     );
 }
@@ -11768,6 +11795,8 @@ fn fem_eigen_backend_with_mesh_asset_plans_successfully() {
                     indices: vec![0, 1],
                     branches: vec![],
                     sample_selector: None,
+                    profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                    legacy_export: false,
                 },
             ],
         },
@@ -12462,6 +12491,8 @@ fn eigen_mode_output(indices: Vec<u32>, branches: Vec<u32>) -> fullmag_ir::Outpu
         indices,
         branches,
         sample_selector: None,
+        profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+        legacy_export: false,
     }
 }
 
@@ -14628,6 +14659,40 @@ fn fem_eigen_floquet_dynamic_demag_explicit_gpu_single_k_nearest_contract() {
             )
         }),
         "unexpected override error: {override_error:?}"
+    );
+
+    let mut auto_runtime_gpu = ir.clone();
+    auto_runtime_gpu.problem_meta.runtime_metadata.insert(
+        "runtime_selection".to_string(),
+        serde_json::json!({"device": "auto", "precision": "double"}),
+    );
+    auto_runtime_gpu.problem_meta.runtime_metadata.insert(
+        "runtime_device_override".to_string(),
+        serde_json::json!({"device": "gpu", "source": "managed_launcher"}),
+    );
+    let auto_gpu_plan = plan(&auto_runtime_gpu)
+        .expect("auto device with GPU runtime override must route P1 Floquet to GPU cuDSS");
+    let auto_gpu_res = auto_gpu_plan
+        .provenance
+        .fem_eigen_execution_resolution
+        .as_ref()
+        .expect("auto+GPU Floquet plan must publish execution resolution");
+    assert_eq!(
+        auto_gpu_res.requested_device,
+        fullmag_ir::ExecutionDevice::Auto
+    );
+    assert_eq!(
+        auto_gpu_res.resolved_device,
+        fullmag_ir::ExecutionDevice::Gpu
+    );
+    assert_eq!(
+        auto_gpu_res.resolved_engine,
+        fullmag_ir::FemEigenEngineIR::GpuModalDeviceKrylov
+    );
+    assert!(!auto_gpu_res.fallback_used);
+    assert_eq!(
+        auto_gpu_res.selection_reason,
+        "fem_eigen.floquet_airbox_dynamic_demag.auto_runtime_gpu"
     );
 }
 
@@ -21219,7 +21284,13 @@ mod eigen_output_validation_tests {
     #[test]
     fn all_modes_is_valid_and_conflicting_or_duplicate_requests_are_rejected() {
         let output = OutputIR::EigenMode {
-            field: "mode".into(), all_modes: true, indices: vec![], branches: vec![], sample_selector: None,
+            field: "mode".into(),
+            all_modes: true,
+            indices: vec![],
+            branches: vec![],
+            sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         };
         let mut errors = Vec::new();
         validate_eigen_outputs(&[output.clone()], None, false, &mut errors);
@@ -21240,6 +21311,8 @@ mod eigen_output_validation_tests {
             indices: vec![index],
             branches: Vec::new(),
             sample_selector: Some(sample_selector),
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         }
     }
 

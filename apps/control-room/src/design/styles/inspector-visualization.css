@@ -1277,11 +1277,17 @@
   }
 }
 
-/* Keep the three passes and the render modes on one row down to a narrow
-   Inspector; drop to two columns only when labels no longer fit.  Uses the
-   Inspector container (not the nearest anonymous one) for a stable width. */
+/* Keep 3 passes on one row down to a compact Inspector; wrap cleanly to a
+   2x2 grid whenever 4+ passes (Color/Vectors/Contours/Streamlines) are shown
+   or when the Inspector narrows below 340px so no label ever clips. */
+.fm-inspector .fm-viz-layer-strip:has(> :nth-child(4)) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--fm-space-1);
+}
+
 @container inspector (max-width: 420px) {
-  .fm-inspector .fm-viz-layer-strip {
+  .fm-inspector .fm-viz-layer-strip:not(:has(> :nth-child(4))) {
     flex-wrap: nowrap;
   }
 
@@ -1295,13 +1301,29 @@
   }
 }
 
-@container inspector (max-width: 17.5rem) {
+@container inspector (max-width: 340px) {
   .fm-inspector .fm-viz-layer-strip {
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--fm-space-1);
   }
 
   .fm-inspector .fm-viz-layer-chip {
-    flex: 1 1 calc(50% - var(--fm-space-1));
+    min-width: 0;
+    padding-inline: var(--fm-space-1-5);
+  }
+}
+
+@container inspector (max-width: 290px) {
+  .fm-inspector [data-slot="segmented-control"] {
+    max-inline-size: 100%;
+    min-inline-size: 0;
+  }
+
+  .fm-inspector [data-slot="segmented-control-item"] {
+    min-inline-size: 0;
+    padding-inline: var(--fm-space-1);
+    font-size: var(--fm-font-size-2xs);
   }
 }
 

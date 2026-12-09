@@ -305,6 +305,26 @@ def export_builder_draft(
         draft["mechanical_interfaces"] = [
             iface.to_ir() for iface in base_problem.mechanical_interfaces
         ]
+    if base_problem.tunnel_barriers:
+        draft["tunnel_barriers"] = [tb.to_ir() for tb in base_problem.tunnel_barriers]
+    if base_problem.exchange_bias_interfaces:
+        draft["exchange_bias_interfaces"] = [
+            eb.to_ir() for eb in base_problem.exchange_bias_interfaces
+        ]
+    if base_problem.interfacial_anisotropies:
+        draft["interfacial_anisotropies"] = [
+            ipma.to_ir() for ipma in base_problem.interfacial_anisotropies
+        ]
+    if base_problem.external_circuits:
+        default_barrier_id = (
+            base_problem.tunnel_barriers[0].id
+            if len(base_problem.tunnel_barriers) == 1
+            else None
+        )
+        draft["external_circuits"] = [
+            circ.to_ir(default_tunnel_barrier_id=default_barrier_id)
+            for circ in base_problem.external_circuits
+        ]
     hidden_object_ids = authored_problem.runtime_metadata.get("hidden_scene_object_ids")
     if hidden_object_ids:
         draft["hidden_scene_object_ids"] = hidden_object_ids

@@ -94,6 +94,9 @@ mod live_stage_initial_state;
 mod live_accepted_execution;
 mod live_retirement;
 mod live_accepted_projection;
+mod modal_cas_source;
+mod modal_artifact_source;
+pub mod export_modal_zarr;
 mod live_scene_preparation;
 mod live_authored_initial_state;
 mod live_authored_damping;
@@ -6177,6 +6180,26 @@ fn build_api_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 }
 
 fn run_api_server() {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("recover-modal-publication"))
+    {
+        if let Err(error) = accepted_study_worker::recovered_modal_publication::run_cli_from_args(
+            std::env::args_os().skip(2),
+        ) {
+            eprintln!("fullmag-api recover-modal-publication failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("export-modal-zarr"))
+    {
+        if let Err(error) = export_modal_zarr::run_cli_from_args(std::env::args_os().skip(2)) {
+            eprintln!("fullmag-api export-modal-zarr failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     build_api_runtime()
         .expect("failed to build the Fullmag API runtime")
         .block_on(serve_api());

@@ -45,6 +45,7 @@ pub use shifted_kernel::{
     compute_shifted_kernel_pair, compute_shifted_kernel_pair_f32, compute_shifted_kernel_smooth,
     compute_shifted_kernel_smooth_f32, try_compute_periodic_xy_kernel,
     try_compute_periodic_xy_kernel_smooth, try_compute_shifted_kernel_pair,
+    try_compute_shifted_kernel_pair_smooth,
 };
 pub use transfer::{
     pull_h, pull_h_f32, pull_h_f32_with_boundary_policy, pull_h_with_boundary_policy, push_m,

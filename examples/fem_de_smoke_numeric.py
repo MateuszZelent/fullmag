@@ -203,7 +203,7 @@ study.save("diagnostics")
 study.save("H_demag", every=RELAX_MAX_TIME_S)
 study.save("demag_phi", every=RELAX_MAX_TIME_S)
 study.save("mode", field="mode", indices=tuple(range(REQUESTED_MODE_COUNT)),
-           sample_indices=tuple(range(len(KY))))
+           sample_indices=tuple(range(len(KY))), profile="qualification")
 study.runtime_metadata("de_smoke", {
     "schema": "fullmag.de-smoke.v1",
     "sampling": SAMPLING,

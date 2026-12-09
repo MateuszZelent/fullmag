@@ -22,6 +22,9 @@ pub(crate) mod retained_current_tensor;
 mod recovered_inspection;
 pub use recovered_inspection::publish_recovered_inspection_solution;
 
+mod recovered_modal;
+pub use recovered_modal::{publish_recovered_modal_solution, MODAL_PUBLICATION_RECOVERY_SCHEMA};
+
 const RUNNING_ASSESSMENT_REASON: &str =
     "scientific assessment is pending while execution is running";
 

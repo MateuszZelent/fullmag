@@ -34,7 +34,7 @@ Prescribed current density (`current_density`) is authored in amperes per square
 - `degree` ($P$) must satisfy $0 < P \le 1$; `lambda_asymmetry` ($\Lambda$) must be finite with $\Lambda \ge 1$; `epsilon_prime` is validated finite on `SlonczewskiSTT` (converted via `float` on `InterfaceCppSTT`); `beta` (and MuMax3/amumax alias `xi`) must satisfy $\beta \ge 0$ (passing conflicting non-zero `beta` and `xi` raises `ValueError`).
 - **`SlonczewskiSTT` canonical v2 vs legacy v0 mode**: supplying any of `id`, `target`, `stack_normal`, or `interface_id` activates canonical `slonczewski.fullmag.v2` (`schema_version="slonczewski_torque.v1"`), which requires `id`, `target: RegionRef`, and `stack_normal`, normalizes `spin_polarization` and `stack_normal` via `_normalized_axis` ($\lVert\mathbf{v}\rVert > 10^{-12}$), forbids legacy `fixed_layer_position`, and requires **either** `free_layer_thickness_m > 0` (`slonczewski_thin_layer_homogenized.v1`) **or** `interface_id` (`slonczewski_interface_flux.v1`, never both). In legacy v0 mode, `spin_polarization` uses `as_vector3` (length-3 float conversion only) and `fixed_layer_position` must be `"top"` (default) or `"bottom"`.
 - **`TimeExpression`**: requires canonical thin-layer `SlonczewskiSTT` with prescribed `current_density` and `interface_id=None`. `source` must be non-empty ASCII ($\le 1024$ chars); `constants` admits $\le 64$ finite bindings excluding reserved names `t`, `pi`, `e`; `event_times_s` admits $\le 4096$ non-negative strictly increasing finite timestamps.
-- **`ZhangLiSTT` canonical v1 vs legacy v0 mode**: supplying any of `id`, `target`, `lande_g`, or `operator_version` activates canonical `zhang_li_torque.v1` requiring `id`, `target: RegionRef`, and positive `lande_g`. `operator_version` must be `"zl_central_reference_v1"` (default in canonical mode, `zhang_li.fullmag.v1`) or `"zl_mumax3_central_v1"` (`zhang_li.mumax3.v1`, which strictly requires `lande_g=2.0`).
+- **`ZhangLiSTT` canonical v1/v2 vs legacy v0 mode**: supplying any of `id`, `target`, `lande_g`, `operator_version`, or a canonical `formula_version` activates canonical `zhang_li_torque.v1` requiring `id`, `target: RegionRef`, and positive `lande_g`. `operator_version` must be `"zl_central_reference_v1"` (default in canonical mode; `formula_version="zhang_li.fullmag.v2"` selects the physically aligned electron-drift sign matching Zhang–Li 2004 / Thiaville 2005 / Najafi SP5, while omitted `formula_version` retains `"zhang_li.fullmag.v1"` for backwards compatibility) or `"zl_mumax3_central_v1"` (`"zhang_li.mumax3.v1"`, which strictly requires `lande_g=2.0`).
 - **`InterfaceCppSTT`**: semantic placeholder lowering to `kind="interface_cpp"`; `spin_polarization` and `interface_normal` use `as_vector3`.
 
 (python-api-interactions-spin-transfer-torque-python-api)=
@@ -43,7 +43,7 @@ Prescribed current density (`current_density`) is authored in amperes per square
 ### Constructors and study helpers
 
 - `fm.SlonczewskiSTT(current_density=None, spin_polarization=(0.0, 0.0, 1.0), degree=0.4, lambda_asymmetry=1.0, epsilon_prime=0.0, free_layer_thickness_m=None, fixed_layer_position=None, *, current_source=None, id=None, target=None, stack_normal=None, interface_id=None, time_expression=None)`
-- `fm.ZhangLiSTT(current_density=None, degree=0.4, beta=0.0, *, xi=None, current_source=None, id=None, target=None, lande_g=None, operator_version=None)`
+- `fm.ZhangLiSTT(current_density=None, degree=0.4, beta=0.0, *, xi=None, current_source=None, id=None, target=None, lande_g=None, operator_version=None, formula_version=None)`
 - `fm.InterfaceCppSTT(current_density=None, spin_polarization=(0.0, 0.0, 1.0), interface_normal=(0.0, 0.0, 1.0), degree=0.4, lambda_asymmetry=1.0, epsilon_prime=0.0, *, current_source=None)`
 - `fm.TimeExpression(source, *, constants=None, event_times_s=())`
 - `study.spin_torque(module)` (also flat `fm.spin_torque(module)`) and stage toggle `study.stages.set_spin_torque_enabled(module_id=..., enabled=...)`
@@ -69,6 +69,7 @@ Prescribed current density (`current_density`) is authored in amperes per square
 | `xi` | `float \| None` | `None` | $1$ | $\xi \ge 0$; MuMax3 alias for `beta`; conflicts if different from non-zero `beta` | alias for Zhang–Li non-adiabaticity parameter | FDM CPU/GPU: lowers into `beta` | `beta` |
 | `lande_g` | `float \| None` | `None` | $1$ | strictly positive; required in canonical `ZhangLiSTT` (`2.0` required for `zl_mumax3_central_v1`) | Landé $g$-factor | FDM CPU/GPU: executable; FEM: IR | `lande_g` |
 | `operator_version` | `str \| None` | `None` | $1$ | `"zl_central_reference_v1"` or `"zl_mumax3_central_v1"` | canonical Zhang–Li spatial/formula realization | FDM CPU/GPU: executable; FEM: IR | `operator_version` |
+| `formula_version` | `str \| None` | `None` | $1$ | `"zhang_li.fullmag.v1"`, `"zhang_li.fullmag.v2"`, `"zhang_li.mumax3.v1"`, or `"zhang_li.legacy_fullmag.v0"` | explicit Zhang–Li formula version (`v2` uses physically aligned electron-drift sign for conventional $\mathbf{J}_c$) | FEM CPU/GPU: `v1`/`v2` executable; FDM CPU/GPU: `mumax3.v1`/`v0` executable | `formula_version` |
 | `interface_normal` | `Sequence[float]` | `(0.0, 0.0, 1.0)` | $1$ | length-3 sequence via `as_vector3` (`InterfaceCppSTT`) | CPP interface normal vector | FEM/FDM CPU/GPU: semantic placeholder IR | `interface_normal` |
 
 ### `TimeExpression` parameters
@@ -149,7 +150,7 @@ cpp_ir = fm.InterfaceCppSTT(
 
 `to_ir_module()` emits:
 - `SlonczewskiSTT`: `"kind": "slonczewski"`, `"formula_version"` (`"slonczewski.fullmag.v2"` or `"slonczewski.legacy_fullmag.v0"`), and in canonical mode `"schema_version": "slonczewski_torque.v1"`, `"id"`, `"target"`, `"stack_normal"`, `"realization"` (`thin_layer_homogenized` or `interface_flux`), and optional `"time_expression"`.
-- `ZhangLiSTT`: `"kind": "zhang_li"`, `"formula_version"` (`"zhang_li.fullmag.v1"`, `"zhang_li.mumax3.v1"`, or `"zhang_li.legacy_fullmag.v0"`), and in canonical mode `"schema_version": "zhang_li_torque.v1"`, `"id"`, `"target"`, `"operator_version"`, and `"lande_g"`.
+- `ZhangLiSTT`: `"kind": "zhang_li"`, `"formula_version"` (`"zhang_li.fullmag.v2"`, `"zhang_li.fullmag.v1"`, `"zhang_li.mumax3.v1"`, or `"zhang_li.legacy_fullmag.v0"`), and in canonical mode `"schema_version": "zhang_li_torque.v1"`, `"id"`, `"target"`, `"operator_version"`, and `"lande_g"`.
 - `InterfaceCppSTT`: `"kind": "interface_cpp"`, `"spin_polarization"`, `"interface_normal"`, `"degree"`, `"lambda_asymmetry"`, `"epsilon_prime"`, and the active current binding.
 
 (python-api-interactions-spin-transfer-torque-round-trip-and-failure-semantics)=

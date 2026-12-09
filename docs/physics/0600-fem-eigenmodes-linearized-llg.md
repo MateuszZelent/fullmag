@@ -1353,4 +1353,11 @@ Token `exp_plus_i_omega_t` używany przez Poisson-airbox oznacza tę samą dodat
 
 ### Multi-k GPU Floquet cuDSS (`FrequencyWindow` + cross-k symbolic reuse)
 
-W wielopunktowej ścieżce dyspersji `KPath` na GPU (`floquet_airbox_gpu_augmented_cudss` oraz znormalizowany punkt $\Gamma$ `k0_poisson_airbox_gpu_augmented_cudss`) walidator metadanych `validate_gpu_floquet_result_metadata` rozróżnia target `Nearest` (`selected_only`, `window_complete=false`) od `FrequencyWindow` (`certified_window` lub `incomplete_window`, `accepted_mode_count <= plan.count`), a kończenie jednostkowego scope'u `finish_modal_gpu_native_scope_v1` zachowuje sesję `AugmentedModalGpuSession` w obrębie procesu tak, aby analiza symboliczna `CUDSS_PHASE_ANALYSIS` była współdzielona dla punktów $k$ o identycznym wzorcu rzadkości CSR (przy zwolnieniu zasobów przy błędzie lub finalizacji runtime'u). Fizyczny operator, konwencja fazora i kryteria certyfikacji residuów nie ulegają zmianie.
+Dla ścieżki dyspersji z punktem $\Gamma$ i niezerowym $k$ runner wybiera odpowiednio adaptery `k0_poisson_airbox_gpu_augmented_cudss` i `floquet_airbox_gpu_augmented_cudss`. Funkcja `validate_gpu_floquet_result_metadata` wymaga dla `Nearest` pełnej liczby żądanych modów i `selected_only`. Dla `FrequencyWindow` przyjmuje co najwyżej żądaną liczbę modów. Tylko `certified_window` ma `window_complete=true`.
+
+Podczas synchronicznej pętli po punktach $k$ obiekt `ModalGpuPathCache` jest właścicielem sesji `AugmentedModalGpuSession`. Punkty o zgodnym wzorcu rzadkości CSR mogą ponownie użyć analizy symbolicznej cuDSS. Zamknięcie pętli, również po błędzie lub anulowaniu, zwalnia pamięć ścieżki. Poszczególne wywołania poza ścieżką zwalniają zasoby swojego zakresu. Kontrakt `gpu_floquet_modal_pencil_contract.cpp` sprawdza ponowne użycie oraz nową analizę dla kolejnej ścieżki. Kwalifikacja pełnej ścieżki COMSOL `a1` obejmuje odrębne porównanie 61 punktów k.
+
+| Identyfikator | Plik i symbol | Odpowiedzialność |
+|---|---|---|
+| source-floquet-gpu-path-cache | `crates/fullmag-runner/src/native_fem.rs::ModalGpuPathCache` | Zamyka sesję cuDSS na wątku wykonującym ścieżkę k. |
+| source-floquet-gpu-cache-contract | `backends/fem/tests/frequency_domain/gpu_floquet_modal_pencil_contract.cpp`, `void verify_gpu_floquet_modal_pencil` | Sprawdza parytet częstotliwości, ponowne użycie analizy pomiędzy próbkami i odrębność kolejnej ścieżki. |

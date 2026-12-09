@@ -5210,6 +5210,25 @@ async function installInspectorFixtureApi(page, fixture) {
     if (path === "/v2/workspace/items" && request.method() === "GET") {
       return fulfillJson(route, { items: [], outcome: { state: "ready" } });
     }
+    if (path === "/v2/analysis/runs" && request.method() === "GET") {
+      return fulfillJson(route, {
+        schema_version: "analysis_run_catalog.v1",
+        total_runs: 0,
+        runs: [],
+      });
+    }
+    if (
+      /^\/v2\/analysis\/runs\/[^/]+\/frequency-domain\/(?:eigen\/fourier-spectrum\.v1|response\/magnetic-sweep|fmr\/peaks)$/.test(
+        path,
+      ) &&
+      request.method() === "GET"
+    ) {
+      return fulfillJson(route, {
+        schema_version: "frequency_domain_json_artifact.v1",
+        status: "missing",
+        payload: null,
+      });
+    }
     if (
       (path === "/v2/analysis/postprocessing/trajectories/list" ||
         path === "/v2/sessions/current/analysis/postprocessing/trajectories/list") &&

@@ -406,6 +406,10 @@ describe("control-room Next dev proxy config", () => {
       expect(rewrites).toContainEqual({ source, destination: "/workspace" });
     }
   });
+
+  it("disables the Next.js devIndicators floating badge so it never overlaps the bottom-left status bar", () => {
+    expect(nextConfig.devIndicators).toBe(false);
+  });
 });
 
 describe("instance tab framing (ADR 0069)", () => {
