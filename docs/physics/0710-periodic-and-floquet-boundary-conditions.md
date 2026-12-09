@@ -66,8 +66,8 @@ FEM static and time-domain paths support only the limited k=0 static-reduction
 slice where the active native operator enforces `periodic_node_pairs`. Requests
 outside that slice, including unsupported GPU periodic demag reductions, must
 reject. For `periodic_airbox_k0`, the public PBC contract accepts any one or two
-periodic axes, provided at least one axis remains open; this includes a single
-periodic axis and does not privilege the x/y pair. Fully periodic 3D demag
+periodic axes with at least one open axis. Python and the Rust scene validator
+apply this condition before the FEM planner checks the selected mesh seams. Fully periodic 3D demag
 remains unsupported. The axis-count rule is a topology constraint, not proof
 that a particular solver/runtime lane is qualified. FEM eigen supports periodic and Floquet phase reduction for exchange,
 anisotropy, external field, and DMI terms. The reference/MVP modal path supports
@@ -380,6 +380,7 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | Path | Symbol | Responsibility |
 |---|---|---|
 | `packages/fullmag-py/src/fullmag/model/problem.py` | `class FdmPbc` | Validate that `periodic_airbox_k0` uses one or two periodic axes and leaves an open axis. |
+| `crates/fullmag-authoring/src/validation.rs` | `validate_scene_document_with_mode` | Check the same axis constraint during scene authoring and execution admission. |
 | `packages/fullmag-py/src/fullmag/model/study.py` | `class PeriodicBC` | Validate explicit periodic pair identities. |
 | `packages/fullmag-py/src/fullmag/model/study.py` | `class FloquetBC` | Preserve the Floquet phase convention and pair identities. |
 | `crates/fullmag-ir/src/eigen_contract.rs` | `PhaseConventionIR` | Serialize the canonical phase convention. |

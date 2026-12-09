@@ -173,6 +173,12 @@
       "responsibility": "Validate the one-or-two-periodic-axis topology accepted by periodic_airbox_k0."
     },
     {
+      "id": "source-scene-pbc-k0",
+      "path": "crates/fullmag-authoring/src/validation.rs",
+      "symbol": "validate_scene_document_with_mode",
+      "responsibility": "Validate the periodic-airbox axis constraint at scene admission."
+    },
+    {
       "id": "source-python-periodic",
       "path": "packages/fullmag-py/src/fullmag/model/study.py",
       "symbol": "class PeriodicBC",
