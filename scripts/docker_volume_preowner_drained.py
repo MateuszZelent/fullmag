@@ -115,7 +115,7 @@ class PreownerDrainedContext(dict):
         super().__init__(metadata)
 
 
-_COLD_PROBE = r'''import hashlib,json,os,pathlib,re,stat,urllib.error,urllib.request,uuid
+_COLD_PROBE = r'''import hashlib,json,os,pathlib,re,stat,sys,urllib.error,urllib.request,uuid
 MAX=1048576
 OWNER='/opt/fullmag/runtime-control/runtime-services/OWNER.json'
 PROCESS='/opt/fullmag/runtime-control/runtime-service/process-tree.json'
@@ -219,6 +219,9 @@ if (fence.get('schema')!='fullmag.api-runtime-failure-fence.v1' or fence.get('st
 reason=fence.get('reason','')
 prefix='native Docker host profile initialization failed: native runtime service failed: Docker host ledger rejected probed_policy='
 suffix=': stored host resource policy differs from explicit ledger configuration'
+if sys.argv[1:]==['post-drain-foreign-writer']:
+ suffix=': foreign-host writer record requires controlled recovery; refusing PID/age based takeover'
+elif sys.argv[1:]: fail('unknown cold diagnostic observation')
 if not isinstance(reason,str) or not reason.startswith(prefix): fail('failure fence is not the host-policy refusal')
 policy,end=json.JSONDecoder().raw_decode(reason[len(prefix):])
 if reason[len(prefix)+end:].strip()!=suffix: fail('failure fence refusal suffix differs')

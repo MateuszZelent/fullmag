@@ -1496,7 +1496,9 @@ class RecoveryExecutionBoundaryTests(unittest.TestCase):
                 sys.path.pop(0)
 
             required = list(trusted_module.REQUIRED_PACKAGE_PATHS) + [
-                "lib/libfullmag_fdm.so", "lib/libfullmag_fem.so",
+                "lib/libfullmag_fdm.so",
+                "lib/libfullmag_fem.so",
+                "lib/libfullmag_postprocess.so",
             ]
             for relative in required:
                 path = root.joinpath(*Path(relative).parts)

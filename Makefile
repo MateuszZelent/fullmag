@@ -336,14 +336,26 @@ install-cli install-cli-dev install-cli-static:
 			if [ -n "$$fem_dir" ]; then cp -a "$$fem_dir"/libfullmag_fem.so* "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/" 2>/dev/null || true; fi; \
 		fi; \
 	fi; \
-	if [ -n "$${FULLMAG_POSTPROCESS_LIB_DIR:-}" ] && [ -d "$${FULLMAG_POSTPROCESS_LIB_DIR}" ]; then \
-		cp -a "$${FULLMAG_POSTPROCESS_LIB_DIR}"/libfullmag_postprocess.so* "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/" 2>/dev/null || true; \
-	elif [ -n "$${FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT:-}" ]; then \
-		pp_dir=$$((find "$${FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT}" -name 'libfullmag_postprocess.so*' -type f -printf '%T@ %h\n' 2>/dev/null || true) | sort -nr | awk 'NR==1 { print $$2 }'); \
-		if [ -n "$$pp_dir" ]; then cp -a "$$pp_dir"/libfullmag_postprocess.so* "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/" 2>/dev/null || true; fi; \
-	else \
-		pp_dir=$$((find "$$cargo_target_profile_dir/build" -path '*fullmag-postprocess-sys*/out/*/libfullmag_postprocess.so*' -type f -printf '%T@ %h\n' 2>/dev/null || true) | sort -nr | awk 'NR==1 { print $$2 }'); \
-		if [ -n "$$pp_dir" ]; then cp -a "$$pp_dir"/libfullmag_postprocess.so* "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/" 2>/dev/null || true; fi; \
+	postprocess_dir="$${FULLMAG_POSTPROCESS_LIB_DIR:-}"; \
+	case "$$build_mode" in \
+		cuda*) \
+			if [ -z "$$postprocess_dir" ]; then \
+				postprocess_dir="$${FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT:-}"; \
+				if [ -z "$$postprocess_dir" ]; then \
+					postprocess_dir=$$(find "$$cargo_target_profile_dir/build" -path '*/fullmag-postprocess-sys-*/out/postprocess-cmake-build/*' -name 'libfullmag_postprocess.so' -xtype f -printf '%T@ %h\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2-); \
+				elif [ -f "$$postprocess_dir/CMakeCache.txt" ]; then \
+					config=$$(sed -n 's/^CMAKE_BUILD_TYPE:STRING=//p' "$$postprocess_dir/CMakeCache.txt"); \
+					case "$$config" in Release|RelWithDebInfo) if [ -d "$$postprocess_dir/$$config" ]; then postprocess_dir="$$postprocess_dir/$$config"; fi ;; esac; \
+				fi; \
+				if [ -z "$$postprocess_dir" ]; then echo "Missing libfullmag_postprocess.so for $$build_mode" >&2; exit 2; fi; \
+			fi ;; \
+	esac; \
+	if [ -n "$$postprocess_dir" ]; then \
+		case "$$postprocess_dir" in /*) ;; *) echo "Postprocess library directory must be absolute" >&2; exit 2 ;; esac; \
+		if [ ! -f "$$postprocess_dir/libfullmag_postprocess.so" ]; then \
+			echo "Missing libfullmag_postprocess.so in $$postprocess_dir" >&2; exit 2; \
+		fi; \
+		cp -a "$$postprocess_dir"/libfullmag_postprocess.so* "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/"; \
 	fi; \
 	printf '%s\n' "$$build_mode" > "$(FULLMAG_INTERNAL_INSTALL_ROOT)/launcher-build-mode"
 	@mkdir -p "$(FULLMAG_INTERNAL_INSTALL_ROOT)/bin"

@@ -59,7 +59,7 @@ use crate::types::{
     PreparationProcessFinalizationDisposition, PreparationResourceLeaseCommitDisposition,
     TaskAdmissionCommitDisposition,
 };
-use crate::writer::Writer;
+use crate::writer::{WriteTransaction, Writer};
 
 pub mod relocation;
 pub mod succeeded_namespace_teardown;
@@ -1126,24 +1126,41 @@ impl HostInventoryOwner {
     pub fn descriptor(&self) -> &HostInventoryOwnerDescriptor {
         &self.descriptor
     }
-}
 
-impl Drop for HostInventoryOwner {
-    fn drop(&mut self) {
-        let writer_guard = loop {
+    /// Synchronously retire the final producer and its writer before acknowledging runtime drain.
+    pub fn release_for_drain(mut self) -> Result<()> {
+        let mut writer = self.unlock_inventory()?;
+        if !writer.finish()? {
+            bail!("host inventory release is still nested in an active ledger writer");
+        }
+        Ok(())
+    }
+
+    fn unlock_inventory(&mut self) -> Result<WriteTransaction> {
+        let lock = self.lock.take().context("host inventory lease is already released")?;
+        let writer = loop {
             match self.writer.acquire() {
-                Ok(guard) => break Some(guard),
+                Ok(guard) => break guard,
                 Err(error) if error.is::<crate::writer::StoreWriterBusy>() => {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 Err(error) => {
-                    tracing::error!(%error, "could not synchronize host inventory owner release");
-                    break None;
+                    return Err(error).context("could not synchronize host inventory owner release");
                 }
             }
         };
-        drop(self.lock.take());
-        drop(writer_guard);
+        lock.unlock().context("could not unlock host inventory owner")?;
+        Ok(writer)
+    }
+}
+
+impl Drop for HostInventoryOwner {
+    fn drop(&mut self) {
+        if self.lock.is_some() {
+            if let Err(error) = self.unlock_inventory() {
+                tracing::error!(%error, "could not release host inventory owner");
+            }
+        }
     }
 }
 

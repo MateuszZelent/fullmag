@@ -222,7 +222,8 @@ def reuse_certificate(reuse, assembly, engine_id, *, development_build=None):
     if restart.exists():
         publish_bytes(restart, payload)
     publish_evidence(state / OWNER_NAME, certificate)
-    publish_evidence(reuse["host_certificate"], certificate)
+    # Docker Desktop can retain this file bind after the old container is removed.
+    write_bound_evidence(reuse["host_certificate"], certificate)
     return certificate
 
 

@@ -501,6 +501,16 @@ class HostLedgerTests(unittest.TestCase):
         self.assertNotIn("losetup --find --show --read-write", source)
         self.assertIn('host losetup --find --show "${BACKING_IMAGE}"', source)
 
+    def test_daemon_info_uses_generous_timeout_for_busy_daemons(self):
+        fake = FakeDocker({})
+        result = ledger._daemon_info(fake)
+        self.assertEqual(result["os_type"], "linux")
+        self.assertEqual(len(fake.calls), 1)
+        args, kwargs = fake.calls[0]
+        self.assertEqual(args, ("info", "--format", "{{json .}}"))
+        self.assertEqual(kwargs["timeout"], ledger.DAEMON_INFO_TIMEOUT)
+        self.assertGreaterEqual(ledger.DAEMON_INFO_TIMEOUT, 120)
+
     def test_invoke_type_error_is_unknown_without_retry_or_environment_loss(self):
         docker = TypeErrorDocker()
         with self.assertRaises(ledger.DockerInvocationUnknown) as raised:
