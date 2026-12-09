@@ -3,6 +3,8 @@
 #include "cpu/frequency_domain/floquet_k_classification.hpp"
 #include "cpu/frequency_domain/mfem_linearized_operator.hpp"
 
+#include <cstring>
+
 #if FULLMAG_HAS_MFEM_STACK
 
 #include "context.hpp"
@@ -27,7 +29,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
-#include <cstring>
 #include <deque>
 #include <limits>
 #include <map>
