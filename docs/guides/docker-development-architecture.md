@@ -925,6 +925,43 @@ archiwizację tego pustego bootstrapu. Konsument przed operacją i pod jej
 blokadą porównuje raw receipty, plan, kontenery oraz ponowny odczyt pustego
 namespace. Nie przywraca go jako retained runtime i zachowuje stare dane.
 
+### Przekroczenie limitu startu schedulera przed pierwszym Ready
+
+W świeżej grupie DEV scheduler może zakończyć pierwszy start błędem
+`global scheduler startup deadline exceeded before ready`. Gdy zostaje działające
+diagnostyczne API, operator może zachować stan tej generacji i uruchomić nową.
+Polecenia korzystają z kontrolera zawierającego tę procedurę. Parametry
+`--source-root`, `--attempt`, `--config-sha256` i `--port` muszą wskazywać
+ten sam checkout i pierwotną próbę development na każdym etapie.
+
+1. Uruchom `stop-scheduler-timeout-volume --preview` z parametrami próby.
+   Kontroler porównuje błąd gotowości z logiem konkretnego launchera, stan
+   ownera i obu zakończonych procesów schedulera oraz ogrodzenie API. Sprawdza
+   zapis opublikowanego pakietu, techniczne metadane pustego store, prywatny
+   ledger grupy i odczyt tych samych danych z montowań tylko do odczytu.
+2. Przekaż zwrócony SHA do `stop-scheduler-timeout-volume --apply
+   --expected-plan-sha256 <sha>`. Po ponownej weryfikacji pod blokadą grupy
+   tylko zidentyfikowane kontenery backend i frontend otrzymują żądanie
+   łagodnego zatrzymania. Zachowaj `stop_attempt` oraz `stop_terminal_sha256`.
+   Historyczny owner zachowuje stan `failed`, a process-tree zapisuje
+   `shutdown_unknown`. W archiwum pozostaje dowód przekroczenia limitu. Gdy
+   klient utraci odpowiedź po zatrzymaniu obu usług, wywołaj tę samą
+   komendę z `--confirm-stopped <stop_attempt> --expected-plan-sha256 <sha>`.
+   Oryginalny helper może wtedy domknąć swoją operację po ponownej weryfikacji
+   obu zatrzymanych kontenerów i stanu na dysku. Potwierdzenie nie wysyła
+   ponownie sygnału. Po zwolnieniu blokady ta sama komenda może odczytać
+   zapisany wynik i zwrócić jego SHA, jeśli obie usługi nadal odpowiadają
+   zatrzymanym inkarnacjom. Częściowy stop lub inny stan zachowuje blokadę.
+3. Uruchom `recreate-volume --fresh-state --retire-only
+   --scheduler-timeout-stop <stop_attempt>
+   --scheduler-timeout-stop-sha256 <stop_terminal_sha256>`. Kontroler ponownie
+   sprawdza dowody i tożsamość obu zatrzymanych usług. Archiwizuje dotychczasowe
+   runtime-control i prywatny ledger w tym samym wolumenie. Zachowuje hostowy
+   katalog próby i zwalnia grupę do zwykłego startu.
+4. Uruchom wybrany checkout zwykłą receptą `docker-dev` z dotychczasowym
+   dostępem do GPU, katalogiem wyjścia i wymaganym kontraktem natywnym.
+   Pierwszy nowy skrypt można zlecić po potwierdzeniu `Ready`.
+
 ### Zachowane wyniki przed archiwizacją aktywacji
 
 Kwalifikacja pojedynczego ukończonego runu rozpoznaje dwa istniejące układy:

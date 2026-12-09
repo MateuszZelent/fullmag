@@ -2775,17 +2775,22 @@ def _parser() -> argparse.ArgumentParser:
     stop_unadmitted.add_argument("--source-sha256", required=True)
     stop_unadmitted.add_argument("--request-id", required=True)
     stop_unadmitted.add_argument("--session-id", required=True)
-    empty_abort = subparsers.add_parser(
-        "stop-empty-api-abort-volume", help="preview or stop one empty ownerless API abort; never claim a native drain",
-    )
-    empty_abort.add_argument("--attempt", required=True)
-    empty_abort.add_argument("--config-sha256", required=True)
-    empty_abort.add_argument("--source-root", type=Path, required=True)
-    empty_abort.add_argument("--port", type=int, required=True)
-    empty_abort_mode = empty_abort.add_mutually_exclusive_group(required=True)
-    empty_abort_mode.add_argument("--preview", action="store_true")
-    empty_abort_mode.add_argument("--apply", action="store_true")
-    empty_abort.add_argument("--expected-plan-sha256")
+    for name, description in (
+        ("stop-empty-api-abort-volume", "preview or stop an empty ownerless API abort"),
+        ("stop-scheduler-timeout-volume", "preview or stop a fenced scheduler timeout before its first Ready"),
+    ):
+        stop_empty = subparsers.add_parser(name, help=description)
+        stop_empty.add_argument("--attempt", required=True)
+        stop_empty.add_argument("--config-sha256", required=True)
+        stop_empty.add_argument("--source-root", type=Path, required=True)
+        stop_empty.add_argument("--port", type=int, required=True)
+        stop_mode = stop_empty.add_mutually_exclusive_group(required=True)
+        stop_mode.add_argument("--preview", action="store_true")
+        stop_mode.add_argument("--apply", action="store_true")
+        if name == "stop-scheduler-timeout-volume":
+            stop_mode.add_argument("--confirm-stopped", metavar="STOP_ATTEMPT",
+                                   help="confirm a stopped pair under its original lease without sending a signal")
+        stop_empty.add_argument("--expected-plan-sha256")
     stop_diagnostic = subparsers.add_parser(
         "stop-diagnostic-volume",
         help="stop one pinned backend that retains only its failed-owner diagnostic API",
@@ -2916,7 +2921,7 @@ def _parser() -> argparse.ArgumentParser:
     stop_bootstrap_frontend.add_argument("--apply", action="store_true")
     stop_bootstrap_frontend.add_argument("--expected-plan-sha256")
     recreate_volume = subparsers.add_parser("recreate-volume", help="Replace exact stopped-backend DEV services while retaining Docker caches")
-    recreate_volume.add_argument("--retire-only", action="store_true", help="archive an exact stopped and genuinely drained group without starting replacements")
+    recreate_volume.add_argument("--retire-only", action="store_true", help="archive a drained group or an explicitly verified pre-Ready scheduler stop without starting replacements")
     recreate_volume.add_argument("--attempt", required=True)
     recreate_volume.add_argument("--config-sha256", required=True)
     recreate_volume.add_argument("--source-root", type=Path, required=True)
@@ -2972,6 +2977,8 @@ def _parser() -> argparse.ArgumentParser:
     recreate_volume.add_argument("--pending-recovery-successor-sha256", help="SHA-256 of the published v6 successor binding")
     recreate_volume.add_argument("--terminal-observation-proof", help="Exact private control-volume proof of one terminal observation")
     recreate_volume.add_argument("--terminal-observation-proof-sha256", help="SHA-256 of the exact terminal observation proof")
+    recreate_volume.add_argument("--scheduler-timeout-stop", help="Fresh archive only: exact pre-Ready scheduler stop attempt")
+    recreate_volume.add_argument("--scheduler-timeout-stop-sha256", help="SHA-256 of that exact raw stop terminal receipt")
     recreate_volume.add_argument("--empty-api-abort-stop", help="Fresh-state only: exact successful ownerless API-abort stop attempt")
     recreate_volume.add_argument("--empty-api-abort-stop-sha256", help="SHA-256 of that exact raw stop terminal receipt")
     recreate_volume.add_argument("--native-terminal-stop", help="Fresh-state only: exact native-terminal stop attempt")
@@ -3262,7 +3269,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.action == "stop-unadmitted":
             from docker_volume_stop_unadmitted import stop
             stop(args)
-        elif args.action == "stop-empty-api-abort-volume":
+        elif args.action in {"stop-empty-api-abort-volume", "stop-scheduler-timeout-volume"}:
             from docker_volume_empty_api_abort import stop
             result = stop(args)
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
@@ -3384,7 +3391,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if not args.fresh_state or args.recovery_authorization or args.resume_recreation or args.completed_recreation_attempt:
                     raise _fail("retire-only requires fresh-state and cannot combine recovery or continuation")
                 from docker_volume_dev import retire_stopped
-                retire_stopped(args)
+                retirement = retire_stopped(args)
+                if args.scheduler_timeout_stop:
+                    print(json.dumps(retirement, ensure_ascii=False, sort_keys=True))
             elif args.resume_recreation is not None:
                 from docker_volume_dev import resume_recreation
                 resume_recreation(args)

@@ -1212,3 +1212,11 @@ inkarnacji nie sygnalizuje ponownie. Stop nie jest drain ani zgodą na teardown:
 obowiązują późniejsze pełne bramki recovery. Timeout zachowuje unknown i helper
 operacji; zwykłe ponowienie apply nie rozlicza takiej blokady. Wymaga ona osobnej
 kwalifikowanej finalizacji, bez ponownego wysyłania niepewnego sygnału.
+
+Po pierwszym przekroczeniu limitu startu schedulera operator może zamknąć
+ogrodzone diagnostyczne API i zarchiwizować generację. Warunkiem są
+niezmienne dowody błędu przed pierwszym Ready, obu zakończonych procesów
+schedulera, pustego store, zwolnionych zasobów i kontrolowanych montowań
+prywatnego ledgera. Nowy start otrzymuje osobny stan. Zapis `failed`
+historycznego ownera, przyczyna i pokwitowanie `shutdown_unknown` pozostają
+w archiwum. [Procedura operatora](../guides/docker-development-architecture.md#przekroczenie-limitu-startu-schedulera-przed-pierwszym-ready).
