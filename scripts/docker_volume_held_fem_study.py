@@ -136,7 +136,7 @@ def validate_archive_options(args, *, retire_only):
     if digest is None:
         return
     intrinsic = {"action", "repo_root", "profile", "attempt", "config_sha256", "source_root", "port",
-                 "fresh_state", "retire_only", "held_fem_study_plan_sha256"}
+                 "fresh_state", "retire_only", "held_fem_study_plan_sha256", "pending_namespace_read"}
     extra = sorted(key for key, value in vars(args).items() if key not in intrinsic and value)
     if (not retire_only or not getattr(args, "fresh_state", False) or getattr(args, "profile", "dev") != "dev"
             or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest) or extra):

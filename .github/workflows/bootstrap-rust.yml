@@ -78,6 +78,7 @@ jobs:
           python -B -m unittest discover -s scripts -p 'test_docker_volume_empty_api_abort.py'
           python -B -m unittest discover -s scripts -p 'test_docker_volume_scheduler_timeout*.py'
           python -B -m unittest discover -s scripts -p 'test_docker_volume_held_fem_study.py'
+          python -B -m unittest discover -s scripts -p 'test_docker_control_namespace_reader.py'
           python -B -m unittest discover -s scripts -p 'test_docker_volume_retired_cache_timeout*.py'
 
       - name: Run execution-intent roundtrip contracts

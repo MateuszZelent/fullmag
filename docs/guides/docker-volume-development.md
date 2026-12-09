@@ -519,6 +519,14 @@ grupy. Oryginalny RunIntent, zablokowany katalog, dzierżawa, ledger i przyczyna
 awarii pozostają w archiwum. Następne wywołanie `run-script` wymaga jawnego
 startu nowej generacji.
 
+Jeżeli początkowy odczyt `namespaces/current.json` podczas takiej archiwizacji
+pozostawił kontener w stanie `Created`, przekaż jego pełny ID przez
+`--pending-namespace-read` przy powtórzeniu tej samej przypiętej archiwizacji.
+Launcher weryfikuje tożsamość grupy, obraz, komendę, środowisko i montowanie.
+Po ponownej inspekcji pozwala pierwotnemu kontenerowi dokończyć sam odczyt.
+Wynik zasila standardową walidację namespace, a receipt archiwizacji zapisuje
+identyfikator czytelnika i potwierdzony kod wyjścia.
+
 Dla dużej siatki `run-script --activation-timeout-seconds <sekundy>` wydłuża
 oczekiwanie na pojedynczą odpowiedź aktywacji. Domyślna wartość wynosi 2100 s,
 a górna granica 10800 s. Przekroczony czas nadal wymaga ustalenia wyniku
