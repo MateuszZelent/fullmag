@@ -1577,7 +1577,7 @@
     {
       "id": "source-api-mode-field-meta",
       "path": "crates/fullmag-api/src/router_v2/handlers/analysis/frequency_domain.rs",
-      "symbol": "eigen_mode_field_metadata",
+      "symbol": "eigen_mode_field_metadata_in_source",
       "handler": "get_frequency_domain_eigen_mode_field_meta",
       "responsibility": "Serve mode-field metadata for the binary scientific data plane."
     },
@@ -2363,7 +2363,7 @@
     {
       "id": "source-finite-layer-p2-artifact-manifest",
       "path": "crates/fullmag-runner/src/fem/eigen_physical_potential.rs",
-      "symbol": "physical_potential_artifacts_with_p2",
+      "symbol": "physical_potential_artifacts_for_profile_with_p2",
       "responsibility": "Keeps the vertex trace distinct from full H1(P2) coefficients and writes element-associated physical fields with an explicit coefficient reference, basis order and quadrature metadata.",
       "evidence_status": "source visible; Rust tests prepared, not run"
     }
