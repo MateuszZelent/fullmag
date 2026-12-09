@@ -133,6 +133,43 @@ A_\alpha(x_i, y_j, f_k) = |\tilde{m}_\alpha(x_i, y_j, f_k)|, \qquad
 
 Evaluating $(A_\alpha, \phi_\alpha)$ at resonant frequencies directly distinguishes propagating CCW ($+2\pi$ azimuthal phase winding) vs CW ($-2\pi$ winding) azimuthal modes ($5.5, 6.3\;\mathrm{GHz}$), hybridized standing harmonics ($4, 6, 8$ antinodes, $5.3\text{–}8.3\;\mathrm{GHz}$), and $180^\circ$ out-of-phase localized edge modes ($4.95\;\mathrm{GHz}$, INL Fig. 24).
 
+(contract-1040-trace-psd)=
+### 2.5 Window-normalized PSD for uniformly sampled traces
+
+For the retained $N$ samples $x_n$ after transient removal, define the
+arithmetic mean $\bar{x}$, windowed Fourier coefficient $X_k$, sample rate
+$f_s$, and one-sided factor $c_k$.
+
+```{math}
+:label: eq-1040-trace-psd
+X_k = \sum_{n=0}^{N-1} W_n(x_n-\bar{x})e^{-\mathrm{i}2\pi kn/N},\qquad
+P_{xx}(f_k) = \frac{c_k |X_k|^2}{f_s\sum_{n=0}^{N-1}W_n^2},\qquad
+f_s = \frac{1}{\overline{\Delta t}},\quad f_k=\frac{k f_s}{N}.
+```
+
+The factor $c_k$ is one at DC and, for even $N$, Nyquist. It is two at all
+other positive-frequency bins. Thus $\sum_k P_{xx}(f_k)\Delta f$ equals the
+window-weighted mean-square of the demeaned trace. A trace is admitted only
+when each interval $\Delta t_n=t_{n+1}-t_n$ differs from its mean by at most
+the following floating-point-aware tolerance:
+
+```{math}
+:label: eq-1040-trace-sampling
+|\Delta t_n-\overline{\Delta t}| \le
+\max\!\left(10^{-6}\overline{\Delta t},\;8\,\operatorname{ulp}\!\left(\max_n|t_n|\right)\right),
+\qquad 8\,\operatorname{ulp}\!\left(\max_n|t_n|\right)<\overline{\Delta t}.
+```
+
+For the normalized magnetization trace described here, $x_n$ is dimensionless
+and the PSD unit is $\mathrm{Hz^{-1}}$. For a generic input signal with SI
+unit $[x]$, the helper returns PSD in $[x]^2\,\mathrm{Hz^{-1}}$.
+`fft_from_trace` and `psd_from_trace` require uniform sampling under the
+tolerance above. For irregular data, select a resampling method or an
+irregular-sampling spectral estimator explicitly. When absolute timestamps
+exceed the required Float64 resolution, subtract the time origin before
+conversion to Float64. The normalization uses the retained window energy
+$\sum_n W_n^2$ and the one-sided bin factors defined above.
+
 (symbols-and-si-units)=
 ## 3. Symbols and SI Units
 
@@ -210,6 +247,21 @@ Evaluating $(A_\alpha, \phi_\alpha)$ at resonant frequencies directly distinguis
 | $\tilde{m}_\alpha$ | Complex discrete Fourier mode coefficient at pixel $(x_i, y_j)$ and frequency $f_k$ | $1$ |
 | $A_\alpha$ | Spatial eigenmode amplitude map $\lvert\tilde{m}_\alpha\rvert$ | $1$ |
 | $\phi_\alpha$ | Spatial eigenmode phase map $\arg\tilde{m}_\alpha$ | $\mathrm{rad}$ |
+| $x_n$ | Scalar normalized-magnetization trace sample retained for PSD analysis | $1$ |
+| $\bar{x}$ | Arithmetic mean of the retained normalized-magnetization trace | $1$ |
+| $X_k$ | Complex windowed Fourier coefficient of the demeaned normalized-magnetization trace | $1$ |
+| $P_{xx}(f_k)$ | One-sided PSD of the normalized-magnetization trace (a generic signal carries its input-unit squared per hertz) | $\mathrm{Hz^{-1}}$ |
+| $f_s$ | Sampling frequency, $1/\overline{\Delta t}$ | $\mathrm{Hz}$ |
+| $\Delta t_n$ | Time interval between retained samples $n$ and $n+1$ | $\mathrm{s}$ |
+| $\overline{\Delta t}$ | Mean interval between retained samples | $\mathrm{s}$ |
+| $c_k$ | One-sided PSD factor for bin $k$ | $1$ |
+| $N$ | Number of retained time-trace samples | $1$ |
+| $k$ | Non-negative discrete frequency-bin index | $1$ |
+| $n$ | Retained time-sample index from $0$ through $N-1$ | $1$ |
+| $\mathrm{i}$ | Imaginary unit, $\mathrm{i}^2=-1$ | $1$ |
+| $\pi$ | Circle constant in the DFT phase | $1$ |
+| $\operatorname{ulp}(\max_n|t_n|)$ | Float64 timestamp spacing at the largest retained-time magnitude | $\mathrm{s}$ |
+| $\Delta f$ | Frequency-bin spacing $f_s/N$ | $\mathrm{Hz}$ |
 
 (assumptions-and-validity)=
 ## 4. Assumptions and Validity Domain
@@ -218,6 +270,7 @@ Evaluating $(A_\alpha, \phi_\alpha)$ at resonant frequencies directly distinguis
 2. **Linearized vs nonlinear spin-diode boundary:** Eq. {eq}`eq-1040-small-signal-lineshape` is strictly a small-signal diagnostic fit ($|\delta R_{\mathrm{MTJ}}| \ll R_0$); resonant core expulsion ($P_{\mathrm{rf}} \gtrsim -10\;\mathrm{dBm}$), granular depinning thresholds ($P_{\mathrm{rf}}^t$), and nonlinear foldover MUST be evaluated via the full time-domain integral Eq. {eq}`eq-1040-spin-diode-dc`.
 3. **Single-vortex core tracking scope:** Eqs. {eq}`eq-1040-vortex-core-centroid`–{eq}`eq-1040-core-local-energy` assume at most one dominant magnetic vortex in $\Omega_{\mathrm{FL}}$ (multi-vortex/antivortex pair creation during polarity switching triggers a quality warning flag `multi_core_detected` when two disconnected $|m_z| > 0.5$ peaks exist).
 4. **Uniform temporal sampling for 2D spatial FFT:** Adaptive RK45 integrators MUST interpolate or clip snapshot dumps onto uniform $\Delta t_s \le 1 / (4 f_{\max})$ timestamps (Nyquist margin $\ge 2\times$) before invoking `compute_spatial_fft_mode_map`.
+5. **Uniform temporal sampling for 1D trace FFT/PSD:** `fft_from_trace` and `psd_from_trace` require strictly increasing, finite, uniformly sampled timestamps with the tolerance in Eq. {eq}`eq-1040-trace-sampling`; they reject irregular traces and do not resample.
 
 (python-api)=
 ## 5. Public Python API
@@ -255,6 +308,12 @@ Evaluating $(A_\alpha, \phi_\alpha)$ at resonant frequencies directly distinguis
 | `StudyStagesBuilder.add_hysteresis_sweep.record_electrical` | `bool` | `False` | $1$ | Boolean; requires active `TunnelBarrierInterface` when `True` | Appends $R(H), G(H), V(H), I(H), \mathrm{TMR}(H)$ to `HysteresisPoint` | FEM CPU/GPU (M2.2d-2/M2.2e) & FDM M1.2 CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed) | `stages[].hysteresis.record_electrical` |
 | `StudyStagesBuilder.add_hysteresis_sweep.per_layer_magnetization` | `bool` | `False` | $1$ | Boolean; records per-layer $\langle\mathbf{m}_l\rangle(H)$ projections in Zarr | Separates SAF spin-flop from free-layer vortex expulsion (INL Fig. 1) | FEM CPU/GPU (M2.2d-2/M2.2e) & FDM M1.2 CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed) | `stages[].hysteresis.per_layer_magnetization` |
 | `StudyStagesBuilder.add_hysteresis_sweep.dc_bias_current` | `float` | `0.0` | $\mathrm{A}$ | Finite float; requires time-domain settle step when nonzero | Concurrent DC bias current during $R(H)$ field sweep | FEM CPU/GPU (M2.2d-2/M2.2e) & FDM M1.2 CPU/GPU FP64 (`SolvedAntennaDrive` & FP32 fail closed) | `stages[].hysteresis.dc_bias_current` |
+| `fullmag.analysis.fft_from_trace.window` | `str` | "hann" | $1$ | One of `hann`, `hamming`, `blackman`, or `none`; raises `ValueError` otherwise | Selects the taper applied to a uniformly sampled trace | Offline Python analysis of traces from any execution lane | not applicable; post-processing helper |
+| `fullmag.analysis.fft_from_trace.discard_transient` | `float` | `0.0` | $\mathrm{s}$ | Finite and non-negative; at least two finite retained samples required | Drops samples earlier than the specified time before checking uniformity and transforming | Offline Python analysis of traces from any execution lane | not applicable; post-processing helper |
+| `fullmag.analysis.psd_from_trace.window` | `str` | "hann" | $1$ | One of `hann`, `hamming`, `blackman`, or `none`; raises `ValueError` otherwise | Selects the taper whose squared energy normalizes the one-sided PSD | Offline Python analysis of traces from any execution lane | not applicable; post-processing helper |
+| `fullmag.analysis.psd_from_trace.discard_transient` | `float` | `0.0` | $\mathrm{s}$ | Finite and non-negative; at least two finite retained samples required | Drops samples earlier than the specified time before PSD sample-count and window-energy normalization | Offline Python analysis of traces from any execution lane | not applicable; post-processing helper |
+| `fullmag.analysis.fft_from_trace` | `(t, signal, *, window="hann", discard_transient=0.0)` | Window `"hann"`; transient `0.0` | Frequency axis $\mathrm{Hz}$; FFT amplitude uses signal unit | Finite, equal-length 1D arrays; at least two retained samples; strictly increasing and uniform timestamps within Eq. {eq}`eq-1040-trace-sampling`; supported windows are `hann`, `hamming`, `blackman`, `none`; invalid input raises `ValueError` | One-sided discrete Fourier transform after mean removal, tapering, and optional transient discard | Offline Python analysis (traces from all lanes) | Not applicable; post-processing helper |
+| `fullmag.analysis.psd_from_trace` | `(t, signal, *, window="hann", discard_transient=0.0)` | Window `"hann"`; transient `0.0` | $[x]^2\,\mathrm{Hz^{-1}}$ | Same trace/time/window validation as `fft_from_trace`; zero-energy short windows and irregular timestamps raise `ValueError` | One-sided PSD normalized by $f_s\sum_n W_n^2$, with DC/Nyquist bins not doubled | Offline Python analysis (traces from all lanes) | Not applicable; post-processing helper |
 | `compute_spatial_fft_mode_map.window` | `str` | `"hann"` | $1$ | Must be in `{"hann", "hamming", "blackman", "rectangular"}` | Temporal taper window $W_n$ suppressing spectral leakage in 2D mode maps | Python offline analysis (operates on Zarr from all 4 lanes) | `analysis.spatial_fft.window` |
 | `compute_core_local_energy.aperture_radius` | `float` | `16.0e-9` | $\mathrm{m}$ | Finite and `> 0`; default $16\;\mathrm{nm}$ matches INL Fig. 32 | Moving cylindrical integration radius $r_{\mathrm{ap}}$ centered on tracked core $\mathbf{X}_c$ | M1/M3.2 FDM CPU/GPU FP64 & M3.2c FEM CPU/GPU FP64 online + offline Python helper | `observables.vortex_core_local_energy.aperture_radius` |
 
@@ -436,6 +495,7 @@ Bulk outputs follow Fullmag's resource-first binary data plane (`mtj_sweeps.zarr
 - **Single-vortex assumption in `VortexCoreState`:** During transient vortex–antivortex pair creation (core polarity reversal) or multi-domain breakdown at very large diameters, `VortexCoreState` tracks only the highest-$|m_z|$ core and emits a `multi_core_detected` diagnostic flag.
 - **No automated nonlinear foldover branch-continuation:** `add_rf_frequency_sweep` sweeps frequencies sequentially (optionally warm-starting upward and downward branches to reveal nonlinear foldover hysteresis), rather than using pseudo-arclength continuation.
 - **Offline vs online 2D FFT memory footprint:** Pixelwise 2D spatial FFT (`compute_spatial_fft_mode_map`) operates on uniformly sampled planar monitor snapshots stored in Zarr (`0970-planar-monitor-sampling-and-projection.md`); streaming online multi-frequency DFTs across full 3D volumetric meshes are deferred beyond v1.
+- **Irregular 1D traces:** The trace FFT/PSD helpers reject timestamp jitter above the documented floating-point tolerance. They do not perform interpolation or claim a nonuniform DFT; the caller must explicitly resample or choose a method designed for irregular samples.
 
 (scientific-bibliography)=
 ## 12. Scientific Bibliography
@@ -463,6 +523,7 @@ Bulk outputs follow Fullmag's resource-first binary data plane (`mtj_sweeps.zarr
 | `src-orbit-metrics` | `packages/fullmag-py/src/fullmag/analysis/vortex_fit.py` | `compute_orbit_metrics` | Existing gyrotropic orbit radius and frequency analyzer | Offline Python | `source_implemented` |
 | `src-fft-trace` | `packages/fullmag-py/src/fullmag/analysis/spectrum.py` | `fft_from_trace` | Existing 1D trace FFT utility (baseline for 2D pixelwise mode-map extension) | Offline Python | `source_implemented` |
 | `src-psd-trace` | `packages/fullmag-py/src/fullmag/analysis/spectrum.py` | `psd_from_trace` | Existing 1D trace PSD utility for STNO/bias-current sweeps | Offline Python | `source_implemented` |
+| `test-trace-psd` | `packages/fullmag-py/tests/test_spectrum_trace_psd.py` | `test_windowed_psd_integrates_bin_centered_sinusoid_variance` | Verify window-energy normalization, transient slicing, roundoff tolerance, and rejection of jittered or under-resolved timestamps | Offline Python | `source_test` |
 | `src-fit-lorentzian` | `packages/fullmag-py/src/fullmag/analysis/fitting.py` | `fit_lorentzian_linewidth` | Existing Lorentzian linewidth fitting utility | Offline Python | `source_implemented` |
 | `src-stno-report` | `packages/fullmag-py/src/fullmag/analysis/stno_report.py` | `analyze_stno_artifacts` | Existing STNO artifact summary helper | Offline Python | `source_implemented` |
 | `runner-fem-mtj-sweeps` | `crates/fullmag-runner/src/mtj_sweeps.rs` | `PersistentFemMtjSession` | Persistent FEM CPU/GPU MTJ session driving `IvSweep`, `BiasCurrentSweep`, `RfFrequencySweep`, Zarr traces/PSDs, and `[n_t, n_nodes, 3]` snapshots | FEM CPU/GPU | `contract_test` |
