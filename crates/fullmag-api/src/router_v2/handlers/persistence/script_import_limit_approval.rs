@@ -287,9 +287,7 @@ pub(crate) fn consume_import_approval(
                     }
                 };
             if !valid {
-                approval.consumed = true;
-                let replacement = serde_json::to_value(&ledger).map_err(WorkspaceError::from)?;
-                return Ok((Some(replacement), None, Err(ImportApprovalError::Stale)));
+                return Ok((None, None, Err(ImportApprovalError::Stale)));
             }
             approval.consumed = true;
             let replacement = serde_json::to_value(&ledger).map_err(WorkspaceError::from)?;
@@ -459,6 +457,16 @@ mod tests {
             ),
             Err(ImportApprovalError::Stale)
         ));
+        consume_import_approval(
+            &path,
+            &id,
+            policy.revision,
+            ProjectFromScriptLimitConsentAction::ContinueOnce,
+            &policy,
+            "a".repeat(64).as_str(),
+            &warnings,
+        )
+        .unwrap();
         assert!(matches!(
             consume_import_approval(
                 &path,
