@@ -14469,6 +14469,30 @@ fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
             closed: false,
         });
     }
+    let transverse_error = plan(&ir)
+        .expect_err("a transverse DE wavevector has zero seam phase on this x-only strip");
+    assert!(transverse_error.reasons.iter().any(|reason|
+        reason.contains("requires_nontrivial_seam_phase")));
+
+    // The two comparison directions require real x and y seam maps. Use the
+    // checked-in periodic FEM fixture; its refinement region has the same material.
+    let mut reference_mesh: fullmag_ir::MeshIR = serde_json::from_slice(include_bytes!(
+        "../../../examples/assets/fem_periodic_antidot_llg_qualification.mesh.json"
+    )).unwrap();
+    for marker in &mut reference_mesh.element_markers {
+        if *marker == 2 {
+            *marker = 1;
+        }
+    }
+    ir.materials[0].ms_field = None;
+    ir.geometry_assets.as_mut().unwrap().fem_domain_mesh_asset.as_mut().unwrap().mesh =
+        Some(reference_mesh);
+    if let fullmag_ir::StudyIR::Eigenmodes {
+        spin_wave_bc: fullmag_ir::SpinWaveBoundaryConditionIR::Config(config), ..
+    } = &mut ir.study {
+        config.boundary_pair_id = None;
+        config.pair_ids = vec!["x_faces".to_string(), "y_faces".to_string()];
+    }
     let planned = plan(&ir).expect(
         "DE/BV analytic metadata should remain a postsolve comparison on the numeric Floquet-airbox lane",
     );
