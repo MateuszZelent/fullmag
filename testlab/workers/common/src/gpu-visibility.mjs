@@ -9,9 +9,10 @@ function matchDevice(devices, token, localOrdinals = false) {
     return devices[index];
   }
   if (!/^(GPU|MIG)-.+/.test(token)) return undefined;
-  const exact = devices.find((gpu) => gpu.uuid === token);
+  const id = token.toLowerCase();
+  const exact = devices.find((gpu) => gpu.uuid.toLowerCase() === id);
   if (exact) return exact;
-  const matches = devices.filter((gpu) => gpu.uuid.startsWith(token));
+  const matches = devices.filter((gpu) => gpu.uuid.toLowerCase().startsWith(id));
   return matches.length === 1 ? matches[0] : undefined;
 }
 
@@ -34,8 +35,19 @@ function cudaVisible(devices, mask, localOrdinals = false) {
   if (mask == null) return devices;
   const selected = [];
   const seen = new Set();
+  // The driver chooses one selector syntax from the first token. Switching forms ends enumeration.
+  const uuidPrefix = ["GPU-", "MIG-"].find((prefix) => mask.startsWith(prefix));
   for (const part of mask.split(",")) {
-    const device = matchDevice(devices, part.trim(), localOrdinals);
+    let token;
+    if (uuidPrefix) {
+      if (!part.startsWith(uuidPrefix)) break;
+      token = part.trimEnd();
+    } else {
+      const ordinal = /^\s*[+-]?\d+/.exec(part);
+      if (!ordinal) break;
+      token = String(Number(ordinal[0]));
+    }
+    const device = matchDevice(devices, token, localOrdinals);
     if (!device) break;
     if (seen.has(device.uuid)) return [];
     seen.add(device.uuid);

@@ -21,6 +21,13 @@ for (const [name, parse] of [["worker", parseNvidiaSmiGpuList], ["provisioner", 
     assert.deepEqual(uuids(parse(csv, "2,9,1")), [cards[2]]);
     assert.deepEqual(uuids(parse(csv, "-1,1")), []);
     assert.deepEqual(uuids(parse(csv, "all")), []);
+    assert.deepEqual(uuids(parse(csv, "GPU-c,0")), [cards[2]]);
+    assert.deepEqual(uuids(parse(csv, "2,GPU-abca1111")), [cards[2]]);
+    assert.deepEqual(uuids(parse(csv, "2,+0")), [cards[2], cards[0]]);
+    assert.deepEqual(uuids(parse(csv, "2,0foo,1")), [cards[2], cards[0], cards[1]]);
+    assert.deepEqual(uuids(parse(csv, "0,0x2")), []);
+    assert.deepEqual(uuids(parse(csv, " GPU-c,GPU-abca1111")), []);
+    assert.deepEqual(uuids(parse(csv, "GPU-C, GPU-abca1111")), [cards[2]]);
   });
 }
 
