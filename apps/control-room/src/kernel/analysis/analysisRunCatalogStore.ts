@@ -247,7 +247,8 @@ export class AnalysisRunCatalogStore {
   private state: AnalysisRunCatalogState = INITIAL_STATE;
   private readonly listeners = new Set<Listener>();
   private inFlightRefresh: Promise<readonly AnalysisRunCatalogItem[]> | null = null;
-  private inFlightBaseUrl: string | null = null;
+  private inFlightRefreshKey: string | null = null;
+  private inFlightRefreshSignal: AbortSignal | undefined;
 
   get(): AnalysisRunCatalogState {
     return this.state;
@@ -269,7 +270,8 @@ export class AnalysisRunCatalogStore {
 
   reset(): void {
     this.inFlightRefresh = null;
-    this.inFlightBaseUrl = null;
+    this.inFlightRefreshKey = null;
+    this.inFlightRefreshSignal = undefined;
     this.state = INITIAL_STATE;
     for (const listener of this.listeners) {
       listener();
@@ -303,10 +305,13 @@ export class AnalysisRunCatalogStore {
       return this.state.runs;
     }
     const baseUrl = api.getBaseUrl();
+    const sessionScopeKey = api.getSessionScopeKey?.() ?? null;
+    const refreshKey = JSON.stringify([baseUrl, sessionScopeKey]);
     if (
       !options?.force &&
       this.inFlightRefresh &&
-      this.inFlightBaseUrl === baseUrl
+      this.inFlightRefreshKey === refreshKey &&
+      !this.inFlightRefreshSignal?.aborted
     ) {
       return this.inFlightRefresh;
     }
@@ -319,6 +324,10 @@ export class AnalysisRunCatalogStore {
 
     const promise = listAnalysisRuns({ api }, { signal: options?.signal })
       .then((response) => {
+        if (this.inFlightRefresh !== promise || options?.signal?.aborted ||
+            (api.getSessionScopeKey?.() ?? null) !== sessionScopeKey) {
+          return this.state.runs;
+        }
         const sorted = [...(response.runs ?? [])].sort((a, b) => {
           const ta = a.accepted_at ? Date.parse(a.accepted_at) : 0;
           const tb = b.accepted_at ? Date.parse(b.accepted_at) : 0;
@@ -351,8 +360,8 @@ export class AnalysisRunCatalogStore {
         return sorted;
       })
       .catch((err: unknown) => {
-        if (options?.signal?.aborted) {
-          this.commit({ loading: false });
+        if (this.inFlightRefresh !== promise || options?.signal?.aborted ||
+            (api.getSessionScopeKey?.() ?? null) !== sessionScopeKey) {
           return this.state.runs;
         }
         const message =
@@ -367,12 +376,15 @@ export class AnalysisRunCatalogStore {
       .finally(() => {
         if (this.inFlightRefresh === promise) {
           this.inFlightRefresh = null;
-          this.inFlightBaseUrl = null;
+          this.inFlightRefreshKey = null;
+          this.inFlightRefreshSignal = undefined;
+          if (this.state.loading) this.commit({ loading: false });
         }
       });
 
     this.inFlightRefresh = promise;
-    this.inFlightBaseUrl = baseUrl;
+    this.inFlightRefreshKey = refreshKey;
+    this.inFlightRefreshSignal = options?.signal;
     return promise;
   }
 
