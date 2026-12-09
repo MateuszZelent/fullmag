@@ -930,6 +930,13 @@ native contract, explicit untracked inputs i brak startup Solve pozostają
 przypięte. Zdrowe API, bieżący native owner i fizyczne wykonanie solvera są
 oddzielnymi bramkami; pozytywny preview nie dowodzi ich ukończenia.
 
+Po zatrzymaniu wariantu `post-drain-foreign-writer` użyj
+`recreate-volume --fresh-state --retire-only --drained-writer-stop-sha256 <SHA-256 journalu>`.
+Jeżeli przekroczenie czasu pierwszego odczytu `namespaces/current.json` pozostawiło
+pomocnik w stanie `Created`, przekaż również `--pending-namespace-read <pełny ID>`.
+Launcher sprawdza jego źródło, obraz, komendę i montowanie, dokańcza pierwotny
+odczyt i zapisuje kod wyjścia w receipcie archiwizacji.
+
 ### Odmowa po wznowieniu nieudanego buildu
 
 Wariant `cold-resume-restore-stored-budget` obejmuje odmowę polityki podczas

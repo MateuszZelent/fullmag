@@ -228,15 +228,28 @@ def stop(args):
         require(re.fullmatch(r"[0-9a-f]{64}", args.expected_plan_sha256), "Full preview digest required")
     selected, layout = _select_source(Path(args.repo_root), args.source_root)
     args.source_root = selected
-    control = BuildControl(_compose_identity(layout), args.image_id)
-    phase = "preowner-policy-stop" if args.apply else "preowner-policy-stop-preview"
+    from docker_volume_drained_writer import VARIANT, collect as collect_writer, verify_preserved
+    post_drain_writer = getattr(args, "variant", None) == VARIANT
+    identity = _compose_identity(layout)
+    helper_image = args.image_id
+    if post_drain_writer:
+        from docker_build_control import toolchain_configuration
+        toolchain = toolchain_configuration(selected, identity)
+        helper_image = toolchain["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
+    control = BuildControl(identity, helper_image)
+    collect_plan = collect_writer if post_drain_writer else collect
+    phase_name = "drained-writer-stop" if post_drain_writer else "preowner-policy-stop"
+    phase = phase_name if args.apply else phase_name + "-preview"
     inputs = {"attempt": args.attempt, "config_sha256": args.config_sha256, "source_root": str(selected),
               "backend_container_id": args.backend_container_id, "image_id": args.image_id,
               "controller_sha256": sha(Path(__file__).read_bytes())}
-    journal_path = "verification/preowner-policy-stop-" + args.backend_container_id + ".json"
-    require(control.read(journal_path, optional=True) is None, "A stop intent already exists; reconcile it without replay")
+    if post_drain_writer:
+        inputs.update(writer_owner_sha256=args.writer_owner_sha256, drain_attempt=args.drain_attempt,
+                      recreate_attempt=args.recreate_attempt)
+    journal_path = "verification/" + phase_name + "-" + args.backend_container_id + ".json"
     with control.operation(phase, inputs) as operation:
-        plan, backend, frontend = collect(control, args)
+        require(control.read(journal_path, optional=True) is None, "A stop intent already exists; reconcile it without replay")
+        plan, backend, frontend = collect_plan(control, args)
         expected = {backend["Id"], frontend["Id"], operation["helper_container_id"]}
         require(_project_container_ids(control.project) == expected and _volume_consumer_ids(control.volume) == expected,
                 "Unexpected project/control consumer")
@@ -246,15 +259,15 @@ def stop(args):
             operation["receipt"].update(state="succeeded", result={"state": "preview-passed", "plan_sha256": plan_sha})
             print(json.dumps({"state": "preview-passed", "plan_sha256": plan_sha, "plan_path": operation["root"] + "/plan.json"}))
             return
-        preview = control.read("preowner-policy-stop-preview/verified.json")
+        preview = control.read(phase_name + "-preview/verified.json")
         require(preview.get("state") == "succeeded" and preview.get("inputs") == inputs
                 and preview.get("result", {}).get("plan_sha256") == args.expected_plan_sha256 == plan_sha,
                 "Exact successful preview no longer matches")
-        require(control.read("preowner-policy-stop-preview/attempts/" + preview["attempt"] + "/terminal.json") == preview,
+        require(control.read(phase_name + "-preview/attempts/" + preview["attempt"] + "/terminal.json") == preview,
                 "Preview pointer differs from its immutable terminal")
-        fresh, _, _ = collect(control, args)
+        fresh, _, _ = collect_plan(control, args)
         require(fresh == plan, "Evidence changed immediately before stop")
-        journal = {"schema": SCHEMA, "state": "stop-planned", "plan_sha256": plan_sha, "plan": plan,
+        journal = {"schema": plan["schema"], "state": "stop-planned", "plan_sha256": plan_sha, "plan": plan,
                    "operation_root": operation["root"], "native_owner_drained": False}
         control.write(journal_path, journal)
         operation["daemon_pending"] = True
@@ -266,10 +279,15 @@ def stop(args):
                     and current["State"].get("ExitCode") in ({0} if original is backend else {0, 143})
                     and current["State"].get("OOMKilled") is False, "Graceful stop is not confirmed")
         from docker_volume_pre_ack_retry import _released_snapshot
-        require(_released_snapshot(control, backend) == plan["released"] and run_pins(control, backend) == plan["run_pins"],
+        from docker_volume_preowner_drained import _run_pins
+        observed_runs = _run_pins(control, backend) if post_drain_writer else run_pins(control, backend)
+        require(_released_snapshot(control, backend) == plan["released"] and observed_runs == plan["run_pins"],
                 "Preserved ledger/leases/run metadata changed")
-        for relative, digest in plan["guest"]["control_hashes"].items():
-            require(sha(control.read_bytes(relative)) == digest, "Preserved evidence changed: " + relative)
+        if post_drain_writer:
+            verify_preserved(control, plan, backend)
+        else:
+            for relative, digest in plan["guest"]["control_hashes"].items():
+                require(sha(control.read_bytes(relative)) == digest, "Preserved evidence changed: " + relative)
         journal.update(state="stopped-confirmed", backend_after=container_pin(inspect_one("container", backend["Id"])),
                        frontend_after=container_pin(inspect_one("container", frontend["Id"])), data_preserved=True)
         control.write(journal_path, journal)

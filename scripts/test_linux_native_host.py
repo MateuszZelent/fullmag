@@ -63,7 +63,10 @@ class LinuxNativeHostTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "ownership"):
                     host.reuse_certificate(reuse, ASSEMBLY, "another-engine")
                 replacement = {**ASSEMBLY, "image_id": "sha256:" + "d" * 64}
-                rotated = host.reuse_certificate(reuse, replacement, "engine")
+                with certificate_path.open("rb") as mounted:
+                    rotated = host.reuse_certificate(reuse, replacement, "engine")
+                    self.assertTrue(os.path.samestat(os.fstat(mounted.fileno()), certificate_path.stat()))
+                    self.assertEqual(json.load(mounted), rotated)
             self.assertEqual(rotated["owner_token"], certificate["owner_token"])
             self.assertEqual(rotated["image_id"], replacement["image_id"])
             self.assertFalse(rotated["restart_verified"])
