@@ -9,7 +9,7 @@
  */
 
 import {
-  analysisRunCatalogStore,
+  getSavedModeAvailabilityForActiveRun,
   buildDerivedDatasetOwnerKey,
   mapProductKindToDatasetKind,
   type ActiveResultFieldRef,
@@ -1372,28 +1372,18 @@ export async function loadNativeEigenModesForSource(
       if (fourierV1?.status === "ready" && fourierV1.payload) {
         const parsed = parseNativeEigenModesPayload(fourierV1.payload, parseCtx);
         if (parsed.length > 0) {
-          const catalogMatch = analysisRunCatalogStore
-            .get()
-            .runs.find((r) => r.run_id === runId);
-          const savedIndices = Array.isArray(catalogMatch?.saved_mode_indices)
-            ? new Set(catalogMatch.saved_mode_indices)
-            : null;
-          const savedCount = catalogMatch?.saved_mode_count ?? null;
+          const availability = getSavedModeAvailabilityForActiveRun(source);
           const modesWithFieldAvailability = parsed.map((mode) => {
-            const isSaved =
-              savedIndices !== null
-                ? savedIndices.has(mode.modeIndex)
-                : savedCount !== null
-                  ? mode.modeIndex >= 0 && mode.modeIndex < savedCount
-                  : false;
-            if (!isSaved) {
-              return { ...mode, hasSpatialVector: false };
-            }
-            const padded = String(Math.max(0, Math.round(mode.modeIndex))).padStart(4, "0");
+            const sample = mode.sampleIndex ?? 0;
+            const saved = availability.isModeSaved(mode.modeIndex, sample);
+            if (saved === null) return mode;
+            if (!saved) return { ...mode, hasSpatialVector: false, quantityId: undefined };
+            const samplePart = String(sample).padStart(4, "0");
+            const modePart = String(mode.modeIndex).padStart(4, "0");
             return {
               ...mode,
               hasSpatialVector: true,
-              quantityId: mode.quantityId ?? `analysis:eigen:sample-0000:mode-${padded}`,
+              quantityId: mode.quantityId ?? `analysis:eigen:sample-${samplePart}:mode-${modePart}`,
             };
           });
           return {

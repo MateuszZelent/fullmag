@@ -7,7 +7,7 @@
 //! between, compare, and safely delete multiple calculation runs stored in the
 //! session store without being restricted to `/v2/sessions/current`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -98,6 +98,9 @@ pub struct AnalysisRunCatalogItem {
     pub saved_mode_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_mode_indices: Option<Vec<usize>>,
+    /// Backed raw magnetization indices for each sample. An empty map records spectrum-only output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_mode_indices_by_sample: Option<BTreeMap<u32, Vec<u32>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub k_point_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -185,6 +188,7 @@ struct ModalSourceSummary {
     mode_count: Option<usize>,
     saved_mode_count: Option<usize>,
     saved_mode_indices: Option<Vec<usize>>,
+    saved_mode_indices_by_sample: Option<BTreeMap<u32, Vec<u32>>>,
     k_point_count: Option<usize>,
 }
 
@@ -200,12 +204,16 @@ fn empty_modal_source_summary() -> ModalSourceSummary {
         mode_count: None,
         saved_mode_count: None,
         saved_mode_indices: None,
+        saved_mode_indices_by_sample: None,
         k_point_count: None,
     }
 }
 
-fn parse_mode_stem_index(stem: &str) -> Option<usize> {
-    stem.strip_prefix("mode_")?.parse::<usize>().ok()
+fn mode_metadata_coordinates(path: &str) -> Option<(u32, u32)> {
+    let (sample, mode) = path.strip_prefix("eigen/modes/sample_")?.split_once("/mode_")?;
+    let sample = sample.parse::<u32>().ok()?;
+    let mode = mode.strip_suffix(".json")?.parse::<u32>().ok()?;
+    (path == format!("eigen/modes/sample_{sample:04}/mode_{mode:04}.json")).then_some((sample, mode))
 }
 
 fn inspect_analysis_dir_summary(analysis_dir: &Path) -> ModalSourceSummary {
@@ -224,8 +232,6 @@ fn inspect_modal_source_summary(source: &ModalArtifactSource) -> ModalSourceSumm
         has_tables: false,
     };
     let mut mode_count: Option<usize> = None;
-    let mut saved_mode_count: Option<usize> = None;
-    let mut saved_mode_indices: Option<Vec<usize>> = None;
     let mut k_point_count: Option<usize> = None;
 
     for fourier_rel in [
@@ -250,7 +256,6 @@ fn inspect_modal_source_summary(source: &ModalArtifactSource) -> ModalSourceSumm
         }
     }
 
-    let mut spectrum_saved_pairs: Option<(usize, Vec<usize>)> = None;
     for spec_rel in ["eigen/spectrum.v3.json", "eigen/spectrum.v2.json"] {
         if let Ok(Some((spec_val, _))) =
             source.read_member_json(spec_rel, MAX_MODAL_MANIFEST_CONTROL_BYTES)
@@ -275,169 +280,6 @@ fn inspect_modal_source_summary(source: &ModalArtifactSource) -> ModalSourceSumm
                     }
                 }
             }
-            if spectrum_saved_pairs.is_none() {
-                let mut saw_explicit_availability = false;
-                let mut unique_pairs: BTreeSet<(u64, usize)> = BTreeSet::new();
-                let mut unique_raw_indices: BTreeSet<usize> = BTreeSet::new();
-                if let Some(samples) = spec_val.get("samples").and_then(serde_json::Value::as_array)
-                {
-                    for (sample_pos, sample) in samples.iter().enumerate() {
-                        let sample_idx = sample
-                            .get("sample_index")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(sample_pos as u64);
-                        if let Some(modes) =
-                            sample.get("modes").and_then(serde_json::Value::as_array)
-                        {
-                            for (mode_pos, mode) in modes.iter().enumerate() {
-                                if let Some(avail) = mode
-                                    .get("mode_field_available")
-                                    .and_then(serde_json::Value::as_bool)
-                                {
-                                    saw_explicit_availability = true;
-                                    if avail {
-                                        let raw_idx = mode
-                                            .get("raw_mode_index")
-                                            .or_else(|| mode.get("index"))
-                                            .or_else(|| mode.get("mode_index"))
-                                            .and_then(serde_json::Value::as_u64)
-                                            .map(|v| v as usize)
-                                            .unwrap_or(mode_pos);
-                                        unique_pairs.insert((sample_idx, raw_idx));
-                                        unique_raw_indices.insert(raw_idx);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if saw_explicit_availability {
-                    spectrum_saved_pairs = Some((
-                        unique_pairs.len(),
-                        unique_raw_indices.into_iter().collect(),
-                    ));
-                }
-            }
-            break;
-        }
-    }
-
-    if let Ok(Some((sel_val, _))) = source.read_member_json(
-        "eigen/mode_output_selection.v1.json",
-        MAX_MODAL_MANIFEST_CONTROL_BYTES,
-    ) {
-        if let Some(payloads) = sel_val
-            .get("payloads")
-            .and_then(serde_json::Value::as_array)
-        {
-            let mut unique_pairs: BTreeSet<(u64, usize)> = BTreeSet::new();
-            let mut unique_raw_indices: BTreeSet<usize> = BTreeSet::new();
-            for entry in payloads {
-                let sample_idx = entry
-                    .get("sample_index")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                if let Some(raw_idx) = entry
-                    .get("raw_mode_index")
-                    .or_else(|| entry.get("mode_index"))
-                    .and_then(serde_json::Value::as_u64)
-                {
-                    let idx = raw_idx as usize;
-                    unique_pairs.insert((sample_idx, idx));
-                    unique_raw_indices.insert(idx);
-                }
-            }
-            saved_mode_count = Some(unique_pairs.len());
-            saved_mode_indices = Some(unique_raw_indices.into_iter().collect());
-        } else if let Some(indices) = sel_val
-            .get("saved_mode_indices")
-            .or_else(|| sel_val.get("selected_indices"))
-            .or_else(|| sel_val.get("indices"))
-            .and_then(serde_json::Value::as_array)
-        {
-            let mut unique_raw_indices: BTreeSet<usize> = BTreeSet::new();
-            for value in indices {
-                if let Some(raw_idx) = value.as_u64() {
-                    unique_raw_indices.insert(raw_idx as usize);
-                }
-            }
-            saved_mode_count = Some(indices.len());
-            if !unique_raw_indices.is_empty() || indices.is_empty() {
-                saved_mode_indices = Some(unique_raw_indices.into_iter().collect());
-            }
-        }
-    }
-
-    if saved_mode_count.is_none() {
-        if let Some((count, indices)) = spectrum_saved_pairs {
-            saved_mode_count = Some(count);
-            saved_mode_indices = Some(indices);
-        }
-    }
-
-    if saved_mode_count.is_none() {
-        let mode_meta_paths = source.list_member_paths_under("eigen/modes/");
-        let legacy_field_paths = source.list_member_paths_under("eigen/mode_fields/");
-        let zarr_field_paths = source.list_member_paths_under("eigen/mode_fields.zarr/");
-        let saw_mode_field_tree = !mode_meta_paths.is_empty()
-            || !legacy_field_paths.is_empty()
-            || !zarr_field_paths.is_empty();
-
-        let mut metadata_pairs: BTreeSet<(String, String)> = BTreeSet::new();
-        for path in mode_meta_paths {
-            let parts: Vec<&str> = path.split('/').collect();
-            if parts.len() == 4
-                && parts[2].starts_with("sample_")
-                && parts[3].starts_with("mode_")
-                && parts[3].ends_with(".json")
-            {
-                let stem = parts[3].trim_end_matches(".json");
-                metadata_pairs.insert((parts[2].to_string(), stem.to_string()));
-            }
-        }
-
-        let mut payload_pairs: BTreeSet<(String, String)> = BTreeSet::new();
-        for path in legacy_field_paths.into_iter().chain(zarr_field_paths) {
-            let parts: Vec<&str> = path.split('/').collect();
-            if parts.len() < 5
-                || !parts[2].starts_with("sample_")
-                || !parts[3].starts_with("mode_")
-            {
-                continue;
-            }
-            let is_complete_payload = path.ends_with("/vector.bin")
-                || path.ends_with("/vector_xyz_complex/0.0.0")
-                || ((parts[3].ends_with(".field.zarr") || parts[3].ends_with(".zarr"))
-                    && !path.ends_with("/.zgroup")
-                    && !path.ends_with("/.zattrs")
-                    && !path.ends_with("/.zarray"));
-            if !is_complete_payload {
-                continue;
-            }
-            let stem = parts[3]
-                .trim_end_matches(".field.zarr")
-                .trim_end_matches(".zarr");
-            payload_pairs.insert((parts[2].to_string(), stem.to_string()));
-        }
-
-        let complete_pairs: Vec<(String, String)> = metadata_pairs
-            .intersection(&payload_pairs)
-            .cloned()
-            .collect();
-        if !complete_pairs.is_empty() {
-            let mut unique_raw_indices: BTreeSet<usize> = BTreeSet::new();
-            for (_, stem) in &complete_pairs {
-                if let Some(idx) = parse_mode_stem_index(stem) {
-                    unique_raw_indices.insert(idx);
-                }
-            }
-            saved_mode_count = Some(complete_pairs.len());
-            if !unique_raw_indices.is_empty() {
-                saved_mode_indices = Some(unique_raw_indices.into_iter().collect());
-            }
-        } else if saw_mode_field_tree {
-            saved_mode_count = Some(0);
-            saved_mode_indices = Some(Vec::new());
         }
     }
 
@@ -466,6 +308,41 @@ fn inspect_modal_source_summary(source: &ModalArtifactSource) -> ModalSourceSumm
         }
     }
 
+    include_non_modal_capabilities(&mut caps, source);
+
+    let metadata = source.list_member_paths_under("eigen/modes/");
+    let observed = caps.has_eigenmodes || !metadata.is_empty()
+        || source.contains_member("eigen/mode_output_selection.v1.json")
+        || !source.list_member_paths_under("eigen/mode_fields/").is_empty()
+        || !source.list_member_paths_under("eigen/mode_fields.zarr/").is_empty();
+    let saved_mode_indices_by_sample = observed.then(|| {
+        let mut pairs = BTreeMap::<u32, Vec<u32>>::new();
+        for (sample, mode) in metadata.iter().filter_map(|path| mode_metadata_coordinates(path)) {
+            if crate::router_v2::handlers::data::fields::has_stored_eigen_magnetization(source, sample, mode) {
+                pairs.entry(sample).or_default().push(mode);
+            }
+        }
+        for indices in pairs.values_mut() {
+            indices.sort_unstable();
+        }
+        pairs
+    });
+    let saved_mode_count = saved_mode_indices_by_sample.as_ref().map(|samples| samples.values().map(Vec::len).sum());
+    let saved_mode_indices = saved_mode_indices_by_sample.as_ref().map(|samples| {
+        samples.values().flatten().map(|index| *index as usize).collect::<BTreeSet<_>>().into_iter().collect()
+    });
+
+    ModalSourceSummary {
+        capabilities: caps,
+        mode_count,
+        saved_mode_count,
+        saved_mode_indices,
+        saved_mode_indices_by_sample,
+        k_point_count,
+    }
+}
+
+fn include_non_modal_capabilities(caps: &mut AnalysisRunCapabilities, source: &ModalArtifactSource) {
     for rel in [
         "response/magnetic_response_sweep.v3.json",
         "response/magnetic_response_sweep.v2.json",
@@ -487,14 +364,6 @@ fn inspect_modal_source_summary(source: &ModalArtifactSource) -> ModalSourceSumm
         if analysis_dir.join("scalars.csv").is_file() || analysis_dir.join("table.txt").is_file() {
             caps.has_tables = true;
         }
-    }
-
-    ModalSourceSummary {
-        capabilities: caps,
-        mode_count,
-        saved_mode_count,
-        saved_mode_indices,
-        k_point_count,
     }
 }
 
@@ -952,18 +821,13 @@ pub async fn list_analysis_runs(
                 mode_count,
                 saved_mode_count,
                 saved_mode_indices,
+                saved_mode_indices_by_sample,
                 k_point_count,
             } = if let Some(resolved) = cas_resolved.as_ref() {
                 let mut cas_summary = inspect_modal_source_summary(&resolved.source);
                 if let Some(local_dir) = analysis_dir.as_deref().filter(|p| p.is_dir()) {
-                    let local_summary = inspect_analysis_dir_summary(local_dir);
-                    cas_summary.capabilities.has_response |= local_summary.capabilities.has_response;
-                    cas_summary.capabilities.has_hysteresis |=
-                        local_summary.capabilities.has_hysteresis;
-                    cas_summary.capabilities.has_tables |= local_summary.capabilities.has_tables;
-                    if cas_summary.saved_mode_count.is_none() {
-                        cas_summary.saved_mode_count = local_summary.saved_mode_count;
-                        cas_summary.saved_mode_indices = local_summary.saved_mode_indices;
+                    if let Ok(local) = ModalArtifactSource::from_local_root(local_dir.to_path_buf()) {
+                        include_non_modal_capabilities(&mut cas_summary.capabilities, &local);
                     }
                 }
                 cas_summary
@@ -1055,6 +919,7 @@ pub async fn list_analysis_runs(
                 mode_count,
                 saved_mode_count,
                 saved_mode_indices,
+                saved_mode_indices_by_sample,
                 k_point_count,
                 parameter_summary,
                 recovery_status,
@@ -1078,6 +943,7 @@ pub async fn list_analysis_runs(
                     mode_count,
                     saved_mode_count,
                     saved_mode_indices,
+                    saved_mode_indices_by_sample,
                     k_point_count,
                 } = inspect_analysis_dir_summary(dir);
                 runs.insert(
@@ -1110,6 +976,7 @@ pub async fn list_analysis_runs(
                         mode_count,
                         saved_mode_count,
                         saved_mode_indices,
+                        saved_mode_indices_by_sample,
                         k_point_count,
                         parameter_summary: build_parameter_summary(
                             None,
@@ -1653,6 +1520,25 @@ mod tests {
 
     use crate::router_v2::build_v2_router;
 
+    fn write_cartesian_mode(dir: &Path, sample: u32, mode: u32, length: usize) -> PathBuf {
+        let metadata = dir.join(format!("eigen/modes/sample_{sample:04}/mode_{mode:04}.json"));
+        let chunk = format!("eigen/mode_fields.zarr/sample_{sample:04}/mode_{mode:04}/vector_xyz_complex/0.0.0");
+        let bytes = serde_json::to_vec(&json!({
+            "sample_index": sample, "raw_mode_index": mode, "component_count": 3,
+            "complex_pair_count": 3, "payload_value_count": 6,
+            "component_basis": "global_xyz", "zarr_chunk_path": chunk,
+            "source_mesh_identity": {"topology_fingerprint": "fixture", "indexing": "full_domain_node_order", "node_count": 1},
+            "available_views": ["complex", "real", "imag", "phase", "abs", "phase_rotated_real"],
+            "default_view": "complex", "default_phase_rad": 0.0
+        })).unwrap();
+        let payload = dir.join(chunk);
+        std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(payload.parent().unwrap()).unwrap();
+        std::fs::write(&metadata, bytes).unwrap();
+        std::fs::write(payload, vec![0u8; length]).unwrap();
+        metadata
+    }
+
     fn seed_run_with_fourier(
         store: &SessionStore,
         store_path: &Path,
@@ -1732,6 +1618,9 @@ mod tests {
             serde_json::to_vec(&json!({ "saved_mode_indices": [0, 1] })).unwrap(),
         )
         .unwrap();
+        for mode in [0, 1] {
+            write_cartesian_mode(eigen_dir.parent().unwrap(), 0, mode, 48);
+        }
     }
 
     #[tokio::test]
@@ -2197,6 +2086,7 @@ mod tests {
         assert!(item.capabilities.has_fourier_spectrum);
         assert_eq!(item.mode_count, Some(2));
         assert_eq!(item.saved_mode_count, Some(1));
+        assert_eq!(item.saved_mode_indices_by_sample, Some(BTreeMap::from([(0, vec![0])])));
         assert_eq!(item.k_point_count, Some(2));
 
         // 2. Run-scoped Fourier spectrum, datasets, and FMVP v5 / FMMT v2 endpoints serve from CAS.
@@ -2791,7 +2681,7 @@ mod tests {
     }
 
     #[test]
-    fn inspect_modal_source_summary_reads_runner_payloads_spectrum_and_zarr_saved_modes() {
+    fn mode_availability_requires_backed_cartesian_data_at_the_same_sample_and_mode() {
         // 1. Real runner `eigen_mode_output_selection.v1` using `"payloads"` array.
         let dir1 = tempfile::tempdir().unwrap();
         let eigen1 = dir1.path().join("eigen");
@@ -2811,8 +2701,8 @@ mod tests {
         )
         .unwrap();
         let summary1 = inspect_analysis_dir_summary(dir1.path());
-        assert_eq!(summary1.saved_mode_count, Some(2));
-        assert_eq!(summary1.saved_mode_indices, Some(vec![0, 3]));
+        assert_eq!(summary1.saved_mode_count, Some(0));
+        assert_eq!(summary1.saved_mode_indices_by_sample, Some(BTreeMap::new()));
 
         // 2. Spectrum v3 fallback when `mode_output_selection.v1.json` is absent.
         let dir2 = tempfile::tempdir().unwrap();
@@ -2837,8 +2727,8 @@ mod tests {
         .unwrap();
         let summary2 = inspect_analysis_dir_summary(dir2.path());
         assert_eq!(summary2.mode_count, Some(3));
-        assert_eq!(summary2.saved_mode_count, Some(1));
-        assert_eq!(summary2.saved_mode_indices, Some(vec![0]));
+        assert_eq!(summary2.saved_mode_count, Some(0));
+        assert_eq!(summary2.saved_mode_indices_by_sample, Some(BTreeMap::new()));
 
         // 3. Local `eigen/mode_fields.zarr/` fallback requires BOTH metadata and a real vector chunk
         //    (matching `fields.rs` — `.zgroup` alone or an orphaned chunk without metadata must NOT
@@ -2861,8 +2751,45 @@ mod tests {
         let mode_meta_dir = dir3.path().join("eigen/modes/sample_0000");
         std::fs::create_dir_all(&mode_meta_dir).unwrap();
         std::fs::write(mode_meta_dir.join("mode_0000.json"), b"{}").unwrap();
+        assert_eq!(inspect_analysis_dir_summary(dir3.path()).saved_mode_count, Some(0));
+        write_cartesian_mode(dir3.path(), 0, 0, 48);
+        write_cartesian_mode(dir3.path(), 2, 0, 48);
+        write_cartesian_mode(dir3.path(), 2, 3, 48);
+        write_cartesian_mode(dir3.path(), 1, 3, 16); // truncated Cartesian vector
+        let potential = write_cartesian_mode(dir3.path(), 3, 0, 48);
+        let mut mode: serde_json::Value = serde_json::from_slice(&std::fs::read(&potential).unwrap()).unwrap();
+        let path = "eigen/mode_fields/sample_0003/mode_0000/potential_real_split.bin";
+        let old = mode["zarr_chunk_path"].as_str().unwrap();
+        std::fs::create_dir_all(dir3.path().join(path).parent().unwrap()).unwrap();
+        std::fs::rename(dir3.path().join(old), dir3.path().join(path)).unwrap();
+        mode["zarr_chunk_path"] = json!(path);
+        std::fs::write(potential, serde_json::to_vec(&mode).unwrap()).unwrap();
         let complete_summary = inspect_analysis_dir_summary(dir3.path());
-        assert_eq!(complete_summary.saved_mode_count, Some(1));
-        assert_eq!(complete_summary.saved_mode_indices, Some(vec![0]));
+        assert_eq!(complete_summary.saved_mode_count, Some(3));
+        assert_eq!(complete_summary.saved_mode_indices, Some(vec![0, 3]));
+        assert_eq!(complete_summary.saved_mode_indices_by_sample, Some(BTreeMap::from([(0, vec![0]), (2, vec![0, 3])])));
     }
+
+    #[test]
+    fn immutable_catalog_requires_the_declared_magnetization_file_at_its_captured_length() {
+        use fullmag_runner::artifact_generation::publish_immutable;
+        use fullmag_session::frequency_domain_artifact_generation::GENERATION_DIRECTORY;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        write_cartesian_mode(fixture.path(), 2, 3, 48);
+        let metadata = "eigen/modes/sample_0002/mode_0003.json";
+        let chunk = "eigen/mode_fields.zarr/sample_0002/mode_0003/vector_xyz_complex/0.0.0";
+        let members: Vec<_> = [metadata, chunk].into_iter().map(|p| {
+            (p.to_string(), std::fs::read(fixture.path().join(p)).unwrap())
+        }).collect();
+        let commit = publish_immutable(root.path(), None, members).unwrap();
+        let source = ModalArtifactSource::from_local_root(root.path().to_path_buf()).unwrap();
+        assert_eq!(inspect_modal_source_summary(&source).saved_mode_count, Some(1));
+        let physical = root.path().join(GENERATION_DIRECTORY)
+            .join(commit.generation_id.strip_prefix("sha256:").unwrap()).join(chunk);
+        std::fs::write(physical, [0; 8]).unwrap();
+        assert!(source.contains_member(chunk));
+        assert_eq!(inspect_modal_source_summary(&source).saved_mode_indices_by_sample, Some(BTreeMap::new()));
+    }
+
 }

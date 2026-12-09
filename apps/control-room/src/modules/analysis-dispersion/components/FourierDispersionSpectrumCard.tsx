@@ -785,16 +785,13 @@ export function FourierDispersionSpectrumCard({
   }, [effectiveComponent, grid.modePeaks]);
 
   const savedModeAvailability = getSavedModeAvailabilityForActiveRun(activeSource);
-  const savedModeCount = savedModeAvailability.savedModeCount;
-  const selectedModeLikelySaved =
-    selectedMode !== null && savedModeAvailability.isModeSaved(selectedMode.modeIndex);
-  const spectrumOnlyDisabled =
-    selectedMode !== null &&
-    (savedModeCount !== null || savedModeAvailability.savedModeIndices !== null) &&
-    !selectedModeLikelySaved;
+  const selectedModeSaved = selectedMode
+    ? savedModeAvailability.isModeSaved(selectedMode.modeIndex)
+    : null;
+  const spectrumOnlyDisabled = selectedModeSaved === false;
   const spectrumOnlyReason =
     savedModeAvailability.summaryLabel === "none"
-      ? "No 3D spatial fields were saved for this run (spectrum-only)."
+      ? "No 3D spatial fields were saved at this sample."
       : `3D spatial field was not saved for Mode #${selectedMode ? selectedMode.modeIndex + 1 : "?"} (saved: ${savedModeAvailability.summaryLabel ?? "none"}).`;
 
   return (
@@ -1028,11 +1025,13 @@ export function FourierDispersionSpectrumCard({
             {spectrumOnlyDisabled ? (
               <Badge variant="warning">
                 {savedModeAvailability.summaryLabel === "none"
-                  ? "Spectrum only (no 3D fields saved)"
+                  ? "Spectrum only (no 3D fields at this sample)"
                   : `Spectrum only (3D saved: ${savedModeAvailability.summaryLabel})`}
               </Badge>
-            ) : (
+            ) : selectedModeSaved === true ? (
               <Badge variant="success">3D Field Ready</Badge>
+            ) : (
+              <Badge variant="secondary">3D field availability unknown</Badge>
             )}
           </div>
 

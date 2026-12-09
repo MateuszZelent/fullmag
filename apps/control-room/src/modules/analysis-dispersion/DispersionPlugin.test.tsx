@@ -1282,8 +1282,9 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
           is_active_session_run: true,
           can_delete: true,
           mode_count: 160,
-          saved_mode_count: 1,
-          saved_mode_indices: [0],
+          saved_mode_count: 2,
+          saved_mode_indices: [0, 4],
+          saved_mode_indices_by_sample: { "0": [0], "2": [4] },
           capabilities: {
             has_fourier_spectrum: true,
             has_eigenmodes: true,
@@ -1308,11 +1309,12 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
         discretization: "fem" as const,
       };
       const availability = getSavedModeAvailabilityForActiveRun(source);
-      expect(availability.savedModeCount).toBe(1);
+      expect(availability.savedModeCount).toBe(2);
       expect(availability.savedModeIndices).toEqual([0]);
       expect(availability.summaryLabel).toBe("#1");
       expect(availability.isModeSaved(0)).toBe(true);
       expect(availability.isModeSaved(4)).toBe(false);
+      expect(availability.isModeSaved(4, 2)).toBe(true);
 
       const savedRef = buildCanonicalEigenModeFieldRef(
         {
@@ -1346,7 +1348,7 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
         label: "Folder copy",
         discretization: "fem" as const,
       };
-      expect(getSavedModeAvailabilityForActiveRun(folderSource).isModeSaved(4)).toBe(true);
+      expect(getSavedModeAvailabilityForActiveRun(folderSource).isModeSaved(4)).toBeNull();
       expect(getSavedModeAvailabilityForActiveRun(folderSource).savedModeCount).toBeNull();
 
       const otherProjectSource = {
@@ -1357,7 +1359,22 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
         label: "Project local copy",
         discretization: "fem" as const,
       };
-      expect(getSavedModeAvailabilityForActiveRun(otherProjectSource).isModeSaved(4)).toBe(true);
+      expect(getSavedModeAvailabilityForActiveRun(otherProjectSource).isModeSaved(4)).toBeNull();
+
+      const [run] = analysisRunCatalogStore.get().runs;
+      analysisRunCatalogStore.setRunsForTesting(
+        [{ ...run!, saved_mode_count: 2, saved_mode_indices: null, saved_mode_indices_by_sample: null }],
+        source.runId,
+        source.sessionId,
+      );
+      const countOnly = getSavedModeAvailabilityForActiveRun(source);
+      expect(countOnly.summaryLabel).toBe("2 saved");
+      expect(countOnly.isModeSaved(0)).toBeNull();
+      expect(countOnly.isModeSaved(7)).toBeNull();
+      expect(buildCanonicalEigenModeFieldRef(
+        { modeIndex: 7, frequencyGHz: 0.72, kCoordRadPerUm: 1.2, peakIntensity: 0.5 },
+        source,
+      ).quantityId).toBe("analysis:eigen:sample-0000:mode-0007");
       expect(getSavedModeAvailabilityForActiveRun(otherProjectSource).savedModeCount).toBeNull();
     } finally {
       analysisRunCatalogStore.reset();

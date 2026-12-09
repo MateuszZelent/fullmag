@@ -665,6 +665,7 @@ export interface AnalysisRunCatalogItem {
   mode_count?: number | null;
   saved_mode_count?: number | null;
   saved_mode_indices?: readonly number[] | null;
+  saved_mode_indices_by_sample?: Readonly<Record<string, readonly number[]>> | null;
   k_point_count?: number | null;
   parameter_summary?: string | null;
   tasks: AnalysisRunTaskSummary[];

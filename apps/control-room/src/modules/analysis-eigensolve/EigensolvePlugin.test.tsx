@@ -2365,8 +2365,9 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
       is_active_session_run: true,
       can_delete: true,
       mode_count: 3,
-      saved_mode_count: 1,
-      saved_mode_indices: [0],
+      saved_mode_count: 2,
+      saved_mode_indices: [0, 1],
+      saved_mode_indices_by_sample: { "0": [0], "2": [1] },
       capabilities: {
         has_fourier_spectrum: true,
         has_eigenmodes: true,

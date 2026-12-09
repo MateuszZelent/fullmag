@@ -136,13 +136,10 @@ function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   useAnalysisRunCatalogSelector((s) => s.revision);
   const savedModeAvailability = getSavedModeAvailabilityForActiveRun(activeSource);
   const selectedModeSpectrumOnly =
-    selectedMode !== null &&
-    (savedModeAvailability.savedModeCount !== null ||
-      savedModeAvailability.savedModeIndices !== null) &&
-    !savedModeAvailability.isModeSaved(selectedMode.modeIndex);
+    selectedMode !== null && savedModeAvailability.isModeSaved(selectedMode.modeIndex) === false;
   const spectrumOnlyReason =
     savedModeAvailability.summaryLabel === "none"
-      ? "No 3D spatial vector fields were saved for this run (spectrum-only)."
+      ? "No 3D spatial vector fields were saved at this sample."
       : `3D spatial vector fields saved for modes ${savedModeAvailability.summaryLabel}. Higher/other modes have full spectral I(k, f) data.`;
   const colormapLabel =
     FOURIER_COLORMAP_SPECS.find((c) => c.id === colormap)?.label ?? colormap;

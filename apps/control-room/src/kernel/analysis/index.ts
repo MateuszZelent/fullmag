@@ -77,6 +77,12 @@ export {
 } from "./analysisRunCatalogStore";
 
 export {
+  formatSavedModeRangeSummary,
+  getSavedModeAvailabilityForActiveRun,
+  getSavedModeCountForActiveRun,
+} from "./savedModeAvailability";
+
+export {
   ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,
   AnalysisContextStore,
   analysisContextStore,
