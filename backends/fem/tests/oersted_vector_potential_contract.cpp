@@ -1026,6 +1026,8 @@ void vector_potential_gpu_device_resident_parity_and_rollback()
             "evaluate_device(A) failed: " + error);
         require(gpu_solver->save_accepted_field_device(d_hx, d_hy, d_hz, n_nodes, stream, error),
             "save_accepted_field_device failed: " + error);
+        require(gpu_solver->diagnostics().device_solve_count == 1u,
+            "evaluating and saving state A must count one solve");
 
         std::vector<double> hx(static_cast<size_t>(n_nodes));
         std::vector<double> hy(static_cast<size_t>(n_nodes));
@@ -1078,6 +1080,8 @@ void vector_potential_gpu_device_resident_parity_and_rollback()
                            cudaMemcpyDeviceToHost) == cudaSuccess,
             "D2H readback of H_oe (B) failed");
         check_parity(ref_b, "state B");
+        const auto solves_before_rollback = gpu_solver->diagnostics().device_solve_count;
+        require(solves_before_rollback == 2u, "evaluating state B must count the second solve");
 
         require(!gpu_solver->restore_accepted_field_device(d_hx, d_hy, d_hz, n_nodes, nullptr, error),
             "restoring on another stream must fail before queuing copies");
@@ -1094,12 +1098,8 @@ void vector_potential_gpu_device_resident_parity_and_rollback()
             "D2H readback after rollback failed");
         check_parity(ref_a, "post-rollback state A");
 
-        const auto diag = gpu_solver->diagnostics();
-        require(diag.device_solve_count == 2u &&
-                diag.hot_loop_h2d_bytes == 0u &&
-                diag.hot_loop_d2h_bytes == 0u &&
-                diag.hot_loop_host_sync_count == 0u,
-            "GpuVectorPotentialSolver hot-loop transfer/sync audit must remain zero");
+        require(gpu_solver->diagnostics().device_solve_count == solves_before_rollback,
+            "rollback must restore the accepted field without another solve");
 
         cudaFree(d_j);
         cudaFree(d_hx);

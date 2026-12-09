@@ -2520,16 +2520,26 @@ error, or enlarge the budget because a fixture is near a cancellation point.
 
 ### 5.3 Regression and quantitative gates
 
-Tests cover OE-F2 preconditioner-scaled first-block and `B^T a` constraint
-residuals, weak Ampere/current residual, compatible RT0 curl and incidence
-divergence before nodal projection, FFT layout/normalization, singleton axes,
-unsupported PBC rejection,
+Qualification requires tests for OE-F2 preconditioner-scaled first-block
+and `B^T a` constraint residuals, weak Ampere/current residual, compatible RT0
+curl and incidence divergence before nodal projection, FFT layout/normalization,
+singleton axes, unsupported PBC rejection,
 closure rejection, conductor/magnet masks, sine/pulse/PWL/sinc timing, FSAL,
 rejected-step rollback, final refresh, M2 diagnostic exclusion from `E_total`,
 strict-GPU zero hot-loop transfers, quantity/RHS identity, normalized authoring
 round-trip, and browser author/run/inspect smoke. Continuum studies use at least
 three spatial resolutions and three time steps; observed temporal order must be
 at least nominal minus `0.25` in the asymptotic range.
+
+The native OE-F2 contract compares the GPU field with the CPU reference for
+two input currents and the restored first state in both the SPD and saddle
+regimes. It uploads each input, synchronizes the stream and reads back the
+fields for comparison. Strict-GPU qualification still requires a separate
+CUDA activity trace of evaluation, snapshot and rollback, including cuDSS
+calls. The measurement window must exclude fixture uploads, readbacks and
+waits. It must show kernel and snapshot/restore D2D activity, complete transfer
+and host-synchronization coverage, zero H2D/D2H bytes and zero host
+synchronizations. GPU RK stage scaling requires a trace of its own stage loop.
 
 ### 5.4 Publiczne powiązanie FDM CPU/FP64 M1
 
@@ -2746,8 +2756,8 @@ evidence that the approximation is accurate.
 | `backends/fem/gpu/cuda/interactions/oersted/vector_potential_gpu.cu` | `csr_spmv_3comp_kernel` | trzy prawe strony rzutu pola na węzły po rozwiązaniu RT0 na GPU |
 | `backends/fem/cpu/mfem/interactions/oersted/vector_potential.cpp` | `has_trivial_vector_potential_topology` | wspólny certyfikat topologii obszaru OE-F2 dla CPU i GPU |
 | `backends/fem/tests/oersted_vector_potential_contract.cpp` | `main` | OE-F2 contract (including stream-ordered GPU cuDSS `GpuVectorPotentialSolver` CPU/GPU parity and D2D rollback) |
-| `backends/fem/gpu/cuda/interactions/oersted/vector_potential_gpu.cu` | `GpuVectorPotentialSolver` | stream-ordered device-resident OE-F2 H_0(curl) x H^1_0 cuDSS LU/SPD solver writing directly into device SoA `H_oe` with zero hot-loop host transfers |
-| `native/include/fullmag_fem.h` | `fullmag_fem_backend_set_oersted_scaled_field_v1` | separable time-envelope GPU/CPU Oersted basis field ABI (`H_oe(t) = I(t) H_0`) with zero hot-loop host transfers |
+| `backends/fem/gpu/cuda/interactions/oersted/vector_potential_gpu.cu` | `GpuVectorPotentialSolver` | stream-ordered device-resident OE-F2 H_0(curl) x H^1_0 cuDSS LU/SPD solver writing into device SoA `H_oe` |
+| `native/include/fullmag_fem.h` | `fullmag_fem_backend_set_oersted_scaled_field_v1` | sets the unit Oersted field and scalar envelope for `H_oe(t) = I(t) H_0` |
 | `backends/fem/tests/rk_explicit_contract.cpp` | `main` | managed reciprocal FEM M2 torque/RK stage contract |
 
 (scientific-bibliography)=

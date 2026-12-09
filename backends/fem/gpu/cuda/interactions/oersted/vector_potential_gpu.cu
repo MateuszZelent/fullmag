@@ -4,9 +4,8 @@
  *
  * Preassembles the constant sparse exact-sequence operators L_J, S_beta (or
  * SPD K_scaled), C_curl, P_{x,y,z}, and M_H1 once on setup, uploads them to
- * GPU memory, and factorizes S_beta and M_H1 via cuDSS. Each stage call
- * `evaluate_device()` runs entirely on the caller's CUDA stream with zero
- * host-device transfers and zero host synchronizations.
+ * GPU memory, and factorizes S_beta and M_H1 via cuDSS. Subsequent calls to
+ * `evaluate_device()` use device buffers on the caller's CUDA stream.
  */
 
 #include "gpu/cuda/interactions/oersted/vector_potential_gpu.hpp"

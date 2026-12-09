@@ -27,9 +27,6 @@ struct GpuVectorPotentialDiagnostics {
     std::string regime;
     double setup_ms = 0.0;
     uint64_t device_solve_count = 0;
-    uint64_t hot_loop_h2d_bytes = 0;
-    uint64_t hot_loop_d2h_bytes = 0;
-    uint64_t hot_loop_host_sync_count = 0;
 };
 
 /**
@@ -40,9 +37,8 @@ struct GpuVectorPotentialDiagnostics {
  * C_curl, P_x/P_y/P_z, and M_H1) once at setup and factorizes S_beta (cuDSS LU)
  * and M_H1 (cuDSS SPD) on GPU. Subsequent calls to `evaluate_device()` map a
  * device-resident RT0 current coefficient vector `d_j_rt0` directly into device
- * SoA nodal H_oe buffers (`d_h_oe_{x,y,z}`) on the provided CUDA stream with
- * zero explicit host-device transfers and synchronizations. All evaluations
- * and D2D snapshot operations use the same CUDA stream supplied at creation.
+ * SoA nodal H_oe buffers (`d_h_oe_{x,y,z}`). Evaluations and D2D snapshot
+ * operations use the CUDA stream supplied at creation.
  */
 class GpuVectorPotentialSolver {
 public:
@@ -107,7 +103,7 @@ public:
 
     /**
      * Evaluate H_oe = M_H1^{-1} P (1/mu0) C_curl S_beta^{-1} L_J J_RT0
-     * completely on device on `cuda_stream` (zero H2D/D2H, zero host sync).
+     * from device RT0 coefficients into device nodal fields on `cuda_stream`.
      */
     bool evaluate_device(
         const double *d_j_rt0,

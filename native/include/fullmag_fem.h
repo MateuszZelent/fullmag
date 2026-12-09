@@ -4450,7 +4450,7 @@ FULLMAG_FEM_API int fullmag_fem_backend_set_stage_oersted_callback_v1(
     const fullmag_fem_stage_oersted_callback_v1 *callback);
 
 /* Install or clear a separable scaled Oersted basis field H_oe(t) = I(t) * H_0
- * for device-resident GPU (and CPU) RK evaluation without hot-loop transfers.
+ * for GPU or CPU RK evaluation at the stage time.
  * Passing basis_h_xyz == NULL clears the scaled basis field and invalidates
  * FSAL. When envelope == NULL, a constant multiplier of 1.0 is used. */
 FULLMAG_FEM_API int fullmag_fem_backend_set_oersted_scaled_field_v1(
