@@ -1,14 +1,6 @@
 use crate::eigen::types::KSampleDescriptor;
 use fullmag_ir::KSamplingIR;
 
-fn lerp_vec3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
-    [
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-    ]
-}
-
 fn vec3_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     let dx = a[0] - b[0];
     let dy = a[1] - b[1];
@@ -97,7 +89,7 @@ pub fn expand_k_sampling(
                         segment_index: Some(segment_index),
                         path_s,
                         t_in_segment: t,
-                        k_vector: lerp_vec3(a.k_vector, b.k_vector, t),
+                        k_vector: a.interpolate(b, t),
                     });
                     sample_index += 1;
                 }

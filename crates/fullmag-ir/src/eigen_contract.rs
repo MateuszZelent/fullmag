@@ -40,6 +40,13 @@ pub struct KPointIR {
 }
 
 impl KPointIR {
+    /// Coordinate emitted at fraction `t` along one linear path segment.
+    pub fn interpolate(&self, end: &Self, t: f64) -> [f64; 3] {
+        if t == 0.0 { return self.k_vector; }
+        if t == 1.0 { return end.k_vector; }
+        std::array::from_fn(|axis| self.k_vector[axis] + (end.k_vector[axis] - self.k_vector[axis]) * t)
+    }
+
     pub fn gamma() -> Self {
         Self {
             label: Some("Γ".to_string()),

@@ -14092,6 +14092,27 @@ fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
         }));
     }
 
+    for (first, last, expected_supported) in [(0., 1., true), (1., 3., false)] {
+        let mut path_ir = ir.clone();
+        let fullmag_ir::StudyIR::Eigenmodes { k_sampling, .. } = &mut path_ir.study else {
+            unreachable!();
+        };
+        *k_sampling = Some(fullmag_ir::KSamplingIR::Path {
+            points: [first, last].map(|factor| fullmag_ir::KPointIR {
+                label: None, k_vector: [factor * std::f64::consts::PI, 0., 0.],
+            }).into(),
+            samples_per_segment: vec![2],
+            closed: false,
+        });
+        let result = plan(&path_ir);
+        if expected_supported {
+            result.expect("Gamma, pi/2 and pi are supported samples");
+        } else {
+            let error = result.expect_err("the path pi to 3*pi emits unsupported reciprocal point 2*pi");
+            assert!(error.reasons.iter().any(|reason| reason.contains("requires_nontrivial_seam_phase")));
+        }
+    }
+
     let mut uniform_ku1_ir = ir.clone();
     uniform_ku1_ir.materials[0].ms_field = None;
     uniform_ku1_ir.materials[0].uniaxial_anisotropy = Some(161_950.0);
