@@ -405,4 +405,12 @@ def realize_automatic_mesh(geometries, hints, *, universe, workflow, source_inpu
         "kind": "automatic_fem_mesh_summary", "status": report["status"],
         "message": f"Automatic FEM mesh: {report['status']}",
     })
-    return mesh, rows, {**mesh_report.to_dict(), "automatic_mesh": report}
+    result = mesh_report.to_dict()
+    result["operation_statuses"].append({
+        "kind": "automatic_mesh",
+        "scope": "global",
+        "requested": True,
+        "status": "applied" if report["status"] == "measured" else "degraded",
+        "details": report,
+    })
+    return mesh, rows, result

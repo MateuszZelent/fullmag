@@ -4319,7 +4319,9 @@ class Problem:
                 _automatic_mesh_inputs=automatic_inputs,
             )
             if automatic_inputs is not None and geometry_assets is not None:
-                report = geometry_assets["fem_domain_mesh_asset"]["build_report"]["automatic_mesh"]
+                operations = geometry_assets["fem_domain_mesh_asset"]["build_report"]["operation_statuses"]
+                report = next(operation["details"] for operation in operations
+                              if operation["kind"] == "automatic_mesh")
                 runtime_metadata["automatic_mesh_result"] = copy.deepcopy(report)
         magnets_ir = [magnet.to_ir() for magnet in self.magnets]
         fdm_hints = discretization.fdm if discretization is not None else None

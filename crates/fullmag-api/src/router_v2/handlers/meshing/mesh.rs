@@ -906,6 +906,13 @@ pub async fn get_mesh_shared_domain_report(
         "last_build_summary": mesh_workspace.get("last_build_summary").cloned().unwrap_or(Value::Null),
     });
     if let Some(build_report) = typed_shared_domain_build_report(&snapshot, mesh_workspace) {
+        if let Some(automatic) = build_report
+            .operation_statuses
+            .iter()
+            .find(|status| status.kind == "automatic_mesh")
+        {
+            report["automatic_mesh"] = json!(automatic.details);
+        }
         if let (Some(target), Ok(Value::Object(fields))) =
             (report.as_object_mut(), serde_json::to_value(build_report))
         {

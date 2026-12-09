@@ -1,0 +1,158 @@
+{
+  "document": {
+    "path": "docs/physics/fem-field-guided-meshing.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "not-applicable",
+      "reason": "FDM uses a Cartesian grid."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "not-applicable",
+      "reason": "FDM uses a Cartesian grid."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "documented"
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "documented"
+    }
+  ],
+  "symbols": [
+    {
+      "id": "potential",
+      "latex": "\\phi",
+      "meaning": "magnetostatic potential",
+      "si_unit": "\\mathrm A"
+    },
+    {
+      "id": "field",
+      "latex": "\\mathbf H",
+      "meaning": "magnetic field",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "magnetization",
+      "latex": "\\mathbf M",
+      "meaning": "magnetization density",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "normal",
+      "latex": "\\mathbf n",
+      "meaning": "outward unit normal",
+      "si_unit": "1"
+    },
+    {
+      "id": "beta",
+      "latex": "\\beta",
+      "meaning": "Robin coefficient",
+      "si_unit": "\\mathrm{m^{-1}}"
+    },
+    {
+      "id": "length",
+      "latex": "h",
+      "meaning": "local target element size",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "interpolation-error",
+      "latex": "\\eta_{H,K}",
+      "meaning": "local RMS field interpolation error",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "exchange-energy",
+      "latex": "E_\\mathrm{ex}",
+      "meaning": "exchange energy",
+      "si_unit": "\\mathrm J"
+    }
+  ],
+  "sources": [
+    {
+      "id": "dsl-air",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "StudyAirboxHandle.auto",
+      "responsibility": "Airbox sizing authoring intent.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "dsl-body",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "GeometryMeshHandle.auto",
+      "responsibility": "Magnetic body sizing authoring intent.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "policy",
+      "path": "crates/fullmag-ir/src/mesh_policy.rs",
+      "symbol": "FemAutomaticMeshIR",
+      "responsibility": "Typed automatic intent and stable ordering.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "open-field",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_magnetostatic_reference.py",
+      "symbol": "MagnetostaticReference.sample",
+      "responsibility": "Potential and vector field of the prescribed magnetic source.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "extent",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_airbox_extent.py",
+      "symbol": "choose_airbox",
+      "responsibility": "Boundary conditions and finite-volume fit.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "geometry",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_mesh_features.py",
+      "symbol": "discover_features",
+      "responsibility": "Probe surfaces, clearance and curvature.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "normal-check",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_mesh_features.py",
+      "symbol": "measure_features",
+      "responsibility": "Material-aware tetrahedron intersections and coverage.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "field-check",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_field_mesh_size.py",
+      "symbol": "field_error_on_tetrahedra",
+      "responsibility": "Vector error of quadratic potential interpolation.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "texture-check",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_field_mesh_size.py",
+      "symbol": "texture_error_on_tetrahedra",
+      "responsibility": "Magnetic texture and exchange indicators.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "preparation",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py",
+      "symbol": "realize_automatic_mesh",
+      "responsibility": "Local controls, candidate selection and evidence.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "shared-domain-report",
+      "path": "crates/fullmag-api/src/router_v2/handlers/meshing/mesh.rs",
+      "symbol": "get_mesh_shared_domain_report",
+      "responsibility": "Publish automatic sizing evidence with the mesh revision.",
+      "evidence_status": "source-check"
+    }
+  ]
+}

@@ -260,6 +260,17 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         }
     };
 
+    if resolved_backend != BackendTarget::Fem
+        && problem
+            .problem_meta
+            .runtime_metadata
+            .get("mesh_workflow")
+            .and_then(|workflow| workflow.get("automatic"))
+            .is_some_and(|automatic| !automatic.is_null())
+    {
+        errors.push("automatic mesh preparation requires FEM execution".to_string());
+    }
+
     let spin_wave_request = problem
         .problem_meta
         .runtime_metadata

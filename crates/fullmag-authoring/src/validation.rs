@@ -189,6 +189,30 @@ fn validate_scene_document_with_mode(
         validate_scene_v1_has_no_region_owned_payloads(scene)?;
     }
     validate_execution_profile_intent(&scene.study)?;
+    if let Some(automatic) = &scene.study.automatic_mesh {
+        automatic.validate().map_err(|error| {
+            SceneDocumentValidationError::new(format!("study.automatic_mesh: {error}"))
+        })?;
+        if scene.study.requested_backend.eq_ignore_ascii_case("fdm")
+            || scene.study.requested_backend.eq_ignore_ascii_case("hybrid")
+        {
+            return Err(SceneDocumentValidationError::new(
+                "study.automatic_mesh requires FEM execution",
+            ));
+        }
+        for id in &automatic.body_object_ids {
+            if !scene.objects.iter().any(|object| object.id == *id && object.role == "magnet") {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "study.automatic_mesh references unknown magnetic object '{id}'"
+                )));
+            }
+        }
+        if require_solve_refs && automatic.airbox.is_some() && !scene.study.demag_enabled {
+            return Err(SceneDocumentValidationError::new(
+                "study.automatic_mesh.airbox requires enabled Poisson demagnetization",
+            ));
+        }
+    }
     if scene.study.fem_bb_preconditioner.is_some() {
         if !scene.study.requested_backend.eq_ignore_ascii_case("fem")
             || !scene.study.requested_device.eq_ignore_ascii_case("gpu")

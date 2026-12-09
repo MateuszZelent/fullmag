@@ -177,6 +177,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
             final_magnetization = None
             previous_fem_mesh_ir: dict[str, object] | None = None
+            previous_automatic_mesh = False
             step_offset = 0
             time_offset = 0.0
             stage_manifest: list[dict[str, object]] = []
@@ -203,6 +204,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     study_pipeline=study_pipeline,
                     stage_start_time_s=time_offset,
                 )
+                metadata = ir.get("problem_meta", {}).get("runtime_metadata", {})
+                automatic_mesh = "automatic_mesh_result" in metadata
                 if final_magnetization is not None:
                     # Check for cross-backend FEM→FDM state transfer.
                     if previous_fem_mesh_ir is not None:
@@ -222,7 +225,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                             )
                             _apply_continuation_initial_state(ir, transfer_result["values"])
                         else:
+                            if automatic_mesh or previous_automatic_mesh:
+                                next_fem_mesh_ir = extract_fem_mesh_ir(ir)
+                                if next_fem_mesh_ir != previous_fem_mesh_ir:
+                                    raise ValueError(
+                                        "automatic FEM mesh changed across stages. "
+                                        "Magnetization transfer requires the same FEM mesh.",
+                                    )
                             _apply_continuation_initial_state(ir, final_magnetization)
+                    elif automatic_mesh:
+                        raise ValueError(
+                            "automatic FEM mesh cannot continue a node state without its source FEM mesh",
+                        )
                     else:
                         _apply_continuation_initial_state(ir, final_magnetization)
                 stage_output_dir = (
@@ -266,6 +280,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     stage_storage.append(resolved_storage)
                 # Track FEM mesh for potential cross-backend transfer in next stage.
                 previous_fem_mesh_ir = extract_fem_mesh_ir(ir)
+                previous_automatic_mesh = automatic_mesh
                 stage_manifest.append(
                     {
                         "index": index,

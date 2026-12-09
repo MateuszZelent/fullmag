@@ -34,6 +34,43 @@ For magnetic bodies use local exchange length $\ell_\mathrm{ex}=\sqrt{2A_\mathrm
 - Python script and SceneDocument materialization use preparation once material and texture are available. Geometry-only Build Mesh follows ADR 0074. Preparation rejects unsupported routes and conflicts with exact, frozen or imported mesh constraints with a diagnostic.
 - FDM CPU and GPU cannot execute this feature. FEM CPU and GPU use the same host preparation for isolated conforming Tet4 meshes. Native FEM still executes with the requested device and its normal physics operators. Paired periodic boundaries, modes with a different operator, induced magnetization and imported/source-locked meshes need separate qualification.
 
+## Preparation evidence
+
+The first automatic realization uses OCC-generated shared Tet4 domains. The
+pilot supplies oriented interface facets and a frozen P1 magnetization source.
+For uniform magnetization the evaluator removes canceling interior faces before
+sampling the open potential. The auxiliary boundary calculation tests two
+finite-volume resolutions with the native boundary coefficient. The preparation
+samples both gap and material regions, with finite limits on source work and
+auxiliary unknowns. It tests increasing clearances from the CAD envelope and
+selects the first box that meets the reported cutoff budget. The field indicator
+tracks fixed probe locations from the pilot to the nearest air cells in each
+candidate. The report retains individual boundary errors and interpolation errors.
+
+The CAD stage traces normals from a triangulated pilot interface and measures
+new normal traces on the realized interface. The curvature restriction inside a
+magnet comes from a bounded angle between adjacent facets. The reported normal
+span is a mesh measurement. A continuous CAD deviation certificate is a
+qualification step. Shared facets receive the strictest incident owner field.
+A requested imported or frozen discretization requires its own preparation
+path. An unpinned material can receive smaller cells at a shared interface
+when air sizing applies, while its manual limits and material owner are retained.
+
+The preparation uses at most three realized candidates for a selected box. Each
+candidate records geometry checks, potential DOF before essential constraints,
+and the estimated field error. The result carries `tolerance_unmet` when the
+test samples exceed a target. If a later candidate exceeds an explicit potential
+DOF cap, preparation retains the best earlier budget-compliant candidate. If the
+first candidate exceeds the cap, preparation stops. The physical result remains bound
+to the authored texture, geometry, material, boundary model and algorithm
+version when restored from the mesh cache. The existing shared-domain report
+resource exposes the evidence under `automatic_mesh` and the mesh resource
+retains its snapshot revision.
+
+A workflow with a new magnetization in a later stage requires corresponding
+field coverage. Phase and modal qualification use their own reference cases.
+Interpret the current indicator for the recorded prescribed initial state.
+
 ## Acceptance cases
 
 | Case | Fixed inputs | Measures |
