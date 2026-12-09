@@ -116,6 +116,7 @@ jobs:
         run: >-
           python -m pytest -q
           packages/fullmag-py/tests/test_eigen_scene_merge_contract.py
+          packages/fullmag-py/tests/test_eigen_fourier_and_contracts.py
           packages/fullmag-py/tests/test_scene_document_problem_ir.py
           packages/fullmag-py/tests/test_absorbing_boundary.py
           packages/fullmag-py/tests/test_mesh_stl_fallback_owner_binding.py

@@ -3325,7 +3325,7 @@ mod tests {
     }
 
     #[test]
-    fn scene_pbc_rejects_inconsistent_demag_policy() {
+    fn scene_pbc_accepts_rank_one_airbox_and_rejects_inconsistent_demag_policy() {
         let mut scene = scene_document_from_script_builder(&sample_builder());
         scene.study.pbc = Some(Some(fullmag_ir::FdmPeriodicityIR {
             axes: [fullmag_ir::AxisBoundary::Periodic, fullmag_ir::AxisBoundary::Open,
@@ -3333,7 +3333,8 @@ mod tests {
             demag: fullmag_ir::FdmDemagPeriodicityIR::PeriodicAirboxK0,
             image_counts: None,
         }));
-        assert!(scene_document_to_script_builder(&scene).is_err());
+        let builder = scene_document_to_script_builder(&scene).expect("one periodic axis leaves a finite open cross section");
+        assert_eq!(builder.pbc.as_ref(), scene.study.pbc.as_ref().and_then(Option::as_ref));
         let pbc = scene.study.pbc.as_mut().unwrap().as_mut().unwrap();
         pbc.demag = fullmag_ir::FdmDemagPeriodicityIR::Open;
         pbc.image_counts = Some([1, 0, 0]);
