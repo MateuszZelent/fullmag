@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     extract::{Path as AxumPath, State},
@@ -8,20 +8,22 @@ use fullmag_application::{
     decode_modal_eigen_manifest_v2, RunId, MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES,
     MODAL_EIGEN_OUTPUT_PORT,
 };
-use fullmag_session::{FmsTaskLifecycle, SessionStore};
+use fullmag_session::{FmsTaskLifecycle, ReadTransaction, SessionStore};
 use serde::Deserialize;
 use utoipa::ToSchema;
 
 use crate::error::ApiError;
 use crate::resource_limit_approval::{
-    decide_limit_approval, find_limit_approval_binding, list_limit_approvals, LimitApprovalBinding,
-    LimitApprovalError, LimitApprovalPhase, LimitApprovalResource, LimitApprovalStatus,
-    LimitDecisionAction,
+    decide_limit_approval, find_limit_approval_binding, list_limit_approvals,
+    validate_preflight_claim_readonly, LimitApprovalBinding, LimitApprovalError,
+    LimitApprovalPhase, LimitApprovalResource, LimitApprovalStatus, LimitDecisionAction,
 };
 use crate::resource_limits::LimitsPolicy;
 use crate::types::AppState;
 
 use super::workspace_limits::{map_policy_error, workspace_db_path};
+
+const STORE_READ_WAIT: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -60,9 +62,9 @@ pub(crate) async fn get_limit_approvals(
         }
         let store = SessionStore::open_existing(root)
             .map_err(|error| ApiError::internal(error.to_string()))?;
-        let _fence = store
-            .read_transaction()
-            .map_err(|error| ApiError::internal(error.to_string()))?;
+        let fence =
+            fullmag_runtime_control::acquire_store_read_transaction(&store, STORE_READ_WAIT)
+                .map_err(|error| ApiError::internal(error.to_string()))?;
         let policy = LimitsPolicy::load(&path).map_err(map_policy_error)?;
         let mut current = Vec::new();
         for record in records {
@@ -82,7 +84,7 @@ pub(crate) async fn get_limit_approvals(
                 Err(LimitApprovalError::NotFound) => continue,
                 Err(error) => return Err(approval_error(error)),
             };
-            match validate_binding(&store, &binding, false) {
+            match validate_binding(&store, &fence, &binding, false) {
                 Ok(()) => current.push(record),
                 Err(error) if error.code.as_deref() == Some("limit_approval_stale") => {}
                 Err(error) => return Err(error),
@@ -125,12 +127,12 @@ pub(crate) async fn post_limit_decision(
     tokio::task::spawn_blocking(move || {
         let store = SessionStore::open_existing(root)
             .map_err(|error| ApiError::internal(error.to_string()))?;
-        let _fence = store
-            .read_transaction()
-            .map_err(|error| ApiError::internal(error.to_string()))?;
+        let fence =
+            fullmag_runtime_control::acquire_store_read_transaction(&store, STORE_READ_WAIT)
+                .map_err(|error| ApiError::internal(error.to_string()))?;
         let binding = find_limit_approval_binding(&path, &context.session_id, &run_id, &id)
             .map_err(approval_error)?;
-        validate_binding(&store, &binding, true)?;
+        validate_binding(&store, &fence, &binding, true)?;
         let applied = decide_limit_approval(
             &path,
             &binding,
@@ -158,24 +160,14 @@ async fn current_accepted_run_id(state: &AppState) -> Result<Option<RunId>, ApiE
 
 fn validate_binding(
     store: &SessionStore,
+    transaction: &ReadTransaction,
     binding: &LimitApprovalBinding,
     verify_generation: bool,
 ) -> Result<(), ApiError> {
     let claim = &binding.claim;
     if binding.phase == LimitApprovalPhase::Preflight {
-        let current = fullmag_runtime_control::load_current_task_claim(
-            store,
-            &claim.run_id,
-            claim.task_id.as_str(),
-        )
-        .map_err(|error| stale_approval(error.to_string()))?;
-        return if claim.matches_claim(&current) {
-            Ok(())
-        } else {
-            Err(stale_approval(
-                "this preflight belongs to an earlier worker attempt",
-            ))
-        };
+        return validate_preflight_claim_readonly(store, transaction, claim)
+            .map_err(|error| stale_approval(error.to_string()));
     }
 
     let run = store

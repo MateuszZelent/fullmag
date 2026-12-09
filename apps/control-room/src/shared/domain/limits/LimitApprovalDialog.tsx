@@ -1,7 +1,7 @@
 "use client";
 
 import { AlertTriangle, LoaderCircle } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 
 import type { components } from "@/kernel/api/generated/openapi-v2-types";
 import { AlertDialog, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/shared/ui/AlertDialog";
@@ -97,7 +97,12 @@ function WarningRow({ warning }: { warning: LimitWarning }) {
   );
 }
 
-export function LimitApprovalDialog({
+export function LimitApprovalDialog(props: LimitApprovalDialogProps) {
+  const { approval, open } = props;
+  return <LimitApprovalDialogContent key={`${approval.id}:${approval.revision}:${open}`} {...props} />;
+}
+
+function LimitApprovalDialogContent({
   approval,
   open,
   onOpenChange,
@@ -117,12 +122,6 @@ export function LimitApprovalDialog({
   const hasMissingRecommendation = approval.warnings.some(
     (warning) => warning.setting_value === null,
   );
-
-  useEffect(() => {
-    decisionInFlight.current = false;
-    setPendingDecision(null);
-    setError(null);
-  }, [approval.id, approval.revision, open]);
 
   const decide = async (decision: LimitApprovalDecision) => {
     if (!awaitingDecision || decisionInFlight.current) return;

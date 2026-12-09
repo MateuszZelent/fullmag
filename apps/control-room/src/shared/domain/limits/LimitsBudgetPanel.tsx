@@ -1,7 +1,7 @@
 "use client";
 
 import { RotateCcw, Save } from "lucide-react";
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent } from "react";
 
 import type { components } from "@/kernel/api/generated/openapi-v2-types";
 import { Badge } from "@/shared/ui/Badge";
@@ -39,7 +39,7 @@ interface LimitDraft {
   inputValue: string;
   unlimited: boolean;
   enforcementMode: WorkspaceLimitMode;
-  accepted: boolean;
+  acceptedAtRevision: number | null;
 }
 
 interface UnitPresentation {
@@ -136,7 +136,7 @@ function draftFromLimit(limit: WorkspaceLimit): LimitDraft {
     inputValue: inputValueFor(limit, limit.current_value),
     unlimited: limit.allows_unlimited && limit.current_value === null,
     enforcementMode: limit.enforcement_mode,
-    accepted: false,
+    acceptedAtRevision: null,
   };
 }
 
@@ -208,31 +208,21 @@ export function LimitsBudgetPanel({
   const [pendingKeys, setPendingKeys] = useState<Set<string>>(() => new Set());
   const inFlight = useRef(new Set<string>());
 
-  useEffect(() => {
-    setDrafts((previous) => {
-      let changed = false;
-      const next = { ...previous };
-      for (const limit of policy.limits) {
-        const draft = next[limit.id];
-        if (draft?.accepted && draftMatchesLimit(draft, limit)) {
-          delete next[limit.id];
-          changed = true;
-        }
-      }
-      return changed ? next : previous;
-    });
-  }, [policy.limits]);
-
-  const withDraft = (limit: WorkspaceLimit): LimitDraft =>
-    drafts[limit.id] ?? draftFromLimit(limit);
+  const withDraft = (limit: WorkspaceLimit, draft: LimitDraft | undefined): LimitDraft => {
+    if (!draft || (draft.acceptedAtRevision !== null &&
+      (policy.revision > draft.acceptedAtRevision || draftMatchesLimit(draft, limit)))) {
+      return draftFromLimit(limit);
+    }
+    return draft;
+  };
 
   const setDraft = (limit: WorkspaceLimit, update: Partial<LimitDraft>) => {
     setDrafts((previous) => ({
       ...previous,
       [limit.id]: {
-        ...(previous[limit.id] ?? draftFromLimit(limit)),
+        ...withDraft(limit, previous[limit.id]),
         ...update,
-        accepted: false,
+        acceptedAtRevision: null,
       },
     }));
     setServerErrors((previous) => ({ ...previous, [limit.id]: undefined }));
@@ -273,7 +263,7 @@ export function LimitsBudgetPanel({
               inputValue: inputValueFor(limit, limit.default_value),
               unlimited: limit.allows_unlimited && limit.default_value === null,
               enforcementMode: limit.default_enforcement_mode,
-              accepted: true,
+              acceptedAtRevision: policy.revision,
             };
           }
           return next;
@@ -375,9 +365,10 @@ export function LimitsBudgetPanel({
           </header>
           <div className="divide-y divide-[var(--fm-border-subtle)] overflow-hidden rounded-[var(--fm-radius-section)] border border-[var(--fm-border-subtle)] bg-[var(--fm-glass)]">
             {group.limits.map((limit) => {
-              const draft = withDraft(limit);
+              const draft = withDraft(limit, drafts[limit.id]);
               const hard = isHardLimit(limit);
-              const changed = !hard && !draft.accepted && !draftMatchesLimit(draft, limit);
+              const accepted = draft.acceptedAtRevision !== null;
+              const changed = !hard && !accepted && !draftMatchesLimit(draft, limit);
               const rowPending = pendingKeys.has(limit.id);
               const busy = pendingKeys.size > 0;
               const fieldId = `${idPrefix}-${limit.id}-value`;
@@ -408,7 +399,7 @@ export function LimitsBudgetPanel({
                     value: nextValue,
                     enforcement_mode: draft.enforcementMode,
                   },
-                  { id: limit.id, draft: { ...draft, accepted: true } },
+                  { id: limit.id, draft: { ...draft, acceptedAtRevision: policy.revision } },
                 );
               };
 
@@ -422,7 +413,7 @@ export function LimitsBudgetPanel({
                       inputValue: inputValueFor(limit, limit.default_value),
                       unlimited: limit.default_value === null,
                       enforcementMode: limit.default_enforcement_mode,
-                      accepted: true,
+                      acceptedAtRevision: policy.revision,
                     },
                   },
                 );
@@ -561,11 +552,11 @@ export function LimitsBudgetPanel({
 
                       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
                         <span aria-live="polite" className="text-xs text-[var(--fm-text-muted)]">
-                          {draft.accepted ? "Saved" : changed ? "Unsaved changes" : ""}
+                          {accepted ? "Saved" : changed ? "Unsaved changes" : ""}
                         </span>
                         <div className="flex items-center gap-2">
                           <Button
-                            disabled={busy || ((isDefault(limit) || (draft.accepted && draftMatchesDefault(draft, limit))) && !changed)}
+                            disabled={busy || ((isDefault(limit) || (accepted && draftMatchesDefault(draft, limit))) && !changed)}
                             onClick={handleReset}
                             size="sm"
                             type="button"

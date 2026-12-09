@@ -957,6 +957,13 @@ mod tests {
         send_event(&mut coordinator, 1, WorkerEvent::Started);
 
         let session_id = "simulation-modal-v2-test";
+        {
+            let transaction = store.read_transaction().unwrap();
+            let claim = coordinator.checkpoint().claim.identity();
+            crate::resource_limit_approval::validate_preflight_claim_readonly(
+                &store, &transaction, &claim,
+            ).expect("preflight claim validation must reuse the held read transaction");
+        }
         let runtime_id = format!(
             "runtime:modal:{}:epoch-{}",
             claim.attempt_id.as_str(),

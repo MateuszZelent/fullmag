@@ -155,6 +155,12 @@ describe("LimitsBudgetPanel", () => {
       value: 3 * GiB,
       enforcement_mode: "allow_with_warning",
     });
+
+    await mounted.rerender({
+      ...initial,
+      policy: makePolicy([makeLimit({ current_value: 4 * GiB })], 7),
+    });
+    expect(input?.value).toBe("4");
   });
 
   it("keeps the exact RAM budget in bytes when changing only its enforcement", async () => {

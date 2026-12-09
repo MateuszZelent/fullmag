@@ -363,6 +363,23 @@ fn close_cleared_preflight(
     }
 }
 
+pub(crate) fn validate_preflight_claim_readonly(
+    store: &SessionStore,
+    transaction: &fullmag_session::ReadTransaction,
+    claim: &ClaimIdentity,
+) -> anyhow::Result<()> {
+    let active = fullmag_runtime_control::load_current_task_claim_readonly(
+        store,
+        &claim.run_id,
+        claim.task_id.as_str(),
+        transaction,
+    )?;
+    if !claim.matches_claim(&active) {
+        bail!("this preflight belongs to an earlier worker attempt");
+    }
+    Ok(())
+}
+
 pub(crate) fn emit_limit_warnings(warnings: &[LimitWarning]) {
     for warning in warnings {
         eprintln!(
