@@ -70,31 +70,83 @@ export interface NativeBlochDispersionPayload {
   readonly fMinGHz: number;
   readonly fMaxGHz: number;
   readonly branchCount: number;
+  /** Whether producer branch IDs are present for all, some, or none of the mode points. */
+  readonly branchTracking?: "tracked" | "partial" | "untracked";
+  readonly datasetId?: string;
+  readonly stageId?: string;
 }
 
-export function groupBlochDispersionBands(modes: readonly BlochDispersionModePoint[]) {
+export interface BlochDispersionBand {
+  readonly id: string;
+  readonly label: string;
+  readonly tracked: boolean;
+  readonly modes: readonly BlochDispersionModePoint[];
+}
+
+export function groupBlochDispersionBands(modes: readonly BlochDispersionModePoint[]): BlochDispersionBand[] {
   const byBranch = new Map<string, BlochDispersionModePoint[]>();
+  const untrackedModes: BlochDispersionModePoint[] = [];
   for (const mode of modes) {
-    const id = mode.branchId ?? String(mode.modeIndex);
+    // Raw mode index is local to one k sample; without a producer-tracked branch ID,
+    // connecting equal indices across k can fabricate a physical branch at crossings.
+    if (!mode.branchId) {
+      untrackedModes.push(mode);
+      continue;
+    }
+    const id = `branch:${mode.branchId}`;
     const list = byBranch.get(id) ?? [];
     list.push(mode);
     byBranch.set(id, list);
   }
-  return Array.from(byBranch.entries())
+  const bands = Array.from(byBranch.entries())
     .sort(([a], [b]) => a.localeCompare(b, "en", { numeric: true }))
-    .map(([id, list]) => ({
-      label: /^\d+$/.test(id) ? `Branch ${Number(id) + 1}` : id,
-      modes: list.sort((a, b) => a.sampleIndex - b.sampleIndex),
-    }));
+    .map(([id, list]) => {
+      const rawBranchId = id.slice("branch:".length);
+      return {
+        id,
+        tracked: true,
+        label: /^\d+$/.test(rawBranchId) ? `Branch ${Number(rawBranchId) + 1}` : rawBranchId,
+        modes: list.sort((a, b) => a.sampleIndex - b.sampleIndex),
+      };
+    });
+  if (untrackedModes.length > 0) {
+    bands.push({
+      id: "untracked:points",
+      tracked: false,
+      label: `Untracked points (${untrackedModes.length})`,
+      modes: untrackedModes,
+    });
+  }
+  return bands;
 }
 
 function parseKVector3(raw: unknown): readonly [number, number, number] | null {
-  if (!Array.isArray(raw) || raw.length < 3) return null;
+  if (!Array.isArray(raw) || raw.length !== 3) return null;
   const kx = Number(raw[0]);
   const ky = Number(raw[1]);
   const kz = Number(raw[2]);
   if (!Number.isFinite(kx) || !Number.isFinite(ky) || !Number.isFinite(kz)) return null;
   return [kx, ky, kz];
+}
+
+function sameKVector(
+  a: readonly [number, number, number],
+  b: readonly [number, number, number],
+): boolean {
+  const scale = Math.max(1, Math.hypot(...a), Math.hypot(...b));
+  return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) <= Math.max(1e-6, scale * 1e-12);
+}
+
+function vectorKey(k: readonly [number, number, number]): string {
+  return `${k[0]},${k[1]},${k[2]}`;
+}
+
+function resolveRecordKVector(rec: Record<string, unknown>): readonly [number, number, number] | null {
+  return parseKVector3(rec.k_vector) ??
+    parseKVector3(rec.k_rad_per_m) ??
+    parseKVector3(rec.k_vector_rad_per_m) ??
+    parseKVector3(rec.k_point) ??
+    parseKVector3(rec.wavevector_rad_per_m);
 }
 
 function resolveFrequencyGHz(rec: Record<string, unknown>): number | null {
@@ -118,6 +170,7 @@ export interface BlochDispersionParseContext {
   readonly folderPath?: string;
   readonly projectId?: string;
   readonly stageId?: string;
+  readonly datasetId?: string;
   readonly discretization?: "fdm" | "fem";
 }
 
@@ -167,20 +220,20 @@ export function parseNativeBlochDispersionPayload(
       const sample = obj.samples[sIdx];
       if (!sample || typeof sample !== "object") continue;
       const sampleRec = sample as Record<string, unknown>;
-      const resolvedSampleIndex =
-        typeof sampleRec.sample_index === "number" && Number.isFinite(sampleRec.sample_index)
-          ? Math.trunc(sampleRec.sample_index)
-          : sIdx;
+      const rawSampleIndex = sampleRec.sample_index;
+      if (rawSampleIndex !== undefined &&
+        (typeof rawSampleIndex !== "number" || !Number.isSafeInteger(rawSampleIndex) || rawSampleIndex < 0)) {
+        return null;
+      }
+      const resolvedSampleIndex = rawSampleIndex ?? sIdx;
       const sampleId =
         typeof sampleRec.sample_id === "string" && sampleRec.sample_id.length > 0
           ? sampleRec.sample_id
           : `sample-${resolvedSampleIndex}`;
-      const sampleK =
-        sampleRec.k_vector ??
-        sampleRec.k_rad_per_m ??
-        sampleRec.k_vector_rad_per_m ??
-        sampleRec.k_point ??
-        sampleRec.wavevector_rad_per_m;
+      const sampleKRaw = sampleRec.k_vector ?? sampleRec.k_rad_per_m ?? sampleRec.k_vector_rad_per_m ??
+        sampleRec.k_point ?? sampleRec.wavevector_rad_per_m;
+      const sampleK = sampleKRaw === undefined ? null : parseKVector3(sampleKRaw);
+      if (sampleKRaw !== undefined && !sampleK) return null;
       const sampleLabel =
         typeof sampleRec.label === "string"
           ? sampleRec.label
@@ -194,12 +247,17 @@ export function parseNativeBlochDispersionPayload(
           : [];
       for (const m of sampleModes) {
         if (!m || typeof m !== "object") continue;
+        const modeRec = m as Record<string, unknown>;
+        if (modeRec.sample_index !== undefined && modeRec.sample_index !== resolvedSampleIndex) return null;
+        if (modeRec.sample_id !== undefined && modeRec.sample_id !== sampleId) return null;
+        const modeK = resolveRecordKVector(modeRec);
+        if (modeK && sampleK && !sameKVector(modeK, sampleK)) return null;
         rawRecords.push({
+          ...modeRec,
           sample_index: resolvedSampleIndex,
           sample_id: sampleId,
-          ...(sampleK !== undefined ? { k_rad_per_m: sampleK } : {}),
           ...(sampleLabel ? { sample_label: sampleLabel } : {}),
-          ...(m as Record<string, unknown>),
+          ...(sampleK ? { k_rad_per_m: sampleK } : {}),
         });
       }
     }
@@ -225,7 +283,7 @@ export function parseNativeBlochDispersionPayload(
     readonly sampleId: string;
     readonly rawSampleLabel: string | null;
     readonly modeIndex: number;
-    readonly branchId: string;
+    readonly branchId?: string;
     readonly label: string;
     readonly frequencyGHz: number;
     readonly kVectorRadPerM: readonly [number, number, number];
@@ -246,6 +304,9 @@ export function parseNativeBlochDispersionPayload(
   >();
 
   const modesPerSample = new Map<string, number>();
+  const sampleIdByIndex = new Map<number, string>();
+  const seenModeKeys = new Set<string>();
+  const seenBranchSamples = new Set<string>();
   for (const rec of rawRecords) {
     const freqGHz = resolveFrequencyGHz(rec);
     if (freqGHz === null) continue;
@@ -258,35 +319,36 @@ export function parseNativeBlochDispersionPayload(
           : null;
     const axisMatch = sampleIdRaw ? kByToken.get(sampleIdRaw) ?? null : null;
 
-    const kVec =
-      parseKVector3(rec.k_vector) ??
-      parseKVector3(rec.k_rad_per_m) ??
-      parseKVector3(rec.k_vector_rad_per_m) ??
-      parseKVector3(rec.k_point) ??
-      parseKVector3(rec.wavevector_rad_per_m) ??
-      axisMatch?.kVector ??
-      null;
+    const kVec = resolveRecordKVector(rec) ?? axisMatch?.kVector ?? null;
     if (!kVec) continue;
+    if (axisMatch && resolveRecordKVector(rec) && !sameKVector(resolveRecordKVector(rec)!, axisMatch.kVector)) return null;
 
-    const sampleIndex =
-      typeof rec.sample_index === "number" && Number.isFinite(rec.sample_index)
-        ? Math.trunc(rec.sample_index)
-        : axisMatch
-          ? axisMatch.index
-          : (sampleIdRaw ? sampleMap.get(sampleIdRaw)?.sampleIndex : undefined) ?? sampleMap.size;
-    const sampleId = sampleIdRaw ?? `sample-${sampleIndex}`;
+    const rawIndex = rec.sample_index;
+    if (rawIndex !== undefined &&
+      (typeof rawIndex !== "number" || !Number.isSafeInteger(rawIndex) || rawIndex < 0)) return null;
+    if (axisMatch && rawIndex !== undefined && rawIndex !== axisMatch.index) return null;
+    const sampleIndex = rawIndex ?? axisMatch?.index ??
+      (sampleIdRaw ? sampleMap.get(sampleIdRaw)?.sampleIndex : undefined) ?? sampleMap.size;
+    const sampleId = sampleIdRaw ?? `k:${vectorKey(kVec)}`;
     const rawSampleLabel =
       typeof rec.sample_label === "string" && rec.sample_label.trim().length > 0
         ? rec.sample_label.trim()
         : axisMatch?.label ?? null;
 
-    if (!sampleMap.has(sampleId)) {
+    const existingIndexId = sampleIdByIndex.get(sampleIndex);
+    if (existingIndexId !== undefined && existingIndexId !== sampleId) return null;
+    sampleIdByIndex.set(sampleIndex, sampleId);
+    const priorSample = sampleMap.get(sampleId);
+    if (priorSample && (priorSample.sampleIndex !== sampleIndex || !sameKVector(priorSample.kVector, kVec))) return null;
+    if (!priorSample) {
       sampleMap.set(sampleId, {
         sampleIndex,
         sampleId,
         rawLabel: rawSampleLabel,
         kVector: kVec,
       });
+    } else if (priorSample.rawLabel && rawSampleLabel && priorSample.rawLabel !== rawSampleLabel) {
+      return null;
     }
 
     const sampleOrdinal = modesPerSample.get(sampleId) ?? 0;
@@ -294,9 +356,22 @@ export function parseNativeBlochDispersionPayload(
     const modeIndex = [rec.display_index, rec.raw_mode_index, rec.mode_index, rec.modeIndex, rec.index]
       .find((value): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0)
       ?? sampleOrdinal;
-    const branchId = typeof rec.branch_id === "number" || (typeof rec.branch_id === "string" && rec.branch_id.length > 0)
-      ? String(rec.branch_id)
-      : String(modeIndex);
+    const rawBranchId = rec.branch_id;
+    if (rawBranchId != null && typeof rawBranchId === "number" &&
+      (!Number.isSafeInteger(rawBranchId) || rawBranchId < 0)) return null;
+    const branchId = typeof rawBranchId === "number"
+      ? String(rawBranchId)
+      : typeof rawBranchId === "string" && rawBranchId.trim().length > 0
+        ? rawBranchId.trim()
+        : undefined;
+    const modeKey = `${sampleIndex}:${modeIndex}`;
+    if (seenModeKeys.has(modeKey)) return null;
+    seenModeKeys.add(modeKey);
+    if (branchId) {
+      const branchSampleKey = `${branchId}:${sampleIndex}`;
+      if (seenBranchSamples.has(branchSampleKey)) return null;
+      seenBranchSamples.add(branchSampleKey);
+    }
     const id =
       typeof rec.id === "string" && rec.id.length > 0
         ? rec.id
@@ -343,12 +418,14 @@ export function parseNativeBlochDispersionPayload(
         : directFieldId
           ? undefined
           : fieldRefFieldId ?? undefined;
+    const completeness = (rec.status as { completeness?: string } | null)?.completeness;
+    const explicitUnavailable = fieldRef?.status === "unavailable" || completeness === "spectrum_only";
     const hasSpatialVector =
       typeof rec.mode_field_available === "boolean"
         ? rec.mode_field_available
-        : fieldRef?.status === "unavailable" || (rec.status as { completeness?: string } | null)?.completeness === "spectrum_only"
+        : explicitUnavailable
           ? false
-          : Boolean(directFieldId || fieldRef || rawModeFieldId || quantityId);
+          : Boolean(directFieldId || fieldRefFieldId || rawModeFieldId);
 
     prelim.push({
       id,
@@ -356,7 +433,7 @@ export function parseNativeBlochDispersionPayload(
       sampleId,
       rawSampleLabel,
       modeIndex,
-      branchId,
+      ...(branchId ? { branchId } : {}),
       label,
       frequencyGHz: freqGHz,
       kVectorRadPerM: kVec,
@@ -372,11 +449,17 @@ export function parseNativeBlochDispersionPayload(
   const sortedSamples = Array.from(sampleMap.values()).sort(
     (a, b) => a.sampleIndex - b.sampleIndex,
   );
-  // Ensure at least one non-zero k-vector exists across samples
-  const hasNonZeroK = sortedSamples.some((s) => !isZeroWavevector(s.kVector));
-  if (!hasNonZeroK) return null;
+  // Only existence of a second distinct physical k is needed. Avoid pairwise scans
+  // over large result sets, while still applying the same scale-aware vector tolerance.
+  const firstK = sortedSamples[0]!.kVector;
+  const hasDistinctK = sortedSamples.some((sample) => !sameKVector(firstK, sample.kVector));
+  const hasNonzeroK = sortedSamples.some((sample) => !isZeroWavevector(sample.kVector));
+  if (!hasDistinctK || !hasNonzeroK) return null;
 
-  const pathCoords = computeBlochPathCoordinatesRadPerUm(sortedSamples.map((s) => s.kVector));
+  const pathCoords = computeBlochPathCoordinatesRadPerUm(
+    sortedSamples.map((s) => s.kVector),
+    { preserveTraversal: true },
+  );
   const sampleCoordById = new Map<string, { readonly coord: number; readonly label: string }>();
   const samples: BlochDispersionSample[] = sortedSamples.map((s, idx) => {
     const coord = pathCoords.coordsRadPerUm[idx] ?? 0;
@@ -407,7 +490,7 @@ export function parseNativeBlochDispersionPayload(
   const modes: BlochDispersionModePoint[] = prelim.map((m) => {
     if (m.frequencyGHz < fMinGHz) fMinGHz = m.frequencyGHz;
     if (m.frequencyGHz > fMaxGHz) fMaxGHz = m.frequencyGHz;
-    branchIds.add(m.branchId);
+    if (m.branchId) branchIds.add(m.branchId);
     const sInfo = sampleCoordById.get(m.sampleId);
     const paddedSample = String(Math.max(0, m.sampleIndex)).padStart(4, "0");
     const paddedMode = String(Math.max(0, m.modeIndex)).padStart(4, "0");
@@ -420,7 +503,7 @@ export function parseNativeBlochDispersionPayload(
       sampleId: m.sampleId,
       sampleLabel: sInfo?.label ?? m.rawSampleLabel ?? `sample-${m.sampleIndex}`,
       modeIndex: m.modeIndex,
-      branchId: m.branchId,
+      ...(m.branchId ? { branchId: m.branchId } : {}),
       label: m.label,
       frequencyGHz: m.frequencyGHz,
       kVectorRadPerM: m.kVectorRadPerM,
@@ -446,6 +529,13 @@ export function parseNativeBlochDispersionPayload(
     fMinGHz: Number.isFinite(fMinGHz) ? fMinGHz : 0,
     fMaxGHz: Number.isFinite(fMaxGHz) ? fMaxGHz : 1,
     branchCount: branchIds.size,
+    branchTracking: prelim.every((mode) => mode.branchId)
+      ? "tracked"
+      : prelim.some((mode) => mode.branchId)
+        ? "partial"
+        : "untracked",
+    ...(ctx.datasetId ? { datasetId: ctx.datasetId } : {}),
+    ...(ctx.stageId ? { stageId: ctx.stageId } : {}),
   };
 }
 
@@ -472,6 +562,9 @@ export interface BlochDispersionLoaderDeps {
   readonly fetchSpectrumV3?: (
     signal?: AbortSignal,
   ) => Promise<FrequencyDomainJsonArtifactResource | null>;
+  /** Exact result scope from Analyze focus; never choose a neighboring stage implicitly. */
+  readonly datasetId?: string;
+  readonly stageId?: string;
 }
 
 /**
@@ -564,14 +657,27 @@ export async function loadNativeBlochDispersionForSource(
     const isCurrent = source.kind === "active-study" && (runId === "current" || runId === "run:current");
     if (!isCurrent && catalog?.run_id && catalog.run_id !== runId) return null;
     const datasets = Array.isArray(catalog?.items) ? catalog.items : [];
-    const eigenDataset = datasets.find(
+    const eigenDatasets = datasets.filter(
       (ds) =>
         mapProductKindToDatasetKind(ds.product_kind, ds.title ?? "") === "eigen_spectrum" ||
         ds.product_kind === "modal_eigen",
     );
-    if (!eigenDataset) {
-      // Fallback for live active-study with eigenSpectrumV3
-      if (source.kind === "active-study" && typeof liveSpectrumV3Fn === "function") {
+    let scopedEigenDatasets = eigenDatasets;
+    if (deps.datasetId) {
+      scopedEigenDatasets = scopedEigenDatasets.filter((ds) => ds.dataset_id === deps.datasetId);
+    }
+    if (deps.stageId) {
+      scopedEigenDatasets = scopedEigenDatasets.filter((ds) =>
+        (typeof ds.stage_id === "string" && ds.stage_id.trim().length > 0
+          ? ds.stage_id.trim()
+          : ds.dataset_id) === deps.stageId,
+      );
+    }
+    // Refuse the catalog's incidental order: a run can contain multiple independent
+    // eigensolve stages, and they are not interchangeable dispersion realizations.
+    if (scopedEigenDatasets.length !== 1) {
+      if (eigenDatasets.length === 0 && !deps.datasetId && !deps.stageId &&
+        source.kind === "active-study" && typeof liveSpectrumV3Fn === "function") {
         const specV3 = await liveSpectrumV3Fn({ sessionScopeKey, signal }).catch(() => null);
         if (specV3?.status === "ready" && specV3.payload) {
           if (!isCurrent && specV3.run_id && specV3.run_id !== runId) return null;
@@ -583,31 +689,69 @@ export async function loadNativeBlochDispersionForSource(
       }
       return null;
     }
+    const eigenDataset = scopedEigenDatasets[0]!;
+    if (!isCurrent && eigenDataset.run_id && eigenDataset.run_id !== runId) return null;
+    if (!isCurrent && catalog?.run_id && eigenDataset.run_id && eigenDataset.run_id !== catalog.run_id) return null;
 
-    const MAX_PAGES = 20;
     const allItems: AnalysisResultItemPageResource["items"] = [];
     let cursor: string | undefined;
+    let expectedTotalCount = Number.isSafeInteger(eigenDataset.item_count) && eigenDataset.item_count >= 0
+      ? eigenDataset.item_count
+      : null;
+    let expectedRevision: string | null = null;
+    let paginationComplete = false;
     const seenCursors = new Set<string>();
-    for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex += 1) {
+    const seenItemIds = new Set<string>();
+    while (true) {
+      if (signal?.aborted) return null;
       const page = await loadItems(
         runId,
         eigenDataset.dataset_id,
         { ...query, limit: 200, ...(cursor ? { cursor } : {}) },
         signal,
       );
-      if (Array.isArray(page?.items) && page.items.length > 0) {
-        allItems.push(...page.items);
+      if (!page || page.dataset_id !== eigenDataset.dataset_id ||
+        (eigenDataset.run_id && page.run_id !== eigenDataset.run_id)) return null;
+      if (page.total_count !== undefined && page.total_count !== null) {
+        if (!Number.isSafeInteger(page.total_count) || page.total_count < 0 ||
+          (expectedTotalCount !== null && page.total_count !== expectedTotalCount)) return null;
+        expectedTotalCount = page.total_count;
       }
+      const pageRevision = typeof page.dataset_revision === "string" && page.dataset_revision.length > 0
+        ? page.dataset_revision
+        : null;
+      if (expectedRevision === null) expectedRevision = pageRevision;
+      else if (pageRevision !== null && pageRevision !== expectedRevision) return null;
+      if (eigenDataset.dataset_revision && pageRevision && pageRevision !== eigenDataset.dataset_revision) return null;
+
+      const pageItems = Array.isArray(page.items) ? page.items : [];
+      let newItemCount = 0;
+      for (const item of pageItems) {
+        const itemId = typeof item.item_id === "string" && item.item_id.length > 0
+          ? item.item_id
+          : null;
+        if (!itemId || seenItemIds.has(itemId)) return null;
+        seenItemIds.add(itemId);
+        newItemCount += 1;
+      }
+      if (newItemCount === 0 && pageItems.length > 0) return null;
+      allItems.push(...pageItems);
+      if (expectedTotalCount !== null && allItems.length > expectedTotalCount) return null;
+
       const nextCursor =
-        typeof page?.next_cursor === "string" && page.next_cursor.trim().length > 0
+        typeof page.next_cursor === "string" && page.next_cursor.trim().length > 0
           ? page.next_cursor.trim()
           : null;
-      if (!nextCursor || seenCursors.has(nextCursor) || !Array.isArray(page?.items) || page.items.length === 0) {
+      if (!nextCursor) {
+        paginationComplete = true;
         break;
       }
+      if (seenCursors.has(nextCursor) || pageItems.length === 0 ||
+        (expectedTotalCount !== null && allItems.length >= expectedTotalCount)) return null;
       seenCursors.add(nextCursor);
       cursor = nextCursor;
     }
+    if (!paginationComplete || (expectedTotalCount !== null && allItems.length !== expectedTotalCount)) return null;
 
     const loadManifest =
       deps.fetchDatasetManifest ??
@@ -629,16 +773,26 @@ export async function loadNativeBlochDispersionForSource(
       typeof eigenDataset.stage_id === "string" && eigenDataset.stage_id.trim().length > 0
         ? eigenDataset.stage_id.trim()
         : eigenDataset.dataset_id;
+    if (manifest && (
+      manifest.dataset_id !== eigenDataset.dataset_id ||
+      (eigenDataset.run_id && manifest.run_id !== eigenDataset.run_id) ||
+      (eigenDataset.dataset_revision && manifest.dataset_revision !== eigenDataset.dataset_revision) ||
+      (typeof manifest.stage_id === "string" && manifest.stage_id.length > 0 &&
+        typeof eigenDataset.stage_id === "string" && eigenDataset.stage_id.length > 0 &&
+        manifest.stage_id !== eigenDataset.stage_id)
+    )) return null;
     const parsedFromItems = parseNativeBlochDispersionPayload({ items: allItems }, manifest, {
       runId: eigenDataset.run_id ?? catalog?.run_id ?? runId,
       ...(folderPath ? { folderPath } : {}),
       ...(projectId ? { projectId } : {}),
       stageId: resolvedStageId,
+      datasetId: eigenDataset.dataset_id,
       discretization: source.discretization ?? "fem",
     });
     if (parsedFromItems) return parsedFromItems;
 
     // Fallback: if items omitted k vectors and live eigenSpectrumV3 is available
+    if (deps.datasetId || deps.stageId || eigenDatasets.length > 1) return null;
     const loadSpecV3 =
       deps.fetchSpectrumV3 ??
       (source.kind === "active-study" && typeof liveSpectrumV3Fn === "function"
@@ -653,6 +807,7 @@ export async function loadNativeBlochDispersionForSource(
           ...(folderPath ? { folderPath } : {}),
           ...(projectId ? { projectId } : {}),
           stageId: resolvedStageId,
+          datasetId: eigenDataset.dataset_id,
           discretization: source.discretization ?? "fem",
         });
       }

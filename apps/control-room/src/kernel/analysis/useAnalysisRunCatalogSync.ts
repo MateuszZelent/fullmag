@@ -46,20 +46,19 @@ export function useAnalysisRunCatalogSync(
         });
     };
 
-    const unsubscribe = [api.subscribeSessionScope?.(refresh)];
-    if (resources && typeof resources.subscribe === "function") {
-      unsubscribe.push(
-        resources.subscribe(ANALYSIS_SESSIONLESS_RUNS_BASE_PATH, refresh),
-        resources.subscribe(SESSION_STATUS_RESOURCE_KEY, refresh),
-        resources.subscribe(SIMULATION_STAGES_EXECUTION_PATH, refresh),
-      );
-    }
+    const stopScope = api.subscribeSessionScope?.(refresh);
+    const stopRuns = resources?.subscribe?.(ANALYSIS_SESSIONLESS_RUNS_BASE_PATH, refresh);
+    const stopStatus = resources?.subscribe?.(SESSION_STATUS_RESOURCE_KEY, refresh);
+    const stopStages = resources?.subscribe?.(SIMULATION_STAGES_EXECUTION_PATH, refresh);
     if (!catalogStore.get().loaded) refresh();
 
     return () => {
       active = false;
       refreshController?.abort();
-      for (const stop of unsubscribe) stop?.();
+      stopScope?.();
+      stopRuns?.();
+      stopStatus?.();
+      stopStages?.();
     };
   }, [api, catalogStore, contextStore, enabled, moduleId, resources]);
 }

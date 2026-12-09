@@ -137,7 +137,9 @@ export function buildCanonicalEigenModeFieldRef(
   mode: SelectedFourierMode,
   activeSource: AnalysisSource | null,
   existingRef?: ActiveResultFieldRef | null,
-): ActiveResultFieldRef {
+): ActiveResultFieldRef | null {
+  if (mode.fieldAvailable !== true || !mode.kVectorRadPerM ||
+      !mode.kVectorRadPerM.every(Number.isFinite)) return null;
   const catalog = analysisRunCatalogStore.get();
   const runId =
     mode.runId ??
@@ -157,8 +159,7 @@ export function buildCanonicalEigenModeFieldRef(
   const quantityId = `analysis:eigen:sample-0000:mode-${padded}`;
   const modeId = mode.modeId ?? `mode-${mode.modeIndex}`;
   const displayNumber = mode.modeIndex + 1;
-  const kVectorRadPerM: readonly [number, number, number] =
-    mode.kVectorRadPerM ?? [mode.kCoordRadPerUm * 1e6, 0, 0];
+  const kVectorRadPerM = mode.kVectorRadPerM;
   const axisLabel = mode.axisLabel ?? "k_x";
   const isSymmetricStanding =
     Boolean(mode.isSymmetricStandingWave) && Math.abs(mode.kCoordRadPerUm) > 0.25;
@@ -221,12 +222,19 @@ export function syncFourierModeFieldSelection(
   ) {
     return null;
   }
-  if (mode.fieldAvailable === false) return null;
+  if (mode.fieldAvailable !== true || !mode.kVectorRadPerM) {
+    analysisContext.setAnalyticOnlyNotice(
+      true,
+      "No saved spatial field for this Fourier mode.",
+    );
+    return null;
+  }
   const ref = buildCanonicalEigenModeFieldRef(
     mode,
     state.activeSource,
     state.activeResultFieldRef,
   );
+  if (!ref) return null;
   const kVec = ref.kVectorRadPerM;
 
   analysisContext.setAnalyticOnlyNotice(false);
@@ -254,6 +262,24 @@ export function jumpToFourierModeVisualization(
     state.activeSource,
     state.activeResultFieldRef,
   );
+  if (!ref) {
+    analysisContext.setAnalyticOnlyNotice(
+      true,
+      "No saved spatial field for this Fourier mode.",
+    );
+    if (target === "eigensolve") {
+      const kVec = mode.kVectorRadPerM;
+      analysisContext.patchFocus({
+        modeId: mode.modeId ?? `mode-${mode.modeIndex}`,
+        sampleIndex: 0,
+        frequencyHz: mode.frequencyGHz * 1e9,
+        ...(kVec ? { kRadPerM: [kVec[0], kVec[1]] as readonly [number, number] } : {}),
+      });
+      analysisContext.setActiveModuleId("analysis.eigensolve");
+      analysisContext.setViewSurface("charts");
+    }
+    return null;
+  }
   const kVec = ref.kVectorRadPerM;
 
   analysisContext.setAnalyticOnlyNotice(false);
@@ -264,13 +290,6 @@ export function jumpToFourierModeVisualization(
     ...(kVec ? { kRadPerM: [kVec[0], kVec[1]] as readonly [number, number] } : {}),
   });
 
-  if (mode.fieldAvailable === false) {
-    if (target === "eigensolve") {
-      analysisContext.setActiveModuleId("analysis.eigensolve");
-      analysisContext.setViewSurface("charts");
-    }
-    return null;
-  }
 
   if (target === "pin-b") {
     if (!state.activeResultFieldRef) {

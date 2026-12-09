@@ -36,23 +36,18 @@ import {
   handleDispersionPointPick,
   isSkfRangeZoomed,
   panSkfViewRange,
-  pickNearestFourierMode,
   scientificSurfaceRgb,
   zoomSkfViewRange,
   type Dispersion1DHeatmapData,
-  type FourierDispersionSpectrumGrid,
-  type NativeEigenFourierSpectrumPayload,
   type ResolvedDispersionBundle,
   type SkfAnalyticCurvePoint,
   type SkfHeatmapViewRange,
 } from "../dispersionModel";
 import { dispersionModuleStore, useDispersionSelector } from "../dispersionStore";
-import { syncFourierModeFieldSelection } from "../fourierColormap";
 
 export interface Dispersion1DCutCardProps {
   readonly bundle: ResolvedDispersionBundle;
-  readonly nativeFourierGrid?: FourierDispersionSpectrumGrid | null;
-  readonly nativeFourierSpectrum?: NativeEigenFourierSpectrumPayload | null;
+  readonly plotSourceKey?: string | null;
   readonly analyticBadgeLabel?: string | null;
 }
 
@@ -185,6 +180,7 @@ function strokeAnalyticCurve(
 function SkfIntensityHeatmapCanvas({
   bundle,
   heatmap,
+  showHeatmap,
   scaleMode,
   pathKind,
   angleDeg,
@@ -201,6 +197,7 @@ function SkfIntensityHeatmapCanvas({
 }: {
   readonly bundle: ResolvedDispersionBundle;
   readonly heatmap: Dispersion1DHeatmapData;
+  readonly showHeatmap: boolean;
   readonly scaleMode: HeatmapScaleMode;
   readonly pathKind: DispersionPathKind;
   readonly angleDeg: number;
@@ -260,8 +257,8 @@ function SkfIntensityHeatmapCanvas({
   }, [themeRevision]);
 
   const offscreenCanvas = useMemo(
-    () => buildHeatmapOffscreenCanvas(heatmap, scaleMode, detectedTheme),
-    [detectedTheme, heatmap, scaleMode],
+    () => showHeatmap ? buildHeatmapOffscreenCanvas(heatmap, scaleMode, detectedTheme) : null,
+    [detectedTheme, heatmap, scaleMode, showHeatmap],
   );
 
   const overlayCurves = useMemo(() => {
@@ -298,11 +295,12 @@ function SkfIntensityHeatmapCanvas({
     viewRange.kMin,
   ]);
 
-  // Non-passive wheel listener so zooming over the heatmap never scrolls the workspace page
+  // Hold Alt to zoom the chart without taking over workspace scrolling.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const handleWheel = (event: WheelEvent) => {
+      if (!event.altKey) return;
       event.preventDefault();
       const rect = canvas.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
@@ -962,8 +960,7 @@ function SkfIntensityHeatmapCanvas({
 export function Dispersion1DCutCard({
   bundle,
   analyticBadgeLabel,
-  nativeFourierGrid = null,
-  nativeFourierSpectrum = null,
+  plotSourceKey = null,
 }: Dispersion1DCutCardProps): JSX.Element {
   const analysisContext = useAnalysisContextStore();
   const pathKind = useDispersionSelector((s) => s.pathKind);
@@ -974,6 +971,9 @@ export function Dispersion1DCutCard({
   const showTransverseSubbands = useDispersionSelector((s) => s.showTransverseSubbands);
   const ridgeSnrThresholdDb = useDispersionSelector((s) => s.ridgeSnrThresholdDb);
   const suppressRidgeCutoffArtifacts = useDispersionSelector((s) => s.suppressRidgeCutoffArtifacts);
+  const showCutHeatmap = useDispersionSelector((s) => s.showCutHeatmap);
+  const showCutLines = useDispersionSelector((s) => s.showCutLines);
+  const showCutPoints = useDispersionSelector((s) => s.showCutPoints);
   const showSignedVg = useDispersionSelector((s) => s.showSignedVg);
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
   const [heatmapScale, setHeatmapScale] = useState<HeatmapScaleMode>("log");
@@ -983,7 +983,7 @@ export function Dispersion1DCutCard({
   const activeSkfHeatmap =
     heatmapZone === "folded" && bundle.simulated1DFoldedHeatmap
       ? bundle.simulated1DFoldedHeatmap
-      : bundle.simulated1DHeatmap;
+      : bundle.trajectoryHeatmap;
 
   const fullRange = useMemo<SkfHeatmapViewRange>(
     () =>
@@ -993,22 +993,22 @@ export function Dispersion1DCutCard({
     [activeSkfHeatmap],
   );
 
-  // Auto-fit to active spin-wave branch on new heatmap when signal occupies < 65% of full k-span
-  const [viewRange, setViewRange] = useState<SkfHeatmapViewRange>(fullRange);
-  const lastHeatmapKeyRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!activeSkfHeatmap) {
-      lastHeatmapKeyRef.current = null;
-      return;
-    }
-    const key = `${activeSkfHeatmap.label}:${activeSkfHeatmap.nK}x${activeSkfHeatmap.nF}:${heatmapZone}`;
-    if (lastHeatmapKeyRef.current === key) return;
-    lastHeatmapKeyRef.current = key;
+  const rangeKey = JSON.stringify([
+    plotSourceKey, bundle.activeDerivedDataset?.id, heatmapZone,
+    activeSkfHeatmap?.nK, activeSkfHeatmap?.nF,
+    fullRange.kMin, fullRange.kMax, fullRange.fMin, fullRange.fMax,
+  ]);
+  const [cutZoom, setCutZoom] = useState<{ key: string; range: SkfHeatmapViewRange } | null>(null);
+  const initialRange = useMemo(() => {
+    if (!activeSkfHeatmap) return fullRange;
     const fitted = computeSkfSignalFitRange(activeSkfHeatmap);
     const fullK = Math.max(1e-9, fullRange.kMax - fullRange.kMin);
-    const fitK = fitted.kMax - fitted.kMin;
-    setViewRange(fitK < fullK * 0.65 ? fitted : fullRange);
-  }, [activeSkfHeatmap, fullRange, heatmapZone]);
+    return fitted.kMax - fitted.kMin < fullK * 0.65 ? fitted : fullRange;
+  }, [activeSkfHeatmap, fullRange]);
+  const viewRange = cutZoom?.key === rangeKey ? cutZoom.range : initialRange;
+  const setViewRange = useCallback((range: SkfHeatmapViewRange) => {
+    setCutZoom({ key: rangeKey, range });
+  }, [rangeKey]);
 
   const zoomed = isSkfRangeZoomed(viewRange, fullRange);
 
@@ -1024,10 +1024,19 @@ export function Dispersion1DCutCard({
     });
   }, [activeSkfHeatmap, ridgeSnrThresholdDb, suppressRidgeCutoffArtifacts]);
 
+  const cutUsesHeatmapAxis = Boolean(activeSkfHeatmap && pathKind !== "bz");
+  const relativeTrajectoryAngle = activeSkfHeatmap && bundle.material.referenceAzimuthDeg != null
+    ? (activeSkfHeatmap.axisAngleDeg ?? 0) - bundle.material.referenceAzimuthDeg
+    : null;
+  const showCut = showCutLines && (bundle.hasSimulated2DGrid || (
+    analyticOverlayEnabled && (!cutUsesHeatmapAxis || relativeTrajectoryAngle !== null)
+  ));
+
   // Synchronized 1D analytical overlay for the bottom ECharts cut whenever S(k, f) heatmap is active
   // (or when 2D waveguide confinement w > 0 is enabled) so top heatmap & bottom 1D Cut match 1:1.
   const syncedCutOverlay = useMemo(() => {
-    if (pathKind === "bz") return null;
+    if (!analyticOverlayEnabled || bundle.hasSimulated2DGrid || pathKind === "bz") return null;
+    if (activeSkfHeatmap && relativeTrajectoryAngle === null) return null;
     const hasWaveguide =
       bundle.material.waveguideWidthNm != null && bundle.material.waveguideWidthNm > 0;
     if (!activeSkfHeatmap && !hasWaveguide) return null;
@@ -1042,8 +1051,8 @@ export function Dispersion1DCutCard({
       kMax,
       material: bundle.material,
       physicsRegime: bundle.physicsRegime,
-      pathKind,
-      angleDeg,
+      pathKind: relativeTrajectoryAngle !== null ? "angle" : pathKind,
+      angleDeg: relativeTrajectoryAngle ?? angleDeg,
       modelShortName: bundle.modelMeta.shortName,
       secondaryBranchLabel: bundle.secondaryBranchLabel,
       includeSecondary: showPssw,
@@ -1053,13 +1062,16 @@ export function Dispersion1DCutCard({
     });
   }, [
     activeSkfHeatmap,
+    analyticOverlayEnabled,
     angleDeg,
+    bundle.hasSimulated2DGrid,
     bundle.material,
     bundle.modelMeta.shortName,
     bundle.path1D.k,
     bundle.physicsRegime,
     bundle.secondaryBranchLabel,
     pathKind,
+    relativeTrajectoryAngle,
     showPssw,
     showTransverseSubbands,
     viewRange.kMax,
@@ -1069,23 +1081,13 @@ export function Dispersion1DCutCard({
   const path = bundle.path1D;
 
   const displayedRidgePoints = useMemo(() => {
-    const src = filteredRidge ? filteredRidge.points : bundle.simulated1DPoints;
-    if (!activeSkfHeatmap) return src;
+    if (!showCutPoints || pathKind === "bz") return [];
+    const src = filteredRidge ? filteredRidge.points : bundle.trajectoryPoints;
+    if (!cutUsesHeatmapAxis) return src;
     return src.filter(
       (pt) => pt.kCoordRadPerUm >= viewRange.kMin && pt.kCoordRadPerUm <= viewRange.kMax,
     );
-  }, [activeSkfHeatmap, bundle.simulated1DPoints, filteredRidge, viewRange.kMax, viewRange.kMin]);
-
-  const scatterSeriesStartIndex = useMemo(() => {
-    let idx = 2; // primary f(k) + v_g(k)
-    if (syncedCutOverlay) {
-      if (showPssw && syncedCutOverlay.secondaryPoints.length > 0) idx++;
-      if (showTransverseSubbands) idx += syncedCutOverlay.transverseSubbands.length;
-    } else if (showPssw && path.psswFGHz) {
-      idx++;
-    }
-    return idx;
-  }, [path.psswFGHz, showPssw, showTransverseSubbands, syncedCutOverlay]);
+  }, [bundle.trajectoryPoints, cutUsesHeatmapAxis, filteredRidge, pathKind, showCutPoints, viewRange.kMax, viewRange.kMin]);
 
   const optionBuilder = useCallback(
     (palette: ResolvedChartThemePalette): EChartsOption => {
@@ -1115,8 +1117,9 @@ export function Dispersion1DCutCard({
           ? `f(k) [${bundle.modelMeta.shortName}]`
           : "f(k) [Sim]";
 
-      const series: NonNullable<EChartsOption["series"]> = [
+      const series: NonNullable<EChartsOption["series"]> = showCut ? [
         {
+          id: "cut-frequency",
           name: primarySeriesName,
           type: "line",
           yAxisIndex: 0,
@@ -1125,7 +1128,7 @@ export function Dispersion1DCutCard({
           data: fSeriesData,
           lineStyle: { color: accentMauve, width: 2 },
           itemStyle: { color: accentMauve },
-          ...(showKittelFmr && Number.isFinite(bundle.fKittelGHz)
+          ...(analyticOverlayEnabled && showKittelFmr && Number.isFinite(bundle.fKittelGHz)
             ? {
                 markLine: {
                   silent: true,
@@ -1145,6 +1148,7 @@ export function Dispersion1DCutCard({
             : {}),
         },
         {
+          id: "cut-velocity",
           name: vgSeriesLabel,
           type: "line",
           yAxisIndex: 1,
@@ -1165,11 +1169,12 @@ export function Dispersion1DCutCard({
               }
             : {}),
         },
-      ];
+      ] : [];
 
-      if (syncedCutOverlay) {
+      if (syncedCutOverlay && showCut) {
         if (showPssw && syncedCutOverlay.secondaryPoints.length > 0 && syncedCutOverlay.secondaryLabel) {
           series.push({
+            id: "cut-secondary",
             name: syncedCutOverlay.secondaryLabel,
             type: "line",
             yAxisIndex: 0,
@@ -1183,6 +1188,7 @@ export function Dispersion1DCutCard({
           syncedCutOverlay.transverseSubbands.forEach((sub, idx) => {
             const c = idx === 0 ? skyTone : lavenderTone;
             series.push({
+              id: `cut-subband-${idx}`,
               name: sub.label,
               type: "line",
               yAxisIndex: 0,
@@ -1193,8 +1199,9 @@ export function Dispersion1DCutCard({
             });
           });
         }
-      } else if (showPssw && path.psswFGHz) {
+      } else if (showCut && showPssw && path.psswFGHz) {
         series.push({
+          id: "cut-secondary",
           name: bundle.secondaryBranchLabel,
           type: "line",
           yAxisIndex: 0,
@@ -1205,39 +1212,10 @@ export function Dispersion1DCutCard({
         });
       }
 
-      if (activeSkfHeatmap && activeSkfHeatmap.nK > 0 && activeSkfHeatmap.nF > 0) {
-        const hm = activeSkfHeatmap;
-        const kStep = Math.max(1, Math.ceil(hm.nK / 48));
-        const fStep = Math.max(1, Math.ceil(hm.nF / 40));
-        const heatPts: [number, number, number][] = [];
-        for (let ik = 0; ik < hm.nK; ik += kStep) {
-          const kVal = hm.kAxisRadPerUm[ik]!;
-          if (kVal < viewRange.kMin || kVal > viewRange.kMax) continue;
-          for (let jf = 0; jf < hm.nF; jf += fStep) {
-            const w = hm.values[ik * hm.nF + jf] ?? 0;
-            if (w >= 0.12) {
-              heatPts.push([kVal, hm.freqAxisGHz[jf]!, w]);
-            }
-          }
-        }
-        if (heatPts.length > 0) {
-          series.push({
-            name: "S(k, f) Weight",
-            type: "scatter",
-            yAxisIndex: 0,
-            symbolSize: (val: unknown) => {
-              const weight = Array.isArray(val) && typeof val[2] === "number" ? val[2] : 0.3;
-              return 3 + weight * 7;
-            },
-            data: heatPts,
-            itemStyle: { color: peachTone, opacity: 0.42 },
-          });
-        }
-      }
-
       if (displayedRidgePoints.length > 0) {
         series.push({
-          name: "S(k, f) Sim Ridge",
+          id: "cut-trajectory-points",
+          name: "S(k, f) ridge points",
           type: "scatter",
           yAxisIndex: 0,
           symbolSize: 5,
@@ -1270,7 +1248,7 @@ export function Dispersion1DCutCard({
             type: "inside",
             xAxisIndex: 0,
             filterMode: "none",
-            zoomOnMouseWheel: true,
+            zoomOnMouseWheel: "alt",
             moveOnMouseMove: true,
           },
           {
@@ -1283,7 +1261,7 @@ export function Dispersion1DCutCard({
         grid: { left: 58, right: 62, top: 56, bottom: 38 },
         xAxis: {
           type: "value",
-          ...(activeSkfHeatmap
+          ...(cutUsesHeatmapAxis
             ? {
                 min: Math.floor(viewRange.kMin),
                 max: Math.ceil(viewRange.kMax),
@@ -1305,7 +1283,7 @@ export function Dispersion1DCutCard({
         yAxis: [
           {
             type: "value",
-            ...(activeSkfHeatmap
+            ...(cutUsesHeatmapAxis
               ? {
                   min: Math.floor(viewRange.fMin),
                   max: Math.ceil(viewRange.fMax),
@@ -1325,6 +1303,7 @@ export function Dispersion1DCutCard({
           },
           {
             type: "value",
+            show: showCut,
             name: showSignedVg ? "v_g (km/s)" : "|v_g| (km/s)",
             nameGap: 14,
             nameTextStyle: { color: tealTone, fontFamily: palette.symbolFontFamily, fontStyle: "italic" },
@@ -1337,7 +1316,8 @@ export function Dispersion1DCutCard({
       };
     },
     [
-      activeSkfHeatmap,
+      analyticOverlayEnabled,
+      cutUsesHeatmapAxis,
       bundle.fKittelGHz,
       bundle.isAnalyticModel,
       bundle.modelMeta.shortName,
@@ -1345,6 +1325,7 @@ export function Dispersion1DCutCard({
       displayedRidgePoints,
       path,
       pathKind,
+      showCut,
       showKittelFmr,
       showPssw,
       showSignedVg,
@@ -1357,60 +1338,41 @@ export function Dispersion1DCutCard({
     ],
   );
 
-  const pickSimulatedOrAnalyticKf = useCallback(
-    (kVal: number, fVal: number) => {
-      const angRad = ((activeSkfHeatmap?.axisAngleDeg ?? 0) * Math.PI) / 180;
-      const kz = kVal * Math.cos(angRad);
-      const ky = kVal * Math.sin(angRad);
-
-      if (nativeFourierGrid && nativeFourierSpectrum) {
-        const nearestMode = pickNearestFourierMode(nativeFourierGrid, kVal, fVal, {
-          payload: nativeFourierSpectrum,
-          viewKMin: viewRange.kMin,
-          viewKMax: viewRange.kMax,
-          viewFMin: viewRange.fMin,
-          viewFMax: viewRange.fMax,
-        });
-        if (nearestMode) {
-          dispersionModuleStore.setSelectedFourierMode(nearestMode);
-          syncFourierModeFieldSelection(nearestMode, analysisContext);
-          return;
-        }
-      }
-
-      const picked = handleDispersionPointPick(kz, ky, bundle, analysisContext);
-      dispersionModuleStore.setSelectedPoint({ ...picked.selectedPoint, freqGHz: fVal });
-      analysisContext.patchFocus({ frequencyHz: fVal * 1e9 });
+  const pickTrajectoryPoint = useCallback(
+    (k: number, frequencyGHz: number) => {
+      const angle = ((activeSkfHeatmap?.axisAngleDeg ?? 0) * Math.PI) / 180;
+      const picked = handleDispersionPointPick(
+        k * Math.cos(angle), k * Math.sin(angle), bundle, analysisContext,
+        { frequencyGHz, fromSimulation: true },
+      );
+      dispersionModuleStore.setSelectedPoint(picked.selectedPoint);
     },
-    [
-      activeSkfHeatmap?.axisAngleDeg,
-      analysisContext,
-      bundle,
-      nativeFourierGrid,
-      nativeFourierSpectrum,
-      viewRange.fMax,
-      viewRange.fMin,
-      viewRange.kMax,
-      viewRange.kMin,
-    ],
+    [activeSkfHeatmap?.axisAngleDeg, analysisContext, bundle],
   );
 
   const handlePointSelect = useCallback(
     (params: ScientificEChartPointSelectParams) => {
-      if (params.seriesIndex >= scatterSeriesStartIndex || syncedCutOverlay) {
-        if (Array.isArray(params.value) && typeof params.value[0] === "number" && typeof params.value[1] === "number") {
-          pickSimulatedOrAnalyticKf(params.value[0], params.value[1]);
-        }
+      if (params.seriesId === "cut-velocity" || !Array.isArray(params.value)) return;
+      const [k, frequencyGHz] = params.value as [unknown, unknown];
+      if (typeof k !== "number" || typeof frequencyGHz !== "number") return;
+
+      if (params.seriesId === "cut-trajectory-points") {
+        pickTrajectoryPoint(k, frequencyGHz);
         return;
       }
+      const referenceAngle = relativeTrajectoryAngle ?? (pathKind === "de" ? 90 : pathKind === "bv" ? 0 : angleDeg);
+      const angle = referenceAngle * Math.PI / 180;
       const idx = params.dataIndex;
-      const kz = path.kzRadPerUm[idx];
-      const ky = path.kyRadPerUm[idx];
+      const kz = syncedCutOverlay ? k * Math.cos(angle) : path.kzRadPerUm[idx];
+      const ky = syncedCutOverlay ? k * Math.sin(angle) : path.kyRadPerUm[idx];
       if (kz === undefined || ky === undefined) return;
-      const picked = handleDispersionPointPick(kz, ky, bundle, analysisContext);
+      const picked = handleDispersionPointPick(
+        kz, ky, bundle, analysisContext,
+        { frequencyGHz, fromSimulation: bundle.hasSimulated2DGrid },
+      );
       dispersionModuleStore.setSelectedPoint(picked.selectedPoint);
     },
-    [analysisContext, bundle, path, pickSimulatedOrAnalyticKf, scatterSeriesStartIndex, syncedCutOverlay],
+    [analysisContext, angleDeg, bundle, path, pathKind, pickTrajectoryPoint, relativeTrajectoryAngle, syncedCutOverlay],
   );
 
   let maxVg = 0;
@@ -1440,16 +1402,43 @@ export function Dispersion1DCutCard({
               f(k) &amp; |v_g(k)|
             </span>
           </h3>
-          {bundle.simulated1DHeatmap && (
-            <Badge variant="accent">S(k, f): {bundle.simulated1DHeatmap.label}</Badge>
+          {bundle.trajectoryHeatmap && (
+            <Badge variant="accent">S(k, f): {bundle.trajectoryHeatmap.label}</Badge>
           )}
-          {bundle.isAnalyticModel && (
+          {bundle.isAnalyticModel && analyticOverlayEnabled && (
             <Badge variant="warning">
               {analyticBadgeLabel ?? "ANALYTIC MODEL"}
             </Badge>
           )}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", flexWrap: "wrap" }}>
+          <Button
+            size="sm"
+            variant={analyticOverlayEnabled ? "secondary" : "ghost"}
+            aria-pressed={analyticOverlayEnabled}
+            onClick={() => analysisContext.setAnalyticOverlayEnabled(!analyticOverlayEnabled)}
+          >
+            Analytical model
+          </Button>
+          <Button
+            size="sm"
+            disabled={!analyticOverlayEnabled && !bundle.hasSimulated2DGrid}
+            variant={showCutLines ? "secondary" : "ghost"}
+            aria-pressed={showCut}
+            onClick={() => dispersionModuleStore.patchState({ showCutLines: !showCutLines })}
+          >
+            Dispersion lines
+          </Button>
+          {(bundle.trajectoryPoints.length > 0 || bundle.trajectoryHeatmap) && (
+            <Button
+              size="sm"
+              variant={showCutPoints ? "secondary" : "ghost"}
+              aria-pressed={showCutPoints}
+              onClick={() => dispersionModuleStore.patchState({ showCutPoints: !showCutPoints })}
+            >
+              Ridge points
+            </Button>
+          )}
           <SegmentedControl
             aria-label="1D dispersion cut path"
             options={PATH_OPTIONS}
@@ -1508,7 +1497,7 @@ export function Dispersion1DCutCard({
               >
                 Simulated{" "}
                 <em style={{ fontFamily: "var(--fm-font-symbol)" }}>S(k, f)</em>{" "}
-                Map ({activeSkfHeatmap.nK}×{activeSkfHeatmap.nF}) · wheel zoom · drag{" "}
+                Map ({activeSkfHeatmap.nK}×{activeSkfHeatmap.nF}) · Alt+wheel zoom · drag{" "}
                 {dragMode === "box" ? "box to zoom" : "to pan"} · double-click reset
               </span>
               <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", flexWrap: "wrap" }}>
@@ -1536,6 +1525,12 @@ export function Dispersion1DCutCard({
                 ) : null}
               </div>
             </div>
+
+            {analyticOverlayEnabled && relativeTrajectoryAngle === null && (
+              <span className="fm-analysis-plots__physical-context">
+                Set the in-plane reference azimuth in Spin-Wave Model to align the analytical curve.
+              </span>
+            )}
 
             {/* Interactive Zoom & Analytical Overlay Toolbar */}
             <div
@@ -1615,21 +1610,20 @@ export function Dispersion1DCutCard({
                 <Button
                   type="button"
                   size="sm"
-                  variant={analyticOverlayEnabled ? "secondary" : "ghost"}
-                  aria-pressed={analyticOverlayEnabled}
-                  aria-label={`Toggle ${bundle.modelMeta.shortName} analytical curve overlay`}
-                  onClick={() =>
-                    analysisContext.setAnalyticOverlayEnabled(!analyticOverlayEnabled)
-                  }
+                  variant={showCutHeatmap ? "secondary" : "ghost"}
+                  aria-pressed={showCutHeatmap}
+                  aria-label="Toggle S(k, f) heatmap"
+                  onClick={() => dispersionModuleStore.patchState({ showCutHeatmap: !showCutHeatmap })}
                   style={{ minBlockSize: 26 }}
                 >
-                  {bundle.modelMeta.shortName} f(k)
+                  Heatmap
                 </Button>
                 <Button
                   type="button"
                   size="sm"
                   variant={showKittelFmr ? "secondary" : "ghost"}
-                  aria-pressed={showKittelFmr}
+                  aria-pressed={analyticOverlayEnabled && showKittelFmr}
+                  disabled={!analyticOverlayEnabled}
                   aria-label="Toggle Kittel FMR frequency reference line"
                   onClick={() =>
                     dispersionModuleStore.patchState({ showKittelFmr: !showKittelFmr })
@@ -1642,7 +1636,8 @@ export function Dispersion1DCutCard({
                   type="button"
                   size="sm"
                   variant={showBvReference ? "secondary" : "ghost"}
-                  aria-pressed={showBvReference}
+                  aria-pressed={analyticOverlayEnabled && showBvReference}
+                  disabled={!analyticOverlayEnabled}
                   aria-label={`Toggle ${comparisonToggleLabel} comparison branch overlay`}
                   onClick={() =>
                     dispersionModuleStore.patchState({ showBvReference: !showBvReference })
@@ -1656,7 +1651,8 @@ export function Dispersion1DCutCard({
                     type="button"
                     size="sm"
                     variant={showTransverseSubbands ? "secondary" : "ghost"}
-                    aria-pressed={showTransverseSubbands}
+                    aria-pressed={analyticOverlayEnabled && showTransverseSubbands}
+                    disabled={!analyticOverlayEnabled}
                     aria-label="Toggle transverse waveguide subbands n_y equals 2 and 4"
                     onClick={() =>
                       dispersionModuleStore.patchState({
@@ -1672,21 +1668,23 @@ export function Dispersion1DCutCard({
             </div>
 
             <SkfIntensityHeatmapCanvas
+              key={rangeKey}
               bundle={bundle}
               heatmap={activeSkfHeatmap}
+              showHeatmap={showCutHeatmap}
               scaleMode={heatmapScale}
-              pathKind={pathKind}
-              angleDeg={angleDeg}
-              showAnalyticCurve={analyticOverlayEnabled}
-              showPssw={showPssw}
-              showKittelFmr={showKittelFmr}
-              showBvReference={showBvReference}
-              showTransverseSubbands={showTransverseSubbands}
+              pathKind={relativeTrajectoryAngle !== null ? "angle" : pathKind}
+              angleDeg={relativeTrajectoryAngle ?? angleDeg}
+              showAnalyticCurve={analyticOverlayEnabled && relativeTrajectoryAngle !== null && pathKind !== "bz"}
+              showPssw={analyticOverlayEnabled && showPssw}
+              showKittelFmr={analyticOverlayEnabled && showKittelFmr}
+              showBvReference={analyticOverlayEnabled && relativeTrajectoryAngle !== null && pathKind !== "bz" && showBvReference}
+              showTransverseSubbands={analyticOverlayEnabled && showTransverseSubbands}
               viewRange={viewRange}
               fullRange={fullRange}
               dragMode={dragMode}
               onViewRangeChange={setViewRange}
-              onPickKf={pickSimulatedOrAnalyticKf}
+              onPickKf={(k, f) => { if (showCutHeatmap) pickTrajectoryPoint(k, f); }}
             />
 
             {/* Compact Sim Ridge SNR Filter bar directly above the 1D Cut comparison plot */}
@@ -1731,6 +1729,9 @@ export function Dispersion1DCutCard({
             </div>
           </div>
         ) : null}
+        {!showCut && displayedRidgePoints.length === 0 && (
+          <p className="fm-analysis-plots__physical-context">No visible cut or ridge points.</p>
+        )}
         <ScientificEChart
           ariaLabel="1D dispersion relation f(k) and group velocity |v_g(k)| chart"
           height={244}
@@ -1739,26 +1740,24 @@ export function Dispersion1DCutCard({
         />
       </div>
 
-      <footer
+      {showCut && <footer
         className="fm-analysis-plots__physical-context"
         style={{ fontVariantNumeric: "tabular-nums" }}
       >
-        <span>
-          Kittel <em style={{ fontFamily: "var(--fm-font-symbol)" }}>f</em>₀:{" "}
-          {formatScientificNumber(bundle.fKittelGHz, 2, "GHz")}
-        </span>
+        {analyticOverlayEnabled && (
+          <span>Model f₀ · {formatScientificNumber(bundle.fKittelGHz, 2, "GHz")}</span>
+        )}
         <span>
           Peak |<em style={{ fontFamily: "var(--fm-font-symbol)" }}>v</em>_g|:{" "}
           {formatScientificNumber(maxVg, 2, "km/s")}
         </span>
-        <span>
-          Max <em style={{ fontFamily: "var(--fm-font-symbol)" }}>L</em>_dec:{" "}
-          {formatScientificNumber(maxLdec, 2, "μm")}
-        </span>
+        {bundle.isAnalyticModel && (
+          <span>Model L_dec · {formatScientificNumber(maxLdec, 2, "μm")}</span>
+        )}
         <span>
           Marks: {path.highSymmetryLabels.map((m) => m.label).join(" · ")}
         </span>
-      </footer>
+      </footer>}
     </section>
   );
 }

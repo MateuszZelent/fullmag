@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, useLayoutEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -17,7 +17,7 @@ import {
   type NativeEigenFourierSpectrumPayload,
 } from "./dispersionModel";
 import { dispersionModuleStore } from "./dispersionStore";
-import { useDispersionSessionSync } from "./useDispersionSessionSync";
+import { useDispersionSessionSync, useScopedDispersionSpectra } from "./useDispersionSessionSync";
 import {
   syncBlochModeFieldSelection,
   syncFourierModeFieldSelection,
@@ -123,12 +123,40 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
     expect(dispersionModuleStore.get().fourierColormap).toBe("viridis");
   });
 
+  it("toggles the analytical model, heatmap and peaks independently", () => {
+    const contextStore = new AnalysisContextStore();
+    const host = mount(
+      <KernelContext.Provider value={{ analysisContext: contextStore } as never}>
+        <FourierDispersionSpectrumCard
+          material={{ ...DEFAULT_DISPERSION_MATERIAL, referenceAzimuthDeg: 90 }}
+          payload={MOCK_PAYLOAD}
+          physicsRegime="de"
+        />
+      </KernelContext.Provider>,
+    );
+    const analytical = host.querySelector<HTMLButtonElement>('[role="switch"][aria-label="Toggle analytical model"]')!;
+    const peaks = host.querySelector<HTMLButtonElement>('[role="switch"][aria-label="Toggle discrete eigenmode peaks"]')!;
+    const heatmap = Array.from(host.querySelectorAll("button")).find((button) => button.textContent === "Heatmap")!;
+    expect(analytical.getAttribute("aria-checked")).toBe("true");
+    act(() => analytical.click());
+    expect(contextStore.get().analyticOverlayEnabled).toBe(false);
+    expect(dispersionModuleStore.get().fourierShowHeatmap).toBe(true);
+    expect(dispersionModuleStore.get().fourierShowPeaks).toBe(true);
+    act(() => heatmap.click());
+    expect(heatmap.getAttribute("aria-pressed")).toBe("false");
+    expect(peaks.getAttribute("aria-checked")).toBe("true");
+    act(() => peaks.click());
+    expect(dispersionModuleStore.get().fourierShowPeaks).toBe(false);
+    expect(dispersionModuleStore.get().fourierShowHeatmap).toBe(false);
+  });
+
   it("binds a field from the current-study alias to its concrete run", () => {
     const source = { kind: "active-study", id: "active-study:current", sessionId: "session",
       runId: "current", status: "running", label: "Active" } as const;
     const context = new AnalysisContextStore({ activeSource: source });
     analysisRunCatalogStore.setRunsForTesting([], "live-A");
-    const mode = { modeIndex: 2, frequencyGHz: 1.2, kCoordRadPerUm: 1, peakIntensity: 1, fieldAvailable: true };
+    const mode = { modeIndex: 2, frequencyGHz: 1.2, kCoordRadPerUm: 1, peakIntensity: 1,
+      fieldAvailable: true, kVectorRadPerM: [1e6, 0, 0] as const };
     try {
       expect(syncFourierModeFieldSelection({ ...mode, runId: "live-A" }, context)?.runId).toBe("live-A");
       expect(syncFourierModeFieldSelection({ ...mode, runId: "obsolete-run" }, context)).toBeNull();
@@ -151,6 +179,62 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
     expect(dispersionModuleStore.get().nativeBlochDispersion).toBe(stored);
     act(() => context.setActiveSource({ ...source, id: "study-B", runId: "B", label: "B" }));
     expect(dispersionModuleStore.get().nativeBlochDispersion).toBeNull();
+  });
+
+  it("never renders the preceding run while waiting for the new source's effect", async () => {
+    const source = { kind: "active-study", id: "study-A", sessionId: "session",
+      runId: "A", status: "running", label: "A" } as const;
+    const context = new AnalysisContextStore({ activeSource: source });
+    const data = Object.freeze({ ...MOCK_PAYLOAD, runId: "A" });
+    const api = { analysis: { frequencyDomain: { eigenFourierSpectrumV2: () => new Promise(() => {}) } } };
+    const painted: (string | null)[] = [];
+    function SessionSync() { useDispersionSessionSync(); return null; }
+    function ReadSpectrum() {
+      const { nativeFourierSpectrum } = useScopedDispersionSpectra();
+      useLayoutEffect(() => { painted.push(nativeFourierSpectrum?.runId ?? null); });
+      return null;
+    }
+    mount(
+      <KernelContext.Provider value={{ analysisContext: context, api } as never}>
+        <SessionSync />
+        <ReadSpectrum />
+      </KernelContext.Provider>,
+    );
+    act(() => dispersionModuleStore.setNativeFourierSpectrum(data));
+    expect(painted.at(-1)).toBe("A");
+    painted.length = 0;
+    act(() => context.setActiveSource({ ...source, id: "study-B", runId: "B", label: "B" }));
+    expect(painted.length).toBeGreaterThan(0);
+    expect(painted).not.toContain("A");
+  });
+
+  it("rereads an initially absent Fourier spectrum when the catalog publishes", async () => {
+    const source = {
+      kind: "active-study", id: "active-study:current", runId: "current",
+      sessionId: "session", status: "running", label: "Active",
+    } as const;
+    const context = new AnalysisContextStore({ activeSource: source });
+    let published = false;
+    const api = { analysis: { frequencyDomain: { eigenFourierSpectrumV2: async () => (
+      published ? {
+        status: "ready",
+        run_id: "A",
+        stage_id: "stage-1",
+        revision: "r1",
+        payload: {
+          schema_version: "eigen_fourier_spectrum.v2",
+          k_vectors_rad_per_m: [[0, 0, 0]],
+          modes: [{ mode_index: 0, frequency_hz: 1e9, intensity_total: [1] }],
+        },
+      } : { status: "missing" }
+    ) } } };
+    function SessionSync() { useDispersionSessionSync(); return null; }
+    mount(<KernelContext.Provider value={{ analysisContext: context, api } as never}><SessionSync /></KernelContext.Provider>);
+    expect(dispersionModuleStore.get().nativeFourierSpectrum).toBeNull();
+    published = true;
+    await act(async () => analysisRunCatalogStore.setRunsForTesting([], null));
+    expect(dispersionModuleStore.get().nativeFourierSpectrum?.modes).toHaveLength(1);
+    analysisRunCatalogStore.reset();
   });
 
   it("does not query the old spectrum after a saved source changes", async () => {
@@ -187,7 +271,7 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
         return {
           status: "ready", run_id: "strip", generation_id: "gen-a", sampling_mode: "exact_from_mode_fields",
           requested_k_rad_per_m: [query.kx, 0, 0], resolved_k_rad_per_m: [query.kx, 0, 0],
-          candidates: [{ mode_index: 35, mode_id: "mode-0035", frequency_hz: 1.2e9,
+          candidates: [{ mode_index: 35, mode_id: "mode-0035", frequency_hz: 1.35e9,
             weight: 0.32, field_available: true, phase_alignment_rad: -0.75, cluster_size: 1 }],
         };
       } } },
@@ -201,7 +285,7 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
     Object.defineProperty(canvas, "getBoundingClientRect", {
       value: () => ({ left: 0, top: 0, width: 640, height: 360 }),
     });
-    const pointer = { bubbles: true, button: 0, clientX: 359, clientY: 165 };
+    const pointer = { bubbles: true, button: 0, clientX: 359, clientY: 108 };
     act(() => { canvas.dispatchEvent(new MouseEvent("mousedown", pointer)); });
     await act(async () => { canvas.dispatchEvent(new MouseEvent("mouseup", pointer)); });
     expect(calls).toHaveLength(1);
@@ -253,6 +337,8 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
       frequencyGHz: 1.35,
       kCoordRadPerUm: 10,
       peakIntensity: 0.9,
+      fieldAvailable: true,
+      kVectorRadPerM: [10e6, 0, 0],
     });
 
     const host = mount(
@@ -310,6 +396,7 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
           modeIndex: 14,
           frequencyGHz: 1.007,
           frequencyImagGHz: null,
+          fieldAvailable: true,
           intensityTotal: [0.02, 0.05, 1.0, 0.05, 0.95, 0.05, 0.02],
           intensityByComponent: {},
         },
@@ -318,6 +405,7 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
           modeIndex: 15,
           frequencyGHz: 1.008,
           frequencyImagGHz: null,
+          fieldAvailable: true,
           intensityTotal: [1.0, 0.05, 0.02, 0.01, 0.02, 0.05, 0.8],
           intensityByComponent: {},
         },
@@ -326,6 +414,7 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
           modeIndex: 108,
           frequencyGHz: 1.97,
           frequencyImagGHz: null,
+          fieldAvailable: true,
           intensityTotal: [0.05, 0.01, 0.01, 0.01, 0.01, 0.02, 1.0],
           intensityByComponent: {},
         },
@@ -334,6 +423,7 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
           modeIndex: 109,
           frequencyGHz: 1.98,
           frequencyImagGHz: null,
+          fieldAvailable: true,
           intensityTotal: [1.0, 0.02, 0.01, 0.01, 0.01, 0.01, 0.04],
           intensityByComponent: {},
         },
@@ -389,7 +479,9 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
 
     // Plot interior for width=640, showColorbar=true: padLeft=58, padRight=72, plotW=510, padTop=18, plotH=300
     const clickPlot = (kTarget: number, fTarget: number) => {
-      const rx = (kTarget - grid.kMinRadPerUm) / (grid.kMaxRadPerUm - grid.kMinRadPerUm);
+      const kMin = grid.kCellEdgesRadPerUm[0]!;
+      const kMax = grid.kCellEdgesRadPerUm[grid.nK]!;
+      const rx = (kTarget - kMin) / (kMax - kMin);
       const ry = (fTarget - grid.fMinGHz) / (grid.fMaxGHz - grid.fMinGHz);
       const clientX = 58 + rx * 510;
       const clientY = 18 + (1 - ry) * 300;
@@ -504,7 +596,7 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
         />
       </KernelContext.Provider>,
     );
-    expect(host.textContent).toContain("Finite sample (open BC)");
+    expect(host.textContent).toContain("Spatial mode projection");
     expect(host.textContent).toContain("v2_volume_weighted_mean");
     const singleList = host.querySelector('[data-testid="fourier-single-point-list"]');
     expect(singleList).toBeTruthy();
@@ -522,8 +614,9 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
     expect(
       host.querySelector('[data-testid="dispersion-selected-mode-bar"]')?.textContent,
     ).toContain("Spectrum only");
-    // Audit L2: Candidate strip must render exactly once (not duplicated 3x)
-    expect(host.querySelectorAll('[data-testid="fourier-k-candidates-strip"]')).toHaveLength(1);
+    // The full single-k list is the only candidate control in this view.
+    expect(host.querySelectorAll('[data-testid="fourier-single-point-list"]')).toHaveLength(1);
+    expect(host.querySelector('[data-testid="fourier-k-candidates-strip"]')).toBeNull();
 
     // 2) Signed +k vs -k separation + near-degenerate cluster subspace weight
     const signedPayload: NativeEigenFourierSpectrumPayload = {
@@ -613,6 +706,7 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
           kCoordRadPerUm: 10,
           peakIntensity: 0.91,
           runId: "run-beta",
+          fieldAvailable: true,
           generationId: "gen-beta-1-stale",
         },
         contextStore,
@@ -626,6 +720,8 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
           kCoordRadPerUm: 10,
           peakIntensity: 0.91,
           runId: "run-beta",
+          fieldAvailable: true,
+          kVectorRadPerM: [10e6, 0, 0],
           generationId: "gen-beta-2",
         },
         contextStore,

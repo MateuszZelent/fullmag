@@ -2511,3 +2511,34 @@ dialog.fm-confirm-dialog::backdrop {
   outline: 2px solid var(--fm-focus-ring, var(--fm-accent));
   outline-offset: -2px;
 }
+
+.fm-dispersion-spatial {
+  container: dispersion-spatial / inline-size;
+  min-inline-size: 0;
+}
+
+.fm-dispersion-spatial__plots {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--fm-space-3);
+}
+
+.fm-dispersion-spatial__controls {
+  display: none;
+}
+
+@container dispersion-spatial (inline-size < 42rem) {
+  .fm-dispersion-spatial__controls {
+    display: flex;
+    margin-block-end: var(--fm-space-2);
+  }
+
+  .fm-dispersion-spatial__plots {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .fm-dispersion-spatial__plots[data-compact-plot="surface"] > .fm-dispersion-spatial__ifc,
+  .fm-dispersion-spatial__plots[data-compact-plot="ifc"] > .fm-dispersion-spatial__surface {
+    display: none;
+  }
+}

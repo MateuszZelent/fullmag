@@ -39,6 +39,7 @@ import {
   fullSkfHeatmapRange,
   generateDispersionPythonSnippet,
   handleDispersionPointPick,
+  openDispersionFrequencySlice,
   isSkfRangeZoomed,
   panSkfViewRange,
   parseNativeFourierSpectrumPayload,
@@ -165,6 +166,21 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
     expect(oopBundle.path1D.highSymmetryLabels.map((m) => m.label)).toEqual(["Γ", "X", "M", "Γ"]);
   });
 
+  it("uses the configured PSSW order once in the fixed-axis analytical overlay", () => {
+    const material = { ...DEFAULT_DISPERSION_MATERIAL, subbandIndex: 1 };
+    const curves = evaluateAnalyticOverlayCurvesForSkf({
+      kMin: -2, kMax: 2, material,
+      physicsRegime: "dipolar_saddle", pathKind: "de", angleDeg: 90,
+      modelShortName: "KS", secondaryBranchLabel: "PSSW n=2",
+      includeSecondary: true, includeOrthogonalComparison: false,
+    });
+    const first = curves.primaryPoints[0]!;
+    expect(first.freqGHz).toBeCloseTo(evalDispersionFreqGHz(0, first.kRadPerUm, material, 0, "dipolar_saddle"), 10);
+    expect(curves.secondaryPoints[0]!.freqGHz).toBeCloseTo(
+      evalDispersionFreqGHz(0, first.kRadPerUm, material, 1, "dipolar_saddle"), 10,
+    );
+  });
+
   it("Review Focus #4: clicking an analytic-only point emits analyticOnlyNotice gracefully without crashing", () => {
     const store = createAnalysisContextStore();
     const registry = createDerivedDatasetRegistry();
@@ -184,8 +200,6 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
     });
 
     const outcome = handleDispersionPointPick(1.2, 2.4, bundle, store);
-    expect(outcome.triggeredAnalyticNotice).toBe(true);
-    expect(outcome.loadedSimulatedFieldRef).toBeNull();
     expect(outcome.selectedPoint.isAnalyticOnly).toBe(true);
     expect(outcome.selectedPoint.grad.vgMagKmPerS).toBeGreaterThan(0);
 
@@ -334,13 +348,31 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
     expect(bundle3D.provenanceBadge).toBe("SIMULATED 2D");
     expect(bundle3D.hasSimulatedSpatialMode).toBe(true);
 
-    // Clicking a point with simulated spatial mode loads ActiveResultFieldRef cleanly
     const store = createAnalysisContextStore();
-    const pickSim = handleDispersionPointPick(0, 2.0, bundle3D, store);
-    expect(pickSim.triggeredAnalyticNotice).toBe(false);
-    expect(pickSim.loadedSimulatedFieldRef?.sourceKind).toBe("trajectory-mode-slice");
-    expect(store.get().analyticOnlyNotice).toBe(false);
-    expect(store.get().activeResultFieldRef?.modeSlice2D?.nx).toBe(2);
+    const savedSlice = openDispersionFrequencySlice(bundle3D, store);
+    expect(savedSlice).toMatchObject({
+      sourceKind: "trajectory-mode-slice",
+      sourceId,
+      frequencyHz: 15e9,
+      modeSlice2D: { nx: 2 },
+    });
+    expect(savedSlice?.kVectorRadPerM).toBeUndefined();
+    expect(store.get().focus?.kRadPerM).toBeUndefined();
+
+    handleDispersionPointPick(0, 2, bundle3D, store, {
+      frequencyGHz: 16,
+      fromSimulation: true,
+    });
+    expect(store.get().focus).toMatchObject({ frequencyHz: 16e9, kRadPerM: [0, 2e6] });
+    expect(store.get().activeResultFieldRef).toBeNull();
+    handleDispersionPointPick(3, -1, bundle3D, store, {
+      frequencyGHz: 18,
+      fromSimulation: true,
+    });
+    expect(store.get().activeResultFieldRef).toBeNull();
+    expect(openDispersionFrequencySlice(bundle3D, store)?.id).toBe(savedSlice?.id);
+    expect(store.get().focus?.frequencyHz).toBe(15e9);
+
   });
 
   it("manages dispersion module store, Unicode formatting, and Python export cleanly", () => {
@@ -502,7 +534,7 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
     });
     expect(fourierBundle.hasSimulatedFourierSpectrum).toBe(true);
     expect(fourierBundle.simulatedFourierModeCount).toBe(2);
-    expect(fourierBundle.provenanceBadge).toBe("SIMULATED FEM + KS");
+    expect(fourierBundle.provenanceBadge).toBe("SIMULATED FEM + MODEL");
     expect(fourierBundle.provenanceSummary).toContain("2 modes");
   });
 
@@ -919,6 +951,7 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
         frequencyGHz: 1.01,
         kCoordRadPerUm: -29.5,
         peakIntensity: 0.9,
+        fieldAvailable: true,
         axisLabel: "k_x",
         kVectorRadPerM: [-29.5e6, 0, 0],
       },
@@ -937,11 +970,13 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
         frequencyGHz: 0.55,
         kCoordRadPerUm: -23.0,
         peakIntensity: 0.8,
+        fieldAvailable: true,
+        kVectorRadPerM: [-23.0e6, 0, 0],
       },
       contextStore.get().activeSource,
     );
-    expect(directFourierRef.kVectorRadPerM).toEqual([-23.0e6, 0, 0]);
-    expect(directFourierRef.sampleIndex).toBe(0);
+    expect(directFourierRef?.kVectorRadPerM).toEqual([-23.0e6, 0, 0]);
+    expect(directFourierRef?.sampleIndex).toBe(0);
 
     const blochMode = {
       id: "sample-2:mode-1",
@@ -1004,7 +1039,7 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
       nativeBlochModeCount: 2,
       nativeBlochKPointCount: 2,
     });
-    expect(blochBundle.provenanceBadge).toBe("SIMULATED BLOCH + KS");
+    expect(blochBundle.provenanceBadge).toBe("SIMULATED BLOCH + MODEL");
     expect(blochBundle.simulated1DPoints).toHaveLength(2);
   });
 
@@ -1204,6 +1239,7 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
     dom.document.body.appendChild(host);
     const root = createRoot(host);
     const CenterWorkspace = dispersionAnalysisPlugin.CenterWorkspace;
+    const SyncController = dispersionAnalysisPlugin.SyncController!;
     const KsRightToolPanel = dispersionAnalysisPlugin.RightToolPanels.find(
       (panel) => panel.id === "dispersion-ks",
     )!.Component;
@@ -1235,6 +1271,7 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
               } as unknown as KernelApi
             }
           >
+            <SyncController />
             <CenterWorkspace
               store={store}
               datasetRegistry={derived}
@@ -1255,7 +1292,7 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
       expect(host.textContent).toContain("Recovered");
       expect(host.textContent).toContain("Incomplete window: 160 / 230 certified modes");
       expect(host.textContent).toContain(
-        "Spatial FT of k=0 Eigenmodes — 161 k-projection points",
+        "161 projection samples of one eigensolve sample",
       );
       const rightModelBadge = host.querySelector(
         '[data-testid="dispersion-right-model-badge"]',

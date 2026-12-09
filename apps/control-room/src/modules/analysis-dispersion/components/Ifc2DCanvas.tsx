@@ -56,6 +56,8 @@ export function Ifc2DCanvas({
   const themeRevision = useThemeRevision();
   const [size, setSize] = useState<{ w: number; h: number }>({ w: 360, h: 320 });
 
+  const showHeatmap = useDispersionSelector((s) => s.showIfcHeatmap);
+  const showContours = useDispersionSelector((s) => s.showIfcContours);
   const showVgArrows = useDispersionSelector((s) => s.showVgArrows);
   const showCaustics = useDispersionSelector((s) => s.showCaustics);
   const showDmiGhost = useDispersionSelector((s) => s.showDmiGhost);
@@ -69,9 +71,9 @@ export function Ifc2DCanvas({
     if (!host || typeof ResizeObserver !== "function") return;
     const observer = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
-      if (!rect) return;
-      const w = Math.max(220, Math.round(rect.width));
-      const h = Math.max(220, Math.round(rect.height));
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+      const w = Math.round(rect.width);
+      const h = Math.round(rect.height);
       setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
     });
     observer.observe(host);
@@ -100,13 +102,15 @@ export function Ifc2DCanvas({
     const palette = resolveScientificChartPalette(canvas);
     renderIfc2DToContext(ctx, bundle, size.w, size.h, palette, {
       background: "view",
+      showHeatmap,
+      showContours,
       showVgArrows,
       showCaustics,
       showDmiGhost,
       selectedPoint,
       includeAnnotations: true,
     });
-  }, [bundle, selectedPoint, showCaustics, showDmiGhost, showVgArrows, size.h, size.w, themeRevision]);
+  }, [bundle, selectedPoint, showCaustics, showContours, showDmiGhost, showHeatmap, showVgArrows, size.h, size.w, themeRevision]);
 
   const pngConfig = useMemo<Plot3DExportDialogPngConfig>(
     () => ({
@@ -116,6 +120,8 @@ export function Ifc2DCanvas({
           bundle,
           cssWidth: size.w,
           cssHeight: size.h,
+          showHeatmap,
+          showContours,
           showVgArrows,
           showCaustics,
           showDmiGhost,
@@ -125,10 +131,13 @@ export function Ifc2DCanvas({
         });
       },
     }),
-    [bundle, selectedPoint, showCaustics, showDmiGhost, showVgArrows, size.h, size.w],
+    [bundle, selectedPoint, showCaustics, showContours, showDmiGhost, showHeatmap, showVgArrows, size.h, size.w],
   );
 
+  const showIfc = bundle.analyticVisible || bundle.hasSimulated2DGrid;
+
   const handleClick = (event: MouseEvent<HTMLCanvasElement>) => {
+    if (!showIfc || !showContours) return;
     const rect = event.currentTarget.getBoundingClientRect();
     const px = rect.width > 0 ? ((event.clientX - rect.left) / rect.width) * size.w : 0;
     const py = rect.height > 0 ? ((event.clientY - rect.top) / rect.height) * size.h : 0;
@@ -144,6 +153,7 @@ export function Ifc2DCanvas({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLCanvasElement>) => {
+    if (!showIfc || !showContours) return;
     const stepDiv = event.shiftKey ? 5 : 20;
     const stepKz = kzSpan / stepDiv;
     const stepKy = kySpan / stepDiv;
@@ -195,13 +205,32 @@ export function Ifc2DCanvas({
             </span>
             )
           </h3>
-          {bundle.isAnalyticModel && (
+          {bundle.isAnalyticModel && bundle.analyticVisible && (
             <Badge variant="warning">
               {analyticBadgeLabel ?? "ANALYTIC MODEL"}
             </Badge>
           )}
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
+        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
+          {bundle.simulatedIfcSliceValues && (
+            <Button
+              size="sm"
+              variant={showHeatmap ? "secondary" : "ghost"}
+              aria-pressed={showHeatmap}
+              onClick={() => dispersionModuleStore.patchState({ showIfcHeatmap: !showHeatmap })}
+            >
+              Heatmap
+            </Button>
+          )}
+          <Button
+            size="sm"
+            disabled={!showIfc}
+            variant={showContours ? "secondary" : "ghost"}
+            aria-pressed={showIfc && showContours}
+            onClick={() => dispersionModuleStore.patchState({ showIfcContours: !showContours })}
+          >
+            Contours
+          </Button>
           <label style={{ display: "inline-flex", alignItems: "center", gap: "var(--fm-space-1)" }}>
             <Switch
               checked={showVgArrows}
@@ -236,7 +265,6 @@ export function Ifc2DCanvas({
         style={{
           position: "relative",
           height: "clamp(250px, 38vh, 360px)",
-          minHeight: 240,
           flex: "0 0 auto",
           minInlineSize: 0,
           overflow: "hidden",
@@ -261,10 +289,17 @@ export function Ifc2DCanvas({
         />
       </div>
 
-      <footer
+      {showIfc && <footer
         className="fm-analysis-plots__physical-context"
         style={{ fontVariantNumeric: "tabular-nums" }}
       >
+        {showHeatmap && bundle.simulatedIfcSliceValues && (
+          <span>
+            Heatmap · {bundle.simulatedIfcSliceFrequencyGHz === null
+              ? "frequency unavailable"
+              : formatScientificNumber(bundle.simulatedIfcSliceFrequencyGHz, 3, "GHz")}
+          </span>
+        )}
         <span>
           Caustics:{" "}
           {bundle.caustics.meanConeHalfAngleDeg != null
@@ -283,7 +318,7 @@ export function Ifc2DCanvas({
           DMI max |Δ<em style={{ fontFamily: "var(--fm-font-symbol)" }}>f</em>|:{" "}
           {formatScientificNumber(bundle.nonReciprocity.maxAbsShiftGHz, 3, "GHz")}
         </span>
-      </footer>
+      </footer>}
 
       {exportDialogOpen ? (
         <Plot3DExportDialog

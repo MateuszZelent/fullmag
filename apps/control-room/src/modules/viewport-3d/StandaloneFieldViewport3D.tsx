@@ -85,6 +85,7 @@ import {
   resolveViewport3DCanvasDpr,
   resolveViewport3DCanvasGlOptions,
 } from "./viewport3dVisualProfile";
+import { dragViewCubeCamera } from "./orientation/cameraOrientation";
 
 export type StandaloneField3DGeometry =
   | {
@@ -318,6 +319,13 @@ function StandaloneSceneRenderPass() {
   return null;
 }
 
+const FIELD_ORBIT_KEY_DIRECTION: Partial<Record<string, readonly [number, number]>> = {
+  ArrowLeft: [-1, 0],
+  ArrowRight: [1, 0],
+  ArrowUp: [0, -1],
+  ArrowDown: [0, 1],
+};
+
 function FittedCameraAndOrbit({
   bounds,
   resetNonce,
@@ -356,6 +364,47 @@ function FittedCameraAndOrbit({
     }
     invalidate();
   }, [bounds.center, distance, fitSignature, getThree, invalidate]);
+
+  useEffect(() => {
+    const canvas = getThree().gl.domElement;
+    const previousTabIndex = canvas.getAttribute("tabindex");
+    const previousLabel = canvas.getAttribute("aria-label");
+    canvas.setAttribute("tabindex", "0");
+    canvas.setAttribute("aria-label", "3D field viewport. Arrow keys orbit, plus and minus zoom.");
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented) return;
+      const controls = controlsRef.current;
+      if (!controls) return;
+      const { camera } = getThree();
+      const direction = FIELD_ORBIT_KEY_DIRECTION[event.key];
+      if (direction) {
+        const orbit = dragViewCubeCamera(
+          { position: camera.position.toArray(), target: controls.target.toArray(), up: camera.up.toArray() },
+          direction[0], direction[1], event.shiftKey ? 0.18 : 0.08, "object",
+        );
+        camera.position.set(...orbit.position);
+        camera.up.set(...orbit.up);
+      } else if (event.key === "+" || event.key === "=" || event.key === "-") {
+        const scale = event.key === "-" ? 1.12 : 1 / 1.12;
+        const radius = camera.position.distanceTo(controls.target);
+        const zoomRadius = Math.max(distance / 20, Math.min(distance * 30, radius * scale));
+        if (radius > 0) camera.position.lerp(controls.target, 1 - zoomRadius / radius);
+      } else {
+        return;
+      }
+      event.preventDefault();
+      controls.update();
+      invalidate();
+    };
+    canvas.addEventListener("keydown", onKeyDown);
+    return () => {
+      canvas.removeEventListener("keydown", onKeyDown);
+      if (previousTabIndex === null) canvas.removeAttribute("tabindex");
+      else canvas.setAttribute("tabindex", previousTabIndex);
+      if (previousLabel === null) canvas.removeAttribute("aria-label");
+      else canvas.setAttribute("aria-label", previousLabel);
+    };
+  }, [distance, getThree, invalidate]);
 
   return (
     <>

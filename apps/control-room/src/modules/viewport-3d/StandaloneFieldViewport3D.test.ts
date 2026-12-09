@@ -24,6 +24,17 @@ const standaloneViewportSource = readFileSync(
 ).replace(/\r\n/g, "\n");
 
 describe("StandaloneFieldViewport3D instanced vector arrows", () => {
+  it("scopes keyboard orbit and zoom to the field canvas and removes the listener", () => {
+    const start = standaloneViewportSource.indexOf("function FittedCameraAndOrbit");
+    const end = standaloneViewportSource.indexOf("function FdmVoxelFieldLayer", start);
+    const controls = standaloneViewportSource.slice(start, end);
+    expect(controls).toContain('canvas.setAttribute("tabindex", "0")');
+    expect(controls).toContain('canvas.addEventListener("keydown", onKeyDown)');
+    expect(controls).toContain('canvas.removeEventListener("keydown", onKeyDown)');
+    expect(controls).toMatch(/dragViewCubeCamera\([\s\S]*?"object",/);
+    expect(controls).toContain("controls.update()");
+  });
+
   it("keeps the selected range policy separate from an applied phase/phasor envelope", () => {
     const values = Float32Array.of(-1, 4);
     expect(

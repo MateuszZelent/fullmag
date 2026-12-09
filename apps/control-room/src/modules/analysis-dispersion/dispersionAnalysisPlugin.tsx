@@ -18,8 +18,8 @@ import {
   deriveModalPublicationUiState,
   ModalPublicationStatusBanner,
 } from "@/modules/inspector/public";
-import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
+import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { BlochDispersionBandCard } from "./components/BlochDispersionBandCard";
 import { Dispersion1DCutCard } from "./components/Dispersion1DCutCard";
 import { Dispersion3DCanvas } from "./components/Dispersion3DCanvas";
@@ -29,10 +29,17 @@ import { FourierDispersionSpectrumCard } from "./components/FourierDispersionSpe
 import { Ifc2DCanvas } from "./components/Ifc2DCanvas";
 import {
   buildFourierDispersionHeatmap,
+  formatScientificNumber,
+  openDispersionFrequencySlice,
   resolveDispersionBundle,
 } from "./dispersionModel";
 import { dispersionModuleStore, useDispersionSelector } from "./dispersionStore";
-import { useDispersionSessionSync } from "./useDispersionSessionSync";
+import { DispersionSyncController, useScopedDispersionSpectra } from "./useDispersionSessionSync";
+
+const COMPACT_PLOT_OPTIONS = [
+  { label: "3D Surface", value: "surface" },
+  { label: "2D IFC", value: "ifc" },
+] as const;
 
 function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
   const kernel = useContext(KernelContext);
@@ -56,18 +63,12 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     useCallback(() => null, []),
   );
   const [registryRev, setRegistryRev] = useState(0);
-  const nativeFourierSpectrum = useDispersionSelector((s) => s.nativeFourierSpectrum);
-  const nativeBlochDispersion = useDispersionSelector((s) => s.nativeBlochDispersion);
+  const {
+    nativeFourierSpectrum, nativeBlochDispersion, windowCompleteness, sourceKey,
+  } = useScopedDispersionSpectra();
+  const [compactPlot, setCompactPlot] = useState<"surface" | "ifc">("surface");
 
   useEffect(() => derivedRegistry.subscribe(() => setRegistryRev((n) => n + 1)), [derivedRegistry]);
-
-  // Reset transient selected k* / f_0 slice whenever activeSource switches
-  const activeSourceId = activeSource?.id ?? null;
-  useEffect(() => {
-    dispersionModuleStore.clearTransientSelection();
-  }, [activeSourceId]);
-
-  useDispersionSessionSync();
 
   const uiRegime = useDispersionSelector((s) => s.uiRegime);
   const material = useDispersionSelector((s) => s.material);
@@ -87,6 +88,7 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       nativeBlochDispersion
         ? nativeBlochDispersion.modes.map((m) => ({
             kCoordRadPerUm: m.kCoordRadPerUm,
+            kxRadPerUm: m.kVectorRadPerM[0] * 1e-6,
             kzRadPerUm: m.kVectorRadPerM[2] * 1e-6,
             kyRadPerUm: m.kVectorRadPerM[1] * 1e-6,
             freqGHz: m.frequencyGHz,
@@ -148,26 +150,12 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
   const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
     findCatalogRunForSource(s.runs, activeSource),
   );
-  const catalogRevision = useAnalysisRunCatalogSelector((s) => s.revision);
-  const windowDiagnostics = useDispersionSelector((s) => s.windowDiagnostics);
-  const apiBaseUrl =
-    kernelApi && typeof kernelApi.getBaseUrl === "function"
-      ? kernelApi.getBaseUrl()
-      : "";
-  const activeSourceRunId =
-    activeSource && (activeSource.kind === "saved-run" || activeSource.kind === "active-study")
-      ? activeSource.runId
-      : null;
-  const expectedDiagSourceKey = `${apiBaseUrl}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}::${activeSourceRunId ?? ""}::r${catalogRevision}`;
-  const scopedWindowCompleteness =
-    windowDiagnostics.sourceKey === expectedDiagSourceKey
-      ? windowDiagnostics.completeness
-      : null;
-
-  const effectiveModeCount = nativeFourierSpectrum
-    ? nativeFourierSpectrum.modes.length
-    : (activeCatalogRun?.mode_count ??
-        (bundle.hasSimulated2DGrid || Boolean(bundle.simulated1DHeatmap) ? 1 : 0));
+  const effectiveModeCount = Math.max(
+    nativeFourierSpectrum?.modes.length ?? 0,
+    nativeBlochDispersion?.modes.length ?? 0,
+    activeCatalogRun?.mode_count ?? 0,
+  );
+  const frequencySlice = bundle.simulatedModeSlice2D;
   const publicationUiState = deriveModalPublicationUiState(
     activeCatalogRun,
     effectiveModeCount,
@@ -195,11 +183,12 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         modeCount={effectiveModeCount}
         spectrumConfirmed={
           Boolean(nativeFourierSpectrum) ||
-          Boolean(scopedWindowCompleteness) ||
+          Boolean(nativeBlochDispersion) ||
+          Boolean(windowCompleteness) ||
           activeCatalogRun?.mode_count === 0
         }
-        windowCompleteness={scopedWindowCompleteness}
-        hasAnalyticOverlayFallback={bundle.isAnalyticModel}
+        windowCompleteness={windowCompleteness}
+        hasAnalyticOverlayFallback={bundle.isAnalyticModel && bundle.analyticVisible}
       />
 
       {analyticOnlyNotice && analyticOnlyNoticeMessage && (
@@ -219,7 +208,6 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", flexWrap: "wrap" }}>
-            <Badge variant="warning">{analyticBadgeOverride ?? "ANALYTIC MODEL"}</Badge>
             <span>{analyticOnlyNoticeMessage}</span>
           </div>
           <Button
@@ -237,30 +225,52 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
           payload={nativeFourierSpectrum}
           material={material}
           physicsRegime={bundle.physicsRegime}
+          spectrumSampleCount={windowCompleteness?.spectrumSampleCount}
         />
       )}
 
-      {!nativeFourierSpectrum && nativeBlochDispersion && (
-        <BlochDispersionBandCard payload={nativeBlochDispersion} />
+      {nativeBlochDispersion && <BlochDispersionBandCard payload={nativeBlochDispersion} />}
+
+      {frequencySlice && (
+        <div className="fm-analysis-plots__physical-context">
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              if (openDispersionFrequencySlice(bundle, analysisContext)) {
+                analysisContext.setViewSurface("charts");
+                analysisContext.setSplitMode("split-2d");
+              }
+            }}
+          >
+            Open temporal FFT slice · {formatScientificNumber(frequencySlice.focus_frequency_hz * 1e-9, 3, "GHz")}
+          </Button>
+        </div>
       )}
 
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))",
-          gap: "var(--fm-space-3)",
-          minInlineSize: 0,
-        }}
-      >
-        <Dispersion3DCanvas bundle={bundle} analyticBadgeLabel={analyticBadgeOverride} />
-        <Ifc2DCanvas bundle={bundle} analyticBadgeLabel={analyticBadgeOverride} />
+      <div className="fm-dispersion-spatial">
+        <div className="fm-dispersion-spatial__controls">
+          <SegmentedControl
+            aria-label="Dispersion spatial plot"
+            options={COMPACT_PLOT_OPTIONS}
+            value={compactPlot}
+            onValueChange={setCompactPlot}
+          />
+        </div>
+        <div className="fm-dispersion-spatial__plots" data-compact-plot={compactPlot}>
+          <div className="fm-dispersion-spatial__surface">
+            <Dispersion3DCanvas bundle={bundle} analyticBadgeLabel={analyticBadgeOverride} />
+          </div>
+          <div className="fm-dispersion-spatial__ifc">
+            <Ifc2DCanvas bundle={bundle} analyticBadgeLabel={analyticBadgeOverride} />
+          </div>
+        </div>
       </div>
 
       <Dispersion1DCutCard
         bundle={bundle}
         analyticBadgeLabel={analyticBadgeOverride}
-        nativeFourierGrid={nativeFourierGrid}
-        nativeFourierSpectrum={nativeFourierSpectrum}
+        plotSourceKey={sourceKey ?? activeSource?.id ?? null}
       />
     </div>
   );
@@ -283,6 +293,7 @@ export const dispersionAnalysisPlugin: AnalyzeModulePlugin = {
   supportsBatchFolder: true,
   LeftPanel: DispersionLeftPanel,
   CenterWorkspace: DispersionCenterWorkspace,
+  SyncController: DispersionSyncController,
   RightToolPanels: DISPERSION_RIGHT_TOOL_PANELS,
   spatialCapabilities: {
     supports2D: true,
