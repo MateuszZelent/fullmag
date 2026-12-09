@@ -50,7 +50,7 @@ function resolveRunnerContainerForWorker(workerId) {
   return RUNNER_UI_CONTAINER;
 }
 const POLL_MS = Math.max(500, Number(process.env.TESTLAB_PROVISIONER_POLL_MS || "1000"));
-const MAIN_REPO = resolveMainRepo(process.env.FULLMAG_MAIN_REPO || "/home/kkingstoun/git/fullmag");
+let mainRepo;
 
 function resolveMainRepo(candidate) {
   const abs = path.resolve(candidate);
@@ -392,7 +392,7 @@ const REPO_SUITE_MAX_OUTPUT_CHARS = 512 * 1024;
 function removeDetachedEvalWorktree(evalDir, pushLog) {
   if (!evalDir || !path.basename(evalDir).startsWith("_valid-")) return;
   try {
-    execFileSync("git", ["-C", MAIN_REPO, "worktree", "remove", "--force", evalDir], {
+    execFileSync("git", ["-C", mainRepo, "worktree", "remove", "--force", evalDir], {
       encoding: "utf8",
       timeout: 15_000,
     });
@@ -409,7 +409,7 @@ function ensureDetachedWorktreeForSha(targetSha, pushLog) {
     throw new Error(`Nieprawidłowy target_commit SHA: '${targetSha}'`);
   }
   const shortSha = targetSha.slice(0, 10);
-  const worktreesDir = path.resolve(MAIN_REPO, "..", "worktrees");
+  const worktreesDir = path.resolve(mainRepo, "..", "worktrees");
   const evalDir = path.join(worktreesDir, `_valid-${shortSha}`);
   if (existsSync(evalDir)) {
     // Verify existing detached worktree matches exact SHA and is strictly clean.
@@ -433,19 +433,19 @@ function ensureDetachedWorktreeForSha(targetSha, pushLog) {
     removeDetachedEvalWorktree(evalDir, pushLog);
   }
   try {
-    execFileSync("git", ["-C", MAIN_REPO, "cat-file", "-e", `${targetSha}^{commit}`], {
+    execFileSync("git", ["-C", mainRepo, "cat-file", "-e", `${targetSha}^{commit}`], {
       stdio: "ignore",
       timeout: 5000,
     });
   } catch {
     pushLog(`[PROVISIONER] Pobieranie commita ${shortSha} z origin (git fetch)...`, "build");
-    execFileSync("git", ["-C", MAIN_REPO, "fetch", "origin"], {
+    execFileSync("git", ["-C", mainRepo, "fetch", "origin"], {
       encoding: "utf8",
       timeout: 60_000,
     });
   }
   pushLog(`[PROVISIONER] Tworzenie czystego worktree ewaluacyjnego ${evalDir} @ ${shortSha}...`, "build");
-  execFileSync("git", ["-C", MAIN_REPO, "worktree", "add", "--detach", evalDir, targetSha], {
+  execFileSync("git", ["-C", mainRepo, "worktree", "add", "--detach", evalDir, targetSha], {
     encoding: "utf8",
     timeout: 30_000,
   });
@@ -456,7 +456,7 @@ function discoverRegisteredCheckouts() {
   const containers = listDockerContainers();
   let raw = "";
   try {
-    raw = execFileSync("git", ["-C", MAIN_REPO, "worktree", "list", "--porcelain"], {
+    raw = execFileSync("git", ["-C", mainRepo, "worktree", "list", "--porcelain"], {
       encoding: "utf8",
       timeout: 8000,
     });
@@ -480,7 +480,7 @@ function discoverRegisteredCheckouts() {
       }
     }
     if (!wtPath || !existsSync(wtPath)) continue;
-    const isMain = path.resolve(wtPath) === path.resolve(MAIN_REPO);
+    const isMain = path.resolve(wtPath) === path.resolve(mainRepo);
     const baseName = path.basename(wtPath);
     let checkoutId = isMain ? "master" : baseName;
     if (seenIds.has(checkoutId)) {
@@ -914,12 +914,12 @@ async function executeProvisionJob(job) {
     }
 
     if (!reused) {
-      const launcherPath = path.join(MAIN_REPO, "scripts", "docker_dev.py");
+      const launcherPath = path.join(mainRepo, "scripts", "docker_dev.py");
       const args = [
         "-u",
         launcherPath,
         "--repo-root",
-        MAIN_REPO,
+        mainRepo,
         "up",
         ...(needsFrontend ? [] : ["--headless"]),
         "--source-root",
@@ -932,7 +932,7 @@ async function executeProvisionJob(job) {
 
       const exitCode = await new Promise((resolve) => {
         const child = spawn("python3", args, {
-          cwd: MAIN_REPO,
+          cwd: mainRepo,
           env: { ...process.env, PYTHONUNBUFFERED: "1" },
           stdio: ["ignore", "pipe", "pipe"],
         });
@@ -1058,7 +1058,7 @@ let lastPublishedRefsHash = null;
 
 async function publishLocalRemoteSnapshot() {
   try {
-    const lsRaw = execFileSync("git", ["-C", MAIN_REPO, "ls-remote", "--heads", "origin"], {
+    const lsRaw = execFileSync("git", ["-C", mainRepo, "ls-remote", "--heads", "origin"], {
       encoding: "utf8",
       timeout: 15_000,
     });
@@ -1092,7 +1092,7 @@ async function publishLocalRemoteSnapshot() {
       try {
         const counts = execFileSync(
           "git",
-          ["-C", MAIN_REPO, "rev-list", "--left-right", "--count", `${pair.base_sha}...${pair.head_sha}`],
+          ["-C", mainRepo, "rev-list", "--left-right", "--count", `${pair.base_sha}...${pair.head_sha}`],
           { encoding: "utf8", timeout: 8000 },
         ).trim();
         const [behindRaw, aheadRaw] = counts.split(/\s+/);
@@ -1100,7 +1100,7 @@ async function publishLocalRemoteSnapshot() {
         const aheadBy = Number(aheadRaw || 0);
         const filesRaw = execFileSync(
           "git",
-          ["-C", MAIN_REPO, "diff", "--name-only", `${pair.base_sha}...${pair.head_sha}`],
+          ["-C", mainRepo, "diff", "--name-only", `${pair.base_sha}...${pair.head_sha}`],
           { encoding: "utf8", timeout: 8000 },
         );
         const changedFiles = filesRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
@@ -1132,14 +1132,15 @@ async function publishLocalRemoteSnapshot() {
   }
 }
 
-async function mainLoop() {
+export async function runProvisioner() {
+  mainRepo = resolveMainRepo(process.env.FULLMAG_MAIN_REPO || "/home/kkingstoun/git/fullmag");
   let gpuInfo = detectHostGpus();
   console.log(
     JSON.stringify({
       event: "testlab.fullmag_provisioner.started",
       node_id: NODE_ID,
       portal_url: PORTAL_URL,
-      main_repo: MAIN_REPO,
+      main_repo: mainRepo,
       runner_ui_container: RUNNER_UI_CONTAINER,
       runner_solver_container: RUNNER_SOLVER_CONTAINER,
       gpu_available: gpuInfo.gpu_available,
@@ -1168,7 +1169,7 @@ async function mainLoop() {
           node_id: NODE_ID,
           hostname: os.hostname(),
           display_name: NODE_DISPLAY_NAME,
-          main_repo: MAIN_REPO,
+          main_repo: mainRepo,
           capabilities: [
             "fullmag-checkout-provision",
             "repo-suite",
@@ -1210,5 +1211,5 @@ if (
   process.argv[1] &&
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
 ) {
-  void mainLoop();
+  await runProvisioner();
 }
