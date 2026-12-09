@@ -1912,14 +1912,32 @@ fn eigen_policy_floquet_k_has_nontrivial_phase(
     })
 }
 
-fn eigen_policy_floquet_phase_is_nontrivial(plan: &FemEigenPlanIR) -> bool {
+/// Both planner and runner admit only paths whose nonzero emitted samples have
+/// nontrivial seam phase. A true Gamma sample uses the dedicated k=0 route.
+pub fn eigen_policy_floquet_phase_is_nontrivial(plan: &FemEigenPlanIR) -> bool {
     match plan.k_sampling.as_ref() {
         Some(fullmag_ir::KSamplingIR::Single { k_vector }) => {
             eigen_policy_floquet_k_has_nontrivial_phase(plan, *k_vector)
         }
-        Some(fullmag_ir::KSamplingIR::Path { points, .. }) => points
-            .iter()
-            .any(|point| eigen_policy_floquet_k_has_nontrivial_phase(plan, point.k_vector)),
+        Some(fullmag_ir::KSamplingIR::Path { points, samples_per_segment, closed }) => {
+            if points.len() < 2 || samples_per_segment.len() != points.len() - usize::from(!*closed) {
+                return false;
+            }
+            let mut has_nonzero = false;
+            for (segment, &count) in samples_per_segment.iter().enumerate() {
+                if count == 0 { return false; }
+                let start = &points[segment];
+                let end = &points[(segment + 1) % points.len()];
+                for step in u32::from(segment != 0)..=count {
+                    let k = start.interpolate(end, f64::from(step) / f64::from(count));
+                    if k != [0.0; 3] {
+                        if !eigen_policy_floquet_k_has_nontrivial_phase(plan, k) { return false; }
+                        has_nonzero = true;
+                    }
+                }
+            }
+            has_nonzero
+        }
         None => false,
     }
 }

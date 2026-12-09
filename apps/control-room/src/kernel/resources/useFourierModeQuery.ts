@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef } from "react";
 import type { ControlRoomApi } from "../api/ControlRoomApi";
-import { extractRunIdFromAnalysisSource, type AnalysisSource } from "../analysis";
+import { analysisRunMatchesSource, extractRunIdFromAnalysisSource, type AnalysisSource } from "../analysis";
 
 export function useFourierModeQuery(
   api: ControlRoomApi | undefined | null,
@@ -16,6 +16,7 @@ export function useFourierModeQuery(
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
+    if (!analysisRunMatchesSource(spectrum.runId, source)) return null;
     const run = spectrum.runId ?? extractRunIdFromAnalysisSource(source);
     const runId = run && run !== "current" && run !== "run:current" ? run : null;
     if (!api || (source?.kind === "saved-run" && !runId)) return null;

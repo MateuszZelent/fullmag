@@ -217,7 +217,7 @@
     {
       "id": "source-runner-floquet-seam-phase",
       "path": "crates/fullmag-runner/src/fem/eigen_capability.rs",
-      "symbol": "native_floquet_sampling_has_nontrivial_phase",
+      "symbol": "native_cpu_modal_window_has_floquet_dynamic_demag_path",
       "responsibility": "Apply the same translation-aware sampling gate to CPU and GPU runner routes."
     },
     {

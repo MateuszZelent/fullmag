@@ -52,6 +52,7 @@ import {
   buildCanonicalEigenModeFieldRef,
   jumpToBlochModeVisualization,
   jumpToFourierModeVisualization,
+  syncBlochModeFieldSelection,
 } from "./fourierColormap";
 
 function makeBaseRecipe(operation: "dispersion_1d" | "dispersion_3d") {
@@ -924,10 +925,10 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
       "split-3d",
       contextStore,
     );
-    expect(fourierRef.sampleIndex).toBe(0);
-    expect(fourierRef.kVectorRadPerM).toEqual([-29.5e6, 0, 0]);
-    expect(fourierRef.kProvenance).toBe("fourier-peak");
-    expect(fourierRef.wavevectorLabel).toContain("FT k_x*");
+    expect(fourierRef?.sampleIndex).toBe(0);
+    expect(fourierRef?.kVectorRadPerM).toEqual([-29.5e6, 0, 0]);
+    expect(fourierRef?.kProvenance).toBe("fourier-peak");
+    expect(fourierRef?.wavevectorLabel).toContain("FT k_x*");
     expect(contextStore.get().focus.kRadPerM).toEqual([-29.5e6, 0]);
 
     const directFourierRef = buildCanonicalEigenModeFieldRef(
@@ -957,13 +958,18 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
       runId: "bloch-run-9",
       discretization: "fem" as const,
     };
+    expect(buildCanonicalBlochModeFieldRef(blochMode, contextStore.get().activeSource)).toBeNull();
+    expect(jumpToBlochModeVisualization(blochMode, "pin-b", contextStore)).toBeNull();
+    contextStore.setActiveSource({
+      kind: "saved-run", id: "run:bloch-run-9", runId: "bloch-run-9", label: "Bloch", discretization: "fem",
+    });
     const blochRef = buildCanonicalBlochModeFieldRef(blochMode, contextStore.get().activeSource);
-    expect(blochRef.sampleIndex).toBe(2);
-    expect(blochRef.modeIndex).toBe(1);
-    expect(blochRef.quantityId).toBe("analysis:eigen:sample-0002:mode-0001");
-    expect(blochRef.kVectorRadPerM).toEqual([0, 8e6, 0]);
-    expect(blochRef.kProvenance).toBe("bloch");
-    expect(blochRef.wavevectorLabel).toContain("k_y = 8.00");
+    expect(blochRef?.sampleIndex).toBe(2);
+    expect(blochRef?.modeIndex).toBe(1);
+    expect(blochRef?.quantityId).toBe("analysis:eigen:sample-0002:mode-0001");
+    expect(blochRef?.kVectorRadPerM).toEqual([0, 8e6, 0]);
+    expect(blochRef?.kProvenance).toBe("bloch");
+    expect(blochRef?.wavevectorLabel).toContain("k_y = 8.00");
 
     jumpToBlochModeVisualization(blochMode, "eigensolve", contextStore);
     expect(contextStore.get().activeModuleId).toBe("analysis.eigensolve");
@@ -971,6 +977,14 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
     expect(contextStore.get().focus.sampleIndex).toBe(2);
     expect(contextStore.get().focus.kRadPerM).toEqual([0, 8e6]);
 
+    const previous = contextStore.get().activeResultFieldRef;
+    const spectrumOnly = { ...blochMode, id: "spectrum-only", hasSpatialVector: false, quantityId: undefined };
+    expect(syncBlochModeFieldSelection(spectrumOnly, contextStore)).toBeNull();
+    for (const target of ["split-2d", "split-3d", "pin-b"] as const) {
+      expect(jumpToBlochModeVisualization(spectrumOnly, target, contextStore)).toBeNull();
+      expect(contextStore.get().activeResultFieldRef).toBe(previous);
+      expect(contextStore.get().secondaryResultFieldRef).toBeNull();
+    }
     const registry = createDerivedDatasetRegistry();
     const blochBundle = resolveDispersionBundle({
       activeSource: contextStore.get().activeSource,

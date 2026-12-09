@@ -77,8 +77,9 @@ contribution with the selected Bloch phase and the local tangent-frame
 transport matrix `T_node^T T_root`. This implements the reference/MVP CPU
 `phase*(T_dst^T T_src)` modal transport for `Full2x2`. Source also contains
 CPU Schur and GPU cuDSS shared-domain Floquet/airbox demagnetization modal
-paths. Their planner and runner admission require at least one selected seam
-with nontrivial wrapped phase `-k dot delta_r`; a nonzero vector transverse to
+paths. Every nonzero sample emitted along the path requires at least one selected seam
+with nontrivial wrapped phase `-k dot delta_r`. The exact Gamma point uses the k=0 route.
+A nonzero vector transverse to
 all selected translations or a reciprocal-lattice vector with zero seam phase
 is rejected on both devices. These paths remain source-visible and are not
 managed-runtime or physics-qualified selected-spectrum lanes. Promotion still
@@ -385,7 +386,7 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | `packages/fullmag-py/src/fullmag/model/study.py` | `class FloquetBC` | Preserve the Floquet phase convention and pair identities. |
 | `crates/fullmag-ir/src/eigen_contract.rs` | `PhaseConventionIR` | Serialize the canonical phase convention. |
 | `crates/fullmag-plan/src/fem.rs` | `eigen_policy_floquet_phase_is_nontrivial` | Require a nonzero wrapped phase on a selected seam for CPU and GPU dynamic-demag admission. |
-| `crates/fullmag-runner/src/fem/eigen_capability.rs` | `native_floquet_sampling_has_nontrivial_phase` | Apply the same phase-based sampling predicate to CPU and GPU runner capability selection. |
+| `crates/fullmag-runner/src/fem/eigen_capability.rs` | `native_cpu_modal_window_has_floquet_dynamic_demag_path` | Apply the same phase-based sampling predicate to CPU and GPU runner capability selection. |
 | `crates/fullmag-runner/src/eigen/path.rs` | `expand_k_sampling` | Expand open and closed k paths deterministically. |
 | `crates/fullmag-runner/src/fem/eigen_constants.rs` | `GAMMA_K_TOLERANCE_RAD_PER_M` | Define the numerical Gamma routing threshold. |
 | `backends/fem/cpu/mfem/interactions/dmi_workspace.cpp` | `accumulate_dmi_periodic_residual_and_mass` | Sum DMI residual and lumped mass per static periodic class on FEM CPU. |
