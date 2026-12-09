@@ -3177,6 +3177,7 @@ mod tests {
 
     fn sample_builder() -> ScriptBuilderState {
         ScriptBuilderState {
+            automatic_mesh: None,
             shared_domain_mesh_source: None,
             interactive_session_requested: None,
             wait_for_solve: None,

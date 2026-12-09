@@ -75,6 +75,7 @@ pub fn classify_region_realization_impact(
         || before.study.shared_domain_mesh != after.study.shared_domain_mesh
         || before.study.fem_domain_mesh != after.study.fem_domain_mesh
         || before.study.mesh_defaults != after.study.mesh_defaults
+        || before.study.automatic_mesh != after.study.automatic_mesh
         || before.study.mesh_interfaces != after.study.mesh_interfaces
     {
         impact.topology = true;

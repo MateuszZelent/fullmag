@@ -2685,6 +2685,20 @@ class GeometryMeshHandle:
     def __init__(self, owner: MagnetHandle | _AuxiliaryMeshOwner) -> None:
         self._owner = owner
 
+    def auto(self, enabled: bool) -> "GeometryMeshHandle":
+        """Request local FEM sizing of this magnet during study preparation."""
+        self._owner._assert_active_context()
+        if type(enabled) is not bool:
+            raise TypeError("body.mesh.auto(enabled) requires a bool")
+        if not isinstance(self._owner, MagnetHandle):
+            raise ValueError("body.mesh.auto requires a magnetic FEM object")
+        object_id = self._owner.object_id or self._owner._name
+        if enabled:
+            _state._automatic_mesh_objects.add(object_id)
+        else:
+            _state._automatic_mesh_objects.discard(object_id)
+        return self
+
     def __call__(
         self,
         *,
@@ -3701,6 +3715,8 @@ class _WorldState:
     _fem_bb_preconditioner: str | None = None
     _api_surface: str = "flat"
     _study_universe: StudyUniverseConfig | None = None
+    _automatic_airbox: dict[str, float | int] | None = None
+    _automatic_mesh_objects: set[str] = field(default_factory=set)
     _domain_mesh_source: str | None = None
     _domain_region_markers: list[dict[str, object]] | None = None
     _domain_marker_owners: list[dict[str, object]] | None = None
@@ -7095,6 +7111,43 @@ class StudyAirboxHandle:
     def __init__(self, owner: "StudyBuilder") -> None:
         self._owner = owner
         self.visualization = StudyAirboxVisualizationHandle(owner)
+        self._owner_state = _state.current()
+
+    def auto(
+        self,
+        enabled: bool,
+        *,
+        field_atol: float | None = None,
+        field_rtol: float | None = None,
+        max_dofs: int | None = None,
+    ) -> "StudyBuilder":
+        """Request a FEM Poisson domain and local mesh sizes during preparation.
+
+        field_atol is in A/m, field_rtol is dimensionless, and max_dofs
+        is a positive bound on potential degrees of freedom.
+        """
+        if self._owner_state is not _state.current():
+            raise RuntimeError("airbox handle belongs to a different authoring context")
+        if type(enabled) is not bool:
+            raise TypeError("study.airbox.auto(enabled) requires a bool")
+        options: dict[str, float | int] = {}
+        for name, value in (("field_atol", field_atol), ("field_rtol", field_rtol)):
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise TypeError(f"study.airbox.auto {name} must be a number")
+            normalized = float(value)
+            if not math.isfinite(normalized) or normalized < 0 or (name == "field_atol" and normalized == 0):
+                raise ValueError(f"study.airbox.auto {name} is outside its finite tolerance range")
+            options[name] = normalized
+        if max_dofs is not None:
+            if type(max_dofs) is not int or not 1 <= max_dofs <= 2**53 - 1:
+                raise ValueError("study.airbox.auto max_dofs must be a positive safe integer")
+            options["max_dofs"] = max_dofs
+        if not enabled and options:
+            raise ValueError("study.airbox.auto tolerances require enabled=True")
+        _state._automatic_airbox = options if enabled else None
+        return self._owner
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         raise ValueError(
@@ -10607,8 +10660,15 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
         or explicit_domain_mesh
         or frozen_magnetic_submesh
     )
-    if not explicit_mesh_api:
+    automatic: dict[str, object] = {}
+    if _state._automatic_airbox is not None:
+        automatic["airbox"] = dict(_state._automatic_airbox)
+    if _state._automatic_mesh_objects:
+        automatic["body_object_ids"] = sorted(_state._automatic_mesh_objects)
+    if not explicit_mesh_api and not automatic:
         return None
+    if automatic and _state._backend == "fdm":
+        raise ValueError("automatic mesh preparation requires the FEM backend")
     fem_hint = _resolve_flat_fem_hint()
 
     # Collect MeshOptions from specs
@@ -10729,6 +10789,8 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
         "default_mesh": _mesh_spec_to_metadata(_state._default_mesh_spec),
         "per_geometry": per_geometry,
     }
+    if automatic:
+        mesh_workflow["automatic"] = automatic
     if explicit_domain_mesh:
         mesh_workflow["domain_mesh_mode"] = "explicit_shared_domain_mesh"
         mesh_workflow["domain_mesh_source"] = _state._domain_mesh_source

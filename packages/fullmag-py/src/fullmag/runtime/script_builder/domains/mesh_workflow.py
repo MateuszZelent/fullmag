@@ -826,6 +826,26 @@ def _render_object_id_mesh_workflow(
     return [line.replace(f"{target}.mesh", target) for line in lines]
 
 
+def _automatic_mesh_statements(
+    automatic: object, meta: StatementMeta,
+) -> list[CallStmt]:
+    if not isinstance(automatic, Mapping):
+        return []
+    statements = []
+    airbox = automatic.get("airbox")
+    if isinstance(airbox, Mapping):
+        statements.append(CallStmt(
+            callee="study.airbox.auto", args=(True,), kwargs=tuple(airbox.items()), meta=meta,
+        ))
+    for object_id in automatic.get("body_object_ids", ()):
+        statements.append(CallStmt(
+            callee=f"study.objects.mesh.by_id({_py_repr(object_id)}).auto",
+            args=(True,),
+            meta=meta,
+        ))
+    return statements
+
+
 def _render_study_mesh_workflow(
     problem: Problem,
     magnet_vars: dict[str, str],
@@ -837,6 +857,15 @@ def _render_study_mesh_workflow(
         return []
     lines: list[str] = []
 
+    workflow = _normalize_mapping(problem.runtime_metadata.get("mesh_workflow"))
+    automatic = overrides.get("automatic_mesh", workflow.get("automatic"))
+    if automatic:
+        from fullmag.runtime.script_builder.render import render_statement
+
+        for statement in _automatic_mesh_statements(
+            automatic, StatementMeta(domain="mesh_workflow", field_path="mesh.automatic", surface="study"),
+        ):
+            lines.extend(render_statement(statement))
     global_mesh = _study_global_mesh_config(problem, overrides)
     global_kwargs = _render_mesh_kwargs(global_mesh, source_root=source_root)
     global_build_requested = bool(global_mesh.get("build_requested", False))
@@ -1279,6 +1308,9 @@ def emit_mesh_workflow(
                     body_stmts.append(_mesh_line_to_statement(line, meta=item_meta))
                 if _mesh_entry_requests_build(cfg):
                     body_stmts.append(CallStmt(callee=f"{target_var}.mesh.build", meta=item_meta))
+
+    if surface == "study":
+        body_stmts.extend(_automatic_mesh_statements(mesh.get("automatic"), meta))
 
     frozen_call = _render_frozen_magnetic_submesh_call(surface, global_mesh, source_root=source_root) if global_mesh else None
     if frozen_call:

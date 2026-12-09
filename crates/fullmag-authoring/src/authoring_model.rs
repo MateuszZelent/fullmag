@@ -537,6 +537,9 @@ fn discretization_payload(scene: &SceneDocument) -> Value {
     let object = payload
         .as_object_mut()
         .expect("discretization payload is a JSON object");
+    if let Some(automatic) = scene.study.automatic_mesh.as_ref() {
+        object.insert("automatic_mesh".to_string(), json!(automatic));
+    }
     if let Some(source) = scene.study.shared_domain_mesh_source.as_ref() {
         object.insert("shared_domain_mesh_source".to_string(), json!(source));
     }

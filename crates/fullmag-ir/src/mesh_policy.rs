@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub const FEM_MESH_POLICY_SCHEMA_VERSION: &str = "fem_mesh_policy.v1";
+pub const FEM_AUTOMATIC_MESH_POLICY_SCHEMA_VERSION: &str = "fem_mesh_policy.v2";
+const FEM_AUTOMATIC_MESH_POLICY_FINGERPRINT_DOMAIN: &[u8] = b"fullmag.fem_mesh_policy.v2\0";
 pub const FEM_MESH_POLICY_FINGERPRINT_DOMAIN: &[u8] = b"fullmag.fem_mesh_policy.v1\0";
 pub const ADJACENT_SIZE_GROWTH_DEFINITION_ID: &str = "adjacent_size_growth.v1";
 pub const CELL_MAX_EDGE_SIZE_DEFINITION_ID: &str = "cell.max_edge.v1";
@@ -249,6 +251,58 @@ pub struct MeshQualityPolicyIR {
     pub thresholds: Vec<MeshQualityThresholdIR>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FemAutomaticAirboxIR {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_atol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_rtol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_dofs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FemAutomaticMeshIR {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub airbox: Option<FemAutomaticAirboxIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_object_ids: Vec<String>,
+}
+
+impl FemAutomaticMeshIR {
+    pub fn validate(&self) -> Result<(), MeshPolicyValidationError> {
+        let invalid = MeshPolicyValidationCode::FemMeshPolicyInvalidValue;
+        if self.airbox.is_none() && self.body_object_ids.is_empty() {
+            return Err(error(invalid, "/automatic", "select an airbox or a magnetic body"));
+        }
+        let mut ids = BTreeSet::new();
+        for (index, id) in self.body_object_ids.iter().enumerate() {
+            if id.trim().is_empty() || !ids.insert(id.as_str()) {
+                return Err(error(
+                    invalid,
+                    format!("/automatic/body_object_ids/{index}"),
+                    "object IDs must be nonempty and unique",
+                ));
+            }
+        }
+        if let Some(airbox) = &self.airbox {
+            validate_optional_positive(airbox.field_atol, "/automatic/airbox/field_atol")?;
+            if let Some(value) = airbox.field_rtol {
+                require_finite(value, "/automatic/airbox/field_rtol")?;
+                if value < 0.0 {
+                    return Err(error(invalid, "/automatic/airbox/field_rtol", "must be nonnegative"));
+                }
+            }
+            if airbox.max_dofs.is_some_and(|value| !(1..=(1_u64 << 53) - 1).contains(&value)) {
+                return Err(error(invalid, "/automatic/airbox/max_dofs", "must be a positive safe integer"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct FemMeshPolicyIR {
     pub schema_version: String,
@@ -265,6 +319,8 @@ pub struct FemMeshPolicyIR {
     pub growth: Option<MeshGrowthPolicyIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<MeshQualityPolicyIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic: Option<FemAutomaticMeshIR>,
 }
 
 impl Default for FemMeshPolicyIR {
@@ -278,6 +334,7 @@ impl Default for FemMeshPolicyIR {
             sweeps: Vec::new(),
             growth: None,
             quality: None,
+            automatic: None,
         }
     }
 }
@@ -299,6 +356,8 @@ struct FemMeshPolicyWire {
     growth: Option<MeshGrowthPolicyIR>,
     #[serde(default)]
     quality: Option<MeshQualityPolicyIR>,
+    #[serde(default)]
+    automatic: Option<FemAutomaticMeshIR>,
 }
 
 impl From<FemMeshPolicyWire> for FemMeshPolicyIR {
@@ -312,6 +371,7 @@ impl From<FemMeshPolicyWire> for FemMeshPolicyIR {
             sweeps: wire.sweeps,
             growth: wire.growth,
             quality: wire.quality,
+            automatic: wire.automatic,
         }
     }
 }
@@ -584,12 +644,20 @@ impl FemMeshPolicyIR {
     }
 
     pub fn validate(&self) -> Result<(), MeshPolicyValidationError> {
-        if self.schema_version != FEM_MESH_POLICY_SCHEMA_VERSION {
+        let schema = if self.automatic.is_some() {
+            FEM_AUTOMATIC_MESH_POLICY_SCHEMA_VERSION
+        } else {
+            FEM_MESH_POLICY_SCHEMA_VERSION
+        };
+        if self.schema_version != schema {
             return Err(error(
                 MeshPolicyValidationCode::FemMeshPolicyInvalidSchemaVersion,
                 "/schema_version",
-                format!("expected '{FEM_MESH_POLICY_SCHEMA_VERSION}'"),
+                format!("expected '{schema}'"),
             ));
+        }
+        if let Some(automatic) = &self.automatic {
+            automatic.validate()?;
         }
         if self.geometric_element_order != 1 {
             return Err(error(
@@ -1044,6 +1112,12 @@ impl FemMeshPolicyIR {
                 ))
             });
         }
+        if let Some(automatic) = &mut canonical.automatic {
+            automatic.body_object_ids.sort_unstable();
+            if let Some(airbox) = &mut automatic.airbox {
+                normalize_optional_signed_zero(&mut airbox.field_rtol);
+            }
+        }
         serde_json::to_vec(&canonical).map_err(|cause| {
             error(
                 MeshPolicyValidationCode::FemMeshPolicyMalformedValue,
@@ -1056,7 +1130,11 @@ impl FemMeshPolicyIR {
     pub fn policy_fingerprint(&self) -> Result<String, MeshPolicyValidationError> {
         let canonical = self.canonical_json()?;
         let mut hasher = Sha256::new();
-        hasher.update(FEM_MESH_POLICY_FINGERPRINT_DOMAIN);
+        hasher.update(if self.automatic.is_some() {
+            FEM_AUTOMATIC_MESH_POLICY_FINGERPRINT_DOMAIN
+        } else {
+            FEM_MESH_POLICY_FINGERPRINT_DOMAIN
+        });
         hasher.update(canonical);
         Ok(format!("sha256:{:x}", hasher.finalize()))
     }
@@ -1092,6 +1170,17 @@ impl FemMeshPolicyIR {
         }
         let mut policy = Self::default();
         let mut has_policy = false;
+        if let Some(value) = root.get("automatic") {
+            let automatic: FemAutomaticMeshIR = serde_json::from_value(value.clone())
+                .map_err(|cause| format!("/problem_meta/runtime_metadata/mesh_workflow/automatic: {cause}"))?;
+            automatic.validate().map_err(|cause| cause.to_string())?;
+            if automatic.body_object_ids.iter().any(|id| !object_ids.values().any(|known| known == id)) {
+                return Err("/problem_meta/runtime_metadata/mesh_workflow/automatic/body_object_ids: unknown object".into());
+            }
+            policy.schema_version = FEM_AUTOMATIC_MESH_POLICY_SCHEMA_VERSION.to_string();
+            policy.automatic = Some(automatic);
+            has_policy = true;
+        }
         let fem_base = "/problem_meta/runtime_metadata/mesh_workflow/fem";
         let fem = legacy_optional_object(root.get("fem"), fem_base)?;
         if let Some(fem) = fem {
@@ -1537,11 +1626,12 @@ impl FemMeshPolicyIR {
                     narrow_region_resolution,
                 });
                 has_policy = true;
-            } else if near.is_some()
-                || transition_distance.is_some()
-                || ratio.is_some()
-                || curvature_factor.is_some()
-                || narrow_region_resolution.is_some()
+            } else if policy.automatic.as_ref().and_then(|auto| auto.airbox.as_ref()).is_none()
+                && (near.is_some()
+                    || transition_distance.is_some()
+                    || ratio.is_some()
+                    || curvature_factor.is_some()
+                    || narrow_region_resolution.is_some())
             {
                 return Err(format!(
                     "{base}/maximum_element_size: far-air maximum is required when airbox policy is present"

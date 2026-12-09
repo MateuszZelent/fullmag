@@ -1,0 +1,80 @@
+"""Treat pre-solve automatic mesh settings as authored FEM intent."""
+
+import pytest
+
+import fullmag as fm
+from fullmag import world
+from fullmag.runtime.loader import load_problem_from_script
+from fullmag.runtime.scene_document import build_scene_document_from_builder
+from fullmag.runtime.script_builder import (
+    export_builder_draft,
+    render_loaded_problem_as_script,
+    render_scene_document_as_script,
+)
+
+
+SCRIPT = """import fullmag as fm
+
+study = fm.study("auto_airbox")
+study.engine("fem")
+study.device("cpu")
+study.universe(mode="auto", padding=(20e-9, 20e-9, 20e-9))
+study.airbox.auto(True, field_atol=2000, field_rtol=0.01, max_dofs=100000)
+body = study.geometry(fm.Box((20e-9, 20e-9, 5e-9)), name="film", object_id="layer-a")
+body.Ms = 800e3
+body.Aex = 13e-12
+body.alpha = 0.02
+body.m = fm.texture.uniform(0, 0, 1)
+body.mesh.auto(True)
+study.exchange()
+study.demag(realization="poisson_robin")
+study.stages.add_relax(stage_id="initial", algorithm="projected_gradient_bb", max_steps=1)
+"""
+
+
+def load(path):
+    loaded = load_problem_from_script(path, lightweight_assets=True)
+    intent = loaded.problem.runtime_metadata["mesh_workflow"]["automatic"]
+    return loaded, intent
+
+
+def test_script_and_scene_roundtrip(tmp_path):
+    path = tmp_path / "study.py"
+    path.write_text(SCRIPT)
+    loaded, expected = load(path)
+    assert expected == {
+        "airbox": {"field_atol": 2000, "field_rtol": 0.01, "max_dofs": 100000},
+        "body_object_ids": ["layer-a"],
+    }
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+    assert scene["study"]["automatic_mesh"] == expected
+    for exported in (render_loaded_problem_as_script(loaded), render_scene_document_as_script(scene)):
+        assert "study.airbox.auto(True," in exported
+        assert 'study.objects.mesh.by_id("layer-a").auto(True)' in exported
+        path.write_text(exported)
+        assert load(path)[1] == expected
+
+
+def test_disable_removes_only_the_selected_policy():
+    fm.reset()
+    study = fm.study("auto_off")
+    study.engine("fem")
+    body = study.geometry(fm.Box((20e-9, 20e-9, 5e-9)), name="film")
+    body.mesh(maximum_element_size=2e-9)
+    study.airbox.auto(True)
+    body.mesh.auto(True)
+    study.airbox.auto(False)
+    assert world._collect_mesh_workflow_metadata()["automatic"] == {"body_object_ids": ["film"]}
+    body.mesh.auto(False)
+    workflow = world._collect_mesh_workflow_metadata()
+    assert "automatic" not in workflow
+    assert workflow["per_geometry"][0]["maximum_element_size"] == 2e-9
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"field_atol": 0.0}, {"field_rtol": float("nan")}, {"max_dofs": False},
+])
+def test_invalid_airbox_tolerance(kwargs):
+    fm.reset()
+    with pytest.raises(ValueError):
+        fm.study().airbox.auto(True, **kwargs)

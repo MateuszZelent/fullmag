@@ -401,6 +401,7 @@ def _builder_from_authoring_doc(doc: AuthoringDoc) -> dict[str, object]:
         if isinstance(mesh.get("global_mesh"), Mapping)
         else {},
         "universe": merged_universe,
+        **({"automatic_mesh": copy.deepcopy(mesh["automatic"])} if mesh.get("automatic") else {}),
         "stages": copy.deepcopy(list(doc.stages or [])),
         "study_pipeline": copy.deepcopy(metadata.get("study_pipeline")),
         "table_autosave": copy.deepcopy(outputs.get("table_autosave")),
@@ -4524,6 +4525,13 @@ def materialize_loaded_problem(
             um_kwargs = _render_universe_mesh_kwargs(dict(universe), backend=backend)
             if um_kwargs:
                 study.universe.mesh(**um_kwargs)
+        automatic = builder.get("automatic_mesh")
+        if isinstance(automatic, Mapping):
+            airbox = automatic.get("airbox")
+            if isinstance(airbox, Mapping):
+                study.airbox.auto(True, **dict(airbox))
+            for object_id in automatic.get("body_object_ids", ()):
+                study.objects.mesh.by_id(object_id).auto(True)
         if (
             validated_persisted_mesh is not None
             and resolved_pinned_mesh_path is not None

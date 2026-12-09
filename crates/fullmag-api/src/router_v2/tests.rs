@@ -54,6 +54,7 @@ use super::build_v2_router;
 
 pub(crate) fn sample_scene_document() -> fullmag_authoring::SceneDocument {
     let builder = fullmag_authoring::ScriptBuilderState {
+        automatic_mesh: None,
         shared_domain_mesh_source: None,
         interactive_session_requested: None,
         wait_for_solve: None,

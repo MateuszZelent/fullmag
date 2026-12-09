@@ -1021,6 +1021,8 @@ def authoring_doc_from_scene_document(scene: Mapping[str, object]) -> AuthoringD
     }
     if scene_map.get("universe") is not None:
         mesh["universe"] = copy.deepcopy(scene_map["universe"])
+    if study.get("automatic_mesh") is not None:
+        mesh["automatic"] = copy.deepcopy(study["automatic_mesh"])
     for key in (
         "universe_mesh",
         "shared_domain_mesh",
@@ -1219,6 +1221,8 @@ def authoring_doc_from_builder_draft(
         mesh["universe"] = copy.deepcopy(merged["universe"])
     if merged.get("shared_domain_mesh_source") is not None:
         mesh["shared_domain_mesh"] = copy.deepcopy(merged["shared_domain_mesh_source"])
+    if merged.get("automatic_mesh") is not None:
+        mesh["automatic"] = copy.deepcopy(merged["automatic_mesh"])
     for key in ("fem_domain_mesh", "domain_frame", "fdm", "mesh_interfaces", "universe_mesh"):
         if key in merged and merged[key] is not None:
             mesh[key] = copy.deepcopy(merged[key])
