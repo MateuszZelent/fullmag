@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -952,11 +953,22 @@ void vector_potential_gpu_device_resident_parity_and_rollback()
     using fullmag::fem::oersted::GpuVectorPotentialOptions;
     using fullmag::fem::oersted::GpuVectorPotentialSolver;
 
-#if defined(FULLMAG_HAS_CUDA_RUNTIME) && FULLMAG_HAS_CUDA_RUNTIME && \
-    defined(FULLMAG_FEM_CUDSS_ENABLED) && FULLMAG_FEM_CUDSS_ENABLED
-    if (!GpuVectorPotentialSolver::available()) {
+    const bool available = GpuVectorPotentialSolver::available();
+    if (!available) {
+        const char *strict = std::getenv("FULLMAG_OERSTED_REQUIRE_CUDA");
+        require(!strict || std::string(strict) != "1",
+            "the managed OE-F2 CUDA contract requires a visible GPU and cuDSS");
         return;
     }
+#if defined(FULLMAG_HAS_CUDA_RUNTIME) && FULLMAG_HAS_CUDA_RUNTIME && \
+    defined(FULLMAG_FEM_CUDSS_ENABLED) && FULLMAG_FEM_CUDSS_ENABLED
+    int device = -1;
+    cudaDeviceProp property{};
+    require(cudaGetDevice(&device) == cudaSuccess &&
+            cudaGetDeviceProperties(&property, device) == cudaSuccess,
+        "reading the OE-F2 CUDA device identity failed");
+    std::cout << "OE-F2 cuDSS device " << property.name << ", sm_"
+              << property.major << property.minor << '\n';
 
     auto verify_mesh = [](int n_cells, const char *expected_regime) {
         auto mesh = mfem::Mesh::MakeCartesian3D(
@@ -1028,23 +1040,25 @@ void vector_potential_gpu_device_resident_parity_and_rollback()
             "D2H readback of H_oe (A) failed");
 
         auto check_parity = [&](const VectorPotentialResult &ref, const char *label) {
-            double max_ref = 1.0e-30;
+            double max_ref = 0.0;
             double max_diff = 0.0;
             for (int i = 0; i < n_nodes; ++i) {
-                const double rx = ref.nodal_h_xyz_apm[static_cast<size_t>(i) * 3u + 0u];
-                const double ry = ref.nodal_h_xyz_apm[static_cast<size_t>(i) * 3u + 1u];
-                const double rz = ref.nodal_h_xyz_apm[static_cast<size_t>(i) * 3u + 2u];
-                max_ref = std::max({max_ref, std::abs(rx), std::abs(ry), std::abs(rz)});
-                max_diff = std::max({
-                    max_diff,
-                    std::abs(hx[static_cast<size_t>(i)] - rx),
-                    std::abs(hy[static_cast<size_t>(i)] - ry),
-                    std::abs(hz[static_cast<size_t>(i)] - rz)});
+                const double observed[] = {hx[i], hy[i], hz[i]};
+                for (std::size_t component = 0; component < 3; ++component) {
+                    const double expected = ref.nodal_h_xyz_apm[3u * i + component];
+                    require(std::isfinite(expected) && std::isfinite(observed[component]),
+                        std::string("non-finite OE-F2 parity value for ") + label);
+                    max_ref = std::max(max_ref, std::abs(expected));
+                    max_diff = std::max(max_diff, std::abs(observed[component] - expected));
+                }
             }
+            require(max_ref > 0.0, std::string("zero OE-F2 reference field for ") + label);
             const double rel = max_diff / max_ref;
             require(std::isfinite(rel) && rel <= 1.0e-12,
                 std::string("GPU OE-F2 ") + label + " diverged from CPU: rel=" +
                     std::to_string(rel));
+            std::cout << "OE-F2 " << expected_regime << ", " << label << ", relative max error="
+                      << rel << '\n';
         };
         check_parity(ref_a, "state A");
 
@@ -1118,8 +1132,7 @@ void vector_potential_gpu_device_resident_parity_and_rollback()
     verify_mesh(1, "spd_interior_only_cudss");
     verify_mesh(3, "saddle_point_lu_cudss");
 #else
-    require(!GpuVectorPotentialSolver::available(),
-        "GpuVectorPotentialSolver must report unavailable without CUDA + cuDSS");
+    require(!available, "GpuVectorPotentialSolver must report unavailable without CUDA + cuDSS");
 #endif
 }
 
