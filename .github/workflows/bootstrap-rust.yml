@@ -67,6 +67,19 @@ jobs:
           cargo test --locked -p fullmag-runner --lib antenna_field_solution::closed_loop_identity_v2::affinity_tests
           cargo test --locked -p fullmag-api --bin fullmag-api-accepted-scheduler worker_failure_reason_
 
+      - name: Test workspace resource limits and modal publication
+        env:
+          RUST_MIN_STACK: 8388608
+        run: |
+          set -o pipefail
+          cargo test --locked -p fullmag-api --bin fullmag-api resource_limits::tests::
+          cargo test --locked -p fullmag-api --bin fullmag-api resource_limit_approval::tests::
+          cargo test --locked -p fullmag-api --bin fullmag-api modal_limits::tests::
+          cargo test --locked -p fullmag-api --bin fullmag-api script_project::limit_approval::tests::
+          cargo test --locked -p fullmag-api --bin fullmag-api stl_upload_budget_approval_binds_original_session_scope_and_bytes
+          cargo test --locked -p fullmag-api --bin fullmag-api approves_streamed_modal_result_over_two_gib_without_losing_cas_members -- --ignored | tee "$RUNNER_TEMP/fullmag-resource-limits-large-result.log"
+          grep -F 'approves_streamed_modal_result_over_two_gib_without_losing_cas_members ... ok' "$RUNNER_TEMP/fullmag-resource-limits-large-result.log"
+
       - name: Run saved generated authoring restart contracts
         run: python -B -m unittest discover -s scripts -p 'test_docker_saved_authoring*.py'
 
@@ -658,19 +671,6 @@ jobs:
           cargo test -p fullmag-api --bin fullmag-api authoring_study_runtime_parallel_patch
           cargo test -p fullmag-api --bin fullmag-api authoring_transaction_ack_
           cargo test -p fullmag-api --bin fullmag-api modal_history_tests
-
-      - name: Test workspace resource limits and modal publication
-        env:
-          RUST_MIN_STACK: 8388608
-        run: |
-          set -o pipefail
-          cargo test --locked -p fullmag-api --bin fullmag-api resource_limits::tests::
-          cargo test --locked -p fullmag-api --bin fullmag-api resource_limit_approval::tests::
-          cargo test --locked -p fullmag-api --bin fullmag-api modal_limits::tests::
-          cargo test --locked -p fullmag-api --bin fullmag-api script_project::limit_approval::tests::
-          cargo test --locked -p fullmag-api --bin fullmag-api stl_upload_budget_approval_binds_original_session_scope_and_bytes
-          cargo test --locked -p fullmag-api --bin fullmag-api approves_streamed_modal_result_over_two_gib_without_losing_cas_members -- --ignored | tee "$RUNNER_TEMP/fullmag-resource-limits-large-result.log"
-          grep -F 'approves_streamed_modal_result_over_two_gib_without_losing_cas_members ... ok' "$RUNNER_TEMP/fullmag-resource-limits-large-result.log"
 
       - name: Run application materialization and eigen selector contracts
         run: cargo test -p fullmag-application --no-fail-fast
