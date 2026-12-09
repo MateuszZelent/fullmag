@@ -372,6 +372,44 @@ export function resolveFooterScalarResourceSample(
 }
 
 /**
+ * Fallback global magnetization for multi-stage handoffs and non-scalar stages
+ * (e.g. eigensolve after relax) when `current_observation` is absent because
+ * the active stage has no live scalar stream, using the same series + frame
+ * provenance pin that backs footer energy/convergence history.
+ */
+export function resolveFooterAcceptedMagnetizationFallback(
+  status: FooterTelemetryStatus | null | undefined,
+  window: ScalarWindowResource | null | undefined,
+): { mx: number; my: number; mz: number } | null {
+  const runId = status?.run?.run_id;
+  const sessionEpoch = status?.sessionEpoch;
+  const values = window?.rows[0];
+  const frame = window?.observation_frames?.[0];
+  if (
+    !runId ||
+    !sessionEpoch ||
+    !window ||
+    !values ||
+    !frame ||
+    window.rows.length !== 1 ||
+    window.returned_rows !== 1 ||
+    window.observation_frames.length !== 1 ||
+    window.series?.run_id !== runId ||
+    frame.session_epoch !== sessionEpoch ||
+    values.length !== window.columns.length
+  ) {
+    return null;
+  }
+  const row: Record<string, number> = {};
+  for (const [index, column] of window.columns.entries()) {
+    const value = values[index];
+    if (typeof value === "number" && Number.isFinite(value)) row[column] = value;
+  }
+  if (row.step !== frame.source_step) return null;
+  return scalarSampleMagnetization(row);
+}
+
+/**
  * Mean physical or pseudotime step over the latest two valid samples in one
  * accepted scalar attempt. This is deliberately a span average, never a claim
  * about the most recent solver step.
