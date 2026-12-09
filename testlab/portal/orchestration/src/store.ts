@@ -12223,7 +12223,7 @@ export class TestLabStore {
       baselineRun?.attempts[baselineRun.attempts.length - 1]?.solver_duration_ms ?? null;
 
     const channels: AlignedSeriesChannel[] = [];
-    let resolvedXValues: readonly number[] = baselineSeries?.xValues ?? [];
+    let baselineXValues: readonly number[] = [];
     for (const run of runs) {
       const attempt = run.attempts[run.attempts.length - 1] ?? null;
       const runSeries = parsedByRunId.get(run.lab_run_id);
@@ -12252,7 +12252,7 @@ export class TestLabStore {
           { atol, rtol },
         );
         if (aligned) {
-          resolvedXValues = aligned.xValues;
+          if (run.lab_run_id === baselineRun?.lab_run_id) baselineXValues = aligned.xValues;
           channels.push({
             run_id: run.lab_run_id,
             label,
@@ -12261,6 +12261,7 @@ export class TestLabStore {
             device: dev,
             precision: prec,
             is_baseline: run.lab_run_id === baselineRun?.lab_run_id,
+            x_values: aligned.xValues,
             y_values: aligned.candidateY,
             delta_values: aligned.deltaValues,
             max_abs_error: aligned.maxAbsError,
@@ -12289,6 +12290,7 @@ export class TestLabStore {
         device: dev,
         precision: prec,
         is_baseline: run.lab_run_id === baselineRun?.lab_run_id,
+        x_values: [],
         y_values: scalar ? [scalar.actual] : [],
         delta_values: scalar && scalar.abs_error !== null ? [scalar.abs_error] : [],
         max_abs_error: scalar?.abs_error ?? 0,
@@ -12315,7 +12317,7 @@ export class TestLabStore {
       x_unit: baselineSeries?.xUnit ?? "s",
       y_unit: baselineSeries?.units[selectedMetric] ?? scalarMap.get(selectedMetric)?.unit ?? "1",
       baseline_run_id: baselineRun?.lab_run_id ?? null,
-      x_values: resolvedXValues,
+      x_values: baselineXValues,
       atol,
       rtol,
       available_metrics: availableMetrics,

@@ -695,3 +695,27 @@ export function findNearestXIndex(xValues: readonly number[], targetX: number): 
   }
   return bestIdx;
 }
+
+/** Interpolate the displayed line at the cursor time, without extrapolating. */
+export function sampleTrajectoryAtX(
+  xs: readonly number[],
+  ys: readonly number[],
+  x: number,
+): number | undefined {
+  const size = Math.min(xs.length, ys.length);
+  if (!Number.isFinite(x) || size === 0 || x < xs[0]! || x > xs[size - 1]!) return undefined;
+  let lo = 0;
+  let hi = size - 1;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (xs[mid]! < x) lo = mid + 1;
+    else hi = mid;
+  }
+  const rightY = ys[lo]!;
+  if (!Number.isFinite(rightY)) return undefined;
+  if (xs[lo] === x) return rightY;
+  const leftY = ys[lo - 1]!;
+  if (lo === 0 || !Number.isFinite(leftY)) return undefined;
+  const fraction = (x - xs[lo - 1]!) / (xs[lo]! - xs[lo - 1]!);
+  return leftY + fraction * (rightY - leftY);
+}
