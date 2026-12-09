@@ -33,7 +33,10 @@ import {
   useObjectInteractionResource,
   useSceneResource,
 } from "@/kernel/resources/geometryLifecycleResources";
-import { usePhysicsGraphResource } from "@/kernel/resources/physicsGraphResources";
+import {
+  PHYSICS_GRAPH_RESOURCE_KEY,
+  usePhysicsGraphResource,
+} from "@/kernel/resources/physicsGraphResources";
 import { resolveSessionDiscretization } from "@/kernel/resources/sessionDiscretization";
 import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
 import { useActiveLaneCapabilities } from "@/kernel/resources/useActiveLaneCapabilities";
@@ -126,9 +129,14 @@ export function PhysicsModuleInspectorPanel({
     const candidateKind =
       modRef?.physicsModuleKind ?? selection.nodeId?.split(":module:").at(-1);
     if (!candidateKind) return null;
+    const canonicalCandidate = resolveCanonicalPhysicsModuleKind(candidateKind);
     return (
       modules.find((m) => {
-        if (m.kind !== candidateKind) return false;
+        const kindMatches =
+          m.kind === candidateKind ||
+          (canonicalCandidate !== null &&
+            resolveCanonicalPhysicsModuleKind(m.kind) === canonicalCandidate);
+        if (!kindMatches) return false;
         if (selection.objectId) {
           return m.applies_to.some(
             (s) => "object_id" in s && s.object_id === selection.objectId,
@@ -214,9 +222,21 @@ export function PhysicsModuleInspectorPanel({
     return fieldOpts;
   }, [interactionDiscretization, scene.data?.study]);
 
+  const rawSceneRev = resolveSceneResourceRevision(scene.data);
+  const currentSceneRevision =
+    rawSceneRev !== null && Number.isFinite(Number(rawSceneRev))
+      ? Number(rawSceneRev)
+      : null;
+  const rawGraphRev = physicsGraph.data?.scene_revision;
+  const physicsGraphSceneRevision =
+    rawGraphRev !== null && rawGraphRev !== undefined && Number.isFinite(Number(rawGraphRev))
+      ? Number(rawGraphRev)
+      : null;
+
   const baseline = useMemo<PhysicsModuleDraft>(
     () =>
       hydratePhysicsModuleBaseline({
+        currentSceneRevision,
         matId: mat?.id,
         matProperties: mat?.properties,
         moduleKind,
@@ -225,6 +245,7 @@ export function PhysicsModuleInspectorPanel({
         objectInteractionStatus: objectInteraction.status,
         physicsActivation: modRef?.physicsActivation,
         physicsGraphModuleCount: physicsGraph.data?.modules?.length ?? 0,
+        physicsGraphSceneRevision,
         physicsGraphStatus: physicsGraph.status,
         physicsModuleId: modRef?.physicsModuleId,
         rawKind,
@@ -235,6 +256,7 @@ export function PhysicsModuleInspectorPanel({
         selectedGraphModule,
       }),
     [
+      currentSceneRevision,
       mat?.id,
       mat?.properties,
       modRef?.physicsActivation,
@@ -244,6 +266,7 @@ export function PhysicsModuleInspectorPanel({
       objectInteraction.data,
       objectInteraction.status,
       physicsGraph.data?.modules?.length,
+      physicsGraphSceneRevision,
       physicsGraph.status,
       rawKind,
       scene.data,
@@ -626,6 +649,7 @@ export function PhysicsModuleInspectorPanel({
                         }
                         invalidateAuthoringMutationDependents(kernel.resources, "interaction", rev);
                         kernel.resources.invalidate(MODEL_PHYSICS_GRAPH_PATH, rev);
+                        kernel.resources.invalidate(PHYSICS_GRAPH_RESOURCE_KEY, rev);
                         return tx;
                       },
                     );
@@ -663,6 +687,10 @@ export function PhysicsModuleInspectorPanel({
                         });
                         kernel.resources.invalidate(
                           MODEL_PHYSICS_GRAPH_PATH,
+                          rev,
+                        );
+                        kernel.resources.invalidate(
+                          PHYSICS_GRAPH_RESOURCE_KEY,
                           rev,
                         );
                         return rev;
@@ -775,6 +803,10 @@ export function PhysicsModuleInspectorPanel({
                         MODEL_PHYSICS_GRAPH_PATH,
                         rev,
                       );
+                      kernel.resources.invalidate(
+                        PHYSICS_GRAPH_RESOURCE_KEY,
+                        rev,
+                      );
                       return rev;
                     },
                   );
@@ -822,6 +854,7 @@ export function PhysicsModuleInspectorPanel({
                       rev,
                     );
                     kernel.resources.invalidate(MODEL_PHYSICS_GRAPH_PATH, rev);
+                    kernel.resources.invalidate(PHYSICS_GRAPH_RESOURCE_KEY, rev);
                     return tx;
                   },
                 );

@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 
 import { KernelContext } from "@/kernel/KernelContext";
+import { AnalyzeCalculationRunsShelf } from "@/kernel/analysis";
 import {
   buildDerivedDatasetOwnerKey,
   getAnalysisSourceAdapterRegistryForApi,
@@ -456,6 +457,11 @@ export function RunsSweepsLeftPanel({
         aria-label="Unified runs shelf"
         className="grid min-h-0 min-w-0 flex-1 content-start gap-2 overflow-y-auto overscroll-contain p-2.5 [scrollbar-gutter:stable]"
       >
+        <AnalyzeCalculationRunsShelf
+          moduleId="analysis.runs"
+          title="Session Calculations"
+        />
+
         {shelfItems.length === 0 ? (
           <div className="grid gap-2 rounded border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)] p-3 text-fm-xs text-[var(--fm-text-muted)]">
             <p className="m-0 font-medium text-[var(--fm-text-secondary)]">

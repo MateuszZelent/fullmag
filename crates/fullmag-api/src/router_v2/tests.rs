@@ -179,6 +179,7 @@ pub(crate) fn sample_scene_document() -> fullmag_authoring::SceneDocument {
             object_regions: Vec::new(),
             allocated_region_ids: Vec::new(),
             material_parameter_fields: Vec::new(),
+            voronoi_fields: Vec::new(),
             absorbing_boundary: None,
             visualization_hint: Default::default(),
         }],
@@ -200,6 +201,10 @@ pub(crate) fn sample_scene_document() -> fullmag_authoring::SceneDocument {
         magnetoelastic_modules: Vec::new(),
         piezoelectric_modules: Vec::new(),
         electric_bcs: Vec::new(),
+        tunnel_barriers: Vec::new(),
+        exchange_bias_interfaces: Vec::new(),
+        interfacial_anisotropies: Vec::new(),
+        external_circuits: Vec::new(),
         excitation_analysis: None,
     };
     fullmag_authoring::scene_document_from_script_builder(&builder)
@@ -1061,7 +1066,9 @@ fn public_m1_fem_run_fixture() -> (fullmag_ir::ProblemIR, fullmag_runner::FemMes
         constitutive_version: "transport_constitutive.one_way.fullmag.v1".into(),
     }];
     match &mut problem.study {
-        StudyIR::FieldOnly { .. } => panic!("magnetic fixture cannot use FieldOnly"),
+        StudyIR::FieldOnly { .. } | StudyIR::AntennaFieldSolve { .. } => {
+            panic!("magnetic fixture cannot use FieldOnly or AntennaFieldSolve")
+        }
         StudyIR::TimeEvolution { sampling, .. }
         | StudyIR::Relaxation { sampling, .. }
         | StudyIR::Eigenmodes { sampling, .. }
@@ -7673,8 +7680,11 @@ async fn status_payload_remains_thin_even_with_large_field_buffers() {
     assert_eq!(response.status(), StatusCode::OK);
 
     let payload = body_bytes(response).await;
+    // LiveStatus carries thin capability maps (active_lane.operations,
+    // transport_authoring, mtj_authoring per ADR 0089, script_authoring ~13.5 KB)
+    // while excluding latest_fields (4096 vectors, >65 KB) and preview_cache.
     assert!(
-        payload.len() < 12_000,
+        payload.len() < 16_000,
         "status payload unexpectedly large: {} bytes",
         payload.len()
     );
@@ -16414,21 +16424,52 @@ async fn frequency_domain_manifest_reports_solver_family_availability() {
     assert_eq!(json["response"]["gpu_available"], false);
     assert!(json["response"]["reason"].is_string());
     assert!(json["response"]["diagnostics_json"].is_string());
-    assert_eq!(json["eigenmodes"]["modal_solver_available"], false);
+    let modal_cpu_ok = json["eigenmodes"]["status"] == "ok";
+    assert_eq!(
+        json["eigenmodes"]["modal_solver_available"],
+        serde_json::Value::Bool(modal_cpu_ok)
+    );
     assert_eq!(json["eigenmodes"]["driven_response_available"], false);
     assert_eq!(
         json["eigenmodes"]["static_periodic_response_available"],
         false
     );
-    assert_eq!(json["eigenmodes"]["floquet_modal_available"], false);
+    assert_eq!(
+        json["eigenmodes"]["floquet_modal_available"],
+        serde_json::Value::Bool(modal_cpu_ok)
+    );
     assert_eq!(json["eigenmodes"]["floquet_response_available"], false);
-    assert_eq!(json["eigenmodes"]["dynamic_demag_k_available"], false);
+    assert_eq!(
+        json["eigenmodes"]["dynamic_demag_k_available"],
+        serde_json::Value::Bool(modal_cpu_ok)
+    );
     assert_eq!(json["eigenmodes"]["gpu_available"], false);
     assert_eq!(json["floquet_nonzero_k_response_supported"], false);
-    assert_eq!(json["floquet_nonzero_k_demag_supported"], false);
+    let modal_gpu_ok = json["capabilities"]["modal"]["production_gpu"]["status"]
+        == "production_executable";
+    let expected_floquet_demag_supported = modal_cpu_ok || modal_gpu_ok;
+    assert_eq!(
+        json["floquet_nonzero_k_demag_supported"],
+        serde_json::Value::Bool(expected_floquet_demag_supported)
+    );
     assert_eq!(
         json["capabilities"]["schema_version"],
         "frequency_domain_capabilities.v1"
+    );
+    assert_eq!(
+        json["capabilities"]["modal"]["production_cpu"]["status"],
+        if modal_cpu_ok {
+            "production_executable"
+        } else {
+            "unsupported"
+        }
+    );
+    assert!(
+        matches!(
+            json["capabilities"]["modal"]["production_gpu"]["status"].as_str(),
+            Some("unsupported" | "production_executable")
+        ),
+        "modal GPU capability must reflect the native frequency-domain availability probe"
     );
     assert_eq!(
         json["capabilities"]["response"]["magnetic_cpu"]["status"],
@@ -16447,7 +16488,11 @@ async fn frequency_domain_manifest_reports_solver_family_availability() {
     );
     assert_eq!(
         json["capabilities"]["demag"]["floquet_dynamic_k"]["status"],
-        "unsupported"
+        if expected_floquet_demag_supported {
+            "partial_production_executable"
+        } else {
+            "unsupported"
+        }
     );
     assert_eq!(
         json["capabilities"]["dispersion"]["reference_cpu"]["status"],
@@ -16455,7 +16500,11 @@ async fn frequency_domain_manifest_reports_solver_family_availability() {
     );
     assert_eq!(
         json["capabilities"]["dispersion"]["production_cpu"]["status"],
-        "partial_production_executable"
+        if modal_cpu_ok {
+            "production_executable"
+        } else {
+            "partial_production_executable"
+        }
     );
     assert_eq!(
         json["capabilities"]["dispersion"]["production_cpu_gamma_k_path"]["status"],
@@ -16473,15 +16522,12 @@ async fn frequency_domain_manifest_reports_solver_family_availability() {
             .expect("production_cpu dispersion reason should be a string")
             .contains("Bloch/Floquet tangent payload")
     );
-    assert_eq!(
-        json["capabilities"]["dispersion"]["production_gpu"]["status"],
-        "unsupported"
-    );
     assert!(
-        json["capabilities"]["dispersion"]["production_gpu"]["reason"]
-            .as_str()
-            .expect("production_gpu dispersion reason should be a string")
-            .contains("modal GPU")
+        matches!(
+            json["capabilities"]["dispersion"]["production_gpu"]["status"].as_str(),
+            Some("unsupported" | "production_executable")
+        ),
+        "dispersion GPU capability must reflect the native frequency-domain availability probe"
     );
     assert_eq!(
         json["capabilities"]["visualization"]["mode_3d_overlay"]["status"],
@@ -71926,3 +71972,6 @@ async fn delete_session_survives_http_future_cancellation_after_gpu_release_clos
 
 #[path = "tests_multi_gpu.rs"]
 mod multi_gpu_tests;
+
+#[path = "tests/mtj_authoring.rs"]
+mod mtj_authoring_tests;

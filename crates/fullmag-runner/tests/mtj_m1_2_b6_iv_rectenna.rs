@@ -230,6 +230,7 @@ fn b6_mtj_stack_base(params: B6StackParams, circuit: ExternalCircuitIR) -> Probl
             id: Some("mtj_oersted".to_string()),
             model: OerstedFieldModelIR::FromCurrentSolution,
             source: "mtj_charge".to_string(),
+            realization: None,
         });
     }
     ir.mtj_schema_version = Some("1.0.0".to_string());

@@ -220,6 +220,37 @@ describe("MeshJobsPanel", () => {
     expect(html).toContain("Gmsh failed on self-intersecting face");
     expect(html).toContain("View in Problems");
   });
+
+  it("renders a Cancel build action when an active build can be cancelled", async () => {
+    const onCancelBuild = vi.fn();
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        root.render(
+          <MeshJobsPanelView
+            activeStatus="running"
+            historyCount={1}
+            model={sampleMeshModel}
+            onCancelBuild={onCancelBuild}
+          />,
+        );
+      });
+      const cancelBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+        btn.textContent?.includes("Cancel build"),
+      );
+      expect(cancelBtn).toBeTruthy();
+      await act(async () => {
+        cancelBtn!.click();
+      });
+      expect(onCancelBuild).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
 });
 
 describe("RunProgressView", () => {

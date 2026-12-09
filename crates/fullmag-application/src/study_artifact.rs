@@ -18,6 +18,10 @@ use crate::modal_eigen_bundle::{
     decode_modal_eigen_bundle, ModalEigenBundle, MODAL_EIGEN_BUNDLE_CODEC_ID,
     MODAL_EIGEN_BUNDLE_CODEC_VERSION, MODAL_EIGEN_BUNDLE_MAX_BYTES,
 };
+use crate::modal_eigen_manifest::{
+    decode_modal_eigen_manifest_v2, ModalEigenManifestV2, MODAL_EIGEN_MANIFEST_CODEC_ID,
+    MODAL_EIGEN_MANIFEST_CODEC_VERSION,
+};
 use crate::study_frequency_response_artifact::{
     decode_frequency_response_index_bundle, decode_frequency_response_point_bundle,
     FrequencyResponseBundle, FREQUENCY_RESPONSE_BUNDLE_MAX_BYTES,
@@ -242,6 +246,7 @@ pub enum DecodedStudyArtifact {
     FemDrivenResponsePoint(FrequencyResponseBundle),
     FemRelaxStageHandoff(FemRelaxStageHandoff),
     ModalEigenBundle(ModalEigenBundle),
+    ModalEigenManifestV2(ModalEigenManifestV2),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -365,6 +370,9 @@ pub fn decode_study_artifact(
         ("artifact", MODAL_EIGEN_BUNDLE_CODEC_ID, MODAL_EIGEN_BUNDLE_CODEC_VERSION) => {
             decode_modal_eigen_bundle(bytes, MODAL_EIGEN_BUNDLE_MAX_BYTES)
                 .map(DecodedStudyArtifact::ModalEigenBundle)
+        }
+        ("artifact", MODAL_EIGEN_MANIFEST_CODEC_ID, MODAL_EIGEN_MANIFEST_CODEC_VERSION) => {
+            decode_modal_eigen_manifest_v2(bytes).map(DecodedStudyArtifact::ModalEigenManifestV2)
         }
         ("artifact", ANTENNA_INSPECTION_BUNDLE_CODEC_ID, ANTENNA_INSPECTION_BUNDLE_CODEC_VERSION) => {
             decode_antenna_inspection_bundle(bytes, ANTENNA_INSPECTION_BUNDLE_MAX_BYTES)

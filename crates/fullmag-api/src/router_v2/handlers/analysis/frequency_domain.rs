@@ -189,6 +189,7 @@ pub enum FrequencyDomainJsonArtifactPayload {
     Manifest(FrequencyDomainManifestArtifactPayload),
     SpectrumV3(FrequencyDomainSpectrumV3ArtifactPayload),
     Spectrum(FrequencyDomainSpectrumArtifactPayload),
+    FourierSpectrum(FrequencyDomainFourierSpectrumArtifactPayload),
     Branches(FrequencyDomainBranchesArtifactPayload),
     FieldSweep(FrequencyDomainFieldSweepArtifactPayload),
     Diagnostics(FrequencyDomainDiagnosticsArtifactPayload),
@@ -257,6 +258,30 @@ pub struct FrequencyDomainSpectrumArtifactPayload {
     pub window_complete: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub candidate_identity: Option<FrequencyDomainCandidateIdentityPayload>,
+    #[serde(flatten)]
+    pub extra: FrequencyDomainArtifactExtras,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct FrequencyDomainFourierSpectrumModePayload {
+    pub mode_index: u64,
+    pub frequency_hz: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_imag_hz: Option<f64>,
+    pub intensity_total: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intensity_by_component: Option<BTreeMap<String, Vec<f64>>>,
+    #[serde(flatten)]
+    pub extra: FrequencyDomainArtifactExtras,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct FrequencyDomainFourierSpectrumArtifactPayload {
+    pub schema_version: String,
+    pub weighting: String,
+    pub components: Vec<String>,
+    pub k_vectors_rad_per_m: Vec<[f64; 3]>,
+    pub modes: Vec<FrequencyDomainFourierSpectrumModePayload>,
     #[serde(flatten)]
     pub extra: FrequencyDomainArtifactExtras,
 }
@@ -1230,6 +1255,24 @@ pub async fn get_frequency_domain_eigen_spectrum_v3(
 
 #[utoipa::path(
     get,
+    path = "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1",
+    responses((status = 200, description = "Frequency-domain finite-sample FEM-volume-weighted Fourier dispersion spectrum I(k, f)", body = FrequencyDomainJsonArtifactResource)),
+    tag = "analysis"
+)]
+pub async fn get_frequency_domain_eigen_fourier_spectrum_v1(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<FrequencyDomainJsonArtifactResource>, ApiError> {
+    json_artifact_resource(
+        &state,
+        "frequency_domain_eigen_fourier_spectrum.v1",
+        "eigen/fourier_spectrum.v1.json",
+        "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1",
+    )
+    .await
+}
+
+#[utoipa::path(
+    get,
     path = "/v2/sessions/current/analysis/frequency-domain/eigen/branches.v2",
     responses((status = 200, description = "Frequency-domain eigen branches v2 resource", body = FrequencyDomainJsonArtifactResource)),
     tag = "analysis"
@@ -1276,23 +1319,22 @@ pub async fn get_frequency_domain_eigen_dispersion(
     let mut captured =
         capture_frequency_domain_artifact_set(&state, &["eigen/dispersion.csv"]).await?;
     captured.bind_artifact_path("eigen/dispersion.csv")?;
-    let csv_snapshot = super::results::read_result_artifact_bytes_snapshot_in_generation(
-        &captured.artifact_dir,
-        "eigen/dispersion.csv",
-        captured.generation.as_ref(),
-        super::results::MAX_RESULT_ARTIFACT_BYTES,
-    )?
-    .map(|(bytes, digest)| {
-        String::from_utf8(bytes)
-            .map(|text| (text, digest))
-            .map_err(|error| ApiError::internal(format!("failed to read text artifact: {error}")))
-    })
-    .transpose()?;
+    let csv_snapshot = captured
+        .source
+        .read_member_bytes(
+            "eigen/dispersion.csv",
+            super::results::MAX_RESULT_ARTIFACT_BYTES,
+        )?
+        .map(|(bytes, digest)| {
+            String::from_utf8(bytes)
+                .map(|text| (text, digest))
+                .map_err(|error| ApiError::internal(format!("failed to read text artifact: {error}")))
+        })
+        .transpose()?;
     captured.bind_artifact_path("eigen/dispersion/path.json")?;
-    let path_metadata = read_dispersion_path_metadata_resource(
-        &captured.artifact_dir,
+    let path_metadata = read_dispersion_path_metadata_resource_from_source(
+        &captured.source,
         "eigen/dispersion/path.json",
-        captured.generation.as_ref(),
     )?;
     captured.bind_artifact_path("eigen/dispersion.csv")?;
     if let (Some((text, _)), Some(path_metadata)) = (csv_snapshot.as_ref(), path_metadata.as_ref())
@@ -1315,14 +1357,7 @@ pub async fn get_frequency_domain_eigen_dispersion(
         content_type: "text/csv; charset=utf-8".to_string(),
         text,
         revision: content_digest.clone(),
-        generation_id: ready
-            .then(|| {
-                captured
-                    .generation
-                    .as_ref()
-                    .map(|generation| generation.commit.generation_id.clone())
-            })
-            .flatten(),
+        generation_id: ready.then(|| captured.generation_id()).flatten(),
         generation_status: ready.then(|| captured.generation_status()).flatten(),
         artifact_set_id: ready.then(|| captured.artifact_set_id.clone()).flatten(),
         session_id: ready
@@ -1356,6 +1391,24 @@ pub async fn get_frequency_domain_eigen_diagnostics_v2(
         "frequency_domain_eigen_diagnostics.v1",
         "eigen/diagnostics.v2.json",
         "/v2/sessions/current/analysis/frequency-domain/eigen/diagnostics.v2",
+    )
+    .await
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/sessions/current/analysis/frequency-domain/eigen/diagnostics/solver.v1",
+    responses((status = 200, description = "Frequency-domain eigen solver diagnostics v1 resource", body = FrequencyDomainJsonArtifactResource)),
+    tag = "analysis"
+)]
+pub async fn get_frequency_domain_eigen_solver_diagnostics_v1(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<FrequencyDomainJsonArtifactResource>, ApiError> {
+    json_artifact_resource(
+        &state,
+        "frequency_domain_eigen_solver_diagnostics.v1",
+        "eigen/diagnostics/solver.v1.json",
+        "/v2/sessions/current/analysis/frequency-domain/eigen/diagnostics/solver.v1",
     )
     .await
 }
@@ -1402,24 +1455,20 @@ pub async fn get_frequency_domain_eigen_mode_field_meta(
     Path((sample_index, mode_index)): Path<(u32, u32)>,
 ) -> Result<Json<FrequencyDomainFieldResource>, ApiError> {
     let mut captured = capture_frequency_domain_artifact_set(&state, &[]).await?;
-    let artifact_dir = captured.artifact_dir.clone();
-    let generation = captured.generation.as_ref();
-    let artifact_path = eigen_mode_field_preferred_payload_path(
-        &artifact_dir,
+    let artifact_path = eigen_mode_field_preferred_payload_path_in_source(
+        &captured.source,
         sample_index,
         mode_index,
-        generation,
     )?;
     let field_id = format!(
         "analysis:eigen:sample-{:04}:mode-{:04}",
         sample_index, mode_index
     );
-    let metadata = eigen_mode_field_metadata(
-        &artifact_dir,
+    let metadata = eigen_mode_field_metadata_in_source(
+        &captured.source,
         sample_index,
         mode_index,
         &artifact_path,
-        generation,
     )?;
     field_resource(
         &state,
@@ -1601,13 +1650,16 @@ async fn response_progress_resource(
         &["response/magnetic_response_sweep.v3.json", "response/magnetic_response_sweep.v2.json"],
     )
     .await?;
-    let artifact_dir = &captured.artifact_dir;
-    let generation = captured.generation.as_ref();
+    let (artifact_dir, generation) = {
+        let (dir, gen_ref) = captured.local_dir_and_generation()?;
+        (dir.to_path_buf(), gen_ref.cloned())
+    };
+    let generation = generation.as_ref();
     // Progress is intentionally mutable, but recheck after capturing the
     // result generation so a newly written live progress file still wins.
-    if try_resolve_artifact_path(artifact_dir, "response/progress.v1.json")?.is_some() {
+    if try_resolve_artifact_path(&artifact_dir, "response/progress.v1.json")?.is_some() {
         let progress = serde_json::from_value::<FrequencyDomainSweepProgressResource>(
-            read_json_artifact_value(artifact_dir, "response/progress.v1.json")?,
+            read_json_artifact_value(&artifact_dir, "response/progress.v1.json")?,
         )
         .map_err(|error| {
             ApiError::internal(format!("invalid response progress artifact: {error}"))
@@ -1616,7 +1668,7 @@ async fn response_progress_resource(
         return Ok(progress);
     }
 
-    let artifacts = response_progress_artifact_snapshot(artifact_dir, generation)?;
+    let artifacts = response_progress_artifact_snapshot(&artifact_dir, generation)?;
     let sweep_path = artifacts.sweep_path.as_deref();
     let sweep_payload = artifacts.sweep_payload.as_ref();
     let frequency_range_hz = sweep_payload
@@ -1846,11 +1898,14 @@ pub async fn get_frequency_domain_response_frequency_point(
         &["response/magnetic_response_sweep.v3.json", "response/magnetic_response_sweep.v2.json"],
     )
     .await?;
-    let artifact_path = response_frequency_point_artifact_path_from_sweep(
-        &captured.artifact_dir,
-        frequency_index,
-        captured.generation.as_ref(),
-    )?
+    let artifact_path = {
+        let (artifact_dir, generation) = captured.local_dir_and_generation()?;
+        response_frequency_point_artifact_path_from_sweep(
+            artifact_dir,
+            frequency_index,
+            generation,
+        )?
+    }
     .unwrap_or_else(|| {
         format!(
             "response/frequency_points/frequency_{:04}.json",
@@ -1899,9 +1954,13 @@ pub async fn get_frequency_domain_response_field_meta(
     State(state): State<Arc<AppState>>,
     Path(frequency_index): Path<u32>,
 ) -> Result<Json<FrequencyDomainFieldResource>, ApiError> {
-    let mut captured = capture_frequency_domain_artifact_set(&state, &[]).await?;
-    let artifact_dir = captured.artifact_dir.clone();
-    let generation = captured.generation.as_ref();
+    let mut captured =
+        capture_frequency_domain_artifact_set_with_cas_preference(&state, &[], false).await?;
+    let (artifact_dir, generation) = {
+        let (dir, gen_ref) = captured.local_dir_and_generation()?;
+        (dir.to_path_buf(), gen_ref.cloned())
+    };
+    let generation = generation.as_ref();
     let frequency_point_artifact_path = response_frequency_point_artifact_path_from_sweep(
         &artifact_dir,
         frequency_index,
@@ -2148,12 +2207,9 @@ async fn json_artifact_resource_first_existing_with_context(
 ) -> Result<Json<FrequencyDomainJsonArtifactResource>, ApiError> {
     for artifact_path in artifact_paths {
         captured.bind_artifact_path(artifact_path)?;
-        if let Some((payload_value, content_digest)) =
-            super::results::read_result_artifact_snapshot_in_generation(
-                &captured.artifact_dir,
-                artifact_path,
-                captured.generation.as_ref(),
-            )?
+        if let Some((payload_value, content_digest)) = captured
+            .source
+            .read_member_json(artifact_path, super::results::MAX_RESULT_ARTIFACT_BYTES)?
         {
             let payload = decode_frequency_domain_artifact_payload(artifact_path, payload_value)?;
             let response = Json(FrequencyDomainJsonArtifactResource {
@@ -2163,10 +2219,7 @@ async fn json_artifact_resource_first_existing_with_context(
                 resource_key: resource_key.to_string(),
                 payload: Some(payload),
                 revision: Some(content_digest.clone()),
-                generation_id: captured
-                    .generation
-                    .as_ref()
-                    .map(|generation| generation.commit.generation_id.clone()),
+                generation_id: captured.generation_id(),
                 generation_status: captured.generation_status(),
                 content_digest: Some(content_digest),
                 artifact_set_id: captured.artifact_set_id.clone(),
@@ -2316,51 +2369,120 @@ impl FrequencyDomainCapturedLiveIdentity {
 #[derive(Debug, Clone)]
 pub(crate) struct FrequencyDomainArtifactSetCapture {
     request_context: crate::types::CurrentLiveRequestContext,
-    artifact_dir: PathBuf,
+    source: crate::modal_artifact_source::ModalArtifactSource,
     artifact_set_id: Option<String>,
-    generation: Option<fullmag_runner::artifact_generation::GenerationCapture>,
     live_identity: FrequencyDomainCapturedLiveIdentity,
     artifact_path: String,
     identity: FrequencyDomainLiveArtifactIdentity,
 }
 
 impl FrequencyDomainArtifactSetCapture {
+    fn local_dir_and_generation(
+        &self,
+    ) -> Result<
+        (
+            &std::path::Path,
+            Option<&fullmag_runner::artifact_generation::GenerationCapture>,
+        ),
+        ApiError,
+    > {
+        match &self.source {
+            crate::modal_artifact_source::ModalArtifactSource::LocalDirectory {
+                root,
+                generation,
+            } => Ok((root.as_path(), generation.as_ref())),
+            crate::modal_artifact_source::ModalArtifactSource::CasManifest { .. } => {
+                Err(ApiError::not_found(
+                    "artifact is not available in CAS modal generation",
+                ))
+            }
+        }
+    }
+
+    fn generation_id(&self) -> Option<String> {
+        self.source.generation_id().map(ToOwned::to_owned)
+    }
+
     fn bind_artifact_path(&mut self, artifact_path: &str) -> Result<(), ApiError> {
         self.artifact_path = artifact_path.to_string();
         self.identity = self.live_identity.artifact_identity(artifact_path);
-        super::results::validate_generation_producer(
-            self.generation.as_ref(),
-            self.identity.run_id.as_deref(),
-            self.identity.stage_id.as_deref(),
-        )
+        match &self.source {
+            crate::modal_artifact_source::ModalArtifactSource::LocalDirectory {
+                generation, ..
+            } => super::results::validate_generation_producer(
+                generation.as_ref(),
+                self.identity.run_id.as_deref(),
+                self.identity.stage_id.as_deref(),
+            ),
+            crate::modal_artifact_source::ModalArtifactSource::CasManifest {
+                manifest, ..
+            } => {
+                if let Some(expected_run) = self.identity.run_id.as_deref() {
+                    if manifest.owner.run_id != expected_run {
+                        return Err(ApiError::conflict(
+                            "CAS modal generation belongs to a different run",
+                        ));
+                    }
+                }
+                if let Some(expected_stage) = self.identity.stage_id.as_deref() {
+                    if manifest.owner.step_id != expected_stage {
+                        return Err(ApiError::conflict(
+                            "CAS modal generation belongs to a different stage",
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     fn generation_status(&self) -> Option<FrequencyDomainArtifactGenerationStatus> {
-        let Some(generation) = self.generation.as_ref() else {
-            return Some(FrequencyDomainArtifactGenerationStatus::LegacyUnverified);
-        };
-        if !generation
-            .commit
-            .content
-            .members
-            .contains_key(&self.artifact_path)
-        {
-            return None;
+        match &self.source {
+            crate::modal_artifact_source::ModalArtifactSource::LocalDirectory {
+                generation, ..
+            } => {
+                let Some(generation) = generation.as_ref() else {
+                    return Some(FrequencyDomainArtifactGenerationStatus::LegacyUnverified);
+                };
+                if !generation
+                    .commit
+                    .content
+                    .members
+                    .contains_key(&self.artifact_path)
+                {
+                    return None;
+                }
+                let owner_bound = generation
+                    .commit
+                    .content
+                    .producer
+                    .as_ref()
+                    .is_some_and(|producer| {
+                        self.identity.run_id.as_deref() == Some(producer.run_id.as_str())
+                            && self.identity.stage_id.as_deref() == Some(producer.stage_id.as_str())
+                    });
+                Some(if owner_bound {
+                    FrequencyDomainArtifactGenerationStatus::MemberVerifiedOwnerBound
+                } else {
+                    FrequencyDomainArtifactGenerationStatus::MemberVerifiedUnbound
+                })
+            }
+            crate::modal_artifact_source::ModalArtifactSource::CasManifest {
+                manifest, ..
+            } => {
+                if !manifest.members.contains_key(&self.artifact_path) {
+                    return None;
+                }
+                let owner_bound = self.identity.run_id.as_deref()
+                    == Some(manifest.owner.run_id.as_str())
+                    && self.identity.stage_id.as_deref() == Some(manifest.owner.step_id.as_str());
+                Some(if owner_bound {
+                    FrequencyDomainArtifactGenerationStatus::MemberVerifiedOwnerBound
+                } else {
+                    FrequencyDomainArtifactGenerationStatus::MemberVerifiedUnbound
+                })
+            }
         }
-        let owner_bound = generation
-            .commit
-            .content
-            .producer
-            .as_ref()
-            .is_some_and(|producer| {
-                self.identity.run_id.as_deref() == Some(producer.run_id.as_str())
-                    && self.identity.stage_id.as_deref() == Some(producer.stage_id.as_str())
-            });
-        Some(if owner_bound {
-            FrequencyDomainArtifactGenerationStatus::MemberVerifiedOwnerBound
-        } else {
-            FrequencyDomainArtifactGenerationStatus::MemberVerifiedUnbound
-        })
     }
 }
 
@@ -2397,47 +2519,73 @@ fn canonical_frequency_domain_artifact_root(
     Ok((canonical, Some(artifact_set_id)))
 }
 
+fn artifact_paths_target_driven_response(artifact_paths: &[&str]) -> bool {
+    artifact_paths
+        .iter()
+        .any(|path| path.starts_with("response/") || path.starts_with("fmr/"))
+}
+
 async fn capture_frequency_domain_artifact_set(
     state: &Arc<AppState>,
     artifact_paths: &[&str],
 ) -> Result<FrequencyDomainArtifactSetCapture, ApiError> {
-    let request_context = crate::capture_current_live_request_context(state).await?;
-    let session_epoch = state
-        .current_live_session_epoch
-        .load(std::sync::atomic::Ordering::Acquire);
-    let current = state.current_live_state.read().await;
-    let snapshot = current
-        .as_ref()
-        .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
-    crate::ensure_current_live_request_context(snapshot, &request_context, session_epoch)?;
-    let artifact_root = crate::session::current_artifact_dir(snapshot)
-        .ok_or_else(|| ApiError::not_found("no artifact directory for the active workspace"))?;
-    let (artifact_dir, artifact_set_id) = canonical_frequency_domain_artifact_root(&artifact_root)?;
-    let generation =
-        fullmag_runner::artifact_generation::capture(&artifact_dir).map_err(|error| {
-            ApiError::internal(format!(
-                "invalid frequency-domain artifact generation: {error}"
-            ))
-        })?;
-    let live_identity = FrequencyDomainCapturedLiveIdentity::from_snapshot(snapshot);
+    let prefer_modal_cas = !artifact_paths_target_driven_response(artifact_paths);
+    capture_frequency_domain_artifact_set_with_cas_preference(
+        state,
+        artifact_paths,
+        prefer_modal_cas,
+    )
+    .await
+}
+
+async fn capture_frequency_domain_artifact_set_with_cas_preference(
+    state: &Arc<AppState>,
+    artifact_paths: &[&str],
+    prefer_modal_cas: bool,
+) -> Result<FrequencyDomainArtifactSetCapture, ApiError> {
+    let (mut source, request_context) = if prefer_modal_cas {
+        crate::modal_artifact_source::resolve_current_modal_artifact_source(state).await?
+    } else {
+        crate::modal_artifact_source::resolve_current_local_frequency_domain_source(state).await?
+    };
+    let live_identity = {
+        let session_epoch = state
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        let current = state.current_live_state.read().await;
+        let snapshot = current
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        crate::ensure_current_live_request_context(snapshot, &request_context, session_epoch)?;
+        FrequencyDomainCapturedLiveIdentity::from_snapshot(snapshot)
+    };
+    let artifact_set_id = match &mut source {
+        crate::modal_artifact_source::ModalArtifactSource::LocalDirectory {
+            root,
+            generation: _,
+        } => {
+            let (canonical_root, set_id) = canonical_frequency_domain_artifact_root(root)?;
+            *root = canonical_root;
+            set_id
+        }
+        crate::modal_artifact_source::ModalArtifactSource::CasManifest { manifest, .. } => {
+            Some(manifest.generation_id.clone())
+        }
+    };
     let artifact_path = artifact_paths.first().copied().unwrap_or_default();
-    let identity = live_identity.artifact_identity(artifact_path);
-    if !artifact_path.is_empty() {
-        super::results::validate_generation_producer(
-            generation.as_ref(),
-            identity.run_id.as_deref(),
-            identity.stage_id.as_deref(),
-        )?;
-    }
-    Ok(FrequencyDomainArtifactSetCapture {
+    let mut captured = FrequencyDomainArtifactSetCapture {
         request_context,
-        artifact_dir,
+        source,
         artifact_set_id,
-        generation,
         live_identity,
         artifact_path: artifact_path.to_string(),
-        identity,
-    })
+        identity: FrequencyDomainLiveArtifactIdentity::default(),
+    };
+    captured.identity = captured.live_identity.artifact_identity(artifact_path);
+    if !artifact_path.is_empty() {
+        captured.bind_artifact_path(artifact_path)?;
+    }
+    Ok(captured)
 }
 
 async fn validate_current_frequency_domain_artifact_set(
@@ -2447,24 +2595,50 @@ async fn validate_current_frequency_domain_artifact_set(
     let session_epoch = state
         .current_live_session_epoch
         .load(std::sync::atomic::Ordering::Acquire);
-    let current = state.current_live_state.read().await;
-    let snapshot = current
-        .as_ref()
-        .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
-    crate::ensure_current_live_request_context(snapshot, &captured.request_context, session_epoch)?;
-    let artifact_root = crate::session::current_artifact_dir(snapshot)
-        .ok_or_else(|| ApiError::not_found("no artifact directory for the active workspace"))?;
-    let (artifact_dir, artifact_set_id) = canonical_frequency_domain_artifact_root(&artifact_root)?;
-    let live_identity = FrequencyDomainCapturedLiveIdentity::from_snapshot(snapshot);
-    if artifact_dir != captured.artifact_dir
-        || artifact_set_id != captured.artifact_set_id
-        || live_identity.artifact_identity(&captured.artifact_path) != captured.identity
-    {
+    let live_identity = {
+        let current = state.current_live_state.read().await;
+        let snapshot = current
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        crate::ensure_current_live_request_context(
+            snapshot,
+            &captured.request_context,
+            session_epoch,
+        )?;
+        FrequencyDomainCapturedLiveIdentity::from_snapshot(snapshot)
+    };
+    if live_identity.artifact_identity(&captured.artifact_path) != captured.identity {
         return Err(ApiError::conflict("frequency_domain_artifact_set_stale"));
     }
-    super::results::ensure_generation_capture_current(
-        &captured.artifact_dir, captured.generation.as_ref(),
-    )?;
+    match &captured.source {
+        crate::modal_artifact_source::ModalArtifactSource::LocalDirectory {
+            root,
+            generation,
+        } => {
+            let artifact_root = {
+                let current = state.current_live_state.read().await;
+                let snapshot = current
+                    .as_ref()
+                    .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+                crate::session::current_artifact_dir(snapshot).ok_or_else(|| {
+                    ApiError::not_found("no artifact directory for the active workspace")
+                })?
+            };
+            let (artifact_dir, artifact_set_id) =
+                canonical_frequency_domain_artifact_root(&artifact_root)?;
+            if artifact_dir != *root || artifact_set_id != captured.artifact_set_id {
+                return Err(ApiError::conflict("frequency_domain_artifact_set_stale"));
+            }
+            super::results::ensure_generation_capture_current(root, generation.as_ref())?;
+        }
+        crate::modal_artifact_source::ModalArtifactSource::CasManifest { manifest, .. } => {
+            let (current_source, _) =
+                crate::modal_artifact_source::resolve_current_modal_artifact_source(state).await?;
+            if current_source.generation_id() != Some(manifest.generation_id.as_str()) {
+                return Err(ApiError::conflict("frequency_domain_artifact_set_stale"));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2522,6 +2696,12 @@ pub(crate) fn decode_frequency_domain_artifact_payload(
             serde_json::from_value::<FrequencyDomainSpectrumV3ArtifactPayload>(value)
                 .map(FrequencyDomainJsonArtifactPayload::SpectrumV3),
         )
+    } else if artifact_path == "eigen/fourier_spectrum.v1.json" {
+        (
+            &["eigen_fourier_spectrum.v1" as &str][..],
+            serde_json::from_value::<FrequencyDomainFourierSpectrumArtifactPayload>(value)
+                .map(FrequencyDomainJsonArtifactPayload::FourierSpectrum),
+        )
     } else if artifact_path == "eigen/branches.v2.json" {
         (
             &["eigen_branches.v2" as &str][..],
@@ -2534,13 +2714,21 @@ pub(crate) fn decode_frequency_domain_artifact_payload(
             serde_json::from_value::<FrequencyDomainFieldSweepArtifactPayload>(value)
                 .map(FrequencyDomainJsonArtifactPayload::FieldSweep),
         )
-    } else if artifact_path == "eigen/diagnostics.v2.json"
-        || artifact_path == "eigen/diagnostics/solver.v1.json"
-    {
+    } else if artifact_path == "eigen/diagnostics.v2.json" {
         (
             &[
                 "frequency_domain_modal_solver_diagnostics.v1",
                 "frequency_domain_modal_solver_diagnostics.v2",
+            ][..],
+            serde_json::from_value::<FrequencyDomainDiagnosticsArtifactPayload>(value)
+                .map(FrequencyDomainJsonArtifactPayload::Diagnostics),
+        )
+    } else if artifact_path == "eigen/diagnostics/solver.v1.json" {
+        (
+            &[
+                "frequency_domain_modal_solver_diagnostics.v1",
+                "frequency_domain_modal_solver_diagnostics.v2",
+                "eigen_solver_diagnostics.v1",
             ][..],
             serde_json::from_value::<FrequencyDomainDiagnosticsArtifactPayload>(value)
                 .map(FrequencyDomainJsonArtifactPayload::Diagnostics),
@@ -3367,16 +3555,12 @@ fn verify_response_frequency_point_members(
     super::results::ensure_generation_capture_current(artifact_dir, Some(generation))
 }
 
-fn read_dispersion_path_metadata_resource(
-    artifact_dir: &std::path::Path,
+fn read_dispersion_path_metadata_resource_from_source(
+    source: &crate::modal_artifact_source::ModalArtifactSource,
     artifact_path: &str,
-    generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
 ) -> Result<Option<FrequencyDomainKPathMetadataResource>, ApiError> {
-    let Some((value, _)) = super::results::read_result_artifact_snapshot_in_generation(
-        artifact_dir,
-        artifact_path,
-        generation,
-    )?
+    let Some((value, _)) =
+        source.read_member_json(artifact_path, super::results::MAX_RESULT_ARTIFACT_BYTES)?
     else {
         return Ok(None);
     };
@@ -3385,9 +3569,8 @@ fn read_dispersion_path_metadata_resource(
     } else {
         serde_json::json!({ "sampling": value })
     };
-    let mut resource =
-        serde_json::from_value::<FrequencyDomainKPathMetadataResource>(normalized)
-            .map_err(|error| ApiError::internal(format!("invalid {artifact_path}: {error}")))?;
+    let mut resource = serde_json::from_value::<FrequencyDomainKPathMetadataResource>(normalized)
+        .map_err(|error| ApiError::internal(format!("invalid {artifact_path}: {error}")))?;
     normalize_and_validate_dispersion_path_metadata(&mut resource)
         .map_err(|error| ApiError::internal(format!("invalid {artifact_path}: {error}")))?;
     Ok(Some(resource))
@@ -3648,18 +3831,14 @@ async fn field_resource(
     metadata: Option<FrequencyDomainFieldMetadata>,
 ) -> Result<Json<FrequencyDomainFieldResource>, ApiError> {
     captured.bind_artifact_path(artifact_path)?;
-    let artifact_dir = &captured.artifact_dir;
     let metadata = metadata.unwrap_or_default();
-    let content_digest = frequency_domain_field_content_digest(
-        artifact_dir,
+    let content_digest = frequency_domain_field_content_digest_in_source(
+        &captured.source,
         artifact_path,
         &metadata,
-        captured.generation.as_ref(),
     )?;
     let present = content_digest.is_some();
-    let generation_id = present
-        .then(|| captured.generation.as_ref().map(|g| g.commit.generation_id.clone()))
-        .flatten();
+    let generation_id = present.then(|| captured.generation_id()).flatten();
     let resource_key = generation_id.as_deref().map_or_else(
         || resource_key.to_string(),
         |generation_id| {
@@ -3707,7 +3886,7 @@ async fn field_resource(
         default_view: metadata.default_view,
         default_phase_rad: metadata.default_phase_rad,
         missing_reason: (!present).then(|| {
-            if captured.generation.is_some() {
+            if captured.generation_id().is_some() {
                 "field payload is not present in the active artifact generation".to_string()
             } else {
                 "field payload is not present in the active workspace".to_string()
@@ -3748,6 +3927,36 @@ struct FrequencyDomainFieldMetadata {
     available_views: Vec<String>,
     default_view: String,
     default_phase_rad: Option<f64>,
+}
+
+fn frequency_domain_field_content_digest_in_source(
+    source: &crate::modal_artifact_source::ModalArtifactSource,
+    artifact_path: &str,
+    metadata: &FrequencyDomainFieldMetadata,
+) -> Result<Option<String>, ApiError> {
+    match source {
+        crate::modal_artifact_source::ModalArtifactSource::LocalDirectory {
+            root,
+            generation,
+        } => frequency_domain_field_content_digest(root, artifact_path, metadata, generation.as_ref()),
+        crate::modal_artifact_source::ModalArtifactSource::CasManifest { manifest, .. } => {
+            let Some(member) = manifest.members.get(artifact_path) else {
+                return Ok(None);
+            };
+            let metadata = serde_json::to_vec(metadata).map_err(|error| {
+                ApiError::internal(format!(
+                    "failed to serialize frequency-domain field metadata '{artifact_path}': {error}"
+                ))
+            })?;
+            let mut digest = Sha256::new();
+            digest.update(b"fullmag.frequency-domain-field-resource.committed.v1\0");
+            digest.update((metadata.len() as u64).to_le_bytes());
+            digest.update(metadata);
+            digest.update(member.byte_length.to_le_bytes());
+            digest.update(member.object_ref.as_bytes());
+            Ok(Some(format!("sha256:{:x}", digest.finalize())))
+        }
+    }
 }
 
 fn frequency_domain_field_content_digest(
@@ -4209,25 +4418,20 @@ fn response_field_payload_metadata(
     Ok(metadata)
 }
 
-fn eigen_mode_field_metadata(
-    artifact_dir: &std::path::Path,
+fn eigen_mode_field_metadata_in_source(
+    source: &crate::modal_artifact_source::ModalArtifactSource,
     sample_index: u32,
     mode_index: u32,
     artifact_path: &str,
-    generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
 ) -> Result<Option<FrequencyDomainFieldMetadata>, ApiError> {
     let mode_artifact_path = format!(
         "eigen/modes/sample_{:04}/mode_{:04}.json",
         sample_index, mode_index
     );
-    let mode_metadata = eigen_mode_field_metadata_from_mode_artifact(
-        artifact_dir,
-        &mode_artifact_path,
-        generation,
-    )?;
-    let payload_metadata =
-        eigen_mode_field_payload_metadata(artifact_dir, artifact_path, generation)?;
-    if generation.is_some() && mode_metadata.is_none() && payload_metadata.is_some() {
+    let mode_metadata =
+        eigen_mode_field_metadata_from_mode_artifact_in_source(source, &mode_artifact_path)?;
+    let payload_metadata = eigen_mode_field_payload_metadata_in_source(source, artifact_path)?;
+    if source.generation_id().is_some() && mode_metadata.is_none() && payload_metadata.is_some() {
         return Err(ApiError::conflict(
             "frequency_domain_artifact_generation_field_metadata_missing",
         ));
@@ -4272,7 +4476,7 @@ fn eigen_mode_field_metadata(
         "eigen mode field",
         metadata.complex_pair_count,
         metadata.payload_value_count,
-        field_artifact_present(artifact_dir, artifact_path, generation)?,
+        source.contains_member(artifact_path),
     )?;
     validate_available_views(
         &mode_artifact_path,
@@ -4301,21 +4505,18 @@ fn legacy_eigen_mode_field_payload_path(sample_index: u32, mode_index: u32) -> S
     format!("eigen/mode_fields/sample_{sample_index:04}/mode_{mode_index:04}/vector.bin")
 }
 
-fn eigen_mode_field_preferred_payload_path(
-    artifact_dir: &std::path::Path,
+fn eigen_mode_field_preferred_payload_path_in_source(
+    source: &crate::modal_artifact_source::ModalArtifactSource,
     sample_index: u32,
     mode_index: u32,
-    generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
 ) -> Result<String, ApiError> {
     let mode_artifact_path = eigen_mode_artifact_path(sample_index, mode_index);
-    if let Some((mode, _)) = super::results::read_result_artifact_snapshot_in_generation(
-        artifact_dir,
-        &mode_artifact_path,
-        generation,
-    )? {
+    if let Some((mode, _)) =
+        source.read_member_json(&mode_artifact_path, super::results::MAX_RESULT_ARTIFACT_BYTES)?
+    {
         for field in ["zarr_chunk_path", "compatibility_binary_payload_path"] {
             if let Some(path) = mode.get(field).and_then(Value::as_str) {
-                if field_artifact_present(artifact_dir, path, generation)? {
+                if source.contains_member(path) {
                     return Ok(path.to_string());
                 }
             }
@@ -4327,16 +4528,12 @@ fn eigen_mode_field_preferred_payload_path(
     ))
 }
 
-fn eigen_mode_field_metadata_from_mode_artifact(
-    artifact_dir: &std::path::Path,
+fn eigen_mode_field_metadata_from_mode_artifact_in_source(
+    source: &crate::modal_artifact_source::ModalArtifactSource,
     mode_artifact_path: &str,
-    generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
 ) -> Result<Option<FrequencyDomainFieldMetadata>, ApiError> {
-    let Some((payload, _)) = super::results::read_result_artifact_snapshot_in_generation(
-        artifact_dir,
-        mode_artifact_path,
-        generation,
-    )?
+    let Some((payload, _)) =
+        source.read_member_json(mode_artifact_path, super::results::MAX_RESULT_ARTIFACT_BYTES)?
     else {
         return Ok(None);
     };
@@ -4391,28 +4588,12 @@ fn eigen_mode_field_metadata_from_mode_artifact(
     Ok(Some(metadata))
 }
 
-fn eigen_mode_field_payload_metadata(
-    artifact_dir: &std::path::Path,
+fn eigen_mode_field_payload_metadata_in_source(
+    source: &crate::modal_artifact_source::ModalArtifactSource,
     artifact_path: &str,
-    generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
 ) -> Result<Option<FrequencyDomainFieldMetadata>, ApiError> {
-    let byte_count = if let Some(generation) = generation {
-        let Some(member) = generation.commit.content.members.get(artifact_path) else {
-            return Ok(None);
-        };
-        member.byte_length
-    } else {
-        let Some(path) = try_resolve_artifact_path(artifact_dir, artifact_path)? else {
-            return Ok(None);
-        };
-        std::fs::metadata(&path)
-            .map_err(|error| {
-                ApiError::internal(format!(
-                    "failed to read eigen mode field payload metadata '{}': {}",
-                    artifact_path, error
-                ))
-            })?
-            .len()
+    let Some(byte_count) = source.member_byte_length(artifact_path) else {
+        return Ok(None);
     };
     if byte_count % 8 != 0 {
         return Err(ApiError::internal(format!(
@@ -4435,21 +4616,6 @@ fn eigen_mode_field_payload_metadata(
     metadata.complex_pair_count = Some(payload_value_count / 2);
     metadata.payload_value_count = Some(payload_value_count);
     Ok(Some(metadata))
-}
-
-fn field_artifact_present(
-    artifact_dir: &std::path::Path,
-    artifact_path: &str,
-    generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
-) -> Result<bool, ApiError> {
-    if let Some(generation) = generation {
-        return Ok(generation
-            .commit
-            .content
-            .members
-            .contains_key(artifact_path));
-    }
-    Ok(try_resolve_artifact_path(artifact_dir, artifact_path)?.is_some())
 }
 
 fn validate_component_count(

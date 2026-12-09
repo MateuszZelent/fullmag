@@ -313,10 +313,22 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
     protected: list[dict[str, Any]] = []
     safe_to_reclaim: list[dict[str, Any]] = []
     needs_decision: list[dict[str, Any]] = []
+    stray_in_tree_targets: list[dict[str, Any]] = []
 
     records = storage.worktree_records(main_repo)
     for idx, rec in enumerate(records):
         wt_path = Path(rec["worktree"])
+        if wt_path.is_absolute() and wt_path.is_dir():
+            in_tree_target = wt_path / "target"
+            if in_tree_target.is_dir() and not in_tree_target.is_symlink():
+                size_bytes = storage._tree_bytes(in_tree_target)
+                stray_in_tree_targets.append({
+                    "worktree_path": str(wt_path),
+                    "path": str(in_tree_target),
+                    "bytes": size_bytes,
+                    "gib": round(size_bytes / (1024 ** 3), 2),
+                    "is_main_checkout": idx == 0,
+                })
         if idx == 0:
             protected.append({"path": str(wt_path), "reason": "main-checkout"})
             continue
@@ -497,7 +509,7 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
         for item in safe_to_reclaim:
             if item["kind"] == "merged-clean-worktree":
                 wt_path = Path(item["path"])
-                # Remove any untracked .next* dir inside apps/control-room before clean removal.
+                # Remove any untracked .next* dir inside apps/control-room and stray in-tree target/ before clean removal.
                 cr = wt_path / "apps" / "control-room"
                 if cr.is_dir() and not cr.is_symlink():
                     next_targets = [
@@ -510,6 +522,13 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
                             next_targets, docker_runner=docker_runner
                         )
                         applied["errors"].extend(next_errors)
+                in_tree_target = wt_path / "target"
+                if in_tree_target.is_dir() and not in_tree_target.is_symlink():
+                    rem_t, err_t = storage.remove_ephemeral_paths(
+                        [(in_tree_target, wt_path)], docker_runner=docker_runner
+                    )
+                    applied["removed_ephemera_paths"].extend(str(p) for p in rem_t)
+                    applied["errors"].extend(err_t)
                 res = _git(main_repo, "worktree", "remove", str(wt_path), allow_failure=True)
                 if res.returncode == 0:
                     applied["removed_worktrees"].append(str(wt_path))
@@ -536,10 +555,13 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
             "orphaned_images": len(orphaned_images),
             "orphaned_ephemera_dirs": len(orphaned_ephemera),
             "orphaned_ephemera_bytes": sum(e["bytes"] for e in orphaned_ephemera),
+            "stray_in_tree_targets": len(stray_in_tree_targets),
+            "stray_in_tree_target_bytes": sum(t["bytes"] for t in stray_in_tree_targets),
         },
         "protected": protected,
         "safe_to_reclaim": safe_to_reclaim,
         "needs_decision": needs_decision,
+        "stray_in_tree_targets": stray_in_tree_targets,
         "orphaned": {
             "containers": [c["name"] for c in orphaned_containers],
             "volumes": orphaned_volumes,

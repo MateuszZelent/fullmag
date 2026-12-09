@@ -28,9 +28,7 @@ use crate::router_v2::handlers::analysis::results::{
     resolve_saved_run_artifact_dir_with_project, resolve_saved_run_candidate,
     AnalysisResultDatasetCatalogResource, AnalysisResultDatasetManifestResource,
 };
-use crate::router_v2::handlers::data::fields::{
-    build_run_scoped_field_mesh_response, build_run_scoped_field_vector_response,
-};
+use crate::router_v2::handlers::data::fields::RunScopedFemMesh;
 use crate::router_v2::handlers::data::tables::table_column_meta;
 use crate::schemas::analysis_sessionless::{
     AnalysisSidecarDocument, AnalysisSidecarQuery, RunScopedFieldQuery, RunScopedFolderQuery,
@@ -329,6 +327,38 @@ pub async fn get_sessionless_run_dataset_manifest(
 // Sessionless Run-Scoped Binary Fields (FMVP v5) & Mesh (FMMT v2)
 // ============================================================================
 
+async fn active_session_mesh_for_live_run_scope(
+    state: &Arc<AppState>,
+    run_id: &str,
+    folder_path: Option<&str>,
+    project_id: Option<&str>,
+) -> Option<RunScopedFemMesh> {
+    // Strictly isolate saved-run / host-folder reads from any active live session's mesh.
+    if folder_path.map(str::trim).is_some_and(|p| !p.is_empty())
+        || project_id.map(str::trim).is_some_and(|p| !p.is_empty())
+    {
+        return None;
+    }
+    let guard = state.current_live_state.read().await;
+    let snapshot = guard.as_ref()?;
+    let active_id = snapshot
+        .run
+        .as_ref()
+        .map(|r| r.run_id.as_str())
+        .unwrap_or(snapshot.session.run_id.as_str());
+    if run_id != "current" && run_id != "run:current" && run_id != active_id {
+        return None;
+    }
+    let mesh = snapshot.fem_mesh.as_ref()?;
+    let payload: fullmag_runner::FemMeshPayload = (**mesh).clone();
+    let topology_fingerprint = fullmag_runner::fem_mesh_topology_fingerprint(&payload);
+    Some(RunScopedFemMesh {
+        payload,
+        mesh_revision: snapshot.mesh_revision.max(1),
+        topology_fingerprint,
+    })
+}
+
 #[utoipa::path(
     get,
     path = "/v2/analysis/runs/{run_id}/fields/{quantity_id}/samples/vector",
@@ -347,15 +377,50 @@ pub async fn get_sessionless_run_field_vector(
     Query(query): Query<RunScopedFieldQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let artifact_dir = resolve_run_or_folder_artifact_dir(
+    let is_eigen_mode_field =
+        crate::router_v2::handlers::data::fields::parse_analysis_eigen_mode_field_id(&quantity_id)
+            .is_some();
+    let source = if is_eigen_mode_field {
+        crate::modal_artifact_source::resolve_run_or_folder_modal_source_for_stage(
+            &state,
+            &run_id,
+            query.folder_path.as_deref(),
+            query.project_id.as_deref(),
+            query.stage_id.as_deref(),
+        )
+        .await?
+    } else {
+        let dir = resolve_run_or_folder_artifact_dir(
+            &state,
+            &run_id,
+            query.folder_path.as_deref(),
+            query.project_id.as_deref(),
+        )
+        .await?;
+        tokio::task::spawn_blocking(move || {
+            crate::modal_artifact_source::ModalArtifactSource::from_local_root(dir)
+        })
+        .await
+        .map_err(|error| {
+            ApiError::internal(format!("capture local run field source failed: {error}"))
+        })??
+    };
+    let active_mesh = active_session_mesh_for_live_run_scope(
         &state,
         &run_id,
         query.folder_path.as_deref(),
         query.project_id.as_deref(),
     )
-    .await?;
+    .await;
     tokio::task::spawn_blocking(move || {
-        build_run_scoped_field_vector_response(&artifact_dir, &run_id, &quantity_id, &query, &headers)
+        crate::router_v2::handlers::data::fields::build_run_scoped_field_vector_response_with_fallback_mesh_and_source(
+            &source,
+            &run_id,
+            &quantity_id,
+            &query,
+            &headers,
+            active_mesh,
+        )
     })
     .await
     .map_err(|error| ApiError::internal(format!("run-scoped vector field task failed: {error}")))?
@@ -379,15 +444,48 @@ pub async fn get_sessionless_run_field_mesh(
     Query(query): Query<RunScopedFolderQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let artifact_dir = resolve_run_or_folder_artifact_dir(
+    let is_eigen_mode_field =
+        crate::router_v2::handlers::data::fields::parse_analysis_eigen_mode_field_id(&quantity_id)
+            .is_some();
+    let source = if is_eigen_mode_field {
+        crate::modal_artifact_source::resolve_run_or_folder_modal_source(
+            &state,
+            &run_id,
+            query.folder_path.as_deref(),
+            query.project_id.as_deref(),
+        )
+        .await?
+    } else {
+        let dir = resolve_run_or_folder_artifact_dir(
+            &state,
+            &run_id,
+            query.folder_path.as_deref(),
+            query.project_id.as_deref(),
+        )
+        .await?;
+        tokio::task::spawn_blocking(move || {
+            crate::modal_artifact_source::ModalArtifactSource::from_local_root(dir)
+        })
+        .await
+        .map_err(|error| {
+            ApiError::internal(format!("capture local run field source failed: {error}"))
+        })??
+    };
+    let active_mesh = active_session_mesh_for_live_run_scope(
         &state,
         &run_id,
         query.folder_path.as_deref(),
         query.project_id.as_deref(),
     )
-    .await?;
+    .await;
     tokio::task::spawn_blocking(move || {
-        build_run_scoped_field_mesh_response(&artifact_dir, &run_id, &quantity_id, &headers)
+        crate::router_v2::handlers::data::fields::build_run_scoped_field_mesh_response_with_fallback_mesh_and_source(
+            &source,
+            &run_id,
+            &quantity_id,
+            &headers,
+            active_mesh,
+        )
     })
     .await
     .map_err(|error| ApiError::internal(format!("run-scoped mesh task failed: {error}")))?
@@ -1054,6 +1152,7 @@ fn discover_disk_tables(target: &Path) -> Vec<DiscoveredDiskTable> {
 fn decimate_disk_table_indices(
     rows: &[Vec<f64>],
     selected_indices: &[usize],
+    tracked_cols: &[usize],
     target_points: Option<u64>,
 ) -> (Vec<usize>, Option<TableDecimationMeta>) {
     let source_count = selected_indices.len();
@@ -1065,13 +1164,34 @@ fn decimate_disk_table_indices(
         return (selected_indices.to_vec(), None);
     }
 
-    // Preserve endpoints + min/max envelope per bucket across numeric columns (excluding col 0).
-    let bucket_count = (budget / 2).max(2);
+    // Preserve endpoints + true per-column min/max envelope per bucket across tracked
+    // Y columns so opposing channels or different units never cancel out.
     let inner = &selected_indices[1..source_count - 1];
+    let col_count = rows
+        .get(selected_indices[0])
+        .map(|r| r.len())
+        .unwrap_or(0);
+    let fallback_cols: Vec<usize> = if tracked_cols.is_empty() {
+        if col_count > 1 {
+            (1..col_count).collect()
+        } else {
+            (0..col_count).collect()
+        }
+    } else {
+        Vec::new()
+    };
+    let active_cols: &[usize] = if tracked_cols.is_empty() {
+        &fallback_cols
+    } else {
+        tracked_cols
+    };
+    let max_per_bucket = (2 * active_cols.len().max(1)).max(2);
+    let bucket_count = ((budget.saturating_sub(2)) / max_per_bucket).max(1);
     let mut kept = Vec::with_capacity(budget + 2);
     kept.push(selected_indices[0]);
 
     let step = (inner.len() as f64) / (bucket_count as f64);
+    let mut bucket_extrema: Vec<usize> = Vec::with_capacity(max_per_bucket);
     for b in 0..bucket_count {
         let start = (b as f64 * step).floor() as usize;
         let end = (((b + 1) as f64 * step).floor() as usize)
@@ -1081,39 +1201,42 @@ fn decimate_disk_table_indices(
             continue;
         }
         let slice = &inner[start..end];
-        let mut min_idx = slice[0];
-        let mut max_idx = slice[0];
-        let mut min_score = f64::INFINITY;
-        let mut max_score = f64::NEG_INFINITY;
-        for &row_idx in slice {
-            let row = &rows[row_idx];
-            let score = if row.len() > 1 {
-                row[1..].iter().copied().filter(|v| v.is_finite()).sum::<f64>()
-            } else {
-                row.first().copied().unwrap_or(0.0)
-            };
-            if score < min_score {
-                min_score = score;
-                min_idx = row_idx;
+        bucket_extrema.clear();
+        for &col in active_cols {
+            let mut min_idx = None;
+            let mut max_idx = None;
+            let mut min_val = f64::INFINITY;
+            let mut max_val = f64::NEG_INFINITY;
+            for &row_idx in slice {
+                if let Some(&val) = rows.get(row_idx).and_then(|r| r.get(col)) {
+                    if !val.is_finite() {
+                        continue;
+                    }
+                    if val < min_val {
+                        min_val = val;
+                        min_idx = Some(row_idx);
+                    }
+                    if val > max_val {
+                        max_val = val;
+                        max_idx = Some(row_idx);
+                    }
+                }
             }
-            if score > max_score {
-                max_score = score;
-                max_idx = row_idx;
+            if let Some(i) = min_idx {
+                bucket_extrema.push(i);
+            }
+            if let Some(i) = max_idx {
+                bucket_extrema.push(i);
             }
         }
-        if min_idx <= max_idx {
-            if kept.last() != Some(&min_idx) {
-                kept.push(min_idx);
-            }
-            if max_idx != min_idx && kept.last() != Some(&max_idx) {
-                kept.push(max_idx);
-            }
-        } else {
-            if kept.last() != Some(&max_idx) {
-                kept.push(max_idx);
-            }
-            if kept.last() != Some(&min_idx) {
-                kept.push(min_idx);
+        if bucket_extrema.is_empty() {
+            bucket_extrema.push(slice[0]);
+        }
+        bucket_extrema.sort_unstable();
+        bucket_extrema.dedup();
+        for &idx in &bucket_extrema {
+            if kept.last() != Some(&idx) {
+                kept.push(idx);
             }
         }
     }
@@ -1123,7 +1246,7 @@ fn decimate_disk_table_indices(
     }
 
     let meta = TableDecimationMeta {
-        mode: "minmax".to_string(),
+        mode: "minmax_per_column".to_string(),
         source_rows: source_count as u64,
         target_points: budget_u64,
         returned_points: kept.len() as u64,
@@ -1270,11 +1393,20 @@ pub async fn list_sessionless_run_tables(
         Vec::new()
     };
 
-    // Fallback to active live session scalar rows when no disk table exists for active-study.
+    // Fallback to active live session scalar rows ONLY when the requested run matches
+    // the active live run (prevents cross-run scalar leakage for historical runs).
     if tables.is_empty() && query.folder_path.is_none() {
         let guard = state.current_live_state.read().await;
         if let Some(snapshot) = guard.as_ref() {
-            if !snapshot.scalar_rows.is_empty() {
+            let active_id = snapshot
+                .run
+                .as_ref()
+                .map(|r| r.run_id.as_str())
+                .unwrap_or(snapshot.session.run_id.as_str());
+            let matches_active = run_id == "current"
+                || run_id == "run:current"
+                || (!active_id.is_empty() && active_id == run_id);
+            if matches_active && !snapshot.scalar_rows.is_empty() {
                 let parsed = live_scalar_rows_as_parsed_table(&snapshot.scalar_rows);
                 let total_rows = parsed.rows.len() as u64;
                 tables.push(TableResource {
@@ -1347,8 +1479,18 @@ pub async fn get_sessionless_run_table_rows(
         None => {
             if query.folder_path.is_none() && table_id == "default" {
                 let guard = state.current_live_state.read().await;
-                if let Some(snapshot) = guard.as_ref() {
-                    live_scalar_rows_as_parsed_table(&snapshot.scalar_rows)
+                let matches_active = guard.as_ref().is_some_and(|snapshot| {
+                    let active_id = snapshot
+                        .run
+                        .as_ref()
+                        .map(|r| r.run_id.as_str())
+                        .unwrap_or(snapshot.session.run_id.as_str());
+                    run_id == "current"
+                        || run_id == "run:current"
+                        || (!active_id.is_empty() && active_id == run_id)
+                });
+                if matches_active {
+                    live_scalar_rows_as_parsed_table(&guard.as_ref().unwrap().scalar_rows)
                 } else {
                     return Err(ApiError::not_found(format!(
                         "table '{table_id}' not found for run '{run_id}'"
@@ -1417,8 +1559,17 @@ pub async fn get_sessionless_run_table_rows(
         row_indices.truncate(limit as usize);
     }
 
-    let (kept_indices, decimation) =
-        decimate_disk_table_indices(&parsed.rows, &row_indices, query.target_points);
+    let tracked_decimation_cols: Vec<usize> = selected_col_indices
+        .iter()
+        .copied()
+        .filter(|&idx| Some(idx) != time_col_idx)
+        .collect();
+    let (kept_indices, decimation) = decimate_disk_table_indices(
+        &parsed.rows,
+        &row_indices,
+        &tracked_decimation_cols,
+        query.target_points,
+    );
 
     let columns: Vec<TableColumnMeta> = selected_col_indices
         .iter()
@@ -2411,5 +2562,24 @@ mod tests {
         // Endpoints preserved.
         assert!((rows.rows[0][0] - 0.0).abs() < 1e-18);
         assert!((rows.rows.last().unwrap()[0] - 39.0e-11).abs() < 1e-18);
+    }
+
+    #[test]
+    fn decimate_disk_table_indices_preserves_opposing_column_extrema() {
+        // Construct 60 rows where row 23 has opposing spikes (+100 in col 1, -100 in col 2)
+        // whose row-sum is 0. Per-column min/max decimation MUST preserve row 23!
+        let mut rows: Vec<Vec<f64>> = (0..60)
+            .map(|i| vec![i as f64 * 1e-12, 0.0, 0.0])
+            .collect();
+        rows[23] = vec![23.0e-12, 100.0, -100.0];
+        let all: Vec<usize> = (0..60).collect();
+        let (kept, meta) = decimate_disk_table_indices(&rows, &all, &[1, 2], Some(16));
+        assert!(meta.as_ref().is_some_and(|m| m.extrema_preserved && m.endpoints_preserved));
+        assert_eq!(kept.first(), Some(&0));
+        assert_eq!(kept.last(), Some(&59));
+        assert!(
+            kept.contains(&23),
+            "opposing column spike at row 23 must be preserved despite zero column sum (kept={kept:?})"
+        );
     }
 }

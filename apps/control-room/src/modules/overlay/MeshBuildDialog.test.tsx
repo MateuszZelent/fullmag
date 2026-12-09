@@ -6,6 +6,7 @@ import {
 import {
   fdmGridExtentMismatch,
   fdmGridPreflightState,
+  fdmPhysicsBlockReason,
   femMeshAirboxBlockReason,
   meshBuildDialogUnavailableMessage,
   resolveFdmCellSpacingFromShape,
@@ -43,6 +44,68 @@ describe("MeshBuildDialog", () => {
     expect(femMeshAirboxBlockReason(scene, { config: { mode: "manual", size: [10e-9, 10e-9, 10e-9] } }))
       .toBeNull();
     expect(femMeshAirboxBlockReason({ study: { demag_enabled: false } }, null)).toBeNull();
+  });
+
+  it("blocks FDM grid preflight when neither interactions nor material anisotropy are configured", () => {
+    const emptyPhysicsScene = {
+      materials: [{ id: "py", properties: { Ms: 8e5, Aex: 1.3e-11 } }],
+      objects: [{ id: "film", material_ref: "py", physics_stack: [], role: "magnet" }],
+      study: { demag_enabled: false, exchange_enabled: false },
+    };
+    expect(fdmPhysicsBlockReason(emptyPhysicsScene)).toMatch(
+      /interaction|anisotropy/i,
+    );
+
+    expect(
+      fdmPhysicsBlockReason({
+        ...emptyPhysicsScene,
+        study: { demag_enabled: false, exchange_enabled: true },
+      }),
+    ).toBeNull();
+
+    expect(
+      fdmPhysicsBlockReason({
+        ...emptyPhysicsScene,
+        study: { demag_enabled: true, exchange_enabled: false },
+      }),
+    ).toBeNull();
+
+    expect(
+      fdmPhysicsBlockReason({
+        ...emptyPhysicsScene,
+        objects: [
+          {
+            id: "film",
+            material_ref: "py",
+            physics_stack: [{ enabled: true, kind: "interfacial_dmi" }],
+            role: "magnet",
+          },
+        ],
+      }),
+    ).toBeNull();
+
+    expect(
+      fdmPhysicsBlockReason({
+        ...emptyPhysicsScene,
+        materials: [{ id: "py", properties: { Ku1: 5e4, Ms: 8e5 } }],
+      }),
+    ).toBeNull();
+
+    expect(
+      fdmPhysicsBlockReason({
+        ...emptyPhysicsScene,
+        materials: [
+          {
+            id: "fe",
+            properties: {
+              Ms: 1.7e6,
+              cubic_anisotropy: { K1: 4.8e4, axis1: [1, 0, 0], axis2: [0, 1, 0] },
+            },
+          },
+        ],
+        objects: [{ id: "film", material_ref: "fe", physics_stack: [], role: "magnet" }],
+      }),
+    ).toBeNull();
   });
 
   it("unions magnetic object bounds for FDM sizing preflight", () => {

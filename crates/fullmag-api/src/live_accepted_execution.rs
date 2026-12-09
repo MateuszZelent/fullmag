@@ -3208,8 +3208,50 @@ fn prepare_live_accepted(
         )?);
         let prepared_request = preparation_constraints.for_problem(&bound.problem)
             .map_err(|error| ApiError::unprocessable(error.to_string()))?;
-        let mut config = if capture_fdm_stt_stages || is_direct_s2_applied {
+        let mut config = if capture_fdm_stt_stages {
             config
+        } else if is_direct_s2_applied {
+            if effective_scene.study.requested_backend.eq_ignore_ascii_case("fem")
+                && config.ir.geometry_assets.is_none()
+                && config.shared_geometry_assets.is_none()
+            {
+                let AppliedScriptResolution::ExecuteDirectly {
+                    applied,
+                    logical_script_path,
+                    asset_root: applied_asset_root,
+                    ..
+                } = &applied_resolution
+                else {
+                    return Err(ApiError::internal(
+                        "direct S2_applied FEM preparation lost applied script identity",
+                    ));
+                };
+                let effective_asset_root = applied_asset_root.as_deref().or(asset_root);
+                let mut materialized_config = crate::script::applied_script_source_to_run_config(
+                    repo_root,
+                    workspace_root,
+                    logical_script_path,
+                    effective_asset_root,
+                    applied.source.as_bytes(),
+                    &applied.source_sha256,
+                    &prepared_request,
+                    progress_sender.as_ref(),
+                )?;
+                let _ = verify_applied_script_dependency_fingerprints(
+                    applied,
+                    effective_asset_root,
+                )?;
+                let problems = std::iter::once(&mut materialized_config.ir)
+                    .chain(materialized_config.stages.iter_mut().map(|stage| &mut stage.ir));
+                apply_docker_output_storage_binding(
+                    problems,
+                    &effective_scene,
+                    source_script_path.as_deref(),
+                )?;
+                materialized_config
+            } else {
+                config
+            }
         } else {
             crate::script::scene_document_to_bound_prepared_script_config_with_asset_root(
                 repo_root, workspace_root, asset_root, &effective_scene, &prepared_request, &bound.problem,
@@ -3875,7 +3917,7 @@ fn accepted_gpu_scope_error(step_id: &str) -> ApiError {
     ApiError::unprocessable_with_code(
         "accepted_gpu_scope_unsupported",
         format!(
-            "accepted GPU execution for study step `{step_id}` requires TimeEvolution, LLG-overdamped Relaxation, explicit FEM ProjectedGradientBb, or explicit FDM ProjectedGradientBb lowered to the qualified native CUDA multilayer scope",
+            "accepted GPU execution for study step `{step_id}` requires TimeEvolution, LLG-overdamped Relaxation, explicit FEM ProjectedGradientBb, strict FP64 FEM Eigenmodes, or explicit FDM ProjectedGradientBb lowered to the qualified native CUDA multilayer scope",
         ),
     )
 }
@@ -3923,6 +3965,12 @@ fn bounded_gpu_scope(problem: &fullmag_ir::ProblemIR) -> bool {
             problem.backend_policy.requested_backend,
             fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb,
         ),
+        fullmag_ir::StudyIR::Eigenmodes { .. } => {
+            problem.backend_policy.requested_backend == fullmag_ir::BackendTarget::Fem
+                && problem.backend_policy.execution_precision
+                    == fullmag_ir::ExecutionPrecision::Double
+                && problem.validation_profile.execution_mode == fullmag_ir::ExecutionMode::Strict
+        }
         _ => false,
     }
 }

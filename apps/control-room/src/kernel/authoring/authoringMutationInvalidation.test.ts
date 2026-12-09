@@ -16,6 +16,7 @@ import {
   MESHING_BUILDS_LATEST_SUCCESSFUL_PATH,
   MESHING_SHARED_DOMAIN_MANIFEST_PATH,
   MODEL_COUPLINGS_PATH,
+  MODEL_PHYSICS_GRAPH_PATH,
   MODEL_READINESS_PATH,
   MODEL_REALIZED_REGIONS_PATH,
   MODEL_REGION_DIAGNOSTICS_PATH,
@@ -32,6 +33,7 @@ import {
   resolveFdmRegionMembershipBinaryResourceKey,
   resolveMeshRegionMembershipsResourceKey,
 } from "@/kernel/resources/geometryLifecycleResources";
+import { PHYSICS_GRAPH_RESOURCE_KEY } from "@/kernel/resources/physicsGraphResources";
 import { ResourceInvalidationController } from "@/kernel/resources/ResourceInvalidationController";
 import { SESSION_STATUS_RESOURCE_KEY } from "@/kernel/resources/useSessionStatus";
 
@@ -186,5 +188,20 @@ describe("authoring mutation readiness invalidation", () => {
     for (const callback of callbacks) {
       expect(callback).toHaveBeenCalledExactlyOnceWith("scene:23");
     }
+  });
+
+  it("invalidates both PHYSICS_GRAPH_RESOURCE_KEY and MODEL_PHYSICS_GRAPH_PATH on interaction mutations", () => {
+    expect(AUTHORING_MUTATION_DEPENDENTS.interaction).toContain(
+      PHYSICS_GRAPH_RESOURCE_KEY,
+    );
+    expect(AUTHORING_MUTATION_DEPENDENTS.interaction).toContain(
+      MODEL_PHYSICS_GRAPH_PATH,
+    );
+
+    const invalidate = vi.fn();
+    invalidateAuthoringMutationDependents({ invalidate }, "interaction", 19);
+
+    expect(invalidate).toHaveBeenCalledWith(PHYSICS_GRAPH_RESOURCE_KEY, 19);
+    expect(invalidate).toHaveBeenCalledWith(MODEL_PHYSICS_GRAPH_PATH, 19);
   });
 });

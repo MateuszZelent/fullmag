@@ -225,17 +225,29 @@
 
 /* Overflow menu trigger outside tablist */
 .fm-viewport-tabs__overflow-btn {
-  display: inline-grid;
+  display: inline-flex;
   flex: none;
-  place-items: center;
-  width: var(--fm-control-height-compact);
+  align-items: center;
+  justify-content: center;
+  gap: var(--fm-space-1);
+  min-width: var(--fm-control-height-compact);
   height: var(--fm-control-height-compact);
-  padding: 0;
+  padding-inline: var(--fm-space-1-5);
   border: 1px solid var(--fm-border-subtle);
   border-radius: var(--fm-radius-field);
   background: var(--fm-field-bg);
   color: var(--fm-text-secondary);
+  font-size: var(--fm-font-size-xs);
+  font-weight: var(--fm-font-weight-medium);
+  white-space: nowrap;
   cursor: pointer;
+}
+
+.fm-viewport-tabs__overflow-btn[data-has-active="true"] {
+  border-color: color-mix(in srgb, var(--fm-analyze-accent, var(--fm-accent)) 44%, transparent);
+  background: color-mix(in srgb, var(--fm-analyze-accent, var(--fm-accent)) 14%, var(--fm-raised-bg));
+  color: var(--fm-analyze-accent-text, var(--fm-accent-text));
+  font-weight: var(--fm-font-weight-semibold);
 }
 
 .fm-viewport-tabs__overflow-btn:hover {
@@ -260,7 +272,7 @@
 }
 
 .fm-viewport-tabs__analyze-controls {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   min-inline-size: 0;
 }
 
@@ -369,9 +381,9 @@
   transform: rotate(90deg);
 }
 
-/* Container-query responsive tightening for 1280x800 and 900x800 (zero clipping, zero wrap). */
-@container workspace-topbar (max-width: 820px) {
-  .fm-viewport-tabs__list .fm-viewport-tabs__trigger {
+/* Container-query responsive tightening for 1280x800, 1024x768, and split panes (zero clipping, zero wrap). */
+@container workspace-topbar (max-width: 960px) {
+  .fm-viewport-tabs[data-workspace-surface="analyze"] .fm-viewport-tabs__list .fm-viewport-tabs__trigger {
     padding-inline: var(--fm-space-1-5);
     gap: var(--fm-space-1);
   }
@@ -386,12 +398,28 @@
 }
 
 @container workspace-topbar (max-width: 780px) {
+  .fm-viewport-tabs__list .fm-viewport-tabs__trigger {
+    padding-inline: var(--fm-space-1-5);
+    gap: var(--fm-space-1);
+  }
+
   .fm-viewport-tabs__label {
     display: none;
   }
 
   .fm-viewport-tabs__label--compact {
     display: inline;
+  }
+}
+
+@container workspace-topbar (max-width: 680px) {
+  .fm-viewport-tabs[data-workspace-surface="analyze"] .fm-viewport-tabs__list .fm-viewport-tabs__trigger {
+    padding-inline: var(--fm-space-1);
+  }
+
+  .fm-viewport-tabs[data-workspace-surface="analyze"] .fm-viewport-tabs__icon {
+    width: 14px;
+    height: 14px;
   }
 }
 

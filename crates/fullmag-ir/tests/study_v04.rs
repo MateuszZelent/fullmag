@@ -1972,3 +1972,49 @@ fn spectrum_scope_v04_root_and_standalone_preserve_authoring_intent() {
         }
     }
 }
+
+#[test]
+fn eigen_mode_v04_profile_and_legacy_export_defaults_and_rejects_invalid() {
+    for base in all_sampling_v04_studies() {
+        let mut legacy = base.clone();
+        legacy["sampling"]["outputs"] = json!([{
+            "kind": "eigen_mode", "field": "mode", "all_modes": true
+        }]);
+        let parsed_legacy: StudyIRV04 = serde_json::from_value(legacy.clone()).unwrap();
+        let serialized_legacy = serde_json::to_value(&parsed_legacy).unwrap();
+        assert!(serialized_legacy["sampling"]["outputs"][0].get("profile").is_none());
+        assert!(serialized_legacy["sampling"]["outputs"][0].get("legacy_export").is_none());
+
+        let mut explicit = base.clone();
+        explicit["sampling"]["outputs"] = json!([{
+            "kind": "eigen_mode",
+            "field": "mode",
+            "all_modes": true,
+            "profile": "qualification",
+            "legacy_export": true
+        }]);
+        let standalone: StudyIRV04 = serde_json::from_value(explicit.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&standalone).unwrap()["sampling"]["outputs"][0]["profile"],
+            "qualification"
+        );
+        assert_eq!(
+            serde_json::to_value(&standalone).unwrap()["sampling"]["outputs"][0]["legacy_export"],
+            true
+        );
+        let root: ProblemIRV04 = serde_json::from_value(problem_value_with_study(explicit)).unwrap();
+        assert_eq!(
+            serde_json::to_value(&root).unwrap()["study"]["sampling"]["outputs"][0]["profile"],
+            "qualification"
+        );
+
+        let mut bad_profile = base.clone();
+        bad_profile["sampling"]["outputs"] = json!([{
+            "kind": "eigen_mode", "field": "mode", "all_modes": true, "profile": "bogus"
+        }]);
+        let err = serde_json::from_value::<ProblemIRV04>(problem_value_with_study(bad_profile))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("/study/sampling/outputs/0"), "{err}");
+    }
+}

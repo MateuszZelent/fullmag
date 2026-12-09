@@ -629,6 +629,74 @@ export interface TrajectoryPostprocessingClientOptions {
   fallbackToLocal?: boolean;
 }
 
+export interface AnalysisRunCapabilities {
+  has_fourier_spectrum: boolean;
+  has_eigenmodes: boolean;
+  has_response: boolean;
+  has_hysteresis: boolean;
+  has_tables: boolean;
+}
+
+export interface AnalysisRunTaskSummary {
+  task_id: string;
+  lifecycle: string;
+  artifact_count: number;
+}
+
+export interface AnalysisRunCatalogItem {
+  run_id: string;
+  project_id?: string | null;
+  session_id?: string | null;
+  label: string;
+  accepted_at?: string | null;
+  lifecycle: string;
+  recovery_status?: "recovered" | string | null;
+  recovered_generation_id?: string | null;
+  failure_reason?: string | null;
+  stage_kinds?: readonly string[] | null;
+  backend?: string | null;
+  device?: string | null;
+  precision?: string | null;
+  is_active_session_run: boolean;
+  can_delete: boolean;
+  delete_blocked_reason?: string | null;
+  capabilities: AnalysisRunCapabilities;
+  mode_count?: number | null;
+  saved_mode_count?: number | null;
+  k_point_count?: number | null;
+  parameter_summary?: string | null;
+  tasks: AnalysisRunTaskSummary[];
+}
+
+export interface AnalysisRunCatalogResponse {
+  schema_version: string;
+  total_runs: number;
+  active_session_run_id?: string | null;
+  runs: AnalysisRunCatalogItem[];
+}
+
+export interface DeletedAnalysisRunResponse {
+  schema_version: string;
+  run_id: string;
+  deleted: boolean;
+  deleted_solution_sets: number;
+  removed_bytes_estimate: number;
+  cleared_active_session: boolean;
+}
+
+export interface RunScopedFrequencyDomainResource {
+  schema_version: string;
+  status: string;
+  artifact_path: string;
+  resource_key: string;
+  payload: unknown;
+  revision?: string | null;
+  generation_id?: string | null;
+  content_digest?: string | null;
+  artifact_set_id?: string | null;
+  run_id?: string | null;
+}
+
 export interface TrajectoryRequestOptions {
   signal?: AbortSignal;
   /** Optional `x-fullmag-session-scope` precondition header for this request. */
@@ -719,6 +787,36 @@ export interface TrajectoryPostprocessingClient {
     query?: RunScopedTableRowsQuery,
     options?: TrajectoryRequestOptions,
   ): Promise<TableRowsResource>;
+  listAnalysisRuns(options?: TrajectoryRequestOptions): Promise<AnalysisRunCatalogResponse>;
+  deleteAnalysisRun(
+    runId: string,
+    options?: TrajectoryRequestOptions,
+  ): Promise<DeletedAnalysisRunResponse>;
+  fetchRunScopedFourierSpectrumV1(
+    runId: string,
+    query?: RunScopedDatasetsQuery,
+    options?: TrajectoryRequestOptions,
+  ): Promise<RunScopedFrequencyDomainResource>;
+  fetchRunScopedEigenSpectrumV2(
+    runId: string,
+    query?: RunScopedDatasetsQuery,
+    options?: TrajectoryRequestOptions,
+  ): Promise<RunScopedFrequencyDomainResource>;
+  fetchRunScopedEigenSolverDiagnosticsV1(
+    runId: string,
+    query?: RunScopedDatasetsQuery,
+    options?: TrajectoryRequestOptions,
+  ): Promise<RunScopedFrequencyDomainResource>;
+  fetchRunScopedMagneticResponseSweep(
+    runId: string,
+    query?: RunScopedDatasetsQuery,
+    options?: TrajectoryRequestOptions,
+  ): Promise<RunScopedFrequencyDomainResource>;
+  fetchRunScopedFmrPeaks(
+    runId: string,
+    query?: RunScopedDatasetsQuery,
+    options?: TrajectoryRequestOptions,
+  ): Promise<RunScopedFrequencyDomainResource>;
 }
 
 function cleanQuery(query?: TrajectoryQueryParams): Record<string, string | number | boolean> | undefined {
@@ -1028,6 +1126,48 @@ function buildRunScopedTablesPath(runId: string): string {
 
 function buildRunScopedTableRowsPath(runId: string, tableId: string): string {
   return `${ANALYSIS_SESSIONLESS_PATHS.runsBase}/${encodeURIComponent(runId)}/tables/${encodeURIComponent(tableId)}/rows`;
+}
+
+function buildRunScopedDeletePath(runId: string): string {
+  return `${ANALYSIS_SESSIONLESS_PATHS.runsBase}/${encodeURIComponent(runId)}`;
+}
+
+function buildRunScopedFourierSpectrumPath(runId: string): string {
+  return `${ANALYSIS_SESSIONLESS_PATHS.runsBase}/${encodeURIComponent(runId)}/frequency-domain/eigen/fourier-spectrum.v1`;
+}
+
+function buildRunScopedEigenSpectrumV2Path(runId: string): string {
+  return `${ANALYSIS_SESSIONLESS_PATHS.runsBase}/${encodeURIComponent(runId)}/frequency-domain/eigen/spectrum.v2`;
+}
+
+function buildRunScopedEigenSolverDiagnosticsV1Path(runId: string): string {
+  return `${ANALYSIS_SESSIONLESS_PATHS.runsBase}/${encodeURIComponent(runId)}/frequency-domain/eigen/diagnostics/solver.v1`;
+}
+
+function requestRunScopedFrequencyDomainJson(
+  transport: TrajectoryApiTransport,
+  path: string,
+  query?: RunScopedDatasetsQuery,
+  reqOptions?: TrajectoryRequestOptions,
+): Promise<RunScopedFrequencyDomainResource> {
+  return transport.requestJson<RunScopedFrequencyDomainResource>(path, {
+    method: "GET",
+    query: query
+      ? {
+          folder_path: query.folder_path,
+          project_id: query.project_id,
+        }
+      : undefined,
+    signal: reqOptions?.signal,
+  });
+}
+
+function buildRunScopedMagneticResponseSweepPath(runId: string): string {
+  return `${ANALYSIS_SESSIONLESS_PATHS.runsBase}/${encodeURIComponent(runId)}/frequency-domain/response/magnetic-sweep`;
+}
+
+function buildRunScopedFmrPeaksPath(runId: string): string {
+  return `${ANALYSIS_SESSIONLESS_PATHS.runsBase}/${encodeURIComponent(runId)}/frequency-domain/fmr/peaks`;
 }
 
 export function createTrajectoryPostprocessingClient(
@@ -1449,6 +1589,104 @@ export function createTrajectoryPostprocessingClient(
         },
       );
     },
+
+    async listAnalysisRuns(
+      reqOptions?: TrajectoryRequestOptions,
+    ): Promise<AnalysisRunCatalogResponse> {
+      return transport.requestJson<AnalysisRunCatalogResponse>(ANALYSIS_SESSIONLESS_PATHS.runsBase, {
+        method: "GET",
+        signal: reqOptions?.signal,
+      });
+    },
+
+    async deleteAnalysisRun(
+      runId: string,
+      reqOptions?: TrajectoryRequestOptions,
+    ): Promise<DeletedAnalysisRunResponse> {
+      return transport.requestJson<DeletedAnalysisRunResponse>(buildRunScopedDeletePath(runId), {
+        method: "DELETE",
+        signal: reqOptions?.signal,
+      });
+    },
+
+    async fetchRunScopedFourierSpectrumV1(
+      runId: string,
+      query?: RunScopedDatasetsQuery,
+      reqOptions?: TrajectoryRequestOptions,
+    ): Promise<RunScopedFrequencyDomainResource> {
+      return requestRunScopedFrequencyDomainJson(
+        transport,
+        buildRunScopedFourierSpectrumPath(runId),
+        query,
+        reqOptions,
+      );
+    },
+
+    async fetchRunScopedEigenSpectrumV2(
+      runId: string,
+      query?: RunScopedDatasetsQuery,
+      reqOptions?: TrajectoryRequestOptions,
+    ): Promise<RunScopedFrequencyDomainResource> {
+      return requestRunScopedFrequencyDomainJson(
+        transport,
+        buildRunScopedEigenSpectrumV2Path(runId),
+        query,
+        reqOptions,
+      );
+    },
+
+    async fetchRunScopedEigenSolverDiagnosticsV1(
+      runId: string,
+      query?: RunScopedDatasetsQuery,
+      reqOptions?: TrajectoryRequestOptions,
+    ): Promise<RunScopedFrequencyDomainResource> {
+      return requestRunScopedFrequencyDomainJson(
+        transport,
+        buildRunScopedEigenSolverDiagnosticsV1Path(runId),
+        query,
+        reqOptions,
+      );
+    },
+
+    async fetchRunScopedMagneticResponseSweep(
+      runId: string,
+      query?: RunScopedDatasetsQuery,
+      reqOptions?: TrajectoryRequestOptions,
+    ): Promise<RunScopedFrequencyDomainResource> {
+      return transport.requestJson<RunScopedFrequencyDomainResource>(
+        buildRunScopedMagneticResponseSweepPath(runId),
+        {
+          method: "GET",
+          query: query
+            ? {
+                folder_path: query.folder_path,
+                project_id: query.project_id,
+              }
+            : undefined,
+          signal: reqOptions?.signal,
+        },
+      );
+    },
+
+    async fetchRunScopedFmrPeaks(
+      runId: string,
+      query?: RunScopedDatasetsQuery,
+      reqOptions?: TrajectoryRequestOptions,
+    ): Promise<RunScopedFrequencyDomainResource> {
+      return transport.requestJson<RunScopedFrequencyDomainResource>(
+        buildRunScopedFmrPeaksPath(runId),
+        {
+          method: "GET",
+          query: query
+            ? {
+                folder_path: query.folder_path,
+                project_id: query.project_id,
+              }
+            : undefined,
+          signal: reqOptions?.signal,
+        },
+      );
+    },
   };
 }
 
@@ -1634,6 +1872,93 @@ export async function fetchRunScopedTableRows(
     ? clientOrOptions
     : createTrajectoryPostprocessingClient(clientOrOptions);
   return client.fetchRunScopedTableRows(runId, tableId, query, reqOptions);
+}
+
+export async function listAnalysisRuns(
+  clientOrOptions?: TrajectoryPostprocessingClient | TrajectoryPostprocessingClientOptions,
+  reqOptions?: TrajectoryRequestOptions,
+): Promise<AnalysisRunCatalogResponse> {
+  const client = isClient(clientOrOptions)
+    ? clientOrOptions
+    : createTrajectoryPostprocessingClient(clientOrOptions);
+  return client.listAnalysisRuns(reqOptions);
+}
+
+export async function deleteAnalysisRun(
+  runId: string,
+  clientOrOptions?: TrajectoryPostprocessingClient | TrajectoryPostprocessingClientOptions,
+  reqOptions?: TrajectoryRequestOptions,
+): Promise<DeletedAnalysisRunResponse> {
+  const client = isClient(clientOrOptions)
+    ? clientOrOptions
+    : createTrajectoryPostprocessingClient(clientOrOptions);
+  return client.deleteAnalysisRun(runId, reqOptions);
+}
+
+export async function fetchRunScopedFourierSpectrumV1(
+  runId: string,
+  query?: RunScopedDatasetsQuery,
+  clientOrOptions?: TrajectoryPostprocessingClient | TrajectoryPostprocessingClientOptions,
+  reqOptions?: TrajectoryRequestOptions,
+): Promise<RunScopedFrequencyDomainResource> {
+  const client = isClient(clientOrOptions)
+    ? clientOrOptions
+    : createTrajectoryPostprocessingClient(clientOrOptions);
+  return client.fetchRunScopedFourierSpectrumV1(runId, query, reqOptions);
+}
+
+/**
+ * Fetches run-scoped `eigen/spectrum.v2.json` metadata including window-completeness flags.
+ */
+export async function fetchRunScopedEigenSpectrumV2(
+  runId: string,
+  query?: RunScopedDatasetsQuery,
+  clientOrOptions?: TrajectoryPostprocessingClient | TrajectoryPostprocessingClientOptions,
+  reqOptions?: TrajectoryRequestOptions,
+): Promise<RunScopedFrequencyDomainResource> {
+  const client = isClient(clientOrOptions)
+    ? clientOrOptions
+    : createTrajectoryPostprocessingClient(clientOrOptions);
+  return client.fetchRunScopedEigenSpectrumV2(runId, query, reqOptions);
+}
+
+/**
+ * Fetches run-scoped `eigen/diagnostics/solver.v1.json` including `certified_mode_count`.
+ */
+export async function fetchRunScopedEigenSolverDiagnosticsV1(
+  runId: string,
+  query?: RunScopedDatasetsQuery,
+  clientOrOptions?: TrajectoryPostprocessingClient | TrajectoryPostprocessingClientOptions,
+  reqOptions?: TrajectoryRequestOptions,
+): Promise<RunScopedFrequencyDomainResource> {
+  const client = isClient(clientOrOptions)
+    ? clientOrOptions
+    : createTrajectoryPostprocessingClient(clientOrOptions);
+  return client.fetchRunScopedEigenSolverDiagnosticsV1(runId, query, reqOptions);
+}
+
+export async function fetchRunScopedMagneticResponseSweep(
+  runId: string,
+  query?: RunScopedDatasetsQuery,
+  clientOrOptions?: TrajectoryPostprocessingClient | TrajectoryPostprocessingClientOptions,
+  reqOptions?: TrajectoryRequestOptions,
+): Promise<RunScopedFrequencyDomainResource> {
+  const client = isClient(clientOrOptions)
+    ? clientOrOptions
+    : createTrajectoryPostprocessingClient(clientOrOptions);
+  return client.fetchRunScopedMagneticResponseSweep(runId, query, reqOptions);
+}
+
+export async function fetchRunScopedFmrPeaks(
+  runId: string,
+  query?: RunScopedDatasetsQuery,
+  clientOrOptions?: TrajectoryPostprocessingClient | TrajectoryPostprocessingClientOptions,
+  reqOptions?: TrajectoryRequestOptions,
+): Promise<RunScopedFrequencyDomainResource> {
+  const client = isClient(clientOrOptions)
+    ? clientOrOptions
+    : createTrajectoryPostprocessingClient(clientOrOptions);
+  return client.fetchRunScopedFmrPeaks(runId, query, reqOptions);
 }
 
 function isClient(
@@ -3018,13 +3343,20 @@ export function generateTrajectoryPythonScript(
         : [];
 
   const baseLines = [
-    spec.baseline === "initial" || spec.baseline === "reference_m0"
-      ? `dm = sig - sig[0:1]`
-      : spec.baseline === "initial_and_mean"
-        ? `dm = sig - sig[0:1]\ndm = dm - np.mean(dm, axis=0, keepdims=True)`
-        : spec.baseline === "mean"
-          ? `dm = sig - np.mean(sig, axis=0, keepdims=True)`
-          : `dm = sig`,
+    spec.baseline === "reference_m0" && spec.reference_m0_path?.trim()
+      ? [
+          `REF_M0_PATH = ${JSON.stringify(spec.reference_m0_path.trim())}`,
+          `ref_arr = np.asarray(h5py.File(REF_M0_PATH, "r")[${JSON.stringify(arrayName)}], dtype=np.float64) if REF_M0_PATH.endswith((".h5", ".hdf5")) else np.asarray(zarr.open(REF_M0_PATH, mode="r")[${JSON.stringify(arrayName)}], dtype=np.float64)`,
+          `ref_m0 = ref_arr[-1] if ref_arr.ndim == sig.ndim else ref_arr`,
+          `dm = sig - ref_m0[None, ...][..., :sig.shape[-1]]`,
+        ].join("\n")
+      : spec.baseline === "initial" || spec.baseline === "reference_m0"
+        ? `dm = sig - sig[0:1]`
+        : spec.baseline === "initial_and_mean"
+          ? `dm = sig - sig[0:1]\ndm = dm - np.mean(dm, axis=0, keepdims=True)`
+          : spec.baseline === "mean"
+            ? `dm = sig - np.mean(sig, axis=0, keepdims=True)`
+            : `dm = sig`,
     ...detrendLines,
   ].join("\n");
 
@@ -3214,15 +3546,30 @@ export function generateTrajectoryPythonScript(
     );
   } else {
     opBlock.push(
-      `# Berg-Luscher discrete topological charge Q(t) on mid-plane z-slice`,
+      `# Berg-Luscher discrete topological charge Q(t), centroid (x_c, y_c), and orbit FFT`,
       `m_plane = slab[:, :, :, slab.shape[3] // 2, :] if slab.ndim == 5 else slab`,
-      `def berg_luscher_q(m):`,
+      `def berg_luscher_plaq(m):`,
       `    def tri(a, b, c):`,
       `        num = np.einsum("...i,...i->...", a, np.cross(b, c))`,
       `        den = 1.0 + np.einsum("...i,...i->...", a, b) + np.einsum("...i,...i->...", b, c) + np.einsum("...i,...i->...", c, a)`,
       `        return 2.0 * np.arctan2(num, den) / (4.0 * np.pi)`,
-      `    return (tri(m[:-1, :-1], m[1:, :-1], m[1:, 1:]) + tri(m[:-1, :-1], m[1:, 1:], m[:-1, 1:])).sum()`,
-      `q_t = np.array([berg_luscher_q(frame) for frame in m_plane])`,
+      `    return tri(m[:-1, :-1], m[1:, :-1], m[1:, 1:]) + tri(m[:-1, :-1], m[1:, 1:], m[:-1, 1:])`,
+      `q_t, x_c, y_c = [], [], []`,
+      `for frame in m_plane:`,
+      `    qp = berg_luscher_plaq(frame)`,
+      `    q_t.append(float(qp.sum()))`,
+      `    w_q = np.abs(qp); w_q_sum = float(w_q.sum())`,
+      `    if w_q_sum > 1e-4:`,
+      `        ix = (np.arange(qp.shape[0])[:, None] + 0.5) * dx_m`,
+      `        iy = (np.arange(qp.shape[1])[None, :] + 0.5) * dy_m`,
+      `        x_c.append(float((w_q * ix).sum() / w_q_sum)); y_c.append(float((w_q * iy).sum() / w_q_sum))`,
+      `    else:`,
+      `        x_c.append(0.5 * frame.shape[0] * dx_m); y_c.append(0.5 * frame.shape[1] * dy_m)`,
+      `q_t, x_c, y_c = np.asarray(q_t), np.asarray(x_c), np.asarray(y_c)`,
+      `n_fft = nt * ${spec.zero_pad_factor}`,
+      `freqs_hz = np.fft.rfftfreq(n_fft, d=dt_s)`,
+      `sx = np.fft.rfft((x_c - x_c.mean()) * w, n=n_fft); sy = np.fft.rfft((y_c - y_c.mean()) * w, n=n_fft)`,
+      `orbit_psd = 2.0 * dt_s * (np.abs(sx) ** 2 + np.abs(sy) ** 2) / max(float(np.sum(w ** 2)), 1e-30)`,
     );
   }
 

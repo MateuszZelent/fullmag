@@ -13,9 +13,9 @@ import {
 import { useCallback, useMemo, useRef, useState } from "react";
 
 import {
-  buildSessionErrorFingerprint,
   formatSessionErrorsForAiReport,
   formatSingleSessionErrorForAi,
+  liveProblemsToSessionErrorEntries,
   mergeErrorLists,
   sessionErrorCategoryLabel,
   sessionErrorStore,
@@ -142,47 +142,10 @@ export function ExplorerErrorsPanel() {
       preparation: preparation.data,
       resources: [],
     });
-    return projection.rows
-      .filter((row) => row.severity === "error" || row.severity === "warning")
-      .map((row) => {
-        const category: SessionErrorCategory =
-          row.source.toLowerCase().includes("geometry") ||
-          row.source.toLowerCase().includes("model")
-            ? "model"
-            : "backend";
-        const title = `${row.source}: ${row.code || row.severity}`;
-        const message = row.message || row.detail || "Backend diagnostic reported.";
-        const detail =
-          row.detail && row.detail !== row.message
-            ? `${row.detail}${row.revision ? ` (rev ${row.revision})` : ""}`
-            : row.revision
-              ? `Revision: ${row.revision}`
-              : null;
-        return {
-          category,
-          code: row.code || null,
-          count: 1,
-          detail,
-          fingerprint: buildSessionErrorFingerprint({
-            category,
-            code: row.code || null,
-            message,
-            path: row.id,
-            source: `backend:${row.source}`,
-            title,
-          }),
-          firstSeenMs: 0,
-          id: `problem:${row.id}`,
-          lastSeenMs: 0,
-          message,
-          path: row.id,
-          requestId: null,
-          sessionId: sessionMeta?.sessionId ?? currentRecordedSessionId,
-          severity: row.severity === "warning" ? "warning" : "error",
-          source: `backend:${row.source}`,
-          title,
-        };
-      });
+    return liveProblemsToSessionErrorEntries(
+      projection.rows,
+      sessionMeta?.sessionId ?? currentRecordedSessionId,
+    );
   }, [
     commandQueue.data,
     geometryDiagnostics.data,

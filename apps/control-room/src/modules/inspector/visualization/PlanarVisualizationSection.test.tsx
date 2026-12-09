@@ -469,7 +469,7 @@ describe("PlanarVisualizationSection", () => {
     planar().field_overlays = [filmLayer({ vectors_visible: true })];
     const view = await mount(objectSelection);
     try {
-      const vectors = findControl(view.container, "Toggle Arrows");
+      const vectors = findControl(view.container, "Toggle Vectors");
       expect(vectors.getAttribute("aria-pressed")).toBe("true");
       expect(vectors.textContent).toContain("hidden in toolbar");
       expect(findControl(view.container, "Toggle Points").getAttribute("aria-pressed")).toBe("false");
@@ -763,8 +763,8 @@ describe("PlanarVisualizationSection", () => {
       const componentSelect = findControl(view.container, "Component");
       expect(componentSelect.disabled).toBe(false);
 
-      // Display passes (Color, Arrows, Contours, Streamlines, Points) are unlocked
-      for (const passLabel of ["Toggle Color", "Toggle Arrows", "Toggle Contours", "Toggle Streamlines", "Toggle Points"]) {
+      // Display passes (Color, Vectors, Contours, Streamlines, Points) are unlocked
+      for (const passLabel of ["Toggle Color", "Toggle Vectors", "Toggle Contours", "Toggle Streamlines", "Toggle Points"]) {
         expect(findControl(view.container, passLabel).disabled).toBe(false);
       }
 

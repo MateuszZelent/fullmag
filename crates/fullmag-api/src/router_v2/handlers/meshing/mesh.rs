@@ -25,7 +25,8 @@ use crate::fem_cross_section_image::{
 use crate::fem_slice_overlay::{collect_fem_slice_overlay, FemSliceOverlayInput};
 use crate::field_slice::{resolve_slice_query, FieldSliceQuery, SlicePlane};
 use crate::schemas::mesh::{
-    MeshActiveBuildResource, MeshBuildDiagnosticsResource, MeshBuildHistoryResource,
+    MeshActiveBuildResource, MeshBuildCancelResponse, MeshBuildDiagnosticsResource,
+    MeshBuildHistoryResource,
     MeshBuildPolicyDiffResource, MeshBuildProvenanceResource, MeshBuildPublishedResourcesResource,
     MeshCapabilitiesResource, MeshCapabilityMatrixResource, MeshFeatureCapabilityResource,
     MeshHistogramBinElementsResource, MeshInterfaceConfigReplaceRequest,
@@ -371,6 +372,60 @@ pub async fn get_mesh_active_build(
         snapshot.mesh_build_revision
     ));
     Ok(crate::router_v2::handlers::shared::conditional_json_response(&headers, &etag, &body))
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/sessions/current/meshing/builds/current/cancel",
+    responses(
+        (status = 200, description = "Active geometry-only mesh build cancelled", body = MeshBuildCancelResponse),
+        (status = 404, description = "No active workspace"),
+        (status = 409, description = "No active mesh build is running for this session", body = crate::schemas::common::ApiErrorResponse),
+    ),
+    tag = "meshing"
+)]
+pub async fn cancel_mesh_active_build(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<MeshBuildCancelResponse>, ApiError> {
+    let context = crate::capture_current_live_request_context(&state).await?;
+    let key = (context.session_id.clone(), context.session_epoch);
+    let handle = {
+        state
+            .active_geometry_mesh_builds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned()
+    }
+    .ok_or_else(|| {
+        ApiError::conflict_with_code(
+            "no_active_mesh_build",
+            "no active mesh build is running for this session",
+        )
+    })?;
+    handle.request_cancel();
+    let _transition = state.current_live_session_transition.lock().await;
+    crate::validate_current_live_request_context(&state, &context).await?;
+    let transitioned =
+        crate::live_geometry_mesh_build::finalize_geometry_mesh_build_terminal_under_transition(
+            &state,
+            &context,
+            &handle.command_id,
+            true,
+            None,
+        )
+        .await?;
+    if !transitioned {
+        return Err(ApiError::conflict_with_code(
+            "no_active_mesh_build",
+            "the mesh build has already completed",
+        ));
+    }
+    Ok(Json(MeshBuildCancelResponse {
+        cancelled: true,
+        command_id: handle.command_id,
+        status: "cancelled".to_string(),
+    }))
 }
 
 fn mesh_build_provenance_resource(
@@ -4318,6 +4373,13 @@ fn mesh_build_provenance(snapshot: &SessionStateResponse) -> MeshBuildProvenance
                     .and_then(|summary| summary.get("geometry_realization"))
                     .and_then(|realization| realization.get("source_scene_revision"))
                     .and_then(Value::as_u64)
+            })
+            .or_else(|| {
+                snapshot
+                    .mesh_workspace
+                    .as_ref()
+                    .and_then(|workspace| workspace.get("source_scene_revision"))
+                    .and_then(Value::as_u64)
             }),
         geometry_realization_revision: last_build
             .and_then(|summary| summary.get("geometry_realization"))
@@ -6045,5 +6107,65 @@ mod tests {
             vec![[0, 1, 3]]
         );
         assert_eq!(object_mesh.object_segments[0].node_count, 4);
+    }
+
+    #[tokio::test]
+    async fn cancel_mesh_active_build_route_is_mounted_and_documented_for_current_and_explicit_sessions() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use tower::ServiceExt;
+
+        let openapi = crate::openapi_v2::openapi_json();
+        assert!(
+            openapi["paths"]["/v2/sessions/current/meshing/builds/current/cancel"]["post"]
+                .is_object(),
+            "OpenAPI must document POST /v2/sessions/current/meshing/builds/current/cancel"
+        );
+        assert!(
+            openapi["paths"]["/v2/sessions/{session_id}/meshing/builds/current/cancel"]["post"]
+                .is_object(),
+            "OpenAPI must document POST /v2/sessions/{{session_id}}/meshing/builds/current/cancel"
+        );
+
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let session_id = state
+            .current_live_state
+            .read()
+            .await
+            .as_ref()
+            .expect("live session should exist")
+            .session
+            .session_id
+            .clone();
+        state.register_or_rekey_live_session(
+            None,
+            session_id.clone(),
+            state.bound_session.clone(),
+            true,
+        );
+        let app = crate::router_v2::build_v2_app(state);
+
+        for uri in [
+            "/v2/sessions/current/meshing/builds/current/cancel".to_string(),
+            format!("/v2/sessions/{session_id}/meshing/builds/current/cancel"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(&uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::CONFLICT,
+                "POST {uri} without an active mesh build should return 409 Conflict"
+            );
+        }
     }
 }

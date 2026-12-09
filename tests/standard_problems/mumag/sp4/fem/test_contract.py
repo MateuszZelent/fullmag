@@ -430,12 +430,58 @@ def test_managed_problem_mixed_p1_lowers_hmax_and_exact_layers_1_2_3(
     assert mesh["transition_policy"] == "pyramid_to_tetrahedra"
 
 
+@pytest.mark.parametrize("layers", (1, 2, 3))
+def test_managed_problem_pure_prism_p2_lowers_pure_prism_transition(
+    monkeypatch,
+    layers,
+) -> None:
+    mesh = _managed_mesh_entry(
+        monkeypatch,
+        mesh="coarse",
+        airbox="expanded",
+        topology_variant="pure_prism_p2",
+        layers=layers,
+        compatibility_mode="native",
+    )
+
+    assert mesh["hmin"] == pytest.approx(3e-9)
+    assert mesh["hmax"] == pytest.approx(3e-9)
+    assert mesh["order"] == 1
+    assert mesh["mesh_strategy"] == "swept_prism"
+    assert mesh["topology"] == "prismatic"
+    assert mesh["element_family"] == "prism"
+    assert mesh["through_thickness_elements"] == layers
+    assert mesh["exact_layer_count"] is True
+    assert mesh["transition_policy"] == "pure_prism"
+
+
+def test_managed_problem_native_all_tet_expanded_uses_netgen_optimization(
+    monkeypatch,
+) -> None:
+    mesh = _managed_mesh_entry(
+        monkeypatch,
+        mesh="medium",
+        airbox="expanded",
+        topology_variant="all_tet",
+        layers=None,
+        compatibility_mode="native",
+    )
+
+    assert mesh["hmax"] == pytest.approx(2e-9)
+    assert mesh["order"] == 1
+    assert mesh["optimize"] == "Netgen"
+    assert "topology" not in mesh
+
+
 @pytest.mark.parametrize(
     ("topology_variant", "layers"),
     [
         ("mixed_p1", None),
         ("mixed_p1", 0),
         ("mixed_p1", 4),
+        ("pure_prism_p2", None),
+        ("pure_prism_p2", 0),
+        ("pure_prism_p2", 4),
         ("all_tet", 1),
         ("unsupported", None),
     ],

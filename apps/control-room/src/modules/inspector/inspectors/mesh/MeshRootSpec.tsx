@@ -748,14 +748,6 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
               type: "number",
             },
             {
-              key: "narrowRegionResolution",
-              label: "Narrow region resolution",
-              max: 16,
-              min: 0.5,
-              step: 0.5,
-              type: "number",
-            },
-            {
               key: "enableNarrowRegionRefinement",
               label: "Enable narrow-region refinement",
               structural: true,
@@ -771,12 +763,12 @@ export function MeshRootInspectorSpecPanel({ selection }: InspectorPanelProps): 
               type: "number",
             },
             {
-              key: "anisotropyLimit",
-              label: "Anisotropy limit",
-              max: 50,
-              min: 1,
+              key: "narrowRegionResolution",
+              label: "Narrow region resolution",
+              max: 2,
+              min: 0.1,
               showWhen: (d) => d.enableNarrowRegionRefinement,
-              step: 0.5,
+              step: 0.1,
               type: "number",
             },
             {

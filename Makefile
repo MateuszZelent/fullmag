@@ -336,39 +336,26 @@ install-cli install-cli-dev install-cli-static:
 			if [ -n "$$fem_dir" ]; then cp -a "$$fem_dir"/libfullmag_fem.so* "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/" 2>/dev/null || true; fi; \
 		fi; \
 	fi; \
-	if [ -n "$${FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT:-}" ]; then \
-		postprocess_root="$${FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT}"; \
-		case "$$postprocess_root" in \
-			/*) ;; \
-			*) echo "FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT must be absolute" >&2; exit 2 ;; \
-		esac; \
-		postprocess_dir="$$postprocess_root"; \
-		postprocess_library="$$(find "$$postprocess_dir" -maxdepth 1 -type f -name 'libfullmag_postprocess.so*' -print -quit 2>/dev/null || true)"; \
-		if [ -z "$$postprocess_library" ]; then \
-			echo "Configured FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT has no regular libfullmag_postprocess.so*" >&2; exit 2; \
+	postprocess_dir="$${FULLMAG_POSTPROCESS_LIB_DIR:-}"; \
+	case "$$build_mode" in \
+		cuda*) \
+			if [ -z "$$postprocess_dir" ]; then \
+				postprocess_dir="$${FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT:-}"; \
+				if [ -z "$$postprocess_dir" ]; then \
+					postprocess_dir=$$(find "$$cargo_target_profile_dir/build" -path '*/fullmag-postprocess-sys-*/out/postprocess-cmake-build/*' -name 'libfullmag_postprocess.so' -xtype f -printf '%T@ %h\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2-); \
+				elif [ -f "$$postprocess_dir/CMakeCache.txt" ]; then \
+					config=$$(sed -n 's/^CMAKE_BUILD_TYPE:STRING=//p' "$$postprocess_dir/CMakeCache.txt"); \
+					case "$$config" in Release|RelWithDebInfo) if [ -d "$$postprocess_dir/$$config" ]; then postprocess_dir="$$postprocess_dir/$$config"; fi ;; esac; \
+				fi; \
+				if [ -z "$$postprocess_dir" ]; then echo "Missing libfullmag_postprocess.so for $$build_mode" >&2; exit 2; fi; \
+			fi ;; \
+	esac; \
+	if [ -n "$$postprocess_dir" ]; then \
+		case "$$postprocess_dir" in /*) ;; *) echo "Postprocess library directory must be absolute" >&2; exit 2 ;; esac; \
+		if [ ! -f "$$postprocess_dir/libfullmag_postprocess.so" ]; then \
+			echo "Missing libfullmag_postprocess.so in $$postprocess_dir" >&2; exit 2; \
 		fi; \
-		if ! cp -a "$$postprocess_dir"/libfullmag_postprocess.so* "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/"; then \
-			echo "Failed to copy postprocess library from FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT" >&2; exit 2; \
-		fi; \
-	elif [ -n "$${FULLMAG_POSTPROCESS_LIB_DIR:-}" ]; then \
-		postprocess_dir="$${FULLMAG_POSTPROCESS_LIB_DIR}"; \
-		case "$$postprocess_dir" in \
-			/*) ;; \
-			*) echo "FULLMAG_POSTPROCESS_LIB_DIR must be absolute" >&2; exit 2 ;; \
-		esac; \
-		postprocess_library="$$(find "$$postprocess_dir" -maxdepth 1 -type f -name 'libfullmag_postprocess.so*' -print -quit 2>/dev/null || true)"; \
-		if [ -z "$$postprocess_library" ]; then \
-			echo "Configured FULLMAG_POSTPROCESS_LIB_DIR has no regular libfullmag_postprocess.so*" >&2; exit 2; \
-		fi; \
-		if ! cp -a "$$postprocess_dir"/libfullmag_postprocess.so* "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/"; then \
-			echo "Failed to copy postprocess library from FULLMAG_POSTPROCESS_LIB_DIR" >&2; exit 2; \
-		fi; \
-	else \
-		postprocess_dir=$$(find "$$cargo_target_profile_dir/build" -path '*fullmag-postprocess-sys*/out/postprocess-cmake-build/libfullmag_postprocess.so*' -type f -printf '%T@ %h\n' 2>/dev/null | sort -nr | awk 'NR==1 { print $$2 }'); \
-		if [ -z "$$postprocess_dir" ]; then \
-			postprocess_dir=$$(find "$$cargo_target_profile_dir" -path '*postprocess-cmake-build/libfullmag_postprocess.so*' -type f -printf '%T@ %h\n' 2>/dev/null | sort -nr | awk 'NR==1 { print $$2 }'); \
-		fi; \
-		if [ -n "$$postprocess_dir" ]; then cp -a "$$postprocess_dir"/libfullmag_postprocess.so* "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/" 2>/dev/null || true; fi; \
+		cp -a "$$postprocess_dir"/libfullmag_postprocess.so* "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib/"; \
 	fi; \
 	printf '%s\n' "$$build_mode" > "$(FULLMAG_INTERNAL_INSTALL_ROOT)/launcher-build-mode"
 	@mkdir -p "$(FULLMAG_INTERNAL_INSTALL_ROOT)/bin"

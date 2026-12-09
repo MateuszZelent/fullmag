@@ -807,6 +807,7 @@ export interface ResolveResonanceBundleInput {
   readonly fitChannel: "chi_imag" | "power_abs";
   readonly cursorWindowGHz: readonly [number, number] | null;
   readonly simulatedModes?: readonly AntennaCouplingModeInput[];
+  readonly nativeResponseSweepPayload?: unknown | null;
   readonly api?: ControlRoomApiTargetLike | null;
   readonly sessionScopeKey?: string | null;
   readonly ownerKey?: string | null;
@@ -1080,6 +1081,11 @@ export function resolveResonanceBundle(
   if (fmrSpectrumDataset) {
     const rawSpec = input.registry.getPayload(fmrSpectrumDataset.payloadLeaseId);
     const parsed = extractComplexSusceptibility(rawSpec);
+    if (parsed.freqsHz.length > 0) {
+      simulatedSpectrum = parsed;
+    }
+  } else if (input.nativeResponseSweepPayload != null) {
+    const parsed = extractComplexSusceptibility(input.nativeResponseSweepPayload);
     if (parsed.freqsHz.length > 0) {
       simulatedSpectrum = parsed;
     }

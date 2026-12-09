@@ -370,7 +370,12 @@ export type SessionGpuReservationResource =
   components["schemas"]["SessionGpuReservationResource"];
 export type SessionGpuReservationSummary =
   components["schemas"]["SessionGpuReservationSummary"];
-export type LiveStatusResource = components["schemas"]["LiveStatus"];
+export type DomainSummary = components["schemas"]["DomainSummary"] & {
+  source_scene_revision?: number | null;
+};
+export type LiveStatusResource = Omit<components["schemas"]["LiveStatus"], "domain"> & {
+  domain: DomainSummary;
+};
 export type PlatformCapabilitiesResource =
   components["schemas"]["RuntimeCapabilityMatrix"];
 export type MagneticResponseSweepResource = JsonObject & {
@@ -1004,6 +1009,61 @@ export type OerstedFieldListResource = components["schemas"]["OerstedFieldListRe
 export type OerstedFieldMutationRequest = components["schemas"]["OerstedFieldMutationRequest"];
 export type OerstedFieldCommitResource = components["schemas"]["OerstedFieldCommitResource"];
 export type SpinAuthoringDeleteRequest = components["schemas"]["SpinAuthoringDeleteRequest"];
+export type KnownSceneTunnelBarrier = components["schemas"]["KnownSceneTunnelBarrier"];
+export type SceneTunnelBarrier = components["schemas"]["SceneTunnelBarrier"];
+export type SceneTunnelBarrierFormulation = components["schemas"]["SceneTunnelBarrierFormulation"];
+export type TunnelBarrierListResource = components["schemas"]["TunnelBarrierListResource"];
+export type TunnelBarrierMutationRequest = components["schemas"]["TunnelBarrierMutationRequest"];
+export type TunnelBarrierCommitResource = components["schemas"]["TunnelBarrierCommitResource"];
+export type KnownSceneExchangeBiasInterface = components["schemas"]["KnownSceneExchangeBiasInterface"];
+export type SceneExchangeBiasInterface = components["schemas"]["SceneExchangeBiasInterface"];
+export type SceneExchangeBiasAfModel = components["schemas"]["SceneExchangeBiasAfModel"];
+export type ExchangeBiasListResource = components["schemas"]["ExchangeBiasListResource"];
+export type ExchangeBiasMutationRequest = components["schemas"]["ExchangeBiasMutationRequest"];
+export type ExchangeBiasCommitResource = components["schemas"]["ExchangeBiasCommitResource"];
+export type KnownSceneInterfacialAnisotropy = components["schemas"]["KnownSceneInterfacialAnisotropy"];
+export type SceneInterfacialAnisotropy = components["schemas"]["SceneInterfacialAnisotropy"];
+export type InterfacialAnisotropyListResource = components["schemas"]["InterfacialAnisotropyListResource"];
+export type InterfacialAnisotropyMutationRequest = components["schemas"]["InterfacialAnisotropyMutationRequest"];
+export type InterfacialAnisotropyCommitResource = components["schemas"]["InterfacialAnisotropyCommitResource"];
+export type KnownSceneExternalCircuit = components["schemas"]["KnownSceneExternalCircuit"];
+export type SceneExternalCircuit = components["schemas"]["SceneExternalCircuit"];
+export type SceneExternalCircuitTopology = components["schemas"]["SceneExternalCircuitTopology"];
+export type ExternalCircuitListResource = components["schemas"]["ExternalCircuitListResource"];
+export type ExternalCircuitMutationRequest = components["schemas"]["ExternalCircuitMutationRequest"];
+export type ExternalCircuitCommitResource = components["schemas"]["ExternalCircuitCommitResource"];
+export type MtjAuthoringDeleteRequest = components["schemas"]["MtjAuthoringDeleteRequest"];
+export type MtjAuthoringOperation = components["schemas"]["MtjAuthoringOperation"];
+export type MtjValidationCandidate = components["schemas"]["MtjValidationCandidate"];
+export type MtjValidationIssue = components["schemas"]["MtjValidationIssue"];
+export type MtjValidationRequest = components["schemas"]["MtjValidationRequest"];
+export type MtjValidationResponse = components["schemas"]["MtjValidationResponse"];
+export type MtjAuthoringCapability = components["schemas"]["MtjAuthoringCapability"];
+export type MtjAuthoringCapabilityMap = components["schemas"]["MtjAuthoringCapabilityMap"];
+export type MtjIvSweepPointSchema = components["schemas"]["MtjIvSweepPointSchema"];
+export type MtjIvSweepResource = components["schemas"]["MtjIvSweepResource"];
+export type MtjBiasCurrentSweepPointSchema = components["schemas"]["MtjBiasCurrentSweepPointSchema"];
+export type MtjBiasCurrentSweepResource = components["schemas"]["MtjBiasCurrentSweepResource"];
+export type MtjSpinDiodeSweepPointSchema = components["schemas"]["MtjSpinDiodeSweepPointSchema"];
+export type MtjRfFrequencySweepResource = components["schemas"]["MtjRfFrequencySweepResource"];
+export type MtjSweepExecutionProvenanceSchema = components["schemas"]["MtjSweepExecutionProvenanceSchema"];
+export type MtjSweepManifestSchema = components["schemas"]["MtjSweepManifestSchema"];
+export type MtjSpatialFftPointSummary = components["schemas"]["MtjSpatialFftPointSummary"];
+export type MtjSpatialFftMetadataResource = components["schemas"]["MtjSpatialFftMetadataResource"];
+export interface MtjSpatialFftQuery {
+  frequency_hz?: number;
+  point_index?: number;
+  source_component?: "mx" | "my" | "mz" | "amplitude";
+  window_function?: "hann" | "rectangular";
+}
+export interface DecodedSpatialFftField {
+  amplitudes: Float64Array;
+  grid: [number, number, number];
+  nComp: 2;
+  phasesRad: Float64Array;
+  pointCount: number;
+  quantityId: string;
+}
 export type RuntimeCommandPrecondition =
   components["schemas"]["RuntimeCommandPrecondition"] & {
     // Pending managed OpenAPI export.

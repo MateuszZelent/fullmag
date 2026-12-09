@@ -4,6 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[path = "../../scripts/rust/build_version_stamp.rs"]
 mod build_version_stamp;
+#[path = "../../scripts/rust/cargo_target_guard.rs"]
+mod cargo_target_guard;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
@@ -16,6 +18,7 @@ fn main() {
         .parent()
         .and_then(Path::parent)
         .expect("fullmag-build-info must live below the workspace crates directory");
+    cargo_target_guard::enforce_external_target_dir(repo_root);
 
     let seconds = build_unix_seconds();
     let timestamp = format_unix_seconds_utc(seconds);

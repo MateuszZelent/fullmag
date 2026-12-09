@@ -164,11 +164,25 @@ fn native_modal_typed_modes<'a>(
             ),
         });
     }
+    let execution_lane = result
+        .get("execution_lane")
+        .and_then(serde_json::Value::as_str);
     if !typed.mode_cluster_ids.is_empty() {
-        return Err(RunError {
-            message: "native CPU typed modal result must leave backend cluster IDs unavailable"
-                .to_string(),
-        });
+        if execution_lane != Some("production_gpu") {
+            return Err(RunError {
+                message: "native CPU typed modal result must leave backend cluster IDs unavailable"
+                    .to_string(),
+            });
+        }
+        if typed.mode_cluster_ids.len() != mode_count {
+            return Err(RunError {
+                message: format!(
+                    "native GPU typed modal mode_cluster_ids count disagrees with modes[]: modes={}, cluster_ids={}",
+                    mode_count,
+                    typed.mode_cluster_ids.len()
+                ),
+            });
+        }
     }
 
     let mut typed_modes = Vec::with_capacity(mode_count);
@@ -631,6 +645,7 @@ pub(super) fn merge_poisson_airbox_modal_result_diagnostics(
     );
     let fields = [
         ("solver_adapter", &["solver_adapter"][..]),
+        ("assembly_kind", &["assembly_kind"][..]),
         ("demag_kind", &["demag_kind"][..]),
         ("outer_boundary_kind", &["outer_boundary_kind"][..]),
         ("boundary_kind", &["boundary_kind"][..]),
@@ -669,6 +684,16 @@ pub(super) fn merge_poisson_airbox_modal_result_diagnostics(
         {
             diagnostics.insert(field.to_string(), value.clone());
         }
+    }
+    if floquet_cpu_schur
+        && !diagnostics.contains_key("assembly_kind")
+        && (diagnostics.contains_key("shared_domain_operator_provenance")
+            || result.get("shared_domain_operator_provenance").is_some())
+    {
+        diagnostics.insert(
+            "assembly_kind".to_string(),
+            serde_json::json!("mfem_weak_form_shared_domain"),
+        );
     }
     if !diagnostics.contains_key("augmented_phi_dof_count") {
         if let Some(augmented_dof_count) = diagnostics
@@ -1280,20 +1305,42 @@ fn validate_gpu_floquet_result_metadata(
             message: "native GPU Floquet result signed wavevector differs from the plan".to_string(),
         });
     }
+    let is_window = matches!(plan.target, fullmag_ir::EigenTargetIR::FrequencyWindow { .. });
+    let accepted_mode_count = result
+        .get("accepted_mode_count")
+        .and_then(serde_json::Value::as_u64);
+    let mode_count_ok = if is_window {
+        accepted_mode_count.is_some_and(|count| count <= u64::from(plan.count))
+    } else {
+        accepted_mode_count == Some(u64::from(plan.count))
+    };
+    let spectrum_completeness = result
+        .get("spectrum_completeness")
+        .and_then(serde_json::Value::as_str);
+    let window_complete = result
+        .get("window_complete")
+        .and_then(serde_json::Value::as_bool);
+    let completeness_ok = if is_window {
+        matches!(
+            (spectrum_completeness, window_complete),
+            (Some("certified_window"), Some(true))
+                | (Some("incomplete_window"), Some(false))
+                | (Some("selected_only"), Some(false))
+        )
+    } else {
+        spectrum_completeness == Some("selected_only") && window_complete == Some(false)
+    };
     if result.get("solver_adapter").and_then(serde_json::Value::as_str)
         != Some(FLOQUET_GPU_CUDSS_ADAPTER)
         || result.get("status").and_then(serde_json::Value::as_str) != Some("ok")
         || result.get("complete").and_then(serde_json::Value::as_bool) != Some(true)
-        || result.get("accepted_mode_count").and_then(serde_json::Value::as_u64)
-            != Some(u64::from(plan.count))
+        || !mode_count_ok
         || result.get("execution_lane").and_then(serde_json::Value::as_str)
             != Some("production_gpu")
         || result.get("demag_kind").and_then(serde_json::Value::as_str) != Some("floquet_airbox")
         || result.get("fallback_used").and_then(serde_json::Value::as_bool) != Some(false)
         || result.get("cpu_fallback").and_then(serde_json::Value::as_str) != Some("disabled")
-        || result.get("spectrum_completeness").and_then(serde_json::Value::as_str)
-            != Some("selected_only")
-        || result.get("window_complete").and_then(serde_json::Value::as_bool) != Some(false)
+        || !completeness_ok
     {
         return Err(RunError {
             message: "native GPU Floquet result has incompatible execution or spectrum metadata"
@@ -2522,6 +2569,53 @@ mod tests {
             rejected[key] = value;
             assert!(validate_gpu_floquet_result_metadata(&plan, &rejected).is_err(), "{key}");
         }
+
+        // Frequency-window GPU Floquet solves emit certified_window/incomplete_window
+        // and may return fewer modes than plan.count when the window is certified.
+        let mut win_plan = plan.clone();
+        win_plan.count = 12;
+        win_plan.target = fullmag_ir::EigenTargetIR::FrequencyWindow {
+            frequency_min_hz: 2.5e9,
+            frequency_max_hz: 11.5e9,
+        };
+        let mut win_incomplete = result.clone();
+        win_incomplete["accepted_mode_count"] = serde_json::json!(12);
+        win_incomplete["spectrum_completeness"] = serde_json::json!("incomplete_window");
+        win_incomplete["window_complete"] = serde_json::json!(false);
+        validate_gpu_floquet_result_metadata(&win_plan, &win_incomplete).unwrap();
+
+        let mut win_certified = result.clone();
+        win_certified["accepted_mode_count"] = serde_json::json!(7);
+        win_certified["spectrum_completeness"] = serde_json::json!("certified_window");
+        win_certified["window_complete"] = serde_json::json!(true);
+        validate_gpu_floquet_result_metadata(&win_plan, &win_certified).unwrap();
+
+        let mut win_inconsistent = win_certified.clone();
+        win_inconsistent["window_complete"] = serde_json::json!(false);
+        assert!(validate_gpu_floquet_result_metadata(&win_plan, &win_inconsistent).is_err());
+
+        let mut win_over_cap = win_incomplete.clone();
+        win_over_cap["accepted_mode_count"] = serde_json::json!(13);
+        assert!(validate_gpu_floquet_result_metadata(&win_plan, &win_over_cap).is_err());
+    }
+
+    #[test]
+    fn merge_poisson_airbox_diagnostics_populates_assembly_kind_for_shared_domain_floquet_cpu() {
+        let mut diagnostics = serde_json::Map::new();
+        diagnostics.insert(
+            "shared_domain_operator_provenance".to_string(),
+            serde_json::json!({"publisher_lane": "fem_cpu"}),
+        );
+        let result_raw = serde_json::json!({
+            "solver_adapter": "floquet_airbox_cpu_schur_slepc",
+            "demag_kind": "floquet_airbox",
+        })
+        .to_string();
+        merge_poisson_airbox_modal_result_diagnostics(&mut diagnostics, &result_raw).unwrap();
+        assert_eq!(
+            diagnostics.get("assembly_kind"),
+            Some(&serde_json::json!("mfem_weak_form_shared_domain"))
+        );
     }
 
     fn native_complex(real: f64, imag: f64) -> NativeModalComplex64 {
@@ -3353,5 +3447,28 @@ mod tests {
             "unexpected error: {}",
             ignored.message
         );
+    }
+
+    #[test]
+    fn gpu_typed_modal_result_accepts_matching_cluster_ids_while_cpu_forbids_them() {
+        let (mut metadata, mut buffers) = shared_poisson_typed_fixture();
+        buffers.mode_cluster_ids = vec![0, 1];
+
+        metadata["execution_lane"] = serde_json::json!("production_cpu");
+        assert!(native_modal_typed_modes(&metadata, &buffers)
+            .unwrap_err()
+            .message
+            .contains("backend cluster IDs unavailable"));
+
+        metadata["execution_lane"] = serde_json::json!("production_gpu");
+        let modes = native_modal_typed_modes(&metadata, &buffers)
+            .expect("production_gpu typed modal result should accept matching cluster IDs");
+        assert_eq!(modes.len(), 2);
+
+        buffers.mode_cluster_ids = vec![0];
+        assert!(native_modal_typed_modes(&metadata, &buffers)
+            .unwrap_err()
+            .message
+            .contains("mode_cluster_ids count disagrees"));
     }
 }

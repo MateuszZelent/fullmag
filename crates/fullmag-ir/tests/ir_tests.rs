@@ -5278,6 +5278,8 @@ fn eigenmodes_with_spectrum_and_mode_outputs_validate() {
                     indices: vec![0, 1],
                     branches: vec![],
                     sample_selector: None,
+                    profile: ModalStorageProfileIR::Scientific,
+                    legacy_export: false,
                 },
             ],
         },
@@ -6628,6 +6630,8 @@ fn eigen_output_selectors_round_trip_through_canonical_ir() {
             sample_indices: vec![3, 1],
             sample_labels: vec!["X".to_string(), "M".to_string()],
         }),
+        profile: ModalStorageProfileIR::Scientific,
+        legacy_export: false,
     };
     let dispersion = OutputIR::DispersionCurve {
         name: "band".to_string(),
@@ -6674,6 +6678,8 @@ fn eigen_output_selectors_round_trip_through_canonical_ir() {
             indices: vec![0],
             branches: vec![],
             sample_selector: None,
+            profile: ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         }
     );
     let legacy_dispersion: OutputIR = serde_json::from_value(serde_json::json!({
@@ -6765,6 +6771,8 @@ fn eigen_mode_branch_only_output_is_valid_and_empty_selector_is_rejected() {
                 indices: vec![],
                 branches: vec![1],
                 sample_selector: None,
+                profile: ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             }],
         },
         mode_tracking: None,
@@ -6800,6 +6808,8 @@ fn eigen_mode_branch_only_output_is_valid_and_empty_selector_is_rejected() {
             indices: vec![],
             branches: vec![],
             sample_selector: Some(SampleSelectorIR::default()),
+            profile: ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         };
     }
     let errors = invalid.validate().expect_err("empty selector must fail");
@@ -7210,6 +7220,7 @@ fn oersted_field_source_must_reference_current_transport() {
         id: None,
         model: OerstedFieldModelIR::FromCurrentSolution,
         source: "drive".to_string(),
+        realization: None,
     });
 
     let errors = ir
@@ -7237,6 +7248,7 @@ fn oersted_stable_identity_round_trips_and_rejects_empty_present_id() {
         id: Some("oe:drive".to_string()),
         model: OerstedFieldModelIR::FromCurrentSolution,
         source: "drive".to_string(),
+        realization: None,
     });
 
     let encoded = serde_json::to_value(&ir).expect("serialize stable Oersted id");
@@ -7288,6 +7300,7 @@ fn validation_rejects_multiple_oersted_terms() {
             id: None,
             model: OerstedFieldModelIR::FromCurrentSolution,
             source: "drive".to_string(),
+            realization: None,
         },
     ];
 

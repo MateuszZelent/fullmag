@@ -5,6 +5,7 @@ import { Camera, Magnet, Search } from "lucide-react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
+  AnalyzeCalculationRunsShelf,
   getAnalysisSourceAdapterRegistryForApi,
   useAnalysisContextSelector,
   useAnalysisContextStore,
@@ -27,7 +28,6 @@ import {
   resolvePreferredStageIdForSource,
   selectHysteresisPointIntoContext,
   type HysteresisStageOption,
-  type HysteresisViewMode,
   type HysteresisViewStore,
 } from "../hysteresisAnalysisModel";
 import { useActiveHysteresisViewStore } from "./useActiveHysteresisViewStore";
@@ -36,14 +36,6 @@ export interface HysteresisLeftPanelProps extends AnalyzeModulePanelProps {
   readonly store?: AnalysisContextStore;
   readonly viewStore?: HysteresisViewStore;
 }
-
-const BRANCH_PILLS: readonly { readonly id: HysteresisViewMode; readonly label: string }[] = [
-  { id: "full", label: "Full" },
-  { id: "virgin", label: "Virgin" },
-  { id: "forward", label: "Forward" },
-  { id: "return", label: "Return" },
-  { id: "minor", label: "Minor" },
-];
 
 export function HysteresisLeftPanel({
   store: explicitStore,
@@ -161,6 +153,11 @@ export function HysteresisLeftPanel({
       className="flex h-full min-h-0 min-w-0 flex-col bg-transparent text-[var(--fm-text-primary)]"
     >
       <div className="grid min-w-0 gap-2 border-b border-[var(--fm-border-subtle)] p-2.5">
+        <AnalyzeCalculationRunsShelf
+          moduleId="analysis.hysteresis"
+          title="Hysteresis Runs"
+        />
+
         <div className="flex min-w-0 items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5">
             <Magnet
@@ -206,28 +203,6 @@ export function HysteresisLeftPanel({
             </div>
           </div>
         ) : null}
-
-        <div className="flex min-w-0 flex-wrap gap-1" role="toolbar" aria-label="Branch filter">
-          {BRANCH_PILLS.map((pill) => {
-            const pressed = settings.viewMode === pill.id;
-            return (
-              <button
-                key={pill.id}
-                aria-pressed={pressed}
-                className={cn(
-                  "rounded-full border px-2 py-0.5 text-[11px] font-medium",
-                  pressed
-                    ? "border-[var(--fm-analyze-accent,var(--fm-chart-mauve))] bg-[var(--fm-analyze-accent-soft,var(--fm-bg-selected))] text-[var(--fm-analyze-accent-text,var(--fm-mauve-text))]"
-                    : "border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)] text-[var(--fm-text-secondary)] hover:bg-[var(--fm-bg-hover)]",
-                )}
-                type="button"
-                onClick={() => viewStore.patch({ viewMode: pill.id })}
-              >
-                {pill.label}
-              </button>
-            );
-          })}
-        </div>
 
         <dl className="m-0 grid grid-cols-2 gap-1.5 rounded border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)] p-2 text-[11px]">
           {metricCards.slice(0, 4).map((metric) => (

@@ -8,6 +8,14 @@ import { SESSION_STATUS_PATH } from "@/kernel/api/apiPaths";
 import { KernelProvider } from "@/kernel/KernelProvider";
 
 const appMenuBarSourceUrl = new URL("./AppMenuBar.tsx", import.meta.url);
+const apiConnectionDialogSourceUrl = new URL(
+  "./ApiConnectionErrorDialog.tsx",
+  import.meta.url,
+);
+const statusBarModuleSourceUrl = new URL(
+  "../../modules/status-bar/StatusBarModule.tsx",
+  import.meta.url,
+);
 const themeSwitcherSourceUrl = new URL(
   "../../shared/ui/ThemeSwitcher.tsx",
   import.meta.url,
@@ -28,13 +36,12 @@ describe("AppMenuBar", () => {
     expect(resolveNoSessionSubtitle("no-session")).toBe("No active session");
   });
 
-  it("selects only header display fields from session status", () => {
+  it("keeps the header free of broad session-status subscriptions and Local API chrome", () => {
     const source = readFileSync(appMenuBarSourceUrl, "utf8");
 
-    expect(source).toContain("selectHeaderSessionSource");
-    expect(source).toContain("headerSessionSourceEquals");
-    expect(source).toContain("useSessionStatusSelector(selectHeaderSessionSource");
     expect(source).not.toContain("const sessionStatus = useSessionStatus();");
+    expect(source).not.toContain("fm-header__session-indicator");
+    expect(source).not.toContain("<ThemeSwitcher");
   });
 
   it("keeps the new-simulation dialog mounted across session-header transitions", () => {
@@ -49,7 +56,7 @@ describe("AppMenuBar", () => {
     expect(source.match(/<NewProblemDialog/g)).toHaveLength(1);
   });
 
-  it("renders header controls through shared shadcn-style button primitives", () => {
+  it("renders streamlined header controls through shared shadcn-style button primitives", () => {
     const html = renderToStaticMarkup(
       <ThemeProvider>
         <KernelProvider>
@@ -60,9 +67,10 @@ describe("AppMenuBar", () => {
 
     expect(html).toContain("fm-button");
     expect(html).toContain("fm-header__nav-item");
-    // The theme control is a Light / System / Dark segmented group.
-    expect(html).toContain('class="fm-theme-switcher"');
-    expect(html).toContain("fm-theme-switcher__option");
+    // Theme selection lives in View -> Color Theme instead of permanently occupying header space.
+    expect(html).not.toContain('class="fm-theme-switcher"');
+    // Brand renders concisely without duplicating the active tab/session name.
+    expect(html).not.toContain("fm-header__subtitle");
     // Home leads the main menu; the brand no longer opens a menu of its own.
     expect(html).toContain('aria-current="page"');
     expect(html).not.toContain("fm-header__app-trigger");
@@ -70,28 +78,29 @@ describe("AppMenuBar", () => {
     // The no-session header sits over the start screen, which has no transport.
     expect(html).not.toContain("Runtime controls");
     expect(html).not.toContain("data-run-control");
-    expect(html).toContain('aria-label="Color theme: System (currently dark)"');
 
     const themeSwitcherSource = readFileSync(themeSwitcherSourceUrl, "utf8");
-    // One radio per preference inside the labelled radiogroup.
+    // Shared ThemeSwitcher remains available for settings surfaces with all three options.
     expect(themeSwitcherSource).toContain('role="radiogroup"');
     expect(themeSwitcherSource).toContain('{ icon: Sun, label: "Light", value: "light" }');
     expect(themeSwitcherSource).toContain('{ icon: Monitor, label: "System", value: "system" }');
     expect(themeSwitcherSource).toContain('{ icon: Moon, label: "Dark", value: "dark" }');
   });
 
-  it("connects the API error dialog to its accessible description", () => {
-    const source = readFileSync(appMenuBarSourceUrl, "utf8");
+  it("connects the API error dialog (mounted in StatusBarModule) to its accessible description", () => {
+    const dialogSource = readFileSync(apiConnectionDialogSourceUrl, "utf8");
+    const statusBarSource = readFileSync(statusBarModuleSourceUrl, "utf8");
 
-    expect(source).toContain(
+    expect(dialogSource).toContain(
       'aria-describedby="fm-api-connection-error-description"',
     );
-    expect(source).toContain(
+    expect(dialogSource).toContain(
       '<DialogDescription id="fm-api-connection-error-description">',
     );
+    expect(statusBarSource).toContain("<ApiConnectionErrorDialog");
   });
 
-  it("mounts the on-demand readiness helper trigger next to Local API instead of permanently in the ribbon", () => {
+  it("mounts the on-demand readiness helper in the header instead of permanently in the ribbon", () => {
     const source = readFileSync(appMenuBarSourceUrl, "utf8");
     const ribbonSource = readFileSync(
       new URL("../../modules/ribbon/RibbonModule.tsx", import.meta.url),
@@ -99,6 +108,7 @@ describe("AppMenuBar", () => {
     );
 
     expect(source).toContain("<ReadinessHelperHeaderControl");
+    expect(source).toContain('"tools.readiness-helper"');
     expect(ribbonSource).not.toContain("<ScratchAuthoringGuide");
   });
 

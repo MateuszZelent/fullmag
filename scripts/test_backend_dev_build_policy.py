@@ -125,7 +125,7 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
         prebuild_end,
     )
     prebuild = recipe[prebuild_start:prebuild_end].replace(expansion, "$")
-    package_end = recipe.index('\n\t@mkdir -p "$(FULLMAG_INTERNAL_INSTALL_ROOT)/bin"', package_start)
+    package_end = recipe.index("\tpostprocess_dir=", package_start)
     package_copy = recipe[package_start:package_end].replace(expansion, "$")
     package_copy = package_copy.replace(
         "$(FULLMAG_INTERNAL_INSTALL_ROOT)", '"$FULLMAG_INTERNAL_INSTALL_ROOT"'
@@ -332,7 +332,7 @@ def test_native_library_fallback_stays_within_selected_profile():
                 f"cargo_target_dir={shlex.quote(str(case_root / 'cargo-target'))}",
                 "cargo_profile_dir=release",
                 "cargo_target_profile_dir=\"$cargo_target_dir/$cargo_profile_dir\"",
-                "build_mode=cuda-fem-gpu",
+                "build_mode=fem-cpu",
                 recipe,
             )
         )
@@ -365,64 +365,56 @@ def test_native_library_fallback_stays_within_selected_profile():
     os.name == "nt" or shutil.which("bash") is None,
     reason="The extracted Makefile recipe is a Linux-container regression",
 )
-def test_install_cli_dev_pins_postprocess_package_to_explicit_native_root():
+def test_install_cli_dev_packages_the_linked_postprocess_library(tmp_path):
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
-    start = makefile.index('\tif [ -n "$${FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT:-}" ]; then')
-    end = makefile.index("\tprintf '%s\\n' \"$$build_mode\"", start)
+    start = makefile.index('\tpostprocess_dir=')
+    end = makefile.index("\tprintf '%s\\n'", start)
     recipe = makefile[start:end].replace("$$", "$").replace(
-        "$(FULLMAG_INTERNAL_INSTALL_ROOT)", '"$FULLMAG_INTERNAL_INSTALL_ROOT"'
+        "$(FULLMAG_INTERNAL_INSTALL_ROOT)", "$FULLMAG_INTERNAL_INSTALL_ROOT"
     )
+    install = tmp_path / "package with spaces"
+    (install / "lib").mkdir(parents=True)
+    library = "libfullmag_postprocess.so"
+    built = tmp_path / "native"
+    built.mkdir()
+    (built / library).write_text("native")
+    prebuilt = tmp_path / "external"
+    prebuilt.mkdir()
+    (prebuilt / library).write_text("external")
 
-    def run_fragment(case_root, configured_root=None, create_destination=True):
-        (case_root / ".fullmag/local").mkdir(parents=True, exist_ok=True)
-        if create_destination:
-            (case_root / ".fullmag/local/lib").mkdir()
+    def run(build_root=None, lib_dir=None, mode="cuda-fem-gpu"):
         environment = os.environ.copy()
-        environment.pop("FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT", None)
-        environment.pop("FULLMAG_POSTPROCESS_LIB_DIR", None)
-        environment["FULLMAG_INTERNAL_INSTALL_ROOT"] = str(case_root / ".fullmag/local")
-        if configured_root is not None:
-            environment["FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT"] = str(configured_root)
-        script = "\n".join(
-            (
-                "set -eu",
-                f"cargo_target_dir={shlex.quote(str(case_root / 'cargo-target'))}",
-                "cargo_profile_dir=release",
-                "cargo_target_profile_dir=\"$cargo_target_dir/$cargo_profile_dir\"",
-                recipe,
-            )
+        environment.update(
+            FULLMAG_INTERNAL_INSTALL_ROOT=str(install),
+            FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT=str(build_root or ""),
+            FULLMAG_POSTPROCESS_LIB_DIR=str(lib_dir or ""),
+            cargo_target_profile_dir=str(tmp_path / "target/release"),
+            build_mode=mode,
         )
-        return subprocess.run(
-            ["bash", "-c", script],
-            cwd=case_root,
-            env=environment,
-            capture_output=True,
-            text=True,
-        )
+        return subprocess.run(["bash", "-ec", recipe], env=environment, capture_output=True, text=True)
 
-    with tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
-        selected_case = root / "selected"
-        selected = selected_case / "native/libfullmag_postprocess.so"
-        selected.parent.mkdir(parents=True)
-        selected.write_text("selected-postprocess", encoding="utf-8")
-        foreign = selected_case / "cargo-target/release/build/fullmag-postprocess-sys-new/out/postprocess-cmake-build/libfullmag_postprocess.so"
-        foreign.parent.mkdir(parents=True)
-        foreign.write_text("foreign-postprocess", encoding="utf-8")
+    installed = install / "lib" / library
+    assert run().returncode == 2
+    assert run(built).returncode == 0
+    assert installed.read_text() == "native"
+    assert run(built, prebuilt).returncode == 0
+    assert installed.read_text() == "external"
+    assert run(built, tmp_path / "missing").returncode == 2
+    assert run("relative").returncode == 2
+    assert run(tmp_path / "missing").returncode == 2
+    assert run(tmp_path / "missing", mode="cpu").returncode == 0
 
-        result = run_fragment(selected_case, selected_case / "native")
-        assert result.returncode == 0, result.stderr
-        assert (selected_case / ".fullmag/local/lib/libfullmag_postprocess.so").read_text(encoding="utf-8") == "selected-postprocess"
+    (built / "CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=RelWithDebInfo\n")
+    (built / "RelWithDebInfo").mkdir()
+    (built / "RelWithDebInfo" / library).write_text("multi-config")
+    assert run(built).returncode == 0
+    assert installed.read_text() == "multi-config"
 
-        missing_case = root / "missing"
-        missing_result = run_fragment(missing_case, missing_case / "does-not-exist")
-        assert missing_result.returncode == 2
-        assert "no regular libfullmag_postprocess.so*" in missing_result.stderr
-
-        relative_case = root / "relative"
-        relative_result = run_fragment(relative_case, Path("relative-root"))
-        assert relative_result.returncode == 2
-        assert "must be absolute" in relative_result.stderr
+    cargo_lib = tmp_path / "target/release/build/fullmag-postprocess-sys-hash/out/postprocess-cmake-build"
+    cargo_lib.mkdir(parents=True)
+    (cargo_lib / library).write_text("cargo")
+    assert run().returncode == 0
+    assert installed.read_text() == "cargo"
 
 
 @pytest.mark.skipif(not shutil.which("cmake"), reason="CMake required")

@@ -47,6 +47,7 @@ import { dispersionModuleStore, useDispersionSelector } from "../dispersionStore
 
 export interface Dispersion1DCutCardProps {
   readonly bundle: ResolvedDispersionBundle;
+  readonly analyticBadgeLabel?: string | null;
 }
 
 const PATH_OPTIONS: readonly { label: string; value: DispersionPathKind }[] = [
@@ -217,11 +218,13 @@ function SkfIntensityHeatmapCanvas({
   const [dragBox, setDragBox] = useState<DragBoxState | null>(null);
 
   const viewRef = useRef<SkfHeatmapViewRange>(viewRange);
-  viewRef.current = viewRange;
   const fullRef = useRef<SkfHeatmapViewRange>(fullRange);
-  fullRef.current = fullRange;
   const onViewRangeChangeRef = useRef(onViewRangeChange);
-  onViewRangeChangeRef.current = onViewRangeChange;
+  useEffect(() => {
+    viewRef.current = viewRange;
+    fullRef.current = fullRange;
+    onViewRangeChangeRef.current = onViewRangeChange;
+  }, [viewRange, fullRange, onViewRangeChange]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -950,7 +953,10 @@ function SkfIntensityHeatmapCanvas({
  * 1D Dispersion Cut f(k) + Twin |v_g(k)| (km/s) + Zoomable S(k, f) Heatmap with
  * Kalinikos–Slavin & Kittel FMR analytical overlays.
  */
-export function Dispersion1DCutCard({ bundle }: Dispersion1DCutCardProps): JSX.Element {
+export function Dispersion1DCutCard({
+  bundle,
+  analyticBadgeLabel,
+}: Dispersion1DCutCardProps): JSX.Element {
   const analysisContext = useAnalysisContextStore();
   const pathKind = useDispersionSelector((s) => s.pathKind);
   const angleDeg = useDispersionSelector((s) => s.angleDeg);
@@ -1401,7 +1407,11 @@ export function Dispersion1DCutCard({ bundle }: Dispersion1DCutCardProps): JSX.E
           {bundle.simulated1DHeatmap && (
             <Badge variant="accent">S(k, f): {bundle.simulated1DHeatmap.label}</Badge>
           )}
-          {bundle.isAnalyticModel && <Badge variant="warning">ANALYTIC MODEL</Badge>}
+          {bundle.isAnalyticModel && (
+            <Badge variant="warning">
+              {analyticBadgeLabel ?? "ANALYTIC MODEL"}
+            </Badge>
+          )}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", flexWrap: "wrap" }}>
           <SegmentedControl

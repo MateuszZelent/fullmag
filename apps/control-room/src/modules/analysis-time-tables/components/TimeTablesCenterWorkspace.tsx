@@ -10,6 +10,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import {
+  Activity,
   Download,
   FolderOpen,
   Layers,
@@ -32,7 +33,10 @@ import {
   type ResolvedChartThemePalette,
   type ScientificEChartPointSelectParams,
 } from "@/shared/charts/ScientificEChart";
-import type { TrajectoryPostprocessingClient } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+import {
+  fetchRunScopedTableRows,
+  type TrajectoryPostprocessingClient,
+} from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { EmptyState } from "@/shared/ui/EmptyState";
@@ -445,6 +449,8 @@ export function TimeTablesCenterWorkspace({
     [activeTable, settings.xColumnId, trajectory, viewStore],
   );
 
+  const [rawExporting, setRawExporting] = useState(false);
+
   const handleExportCsv = useCallback(() => {
     if (!activeTable) return;
     const csv = exportPlottedTableCsv(activeTable, settings.xColumnId, settings.yColumnIds, {
@@ -452,7 +458,10 @@ export function TimeTablesCenterWorkspace({
       showDerivative: settings.showDerivative,
     });
     if (!csv || typeof Blob === "undefined" || typeof URL === "undefined") return;
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const headerNote = activeTable.decimated
+      ? `# fullmag_export=displayed_decimated source=${activeTable.sourceLabel} table=${activeTable.tableId}\n`
+      : `# fullmag_export=full_raw source=${activeTable.sourceLabel} table=${activeTable.tableId}\n`;
+    const blob = new Blob([headerNote + csv], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -460,6 +469,84 @@ export function TimeTablesCenterWorkspace({
     link.click();
     URL.revokeObjectURL(url);
   }, [activeTable, settings.baselineSubtract, settings.showDerivative, settings.xColumnId, settings.yColumnIds]);
+
+  const handleExportRawCsv = useCallback(async () => {
+    if (!activeTable || !activeSource) return;
+    if (activeSource.kind !== "saved-run" && activeSource.kind !== "active-study") {
+      handleExportCsv();
+      return;
+    }
+    setRawExporting(true);
+    try {
+      const folderPath = activeSource.kind === "saved-run" ? activeSource.folderPath : undefined;
+      const projectId = activeSource.kind === "saved-run" ? activeSource.projectId : undefined;
+      const clientTarget =
+        client ?? { ...(kernel?.api ? { api: kernel.api } : {}), sessionless: true };
+      const rawRes = await fetchRunScopedTableRows(
+        activeSource.runId,
+        activeTable.tableId,
+        {
+          ...(folderPath ? { folder_path: folderPath } : {}),
+          ...(projectId ? { project_id: projectId } : {}),
+        },
+        clientTarget,
+      );
+      const rawTable = {
+        ...activeTable,
+        columns: rawRes.columns ?? activeTable.columns,
+        rows: rawRes.rows ?? activeTable.rows,
+        totalRows: rawRes.total_rows ?? (rawRes.rows?.length ?? activeTable.totalRows),
+        decimated: false,
+      };
+      const csv = exportPlottedTableCsv(rawTable, settings.xColumnId, settings.yColumnIds, {
+        baselineSubtract: settings.baselineSubtract,
+        showDerivative: settings.showDerivative,
+      });
+      if (!csv || typeof Blob === "undefined" || typeof URL === "undefined") return;
+      const headerNote = `# fullmag_export=full_raw rows=${rawTable.rows.length} source=${activeTable.sourceLabel} table=${activeTable.tableId}\n`;
+      const blob = new Blob([headerNote + csv], { type: "text/csv;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${activeTable.tableId}-raw.csv`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } finally {
+      setRawExporting(false);
+    }
+  }, [
+    activeSource,
+    activeTable,
+    client,
+    handleExportCsv,
+    kernel?.api,
+    settings.baselineSubtract,
+    settings.showDerivative,
+    settings.xColumnId,
+    settings.yColumnIds,
+  ]);
+
+  const handleSendWindowToFft = useCallback(() => {
+    if (!activeTable) return;
+    const xIdx = activeTable.columns.findIndex((c) => c.column_id === settings.xColumnId);
+    if (xIdx < 0) return;
+    let lo = Number.POSITIVE_INFINITY;
+    let hi = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < activeTable.rows.length; i += 1) {
+      const v = activeTable.rows[i]?.[xIdx];
+      if (v !== undefined && Number.isFinite(v)) {
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+    }
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) return;
+    store.patchFocus({
+      datasetId: activeTable.tableId,
+      timeWindowS: [lo, hi],
+      timeWindowSeriesId: settings.yColumnIds[0] ?? "mz",
+    });
+    store.setActiveModuleId("analysis.postprocess");
+  }, [activeTable, settings.xColumnId, settings.yColumnIds, store]);
 
   const handleLoadDemo = useCallback(() => {
     const demo = createSyntheticDemoTimeTable();
@@ -536,7 +623,7 @@ export function TimeTablesCenterWorkspace({
   return (
     <div
       aria-label="Time and Tables workspace"
-      className="flex h-full min-h-0 min-w-0 flex-col gap-2 overflow-hidden p-3"
+      className="flex h-full min-h-0 min-w-0 flex-col gap-2 overflow-y-auto overflow-x-hidden overscroll-contain p-3 [scrollbar-gutter:stable]"
     >
       {/* Top Toolbar */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)] px-3 py-2">
@@ -596,11 +683,38 @@ export function TimeTablesCenterWorkspace({
           <Button
             size="sm"
             variant="secondary"
+            onClick={handleSendWindowToFft}
+            title="Send active time window [t0, t1] directly to Postprocess FFT / STFT"
+          >
+            <Activity aria-hidden="true" className="mr-1 h-3.5 w-3.5" />
+            Send to FFT
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
             onClick={handleExportCsv}
+            title={
+              activeTable?.decimated
+                ? "Export currently displayed (min-max decimated) table rows as CSV"
+                : "Export table rows as CSV"
+            }
           >
             <Download aria-hidden="true" className="mr-1 h-3.5 w-3.5" />
-            CSV
+            {activeTable?.decimated ? "Displayed CSV" : "CSV"}
           </Button>
+          {activeTable?.decimated &&
+          (activeSource?.kind === "saved-run" || activeSource?.kind === "active-study") ? (
+            <Button
+              disabled={rawExporting}
+              size="sm"
+              variant="secondary"
+              onClick={() => void handleExportRawCsv()}
+              title="Re-fetch full un-decimated rows from backend and export raw CSV"
+            >
+              <Download aria-hidden="true" className="mr-1 h-3.5 w-3.5" />
+              {rawExporting ? "Exporting…" : "Raw CSV"}
+            </Button>
+          ) : null}
           {activeSource ? (
             <Button
               aria-label="Reload table data"

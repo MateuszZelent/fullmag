@@ -319,6 +319,8 @@ export interface ModeSliceDifferenceResult {
   readonly compatible: boolean;
   readonly overlapCellCount: number;
   readonly incompatibilityReason: string | null;
+  /** Optimal U(1) global phase-gauge rotation (rad) applied to slice B when `alignGlobalPhase` is enabled. */
+  readonly appliedGlobalPhaseGaugeRad?: number | null;
 }
 
 const UNICODE_MINUS = "\u2212";
@@ -559,6 +561,198 @@ export function extractSurfaceTrianglesFromTopology(topology: DecodedTopology): 
 }
 
 /**
+ * Extracts and compacts the active magnetic subdomain (surface triangles,
+ * tetrahedra, vertex positions, and complex field vectors) when a shared-domain
+ * FEM mesh includes an surrounding non-magnetic airbox (marker 0 or nodes absent
+ * from `decoded.nodeIndices`). Prevents the opaque zero-field airbox exterior
+ * from occluding the interior magnetic sample in 3D and diluting 2D/camera framing.
+ */
+function compactActiveMagneticSubdomain(
+  topology: DecodedTopology,
+  vector: ComplexModeVector,
+  activeNodeIndices: Uint32Array | readonly number[] | null | undefined,
+): {
+  readonly positions: Float64Array | Float32Array;
+  readonly triangles: Uint32Array;
+  readonly tetIndices: Uint32Array | null;
+  readonly vector: ComplexModeVector;
+} | null {
+  const nodeCount = topology.nodeCount;
+  if (nodeCount <= 0) return null;
+
+  const hasCellCsr = Boolean(
+    topology.cellOffsets &&
+      topology.cellNodes &&
+      topology.cellOffsets.length >= 2,
+  );
+  const hasFlatTets = Boolean(
+    !hasCellCsr && topology.indices && topology.indices.length >= 4,
+  );
+  if (!hasCellCsr && !hasFlatTets) return null;
+
+  const cellCount = hasCellCsr
+    ? topology.cellOffsets!.length - 1
+    : Math.floor(topology.indices!.length / 4);
+  if (cellCount <= 0) return null;
+
+  const cellMarkers =
+    topology.cellMarkers && topology.cellMarkers.length >= cellCount
+      ? topology.cellMarkers
+      : topology.elementMarkers && topology.elementMarkers.length >= cellCount
+        ? topology.elementMarkers
+        : null;
+
+  let hasAirboxMarker = false;
+  let hasMagneticMarker = false;
+  if (cellMarkers) {
+    for (let c = 0; c < cellCount; c += 1) {
+      if (cellMarkers[c] === 0) hasAirboxMarker = true;
+      else hasMagneticMarker = true;
+      if (hasAirboxMarker && hasMagneticMarker) break;
+    }
+  }
+  const hasMixedMarkers = hasAirboxMarker && hasMagneticMarker;
+
+  let activeNodeMask: Uint8Array | null = null;
+  if (
+    activeNodeIndices &&
+    activeNodeIndices.length > 0 &&
+    activeNodeIndices.length < nodeCount
+  ) {
+    activeNodeMask = new Uint8Array(nodeCount);
+    for (let i = 0; i < activeNodeIndices.length; i += 1) {
+      const idx = activeNodeIndices[i]!;
+      if (idx >= 0 && idx < nodeCount) activeNodeMask[idx] = 1;
+    }
+  }
+
+  // If no explicit active node subset was provided, only filter out marker-0 airbox
+  // cells when airbox-only nodes actually carry zero field (preserving airbox H_demag).
+  if (!activeNodeMask) {
+    if (!hasMixedMarkers || !cellMarkers) return null;
+    const magneticNodeMask = new Uint8Array(nodeCount);
+    for (let c = 0; c < cellCount; c += 1) {
+      if (cellMarkers[c] === 0) continue;
+      const start = hasCellCsr ? topology.cellOffsets![c]! : c * 4;
+      const end = hasCellCsr ? topology.cellOffsets![c + 1]! : start + 4;
+      const nodesArr = hasCellCsr ? topology.cellNodes! : topology.indices!;
+      for (let e = start; e < end; e += 1) {
+        const nIdx = nodesArr[e]!;
+        if (nIdx >= 0 && nIdx < nodeCount) magneticNodeMask[nIdx] = 1;
+      }
+    }
+    let hasMagneticEnergy = false;
+    let hasAirboxOnlyEnergy = false;
+    for (let i = 0; i < nodeCount; i += 1) {
+      const mag2 =
+        (vector.reX[i] ?? 0) ** 2 +
+        (vector.imX[i] ?? 0) ** 2 +
+        (vector.reY[i] ?? 0) ** 2 +
+        (vector.imY[i] ?? 0) ** 2 +
+        (vector.reZ[i] ?? 0) ** 2 +
+        (vector.imZ[i] ?? 0) ** 2;
+      if (mag2 <= 1e-60) continue;
+      if (magneticNodeMask[i]) hasMagneticEnergy = true;
+      else {
+        hasAirboxOnlyEnergy = true;
+        break;
+      }
+    }
+    if (!hasMagneticEnergy || hasAirboxOnlyEnergy) return null;
+    activeNodeMask = magneticNodeMask;
+  }
+
+  const activeCells = new Set<number>();
+  const filteredTets: number[] = [];
+  const nodesArr = hasCellCsr ? topology.cellNodes! : topology.indices!;
+  for (let c = 0; c < cellCount; c += 1) {
+    if (hasMixedMarkers && cellMarkers && cellMarkers[c] === 0) continue;
+    const start = hasCellCsr ? topology.cellOffsets![c]! : c * 4;
+    const end = hasCellCsr ? topology.cellOffsets![c + 1]! : start + 4;
+    const arity = end - start;
+    if (arity < 3) continue;
+    let allActive = true;
+    for (let e = start; e < end; e += 1) {
+      const nIdx = nodesArr[e]!;
+      if (nIdx < 0 || nIdx >= nodeCount || !activeNodeMask[nIdx]) {
+        allActive = false;
+        break;
+      }
+    }
+    if (!allActive) continue;
+    activeCells.add(c);
+    if (arity === 4) {
+      filteredTets.push(
+        nodesArr[start]!,
+        nodesArr[start + 1]!,
+        nodesArr[start + 2]!,
+        nodesArr[start + 3]!,
+      );
+    }
+  }
+
+  if (activeCells.size === 0 || activeCells.size >= cellCount) return null;
+
+  const rawTriangles = buildTopologySurfaceIndicesForElements(topology, activeCells);
+  if (rawTriangles.length < 3) return null;
+
+  // Compact node indices to only nodes referenced by active magnetic cells/triangles
+  // so 3D camera bounds, 2D slice framing, scalar range, and vector arrows focus on the sample.
+  const oldToNew = new Int32Array(nodeCount).fill(-1);
+  let nextIdx = 0;
+  const markNode = (oldIdx: number): number => {
+    let mapped = oldToNew[oldIdx]!;
+    if (mapped < 0) {
+      mapped = nextIdx;
+      oldToNew[oldIdx] = mapped;
+      nextIdx += 1;
+    }
+    return mapped;
+  };
+
+  const remappedTriangles = new Uint32Array(rawTriangles.length);
+  for (let i = 0; i < rawTriangles.length; i += 1) {
+    remappedTriangles[i] = markNode(rawTriangles[i]!);
+  }
+  const remappedTets =
+    filteredTets.length >= 4 ? new Uint32Array(filteredTets.length) : null;
+  if (remappedTets) {
+    for (let i = 0; i < filteredTets.length; i += 1) {
+      remappedTets[i] = markNode(filteredTets[i]!);
+    }
+  }
+
+  const positions = new Float32Array(nextIdx * 3);
+  const reX = new Float64Array(nextIdx);
+  const imX = new Float64Array(nextIdx);
+  const reY = new Float64Array(nextIdx);
+  const imY = new Float64Array(nextIdx);
+  const reZ = new Float64Array(nextIdx);
+  const imZ = new Float64Array(nextIdx);
+
+  for (let oldIdx = 0; oldIdx < nodeCount; oldIdx += 1) {
+    const mapped = oldToNew[oldIdx]!;
+    if (mapped < 0) continue;
+    positions[mapped * 3] = topology.positions[oldIdx * 3] ?? 0;
+    positions[mapped * 3 + 1] = topology.positions[oldIdx * 3 + 1] ?? 0;
+    positions[mapped * 3 + 2] = topology.positions[oldIdx * 3 + 2] ?? 0;
+    reX[mapped] = vector.reX[oldIdx] ?? 0;
+    imX[mapped] = vector.imX[oldIdx] ?? 0;
+    reY[mapped] = vector.reY[oldIdx] ?? 0;
+    imY[mapped] = vector.imY[oldIdx] ?? 0;
+    reZ[mapped] = vector.reZ[oldIdx] ?? 0;
+    imZ[mapped] = vector.imZ[oldIdx] ?? 0;
+  }
+
+  return {
+    positions,
+    triangles: remappedTriangles,
+    tetIndices: remappedTets,
+    vector: { reX, imX, reY, imY, reZ, imZ },
+  };
+}
+
+/**
  * Builds a `SpatialFemSurfaceFieldData` from a decoded `FMMT v2`/`v1` topology
  * and complex mode vector (e.g. `FMVP v5`).
  */
@@ -570,8 +764,28 @@ export function spatialFemSurfaceFromTopology(
     readonly frequencyHz?: number;
     readonly circularDisk?: boolean;
     readonly m0Dir?: readonly [number, number, number];
+    readonly activeNodeIndices?: Uint32Array | readonly number[] | null;
   } = {},
 ): SpatialFemSurfaceFieldData {
+  const compacted = compactActiveMagneticSubdomain(
+    topology,
+    vector,
+    options.activeNodeIndices,
+  );
+  if (compacted) {
+    return {
+      kind: "fem-surface",
+      positions: compacted.positions,
+      triangles: compacted.triangles,
+      tetIndices: compacted.tetIndices,
+      vector: compacted.vector,
+      m0Dir: options.m0Dir ?? [0, 0, 1],
+      circularDisk: options.circularDisk,
+      label: options.label,
+      frequencyHz: options.frequencyHz,
+    };
+  }
+
   const triangles = extractSurfaceTrianglesFromTopology(topology);
   const tetIndices =
     topology.cellNodes && topology.cellNodes.length >= 4
@@ -633,7 +847,10 @@ export function spatialFieldFromDecodedComplex(
       }
       vector = { reX, imX, reY, imY, reZ, imZ };
     }
-    return spatialFemSurfaceFromTopology(topology, vector, options);
+    return spatialFemSurfaceFromTopology(topology, vector, {
+      ...options,
+      activeNodeIndices: decoded.nodeIndices,
+    });
   }
 
   const nx = Math.max(1, decoded.grid[0] || 1);
@@ -683,7 +900,30 @@ export function spatialFieldFromDecodedRealVector(
   }
 
   if (topology && topology.nodeCount > 0) {
-    return spatialFemSurfaceFromTopology(topology, { reX, imX, reY, imY, reZ, imZ }, options);
+    let vector: ComplexModeVector = { reX, imX, reY, imY, reZ, imZ };
+    if (decoded.nodeIndices && decoded.nodeIndices.length > 0 && topology.nodeCount >= decoded.pointCount) {
+      const fullN = topology.nodeCount;
+      const fReX = new Float64Array(fullN);
+      const fImX = new Float64Array(fullN);
+      const fReY = new Float64Array(fullN);
+      const fImY = new Float64Array(fullN);
+      const fReZ = new Float64Array(fullN);
+      const fImZ = new Float64Array(fullN);
+      const count = Math.min(decoded.nodeIndices.length, decoded.pointCount);
+      for (let i = 0; i < count; i += 1) {
+        const target = decoded.nodeIndices[i]!;
+        if (target >= 0 && target < fullN) {
+          fReX[target] = reX[i] ?? 0;
+          fReY[target] = reY[i] ?? 0;
+          fReZ[target] = reZ[i] ?? 0;
+        }
+      }
+      vector = { reX: fReX, imX: fImX, reY: fReY, imY: fImY, reZ: fReZ, imZ: fImZ };
+    }
+    return spatialFemSurfaceFromTopology(topology, vector, {
+      ...options,
+      activeNodeIndices: decoded.nodeIndices,
+    });
   }
 
   return {
@@ -1650,6 +1890,12 @@ export function computeModeSliceDifference(
     readonly phasorConvention?: PhasorConvention;
     readonly m0DirB?: readonly [number, number, number];
     readonly phasorConventionB?: PhasorConvention;
+    /**
+     * When true (complex eigenmode comparisons), aligns Mode B's arbitrary global U(1)
+     * eigenvector phase to Mode A by maximizing Re<A, e^{i theta} B> over overlapping cells.
+     * Keep false for static real magnetization states (e.g. hysteresis) where -m is physical.
+     */
+    readonly alignGlobalPhase?: boolean;
   } = {},
 ): ModeSliceDifferenceResult {
   const nu = sliceA.nu;
@@ -1669,6 +1915,29 @@ export function computeModeSliceDifference(
       compatible: false,
       overlapCellCount: 0,
       incompatibilityReason: `Slice plane mismatch (${sliceA.plane.toUpperCase()} vs ${sliceB.plane.toUpperCase()}).`,
+    };
+  }
+
+  const coordTol = Math.max(
+    1e-10,
+    1e-5 * Math.max(Math.abs(sliceA.sliceCoordinate), Math.abs(sliceB.sliceCoordinate)),
+  );
+  if (
+    Number.isFinite(sliceA.sliceCoordinate) &&
+    Number.isFinite(sliceB.sliceCoordinate) &&
+    Math.abs(sliceA.sliceCoordinate - sliceB.sliceCoordinate) > coordTol
+  ) {
+    const axisName = sliceA.plane === "xy" ? "z" : sliceA.plane === "xz" ? "y" : "x";
+    return {
+      values,
+      occupancyMask,
+      nu,
+      nv,
+      maxAbsDiff: Number.NaN,
+      rmsDiff: Number.NaN,
+      compatible: false,
+      overlapCellCount: 0,
+      incompatibilityReason: `Slice ${axisName}-coordinate mismatch (${(sliceA.sliceCoordinate * 1e9).toFixed(2)} nm vs ${(sliceB.sliceCoordinate * 1e9).toFixed(2)} nm).`,
     };
   }
 
@@ -1692,12 +1961,89 @@ export function computeModeSliceDifference(
     };
   }
 
+  const duA = sliceA.uMax - sliceA.uMin;
+  const dvA = sliceA.vMax - sliceA.vMin;
+  const duB = sliceB.uMax - sliceB.uMin;
+  const dvB = sliceB.vMax - sliceB.vMin;
+
+  // Optional U(1) global phase-gauge alignment for complex eigenmodes: find theta* = arg(<A, B>)
+  // over overlapping occupied cells and rotate B -> e^{+i theta*} B before evaluating scalars.
+  let effectiveVectorB = sliceB.vector;
+  let appliedGlobalPhaseGaugeRad: number | null = null;
+  if (options.alignGlobalPhase === true) {
+    let innerRe = 0;
+    let innerIm = 0;
+    const vA = sliceA.vector;
+    const vB = sliceB.vector;
+    for (let iv = 0; iv < nv; iv++) {
+      const vCoord =
+        nv > 1 ? sliceA.vMin + (iv / (nv - 1)) * dvA : 0.5 * (sliceA.vMin + sliceA.vMax);
+      if (vCoord < sliceB.vMin - epsBounds || vCoord > sliceB.vMax + epsBounds) continue;
+      const vNormB = dvB > 1e-15 ? (vCoord - sliceB.vMin) / dvB : 0.5;
+      const ivB = Math.max(0, Math.min(sliceB.nv - 1, Math.round(vNormB * Math.max(0, sliceB.nv - 1))));
+      for (let iu = 0; iu < nu; iu++) {
+        const uCoord =
+          nu > 1 ? sliceA.uMin + (iu / (nu - 1)) * duA : 0.5 * (sliceA.uMin + sliceA.uMax);
+        if (uCoord < sliceB.uMin - epsBounds || uCoord > sliceB.uMax + epsBounds) continue;
+        const uNormB = duB > 1e-15 ? (uCoord - sliceB.uMin) / duB : 0.5;
+        const iuB = Math.max(0, Math.min(sliceB.nu - 1, Math.round(uNormB * Math.max(0, sliceB.nu - 1))));
+        const idxA = iv * nu + iu;
+        const idxB = ivB * sliceB.nu + iuB;
+        if (sliceA.occupancyMask[idxA] === 0 || sliceB.occupancyMask[idxB] === 0) continue;
+        const aRx = vA.reX[idxA] ?? 0;
+        const aIx = vA.imX[idxA] ?? 0;
+        const aRy = vA.reY[idxA] ?? 0;
+        const aIy = vA.imY[idxA] ?? 0;
+        const aRz = vA.reZ[idxA] ?? 0;
+        const aIz = vA.imZ[idxA] ?? 0;
+        const bRx = vB.reX[idxB] ?? 0;
+        const bIx = vB.imX[idxB] ?? 0;
+        const bRy = vB.reY[idxB] ?? 0;
+        const bIy = vB.imY[idxB] ?? 0;
+        const bRz = vB.reZ[idxB] ?? 0;
+        const bIz = vB.imZ[idxB] ?? 0;
+        // C = sum A_c * conj(B_c)
+        innerRe += aRx * bRx + aIx * bIx + aRy * bRy + aIy * bIy + aRz * bRz + aIz * bIz;
+        innerIm += aIx * bRx - aRx * bIx + aIy * bRy - aRy * bIy + aIz * bRz - aRz * bIz;
+      }
+    }
+    const normC = Math.hypot(innerRe, innerIm);
+    if (normC > 1e-15) {
+      const theta = Math.atan2(innerIm, innerRe);
+      appliedGlobalPhaseGaugeRad = theta;
+      const cosT = Math.cos(theta);
+      const sinT = Math.sin(theta);
+      const lenB = vB.reX.length;
+      const rReX = new Float64Array(lenB);
+      const rImX = new Float64Array(lenB);
+      const rReY = new Float64Array(lenB);
+      const rImY = new Float64Array(lenB);
+      const rReZ = new Float64Array(lenB);
+      const rImZ = new Float64Array(lenB);
+      for (let i = 0; i < lenB; i += 1) {
+        const bxr = vB.reX[i] ?? 0;
+        const bxi = vB.imX[i] ?? 0;
+        const byr = vB.reY[i] ?? 0;
+        const byi = vB.imY[i] ?? 0;
+        const bzr = vB.reZ[i] ?? 0;
+        const bzi = vB.imZ[i] ?? 0;
+        rReX[i] = bxr * cosT - bxi * sinT;
+        rImX[i] = bxr * sinT + bxi * cosT;
+        rReY[i] = byr * cosT - byi * sinT;
+        rImY[i] = byr * sinT + byi * cosT;
+        rReZ[i] = bzr * cosT - bzi * sinT;
+        rImZ[i] = bzr * sinT + bzi * cosT;
+      }
+      effectiveVectorB = { reX: rReX, imX: rImX, reY: rReY, imY: rImY, reZ: rReZ, imZ: rImZ };
+    }
+  }
+
   const fA = computeModeScalarField(sliceA.vector, repr, phaseRad, m0Dir, {
     component: options.component ?? "transverse_1",
     phasorConvention: options.phasorConvention ?? "exp_minus_i_omega_t",
   });
   const fB = computeModeScalarField(
-    sliceB.vector,
+    effectiveVectorB,
     repr,
     phaseRad,
     options.m0DirB ?? m0Dir,
@@ -1707,11 +2053,6 @@ export function computeModeSliceDifference(
         options.phasorConventionB ?? options.phasorConvention ?? "exp_minus_i_omega_t",
     },
   );
-
-  const duA = sliceA.uMax - sliceA.uMin;
-  const dvA = sliceA.vMax - sliceA.vMin;
-  const duB = sliceB.uMax - sliceB.uMin;
-  const dvB = sliceB.vMax - sliceB.vMin;
 
   let maxAbsDiff = 0;
   let sumSq = 0;
@@ -1776,7 +2117,68 @@ export function computeModeSliceDifference(
     compatible: true,
     overlapCellCount: validCount,
     incompatibilityReason: null,
+    appliedGlobalPhaseGaugeRad,
   };
+}
+
+/**
+ * Computes a shared quantitative color range across two slices so side-by-side Mode A
+ * and Mode B maps use identical color mapping in `auto` mode instead of independent scales.
+ */
+export function computeSharedCompareColorRange(
+  sliceA: ComplexModeSlice2D,
+  sliceB: ComplexModeSlice2D,
+  repr: ModeScalarRepresentation,
+  phaseRad: number,
+  m0DirA: readonly [number, number, number],
+  options: {
+    readonly componentA?: ModeComponentSelector;
+    readonly componentB?: ModeComponentSelector;
+    readonly phasorConventionA?: PhasorConvention;
+    readonly phasorConventionB?: PhasorConvention;
+    readonly m0DirB?: readonly [number, number, number];
+  } = {},
+): readonly [number, number] | null {
+  if (repr === "phase") return [-Math.PI, Math.PI];
+  const fA = computeModeScalarField(sliceA.vector, repr, phaseRad, m0DirA, {
+    component: options.componentA ?? "transverse_1",
+    phasorConvention: options.phasorConventionA ?? "exp_minus_i_omega_t",
+  });
+  const fB = computeModeScalarField(
+    sliceB.vector,
+    repr,
+    phaseRad,
+    options.m0DirB ?? m0DirA,
+    {
+      component: options.componentB ?? options.componentA ?? "transverse_1",
+      phasorConvention:
+        options.phasorConventionB ?? options.phasorConventionA ?? "exp_minus_i_omega_t",
+    },
+  );
+  let lo = Number.POSITIVE_INFINITY;
+  let hi = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < fA.values.length; i += 1) {
+    if (sliceA.occupancyMask[i] === 0) continue;
+    const v = fA.values[i]!;
+    if (Number.isFinite(v)) {
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+  }
+  for (let i = 0; i < fB.values.length; i += 1) {
+    if (sliceB.occupancyMask[i] === 0) continue;
+    const v = fB.values[i]!;
+    if (Number.isFinite(v)) {
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+  }
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null;
+  if (repr === "amplitude") {
+    return [0, Math.max(1e-12, hi)];
+  }
+  const maxAbs = Math.max(1e-12, Math.abs(lo), Math.abs(hi));
+  return [-maxAbs, maxAbs];
 }
 
 /**

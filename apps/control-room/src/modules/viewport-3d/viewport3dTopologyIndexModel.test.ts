@@ -58,9 +58,9 @@ describe("viewport3dTopologyIndexModel", () => {
     });
 
     expect(Array.from(bundle.fallbackSurfaceIndices)).toEqual([
-      0, 1, 2,
+      0, 2, 1,
       0, 1, 3,
-      0, 2, 3,
+      0, 3, 2,
       1, 2, 3,
     ]);
     expect(Array.from(bundle.fallbackVolumeEdgeIndices)).toEqual([
@@ -72,9 +72,9 @@ describe("viewport3dTopologyIndexModel", () => {
       2, 3,
     ]);
     expect(Array.from(bundle.fallbackSurfaceEdgeIndices ?? [])).toEqual([
-      0, 1,
-      1, 2,
       0, 2,
+      1, 2,
+      0, 1,
       1, 3,
       0, 3,
       2, 3,
@@ -537,5 +537,65 @@ describe("viewport3dTopologyIndexModel", () => {
       BigInt("9007199254740993"),
       BigInt("9007199254740993"),
     ]);
+  });
+
+  it("orients extracted boundary faces consistently outward even for negatively oriented tetrahedra", () => {
+    const positions = new Float64Array([
+      0, 0, 0, // 0
+      1, 0, 0, // 1
+      0, 1, 0, // 2
+      0, 0, 1, // 3 (tet 0: positive Jacobian)
+      1, 1, 0, // 4
+      1, 0, 1, // 5
+      0, 1, 1, // 6
+    ]);
+    // Tet 0 has positive orientation (0,1,2,3); Tet 1 has inverted orientation (4,1,2,5)
+    const topology: DecodedTopology = {
+      boundaryFaceCount: 0,
+      boundaryFaces: new Uint32Array(),
+      boundaryMarkers: new Uint32Array(),
+      cellCount: 2,
+      cellMarkers: new Uint32Array([1, 1]),
+      cellNodes: new Uint32Array([
+        0, 1, 2, 3,
+        4, 1, 2, 5,
+      ]),
+      cellOffsets: new Uint32Array([0, 4, 8]),
+      cellTypes: new Uint32Array([1, 1]),
+      elementCount: 2,
+      elementMarkers: new Uint32Array([1, 1]),
+      indices: new Uint32Array([0, 1, 2, 3, 4, 1, 2, 5]),
+      nodeCount: 7,
+      positions,
+    };
+
+    const bundle = buildViewport3DTopologyIndexBundle({
+      airboxParts: [],
+      magneticParts: [],
+      topology,
+    });
+    const indices = bundle.fallbackSurfaceIndices;
+    expect(indices.length).toBe(24); // 8 boundary faces of 2 disjoint-face tets -> 8 triangles
+
+    // Every triangle on z = 0 plane (faces [0,1,2] and [4,1,2]) must point strictly -Z (outward)
+    let bottomFaceCount = 0;
+    for (let t = 0; t < indices.length; t += 3) {
+      const a = indices[t]!;
+      const b = indices[t + 1]!;
+      const c = indices[t + 2]!;
+      const za = positions[a * 3 + 2]!;
+      const zb = positions[b * 3 + 2]!;
+      const zc = positions[c * 3 + 2]!;
+      if (za === 0 && zb === 0 && zc === 0) {
+        bottomFaceCount += 1;
+        const e1x = positions[b * 3]! - positions[a * 3]!;
+        const e1y = positions[b * 3 + 1]! - positions[a * 3 + 1]!;
+        const e2x = positions[c * 3]! - positions[a * 3]!;
+        const e2y = positions[c * 3 + 1]! - positions[a * 3 + 1]!;
+        const nz = e1x * e2y - e1y * e2x;
+        expect(nz).toBeLessThan(0);
+      }
+    }
+    expect(bottomFaceCount).toBe(2);
   });
 });

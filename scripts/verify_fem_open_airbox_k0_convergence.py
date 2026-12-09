@@ -212,6 +212,161 @@ def load_generation_json(
     return value, digest
 
 
+def _read_generation_zarr_chunk_f64(
+    generation_root: Path,
+    members: dict[str, Any],
+    chunk_member: str,
+    array_member: str | None,
+    *,
+    expected_shape: list[int] | None,
+    expected_sha256: str | None,
+    description: str,
+) -> list[float]:
+    if array_member is not None:
+        zarray_member = f"{array_member}/.zarray"
+        if zarray_member in members or (generation_root / zarray_member).is_file():
+            zarray, _ = load_generation_json(
+                generation_root, members, zarray_member, f"{description} .zarray"
+            )
+            if zarray.get("dtype") != "<f8" or zarray.get("order", "C") != "C":
+                fail(f"{description} .zarray must declare dtype '<f8' and order 'C'")
+            if zarray.get("compressor") is not None or zarray.get("filters"):
+                fail(f"{description} .zarray uses unsupported compressor or filters")
+            if expected_shape is not None and zarray.get("shape") != expected_shape:
+                fail(
+                    f"{description} .zarray shape {zarray.get('shape')} != expected {expected_shape}"
+                )
+    path = resolve_campaign_entry(
+        generation_root, chunk_member, description, expected_kind="file"
+    )
+    data = path.read_bytes()
+    digest = "sha256:" + hashlib.sha256(data).hexdigest()
+    index = members.get(chunk_member)
+    if (
+        not isinstance(index, dict)
+        or index.get("sha256") != digest
+        or index.get("byte_length") != len(data)
+    ):
+        fail(f"published {description} differs from its generation member: {chunk_member}")
+    if expected_sha256 is not None and digest != expected_sha256:
+        fail(
+            f"{description} SHA-256 mismatch: expected {expected_sha256}, got {digest}"
+        )
+    if len(data) == 0 or len(data) % 8 != 0:
+        fail(f"{description} byte length {len(data)} is not a positive multiple of 8")
+    if expected_shape is not None:
+        expected_scalars = 1
+        for dim in expected_shape:
+            expected_scalars *= dim
+        if len(data) != expected_scalars * 8:
+            fail(
+                f"{description} byte length {len(data)} != expected {expected_scalars * 8}"
+            )
+    count = len(data) // 8
+    return [
+        finite_number(value, f"{description}[{idx}]")
+        for idx, value in enumerate(struct.unpack(f"<{count}d", data))
+    ]
+
+
+def _hydrate_mode_coefficients(
+    generation_root: Path,
+    members: dict[str, Any],
+    mode: dict[str, Any],
+    raw_index: int,
+) -> None:
+    if isinstance(mode.get("q_real"), list) and isinstance(mode.get("q_imag"), list):
+        return
+    sample_idx = mode.get("sample_index", 0)
+    if isinstance(sample_idx, bool) or not isinstance(sample_idx, int) or sample_idx < 0:
+        sample_idx = 0
+    coeff = mode.get("coefficients")
+    canonical_q_arr = f"eigen/coefficients.zarr/sample_{sample_idx:04d}/mode_{raw_index:04d}/q_complex"
+    canonical_q_chunk = f"{canonical_q_arr}/0.0"
+    canonical_phi_arr = (
+        f"eigen/coefficients.zarr/sample_{sample_idx:04d}/mode_{raw_index:04d}/phi_reduced_complex"
+    )
+    canonical_phi_chunk = f"{canonical_phi_arr}/0.0"
+
+    q_chunk = None
+    q_arr = None
+    q_sha = None
+    q_shape = None
+    phi_chunk = None
+    phi_arr = None
+    phi_sha = None
+    phi_shape = None
+
+    if isinstance(coeff, dict):
+        q_chunk = coeff.get("q_complex_zarr_chunk_path") or canonical_q_chunk
+        q_arr = coeff.get("q_complex_zarr_array_path") or canonical_q_arr
+        q_sha = coeff.get("q_complex_sha256")
+        raw_q_shape = coeff.get("q_complex_shape")
+        if isinstance(raw_q_shape, list) and len(raw_q_shape) == 2:
+            q_shape = [int(raw_q_shape[0]), int(raw_q_shape[1])]
+        phi_dof = coeff.get("phi_dof_count")
+        phi_chunk_decl = coeff.get("phi_reduced_complex_zarr_chunk_path")
+        if phi_chunk_decl is not None or (isinstance(phi_dof, int) and phi_dof > 0):
+            phi_chunk = phi_chunk_decl or canonical_phi_chunk
+            phi_arr = coeff.get("phi_reduced_complex_zarr_array_path") or canonical_phi_arr
+            phi_sha = coeff.get("phi_reduced_complex_sha256")
+            raw_phi_shape = coeff.get("phi_reduced_complex_shape")
+            if isinstance(raw_phi_shape, list) and len(raw_phi_shape) == 2:
+                phi_shape = [int(raw_phi_shape[0]), int(raw_phi_shape[1])]
+    elif canonical_q_chunk in members or (generation_root / canonical_q_chunk).is_file():
+        q_chunk = canonical_q_chunk
+        q_arr = canonical_q_arr
+        if canonical_phi_chunk in members or (generation_root / canonical_phi_chunk).is_file():
+            phi_chunk = canonical_phi_chunk
+            phi_arr = canonical_phi_arr
+
+    if q_chunk is not None:
+        q_scalars = _read_generation_zarr_chunk_f64(
+            generation_root,
+            members,
+            q_chunk,
+            q_arr,
+            expected_shape=q_shape,
+            expected_sha256=q_sha,
+            description=f"mode {raw_index} q_complex",
+        )
+        if len(q_scalars) % 2 != 0:
+            fail(f"mode {raw_index} q_complex payload does not contain complex pairs")
+        mode["q_real"] = q_scalars[0::2]
+        mode["q_imag"] = q_scalars[1::2]
+        if mode.get("q_dof_count") is None:
+            mode["q_dof_count"] = len(mode["q_real"])
+        if phi_chunk is not None:
+            phi_scalars = _read_generation_zarr_chunk_f64(
+                generation_root,
+                members,
+                phi_chunk,
+                phi_arr,
+                expected_shape=phi_shape,
+                expected_sha256=phi_sha,
+                description=f"mode {raw_index} phi_reduced_complex",
+            )
+            if len(phi_scalars) % 2 != 0:
+                fail(
+                    f"mode {raw_index} phi_reduced_complex payload does not contain complex pairs"
+                )
+            mode["phi_real"] = phi_scalars[0::2]
+            mode["phi_imag"] = phi_scalars[1::2]
+        elif "phi_real" not in mode and coeff is not None and coeff.get("phi_dof_count") == 0:
+            mode["phi_real"] = []
+            mode["phi_imag"] = []
+        return
+
+    legacy_member = f"eigen/modes/mode_{raw_index:04d}.json"
+    if legacy_member in members or (generation_root / legacy_member).is_file():
+        legacy_mode, _ = load_generation_json(
+            generation_root, members, legacy_member, f"legacy mode {raw_index}"
+        )
+        for key in ("q_real", "q_imag", "phi_real", "phi_imag", "node_mass_weights"):
+            if key in legacy_mode and key not in mode:
+                mode[key] = legacy_mode[key]
+
+
 def load_modes(
     generation_root: Path, members: dict[str, Any]
 ) -> list[dict[str, Any]]:
@@ -230,6 +385,7 @@ def load_modes(
         )
         if mode.get("raw_mode_index") != raw_index:
             fail(f"{path}: raw_mode_index does not match its filename")
+        _hydrate_mode_coefficients(generation_root, members, mode, raw_index)
         mode["_artifact_path"] = str(path)
         mode["_artifact_sha256"] = digest
         indexed.append((raw_index, mode, path))
@@ -239,6 +395,68 @@ def load_modes(
     if [row[0] for row in indexed] != list(range(len(indexed))):
         fail(f"saved raw mode indices are not contiguous from zero in {mode_root}")
     return [row[1] for row in indexed]
+
+
+def _load_mass_weights_with_fallback(
+    generation_root: Path,
+    summary: dict[str, Any],
+    modes: list[dict[str, Any]],
+    members: dict[str, Any],
+) -> list[float]:
+    coeff_chunk = None
+    coeff_arr = None
+    expected_sha = None
+    expected_shape = None
+    for mode in modes:
+        coeff = mode.get("coefficients")
+        if not isinstance(coeff, dict):
+            continue
+        chunk = coeff.get("mass_weights_zarr_chunk_path") or "eigen/coefficients.zarr/basis/mass_weights/0"
+        arr = coeff.get("mass_weights_zarr_array_path") or "eigen/coefficients.zarr/basis/mass_weights"
+        sha = coeff.get("mass_weights_sha256")
+        raw_shape = coeff.get("mass_weights_shape")
+        if coeff_chunk is None:
+            coeff_chunk, coeff_arr, expected_sha = chunk, arr, sha
+            if isinstance(raw_shape, list) and len(raw_shape) == 1:
+                expected_shape = [int(raw_shape[0])]
+        elif expected_sha is not None and sha is not None and sha != expected_sha:
+            fail("modes disagree on coefficients.mass_weights_sha256")
+
+    canonical_chunk = "eigen/coefficients.zarr/basis/mass_weights/0"
+    canonical_arr = "eigen/coefficients.zarr/basis/mass_weights"
+    if coeff_chunk is None and (
+        canonical_chunk in members or (generation_root / canonical_chunk).is_file()
+    ):
+        coeff_chunk = canonical_chunk
+        coeff_arr = canonical_arr
+
+    if coeff_chunk is not None:
+        return _read_generation_zarr_chunk_f64(
+            generation_root,
+            members,
+            coeff_chunk,
+            coeff_arr,
+            expected_shape=expected_shape,
+            expected_sha256=expected_sha,
+            description="coefficients.zarr basis/mass_weights",
+        )
+
+    raw_weights = summary.get("node_mass_weights")
+    if not isinstance(raw_weights, list) or not raw_weights:
+        raw_weights = next(
+            (
+                mode.get("node_mass_weights")
+                for mode in modes
+                if isinstance(mode.get("node_mass_weights"), list) and mode.get("node_mass_weights")
+            ),
+            None,
+        )
+    if not isinstance(raw_weights, list) or not raw_weights:
+        fail("eigen summary has no node_mass_weights vector")
+    return [
+        finite_number(value, f"node_mass_weights[{index}]")
+        for index, value in enumerate(raw_weights)
+    ]
 
 
 def load_mesh_mass_metric(
@@ -253,13 +471,9 @@ def load_mesh_mass_metric(
         diagnostics = summary.get("solver_diagnostics")
         if not isinstance(diagnostics, dict):
             fail("eigen summary has no solver diagnostics for its mesh mass metric")
-        raw_weights = summary.get("node_mass_weights")
-        if not isinstance(raw_weights, list) or not raw_weights:
-            fail("eigen summary has no node_mass_weights vector")
-        weights = [
-            finite_number(value, f"node_mass_weights[{index}]")
-            for index, value in enumerate(raw_weights)
-        ]
+        weights = _load_mass_weights_with_fallback(
+            generation_root, summary, modes, members
+        )
         if any(weight <= 0.0 for weight in weights):
             fail("eigen summary node_mass_weights must be strictly positive")
         topology = diagnostics.get("source_mesh_topology_sha256")

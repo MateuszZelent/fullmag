@@ -8295,6 +8295,7 @@ mod tests {
             id: Some("oersted:charge".into()),
             model: OerstedFieldModelIR::FromCurrentSolution,
             source: "charge".into(),
+            realization: None,
         });
         let (mesh, segments, parts) = fem_mesh_fixture();
         let CurrentModuleIR::CurrentTransport {
@@ -8356,9 +8357,85 @@ mod tests {
         .expect("active Oersted term");
         assert!(matches!(
             resolved,
-            crate::oersted::ResolvedOerstedTerm::SolvedCurrent { source }
+            crate::oersted::ResolvedOerstedTerm::SolvedCurrent { source, .. }
                 if source == "charge"
         ));
+
+        // Explicit OE-F1 (DirectTetraQuadrature) and OE-F2 (FemVectorPotential) selection.
+        for requested in [
+            Some(fullmag_ir::OerstedRealization::DirectTetraQuadrature),
+            Some(fullmag_ir::OerstedRealization::FemVectorPotential),
+        ] {
+            let term = EnergyTermIR::OerstedField {
+                id: Some("oersted:charge".into()),
+                model: OerstedFieldModelIR::FromCurrentSolution,
+                source: "charge".into(),
+                realization: requested,
+            };
+            let idx = problem.energy_terms.len() - 1;
+            problem.energy_terms[idx] = term.clone();
+            let resolved_explicit = crate::oersted::resolve_fem_oersted_term(
+                &problem,
+                idx,
+                &term,
+                &[],
+                &plans,
+                &mesh,
+                &segments,
+                &parts,
+            )
+            .expect("explicit OE-F1/OE-F2 realization must resolve")
+            .expect("active Oersted term");
+            assert_eq!(
+                resolved_explicit,
+                crate::oersted::ResolvedOerstedTerm::SolvedCurrent {
+                    source: "charge".into(),
+                    requested_realization: requested,
+                }
+            );
+        }
+
+        // Unsupported infinite_cylinder fails closed on FEM solved current.
+        let invalid_fem_term = EnergyTermIR::OerstedField {
+            id: Some("oersted:charge".into()),
+            model: OerstedFieldModelIR::FromCurrentSolution,
+            source: "charge".into(),
+            realization: Some(fullmag_ir::OerstedRealization::InfiniteCylinder),
+        };
+        let idx = problem.energy_terms.len() - 1;
+        problem.energy_terms[idx] = invalid_fem_term.clone();
+        let err = crate::oersted::resolve_fem_oersted_term(
+            &problem,
+            idx,
+            &invalid_fem_term,
+            &[],
+            &plans,
+            &mesh,
+            &segments,
+            &parts,
+        )
+        .expect_err("infinite_cylinder must fail closed on FEM solved current");
+        assert!(err.reasons[0].contains("fem_vector_potential"));
+
+        // FEM-only DirectTetraQuadrature fails closed on FDM.
+        let fdm_term = EnergyTermIR::OerstedField {
+            id: Some("oersted:charge".into()),
+            model: OerstedFieldModelIR::FromCurrentSolution,
+            source: "charge".into(),
+            realization: Some(fullmag_ir::OerstedRealization::DirectTetraQuadrature),
+        };
+        problem.energy_terms[idx] = fdm_term.clone();
+        let fdm_err = crate::oersted::resolve_fdm_oersted_term(
+            &problem,
+            idx,
+            &fdm_term,
+            &[],
+            [2, 2, 1],
+            [1.0, 1.0, 1.0],
+            None,
+        )
+        .expect_err("direct_tetra_quadrature must fail closed on FDM");
+        assert!(fdm_err.reasons[0].contains("not supported on FDM"));
     }
 
     #[test]
@@ -8686,6 +8763,7 @@ mod tests {
             id: None,
             model: OerstedFieldModelIR::FromCurrentSolution,
             source: "charge".into(),
+            realization: None,
         });
         let (mesh, segments, parts) = fem_mesh_fixture();
         let plans = resolve_m1_fem_spin_transport(
@@ -8735,6 +8813,7 @@ mod tests {
             id: Some("oersted:charge".into()),
             model: OerstedFieldModelIR::FromCurrentSolution,
             source: "charge".into(),
+            realization: None,
         });
         let (mesh, segments, parts) = fem_mesh_fixture();
         let plans = resolve_m1_fem_spin_transport(

@@ -1,4 +1,4 @@
-import { GitBranch, RefreshCw, RotateCcw, Square } from "lucide-react";
+import { ExternalLink, GitBranch, RefreshCw, RotateCcw, Square } from "lucide-react";
 import { useState } from "react";
 
 import type { LabRunRecord, ScenarioMode, Verdict } from "@testlab/contracts";
@@ -153,9 +153,16 @@ export function QueueView(props: QueueViewProps) {
                     <td style={{ fontFamily: "var(--fm-font-mono)", fontSize: 11 }}>
                       <div>{run.environment_id}</div>
                       {run.target_checkout ? (
-                        <div style={{ color: "var(--fm-accent-text)", marginTop: 2 }}>
-                          <GitBranch size={10} style={{ verticalAlign: "-1px", marginRight: 3 }} />
-                          {run.target_checkout}
+                        <div style={{ color: "var(--fm-accent-text)", marginTop: 2, display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+                          <span>
+                            <GitBranch size={10} style={{ verticalAlign: "-1px", marginRight: 3 }} />
+                            {run.target_checkout}
+                          </span>
+                          {run.target_dirty ? (
+                            <span className="tl-pill tl-pill--warn" style={{ fontSize: 10, padding: "1px 5px" }}>
+                              DIRTY
+                            </span>
+                          ) : null}
                         </div>
                       ) : null}
                     </td>
@@ -175,9 +182,25 @@ export function QueueView(props: QueueViewProps) {
                       </span>
                     </td>
                     <td>
-                      <span className={`tl-pill ${verdictPillClass(run.verdict)}`}>
-                        {verdictLabel(run.verdict)}
-                      </span>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span className={`tl-pill ${verdictPillClass(run.verdict)}`}>
+                          {verdictLabel(run.verdict)}
+                        </span>
+                        {run.github_issue_number && run.github_issue_url?.startsWith("https://github.com/") ? (
+                          <a
+                            href={run.github_issue_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="tl-pill tl-pill--mono"
+                            style={{ textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 3, fontSize: 10 }}
+                            onClick={(e) => e.stopPropagation()}
+                            title={`Otwórz zgłoszenie GitHub #${run.github_issue_number}`}
+                          >
+                            <span>#{run.github_issue_number}</span>
+                            <ExternalLink size={10} aria-hidden="true" />
+                          </a>
+                        ) : null}
+                      </div>
                     </td>
                     <td>
                       <div style={{ fontFamily: "var(--fm-font-mono)", fontSize: 11 }}>

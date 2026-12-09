@@ -148,19 +148,42 @@ function TopLevelGuardedInspector() {
         : null;
 
   // Automatically open the constrained 2D/3D Visualization Inspector in the right dock
-  // whenever the user opens a 2D or 3D spatial view in Analyze Studio.
+  // whenever the user opens a 2D or 3D spatial view in Analyze Studio, and restore the
+  // previously active analytical chart inspector when returning to Solo Charts.
   const prevSpatialModeRef = useRef<"2d" | "3d" | null>(null);
+  const prevNonSpatialToolByModuleRef = useRef<Record<string, string | null>>({});
   useEffect(() => {
     const prev = prevSpatialModeRef.current;
     prevSpatialModeRef.current = spatialVisualMode;
+    const currentToolId =
+      kernel.analysisContext?.get().activeRightToolIdByModule[analyzeModuleId] ?? null;
+
     if (spatialVisualMode && prev !== spatialVisualMode) {
+      if (currentToolId && currentToolId !== ANALYZE_SPATIAL_INSPECTOR_TOOL_ID) {
+        prevNonSpatialToolByModuleRef.current[analyzeModuleId] = currentToolId;
+      }
       kernel.analysisContext?.setActiveRightToolId(
         analyzeModuleId,
         ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,
       );
       analyzeShellState.setRightAnalyzeToolActive(true);
+    } else if (
+      prev !== null &&
+      spatialVisualMode === null &&
+      isAnalyze &&
+      currentToolId === ANALYZE_SPATIAL_INSPECTOR_TOOL_ID
+    ) {
+      const restored =
+        prevNonSpatialToolByModuleRef.current[analyzeModuleId] ??
+        ANALYZE_MODULE_REGISTRY.getLoadedPlugin(analyzeModuleId)
+          ?.RightToolPanels.find((panel) => panel.id !== ANALYZE_SPATIAL_INSPECTOR_TOOL_ID)
+          ?.id ??
+        null;
+      if (restored) {
+        kernel.analysisContext?.setActiveRightToolId(analyzeModuleId, restored);
+      }
     }
-  }, [analyzeModuleId, kernel.analysisContext, spatialVisualMode]);
+  }, [analyzeModuleId, isAnalyze, kernel.analysisContext, spatialVisualMode]);
   const dirtyFieldCount = useStagedDirtyFieldCount();
   useLayoutEffect(() => {
     publishInspectorStagedDirtyCount(dirtyFieldCount);

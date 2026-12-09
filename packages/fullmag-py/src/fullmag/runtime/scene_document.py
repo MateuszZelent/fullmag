@@ -1090,7 +1090,11 @@ def _decode_spin_torque(value: object) -> object:
     if kind == "zhang_li":
         formula = entry.get("formula_version", "zhang_li.legacy_fullmag.v0")
         common: dict[str, object] = {**binding}
-        if formula in {"zhang_li.fullmag.v1", "zhang_li.mumax3.v1"}:
+        if formula in {
+            "zhang_li.fullmag.v1",
+            "zhang_li.fullmag.v2",
+            "zhang_li.mumax3.v1",
+        }:
             required_operator = (
                 "zl_mumax3_central_v1"
                 if formula == "zhang_li.mumax3.v1"
@@ -1105,6 +1109,7 @@ def _decode_spin_torque(value: object) -> object:
                 target=_region_ref(entry.get("target"), "zhang_li.target"),
                 lande_g=_finite_number(entry.get("lande_g"), "zhang_li.lande_g"),
                 operator_version=required_operator,
+                formula_version=formula,
             )
         elif formula != "zhang_li.legacy_fullmag.v0":
             raise ValueError(f"unsupported Zhang-Li formula_version {formula!r}")
@@ -1193,10 +1198,16 @@ def _decode_oersted_field(value: object) -> OerstedCylinder | OerstedField:
     kind = entry.get("kind")
     if kind == "oersted_field":
         source = _nonempty_string(entry.get("source"), "oersted_field.source")
+        realization_raw = entry.get("realization")
         return OerstedField(
             source=source,
             model=_nonempty_string(entry.get("model"), "oersted_field.model"),
             id=_nonempty_string(entry.get("id", f"oersted:{source}"), "oersted_field.id"),
+            realization=(
+                _nonempty_string(realization_raw, "oersted_field.realization")
+                if realization_raw is not None
+                else None
+            ),
         )
     if kind == "oersted_cylinder":
         time_dependence = entry.get("time_dependence")
@@ -1250,7 +1261,14 @@ def _canonical_spin_torques(values: object, *, scene_ids: bool) -> list[dict[str
         kind = entry.get("kind")
         formula = entry.get("formula_version")
         if (
-            (kind == "zhang_li" and formula not in {"zhang_li.fullmag.v1", "zhang_li.mumax3.v1"})
+            (
+                kind == "zhang_li"
+                and formula not in {
+                    "zhang_li.fullmag.v1",
+                    "zhang_li.fullmag.v2",
+                    "zhang_li.mumax3.v1",
+                }
+            )
             or (
                 kind == "slonczewski"
                 and formula not in {"slonczewski.fullmag.v2", "slonczewski.fullmag.v1"}
@@ -1629,6 +1647,10 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
         "acoustic_drives",
         "mechanical_bcs",
         "mechanical_interfaces",
+        "tunnel_barriers",
+        "exchange_bias_interfaces",
+        "interfacial_anisotropies",
+        "external_circuits",
     ):
         if collection in builder:
             value = builder[collection]
@@ -2232,6 +2254,10 @@ def build_builder_from_scene_document(
         "acoustic_drives",
         "mechanical_bcs",
         "mechanical_interfaces",
+        "tunnel_barriers",
+        "exchange_bias_interfaces",
+        "interfacial_anisotropies",
+        "external_circuits",
     ):
         if collection in scene:
             value = scene[collection]
@@ -2674,6 +2700,10 @@ def builder_overrides_from_scene_document(
     _copy_present_collection(builder, overrides, "acoustic_drives")
     _copy_present_collection(builder, overrides, "mechanical_bcs")
     _copy_present_collection(builder, overrides, "mechanical_interfaces")
+    _copy_present_collection(builder, overrides, "tunnel_barriers")
+    _copy_present_collection(builder, overrides, "exchange_bias_interfaces")
+    _copy_present_collection(builder, overrides, "interfacial_anisotropies")
+    _copy_present_collection(builder, overrides, "external_circuits")
     if "fdm" in builder:
         fdm = copy.deepcopy(builder.get("fdm"))
         if isinstance(fdm, dict):

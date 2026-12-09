@@ -116,6 +116,14 @@ export const RIBBON_PHYSICS_CREATE_SPIN_TRANSPORT_COMMAND =
   "ribbon.physics.create-spin-transport";
 export const RIBBON_PHYSICS_CREATE_SPIN_INTERFACE_COMMAND =
   "ribbon.physics.create-spin-interface";
+export const RIBBON_PHYSICS_CREATE_TUNNEL_BARRIER_COMMAND =
+  "ribbon.physics.create-tunnel-barrier";
+export const RIBBON_PHYSICS_CREATE_EXCHANGE_BIAS_COMMAND =
+  "ribbon.physics.create-exchange-bias";
+export const RIBBON_PHYSICS_CREATE_INTERFACIAL_ANISOTROPY_COMMAND =
+  "ribbon.physics.create-interfacial-anisotropy";
+export const RIBBON_PHYSICS_CREATE_EXTERNAL_CIRCUIT_COMMAND =
+  "ribbon.physics.create-external-circuit";
 export const RIBBON_PHYSICS_CREATE_FROZEN_SPINS_COMMAND =
   "ribbon.physics.create-frozen-spins";
 export const RIBBON_PHYSICS_CREATE_MECHANICAL_BC_COMMAND =
@@ -767,6 +775,54 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
       ? null
       : "Selection controller is not available.",
     run: createSpinInterfaceFromCommand,
+  },
+  {
+    id: RIBBON_PHYSICS_CREATE_TUNNEL_BARRIER_COMMAND,
+    title: "Create Tunnel Barrier",
+    group: "ribbon-physics",
+    category: "Physics",
+    scope: "selection",
+    isEnabled: (context) => Boolean(context.selection),
+    disabledReason: (context) => context.selection
+      ? null
+      : "Selection controller is not available.",
+    run: createTunnelBarrierFromCommand,
+  },
+  {
+    id: RIBBON_PHYSICS_CREATE_EXCHANGE_BIAS_COMMAND,
+    title: "Create Exchange Bias Interface",
+    group: "ribbon-physics",
+    category: "Physics",
+    scope: "selection",
+    isEnabled: (context) => Boolean(context.selection),
+    disabledReason: (context) => context.selection
+      ? null
+      : "Selection controller is not available.",
+    run: createExchangeBiasFromCommand,
+  },
+  {
+    id: RIBBON_PHYSICS_CREATE_INTERFACIAL_ANISOTROPY_COMMAND,
+    title: "Create Interfacial Anisotropy",
+    group: "ribbon-physics",
+    category: "Physics",
+    scope: "selection",
+    isEnabled: (context) => Boolean(context.selection),
+    disabledReason: (context) => context.selection
+      ? null
+      : "Selection controller is not available.",
+    run: createInterfacialAnisotropyFromCommand,
+  },
+  {
+    id: RIBBON_PHYSICS_CREATE_EXTERNAL_CIRCUIT_COMMAND,
+    title: "Create External Circuit",
+    group: "ribbon-physics",
+    category: "Physics",
+    scope: "selection",
+    isEnabled: (context) => Boolean(context.selection),
+    disabledReason: (context) => context.selection
+      ? null
+      : "Selection controller is not available.",
+    run: createExternalCircuitFromCommand,
   },
   {
     id: RIBBON_PHYSICS_SELECT_INTERACTION_COMMAND,
@@ -1847,6 +1903,64 @@ function createMaskAntennaFromCommand(context: CommandContext): CommandResult {
     context.source,
   );
   return { status: "completed" };
+}
+
+function selectMtjDraftFromCommand(
+  context: CommandContext,
+  selection: Omit<Selection, "moduleSource">,
+): CommandResult {
+  if (!context.selection) {
+    return {
+      message: "Selection controller is not available.",
+      status: "failed",
+    };
+  }
+  context.selection.set(selection, context.source);
+  return { status: "completed" };
+}
+
+function createTunnelBarrierFromCommand(context: CommandContext): CommandResult {
+  const nodeId = "model:physics:tunnel-barrier:draft";
+  return selectMtjDraftFromCommand(context, {
+    kind: "physics.tunnel-barrier",
+    label: "New tunnel barrier",
+    nodeId,
+    objectId: null,
+    ref: { draft: true, kind: "physics.tunnel-barrier", nodeId, type: "tunnel-barrier" },
+  });
+}
+
+function createExchangeBiasFromCommand(context: CommandContext): CommandResult {
+  const nodeId = "model:physics:exchange-bias:draft";
+  return selectMtjDraftFromCommand(context, {
+    kind: "physics.exchange-bias",
+    label: "New exchange bias interface",
+    nodeId,
+    objectId: null,
+    ref: { draft: true, kind: "physics.exchange-bias", nodeId, type: "exchange-bias" },
+  });
+}
+
+function createInterfacialAnisotropyFromCommand(context: CommandContext): CommandResult {
+  const nodeId = "model:physics:interfacial-anisotropy:draft";
+  return selectMtjDraftFromCommand(context, {
+    kind: "physics.interfacial-anisotropy",
+    label: "New interfacial anisotropy",
+    nodeId,
+    objectId: null,
+    ref: { draft: true, kind: "physics.interfacial-anisotropy", nodeId, type: "interfacial-anisotropy" },
+  });
+}
+
+function createExternalCircuitFromCommand(context: CommandContext): CommandResult {
+  const nodeId = "model:physics:external-circuit:draft";
+  return selectMtjDraftFromCommand(context, {
+    kind: "physics.external-circuit",
+    label: "New external circuit",
+    nodeId,
+    objectId: null,
+    ref: { draft: true, kind: "physics.external-circuit", nodeId, type: "external-circuit" },
+  });
 }
 
 function createSpinTransportFromCommand(context: CommandContext): CommandResult {

@@ -7,6 +7,11 @@
  */
 
 export {
+  AnalyzeCalculationRunsShelf,
+  type AnalyzeCalculationRunsShelfProps,
+} from "@/kernel/analysis";
+
+export {
   AnalyzeStudioHost,
   PluginErrorBoundary,
   extractErrorMessage,

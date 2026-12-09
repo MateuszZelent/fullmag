@@ -917,6 +917,7 @@ DomainSummary = TypedDict(
         'cell_count': 'int',
         'discretization': 'str',
         'generation_id': 'str',
+        'source_scene_revision': 'Optional[int]',
     },
     total=False,
 )

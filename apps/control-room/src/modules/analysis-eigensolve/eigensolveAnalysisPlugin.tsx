@@ -6,28 +6,30 @@ import { Atom } from "lucide-react";
 import { KernelContext } from "@/kernel/KernelContext";
 
 import {
+  findCatalogRunForSource,
   useAnalysisContextSelector,
+  useAnalysisRunCatalogSelector,
   useDerivedDatasetRegistry,
   type AnalyzeModulePlugin,
   type AnalyzeModuleWorkspaceProps,
 } from "@/kernel/analysis";
-import { buildModeVectorCacheKey, eigensolveBulkModeLoader } from "./bulkModeLoader";
+import { ModalPublicationStatusBanner } from "@/modules/inspector/public";
+import { eigensolveBulkModeLoader } from "./bulkModeLoader";
+import { EigenmodeSpectrumCard } from "./components/EigenmodeSpectrumCard";
 import { EigensolveLeftPanel } from "./components/EigensolveLeftPanel";
 import { EIGENSOLVE_RIGHT_TOOL_PANELS } from "./components/EigensolveRightToolPanels";
 import { ModeThumbnailStrip } from "./components/ModeThumbnailStrip";
 import { OverlapMatrixCard } from "./components/OverlapMatrixCard";
 import { SignedStiffnessCard } from "./components/SignedStiffnessCard";
-import {
-  loadNativeEigenModesForSource,
-  resolveEigensolveBundle,
-} from "./eigensolveModel";
+import { resolveEigensolveBundle } from "./eigensolveModel";
 import {
   eigensolveModuleStore,
-  INITIAL_NATIVE_EIGEN_MODES_STATE,
   resolveEigensolveSelectionForOwner,
+  resolveEigensolveSourceKeys,
   useEigensolveApiScope,
   useEigensolveSelector,
 } from "./eigensolveStore";
+import { useEigensolveSessionSync } from "./useEigensolveSessionSync";
 
 function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
   const kernel = useContext(KernelContext);
@@ -35,6 +37,8 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
   const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
+  const focusDatasetId = useAnalysisContextSelector((s) => s.focus?.datasetId ?? null);
+  const focusStageId = useAnalysisContextSelector((s) => s.focus?.stageId ?? null);
   const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
   const [rev, setRev] = useState(0);
 
@@ -47,84 +51,30 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     };
   }, [derivedRegistry]);
 
-  const scopedSourceKey = activeSource
-    ? buildModeVectorCacheKey(activeSource.id, {
-        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
-        sessionId: activeSessionId,
-        sessionScopeKey: activeSessionScopeKey,
-      })
-    : null;
+  const catalogRevision = useAnalysisRunCatalogSelector((s) => s.revision);
+  const { pinnedSourceId: scopedSourceKey, diagSourceKey: expectedDiagSourceKey } =
+    resolveEigensolveSourceKeys({
+      activeSourceId: activeSource?.id ?? null,
+      api: kernelApi,
+      activeSessionId,
+      activeSessionScopeKey,
+      focusDatasetId,
+      focusStageId,
+      catalogRevision,
+    });
+  const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
+    findCatalogRunForSource(s.runs, activeSource),
+  );
+  const windowDiagnostics = useEigensolveSelector((s) => s.windowDiagnostics);
+  const scopedWindowCompleteness =
+    windowDiagnostics.sourceKey === expectedDiagSourceKey
+      ? windowDiagnostics.completeness
+      : null;
   useEffect(() => {
     eigensolveModuleStore.bindSelectionOwner(scopedSourceKey);
   }, [scopedSourceKey]);
 
-  // Load native eigen_spectrum manifest/items whenever a saved-run or active-study is active
-  // so opening a persisted eigensolve run works even when derivedDatasetRegistry is empty.
-  useEffect(() => {
-    if (!activeSource || (activeSource.kind !== "saved-run" && activeSource.kind !== "active-study")) {
-      eigensolveModuleStore.patchState({ nativeModes: INITIAL_NATIVE_EIGEN_MODES_STATE });
-      return;
-    }
-    const pinnedSourceId =
-      scopedSourceKey ??
-      buildModeVectorCacheKey(activeSource.id, {
-        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
-        sessionId: activeSessionId,
-        sessionScopeKey: activeSessionScopeKey,
-      });
-    const controller = new AbortController();
-    let alive = true;
-
-    eigensolveModuleStore.patchState({
-      nativeModes: {
-        sourceId: pinnedSourceId,
-        status: "loading",
-        modes: [],
-        error: null,
-      },
-    });
-
-    void loadNativeEigenModesForSource(
-      activeSource,
-      {
-        clientOptions: {
-          ...(kernelApi ? { api: kernelApi } : {}),
-          ...(activeSessionScopeKey ? { sessionScopeKey: activeSessionScopeKey } : {}),
-          sessionless: true,
-        },
-      },
-      controller.signal,
-    )
-      .then((loaded) => {
-        if (!alive || controller.signal.aborted) return;
-        eigensolveModuleStore.patchState({
-          nativeModes: {
-            sourceId: pinnedSourceId,
-            status: "ready",
-            modes: loaded.modes,
-            error: null,
-          },
-        });
-      })
-      .catch((err) => {
-        if (!alive || controller.signal.aborted) return;
-        const message =
-          err instanceof Error ? err.message : "Failed to load eigenmode spectrum manifest.";
-        eigensolveModuleStore.patchState({
-          nativeModes: {
-            sourceId: pinnedSourceId,
-            status: "error",
-            modes: [],
-            error: message,
-          },
-        });
-      });
-
-    return () => {
-      alive = false;
-      controller.abort();
-    };
-  }, [activeSessionId, activeSessionScopeKey, activeSource, kernelApi, scopedSourceKey]);
+  useEigensolveSessionSync();
 
   const sortBy = useEigensolveSelector((s) => s.sortBy);
   const selectionOwnerKey = useEigensolveSelector((s) => s.selectionOwnerKey);
@@ -182,6 +132,11 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     sortBy,
   ]);
 
+  const effectiveModeCount =
+    nativeStatus === "ready"
+      ? bundle.sortedModes.length
+      : Math.max(bundle.sortedModes.length, activeCatalogRun?.mode_count ?? 0);
+
   return (
     <div
       className="fm-analysis-plots"
@@ -194,6 +149,14 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
         overscrollBehavior: "contain",
       }}
     >
+      <ModalPublicationStatusBanner
+        moduleTitle="Eigensolve"
+        catalogRun={activeCatalogRun}
+        modeCount={effectiveModeCount}
+        spectrumConfirmed={nativeStatus === "ready" || activeCatalogRun?.mode_count === 0}
+        windowCompleteness={scopedWindowCompleteness}
+      />
+
       {nativeStatus === "loading" && !bundle.hasRealModes && (
         <div
           role="status"
@@ -224,6 +187,12 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
           Could not load eigenmode spectrum: {nativeError}
         </div>
       )}
+
+      <EigenmodeSpectrumCard
+        bundle={bundle}
+        loader={eigensolveBulkModeLoader}
+        ownerScopeKey={scopedSourceKey}
+      />
 
       <ModeThumbnailStrip
         modes={bundle.sortedModes}

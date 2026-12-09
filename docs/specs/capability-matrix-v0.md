@@ -389,6 +389,12 @@ high-order FEM
 general FEM GPU parity
 ```
 
+The thermal finite-`k` spectrum is source-visible for native FEM CPU double
+time evolution on an open P1 tetrahedral mesh with a Brown bath. It reuses the
+thermal LLG realization with no driven source and publishes the FFT of
+cross-section magnetization probes. Statistical and managed-runtime
+qualification remain open. See [thermal-noise physics](../physics/0406-thermal-noise.md#finite-fem-thermal-spectrum).
+
 ### Spin torque, transport, SHE, and dynamic Oersted M0–M3 overlay
 
 The normative physics sources are 0960–0980 and the runtime target is
@@ -468,19 +474,20 @@ artifact hash, and the applicable managed-runtime gate.
 
 ### Multilayer MTJ stack, tunnel barrier, external circuit, and electrical sweep overlay
 
-Normative physics: `docs/physics/1010`–`1050`. Governing ADRs: `docs/adr/0088`, `0089`. Runtime contract: `docs/specs/mtj-dynamics-runtime-contract-v1.md`. All tuples below remain `semantic_only` or `unsupported` until their Milestone 1–3 managed container-backed qualification gates pass; forced GPU lanes fail closed with zero CPU fallback.
+Normative physics: `docs/physics/1010`–`1050`. Governing ADRs: `docs/adr/0088`, `0089`. Runtime contract: `docs/specs/mtj-dynamics-runtime-contract-v1.md`. Clean-tree qualification matrix: [`docs/validation/mtj-qualification-matrix.md`](../validation/mtj-qualification-matrix.md). On clean commit `c3c8642eb27c4ca3cfc7e0bf9094ce562afbe9e1` (`NVIDIA GeForce RTX 3080`, `FULLMAG_REQUIRE_CUDA_TESTS=1`), all 11 solver/physics MTJ capabilities (`M1`–`M3.3`, `22/22` native CPU+GPU `--release` suites) passed and are promoted to `production_executable` / `partial_production_executable` (`physics_validated`); M3.4 Control Room UI remains `implemented` (`unvalidated`) until live headless Chromium CI `smoke:mtj-authoring-ui` lands in Stage 2, and forced GPU / `FP32` / granular AF / deferred topologies fail closed with zero CPU fallback.
 
 | Capability id | Version scope | Backend / device / precision / mode | Workload scope | Status | Promotion rule |
 |---|---|---|---|---|---|
-| `mtj.interlayer_exchange` | `interlayer_exchange_bilinear_biquadratic.fullmag.v1` | FDM/FEM / CPU/GPU / double / strict | SAF AFM ($J_1<0$), composite FL FM ($J_1>0$), biquadratic ($J_2$) | `semantic_only` | Milestone 1 (multilayer FDM) / Milestone 2 (FEM interior face); INL `1050` B1 spin-flop & B2 $R(H)$ |
-| `mtj.exchange_bias` | `exchange_bias_unidirectional.fullmag.v1` / `exchange_bias_rotatable_af.fullmag.v1` | FDM/FEM / CPU/GPU / double / strict | IrMn/CoFe30 interfacial unidirectional & rotatable AF pinning | `semantic_only` | Milestone 1 (FDM) / Milestone 2 (FEM); INL `1050` B1 asymmetric $+100\text{–}150 / -450\text{ mT}$ spin-flop |
-| `mtj.interfacial_pma_vcma` | `interfacial_pma_vcma.fullmag.v1` | FDM/FEM / CPU/GPU / double / strict | MgO/CoFeB surface $K_s$ + bias-coupled $\xi_{\mathrm{VCMA}}\Delta\Phi/t_{\mathrm{MgO}}$ | `semantic_only` | Milestone 1 (FDM) / Milestone 2 (FEM); surface energy conservation & voltage-shift oracle |
-| `mtj.tunnel_barrier.charge_stt` | `tunnel_barrier_bdr_torkance.fullmag.v1` + `mtj_tier1_ohm_robin_tunnel.v1` | FDM / CPU/GPU / double / strict | Variable-$dz$ multilayer FVM charge + MgO Robin $g(\theta,\Delta\Phi)$ + dynamic-RL DL/FL STT | `semantic_only` | Milestone 1; flux balance $\le 10^{-10}$, CPU↔GPU parity, `1050` B2/B4/B6 |
-| `mtj.tunnel_barrier.charge_stt` | `tunnel_barrier_bdr_torkance.fullmag.v1` + `fem_charge_tunnel_broken_h1_robin.v1` | FEM / CPU/GPU / double / strict | Broken-$H^1$ subdomain-$P_1$ Robin jump (`Formulation 2A`) + `mixed_certificate_v3` | `semantic_only` | Milestone 2 (includes new `backends/fem/gpu/cuda/transport/`); SPD PCG+BoomerAMG/cuDSS + FDM↔FEM parity |
-| `mtj.tunnel_barrier.volumetric_ref` | `fem_charge_tunnel_volumetric_sigma.v1` | FEM / CPU/GPU / double / strict | Optional Tier-2 Fiorentini comparative reference (`Formulation 2B`) | `unsupported` | Milestone 3 explicit opt-in only; never selected by `auto` |
-| `mtj.external_circuit` | `mtj_circuit_lumped_dae.fullmag.v1` (`4T`, `2T+FL`, `series_rectenna`) | FDM/FEM / CPU/GPU / double / strict | Native per-RK-stage circuit DAE + multi-source pillar/field-line Oersted superposition | `semantic_only` | Milestone 1 (FDM) / Milestone 2 (FEM); RC/RLC phase oracle, atomic rollback, `1050` B4/B6 |
-| `mtj.voronoi_granular` | `voronoi_granular_field.v1` + `Sampled` `Ku1`/`AnisotropyAxis` | FDM/FEM / CPU/GPU / double / strict | Polycrystalline pinning grains, inter-grain $A_{\mathrm{ex}}$, core-local $E_{\mathrm{core}}$ | `implemented` (`T=0`) | Milestone 3.2 (4-lane `Voronoi`/`Sampled` + moving-aperture $E_{\mathrm{core}}$ at $T=0$); `1050` B5 thermal $T=300\;\mathrm{K}$ $P_{\mathrm{rf}}^t$ sweeps await M3.3 |
-| `mtj.sweeps_and_observables` | `mtj_iv_sweep_stage.v1`, `mtj_rf_frequency_sweep_stage.v1`, `mtj_bias_current_sweep_stage.v1`, `QuantityId` electrical/vortex additions | FDM/FEM / CPU/GPU / double / strict | Electrical $R(H)$, $I(V)$ breakdown watch, lock-in $V_{\mathrm{rec}}$, online $(x_c, y_c, P, C)$, 2D spatial FFT | `semantic_only` | Milestone 1–3 stage, Zarr/FMVP, and Control Room API v2 contract gates |
+| `mtj.interlayer_exchange` | `interlayer_exchange_bilinear_biquadratic.fullmag.v1` | FDM/FEM / CPU/GPU / double / strict,extended | SAF AFM ($J_1<0$), composite FL FM ($J_1>0$), biquadratic ($J_2$) | `production_executable` (`physics_validated`, `M1`/`M2` `c3c8642eb27c`) | Verified in `MTJ-EV-M1-1-SAF-B1` & `MTJ-EV-M2-1-B1-FEM-SAF`; INL `1050` B1 spin-flop & B2 $R(H)$ |
+| `mtj.exchange_bias` | `exchange_bias_unidirectional.fullmag.v1` (rotatable AF deferred) | FDM/FEM / CPU/GPU / double / strict,extended | IrMn/CoFe30 static unidirectional pinning (`EB-1`); `GranularThermalAf`/`MauriDomainWall` fail closed | `production_executable` (`physics_validated`, `EB-1`, `c3c8642eb27c`) | Verified in `MTJ-EV-M1-1-SAF-B1` & `MTJ-EV-M2-1-B1-FEM-SAF`; granular/rotatable AF deferred & fail closed |
+| `mtj.interfacial_pma_vcma` | `interfacial_pma_vcma.fullmag.v1` | FDM/FEM / CPU/GPU / double / strict,extended | MgO/CoFeB surface $K_s$ + bias-coupled $\xi_{\mathrm{VCMA}}\Delta\Phi/t_{\mathrm{MgO}}$ | `production_executable` (`physics_validated`, `c3c8642eb27c`) | Verified across `MTJ-EV-M1-1-SAF-B1`, `M1-2-TRANSPORT-CIRCUIT`, `M2-1-B1-FEM-SAF`, `M2-2E-FEM-GPU-PARITY` |
+| `mtj.tunnel_barrier.charge_stt` | `tunnel_barrier_bdr_torkance.fullmag.v1` + `mtj_tier1_ohm_robin_tunnel.v1` | FDM / CPU/GPU / double / strict,extended | Variable-$dz$ multilayer FVM charge + MgO Robin $g(\theta,\Delta\Phi)$ + dynamic-RL DL/FL STT | `production_executable` (`physics_validated`, `c3c8642eb27c`) | Verified on RTX 3080 (`MTJ-EV-M1-2-TRANSPORT-CIRCUIT`, `B2`, `B4`, `B6`); flux balance $\le 10^{-10}$, `0` warm transfers |
+| `mtj.tunnel_barrier.charge_stt` | `tunnel_barrier_bdr_torkance.fullmag.v1` + `fem_charge_tunnel_broken_h1_robin.v1` | FEM / CPU/GPU / double / strict,extended | Broken-$H^1$ subdomain-$P_1$ Robin jump (`Formulation 2A`) + `mixed_certificate_v3` | `production_executable` (`physics_validated`, `c3c8642eb27c`) | Verified on RTX 3080 (`MTJ-EV-M2-2A..2E`, `M3-1C`); `cuDSS`/PCG+AMG parity & FDM↔FEM parity |
+| `mtj.tunnel_barrier.volumetric_ref` | `fem_charge_tunnel_volumetric_sigma.v1` | FEM / CPU/GPU / double / strict,extended | Explicit opt-in Tier-2 Fiorentini comparative reference (`Formulation 2B`) | `partial_production_executable` (`physics_validated` opt-in FEM, `c3c8642eb27c`) | Verified in `MTJ-EV-M3-1B-VOLUMETRIC-2B` (`4/4` PASS); FDM/`Relaxation`/`auto` fail closed or never select implicitly |
+| `mtj.external_circuit` | `mtj_circuit_lumped_dae.fullmag.v1` (`4T`, `2T+FL`, `series_rectenna`) | FDM/FEM / CPU/GPU / double / strict,extended | Native per-RK-stage circuit DAE + multi-source pillar/field-line Oersted superposition | `production_executable` (`physics_validated`, `c3c8642eb27c`) | Verified on RTX 3080 (`MTJ-EV-M1-2-TRANSPORT-CIRCUIT`, `B4`, `B6`, `M2-2D/2D2/2E`, `M3-1A`) |
+| `mtj.voronoi_granular` | `voronoi_granular_field.v1` + `Sampled` `Ku1`/`AnisotropyAxis` | FDM/FEM / CPU/GPU / double / strict,extended | Polycrystalline pinning grains, inter-grain $A_{\mathrm{ex}}$, core-local $E_{\mathrm{core}}$ ($T=0$ & $T=300\;\mathrm{K}$) | `production_executable` (`physics_validated`, `c3c8642eb27c`) | Verified across all 4 lanes at $T=0$ (`MTJ-EV-M3-2A/2B/2C`) and $T=300\;\mathrm{K}$ (`MTJ-EV-M3-3B/3C`) |
+| `mtj.sweeps_and_observables` | `mtj_iv_sweep_stage.v1`, `mtj_rf_frequency_sweep_stage.v1`, `mtj_bias_current_sweep_stage.v1`, `QuantityId` electrical/vortex additions | FDM/FEM / CPU/GPU / double / strict,extended | Electrical $R(H)$, $I(V)$ breakdown watch, lock-in $V_{\mathrm{rec}}$, online $(x_c, y_c, P, C)$, $E_{\mathrm{core}}$, 2D spatial FFT | `production_executable` (`physics_validated`, `c3c8642eb27c`) | Verified across `MTJ-EV-M1-2-B2/B3/B4/B6`, `MTJ-EV-M2-2D2`, and `MTJ-EV-M2-2E-FEM-GPU-PARITY` |
+| `mtj.control_room_authoring_and_analysis` | `mtj-authoring-parameter-parity-v1` + OpenAPI v2 MTJ model/analysis endpoints | Control Room API v2 + UI / FDM & FEM planning & authoring | Tunnel barrier, exchange bias, interfacial anisotropy/VCMA, and external circuit CRUD + clone-only validate + Python round-trip export; electrical hysteresis channels, I-V / bias / spin-diode charts, and shared 3D/2D vortex-core & spatial-FFT overlays | `implemented` (`unvalidated`; API/4L-parity/Vitest receipts PASS) | Clean-tree `MTJ-EV-M3-4-API-V2` (5/5), `MTJ-EV-M3-4-AUTHORING-PARITY` (5/5, 0 skipped), `MTJ-EV-M3-4-CONTROL-ROOM-UI` (22/22) PASS on `c3c8642eb27c`; CI live Chromium smoke pending Stage 2 |
 
 ### FDM periodic demagnetization boundary semantics
 
@@ -998,18 +1005,15 @@ Milestone 1 adds three separate FP64 multilayer FDM capability rows in
 
 | Capability ID | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Validation state | Scope and fail-closed rules |
 |---|---|---|---|---|---|---|
-| `mtj.multilayer_interfaces.fdm_m1.v1` | `reference_executable` | `implemented` | `unsupported` | `unsupported` | `unvalidated` | Variable-dz multilayer FDM FP64 IEC (`J1`/`J2`), static unidirectional `ExchangeBiasInterface` (EB-1), and `InterfacialAnisotropy` (iPMA + live VCMA); FEM, single-grid FDM, FP32, Mauri/granular AF, and Voronoi fields fail closed. |
-| `mtj.tunnel_transport_and_circuit.fdm_m1.v1` | `reference_executable` | `implemented` | `unsupported` | `unsupported` | `unvalidated` | Multilayer FDM FP64 3D FVM charge transport with sharp MgO Robin tunnel barrier (linear and nonlinear BDR), `InterfaceCppSTT`, stage-coupled `ExternalCircuit` DAE (`four_terminal`, `two_terminal_with_field_line`, `series_rectenna`, finite/ideal bias-tee), dynamic pillar/field-line Oersted superposition, and dielectric breakdown abort/rollback. Forced GPU fails closed without CPU fallback; `Relaxation` rejects non-conservative STT and nonzero bias. |
-| `mtj.observables_and_sweeps.fdm_m1.v1` | `reference_executable` | `implemented` | `unsupported` | `unsupported` | `unvalidated` | Multilayer FDM FP64 online electrical/spin-diode/vortex observables (13 canonical `QuantityId` entries), electrical `R(H)` hysteresis (nonzero `dc_bias_current` requires damped LLG settle and rejects conservative minimizers), `IvSweep`, `BiasCurrentSweep`, `RfFrequencySweep`, and offline Python spatial-FFT/core-energy helpers. |
+| `mtj.multilayer_interfaces.fdm_m1.v1` | `reference_executable` | `production_executable` | `unsupported` | `unsupported` | `physics_validated` | Variable-dz multilayer FDM FP64 IEC (`J1`/`J2`), static unidirectional `ExchangeBiasInterface` (EB-1), and `InterfacialAnisotropy` (iPMA + live VCMA); FEM, single-grid FDM, FP32, Mauri/granular AF, and Voronoi fields fail closed. |
+| `mtj.tunnel_transport_and_circuit.fdm_m1.v1` | `reference_executable` | `production_executable` | `unsupported` | `unsupported` | `physics_validated` | Multilayer FDM FP64 3D FVM charge transport with sharp MgO Robin tunnel barrier (linear and nonlinear BDR), `InterfaceCppSTT`, stage-coupled `ExternalCircuit` DAE (`four_terminal`, `two_terminal_with_field_line`, `series_rectenna`, finite/ideal bias-tee), dynamic pillar/field-line Oersted superposition, and dielectric breakdown abort/rollback. Forced GPU fails closed without CPU fallback; `Relaxation` rejects non-conservative STT and nonzero bias. |
+| `mtj.observables_and_sweeps.fdm_m1.v1` | `reference_executable` | `production_executable` | `unsupported` | `unsupported` | `physics_validated` | Multilayer FDM FP64 online electrical/spin-diode/vortex observables (13 canonical `QuantityId` entries), electrical `R(H)` hysteresis (nonzero `dc_bias_current` requires damped LLG settle and rejects conservative minimizers), `IvSweep`, `BiasCurrentSweep`, `RfFrequencySweep`, and offline Python spatial-FFT/core-energy helpers. |
 
-CPU and CUDA Milestone 1 contract suites (ABI, transport/circuit parity, zero
-warm-step full-vector H2D/D2H residency, and INL `VPW34-TJ8562` B1/B2/B3/B4/B6
-parity) execute in development builds, but no source-bound managed release
-qualification receipt exists yet. Accordingly, `fdm_gpu_production` remains
-`implemented`, `validation_state` remains `unvalidated`, `validated_workloads`
-remains empty, requested intent (`auto` vs explicit `cpu`/`gpu`) remains
-separate from resolved execution, and swept-prism FEM MTJ support is tracked
-separately in the Milestone 2 rows below.
+Clean-tree RTX 3080 (`sm_86`, `FULLMAG_REQUIRE_CUDA_TESTS=1`) qualification receipts on commit
+`c3c8642eb27c4ca3cfc7e0bf9094ce562afbe9e1` (`MTJ-EV-M1-1-SAF-B1` 5/5, `MTJ-EV-M1-2-TRANSPORT-CIRCUIT` 6/6,
+`B2-RH` 2/2, `B3-MODES` 3/3, `B4-CHIRALITY` 3/3, `B6-IV-RECTENNA` 4/4) pass with zero warm-step full-vector
+H2D/D2H transfers and zero silent fallback (`just verify-mtj-qualification`; see
+[`docs/validation/mtj-qualification-matrix.md`](../validation/mtj-qualification-matrix.md)).
 
 ### Swept-prism FEM MTJ interfaces, broken-H1 transport, circuit, eigenmodes, and sweeps (Milestone 2)
 
@@ -1018,16 +1022,13 @@ Milestone 2 adds three FP64 swept-prism FEM MTJ capability rows in
 
 | Capability ID | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Validation state | Scope and fail-closed rules |
 |---|---|---|---|---|---|---|
-| `mtj.multilayer_interfaces_and_eigenmodes.fem_m2.v1` | `unsupported` | `unsupported` | `implemented` | `implemented` | `unvalidated` | Conforming swept-prism (`mixed_certificate_v3`, cylinder and tapered `Cone` frusta) FEM FP64 RKKY (`J1`/`J2`), static unidirectional `ExchangeBiasInterface` (EB-1), `InterfacialAnisotropy` (iPMA + live VCMA), and linearized `Full2x2` eigenmodes (CPU & CUDA cuDSS Hermitian/general); `Relaxation` rejects non-conservative STT and `BrokenH1Robin`, FP32 and Voronoi fields fail closed. |
-| `mtj.broken_h1_transport_circuit_demag.fem_m2.v1` | `unsupported` | `unsupported` | `implemented` | `implemented` | `unvalidated` | Swept-prism FEM FP64 broken-$H^1$ Robin tunnel transport (`fem_charge_tunnel_broken_h1_robin.v1`, linear and nonlinear BDR), `InterfaceCppSTT` (FL + optional RL reaction), stage-coupled `ExternalCircuit` DAE (`four_terminal`, `two_terminal_with_field_line`, `series_rectenna`, finite/ideal bias-tee), dynamic pillar/`AnalyticStrip` Oersted superposition, and split-interface airbox demag (`matched_facet_pair`); `SolvedAntennaDrive` (`0950`), `VolumetricEffectiveSigma`, `Relaxation` with active STT/circuit, and FP32 fail closed, and forced GPU fails closed without CPU fallback. |
-| `mtj.observables_and_sweeps.fem_m2.v1` | `unsupported` | `unsupported` | `implemented` | `implemented` | `unvalidated` | Swept-prism FEM FP64 persistent `PersistentFemMtjSession` electrical `R(H)` hysteresis (`hysteresis.zarr`, implicit 4T probe + DC-biased settle, `per_layer_m_avg`), `IvSweep` (breakdown guardrail), `BiasCurrentSweep`, `RfFrequencySweep` (lock-in + Zarr node snapshots), and volume-weighted polarity-agnostic `compute_fem_vortex_core`; `core_local_energy_j` returns `0.0` placeholder pending Milestone 3 moving-aperture $E_{\mathrm{core}}$. |
+| `mtj.multilayer_interfaces_and_eigenmodes.fem_m2.v1` | `unsupported` | `unsupported` | `production_executable` | `production_executable` | `physics_validated` | Conforming swept-prism (`mixed_certificate_v3`, cylinder and tapered `Cone` frusta) FEM FP64 RKKY (`J1`/`J2`), static unidirectional `ExchangeBiasInterface` (EB-1), `InterfacialAnisotropy` (iPMA + live VCMA), and linearized `Full2x2` eigenmodes (CPU & CUDA cuDSS Hermitian/general); `Relaxation` rejects non-conservative STT and `BrokenH1Robin`, FP32 and Voronoi fields fail closed. |
+| `mtj.broken_h1_transport_circuit_demag.fem_m2.v1` | `unsupported` | `unsupported` | `production_executable` | `production_executable` | `physics_validated` | Swept-prism FEM FP64 broken-$H^1$ Robin tunnel transport (`fem_charge_tunnel_broken_h1_robin.v1`, linear and nonlinear BDR), `InterfaceCppSTT` (FL + optional RL reaction), stage-coupled `ExternalCircuit` DAE (`four_terminal`, `two_terminal_with_field_line`, `series_rectenna`, finite/ideal bias-tee), dynamic pillar/`AnalyticStrip` Oersted superposition, and split-interface airbox demag (`matched_facet_pair`); `SolvedAntennaDrive` (`0950`), `VolumetricEffectiveSigma`, `Relaxation` with active STT/circuit, and FP32 fail closed, and forced GPU fails closed without CPU fallback. |
+| `mtj.observables_and_sweeps.fem_m2.v1` | `unsupported` | `unsupported` | `production_executable` | `production_executable` | `physics_validated` | Swept-prism FEM FP64 persistent `PersistentFemMtjSession` electrical `R(H)` hysteresis (`hysteresis.zarr`, implicit 4T probe + DC-biased settle, `per_layer_m_avg`), `IvSweep` (breakdown guardrail), `BiasCurrentSweep`, `RfFrequencySweep` (lock-in + Zarr node snapshots), and volume-weighted polarity-agnostic `compute_fem_vortex_core`. |
 
-Development-build Milestone 2 CPU and CUDA RTX 3080 contract suites (`B1` SAF,
-`B2` broken-$H^1$ transport, `B3` cylinder/cone `Full2x2` & cuDSS eigenmodes,
-`B4` tapered-cone chirality/rectenna parity, and `B6` BDR breakdown/sweeps) pass,
-but no source-bound managed release qualification receipt exists yet, so
-`fem_cpu_public` and `fem_gpu_public` remain `implemented` with
-`validation_state = "unvalidated"` and `validated_workloads = []`.
+Clean-tree RTX 3080 (`c3c8642eb27c`) qualification receipts (`MTJ-EV-M2-1-B1-FEM-SAF` 4/4, `M2-1-B3-FEM-EIGEN`
+10/10, `M2-2A` 3/3, `M2-2C` 4/4, `M2-2D` 4/4, `M2-2D2` 7/7, `M2-2E-FEM-GPU-PARITY` 6/6) promote `fem_cpu_public`
+and `fem_gpu_public` to `production_executable` (`physics_validated`) with zero silent GPU fallback.
 
 ### Tier-2 coupled charge-spin transport, volumetric MgO reference, and solved-antenna circuit drive (Milestone 3.1)
 
@@ -1037,15 +1038,13 @@ Milestone 2 rows:
 
 | Capability ID | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Validation state | Scope and fail-closed rules |
 |---|---|---|---|---|---|---|
-| `mtj.tier2_valet_fert_transport.m3_1.v1` | `reference_executable` | `implemented` | `implemented` | `implemented` | `unvalidated` | 3D coupled $(\Phi,\boldsymbol{\mu}_s)$ Valet–Fert drift-diffusion (`fdm_charge_spin_multilayer_fv.v1`, `fem_charge_spin_broken_h1_mortar.v1`) with reciprocal SHE/ISHE, AMR/AHE, Onsager-symmetric `MixingConductance`, `SpinMemoryLossReservoir`, optional MgO `TunnelBarrier` (`BrokenH1Robin`), and self-consistent Gilbert torque $\mathbf{T}_G$ on variable-`dz` multilayer FDM (CPU & CUDA `cuDSS`, zero warm H2D/D2H) and swept-prism FEM (CPU & CUDA `cuDSS`); `Relaxation` with STT, FP32, and forced GPU without GPU fail closed. |
-| `mtj.tunnel_barrier.volumetric_ref.fem_m3_1.v1` | `unsupported` | `unsupported` | `implemented` | `implemented` | `unvalidated` | Swept-prism FEM FP64 Formulation 2B explicit meshed MgO spacer volumetric reference (`fem_charge_tunnel_volumetric_sigma_eff.v1`) verifying convergence against Formulation 2A (`BrokenH1Robin`) on CPU and GPU; FDM, FP32, and `Relaxation` fail closed. |
-| `mtj.external_circuit.solved_antenna_drive.m3_1.v1` | `unsupported` | `unsupported` | `implemented` | `implemented` | `unvalidated` | Coupling of solved `0950` antenna drive (`mtj_solved_antenna_drive_0950.v1`) into swept-prism FEM FP64 `ExternalCircuit` DAE (`series_rectenna`, `two_terminal_with_field_line`) on FEM CPU and GPU; FDM, FP32, and missing antenna stage fail closed. |
+| `mtj.tier2_valet_fert_transport.m3_1.v1` | `reference_executable` | `partial_production_executable` | `partial_production_executable` | `partial_production_executable` | `physics_validated` | 3D coupled $(\Phi,\boldsymbol{\mu}_s)$ Valet–Fert drift-diffusion (`fdm_charge_spin_multilayer_fv.v1`, `fem_charge_spin_broken_h1_mortar.v1`) with reciprocal SHE/ISHE, AMR/AHE, Onsager-symmetric `MixingConductance`, `SpinMemoryLossReservoir`, optional MgO `TunnelBarrier` (`BrokenH1Robin`), and self-consistent Gilbert torque $\mathbf{T}_G$ on variable-`dz` multilayer FDM (CPU & CUDA `cuDSS`, zero warm H2D/D2H) and swept-prism FEM (CPU & CUDA `cuDSS`); `Relaxation` with STT, FP32, and forced GPU without GPU fail closed. |
+| `mtj.tunnel_barrier.volumetric_ref.fem_m3_1.v1` | `unsupported` | `unsupported` | `partial_production_executable` | `partial_production_executable` | `physics_validated` | Swept-prism FEM FP64 Formulation 2B explicit meshed MgO spacer volumetric reference (`fem_charge_tunnel_volumetric_sigma_eff.v1`) verifying convergence against Formulation 2A (`BrokenH1Robin`) on CPU and GPU; FDM, FP32, and `Relaxation` fail closed. |
+| `mtj.external_circuit.solved_antenna_drive.m3_1.v1` | `unsupported` | `unsupported` | `partial_production_executable` | `partial_production_executable` | `physics_validated` | Coupling of solved `0950` antenna drive (`mtj_solved_antenna_drive_0950.v1`) into swept-prism FEM FP64 `ExternalCircuit` DAE (`series_rectenna`, `two_terminal_with_field_line`) on FEM CPU and GPU; FDM, FP32, and missing antenna stage fail closed. |
 
-Development-build Milestone 3.1 CPU and CUDA suites (swept-prism FEM Tier-2
-`B1`–`B4` + 2A↔2B, variable-`dz` multilayer FDM CPU↔CUDA `cuDSS` parity `<= 1e-10`
-with zero warm-step H2D/D2H transfers, and FDM↔FEM cross-backend parity `< 1%`)
-pass, while no source-bound managed release qualification receipt exists yet;
-accordingly `validation_state = "unvalidated"` and `validated_workloads = []`.
+Clean-tree RTX 3080 (`c3c8642eb27c`) receipts (`MTJ-EV-M3-1A-SOLVED-ANTENNA` 5/5, `M3-1B-VOLUMETRIC-2B` 4/4,
+`M3-1C-VALET-FERT-FEM` 4/4, `M3-1D-MULTILAYER-FDM` 4/4) promote these bounded Milestone 3.1 workloads to
+`partial_production_executable` (`physics_validated`) with CPU↔CUDA `<= 1e-10` and FDM↔FEM `< 1%`.
 
 ### Granular Voronoi fields, Sampled materials, and moving-aperture vortex core energy (Milestone 3.2)
 
@@ -1055,14 +1054,10 @@ Milestone 2, or Milestone 3.1 rows:
 
 | Capability ID | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Validation state | Scope and fail-closed rules |
 |---|---|---|---|---|---|---|
-| `mtj.voronoi_granular_and_vortex_energy.m3_2.v1` | `reference_executable` | `implemented` | `implemented` | `implemented` | `unvalidated` | `voronoi_granular_field.v1` (`Ms`, `Ku1`, `axis_distribution`, `gb_exchange_scale`) and inline `Sampled` `Ku1`/`AnisotropyAxis` material fields plus online polarity-agnostic `VortexCoreState` and moving-aperture `VortexCoreLocalEnergy` ($r_{\mathrm{ap}} = 16\;\mathrm{nm}$, superseding M2 FEM `0.0` placeholder at $T=0$) across standalone, multilayer, `TimeEvolution`, `Relaxation`, `Hysteresis`, and FEM sweeps on FP64 FDM/FEM CPU/GPU; FP32 spatial fields fail closed, forced GPU fails closed without CPU fallback, and B5 thermal sLLG ($T > 0$) awaits M3.3. |
+| `mtj.voronoi_granular_and_vortex_energy.m3_2.v1` | `reference_executable` | `production_executable` | `production_executable` | `production_executable` | `physics_validated` | `voronoi_granular_field.v1` (`Ms`, `Ku1`, `axis_distribution`, `gb_exchange_scale`) and inline `Sampled` `Ku1`/`AnisotropyAxis` material fields plus online polarity-agnostic `VortexCoreState` and moving-aperture `VortexCoreLocalEnergy` ($r_{\mathrm{ap}} = 16\;\mathrm{nm}$, superseding M2 FEM `0.0` placeholder at $T=0$ & $300\;\mathrm{K}$) across standalone, multilayer, `TimeEvolution`, `Relaxation`, `Hysteresis`, and FEM sweeps on FP64 FDM/FEM CPU/GPU; FP32 spatial fields and forced GPU without GPU fail closed. |
 
-Development-build Milestone 3.2 CPU and CUDA RTX 3080 contract suites
-(`mtj_m3_2a_voronoi_fem_smoke`, `mtj_m3_2b_fdm_voronoi_parity`, and
-`mtj_m3_2c_b5_voronoi_vortex_energy` at $T=0$) pass across all four lanes, while
-thermal sLLG ($T = 300\;\mathrm{K}$, B5 $P_{\mathrm{rf}}^t$ sweeps) awaits M3.3 and
-no source-bound managed release qualification receipt exists yet; accordingly
-`validation_state = "unvalidated"` and `validated_workloads = []`.
+Clean-tree RTX 3080 (`c3c8642eb27c`) receipts (`MTJ-EV-M3-2A-VORONOI-FEM` 2/2, `M3-2B-VORONOI-FDM` 3/3,
+`M3-2C-B5-VORTEX-ENERGY` 4/4) qualify all four lanes (`production_executable`, `physics_validated`).
 
 ### Four-lane thermal Brown sLLG and B5 300 K parity (Milestone 3.3)
 
@@ -1072,12 +1067,18 @@ Milestone 2, Milestone 3.1, or Milestone 3.2 rows:
 
 | Capability ID | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Validation state | Scope and fail-closed rules |
 |---|---|---|---|---|---|---|
-| `mtj.thermal_sllg_four_lane.m3_3.v1` | `reference_executable` | `implemented` | `implemented` | `implemented` | `unvalidated` | FP64 fixed-step Stratonovich Heun thermal Brown sLLG across variable-$\Delta z_l$ multilayer FDM (CPU & CUDA Philox with SplitMix64 layer/step keys and per-cell `ms_field`/`alpha_field`, zero warm-step H2D/D2H) and swept-prism/Tet4 FEM (CPU `mt19937_64` & CUDA `splitmix64` `CAP-THERM-GPU-001` using variational DG0 $W_i = \sum_e M_{s,e}\int_e N_i\,\mathrm dV$ on Tet4 and `mixed_certificate_v3` Prism6 MTJ stacks), preserving `SystemEntropy` resolved nonzero seed provenance and zero silent CPU fallback; multilayer `FP32`/`RK4`/`ABM3`/adaptive, FEM GPU `FP32`/adaptive, and `Relaxation`/`Eigenmodes` fail closed. |
+| `mtj.thermal_sllg_four_lane.m3_3.v1` | `reference_executable` | `production_executable` | `production_executable` | `production_executable` | `physics_validated` | FP64 fixed-step Stratonovich Heun thermal Brown sLLG across variable-$\Delta z_l$ multilayer FDM (CPU & CUDA Philox with SplitMix64 layer/step keys and per-cell `ms_field`/`alpha_field`, zero warm-step H2D/D2H) and swept-prism/Tet4 FEM (CPU `mt19937_64` & CUDA `splitmix64` `CAP-THERM-GPU-001` using variational DG0 $W_i = \sum_e M_{s,e}\int_e N_i\,\mathrm dV$ on Tet4 and `mixed_certificate_v3` Prism6 MTJ stacks), preserving `SystemEntropy` resolved nonzero seed provenance and zero silent CPU fallback; multilayer `FP32`/`RK4`/`ABM3`/adaptive, FEM GPU `FP32`/adaptive, and `Relaxation`/`Eigenmodes` fail closed. |
 
-Development-build Milestone 3.3 CPU and CUDA RTX 3080 contract suites
-(`mtj_m3_3b_multilayer_fdm_thermal`, `mtj_m3_3c_four_lane_thermal_fdt_b5`
-Boltzmann equipartition FDT $R \in [0.9987, 1.0206]$ & B5 $300\;\mathrm{K}$ Voronoi
-vortex + Prism6 MTJ parity, plus `fem_mesh_contract` and `thermal_brown_contract`)
-pass across all four lanes, while Control Room API v2 wiring (`M3.4`) and formal
-source-bound managed release qualification receipts remain pending; accordingly
-`validation_state = "unvalidated"` and `validated_workloads = []`.
+Clean-tree RTX 3080 (`c3c8642eb27c`) receipts (`MTJ-EV-M3-3B-FDM-THERMAL` 3/3,
+`MTJ-EV-M3-3C-FOUR-LANE-THERMAL` 3/3) qualify Boltzmann equipartition FDT and B5 `300 K` Voronoi/Prism6
+MTJ parity across all four lanes (`production_executable`, `physics_validated`).
+
+### Control Room API v2, Parameter Parity, and UI Overlays (Milestone 3.4)
+
+| Capability ID | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Validation state | Scope and fail-closed rules |
+|---|---|---|---|---|---|---|
+| `mtj.control_room_authoring_and_analysis.m3_4.v1` | `implemented` | `implemented` | `implemented` | `implemented` | `unvalidated` | OpenAPI v2 CRUD + clone-only `/model/mtj-validation`, 4-layer parameter parity (`docs/specs/mtj-authoring-parameter-parity-v1.json`), `Unsupported(_)` / `granular_thermal_af` / deferred circuit fail-closed UI locking, electrical hysteresis / I-V / bias / spin-diode charts, and shared 3D/2D vortex-core & spatial-FFT overlays. |
+
+Clean-tree (`c3c8642eb27c`) receipts `MTJ-EV-M3-4-API-V2` (5/5), `MTJ-EV-M3-4-AUTHORING-PARITY` (5/5 across all
+4 layers with zero skipped layers), and `MTJ-EV-M3-4-CONTROL-ROOM-UI` (22/22 across 6 Vitest files) PASS;
+`validation_state` remains honestly `unvalidated` pending Stage 2 CI live headless Chromium `smoke:mtj-authoring-ui`.

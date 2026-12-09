@@ -1,3 +1,4 @@
+#include "frequency_domain/canonical_digest.hpp"
 #include "frequency_domain/floquet_dynamic_demag_k.hpp"
 #include "frequency_domain/modal_eigen_solver.hpp"
 #include "frequency_domain/mode_kinematics.hpp"
@@ -327,19 +328,12 @@ std::string with_magnetic_pencil_digest(
          entry_count > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))) {
         return json;
     }
-    std::vector<std::complex<double>> l(entry_count), b_alpha(entry_count);
-    for (std::uint64_t i = 0; i < entry_count; ++i) {
-        double stiffness = request.mfem_stiffness_matrix_row_major[i];
-        if (dynamic_demag_k_declared) {
-            const double dynamic_demag_k =
-                request.dynamic_demag_k_tangent_matrix_row_major[i];
-            if (!std::isfinite(dynamic_demag_k)) {
+    if (dynamic_demag_k_declared) {
+        for (std::uint64_t i = 0; i < entry_count; ++i) {
+            if (!std::isfinite(request.dynamic_demag_k_tangent_matrix_row_major[i])) {
                 return json;
             }
-            stiffness += dynamic_demag_k;
         }
-        l[i] = {-stiffness, 0.0};
-        b_alpha[i] = {-request.mfem_gyrotropic_matrix_row_major[i], 0.0};
     }
     DynamicPencilMetadata canonical_metadata{};
     char metadata_error[128]{};
@@ -355,14 +349,25 @@ std::string with_magnetic_pencil_digest(
             sizeof(metadata_error)) != FrequencyDomainStatus::ok) {
         return json;
     }
-    const LinearizedDynamicPencil pencil = LinearizedDynamicPencil::from_dense_row_major(
-        canonical_metadata,
-        request.mfem_tangent_dof_count, std::move(l), std::move(b_alpha),
+    // `pencil.digest()` depends only on canonical metadata, dimension, and
+    // dependency_digest (see linearized_dynamic_pencil.cpp::semantic_digest).
+    // Computing it directly avoids materializing two N^2 complex matrices and
+    // formatting 4*N^2 strings for an unused dense representation digest
+    // (~98 GB on COMSOL C0 at N=14 848).
+    CanonicalDigestBuilder semantic("linearized_dynamic_pencil.identity.v1");
+    semantic.add_u64("dimension", request.mfem_tangent_dof_count);
+    semantic.add_double("gamma0_m_per_a_s", canonical_metadata.gamma0_m_per_a_s);
+    semantic.add_u64(
+        "phase_convention",
+        static_cast<std::uint64_t>(canonical_metadata.phase_convention));
+    semantic.add_string(
+        "dependency_digest",
         request.mfem_linearized_pencil_dependency_digest);
+    const std::string pencil_digest = semantic.sha256_hex();
     json.pop_back();
-    json += ",\"" + std::string(field_name) + "\":\"" + pencil.digest() + "\",";
+    json += ",\"" + std::string(field_name) + "\":\"" + pencil_digest + "\",";
     json += "\"linearized_dynamic_pencil_dependency_digest\":\"" +
-        pencil.dependency_digest() + "\",";
+        std::string(request.mfem_linearized_pencil_dependency_digest) + "\",";
     json += "\"linearized_dynamic_pencil_gamma0_m_per_a_s\":" +
         format_double(canonical_metadata.gamma0_m_per_a_s) + "}";
     return json;
@@ -2333,10 +2338,10 @@ FrequencyDomainContractResult solve_gpu_floquet_shared_domain(
         ? std::strcmp(assembly.gauge_policy, "none") == 0
         : std::strcmp(assembly.boundary_kind, "pure_neumann") == 0 &&
           std::strcmp(assembly.gauge_policy, "require_invertible") == 0;
-    if (!has_nontrivial_magnetic_phase || !gauge_supported) {
+    if ((!coercive_boundary && !has_nontrivial_magnetic_phase) || !gauge_supported) {
         return floquet_cudss_request_error(
             request, "cudss_floquet_phase_or_gauge_unsupported",
-            "FEM GPU cuDSS Floquet needs a nontrivial signed phase on a magnetic seam and an invertible potential block");
+            "FEM GPU cuDSS Floquet needs a coercive outer boundary or a nontrivial signed phase on a magnetic seam, and an invertible potential block");
     }
 
     const bool is_window =

@@ -632,17 +632,25 @@ pub fn accepted_fem_eigen_preparation_plan(
             "accepted FEM eigen preparation currently requires strict execution mode".into(),
         ));
     }
+    let is_floquet_lane = eigen.magnetostatic_bc
+        == fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
+        && eigen.spin_wave_bc.kind() == fullmag_ir::SpinWaveBoundaryKindIR::Floquet;
+    let is_open_airbox_k0_lane = eigen.magnetostatic_bc
+        == fullmag_ir::MagnetostaticBoundaryConditionIR::OpenAirboxK0
+        && eigen.spin_wave_bc.kind() == fullmag_ir::SpinWaveBoundaryKindIR::Free;
+    let is_periodic_airbox_k0_lane = eigen.magnetostatic_bc
+        == fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0
+        && eigen.spin_wave_bc.kind() == fullmag_ir::SpinWaveBoundaryKindIR::Periodic;
     if !eigen.enable_demag
         || !eigen.operator.include_demag
         || eigen.operator.kind != fullmag_ir::EigenOperatorIR::Full2x2
-        || eigen.magnetostatic_bc != fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
-        || eigen.spin_wave_bc.kind() != fullmag_ir::SpinWaveBoundaryKindIR::Floquet
+        || (!is_floquet_lane && !is_open_airbox_k0_lane && !is_periodic_airbox_k0_lane)
         || !eigen.bias_field_samples.is_empty()
         || eigen.include_mechanics
         || eigen.mechanical_plan.is_some()
     {
         return Err(PreparationPlanError::Contract(
-            "accepted FEM eigen preparation currently requires passive full-2x2 Floquet-airbox dynamic demag without a bias sweep or mechanics".into(),
+            "accepted FEM eigen preparation currently requires passive full-2x2 Floquet-airbox, open-airbox k=0, or periodic-airbox k=0 dynamic demag without a bias sweep or mechanics".into(),
         ));
     }
     if eigen.damping_policy != fullmag_ir::EigenDampingPolicyIR::Ignore {
@@ -658,17 +666,33 @@ pub fn accepted_fem_eigen_preparation_plan(
             "accepted FEM eigen preparation currently requires a frequency-window target".into(),
         ));
     }
-    if !matches!(
-        eigen.k_sampling.as_ref(),
-        Some(fullmag_ir::KSamplingIR::Path { points, .. })
-            if points.len() >= 2
-                && points.iter().any(|point| {
-                    point.k_vector.iter().any(|component| component.is_finite() && *component != 0.0)
-                })
-    ) {
+    if is_floquet_lane
+        && !matches!(
+            eigen.k_sampling.as_ref(),
+            Some(fullmag_ir::KSamplingIR::Path { points, .. })
+                if points.len() >= 2
+                    && points.iter().any(|point| {
+                        point.k_vector.iter().any(|component| component.is_finite() && *component != 0.0)
+                    })
+        )
+    {
         return Err(PreparationPlanError::Contract(
             "accepted FEM eigen preparation currently requires a nonzero-k Floquet path".into(),
         ));
+    }
+    if (is_open_airbox_k0_lane || is_periodic_airbox_k0_lane)
+        && !matches!(
+            eigen.k_sampling.as_ref(),
+            None | Some(fullmag_ir::KSamplingIR::Single {
+                k_vector: [0.0, 0.0, 0.0]
+            })
+        )
+    {
+        return Err(PreparationPlanError::Contract(if is_periodic_airbox_k0_lane {
+            "accepted FEM periodic-airbox k=0 eigen preparation requires k=0 sampling".into()
+        } else {
+            "accepted FEM open-airbox k=0 eigen preparation requires k=0 sampling".into()
+        }));
     }
 
     let resolution = execution_plan
@@ -677,21 +701,41 @@ pub fn accepted_fem_eigen_preparation_plan(
         .as_ref()
         .ok_or_else(|| {
             PreparationPlanError::Contract(
-                "accepted FEM eigen preparation requires typed CPU Floquet execution resolution".into(),
+                "accepted FEM eigen preparation requires typed FEM modal execution resolution".into(),
             )
         })?;
-    if resolution.requested_device != fullmag_ir::ExecutionDevice::Cpu
-        || resolution.resolved_device != fullmag_ir::ExecutionDevice::Cpu
+    if !matches!(
+        resolution.resolved_device,
+        fullmag_ir::ExecutionDevice::Cpu | fullmag_ir::ExecutionDevice::Gpu
+    ) || !matches!(
+        resolution.requested_device,
+        fullmag_ir::ExecutionDevice::Cpu
+            | fullmag_ir::ExecutionDevice::Gpu
+            | fullmag_ir::ExecutionDevice::Auto
+    ) || (resolution.requested_device != fullmag_ir::ExecutionDevice::Auto
+        && resolution.requested_device != resolution.resolved_device)
         || resolution.requested_precision != fullmag_ir::ExecutionPrecision::Double
         || resolution.resolved_precision != fullmag_ir::ExecutionPrecision::Double
     {
         return Err(PreparationPlanError::Contract(
-            "accepted FEM eigen preparation requires requested and resolved CPU FP64 execution".into(),
+            "accepted FEM eigen preparation requires matching requested and resolved CPU/GPU FP64 execution".into(),
         ));
     }
-    if resolution.resolved_engine != fullmag_ir::FemEigenEngineIR::FloquetAirboxCpuSchurSlepc {
+    let valid_engine = match (resolution.resolved_device, is_floquet_lane) {
+        (fullmag_ir::ExecutionDevice::Cpu, true) => {
+            resolution.resolved_engine == fullmag_ir::FemEigenEngineIR::FloquetAirboxCpuSchurSlepc
+        }
+        (fullmag_ir::ExecutionDevice::Cpu, false) => {
+            resolution.resolved_engine == fullmag_ir::FemEigenEngineIR::K0PoissonAirboxCpuSchurSlepc
+        }
+        (fullmag_ir::ExecutionDevice::Gpu, _) => {
+            resolution.resolved_engine == fullmag_ir::FemEigenEngineIR::GpuModalDeviceKrylov
+        }
+        _ => false,
+    };
+    if !valid_engine {
         return Err(PreparationPlanError::Contract(
-            "accepted FEM eigen preparation requires the native CPU Floquet-airbox modal engine".into(),
+            "accepted FEM eigen preparation requires the native FEM airbox modal engine for its resolved device".into(),
         ));
     }
     if resolution.fallback_used || resolution.fallback_reason.is_some() {
@@ -3558,10 +3602,61 @@ mod tests {
             .requested_device = fullmag_ir::ExecutionDevice::Gpu;
         assert!(reject(gpu).to_string().contains("CPU"));
 
-        let mut damped = plan;
+        let mut damped = plan.clone();
         if let BackendPlanIR::FemEigen(eigen) = &mut damped.backend_plan {
             eigen.damping_policy = fullmag_ir::EigenDampingPolicyIR::Include;
         }
         assert!(reject(damped).to_string().contains("passive"));
+
+        let mut periodic_k0 = plan;
+        if let BackendPlanIR::FemEigen(eigen) = &mut periodic_k0.backend_plan {
+            eigen.magnetostatic_bc = fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0;
+            eigen.spin_wave_bc = fullmag_ir::SpinWaveBoundaryConditionIR::Legacy(
+                fullmag_ir::SpinWaveBoundaryKindIR::Periodic,
+            );
+            eigen.k_sampling = Some(fullmag_ir::KSamplingIR::Single {
+                k_vector: [0.0, 0.0, 0.0],
+            });
+        }
+        periodic_k0
+            .provenance
+            .fem_eigen_execution_resolution
+            .as_mut()
+            .unwrap()
+            .resolved_engine = fullmag_ir::FemEigenEngineIR::K0PoissonAirboxCpuSchurSlepc;
+        let periodic_materialized =
+            PreparationMaterialization::from_fem_eigen_execution_plan_for_accepted_run(
+                fingerprint('a'),
+                PreparationPlanSource::accepted_run_step(
+                    "run-fem-eigen-periodic-k0",
+                    fingerprint('a'),
+                    "step:eigen",
+                )
+                .unwrap(),
+                BackendTarget::Fem,
+                &periodic_k0,
+                fingerprint('c'),
+                fingerprint('d'),
+                &native,
+            )
+            .expect("explicit CPU FP64 periodic_airbox_k0 P1 plan should materialize native evidence");
+        assert_eq!(periodic_materialized.plan.resolved_backend, BackendTarget::Fem);
+
+        let mut periodic_nonzero_k = periodic_k0.clone();
+        if let BackendPlanIR::FemEigen(eigen) = &mut periodic_nonzero_k.backend_plan {
+            eigen.k_sampling = Some(fullmag_ir::KSamplingIR::Single {
+                k_vector: [1.0e6, 0.0, 0.0],
+            });
+        }
+        assert!(reject(periodic_nonzero_k).to_string().contains("k=0"));
+
+        let mut periodic_wrong_engine = periodic_k0;
+        periodic_wrong_engine
+            .provenance
+            .fem_eigen_execution_resolution
+            .as_mut()
+            .unwrap()
+            .resolved_engine = fullmag_ir::FemEigenEngineIR::FloquetAirboxCpuSchurSlepc;
+        assert!(reject(periodic_wrong_engine).to_string().contains("engine"));
     }
 }

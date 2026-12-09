@@ -336,10 +336,10 @@ describe("tab addresses", () => {
     expect(tabRouteChangePushes(sessionARoute, sessionCRoute, [], null, null, true)).toBe(false);
 
     // End-to-end TabRouteSync check:
-    // 1. Switching live session A -> live session B calls pushState.
+    // 1. Switching live session A -> live session B with distinct names uses human slugs & calls pushState.
     // 2. Replacing session A (sole session with new ID + new name) with C calls replaceState (0 pushState calls).
     const dom = installSimulationPreparationTestDom();
-    const locationState = { pathname: "/session/sess-a", search: "" };
+    const locationState = { pathname: "/session/alpha", search: "" };
     const pushState = vi.fn((_state: unknown, _unused: string, url?: string | URL | null) => {
       if (typeof url === "string") {
         const [pathname, query = ""] = url.split("?");
@@ -427,16 +427,16 @@ describe("tab addresses", () => {
           ),
         );
       });
-      expect(locationState.pathname).toBe("/session/sess-a");
+      expect(locationState.pathname).toBe("/session/alpha");
       expect(pushState).not.toHaveBeenCalled();
 
-      // Switch live session A -> live session B: MUST call pushState.
+      // Switch live session A -> live session B: MUST use human slug and call pushState.
       await act(async () => {
         setActiveSessionId("sess-b");
       });
       expect(pushState).toHaveBeenCalledTimes(1);
-      expect(pushState).toHaveBeenLastCalledWith(null, "", "/session/sess-b");
-      expect(locationState.pathname).toBe("/session/sess-b");
+      expect(pushState).toHaveBeenLastCalledWith(null, "", "/session/beta");
+      expect(locationState.pathname).toBe("/session/beta");
 
       // Switch back to sole session A (/session/alpha), reset spies, then replace A with C (new ID + new name).
       currentSessions = [
@@ -482,5 +482,89 @@ describe("tab addresses", () => {
       await act(async () => root.unmount());
       dom.restore();
     }
+  });
+
+  it("prefers unique human-readable session slugs across multi-session tabs and falls back to sessionId only on slug collision (Bug #10d)", () => {
+    const distinctSessions = [
+      { current: true, name: "FEM Permalloy Disk", session_id: "session-fem-1", status: "awaiting_command" },
+      { current: false, name: "FDM Thin Film", session_id: "session-fdm-2", status: "awaiting_command" },
+      { current: false, name: "FDM Thin Film", session_id: "preview-ignored", status: "preview" },
+    ];
+
+    const tab1 = activeTabRoute({
+      activePort: null,
+      activeSessionId: "session-fem-1",
+      currentSessionName: "FEM Permalloy Disk",
+      homeOpen: false,
+      instances: null,
+      localSessionCount: 2,
+      localSessions: distinctSessions,
+    });
+    const tab2 = activeTabRoute({
+      activePort: null,
+      activeSessionId: "session-fdm-2",
+      currentSessionName: "FDM Thin Film",
+      homeOpen: false,
+      instances: null,
+      localSessionCount: 2,
+      localSessions: distinctSessions,
+    });
+
+    expect(tab1).toEqual({
+      kind: "session",
+      port: null,
+      sessionId: "session-fem-1",
+      slug: "fem-permalloy-disk",
+    });
+    expect(tab2).toEqual({
+      kind: "session",
+      port: null,
+      sessionId: "session-fdm-2",
+      slug: "fdm-thin-film",
+    });
+    expect(tabRouteKey(tab1)).toBe("session:session-fem-1");
+    expect(tabRouteKey(tab2)).toBe("session:session-fdm-2");
+
+    // Duplicate-name collision (even differing only by punctuation/casing -> same slug)
+    // falls back to activeSessionId so both tabs remain uniquely addressable.
+    const collidingSessions = [
+      { current: true, name: "Permalloy Disk", session_id: "session-111", status: "awaiting_command" },
+      { current: false, name: "permalloy-disk", session_id: "session-222", status: "awaiting_command" },
+    ];
+
+    expect(
+      activeTabRoute({
+        activePort: null,
+        activeSessionId: "session-222",
+        currentSessionName: "permalloy-disk",
+        homeOpen: false,
+        instances: null,
+        localSessionCount: 2,
+        localSessions: collidingSessions,
+      }),
+    ).toEqual({
+      kind: "session",
+      port: null,
+      sessionId: "session-222",
+      slug: "session-222",
+    });
+
+    // Null name falls back to activeSessionId when multiple live sessions exist.
+    expect(
+      activeTabRoute({
+        activePort: null,
+        activeSessionId: "session-222",
+        currentSessionName: null,
+        homeOpen: false,
+        instances: null,
+        localSessionCount: 2,
+        localSessions: collidingSessions,
+      }),
+    ).toEqual({
+      kind: "session",
+      port: null,
+      sessionId: "session-222",
+      slug: "session-222",
+    });
   });
 });

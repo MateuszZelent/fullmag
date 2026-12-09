@@ -1616,11 +1616,7 @@ def _copy_regular_file(source: Path, target: Path, source_mode: int, label: str)
     os.chmod(target, 0o755 if source_mode & 0o111 else 0o644)
 
 
-PACKAGE_LIBRARY_PREFIXES = (
-    "libfullmag_fdm.so",
-    "libfullmag_fem.so",
-    "libfullmag_postprocess.so",
-)
+PACKAGE_LIBRARY_PREFIXES = ("libfullmag_fdm.so", "libfullmag_fem.so", "libfullmag_postprocess.so")
 
 
 def _resolve_package_library_alias(source_lib: Path, child: Path) -> Path:
@@ -2057,7 +2053,7 @@ def _build_environment(
         "FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT": native_target_build_root
         / "fullmag-postprocess-sys-stable"
         / "out"
-        / "native-build",
+        / "postprocess-cmake-build",
     }
     environment = dict(os.environ)
     environment.update(
@@ -2114,7 +2110,7 @@ def _build_environment(
     return environment
 
 
-def _hash_package(root: Path) -> list[dict[str, Any]]:
+def _hash_package(root: Path, *, require_postprocess: bool = True) -> list[dict[str, Any]]:
     if root.is_symlink() or not root.is_dir():
         _fail("built package root is not a regular directory")
     for relative in REQUIRED_PACKAGE_PATHS:
@@ -2127,14 +2123,16 @@ def _hash_package(root: Path) -> list[dict[str, Any]]:
     if marker != "cuda-fem-gpu":
         _fail(f"canonical build did not produce strict CUDA/FEM GPU mode: {marker!r}")
     libraries = []
-    for pattern in (
-        "lib/libfullmag_fdm.so*",
-        "lib/libfullmag_fem.so*",
-        "lib/libfullmag_postprocess.so*",
-    ):
+    for prefix in PACKAGE_LIBRARY_PREFIXES:
+        pattern = f"lib/{prefix}*"
         matches = sorted(root.glob(pattern))
-        if not matches or any(path.is_symlink() or not path.is_file() for path in matches):
+        if prefix == "libfullmag_postprocess.so":
+            if require_postprocess and (root / "lib" / prefix) not in matches:
+                _fail(f"built package is missing required output: lib/{prefix}")
+        elif not matches:
             _fail(f"built package is missing native library family: {pattern}")
+        if any(path.is_symlink() or not path.is_file() for path in matches):
+            _fail(f"built package contains invalid native library family: {pattern}")
         libraries.extend(matches)
     selected: set[Path] = set()
     for relative in REQUIRED_PACKAGE_PATHS:
@@ -2207,7 +2205,9 @@ def _validated_package(
     lanes = receipt.get("execution_lanes")
     if not isinstance(lanes, dict) or set(lanes) != set(LANES):
         _fail(f"{name} receipt does not attest all four execution lanes")
-    records = _hash_package(root)
+    # Receipts from before native postprocessing may legitimately omit the library.
+    # Compare their exact inventory so they can be rotated into rollback on upgrade.
+    records = _hash_package(root, require_postprocess=False)
     if receipt.get("artifacts") != records:
         _fail(f"{name} artifacts differ from its build receipt")
     return receipt, receipt_bytes, _package_children(

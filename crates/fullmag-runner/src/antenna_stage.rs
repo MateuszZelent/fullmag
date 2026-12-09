@@ -353,7 +353,8 @@ pub fn antenna_field_solution_signatures(
         "antenna current-solution signature",
     )?;
     let oersted_numerical_policy = match plan.conductor.oersted_realization {
-        fullmag_ir::OerstedRealization::BiotSavartMidpoint => serde_json::json!({
+        fullmag_ir::OerstedRealization::BiotSavartMidpoint
+        | fullmag_ir::OerstedRealization::DirectTetraQuadrature => serde_json::json!({
             "operator_version": fullmag_ir::ANTENNA_DIRECT_OERSTED_OPERATOR_VERSION,
             "base_quadrature_order": fullmag_ir::ANTENNA_DIRECT_OERSTED_BASE_QUADRATURE_ORDER,
             "maximum_subdivision_depth": fullmag_ir::ANTENNA_DIRECT_OERSTED_MAX_SUBDIVISION_DEPTH,

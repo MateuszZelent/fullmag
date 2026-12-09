@@ -872,13 +872,13 @@ function renderPipelineCanvas(
 }
 
 /**
- * Captures the composed viewport at a bounded output size. Pipelines that expose a final RGBA16F
- * frame use its color and alpha samples together; legacy pipelines retain the existing fallback.
+ * Captures the composed viewport synchronously into a bounded `HTMLCanvasElement`.
+ * Shared by both PNG export and deterministic multi-frame MP4/GIF animation capture.
  */
-export async function captureViewport3DImage(
+export function captureViewport3DCanvas(
   canvas: HTMLCanvasElement,
   options: Viewport3DImageCaptureOptions,
-): Promise<Blob> {
+): HTMLCanvasElement {
   const source = captureSources.get(canvas);
   if (!source) throw fail("the viewport capture source is not registered. Mount Viewport3DCaptureSource inside the scene.");
   assertCaptureReady(canvas, source);
@@ -904,11 +904,21 @@ export async function captureViewport3DImage(
   }
   try {
     if (restorePose) updateViewport3DCaptureLayouts(canvas);
-    const rendered = pipeline
+    return pipeline
       ? renderPipelineCanvas(source, pipeline, canvas, options, width, height, restorePose)
       : renderSceneCanvas(source, canvas, options, width, height);
-    return canvasToBlob(rendered);
   } finally {
     restorePose?.();
   }
+}
+
+/**
+ * Captures the composed viewport at a bounded output size. Pipelines that expose a final RGBA16F
+ * frame use its color and alpha samples together; legacy pipelines retain the existing fallback.
+ */
+export async function captureViewport3DImage(
+  canvas: HTMLCanvasElement,
+  options: Viewport3DImageCaptureOptions,
+): Promise<Blob> {
+  return canvasToBlob(captureViewport3DCanvas(canvas, options));
 }

@@ -88,6 +88,10 @@ pub fn scene_document_from_script_builder(builder: &ScriptBuilderState) -> Scene
         acoustic_drives: Vec::new(),
         mechanical_bcs: Vec::new(),
         mechanical_interfaces: Vec::new(),
+        tunnel_barriers: builder.tunnel_barriers.clone(),
+        exchange_bias_interfaces: builder.exchange_bias_interfaces.clone(),
+        interfacial_anisotropies: builder.interfacial_anisotropies.clone(),
+        external_circuits: builder.external_circuits.clone(),
         study: SceneStudyState {
             shared_domain_mesh_source: builder.shared_domain_mesh_source.clone(),
             interactive_session_requested: builder.interactive_session_requested,
@@ -245,6 +249,7 @@ pub fn scene_document_to_script_builder(
                 object_regions: object.regions.clone(),
                 allocated_region_ids: object.allocated_region_ids.clone(),
                 material_parameter_fields: object.material_parameter_fields.clone(),
+                voronoi_fields: object.voronoi_fields.clone(),
                 absorbing_boundary: object.absorbing_boundary.clone(),
                 visualization_hint: object.visualization_hint.clone(),
             })
@@ -325,6 +330,10 @@ pub fn scene_document_to_script_builder(
         magnetoelastic_modules: normalized_scene.magnetoelastic_modules.clone(),
         piezoelectric_modules: normalized_scene.piezoelectric_modules.clone(),
         electric_bcs: normalized_scene.electric_bcs.clone(),
+        tunnel_barriers: normalized_scene.tunnel_barriers.clone(),
+        exchange_bias_interfaces: normalized_scene.exchange_bias_interfaces.clone(),
+        interfacial_anisotropies: normalized_scene.interfacial_anisotropies.clone(),
+        external_circuits: normalized_scene.external_circuits.clone(),
         excitation_analysis: normalized_scene.current_modules.excitation_analysis.clone(),
     })
 }
@@ -1013,6 +1022,29 @@ pub fn scene_document_to_script_builder_overrides(
                 "eigen_frequency_max",
                 "eigen_k_path",
                 "eigen_magnetostatic_bc",
+                "stage_id",
+                "record_electrical",
+                "per_layer_magnetization",
+                "dc_bias_current",
+                "circuit_id",
+                "mode",
+                "schedule",
+                "settle_policy",
+                "stop_on_breakdown_ratio",
+                "record_per_layer_magnetization",
+                "currents_a",
+                "transient_discard_s",
+                "window_duration_s",
+                "record_psd",
+                "record_vortex_core",
+                "frequencies_hz",
+                "rf_power_dbm",
+                "field_vector_T",
+                "field_schedule_t",
+                "transient_cycles",
+                "average_cycles",
+                "lockin_demodulation",
+                "record_spatial_fft_snapshots",
             ] {
                 if let Some(value) = stage.extra.get(key) {
                     stage_fields.insert(key.to_string(), value.clone());
@@ -1111,6 +1143,18 @@ pub fn scene_document_to_script_builder_overrides(
             .collect::<Vec<_>>(),
         "mechanical_interfaces": scene.mechanical_interfaces.iter()
             .map(|iface| serde_json::to_value(iface).unwrap_or(Value::Null))
+            .collect::<Vec<_>>(),
+        "tunnel_barriers": scene.tunnel_barriers.iter()
+            .map(|item| serde_json::to_value(item).unwrap_or(Value::Null))
+            .collect::<Vec<_>>(),
+        "exchange_bias_interfaces": scene.exchange_bias_interfaces.iter()
+            .map(|item| serde_json::to_value(item).unwrap_or(Value::Null))
+            .collect::<Vec<_>>(),
+        "interfacial_anisotropies": scene.interfacial_anisotropies.iter()
+            .map(|item| serde_json::to_value(item).unwrap_or(Value::Null))
+            .collect::<Vec<_>>(),
+        "external_circuits": scene.external_circuits.iter()
+            .map(|item| serde_json::to_value(item).unwrap_or(Value::Null))
             .collect::<Vec<_>>(),
         "excitation_analysis": builder.excitation_analysis.as_ref().map(|analysis| serde_json::json!({
             "source": analysis.source,
@@ -1516,6 +1560,10 @@ fn geometry_override_value(geo: &ScriptBuilderGeometryEntry) -> Value {
         serde_json::to_value(&geo.material_parameter_fields)
             .unwrap_or_else(|_| Value::Array(Vec::new())),
     );
+    map.insert(
+        "voronoi_fields".to_string(),
+        serde_json::to_value(&geo.voronoi_fields).unwrap_or_else(|_| Value::Array(Vec::new())),
+    );
     Value::Object(map)
 }
 
@@ -1873,6 +1921,7 @@ fn scene_object_from_geometry(geometry: &ScriptBuilderGeometryEntry) -> SceneObj
         regions: geometry.object_regions.clone(),
         allocated_region_ids: geometry.allocated_region_ids.clone(),
         material_parameter_fields: geometry.material_parameter_fields.clone(),
+        voronoi_fields: geometry.voronoi_fields.clone(),
         absorbing_boundary: geometry.absorbing_boundary.clone(),
         visualization_hint: geometry.visualization_hint.clone(),
         notes: None,
@@ -3582,13 +3631,17 @@ mod tests {
                     ScriptBuilderMagneticInteractionEntry {
                         kind: ScriptBuilderMagneticInteractionKind::InterfacialDmi,
                         enabled: true,
-                        params: Some(serde_json::json!({ "dind": 2.5e-3 })),
+                        params: Some(serde_json::json!({
+                            "dind": 2.5e-3,
+                            "interface_normal": [0.0, 0.0, 1.0],
+                        })),
                     },
                     ScriptBuilderMagneticInteractionEntry {
                         kind: ScriptBuilderMagneticInteractionKind::UniaxialAnisotropy,
                         enabled: true,
                         params: Some(serde_json::json!({
                             "ku1": 4.2e4,
+                            "ku2": 0.0,
                             "axis": [0.0, 0.0, 1.0],
                         })),
                     },
@@ -3680,6 +3733,7 @@ mod tests {
                 }],
                 allocated_region_ids: vec!["flower:r1".to_string()],
                 material_parameter_fields: Vec::new(),
+                voronoi_fields: Vec::new(),
                 absorbing_boundary: None,
                 visualization_hint: Default::default(),
             }],
@@ -3773,6 +3827,10 @@ mod tests {
             magnetoelastic_modules: Vec::new(),
             piezoelectric_modules: Vec::new(),
             electric_bcs: Vec::new(),
+            tunnel_barriers: Vec::new(),
+            exchange_bias_interfaces: Vec::new(),
+            interfacial_anisotropies: Vec::new(),
+            external_circuits: Vec::new(),
             excitation_analysis: Some(crate::ScriptBuilderExcitationAnalysisState {
                 source: "cpw_1".to_string(),
                 method: "dispersion".to_string(),
@@ -6482,6 +6540,170 @@ mod tests {
                 fq_longitudinal_hz: Some(1.0e13),
                 fq_transverse_hz: Some(5.0e12),
             })
+        );
+    }
+
+    #[test]
+    fn mtj_collections_and_voronoi_round_trip_through_scene_builder_and_overrides() {
+        let mut builder = sample_builder();
+        let mut free_layer = builder.geometries[0].clone();
+        builder.geometries[0].name = "ref_layer".to_string();
+        builder.geometries[0].object_id = Some("ref_layer".to_string());
+        builder.geometries[0].object_regions.clear();
+        builder.geometries[0].allocated_region_ids.clear();
+
+        free_layer.name = "free_layer".to_string();
+        free_layer.object_id = Some("free_layer".to_string());
+        free_layer.object_regions.clear();
+        free_layer.allocated_region_ids.clear();
+        free_layer.voronoi_fields = vec![serde_json::from_value(serde_json::json!({
+            "object_id": "free_layer",
+            "grain_size": 12.0e-9,
+            "seed": 42,
+            "ms_std": 0.02,
+            "ku1_mean": 1500.0,
+            "ku1_std": 120.0,
+            "axis_distribution": "uniform_in_plane",
+            "gb_exchange_scale": 0.65
+        }))
+        .expect("voronoi fixture")];
+        builder.geometries.push(free_layer);
+        builder.initial_state = None;
+        builder.mesh_interfaces.clear();
+        builder.study_pipeline = None;
+
+        builder.tunnel_barriers = vec![serde_json::from_value(serde_json::json!({
+            "id": "tb_mgo",
+            "surface_selector": {
+                "kind": "multilayer_face_pair",
+                "lower_object_id": "ref_layer",
+                "upper_object_id": "free_layer",
+                "axis": "z"
+            },
+            "ra_p": 12.0e-12,
+            "tmr_0": 1.2,
+            "v_half": 0.45,
+            "v_breakdown": 1.4,
+            "refresh_mode": "per_rk_stage",
+            "barrier_formulation": "broken_h1_robin",
+            "reaction_on_reference": true,
+            "enabled": true
+        }))
+        .expect("tunnel barrier fixture")];
+        builder.exchange_bias_interfaces = vec![serde_json::from_value(serde_json::json!({
+            "id": "eb_afm",
+            "surface_selector": {
+                "kind": "box_face",
+                "object_id": "ref_layer",
+                "face": "bottom"
+            },
+            "J_eb": 8.5e-4,
+            "K_rot": 1.5e-4,
+            "direction": [1.0, 0.0, 0.0],
+            "af_model": "static_unidirectional",
+            "enabled": true
+        }))
+        .expect("exchange bias fixture")];
+        builder.interfacial_anisotropies = vec![serde_json::from_value(serde_json::json!({
+            "id": "ipma_fl",
+            "surface_selector": {
+                "kind": "box_face",
+                "object_id": "free_layer",
+                "face": "bottom"
+            },
+            "K_s": 1.1e-3,
+            "vcma_xi": 4.5e-14,
+            "barrier_thickness": 1.2e-9,
+            "tunnel_barrier_id": "tb_mgo",
+            "normal": [0.0, 0.0, 1.0],
+            "enabled": true
+        }))
+        .expect("ipma fixture")];
+        builder.external_circuits = vec![serde_json::from_value(serde_json::json!({
+            "id": "circ_4t",
+            "topology": "four_terminal",
+            "tunnel_barrier_id": "tb_mgo",
+            "z0": 50.0,
+            "r_series": 10.0,
+            "dc_bias_current": 1.0e-4,
+            "rf_power_dbm": -18.0,
+            "rf_frequency_hz": 450.0e6,
+            "enabled": true
+        }))
+        .expect("external circuit fixture")];
+        let base_stage = builder.stages[0].clone();
+        let mut iv_stage = base_stage.clone();
+        iv_stage.kind = "iv_sweep".to_string();
+        iv_stage.extra.insert("stage_id".to_string(), serde_json::json!("iv_1"));
+        iv_stage.extra.insert("mode".to_string(), serde_json::json!("voltage"));
+        iv_stage.extra.insert("schedule".to_string(), serde_json::json!([-0.2, 0.0, 0.2]));
+        iv_stage.extra.insert("circuit_id".to_string(), serde_json::json!("circ_4t"));
+
+        let mut bc_stage = base_stage.clone();
+        bc_stage.kind = "bias_current_sweep".to_string();
+        bc_stage.extra.insert("stage_id".to_string(), serde_json::json!("bc_1"));
+        bc_stage.extra.insert("currents_a".to_string(), serde_json::json!([-2.0e-4, 2.0e-4]));
+        bc_stage.extra.insert("circuit_id".to_string(), serde_json::json!("circ_4t"));
+
+        let mut rf_stage = base_stage;
+        rf_stage.kind = "rf_frequency_sweep".to_string();
+        rf_stage.extra.insert("stage_id".to_string(), serde_json::json!("rf_1"));
+        rf_stage.extra.insert("frequencies_hz".to_string(), serde_json::json!([350.0e6, 450.0e6]));
+        rf_stage.extra.insert("rf_power_dbm".to_string(), serde_json::json!(-20.0));
+        rf_stage.extra.insert("circuit_id".to_string(), serde_json::json!("circ_4t"));
+        rf_stage.extra.insert("record_spatial_fft_snapshots".to_string(), serde_json::json!(true));
+
+        builder.stages = vec![iv_stage, bc_stage, rf_stage];
+
+        let scene = scene_document_from_script_builder(&builder);
+        let round_trip = scene_document_to_script_builder(&scene)
+            .expect("MTJ scene should round-trip cleanly");
+        assert_eq!(round_trip.tunnel_barriers, builder.tunnel_barriers);
+        assert_eq!(
+            round_trip.exchange_bias_interfaces,
+            builder.exchange_bias_interfaces
+        );
+        assert_eq!(
+            round_trip.interfacial_anisotropies,
+            builder.interfacial_anisotropies
+        );
+        assert_eq!(round_trip.external_circuits, builder.external_circuits);
+        assert_eq!(
+            round_trip.geometries[1].voronoi_fields,
+            builder.geometries[1].voronoi_fields
+        );
+        assert_eq!(round_trip.stages.len(), 3);
+
+        let overrides = scene_document_to_script_builder_overrides(&scene)
+            .expect("MTJ overrides should serialize cleanly");
+        assert_eq!(overrides["tunnel_barriers"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            overrides["exchange_bias_interfaces"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            overrides["interfacial_anisotropies"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(overrides["external_circuits"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            overrides["geometries"][1]["voronoi_fields"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(overrides["stages"][0]["stage_id"], "iv_1");
+        assert_eq!(overrides["stages"][1]["currents_a"], serde_json::json!([-2.0e-4, 2.0e-4]));
+        assert_eq!(
+            overrides["stages"][2]["record_spatial_fft_snapshots"],
+            serde_json::json!(true)
         );
     }
 

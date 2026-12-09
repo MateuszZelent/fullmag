@@ -120,7 +120,27 @@ describe("analysis-runs pure model & shelf orchestration", () => {
         size_bytes: 12_582_912,
         source: "workspace",
       },
+      // Internal modal eigenmode archives must NOT appear as standalone Time-Domain trajectory cards
+      {
+        path: "/runs/session/stage/eigen/mode_fields.zarr",
+        name: "mode_fields.zarr",
+        format: "zarr_v2",
+        size_bytes: 28_311_552,
+        source: "workspace",
+      },
+      {
+        path: "/runs/session/frequency_domain/k0_modes.h5",
+        name: "k0_modes.h5",
+        format: "hdf5",
+        size_bytes: 4_194_304,
+        source: "workspace",
+      },
     ]);
+    expect(
+      trajEntries.map((entry) =>
+        entry.source.kind === "standalone-file" ? entry.source.path : "",
+      ),
+    ).toEqual(["/mnt/hpc/trajectories/sinc_waveguide.zarr"]);
 
     const entries = [
       buildEntryFromAnalysisSource(activeStudy),

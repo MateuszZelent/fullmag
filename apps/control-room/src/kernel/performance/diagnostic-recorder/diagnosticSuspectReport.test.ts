@@ -313,4 +313,82 @@ describe("buildDiagnosticSuspectReport", () => {
       ]),
     );
   });
+
+  it("excludes viewport-frame-window sampling intervals and preserves warning severity on sub-second long tasks", () => {
+    const report = buildDiagnosticSuspectReport(
+      artifact({
+        performance: [
+          {
+            byteLength: null,
+            detail: { source: "/_next/static/chunks/main.js" },
+            droppedCount: 0,
+            durationMs: 441.4,
+            id: "loaf-1",
+            kind: "performance",
+            lane: "main-thread",
+            name: DIAGNOSTIC_EVENT_NAMES.longAnimationFrame,
+            severity: "warning",
+            startTimeMs: 100,
+            timestampMs: 541,
+          },
+          {
+            byteLength: null,
+            detail: { source: "self" },
+            droppedCount: 0,
+            durationMs: 1_250,
+            id: "freeze-1",
+            kind: "performance",
+            lane: "main-thread",
+            name: DIAGNOSTIC_EVENT_NAMES.longTask,
+            severity: "critical",
+            startTimeMs: 600,
+            timestampMs: 1_850,
+          },
+        ],
+        viewport3d: [
+          {
+            byteLength: null,
+            contextLost: null,
+            detail: { frames: 1, windowMs: 189_024.8 },
+            dirtyReason: null,
+            droppedCount: 0,
+            durationMs: 189_024.8,
+            geometries: 0,
+            id: "idle-window",
+            kind: "viewport-frame-window",
+            lane: "viewport-3d",
+            materials: 0,
+            name: "fullmag.viewport3d.frame-window",
+            renderTargets: 0,
+            severity: "info",
+            startTimeMs: null,
+            textures: 0,
+            timestampMs: 200_000,
+            workers: 0,
+          },
+        ],
+      }),
+      () => 200_000,
+    );
+
+    expect(report.suspects).not.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          reason: expect.stringContaining("frame-window"),
+        }),
+      ]),
+    );
+    expect(report.suspects).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: "slow:loaf-1",
+          severity: "warning",
+        }),
+        expect.objectContaining({
+          id: "slow:freeze-1",
+          severity: "critical",
+        }),
+      ]),
+    );
+  });
 });

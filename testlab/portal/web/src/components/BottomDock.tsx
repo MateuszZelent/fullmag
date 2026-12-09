@@ -43,7 +43,7 @@ export function BottomDock(props: BottomDockProps) {
   return (
     <div className="fm-footer" data-testid="bottom-dock">
       <div className="fm-footer__bar">
-        <div className="fm-footer__tabs" role="tablist" aria-label="Zakładki dolnego doku TestLab">
+        <div className="fm-footer__tabs" role="tablist" aria-label="Zakładki dolnego doku FullMagValid">
           <button
             type="button"
             role="tab"

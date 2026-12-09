@@ -19,7 +19,7 @@ from tests.standard_problems.mumag.sp4.common.contract import (
 )
 
 
-TopologyVariant = Literal["all_tet", "mixed_p1"]
+TopologyVariant = Literal["all_tet", "mixed_p1", "pure_prism_p2"]
 LayerCount = Literal[1, 2, 3]
 
 STAGE1_LAYERS = "stage1-layers"
@@ -31,14 +31,16 @@ def validate_topology_layers(
     topology_variant: str,
     layers: int | None,
 ) -> None:
-    if topology_variant not in {"all_tet", "mixed_p1"}:
+    if topology_variant not in {"all_tet", "mixed_p1", "pure_prism_p2"}:
         raise ValueError(f"unsupported SP4 topology variant: {topology_variant}")
     if topology_variant == "all_tet":
         if layers is not None:
             raise ValueError("all_tet SP4 topology requires layers=None")
         return
     if isinstance(layers, bool) or layers not in {1, 2, 3}:
-        raise ValueError("mixed_p1 SP4 topology requires layers in {1, 2, 3}")
+        raise ValueError(
+            f"{topology_variant} SP4 topology requires layers in {{1, 2, 3}}"
+        )
 
 
 @dataclass(frozen=True)

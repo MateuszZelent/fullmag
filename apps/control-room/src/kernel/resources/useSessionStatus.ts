@@ -49,6 +49,7 @@ const SESSION_STATUS_REVISION_RESOURCE_KEYS: Array<
 export function resolveSessionStatusRevision(
   status: LiveStatusResource,
 ): number | null {
+  if (!status?.resources) return null;
   const revisions: number[] = [];
   for (const key of SESSION_STATUS_REVISION_RESOURCE_KEYS) {
     const revision = status.resources[key];

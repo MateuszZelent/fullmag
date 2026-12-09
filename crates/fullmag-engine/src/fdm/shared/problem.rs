@@ -12,6 +12,27 @@ use crate::fdm::shared::terms::{SlonczewskiTimeExpression, TimeEvaluationSide};
 use sha2::Digest;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Execute a full FDM CPU time step inside a Rayon worker thread when running
+/// multi-threaded so inner parallel field/integrator loops schedule via the
+/// worker-local deque instead of injecting dozens of cold jobs per step into
+/// the global crossbeam `Injector` queue (which allocates a 1520 B block every
+/// 31 injections).
+#[cfg(feature = "parallel")]
+#[inline]
+fn run_in_rayon_worker<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    if rayon::current_thread_index().is_some() || rayon::current_num_threads() <= 1 {
+        f()
+    } else {
+        rayon::join(f, || ()).0
+    }
+}
+
+#[cfg(not(feature = "parallel"))]
+#[inline]
+fn run_in_rayon_worker<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
 #[derive(Debug)]
 pub struct ExchangeLlgProblem {
     pub grid: GridShape,
@@ -786,7 +807,7 @@ impl ExchangeLlgProblem {
         bufs.begin_adaptive_step();
         self.set_thermal_dt_for_attempt(dt);
 
-        let result = match endpoint_policy {
+        let result = run_in_rayon_worker(|| match endpoint_policy {
             StepEndpointPolicy::HardPhysicalEndpoint => match self.dynamics.integrator {
                 TimeIntegrator::RK45 if self.soa_fast_path_supported() => {
                     self.rk45_step_soa_buf_at_hard_endpoint(state, dt, ws, bufs, evaluation)
@@ -821,7 +842,7 @@ impl ExchangeLlgProblem {
                 }
                 TimeIntegrator::ABM3 => self.abm3_step_buf(state, dt, ws, bufs, evaluation),
             },
-        };
+        });
         self.clear_thermal_dt_for_attempt();
         if result.is_ok() {
             self.restore_frozen_reference(&mut state.magnetization);
@@ -905,7 +926,7 @@ impl ExchangeLlgProblem {
         bufs.begin_adaptive_step();
         self.set_thermal_dt_for_attempt(dt);
 
-        let result = match endpoint_policy {
+        let result = run_in_rayon_worker(|| match endpoint_policy {
             StepEndpointPolicy::HardPhysicalEndpoint => match self.dynamics.integrator {
                 TimeIntegrator::RK45 => {
                     self.rk45_step_soa_state_buf_at_hard_endpoint(state, dt, ws, bufs, evaluation)
@@ -930,7 +951,7 @@ impl ExchangeLlgProblem {
                     self.abm3_step_soa_state_buf(state, dt, ws, bufs, evaluation)
                 }
             },
-        };
+        });
         self.clear_thermal_dt_for_attempt();
         if result.is_ok() {
             self.advance_thermal_step();

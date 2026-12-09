@@ -70,6 +70,11 @@ html_theme_options = {
         {"content": "Control Room", "url": "frontend/index"},
         {"content": "Python API", "url": "python-api/index"},
         {
+            "content": "Validation",
+            "url": "validation/index",
+            "tooltip": "Analytical oracles, µMAG Standard Problems, CPU/GPU parity, and FEM/FDM benchmarks",
+        },
+        {
             "content": "Acknowledgements",
             "url": "acknowledgements/index",
             "tooltip": "EU Horizon Europe MSCA Grant 101208951 (CNMA) & Scientific Heritage",
@@ -90,6 +95,7 @@ html_js_files = [
     "status-navigation.js",
     "fullmag-embed.js",
     "interactive-dispersion-figures.js",
+    "interactive-mc-fmr-figures.js",
 ]
 
 page_last_modified_label = "Last changes:"

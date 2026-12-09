@@ -5,6 +5,7 @@ import {
   FileCode2,
   FilePlus2,
   Layers,
+  LayoutGrid,
   ListChecks,
   MonitorPlay,
   PanelBottom,
@@ -16,6 +17,7 @@ import {
 } from "lucide-react";
 
 import type { ScenarioMode, UiScope } from "@testlab/contracts";
+import type { LeftSectionId } from "./SideRail";
 
 export type RibbonTabId = "scenarios" | "runs" | "suites" | "environments";
 
@@ -38,7 +40,7 @@ export interface CommandRibbonProps {
   readonly onToggleLeftPanel: () => void;
   readonly onToggleRightPanel: () => void;
   readonly onToggleBottomDock: () => void;
-  readonly onSelectSection: (section: "solver_headless" | "ui" | "suites" | "runs" | "schedules" | "environments") => void;
+  readonly onSelectSection: (section: LeftSectionId) => void;
 }
 
 const RIBBON_TABS: readonly { id: RibbonTabId; label: string }[] = [
@@ -53,14 +55,14 @@ export function CommandRibbon(props: CommandRibbonProps) {
     <section
       className="fm-slot"
       data-slot-id="ribbon"
-      aria-label="Pasek poleceń TestLab"
+      aria-label="Pasek poleceń FullMagValid"
     >
       <div
         className="fm-ribbon"
         data-expanded={props.expanded ? "true" : "false"}
       >
         <div className="fm-ribbon__tabbar">
-          <div className="fm-ribbon__tabs" role="tablist" aria-label="Konteksty TestLab">
+          <div className="fm-ribbon__tabs" role="tablist" aria-label="Konteksty FullMagValid">
             {RIBBON_TABS.map((tab) => (
               <button
                 key={tab.id}
@@ -182,6 +184,14 @@ export function CommandRibbon(props: CommandRibbonProps) {
                       <ListChecks size={18} aria-hidden="true" />
                       <span className="tl-ribbon-action-btn__label">Kolejka prób</span>
                     </button>
+                    <button
+                      type="button"
+                      className="tl-ribbon-action-btn"
+                      onClick={() => props.onSelectSection("matrix")}
+                    >
+                      <LayoutGrid size={18} aria-hidden="true" />
+                      <span className="tl-ribbon-action-btn__label">Macierz</span>
+                    </button>
                   </div>
                   <div className="fm-ribbon-group__label">
                     <span>Wykonanie</span>
@@ -244,7 +254,7 @@ export function CommandRibbon(props: CommandRibbonProps) {
                   </button>
                 </div>
                 <div className="fm-ribbon-group__label">
-                  <span>Organizacja (Etap 4)</span>
+                  <span>Kampanie i bramki</span>
                 </div>
               </div>
             ) : (

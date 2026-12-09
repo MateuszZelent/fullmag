@@ -98,6 +98,27 @@ class BackendPackageTests(unittest.TestCase):
         records = backend._copy_package(workspace, output)
         return output, records
 
+    def test_legacy_postprocess_inventory_allows_rotation_but_not_new_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output, records = self._published_package(Path(directory))
+            library = "lib/libfullmag_postprocess.so"
+            receipt = {
+                "schema": backend.RECEIPT_SCHEMA,
+                "state": "succeeded",
+                "execution_lanes": dict.fromkeys(backend.LANES),
+                "artifacts": records,
+            }
+            receipt_path = output / "backend-build-receipt.json"
+            receipt_path.write_text(json.dumps(receipt))
+            (output / library).unlink()
+            with self.assertRaisesRegex(backend.BackendBuildError, "artifacts differ"):
+                backend._validated_package(output, "recorded library")
+            receipt["artifacts"] = [r for r in records if r["path"] != library]
+            receipt_path.write_text(json.dumps(receipt))
+            backend._validated_package(output, "legacy package")
+            with self.assertRaisesRegex(backend.BackendBuildError, "libfullmag_postprocess"):
+                backend._hash_package(output)
+
     @staticmethod
     def _copy_into_marked_candidate(workspace, candidate, package_root, build_root):
         marker = candidate / backend.PACKAGE_CANDIDATE_MARKER
@@ -3809,7 +3830,8 @@ class BackendPackageTests(unittest.TestCase):
                 self.assertTrue(first.is_relative_to(root))
                 self.assertIn(".fullmag-build", first.parts)
                 self.assertIn("backend-dev", first.parts)
-                self.assertIn("native-build", first.parts)
+                expected_dir = "postprocess-cmake-build" if name == "FULLMAG_POSTPROCESS_NATIVE_BUILD_ROOT" else "native-build"
+                self.assertEqual(first.name, expected_dir)
             self.assertNotEqual(
                 Path(first_environment["FULLMAG_FDM_NATIVE_BUILD_ROOT"]),
                 Path(first_environment["FULLMAG_FEM_NATIVE_BUILD_ROOT"]),

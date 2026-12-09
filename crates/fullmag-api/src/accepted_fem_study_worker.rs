@@ -647,18 +647,28 @@ fn validate_native_fem_preflight(
         bail!("accepted FEM preflight requires a time-domain FEM plan");
     };
     if produces_relax_handoff {
-        if accepted_runtime.resolved_device != "cpu"
+        if !matches!(accepted_runtime.resolved_device.as_str(), "cpu" | "gpu")
             || !matches!(&problem.study, StudyIR::Relaxation { .. })
             || fem_plan.relaxation.is_none()
         {
-            bail!("accepted equilibrium handoff requires a native FEM CPU Relax stage");
+            bail!("accepted equilibrium handoff requires a native FEM CPU/GPU Relax stage");
         }
         fullmag_runner::validate_fem_relaxation_producer_source_scope(fem_plan)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         fullmag_runner::accepted_fem_static_pbc_lane(fem_plan)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     } else if !fem_plan.mesh.periodic_node_pairs.is_empty() {
-        bail!("accepted FEM preflight rejects static PBC without a native FemStaticPbcLane attestation for a certified Relax handoff");
+        // Non-handoff static PBC (Relax or TimeEvolution) requires a qualified native
+        // FemStaticPbcLane; certified Relax-to-Eigen handoff additionally requires the
+        // runner-emitted FemStaticPbcLane attestation verified in accepted_relax_equilibrium.
+        if fullmag_runner::accepted_fem_static_pbc_lane(fem_plan)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?
+            .is_none()
+        {
+            bail!(
+                "accepted FEM preflight rejects static PBC without a native FemStaticPbcLane attestation"
+            );
+        }
     }
     Ok(())
 }
@@ -837,6 +847,7 @@ mod source_contract_tests {
             .0;
         assert!(source.contains("AcceptedFemExecutionOutcome::Cancelled"));
         assert!(source.contains("FemStaticPbcLane attestation"));
+        assert!(source.contains("fullmag_runner::accepted_fem_static_pbc_lane(fem_plan)"));
         assert!(!source.contains("runner was cancelled before final-state publication"));
     }
 

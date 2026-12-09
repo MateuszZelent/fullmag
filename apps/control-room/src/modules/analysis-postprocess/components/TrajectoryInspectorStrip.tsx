@@ -190,8 +190,11 @@ export function TrajectoryInspectorStrip({
 
       {inspectMeta ? (
         <dl
-          className="mt-fm-2 grid grid-cols-2 gap-x-fm-4 gap-y-fm-1 border-t border-fm-subtle pt-fm-2 sm:grid-cols-3 lg:grid-cols-6"
+          className="mt-fm-2 grid gap-x-fm-4 gap-y-fm-1 border-t border-fm-subtle pt-fm-2"
           data-slot="trajectory-metadata-grid"
+          style={{
+            gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 96px), 1fr))",
+          }}
         >
           <div className="min-w-0">
             <dt className="text-fm-2xs text-fm-muted">Shape</dt>

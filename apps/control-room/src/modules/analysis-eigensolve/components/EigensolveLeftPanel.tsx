@@ -4,6 +4,7 @@ import { useContext, useEffect, useState, type JSX } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
+  AnalyzeCalculationRunsShelf,
   useAnalysisContextSelector,
   useAnalysisContextStore,
   useDerivedDatasetRegistry,
@@ -12,7 +13,7 @@ import {
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
-import { buildModeVectorCacheKey, eigensolveBulkModeLoader } from "../bulkModeLoader";
+import { eigensolveBulkModeLoader } from "../bulkModeLoader";
 import {
   formatEigenNumber,
   resolveEigensolveBundle,
@@ -22,9 +23,11 @@ import {
 import {
   eigensolveModuleStore,
   resolveEigensolveSelectionForOwner,
+  resolveEigensolveSourceKeys,
   useEigensolveApiScope,
   useEigensolveSelector,
 } from "../eigensolveStore";
+import { useEigensolveSessionSync } from "../useEigensolveSessionSync";
 
 const SORT_OPTIONS: readonly { label: string; accessibleLabel: string; value: EigenModeSortKey }[] = [
   { label: "f", accessibleLabel: "Sort by frequency f", value: "frequency" },
@@ -34,12 +37,15 @@ const SORT_OPTIONS: readonly { label: string; accessibleLabel: string; value: Ei
 ];
 
 export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  useEigensolveSessionSync();
   const kernel = useContext(KernelContext);
   const kernelApi = kernel?.api;
   const analysisContext = useAnalysisContextStore();
   const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
+  const focusDatasetId = useAnalysisContextSelector((s) => s.focus?.datasetId ?? null);
+  const focusStageId = useAnalysisContextSelector((s) => s.focus?.stageId ?? null);
   const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
   const [, setRev] = useState(0);
 
@@ -60,13 +66,14 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
   const material = useEigensolveSelector((s) => s.material);
   const nativeModes = useEigensolveSelector((s) => s.nativeModes);
 
-  const scopedSourceKey = activeSource
-    ? buildModeVectorCacheKey(activeSource.id, {
-        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
-        sessionId: activeSessionId,
-        sessionScopeKey: activeSessionScopeKey,
-      })
-    : null;
+  const { pinnedSourceId: scopedSourceKey } = resolveEigensolveSourceKeys({
+    activeSourceId: activeSource?.id ?? null,
+    api: kernelApi,
+    activeSessionId,
+    activeSessionScopeKey,
+    focusDatasetId,
+    focusStageId,
+  });
   const { selectedModeId } = resolveEigensolveSelectionForOwner(
     {
       selectionOwnerKey,
@@ -110,9 +117,35 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
         overscrollBehavior: "contain",
       }}
     >
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-        <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Eigenmode Spectrum</strong>
-        <Badge variant="secondary">{bundle.sortedModes.length}</Badge>
+      <AnalyzeCalculationRunsShelf
+        moduleId="analysis.eigensolve"
+        title="Eigensolve Runs"
+      />
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+          <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Eigenmode Spectrum</strong>
+          <Badge variant="secondary">{bundle.sortedModes.length}</Badge>
+        </div>
+        {bundle.sortedModes.length > 0 && (
+          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
+            <Badge
+              variant={
+                bundle.spectrumContext.kind === "k0_fmr" ||
+                bundle.spectrumContext.kind === "dispersion"
+                  ? "accent"
+                  : "secondary"
+              }
+            >
+              {bundle.spectrumContext.shortBadge}
+            </Badge>
+            {bundle.spectrumContext.externalFieldMT != null && (
+              <Badge variant="secondary">
+                B₀ {formatEigenNumber(bundle.spectrumContext.externalFieldMT, 0, "mT")}
+              </Badge>
+            )}
+          </div>
+        )}
       </div>
 
       <SegmentedControl
@@ -152,8 +185,21 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
                 }}
                 style={{ justifyContent: "space-between", width: "100%", fontSize: "var(--fm-font-size-xs)" }}
               >
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {mode.label}
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    minWidth: 0,
+                    overflow: "hidden",
+                  }}
+                >
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {mode.label}
+                  </span>
+                  {mode.hasSpatialVector ? (
+                    <Badge variant="accent">3D</Badge>
+                  ) : null}
                 </span>
                 <span>{formatEigenNumber(mode.frequencyGHz, 2, "GHz")}</span>
               </Button>

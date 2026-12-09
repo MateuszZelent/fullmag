@@ -1167,6 +1167,28 @@ def _extract_mesh_data(
             provisional_interface_markers,
         )
 
+    # Compact away unreferenced 0D geometric construction nodes (e.g. Gmsh
+    # Circle arc centers emitted by shared-GEO ring/antidot geometries) that
+    # belong to no volume cell or boundary facet and would otherwise receive
+    # zero FEM projection mass during recovery.
+    if nodes.shape[0] > 0 and (cell_nodes_array.size > 0 or facet_nodes_array.size > 0):
+        used_mask = np.zeros(nodes.shape[0], dtype=bool)
+        if cell_nodes_array.size > 0:
+            used_mask[cell_nodes_array] = True
+        if facet_nodes_array.size > 0:
+            used_mask[facet_nodes_array] = True
+        if not bool(np.all(used_mask)):
+            kept_indices = np.flatnonzero(used_mask)
+            remap = np.full(nodes.shape[0], -1, dtype=np.int32)
+            remap[kept_indices] = np.arange(kept_indices.size, dtype=np.int32)
+            nodes = nodes[kept_indices]
+            node_tags = np.asarray(node_tags, dtype=np.int64)[kept_indices]
+            node_index, _ = _build_node_lookup(node_tags)
+            if cell_nodes_array.size > 0:
+                cell_nodes_array = remap[cell_nodes_array]
+            if facet_nodes_array.size > 0:
+                facet_nodes_array = remap[facet_nodes_array]
+
     aligned_quality = _align_quality_report_to_element_tags(
         quality,
         extracted_element_tags,
@@ -1218,12 +1240,42 @@ def _extract_mesh_data(
         provisional_interface_markers=provisional_interface_markers,
         boundary_role_markers=boundary_role_markers,
     )
+    vertex_ids = list(node_tags)
+    if cell_nodes_array.size > 0:
+        used_nodes = np.unique(cell_nodes_array)
+        if used_nodes.size < nodes.shape[0]:
+            used_mask = np.zeros(nodes.shape[0], dtype=bool)
+            used_mask[used_nodes] = True
+            facets_covered = (
+                facet_nodes_array.size == 0 or bool(np.all(used_mask[facet_nodes_array]))
+            )
+            periodic_covered = all(
+                used_mask[int(pair["node_a"])] and used_mask[int(pair["node_b"])]
+                for pair in periodic_node_pairs
+            )
+            if facets_covered and periodic_covered:
+                old_to_new = np.full(nodes.shape[0], -1, dtype=np.int32)
+                old_to_new[used_nodes] = np.arange(used_nodes.size, dtype=np.int32)
+                nodes = nodes[used_nodes]
+                vertex_ids = [vertex_ids[int(idx)] for idx in used_nodes]
+                cell_nodes_array = old_to_new[cell_nodes_array]
+                if facet_nodes_array.size > 0:
+                    facet_nodes_array = old_to_new[facet_nodes_array]
+                if periodic_node_pairs:
+                    periodic_node_pairs = [
+                        {
+                            **pair,
+                            "node_a": int(old_to_new[int(pair["node_a"])]),
+                            "node_b": int(old_to_new[int(pair["node_b"])]),
+                        }
+                        for pair in periodic_node_pairs
+                    ]
     return MeshData(
         nodes=nodes,
         vertex_identity={
             "schema_version": "mesh_vertex_identity.v1",
             "issuer": "gmsh_node_tags.v1",
-            "vertex_ids": list(node_tags),
+            "vertex_ids": vertex_ids,
         },
         cell_types=cell_types,
         cell_offsets=cell_offsets_array,

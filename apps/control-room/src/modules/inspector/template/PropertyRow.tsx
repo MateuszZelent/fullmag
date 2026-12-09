@@ -191,6 +191,10 @@ export function evaluateInspectorRowError<TDraft>(
   const value = readDraftValue(draft, key);
 
   if (row.type === "quantity" || row.type === "number") {
+    const isEmptyAllowed = row.type === "quantity" && row.allowEmpty === true;
+    if (isEmptyAllowed && (value === null || value === undefined)) {
+      return row.serverError?.(draft) ?? null;
+    }
     if (typeof value !== "number" || !Number.isFinite(value)) {
       return "Enter a finite number, for example 2.6e10.";
     }
@@ -232,7 +236,9 @@ export function evaluateInspectorRowError<TDraft>(
 interface QuantityNumberFieldProps {
   id: string;
   label: string;
-  value: number;
+  value: number | null;
+  allowEmpty?: boolean;
+  placeholder?: string;
   units?: readonly [UnitOption, ...UnitOption[]];
   activeUnit: UnitOption;
   unitSuffix?: string;
@@ -241,7 +247,7 @@ interface QuantityNumberFieldProps {
   describedBy?: string;
   resetToken?: number;
   onDisplayUnitChange?: (unit: string) => void;
-  onCommitSI: (nextSI: number) => void;
+  onCommitSI: (nextSI: number | null) => void;
   onBlurField: () => void;
   onParseErrorChange: (error: string | null) => void;
 }
@@ -250,6 +256,8 @@ function QuantityNumberField({
   id,
   label,
   value,
+  allowEmpty = false,
+  placeholder,
   units,
   activeUnit,
   unitSuffix,
@@ -262,7 +270,8 @@ function QuantityNumberField({
   onBlurField,
   onParseErrorChange,
 }: QuantityNumberFieldProps) {
-  const formattedDisplay = formatQuantityDisplay(value, activeUnit.toSiFactor);
+  const formattedDisplay =
+    value === null ? "" : formatQuantityDisplay(value, activeUnit.toSiFactor);
   const [rawText, setRawText] = useState(formattedDisplay);
   const [localParseError, setLocalParseError] = useState<string | null>(null);
   const focusedRef = useRef(false);
@@ -296,7 +305,8 @@ function QuantityNumberField({
     const nextOption = units?.find((entry) => entry.unit === nextUnitName);
     if (!nextOption) return;
     // Unit switching updates presentation only without mutating draft[key] or marking dirty.
-    const nextDisplay = formatQuantityDisplay(value, nextOption.toSiFactor);
+    const nextDisplay =
+      value === null ? "" : formatQuantityDisplay(value, nextOption.toSiFactor);
     focusedRef.current = false;
     prevSyncedRef.current = { formattedDisplay: nextDisplay, unit: nextUnitName, resetToken };
     setLocalParseError(null);
@@ -315,11 +325,27 @@ function QuantityNumberField({
         disabled={disabled}
         id={id}
         inputMode="decimal"
+        placeholder={placeholder}
         spellCheck={false}
         type="text"
         value={rawText}
         onBlur={() => {
           focusedRef.current = false;
+          if (allowEmpty && rawText.trim() === "") {
+            prevSyncedRef.current = {
+              formattedDisplay: "",
+              unit: activeUnit.unit,
+              resetToken,
+            };
+            setLocalParseError(null);
+            onParseErrorChangeRef.current(null);
+            if (value !== null) {
+              onCommitSI(null);
+            }
+            setRawText("");
+            onBlurField();
+            return;
+          }
           const parsedSI = parseQuantityInputToSI(rawText, activeUnit.toSiFactor);
           if (parsedSI === null) {
             const msg = "Enter a valid number, for example 1.5e-3.";
@@ -345,6 +371,14 @@ function QuantityNumberField({
         onChange={(event) => {
           const nextText = event.target.value;
           setRawText(nextText);
+          if (allowEmpty && nextText.trim() === "") {
+            setLocalParseError(null);
+            onParseErrorChangeRef.current(null);
+            if (value !== null) {
+              onCommitSI(null);
+            }
+            return;
+          }
           const parsedSI = parseQuantityInputToSI(nextText, activeUnit.toSiFactor);
           if (parsedSI !== null) {
             const finalSI = parsedSI;
@@ -1103,15 +1137,22 @@ export function PropertyRow<TDraft>({
   switch (row.type) {
     case "quantity": {
       const unitOption = activeUnit ?? row.units[0];
-      const numericValue = typeof value === "number" ? value : 0;
+      const numericValue =
+        typeof value === "number" && Number.isFinite(value)
+          ? value
+          : row.allowEmpty
+            ? null
+            : 0;
       controlNode = (
         <QuantityNumberField
           activeUnit={unitOption}
+          allowEmpty={row.allowEmpty}
           describedBy={describedBy}
           disabled={isDisabled}
           id={controlId}
           invalid={showErr}
           label={row.label ?? key ?? "Quantity"}
+          placeholder={row.placeholder}
           resetToken={effectiveResetToken}
           units={row.units}
           value={numericValue}

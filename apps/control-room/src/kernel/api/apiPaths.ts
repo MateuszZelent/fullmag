@@ -164,6 +164,10 @@ export const ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SPECTRUM_V3_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/frequency-domain/eigen/spectrum.v3",
 );
 
+export const ANALYSIS_FREQUENCY_DOMAIN_EIGEN_FOURIER_SPECTRUM_V1_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1",
+);
+
 export const ANALYSIS_FREQUENCY_DOMAIN_EIGEN_FIELD_SWEEP_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/frequency-domain/eigen/field-sweep",
 );
@@ -179,6 +183,10 @@ export const ANALYSIS_FREQUENCY_DOMAIN_EIGEN_DISPERSION_PATH = openApiV2Path(
 export const ANALYSIS_FREQUENCY_DOMAIN_EIGEN_DIAGNOSTICS_V2_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/frequency-domain/eigen/diagnostics.v2",
 );
+export const ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SOLVER_DIAGNOSTICS_V1_PATH =
+  openApiV2Path(
+    "/v2/sessions/current/analysis/frequency-domain/eigen/diagnostics/solver.v1",
+  );
 
 export const ANALYSIS_FREQUENCY_DOMAIN_EIGEN_MODE_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/frequency-domain/eigen/modes/{sample_index}/{mode_index}",
@@ -287,6 +295,62 @@ export const ANALYSIS_HYSTERESIS_SETTLE_TRACE_PATH = openApiV2Path(
 
 export const ANALYSIS_EIGEN_BRANCHES_V2_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/eigen/branches.v2",
+);
+
+export const ANALYSIS_MTJ_BIAS_CURRENT_SWEEP_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/bias-current-sweep/{stage_id}",
+);
+
+export const ANALYSIS_MTJ_IV_SWEEP_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/iv-sweep/{stage_id}",
+);
+
+export const ANALYSIS_MTJ_RF_FREQUENCY_SWEEP_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/rf-frequency-sweep/{stage_id}",
+);
+
+export const ANALYSIS_MTJ_SPATIAL_FFT_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/spatial-fft/{stage_id}",
+);
+
+export const ANALYSIS_MTJ_SPATIAL_FFT_FIELD_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/spatial-fft/{stage_id}/field.bin",
+);
+
+export const MODEL_TUNNEL_BARRIERS_PATH = openApiV2Path(
+  "/v2/sessions/current/model/tunnel-barriers",
+);
+
+export const MODEL_TUNNEL_BARRIER_PATH = openApiV2Path(
+  "/v2/sessions/current/model/tunnel-barriers/{id}",
+);
+
+export const MODEL_EXCHANGE_BIAS_INTERFACES_PATH = openApiV2Path(
+  "/v2/sessions/current/model/exchange-bias-interfaces",
+);
+
+export const MODEL_EXCHANGE_BIAS_INTERFACE_PATH = openApiV2Path(
+  "/v2/sessions/current/model/exchange-bias-interfaces/{id}",
+);
+
+export const MODEL_INTERFACIAL_ANISOTROPIES_PATH = openApiV2Path(
+  "/v2/sessions/current/model/interfacial-anisotropies",
+);
+
+export const MODEL_INTERFACIAL_ANISOTROPY_PATH = openApiV2Path(
+  "/v2/sessions/current/model/interfacial-anisotropies/{id}",
+);
+
+export const MODEL_EXTERNAL_CIRCUITS_PATH = openApiV2Path(
+  "/v2/sessions/current/model/external-circuits",
+);
+
+export const MODEL_EXTERNAL_CIRCUIT_PATH = openApiV2Path(
+  "/v2/sessions/current/model/external-circuits/{id}",
+);
+
+export const MODEL_MTJ_VALIDATION_PATH = openApiV2Path(
+  "/v2/sessions/current/model/mtj-validation",
 );
 
 export const ANALYSIS_EIGEN_DISPERSION_CSV_PATH = openApiV2Path(
@@ -654,6 +718,10 @@ export const MESHING_BUILDS_PATH = openApiV2Path(
 export const MESHING_BUILDS_CURRENT_PATH = openApiV2Path(
   "/v2/sessions/current/meshing/builds/current",
 );
+
+/** Pending OpenAPI export: POST cancels the active mesh build for the session. */
+export const MESH_BUILD_CURRENT_CANCEL_PATH =
+  "/v2/sessions/current/meshing/builds/current/cancel" as const;
 
 export const MESHING_BUILDS_LATEST_SUCCESSFUL_PATH = openApiV2Path(
   "/v2/sessions/current/meshing/builds/latest-successful",
@@ -1222,6 +1290,9 @@ export const PROJECT_STUDY_RESULT_SCALARS_PATH = `${PROJECT_STUDY_RESULT_STATE_P
 export const WORKSPACE_BROWSE_PATH = "/v2/workspace/browse";
 export const ANALYSIS_SESSIONLESS_TRAJECTORIES_BASE_PATH = "/v2/analysis/postprocessing/trajectories";
 export const ANALYSIS_SESSIONLESS_RUNS_BASE_PATH = "/v2/analysis/runs";
+export const ANALYSIS_RUN_RECOVER_MODAL_PUBLICATION_PATH = openApiV2Path(
+  "/v2/analysis/runs/{run_id}/recover-modal-publication",
+);
 export const ANALYSIS_SIDECAR_PERSISTENCE_PATH = "/v2/analysis/persistence/sidecar";
 
 export const PROJECT_SOLUTION_SET_DISCOVERY_PATH = openApiV2Path(

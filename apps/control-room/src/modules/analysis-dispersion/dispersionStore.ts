@@ -2,6 +2,7 @@
 
 import { useCallback, useRef, useSyncExternalStore } from "react";
 
+import type { ModalWindowCompletenessInfo } from "@/modules/inspector/public";
 import type { PlotExportMode } from "@/shared/export-3d";
 import type {
   DispersionModelId,
@@ -15,7 +16,34 @@ import {
   type DispersionMaterialPresetId,
   type DispersionSelectedPoint,
   type DispersionUiRegime,
+  type NativeEigenFourierSpectrumPayload,
 } from "./dispersionModel";
+
+export type FourierColormapId =
+  | "inferno"
+  | "magma"
+  | "viridis"
+  | "plasma"
+  | "cividis"
+  | "turbo";
+
+export interface DispersionWindowDiagnosticsState {
+  readonly sourceKey: string | null;
+  readonly completeness: ModalWindowCompletenessInfo | null;
+}
+
+export const INITIAL_DISPERSION_WINDOW_DIAGNOSTICS_STATE: DispersionWindowDiagnosticsState =
+  Object.freeze({
+    sourceKey: null,
+    completeness: null,
+  });
+
+export interface SelectedFourierMode {
+  readonly modeIndex: number;
+  readonly frequencyGHz: number;
+  readonly kCoordRadPerUm: number;
+  readonly peakIntensity: number;
+}
 
 export interface DispersionExportDialogState {
   readonly target: "3d" | "ifc-2d";
@@ -46,6 +74,29 @@ export interface DispersionModuleState {
   readonly zoom: number;
   readonly selectedPoint: DispersionSelectedPoint | null;
   readonly exportDialog: DispersionExportDialogState | null;
+  readonly nativeFourierSpectrum: NativeEigenFourierSpectrumPayload | null;
+  readonly windowDiagnostics: DispersionWindowDiagnosticsState;
+  // Interactive Fourier I(k, f) plot & colorbar controls (shared by plot card + right inspector)
+  readonly fourierScale: "log" | "linear";
+  readonly fourierKernel: "gaussian" | "lorentzian";
+  readonly fourierComponent: string;
+  readonly fourierBroadeningGHz: number;
+  readonly fourierFreqBins: 200 | 400 | 600 | 900;
+  readonly fourierColormap: FourierColormapId;
+  readonly fourierDbMin: number;
+  readonly fourierDbMax: number;
+  readonly fourierLinearMin: number;
+  readonly fourierLinearMax: number;
+  readonly fourierShowColorbar: boolean;
+  readonly fourierKMinRadPerUm: number | null;
+  readonly fourierKMaxRadPerUm: number | null;
+  readonly fourierFMinGHz: number | null;
+  readonly fourierFMaxGHz: number | null;
+  readonly fourierShowOverlay: boolean;
+  readonly fourierShowPeaks: boolean;
+  readonly fourierShowGrid: boolean;
+  readonly fourierShowK0Line: boolean;
+  readonly selectedFourierMode: SelectedFourierMode | null;
 }
 
 export const DEFAULT_DISPERSION_MODULE_STATE: DispersionModuleState = {
@@ -75,6 +126,28 @@ export const DEFAULT_DISPERSION_MODULE_STATE: DispersionModuleState = {
   zoom: 1.0,
   selectedPoint: null,
   exportDialog: null,
+  nativeFourierSpectrum: null,
+  fourierScale: "log",
+  fourierKernel: "gaussian",
+  fourierComponent: "total",
+  fourierBroadeningGHz: 0.015,
+  fourierFreqBins: 600,
+  fourierColormap: "inferno",
+  fourierDbMin: -35,
+  fourierDbMax: 0,
+  fourierLinearMin: 0,
+  fourierLinearMax: 1,
+  fourierShowColorbar: true,
+  fourierKMinRadPerUm: null,
+  fourierKMaxRadPerUm: null,
+  fourierFMinGHz: null,
+  fourierFMaxGHz: null,
+  fourierShowOverlay: true,
+  fourierShowPeaks: true,
+  fourierShowGrid: true,
+  fourierShowK0Line: true,
+  selectedFourierMode: null,
+  windowDiagnostics: INITIAL_DISPERSION_WINDOW_DIAGNOSTICS_STATE,
 };
 
 type Listener = () => void;
@@ -123,11 +196,66 @@ export class DispersionModuleStore {
   }
 
   clearTransientSelection(): void {
-    if (this.state.selectedPoint === null && this.state.f0GHz === null) return;
+    if (
+      this.state.selectedPoint === null &&
+      this.state.f0GHz === null &&
+      this.state.selectedFourierMode === null
+    ) {
+      return;
+    }
     this.commit({
       ...this.state,
       selectedPoint: null,
       f0GHz: null,
+      selectedFourierMode: null,
+    });
+  }
+
+  setNativeFourierSpectrum(payload: NativeEigenFourierSpectrumPayload | null): void {
+    if (this.state.nativeFourierSpectrum === payload) return;
+    this.commit({
+      ...this.state,
+      nativeFourierSpectrum: payload,
+      selectedFourierMode: null,
+      fourierKMinRadPerUm: null,
+      fourierKMaxRadPerUm: null,
+      fourierFMinGHz: null,
+      fourierFMaxGHz: null,
+    });
+  }
+
+  setSelectedFourierMode(mode: SelectedFourierMode | null): void {
+    const prev = this.state.selectedFourierMode;
+    if (
+      prev?.modeIndex === mode?.modeIndex &&
+      prev?.frequencyGHz === mode?.frequencyGHz &&
+      prev?.kCoordRadPerUm === mode?.kCoordRadPerUm
+    ) {
+      return;
+    }
+    this.commit({
+      ...this.state,
+      selectedFourierMode: mode,
+    });
+  }
+
+  resetFourierPlotRanges(): void {
+    this.commit({
+      ...this.state,
+      fourierKMinRadPerUm: null,
+      fourierKMaxRadPerUm: null,
+      fourierFMinGHz: null,
+      fourierFMaxGHz: null,
+    });
+  }
+
+  resetFourierColorRange(): void {
+    this.commit({
+      ...this.state,
+      fourierDbMin: -35,
+      fourierDbMax: 0,
+      fourierLinearMin: 0,
+      fourierLinearMax: 1,
     });
   }
 

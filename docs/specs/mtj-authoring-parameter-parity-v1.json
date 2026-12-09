@@ -1,0 +1,45 @@
+{
+  "schema_version": "mtj_authoring_parameter_parity.v1",
+  "families": [
+    "interlayer_exchange",
+    "exchange_bias",
+    "interfacial_anisotropy",
+    "voronoi_granular",
+    "tunnel_barrier",
+    "external_circuit",
+    "mtj_sweeps"
+  ],
+  "parameters": [
+    {"id":"iec.j1","family":"interlayer_exchange","variant":"bilinear_biquadratic","python_path":"InterlayerExchangeCoupling.J1","ir_path":"J1","ui_field":"j1","unit":"J/m^2","kind":"signed_scalar","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"iec.j2","family":"interlayer_exchange","variant":"bilinear_biquadratic","python_path":"InterlayerExchangeCoupling.J2","ir_path":"J2","ui_field":"j2","unit":"J/m^2","kind":"signed_scalar","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"iec.surface_selector","family":"interlayer_exchange","variant":"bilinear_biquadratic","python_path":"InterlayerExchangeCoupling.surface_selector","ir_path":"surface_selector","ui_field":"surfaceSelector","unit":"1","kind":"surface_selector","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"eb.j_eb","family":"exchange_bias","variant":"interfacial","python_path":"ExchangeBiasInterface.J_eb","ir_path":"J_eb","ui_field":"jEb","unit":"J/m^2","kind":"nonnegative_scalar","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"eb.k_rot","family":"exchange_bias","variant":"interfacial","python_path":"ExchangeBiasInterface.K_rot","ir_path":"K_rot","ui_field":"kRot","unit":"J/m^2","kind":"nonnegative_scalar","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"eb.af_model","family":"exchange_bias","variant":"interfacial","python_path":"ExchangeBiasInterface.af_model","ir_path":"af_model","ui_field":"afModel","unit":"1","kind":"enum","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"ipma.k_s","family":"interfacial_anisotropy","variant":"pma_vcma","python_path":"InterfacialAnisotropy.K_s","ir_path":"K_s","ui_field":"kS","unit":"J/m^2","kind":"signed_scalar","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"ipma.vcma_xi","family":"interfacial_anisotropy","variant":"pma_vcma","python_path":"InterfacialAnisotropy.vcma_xi","ir_path":"vcma_xi","ui_field":"vcmaXi","unit":"J/(V m)","kind":"signed_scalar","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"voronoi.grain_size","family":"voronoi_granular","variant":"voronoi","python_path":"fm.fields.voronoi.grain_size","ir_path":"grain_size","ui_field":"grainSize","unit":"m","kind":"positive_scalar","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"voronoi.gb_exchange_scale","family":"voronoi_granular","variant":"voronoi","python_path":"fm.fields.voronoi.gb_exchange_scale","ir_path":"gb_exchange_scale","ui_field":"gbExchangeScale","unit":"1","kind":"bounded_scalar","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"tunnel.ra_p","family":"tunnel_barrier","variant":"bdr_torkance","python_path":"TunnelBarrierInterface.ra_p","ir_path":"ra_p","ui_field":"raP","unit":"Ohm m^2","kind":"positive_scalar","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"tunnel.tmr_0","family":"tunnel_barrier","variant":"bdr_torkance","python_path":"TunnelBarrierInterface.tmr_0","ir_path":"tmr_0","ui_field":"tmr0","unit":"1","kind":"nonnegative_scalar","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"tunnel.v_half","family":"tunnel_barrier","variant":"bdr_torkance","python_path":"TunnelBarrierInterface.v_half","ir_path":"v_half","ui_field":"vHalf","unit":"V","kind":"optional_positive_scalar","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"tunnel.v_breakdown","family":"tunnel_barrier","variant":"bdr_torkance","python_path":"TunnelBarrierInterface.v_breakdown","ir_path":"v_breakdown","ui_field":"vBreakdown","unit":"V","kind":"positive_scalar","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"tunnel.refresh_mode","family":"tunnel_barrier","variant":"bdr_torkance","python_path":"TunnelBarrierInterface.refresh_mode","ir_path":"refresh_mode","ui_field":"refreshMode","unit":"1","kind":"enum","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"tunnel.barrier_formulation","family":"tunnel_barrier","variant":"bdr_torkance","python_path":"TunnelBarrierInterface.barrier_formulation","ir_path":"barrier_formulation","ui_field":"barrierFormulation","unit":"1","kind":"enum","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"tunnel.reaction_on_reference","family":"tunnel_barrier","variant":"bdr_torkance","python_path":"TunnelBarrierInterface.reaction_on_reference","ir_path":"reaction_on_reference","ui_field":"reactionOnReference","unit":"1","kind":"bool","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"circuit.topology","family":"external_circuit","variant":"lumped_dae","python_path":"ExternalCircuit.topology","ir_path":"topology","ui_field":"topology","unit":"1","kind":"enum","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"circuit.z0","family":"external_circuit","variant":"lumped_dae","python_path":"ExternalCircuit.z0","ir_path":"z0","ui_field":"z0","unit":"Ohm","kind":"positive_scalar","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"circuit.r_series","family":"external_circuit","variant":"lumped_dae","python_path":"ExternalCircuit.r_series","ir_path":"r_series","ui_field":"rSeries","unit":"Ohm","kind":"nonnegative_scalar","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"circuit.rf_power_dbm","family":"external_circuit","variant":"lumped_dae","python_path":"ExternalCircuit.rf_power_dbm","ir_path":"rf_power_dbm","ui_field":"rfPowerDbm","unit":"dBm","kind":"optional_scalar","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"sweep.hysteresis.record_electrical","family":"mtj_sweeps","variant":"hysteresis","python_path":"add_hysteresis_sweep.record_electrical","ir_path":"record_electrical","ui_field":"recordElectrical","unit":"1","kind":"bool","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"sweep.iv","family":"mtj_sweeps","variant":"iv_sweep","python_path":"StudyStagesBuilder.add_iv_sweep","ir_path":"stages[*].iv_sweep","ui_field":"ivSweep","unit":"SI","kind":"stage","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"sweep.rf_frequency","family":"mtj_sweeps","variant":"rf_frequency_sweep","python_path":"StudyStagesBuilder.add_rf_frequency_sweep","ir_path":"stages[*].rf_frequency_sweep","ui_field":"rfFrequencySweep","unit":"SI","kind":"stage","status":"executable","round_trip":"required","planner_error_class":"none"},
+    {"id":"sweep.bias_current","family":"mtj_sweeps","variant":"bias_current_sweep","python_path":"StudyStagesBuilder.add_bias_current_sweep","ir_path":"stages[*].bias_current_sweep","ui_field":"biasCurrentSweep","unit":"SI","kind":"stage","status":"executable","round_trip":"required","planner_error_class":"none"}
+  ],
+  "unsupported_cases": [
+    {"id":"mtj.forced_gpu_fallback","request":"gpu_without_cuda","error_class":"mtj_forced_gpu_fallback_forbidden","fallback_forbidden":true},
+    {"id":"mtj.af_model_rotatable","request":"granular_thermal_af","error_class":"mtj_multilayer_fdm_feature_unqualified","fallback_forbidden":true},
+    {"id":"mtj.unit_bias_nonlinear","request":"unit_bias_linear_scaling+nonlinear_bdr","error_class":"mtj_unit_bias_scaling_nonlinear_forbidden","fallback_forbidden":true},
+    {"id":"mtj.series_rectenna_no_drive","request":"series_rectenna_without_field_line_drive","error_class":"mtj_circuit_topology_mismatch","fallback_forbidden":true}
+  ]
+}

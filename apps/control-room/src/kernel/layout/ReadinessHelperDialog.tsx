@@ -25,11 +25,20 @@ import {
 export function ReadinessHelperHeaderControl({
   commandContext,
   kernel,
+  onOpenChange,
+  open: controlledOpen,
 }: {
   readonly commandContext: CommandContext;
   readonly kernel: KernelApi;
+  readonly onOpenChange?: (open: boolean) => void;
+  readonly open?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const open = controlledOpen ?? uncontrolledOpen;
+  const setOpen = (next: boolean) => {
+    setUncontrolledOpen(next);
+    onOpenChange?.(next);
+  };
   const readiness = useModelReadinessResource({ enabled: true });
   const sceneRevision = useSessionStatusSelector(
     (status) => status.data?.resources?.scene_revision ?? null,
@@ -52,42 +61,42 @@ export function ReadinessHelperHeaderControl({
       ? "attention"
       : "loading";
 
-  const badgeText = isReady
-    ? "Ready"
-    : nextAction
-      ? `${nextAction.label} (${incompleteCount})`
-      : incompleteCount > 0
-        ? `${incompleteCount} steps`
-        : "Guide";
+  // Keep the header chrome quiet once the model is ready (or still loading);
+  // the helper remains reachable on demand via Simulation → Readiness & Mesh Helper.
+  const showHeaderTrigger = Boolean(readiness.data) && !isReady && incompleteCount > 0;
 
-  const buttonTitle = isReady
-    ? "Simulation & Mesh Helper: Model is ready to run. Click to open readiness & FEM mesh guide."
-    : nextAction
-      ? `Simulation & Mesh Helper: Next recommended step — ${nextAction.label} (${incompleteCount} remaining). Click to open guide.`
-      : "Open Simulation & FEM Mesh Readiness Helper";
+  const badgeText = nextAction
+    ? `${nextAction.label} (${incompleteCount})`
+    : `${incompleteCount} steps`;
+
+  const buttonTitle = nextAction
+    ? `Simulation & Mesh Helper: Next recommended step — ${nextAction.label} (${incompleteCount} remaining). Click to open guide.`
+    : "Open Simulation & FEM Mesh Readiness Helper";
 
   return (
     <>
-      <button
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        aria-label="Simulation and Mesh Readiness Helper"
-        className="fm-header__helper-trigger"
-        data-helper-status={helperStatus}
-        data-testid="header-readiness-helper-trigger"
-        title={buttonTitle}
-        type="button"
-        onClick={() => setOpen(true)}
-      >
-        <span
-          aria-hidden="true"
-          className="fm-header__helper-dot"
-          data-status={helperStatus}
-        />
-        <Compass aria-hidden="true" className="fm-header__helper-icon" size={13} />
-        <span className="fm-header__helper-label">Helper</span>
-        <span className="fm-header__helper-badge">{badgeText}</span>
-      </button>
+      {showHeaderTrigger ? (
+        <button
+          aria-expanded={open}
+          aria-haspopup="dialog"
+          aria-label="Simulation and Mesh Readiness Helper"
+          className="fm-header__helper-trigger"
+          data-helper-status={helperStatus}
+          data-testid="header-readiness-helper-trigger"
+          title={buttonTitle}
+          type="button"
+          onClick={() => setOpen(true)}
+        >
+          <span
+            aria-hidden="true"
+            className="fm-header__helper-dot"
+            data-status={helperStatus}
+          />
+          <Compass aria-hidden="true" className="fm-header__helper-icon" size={13} />
+          <span className="fm-header__helper-label">Setup</span>
+          <span className="fm-header__helper-badge">{badgeText}</span>
+        </button>
+      ) : null}
 
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent

@@ -1,16 +1,26 @@
 "use client";
 
-import { ChartSpline, Info, Radio, RefreshCw } from "lucide-react";
-import { useSyncExternalStore, type ReactNode } from "react";
+import { ChartSpline, Info } from "lucide-react";
+import { useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 
 import {
   ANALYZE_MODULE_REGISTRY,
   useAnalysisContextSelector,
   type AnalysisSource,
 } from "@/kernel/analysis";
+import { SESSION_STATUS_PATH } from "@/kernel/api/apiPaths";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useKernel } from "@/kernel/KernelContext";
+import { ApiConnectionErrorDialog } from "@/kernel/layout/ApiConnectionErrorDialog";
+import {
+  latestRequestForPath,
+  resolveApiConnectionErrorDetails,
+} from "@/kernel/layout/AppMenuBarHeaderModel";
 import { homeView } from "@/kernel/layout/homeView";
+import {
+  simulationPreparationWindow,
+  useSimulationPreparationWindow,
+} from "@/kernel/layout/simulationPreparationWindow";
 import { useLayoutSelector } from "@/kernel/layout/useLayout";
 import { isAnalyzeViewportModule } from "@/kernel/layout/ViewportTabHost.model";
 import { useWorkspaceSessionMode } from "@/kernel/layout/WorkspaceContentScope";
@@ -31,7 +41,6 @@ import {
   resolveEffectiveRuntimeState,
   resolveRuntimeUserSolvePhase,
 } from "@/kernel/runtime/runtimeStateDisplay";
-import { useAwaitingComputeCommand } from "@/kernel/runtime/useAwaitingComputeCommand";
 import { Button } from "@/shared/ui/Button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/shared/ui/Popover";
 import {
@@ -42,6 +51,8 @@ import {
 } from "@/shared/ui/Tooltip";
 
 import {
+  buildStatusBarCompactExecutionModel,
+  buildStatusBarConnectionModel,
   buildStatusBarEngineModel,
   buildStatusBarMethodModel,
   buildStatusBarMeshModel,
@@ -49,6 +60,8 @@ import {
   statusBarMethodModelsEqual,
 } from "./statusBarModel";
 import { SimulationPreparationStatusEntry } from "./SimulationPreparationStatusEntry";
+
+function noopRefetch(): void {}
 
 function readString(value: unknown, fallback: string): string {
   return typeof value === "string" && value.length > 0 ? value : fallback;
@@ -170,6 +183,17 @@ export default function StatusBarModule() {
     (status) => status.status,
     { enabled: liveEnabled },
   );
+  const sessionStatusError = useSessionStatusSelector(
+    (status) => status.error,
+    { enabled: liveEnabled },
+  );
+  const sessionStatusRefetch = useSessionStatusSelector(
+    (status) => status.refetch,
+    { enabled: liveEnabled },
+  );
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [apiDialogError, setApiDialogError] = useState<Error | null>(null);
+  const preparationSummary = useSimulationPreparationWindow().summary;
   const solverState = useSessionStatusSelector(
     (status) => status.data?.solver.state ?? null,
     { enabled: liveEnabled },
@@ -184,6 +208,10 @@ export default function StatusBarModule() {
   );
   const domainGenerationId = useSessionStatusSelector(
     (status) => status.data?.domain.generation_id ?? null,
+    { enabled: liveEnabled },
+  );
+  const domainSourceSceneRevision = useSessionStatusSelector(
+    (status) => status.data?.domain?.source_scene_revision ?? null,
     { enabled: liveEnabled },
   );
   const meshRevision = useSessionStatusSelector(
@@ -239,10 +267,31 @@ export default function StatusBarModule() {
     userSolvePhase,
     mounted ? gpuReservation : null,
   );
-  const compute = useAwaitingComputeCommand({
-    enabled: isLiveSession && engine.awaitingCompute,
-    sourceDetail: "status-bar.awaiting-compute",
-  });
+  const compactExecution = buildStatusBarCompactExecutionModel(engine, method);
+  const apiErrorDetails = useMemo(() => {
+    if (!mounted || !sessionStatusError) return null;
+
+    return resolveApiConnectionErrorDetails({
+      apiBase: kernel.api.getBaseUrl(),
+      error: sessionStatusError,
+      latestRequest: latestRequestForPath(
+        kernel.diagnostics.list(),
+        SESSION_STATUS_PATH,
+      ),
+    });
+  }, [kernel, mounted, sessionStatusError]);
+  const apiDialogOpen = Boolean(
+    apiErrorDetails && apiDialogError === sessionStatusError,
+  );
+  const openApiErrorDialog = () => {
+    if (mounted && sessionStatusError) {
+      setApiDialogError(sessionStatusError);
+    }
+  };
+  const onApiDialogOpenChange = (open: boolean) => {
+    if (open) openApiErrorDialog();
+    else setApiDialogError(null);
+  };
 
   if (!isLiveSession) {
     const modeLabel = formatWorkspaceSessionModeLabel(sessionMode);
@@ -327,8 +376,10 @@ export default function StatusBarModule() {
     activeBuildStatus:
       typeof activeBuild?.status === "string" ? activeBuild.status : null,
     domainGenerationId: mounted ? domainGenerationId : null,
-    manifestSourceSceneRevision: femMeshActive
-      ? meshManifest.data?.source_scene_revision
+    manifestSourceSceneRevision: mounted
+      ? (femMeshActive
+          ? (meshManifest.data?.source_scene_revision ?? domainSourceSceneRevision)
+          : domainSourceSceneRevision)
       : null,
     meshBuildRevision: mounted ? meshBuildRevision : null,
     meshRevision: mounted ? meshRevision : null,
@@ -346,9 +397,16 @@ export default function StatusBarModule() {
   );
 
   const freshnessLabel = formatStatusFreshnessLabel(statusFreshness);
+  const connection = buildStatusBarConnectionModel({
+    apiErrorMessage: apiErrorDetails?.errorMessage ?? null,
+    apiStatus: statusFreshness,
+    realtimeDisrupted: realtimeConnection.disrupted,
+    realtimeStatus: realtimeConnection.status,
+  });
 
-  /* Everything the bar shows, in full, for the details popover. Fields the
-     bar drops at narrow widths (container queries) stay reachable here. */
+  /* Everything about the session in full for the details popover. The bar
+     itself stays minimal and quiet while keeping every diagnostic value one
+     click away here. */
   const details: Array<{
     label: string;
     value: string;
@@ -365,14 +423,30 @@ export default function StatusBarModule() {
           },
         ]
       : []),
-    { label: "Runtime", value: runtimeVersion },
-    { label: "Mesh", value: mesh.label, state: mesh.state, title: mesh.title },
+    {
+      label: "Local API",
+      value: freshnessLabel,
+      state: statusFreshness,
+      title: apiErrorDetails
+        ? `${apiErrorDetails.errorMessage} (${apiErrorDetails.apiBase})`
+        : kernel.api?.getBaseUrl?.() ?? "",
+    },
     {
       label: "Realtime",
       value: realtimeLabel,
       state: realtimeConnection.status,
     },
-    { label: "Status data", value: freshnessLabel, state: statusFreshness },
+    { label: "Mesh", value: mesh.label, state: mesh.state, title: mesh.title },
+    ...(preparationSummary
+      ? [
+          {
+            label: "Preparation",
+            value: preparationSummary.label,
+            state: preparationSummary.tone === "failed" ? "error" : preparationSummary.tone,
+            title: preparationSummary.title,
+          },
+        ]
+      : []),
     {
       label: "Engine",
       value: `${engine.label} — ${engine.detail}`,
@@ -395,6 +469,7 @@ export default function StatusBarModule() {
       state: method.state,
       title: method.title,
     },
+    { label: "Runtime", value: runtimeVersion },
   ];
 
   return (
@@ -410,7 +485,7 @@ export default function StatusBarModule() {
           data-status={statusFreshness}
           aria-hidden="true"
         />
-        <StatusTip content={`Session state: ${sessionState}`}>
+        <StatusTip content={`Session state: ${sessionState} (${sessionName})`}>
           <button
             type="button"
             className="fm-status-bar__button fm-status-bar__item fm-status-bar__item--clickable fm-status-bar__item--state"
@@ -424,139 +499,70 @@ export default function StatusBarModule() {
           data-priority="low"
           aria-hidden="true"
         />
-        <StatusTip content={sessionName}>
+        <StatusTip content={`${mesh.label}\n${mesh.title}`}>
           <button
             type="button"
-            className="fm-status-bar__button fm-status-bar__item fm-status-bar__item--clickable"
-            data-priority="low"
-            onClick={() => handleItemClick("telemetry")}
-          >
-            {sessionName}
-          </button>
-        </StatusTip>
-        {isAnalyze ? (
-          <>
-            <span
-              className="fm-status-bar__sep"
-              data-priority="low"
-              aria-hidden="true"
-            />
-            <StatusTip
-              content={`Analyze: ${activeModuleLabel} (${formatActiveAnalysisSourceSummary(activeAnalysisSource)})`}
-            >
-              <span className="fm-status-bar__item" data-priority="low">
-                <ChartSpline aria-hidden="true" size={12} /> {activeModuleLabel}
-              </span>
-            </StatusTip>
-          </>
-        ) : null}
-        <span
-          className="fm-status-bar__sep"
-          data-priority="lowest"
-          aria-hidden="true"
-        />
-        <StatusTip content={`Runtime ${runtimeVersion}`}>
-          <span className="fm-status-bar__item" data-priority="lowest">
-            {runtimeVersion}
-          </span>
-        </StatusTip>
-        <span
-          className="fm-status-bar__sep"
-          data-priority="low"
-          aria-hidden="true"
-        />
-        <StatusTip content={mesh.title}>
-          <button
-            type="button"
-            className="fm-status-bar__button fm-status-bar__item fm-status-bar__item--clickable"
+            className="fm-status-bar__button fm-status-bar__item fm-status-bar__item--clickable fm-status-bar__mesh"
             data-priority="low"
             data-state={mesh.state}
             aria-label={mesh.label}
             onClick={() => handleItemClick("operations")}
           >
-            {mesh.label}
+            {mesh.shortLabel}
           </button>
         </StatusTip>
         <SimulationPreparationStatusEntry />
         <span className="fm-status-bar__spacer" aria-hidden="true" />
-        <StatusTip
-          content={`WebSocket connection: ${realtimeLabel}. Session status data freshness is shown separately.`}
-        >
-          <span
-            role="group"
-            className="fm-status-bar__axis fm-status-bar__axis--connection"
-            data-state={realtimeConnection.status}
-            aria-label={`Realtime connection ${realtimeLabel}`}
-          >
-            <Radio
-              aria-hidden="true"
-              className="fm-status-bar__axis-icon"
-              size={12}
-            />
-            <span className="fm-status-bar__axis-text">
-              Realtime {realtimeLabel}
-            </span>
-          </span>
-        </StatusTip>
-        <StatusTip
-          content={`Session status resource fetch state: ${freshnessLabel}. WebSocket connection is shown separately.`}
-        >
-          <span
-            role="group"
-            className="fm-status-bar__axis fm-status-bar__axis--freshness"
-            data-state={statusFreshness}
-            aria-label={`Session status data ${freshnessLabel}`}
-          >
-            <RefreshCw
-              aria-hidden="true"
-              className="fm-status-bar__axis-icon"
-              size={12}
-            />
-            <span className="fm-status-bar__axis-text">
-              Status {freshnessLabel}
-            </span>
-          </span>
-        </StatusTip>
-        <StatusTip content={engine.title}>
+        <StatusTip content={compactExecution.title}>
           <button
             type="button"
             className="fm-status-bar__button fm-status-bar__engine fm-status-bar__engine--clickable"
-            data-state={engine.state}
-            data-tone={engine.tone}
-            onClick={() => handleItemClick("diagnostics")}
-          >
-            <span className="fm-status-bar__engine-label">{engine.label}</span>
-            <span className="fm-status-bar__engine-detail">
-              {engine.detail}
-            </span>
-          </button>
-        </StatusTip>
-        {engine.awaitingCompute ? (
-          <StatusTip content={compute.title}>
-            <Button
-              aria-disabled={compute.disabledReason !== null || compute.pending}
-              className="fm-status-bar__compute-cta"
-              onClick={compute.run}
-              size="sm"
-              type="button"
-              variant="primary"
-            >
-              {compute.pending ? "Submitting…" : "Compute"}
-            </Button>
-          </StatusTip>
-        ) : null}
-        <StatusTip content={method.title}>
-          <span
-            role="group"
-            className="fm-status-bar__engine"
-            data-state={method.state}
+            data-state={compactExecution.state}
+            data-tone={compactExecution.tone}
             data-method={method.method ?? "unresolved"}
             aria-label="Simulation method"
+            onClick={() => handleItemClick("diagnostics")}
           >
-            <span className="fm-status-bar__engine-label">{method.label}</span>
-          </span>
+            <span className="fm-status-bar__engine-label">
+              {compactExecution.label}
+            </span>
+            {compactExecution.detail ? (
+              <span className="fm-status-bar__engine-detail">
+                {compactExecution.detail}
+              </span>
+            ) : null}
+          </button>
         </StatusTip>
-        <Popover>
+        <StatusTip content={connection.title}>
+          <button
+            type="button"
+            className="fm-status-bar__button fm-status-bar__connection"
+            data-state={connection.state}
+            data-has-label={connection.showLabel ? "true" : undefined}
+            aria-label={connection.ariaLabel}
+            aria-haspopup={apiErrorDetails ? "dialog" : "menu"}
+            aria-expanded={apiErrorDetails ? apiDialogOpen : detailsOpen}
+            onClick={() => {
+              if (apiErrorDetails) {
+                openApiErrorDialog();
+              } else {
+                setDetailsOpen((prev) => !prev);
+              }
+            }}
+          >
+            <span
+              className="fm-status-bar__connection-dot"
+              data-state={connection.state}
+              aria-hidden="true"
+            />
+            {connection.showLabel ? (
+              <span className="fm-status-bar__connection-label">
+                {connection.shortLabel}
+              </span>
+            ) : null}
+          </button>
+        </StatusTip>
+        <Popover open={detailsOpen} onOpenChange={setDetailsOpen}>
           <StatusTip content="Session status details">
             <PopoverTrigger asChild>
               <button
@@ -595,6 +601,32 @@ export default function StatusBarModule() {
               ))}
             </dl>
             <div className="fm-status-bar__details-actions">
+              {apiErrorDetails ? (
+                <Button
+                  size="sm"
+                  type="button"
+                  variant="ghost"
+                  onClick={() => {
+                    setDetailsOpen(false);
+                    openApiErrorDialog();
+                  }}
+                >
+                  API Error
+                </Button>
+              ) : null}
+              {preparationSummary ? (
+                <Button
+                  size="sm"
+                  type="button"
+                  variant="ghost"
+                  onClick={() => {
+                    setDetailsOpen(false);
+                    simulationPreparationWindow.open();
+                  }}
+                >
+                  Preparation
+                </Button>
+              ) : null}
               <Button
                 size="sm"
                 type="button"
@@ -622,6 +654,12 @@ export default function StatusBarModule() {
             </div>
           </PopoverContent>
         </Popover>
+        <ApiConnectionErrorDialog
+          details={apiErrorDetails}
+          onOpenChange={onApiDialogOpenChange}
+          onRetry={sessionStatusRefetch ?? noopRefetch}
+          open={apiDialogOpen}
+        />
       </div>
     </TooltipProvider>
   );

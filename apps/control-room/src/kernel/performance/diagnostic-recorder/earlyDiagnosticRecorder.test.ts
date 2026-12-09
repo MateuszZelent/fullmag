@@ -9,6 +9,7 @@ interface FakePerformanceEntry {
   entryType: string;
   initiatorType?: string;
   name: string;
+  scripts?: readonly { duration?: number; sourceURL?: string }[];
   startTime: number;
   transferSize?: number;
 }
@@ -106,12 +107,33 @@ describe("early diagnostic recorder", () => {
       (observer) => observer.observedType === "measure",
     );
 
+    const longAnimationFrameObserver = FakePerformanceObserver.instances.find(
+      (observer) => observer.observedType === "long-animation-frame",
+    );
+
     longTaskObserver?.emit([
       {
         duration: 130,
         entryType: "longtask",
         name: "self",
         startTime: 25,
+      },
+      {
+        duration: 1_250,
+        entryType: "longtask",
+        name: "self",
+        startTime: 200,
+      },
+    ]);
+    longAnimationFrameObserver?.emit([
+      {
+        duration: 441.4,
+        entryType: "long-animation-frame",
+        name: "long-animation-frame",
+        scripts: [
+          { duration: 312.5, sourceURL: "http://localhost:3100/_next/static/chunks/main.js" },
+        ],
+        startTime: 10,
       },
     ]);
     resourceObserver?.emit([
@@ -141,7 +163,24 @@ describe("early diagnostic recorder", () => {
           durationMs: 130,
           lane: "main-thread",
           name: "browser.longtask",
+          severity: "warning",
+        }),
+        expect.objectContaining({
+          durationMs: 1_250,
+          lane: "main-thread",
+          name: "browser.longtask",
           severity: "critical",
+        }),
+        expect.objectContaining({
+          detail: expect.objectContaining({
+            scriptCount: 1,
+            source: "/_next/static/chunks/main.js",
+            topScriptDurationMs: 312.5,
+          }),
+          durationMs: 441.4,
+          lane: "main-thread",
+          name: "browser.long-animation-frame",
+          severity: "warning",
         }),
         expect.objectContaining({
           byteLength: 2048,

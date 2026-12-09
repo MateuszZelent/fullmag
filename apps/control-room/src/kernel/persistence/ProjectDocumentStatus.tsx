@@ -22,7 +22,11 @@ export function useProjectDocumentSnapshot() {
 }
 
 export function ProjectDocumentStatus() {
-  return <ProjectDocumentStatusLabel snapshot={useProjectDocumentSnapshot()} />;
+  const snapshot = useProjectDocumentSnapshot();
+  // Do not display a noisy "No project" badge in the main header when no
+  // project file is open; show only active, loading, or errored project state.
+  if (snapshot.state === "empty") return null;
+  return <ProjectDocumentStatusLabel snapshot={snapshot} />;
 }
 
 export function ProjectDocumentStatusLabel({ snapshot }: { readonly snapshot: ProjectDocumentSnapshot }) {

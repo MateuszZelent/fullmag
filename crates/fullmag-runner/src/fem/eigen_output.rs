@@ -17,6 +17,7 @@ use fullmag_ir::EigenNormalizationIR;
 use fullmag_ir::EquilibriumSourceIR;
 use fullmag_ir::FemEigenPlanIR;
 use fullmag_ir::KSamplingIR;
+use fullmag_ir::ModalStorageProfileIR;
 use fullmag_ir::OutputIR;
 use fullmag_ir::SampleSelectorIR;
 use fullmag_ir::SpinWaveBoundaryConditionIR;
@@ -1548,6 +1549,8 @@ fn direct_sample_mode_output_selection(
             indices,
             branches,
             sample_selector,
+            profile: _,
+            legacy_export: _,
         } = output
         else {
             continue;
@@ -1671,9 +1674,8 @@ pub(super) fn append_eigen_mode_output_selection(
             ),
         })?;
         let metadata_path = mode_metadata_path(mode_id.sample_index, raw_mode_index);
-        let payload_path = mode_payload_path(mode_id.sample_index, raw_mode_index);
+        let legacy_compat_path = mode_payload_path(mode_id.sample_index, raw_mode_index);
         let metadata_index = unique_artifact_index(artifacts, &metadata_path)?;
-        let payload_index = unique_artifact_index(artifacts, &payload_path)?;
         let mut metadata: serde_json::Value =
             serde_json::from_slice(&artifacts[metadata_index].bytes).map_err(|error| RunError {
                 message: format!(
@@ -1716,15 +1718,40 @@ pub(super) fn append_eigen_mode_output_selection(
                     "selected eigen mode metadata {metadata_path} has no payload_sha256"
                 ),
             })?;
-        let actual_payload_sha256 =
-            format!("sha256:{:x}", Sha256::digest(&artifacts[payload_index].bytes));
-        if payload_sha256 != actual_payload_sha256 {
-            return Err(RunError {
-                message: format!(
-                    "selected eigen mode payload {payload_path} SHA-256 does not match {metadata_path}"
-                ),
-            });
+        let verify_payload_sha256 = |path: &str| -> Result<(), RunError> {
+            let index = unique_artifact_index(artifacts, path)?;
+            let actual = format!("sha256:{:x}", Sha256::digest(&artifacts[index].bytes));
+            if payload_sha256 != actual {
+                return Err(RunError {
+                    message: format!(
+                        "selected eigen mode payload {path} SHA-256 does not match {metadata_path}"
+                    ),
+                });
+            }
+            Ok(())
+        };
+        let zarr_chunk_path = metadata
+            .get("zarr_chunk_path")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned);
+        let compatibility_binary_path = metadata
+            .get("compatibility_binary_payload_path")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned);
+        if let Some(chunk_path) = zarr_chunk_path.as_deref() {
+            verify_payload_sha256(chunk_path)?;
         }
+        if let Some(compat_path) = compatibility_binary_path.as_deref() {
+            verify_payload_sha256(compat_path)?;
+        }
+        let payload_path = if let Some(chunk_path) = zarr_chunk_path {
+            chunk_path
+        } else if let Some(compat_path) = compatibility_binary_path {
+            compat_path
+        } else {
+            verify_payload_sha256(&legacy_compat_path)?;
+            legacy_compat_path
+        };
         let object = metadata.as_object_mut().ok_or_else(|| RunError {
             message: format!("selected eigen mode metadata {metadata_path} must be a JSON object"),
         })?;
@@ -1914,11 +1941,103 @@ fn mode_payload_bytes(real: &[[f64; 3]], imag: &[[f64; 3]]) -> Result<Vec<u8>, R
     Ok(bytes)
 }
 
-fn mode_amplitude_summary(amplitude: &serde_json::Value, sample_count: usize) -> serde_json::Value {
-    let values: Vec<f64> = amplitude
-        .as_array()
-        .map(|items| items.iter().filter_map(|item| item.as_f64()).collect())
-        .unwrap_or_default();
+/// Typed per-mode modal payload inputs passed directly to the v2/Zarr bundle writer
+/// without constructing or re-parsing intermediate legacy `eigen/modes/mode_XXXX.json`.
+pub(super) struct TypedModalEmissionMode<'a> {
+    pub raw_mode_index: u64,
+    pub summary: &'a serde_json::Value,
+    pub real: &'a [[f64; 3]],
+    pub imag: &'a [[f64; 3]],
+    pub amplitude: &'a [f64],
+    pub q_vector: &'a [Complex64],
+    pub phi_vector: &'a [Complex64],
+    pub legacy_payload_if_requested: Option<serde_json::Value>,
+}
+
+/// Canonical Zarr references emitted during typed eigen bundle serialization, keyed by
+/// `(sample_index, raw_mode_index)` for direct downstream sidecar linking (e.g. Task 3).
+#[derive(Debug, Clone, Default)]
+pub(super) struct WrittenTypedEigenV2Bundle {
+    pub phi_zarr_refs: BTreeMap<(usize, u64), (String, String)>,
+}
+
+impl WrittenTypedEigenV2Bundle {
+    /// Returns `(phi_zarr_chunk_path, phi_zarr_chunk_sha256)` when reduced scalar potential
+    /// coefficients were emitted to `eigen/coefficients.zarr` for `(sample_index, raw_mode_index)`.
+    pub(super) fn phi_zarr_ref(
+        &self,
+        sample_index: usize,
+        raw_mode_index: u64,
+    ) -> Option<(&str, &str)> {
+        self.phi_zarr_refs
+            .get(&(sample_index, raw_mode_index))
+            .map(|(path, sha256)| (path.as_str(), sha256.as_str()))
+    }
+}
+
+/// Resolves the aggregate `(ModalStorageProfileIR, legacy_export)` across `outputs`, defaulting to
+/// `(Scientific, false)` and taking highest retention (`Qualification > Scientific > Visualization`)
+/// plus logical OR of `legacy_export` across multiple `EigenMode` declarations.
+pub(super) fn resolve_modal_storage_profile(
+    outputs: &[OutputIR],
+) -> (ModalStorageProfileIR, bool) {
+    let mut saw_eigen_mode = false;
+    let mut best_profile = ModalStorageProfileIR::Visualization;
+    let mut legacy_export = false;
+    let rank = |profile: ModalStorageProfileIR| match profile {
+        ModalStorageProfileIR::Visualization => 0_u8,
+        ModalStorageProfileIR::Scientific => 1_u8,
+        ModalStorageProfileIR::Qualification => 2_u8,
+    };
+    for output in outputs {
+        if let OutputIR::EigenMode {
+            profile,
+            legacy_export: export_flag,
+            ..
+        } = output
+        {
+            if !saw_eigen_mode || rank(*profile) > rank(best_profile) {
+                best_profile = *profile;
+                saw_eigen_mode = true;
+            }
+            legacy_export |= *export_flag;
+        }
+    }
+    if !saw_eigen_mode {
+        (ModalStorageProfileIR::Scientific, false)
+    } else {
+        (best_profile, legacy_export)
+    }
+}
+
+fn real_f64_le_bytes(values: &[f64], label: &str) -> Result<Vec<u8>, RunError> {
+    let mut bytes = Vec::with_capacity(values.len() * std::mem::size_of::<f64>());
+    for (index, value) in values.iter().enumerate() {
+        if !value.is_finite() {
+            return Err(RunError {
+                message: format!("{label} contains non-finite value at index {index}"),
+            });
+        }
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+fn complex_f64_le_bytes(values: &[Complex64], label: &str) -> Result<Vec<u8>, RunError> {
+    let mut bytes = Vec::with_capacity(values.len() * 2 * std::mem::size_of::<f64>());
+    for (index, value) in values.iter().enumerate() {
+        if !value.re.is_finite() || !value.im.is_finite() {
+            return Err(RunError {
+                message: format!("{label} contains non-finite complex coefficient at index {index}"),
+            });
+        }
+        bytes.extend_from_slice(&value.re.to_le_bytes());
+        bytes.extend_from_slice(&value.im.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+fn mode_amplitude_summary_values(values: &[f64], sample_count: usize) -> serde_json::Value {
     let max = values.iter().copied().fold(0.0, f64::max);
     let mean = if values.is_empty() {
         0.0
@@ -1940,6 +2059,146 @@ fn mode_component_summary(sample_count: usize) -> serde_json::Value {
     })
 }
 
+fn coefficients_zarr_store_path() -> &'static str {
+    "eigen/coefficients.zarr"
+}
+
+fn coefficients_zarr_basis_group_path() -> &'static str {
+    "eigen/coefficients.zarr/basis"
+}
+
+fn coefficients_zarr_mass_weights_array_path() -> &'static str {
+    "eigen/coefficients.zarr/basis/mass_weights"
+}
+
+fn coefficients_zarr_mass_weights_chunk_path() -> &'static str {
+    "eigen/coefficients.zarr/basis/mass_weights/0"
+}
+
+fn coefficients_zarr_sample_group_path(sample_index: usize) -> String {
+    format!("eigen/coefficients.zarr/sample_{sample_index:04}")
+}
+
+fn coefficients_zarr_mode_group_path(sample_index: usize, raw_mode_index: u64) -> String {
+    format!("eigen/coefficients.zarr/sample_{sample_index:04}/mode_{raw_mode_index:04}")
+}
+
+fn coefficients_zarr_q_array_path(sample_index: usize, raw_mode_index: u64) -> String {
+    format!(
+        "{}/q_complex",
+        coefficients_zarr_mode_group_path(sample_index, raw_mode_index)
+    )
+}
+
+fn coefficients_zarr_q_chunk_path(sample_index: usize, raw_mode_index: u64) -> String {
+    format!(
+        "{}/0.0",
+        coefficients_zarr_q_array_path(sample_index, raw_mode_index)
+    )
+}
+
+fn coefficients_zarr_phi_array_path(sample_index: usize, raw_mode_index: u64) -> String {
+    format!(
+        "{}/phi_reduced_complex",
+        coefficients_zarr_mode_group_path(sample_index, raw_mode_index)
+    )
+}
+
+fn coefficients_zarr_phi_chunk_path(sample_index: usize, raw_mode_index: u64) -> String {
+    format!(
+        "{}/0.0",
+        coefficients_zarr_phi_array_path(sample_index, raw_mode_index)
+    )
+}
+
+fn coefficients_zarr_store_attrs_artifact() -> Result<AuxiliaryArtifact, RunError> {
+    json_artifact(
+        format!("{}/.zattrs", coefficients_zarr_store_path()),
+        &serde_json::json!({
+            "fullmag_kind": "frequency_domain_modal_coefficients_store",
+            "schema_version": 1,
+            "preferred_container": "zarr",
+            "complex_order": ["real", "imag"],
+        }),
+    )
+}
+
+fn coefficients_zarr_mass_weights_zarray_artifact(
+    node_count: usize,
+) -> Result<AuxiliaryArtifact, RunError> {
+    json_artifact(
+        format!("{}/.zarray", coefficients_zarr_mass_weights_array_path()),
+        &serde_json::json!({
+            "zarr_format": 2,
+            "shape": [node_count],
+            "chunks": [node_count.max(1)],
+            "dtype": "<f8",
+            "compressor": serde_json::Value::Null,
+            "fill_value": 0.0,
+            "order": "C",
+            "filters": serde_json::Value::Null,
+            "dimension_separator": ".",
+        }),
+    )
+}
+
+fn coefficients_zarr_mass_weights_attrs_artifact(
+    node_count: usize,
+) -> Result<AuxiliaryArtifact, RunError> {
+    json_artifact(
+        format!("{}/.zattrs", coefficients_zarr_mass_weights_array_path()),
+        &serde_json::json!({
+            "quantity_id": "node_mass_weights",
+            "unit": "m^3",
+            "axes": ["node"],
+            "node_count": node_count,
+        }),
+    )
+}
+
+fn coefficients_zarr_complex_zarray_artifact(
+    array_path: &str,
+    dof_count: usize,
+) -> Result<AuxiliaryArtifact, RunError> {
+    json_artifact(
+        format!("{array_path}/.zarray"),
+        &serde_json::json!({
+            "zarr_format": 2,
+            "shape": [dof_count, 2],
+            "chunks": [dof_count.max(1), 2],
+            "dtype": "<f8",
+            "compressor": serde_json::Value::Null,
+            "fill_value": 0.0,
+            "order": "C",
+            "filters": serde_json::Value::Null,
+            "dimension_separator": ".",
+        }),
+    )
+}
+
+fn coefficients_zarr_complex_attrs_artifact(
+    array_path: &str,
+    quantity_id: &str,
+    dof_axis: &str,
+    dof_count_key: &str,
+    sample_index: usize,
+    raw_mode_index: u64,
+    dof_count: usize,
+) -> Result<AuxiliaryArtifact, RunError> {
+    json_artifact(
+        format!("{array_path}/.zattrs"),
+        &serde_json::json!({
+            "quantity_id": quantity_id,
+            "value_kind": "complex_coefficient_vector",
+            "axes": [dof_axis, "complex"],
+            "complex_order": ["real", "imag"],
+            "sample_index": sample_index,
+            "raw_mode_index": raw_mode_index,
+            dof_count_key: dof_count,
+        }),
+    )
+}
+
 fn zarr_group_artifact(path: impl Into<String>) -> Result<AuxiliaryArtifact, RunError> {
     json_artifact(
         format!("{}/.zgroup", path.into()),
@@ -1949,7 +2208,9 @@ fn zarr_group_artifact(path: impl Into<String>) -> Result<AuxiliaryArtifact, Run
     )
 }
 
-fn mode_zarr_store_attrs_artifact() -> Result<AuxiliaryArtifact, RunError> {
+fn mode_zarr_store_attrs_artifact(
+    compatibility_binary_exports: bool,
+) -> Result<AuxiliaryArtifact, RunError> {
     json_artifact(
         format!("{}/.zattrs", mode_zarr_store_path()),
         &serde_json::json!({
@@ -1961,7 +2222,7 @@ fn mode_zarr_store_attrs_artifact() -> Result<AuxiliaryArtifact, RunError> {
             "component_order": ["x", "y", "z"],
             "complex_order": ["real", "imag"],
             "storage_layout": "aos_xyz_complex_pairs",
-            "compatibility_binary_exports": true,
+            "compatibility_binary_exports": compatibility_binary_exports,
         }),
     )
 }
@@ -2572,6 +2833,93 @@ fn collect_floquet_potential_publications(
     Ok((metadata_by_mode, publications))
 }
 
+struct ParsedLegacyModeEntry {
+    raw_mode_index: u64,
+    summary: serde_json::Value,
+    real: Vec<[f64; 3]>,
+    imag: Vec<[f64; 3]>,
+    amplitude: Vec<f64>,
+    q_vector: Vec<Complex64>,
+    phi_vector: Vec<Complex64>,
+}
+
+fn json_real_f64_vec(value: Option<&serde_json::Value>) -> Vec<f64> {
+    value
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_f64())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
+fn json_complex_pairs_from_real_imag(
+    object: &serde_json::Value,
+    real_key: &str,
+    imag_key: &str,
+) -> Vec<Complex64> {
+    let real = json_real_f64_vec(object.get(real_key));
+    let imag = json_real_f64_vec(object.get(imag_key));
+    if real.is_empty() && imag.is_empty() {
+        return Vec::new();
+    }
+    let len = real.len().max(imag.len());
+    (0..len)
+        .map(|idx| {
+            Complex64::new(
+                real.get(idx).copied().unwrap_or(0.0),
+                imag.get(idx).copied().unwrap_or(0.0),
+            )
+        })
+        .collect()
+}
+
+fn resolve_selected_mode_indices(
+    summary_payload: &serde_json::Value,
+    requested_modes: &BTreeSet<u32>,
+    outputs: &[OutputIR],
+    sample_index: usize,
+    defer_mode_output_selection_binding: bool,
+) -> Result<
+    (
+        Option<(BTreeMap<String, BTreeSet<SampleModeId>>, BTreeMap<String, BTreeSet<usize>>)>,
+        BTreeSet<u32>,
+    ),
+    RunError,
+> {
+    let output_selection = if defer_mode_output_selection_binding {
+        None
+    } else {
+        Some(direct_sample_mode_output_selection(
+            summary_payload,
+            outputs,
+            requested_modes,
+            sample_index,
+        )?)
+    };
+    let selected_mode_indices = if defer_mode_output_selection_binding || outputs.is_empty() {
+        requested_modes.clone()
+    } else {
+        output_selection
+            .as_ref()
+            .expect("direct output selection was resolved")
+            .0
+            .values()
+            .flat_map(|mode_ids| mode_ids.iter().map(|mode_id| mode_id.raw_mode_index))
+            .map(|raw_mode_index| {
+                u32::try_from(raw_mode_index).map_err(|_| RunError {
+                    message: format!(
+                        "requested raw mode index {raw_mode_index} exceeds output selector range"
+                    ),
+                })
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?
+    };
+    Ok((output_selection, selected_mode_indices))
+}
+
 pub(super) fn write_eigen_v2_bundle(
     plan: &FemEigenPlanIR,
     summary_payload: &serde_json::Value,
@@ -2602,32 +2950,134 @@ pub(super) fn write_eigen_v2_bundle_with_outputs(
     validate_eigen_mode_fields(outputs).map_err(|error| RunError {
         message: error.to_string(),
     })?;
-    let output_selection = if defer_mode_output_selection_binding {
-        None
-    } else {
-        Some(direct_sample_mode_output_selection(
-            summary_payload,
-            outputs,
-            requested_modes,
-            sample_index,
-        )?)
-    };
-    let selected_mode_indices = if defer_mode_output_selection_binding {
-        requested_modes.clone()
-    } else if outputs.is_empty() {
-        requested_modes.clone()
-    } else {
-        output_selection
-            .as_ref()
-            .expect("direct output selection was resolved")
-            .0
-            .values()
-            .flat_map(|mode_ids| mode_ids.iter().map(|mode_id| mode_id.raw_mode_index))
-            .map(|raw_mode_index| u32::try_from(raw_mode_index).map_err(|_| RunError {
-                message: format!("requested raw mode index {raw_mode_index} exceeds output selector range"),
-            }))
-            .collect::<Result<BTreeSet<_>, _>>()?
-    };
+    let (_output_selection, selected_mode_indices) = resolve_selected_mode_indices(
+        summary_payload,
+        requested_modes,
+        outputs,
+        sample_index,
+        defer_mode_output_selection_binding,
+    )?;
+
+    let mut parsed_entries = Vec::with_capacity(selected_mode_indices.len());
+    let mut legacy_mass_weights: Option<Vec<f64>> = summary_payload
+        .get("node_mass_weights")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.iter().filter_map(|v| v.as_f64()).collect());
+    for raw_mode_index in selected_mode_indices.iter().copied().map(u64::from) {
+        let legacy_path = format!("eigen/modes/mode_{raw_mode_index:04}.json");
+        let legacy_mode = auxiliary_artifacts
+            .iter()
+            .find(|artifact| artifact.relative_path == legacy_path)
+            .ok_or_else(|| RunError {
+                message: format!(
+                    "requested mode {raw_mode_index} has no legacy payload artifact for Cartesian field export"
+                ),
+            })
+            .and_then(|artifact| {
+                serde_json::from_slice::<serde_json::Value>(&artifact.bytes).map_err(|error| {
+                    RunError {
+                        message: format!(
+                            "requested mode {raw_mode_index} legacy payload is invalid JSON: {error}"
+                        ),
+                    }
+                })
+            })?;
+        let real = mode_vector_entries(&legacy_mode, "real").map_err(|mut error| {
+            error.message = format!("requested mode {raw_mode_index}: {}", error.message);
+            error
+        })?;
+        let imag = mode_vector_entries(&legacy_mode, "imag").map_err(|mut error| {
+            error.message = format!("requested mode {raw_mode_index}: {}", error.message);
+            error
+        })?;
+        let _ = mode_payload_bytes(&real, &imag).map_err(|mut error| {
+            error.message = format!("requested mode {raw_mode_index}: {}", error.message);
+            error
+        })?;
+        if legacy_mass_weights.is_none() {
+            legacy_mass_weights = legacy_mode
+                .get("node_mass_weights")
+                .and_then(serde_json::Value::as_array)
+                .map(|items| items.iter().filter_map(|v| v.as_f64()).collect());
+        }
+        let amplitude = json_real_f64_vec(legacy_mode.get("amplitude"));
+        let q_vector = json_complex_pairs_from_real_imag(&legacy_mode, "q_real", "q_imag");
+        let phi_vector = json_complex_pairs_from_real_imag(&legacy_mode, "phi_real", "phi_imag");
+        parsed_entries.push(ParsedLegacyModeEntry {
+            raw_mode_index,
+            summary: legacy_mode,
+            real,
+            imag,
+            amplitude,
+            q_vector,
+            phi_vector,
+        });
+    }
+    let typed_modes: Vec<TypedModalEmissionMode<'_>> = parsed_entries
+        .iter()
+        .map(|entry| TypedModalEmissionMode {
+            raw_mode_index: entry.raw_mode_index,
+            summary: &entry.summary,
+            real: &entry.real,
+            imag: &entry.imag,
+            amplitude: &entry.amplitude,
+            q_vector: &entry.q_vector,
+            phi_vector: &entry.phi_vector,
+            legacy_payload_if_requested: None,
+        })
+        .collect();
+    write_eigen_v2_bundle_typed(
+        plan,
+        summary_payload,
+        &typed_modes,
+        legacy_mass_weights.as_deref(),
+        &selected_mode_indices,
+        auxiliary_artifacts,
+        sample_index,
+        outputs,
+        defer_mode_output_selection_binding,
+    )?;
+    Ok(())
+}
+
+/// Writes canonical `eigen/spectrum.{v2,v3}.json`, `eigen/mode_fields.zarr`, optional
+/// `eigen/coefficients.zarr` + compact `eigen/modes/sample_SSSS/mode_MMMM.json`, and
+/// `frequency_domain/manifest.v1.json` directly from typed slices per profile policy.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_eigen_v2_bundle_typed(
+    plan: &FemEigenPlanIR,
+    summary_payload: &serde_json::Value,
+    modes_data: &[TypedModalEmissionMode<'_>],
+    node_mass_weights: Option<&[f64]>,
+    requested_modes: &std::collections::BTreeSet<u32>,
+    auxiliary_artifacts: &mut Vec<AuxiliaryArtifact>,
+    sample_index: usize,
+    outputs: &[OutputIR],
+    defer_mode_output_selection_binding: bool,
+) -> Result<WrittenTypedEigenV2Bundle, RunError> {
+    validate_eigen_mode_fields(outputs).map_err(|error| RunError {
+        message: error.to_string(),
+    })?;
+    let (profile, legacy_export) = resolve_modal_storage_profile(outputs);
+    let emit_legacy_compat = legacy_export || profile == ModalStorageProfileIR::Qualification;
+    let (output_selection, selected_mode_indices) = resolve_selected_mode_indices(
+        summary_payload,
+        requested_modes,
+        outputs,
+        sample_index,
+        defer_mode_output_selection_binding,
+    )?;
+    let mut modes_by_index = BTreeMap::<u64, &TypedModalEmissionMode<'_>>::new();
+    for mode in modes_data {
+        if modes_by_index.insert(mode.raw_mode_index, mode).is_some() {
+            return Err(RunError {
+                message: format!(
+                    "duplicate typed modal emission entry for raw mode {}",
+                    mode.raw_mode_index
+                ),
+            });
+        }
+    }
     let has_diagnostics_request = outputs
         .iter()
         .any(|output| matches!(output, OutputIR::EigenDiagnostics { .. }));
@@ -2701,33 +3151,12 @@ pub(super) fn write_eigen_v2_bundle_with_outputs(
     // receive a dangling field identifier.
     let mut visualizable_mode_indices = BTreeSet::new();
     for raw_mode_index in selected_mode_indices.iter().copied().map(u64::from) {
-        let legacy_path = format!("eigen/modes/mode_{raw_mode_index:04}.json");
-        let legacy_mode = auxiliary_artifacts
-            .iter()
-            .find(|artifact| artifact.relative_path == legacy_path)
-            .ok_or_else(|| RunError {
-                message: format!(
-                    "requested mode {raw_mode_index} has no legacy payload artifact for Cartesian field export"
-                ),
-            })
-            .and_then(|artifact| {
-                serde_json::from_slice::<serde_json::Value>(&artifact.bytes).map_err(|error| {
-                    RunError {
-                        message: format!(
-                            "requested mode {raw_mode_index} legacy payload is invalid JSON: {error}"
-                        ),
-                    }
-                })
-            })?;
-        let real = mode_vector_entries(&legacy_mode, "real").map_err(|mut error| {
-            error.message = format!("requested mode {raw_mode_index}: {}", error.message);
-            error
+        let mode = modes_by_index.get(&raw_mode_index).ok_or_else(|| RunError {
+            message: format!(
+                "requested mode {raw_mode_index} has no typed payload entry for Cartesian field export"
+            ),
         })?;
-        let imag = mode_vector_entries(&legacy_mode, "imag").map_err(|mut error| {
-            error.message = format!("requested mode {raw_mode_index}: {}", error.message);
-            error
-        })?;
-        let _ = mode_payload_bytes(&real, &imag).map_err(|mut error| {
+        let _ = mode_payload_bytes(mode.real, mode.imag).map_err(|mut error| {
             error.message = format!("requested mode {raw_mode_index}: {}", error.message);
             error
         })?;
@@ -2992,26 +3421,26 @@ pub(super) fn write_eigen_v2_bundle_with_outputs(
     let mut mode_metadata_paths = Vec::new();
     let mut mode_resource_keys = Vec::new();
     let mut wrote_mode_zarr_store = false;
+    let mut wrote_coefficients_zarr = false;
+    let emit_coefficients_zarr =
+        profile != ModalStorageProfileIR::Visualization && !selected_mode_indices.is_empty();
+    let mut written_bundle = WrittenTypedEigenV2Bundle::default();
+    let mass_weights_slice = node_mass_weights.unwrap_or(&[]);
+    let (mass_weights_bytes, mass_weights_sha256, mass_weights_count) =
+        if emit_coefficients_zarr {
+            let bytes = real_f64_le_bytes(mass_weights_slice, "node_mass_weights")?;
+            let sha256 = format!("sha256:{:x}", Sha256::digest(&bytes));
+            (bytes, sha256, mass_weights_slice.len())
+        } else {
+            (Vec::new(), String::new(), 0)
+        };
+
     for raw_mode_index in selected_mode_indices.iter().copied().map(u64::from) {
-        let legacy_path = format!("eigen/modes/mode_{raw_mode_index:04}.json");
-        let legacy_mode = auxiliary_artifacts
-            .iter()
-            .find(|artifact| artifact.relative_path == legacy_path)
-            .ok_or_else(|| RunError {
-                message: format!("requested mode {raw_mode_index} disappeared before publication"),
-            })
-            .and_then(|artifact| {
-                serde_json::from_slice::<serde_json::Value>(&artifact.bytes).map_err(|error| {
-                    RunError {
-                        message: format!(
-                            "requested mode {raw_mode_index} legacy payload is invalid JSON: {error}"
-                        ),
-                    }
-                })
-            })?;
-        let real = mode_vector_entries(&legacy_mode, "real")?;
-        let imag = mode_vector_entries(&legacy_mode, "imag")?;
-        let sample_count = real.len();
+        let mode = modes_by_index.get(&raw_mode_index).ok_or_else(|| RunError {
+            message: format!("requested mode {raw_mode_index} disappeared before publication"),
+        })?;
+        let mode_summary = mode.summary;
+        let sample_count = mode.real.len();
         let source_node_count = plan.mesh.nodes.len();
         if sample_count != source_node_count {
             return Err(RunError {
@@ -3026,22 +3455,32 @@ pub(super) fn write_eigen_v2_bundle_with_outputs(
         let zarr_chunk_path = mode_zarr_chunk_path(sample_index, raw_mode_index);
         let field_id = mode_field_id(sample_index, raw_mode_index);
         let field_resource = mode_field_resource_key(sample_index, raw_mode_index);
-        let payload_bytes = mode_payload_bytes(&real, &imag)?;
+        let payload_bytes = mode_payload_bytes(mode.real, mode.imag)?;
         let payload_sha256 = format!("sha256:{:x}", Sha256::digest(&payload_bytes));
+        let normalization_value = mode_summary
+            .get("normalization")
+            .filter(|value| !value.is_null())
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!(normalization_label(plan.normalization)));
+        let damping_policy_value = mode_summary
+            .get("damping_policy")
+            .filter(|value| !value.is_null())
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!(damping_policy_label(plan.damping_policy)));
         let mut metadata = serde_json::json!({
             "schema_version": "eigen_mode.v2",
             "solver_model": summary_payload["solver_kind"],
             "sample_index": sample_index,
             "raw_mode_index": raw_mode_index,
             "branch_id": raw_mode_index,
-            "frequency_hz": legacy_mode["frequency_hz"],
-            "frequency_real_hz": legacy_mode["frequency_real_hz"],
-            "frequency_imag_hz": legacy_mode["frequency_imag_hz"],
-            "angular_frequency_rad_per_s": legacy_mode["angular_frequency_rad_per_s"],
-            "eigenvalue_real": legacy_mode["eigenvalue_real"],
-            "eigenvalue_imag": legacy_mode["eigenvalue_imag"],
-            "normalization": legacy_mode["normalization"],
-            "damping_policy": legacy_mode["damping_policy"],
+            "frequency_hz": mode_summary["frequency_hz"],
+            "frequency_real_hz": mode_summary["frequency_real_hz"],
+            "frequency_imag_hz": mode_summary["frequency_imag_hz"],
+            "angular_frequency_rad_per_s": mode_summary["angular_frequency_rad_per_s"],
+            "eigenvalue_real": mode_summary["eigenvalue_real"],
+            "eigenvalue_imag": mode_summary["eigenvalue_imag"],
+            "normalization": normalization_value,
+            "damping_policy": damping_policy_value,
             "source_mesh_identity": {
                 "mesh_id": plan.mesh_name,
                 "topology_fingerprint": modal_source_topology_fingerprint,
@@ -3060,21 +3499,21 @@ pub(super) fn write_eigen_v2_bundle_with_outputs(
             );
             object.insert(
                 "residual_norm".to_string(),
-                legacy_mode["residual_norm"].clone(),
+                mode_summary["residual_norm"].clone(),
             );
             object.insert(
                 "residual_absolute_l2".to_string(),
-                legacy_mode["residual_absolute_l2"].clone(),
+                mode_summary["residual_absolute_l2"].clone(),
             );
             object.insert(
                 "residual_relative_l2".to_string(),
-                legacy_mode["residual_relative_l2"].clone(),
+                mode_summary["residual_relative_l2"].clone(),
             );
             object.insert(
                 "residual_linf".to_string(),
-                legacy_mode["residual_linf"].clone(),
+                mode_summary["residual_linf"].clone(),
             );
-            object.insert("mass_norm".to_string(), legacy_mode["mass_norm"].clone());
+            object.insert("mass_norm".to_string(), mode_summary["mass_norm"].clone());
             for key in [
                 "cluster_id",
                 "cluster_size",
@@ -3082,10 +3521,6 @@ pub(super) fn write_eigen_v2_bundle_with_outputs(
                 "q_dof_count",
                 "phi_dof_count",
                 "native_q_phi_payload",
-                "q_real",
-                "q_imag",
-                "phi_real",
-                "phi_imag",
                 "external_field_a_per_m",
                 "assembly_kind",
                 "operator_input_signature_sha256",
@@ -3097,8 +3532,8 @@ pub(super) fn write_eigen_v2_bundle_with_outputs(
                 "relax_to_eigen_source_mesh_topology_sha256",
                 "source_mesh_topology_sha256",
             ] {
-                if legacy_mode.get(key).is_some() {
-                    object.insert(key.to_string(), legacy_mode[key].clone());
+                if let Some(value) = mode_summary.get(key) {
+                    object.insert(key.to_string(), value.clone());
                 }
             }
             if let Some(metadata) = floquet_metadata_by_mode.get(&raw_mode_index) {
@@ -3107,7 +3542,7 @@ pub(super) fn write_eigen_v2_bundle_with_outputs(
             if let Some(publication) = floquet_publications.get(&raw_mode_index) {
                 insert_floquet_fields(object, &floquet_publication_json(publication));
             }
-            if let Some(block_residuals) = legacy_mode.get("block_residuals") {
+            if let Some(block_residuals) = mode_summary.get("block_residuals") {
                 object.insert("block_residuals".to_string(), block_residuals.clone());
             }
             for key in [
@@ -3116,51 +3551,51 @@ pub(super) fn write_eigen_v2_bundle_with_outputs(
                 "damping_rate_hz",
                 "linewidth_fwhm_hz",
             ] {
-                if legacy_mode.get(key).is_some() {
-                    object.insert(key.to_string(), legacy_mode[key].clone());
+                if let Some(value) = mode_summary.get(key) {
+                    object.insert(key.to_string(), value.clone());
                 }
             }
             object.insert(
                 "tangent_leakage_mean_abs".to_string(),
-                legacy_mode["tangent_leakage_mean_abs"].clone(),
+                mode_summary["tangent_leakage_mean_abs"].clone(),
             );
             object.insert(
                 "tangent_leakage_max_abs".to_string(),
-                legacy_mode["tangent_leakage_max_abs"].clone(),
+                mode_summary["tangent_leakage_max_abs"].clone(),
             );
             object.insert(
                 "tangent_leakage_weighted_relative_l2".to_string(),
-                legacy_mode["tangent_leakage_weighted_relative_l2"].clone(),
+                mode_summary["tangent_leakage_weighted_relative_l2"].clone(),
             );
             object.insert(
                 "omega_rad_s".to_string(),
-                legacy_mode["omega_rad_s"].clone(),
+                mode_summary["omega_rad_s"].clone(),
             );
             object.insert(
                 "phasor_convention".to_string(),
-                legacy_mode["phasor_convention"].clone(),
+                mode_summary["phasor_convention"].clone(),
             );
             object.insert(
                 "eigenvalue_mapping".to_string(),
-                legacy_mode["eigenvalue_mapping"].clone(),
+                mode_summary["eigenvalue_mapping"].clone(),
             );
             object.insert(
                 "gamma_rad_s_T".to_string(),
-                legacy_mode["gamma_rad_s_T"].clone(),
+                mode_summary["gamma_rad_s_T"].clone(),
             );
             object.insert(
                 "gamma0_rad_s_per_A_m".to_string(),
-                legacy_mode["gamma0_rad_s_per_A_m"].clone(),
+                mode_summary["gamma0_rad_s_per_A_m"].clone(),
             );
             object.insert(
                 "mu0_T_m_per_A".to_string(),
-                legacy_mode["mu0_T_m_per_A"].clone(),
+                mode_summary["mu0_T_m_per_A"].clone(),
             );
             object.insert(
                 "dominant_polarization".to_string(),
-                legacy_mode["dominant_polarization"].clone(),
+                mode_summary["dominant_polarization"].clone(),
             );
-            object.insert("k_vector".to_string(), legacy_mode["k_vector"].clone());
+            object.insert("k_vector".to_string(), mode_summary["k_vector"].clone());
             object.insert(
                 "value_kind".to_string(),
                 serde_json::json!("complex_spatial_vector"),
@@ -3210,7 +3645,7 @@ pub(super) fn write_eigen_v2_bundle_with_outputs(
             );
             object.insert(
                 "amplitude_summary".to_string(),
-                mode_amplitude_summary(&legacy_mode["amplitude"], sample_count),
+                mode_amplitude_summary_values(mode.amplitude, sample_count),
             );
             object.insert(
                 "component_summary".to_string(),
@@ -3239,15 +3674,145 @@ pub(super) fn write_eigen_v2_bundle_with_outputs(
                 serde_json::json!([sample_count.max(1), 3, 2]),
             );
             object.insert("zarr_compressor".to_string(), serde_json::Value::Null);
-            object.insert(
-                "compatibility_binary_payload_path".to_string(),
-                serde_json::json!(payload_path.clone()),
-            );
+
+            if emit_coefficients_zarr {
+                if !wrote_coefficients_zarr {
+                    auxiliary_artifacts.push(zarr_group_artifact(coefficients_zarr_store_path())?);
+                    auxiliary_artifacts.push(coefficients_zarr_store_attrs_artifact()?);
+                    auxiliary_artifacts
+                        .push(zarr_group_artifact(coefficients_zarr_basis_group_path())?);
+                    auxiliary_artifacts.push(coefficients_zarr_mass_weights_zarray_artifact(
+                        mass_weights_count,
+                    )?);
+                    auxiliary_artifacts.push(coefficients_zarr_mass_weights_attrs_artifact(
+                        mass_weights_count,
+                    )?);
+                    auxiliary_artifacts.push(binary_artifact(
+                        coefficients_zarr_mass_weights_chunk_path(),
+                        mass_weights_bytes.clone(),
+                    ));
+                    auxiliary_artifacts.push(zarr_group_artifact(
+                        coefficients_zarr_sample_group_path(sample_index),
+                    )?);
+                    wrote_coefficients_zarr = true;
+                }
+                let q_array_path = coefficients_zarr_q_array_path(sample_index, raw_mode_index);
+                let q_chunk_path = coefficients_zarr_q_chunk_path(sample_index, raw_mode_index);
+                let q_bytes = complex_f64_le_bytes(
+                    mode.q_vector,
+                    &format!("mode {raw_mode_index} q_vector"),
+                )?;
+                let q_sha256 = format!("sha256:{:x}", Sha256::digest(&q_bytes));
+                let q_dof_count = mode.q_vector.len();
+
+                let phi_array_path = coefficients_zarr_phi_array_path(sample_index, raw_mode_index);
+                let phi_chunk_path = coefficients_zarr_phi_chunk_path(sample_index, raw_mode_index);
+                let phi_bytes = complex_f64_le_bytes(
+                    mode.phi_vector,
+                    &format!("mode {raw_mode_index} phi_vector"),
+                )?;
+                let phi_sha256 = format!("sha256:{:x}", Sha256::digest(&phi_bytes));
+                let phi_dof_count = mode.phi_vector.len();
+
+                auxiliary_artifacts.push(zarr_group_artifact(coefficients_zarr_mode_group_path(
+                    sample_index,
+                    raw_mode_index,
+                ))?);
+                auxiliary_artifacts.push(coefficients_zarr_complex_zarray_artifact(
+                    &q_array_path,
+                    q_dof_count,
+                )?);
+                auxiliary_artifacts.push(coefficients_zarr_complex_attrs_artifact(
+                    &q_array_path,
+                    "q_complex",
+                    "q_dof",
+                    "q_dof_count",
+                    sample_index,
+                    raw_mode_index,
+                    q_dof_count,
+                )?);
+                auxiliary_artifacts.push(binary_artifact(q_chunk_path.clone(), q_bytes));
+                auxiliary_artifacts.push(coefficients_zarr_complex_zarray_artifact(
+                    &phi_array_path,
+                    phi_dof_count,
+                )?);
+                auxiliary_artifacts.push(coefficients_zarr_complex_attrs_artifact(
+                    &phi_array_path,
+                    "phi_reduced_complex",
+                    "phi_dof",
+                    "phi_dof_count",
+                    sample_index,
+                    raw_mode_index,
+                    phi_dof_count,
+                )?);
+                auxiliary_artifacts.push(binary_artifact(phi_chunk_path.clone(), phi_bytes));
+
+                if !mode.phi_vector.is_empty() {
+                    written_bundle.phi_zarr_refs.insert(
+                        (sample_index, raw_mode_index),
+                        (phi_chunk_path.clone(), phi_sha256.clone()),
+                    );
+                }
+
+                object.insert(
+                    "coefficients".to_string(),
+                    serde_json::json!({
+                        "storage_format": "zarr",
+                        "zarr_store_path": coefficients_zarr_store_path(),
+                        "zarr_dtype": "<f8",
+                        "zarr_compressor": serde_json::Value::Null,
+                        "complex_order": ["real", "imag"],
+                        "mass_weights_zarr_array_path": coefficients_zarr_mass_weights_array_path(),
+                        "mass_weights_zarr_chunk_path": coefficients_zarr_mass_weights_chunk_path(),
+                        "mass_weights_sha256": mass_weights_sha256,
+                        "mass_weights_shape": [mass_weights_count],
+                        "mass_weights_count": mass_weights_count,
+                        "q_dof_count": q_dof_count,
+                        "q_complex_zarr_array_path": q_array_path,
+                        "q_complex_zarr_chunk_path": q_chunk_path,
+                        "q_complex_sha256": q_sha256,
+                        "q_complex_shape": [q_dof_count, 2],
+                        "phi_dof_count": phi_dof_count,
+                        "phi_reduced_complex_zarr_array_path": phi_array_path,
+                        "phi_reduced_complex_zarr_chunk_path": phi_chunk_path,
+                        "phi_reduced_complex_sha256": phi_sha256,
+                        "phi_reduced_complex_shape": [phi_dof_count, 2],
+                    }),
+                );
+            }
+
+            if emit_legacy_compat {
+                for (real_key, imag_key, coeffs) in [
+                    ("q_real", "q_imag", mode.q_vector),
+                    ("phi_real", "phi_imag", mode.phi_vector),
+                ] {
+                    if !coeffs.is_empty() {
+                        object.insert(
+                            real_key.to_string(),
+                            serde_json::json!(coeffs.iter().map(|c| c.re).collect::<Vec<_>>()),
+                        );
+                        object.insert(
+                            imag_key.to_string(),
+                            serde_json::json!(coeffs.iter().map(|c| c.im).collect::<Vec<_>>()),
+                        );
+                    } else {
+                        for key in [real_key, imag_key] {
+                            if let Some(value) = mode_summary.get(key) {
+                                object.insert(key.to_string(), value.clone());
+                            }
+                        }
+                    }
+                }
+                object.insert(
+                    "compatibility_binary_payload_path".to_string(),
+                    serde_json::json!(payload_path.clone()),
+                );
+            }
         }
         auxiliary_artifacts.push(json_artifact(metadata_path.clone(), &metadata)?);
         if !wrote_mode_zarr_store {
             auxiliary_artifacts.push(zarr_group_artifact(mode_zarr_store_path())?);
-            auxiliary_artifacts.push(mode_zarr_store_attrs_artifact()?);
+            auxiliary_artifacts.push(mode_zarr_store_attrs_artifact(emit_legacy_compat)?);
             auxiliary_artifacts.push(zarr_group_artifact(mode_zarr_sample_group_path(
                 sample_index,
             ))?);
@@ -3268,7 +3833,18 @@ pub(super) fn write_eigen_v2_bundle_with_outputs(
             sample_count,
         )?);
         auxiliary_artifacts.push(binary_artifact(zarr_chunk_path, payload_bytes.clone()));
-        auxiliary_artifacts.push(binary_artifact(payload_path, payload_bytes));
+        if emit_legacy_compat {
+            auxiliary_artifacts.push(binary_artifact(payload_path, payload_bytes));
+            if let Some(legacy_payload) = mode.legacy_payload_if_requested.as_ref() {
+                let legacy_path = format!("eigen/modes/mode_{raw_mode_index:04}.json");
+                if !auxiliary_artifacts
+                    .iter()
+                    .any(|artifact| artifact.relative_path == legacy_path)
+                {
+                    auxiliary_artifacts.push(json_artifact(legacy_path, legacy_payload)?);
+                }
+            }
+        }
         mode_metadata_paths.push(metadata_path);
         mode_resource_keys.push(mode_meta_resource_key(sample_index, raw_mode_index));
     }
@@ -3368,6 +3944,12 @@ pub(super) fn write_eigen_v2_bundle_with_outputs(
                 serde_json::Value::Null
             },
             "mode_field_storage_format": if has_mode_fields { "zarr" } else { "none" },
+            "coefficients_zarr_store_path": if wrote_coefficients_zarr {
+                serde_json::json!(coefficients_zarr_store_path())
+            } else {
+                serde_json::Value::Null
+            },
+            "coefficients_storage_format": if wrote_coefficients_zarr { "zarr" } else { "none" },
             "mode_metadata_paths": mode_metadata_paths,
             "mode_output_selection_path": mode_output_selection_path,
             "linearization_identity_v2_path": linearization_identity_paths
@@ -3608,7 +4190,7 @@ pub(super) fn write_eigen_v2_bundle_with_outputs(
         &manifest,
     )?);
 
-    Ok(())
+    Ok(written_bundle)
 }
 
 fn modal_boundary_context(plan: &FemEigenPlanIR) -> &'static str {

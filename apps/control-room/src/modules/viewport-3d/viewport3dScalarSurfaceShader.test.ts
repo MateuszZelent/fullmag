@@ -556,4 +556,38 @@ describe("viewport3dScalarSurfaceShader", () => {
       expect(source).toContain("theta = wrapPhase(theta);");
     });
   });
+
+  describe("3D Amplitude-Proportional Alpha transparency", () => {
+    it("defaults fmAmplitudeAlphaEnabled to 0 and enables per-vertex fmAlphaWeight discarding when requested", () => {
+      const opaque = createScalarSurfaceShaderMaterial(scalarBuffer([0, 0.5, 1]), {
+        depthTest: true,
+        depthWrite: true,
+        opacity: 1,
+        polygonOffset: false,
+        polygonOffsetFactor: 0,
+        polygonOffsetUnits: 0,
+        side: 0,
+        transparent: false,
+      });
+      expect(opaque.uniforms.fmAmplitudeAlphaEnabled.value).toBe(0);
+      opaque.dispose();
+
+      const alphaMat = createScalarSurfaceShaderMaterial(scalarBuffer([0, 0.5, 1]), {
+        amplitudeAlpha: true,
+        depthTest: true,
+        depthWrite: false,
+        opacity: 1,
+        polygonOffset: false,
+        polygonOffsetFactor: 0,
+        polygonOffsetUnits: 0,
+        side: 0,
+        transparent: true,
+      });
+      expect(alphaMat.uniforms.fmAmplitudeAlphaEnabled.value).toBe(1);
+      expect(alphaMat.vertexShader).toContain("attribute float fmAlphaWeight;");
+      expect(alphaMat.fragmentShader).toContain("if (fmAmplitudeAlphaEnabled == 1)");
+      expect(alphaMat.fragmentShader).toContain("if (alpha < 0.01) discard;");
+      alphaMat.dispose();
+    });
+  });
 });

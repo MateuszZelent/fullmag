@@ -1,0 +1,410 @@
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { promisify } from "node:util";
+
+import type {
+  HubBuildMetadata,
+  HubUpdaterState,
+  HubUpdateSettings,
+  HubUpdateStatusSnapshot,
+} from "@testlab/contracts";
+import { findImpactingFiles, TestLabError, ValidationError, type TestLabStore } from "@testlab/orchestration";
+
+import type { HubUpdaterConfig } from "./config.js";
+
+const execFileAsync = promisify(execFile);
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
+const SAFE_TASK_NAME_RE = /^[a-zA-Z0-9._-]+$/;
+const HUB_WATCH_PATHS = ["testlab/**"] as const;
+const MAX_LOG_TAIL_BYTES = 12 * 1024;
+const ACTIVE_STATES = new Set<HubUpdaterState>([
+  "queued",
+  "checking",
+  "downloading",
+  "building",
+  "backing_up",
+  "swapping",
+  "verifying",
+]);
+// If an updater state file stays stuck in an active state longer than 20 minutes (e.g., power loss),
+// treat it as stale so the operator is never permanently locked out.
+const STALE_ACTIVE_STATE_MS = 20 * 60 * 1000;
+
+interface PersistedUpdateStatusFile {
+  state?: HubUpdaterState;
+  triggered_by?: string | null;
+  started_at?: string | null;
+  updated_at?: string | null;
+  finished_at?: string | null;
+  target_sha?: string | null;
+  failed_target_sha?: string | null;
+  error?: string | null;
+  backup_path?: string | null;
+}
+
+export type TriggerTaskFn = (taskName: string) => Promise<void>;
+
+export interface HubUpdaterControllerOptions {
+  readonly store: TestLabStore;
+  readonly repo: string;
+  readonly config: HubUpdaterConfig;
+  readonly serverStartedAt: string;
+  readonly triggerTaskImpl?: TriggerTaskFn;
+  readonly platform?: NodeJS.Platform;
+  readonly nowMs?: () => number;
+}
+
+function readJsonFileSafe<T>(filePath: string): T | null {
+  try {
+    if (!existsSync(filePath)) return null;
+    const raw = readFileSync(filePath, "utf8").replace(/^\uFEFF/, "").trim();
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function writeJsonAtomic(filePath: string, payload: unknown): void {
+  const dir = path.dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  renameSync(tmpPath, filePath);
+}
+
+function readLogTail(logPath: string, maxBytes = MAX_LOG_TAIL_BYTES): string {
+  try {
+    if (!existsSync(logPath)) return "";
+    const buf = readFileSync(logPath);
+    if (buf.length <= maxBytes) {
+      return buf.toString("utf8").replace(/^\uFEFF/, "");
+    }
+    return `…(obcięto starsze wpisy)…\n${buf.subarray(buf.length - maxBytes).toString("utf8")}`;
+  } catch {
+    return "";
+  }
+}
+
+async function defaultWindowsTaskTrigger(taskName: string): Promise<void> {
+  if (!SAFE_TASK_NAME_RE.test(taskName)) {
+    throw new ValidationError(`Nieprawidłowa nazwa zadania harmonogramu: '${taskName}'.`);
+  }
+  await execFileAsync(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `Start-ScheduledTask -TaskName '${taskName}'`,
+    ],
+    { timeout: 15_000, windowsHide: true },
+  );
+}
+
+export class HubUpdaterController {
+  private readonly store: TestLabStore;
+  private readonly repo: string;
+  private readonly config: HubUpdaterConfig;
+  private readonly serverStartedAt: string;
+  private readonly triggerTaskImpl: TriggerTaskFn;
+  private readonly platform: NodeJS.Platform;
+  private readonly nowMs: () => number;
+
+  constructor(options: HubUpdaterControllerOptions) {
+    this.store = options.store;
+    this.repo = options.repo;
+    this.config = options.config;
+    this.serverStartedAt = options.serverStartedAt;
+    this.triggerTaskImpl = options.triggerTaskImpl ?? defaultWindowsTaskTrigger;
+    this.platform = options.platform ?? process.platform;
+    this.nowMs = options.nowMs ?? (() => Date.now());
+  }
+
+  get isSupported(): boolean {
+    if (!this.config.enabled || !this.config.taskName) return false;
+    if (!SAFE_TASK_NAME_RE.test(this.config.taskName)) return false;
+    // On non-Windows hosts, allow only when a custom test trigger is explicitly injected.
+    if (this.platform !== "win32" && this.triggerTaskImpl === defaultWindowsTaskTrigger) {
+      return false;
+    }
+    return true;
+  }
+
+  private getUnsupportedReason(): string | null {
+    if (this.isSupported) return null;
+    if (!this.config.enabled || !this.config.taskName) {
+      return "Automatyczny aktualizator Hubu nie jest zarejestrowany. Uruchom jednorazowo install-hub.ps1 jako Administrator, aby zarejestrować zadanie FullMagValid-Updater.";
+    }
+    if (this.platform !== "win32") {
+      return "Samodzielna aktualizacja Hubu przez harmonogram zadań jest dostępna wyłącznie w natywnej instalacji Windows.";
+    }
+    return "Nieprawidłowa konfiguracja zadania aktualizatora.";
+  }
+
+  readInstalledBuild(): HubBuildMetadata {
+    const parsed = readJsonFileSafe<Partial<HubBuildMetadata>>(this.config.buildFilePath);
+    const sha =
+      typeof parsed?.commit_sha === "string" && COMMIT_SHA_RE.test(parsed.commit_sha.trim())
+        ? parsed.commit_sha.trim().toLowerCase()
+        : null;
+    return {
+      commit_sha: sha,
+      branch: typeof parsed?.branch === "string" && parsed.branch.trim() ? parsed.branch.trim() : null,
+      source: typeof parsed?.source === "string" && parsed.source.trim() ? parsed.source.trim() : null,
+      built_at: typeof parsed?.built_at === "string" && parsed.built_at.trim() ? parsed.built_at.trim() : null,
+      previous_commit_sha:
+        typeof parsed?.previous_commit_sha === "string" && COMMIT_SHA_RE.test(parsed.previous_commit_sha.trim())
+          ? parsed.previous_commit_sha.trim().toLowerCase()
+          : null,
+    };
+  }
+
+  getInstalledCommitSha(): string | null {
+    return this.readInstalledBuild().commit_sha;
+  }
+
+  readSettings(): HubUpdateSettings {
+    const parsed = readJsonFileSafe<Partial<HubUpdateSettings>>(this.config.settingsFilePath);
+    return {
+      auto_update_enabled: Boolean(parsed?.auto_update_enabled),
+      auto_update_only_when_idle:
+        parsed?.auto_update_only_when_idle === undefined ? true : Boolean(parsed.auto_update_only_when_idle),
+    };
+  }
+
+  updateSettings(patch: Partial<HubUpdateSettings>): HubUpdateStatusSnapshot {
+    const current = this.readSettings();
+    const next: HubUpdateSettings = {
+      auto_update_enabled:
+        typeof patch.auto_update_enabled === "boolean"
+          ? patch.auto_update_enabled
+          : current.auto_update_enabled,
+      auto_update_only_when_idle:
+        typeof patch.auto_update_only_when_idle === "boolean"
+          ? patch.auto_update_only_when_idle
+          : current.auto_update_only_when_idle,
+    };
+    writeJsonAtomic(this.config.settingsFilePath, next);
+    return this.getStatus();
+  }
+
+  private readPersistedStatus(): PersistedUpdateStatusFile {
+    return readJsonFileSafe<PersistedUpdateStatusFile>(this.config.statusFilePath) ?? {};
+  }
+
+  private isPersistedActive(persisted: PersistedUpdateStatusFile): boolean {
+    if (!persisted.state || !ACTIVE_STATES.has(persisted.state)) return false;
+    const stampRaw = persisted.updated_at ?? persisted.started_at;
+    if (!stampRaw) return false;
+    const stampMs = Date.parse(stampRaw);
+    if (!Number.isFinite(stampMs)) return false;
+    return this.nowMs() - stampMs < STALE_ACTIVE_STATE_MS;
+  }
+
+  getStatus(): HubUpdateStatusSnapshot {
+    const build = this.readInstalledBuild();
+    const settings = this.readSettings();
+    const persisted = this.readPersistedStatus();
+    const statusSnap = this.store.getStatusSnapshot(this.serverStartedAt);
+    const queuePending = statusSnap.counts.queue_pending;
+    const queueRunning = statusSnap.counts.queue_running;
+    const queueBusy = queuePending > 0 || queueRunning > 0;
+
+    const remoteRef = this.store.getRemoteRef(this.config.targetBranch);
+    const remoteSha = remoteRef?.commit_sha?.toLowerCase() ?? null;
+    const installedSha = build.commit_sha;
+
+    let diffStatus: HubUpdateStatusSnapshot["diff_status"] = null;
+    let commitsBehind: number | null = null;
+    let testlabFilesChanged: string[] = [];
+    let testlabFilesChangedTotal = 0;
+    let updateAvailable = false;
+    let autoUpdateEligible = false;
+    let updateReason = "Brak danych o aktualnym remote HEAD — uruchom synchronizację remote.";
+
+    if (!remoteSha) {
+      updateReason = `Brak zsynchronizowanego origin/${this.config.targetBranch} — kliknij odświeżanie remote.`;
+    } else if (!installedSha) {
+      updateAvailable = true;
+      autoUpdateEligible = false;
+      updateReason = `Zainstalowany Hub nie ma stempla commita (.hub-build.json). Możesz ręcznie zaktualizować do origin/${this.config.targetBranch} (${remoteSha.slice(0, 8)}).`;
+    } else if (installedSha === remoteSha) {
+      diffStatus = "identical";
+      commitsBehind = 0;
+      updateAvailable = false;
+      autoUpdateEligible = false;
+      updateReason = `Hub działa na najnowszym origin/${this.config.targetBranch} (${installedSha.slice(0, 8)}).`;
+    } else {
+      const diff = this.store.getCommitDiff(installedSha, remoteSha);
+      const onTargetBranch = !build.branch || build.branch === this.config.targetBranch;
+      if (!diff) {
+        diffStatus = "unknown";
+        updateAvailable = onTargetBranch;
+        autoUpdateEligible = false;
+        updateReason = onTargetBranch
+          ? `Remote origin/${this.config.targetBranch} (${remoteSha.slice(0, 8)}) różni się od zainstalowanego (${installedSha.slice(0, 8)}), ale diff plików jest jeszcze pobierany.`
+          : `Hub działa z gałęzi roboczej '${build.branch}' (${installedSha.slice(0, 8)}). Auto-aktualizacja aktywuje się po scaleniu do '${this.config.targetBranch}'.`;
+      } else {
+        diffStatus = diff.status;
+        commitsBehind = diff.ahead_by;
+        const impacted = findImpactingFiles(diff.changed_files, HUB_WATCH_PATHS);
+        testlabFilesChangedTotal = impacted.length;
+        testlabFilesChanged = impacted.slice(0, 30);
+
+        if (!onTargetBranch || diff.status === "behind" || diff.status === "diverged") {
+          updateAvailable = false;
+          autoUpdateEligible = false;
+          updateReason = !onTargetBranch
+            ? `Hub działa z gałęzi roboczej '${build.branch}' (${installedSha.slice(0, 8)}) względem origin/${this.config.targetBranch} (${remoteSha.slice(0, 8)}). Możesz ręcznie przełączyć na origin/${this.config.targetBranch}; auto-aktualizacja nie cofnie gałęzi roboczej.`
+            : `Zainstalowany commit (${installedSha.slice(0, 8)}) jest '${diff.status}' względem origin/${this.config.targetBranch} (${remoteSha.slice(0, 8)}) — auto-aktualizacja wstrzymana, aby uniknąć cofnięcia wersji.`;
+        } else if (diff.status === "ahead") {
+          if (impacted.length > 0) {
+            updateAvailable = true;
+            autoUpdateEligible = true;
+            updateReason = `Dostępna aktualizacja Hubu: ${diff.ahead_by} commit(ów) na origin/${this.config.targetBranch} zmieniło ${impacted.length} plik(ów) w testlab/.`;
+          } else {
+            updateAvailable = false;
+            autoUpdateEligible = false;
+            updateReason = `Nowe commity na origin/${this.config.targetBranch} (${diff.ahead_by}) nie dotyczą katalogu testlab/ — aktualizacja Hubu nie jest potrzebna.`;
+          }
+        } else {
+          // diff.status === "unknown" (e.g. >300 files truncated by GitHub compare)
+          updateAvailable = true;
+          autoUpdateEligible = false;
+          updateReason = `Wykryto dużą różnicę (${diff.ahead_by} commitów) na origin/${this.config.targetBranch} — kliknij ręczną aktualizację Hubu, aby pobrać najnowszą wersję.`;
+        }
+      }
+    }
+
+    const inProgress = this.isPersistedActive(persisted);
+    const updaterState: HubUpdaterState = inProgress
+      ? (persisted.state ?? "queued")
+      : persisted.state && !ACTIVE_STATES.has(persisted.state)
+        ? persisted.state
+        : "idle";
+
+    return {
+      supported: this.isSupported,
+      unsupported_reason: this.getUnsupportedReason(),
+      updater_task_name: this.config.taskName,
+      target_branch: this.config.targetBranch,
+      repo: this.repo,
+      installed_commit_sha: installedSha,
+      installed_branch: build.branch,
+      installed_source: build.source,
+      installed_built_at: build.built_at,
+      remote_commit_sha: remoteSha,
+      remote_commit_date: remoteRef?.commit_date ?? null,
+      remote_commit_title: remoteRef?.commit_title ?? null,
+      diff_status: diffStatus,
+      commits_behind: commitsBehind,
+      testlab_files_changed: testlabFilesChanged,
+      testlab_files_changed_total: testlabFilesChangedTotal,
+      update_available: updateAvailable,
+      auto_update_eligible: autoUpdateEligible,
+      update_reason: updateReason,
+      queue_busy: queueBusy,
+      queue_pending: queuePending,
+      queue_running: queueRunning,
+      auto_update_enabled: settings.auto_update_enabled,
+      auto_update_only_when_idle: settings.auto_update_only_when_idle,
+      updater_state: updaterState,
+      in_progress: inProgress,
+      triggered_by: persisted.triggered_by ?? null,
+      last_started_at: persisted.started_at ?? null,
+      last_finished_at: persisted.finished_at ?? null,
+      last_target_sha: persisted.target_sha ?? null,
+      last_failed_target_sha: persisted.failed_target_sha ?? null,
+      last_error: persisted.error ?? null,
+      last_backup_path: persisted.backup_path ?? null,
+      log_tail: readLogTail(this.config.logFilePath),
+    };
+  }
+
+  async triggerUpdate(actorLogin: string): Promise<HubUpdateStatusSnapshot> {
+    if (!this.isSupported || !this.config.taskName) {
+      throw new TestLabError(
+        501,
+        "HUB_UPDATER_NOT_SUPPORTED",
+        this.getUnsupportedReason() ?? "Aktualizator Hubu nie jest dostępny w tym środowisku.",
+      );
+    }
+
+    const current = this.readPersistedStatus();
+    if (this.isPersistedActive(current)) {
+      throw new TestLabError(
+        409,
+        "HUB_UPDATE_IN_PROGRESS",
+        `Aktualizacja Hubu jest już w toku (etap: ${current.state}).`,
+      );
+    }
+
+    const nowIso = new Date(this.nowMs()).toISOString();
+    const remoteSha = this.store.getRemoteRef(this.config.targetBranch)?.commit_sha?.toLowerCase() ?? null;
+    const queuedState: PersistedUpdateStatusFile = {
+      state: "queued",
+      triggered_by: actorLogin,
+      started_at: nowIso,
+      updated_at: nowIso,
+      finished_at: null,
+      target_sha: remoteSha,
+      failed_target_sha: current.failed_target_sha ?? null,
+      error: null,
+      backup_path: current.backup_path ?? null,
+    };
+    writeJsonAtomic(this.config.statusFilePath, queuedState);
+
+    try {
+      await this.triggerTaskImpl(this.config.taskName);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      writeJsonAtomic(this.config.statusFilePath, {
+        ...queuedState,
+        state: "failed",
+        updated_at: new Date(this.nowMs()).toISOString(),
+        finished_at: new Date(this.nowMs()).toISOString(),
+        failed_target_sha: remoteSha,
+        error: `Nie udało się uruchomić zadania '${this.config.taskName}': ${message}`,
+      });
+      throw new TestLabError(
+        500,
+        "HUB_UPDATE_TRIGGER_FAILED",
+        `Nie udało się uruchomić zadania aktualizatora '${this.config.taskName}': ${message}`,
+      );
+    }
+
+    return this.getStatus();
+  }
+
+  /**
+   * Called after each completed remote sync cycle. Triggers automatic Hub self-update ONLY when:
+   * - updater is supported and auto_update_enabled is explicitly turned on by admin,
+   * - origin/master is strictly ahead of installed SHA with changes under testlab/**,
+   * - no update is currently running,
+   * - queue is idle (when auto_update_only_when_idle=true),
+   * - this exact target SHA has not already failed/rolled back (prevents retry loops).
+   */
+  async maybeAutoUpdate(): Promise<{ triggered: boolean; reason: string }> {
+    const snap = this.getStatus();
+    if (!snap.supported) return { triggered: false, reason: "unsupported" };
+    if (!snap.auto_update_enabled) return { triggered: false, reason: "disabled" };
+    if (snap.in_progress) return { triggered: false, reason: "in_progress" };
+    if (!snap.auto_update_eligible || !snap.remote_commit_sha) {
+      return { triggered: false, reason: "not_eligible" };
+    }
+    if (snap.auto_update_only_when_idle && snap.queue_busy) {
+      return { triggered: false, reason: "queue_busy" };
+    }
+    if (
+      snap.last_failed_target_sha &&
+      snap.last_failed_target_sha.toLowerCase() === snap.remote_commit_sha.toLowerCase()
+    ) {
+      return { triggered: false, reason: "previously_failed_sha" };
+    }
+
+    await this.triggerUpdate("auto-updater");
+    return { triggered: true, reason: `triggered:${snap.remote_commit_sha.slice(0, 8)}` };
+  }
+}

@@ -166,6 +166,29 @@ void cuda_zhang_li_skew_tetra_matches_independent_affine_oracle()
             "CUDA canonical Zhang-Li signed Gilbert RHS z");
     }
 
+    // The canonical FEM v2 branch keeps exact e and explicit g=2 with the
+    // physically aligned +1 electron-drift direction (exact opposite of v1).
+    check_cuda(cudaMemset(d_rhs_x, 0, 4 * sizeof(double)), "clear canonical v2 RHS x");
+    check_cuda(cudaMemset(d_rhs_y, 0, 4 * sizeof(double)), "clear canonical v2 RHS y");
+    check_cuda(cudaMemset(d_rhs_z, 0, 4 * sizeof(double)), "clear canonical v2 RHS z");
+    fullmag::fem::fullmag_cuda_add_zhang_li_stt_rhs(
+        d_nodes, d_elements, d_magnetic_elements, d_active_elements,
+        d_mx, d_my, d_mz, d_ms, nullptr, d_magnetic_nodes,
+        d_work_x, d_work_y, d_work_z, d_weight, d_rhs_x, d_rhs_y,
+        d_rhs_z, d_max_rhs, current_x, 0.0, 0.0, 1.0, 0.0, 2.0,
+        FULLMAG_FEM_STT_FORMULA_ZHANG_LI_V2, 0.0, 1, 4);
+    check_cuda(cudaGetLastError(), "CUDA canonical Zhang-Li v2 launch");
+    check_cuda(cudaDeviceSynchronize(), "CUDA canonical Zhang-Li v2 synchronize");
+    const auto canonical_v2_x = copy_from_device(d_rhs_x, 4);
+    const auto canonical_v2_z = copy_from_device(d_rhs_z, 4);
+    for (size_t node = 0; node < 4; ++node) {
+        const double scale = std::max(std::abs(canonical_u_x), 1e-24);
+        check_near(canonical_v2_x[node], -mz[node] * canonical_u_x, 1e-12 * scale,
+            "CUDA canonical Zhang-Li v2 electron-drift RHS x");
+        check_near(canonical_v2_z[node], canonical_u_x, 1e-12 * scale,
+            "CUDA canonical Zhang-Li v2 electron-drift RHS z");
+    }
+
     // The ten-step comparison uses the production CPU operator and CUDA wrapper on
     // the same mesh. Its bound comes from the observed dt versus dt/2 convergence,
     // so it cannot be tuned from a single CPU/GPU regression result.

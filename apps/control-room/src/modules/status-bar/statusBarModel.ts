@@ -111,8 +111,35 @@ export interface StatusBarMeshModelInput {
 
 export interface StatusBarMeshModel {
   label: string;
+  /** Concise label shown inline on the status bar; full revisions stay in `label`, `title`, and details popover. */
+  shortLabel: string;
   state: "building" | "current" | "not-built" | "stale" | "unknown";
   title: string;
+}
+
+export type StatusBarRealtimeState =
+  | "idle"
+  | "connecting"
+  | "connected"
+  | "disconnected"
+  | "error";
+export type StatusBarApiStatus = "idle" | "loading" | "ready" | "stale" | "error";
+
+export interface StatusBarConnectionModel {
+  ariaLabel: string;
+  shortLabel: string;
+  /** Inline text is shown only when degraded or offline; healthy state stays a discreet dot. */
+  showLabel: boolean;
+  state: "connected" | "degraded" | "error";
+  title: string;
+}
+
+export interface StatusBarCompactExecutionModel {
+  detail: string | null;
+  label: string;
+  state: "active" | "pending" | "resolved";
+  title: string;
+  tone: "neutral" | "warning";
 }
 
 const ACTIVE_MESH_BUILD_STATUSES = new Set([
@@ -145,18 +172,20 @@ export function buildStatusBarMeshModel(
   if (activeStatus && ACTIVE_MESH_BUILD_STATUSES.has(activeStatus)) {
     return {
       label: `Mesh rev ${meshRevision ?? "none"} | build rev ${meshBuildRevision ?? "pending"} | building`,
+      shortLabel: "Building mesh…",
       state: "building",
       title,
     };
   }
 
   if (meshRevision === "0" || (input.domainGenerationId === "0" && sourceSceneRevision === null)) {
-    return { label: "Mesh not built", state: "not-built", title };
+    return { label: "Mesh not built", shortLabel: "No mesh", state: "not-built", title };
   }
 
   if (meshRevision === null) {
     return {
       label: "Mesh revision unavailable",
+      shortLabel: "Mesh unknown",
       state: "unknown",
       title,
     };
@@ -165,6 +194,7 @@ export function buildStatusBarMeshModel(
   if (sceneRevision && sourceSceneRevision && sceneRevision === sourceSceneRevision) {
     return {
       label: `Mesh rev ${meshRevision} | build rev ${meshBuildRevision ?? "unknown"} | current`,
+      shortLabel: "Mesh ready",
       state: "current",
       title,
     };
@@ -173,6 +203,7 @@ export function buildStatusBarMeshModel(
   if (sceneRevision && sourceSceneRevision && sceneRevision !== sourceSceneRevision) {
     return {
       label: `Mesh rev ${meshRevision} | scene rev ${sceneRevision} | stale`,
+      shortLabel: "Mesh stale",
       state: "stale",
       title,
     };
@@ -180,9 +211,139 @@ export function buildStatusBarMeshModel(
 
   return {
     label: `Mesh rev ${meshRevision} | provenance unknown`,
+    shortLabel: `Mesh rev ${meshRevision}`,
     state: "unknown",
     title,
   };
+}
+
+export function buildStatusBarConnectionModel(input: {
+  apiErrorMessage?: string | null;
+  apiStatus: StatusBarApiStatus;
+  realtimeDisrupted: boolean;
+  realtimeStatus: StatusBarRealtimeState;
+}): StatusBarConnectionModel {
+  const realtimeLabel =
+    input.realtimeStatus === "connecting" && input.realtimeDisrupted
+      ? "reconnecting"
+      : input.realtimeStatus;
+  const apiLabel =
+    input.apiStatus === "ready"
+      ? "connected"
+      : input.apiStatus === "stale"
+        ? "refreshing"
+        : input.apiStatus === "error"
+          ? "unavailable"
+          : input.apiStatus;
+  const titleLines = [
+    `Local API: ${apiLabel}`,
+    `Realtime: ${realtimeLabel}`,
+    ...(input.apiErrorMessage ? [`Error: ${input.apiErrorMessage}`] : []),
+  ];
+
+  if (input.apiStatus === "error") {
+    return {
+      ariaLabel: "API offline — open error details",
+      shortLabel: "API offline",
+      showLabel: true,
+      state: "error",
+      title: [...titleLines, "Click to inspect API error details."].join("\n"),
+    };
+  }
+
+  if (input.realtimeStatus === "disconnected" || input.realtimeStatus === "error") {
+    return {
+      ariaLabel: "Realtime offline — open status details",
+      shortLabel: "Realtime offline",
+      showLabel: true,
+      state: "error",
+      title: titleLines.join("\n"),
+    };
+  }
+
+  if (input.realtimeStatus === "connecting") {
+    const shortLabel = input.realtimeDisrupted ? "Reconnecting…" : "Connecting…";
+    return {
+      ariaLabel: `Realtime ${realtimeLabel} — open status details`,
+      shortLabel,
+      showLabel: true,
+      state: "degraded",
+      title: titleLines.join("\n"),
+    };
+  }
+
+  if (input.apiStatus === "loading") {
+    return {
+      ariaLabel: "Connecting to local API — open status details",
+      shortLabel: "Connecting…",
+      showLabel: true,
+      state: "degraded",
+      title: titleLines.join("\n"),
+    };
+  }
+
+  return {
+    ariaLabel: "Local API and realtime connected — open status details",
+    shortLabel: "Connected",
+    showLabel: false,
+    state: "connected",
+    title: titleLines.join("\n"),
+  };
+}
+
+export function buildStatusBarCompactExecutionModel(
+  engine: StatusBarEngineModel,
+  method: StatusBarMethodModel,
+): StatusBarCompactExecutionModel {
+  const combinedTitle = [engine.title, method.title].filter(Boolean).join("\n");
+
+  if (engine.tone === "warning") {
+    return {
+      detail: engine.detail,
+      label: compactPrecisionTokens(engine.label),
+      state: engine.state,
+      title: combinedTitle,
+      tone: "warning",
+    };
+  }
+
+  if (engine.state === "active" || engine.state === "resolved") {
+    const compactLabel = compactPrecisionTokens(engine.label);
+    const labelWithMethod =
+      method.method && !/\b(?:FEM|FDM)\b/i.test(compactLabel)
+        ? /^Runtime\b/i.test(compactLabel)
+          ? compactLabel.replace(/^Runtime\b/i, method.label)
+          : `${method.label} ${compactLabel}`
+        : compactLabel;
+    return {
+      detail: null,
+      label: labelWithMethod,
+      state: engine.state,
+      title: combinedTitle,
+      tone: "neutral",
+    };
+  }
+
+  // Before an engine run starts (or while preparing / awaiting compute), show the
+  // concise discretization method instead of duplicating "Engine not started" + "FEM".
+  const idleEngineLabel =
+    engine.label === "Engine not started" ||
+    engine.label === "Preparing model" ||
+    engine.awaitingCompute;
+
+  return {
+    detail: null,
+    label: idleEngineLabel ? method.label : compactPrecisionTokens(engine.label),
+    state: "pending",
+    title: combinedTitle,
+    tone: "neutral",
+  };
+}
+
+function compactPrecisionTokens(label: string): string {
+  return label
+    .replace(/\bdouble\b/gi, "f64")
+    .replace(/\bsingle\b/gi, "f32");
 }
 
 export function buildStatusBarEngineModel(

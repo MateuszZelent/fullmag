@@ -3240,6 +3240,25 @@ pub fn materialize_pipeline_eigenmodes(
             include_branch_table: true,
         });
     }
+    if matches!(
+        magnetostatic_bc,
+        fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0
+            | fullmag_ir::MagnetostaticBoundaryConditionIR::OpenAirboxK0
+    ) && !sampling
+        .outputs
+        .iter()
+        .any(|output| matches!(output, fullmag_ir::OutputIR::EigenMode { .. }))
+    {
+        sampling.outputs.push(fullmag_ir::OutputIR::EigenMode {
+            field: "mode".to_string(),
+            all_modes: true,
+            indices: Vec::new(),
+            branches: Vec::new(),
+            sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
+        });
+    }
     ir.study = fullmag_ir::StudyIR::Eigenmodes {
         dynamics,
         operator: fullmag_ir::EigenOperatorConfigIR {
@@ -5012,6 +5031,7 @@ fn payload_spin_wave_bc(
 ) -> Result<Option<fullmag_ir::SpinWaveBoundaryConditionIR>> {
     let value = payload
         .get("eigen_spin_wave_bc_config")
+        .filter(|value| !value.is_null())
         .or_else(|| payload.get("eigen_spin_wave_bc"));
     let value = match value {
         None | Some(Value::Null) => return Ok(None),
@@ -5659,6 +5679,8 @@ mod eigen_sampling_selector_tests {
             indices,
             branches,
             sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         };
         let base = fullmag_ir::SamplingIR {
             outputs: vec![
@@ -5961,6 +5983,8 @@ mod pipeline_eigen_solver_policy_tests {
                 indices: vec![1],
                 branches: Vec::new(),
                 sample_selector: None,
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
         ];
         let mut base = time_evolution_base();

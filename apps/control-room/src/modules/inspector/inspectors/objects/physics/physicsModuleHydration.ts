@@ -103,6 +103,7 @@ export const effectiveFieldMath = createElement(
 );
 
 export function hydratePhysicsModuleBaseline(input: {
+  currentSceneRevision?: number | null;
   matId: string | undefined;
   matProperties: unknown;
   moduleKind: CanonicalPhysicsModuleKind | null;
@@ -111,6 +112,7 @@ export function hydratePhysicsModuleBaseline(input: {
   objectInteractionStatus: string;
   physicsActivation: string | undefined;
   physicsGraphModuleCount: number;
+  physicsGraphSceneRevision?: number | null;
   physicsGraphStatus: string;
   physicsModuleId: string | undefined;
   rawKind: string;
@@ -121,6 +123,7 @@ export function hydratePhysicsModuleBaseline(input: {
   selectedGraphModule: PhysicsGraphModuleResource | null;
 }): PhysicsModuleDraft {
   const {
+    currentSceneRevision,
     matId,
     matProperties,
     moduleKind,
@@ -129,6 +132,7 @@ export function hydratePhysicsModuleBaseline(input: {
     objectInteractionStatus,
     physicsActivation,
     physicsGraphModuleCount,
+    physicsGraphSceneRevision,
     physicsGraphStatus,
     physicsModuleId,
     rawKind,
@@ -292,8 +296,27 @@ export function hydratePhysicsModuleBaseline(input: {
       }
     : null;
 
+  const resolvedCurrentSceneRev =
+    currentSceneRevision !== undefined
+      ? currentSceneRevision
+      : typeof (scene as { revision?: unknown } | null | undefined)?.revision === "number" &&
+          Number.isFinite((scene as { revision?: number }).revision)
+        ? (scene as { revision: number }).revision
+        : null;
+  const graphBehindScene =
+    physicsGraphSceneRevision !== undefined &&
+    physicsGraphSceneRevision !== null &&
+    resolvedCurrentSceneRev !== null &&
+    physicsGraphSceneRevision < resolvedCurrentSceneRev;
+  const isSyntheticKindId =
+    Boolean(physicsModuleId) &&
+    (physicsModuleId === moduleKind || physicsModuleId === rawKind);
   const missingFromGraph = Boolean(
     physicsModuleId &&
+      !isSyntheticKindId &&
+      present &&
+      enabled &&
+      !graphBehindScene &&
       physicsGraphStatus === "ready" &&
       physicsGraphModuleCount > 0 &&
       !selectedGraphModule,

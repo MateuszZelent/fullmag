@@ -6133,6 +6133,13 @@ struct ReusableFloquetWindowState {
     bool live_cpu_graph_registered = false;
     bool demag_probe_completed = false;
     FloquetDemagOperatorProbeResult demag_probe{};
+    // Shift-invariant MUMPS augmented shift-invert solver reused across
+    // inertia probes and frequency-window subwindows (single METIS analysis).
+    std::unique_ptr<AugmentedShiftSolver, AugmentedShiftSolverDeleter>
+        reusable_augmented_shift{};
+    double reusable_augmented_shift_target =
+        std::numeric_limits<double>::quiet_NaN();
+    double reusable_augmented_shift_scale = 0.0;
 };
 
 void mark_reusable_floquet_state_unsafe_locked(
@@ -6186,6 +6193,10 @@ bool destroy_reusable_floquet_window_state_locked(
         }
     }
     state->cached_exact_schur_scale = 0.0;
+    state->reusable_augmented_shift.reset();
+    state->reusable_augmented_shift_target =
+        std::numeric_limits<double>::quiet_NaN();
+    state->reusable_augmented_shift_scale = 0.0;
     if (!destroy_native_floquet_context_locked(&state->context)) {
         mark_reusable_floquet_state_unsafe_locked(state);
         return false;
@@ -7756,9 +7767,16 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
     std::vector<std::unique_ptr<AugmentedShiftSolver, AugmentedShiftSolverDeleter>>
         augmented_shift_owners;
     PetscReal augmented_shift_target = 0.0;
+    ReusableFloquetWindowState *state = nullptr;
     const auto release_augmented_shift_owners = [&]() noexcept {
         for (auto &owner : augmented_shift_owners) {
             static_cast<void>(owner.release());
+        }
+        if (state != nullptr && state->reusable_augmented_shift != nullptr) {
+            static_cast<void>(state->reusable_augmented_shift.release());
+            state->reusable_augmented_shift_target =
+                std::numeric_limits<double>::quiet_NaN();
+            state->reusable_augmented_shift_scale = 0.0;
         }
     };
 
@@ -7842,7 +7860,6 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
         result.slepc_graph_quarantined = true;
         clear_accepted_payload();
     };
-    ReusableFloquetWindowState *state = nullptr;
     if (!borrowed_reuse_state) {
         local_state_owner.reset(new (std::nothrow) ReusableFloquetWindowState{});
         if (!local_state_owner) {
@@ -8081,10 +8098,13 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
         omega_rad_s_from_frequency_hz(
             std::max(0.0, spectral_request.target_frequency_hz)));
     // Both fresh Poisson setup and every shifted solve use the request policy.
+    // Bound the unspecified default to 1000 linear iterations (rather than
+    // PETSC_DEFAULT = 10000) so a fallback solve cannot stall indefinitely.
+    constexpr PetscInt kFloquetDefaultMaxLinearIterations = 1000;
     const PetscInt requested_linear_iterations =
         spectral_request.max_linear_iterations > 0
             ? static_cast<PetscInt>(spectral_request.max_linear_iterations)
-            : PETSC_DEFAULT;
+            : kFloquetDefaultMaxLinearIterations;
     if (!state->initialized) {
         context.phase_sign = requested_phase_sign;
         context.q_complex_count = static_cast<PetscInt>(
@@ -8451,8 +8471,101 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
             // the explicit rotated magnetic block below is only its safe
             // preconditioner and must not become the eigensolver operator.
             STSetMatMode(spectral_transform, ST_MATMODE_SHELL) != 0 ||
-            STSetShift(spectral_transform, static_cast<PetscScalar>(target_shift)) != 0 ||
-            !create_native_floquet_shifted_preconditioner(
+            STSetShift(spectral_transform, static_cast<PetscScalar>(target_shift)) != 0) {
+        result.status = "solve_error";
+        result.unsupported_reason = "floquet_slepc_configuration_failed";
+        destroy_all();
+        close_local_state_before_return();
+        return result;
+    }
+    // Beyond the dense exact materialization bound, factor or reuse the exact
+    // shift-invariant augmented (q, phi) MUMPS LDL^T/LU solver directly from
+    // the complex CSR blocks (1 METIS symbolic analysis across the entire
+    // frequency window).
+    AugmentedShiftSolver *augmented_shift = nullptr;
+    const bool allow_augmented_shift =
+        split_dimension > kFloquetExactSchurPreconditionerMaxDimension &&
+        floquet_augmented_shift_solver_enabled();
+    if (allow_augmented_shift) {
+        auto to_complex_view = [](const PoissonAirboxSharedDomainComplexCsrMatrix &m) noexcept
+            -> ComplexCsrMatrixView {
+            ComplexCsrMatrixView v{};
+            v.row_count = m.row_count;
+            v.column_count = m.column_count;
+            v.row_offsets = m.row_offsets.data();
+            v.column_indices = m.column_indices.empty() ? nullptr : m.column_indices.data();
+            v.values = m.values.empty() ? nullptr : m.values.data();
+            return v;
+        };
+        FloquetAugmentedShiftProblem aug_problem{};
+        aug_problem.a_qq = to_complex_view(*operator_view.a_qq);
+        aug_problem.b_qq = to_complex_view(*operator_view.b_qq);
+        aug_problem.a_qphi = to_complex_view(*operator_view.a_qphi);
+        aug_problem.a_phiq = to_complex_view(*operator_view.a_phiq);
+        aug_problem.p = to_complex_view(*operator_view.p);
+        aug_problem.q_complex_count = operator_view.q_complex_dof_count;
+        aug_problem.phi_complex_count = operator_view.phi_dof_count;
+        aug_problem.phase_sign = context.phase_sign;
+        aug_problem.mu0_t_m_a = operator_view.mu0_T_m_A;
+
+        if (state->reusable_augmented_shift == nullptr) {
+            state->reusable_augmented_shift.reset(new (std::nothrow) AugmentedShiftSolver{});
+        }
+        const double target_shift_d = static_cast<double>(target_shift);
+        const bool already_factored =
+            state->reusable_augmented_shift != nullptr &&
+            state->reusable_augmented_shift->symbolic_analysis_done &&
+            state->reusable_augmented_shift->ksp != nullptr &&
+            std::isfinite(state->reusable_augmented_shift_target) &&
+            state->reusable_augmented_shift_target == target_shift_d &&
+            state->reusable_augmented_shift_scale == result.operator_normalization_scale;
+        if (already_factored) {
+            augmented_shift = state->reusable_augmented_shift.get();
+        } else if (state->reusable_augmented_shift != nullptr &&
+                   update_floquet_augmented_shift_solver(
+                       aug_problem,
+                       result.operator_normalization_scale,
+                       target_shift_d,
+                       state->reusable_augmented_shift.get())) {
+            state->reusable_augmented_shift_target = target_shift_d;
+            state->reusable_augmented_shift_scale = result.operator_normalization_scale;
+            augmented_shift = state->reusable_augmented_shift.get();
+        } else {
+            // Fall back to the block-assembled builder once if direct CSR
+            // update fails (for example on an unusual unsorted fixture).
+            if (state->reusable_augmented_shift != nullptr) {
+                destroy_augmented_shift_solver(state->reusable_augmented_shift.get());
+                state->reusable_augmented_shift_target =
+                    std::numeric_limits<double>::quiet_NaN();
+                state->reusable_augmented_shift_scale = 0.0;
+            }
+            if (!augmented_shift_owners.empty() &&
+                augmented_shift_owners.back() != nullptr &&
+                augmented_shift_target == target_shift) {
+                augmented_shift = augmented_shift_owners.back().get();
+            } else {
+                augmented_shift = create_native_floquet_augmented_shift_solver(
+                    context,
+                    gyrotropic,
+                    static_cast<PetscScalar>(target_shift),
+                    result.operator_normalization_scale,
+                    operator_view.mu0_T_m_A,
+                    &augmented_shift_owners);
+                if (augmented_shift != nullptr) {
+                    augmented_shift_target = target_shift;
+                }
+            }
+        }
+    }
+
+    const bool need_shifted_preconditioner_matrix =
+        augmented_shift == nullptr ||
+        candidate_diagnostic.requested ||
+        floquet_factor_matrix_snapshot_requested();
+    PetscReal shifted_preconditioner_norm = 1.0;
+    PetscReal factorization_shift_amount = 0.0;
+    if (need_shifted_preconditioner_matrix) {
+        if (!create_native_floquet_shifted_preconditioner(
                 shell,
                 context.rotated_a_qq,
                 gyrotropic,
@@ -8463,69 +8576,46 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
                 &shifted_preconditioner,
                 &result.preconditioner_normalization_scale,
                 &exact_schur_preconditioner_materialized)) {
-        result.status = "solve_error";
-        result.unsupported_reason = "floquet_slepc_configuration_failed";
-        destroy_all();
-        close_local_state_before_return();
-        return result;
-    }
-    PetscReal shifted_preconditioner_norm = 0.0;
-    if (MatNorm(shifted_preconditioner, NORM_INFINITY,
-                &shifted_preconditioner_norm) != 0 ||
-        !std::isfinite(static_cast<double>(shifted_preconditioner_norm)) ||
-        shifted_preconditioner_norm <= 0.0) {
-        result.status = "solve_error";
-        result.unsupported_reason = "floquet_shifted_preconditioner_norm_failed";
-        destroy_all();
-        close_local_state_before_return();
-        return result;
-    }
-    // This shift regularizes only the LU factorization used as a
-    // preconditioner for the exact matrix-free Schur shift-invert action. The
-    // preconditioner is norm-scaled above; sqrt(machine epsilon) times its
-    // measured norm is large enough to clear PETSc's zero-pivot threshold but
-    // remains a small relative perturbation. EPS/KSP still applies the exact
-    // shell operator and accepted modes must pass the original-pencil residual.
-    const PetscReal factorization_shift_amount =
-        std::sqrt(static_cast<PetscReal>(PETSC_MACHINE_EPSILON)) *
-        shifted_preconditioner_norm;
-    if (!std::isfinite(static_cast<double>(factorization_shift_amount)) ||
-        factorization_shift_amount <= 0.0) {
-        result.status = "solve_error";
-        result.unsupported_reason = "floquet_factorization_shift_invalid";
-        destroy_all();
-        close_local_state_before_return();
-        return result;
-    }
-    result.factorization_shift_policy = exact_schur_preconditioner_materialized
-        ? "exact_schur_materialized_MAT_SHIFT_NONZERO_sqrt_machine_epsilon_times_norm"
-        : "magnetic_only_MAT_SHIFT_NONZERO_sqrt_machine_epsilon_times_norm";
-    result.factorization_shift_amount =
-        static_cast<double>(factorization_shift_amount);
-    // Beyond the dense exact materialization, replace the magnetic-only LU
-    // with the exact augmented (q, phi) factorization.  The magnetic matrix
-    // stays the ST preconditioning matrix; the certified true-residual test of
-    // the inner shifted KSP is unchanged.  Retries at the same target reuse
-    // the factorization.
-    AugmentedShiftSolver *augmented_shift = nullptr;
-    if (!exact_schur_preconditioner_materialized &&
-        floquet_augmented_shift_solver_enabled()) {
-        if (!augmented_shift_owners.empty() &&
-            augmented_shift_owners.back() != nullptr &&
-            augmented_shift_target == target_shift) {
-            augmented_shift = augmented_shift_owners.back().get();
-        } else {
-            augmented_shift = create_native_floquet_augmented_shift_solver(
-                context,
-                gyrotropic,
-                static_cast<PetscScalar>(target_shift),
-                result.operator_normalization_scale,
-                operator_view.mu0_T_m_A,
-                &augmented_shift_owners);
-            if (augmented_shift != nullptr) {
-                augmented_shift_target = target_shift;
-            }
+            result.status = "solve_error";
+            result.unsupported_reason = "floquet_slepc_configuration_failed";
+            destroy_all();
+            close_local_state_before_return();
+            return result;
         }
+        if (MatNorm(shifted_preconditioner, NORM_INFINITY,
+                    &shifted_preconditioner_norm) != 0 ||
+            !std::isfinite(static_cast<double>(shifted_preconditioner_norm)) ||
+            shifted_preconditioner_norm <= 0.0) {
+            result.status = "solve_error";
+            result.unsupported_reason = "floquet_shifted_preconditioner_norm_failed";
+            destroy_all();
+            close_local_state_before_return();
+            return result;
+        }
+        // This shift regularizes only the LU factorization used as a
+        // preconditioner for the exact matrix-free Schur shift-invert action. The
+        // preconditioner is norm-scaled above; sqrt(machine epsilon) times its
+        // measured norm is large enough to clear PETSc's zero-pivot threshold but
+        // remains a small relative perturbation. EPS/KSP still applies the exact
+        // shell operator and accepted modes must pass the original-pencil residual.
+        factorization_shift_amount =
+            std::sqrt(static_cast<PetscReal>(PETSC_MACHINE_EPSILON)) *
+            shifted_preconditioner_norm;
+        if (!std::isfinite(static_cast<double>(factorization_shift_amount)) ||
+            factorization_shift_amount <= 0.0) {
+            result.status = "solve_error";
+            result.unsupported_reason = "floquet_factorization_shift_invalid";
+            destroy_all();
+            close_local_state_before_return();
+            return result;
+        }
+        result.factorization_shift_policy = exact_schur_preconditioner_materialized
+            ? "exact_schur_materialized_MAT_SHIFT_NONZERO_sqrt_machine_epsilon_times_norm"
+            : "magnetic_only_MAT_SHIFT_NONZERO_sqrt_machine_epsilon_times_norm";
+        result.factorization_shift_amount =
+            static_cast<double>(factorization_shift_amount);
+    } else {
+        result.preconditioner_normalization_scale = 1.0;
     }
     const char *requested_shifted_ksp_type =
         select_shifted_ksp_type_for_augmented_shift(
@@ -8546,7 +8636,8 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
     // because the real-frequency rotation puts magnetic and gyrotropic terms
     // in off-diagonal real-split slots.
     if (
-        STSetPreconditionerMat(spectral_transform, shifted_preconditioner) != 0 ||
+        (shifted_preconditioner != nullptr &&
+         STSetPreconditionerMat(spectral_transform, shifted_preconditioner) != 0) ||
         STGetKSP(spectral_transform, &shifted_ksp) != 0 ||
         KSPSetType(shifted_ksp, requested_shifted_ksp_type) != 0 ||
         KSPGMRESSetRestart(shifted_ksp, requested_gmres_restart) != 0 ||
@@ -9865,6 +9956,137 @@ solve_floquet_shared_domain_sparse_modal_spectrum_reusing_context(
 const char *floquet_modal_solver_model() noexcept
 {
     return "floquet_real_frequency_slepc";
+}
+
+bool query_floquet_shared_domain_sylvester_inertia(
+    const FloquetSharedDomainSparseModalOperator &operator_view,
+    FrequencyDomainPhaseConvention phase_convention,
+    double frequency_hz,
+    FloquetSharedDomainSparseModalSolveContext *reuse_context,
+    std::int64_t *out_n_neg_complex,
+    std::uint64_t *out_symbolic_count,
+    std::uint64_t *out_numeric_count) noexcept
+{
+#if !FULLMAG_FEM_WITH_SLEPC || defined(PETSC_USE_COMPLEX)
+    (void)operator_view;
+    (void)phase_convention;
+    (void)frequency_hz;
+    (void)reuse_context;
+    (void)out_n_neg_complex;
+    (void)out_symbolic_count;
+    (void)out_numeric_count;
+    return false;
+#else
+    if (out_n_neg_complex == nullptr || !std::isfinite(frequency_hz) ||
+        frequency_hz < 0.0 || !floquet_augmented_shift_solver_enabled() ||
+        operator_view.a_qq == nullptr || operator_view.b_qq == nullptr ||
+        operator_view.a_qphi == nullptr || operator_view.a_phiq == nullptr ||
+        operator_view.p == nullptr ||
+        operator_view.q_complex_dof_count == 0u ||
+        operator_view.phi_dof_count == 0u ||
+        !std::isfinite(operator_view.mu0_T_m_A) ||
+        operator_view.mu0_T_m_A <= 0.0) {
+        return false;
+    }
+
+    const std::lock_guard<std::mutex> lock(
+        fullmag::fem::runtime::petsc_slepc_process_mutex());
+    if (fullmag::fem::runtime::petsc_slepc_process_is_unsafe_locked()) {
+        return false;
+    }
+    PetscBool petsc_finalized = PETSC_FALSE;
+    if (PetscFinalized(&petsc_finalized) != 0 || petsc_finalized == PETSC_TRUE) {
+        return false;
+    }
+    PetscBool slepc_initialized = PETSC_FALSE;
+    if (SlepcInitialized(&slepc_initialized) != 0) {
+        return false;
+    }
+    if (!slepc_initialized && SlepcInitializeNoArguments() != 0) {
+        return false;
+    }
+
+    const int requested_phase_sign =
+        phase_convention == FrequencyDomainPhaseConvention::exp_i_omega_t ? 1 : -1;
+    ReusableFloquetWindowStateOwner local_state_owner;
+    ReusableFloquetWindowState *state = nullptr;
+    if (reuse_context != nullptr) {
+        if (reuse_context->opaque == nullptr) {
+            auto *created = new (std::nothrow) ReusableFloquetWindowState{};
+            if (created == nullptr) {
+                return false;
+            }
+            fullmag::fem::runtime::register_petsc_slepc_live_cpu_graph_locked();
+            created->live_cpu_graph_registered = true;
+            reuse_context->opaque = created;
+        }
+        state = static_cast<ReusableFloquetWindowState *>(reuse_context->opaque);
+        if (state->invalidated || state->eps_lifetime_unsafe) {
+            return false;
+        }
+    } else {
+        local_state_owner.reset(new (std::nothrow) ReusableFloquetWindowState{});
+        if (!local_state_owner) {
+            return false;
+        }
+        state = local_state_owner.get();
+    }
+
+    auto to_complex_view = [](const PoissonAirboxSharedDomainComplexCsrMatrix &m) noexcept
+        -> ComplexCsrMatrixView {
+        ComplexCsrMatrixView v{};
+        v.row_count = m.row_count;
+        v.column_count = m.column_count;
+        v.row_offsets = m.row_offsets.data();
+        v.column_indices = m.column_indices.empty() ? nullptr : m.column_indices.data();
+        v.values = m.values.empty() ? nullptr : m.values.data();
+        return v;
+    };
+    FloquetAugmentedShiftProblem aug_problem{};
+    aug_problem.a_qq = to_complex_view(*operator_view.a_qq);
+    aug_problem.b_qq = to_complex_view(*operator_view.b_qq);
+    aug_problem.a_qphi = to_complex_view(*operator_view.a_qphi);
+    aug_problem.a_phiq = to_complex_view(*operator_view.a_phiq);
+    aug_problem.p = to_complex_view(*operator_view.p);
+    aug_problem.q_complex_count = operator_view.q_complex_dof_count;
+    aug_problem.phi_complex_count = operator_view.phi_dof_count;
+    aug_problem.phase_sign = requested_phase_sign;
+    aug_problem.mu0_t_m_a = operator_view.mu0_T_m_A;
+
+    if (state->reusable_augmented_shift == nullptr) {
+        state->reusable_augmented_shift.reset(new (std::nothrow) AugmentedShiftSolver{});
+        if (state->reusable_augmented_shift == nullptr) {
+            return false;
+        }
+    }
+    const double max_a = augmented_shift_detail::complex_csr_max_abs(aug_problem.a_qq);
+    const double max_b = augmented_shift_detail::complex_csr_max_abs(aug_problem.b_qq);
+    const double omega_ref = omega_rad_s_from_frequency_hz(std::max(1.0, frequency_hz));
+    const double scale_ref = std::max({max_a, max_b, omega_ref * max_b, 1.0e-30});
+    const double operator_scale = 1.0 / scale_ref;
+
+    const bool ok = query_floquet_augmented_shift_inertia(
+        aug_problem,
+        operator_scale,
+        frequency_hz,
+        state->reusable_augmented_shift.get(),
+        out_n_neg_complex);
+    // Invalidate cached SLEPc shift tuple so the next shift-invert solve
+    // updates values for its exact normalization scale while keeping the
+    // MUMPS METIS symbolic ordering intact.
+    state->reusable_augmented_shift_target =
+        std::numeric_limits<double>::quiet_NaN();
+    state->reusable_augmented_shift_scale = 0.0;
+    if (ok) {
+        if (out_symbolic_count != nullptr) {
+            *out_symbolic_count = state->reusable_augmented_shift->symbolic_analysis_count;
+        }
+        if (out_numeric_count != nullptr) {
+            *out_numeric_count = state->reusable_augmented_shift->numeric_factorization_count;
+        }
+    }
+    return ok;
+#endif
 }
 
 } // namespace fullmag::fem::frequency_domain
