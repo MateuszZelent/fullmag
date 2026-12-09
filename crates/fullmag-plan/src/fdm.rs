@@ -5049,16 +5049,32 @@ pub fn fdm_multilayer_cuda_aligned_embedding_error(plan: &FdmMultilayerPlanIR) -
     if !plan.enable_demag || !plan.layers.iter().any(|l| l.transfer_kind == "push_pull") {
         return None;
     }
-    let geometry_ok = fdm_multilayer_cuda_aligned_embedding_eligible(&plan.layers)
-        && plan.layers.first().is_some_and(|l| l.convolution_grid == plan.common_cells);
-    if !geometry_ok || plan.mode != "three_d"
-        || plan.planner_summary.resolved_mode != "three_d"
-        || plan.precision != fullmag_ir::ExecutionPrecision::Double
-        || plan.integrator != IntegratorChoice::Heun
+    let common_conv_ok = plan.layers.first().is_some_and(|first| {
+        first.convolution_grid == plan.common_cells
+            && plan.layers.iter().all(|l| {
+                l.convolution_grid == plan.common_cells
+                    && l.convolution_cell_size == first.convolution_cell_size
+                    && l.native_origin
+                        .iter()
+                        .chain(l.convolution_origin.iter())
+                        .all(|v| v.is_finite())
+                    && l.native_cell_size
+                        .iter()
+                        .all(|v| v.is_finite() && *v > 0.0)
+            })
+    });
+    let mode_ok = matches!(plan.mode.as_str(), "three_d" | "two_d_stack")
+        && plan.planner_summary.resolved_mode == plan.mode;
+    if !common_conv_ok
+        || !mode_ok
+        || !matches!(
+            plan.integrator,
+            IntegratorChoice::Heun | IntegratorChoice::Rk4 | IntegratorChoice::Rk23
+        )
         || !plan.fixed_timestep.is_some_and(|dt| dt.is_finite() && dt > 0.0)
         || plan.frozen_spins.is_some()
     {
-        Some("fdm_cuda_multilayer_aligned_embedding_contract: centered integer-cell insertion/crop requires common equal cells, open three_d, double precision, fixed-step Heun, and no frozen spins".to_string())
+        Some("fdm_cuda_multilayer_aligned_embedding_contract: CUDA multilayer volume-weighted transfer requires a common open-boundary convolution grid, resolved three_d/two_d_stack mode, fixed-step Heun/RK4/RK23, and no frozen spins".to_string())
     } else { None }
 }
 
@@ -5073,42 +5089,24 @@ pub fn fdm_multilayer_cuda_containment_reason_codes(
         return Vec::new();
     }
     let mut reasons = Vec::new();
-    if mode == "two_d_stack" {
+    if !matches!(mode, "three_d" | "two_d_stack") {
         reasons.push(FDM_CUDA_MULTILAYER_TWO_D_STACK_UNQUALIFIED);
     }
-    let aligned_embedding = fdm_multilayer_cuda_aligned_embedding_eligible(layers);
-    if !aligned_embedding && layers.iter().any(|layer| layer.transfer_kind == "push_pull") {
+    if mode == "two_d_stack"
+        && layers
+            .iter()
+            .any(|layer| layer.native_grid[2] != 1 || layer.convolution_grid[2] != 1)
+    {
+        reasons.push(FDM_CUDA_MULTILAYER_TWO_D_STACK_UNQUALIFIED);
+    }
+    if layers.iter().any(|layer| {
+        !matches!(layer.transfer_kind.as_str(), "identity" | "push_pull")
+            || layer.native_grid.contains(&0)
+            || layer.convolution_grid.contains(&0)
+    }) {
         reasons.push(FDM_CUDA_MULTILAYER_PUSH_PULL_UNQUALIFIED);
     }
-    if let Some(reference_hz) = layers.first().map(|layer| layer.native_cell_size[2]) {
-        if layers
-            .iter()
-            .any(|layer| layer.native_cell_size[2] != reference_hz)
-        {
-            reasons.push(FDM_CUDA_MULTILAYER_HETEROGENEOUS_NATIVE_HZ_UNQUALIFIED);
-        }
-    }
-    if let Some(reference_center) = layers.first().map(fdm_layer_xy_center) {
-        if layers
-            .iter()
-            .map(fdm_layer_xy_center)
-            .any(|center| center != reference_center)
-            && !aligned_embedding
-        {
-            reasons.push(FDM_CUDA_MULTILAYER_XY_OFFSET_UNQUALIFIED);
-        }
-    }
     reasons
-}
-
-fn fdm_layer_xy_center(layer: &FdmLayerPlanIR) -> [f64; 2] {
-    // Exact equality is intentional for fail-closed runtime validation of
-    // planner-resolved or deserialized grid descriptors. Introducing a
-    // tolerance here could silently admit a real physical XY displacement.
-    [
-        layer.native_origin[0] + 0.5 * layer.native_grid[0] as f64 * layer.native_cell_size[0],
-        layer.native_origin[1] + 0.5 * layer.native_grid[1] as f64 * layer.native_cell_size[1],
-    ]
 }
 
 fn fdm_xy_face_contact(

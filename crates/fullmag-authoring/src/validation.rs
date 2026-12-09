@@ -1,11 +1,12 @@
 use crate::{
     CurrentTransportModel, KnownSceneCurrentTransport, KnownSceneOerstedField,
     KnownSceneSpinTorque, PrescribedSotFormulaVersion, SceneChargeBoundary,
-    SceneChargePotentialGauge, SceneDocument, SceneFdmDiscretizationState, SceneOerstedField,
+    SceneChargePotentialGauge, SceneDocument, SceneExchangeBiasInterface, SceneExternalCircuit,
+    SceneFdmDiscretizationState, SceneInterfacialAnisotropy, SceneOerstedField,
     SceneOerstedTimeDependence, ScenePrescribedSotDrive, SceneReactionLength, SceneRegionRef,
     SceneSpinBoundary, SceneSpinInterface, SceneSpinTorque, SceneSpinTransport,
-    SceneSpinTransportMode, SceneStructuredCurrentClosure,
-    SceneSurfaceRef, SceneTimeEnvelope, SceneTransportCoupling,
+    SceneSpinTransportMode, SceneStructuredCurrentClosure, SceneSurfaceRef, SceneSurfaceSelector,
+    SceneTimeEnvelope, SceneTransportCoupling, SceneTunnelBarrier, SceneTunnelRefreshMode,
     ScriptBuilderMagneticInteractionKind, SlonczewskiFormulaVersion, StudyPipelineDocument,
     StudyPipelineNode,
 };
@@ -508,6 +509,7 @@ fn validate_scene_document_with_mode(
     }
     validate_region_owned_scene_payloads(scene, &object_ids)?;
     validate_spin_authoring(scene, &object_ids)?;
+    validate_mtj_authoring(scene, &object_ids)?;
     validate_scene_mechanics(scene, &object_ids)?;
 
     if let Some(document) = &scene.study.study_pipeline {
@@ -616,6 +618,17 @@ fn validate_scene_mechanics(
         }
         if !scene.current_transports.is_empty() || !scene.spin_transports.is_empty() {
             errors.push("elastic_only scene forbids current_transports and spin_transports".to_string());
+        }
+        if !scene.tunnel_barriers.is_empty()
+            || !scene.exchange_bias_interfaces.is_empty()
+            || !scene.interfacial_anisotropies.is_empty()
+            || !scene.external_circuits.is_empty()
+            || scene.objects.iter().any(|object| !object.voronoi_fields.is_empty())
+        {
+            errors.push(
+                "elastic_only scene forbids MTJ interfaces, external_circuits, and voronoi_fields"
+                    .to_string(),
+            );
         }
         for module in &scene.elasticity_modules {
             let target_is_solid = scene
@@ -2051,6 +2064,153 @@ fn validate_spin_authoring(
             }
         }
     }
+    Ok(())
+}
+
+fn validate_mtj_surface_selector(
+    selector: &SceneSurfaceSelector,
+    object_ids: &BTreeSet<String>,
+    path: &str,
+) -> Result<(), SceneDocumentValidationError> {
+    for oid in selector.referenced_object_ids() {
+        require_reference(oid, object_ids, &format!("{path}.surface_selector"))?;
+    }
+    Ok(())
+}
+
+fn validate_mtj_authoring(
+    scene: &SceneDocument,
+    object_ids: &BTreeSet<String>,
+) -> Result<(), SceneDocumentValidationError> {
+    let mut errors = Vec::new();
+    for (obj_idx, object) in scene.objects.iter().enumerate() {
+        for (field_idx, field) in object.voronoi_fields.iter().enumerate() {
+            let path = format!("objects[{obj_idx}].voronoi_fields[{field_idx}]");
+            if field.object_id != object.id {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{path}.object_id '{}' must match owning object '{}'",
+                    field.object_id, object.id
+                )));
+            }
+            field.to_ir().validate(&path, &mut errors);
+            if !errors.is_empty() {
+                return Err(SceneDocumentValidationError::new(errors.join("; ")));
+            }
+        }
+    }
+
+    let mut barrier_ids = BTreeSet::new();
+    for (index, entry) in scene.tunnel_barriers.iter().enumerate() {
+        let barrier = match entry {
+            SceneTunnelBarrier::Known(barrier) => barrier,
+            SceneTunnelBarrier::Unsupported(_) => {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "tunnel_barriers[{index}] uses an unsupported read-only variant"
+                )));
+            }
+        };
+        if barrier.id.trim().is_empty() || !barrier_ids.insert(barrier.id.clone()) {
+            return Err(SceneDocumentValidationError::new(format!(
+                "tunnel_barriers[{index}] id must be non-empty and unique"
+            )));
+        }
+        let path = format!("tunnel_barriers[{index}]");
+        validate_mtj_surface_selector(&barrier.surface_selector, object_ids, &path)?;
+        if barrier.refresh_mode == SceneTunnelRefreshMode::MagnetizationThreshold
+            && !barrier
+                .refresh_epsilon_m
+                .is_some_and(|v| v.is_finite() && v > 0.0)
+        {
+            return Err(SceneDocumentValidationError::new(format!(
+                "mtj_refresh_epsilon_missing: {path} ('{}') magnetization_threshold requires positive finite refresh_epsilon_m",
+                barrier.id
+            )));
+        }
+        barrier.to_ir().validate(&path, &mut errors);
+        if !errors.is_empty() {
+            return Err(SceneDocumentValidationError::new(errors.join("; ")));
+        }
+    }
+
+    let mut eb_ids = BTreeSet::new();
+    for (index, entry) in scene.exchange_bias_interfaces.iter().enumerate() {
+        let eb = match entry {
+            SceneExchangeBiasInterface::Known(eb) => eb,
+            SceneExchangeBiasInterface::Unsupported(_) => {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "exchange_bias_interfaces[{index}] uses an unsupported read-only variant"
+                )));
+            }
+        };
+        if eb.id.trim().is_empty() || !eb_ids.insert(eb.id.clone()) {
+            return Err(SceneDocumentValidationError::new(format!(
+                "exchange_bias_interfaces[{index}] id must be non-empty and unique"
+            )));
+        }
+        let path = format!("exchange_bias_interfaces[{index}]");
+        validate_mtj_surface_selector(&eb.surface_selector, object_ids, &path)?;
+        eb.to_ir().validate(&path, &mut errors);
+        if !errors.is_empty() {
+            return Err(SceneDocumentValidationError::new(errors.join("; ")));
+        }
+    }
+
+    let mut ipma_ids = BTreeSet::new();
+    for (index, entry) in scene.interfacial_anisotropies.iter().enumerate() {
+        let ipma = match entry {
+            SceneInterfacialAnisotropy::Known(ipma) => ipma,
+            SceneInterfacialAnisotropy::Unsupported(_) => {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "interfacial_anisotropies[{index}] uses an unsupported read-only variant"
+                )));
+            }
+        };
+        if ipma.id.trim().is_empty() || !ipma_ids.insert(ipma.id.clone()) {
+            return Err(SceneDocumentValidationError::new(format!(
+                "interfacial_anisotropies[{index}] id must be non-empty and unique"
+            )));
+        }
+        let path = format!("interfacial_anisotropies[{index}]");
+        validate_mtj_surface_selector(&ipma.surface_selector, object_ids, &path)?;
+        if let Some(tb_id) = ipma.tunnel_barrier_id.as_deref() {
+            require_reference(tb_id, &barrier_ids, &format!("{path}.tunnel_barrier_id"))?;
+        }
+        ipma.to_ir().validate(&path, &mut errors);
+        if !errors.is_empty() {
+            return Err(SceneDocumentValidationError::new(errors.join("; ")));
+        }
+    }
+
+    let mut circuit_ids = BTreeSet::new();
+    for (index, entry) in scene.external_circuits.iter().enumerate() {
+        let circuit = match entry {
+            SceneExternalCircuit::Known(circuit) => circuit,
+            SceneExternalCircuit::Unsupported(_) => {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "external_circuits[{index}] uses an unsupported read-only variant"
+                )));
+            }
+        };
+        if circuit.id.trim().is_empty() || !circuit_ids.insert(circuit.id.clone()) {
+            return Err(SceneDocumentValidationError::new(format!(
+                "external_circuits[{index}] id must be non-empty and unique"
+            )));
+        }
+        let path = format!("external_circuits[{index}]");
+        if !circuit.tunnel_barrier_id.trim().is_empty()
+            && !barrier_ids.contains(&circuit.tunnel_barrier_id)
+        {
+            return Err(SceneDocumentValidationError::new(format!(
+                "mtj_circuit_topology_mismatch: {path}.tunnel_barrier_id references missing barrier '{}'",
+                circuit.tunnel_barrier_id
+            )));
+        }
+        circuit.to_ir().validate(&path, &mut errors);
+        if !errors.is_empty() {
+            return Err(SceneDocumentValidationError::new(errors.join("; ")));
+        }
+    }
+
     Ok(())
 }
 
@@ -3519,7 +3679,8 @@ fn validate_spin_torque(
             unit_interval_open(*degree, &format!("spin_torques[{index}].degree"))?;
             nonnegative(*beta, &format!("spin_torques[{index}].beta"))?;
             match formula_version {
-                crate::ZhangLiFormulaVersion::FullmagV1 => {
+                crate::ZhangLiFormulaVersion::FullmagV1
+                | crate::ZhangLiFormulaVersion::FullmagV2 => {
                     if schema_version.as_deref() != Some("zhang_li_torque.v1")
                         || !matches!(
                             operator_version,

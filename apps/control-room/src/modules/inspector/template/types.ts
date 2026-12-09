@@ -242,22 +242,32 @@ export interface InspectorTableRowSpec<TDraft, TRow = unknown>
   };
 }
 
+/** 1. SI physical quantity row spec, supporting optional nullable (`allowEmpty: true`) values. */
+export type QuantityRowSpec<TDraft> = InspectorRowBase<
+  TDraft,
+  keyof TDraft & string,
+  number
+> & {
+  /** SI physical quantity with lossless in-field unit conversion and symbol drag-scrubbing. */
+  type: "quantity";
+  /** When true, empty input commits `null` (inherit / unset) without validation errors. */
+  allowEmpty?: boolean;
+  units: readonly [UnitOption, ...UnitOption[]];
+  defaultDisplayUnit?: string;
+  placeholder?: string;
+  min?: number;
+  max?: number;
+  minExclusive?: boolean;
+  step?: number;
+  scrub?: "lin" | "log";
+};
+
 /**
  * Full discriminated union `InspectorRowSpec<TDraft>` covering all 11 canonical
  * scientific control families plus 6 auxiliary scalar/presentation variants.
  */
 export type InspectorRowSpec<TDraft> =
-  | (InspectorRowBase<TDraft, keyof TDraft & string, number> & {
-      /** 1. SI physical quantity with lossless in-field unit conversion and symbol drag-scrubbing. */
-      type: "quantity";
-      units: readonly [UnitOption, ...UnitOption[]];
-      defaultDisplayUnit?: string;
-      min?: number;
-      max?: number;
-      minExclusive?: boolean;
-      step?: number;
-      scrub?: "lin" | "log";
-    })
+  | QuantityRowSpec<TDraft>
   | (InspectorRowBase<TDraft, keyof TDraft & string, number> & {
       /** 2. Dimensionless, integer, or fixed-suffix scalar number. */
       type: "number";

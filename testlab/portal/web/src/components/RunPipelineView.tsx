@@ -7,7 +7,9 @@ import {
   Clock,
   Copy,
   Download,
+  ExternalLink,
   Eye,
+  Flag,
   GitBranch,
   Loader2,
   MonitorPlay,
@@ -164,6 +166,8 @@ export function RunPipelineView(props: RunPipelineViewProps) {
   const [copiedLogs, setCopiedLogs] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [reconcilingBusy, setReconcilingBusy] = useState(false);
+  const [ghIssueBusy, setGhIssueBusy] = useState(false);
+  const [ghIssueError, setGhIssueError] = useState<string | null>(null);
 
   // Inline artifact viewer & telemetry charts state
   const [previewArtifact, setPreviewArtifact] = useState<{
@@ -175,6 +179,13 @@ export function RunPipelineView(props: RunPipelineViewProps) {
   const [telemetryRows, setTelemetryRows] = useState<TelemetrySampleRow[]>([]);
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     setLiveRun(props.run);
@@ -433,7 +444,8 @@ export function RunPipelineView(props: RunPipelineViewProps) {
     try {
       await navigator.clipboard.writeText(raw);
       setCopiedLogs(true);
-      setTimeout(() => setCopiedLogs(false), 1600);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedLogs(false), 1600);
     } catch {
       // Ignore clipboard failure.
     }
@@ -446,7 +458,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
       const updated = await testlabApi.reconcileAttempt(attemptId, {
         confirmed_target_state: state,
         actor: "operator",
-        note: "Potwierdzone z widoku pipeline w portalu TestLab.",
+        note: "Potwierdzone z widoku pipeline w portalu FullMagValid.",
       });
       setLiveRun(updated);
       props.onRunUpdated(updated);
@@ -455,7 +467,35 @@ export function RunPipelineView(props: RunPipelineViewProps) {
     }
   };
 
+  const handleReportGitHubIssue = async () => {
+    if (ghIssueBusy) return;
+    setGhIssueBusy(true);
+    setGhIssueError(null);
+    try {
+      const res = await testlabApi.reportRunGitHubIssue(liveRun.lab_run_id);
+      if (res.run) {
+        setLiveRun(res.run);
+        props.onRunUpdated(res.run);
+      }
+    } catch (err) {
+      setGhIssueError(
+        err instanceof Error ? err.message : "Nie udało się zgłosić GitHub Issue.",
+      );
+    } finally {
+      setGhIssueBusy(false);
+    }
+  };
+
   const cancelable = liveRun.status === "queued" || liveRun.status === "running";
+  const safeIssueUrl =
+    liveRun.github_issue_url && liveRun.github_issue_url.startsWith("https://github.com/")
+      ? liveRun.github_issue_url
+      : null;
+  const canManualReportIssue =
+    !isActive &&
+    (liveRun.verdict === "failed" ||
+      liveRun.verdict === "timed_out" ||
+      liveRun.verdict === "infra_error");
 
   return (
     <div className="tl-pipeline-shell" data-testid="run-pipeline-view" data-run-id={liveRun.lab_run_id}>
@@ -497,6 +537,30 @@ export function RunPipelineView(props: RunPipelineViewProps) {
               {liveRun.mode === "solver_headless" ? "Solvery bez UI" : `UI · ${liveRun.ui_scope}`}
             </span>
 
+            {liveRun.target_dirty ? (
+              <span
+                className="tl-pill tl-pill--warn"
+                title="Uruchomienie z lokalnymi niezatwierdzonymi zmianami — wynik nie zasila wspólnego cache commitów"
+                data-testid="pipeline-dirty-badge"
+              >
+                DIRTY
+              </span>
+            ) : null}
+
+            {liveRun.github_issue_number && safeIssueUrl ? (
+              <a
+                href={safeIssueUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="tl-pill tl-pill--mono"
+                style={{ textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}
+                data-testid="pipeline-github-issue-link"
+              >
+                <span>GitHub #{liveRun.github_issue_number}</span>
+                <ExternalLink size={11} aria-hidden="true" />
+              </a>
+            ) : null}
+
             {streamConnected ? (
               <span className="tl-live-dot-pill" data-testid="sse-live-indicator">
                 <span className="tl-live-dot" aria-hidden="true" />
@@ -533,6 +597,26 @@ export function RunPipelineView(props: RunPipelineViewProps) {
               >
                 <RotateCcw size={13} aria-hidden="true" />
                 <span>{props.rerunBusy ? "Kolejkowanie..." : "Uruchom ponownie"}</span>
+              </button>
+            ) : null}
+            {canManualReportIssue ? (
+              <button
+                type="button"
+                className="fm-button fm-button--secondary"
+                style={{ paddingInline: 10, fontSize: 12 }}
+                disabled={ghIssueBusy}
+                onClick={() => void handleReportGitHubIssue()}
+                data-testid="pipeline-github-issue-button"
+                title="Utwórz lub zaktualizuj zgłoszenie regresji w repozytorium GitHub"
+              >
+                <Flag size={13} aria-hidden="true" />
+                <span>
+                  {ghIssueBusy
+                    ? "Zgłaszanie..."
+                    : liveRun.github_issue_number
+                      ? `Dopisz do #${liveRun.github_issue_number}`
+                      : "Zgłoś GitHub Issue"}
+                </span>
               </button>
             ) : null}
             {liveRun.status === "reconciling" ? (
@@ -573,7 +657,21 @@ export function RunPipelineView(props: RunPipelineViewProps) {
           <span>
             Profil: <code>{attempt?.resolved_profile ?? liveRun.requested_profile}</code>
           </span>
+          <span>
+            Zlecił: <code>{liveRun.requested_by}</code>
+          </span>
+          {liveRun.machine_id ? (
+            <span>
+              Stacja: <code>{liveRun.machine_id}</code>
+            </span>
+          ) : null}
         </div>
+
+        {ghIssueError ? (
+          <div className="tl-alert tl-alert--danger" style={{ marginTop: 10 }}>
+            <strong>GitHub Issue:</strong> {ghIssueError}
+          </div>
+        ) : null}
 
         {attempt?.wait_reason ? (
           <div className="tl-alert tl-alert--warn" style={{ marginTop: 10 }}>

@@ -18,6 +18,29 @@ import {
   setFooterChannelFilter,
   setFooterLogsPaused,
 } from "./footerUiStore";
+import type { ProblemsProjectionModel } from "./operationsProblemsModel";
+
+const EMPTY_PROBLEMS: ProblemsProjectionModel = {
+  errorCount: 0,
+  gaps: [],
+  infoCount: 0,
+  rows: [],
+  warningCount: 0,
+};
+
+const problemsProjectionState = vi.hoisted(() => ({
+  model: {
+    errorCount: 0,
+    gaps: [],
+    infoCount: 0,
+    rows: [],
+    warningCount: 0,
+  } as ProblemsProjectionModel,
+}));
+
+vi.mock("./useProblemsProjection", () => ({
+  useProblemsProjection: () => problemsProjectionState.model,
+}));
 
 vi.mock("@/kernel/resources/useSessionStatus", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/kernel/resources/useSessionStatus")>(),
@@ -167,13 +190,23 @@ describe("Footer Quick Chart lifecycle", () => {
       layout,
     } as unknown as KernelApi;
 
-    sessionErrorStore.record({
-      category: "backend",
-      message: "Solver failed to converge",
-      severity: "error",
-      source: "engine",
-      title: "Solver error",
-    });
+    problemsProjectionState.model = {
+      errorCount: 1,
+      gaps: [],
+      infoCount: 0,
+      rows: [
+        {
+          code: "MESH_BUILD_FAILED",
+          detail: "Last good unavailable",
+          id: "mesh:1",
+          message: "Solver failed to converge",
+          revision: "1",
+          severity: "error",
+          source: "Mesh",
+        },
+      ],
+      warningCount: 0,
+    };
 
     const root = createRoot(container as unknown as Element);
     try {
@@ -191,9 +224,34 @@ describe("Footer Quick Chart lifecycle", () => {
         );
       });
 
-      // Live badges appear on Logs and Problems tabs when errors exist.
+      // Live badges appear on Logs and Problems tabs from canonical projection.
       expect(container.querySelector('[aria-label="1 log errors"]')?.textContent).toBe("1");
       expect(container.querySelector('[aria-label="1 errors"]')?.textContent).toBe("1");
+
+      // Stale sessionErrorStore entries MUST NOT trigger a Problems badge when projection has 0 rows.
+      problemsProjectionState.model = EMPTY_PROBLEMS;
+      await act(async () => {
+        sessionErrorStore.record({
+          category: "backend",
+          message: "Stale historical error",
+          severity: "error",
+          source: "engine",
+          title: "Stale error",
+        });
+        root.render(
+          <KernelContext.Provider value={kernel}>
+            <FooterModule
+              config={{}}
+              kernel={kernel}
+              moduleId="transport-footer"
+              setConfig={vi.fn()}
+              slotId="panel-bottom"
+            />
+          </KernelContext.Provider>,
+        );
+      });
+      expect(container.querySelector('[aria-label="1 errors"]')).toBeNull();
+      expect(container.querySelector('[aria-label="2 errors"]')).toBeNull();
 
       // Unpinned Quick Chart provides direct navigation buttons to Live Charts and Analysis.
       expect(container.querySelector('[data-quick-chart-empty-actions="true"]')).not.toBeNull();
@@ -226,6 +284,7 @@ describe("Footer Quick Chart lifecycle", () => {
       expect(container.querySelector('[data-quick-chart-empty-actions="true"]')).not.toBeNull();
     } finally {
       await act(async () => root.unmount());
+      problemsProjectionState.model = EMPTY_PROBLEMS;
       quickChartWorkspaceStore.clear();
       sessionErrorStore.clear();
       resetFooterLogFilters();

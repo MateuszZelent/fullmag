@@ -5,7 +5,7 @@ import {
 
 import type { Export3DFormat, Export3DResult } from "./export3dTypes";
 
-export type PlotExportMode = "png" | "3d";
+export type PlotExportMode = "png" | "animation" | "3d";
 export type PlotPngBackground = "view" | "transparent";
 export type PlotPngScale = 1 | 2 | 4;
 
@@ -41,7 +41,7 @@ export function sanitizeExportFilenameStem(
 ): string {
   const cleaned = (raw ?? "")
     .trim()
-    .replace(/\.(?:png|vtu\.zip|glb|gltf|vtu)$/i, "")
+    .replace(/\.(?:png|mp4|gif|webm|vtu\.zip|glb|gltf|vtu)$/i, "")
     .replace(/[\\/:*?"<>|]+/g, "-")
     .replace(/\s+/g, "-")
     .replace(/-+/g, "-")
@@ -185,16 +185,16 @@ function drawRoundedRect(
 
 /**
  * Composites visible canvases (and optional planar axes/legends/labels) inside a
- * 2D plot host into a single high-DPI PNG Blob with optional transparent background.
+ * 2D plot host synchronously into a bounded `HTMLCanvasElement`.
  */
-export async function captureElementCanvasesPng(
+export function captureElementCanvasesToCanvas(
   root: HTMLElement,
   options: {
     readonly background: PlotPngBackground;
     readonly scale: PlotPngScale;
     readonly annotations: boolean;
   },
-): Promise<Blob> {
+): HTMLCanvasElement {
   const rootRect = root.getBoundingClientRect();
   const { width, height } = resolvePlotPngDimensions(
     rootRect.width,
@@ -364,5 +364,20 @@ export async function captureElementCanvasesPng(
     }
   }
 
-  return canvasToPngBlob(output);
+  return output;
+}
+
+/**
+ * Composites visible canvases (and optional planar axes/legends/labels) inside a
+ * 2D plot host into a single high-DPI PNG Blob with optional transparent background.
+ */
+export async function captureElementCanvasesPng(
+  root: HTMLElement,
+  options: {
+    readonly background: PlotPngBackground;
+    readonly scale: PlotPngScale;
+    readonly annotations: boolean;
+  },
+): Promise<Blob> {
+  return canvasToPngBlob(captureElementCanvasesToCanvas(root, options));
 }

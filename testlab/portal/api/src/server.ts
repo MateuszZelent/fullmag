@@ -1,35 +1,67 @@
+import { timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 
-import type {
-  ActorRole,
-  AuthoringClientId,
-  PortalStreamMessage,
-  ReconcileAttemptInput,
-  ReferenceArtifactInput,
-  ScenarioDraftInput,
-  ScheduleInput,
-  TestPipelineInput,
-  TestSuiteInput,
-  WorkerArtifactUploadRequest,
-  WorkerClaimRequest,
-  WorkerCompleteAttemptRequest,
-  WorkerCredentialBinding,
-  WorkerEventBatchRequest,
-  WorkerHeartbeatRequest,
-  WorkerLiveFrameRequest,
-  WorkerLogBatchRequest,
-  WorkerRegisterInput,
-  WorkerStageUpdateRequest,
+import {
+  isTargetRefKind,
+  type ActorRole,
+  type AuthoringClientId,
+  type CiIngestRunRequest,
+  type CreateCampaignInput,
+  type DeclarativeCatalogEntry,
+  type DraftCriteriaEvalRequest,
+  type ExecutionLane,
+  type PortalStreamMessage,
+  type ProvisionerCheckoutInfo,
+  type ReconcileAttemptInput,
+  type ReferenceArtifactInput,
+  type RenderVariantsRequest,
+  type ScenarioAssertion,
+  type ScenarioDraftInput,
+  type ScheduleInput,
+  type StudyVariantConfigRecord,
+  type TargetRefKind,
+  type TestPipelineInput,
+  type TestSuiteInput,
+  type WorkerArtifactUploadRequest,
+  type WorkerClaimRequest,
+  type WorkerCompleteAttemptRequest,
+  type WorkerCredentialBinding,
+  type WorkerEventBatchRequest,
+  type WorkerHeartbeatRequest,
+  type WorkerLiveFrameRequest,
+  type WorkerLogBatchRequest,
+  type WorkerRegisterInput,
+  type WorkerStageUpdateRequest,
 } from "@testlab/contracts";
 import {
+  analyzeMx3Source,
   ForbiddenError,
+  getPlannerCapabilityMatrix,
+  renderVariantPlan,
   TestLabError,
   TestLabStore,
   ValidationError,
   type EnqueueRunInput,
 } from "@testlab/orchestration";
+
+import { AuthController } from "./auth.js";
+import type {
+  GitHubIssuesConfig,
+  GitHubOAuthConfig,
+  GitHubRemoteConfig,
+  PortalAuthMode,
+} from "./config.js";
+import { GitHubIssuesSync } from "./github-issues.js";
+import { GitHubRemoteSync } from "./github-sync.js";
+import { HubUpdaterController } from "./hub-updater.js";
+import {
+  buildSecurityHeaders,
+  isAllowedStreamOrigin,
+  isFetchMetadataAllowed,
+  isRequestHttps,
+} from "./security.js";
 
 export interface PortalServerOptions {
   readonly store: TestLabStore;
@@ -38,6 +70,16 @@ export interface PortalServerOptions {
   readonly serverStartedAt?: string;
   readonly provisionerUrl?: string | null;
   readonly provisionerToken?: string | null;
+  readonly authMode?: PortalAuthMode;
+  readonly publicOrigin?: string | null;
+  readonly trustProxy?: boolean;
+  readonly githubOAuth?: GitHubOAuthConfig | null;
+  readonly githubIssues?: GitHubIssuesConfig | null;
+  readonly githubRemote?: GitHubRemoteConfig | null;
+  readonly githubRemoteSync?: GitHubRemoteSync;
+  readonly hubUpdater?: HubUpdaterController;
+  readonly catalogEntries?: readonly DeclarativeCatalogEntry[];
+  readonly fetchImpl?: typeof fetch;
 }
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -59,21 +101,53 @@ const MIME_TYPES: Record<string, string> = {
   ".yaml": "application/yaml; charset=utf-8",
 };
 
-function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+const SAFE_INLINE_ARTIFACT_TYPES = new Set<string>([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "text/plain",
+  "application/json",
+  "application/x-ndjson",
+  "text/csv",
+  "text/tab-separated-values",
+  "application/yaml",
+  "text/yaml",
+]);
+
+function safeSecretEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function sanitizeDownloadFilename(relativePath: string): string {
+  const base = path.basename(relativePath).replace(/[^a-zA-Z0-9._-]/g, "_");
+  return base || "artifact.bin";
+}
+
+function writeJsonResponse(
+  res: ServerResponse,
+  statusCode: number,
+  body: unknown,
+  options: { readonly isHttps?: boolean; readonly extraHeaders?: Record<string, string | string[]> } = {},
+): void {
   const payload = JSON.stringify(body);
   res.writeHead(statusCode, {
+    ...buildSecurityHeaders({ isHttps: Boolean(options.isHttps) }),
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(payload),
     "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
+    ...(options.extraHeaders ?? {}),
   });
   res.end(payload);
 }
 
-function sendNoContent(res: ServerResponse): void {
+function writeNoContentResponse(res: ServerResponse, isHttps = false): void {
   res.writeHead(204, {
+    ...buildSecurityHeaders({ isHttps }),
     "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
   });
   res.end();
 }
@@ -122,10 +196,271 @@ function readHeaderString(req: IncomingMessage, name: string): string | null {
   return null;
 }
 
+const VALID_SOLVER_ENGINES = new Set(["fullmag", "mumax3"]);
+const VALID_SOLVER_DEVICES = new Set(["cpu", "gpu"]);
+const VALID_SOLVER_PRECISIONS = new Set(["single", "double"]);
+const VALID_SOLVER_DISCRETIZATIONS = new Set(["fdm", "fdm_multilayer", "fem"]);
+const VALID_BASELINE_MODES = new Set(["oracle_mumax3", "baseline_variant", "analytical"]);
+const VALID_ASSERTION_KINDS = new Set([
+  "ui.visible",
+  "ui.text",
+  "ui.value",
+  "solver.completed",
+  "numeric.close",
+  "parity.close",
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validateStudyVariantsPayload(
+  rawVariants: unknown,
+  options: { readonly required: boolean },
+): readonly StudyVariantConfigRecord[] | undefined {
+  if (rawVariants === undefined) {
+    if (options.required) {
+      throw new ValidationError("Pole variants jest wymagane i musi być tablicą wariantów solvera.", [
+        { field: "variants", code: "INVALID_VARIANTS", message: "Wymagana tablica variants." },
+      ]);
+    }
+    return undefined;
+  }
+  if (!Array.isArray(rawVariants)) {
+    throw new ValidationError("Pole variants musi być tablicą wariantów solvera.", [
+      { field: "variants", code: "INVALID_VARIANTS", message: "Oczekiwano tablicy variants." },
+    ]);
+  }
+  for (let i = 0; i < rawVariants.length; i += 1) {
+    const item = rawVariants[i];
+    if (!isPlainRecord(item)) {
+      throw new ValidationError(`Wariant variants[${i}] musi być obiektem JSON.`, [
+        { field: `variants[${i}]`, code: "INVALID_VARIANT", message: "Oczekiwano obiektu wariantu." },
+      ]);
+    }
+    if (typeof item.variant_id !== "string" || item.variant_id.trim().length === 0) {
+      throw new ValidationError(`Wariant variants[${i}].variant_id musi być niepustym tekstem.`, [
+        { field: `variants[${i}].variant_id`, code: "INVALID_VARIANT_ID", message: "Wymagany niepusty variant_id." },
+      ]);
+    }
+    if (typeof item.label !== "string" || item.label.trim().length === 0) {
+      throw new ValidationError(`Wariant variants[${i}].label musi być niepustym tekstem.`, [
+        { field: `variants[${i}].label`, code: "INVALID_VARIANT_LABEL", message: "Wymagany niepusty label." },
+      ]);
+    }
+    if (typeof item.enabled !== "boolean") {
+      throw new ValidationError(`Wariant variants[${i}].enabled musi być wartością logiczną (boolean).`, [
+        { field: `variants[${i}].enabled`, code: "INVALID_VARIANT_ENABLED", message: "Wymagany boolean enabled." },
+      ]);
+    }
+    if (!isPlainRecord(item.spec)) {
+      throw new ValidationError(`Wariant variants[${i}].spec musi być obiektem konfiguracji solvera.`, [
+        { field: `variants[${i}].spec`, code: "INVALID_VARIANT_SPEC", message: "Wymagany obiekt spec." },
+      ]);
+    }
+    if (typeof item.spec.engine !== "string" || !VALID_SOLVER_ENGINES.has(item.spec.engine)) {
+      throw new ValidationError(`Wariant variants[${i}].spec.engine musi mieć wartość 'fullmag' lub 'mumax3'.`, [
+        { field: `variants[${i}].spec.engine`, code: "INVALID_SOLVER_ENGINE", message: "Nieobsługiwany silnik solvera." },
+      ]);
+    }
+    if (typeof item.spec.device !== "string" || !VALID_SOLVER_DEVICES.has(item.spec.device)) {
+      throw new ValidationError(`Wariant variants[${i}].spec.device musi mieć wartość 'cpu' lub 'gpu'.`, [
+        { field: `variants[${i}].spec.device`, code: "INVALID_SOLVER_DEVICE", message: "Nieprawidłowe urządzenie." },
+      ]);
+    }
+    if (typeof item.spec.precision !== "string" || !VALID_SOLVER_PRECISIONS.has(item.spec.precision)) {
+      throw new ValidationError(`Wariant variants[${i}].spec.precision musi mieć wartość 'single' lub 'double'.`, [
+        { field: `variants[${i}].spec.precision`, code: "INVALID_SOLVER_PRECISION", message: "Nieprawidłowa precyzja." },
+      ]);
+    }
+    if (
+      item.spec.discretization !== undefined &&
+      item.spec.discretization !== null &&
+      (typeof item.spec.discretization !== "string" ||
+        !VALID_SOLVER_DISCRETIZATIONS.has(item.spec.discretization))
+    ) {
+      throw new ValidationError(`Wariant variants[${i}].spec.discretization ma nieprawidłową wartość.`, [
+        { field: `variants[${i}].spec.discretization`, code: "INVALID_DISCRETIZATION", message: "Dozwolone: fdm, fdm_multilayer, fem." },
+      ]);
+    }
+    if (
+      item.override_script !== undefined &&
+      item.override_script !== null &&
+      typeof item.override_script !== "string"
+    ) {
+      throw new ValidationError(`Wariant variants[${i}].override_script musi być tekstem.`, [
+        { field: `variants[${i}].override_script`, code: "INVALID_OVERRIDE_SCRIPT", message: "Oczekiwano tekstu override_script." },
+      ]);
+    }
+  }
+  return rawVariants as readonly StudyVariantConfigRecord[];
+}
+
+function validateSweepPointsPayload(
+  rawPoints: unknown,
+): readonly { readonly label: string; readonly value: number }[] | undefined {
+  if (rawPoints === undefined || rawPoints === null) {
+    return undefined;
+  }
+  if (!Array.isArray(rawPoints)) {
+    throw new ValidationError("Pole sweep_points musi być tablicą punktów sweep.", [
+      { field: "sweep_points", code: "INVALID_SWEEP_POINTS", message: "Oczekiwano tablicy sweep_points." },
+    ]);
+  }
+  for (let i = 0; i < rawPoints.length; i += 1) {
+    const pt = rawPoints[i];
+    if (
+      !isPlainRecord(pt) ||
+      typeof pt.label !== "string" ||
+      pt.label.trim().length === 0 ||
+      typeof pt.value !== "number" ||
+      !Number.isFinite(pt.value)
+    ) {
+      throw new ValidationError(
+        `Punkt sweep_points[${i}] musi mieć niepusty tekst label oraz skończoną liczbę value.`,
+        [
+          {
+            field: `sweep_points[${i}]`,
+            code: "INVALID_SWEEP_POINT",
+            message: "Wymagane pola label (string) i value (skończona liczba).",
+          },
+        ],
+      );
+    }
+  }
+  return rawPoints as readonly { readonly label: string; readonly value: number }[];
+}
+
+function validateDraftCriteriaPayload(raw: unknown): DraftCriteriaEvalRequest {
+  if (!isPlainRecord(raw)) {
+    throw new ValidationError("Treść żądania musi być obiektem JSON.");
+  }
+  if (typeof raw.lab_run_id !== "string" || raw.lab_run_id.trim().length === 0) {
+    throw new ValidationError("Pole lab_run_id jest wymagane i musi być niepustym tekstem.", [
+      { field: "lab_run_id", code: "INVALID_LAB_RUN_ID", message: "Podaj identyfikator uruchomienia lab_run_id." },
+    ]);
+  }
+  if (!Array.isArray(raw.assertions)) {
+    throw new ValidationError("Pole assertions musi być tablicą asercji.", [
+      { field: "assertions", code: "INVALID_ASSERTIONS", message: "Wymagana tablica assertions." },
+    ]);
+  }
+  for (let i = 0; i < raw.assertions.length; i += 1) {
+    const a = raw.assertions[i];
+    if (!isPlainRecord(a)) {
+      throw new ValidationError(`Asercja assertions[${i}] musi być obiektem JSON.`, [
+        { field: `assertions[${i}]`, code: "INVALID_ASSERTION", message: "Oczekiwano obiektu asercji." },
+      ]);
+    }
+    if (typeof a.assertion_id !== "string" || a.assertion_id.trim().length === 0) {
+      throw new ValidationError(`Asercja assertions[${i}].assertion_id musi być niepustym tekstem.`, [
+        { field: `assertions[${i}].assertion_id`, code: "INVALID_ASSERTION_ID", message: "Wymagany assertion_id." },
+      ]);
+    }
+    if (typeof a.kind !== "string" || !VALID_ASSERTION_KINDS.has(a.kind)) {
+      throw new ValidationError(`Asercja assertions[${i}].kind ma nieprawidłową wartość.`, [
+        { field: `assertions[${i}].kind`, code: "INVALID_ASSERTION_KIND", message: "Nieznany typ asercji." },
+      ]);
+    }
+    if (a.kind === "numeric.close") {
+      if (
+        !isPlainRecord(a.actual) ||
+        typeof a.actual.field !== "string" ||
+        a.actual.field.trim().length === 0
+      ) {
+        throw new ValidationError(`Asercja assertions[${i}].actual.field jest wymagana.`, [
+          { field: `assertions[${i}].actual.field`, code: "INVALID_ACTUAL_FIELD", message: "Wymagane pole actual.field." },
+        ]);
+      }
+      if (
+        !isPlainRecord(a.reference) ||
+        typeof a.reference.field !== "string" ||
+        a.reference.field.trim().length === 0
+      ) {
+        throw new ValidationError(`Asercja assertions[${i}].reference.field jest wymagana.`, [
+          { field: `assertions[${i}].reference.field`, code: "INVALID_REFERENCE_FIELD", message: "Wymagane pole reference.field." },
+        ]);
+      }
+      if (
+        typeof a.atol !== "number" ||
+        !Number.isFinite(a.atol) ||
+        a.atol < 0 ||
+        typeof a.rtol !== "number" ||
+        !Number.isFinite(a.rtol) ||
+        a.rtol < 0
+      ) {
+        throw new ValidationError(`Asercja assertions[${i}] wymaga skończonych nieujemnych tolerancji atol i rtol.`, [
+          { field: `assertions[${i}].atol`, code: "INVALID_TOLERANCE", message: "Nieprawidłowe atol lub rtol." },
+        ]);
+      }
+      if (typeof a.unit !== "string" || a.unit.trim().length === 0) {
+        throw new ValidationError(`Asercja assertions[${i}].unit musi być niepustym tekstem.`, [
+          { field: `assertions[${i}].unit`, code: "INVALID_UNIT", message: "Wymagana jednostka SI." },
+        ]);
+      }
+    } else if (a.kind === "parity.close") {
+      if (
+        !isPlainRecord(a.actual) ||
+        typeof a.actual.field !== "string" ||
+        a.actual.field.trim().length === 0
+      ) {
+        throw new ValidationError(`Asercja assertions[${i}].actual.field jest wymagana.`, [
+          { field: `assertions[${i}].actual.field`, code: "INVALID_ACTUAL_FIELD", message: "Wymagane pole actual.field." },
+        ]);
+      }
+      if (
+        !isPlainRecord(a.baseline) ||
+        typeof a.baseline.field !== "string" ||
+        a.baseline.field.trim().length === 0 ||
+        typeof a.baseline.source !== "string" ||
+        !VALID_BASELINE_MODES.has(a.baseline.source)
+      ) {
+        throw new ValidationError(`Asercja assertions[${i}].baseline wymaga poprawnego pola source i field.`, [
+          { field: `assertions[${i}].baseline`, code: "INVALID_BASELINE", message: "Wymagane baseline.source i baseline.field." },
+        ]);
+      }
+      if (
+        typeof a.atol !== "number" ||
+        !Number.isFinite(a.atol) ||
+        a.atol < 0 ||
+        typeof a.rtol !== "number" ||
+        !Number.isFinite(a.rtol) ||
+        a.rtol < 0
+      ) {
+        throw new ValidationError(`Asercja assertions[${i}] wymaga skończonych nieujemnych tolerancji atol i rtol.`, [
+          { field: `assertions[${i}].atol`, code: "INVALID_TOLERANCE", message: "Nieprawidłowe atol lub rtol." },
+        ]);
+      }
+      if (typeof a.unit !== "string" || a.unit.trim().length === 0) {
+        throw new ValidationError(`Asercja assertions[${i}].unit musi być niepustym tekstem.`, [
+          { field: `assertions[${i}].unit`, code: "INVALID_UNIT", message: "Wymagana jednostka SI." },
+        ]);
+      }
+    }
+  }
+  if (
+    raw.inline_references !== undefined &&
+    raw.inline_references !== null &&
+    !Array.isArray(raw.inline_references)
+  ) {
+    throw new ValidationError("Pole inline_references musi być tablicą.", [
+      { field: "inline_references", code: "INVALID_INLINE_REFERENCES", message: "Oczekiwano tablicy inline_references." },
+    ]);
+  }
+  return {
+    lab_run_id: raw.lab_run_id.trim(),
+    assertions: raw.assertions as readonly ScenarioAssertion[],
+    ...(Array.isArray(raw.inline_references)
+      ? { inline_references: raw.inline_references as DraftCriteriaEvalRequest["inline_references"] }
+      : {}),
+  };
+}
+
 function serveStaticFile(
   res: ServerResponse,
   webRoot: string,
   pathname: string,
+  isHttps = false,
 ): boolean {
   const resolvedRoot = path.resolve(webRoot);
   if (!existsSync(resolvedRoot)) {
@@ -161,12 +496,10 @@ function serveStaticFile(
       : "no-cache";
 
   res.writeHead(200, {
+    ...buildSecurityHeaders({ isHttps, isHtml: ext === ".html" }),
     "Content-Type": contentType,
     "Content-Length": content.length,
     "Cache-Control": cacheControl,
-    "X-Content-Type-Options": "nosniff",
-    "X-Frame-Options": "SAMEORIGIN",
-    "Referrer-Policy": "same-origin",
   });
   res.end(content);
   return true;
@@ -175,17 +508,84 @@ function serveStaticFile(
 export function createPortalServer(options: PortalServerOptions): http.Server {
   const { store, webDistDir = null } = options;
   const serverStartedAt = options.serverStartedAt ?? new Date().toISOString();
+  const publicOrigin = options.publicOrigin ?? null;
+  const trustProxy = Boolean(options.trustProxy);
+  const authMode: PortalAuthMode = options.authMode ?? "disabled";
+  // Never fall back to the public default dev provisioner token in production github_oauth mode.
   const provisionerToken =
-    options.provisionerToken?.trim() || "testlab-local-provisioner-token-v1";
+    options.provisionerToken?.trim() ||
+    (authMode === "disabled" ? "testlab-local-provisioner-token-v1" : null);
+  const auth = new AuthController({
+    store,
+    authMode,
+    publicOrigin,
+    trustProxy,
+    githubOAuth: options.githubOAuth ?? null,
+    githubIssuesToken: options.githubIssues?.token ?? null,
+    fetchImpl: options.fetchImpl,
+  });
+  const githubRemoteSync =
+    options.githubRemoteSync ??
+    new GitHubRemoteSync({
+      store,
+      config: options.githubRemote ?? {
+        repo: options.githubIssues?.repo ?? options.githubOAuth?.repo ?? "MateuszZelent/fullmag",
+        token: options.githubIssues?.token ?? null,
+        syncIntervalS: 60,
+      },
+      fetchImpl: options.fetchImpl,
+    });
+  const githubIssuesSync = new GitHubIssuesSync({
+    store,
+    config: options.githubIssues ?? null,
+    publicOrigin,
+    fetchImpl: options.fetchImpl,
+    compareCommits: (baseSha, headSha) => githubRemoteSync.compareCommits(baseSha, headSha),
+  });
+  const hubUpdater =
+    options.hubUpdater ??
+    new HubUpdaterController({
+      store,
+      repo: githubRemoteSync.repo,
+      serverStartedAt,
+      config: {
+        enabled: false,
+        taskName: null,
+        dataRoot: null,
+        appDir: null,
+        targetBranch: "master",
+        buildFilePath: path.resolve(process.cwd(), ".hub-build.json"),
+        statusFilePath: path.resolve(process.cwd(), "update-status.json"),
+        settingsFilePath: path.resolve(process.cwd(), "update-settings.json"),
+        logFilePath: path.resolve(process.cwd(), "updater.log"),
+      },
+    });
+  githubRemoteSync.setOnIngestedRun(async (run) => {
+    if (githubIssuesSync.enabled) {
+      await githubIssuesSync.onRunCompleted(run, null);
+    }
+  });
+  const catalogByRepoSuiteKey = new Map<string, DeclarativeCatalogEntry>();
+  for (const entry of options.catalogEntries ?? []) {
+    if (entry.repo_suite_key) {
+      catalogByRepoSuiteKey.set(entry.repo_suite_key, entry);
+    }
+  }
 
   // Outbound-pull host Provisioner hub (zero inbound firewall or docker.sock needed inside containers!)
   interface ProvisionJob {
     job_id: string;
     attempt_id: string;
     worker_id: string;
+    node_id: string | null;
     checkout_id: string;
-    mode: "reuse_or_build" | "rebuild" | "cleanup";
+    target_commit: string | null;
+    needs_frontend: boolean;
+    mode: "reuse_or_build" | "rebuild" | "cleanup" | "repo_suite";
     gpu_access: "auto" | "disabled" | "required";
+    repo_suite_key: string | null;
+    repo_suite_command: readonly string[] | null;
+    repo_suite_image: string | null;
     ephemeral_dir: string | null;
     backend_container: string | null;
     attached_network: string | null;
@@ -196,31 +596,63 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
     created_at: string;
     updated_at: string;
   }
-  let provisionerState: {
-    main_repo: string | null;
-    checkouts: unknown[];
-    last_heartbeat_ms: number;
-  } = { main_repo: null, checkouts: [], last_heartbeat_ms: 0 };
+  interface AttemptProvisionRecord {
+    readonly node_id: string | null;
+    readonly backend_container: string | null;
+    readonly ephemeral_dir: string | null;
+    readonly attached_network: string | null;
+    readonly attached_container: string | null;
+  }
   const provisionJobs = new Map<string, ProvisionJob>();
+  const attemptProvisionRecords = new Map<string, AttemptProvisionRecord>();
   let provisionSeq = 0;
 
-  const authenticateProvisioner = (req: IncomingMessage): void => {
-    const auth = readHeaderString(req, "authorization");
-    if (!auth || auth !== `Bearer ${provisionerToken}`) {
-      throw new TestLabError(
-        401,
-        "PROVISIONER_UNAUTHORIZED",
-        "Wymagane poświadczenie hostowego provisionera Fullmaga.",
-      );
+  const pruneProvisionMaps = () => {
+    if (provisionJobs.size <= 400) return;
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    for (const [id, job] of provisionJobs) {
+      if ((job.status === "ready" || job.status === "failed") && Date.parse(job.updated_at) < cutoff) {
+        provisionJobs.delete(id);
+      }
     }
+    while (provisionJobs.size > 500) {
+      const oldest = provisionJobs.keys().next().value;
+      if (!oldest) break;
+      provisionJobs.delete(oldest);
+    }
+    while (attemptProvisionRecords.size > 500) {
+      const oldest = attemptProvisionRecords.keys().next().value;
+      if (!oldest) break;
+      attemptProvisionRecords.delete(oldest);
+    }
+  };
+
+  const authenticateProvisioner = (req: IncomingMessage): void => {
+    const authHeader = readHeaderString(req, "authorization");
+    if (authHeader?.startsWith("Bearer ")) {
+      const raw = authHeader.slice("Bearer ".length).trim();
+      if (provisionerToken && safeSecretEquals(raw, provisionerToken)) {
+        return;
+      }
+      if (auth.hasProvisionerApiToken(raw)) {
+        return;
+      }
+    }
+    throw new TestLabError(
+      401,
+      "PROVISIONER_UNAUTHORIZED",
+      "Wymagane poświadczenie hostowego provisionera Fullmaga.",
+    );
   };
 
   const openSseStream = (
     req: IncomingMessage,
     res: ServerResponse,
     filterRunId: string | null,
+    isHttps: boolean,
   ): void => {
     res.writeHead(200, {
+      ...buildSecurityHeaders({ isHttps }),
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
@@ -249,8 +681,10 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         type: "snapshot",
         payload: {
           status: store.getStatusSnapshot(serverStartedAt),
-          runs: store.listRuns(),
+          runs: store.listRuns({ limit: 50 }),
           workers: store.listWorkers(),
+          nodes: store.listRunnerNodes(),
+          remote_master: store.getRemoteRef("master"),
         },
         emitted_at: new Date().toISOString(),
       });
@@ -284,16 +718,16 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
   }
 
   const authenticateWorker = (req: IncomingMessage): WorkerCredentialBinding => {
-    const auth = readHeaderString(req, "authorization");
-    if (!auth || !auth.startsWith("Bearer ")) {
+    const authHeader = readHeaderString(req, "authorization");
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
       throw new TestLabError(
         401,
         "WORKER_UNAUTHORIZED",
         "Wymagane poświadczenie wykonawcy (Authorization: Bearer <token>).",
       );
     }
-    const token = auth.slice("Bearer ".length).trim();
-    const binding = credentialByToken.get(token);
+    const token = authHeader.slice("Bearer ".length).trim();
+    const binding = credentialByToken.get(token) ?? auth.resolveDbWorkerCredential(token);
     if (!binding) {
       throw new TestLabError(
         401,
@@ -338,68 +772,393 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
   return http.createServer((req, res) => {
     void (async () => {
+      const isHttps = isRequestHttps(req, trustProxy, publicOrigin);
+      const replyJson = (
+        statusCode: number,
+        body: unknown,
+        extraHeaders?: Record<string, string | string[]>,
+      ) => writeJsonResponse(res, statusCode, body, { isHttps, extraHeaders });
+      const sendJson = (r: ServerResponse, statusCode: number, body: unknown) =>
+        writeJsonResponse(r, statusCode, body, { isHttps });
+      const sendNoContent = (r: ServerResponse) => writeNoContentResponse(r, isHttps);
       try {
         const method = (req.method ?? "GET").toUpperCase();
         const url = new URL(req.url ?? "/", "http://localhost");
-        const pathname = decodeURIComponent(url.pathname);
+        let pathname: string;
+        try {
+          pathname = decodeURIComponent(url.pathname);
+        } catch {
+          replyJson(400, { error: "Nieprawidłowe kodowanie ścieżki URL.", code: "INVALID_URL" });
+          return;
+        }
+
+        // Enforce Fetch Metadata resource isolation BEFORE authentication (Modern Web Guidance §3.7).
+        if (!isFetchMetadataAllowed(req, res, method, pathname)) {
+          replyJson(403, {
+            error: "Odrzucono nieautoryzowane żądanie cross-site (Fetch Metadata).",
+            code: "FETCH_METADATA_FORBIDDEN",
+          });
+          return;
+        }
 
         // API routes
         if (pathname.startsWith("/api/")) {
           if (method === "GET" && pathname === "/api/health") {
-            sendJson(res, 200, {
+            const installedBuild = hubUpdater.readInstalledBuild();
+            replyJson(200, {
               status: "ok",
-              service: "testlab-portal",
+              service: "fullmagvalid-portal",
               schema_version: "testlab/v1",
+              auth_mode: authMode,
+              github_issues_enabled: githubIssuesSync.enabled,
               started_at: serverStartedAt,
+              hub_commit_sha: installedBuild.commit_sha,
+              hub_built_at: installedBuild.built_at,
             });
             return;
           }
 
-          if (method === "GET" && pathname === "/api/status") {
-            sendJson(res, 200, store.getStatusSnapshot(serverStartedAt));
+          if (
+            await auth.handleAuthRoute(
+              req,
+              res,
+              method,
+              pathname,
+              url,
+              <T>() => readJsonBody<T>(req),
+              replyJson,
+            )
+          ) {
+            return;
+          }
+
+          // Strict browser-session admin-only Hub self-update endpoints (never accessible via API tokens).
+          if (pathname.startsWith("/api/admin/hub-update")) {
+            const adminPrincipal = auth.requireTokenManagementPrincipal(req);
+            if (!adminPrincipal.isAdmin) {
+              throw new ForbiddenError(
+                "Aktualizacja i ustawienia Hubu FullMagValid wymagają uprawnień administratora.",
+              );
+            }
+            if (method === "GET" && pathname === "/api/admin/hub-update/status") {
+              replyJson(200, { update: hubUpdater.getStatus() });
+              return;
+            }
+            if (method === "PATCH" && pathname === "/api/admin/hub-update/settings") {
+              const body = await readJsonBody<{
+                auto_update_enabled?: unknown;
+                auto_update_only_when_idle?: unknown;
+              }>(req);
+              const update = hubUpdater.updateSettings({
+                auto_update_enabled:
+                  typeof body.auto_update_enabled === "boolean"
+                    ? body.auto_update_enabled
+                    : undefined,
+                auto_update_only_when_idle:
+                  typeof body.auto_update_only_when_idle === "boolean"
+                    ? body.auto_update_only_when_idle
+                    : undefined,
+              });
+              replyJson(200, { update });
+              return;
+            }
+            if (method === "POST" && pathname === "/api/admin/hub-update") {
+              const update = await hubUpdater.triggerUpdate(adminPrincipal.actorLogin);
+              replyJson(202, { update });
+              return;
+            }
+            replyJson(404, { error: "Nieznany endpoint administracyjny Hubu.", code: "NOT_FOUND" });
             return;
           }
 
           if (method === "GET" && pathname === "/api/stream") {
-            openSseStream(req, res, null);
+            if (!isAllowedStreamOrigin(req, publicOrigin, trustProxy)) {
+              replyJson(403, { error: "Niedozwolony nagłówek Origin dla strumienia SSE.", code: "ORIGIN_FORBIDDEN" });
+              return;
+            }
+            auth.requireAuthenticatedPrincipal(req);
+            openSseStream(req, res, null, isHttps);
+            return;
+          }
+
+          // Provisioner outbound-pull routes use provisioner bearer auth rather than user sessions.
+          const isProvisionerMachineRoute =
+            pathname === "/api/provisioner/heartbeat" ||
+            pathname === "/api/provisioner/claim" ||
+            pathname === "/api/provisioner/remote-snapshot" ||
+            /^\/api\/provisioner\/jobs\/[^/]+\/(?:logs|complete)$/.test(pathname);
+          const isWorkerMachineRoute = pathname.startsWith("/api/workers/");
+          const isCiIngestRoute = method === "POST" && pathname === "/api/ingest/runs";
+          const isReadOrReporterRoute =
+            method === "GET" ||
+            (method === "POST" &&
+              (pathname === "/api/runs/check-cache" ||
+                pathname === "/api/runs" ||
+                pathname === "/api/remote/resolve"));
+
+          const operatorPrincipal =
+            isWorkerMachineRoute || isProvisionerMachineRoute
+              ? null
+              : isCiIngestRoute
+                ? auth.requireCiIngestPrincipal(req)
+                : isReadOrReporterRoute
+                  ? auth.requireAuthenticatedPrincipal(req)
+                  : auth.requireOperatorPrincipal(req);
+
+          if (method === "GET" && pathname === "/api/status") {
+            replyJson(200, store.getStatusSnapshot(serverStartedAt));
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/nodes") {
+            replyJson(200, { nodes: store.listRunnerNodes() });
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/remote/status") {
+            const refs = store.listRemoteRefs();
+            const master = refs.find((r) => r.ref_name === "master") ?? null;
+            const branches = refs.filter((r) => r.ref_kind === "branch");
+            const prs = refs.filter((r) => r.ref_kind === "pr");
+            replyJson(200, {
+              repo: githubRemoteSync.repo,
+              github_configured: githubRemoteSync.configured,
+              master,
+              branches,
+              prs,
+              last_sync: githubRemoteSync.lastSummary,
+            });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/remote/sync") {
+            const summary = await githubRemoteSync.syncAll();
+            const refs = store.listRemoteRefs();
+            replyJson(200, {
+              summary,
+              master: refs.find((r) => r.ref_name === "master") ?? null,
+              branches: refs.filter((r) => r.ref_kind === "branch"),
+              prs: refs.filter((r) => r.ref_kind === "pr"),
+            });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/remote/resolve") {
+            const body = await readJsonBody<{
+              target_ref_kind?: TargetRefKind | null;
+              target_ref?: string | null;
+              target_commit?: string | null;
+              target_checkout?: string | null;
+              target_node_id?: string | null;
+              target_dirty?: boolean;
+            }>(req);
+            const resolved = await githubRemoteSync.resolveTargetRevision(body);
+            replyJson(200, { resolved });
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/matrix") {
+            const limitParam = Number(url.searchParams.get("limit_commits") ?? "12");
+            const matrix = store.getRegressionMatrix({
+              branch: url.searchParams.get("branch"),
+              test_level: url.searchParams.get("test_level"),
+              product_area: url.searchParams.get("product_area"),
+              purpose: url.searchParams.get("purpose"),
+              lane: url.searchParams.get("lane"),
+              limit_commits: Number.isFinite(limitParam) ? limitParam : 12,
+            });
+            replyJson(200, matrix);
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/freshness/rerun-impacted") {
+            const body = await readJsonBody<{
+              ref_name?: string;
+              include_never_run?: boolean;
+              force_rerun?: boolean;
+            }>(req);
+            const statuses: Array<"needs_rerun" | "never_run"> = body.include_never_run
+              ? ["needs_rerun", "never_run"]
+              : ["needs_rerun"];
+            const out = store.enqueueImpactedScenarios({
+              ref_name: body.ref_name ?? "master",
+              statuses,
+              requested_by: operatorPrincipal?.actorLogin ?? "operator",
+              force_rerun: Boolean(body.force_rerun),
+            });
+            replyJson(202, out);
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/ingest/runs") {
+            const body = await readJsonBody<CiIngestRunRequest>(req);
+            const out = store.ingestExternalReport({
+              ...body,
+              requested_by: body.requested_by?.trim() || operatorPrincipal?.actorLogin || "github-actions",
+            });
+            if (!out.deduplicated && githubIssuesSync.enabled) {
+              try {
+                await githubIssuesSync.onRunCompleted(out.run, null);
+              } catch (ghErr) {
+                console.error(
+                  JSON.stringify({
+                    event: "fullmagvalid.github_issues.ingest_sync_error",
+                    lab_run_id: out.run.lab_run_id,
+                    message: ghErr instanceof Error ? ghErr.message : String(ghErr),
+                  }),
+                );
+              }
+            }
+            replyJson(out.deduplicated ? 200 : 201, out);
             return;
           }
 
           if (method === "GET" && pathname === "/api/provisioner/checkouts") {
-            const fresh = Date.now() - provisionerState.last_heartbeat_ms < 30_000;
-            if (!fresh) {
+            const nodes = store.listRunnerNodes();
+            const onlineNodes = nodes.filter((n) => n.status === "online");
+            if (onlineNodes.length === 0) {
               sendJson(res, 200, {
                 available: false,
                 reason:
-                  "Hostowy agent provisionera Fullmaga nie zgłosił się w ostatnich 30s. Uruchom: node testlab/adapters/fullmag-provisioner/server.mjs",
+                  "Żaden hostowy agent provisionera Fullmaga nie zgłosił się w ostatnich 45s. Uruchom: node testlab/adapters/fullmag-provisioner/server.mjs",
                 checkouts: [],
+                nodes,
               });
               return;
             }
+            const allCheckouts = onlineNodes.flatMap((n) =>
+              n.checkouts.map((c) => ({ ...c, node_id: n.node_id })),
+            );
             sendJson(res, 200, {
               available: true,
-              main_repo: provisionerState.main_repo,
-              checkouts: provisionerState.checkouts,
+              main_repo: onlineNodes[0]?.main_repo ?? null,
+              checkouts: allCheckouts,
+              nodes,
             });
             return;
           }
 
           if (method === "POST" && pathname === "/api/provisioner/heartbeat") {
             authenticateProvisioner(req);
-            const body = await readJsonBody<{ main_repo?: string; checkouts?: unknown[] }>(req);
-            provisionerState = {
+            const body = await readJsonBody<{
+              node_id?: string;
+              hostname?: string;
+              display_name?: string;
+              main_repo?: string;
+              checkouts?: ProvisionerCheckoutInfo[];
+              capabilities?: string[];
+              gpu_available?: boolean;
+              gpu_label?: string | null;
+            }>(req);
+            const nodeId = body.node_id?.trim() || body.hostname?.trim() || "default-node";
+            const node = store.upsertRunnerNode({
+              node_id: nodeId,
+              hostname: body.hostname ?? nodeId,
+              display_name: body.display_name ?? body.hostname ?? nodeId,
               main_repo: typeof body.main_repo === "string" ? body.main_repo : null,
               checkouts: Array.isArray(body.checkouts) ? body.checkouts : [],
-              last_heartbeat_ms: Date.now(),
-            };
-            sendJson(res, 200, { ok: true, checkouts_count: provisionerState.checkouts.length });
+              capabilities: Array.isArray(body.capabilities) ? body.capabilities : [],
+              gpu_available: Boolean(body.gpu_available),
+              gpu_label: body.gpu_label ?? null,
+            });
+            sendJson(res, 200, { ok: true, node_id: node.node_id, checkouts_count: node.checkouts.length });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/provisioner/remote-snapshot") {
+            authenticateProvisioner(req);
+            const body = await readJsonBody<{
+              refs?: Array<{
+                ref_name: string;
+                ref_kind?: "branch" | "pr";
+                commit_sha: string;
+                commit_date?: string | null;
+                commit_title?: string | null;
+              }>;
+              diffs?: Array<{
+                base_sha: string;
+                head_sha: string;
+                status: "ahead" | "behind" | "diverged" | "identical" | "unknown";
+                ahead_by?: number;
+                behind_by?: number;
+                changed_files: string[];
+              }>;
+            }>(req);
+            const validRefs = (body.refs ?? [])
+              .filter((ref) => Boolean(ref?.ref_name && ref?.commit_sha))
+              .map((ref) => ({
+                ref_name: ref.ref_name,
+                ref_kind: (ref.ref_kind === "pr" ? "pr" : "branch") as "branch" | "pr",
+                commit_sha: ref.commit_sha,
+                commit_date: ref.commit_date ?? null,
+                commit_title: ref.commit_title ?? null,
+                source: "provisioner_git" as const,
+              }));
+            const batchRes = store.upsertRemoteRefsBatch(validRefs, { emitEvent: false });
+            const refsUpserted = batchRes.upserted;
+            let diffsUpserted = 0;
+            const allowedDiffStatuses = new Set(["ahead", "behind", "diverged", "identical", "unknown"]);
+            for (const diff of body.diffs ?? []) {
+              if (!diff?.base_sha || !diff?.head_sha) continue;
+              const diffStatus = allowedDiffStatuses.has(String(diff.status ?? ""))
+                ? (diff.status as "ahead" | "behind" | "diverged" | "identical" | "unknown")
+                : "unknown";
+              store.upsertCommitDiff({
+                base_sha: diff.base_sha,
+                head_sha: diff.head_sha,
+                status: diffStatus,
+                ahead_by: Number(diff.ahead_by ?? 0),
+                behind_by: Number(diff.behind_by ?? 0),
+                changed_files: Array.isArray(diff.changed_files) ? diff.changed_files : [],
+                source: "provisioner_git",
+              });
+              diffsUpserted += 1;
+            }
+            if (batchRes.changed > 0 || diffsUpserted > 0) {
+              store.notifyRemoteUpdated({
+                refs_changed: batchRes.changed,
+                diffs_changed: diffsUpserted,
+                source: "provisioner_git",
+              });
+            }
+            const missingDiffs = [...store.getMissingDiffPairs("master")];
+            const installedHubSha = hubUpdater.getInstalledCommitSha();
+            const masterRef = store.getRemoteRef("master");
+            if (
+              installedHubSha &&
+              masterRef &&
+              installedHubSha !== masterRef.commit_sha.toLowerCase() &&
+              !store.getCommitDiff(installedHubSha, masterRef.commit_sha) &&
+              !missingDiffs.some(
+                (p) =>
+                  p.base_sha === installedHubSha &&
+                  p.head_sha === masterRef.commit_sha.toLowerCase(),
+              )
+            ) {
+              missingDiffs.unshift({
+                base_sha: installedHubSha,
+                head_sha: masterRef.commit_sha.toLowerCase(),
+              });
+            }
+            sendJson(res, 200, {
+              ok: true,
+              refs_upserted: refsUpserted,
+              refs_changed: batchRes.changed,
+              diffs_upserted: diffsUpserted,
+              missing_diffs: missingDiffs,
+            });
             return;
           }
 
           if (method === "POST" && pathname === "/api/provisioner/claim") {
             authenticateProvisioner(req);
-            provisionerState.last_heartbeat_ms = Date.now();
-            const pending = Array.from(provisionJobs.values()).find((j) => j.status === "pending");
+            const body = await readJsonBody<{ node_id?: string }>(req);
+            const claimingNodeId = body.node_id?.trim() || null;
+            const pending = Array.from(provisionJobs.values()).find(
+              (j) =>
+                j.status === "pending" &&
+                (j.node_id === null || (claimingNodeId !== null && j.node_id === claimingNodeId)),
+            );
             if (!pending) {
               sendNoContent(res);
               return;
@@ -443,6 +1202,34 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             job.result = body.result ?? null;
             job.error = body.error ?? null;
             job.updated_at = new Date().toISOString();
+            if (
+              job.status === "ready" &&
+              (job.mode === "reuse_or_build" || job.mode === "rebuild") &&
+              job.result
+            ) {
+              const r = job.result;
+              attemptProvisionRecords.set(job.attempt_id, {
+                node_id: job.node_id,
+                backend_container:
+                  typeof r.backend_container === "string" && r.backend_container.trim()
+                    ? r.backend_container.trim()
+                    : null,
+                ephemeral_dir:
+                  typeof r.ephemeral_dir === "string" && r.ephemeral_dir.trim()
+                    ? r.ephemeral_dir.trim()
+                    : null,
+                attached_network:
+                  typeof r.attached_network === "string" && r.attached_network.trim()
+                    ? r.attached_network.trim()
+                    : null,
+                attached_container:
+                  typeof r.attached_container === "string" && r.attached_container.trim()
+                    ? r.attached_container.trim()
+                    : null,
+              });
+            } else if (job.mode === "cleanup" && job.status === "ready") {
+              attemptProvisionRecords.delete(job.attempt_id);
+            }
             sendJson(res, 200, { job });
             return;
           }
@@ -461,10 +1248,21 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           // Scenarios & drafts
           if (method === "GET" && pathname === "/api/scenarios") {
+            const includeFreshness =
+              url.searchParams.get("include_freshness") === "1" ||
+              url.searchParams.get("include_freshness") === "true";
             const scenarios = store.listScenarios({
               mode: url.searchParams.get("mode"),
               status: url.searchParams.get("status"),
               q: url.searchParams.get("q"),
+              test_level: url.searchParams.get("test_level"),
+              purpose: url.searchParams.get("purpose"),
+              product_area: url.searchParams.get("product_area"),
+              evidence_tier: url.searchParams.get("evidence_tier"),
+              execution_adapter: url.searchParams.get("execution_adapter"),
+              requested_lane: url.searchParams.get("requested_lane"),
+              include_freshness: includeFreshness,
+              ref_name: url.searchParams.get("ref_name"),
             });
             sendJson(res, 200, { scenarios });
             return;
@@ -479,6 +1277,51 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             return;
           }
 
+          const scenarioHistoryMatch = pathname.match(/^\/api\/scenarios\/([^/]+)\/history$/);
+          if (method === "GET" && scenarioHistoryMatch) {
+            const limitParam = Number(url.searchParams.get("limit") ?? "50");
+            const offsetParam = Number(url.searchParams.get("offset") ?? "0");
+            const includeDirtyParam = url.searchParams.get("include_dirty");
+            const history = store.listScenarioHistory(scenarioHistoryMatch[1]!, {
+              branch: url.searchParams.get("branch"),
+              commit: url.searchParams.get("commit"),
+              verdict: url.searchParams.get("verdict"),
+              lane: url.searchParams.get("lane"),
+              environment_id: url.searchParams.get("environment_id"),
+              include_dirty:
+                includeDirtyParam === "0" || includeDirtyParam === "false" ? false : true,
+              limit: Number.isFinite(limitParam) ? limitParam : 50,
+              offset: Number.isFinite(offsetParam) ? offsetParam : 0,
+            });
+            sendJson(res, 200, history);
+            return;
+          }
+
+          const scenarioRegressionMatch = pathname.match(
+            /^\/api\/scenarios\/([^/]+)\/regression-summary$/,
+          );
+          if (method === "GET" && scenarioRegressionMatch) {
+            const summary = store.getScenarioRegressionSummary(scenarioRegressionMatch[1]!, {
+              branch: url.searchParams.get("branch"),
+              environment_id: url.searchParams.get("environment_id"),
+              lane: url.searchParams.get("lane"),
+            });
+            sendJson(res, 200, { summary });
+            return;
+          }
+
+          const scenarioFreshnessMatch = pathname.match(/^\/api\/scenarios\/([^/]+)\/freshness$/);
+          if (method === "GET" && scenarioFreshnessMatch) {
+            const refName = url.searchParams.get("ref_name") || "master";
+            const freshness = store.getScenarioFreshness(scenarioFreshnessMatch[1]!, refName);
+            if (!freshness) {
+              sendJson(res, 404, { error: "Nie znaleziono scenariusza.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { freshness });
+            return;
+          }
+
           const scenarioMatch = pathname.match(/^\/api\/scenarios\/([^/]+)$/);
           if (method === "GET" && scenarioMatch) {
             const scenario = store.getScenario(scenarioMatch[1]!);
@@ -486,7 +1329,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               sendJson(res, 404, { error: "Nie znaleziono scenariusza.", code: "NOT_FOUND" });
               return;
             }
-            sendJson(res, 200, { scenario });
+            const refName = url.searchParams.get("ref_name") || "master";
+            const freshness = store.getScenarioFreshness(scenario.scenario_id, refName);
+            sendJson(res, 200, { scenario: { ...scenario, freshness } });
             return;
           }
 
@@ -520,11 +1365,22 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               reason?: string | null;
             }>(req);
             const headerRole = readHeaderString(req, "x-testlab-role") as ActorRole | null;
+            const effectiveActor =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.actor;
+            const effectiveRole: ActorRole =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.isAdmin
+                  ? "admin"
+                  : "activator"
+                : (body.actor_role ?? headerRole ?? "activator");
             const { scenario, activation } = store.rollbackScenarioVersion(
               scenarioRollbackMatch[1]!,
               {
                 ...body,
-                actor_role: body.actor_role ?? headerRole ?? "activator",
+                actor: effectiveActor,
+                actor_role: effectiveRole,
               },
             );
             sendJson(res, 200, { scenario, activation });
@@ -618,6 +1474,357 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             return;
           }
 
+          // FullMagValid v3: Version multi-file package listing & secure single-file read
+          const versionFilesListMatch = pathname.match(/^\/api\/versions\/([^/]+)\/files$/);
+          if (method === "GET" && versionFilesListMatch) {
+            const versionId = versionFilesListMatch[1]!;
+            const files = store.listVersionPackageFiles(versionId);
+            sendJson(res, 200, { version_id: versionId, files });
+            return;
+          }
+
+          const versionFileReadMatch = pathname.match(/^\/api\/versions\/([^/]+)\/files\/(.+)$/);
+          if (method === "GET" && versionFileReadMatch) {
+            const versionId = versionFileReadMatch[1]!;
+            const relPath = versionFileReadMatch[2]!;
+            const file = store.readVersionPackageFile(versionId, relPath);
+            if (!file) {
+              sendJson(res, 404, {
+                error: `Nie znaleziono pliku '${relPath}' w pakiecie wersji '${versionId}'.`,
+                code: "NOT_FOUND",
+              });
+              return;
+            }
+            sendJson(res, 200, { version_id: versionId, file });
+            return;
+          }
+
+          // FullMagValid v3: Planner capability matrix, .mx3 translation, variant plan, campaigns, convergence & trends
+          if (method === "GET" && pathname === "/api/planner/capabilities") {
+            sendJson(res, 200, { capabilities: getPlannerCapabilityMatrix() });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/studies/translate-mx3") {
+            const body = await readJsonBody<{ mx3_source?: unknown }>(req);
+            if (typeof body.mx3_source !== "string" || body.mx3_source.trim().length === 0) {
+              throw new ValidationError("Pole mx3_source musi być niepustym tekstem skryptu MuMax3.", [
+                { field: "mx3_source", code: "EMPTY_MX3_SOURCE", message: "Wklej treść skryptu .mx3." },
+              ]);
+            }
+            if (Buffer.byteLength(body.mx3_source, "utf8") > 512 * 1024) {
+              throw new ValidationError("Skrypt .mx3 przekracza limit 512 KiB.");
+            }
+            const translation = analyzeMx3Source(body.mx3_source);
+            sendJson(res, 200, { translation });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/studies/render-variants") {
+            const rawBody = await readJsonBody<Record<string, unknown>>(req);
+            if (typeof rawBody.study_py !== "string") {
+              throw new ValidationError("Pole study_py musi być tekstem skryptu Python.", [
+                { field: "study_py", code: "INVALID_STUDY_PY", message: "Wymagany tekst study_py." },
+              ]);
+            }
+            if (
+              rawBody.reference_mx3 !== undefined &&
+              rawBody.reference_mx3 !== null &&
+              typeof rawBody.reference_mx3 !== "string"
+            ) {
+              throw new ValidationError("Pole reference_mx3 musi być tekstem skryptu MuMax3.", [
+                { field: "reference_mx3", code: "INVALID_REFERENCE_MX3", message: "Oczekiwano tekstu reference_mx3." },
+              ]);
+            }
+            if (
+              rawBody.sweep_param_name !== undefined &&
+              rawBody.sweep_param_name !== null &&
+              typeof rawBody.sweep_param_name !== "string"
+            ) {
+              throw new ValidationError("Pole sweep_param_name musi być tekstem.");
+            }
+            if (
+              rawBody.sweep_param_unit !== undefined &&
+              rawBody.sweep_param_unit !== null &&
+              typeof rawBody.sweep_param_unit !== "string"
+            ) {
+              throw new ValidationError("Pole sweep_param_unit musi być tekstem.");
+            }
+            const validatedVariants = validateStudyVariantsPayload(rawBody.variants, {
+              required: true,
+            })!;
+            const validatedSweepPoints = validateSweepPointsPayload(rawBody.sweep_points);
+            const validatedRequest: RenderVariantsRequest = {
+              study_py: rawBody.study_py,
+              reference_mx3:
+                typeof rawBody.reference_mx3 === "string" ? rawBody.reference_mx3 : null,
+              variants: validatedVariants,
+              include_mumax3_oracle: Boolean(rawBody.include_mumax3_oracle),
+              mumax3_include_sweep: Boolean(rawBody.mumax3_include_sweep),
+              mumax3_force_rerun: Boolean(rawBody.mumax3_force_rerun),
+              sweep_param_name:
+                typeof rawBody.sweep_param_name === "string" ? rawBody.sweep_param_name : null,
+              sweep_param_unit:
+                typeof rawBody.sweep_param_unit === "string" ? rawBody.sweep_param_unit : null,
+              sweep_points: validatedSweepPoints,
+            };
+            const plan = renderVariantPlan(validatedRequest, store.listRunnerNodes());
+            sendJson(res, 200, { plan });
+            return;
+          }
+
+          const studyRenderVariantsMatch = pathname.match(/^\/api\/studies\/([^/]+)\/render-variants$/);
+          if (method === "POST" && studyRenderVariantsMatch) {
+            const scenarioId = studyRenderVariantsMatch[1]!;
+            const scenario = store.getScenario(scenarioId);
+            if (!scenario) {
+              sendJson(res, 404, { error: "Nie znaleziono badania.", code: "NOT_FOUND" });
+              return;
+            }
+            const rawBody = await readJsonBody<Record<string, unknown>>(req);
+            const requestedVersionId =
+              typeof rawBody.version_id === "string" && rawBody.version_id.trim().length > 0
+                ? rawBody.version_id.trim()
+                : null;
+            const targetVersion = requestedVersionId
+              ? store.getVersion(requestedVersionId)
+              : scenario.latest_version;
+            if (!targetVersion || targetVersion.scenario_id !== scenario.scenario_id) {
+              sendJson(res, 404, { error: "Nie znaleziono wersji badania.", code: "NOT_FOUND" });
+              return;
+            }
+            if (
+              rawBody.study_py !== undefined &&
+              rawBody.study_py !== null &&
+              typeof rawBody.study_py !== "string"
+            ) {
+              throw new ValidationError("Pole study_py musi być tekstem skryptu Python.", [
+                { field: "study_py", code: "INVALID_STUDY_PY", message: "Oczekiwano tekstu study_py." },
+              ]);
+            }
+            if (
+              rawBody.reference_mx3 !== undefined &&
+              rawBody.reference_mx3 !== null &&
+              typeof rawBody.reference_mx3 !== "string"
+            ) {
+              throw new ValidationError("Pole reference_mx3 musi być tekstem skryptu MuMax3.", [
+                { field: "reference_mx3", code: "INVALID_REFERENCE_MX3", message: "Oczekiwano tekstu reference_mx3." },
+              ]);
+            }
+            if (
+              rawBody.sweep_param_name !== undefined &&
+              rawBody.sweep_param_name !== null &&
+              typeof rawBody.sweep_param_name !== "string"
+            ) {
+              throw new ValidationError("Pole sweep_param_name musi być tekstem.");
+            }
+            if (
+              rawBody.sweep_param_unit !== undefined &&
+              rawBody.sweep_param_unit !== null &&
+              typeof rawBody.sweep_param_unit !== "string"
+            ) {
+              throw new ValidationError("Pole sweep_param_unit musi być tekstem.");
+            }
+            const validatedVariants = validateStudyVariantsPayload(rawBody.variants, {
+              required: false,
+            });
+            const validatedSweepPoints = validateSweepPointsPayload(rawBody.sweep_points);
+
+            const resolvedStudyPy =
+              typeof rawBody.study_py === "string"
+                ? rawBody.study_py
+                : (store.readVersionPackageFile(targetVersion.version_id, targetVersion.entrypoint)
+                    ?.content ?? "");
+            const resolvedRefMx3 =
+              rawBody.reference_mx3 !== undefined
+                ? (rawBody.reference_mx3 as string | null)
+                : targetVersion.package_files.includes("reference.mx3")
+                  ? (store.readVersionPackageFile(targetVersion.version_id, "reference.mx3")
+                      ?.content ?? null)
+                  : null;
+            const resolvedVariants = validatedVariants ?? targetVersion.default_variants ?? [];
+
+            const plan = renderVariantPlan(
+              {
+                study_py: resolvedStudyPy,
+                reference_mx3: resolvedRefMx3,
+                variants: resolvedVariants,
+                include_mumax3_oracle: Boolean(rawBody.include_mumax3_oracle),
+                mumax3_include_sweep: Boolean(rawBody.mumax3_include_sweep),
+                mumax3_force_rerun: Boolean(rawBody.mumax3_force_rerun),
+                sweep_param_name:
+                  typeof rawBody.sweep_param_name === "string" ? rawBody.sweep_param_name : null,
+                sweep_param_unit:
+                  typeof rawBody.sweep_param_unit === "string" ? rawBody.sweep_param_unit : null,
+                sweep_points: validatedSweepPoints,
+              },
+              store.listRunnerNodes(),
+            );
+            sendJson(res, 200, { plan });
+            return;
+          }
+
+          const studyCampaignsMatch = pathname.match(/^\/api\/studies\/([^/]+)\/campaigns$/);
+          if (method === "GET" && studyCampaignsMatch) {
+            const scenarioId = studyCampaignsMatch[1]!;
+            const limitParam = Number(url.searchParams.get("limit") ?? "20");
+            const campaigns = store.listScenarioCampaigns(
+              scenarioId,
+              Number.isFinite(limitParam) ? limitParam : 20,
+            );
+            sendJson(res, 200, { campaigns });
+            return;
+          }
+
+          if (method === "POST" && studyCampaignsMatch) {
+            const scenarioId = studyCampaignsMatch[1]!;
+            const rawBody = await readJsonBody<Record<string, unknown>>(req);
+            const validatedVariants = validateStudyVariantsPayload(rawBody.variants, {
+              required: false,
+            });
+            const validatedSweepPoints = validateSweepPointsPayload(rawBody.sweep_points);
+            if (
+              rawBody.baseline_mode !== undefined &&
+              rawBody.baseline_mode !== null &&
+              (typeof rawBody.baseline_mode !== "string" ||
+                !VALID_BASELINE_MODES.has(rawBody.baseline_mode))
+            ) {
+              throw new ValidationError("Nieprawidłowa wartość baseline_mode.", [
+                { field: "baseline_mode", code: "INVALID_BASELINE_MODE", message: "Dozwolone: oracle_mumax3, baseline_variant, analytical." },
+              ]);
+            }
+            if (
+              rawBody.target_ref_kind !== undefined &&
+              rawBody.target_ref_kind !== null &&
+              !isTargetRefKind(rawBody.target_ref_kind)
+            ) {
+              throw new ValidationError("Nieprawidłowa wartość target_ref_kind.", [
+                { field: "target_ref_kind", code: "INVALID_TARGET_REF_KIND", message: "Nieprawidłowy rodzaj referencji docelowej." },
+              ]);
+            }
+            if (
+              rawBody.target_dirty !== undefined &&
+              rawBody.target_dirty !== null &&
+              typeof rawBody.target_dirty !== "boolean"
+            ) {
+              throw new ValidationError("Pole target_dirty musi być wartością logiczną (boolean).", [
+                { field: "target_dirty", code: "INVALID_TARGET_DIRTY", message: "Oczekiwano boolean target_dirty." },
+              ]);
+            }
+            const body = rawBody as unknown as CreateCampaignInput & { target_dirty?: boolean };
+            const effectiveRequestedBy =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.requested_by?.trim() || operatorPrincipal?.actorLogin || "operator";
+            let resolvedCommit = body.target_commit ?? null;
+            let resolvedCheckout = body.target_checkout ?? null;
+            let resolvedNodeId = body.target_node_id ?? null;
+            let resolvedRef = body.target_ref ?? null;
+            let resolvedDirty = Boolean(body.target_dirty);
+            if (body.target_ref_kind) {
+              const resolved = await githubRemoteSync.resolveTargetRevision({
+                target_ref_kind: body.target_ref_kind,
+                target_ref: body.target_ref ?? null,
+                target_commit: body.target_commit ?? null,
+                target_checkout: body.target_checkout ?? null,
+                target_node_id: body.target_node_id ?? null,
+                target_dirty: body.target_dirty,
+              });
+              resolvedCommit = resolved.target_commit;
+              resolvedCheckout = resolved.target_checkout;
+              resolvedNodeId = resolved.requested_node_id;
+              resolvedRef = resolved.requested_ref;
+              resolvedDirty = resolved.target_dirty;
+            }
+            const {
+              variants: _rawVariants,
+              sweep_points: _rawSweepPoints,
+              ...restBody
+            } = body;
+            const campaign = store.createComparisonCampaign(scenarioId, {
+              ...restBody,
+              variants: validatedVariants ?? [],
+              ...(validatedSweepPoints !== undefined ? { sweep_points: validatedSweepPoints } : {}),
+              target_commit: resolvedCommit,
+              target_checkout: resolvedCheckout,
+              target_node_id: resolvedNodeId,
+              target_ref: resolvedRef,
+              target_dirty: resolvedDirty,
+              requested_by: effectiveRequestedBy,
+              idempotency_key:
+                readHeaderString(req, "idempotency-key") ?? body.idempotency_key ?? null,
+            });
+            sendJson(res, 201, { campaign });
+            return;
+          }
+
+          const campaignDetailMatch = pathname.match(/^\/api\/campaigns\/([^/]+)$/);
+          if (method === "GET" && campaignDetailMatch) {
+            const campaign = store.getCampaignDetail(campaignDetailMatch[1]!);
+            if (!campaign) {
+              sendJson(res, 404, { error: "Nie znaleziono kampanii porównawczej.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { campaign });
+            return;
+          }
+
+          const studyCompareMatch = pathname.match(/^\/api\/studies\/([^/]+)\/results\/compare$/);
+          if (method === "GET" && studyCompareMatch) {
+            const scenarioId = studyCompareMatch[1]!;
+            const runIdsRaw = url.searchParams.get("run_ids");
+            const runIds = runIdsRaw
+              ? runIdsRaw
+                  .split(",")
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+              : undefined;
+            const comparison = store.compareStudyResults({
+              scenarioId,
+              campaignId: url.searchParams.get("campaign_id"),
+              runIds,
+              metricKey: url.searchParams.get("metric"),
+              baselineRunId: url.searchParams.get("baseline_run_id"),
+            });
+            sendJson(res, 200, { comparison });
+            return;
+          }
+
+          const studyConvergenceMatch = pathname.match(/^\/api\/studies\/([^/]+)\/results\/convergence$/);
+          if (method === "GET" && studyConvergenceMatch) {
+            const scenarioId = studyConvergenceMatch[1]!;
+            const convergence = store.getStudyConvergence({
+              scenarioId,
+              campaignId: url.searchParams.get("campaign_id"),
+              metricKey: url.searchParams.get("metric"),
+            });
+            sendJson(res, 200, { convergence });
+            return;
+          }
+
+          const studyTrendsMatch = pathname.match(/^\/api\/studies\/([^/]+)\/checkout-trends$/);
+          if (method === "GET" && studyTrendsMatch) {
+            const scenarioId = studyTrendsMatch[1]!;
+            const limitParam = Number(url.searchParams.get("limit_commits") ?? "30");
+            const trends = store.getStudyCheckoutTrends({
+              scenarioId,
+              metricKey: url.searchParams.get("metric"),
+              limitCommits: Number.isFinite(limitParam) ? limitParam : 30,
+            });
+            sendJson(res, 200, { trends });
+            return;
+          }
+
+          const studyDraftEvalMatch = pathname.match(/^\/api\/studies\/([^/]+)\/evaluate-draft-criteria$/);
+          if (method === "POST" && studyDraftEvalMatch) {
+            const scenarioId = studyDraftEvalMatch[1]!;
+            const rawBody = await readJsonBody<Record<string, unknown>>(req);
+            const validatedBody = validateDraftCriteriaPayload(rawBody);
+            const evaluation = store.evaluateDraftCriteria(scenarioId, validatedBody);
+            sendJson(res, 200, { evaluation });
+            return;
+          }
+
           const versionDiffMatch = pathname.match(/^\/api\/versions\/([^/]+)\/diff$/);
           if (method === "GET" && versionDiffMatch) {
             const diff = store.diffScenarioVersions(
@@ -659,11 +1866,22 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               reason?: string | null;
             }>(req);
             const headerRole = readHeaderString(req, "x-testlab-role") as ActorRole | null;
+            const effectiveActor =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.actor;
+            const effectiveRole: ActorRole =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.isAdmin
+                  ? "admin"
+                  : "activator"
+                : (body.actor_role ?? headerRole ?? "activator");
             const { scenario, activation } = store.activateScenarioVersion(
               versionActivateMatch[1]!,
               {
                 ...body,
-                actor_role: body.actor_role ?? headerRole ?? "activator",
+                actor: effectiveActor,
+                actor_role: effectiveRole,
               },
             );
             sendJson(res, 200, { scenario, activation });
@@ -710,9 +1928,20 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           if (method === "POST" && attemptReconcileMatch) {
             const body = await readJsonBody<ReconcileAttemptInput>(req);
             const headerRole = readHeaderString(req, "x-testlab-role") as ActorRole | null;
+            const effectiveActor =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.actor;
+            const effectiveRole: ActorRole =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.isAdmin
+                  ? "admin"
+                  : "operator"
+                : (body.actor_role ?? headerRole ?? "operator");
             const run = store.reconcileAttempt(attemptReconcileMatch[1]!, {
               ...body,
-              actor_role: body.actor_role ?? headerRole ?? "operator",
+              actor: effectiveActor,
+              actor_role: effectiveRole,
             });
             sendJson(res, 200, { run });
             return;
@@ -751,6 +1980,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               return;
             }
             res.writeHead(200, {
+              ...buildSecurityHeaders({ isHttps }),
               "Content-Type": frame.meta.mime_type,
               "Content-Length": frame.buffer.length,
               "Cache-Control": "no-store",
@@ -779,11 +2009,19 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               sendJson(res, 404, { error: "Nie znaleziono artefaktu próby.", code: "NOT_FOUND" });
               return;
             }
+            const rawCt = file.record.content_type.replace(/[\r\n]/g, "").trim();
+            const baseMime = (rawCt.split(";")[0] ?? "").trim().toLowerCase();
+            const isSafeInline = SAFE_INLINE_ARTIFACT_TYPES.has(baseMime);
+            const downloadName = sanitizeDownloadFilename(file.record.relative_path);
             res.writeHead(200, {
-              "Content-Type": file.record.content_type,
+              ...buildSecurityHeaders({ isHttps }),
+              "Content-Security-Policy": "sandbox; default-src 'none'",
+              "Content-Type": isSafeInline ? rawCt : "application/octet-stream",
+              ...(isSafeInline
+                ? {}
+                : { "Content-Disposition": `attachment; filename="${downloadName}"` }),
               "Content-Length": file.content.length,
               "Cache-Control": "no-store",
-              "X-Content-Type-Options": "nosniff",
               ETag: `"${file.record.sha256}"`,
             });
             res.end(file.content);
@@ -800,19 +2038,97 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             return;
           }
 
+          if (method === "POST" && pathname === "/api/runs/check-cache") {
+            const body = await readJsonBody<{
+              items?: Array<{
+                scenario_id: string;
+                version_id?: string | null;
+                environment_id?: string | null;
+                target_commit: string | null;
+                target_dirty?: boolean;
+                requested_profile?: string | null;
+              }>;
+            }>(req);
+            const items = Array.isArray(body.items) ? body.items : [];
+            const results = items.map((item) => ({
+              scenario_id: item.scenario_id,
+              ...store.lookupValidationCache(item),
+            }));
+            replyJson(200, { results });
+            return;
+          }
+
           if (method === "POST" && pathname === "/api/runs") {
-            const body = await readJsonBody<EnqueueRunInput>(req);
+            const body = await readJsonBody<
+              EnqueueRunInput & {
+                target_ref_kind?: TargetRefKind | null;
+                target_ref?: string | null;
+                target_node_id?: string | null;
+              }
+            >(req);
             const idemKey = readHeaderString(req, "idempotency-key") ?? body.idempotency_key ?? null;
-            const { run, reused } = store.enqueueRun({
+            const effectiveRequestedBy =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.requested_by?.trim() || operatorPrincipal?.actorLogin || "operator";
+            const effectiveUserId =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.user?.user_id ?? null
+                : body.triggered_by_user_id ?? operatorPrincipal?.user?.user_id ?? null;
+
+            let resolvedFields: Partial<EnqueueRunInput> = {};
+            const targetKind = body.requested_target_kind ?? body.target_ref_kind ?? null;
+            if (targetKind) {
+              const resolved = await githubRemoteSync.resolveTargetRevision({
+                target_ref_kind: targetKind,
+                target_ref: body.requested_ref ?? body.target_ref ?? null,
+                target_commit: body.target_commit ?? null,
+                target_checkout: body.target_checkout ?? null,
+                target_node_id: body.requested_node_id ?? body.target_node_id ?? null,
+                target_dirty: body.target_dirty,
+              });
+              resolvedFields = {
+                requested_target_kind: resolved.target_ref_kind,
+                requested_ref: resolved.requested_ref,
+                target_checkout: resolved.target_checkout,
+                target_commit: resolved.target_commit,
+                target_dirty: resolved.target_dirty,
+                requested_node_id: resolved.requested_node_id,
+              };
+            }
+
+            const { run, reused, dedup_status } = store.enqueueRun({
               ...body,
+              ...resolvedFields,
+              requested_by: effectiveRequestedBy,
+              triggered_by_user_id: effectiveUserId,
               idempotency_key: idemKey,
             });
-            sendJson(res, reused ? 200 : 202, {
+            replyJson(reused ? 200 : 202, {
               lab_run_id: run.lab_run_id,
               attempt_id: run.attempts[0]?.attempt_id ?? null,
               reused,
+              dedup_status,
               run,
             });
+            return;
+          }
+
+          const runGhIssueMatch = pathname.match(/^\/api\/runs\/([^/]+)\/github-issue$/);
+          if (method === "POST" && runGhIssueMatch) {
+            const run = store.getRun(runGhIssueMatch[1]!);
+            if (!run) {
+              replyJson(404, { error: "Nie znaleziono uruchomienia.", code: "NOT_FOUND" });
+              return;
+            }
+            const latestAttempt = run.attempts[run.attempts.length - 1];
+            const result = latestAttempt ? store.getAttemptResult(latestAttempt.attempt_id) : null;
+            const link = await githubIssuesSync.reportRunManually(
+              run,
+              result,
+              operatorPrincipal?.actorLogin ?? "operator",
+            );
+            replyJson(200, { link, run: store.getRun(run.lab_run_id) });
             return;
           }
 
@@ -840,12 +2156,16 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
           const runStreamMatch = pathname.match(/^\/api\/runs\/([^/]+)\/stream$/);
           if (method === "GET" && runStreamMatch) {
-            const run = store.getRun(runStreamMatch[1]!);
-            if (!run) {
-              sendJson(res, 404, { error: "Nie znaleziono uruchomienia.", code: "NOT_FOUND" });
+            if (!isAllowedStreamOrigin(req, publicOrigin, trustProxy)) {
+              replyJson(403, { error: "Niedozwolony nagłówek Origin dla strumienia SSE.", code: "ORIGIN_FORBIDDEN" });
               return;
             }
-            openSseStream(req, res, runStreamMatch[1]!);
+            const run = store.getRun(runStreamMatch[1]!);
+            if (!run) {
+              replyJson(404, { error: "Nie znaleziono uruchomienia.", code: "NOT_FOUND" });
+              return;
+            }
+            openSseStream(req, res, runStreamMatch[1]!, isHttps);
             return;
           }
 
@@ -872,16 +2192,56 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const body = await readJsonBody<{
               environment_id?: string | null;
               target_checkout?: string | null;
+              target_commit?: string | null;
+              target_ref_kind?: TargetRefKind | null;
+              target_ref?: string | null;
+              target_node_id?: string | null;
+              requested_lane?: ExecutionLane | null;
+              target_dirty?: boolean;
+              force_rerun?: boolean;
+              machine_id?: string | null;
               provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
               trigger_source?: "portal" | "ci" | "schedule";
               requested_by?: string;
             }>(req);
             const idemKey = readHeaderString(req, "idempotency-key");
+            const resolved = body.target_ref_kind
+              ? await githubRemoteSync.resolveTargetRevision(body)
+              : null;
+            const effectiveSuiteActor =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.requested_by?.trim() || operatorPrincipal?.actorLogin || "operator";
             const out = store.runSuite(suiteRunMatch[1]!, {
               ...body,
+              requested_by: effectiveSuiteActor,
+              ...(resolved
+                ? {
+                    target_checkout: resolved.target_checkout,
+                    target_commit: resolved.target_commit,
+                    target_ref_kind: resolved.target_ref_kind,
+                    target_ref: resolved.requested_ref,
+                    target_node_id: resolved.requested_node_id,
+                    target_dirty: resolved.target_dirty,
+                  }
+                : {}),
               idempotency_key: idemKey,
             });
             sendJson(res, 202, out);
+            return;
+          }
+          if (method === "GET" && pathname === "/api/suite-runs") {
+            sendJson(res, 200, { suite_runs: store.listSuiteRuns() });
+            return;
+          }
+          const suiteRunGetMatch = pathname.match(/^\/api\/suite-runs\/([^/]+)$/);
+          if (method === "GET" && suiteRunGetMatch) {
+            const srun = store.getSuiteRun(suiteRunGetMatch[1]!);
+            if (!srun) {
+              sendJson(res, 404, { error: "Nie znaleziono wykonania zestawu.", code: "NOT_FOUND" });
+              return;
+            }
+            sendJson(res, 200, { suite_run: srun });
             return;
           }
 
@@ -907,13 +2267,37 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const body = await readJsonBody<{
               environment_id?: string | null;
               target_checkout?: string | null;
+              target_commit?: string | null;
+              target_ref_kind?: TargetRefKind | null;
+              target_ref?: string | null;
+              target_node_id?: string | null;
+              target_dirty?: boolean;
+              force_rerun?: boolean;
               provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
               trigger_source?: "portal" | "ci" | "schedule";
               requested_by?: string;
             }>(req);
             const idemKey = readHeaderString(req, "idempotency-key");
+            const resolved = body.target_ref_kind
+              ? await githubRemoteSync.resolveTargetRevision(body)
+              : null;
+            const effectivePipeActor =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.requested_by?.trim() || operatorPrincipal?.actorLogin || "operator";
             const out = store.startPipelineRun(pipelineRunCreateMatch[1]!, {
               ...body,
+              requested_by: effectivePipeActor,
+              ...(resolved
+                ? {
+                    target_checkout: resolved.target_checkout,
+                    target_commit: resolved.target_commit,
+                    target_ref_kind: resolved.target_ref_kind,
+                    target_ref: resolved.requested_ref,
+                    target_node_id: resolved.requested_node_id,
+                    target_dirty: resolved.target_dirty,
+                  }
+                : {}),
               idempotency_key: idemKey,
             });
             sendJson(res, out.reused ? 200 : 202, out);
@@ -972,17 +2356,28 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               version_id?: string;
               environment_id?: string;
               target_checkout?: string;
+              target_commit?: string | null;
+              target_dirty?: boolean;
+              force_rerun?: boolean;
+              machine_id?: string | null;
               provision_mode?: "reuse_or_build" | "rebuild" | "none";
               requested_by?: string;
             }>(req);
             const idemKey = readHeaderString(req, "idempotency-key");
+            const effectiveCiActor =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : (body.requested_by ?? "ci");
             if (body.pipeline_id) {
               const out = store.startPipelineRun(body.pipeline_id, {
                 environment_id: body.environment_id,
                 target_checkout: body.target_checkout,
+                target_commit: body.target_commit ?? null,
+                target_dirty: Boolean(body.target_dirty),
+                force_rerun: Boolean(body.force_rerun),
                 provision_mode: body.provision_mode,
                 trigger_source: "ci",
-                requested_by: body.requested_by ?? "ci",
+                requested_by: effectiveCiActor,
                 idempotency_key: idemKey,
               });
               sendJson(res, out.reused ? 200 : 202, {
@@ -995,9 +2390,13 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               const out = store.runSuite(body.suite_id, {
                 environment_id: body.environment_id,
                 target_checkout: body.target_checkout,
+                target_commit: body.target_commit ?? null,
+                target_dirty: Boolean(body.target_dirty),
+                force_rerun: Boolean(body.force_rerun),
+                machine_id: body.machine_id ?? null,
                 provision_mode: body.provision_mode,
                 trigger_source: "ci",
-                requested_by: body.requested_by ?? "ci",
+                requested_by: effectiveCiActor,
                 idempotency_key: idemKey,
               });
               sendJson(res, 202, { kind: "suite", ...out });
@@ -1009,9 +2408,14 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 version_id: body.version_id,
                 environment_id: body.environment_id,
                 target_checkout: body.target_checkout,
+                target_commit: body.target_commit ?? null,
+                target_dirty: Boolean(body.target_dirty),
+                force_rerun: Boolean(body.force_rerun),
+                machine_id: body.machine_id ?? null,
                 provision_mode: body.provision_mode,
                 trigger_source: "ci",
-                requested_by: body.requested_by ?? "ci",
+                requested_by: effectiveCiActor,
+                triggered_by_user_id: operatorPrincipal?.user?.user_id ?? null,
                 idempotency_key: idemKey,
               });
               sendJson(res, out.reused ? 200 : 202, { kind: "scenario", ...out });
@@ -1062,7 +2466,11 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
           const runCancelMatch = pathname.match(/^\/api\/runs\/([^/]+)\/cancel$/);
           if (method === "POST" && runCancelMatch) {
             const body = await readJsonBody<{ requested_by?: string }>(req);
-            const run = store.cancelRun(runCancelMatch[1]!, body.requested_by);
+            const cancelActor =
+              authMode === "github_oauth" && operatorPrincipal
+                ? operatorPrincipal.actorLogin
+                : body.requested_by;
+            const run = store.cancelRun(runCancelMatch[1]!, cancelActor);
             sendJson(res, 200, { run });
             return;
           }
@@ -1189,8 +2597,12 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const binding = authenticateWorker(req);
             const body = await readJsonBody<{
               worker_id: string;
+              node_id?: string | null;
               checkout_id: string;
-              mode?: "reuse_or_build" | "rebuild" | "cleanup";
+              target_commit?: string | null;
+              needs_frontend?: boolean;
+              mode?: "reuse_or_build" | "rebuild" | "cleanup" | "repo_suite";
+              repo_suite_key?: string | null;
               gpu_access?: "auto" | "disabled" | "required";
               ephemeral_dir?: string | null;
               backend_container?: string | null;
@@ -1198,13 +2610,73 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               attached_container?: string | null;
             }>(req);
             assertBoundWorkerIdentity(binding, body.worker_id);
-            const fresh = Date.now() - provisionerState.last_heartbeat_ms < 30_000;
-            if (!fresh) {
+            store.assertWorkerOwnsActiveAttempt(workerProvisionCreateMatch[1]!, binding.worker_id);
+            const onlineNodes = store.listRunnerNodes().filter((n) => n.status === "online");
+            const requestedNodeId = body.node_id?.trim() || null;
+            const nodeOnline = requestedNodeId
+              ? onlineNodes.some((n) => n.node_id === requestedNodeId)
+              : onlineNodes.length > 0;
+            if (!nodeOnline) {
               throw new TestLabError(
                 503,
                 "PROVISIONER_OFFLINE",
-                "Hostowy agent provisionera Fullmaga nie jest aktywny. Uruchom na hoście: node testlab/adapters/fullmag-provisioner/server.mjs",
+                requestedNodeId
+                  ? `Hostowy agent provisionera na stacji '${requestedNodeId}' nie jest aktywny.`
+                  : "Hostowy agent provisionera Fullmaga nie jest aktywny. Uruchom na hoście: node testlab/adapters/fullmag-provisioner/server.mjs",
               );
+            }
+            const provMode =
+              body.mode === "rebuild" || body.mode === "cleanup" || body.mode === "repo_suite"
+                ? body.mode
+                : "reuse_or_build";
+            let repoSuiteKey: string | null = null;
+            let repoSuiteCommand: readonly string[] | null = null;
+            let repoSuiteImage: string | null = null;
+            if (provMode === "repo_suite") {
+              repoSuiteKey = body.repo_suite_key?.trim() || null;
+              const catalogEntry = repoSuiteKey ? catalogByRepoSuiteKey.get(repoSuiteKey) : undefined;
+              if (!repoSuiteKey || !catalogEntry || !catalogEntry.command || catalogEntry.command.length === 0) {
+                throw new ValidationError(
+                  `Nieznany lub nieautoryzowany repo_suite_key '${String(repoSuiteKey ?? "")}' w katalogu Hub.`,
+                );
+              }
+              repoSuiteCommand = catalogEntry.command;
+              repoSuiteImage = catalogEntry.docker_image ?? "python:3.12-slim";
+            }
+            // Server-owned cleanup enforcement: never trust worker-supplied container/network/path targets.
+            // Only clean up exact resources recorded by the trusted host provisioner for this attempt.
+            const recordedProvision =
+              provMode === "cleanup" ? attemptProvisionRecords.get(workerProvisionCreateMatch[1]!) ?? null : null;
+            if (provMode === "cleanup" && !recordedProvision) {
+              const jobId = `prov_${Date.now().toString(36)}_${++provisionSeq}`;
+              const now = new Date().toISOString();
+              const noopJob: ProvisionJob = {
+                job_id: jobId,
+                attempt_id: workerProvisionCreateMatch[1]!,
+                worker_id: binding.worker_id,
+                node_id: requestedNodeId,
+                checkout_id: String(body.checkout_id || "master").trim(),
+                target_commit: null,
+                needs_frontend: false,
+                mode: "cleanup",
+                gpu_access: "auto",
+                repo_suite_key: null,
+                repo_suite_command: null,
+                repo_suite_image: null,
+                ephemeral_dir: null,
+                backend_container: null,
+                attached_network: null,
+                attached_container: null,
+                status: "ready",
+                result: { cleaned: false, detached_network: false, noop: true },
+                error: null,
+                created_at: now,
+                updated_at: now,
+              };
+              pruneProvisionMaps();
+              provisionJobs.set(jobId, noopJob);
+              sendJson(res, 202, { job: noopJob });
+              return;
             }
             const jobId = `prov_${Date.now().toString(36)}_${++provisionSeq}`;
             const now = new Date().toISOString();
@@ -1212,35 +2684,32 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               job_id: jobId,
               attempt_id: workerProvisionCreateMatch[1]!,
               worker_id: binding.worker_id,
+              node_id: provMode === "cleanup" ? (recordedProvision?.node_id ?? requestedNodeId) : requestedNodeId,
               checkout_id: String(body.checkout_id || "master").trim(),
-              mode:
-                body.mode === "rebuild" || body.mode === "cleanup" ? body.mode : "reuse_or_build",
+              target_commit:
+                typeof body.target_commit === "string" && body.target_commit.trim()
+                  ? body.target_commit.trim().toLowerCase()
+                  : null,
+              needs_frontend: body.needs_frontend !== false,
+              mode: provMode,
               gpu_access:
                 body.gpu_access === "disabled" || body.gpu_access === "required"
                   ? body.gpu_access
                   : "auto",
-              ephemeral_dir:
-                typeof body.ephemeral_dir === "string" && body.ephemeral_dir.trim()
-                  ? body.ephemeral_dir.trim()
-                  : null,
-              backend_container:
-                typeof body.backend_container === "string" && body.backend_container.trim()
-                  ? body.backend_container.trim()
-                  : null,
-              attached_network:
-                typeof body.attached_network === "string" && body.attached_network.trim()
-                  ? body.attached_network.trim()
-                  : null,
-              attached_container:
-                typeof body.attached_container === "string" && body.attached_container.trim()
-                  ? body.attached_container.trim()
-                  : null,
+              repo_suite_key: repoSuiteKey,
+              repo_suite_command: repoSuiteCommand,
+              repo_suite_image: repoSuiteImage,
+              ephemeral_dir: provMode === "cleanup" ? (recordedProvision?.ephemeral_dir ?? null) : null,
+              backend_container: provMode === "cleanup" ? (recordedProvision?.backend_container ?? null) : null,
+              attached_network: provMode === "cleanup" ? (recordedProvision?.attached_network ?? null) : null,
+              attached_container: provMode === "cleanup" ? (recordedProvision?.attached_container ?? null) : null,
               status: "pending",
               result: null,
               error: null,
               created_at: now,
               updated_at: now,
             };
+            pruneProvisionMaps();
             provisionJobs.set(jobId, job);
             sendJson(res, 202, { job });
             return;
@@ -1250,9 +2719,13 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             /^\/api\/workers\/attempts\/([^/]+)\/provision\/([^/]+)$/,
           );
           if (method === "GET" && workerProvisionGetMatch) {
-            authenticateWorker(req);
+            const binding = authenticateWorker(req);
             const job = provisionJobs.get(workerProvisionGetMatch[2]!);
-            if (!job || job.attempt_id !== workerProvisionGetMatch[1]) {
+            if (
+              !job ||
+              job.attempt_id !== workerProvisionGetMatch[1] ||
+              job.worker_id !== binding.worker_id
+            ) {
               sendJson(res, 404, { error: "Nie znaleziono zadania provisionera.", code: "NOT_FOUND" });
               return;
             }
@@ -1293,15 +2766,32 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const binding = authenticateWorker(req);
             const body = await readJsonBody<WorkerCompleteAttemptRequest>(req);
             assertBoundWorkerIdentity(binding, body.worker_id);
-            const run = store.completeAttempt(completeMatch[1]!, {
+            let run = store.completeAttempt(completeMatch[1]!, {
               ...body,
               worker_id: binding.worker_id,
             });
-            sendJson(res, 200, { run });
+            if (githubIssuesSync.enabled) {
+              try {
+                const result = store.getAttemptResult(completeMatch[1]!);
+                const link = await githubIssuesSync.onRunCompleted(run, result);
+                if (link) {
+                  run = store.getRun(run.lab_run_id) ?? run;
+                }
+              } catch (ghErr) {
+                console.error(
+                  JSON.stringify({
+                    event: "fullmagvalid.github_issues.sync_error",
+                    lab_run_id: run.lab_run_id,
+                    message: ghErr instanceof Error ? ghErr.message : String(ghErr),
+                  }),
+                );
+              }
+            }
+            replyJson(200, { run });
             return;
           }
 
-          sendJson(res, 404, {
+          replyJson(404, {
             error: `Nieznany zasób API: ${method} ${pathname}`,
             code: "ENDPOINT_NOT_FOUND",
           });
@@ -1310,18 +2800,18 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
         // Static web frontend under the same portal URL
         if ((method === "GET" || method === "HEAD") && webDistDir) {
-          if (serveStaticFile(res, webDistDir, pathname)) {
+          if (serveStaticFile(res, webDistDir, pathname, isHttps)) {
             return;
           }
         }
 
-        sendJson(res, 404, {
+        replyJson(404, {
           error: `Nie znaleziono zasobu: ${pathname}`,
           code: "NOT_FOUND",
         });
       } catch (error) {
         if (error instanceof TestLabError) {
-          sendJson(res, error.statusCode, {
+          replyJson(error.statusCode, {
             error: error.message,
             code: error.code,
             issues: error.issues,
@@ -1332,12 +2822,12 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         // Keep internal exception details in server logs; never leak stack/messages in HTTP 500 responses.
         console.error(
           JSON.stringify({
-            event: "testlab.portal.internal_error",
+            event: "fullmagvalid.portal.internal_error",
             message: error instanceof Error ? error.message : String(error),
           }),
         );
-        sendJson(res, 500, {
-          error: "Wewnętrzny błąd portalu TestLab.",
+        replyJson(500, {
+          error: "Wewnętrzny błąd portalu FullMagValid.",
           code: "INTERNAL_ERROR",
         });
       }

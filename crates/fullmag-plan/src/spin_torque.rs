@@ -381,16 +381,21 @@ pub(crate) fn resolve_legacy_spin_torque(
             if formula_version == "zhang_li.mumax3.v1" && lane != SpinTorqueExecutableLane::Fdm {
                 return Err(PlanError {
                     reasons: vec![
-                        "zhang_li.mumax3.v1 is an FDM MuMax3-compatibility realization; FEM must use zhang_li.fullmag.v1"
+                        "zhang_li.mumax3.v1 is an FDM MuMax3-compatibility realization; FEM must use zhang_li.fullmag.v2 or zhang_li.fullmag.v1"
                             .to_string(),
                     ],
                 });
             }
-            if formula_version == "zhang_li.fullmag.v1" && lane == SpinTorqueExecutableLane::Fdm {
+            if matches!(
+                formula_version.as_str(),
+                "zhang_li.fullmag.v1" | "zhang_li.fullmag.v2"
+            ) && lane == SpinTorqueExecutableLane::Fdm
+            {
                 return Err(PlanError {
                     reasons: vec![
-                        "zhang_li.fullmag.v1 is the canonical FEM realization and is not executable on FDM; select zhang_li.mumax3.v1 for MuMax3-compatible FDM or use FEM CPU"
-                            .to_string(),
+                        format!(
+                            "{formula_version} is the canonical FEM realization and is not executable on FDM; select zhang_li.mumax3.v1 for MuMax3-compatible FDM or use FEM CPU"
+                        ),
                     ],
                 });
             }

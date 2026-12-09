@@ -10,7 +10,7 @@
 import { susceptibilityTensorEntries } from "./susceptibilityTensorEntries";
 import { MU0, resolveGammaGHzPerT, solveSmitBeljersEquilibrium } from "./magnonicsPhysics";
 
-export type ResonanceFitModel = "lorentzian" | "dyson";
+export type ResonanceFitModel = "lorentzian" | "dyson" | "fano";
 export type VirtualAntennaPreset = "uniform" | "microstrip" | "cpw" | "ubls";
 export type SusceptibilityChannelKey =
   | "xx"
@@ -68,6 +68,8 @@ export interface ResonancePeakFitResult {
   fwhmHz: number;
   qFactor: number;
   phaseRad: number;
+  /** Fano asymmetry parameter q = cot(phi / 2) when model === "fano". */
+  fanoQ?: number | null;
   amplitude: number;
   baseline: number;
   rSquared: number;
@@ -1194,12 +1196,22 @@ export function fitResonancePeak(
   const rSquared = sst > 1e-24 ? Math.max(0, 1 - finalLin.sse / sst) : 1;
   const rmse = Math.sqrt(finalLin.sse / m);
 
+  const fanoQ =
+    model === "fano"
+      ? Math.abs(Math.sin(finalLin.phaseRad * 0.5)) > 1e-6
+        ? Math.cos(finalLin.phaseRad * 0.5) / Math.sin(finalLin.phaseRad * 0.5)
+        : Math.cos(finalLin.phaseRad) >= 0
+          ? Number.POSITIVE_INFINITY
+          : 0
+      : null;
+
   return {
     model,
     fResHz,
     fwhmHz,
     qFactor,
     phaseRad: finalLin.phaseRad,
+    ...(model === "fano" ? { fanoQ } : {}),
     amplitude: finalLin.amplitude,
     baseline: finalLin.baseline,
     rSquared,

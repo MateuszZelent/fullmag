@@ -143,6 +143,8 @@ export interface ActiveTabState {
   readonly activeSessionId?: string | null;
   /** Number of live (non-preview) sessions on this backend. */
   readonly localSessionCount?: number;
+  /** All local sessions on this backend (for unique human-readable slug collision detection). */
+  readonly localSessions?: readonly LocalSessionSummaryLike[];
   /** This instance's current session, or null when it has none. */
   readonly currentSessionName: string | null;
   /** Discovered instances by port, or null before discovery answered. */
@@ -162,20 +164,32 @@ export function activeTabRoute(state: ActiveTabState): Exclude<TabRoute, { kind:
     return { kind: "analyze", id: state.activeAnalyzeTabId };
   }
   if (!state.homeOpen) {
+    if (state.currentSessionName !== null) {
+      const candidateSlug = sessionSlug(state.currentSessionName);
+      const liveSessions = state.localSessions?.filter(
+        (entry) => entry.status !== "preview",
+      );
+      const hasSlugCollision =
+        liveSessions !== undefined
+          ? liveSessions.filter((entry) => sessionSlug(entry.name) === candidateSlug).length > 1
+          : Boolean(state.activeSessionId && (state.localSessionCount ?? 0) > 1);
+      const slug =
+        hasSlugCollision && state.activeSessionId
+          ? state.activeSessionId
+          : candidateSlug;
+      return {
+        kind: "session",
+        slug,
+        port: null,
+        ...(state.activeSessionId ? { sessionId: state.activeSessionId } : {}),
+      };
+    }
     if (state.activeSessionId && (state.localSessionCount ?? 0) > 1) {
       return {
         kind: "session",
         slug: state.activeSessionId,
         port: null,
         sessionId: state.activeSessionId,
-      };
-    }
-    if (state.currentSessionName !== null) {
-      return {
-        kind: "session",
-        slug: sessionSlug(state.currentSessionName),
-        port: null,
-        ...(state.activeSessionId ? { sessionId: state.activeSessionId } : {}),
       };
     }
   }

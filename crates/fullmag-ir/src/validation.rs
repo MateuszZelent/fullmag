@@ -2083,6 +2083,29 @@ pub(crate) fn validate_spin_wave_response_request(problem: &ProblemIR, errors: &
         errors.push("runtime_metadata.spin_wave_response.schema_version must be 'spin_wave_response.request.v1'".into());
     }
     let analysis = request.get("analysis").and_then(|value| value.as_str());
+    let thermal_sampling = request.contains_key("thermal_sample_period_s");
+    if thermal_sampling || request.contains_key("thermal_warmup_s") {
+        if analysis != Some("finite_k")
+            || request.get("thermal_sample_period_s").and_then(|value| value.as_f64())
+                .is_none_or(|period| !period.is_finite() || period <= 0.0)
+            || request.get("thermal_warmup_s").is_some_and(|value| {
+                value.as_f64().is_none_or(|warmup| !warmup.is_finite() || warmup < 0.0)
+            })
+        {
+            errors.push("thermal finite-k requires a positive thermal_sample_period_s and a nonnegative thermal_warmup_s in seconds".into());
+        }
+        if !matches!(problem.study, StudyIR::TimeEvolution { .. }) {
+            errors.push("thermal finite-k requires a time-evolution stage".into());
+        }
+        if !problem.temperature.is_some_and(|t| t.is_finite() && t > 0.0)
+            && !problem.energy_terms.iter().any(|term| matches!(
+                term, crate::EnergyTermIR::ThermalNoise { temperature, .. }
+                    if temperature.is_finite() && *temperature > 0.0
+            ))
+        {
+            errors.push("thermal finite-k requires a positive Brown temperature".into());
+        }
+    }
     if !matches!(analysis, Some("gamma" | "finite_k")) {
         errors.push(
             "runtime_metadata.spin_wave_response.analysis must be 'gamma' or 'finite_k'".into(),
@@ -2156,7 +2179,7 @@ pub(crate) fn validate_spin_wave_response_request(problem: &ProblemIR, errors: &
                 errors.push("finite_k analysis_x_max_m must exceed analysis_x_min_m".into());
             }
         }
-        if !problem.field_drives.iter().any(|drive| {
+        if !thermal_sampling && !problem.field_drives.iter().any(|drive| {
             drive.enabled
                 && (!matches!(drive.target, FieldTargetIR::Global {})
                     || matches!(
@@ -3429,7 +3452,7 @@ pub(crate) fn validate_spin_torque_modules(problem: &ProblemIR, errors: &mut Vec
                     ));
                 }
                 match formula_version.as_str() {
-                    "zhang_li.fullmag.v1" | "zhang_li.mumax3.v1" => {
+                    "zhang_li.fullmag.v1" | "zhang_li.fullmag.v2" | "zhang_li.mumax3.v1" => {
                         if schema_version.as_deref() != Some("zhang_li_torque.v1") {
                             errors.push(format!("spin_torque_modules[{index}] canonical zhang_li schema_version must be zhang_li_torque.v1"));
                         }

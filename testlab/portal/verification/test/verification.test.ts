@@ -68,6 +68,19 @@ describe("evaluateNumericClose", () => {
     });
     assert.equal(rankMismatch.passed, false);
     assert.equal(rankMismatch.reason, "SHAPE_MISMATCH");
+
+    // Phase 0 regression: 2 T vs 2 A/m with zero tolerance MUST fail on reference unit mismatch.
+    const refUnitMismatch = evaluateNumericClose({
+      actual: 2,
+      reference: 2,
+      atol: 0,
+      rtol: 0,
+      actualUnit: "T",
+      referenceUnit: "A/m",
+      expectedUnit: "T",
+    });
+    assert.equal(refUnitMismatch.passed, false);
+    assert.equal(refUnitMismatch.reason, "UNIT_MISMATCH");
   });
 });
 

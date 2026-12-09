@@ -205,6 +205,68 @@ provenance values (`requested_seed_policy`, `resolved_seed_policy`,
 (python-api)=
 ## 6. Python API
 
+(finite-fem-thermal-spectrum)=
+### Thermal spin-wave spectrum of a finite film
+
+The finite sample is evolved by the FEM CPU stochastic LLG with the Brown field above.
+The equilibrium spectrum is estimated after a thermal warmup with the static bias applied.
+Open exchange boundaries and the magnetostatic field of the finite sample are retained.
+A wavevector labels the spatial Fourier projection of the fluctuations in the finite
+sample. The actual normal modes can contain several spatial Fourier components.
+
+The observable is the reduced magnetization component averaged over each magnetic cross-section.
+
+```{math}
+:label: eq-thermal-cross-section
+s_c(x,t) = \frac{\int_{A_x} M_s m_c\,\mathrm{d}A}{\int_{A_x} M_s\,\mathrm{d}A}.
+```
+
+| Symbol | Definition | SI unit |
+|---|---|---|
+| $s_c$ | cross-section average of reduced magnetization | $1$ |
+| $m_c$ | local reduced magnetization component | $1$ |
+| $M_s$ | local saturation magnetization | $\mathrm{A\,m^{-1}}$ |
+| $A_x$ | magnetic cross-section at coordinate $x$ | $\mathrm{m^2}$ |
+| $\mathrm{d}A$ | cross-section area measure | $\mathrm{m^2}$ |
+| $x$ | coordinate along the sample | $\mathrm{m}$ |
+| $t$ | physical time | $\mathrm{s}$ |
+| $c$ | selected Cartesian component index | $1$ |
+The mean over the sampled time trace is removed at each probe. The temporal and
+spatial Hann windows and one-sided power normalization follow the finite-k dynamic
+structure factor contract. The use of a transverse average sets the detection
+weighting. Comparing peak heights with BLS requires the experimental optical
+weighting and frequency resolution.
+
+`fm.FiniteKResponseAnalysis` accepts `thermal_sample_period_s` and
+`thermal_warmup_s` in seconds. A positive sample period opts in explicitly.
+Warmup defaults to zero and must be finite and nonnegative. Both values are
+serialized without conversion in `problem_meta.runtime_metadata.spin_wave_response`
+under the same names. The stage must be a FEM CPU time-evolution stage with a
+positive Brown temperature, positive Gilbert damping, open boundaries, and a
+P1 tetrahedral mesh. The thermal spectrum path rejects a driven configuration.
+Only the selected component needs to be projected and no field autosave is required.
+
+| Python parameter | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
+|---|---|---|---|---|---|---|---|
+| `FiniteKResponseAnalysis.thermal_sample_period_s` | `float \| None` | `None` | $\mathrm{s}$ | finite and positive when set | physical sampling period for thermal power | FEM CPU double | `problem_meta.runtime_metadata.spin_wave_response.thermal_sample_period_s` |
+| `FiniteKResponseAnalysis.thermal_warmup_s` | `float` | `0.0` | $\mathrm{s}$ | finite and nonnegative; requires thermal sampling when nonzero | physical warmup before the first sample | FEM CPU double | `problem_meta.runtime_metadata.spin_wave_response.thermal_warmup_s` |
+
+The computation reuses the P1 cross-section operator and signed finite-k FFT in
+`crates/fullmag-runner/src/spin_wave_sampling.rs`. Acceptance requires the
+synthetic transform and authoring regression checks, followed by stochastic
+convergence in sampling length, timestep, mesh and seed ensemble on an executed
+open sample. The FEM GPU status of the Brown field remains as in the table above.
+The FDM lanes do not currently publish this finite-k observable.
+
+The sample clock limits the integration step to hit each output time. A completed
+record requires at least four samples and at most 4,194,304 samples times probes.
+The reduced trace stays in memory. The output contains one-sided power per bin
+and its axes in `analysis/dynamic_structure_factor.1d.v1.json`. Its source type
+is `brown_thermal_equilibrium`. Antenna-source and phase arrays are absent.
+The reference configuration is `examples/fem_cofeb_finite_thermal_spectrum.py`.
+
+Reference: [Slöetjes, Hjörvarsson and Kapaklis, Appl. Phys. Lett. 118, 142407 (2021)](https://doi.org/10.1063/5.0048789).
+
 The canonical public object is `fullmag.ThermalNoise`. The flat scripting API
 and `StudyBuilder` convenience method configure the same canonical object.
 
@@ -394,3 +456,6 @@ and verified code/test symbols.
 | Multilayer FDT test | `crates/fullmag-runner/tests/mtj_m3_3b_multilayer_fdm_thermal.rs` | `m3_3b_multilayer_fdt_variance_scaling_across_dz_and_heterogeneity_cpu_and_gpu` | variable-$\Delta z_l$ & heterogeneous $(M_s,\alpha)$ FDT variance gate |
 | Four-lane Boltzmann FDT test | `crates/fullmag-runner/tests/mtj_m3_3c_four_lane_thermal_fdt_b5.rs` | `four_lane_boltzmann_equipartition_fdt_replay_and_system_entropy` | 4-lane Boltzmann equipartition, replay, and `SystemEntropy` provenance gate |
 | B5 300 K & Prism6 MTJ test | `crates/fullmag-runner/tests/mtj_m3_3c_four_lane_thermal_fdt_b5.rs` | `four_lane_b5_voronoi_vortex_thermal_300k_and_prism6_mtj_parity` | 4-lane 300 K Voronoi vortex & Prism6 MTJ thermal parity gate |
+| Compact thermal spectrum | `crates/fullmag-runner/src/spin_wave_sampling.rs` | `ThermalSpectrumCapture` | samples a finite mesh on the physical time clock and publishes projected power |
+| Thermal interpolation | `crates/fullmag-runner/src/spin_wave_sampling.rs` | `build_p1_x_cross_section_operator` | integrates P1 magnetization with the saturation weights of each section |
+| FEM contract tests | `backends/fem/tests/thermal_brown_contract.cpp` | `thermal_brown_gamma_convention_is_documented` | source and physical contract regression |

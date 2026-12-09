@@ -373,6 +373,7 @@ const MAGNETIC_QUANTITY_IDS = new Set([
   "mat_alpha",
   "mat_dind",
   "mat_dbulk",
+  "mtj_spatial_fft",
 ]);
 
 const ELASTIC_SOLID_PREFERRED_QUANTITIES = [
@@ -545,6 +546,13 @@ const QUANTITY_UNITS: Record<string, string> = {
   mat_dind: "J/m²",
   mat_ms: "A/m",
   mode_hybridization_index: "1",
+  mtj_conductance_s: "S",
+  mtj_current_a: "A",
+  mtj_joule_power_w: "W",
+  mtj_resistance_ohm: "Ω",
+  mtj_spatial_fft: "1",
+  mtj_tmr: "1",
+  mtj_voltage_v: "V",
   omega_lat_dot: "rad/s",
   omega_rot: "1",
   phi_e: "V",
@@ -557,6 +565,7 @@ const QUANTITY_UNITS: Record<string, string> = {
   torque: "T",
   u: "m",
   u_dot: "m/s",
+  vortex_core_local_energy_j: "J",
 };
 
 const QUANTITY_DISPLAY_NAMES: Record<string, string> = {
@@ -688,6 +697,7 @@ export function isScalarSpatialQuantityId(quantityId: string): boolean {
 export function isAnalysisFieldQuantityId(quantityId: string): boolean {
   const canonicalQuantityId = resolveCanonicalQuantityId(quantityId);
   return (
+    canonicalQuantityId === "mtj_spatial_fft" ||
     canonicalQuantityId.startsWith("analysis:frequency-response:") ||
     canonicalQuantityId.startsWith("analysis:eigen:")
   );

@@ -552,6 +552,10 @@ def _render_output_statements(
                 kwargs.append(
                     f"sample_labels={_py_literal(list(output.sample_labels))}"
                 )
+            if output.profile != "scientific":
+                kwargs.append(f"profile={_py_repr(output.profile)}")
+            if output.legacy_export:
+                kwargs.append("legacy_export=True")
             lines.append(
                 f"{_surface_call(surface, 'save')}(\"mode\", {', '.join(kwargs)})"
             )

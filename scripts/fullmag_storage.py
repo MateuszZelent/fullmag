@@ -1542,8 +1542,8 @@ def remove_ephemeral_paths(targets, *, docker_runner=None):
     return removed, errors
 
 
-def cleanup_worktree_ephemera(layout, *, dry_run=False, include_next=True):
-    """Remove only ephemeral builds, runtimes, runs, tmp, and .next* outputs owned by one non-main worktree.
+def cleanup_worktree_ephemera(layout, *, dry_run=False, include_next=True, include_target=True):
+    """Remove only ephemeral builds, runtimes, runs, tmp, .next*, and stray in-tree target/ owned by one non-main worktree.
 
     Never touches user-data, results, settings, shared cache, index, or any sibling worktree.
     """
@@ -1591,6 +1591,18 @@ def cleanup_worktree_ephemera(layout, *, dry_run=False, include_next=True):
                     if key not in seen:
                         seen.add(key)
                         candidates.append(("control-room-next", entry, control_room))
+
+    if include_target:
+        cargo_target = repo_root / "target"
+        if cargo_target.exists() or cargo_target.is_symlink():
+            if cargo_target.is_symlink():
+                raise StorageError(f"Refusing to delete symlinked Cargo target directory: {cargo_target}")
+            if cargo_target.parent.resolve() != repo_root.resolve():
+                raise StorageError(f"Cargo target cleanup path escaped repo root: {cargo_target}")
+            key = os.path.normcase(str(cargo_target))
+            if key not in seen:
+                seen.add(key)
+                candidates.append(("in-tree-cargo-target", cargo_target, repo_root))
 
     removed = []
     reclaimed_bytes = 0

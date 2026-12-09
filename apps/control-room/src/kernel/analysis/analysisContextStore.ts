@@ -59,6 +59,10 @@ export const DEFAULT_ANALYZE_SPATIAL_VISUALIZATION: AnalyzeSpatialVisualizationS
   clipAxis: "z",
   clipPositionPercent: 100,
   clipFlipped: false,
+  amplitudeAlpha3D: false,
+  colorbarVisible: true,
+  colorbarLayout: "docked-right",
+  colorbarFloatingCorner: "bottom-right",
 };
 
 export const DEFAULT_ANALYSIS_CONTEXT_STATE: AnalysisContextState = {

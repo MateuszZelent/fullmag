@@ -981,7 +981,9 @@ void fullmag_cuda_add_zhang_li_stt_rhs(
     }
     const bool canonical_v1 =
         formula_version == FULLMAG_FEM_STT_FORMULA_ZHANG_LI_V1;
-    const double drift_scalar = canonical_v1
+    const bool canonical_v2 =
+        formula_version == FULLMAG_FEM_STT_FORMULA_ZHANG_LI_V2;
+    const double drift_scalar = (canonical_v1 || canonical_v2)
         ? (lande_g * kSttMuB * degree) / (2.0 * kExactElectronCharge)
         : (degree * kSttMuB) / (kLegacyElectronCharge * (1.0 + beta * beta));
     const double jx_scaled = current_x * drift_scalar;

@@ -344,6 +344,7 @@ async fn create_session_detached(
             old_ctx
                 .current_live_session_epoch
                 .store(retired_epoch, Ordering::Release);
+            old_ctx.cancel_all_active_geometry_mesh_builds();
             old_ctx.closed_tx.send_replace(true);
             state.cancel_session_projector(&old_id);
             state.evict_session_router(&old_id);
@@ -657,6 +658,7 @@ async fn delete_session_detached(
     *ctx.current_live_state.write().await = None;
     ctx.current_live_session_epoch
         .store(retired_epoch, Ordering::Release);
+    ctx.cancel_all_active_geometry_mesh_builds();
     ctx.closed_tx.send_replace(true);
     state.remove_live_session(&session_id);
     // Propagate any GPU reservation release failure even when the durable
@@ -997,6 +999,10 @@ pub(crate) fn create_empty_scene_document(
         acoustic_drives: Vec::new(),
         mechanical_bcs: Vec::new(),
         mechanical_interfaces: Vec::new(),
+        tunnel_barriers: Vec::new(),
+        exchange_bias_interfaces: Vec::new(),
+        interfacial_anisotropies: Vec::new(),
+        external_circuits: Vec::new(),
         study: SceneStudyState {
             shared_domain_mesh_source: None,
             requested_backend: request.backend.clone(),

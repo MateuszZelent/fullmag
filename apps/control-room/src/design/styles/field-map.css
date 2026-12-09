@@ -562,7 +562,71 @@
   width: 100%;
   height: 100%;
   min-height: 220px;
+  display: grid;
   grid-template-rows: minmax(0, 1fr);
+}
+
+.fm-field-map--colorbar-docked-right {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.fm-field-map--colorbar-docked-bottom {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+
+.fm-field-map__docked-legend {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  background: var(--fm-bg-panel);
+}
+
+.fm-field-map__docked-legend--right {
+  border-left: 1px solid var(--fm-border-default);
+  padding: var(--fm-space-2) var(--fm-space-1-5);
+  align-items: stretch;
+}
+
+.fm-field-map__docked-legend--bottom {
+  border-top: 1px solid var(--fm-border-default);
+  padding: var(--fm-space-1-5) var(--fm-space-2);
+  align-items: center;
+}
+
+.fm-field-map__single-legend--top-right {
+  top: var(--fm-space-2);
+  right: var(--fm-space-2);
+  bottom: auto;
+  left: auto;
+  align-items: flex-end;
+}
+
+.fm-field-map__single-legend--top-left {
+  top: var(--fm-space-2);
+  left: var(--fm-space-2);
+  right: auto;
+  bottom: auto;
+  align-items: flex-start;
+}
+
+.fm-field-map__single-legend--bottom-right {
+  bottom: var(--fm-space-2);
+  right: var(--fm-space-2);
+  top: auto;
+  left: auto;
+  align-items: flex-end;
+  justify-content: flex-end;
+}
+
+.fm-field-map__single-legend--bottom-left {
+  bottom: var(--fm-space-2);
+  left: var(--fm-space-2);
+  top: auto;
+  right: auto;
+  align-items: flex-start;
+  justify-content: flex-end;
 }
 
 .fm-field-map--embedded .fm-field-map__plot-area {
@@ -987,10 +1051,176 @@
 }
 
 .fm-field-map__colorbar--compact {
-  width: 15.5rem;
-  min-width: 12.5rem;
+  width: min(15.5rem, 100%);
+  min-width: min(11rem, 100%);
   padding: var(--fm-space-1-5) var(--fm-space-2);
   gap: var(--fm-space-1);
+}
+
+/* Embedded vertical sidebar colorbar (outside visualization area) */
+.fm-field-map__colorbar--docked-right {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: space-between;
+  width: 5.5rem;
+  min-width: 5.25rem;
+  max-width: 5.75rem;
+  height: 100%;
+  padding: 0;
+  gap: var(--fm-space-1-5);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: none;
+}
+
+.fm-field-map__colorbar--docked-right.fm-field-map__colorbar--direction {
+  width: 6.75rem;
+  min-width: 6.25rem;
+  max-width: 7rem;
+  justify-content: flex-start;
+}
+
+.fm-field-map__colorbar-dock-top {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.fm-field-map__colorbar-dock-title {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+  color: var(--fm-text-primary);
+  font-family: var(--fm-font-mono);
+  font-size: var(--fm-font-size-2xs);
+  font-weight: var(--fm-font-weight-semibold);
+}
+
+.fm-field-map__colorbar-dock-unit {
+  text-align: center;
+}
+
+.fm-field-map__colorbar-vertical-track {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--fm-space-1);
+  min-height: 5rem;
+}
+
+.fm-field-map__colorbar--docked-right .fm-field-map__colorbar-limit {
+  width: 100%;
+  text-align: center;
+  font-size: 10px;
+}
+
+.fm-field-map__colorbar--docked-right .fm-field-map__colorbar-input {
+  width: 100%;
+  text-align: center;
+}
+
+.fm-field-map__colorbar--docked-right .fm-field-map__colorbar-modes {
+  grid-template-columns: 1fr;
+}
+
+/* Embedded horizontal footer colorbar (outside visualization area) */
+.fm-field-map__colorbar--docked-bottom {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  gap: var(--fm-space-2);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: none;
+}
+
+.fm-field-map__colorbar-dock-id {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--fm-space-1);
+  min-width: 0;
+  max-width: 11rem;
+}
+
+.fm-field-map__colorbar--docked-bottom .fm-field-map__colorbar-row {
+  flex: 1 1 11rem;
+  min-width: 9rem;
+}
+
+.fm-field-map__colorbar--docked-bottom .fm-field-map__colorbar-modes {
+  flex: 0 0 auto;
+  min-width: 6.5rem;
+}
+
+.fm-field-map__colorbar-header--draggable {
+  cursor: grab;
+  touch-action: none;
+}
+
+.fm-field-map__colorbar-header--draggable:active {
+  cursor: grabbing;
+}
+
+.fm-field-map__colorbar-grip {
+  flex: none;
+  color: var(--fm-text-muted);
+  opacity: 0.75;
+}
+
+.fm-field-map__colorbar-header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.fm-field-map__colorbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.fm-field-map__colorbar-icon-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--fm-radius-xs);
+  background: transparent;
+  color: var(--fm-text-muted);
+  cursor: pointer;
+}
+
+.fm-field-map__colorbar-icon-btn:hover {
+  color: var(--fm-text-primary);
+  background: color-mix(in srgb, var(--fm-text-primary) 10%, transparent);
+}
+
+.fm-field-map__colorbar-icon-btn:focus-visible {
+  outline: 2px solid var(--fm-hue-visualization);
+  outline-offset: 1px;
 }
 
 .fm-field-map__colorbar-header {
@@ -1123,6 +1353,14 @@
   border: 1px solid var(--fm-border-default);
   border-radius: var(--fm-radius-xs);
   box-shadow: var(--fm-shadow-colorbar-inset);
+}
+
+.fm-field-map__colorbar-ramp--vertical {
+  width: 0.95rem;
+  height: auto;
+  min-height: 3.5rem;
+  flex: 1 1 auto;
+  align-self: center;
 }
 
 .fm-field-map__colorbar-ramp[data-interactive="true"] {
@@ -1913,8 +2151,8 @@
     max-width: min(14rem, 56%);
   }
 
-  .fm-field-map__colorbar {
-    min-width: 10.5rem;
+  .fm-field-map__colorbar:not(.fm-field-map__colorbar--docked-right):not(.fm-field-map__colorbar--docked-bottom) {
+    min-width: min(10.5rem, 100%);
     padding: var(--fm-space-1) var(--fm-space-1-5);
   }
 }

@@ -832,14 +832,18 @@ contracts, not runtime or device proof.
 (limitations)=
 ## Limitations
 
-Not production-promoted: supermesh, PBC, full `2dmulticonvolution=1/2`
-semantics, general XY offsets (authoring/planning has a union-scratch plus
-`push_pull` path, but no complete transfer/insertion/crop proof), the full
-3D/heterogeneous production path, reduced/full storage classes, dynamic session
-reconfiguration, device-resident parity, CUDA/D-07, and FP32. CPU target-only
-Airbox convergence is qualified only for the two-mesh scope described above. A
-source test, build, or screenshot is not evidence of physical or production
-qualification.
+Not production-promoted: supermesh, full `2dmulticonvolution=1/2` semantics,
+reduced/full storage classes, and dynamic session reconfiguration.
+Device-resident D-07 CUDA multilayer convolution (`cuda_native_multilayer_convolution`)
+supports bounded `cuda-fp32` (for uniform-material, non-thermal, non-MTJ stacks,
+while retaining strict FP64 for spatial material fields, thermal noise, and MTJ
+transport/circuit), `two_d_stack` (`nz = 1` with unequal native `h_z` via
+Eq. {eq}`eq-multilayer-kernel-density` folded into the pair kernel spectrum), and
+open-boundary shifted XY-offset / non-conforming layers via device-resident
+volume-weighted CSR `P`/`P*` transfers (Eq. {eq}`eq-multilayer-transfer-moment-density`).
+CPU target-only Airbox convergence is qualified only for the two-mesh scope
+described above. A source test, build, or screenshot is not evidence of physical
+or production qualification.
 
 (scientific-bibliography)=
 ## Scientific bibliography

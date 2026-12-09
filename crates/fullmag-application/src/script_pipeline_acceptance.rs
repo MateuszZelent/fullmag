@@ -557,12 +557,19 @@ fn floquet_eigen_step_contract(
         )
             && spin_wave_bc.kind() == fullmag_ir::SpinWaveBoundaryKindIR::Free
             && *magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::OpenAirboxK0;
+    let is_periodic_airbox_k0_lane =
+        matches!(
+            k_sampling,
+            None | Some(fullmag_ir::KSamplingIR::Single { k_vector: [0.0, 0.0, 0.0] })
+        )
+            && spin_wave_bc.kind() == fullmag_ir::SpinWaveBoundaryKindIR::Periodic
+            && *magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0;
     if *equilibrium != fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
-        || (!is_floquet_lane && !is_open_airbox_k0_lane)
+        || (!is_floquet_lane && !is_open_airbox_k0_lane && !is_periodic_airbox_k0_lane)
         || *include_mechanics
         || !problem_has_no_current(problem)
     {
-        bail!("accepted FemEigen requires passive RelaxedInitialState with either Floquet KPath + Floquet airbox or free k=0 + open_airbox_k0");
+        bail!("accepted FemEigen requires passive RelaxedInitialState with either Floquet KPath + Floquet airbox, free k=0 + open_airbox_k0, or periodic k=0 + periodic_airbox_k0");
     }
     let input = StudyInputPort {
         port_id: crate::FEM_RELAX_STAGE_HANDOFF_PORT_ID.into(),
@@ -1134,6 +1141,132 @@ mod tests {
             &compiled.catalog,
             &compiled.source_bytes,
         ).is_err());
+    }
+
+    #[test]
+    fn accepted_fem_eigen_admits_pure_gamma_periodic_airbox_k0() {
+        let mut base = fullmag_ir::ProblemIR::bootstrap_example();
+        base.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fem;
+        base.energy_terms.push(fullmag_ir::EnergyTermIR::Demag {
+            realization: fullmag_ir::RequestedFemDemagIR::default(),
+        });
+        base.pbc = Some(fullmag_ir::FdmPeriodicityIR {
+            axes: [
+                fullmag_ir::AxisBoundary::Periodic,
+                fullmag_ir::AxisBoundary::Periodic,
+                fullmag_ir::AxisBoundary::Open,
+            ],
+            demag: fullmag_ir::FdmDemagPeriodicityIR::PeriodicAirboxK0,
+            image_counts: None,
+        });
+        let mut relax = crate::script_stage_materialization::materialize_pipeline_relax(
+            &base,
+            &BTreeMap::from([("max_steps".into(), json!(4))]),
+        )
+        .unwrap()
+        .ir;
+        relax
+            .problem_meta
+            .runtime_metadata
+            .insert("active_stage_id".into(), json!("relax"));
+        let eigen_payload: BTreeMap<String, Value> = serde_json::from_value(json!({
+            "eigen_count": "6",
+            "eigen_calculation_mode": "dispersion_modal",
+            "eigen_target": "frequency_window",
+            "eigen_frequency_min": "4.0e9",
+            "eigen_frequency_max": "12.0e9",
+            "eigen_operator": "full_2x2",
+            "eigen_include_demag": true,
+            "eigen_equilibrium_source": "relax",
+            "eigen_normalization": "unit_l2",
+            "eigen_damping_policy": "ignore",
+            "eigen_k_vector": "0, 0, 0",
+            "eigen_spin_wave_bc": "periodic",
+            "eigen_spin_wave_bc_config": null,
+            "eigen_magnetostatic_bc": "periodic_airbox_k0"
+        }))
+        .unwrap();
+        let mut eigen = crate::script_stage_materialization::materialize_pipeline_eigenmodes(
+            &relax,
+            &eigen_payload,
+        )
+        .unwrap()
+        .ir;
+        eigen
+            .problem_meta
+            .runtime_metadata
+            .insert("active_stage_id".into(), json!("eigen"));
+        let pipeline = serde_json::from_value(json!({
+            "version": "study_pipeline.v1",
+            "nodes": [
+                {"node_kind":"primitive", "id":"relax", "label":"Relax", "stage_kind":"relax", "payload":{"max_steps":4}},
+                {"node_kind":"primitive", "id":"eigen", "label":"Gamma modes", "stage_kind":"eigenmodes", "payload":eigen_payload}
+            ]
+        }))
+        .unwrap();
+        let config = ScriptExecutionConfig {
+            ir: eigen.clone(),
+            antenna_inventory: Default::default(),
+            shared_geometry_assets: None,
+            default_until_seconds: Some(0.0),
+            study_pipeline: Some(pipeline),
+            stages: vec![
+                crate::script_stage_contract::ScriptExecutionStage {
+                    ir: relax,
+                    default_until_seconds: None,
+                    entrypoint_kind: "flat_relax".into(),
+                    action: None,
+                },
+                crate::script_stage_contract::ScriptExecutionStage {
+                    ir: eigen,
+                    default_until_seconds: Some(0.0),
+                    entrypoint_kind: "flat_eigenmodes".into(),
+                    action: None,
+                },
+            ],
+        };
+        let profile = fem_physical_profile();
+        let compiled = compile_accepted_closed_loop_pipeline(
+            config,
+            "fem-eigen-k0-study".into(),
+            0,
+            StudyExecutionProfileReference {
+                profile_id: profile.profile_id.clone(),
+                version: profile.version.clone(),
+            },
+            vec![],
+            capture(),
+            |_, _| Ok(profile.clone()),
+            fullmag_ir::configure_project_autosave_policy,
+        )
+        .expect("pure Gamma periodic_airbox_k0 pipeline should compile cleanly");
+        validate_accepted_script_pipeline_source(
+            &compiled.study,
+            &compiled.catalog,
+            &compiled.source_bytes,
+        )
+        .expect("pure Gamma periodic_airbox_k0 source should validate");
+        let fullmag_ir::StudyIR::Eigenmodes { sampling, .. } =
+            &compiled.catalog.entries()[1].problem().study
+        else {
+            panic!("expected captured periodic_airbox_k0 eigenmodes stage");
+        };
+        assert!(
+            sampling.outputs.iter().any(|output| matches!(
+                output,
+                fullmag_ir::OutputIR::EigenMode {
+                    field,
+                    all_modes: true,
+                    indices,
+                    branches,
+                    sample_selector: None,
+                    profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                    legacy_export: false,
+                } if field == "mode" && indices.is_empty() && branches.is_empty()
+            )),
+            "pure Gamma periodic_airbox_k0 should include default all_modes=true mode-field export: {:?}",
+            sampling.outputs
+        );
     }
 
     #[test]

@@ -763,7 +763,7 @@ fn validate_object_geometry(
             &object.geometry, backend_target, &object.id, &object_path, diagnostics,
         );
     }
-    validate_tiny_features(scene, object, &object_path, diagnostics);
+    validate_tiny_features(scene, object, backend_target, &object_path, diagnostics);
     if let (Some((bounds_min, bounds_max)), Some(universe)) = (
         derive_object_bounds(object),
         scene
@@ -879,20 +879,33 @@ fn validate_object_overlaps(scene: &SceneDocument, diagnostics: &mut Vec<Geometr
 fn validate_tiny_features(
     scene: &SceneDocument,
     object: &SceneObject,
+    backend_target: &GeometryBackendTarget,
     object_path: &str,
     diagnostics: &mut Vec<GeometryDiagnostic>,
 ) {
-    let Some(mesh_size) = mesh_reference_size(scene) else {
+    if *backend_target != GeometryBackendTarget::Fem {
+        return;
+    }
+    let Some(mesh_size) = object_mesh_reference_size(scene, object) else {
         return;
     };
     let Some((bounds_min, bounds_max)) = derive_object_bounds(object) else {
         return;
     };
-    let smallest_extent = (0..3)
-        .map(|axis| bounds_max[axis] - bounds_min[axis])
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .fold(f64::INFINITY, f64::min);
-    if smallest_extent.is_finite() && smallest_extent < mesh_size {
+    let mut smallest_extent = f64::INFINITY;
+    let mut smallest_scale = mesh_size;
+    for axis in 0..3 {
+        let extent = bounds_max[axis] - bounds_min[axis];
+        if extent.is_finite() && extent > 0.0 && extent < smallest_extent {
+            smallest_extent = extent;
+            smallest_scale = bounds_min[axis]
+                .abs()
+                .max(bounds_max[axis].abs())
+                .max(mesh_size);
+        }
+    }
+    let roundoff = 8.0 * f64::EPSILON * smallest_scale;
+    if smallest_extent.is_finite() && smallest_extent < mesh_size - roundoff {
         diagnostics.push(warning(
             "GEOMETRY_TINY_FEATURE_BELOW_MESH_SIZE",
             format!(
@@ -3304,6 +3317,28 @@ fn aabb_overlap(
     (0..3).all(|axis| left_min[axis] < right_max[axis] && right_min[axis] < left_max[axis])
 }
 
+fn object_mesh_reference_size(scene: &SceneDocument, object: &SceneObject) -> Option<f64> {
+    if let Some(mesh) = object
+        .object_mesh
+        .as_ref()
+        .or(object.mesh_override.as_ref())
+        .filter(|mesh| !mesh.mode.trim().eq_ignore_ascii_case("inherit"))
+    {
+        if mesh.through_thickness_elements.is_some_and(|n| n >= 1) {
+            return None;
+        }
+        if let Some(override_size) = parse_mesh_size(mesh.maximum_element_size.as_deref())
+            .or_else(|| parse_mesh_size(Some(mesh.hmax.as_str())))
+            .or_else(|| parse_mesh_size(mesh.bulk_hmax.as_deref()))
+            .or_else(|| parse_mesh_size(mesh.minimum_element_size.as_deref()))
+            .or_else(|| parse_mesh_size(Some(mesh.hmin.as_str())))
+        {
+            return Some(override_size);
+        }
+    }
+    mesh_reference_size(scene)
+}
+
 fn mesh_reference_size(scene: &SceneDocument) -> Option<f64> {
     parse_mesh_size(scene.study.mesh_defaults.maximum_element_size.as_deref())
         .or_else(|| parse_mesh_size(Some(scene.study.mesh_defaults.hmax.as_str())))
@@ -3540,6 +3575,7 @@ mod tests {
                 regions: Vec::new(),
                 allocated_region_ids: Vec::new(),
                 material_parameter_fields: Vec::new(),
+                voronoi_fields: Vec::new(),
                 absorbing_boundary: None,
                 visualization_hint: Default::default(),
                 notes: None,
@@ -3559,6 +3595,10 @@ mod tests {
             spin_transports: Vec::new(),
             spin_torques: Vec::new(),
             oersted_fields: Vec::new(),
+            tunnel_barriers: Vec::new(),
+            exchange_bias_interfaces: Vec::new(),
+            interfacial_anisotropies: Vec::new(),
+            external_circuits: Vec::new(),
             antenna_port_modes: Vec::new(),
             antenna_field_solve_stages: Vec::new(),
             antenna_target_projections: Vec::new(),
@@ -4045,6 +4085,111 @@ mod tests {
             .diagnostics
             .iter()
             .any(|diagnostic| diagnostic.code == "GEOMETRY_TINY_FEATURE_BELOW_MESH_SIZE"));
+    }
+
+    #[test]
+    fn tiny_feature_uses_per_object_custom_hmax_instead_of_global_hmax() {
+        let mut scene = scene_with_object(SceneGeometry {
+            geometry_name: None,
+            source_asset: None,
+            geometry_kind: "Box".to_string(),
+            geometry_params: json!({ "size": [200e-9, 100e-9, 5e-9] }),
+            bounds_min: None,
+            bounds_max: None,
+        });
+        scene.objects[0].tags.clear();
+        scene.objects[0].transform.translation = [0.0, 0.0, 12.5e-9];
+        scene.study.mesh_defaults.maximum_element_size = Some("40e-9".to_string());
+        scene.objects[0].object_mesh = Some(crate::ScriptBuilderPerGeometryMeshState {
+            mode: "custom".to_string(),
+            maximum_element_size: Some("5e-9".to_string()),
+            ..crate::ScriptBuilderPerGeometryMeshState::default()
+        });
+        let validation = validate_geometry_scene(&scene, GeometryBackendTarget::Fem);
+        assert!(!validation
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "GEOMETRY_TINY_FEATURE_BELOW_MESH_SIZE"));
+        assert!(geometry_blocks_mesh_build(&scene, GeometryBackendTarget::Fem).is_none());
+
+        // Legacy `mesh_override` is honored identically when `object_mesh` is absent.
+        scene.objects[0].mesh_override = scene.objects[0].object_mesh.take();
+        let legacy_validation = validate_geometry_scene(&scene, GeometryBackendTarget::Fem);
+        assert!(!legacy_validation
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "GEOMETRY_TINY_FEATURE_BELOW_MESH_SIZE"));
+        assert!(geometry_blocks_mesh_build(&scene, GeometryBackendTarget::Fem).is_none());
+    }
+
+    #[test]
+    fn tiny_feature_inherit_object_mesh_still_uses_global_hmax() {
+        let mut scene = scene_with_object(SceneGeometry {
+            geometry_name: None,
+            source_asset: None,
+            geometry_kind: "Box".to_string(),
+            geometry_params: json!({ "size": [200e-9, 100e-9, 5e-9] }),
+            bounds_min: None,
+            bounds_max: None,
+        });
+        scene.objects[0].tags.clear();
+        scene.study.mesh_defaults.maximum_element_size = Some("40e-9".to_string());
+        scene.objects[0].object_mesh = Some(crate::ScriptBuilderPerGeometryMeshState {
+            mode: "inherit".to_string(),
+            maximum_element_size: Some("5e-9".to_string()),
+            ..crate::ScriptBuilderPerGeometryMeshState::default()
+        });
+        let validation = validate_geometry_scene(&scene, GeometryBackendTarget::Fem);
+        assert!(validation
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "GEOMETRY_TINY_FEATURE_BELOW_MESH_SIZE"));
+        assert!(geometry_blocks_mesh_build(&scene, GeometryBackendTarget::Fem).is_some());
+    }
+
+    #[test]
+    fn tiny_feature_skipped_when_through_thickness_elements_resolves_thin_axis() {
+        let mut scene = scene_with_object(SceneGeometry {
+            geometry_name: None,
+            source_asset: None,
+            geometry_kind: "Box".to_string(),
+            geometry_params: json!({ "size": [200e-9, 100e-9, 5e-9] }),
+            bounds_min: None,
+            bounds_max: None,
+        });
+        scene.objects[0].tags.clear();
+        scene.study.mesh_defaults.maximum_element_size = Some("40e-9".to_string());
+        scene.objects[0].object_mesh = Some(crate::ScriptBuilderPerGeometryMeshState {
+            mode: "custom".to_string(),
+            through_thickness_elements: Some(1),
+            ..crate::ScriptBuilderPerGeometryMeshState::default()
+        });
+        let validation = validate_geometry_scene(&scene, GeometryBackendTarget::Fem);
+        assert!(!validation
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "GEOMETRY_TINY_FEATURE_BELOW_MESH_SIZE"));
+        assert!(geometry_blocks_mesh_build(&scene, GeometryBackendTarget::Fem).is_none());
+    }
+
+    #[test]
+    fn tiny_feature_fem_hmax_does_not_block_fdm_target() {
+        let mut scene = scene_with_object(SceneGeometry {
+            geometry_name: None,
+            source_asset: None,
+            geometry_kind: "Box".to_string(),
+            geometry_params: json!({ "size": [200e-9, 100e-9, 5e-9] }),
+            bounds_min: None,
+            bounds_max: None,
+        });
+        scene.objects[0].tags.clear();
+        scene.study.mesh_defaults.maximum_element_size = Some("40e-9".to_string());
+        let validation = validate_geometry_scene(&scene, GeometryBackendTarget::Fdm);
+        assert!(!validation
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "GEOMETRY_TINY_FEATURE_BELOW_MESH_SIZE"));
+        assert!(geometry_blocks_mesh_build(&scene, GeometryBackendTarget::Fdm).is_none());
     }
 
     #[test]

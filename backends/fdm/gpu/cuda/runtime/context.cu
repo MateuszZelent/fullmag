@@ -1233,6 +1233,25 @@ static void free_device_push_map(Context &ctx, DeviceMultilayerPushMap &map) {
     }
     map.cell_count = 0;
     map.entry_count = 0;
+    map.pre_normalized = false;
+}
+
+static void free_device_pull_csr_map(Context &ctx, DeviceMultilayerPullCsrMap &map) {
+    if (map.offsets) {
+        cudaFree(map.offsets);
+        map.offsets = nullptr;
+    }
+    if (map.indices) {
+        cudaFree(map.indices);
+        map.indices = nullptr;
+    }
+    if (map.weights) {
+        cudaFree(map.weights);
+        map.weights = nullptr;
+    }
+    map.cell_count = 0;
+    map.entry_count = 0;
+    map.active = false;
 }
 
 static void free_device_pull_map(Context &ctx, DeviceMultilayerPullMap &map) {
@@ -2567,6 +2586,7 @@ static bool free_multilayer_plan_v2(Context &ctx) {
         free_vector_field(layer.k3);
         free_vector_field(layer.k4);
         free_device_push_map(ctx, layer.push_map);
+        free_device_pull_csr_map(ctx, layer.pull_csr_map);
         if (layer.prescribed_mel.coefficients) {
             cudaFree(layer.prescribed_mel.coefficients);
             layer.prescribed_mel = {};
@@ -5416,6 +5436,80 @@ static bool multilayer_grid_fits_fft(
         layer_grid.dz == fft_grid.dz;
 }
 
+static bool multilayer_identity_grid_compatible(
+    const fullmag_fdm_grid_desc &native_grid,
+    const fullmag_fdm_grid_desc &conv_grid)
+{
+    return native_grid.nx == conv_grid.nx &&
+        native_grid.ny == conv_grid.ny &&
+        native_grid.nz == conv_grid.nz &&
+        native_grid.dx == conv_grid.dx &&
+        native_grid.dy == conv_grid.dy &&
+        (native_grid.dz == conv_grid.dz ||
+         (native_grid.nz == 1u && conv_grid.nz == 1u));
+}
+
+bool context_set_multilayer_layer_volume_transfer_v1(
+    Context &ctx,
+    uint32_t layer_index,
+    const uint64_t *push_offsets,
+    const uint64_t *push_indices,
+    const double *push_weights,
+    uint64_t push_cell_count,
+    uint64_t push_entry_count,
+    const uint64_t *pull_offsets,
+    const uint64_t *pull_indices,
+    const double *pull_weights,
+    uint64_t pull_cell_count,
+    uint64_t pull_entry_count)
+{
+    if (!ctx.has_multilayer_plan_v2 || layer_index >= ctx.multilayer_layers.size()) {
+        ctx.last_error = "volume transfer requires a valid v2 multilayer layer index";
+        return false;
+    }
+    DeviceMultilayerLayer &layer = ctx.multilayer_layers[layer_index];
+    if (push_cell_count != layer.convolution_cell_count ||
+        pull_cell_count != layer.cell_count ||
+        push_offsets == nullptr || pull_offsets == nullptr ||
+        (push_entry_count > 0 && (push_indices == nullptr || push_weights == nullptr)) ||
+        (pull_entry_count > 0 && (pull_indices == nullptr || pull_weights == nullptr)))
+    {
+        ctx.last_error = "volume transfer CSR dimensions or pointers are invalid";
+        return false;
+    }
+
+    std::vector<uint64_t> push_off(push_offsets, push_offsets + push_cell_count + 1);
+    std::vector<uint64_t> push_idx(push_indices, push_indices + push_entry_count);
+    std::vector<double> push_w(push_weights, push_weights + push_entry_count);
+    std::vector<uint64_t> pull_off(pull_offsets, pull_offsets + pull_cell_count + 1);
+    std::vector<uint64_t> pull_idx(pull_indices, pull_indices + pull_entry_count);
+    std::vector<double> pull_w(pull_weights, pull_weights + pull_entry_count);
+
+    free_device_push_map(ctx, layer.push_map);
+    free_device_pull_csr_map(ctx, layer.pull_csr_map);
+
+    layer.push_map.cell_count = push_cell_count;
+    layer.push_map.entry_count = push_entry_count;
+    layer.push_map.pre_normalized = true;
+    layer.pull_csr_map.cell_count = pull_cell_count;
+    layer.pull_csr_map.entry_count = pull_entry_count;
+    layer.pull_csr_map.active = true;
+
+    if (!upload_u64_array(ctx, layer.push_map.offsets, push_off, "cudaMemcpy(volume_push_offsets)") ||
+        (push_entry_count > 0 && !upload_u64_array(ctx, layer.push_map.indices, push_idx, "cudaMemcpy(volume_push_indices)")) ||
+        (push_entry_count > 0 && !upload_f64_vector(ctx, layer.push_map.weights, push_w, "cudaMemcpy(volume_push_weights)")) ||
+        !upload_u64_array(ctx, layer.pull_csr_map.offsets, pull_off, "cudaMemcpy(volume_pull_offsets)") ||
+        (pull_entry_count > 0 && !upload_u64_array(ctx, layer.pull_csr_map.indices, pull_idx, "cudaMemcpy(volume_pull_indices)")) ||
+        (pull_entry_count > 0 && !upload_f64_vector(ctx, layer.pull_csr_map.weights, pull_w, "cudaMemcpy(volume_pull_weights)")))
+    {
+        free_device_push_map(ctx, layer.push_map);
+        free_device_pull_csr_map(ctx, layer.pull_csr_map);
+        return false;
+    }
+
+    return context_prepare_multilayer_batch_fft_workspace_v2(ctx);
+}
+
 bool context_prepare_multilayer_batch_fft_workspace_v2(Context &ctx) {
     if (!ctx.has_multilayer_plan_v2 || !ctx.enable_demag) {
         return true;
@@ -5426,12 +5520,15 @@ bool context_prepare_multilayer_batch_fft_workspace_v2(Context &ctx) {
         return false;
     }
 
-    // Generic non-centered push_pull transfers remain on the pairwise route.
-    // Identity and centered-aligned layers sharing a common convolution grid
-    // use the D-07 batched L-forward / L-inverse half-spectrum workspace.
+    // Identity, centered-aligned, and exact volume-CSR push_pull layers sharing
+    // a common convolution grid use the D-07 batched L-forward / L-inverse
+    // half-spectrum workspace. Legacy non-CSR push_pull remains on pairwise.
     bool all_identity = true;
     for (const DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
         if (layer.transfer_kind == FULLMAG_FDM_TRANSFER_CENTERED_ALIGNED) {
+            all_identity = false;
+        } else if (layer.transfer_kind == FULLMAG_FDM_TRANSFER_PUSH_PULL &&
+                   layer.push_map.pre_normalized && layer.pull_csr_map.active) {
             all_identity = false;
         } else if (layer.transfer_kind != FULLMAG_FDM_TRANSFER_IDENTITY) {
             return true;
@@ -5453,7 +5550,7 @@ bool context_prepare_multilayer_batch_fft_workspace_v2(Context &ctx) {
     const DeviceMultilayerLayer &first_layer = ctx.multilayer_layers.front();
     for (const DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
         if (layer.transfer_kind == FULLMAG_FDM_TRANSFER_IDENTITY &&
-            !multilayer_grid_shape_matches(layer.native_grid, layer.convolution_grid))
+            !multilayer_identity_grid_compatible(layer.native_grid, layer.convolution_grid))
         {
             if (all_identity) {
                 ctx.last_error =

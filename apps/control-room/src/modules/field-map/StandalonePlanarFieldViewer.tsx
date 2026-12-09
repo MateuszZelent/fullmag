@@ -1,11 +1,12 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState, type PointerEventHandler } from "react";
 
 import { cn } from "@/shared/utils/className";
 
 import {
   PlanarColorLegend,
+  type PlanarColorbarLayout,
   type PlanarColorRangeMode,
   type PlanarColorRangeUpdate,
 } from "./components/PlanarColorLegend";
@@ -19,6 +20,11 @@ import { PlanarSurface } from "./renderer/PlanarSurface";
 import type { PlanarInteraction } from "./renderer/planarInteraction";
 
 export type StandalonePlanarPlane = "xy" | "xz" | "yz";
+export type StandaloneColorbarCorner =
+  | "top-right"
+  | "top-left"
+  | "bottom-right"
+  | "bottom-left";
 
 export interface StandalonePlanarFieldViewerProps {
   /** Physical slice bounds `[uMin, uMax, vMin, vMax]` in metres. */
@@ -53,6 +59,11 @@ export interface StandalonePlanarFieldViewerProps {
   };
   readonly sampleIdentity: string;
   readonly targetLabel?: string;
+  readonly colorbarVisible?: boolean;
+  readonly colorbarLayout?: PlanarColorbarLayout;
+  readonly colorbarFloatingCorner?: StandaloneColorbarCorner;
+  readonly onColorbarLayoutChange?: (next: PlanarColorbarLayout) => void;
+  readonly onColorbarHide?: () => void;
   readonly onRangeChange?: (next: PlanarColorRangeUpdate) => void;
   readonly onColormapChange?: (colormap: string) => void;
   readonly className?: string;
@@ -118,6 +129,11 @@ export function StandalonePlanarFieldViewer({
   vectorStyle,
   sampleIdentity,
   targetLabel,
+  colorbarVisible = true,
+  colorbarLayout = "docked-right",
+  colorbarFloatingCorner = "bottom-right",
+  onColorbarLayoutChange,
+  onColorbarHide,
   onRangeChange,
   onColormapChange,
   className,
@@ -126,6 +142,46 @@ export function StandalonePlanarFieldViewer({
     readonly plane: StandalonePlanarPlane;
     readonly value: PlanarInteraction;
   }>({ plane, value: DEFAULT_INTERACTION });
+
+  const [floatingOffset, setFloatingOffset] = useState<{
+    readonly corner: StandaloneColorbarCorner;
+    readonly dx: number;
+    readonly dy: number;
+  }>({ corner: colorbarFloatingCorner, dx: 0, dy: 0 });
+  const dragOriginRef = useRef<{
+    readonly startX: number;
+    readonly startY: number;
+    readonly baseDx: number;
+    readonly baseDy: number;
+  } | null>(null);
+
+  const activeOffset =
+    floatingOffset.corner === colorbarFloatingCorner
+      ? { dx: floatingOffset.dx, dy: floatingOffset.dy }
+      : { dx: 0, dy: 0 };
+
+  const onDragPointerDown: PointerEventHandler<HTMLElement> = (event) => {
+    if (event.button !== 0 || (event.target as HTMLElement).closest("button, input")) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dragOriginRef.current = {
+      startX: event.clientX,
+      startY: event.clientY,
+      baseDx: activeOffset.dx,
+      baseDy: activeOffset.dy,
+    };
+  };
+  const onDragPointerMove: PointerEventHandler<HTMLElement> = (event) => {
+    const drag = dragOriginRef.current;
+    if (!drag) return;
+    setFloatingOffset({
+      corner: colorbarFloatingCorner,
+      dx: drag.baseDx + (event.clientX - drag.startX),
+      dy: drag.baseDy + (event.clientY - drag.startY),
+    });
+  };
+  const onDragPointerEnd: PointerEventHandler<HTMLElement> = () => {
+    dragOriginRef.current = null;
+  };
 
   const interaction =
     interactionState.plane === plane ? interactionState.value : DEFAULT_INTERACTION;
@@ -213,9 +269,48 @@ export function StandalonePlanarFieldViewer({
     worldVectors,
   ]);
 
+  const legendNode = colorbarVisible ? (
+    <PlanarColorLegend
+      colormap={model.colormap}
+      compact
+      component={component}
+      dragHandleProps={
+        colorbarLayout === "floating"
+          ? {
+              onPointerDown: onDragPointerDown,
+              onPointerMove: onDragPointerMove,
+              onPointerUp: onDragPointerEnd,
+              onPointerCancel: onDragPointerEnd,
+            }
+          : undefined
+      }
+      layout={colorbarLayout}
+      legendUnit={model.display.legendUnit}
+      probeScale={model.display.probeScale}
+      quantityId={quantityId}
+      range={model.range}
+      rangeMode={rangeMode}
+      targetLabel={targetLabel}
+      onColormapChange={onColormapChange}
+      onHide={onColorbarHide}
+      onLayoutChange={onColorbarLayoutChange}
+      onRangeChange={onRangeChange}
+    />
+  ) : null;
+
+  const isDockedRight = colorbarVisible && colorbarLayout === "docked-right";
+  const isDockedBottom = colorbarVisible && colorbarLayout === "docked-bottom";
+  const isFloating = colorbarVisible && colorbarLayout === "floating";
+
   return (
     <div
-      className={cn("fm-field-map fm-field-map--embedded", className)}
+      className={cn(
+        "fm-field-map fm-field-map--embedded",
+        isDockedRight && "fm-field-map--colorbar-docked-right",
+        isDockedBottom && "fm-field-map--colorbar-docked-bottom",
+        className,
+      )}
+      data-colorbar-layout={colorbarVisible ? colorbarLayout : "hidden"}
       data-live-planar-engine="true"
     >
       <div className="fm-field-map__stage">
@@ -223,22 +318,32 @@ export function StandalonePlanarFieldViewer({
           model={model}
           onInteraction={(next) => setInteractionState({ plane, value: next })}
         />
-        <div className="fm-field-map__single-legend">
-          <PlanarColorLegend
-            colormap={model.colormap}
-            compact
-            component={component}
-            legendUnit={model.display.legendUnit}
-            probeScale={model.display.probeScale}
-            quantityId={quantityId}
-            range={model.range}
-            rangeMode={rangeMode}
-            targetLabel={targetLabel}
-            onColormapChange={onColormapChange}
-            onRangeChange={onRangeChange}
-          />
-        </div>
+        {isFloating ? (
+          <div
+            className={cn(
+              "fm-field-map__single-legend",
+              `fm-field-map__single-legend--${colorbarFloatingCorner}`,
+            )}
+            style={
+              activeOffset.dx !== 0 || activeOffset.dy !== 0
+                ? { transform: `translate3d(${activeOffset.dx}px, ${activeOffset.dy}px, 0)` }
+                : undefined
+            }
+          >
+            {legendNode}
+          </div>
+        ) : null}
       </div>
+      {isDockedRight ? (
+        <div className="fm-field-map__docked-legend fm-field-map__docked-legend--right">
+          {legendNode}
+        </div>
+      ) : null}
+      {isDockedBottom ? (
+        <div className="fm-field-map__docked-legend fm-field-map__docked-legend--bottom">
+          {legendNode}
+        </div>
+      ) : null}
     </div>
   );
 }

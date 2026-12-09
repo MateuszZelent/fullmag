@@ -932,6 +932,15 @@ void canonical_zhang_li_uses_g_over_two_sign_and_no_beta_denominator() {
     fullmag::fem::add_zhang_li_stt_rhs_aos(ctx, m, reversed);
     check_near(reversed[1], -rhs[1], std::abs(rhs[1]) * 1e-12, "canonical Zhang-Li current reversal y");
     check_near(reversed[2], -rhs[2], std::abs(rhs[2]) * 1e-12, "canonical Zhang-Li current reversal z");
+
+    // Canonical v2 uses the same g/(2e) prefactor without (1+beta^2) denominator,
+    // with the physically aligned +1 electron-drift sign (exact negative of v1).
+    ctx.stt.current_density_am2[0] *= -1.0;
+    ctx.stt.formula_version = FULLMAG_FEM_STT_FORMULA_ZHANG_LI_V2;
+    std::vector<double> rhs_v2(12u, 0.0);
+    fullmag::fem::add_zhang_li_stt_rhs_aos(ctx, m, rhs_v2);
+    check_near(rhs_v2[1], -expected_y, std::abs(expected_y) * 1e-12, "canonical Zhang-Li v2 cross coefficient");
+    check_near(rhs_v2[2], -expected_z, std::abs(expected_z) * 1e-12, "canonical Zhang-Li v2 electron-drift advection");
 }
 
 void zhang_li_rhs_uses_tetra_gradient_and_nodal_projection() {

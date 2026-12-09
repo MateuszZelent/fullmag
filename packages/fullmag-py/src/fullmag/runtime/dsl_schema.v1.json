@@ -13015,6 +13015,27 @@
           "name": "analysis_x_max_m",
           "required": false,
           "unit": "m"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Thermal sample period s parameter for FiniteKResponseAnalysis (s).",
+          "name": "thermal_sample_period_s",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "positional_or_keyword",
+          "meaning": "Thermal warmup s parameter for FiniteKResponseAnalysis (s).",
+          "name": "thermal_warmup_s",
+          "required": false,
+          "unit": "s"
         }
       ],
       "summary": "Construct a Fullmag FiniteKResponseAnalysis model object.",
@@ -20133,9 +20154,11 @@
           "control": "text",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Numerical realization strategy for demagnetization.",
+          "meaning": "explicit FEM Oersted solver realization (`OE-F1` vs `OE-F2`)",
           "name": "realization",
-          "required": false
+          "problem_ir": "realization",
+          "required": false,
+          "validation": "`None`, `\"direct_tetra_quadrature\"`, or `\"fem_vector_potential\"` (case-insensitive)"
         }
       ],
       "summary": "Oersted field driven by a named current-transport solution.",
@@ -24673,6 +24696,32 @@
           "problem_ir": "`eigen_mode.all_modes`",
           "required": false,
           "validation": "Boolean; mutually exclusive with explicit `indices`/`branches`"
+        },
+        {
+          "annotation": "ModalStorageProfile",
+          "choices": [
+            "visualization",
+            "scientific",
+            "qualification"
+          ],
+          "control": "select",
+          "default": "scientific",
+          "default_repr": "'scientific'",
+          "kind": "positional_or_keyword",
+          "meaning": "Profile parameter for SaveMode (ModalStorageProfile).",
+          "name": "profile",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": false,
+          "default_repr": "False",
+          "kind": "positional_or_keyword",
+          "meaning": "Legacy export parameter for SaveMode (bool).",
+          "name": "legacy_export",
+          "required": false
         }
       ],
       "summary": "Construct a Fullmag SaveMode model object.",
@@ -29828,6 +29877,17 @@
           "problem_ir": "operator_version",
           "required": false,
           "validation": "`\"zl_central_reference_v1\"` or `\"zl_mumax3_central_v1\"`"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "explicit Zhang–Li formula version (`v2` uses physically aligned electron-drift sign for conventional $\\mathbf{J}_c$)",
+          "name": "formula_version",
+          "problem_ir": "formula_version",
+          "required": false,
+          "validation": "`\"zhang_li.fullmag.v1\"`, `\"zhang_li.fullmag.v2\"`, `\"zhang_li.mumax3.v1\"`, or `\"zhang_li.legacy_fullmag.v0\"`"
         }
       ],
       "summary": "Zhang-Li spin-transfer torque for CIP geometry.",
@@ -36906,6 +36966,32 @@
           "kind": "keyword_only",
           "meaning": "Field parameter for fm.save (str).",
           "name": "field",
+          "required": false
+        },
+        {
+          "annotation": "ModalStorageProfile",
+          "choices": [
+            "visualization",
+            "scientific",
+            "qualification"
+          ],
+          "control": "select",
+          "default": "scientific",
+          "default_repr": "'scientific'",
+          "kind": "keyword_only",
+          "meaning": "{\"visualization\", \"scientific\", \"qualification\"}, optional Modal artifact storage profile for ``\"mode\"`` output (default ``\"scientific\"``).",
+          "name": "profile",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": false,
+          "default_repr": "False",
+          "kind": "keyword_only",
+          "meaning": "bool, optional Emit legacy per-mode JSON and ``vector.bin`` compatibility files when ``True`` for ``\"mode\"`` output (default ``False``).",
+          "name": "legacy_export",
           "required": false
         },
         {
@@ -46496,6 +46582,32 @@
           "required": false
         },
         {
+          "annotation": "ModalStorageProfile",
+          "choices": [
+            "visualization",
+            "scientific",
+            "qualification"
+          ],
+          "control": "select",
+          "default": "scientific",
+          "default_repr": "'scientific'",
+          "kind": "keyword_only",
+          "meaning": "Profile parameter for study.save (ModalStorageProfile).",
+          "name": "profile",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": false,
+          "default_repr": "False",
+          "kind": "keyword_only",
+          "meaning": "Legacy export parameter for study.save (bool).",
+          "name": "legacy_export",
+          "required": false
+        },
+        {
           "annotation": "str",
           "control": "text",
           "default": "dispersion",
@@ -50822,6 +50934,20 @@
         "iterative"
       ]
     },
+    "SUPPORTED_MODAL_STORAGE_PROFILES": {
+      "description": "Promoted choices from fullmag/model/outputs.py:521",
+      "id": "SUPPORTED_MODAL_STORAGE_PROFILES",
+      "labels": {
+        "qualification": "Qualification",
+        "scientific": "Scientific",
+        "visualization": "Visualization"
+      },
+      "values": [
+        "visualization",
+        "scientific",
+        "qualification"
+      ]
+    },
     "SUPPORTED_RELAXATION_ALGORITHMS": {
       "description": "Promoted choices from fullmag/model/study.py:37",
       "id": "SUPPORTED_RELAXATION_ALGORITHMS",
@@ -51470,6 +51596,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "f1594dad31bf2cbc1928a5e3aa2f715c721f2162dbaa290c12f79d99e44961cf",
+  "schema_sha256": "af838439198db81994bd84ae24c8390532cbf72c23f637173d782c323bfce2e3",
   "schema_version": "dsl_schema.v1"
 }

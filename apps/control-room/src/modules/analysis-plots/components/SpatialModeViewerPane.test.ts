@@ -14,6 +14,7 @@ import {
   buildSpatialSliceAndChord,
   computeAspectFittedViewport,
   computeModeSliceDifference,
+  computeSharedCompareColorRange,
   DEFAULT_SPATIAL_3D_CAMERA,
   extractSurfaceTrianglesFromTopology,
   isCircularNanodiskGeometry,
@@ -601,5 +602,107 @@ describe("SpatialModeViewerPane pure Canvas2D model & contracts (Review Focus #4
     if (resolved?.kind === "fdm-grid") {
       expect(resolved.nz).toBe(2);
     }
+  });
+
+  it("extracts and compacts only the active magnetic subdomain from a shared-domain FEM airbox mesh", () => {
+    // Shared-domain mesh: 1 magnetic tet (marker 1, nodes 0..3) surrounded by 1 airbox tet (marker 0, nodes 0,1,2,4)
+    // Exterior facets (role=1) only lie on the airbox shell — without subdomain filtering, 3D renders the airbox instead of the sample.
+    const positions = new Float32Array([
+      0, 0, 0, // 0 (magnetic)
+      1e-6, 0, 0, // 1 (magnetic)
+      0, 1e-6, 0, // 2 (magnetic)
+      0, 0, 2e-9, // 3 (magnetic)
+      0, 0, -2e-6, // 4 (airbox-only node far below film)
+    ]);
+    const topology = {
+      formatVersion: 2,
+      nodeCount: 5,
+      positions,
+      cellCount: 2,
+      cellOffsets: new Uint32Array([0, 4, 8]),
+      cellNodes: new Uint32Array([0, 1, 2, 3, 0, 1, 2, 4]),
+      cellTypes: new Uint8Array([1, 1]),
+      cellMarkers: new Uint32Array([1, 0]),
+      elementMarkers: new Uint32Array([1, 0]),
+      indices: new Uint32Array([0, 1, 2, 3, 0, 1, 2, 4]),
+      facetCount: 1,
+      facetOffsets: new Uint32Array([0, 3]),
+      facetNodes: new Uint32Array([0, 1, 4]),
+      facetRoles: new Uint8Array([1]),
+    };
+    // Mode payload only carries the 4 magnetic nodes via nodeIndices
+    const complex = {
+      formatVersion: 5,
+      dtype: "complex128" as const,
+      pointCount: 4,
+      nComp: 3,
+      grid: [0, 0, 0] as [number, number, number],
+      nodeIndices: new Uint32Array([0, 1, 2, 3]),
+      values: new Float64Array([
+        1, 0, 0, 0, 0, 0,
+        2, 0, 0, 0, 0, 0,
+        3, 0, 0, 0, 0, 0,
+        4, 0, 0, 0, 0, 0,
+      ]),
+    };
+
+    const result = spatialFieldFromDecodedComplex(
+      complex as unknown as Parameters<typeof spatialFieldFromDecodedComplex>[0],
+      topology as unknown as Parameters<typeof spatialFieldFromDecodedComplex>[1],
+      { label: "CoFeB Mode 3" },
+    );
+
+    expect(result.kind).toBe("fem-surface");
+    if (result.kind === "fem-surface") {
+      // Compacted strictly to the 4 magnetic nodes (excludes airbox node 4 at z = -2e-6)
+      expect(result.positions.length).toBe(4 * 3);
+      // Magnetic tet has 4 triangular faces -> 12 triangle indices
+      expect(result.triangles.length).toBe(12);
+      // Every compacted z coordinate lies within the magnetic film [0, 2e-9], never -2e-6
+      for (let i = 0; i < 4; i += 1) {
+        expect(result.positions[i * 3 + 2]).toBeGreaterThanOrEqual(0);
+      }
+      expect(result.tetIndices?.length).toBe(4);
+    }
+  });
+
+  it("rejects Mode A vs B difference across mismatched slice coordinates and computes shared compare color scale", () => {
+    const mkGrid = (zMin: number, zMax: number, amp: number): SpatialRegularGridFieldData => {
+      const n = 2 * 2 * 2;
+      return {
+        kind: "fdm-grid",
+        label: `z=[${zMin},${zMax}]`,
+        nx: 2,
+        ny: 2,
+        nz: 2,
+        bounds: [0, 10e-9, 0, 10e-9, zMin, zMax],
+        vector: {
+          reX: new Float64Array(n).fill(amp),
+          imX: new Float64Array(n),
+          reY: new Float64Array(n),
+          imY: new Float64Array(n),
+          reZ: new Float64Array(n),
+          imZ: new Float64Array(n),
+        },
+        m0Dir: [0, 0, 1],
+      };
+    };
+
+    const sliceA = sliceComplexMode2D(toComplexMode3DSource(mkGrid(0, 2e-9, 1.0)), "xy", 0.5);
+    const sliceBShiftedZ = sliceComplexMode2D(toComplexMode3DSource(mkGrid(10e-9, 12e-9, 3.0)), "xy", 0.5);
+    const sliceBSameZ = sliceComplexMode2D(toComplexMode3DSource(mkGrid(0, 2e-9, 3.0)), "xy", 0.5);
+
+    const mismatchDiff = computeModeSliceDifference(sliceA, sliceBShiftedZ, "amplitude", 0, [0, 0, 1]);
+    expect(mismatchDiff.compatible).toBe(false);
+    expect(mismatchDiff.incompatibilityReason).toContain("z-coordinate mismatch");
+
+    const validDiff = computeModeSliceDifference(sliceA, sliceBSameZ, "amplitude", 0, [0, 0, 1]);
+    expect(validDiff.compatible).toBe(true);
+    expect(validDiff.maxAbsDiff).toBeCloseTo(2.0, 6);
+
+    const sharedRange = computeSharedCompareColorRange(sliceA, sliceBSameZ, "amplitude", 0, [0, 0, 1]);
+    expect(sharedRange).not.toBeNull();
+    expect(sharedRange![0]).toBe(0);
+    expect(sharedRange![1]).toBeCloseTo(3.0, 6);
   });
 });

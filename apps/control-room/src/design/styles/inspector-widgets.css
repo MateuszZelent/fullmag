@@ -503,6 +503,29 @@
   cursor: grabbing;
 }
 
+.fm-study-stage-card {
+  grid-template-columns: auto auto minmax(0, 1fr);
+  row-gap: var(--fm-space-2);
+}
+
+.fm-stage-card-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fm-space-1);
+  padding-block-start: var(--fm-space-2);
+  border-block-start: 1px solid var(--fm-border-subtle);
+}
+
+.fm-stage-card-actions__buttons {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--fm-space-1);
+}
+
 /* ── 6. Visualization <ColormapBar> & field layer list ───────────────────── */
 
 .fm-colormap-bar {

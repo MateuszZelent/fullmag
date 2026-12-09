@@ -222,6 +222,8 @@ export interface ScientificEChartPointSelectParams {
   seriesIndex: number;
   dataIndex: number;
   value: unknown;
+  seriesId?: string;
+  seriesName?: string;
 }
 
 export interface ScientificEChartProps {
@@ -284,6 +286,8 @@ export function ScientificEChart({
         seriesIndex?: unknown;
         dataIndex?: unknown;
         value?: unknown;
+        seriesId?: unknown;
+        seriesName?: unknown;
       };
       if (
         typeof event.seriesIndex === "number" &&
@@ -293,6 +297,8 @@ export function ScientificEChart({
           seriesIndex: event.seriesIndex,
           dataIndex: event.dataIndex,
           value: event.value,
+          ...(typeof event.seriesId === "string" ? { seriesId: event.seriesId } : {}),
+          ...(typeof event.seriesName === "string" ? { seriesName: event.seriesName } : {}),
         });
       }
     };

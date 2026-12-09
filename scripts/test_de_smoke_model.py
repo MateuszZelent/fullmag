@@ -85,6 +85,7 @@ def test_de_smoke_preserves_physical_problem(monkeypatch, sampling, ky, mode_cou
     mode = next(o for o in e["sampling"]["outputs"] if o["kind"] == "eigen_mode")
     assert mode["indices"] == list(range(mode_count))
     assert mode["sample_selector"]["sample_indices"] == list(range(len(ky)))
+    assert mode.get("profile") == "qualification"
     assert "dispersion_validation" not in meta
 
 
@@ -184,6 +185,8 @@ def test_de100_comparison_metadata_matches_lowered_physics():
         ky.extend(first+(last-first)*i/count for i in range(count))
     ky.append(points[-1]["k_vector"][1])
     assert model["ky_rad_per_m"] == ky
+    mode = next(o for o in ir["study"]["sampling"]["outputs"] if o["kind"] == "eigen_mode")
+    assert mode.get("profile") == "qualification"
 
 
 @pytest.mark.parametrize("requested,expected", [("1e-8", 1e-8), ("1e-7", 1e-7), ("1e-6", 1e-6)])

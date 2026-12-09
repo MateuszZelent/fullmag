@@ -24,6 +24,7 @@ pub mod materialized_dataset;
 pub mod materialized_dataset_slice;
 pub mod mesh;
 pub mod mode_composition;
+pub mod mtj;
 pub mod observations;
 pub mod output_storage;
 pub mod planar_fields;

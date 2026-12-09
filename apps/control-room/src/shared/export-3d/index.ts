@@ -21,6 +21,7 @@ export * from "./export3dPlotAnnotations";
 export * from "./export3dZipArchive";
 export * from "./export3dVtkSerializer";
 export * from "./plot3dExportHelpers";
+export * from "./animationExport";
 
 const FORMAT_METADATA: Readonly<
   Record<Export3DFormat, { extension: string; mimeType: string }>

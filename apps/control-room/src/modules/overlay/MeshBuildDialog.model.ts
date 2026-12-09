@@ -123,40 +123,7 @@ export function fdmGridExtentMismatch(
   return null;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
-function hasFinitePositiveVector(value: unknown, requireAllPositive: boolean): boolean {
-  if (!Array.isArray(value) || value.length < 3) return false;
-  const values = value.slice(0, 3);
-  if (!values.every((component) => typeof component === "number" && Number.isFinite(component))) {
-    return false;
-  }
-  return requireAllPositive
-    ? values.every((component) => (component as number) > 0)
-    : values.some((component) => (component as number) > 0);
-}
-
-export function femMeshAirboxBlockReason(
-  scene: unknown,
-  universePolicy: unknown,
-): string | null {
-  const study = asRecord(asRecord(scene)?.study);
-  if (study?.demag_enabled !== true) return null;
-  const policy = asRecord(universePolicy);
-  const config = asRecord(policy?.config) ?? {};
-  const effective = asRecord(policy?.effective_config) ?? {};
-  const mode = typeof config.mode === "string"
-    ? config.mode
-    : typeof effective.mode === "string"
-      ? effective.mode
-      : "auto";
-  const padding = config.padding ?? effective.padding;
-  const size = config.size ?? effective.size;
-  if (mode === "manual" && hasFinitePositiveVector(size, true)) return null;
-  if (mode === "auto" && hasFinitePositiveVector(padding, false)) return null;
-  return "Demagnetization needs a surrounding Airbox. Set positive Auto padding or define a positive Manual box in Airbox → Mesh Parameters.";
-}
+export {
+  fdmPhysicsBlockReason,
+  femMeshAirboxBlockReason,
+} from "@/shared/domain/mesh/meshPreflightChecks";

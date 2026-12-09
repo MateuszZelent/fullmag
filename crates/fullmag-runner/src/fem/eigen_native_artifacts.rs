@@ -14,8 +14,9 @@ use super::eigen_output::{
     dispersion_v2_csv, equilibrium_source_json, floquet_potential_payload_bytes,
     floquet_potential_payload_path, json_artifact, k_vector_json, modal_sample_id,
     modal_tangent_transport_diagnostics, normalization_label,
-    requested_mode_indices_for_result, solver_kind_label, spin_wave_bc_json, spin_wave_bc_label,
-    write_eigen_v2_bundle_with_outputs, StreamingFourierProjector,
+    requested_mode_indices_for_result, resolve_modal_storage_profile, solver_kind_label,
+    spin_wave_bc_json, spin_wave_bc_label, write_eigen_v2_bundle_typed,
+    StreamingFourierProjector, TypedModalEmissionMode, WrittenTypedEigenV2Bundle,
 };
 use super::eigen_policy::resolved_demag_realization;
 use super::eigen_projection::project_complex_2x2_mode_to_tangent_basis_with_periodic_map;
@@ -358,6 +359,46 @@ pub(super) fn native_modal_artifacts_with_selection_binding(
     state_artifact_sample_index: Option<usize>,
     defer_mode_output_selection_binding: bool,
 ) -> Result<Vec<AuxiliaryArtifact>, RunError> {
+    native_modal_artifacts_with_typed_bundle(
+        plan,
+        outputs,
+        equilibrium,
+        reduction,
+        bases,
+        modes,
+        node_mass_weights,
+        solver_diagnostics,
+        relaxation_steps,
+        linearization_state,
+        source_relax_handoff,
+        relax_to_eigen_handoff,
+        nonshared_floquet_provenance,
+        sample_index,
+        state_artifact_sample_index,
+        defer_mode_output_selection_binding,
+    )
+    .map(|(artifacts, _bundle)| artifacts)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn native_modal_artifacts_with_typed_bundle(
+    plan: &FemEigenPlanIR,
+    outputs: &[OutputIR],
+    equilibrium: &[Vector3],
+    reduction: &ReductionMap,
+    bases: &[(Vector3, Vector3)],
+    modes: &[NativeModalEigenpair],
+    node_mass_weights: Option<&[f64]>,
+    solver_diagnostics: serde_json::Value,
+    relaxation_steps: u64,
+    linearization_state: Option<&SharedDomainLinearizationState>,
+    source_relax_handoff: Option<&AcceptedFemRelaxStageHandoff>,
+    relax_to_eigen_handoff: Option<&AcceptedFemEigenEquilibriumHandoff>,
+    nonshared_floquet_provenance: Option<&NonSharedFloquetProvenance>,
+    sample_index: usize,
+    state_artifact_sample_index: Option<usize>,
+    defer_mode_output_selection_binding: bool,
+) -> Result<(Vec<AuxiliaryArtifact>, WrittenTypedEigenV2Bundle), RunError> {
     if let Some(state_sample_index) = state_artifact_sample_index {
         if state_sample_index != sample_index {
             return Err(RunError {
@@ -587,6 +628,18 @@ pub(super) fn native_modal_artifacts_with_selection_binding(
     }
     let mut modes_summary = Vec::with_capacity(modes.len());
     let mut diagnostic_modes = Vec::with_capacity(modes.len());
+    let (storage_profile, legacy_export) = resolve_modal_storage_profile(outputs);
+    let emit_legacy_compat =
+        legacy_export || storage_profile == fullmag_ir::ModalStorageProfileIR::Qualification;
+    struct PreparedTypedModalMode {
+        raw_mode_index: u64,
+        mode_index: usize,
+        real: Vec<[f64; 3]>,
+        imag: Vec<[f64; 3]>,
+        amplitude: Vec<f64>,
+        legacy_payload_if_requested: Option<serde_json::Value>,
+    }
+    let mut prepared_typed_modes = Vec::with_capacity(requested_modes.len());
     let solver_backend = solver_diagnostics
         .get("solver_backend")
         .and_then(|value| value.as_str())
@@ -1028,108 +1081,7 @@ pub(super) fn native_modal_artifacts_with_selection_binding(
         modes_summary.push(mode_summary.clone());
 
         if requested_modes.contains(&(mode_index as u32)) {
-            let q_real = mode
-                .q_vector
-                .iter()
-                .map(|value| value.re)
-                .collect::<Vec<_>>();
-            let q_imag = mode
-                .q_vector
-                .iter()
-                .map(|value| value.im)
-                .collect::<Vec<_>>();
-            let phi_real = mode
-                .phi_vector
-                .iter()
-                .map(|value| value.re)
-                .collect::<Vec<_>>();
-            let phi_imag = mode
-                .phi_vector
-                .iter()
-                .map(|value| value.im)
-                .collect::<Vec<_>>();
-            let mut payload = serde_json::json!({
-                "index": mode_index,
-                "sample_index": sample_index,
-                "frequency_hz": mode.frequency_hz,
-                "frequency_real_hz": mode.frequency_hz,
-                "frequency_imag_hz": frequency_imag_hz,
-                "angular_frequency_rad_per_s": mode.omega_rad_s,
-                "omega_rad_s": mode.omega_rad_s,
-                "angular_frequency_imag_rad_per_s": angular_frequency_imag_rad_per_s,
-                "eigenvalue_real": mode.eigenvalue_real,
-                "eigenvalue_imag": mode.eigenvalue_imag,
-                "phasor_convention": mode_phasor_convention,
-                "eigenvalue_mapping": mode_eigenvalue_mapping,
-                "max_amplitude": max_amplitude,
-                "residual_norm": mode.residual_absolute_l2,
-                "residual_absolute_l2": mode.residual_absolute_l2,
-                "residual_relative_l2": mode.residual_relative_l2,
-                "residual_linf": mode.residual_linf,
-                "cluster_id": mode.cluster_id,
-                "cluster_size": cluster_sizes.get(&mode.cluster_id).copied().unwrap_or(1),
-                "multiplicity": cluster_sizes.get(&mode.cluster_id).copied().unwrap_or(1),
-                "block_residuals": native_modal_block_residuals(mode, solver_adapter_name),
-                "mass_norm": mode.mass_norm,
-                "q_dof_count": mode.q_vector.len(),
-                "phi_dof_count": mode.phi_vector.len(),
-                "native_q_phi_payload": has_native_q_phi_payload,
-                "q_real": q_real,
-                "q_imag": q_imag,
-                "phi_real": phi_real,
-                "phi_imag": phi_imag,
-                "tangent_leakage_mean_abs": tangent_leakage_mean_abs,
-                "tangent_leakage_max_abs": tangent_leakage_max_abs,
-                "tangent_leakage_weighted_relative_l2": tangent_leakage_weighted_relative_l2,
-                "gamma_rad_s_T": gamma_rad_s_t,
-                "gamma0_rad_s_per_A_m": gamma0_rad_s_per_a_m,
-                "mu0_T_m_per_A": mu0_t_m_per_a,
-                "normalization": normalization_label(plan.normalization),
-                "damping_policy": damping_policy_label(plan.damping_policy),
-                "solver_backend": solver_backend,
-                "solver_kind": solver_kind,
-                "solver_notes": solver_notes,
-                "solver_capabilities": solver_capabilities,
-                "solver_limitations": solver_limitations,
-                "dominant_polarization": dominant_polarization,
-                "k_vector": k_vector_json(plan.k_sampling.as_ref()),
-                "external_field_a_per_m": plan.external_field,
-                "assembly_kind": mode_assembly_kind,
-                "demag_kind": mode_demag_kind,
-                "boundary_gauge_digest": mode_boundary_gauge_digest,
-                "operator_input_signature_sha256": mode_operator_input_signature,
-                "phase_constraint_sha256": mode_phase_constraint,
-                "equilibrium_artifact_sha256": mode_equilibrium_artifact,
-                "linearization_state_sha256": mode_linearization_state,
-                "periodic_mesh_certificate_sha256": mode_periodic_certificate,
-                "nonshared_floquet_operator_identity_sha256": mode_nonshared_identity,
-                "nonshared_floquet_source_state_sha256": mode_nonshared_source,
-                "nonshared_floquet_matrix_pencil_sha256": mode_nonshared_matrix,
-                "relax_to_eigen_handoff_sha256": mode_relax_to_eigen_handoff,
-                "relax_to_eigen_source_mesh_topology_sha256":
-                    mode_relax_to_eigen_source_mesh_topology,
-                "source_mesh_topology_sha256": mode_source_mesh_topology.clone(),
-                "node_mass_weights": node_mass_weights,
-                "real": real,
-                "imag": imag,
-                "amplitude": amplitude,
-                "phase": phase,
-                "component_participation": component_participation,
-            });
-            if damping_included {
-                if let Some(object) = payload.as_object_mut() {
-                    object.insert(
-                        "damping_rate_hz".to_string(),
-                        serde_json::json!(frequency_imag_hz),
-                    );
-                    object.insert(
-                        "linewidth_fwhm_hz".to_string(),
-                        serde_json::json!(linewidth_fwhm_hz),
-                    );
-                }
-            }
             if let Some(certificate) = floquet_certificate.as_ref() {
-                merge_object_fields(&mut payload, certificate);
                 if certificate
                     .get("potential_representation")
                     .and_then(serde_json::Value::as_str)
@@ -1146,10 +1098,123 @@ pub(super) fn native_modal_artifacts_with_selection_binding(
                     });
                 }
             }
-            auxiliary_artifacts.push(json_artifact(
-                format!("eigen/modes/mode_{mode_index:04}.json"),
-                &payload,
-            )?);
+            let legacy_payload_if_requested = if emit_legacy_compat {
+                let q_real = mode
+                    .q_vector
+                    .iter()
+                    .map(|value| value.re)
+                    .collect::<Vec<_>>();
+                let q_imag = mode
+                    .q_vector
+                    .iter()
+                    .map(|value| value.im)
+                    .collect::<Vec<_>>();
+                let phi_real = mode
+                    .phi_vector
+                    .iter()
+                    .map(|value| value.re)
+                    .collect::<Vec<_>>();
+                let phi_imag = mode
+                    .phi_vector
+                    .iter()
+                    .map(|value| value.im)
+                    .collect::<Vec<_>>();
+                let mut payload = serde_json::json!({
+                    "index": mode_index,
+                    "sample_index": sample_index,
+                    "frequency_hz": mode.frequency_hz,
+                    "frequency_real_hz": mode.frequency_hz,
+                    "frequency_imag_hz": frequency_imag_hz,
+                    "angular_frequency_rad_per_s": mode.omega_rad_s,
+                    "omega_rad_s": mode.omega_rad_s,
+                    "angular_frequency_imag_rad_per_s": angular_frequency_imag_rad_per_s,
+                    "eigenvalue_real": mode.eigenvalue_real,
+                    "eigenvalue_imag": mode.eigenvalue_imag,
+                    "phasor_convention": mode_phasor_convention,
+                    "eigenvalue_mapping": mode_eigenvalue_mapping,
+                    "max_amplitude": max_amplitude,
+                    "residual_norm": mode.residual_absolute_l2,
+                    "residual_absolute_l2": mode.residual_absolute_l2,
+                    "residual_relative_l2": mode.residual_relative_l2,
+                    "residual_linf": mode.residual_linf,
+                    "cluster_id": mode.cluster_id,
+                    "cluster_size": cluster_sizes.get(&mode.cluster_id).copied().unwrap_or(1),
+                    "multiplicity": cluster_sizes.get(&mode.cluster_id).copied().unwrap_or(1),
+                    "block_residuals": native_modal_block_residuals(mode, solver_adapter_name),
+                    "mass_norm": mode.mass_norm,
+                    "q_dof_count": mode.q_vector.len(),
+                    "phi_dof_count": mode.phi_vector.len(),
+                    "native_q_phi_payload": has_native_q_phi_payload,
+                    "q_real": q_real,
+                    "q_imag": q_imag,
+                    "phi_real": phi_real,
+                    "phi_imag": phi_imag,
+                    "tangent_leakage_mean_abs": tangent_leakage_mean_abs,
+                    "tangent_leakage_max_abs": tangent_leakage_max_abs,
+                    "tangent_leakage_weighted_relative_l2": tangent_leakage_weighted_relative_l2,
+                    "gamma_rad_s_T": gamma_rad_s_t,
+                    "gamma0_rad_s_per_A_m": gamma0_rad_s_per_a_m,
+                    "mu0_T_m_per_A": mu0_t_m_per_a,
+                    "normalization": normalization_label(plan.normalization),
+                    "damping_policy": damping_policy_label(plan.damping_policy),
+                    "solver_backend": solver_backend,
+                    "solver_kind": solver_kind,
+                    "solver_notes": solver_notes,
+                    "solver_capabilities": solver_capabilities,
+                    "solver_limitations": solver_limitations,
+                    "dominant_polarization": dominant_polarization,
+                    "k_vector": k_vector_json(plan.k_sampling.as_ref()),
+                    "external_field_a_per_m": plan.external_field,
+                    "assembly_kind": mode_assembly_kind,
+                    "demag_kind": mode_demag_kind,
+                    "boundary_gauge_digest": mode_boundary_gauge_digest,
+                    "operator_input_signature_sha256": mode_operator_input_signature,
+                    "phase_constraint_sha256": mode_phase_constraint,
+                    "equilibrium_artifact_sha256": mode_equilibrium_artifact,
+                    "linearization_state_sha256": mode_linearization_state,
+                    "periodic_mesh_certificate_sha256": mode_periodic_certificate,
+                    "nonshared_floquet_operator_identity_sha256": mode_nonshared_identity,
+                    "nonshared_floquet_source_state_sha256": mode_nonshared_source,
+                    "nonshared_floquet_matrix_pencil_sha256": mode_nonshared_matrix,
+                    "relax_to_eigen_handoff_sha256": mode_relax_to_eigen_handoff,
+                    "relax_to_eigen_source_mesh_topology_sha256":
+                        mode_relax_to_eigen_source_mesh_topology,
+                    "source_mesh_topology_sha256": mode_source_mesh_topology.clone(),
+                    "node_mass_weights": node_mass_weights,
+                    "real": real,
+                    "imag": imag,
+                    "amplitude": amplitude,
+                    "phase": phase,
+                    "component_participation": component_participation,
+                });
+                if damping_included {
+                    if let Some(object) = payload.as_object_mut() {
+                        object.insert(
+                            "damping_rate_hz".to_string(),
+                            serde_json::json!(frequency_imag_hz),
+                        );
+                        object.insert(
+                            "linewidth_fwhm_hz".to_string(),
+                            serde_json::json!(linewidth_fwhm_hz),
+                        );
+                    }
+                }
+                if let Some(certificate) = floquet_certificate.as_ref() {
+                    merge_object_fields(&mut payload, certificate);
+                }
+                Some(payload)
+            } else {
+                let _ = phase;
+                None
+            };
+            prepared_typed_modes.push(PreparedTypedModalMode {
+                raw_mode_index: mode_index as u64,
+                mode_index,
+                real,
+                imag,
+                amplitude,
+                legacy_payload_if_requested,
+            });
         }
     }
 
@@ -1380,22 +1445,44 @@ pub(super) fn native_modal_artifacts_with_selection_binding(
             &diagnostics,
         )?);
     }
-    write_eigen_v2_bundle_with_outputs(
-        plan,
-        &summary_payload,
-        &requested_modes,
-        &mut auxiliary_artifacts,
-        sample_index,
-        outputs,
-        defer_mode_output_selection_binding,
-    )?;
+    let written_bundle = {
+        let summary_modes = summary_payload["modes"]
+            .as_array()
+            .ok_or_else(|| RunError {
+                message: "summary_payload missing modes array".to_string(),
+            })?;
+        let typed_modes: Vec<TypedModalEmissionMode<'_>> = prepared_typed_modes
+            .iter()
+            .map(|entry| TypedModalEmissionMode {
+                raw_mode_index: entry.raw_mode_index,
+                summary: &summary_modes[entry.mode_index],
+                real: &entry.real,
+                imag: &entry.imag,
+                amplitude: &entry.amplitude,
+                q_vector: &modes[entry.mode_index].q_vector,
+                phi_vector: &modes[entry.mode_index].phi_vector,
+                legacy_payload_if_requested: entry.legacy_payload_if_requested.clone(),
+            })
+            .collect();
+        write_eigen_v2_bundle_typed(
+            plan,
+            &summary_payload,
+            &typed_modes,
+            node_mass_weights,
+            &requested_modes,
+            &mut auxiliary_artifacts,
+            sample_index,
+            outputs,
+            defer_mode_output_selection_binding,
+        )?
+    };
     auxiliary_artifacts
         .retain(|artifact| artifact.relative_path != "eigen/diagnostics/solver.v1.json");
     auxiliary_artifacts.push(json_artifact(
         "eigen/diagnostics/solver.v1.json",
         &summary_payload["solver_diagnostics"],
     )?);
-    Ok(auxiliary_artifacts)
+    Ok((auxiliary_artifacts, written_bundle))
 }
 
 pub(super) fn execution_provenance(plan: &FemEigenPlanIR, used_gpu: bool) -> ExecutionProvenance {

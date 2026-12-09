@@ -6,6 +6,87 @@ export type QualificationStatus = "draft" | "pending_verification" | "qualified"
 export type WorkerType = "runner-solver" | "runner-ui";
 export type ResourceKind = "browser_session" | "solver_compute";
 
+export type TestLevel =
+  | "unit"
+  | "contract"
+  | "integration"
+  | "physics_validation"
+  | "ui_e2e"
+  | "performance";
+
+export type ProductArea =
+  | "fdm"
+  | "fem"
+  | "mesh"
+  | "control_room"
+  | "api"
+  | "python_dsl"
+  | "storage_build"
+  | "docs_contracts"
+  | "other";
+
+export type EvidenceTier =
+  | "source_unit"
+  | "runtime_api"
+  | "runtime_solver"
+  | "legacy_compat";
+
+export type ExecutionAdapter =
+  | "fullmag_solver"
+  | "mumax3_oracle"
+  | "playwright_ui"
+  | "repo_command"
+  | "external_ci";
+
+export type ExecutionLane =
+  | "fdm_cpu"
+  | "fdm_gpu"
+  | "fem_cpu"
+  | "fem_gpu"
+  | "auto";
+
+export type ProvenanceCompleteness = "verified" | "incomplete_snapshot" | "legacy";
+
+export type TargetRefKind =
+  | "latest_remote_master"
+  | "branch"
+  | "commit_sha"
+  | "worktree";
+
+export type ScenarioFreshnessStatus =
+  | "current"
+  | "stale_unrelated"
+  | "needs_rerun"
+  | "never_run"
+  | "unknown";
+
+export interface BuildIdentitySnapshot {
+  readonly built_at_utc: string | null;
+  readonly git_commit: string | null;
+  readonly worktree_state: "clean" | "dirty" | "unknown" | null;
+  readonly source_snapshot_sha256: string | null;
+  readonly product_version?: string | null;
+}
+
+export interface AttemptTestCaseInput {
+  readonly name: string;
+  readonly suite_name?: string | null;
+  readonly status: "passed" | "failed" | "skipped" | "error";
+  readonly duration_ms?: number | null;
+  readonly message?: string | null;
+}
+
+export interface AttemptTestCaseRecord {
+  readonly case_id: string;
+  readonly attempt_id: string;
+  readonly name: string;
+  readonly suite_name: string | null;
+  readonly status: "passed" | "failed" | "skipped" | "error";
+  readonly duration_ms: number | null;
+  readonly message: string | null;
+  readonly created_at: string;
+}
+
 export type RunTriggerSource = "portal" | "ci" | "schedule" | "verification";
 export type RunStatus = "queued" | "running" | "reconciling" | "completed" | "cancelled";
 export type AttemptStatus =
@@ -89,6 +170,30 @@ export interface NumericCloseAssertion {
     readonly field: string;
     readonly source?: string;
   };
+  readonly expected_value?: number | null;
+  readonly norm?: "abs" | "rel" | "l2" | "linf";
+  readonly source_line?: number | null;
+  readonly unit: string;
+  readonly atol: number;
+  readonly rtol: number;
+  readonly description?: string;
+}
+
+export interface ParityCloseAssertion {
+  readonly assertion_id: string;
+  readonly step_id: string;
+  readonly kind: "parity.close";
+  readonly actual: {
+    readonly artifact: string;
+    readonly field: string;
+  };
+  readonly baseline: {
+    readonly source: "oracle_mumax3" | "baseline_variant" | "analytical";
+    readonly variant_id?: string | null;
+    readonly field: string;
+  };
+  readonly norm?: "abs" | "rel" | "l2" | "linf";
+  readonly source_line?: number | null;
   readonly unit: string;
   readonly atol: number;
   readonly rtol: number;
@@ -100,7 +205,8 @@ export type ScenarioAssertion =
   | UiTextAssertion
   | UiValueAssertion
   | SolverCompletedAssertion
-  | NumericCloseAssertion;
+  | NumericCloseAssertion
+  | ParityCloseAssertion;
 
 export type AssertionKind = ScenarioAssertion["kind"];
 
@@ -155,6 +261,21 @@ export interface ScenarioDraftInput {
   readonly fixtures?: Record<string, string> | null;
   readonly publish_candidate?: boolean;
   readonly client_id?: "portal" | "codex" | "gemini";
+  readonly test_level?: TestLevel;
+  readonly purposes?: readonly string[];
+  readonly product_area?: ProductArea;
+  readonly evidence_tier?: EvidenceTier;
+  readonly execution_adapter?: ExecutionAdapter;
+  readonly requested_lane?: ExecutionLane | null;
+  readonly repo_suite_key?: string | null;
+  readonly watch_paths?: readonly string[];
+  readonly catalog_managed?: boolean;
+  readonly source_kind?: StudySourceKind;
+  readonly study_family?: string | null;
+  readonly package_files?: Record<string, string> | null;
+  readonly inline_references?: readonly ReferenceArtifactInput[] | null;
+  readonly default_variants?: readonly StudyVariantConfigRecord[] | null;
+  readonly fidelity_diagnostics?: readonly ImporterDiagnosticItem[] | null;
 }
 
 export interface ScenarioVersionRecord {
@@ -177,8 +298,41 @@ export interface ScenarioVersionRecord {
   readonly package_files: readonly string[];
   readonly authoring_session_id: string | null;
   readonly qualification_status: QualificationStatus;
+  readonly test_level: TestLevel;
+  readonly purposes: readonly string[];
+  readonly product_area: ProductArea;
+  readonly evidence_tier: EvidenceTier;
+  readonly execution_adapter: ExecutionAdapter;
+  readonly requested_lane: ExecutionLane | null;
+  readonly repo_suite_key: string | null;
+  readonly watch_paths: readonly string[];
+  readonly source_kind?: StudySourceKind;
+  readonly study_family?: string | null;
+  readonly default_variants?: readonly StudyVariantConfigRecord[];
+  readonly fidelity_diagnostics?: readonly ImporterDiagnosticItem[];
   readonly created_by: string;
   readonly created_at: string;
+}
+
+export interface ScenarioFreshnessRecord {
+  readonly scenario_id: string;
+  readonly status: ScenarioFreshnessStatus;
+  readonly ref_name: string;
+  readonly remote_head_sha: string | null;
+  readonly remote_head_date: string | null;
+  readonly last_verified_run_id: string | null;
+  readonly last_verified_verdict: Verdict | null;
+  readonly last_verified_sha: string | null;
+  readonly last_verified_at: string | null;
+  readonly last_verified_version_id: string | null;
+  readonly active_version_id: string | null;
+  readonly scenario_version_changed: boolean;
+  readonly commits_behind: number | null;
+  readonly age_hours: number | null;
+  readonly impacting_files: readonly string[];
+  readonly unrelated_files_count: number;
+  readonly watch_paths: readonly string[];
+  readonly reason: string;
 }
 
 export interface ScenarioRecord {
@@ -193,6 +347,18 @@ export interface ScenarioRecord {
   readonly latest_version_id: string;
   readonly latest_version_number: number;
   readonly layout: ScenarioTestLayout;
+  readonly test_level: TestLevel;
+  readonly purposes: readonly string[];
+  readonly product_area: ProductArea;
+  readonly evidence_tier: EvidenceTier;
+  readonly execution_adapter: ExecutionAdapter;
+  readonly requested_lane: ExecutionLane | null;
+  readonly repo_suite_key: string | null;
+  readonly watch_paths: readonly string[];
+  readonly catalog_managed: boolean;
+  readonly source_kind?: StudySourceKind;
+  readonly study_family?: string | null;
+  readonly freshness?: ScenarioFreshnessRecord | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -426,6 +592,48 @@ export interface RunAttemptRecord {
   readonly resolved_profile: string | null;
   readonly target_checkout: string | null;
   readonly target_commit: string | null;
+  readonly requested_commit_sha?: string | null;
+  readonly executed_commit_sha?: string | null;
+  readonly commit_mismatch?: boolean;
+  readonly requested_target_kind?: TargetRefKind | null;
+  readonly requested_ref?: string | null;
+  readonly requested_node_id?: string | null;
+  readonly requested_lane?: ExecutionLane | null;
+  readonly executed_commit_date?: string | null;
+  readonly executed_worktree_state?: "clean" | "dirty" | "unknown" | null;
+  readonly executed_source_snapshot_sha256?: string | null;
+  readonly executed_built_at_utc?: string | null;
+  readonly executed_product_version?: string | null;
+  readonly resolved_lane?: ExecutionLane | null;
+  readonly solver_engine?: SolverEngineKind | null;
+  readonly discretization?: SolverDiscretization | null;
+  readonly device?: SolverDevice | null;
+  readonly precision?: SolverPrecision | null;
+  readonly requested_solver_spec?: SolverExecutionSpec | null;
+  readonly resolved_solver_spec?: ResolvedSolverSpec | null;
+  readonly execution_status?: ExecutionStatusKind | null;
+  readonly fidelity_status?: FidelityStatusKind | null;
+  readonly fidelity_checks?: readonly FidelityCheckRecord[];
+  readonly physics_verdict?: PhysicsVerdictKind | null;
+  readonly campaign_id?: string | null;
+  readonly campaign_node_id?: string | null;
+  readonly sweep_param_name?: string | null;
+  readonly sweep_param_value?: string | null;
+  readonly progress_pct?: number | null;
+  readonly provenance_completeness?: ProvenanceCompleteness;
+  readonly missing_provenance_fields?: readonly string[];
+  readonly external_source?: string | null;
+  readonly external_run_id?: string | null;
+  readonly external_run_attempt?: number | null;
+  readonly external_job_id?: string | null;
+  readonly external_job_url?: string | null;
+  readonly external_pr_number?: number | null;
+  readonly target_dirty?: boolean;
+  readonly validation_key?: string | null;
+  readonly machine_id?: string | null;
+  readonly triggered_by_user_id?: string | null;
+  readonly github_issue_number?: number | null;
+  readonly github_issue_url?: string | null;
   readonly provision_mode: "reuse_or_build" | "rebuild" | "none" | null;
   readonly target_software_version: string | null;
   readonly target_execution_id: string | null;
@@ -444,6 +652,7 @@ export interface RunAttemptRecord {
   readonly stages: readonly AttemptStageRecord[];
   readonly reservations: readonly ResourceReservationRecord[];
   readonly evidence: readonly AttemptEvidenceRecord[];
+  readonly cases?: readonly AttemptTestCaseRecord[];
   readonly telemetry: AttemptTelemetrySummary | null;
   readonly artifacts: readonly AttemptArtifactRecord[];
   readonly result: CertifiedAttemptResult | null;
@@ -460,6 +669,48 @@ export interface LabRunRecord {
   readonly requested_profile: string;
   readonly target_checkout: string | null;
   readonly target_commit: string | null;
+  readonly requested_commit_sha?: string | null;
+  readonly executed_commit_sha?: string | null;
+  readonly commit_mismatch?: boolean;
+  readonly requested_target_kind?: TargetRefKind | null;
+  readonly requested_ref?: string | null;
+  readonly requested_node_id?: string | null;
+  readonly requested_lane?: ExecutionLane | null;
+  readonly executed_commit_date?: string | null;
+  readonly executed_worktree_state?: "clean" | "dirty" | "unknown" | null;
+  readonly executed_source_snapshot_sha256?: string | null;
+  readonly executed_built_at_utc?: string | null;
+  readonly executed_product_version?: string | null;
+  readonly resolved_lane?: ExecutionLane | null;
+  readonly solver_engine?: SolverEngineKind | null;
+  readonly discretization?: SolverDiscretization | null;
+  readonly device?: SolverDevice | null;
+  readonly precision?: SolverPrecision | null;
+  readonly requested_solver_spec?: SolverExecutionSpec | null;
+  readonly resolved_solver_spec?: ResolvedSolverSpec | null;
+  readonly execution_status?: ExecutionStatusKind | null;
+  readonly fidelity_status?: FidelityStatusKind | null;
+  readonly fidelity_checks?: readonly FidelityCheckRecord[];
+  readonly physics_verdict?: PhysicsVerdictKind | null;
+  readonly campaign_id?: string | null;
+  readonly campaign_node_id?: string | null;
+  readonly sweep_param_name?: string | null;
+  readonly sweep_param_value?: string | null;
+  readonly progress_pct?: number | null;
+  readonly provenance_completeness?: ProvenanceCompleteness;
+  readonly missing_provenance_fields?: readonly string[];
+  readonly external_source?: string | null;
+  readonly external_run_id?: string | null;
+  readonly external_run_attempt?: number | null;
+  readonly external_job_id?: string | null;
+  readonly external_job_url?: string | null;
+  readonly external_pr_number?: number | null;
+  readonly target_dirty?: boolean;
+  readonly validation_key?: string | null;
+  readonly machine_id?: string | null;
+  readonly triggered_by_user_id?: string | null;
+  readonly github_issue_number?: number | null;
+  readonly github_issue_url?: string | null;
   readonly provision_mode: "reuse_or_build" | "rebuild" | "none" | null;
   readonly status: RunStatus;
   readonly verdict: Verdict | null;
@@ -487,6 +738,7 @@ export interface AttemptEventRecord {
 export interface WorkerRegistrationRecord {
   readonly worker_id: string;
   readonly worker_type: WorkerType;
+  readonly node_id?: string | null;
   readonly supported_modes: readonly ScenarioMode[];
   readonly capabilities: readonly string[];
   readonly environment_ids: readonly string[];
@@ -498,6 +750,7 @@ export interface WorkerRegistrationRecord {
 export interface WorkerRegisterInput {
   readonly worker_id: string;
   readonly worker_type: WorkerType;
+  readonly node_id?: string | null;
   readonly supported_modes?: readonly ScenarioMode[];
   readonly capabilities?: readonly string[];
   readonly environment_ids?: readonly string[];
@@ -506,6 +759,7 @@ export interface WorkerRegisterInput {
 export interface WorkerClaimRequest {
   readonly worker_id: string;
   readonly worker_type: WorkerType;
+  readonly node_id?: string | null;
   readonly supported_modes?: readonly ScenarioMode[];
   readonly capabilities?: readonly string[];
   readonly environment_ids?: readonly string[];
@@ -522,6 +776,17 @@ export interface WorkerClaimAssignment {
   readonly environment: EnvironmentRecord;
   readonly requested_profile: string;
   readonly target_checkout?: string | null;
+  readonly requested_commit_sha?: string | null;
+  readonly requested_target_kind?: TargetRefKind | null;
+  readonly requested_ref?: string | null;
+  readonly requested_node_id?: string | null;
+  readonly requested_lane?: ExecutionLane | null;
+  readonly requested_solver_spec?: SolverExecutionSpec | null;
+  readonly campaign_id?: string | null;
+  readonly campaign_node_id?: string | null;
+  readonly evidence_tier?: EvidenceTier;
+  readonly execution_adapter?: ExecutionAdapter;
+  readonly repo_suite_key?: string | null;
   readonly provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
   readonly timeout_s: number;
   readonly manifest: ScenarioManifestV1;
@@ -627,9 +892,19 @@ export interface WorkerCompleteAttemptRequest {
   readonly target_confirmed_stopped?: boolean;
   readonly resolved_profile?: string;
   readonly target_software_version?: string;
+  readonly target_commit?: string | null;
+  readonly executed_commit_sha?: string | null;
+  readonly executed_commit_date?: string | null;
+  readonly build_identity?: BuildIdentitySnapshot | null;
+  readonly resolved_lane?: ExecutionLane | null;
+  readonly resolved_solver_spec?: ResolvedSolverSpec | null;
+  readonly fidelity_status?: FidelityStatusKind | null;
+  readonly fidelity_checks?: readonly FidelityCheckRecord[];
+  readonly unsupported_reason?: string | null;
   readonly target_execution_id?: string | null;
   readonly solver_duration_ms?: number | null;
   readonly evidence?: readonly Omit<AttemptEvidenceRecord, "evidence_id" | "attempt_id">[];
+  readonly cases?: readonly AttemptTestCaseInput[];
   readonly telemetry?: Omit<AttemptTelemetrySummary, "attempt_id" | "recorded_at"> | null;
   readonly message?: string;
 }
@@ -776,6 +1051,7 @@ export interface TestSuiteRecord {
   readonly description: string;
   readonly version_number: number;
   readonly scenario_ids: readonly string[];
+  readonly selector?: SuiteSelector | null;
   readonly created_by: string;
   readonly created_at: string;
   readonly updated_at: string;
@@ -786,6 +1062,7 @@ export interface TestSuiteInput {
   readonly name: string;
   readonly description?: string;
   readonly scenario_ids: readonly string[];
+  readonly selector?: SuiteSelector | null;
   readonly created_by?: string;
 }
 
@@ -825,6 +1102,38 @@ export interface PipelineStageExecutionState {
   readonly run_ids: readonly string[];
 }
 
+export interface FrozenScenarioPin {
+  readonly scenario_id: string;
+  readonly version_id: string | null;
+  readonly package_sha256: string | null;
+  readonly missing?: boolean;
+}
+
+export interface SuiteRunRecord {
+  readonly suite_run_id: string;
+  readonly suite_id: string;
+  readonly suite_version: number;
+  readonly trigger_source: RunTriggerSource;
+  readonly environment_id: string | null;
+  readonly target_checkout: string | null;
+  readonly target_commit: string | null;
+  readonly target_ref_kind?: TargetRefKind | null;
+  readonly target_ref?: string | null;
+  readonly target_node_id?: string | null;
+  readonly target_dirty: boolean;
+  readonly status: "queued" | "running" | "completed" | "cancelled";
+  readonly verdict: Verdict | null;
+  readonly frozen_items: readonly FrozenScenarioPin[];
+  readonly run_ids: readonly string[];
+  readonly total_count: number;
+  readonly passed_count: number;
+  readonly failed_count: number;
+  readonly incomplete_count: number;
+  readonly requested_by: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
 export interface PipelineRunRecord {
   readonly pipeline_run_id: string;
   readonly pipeline_id: string;
@@ -832,6 +1141,11 @@ export interface PipelineRunRecord {
   readonly trigger_source: RunTriggerSource;
   readonly environment_id: string | null;
   readonly target_checkout: string | null;
+  readonly target_commit?: string | null;
+  readonly target_ref_kind?: TargetRefKind | null;
+  readonly target_ref?: string | null;
+  readonly target_node_id?: string | null;
+  readonly target_dirty?: boolean;
   readonly status: "queued" | "running" | "completed" | "cancelled";
   readonly verdict: Verdict | null;
   readonly stages: readonly PipelineStageExecutionState[];
@@ -848,6 +1162,9 @@ export interface ScheduleRecord {
   readonly target_id: string;
   readonly environment_id: string | null;
   readonly target_checkout: string | null;
+  readonly target_ref_kind?: TargetRefKind | null;
+  readonly target_ref?: string | null;
+  readonly target_node_id?: string | null;
   readonly version_policy: "active" | "latest";
   readonly interval_minutes: number;
   readonly timezone: string;
@@ -865,6 +1182,9 @@ export interface ScheduleInput {
   readonly target_id: string;
   readonly environment_id?: string | null;
   readonly target_checkout?: string | null;
+  readonly target_ref_kind?: TargetRefKind | null;
+  readonly target_ref?: string | null;
+  readonly target_node_id?: string | null;
   readonly version_policy?: "active" | "latest";
   readonly interval_minutes: number;
   readonly timezone?: string;
@@ -890,11 +1210,29 @@ export interface ProvisionerCheckoutInfo {
   readonly path: string;
   readonly branch: string;
   readonly commit_sha: string;
+  readonly commit_date?: string | null;
+  readonly dirty?: boolean;
+  readonly source_snapshot_sha256?: string | null;
+  readonly node_id?: string | null;
   readonly compose_project: string;
   readonly is_main: boolean;
   readonly running: boolean;
   readonly healthy: boolean;
   readonly frontend_port: number | null;
+}
+
+export interface RunnerNodeRecord {
+  readonly node_id: string;
+  readonly hostname: string;
+  readonly display_name: string;
+  readonly main_repo: string | null;
+  readonly checkouts: readonly ProvisionerCheckoutInfo[];
+  readonly capabilities: readonly string[];
+  readonly gpu_available: boolean;
+  readonly gpu_label: string | null;
+  readonly status: "online" | "offline";
+  readonly last_heartbeat_at: string;
+  readonly created_at: string;
 }
 
 export interface PortalStreamMessage {
@@ -906,9 +1244,851 @@ export interface PortalStreamMessage {
     | "event.created"
     | "live_frame.updated"
     | "worker.updated"
-    | "pipeline_run.updated";
+    | "pipeline_run.updated"
+    | "suite_run.updated"
+    | "remote.updated"
+    | "campaign.updated";
   readonly lab_run_id?: string;
   readonly attempt_id?: string;
   readonly payload: unknown;
   readonly emitted_at: string;
+}
+
+// ── FullMagValid Central Hub: Auth, Machine Tokens, Deduplication & GitHub Issues ──
+
+export type HubUserRole = "admin" | "member";
+
+export interface AuthUserRecord {
+  readonly user_id: string;
+  readonly github_id: number;
+  readonly github_login: string;
+  readonly display_name: string | null;
+  readonly avatar_url: string | null;
+  readonly role: HubUserRole;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly last_login_at: string;
+}
+
+export interface UserSessionRecord {
+  readonly session_id: string;
+  readonly user_id: string;
+  readonly expires_at: string;
+  readonly revoked_at: string | null;
+  readonly created_at: string;
+  readonly last_seen_at: string;
+}
+
+export type ApiTokenScope =
+  | "worker:solver"
+  | "worker:ui"
+  | "provisioner"
+  | "reporter"
+  | "operator"
+  | "ci:ingest";
+
+export interface ApiTokenRecord {
+  readonly token_id: string;
+  readonly owner_user_id: string;
+  readonly owner_github_login?: string | null;
+  readonly label: string;
+  readonly token_prefix: string;
+  readonly scopes: readonly ApiTokenScope[];
+  readonly worker_id: string | null;
+  readonly worker_type: WorkerType | null;
+  readonly allowed_environment_ids: readonly string[];
+  readonly created_at: string;
+  readonly last_used_at: string | null;
+  readonly revoked_at: string | null;
+}
+
+export type RunDedupStatus = "executed" | "cache_hit" | "in_progress";
+
+export interface ValidationCacheLookupResult {
+  readonly validation_key: string | null;
+  readonly status: "miss" | "cache_hit" | "in_progress" | "ineligible_dirty";
+  readonly existing_run: LabRunRecord | null;
+}
+
+export interface GitHubIssueLinkRecord {
+  readonly link_id: string;
+  readonly scenario_id: string;
+  readonly profile: string;
+  readonly repo: string;
+  readonly issue_number: number;
+  readonly issue_url: string;
+  readonly state: "open" | "closed";
+  readonly last_lab_run_id: string | null;
+  readonly last_commit_sha: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+// ── FullMagValid v2: Remote Monitoring, History, Regression Matrix, CI Ingest & Catalog ──
+
+export interface RemoteRefRecord {
+  readonly ref_name: string;
+  readonly ref_kind: "branch" | "pr";
+  readonly commit_sha: string;
+  readonly commit_date: string | null;
+  readonly commit_title: string | null;
+  readonly pr_number: number | null;
+  readonly pr_title: string | null;
+  readonly pr_base_ref: string | null;
+  readonly source: "github_api" | "provisioner_git";
+  readonly synced_at: string;
+}
+
+export interface CommitDiffRecord {
+  readonly base_sha: string;
+  readonly head_sha: string;
+  readonly status: "ahead" | "behind" | "diverged" | "identical" | "unknown";
+  readonly ahead_by: number;
+  readonly behind_by: number;
+  readonly changed_files: readonly string[];
+  readonly source: "github_api" | "provisioner_git";
+  readonly synced_at: string;
+}
+
+export interface ScenarioHistoryItem {
+  readonly lab_run_id: string;
+  readonly attempt_id: string | null;
+  readonly scenario_id: string;
+  readonly version_id: string;
+  readonly status: RunStatus;
+  readonly verdict: Verdict | null;
+  readonly trigger_source: RunTriggerSource;
+  readonly requested_target_kind: TargetRefKind | null;
+  readonly requested_ref: string | null;
+  readonly target_checkout: string | null;
+  readonly requested_commit_sha: string | null;
+  readonly executed_commit_sha: string | null;
+  readonly executed_commit_date: string | null;
+  readonly commit_mismatch: boolean;
+  readonly target_dirty: boolean;
+  readonly executed_worktree_state: "clean" | "dirty" | "unknown" | null;
+  readonly executed_source_snapshot_sha256: string | null;
+  readonly executed_built_at_utc: string | null;
+  readonly executed_product_version: string | null;
+  readonly environment_id: string;
+  readonly requested_profile: string;
+  readonly resolved_profile: string | null;
+  readonly requested_lane: ExecutionLane | null;
+  readonly resolved_lane: ExecutionLane | null;
+  readonly provenance_completeness: ProvenanceCompleteness;
+  readonly missing_provenance_fields: readonly string[];
+  readonly external_source: string | null;
+  readonly external_run_id: string | null;
+  readonly external_run_attempt: number | null;
+  readonly external_job_id: string | null;
+  readonly external_job_url: string | null;
+  readonly external_pr_number: number | null;
+  readonly requested_by: string;
+  readonly machine_id: string | null;
+  readonly duration_ms: number | null;
+  readonly assertions_total: number;
+  readonly assertions_failed: number;
+  readonly cases_total: number;
+  readonly cases_failed: number;
+  readonly created_at: string;
+  readonly finished_at: string | null;
+}
+
+export interface ScenarioHistoryResponse {
+  readonly scenario_id: string;
+  readonly total: number;
+  readonly limit: number;
+  readonly offset: number;
+  readonly items: readonly ScenarioHistoryItem[];
+}
+
+export interface RegressionDiffAssertion {
+  readonly assertion_id: string;
+  readonly kind: string;
+  readonly pass_observed: unknown;
+  readonly fail_observed: unknown;
+  readonly expected: unknown;
+  readonly fail_deviation: Record<string, unknown> | null;
+}
+
+export interface RegressionDiffCase {
+  readonly name: string;
+  readonly suite_name: string | null;
+  readonly pass_status: string | null;
+  readonly fail_status: string;
+  readonly message: string | null;
+}
+
+export interface ScenarioRegressionSummary {
+  readonly scenario_id: string;
+  readonly branch: string | null;
+  readonly environment_id: string | null;
+  readonly lane: string | null;
+  readonly state: "passing" | "regressed" | "initial_failure" | "no_data";
+  readonly latest_run: ScenarioHistoryItem | null;
+  readonly last_comparable_pass: ScenarioHistoryItem | null;
+  readonly first_failure: ScenarioHistoryItem | null;
+  readonly scenario_version_changed: boolean;
+  readonly changed_assertions: readonly RegressionDiffAssertion[];
+  readonly changed_cases: readonly RegressionDiffCase[];
+}
+
+export interface RegressionMatrixColumn {
+  readonly commit_sha: string;
+  readonly short_sha: string;
+  readonly commit_date: string | null;
+  readonly ref_label: string | null;
+  readonly built_at_utc: string | null;
+  readonly latest_run_at: string;
+}
+
+export interface RegressionMatrixCell {
+  readonly lab_run_id: string;
+  readonly verdict: Verdict | null;
+  readonly status: RunStatus;
+  readonly version_id: string;
+  readonly provenance_completeness: ProvenanceCompleteness;
+  readonly target_dirty: boolean;
+  readonly resolved_lane: ExecutionLane | null;
+  readonly external_job_url: string | null;
+  readonly created_at: string;
+}
+
+export interface RegressionMatrixRow {
+  readonly scenario_id: string;
+  readonly title: string;
+  readonly test_level: TestLevel;
+  readonly product_area: ProductArea;
+  readonly purposes: readonly string[];
+  readonly evidence_tier: EvidenceTier;
+  readonly requested_lane: ExecutionLane | null;
+  readonly freshness: ScenarioFreshnessRecord | null;
+  readonly cells: Record<string, RegressionMatrixCell>;
+}
+
+export interface RegressionMatrixResponse {
+  readonly branch: string;
+  readonly remote_head_sha: string | null;
+  readonly columns: readonly RegressionMatrixColumn[];
+  readonly rows: readonly RegressionMatrixRow[];
+  readonly summary: {
+    readonly total_scenarios: number;
+    readonly current_count: number;
+    readonly stale_unrelated_count: number;
+    readonly needs_rerun_count: number;
+    readonly never_run_count: number;
+    readonly unknown_count: number;
+  };
+}
+
+export interface CiIngestRunRequest {
+  readonly schema_version?: "fullmagvalid/ci-report-v1";
+  readonly scenario_id: string;
+  readonly provider: "github_actions" | "external";
+  readonly repo?: string;
+  readonly workflow?: string;
+  readonly job_name?: string;
+  readonly external_run_id: string;
+  readonly external_run_attempt?: number;
+  readonly external_job_id?: string | null;
+  readonly external_job_url?: string | null;
+  readonly external_pr_number?: number | null;
+  readonly ref_name?: string | null;
+  readonly commit_sha: string;
+  readonly commit_date?: string | null;
+  readonly worktree_state?: "clean" | "dirty" | "unknown";
+  readonly source_snapshot_sha256?: string | null;
+  readonly environment_id?: string | null;
+  readonly profile?: string | null;
+  readonly resolved_lane?: ExecutionLane | null;
+  readonly resolved_solver_spec?: ResolvedSolverSpec | null;
+  readonly fidelity_status?: FidelityStatusKind | null;
+  readonly fidelity_checks?: readonly FidelityCheckRecord[];
+  readonly unsupported_reason?: string | null;
+  readonly target_execution_id?: string | null;
+  readonly build_identity?: BuildIdentitySnapshot | null;
+  readonly verdict: "passed" | "failed" | "cancelled" | "timed_out" | "infra_error";
+  readonly duration_ms?: number | null;
+  readonly requested_by?: string;
+  readonly machine_id?: string | null;
+  readonly cases?: readonly AttemptTestCaseInput[];
+  readonly summary?: string | null;
+  readonly started_at?: string | null;
+  readonly finished_at?: string | null;
+}
+
+export interface CiIngestRunResponse {
+  readonly run: LabRunRecord;
+  readonly deduplicated: boolean;
+  readonly ingest_idempotency_key: string;
+}
+
+export interface DeclarativeCatalogEntry {
+  readonly scenario_id: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly mode: ScenarioMode;
+  readonly ui_scope?: UiScope | null;
+  readonly target: string;
+  readonly profile: string;
+  readonly timeout_s?: number;
+  readonly test_level: TestLevel;
+  readonly purposes: readonly string[];
+  readonly product_area: ProductArea;
+  readonly evidence_tier: EvidenceTier;
+  readonly execution_adapter: ExecutionAdapter;
+  readonly requested_lane?: ExecutionLane | null;
+  readonly repo_suite_key?: string | null;
+  readonly watch_paths?: readonly string[];
+  readonly command?: readonly string[];
+  readonly docker_image?: string;
+  readonly steps: readonly ScenarioStep[];
+  readonly assertions: readonly ScenarioAssertion[];
+  readonly entrypoint_source?: string;
+  readonly source_kind?: StudySourceKind | null;
+  readonly study_family?: string | null;
+  readonly package_files?: Record<string, string>;
+  readonly default_variants?: readonly StudyVariantConfigRecord[];
+  readonly inline_references?: readonly ReferenceArtifactInput[];
+}
+
+export interface SuiteSelector {
+  readonly test_levels?: readonly TestLevel[];
+  readonly purposes?: readonly string[];
+  readonly product_areas?: readonly ProductArea[];
+  readonly lanes?: readonly ExecutionLane[];
+}
+
+export type HubUpdaterState =
+  | "idle"
+  | "queued"
+  | "checking"
+  | "downloading"
+  | "building"
+  | "backing_up"
+  | "swapping"
+  | "verifying"
+  | "succeeded"
+  | "up_to_date"
+  | "rolled_back"
+  | "failed";
+
+export interface HubBuildMetadata {
+  readonly commit_sha: string | null;
+  readonly branch: string | null;
+  readonly source: string | null;
+  readonly built_at: string | null;
+  readonly previous_commit_sha?: string | null;
+}
+
+export interface HubUpdateSettings {
+  readonly auto_update_enabled: boolean;
+  readonly auto_update_only_when_idle: boolean;
+}
+
+export interface HubUpdateStatusSnapshot {
+  readonly supported: boolean;
+  readonly unsupported_reason: string | null;
+  readonly updater_task_name: string | null;
+  readonly target_branch: string;
+  readonly repo: string;
+  readonly installed_commit_sha: string | null;
+  readonly installed_branch: string | null;
+  readonly installed_source: string | null;
+  readonly installed_built_at: string | null;
+  readonly remote_commit_sha: string | null;
+  readonly remote_commit_date: string | null;
+  readonly remote_commit_title: string | null;
+  readonly diff_status: "identical" | "ahead" | "behind" | "diverged" | "unknown" | null;
+  readonly commits_behind: number | null;
+  readonly testlab_files_changed: readonly string[];
+  readonly testlab_files_changed_total: number;
+  readonly update_available: boolean;
+  readonly auto_update_eligible: boolean;
+  readonly update_reason: string;
+  readonly queue_busy: boolean;
+  readonly queue_pending: number;
+  readonly queue_running: number;
+  readonly auto_update_enabled: boolean;
+  readonly auto_update_only_when_idle: boolean;
+  readonly updater_state: HubUpdaterState;
+  readonly in_progress: boolean;
+  readonly triggered_by: string | null;
+  readonly last_started_at: string | null;
+  readonly last_finished_at: string | null;
+  readonly last_target_sha: string | null;
+  readonly last_failed_target_sha: string | null;
+  readonly last_error: string | null;
+  readonly last_backup_path: string | null;
+  readonly log_tail: string;
+}
+
+// ── FullMagValid v3: Physical Study Workbench, Solver Matrix, Fidelity Gate, MuMax3 Oracle & Convergence ──
+
+export type StudySourceKind = "mx3" | "fullmag_python";
+export type SolverEngineKind = "fullmag" | "mumax3";
+export type SolverDiscretization = "fdm" | "fdm_multilayer" | "fem";
+export type SolverDevice = "cpu" | "gpu";
+export type SolverPrecision = "single" | "double";
+export type SolverExecutionMode = "strict" | "extended" | "hybrid";
+export type FemDemagStrategy = "auto" | "poisson_robin" | "poisson_dirichlet" | "fredkin_koehler";
+export type LlgIntegratorChoice = "heun" | "rk4" | "rk23" | "rk45" | "abm3";
+export type RelaxationAlgorithmChoice =
+  | "llg_overdamped"
+  | "projected_gradient_bb"
+  | "nonlinear_cg"
+  | "tangent_plane_implicit";
+
+export type ExecutionStatusKind =
+  | "completed"
+  | "failed"
+  | "timed_out"
+  | "infra_error"
+  | "unsupported_combination"
+  | "cancelled";
+
+export type FidelityStatusKind =
+  | "verified"
+  | "warning"
+  | "diverged"
+  | "not_applicable";
+
+export type PhysicsVerdictKind =
+  | "passed"
+  | "failed"
+  | "incomplete"
+  | "blocked_by_fidelity"
+  | "not_evaluated";
+
+export interface FemAirboxConfig {
+  readonly padding_factor: number;
+  readonly boundary: "poisson_robin" | "poisson_dirichlet";
+  readonly hmax_nm: number;
+  readonly hmin_nm?: number | null;
+  readonly growth_rate: number;
+}
+
+export interface SolverExecutionSpec {
+  readonly engine: SolverEngineKind;
+  readonly variant_id?: string | null;
+  readonly label?: string | null;
+  readonly discretization?: SolverDiscretization | null;
+  readonly device: SolverDevice;
+  readonly precision: SolverPrecision;
+  readonly execution_mode?: SolverExecutionMode | null;
+  readonly fem_demag?: FemDemagStrategy | null;
+  readonly fem_airbox?: FemAirboxConfig | null;
+  readonly integrator?: LlgIntegratorChoice | null;
+  readonly relaxation?: RelaxationAlgorithmChoice | null;
+  readonly script_path?: string | null;
+  readonly effective_script_source?: "auto_generated" | "user_override" | null;
+  readonly effective_script_sha256?: string | null;
+  readonly oracle_cache_policy?: "reuse_by_script_hash" | "force_rerun" | null;
+  readonly sweep_param_name?: string | null;
+  readonly sweep_param_value?: string | null;
+  readonly sweep_param_numeric?: number | null;
+  readonly sweep_param_unit?: string | null;
+}
+
+export interface ResolvedSolverSpec {
+  readonly engine: SolverEngineKind;
+  readonly discretization?: SolverDiscretization | null;
+  readonly device: SolverDevice;
+  readonly precision: SolverPrecision;
+  readonly fdm_precision_policy?: string | null;
+  readonly execution_mode?: SolverExecutionMode | null;
+  readonly fem_demag?: FemDemagStrategy | null;
+  readonly integrator?: LlgIntegratorChoice | null;
+  readonly relaxation?: RelaxationAlgorithmChoice | null;
+  readonly oracle_version?: string | null;
+  readonly gpu_name?: string | null;
+  readonly cuda_version?: string | null;
+  readonly script_sha256?: string | null;
+}
+
+export interface FidelityCheckRecord {
+  readonly check_id: string;
+  readonly label: string;
+  readonly expected: unknown;
+  readonly observed: unknown;
+  readonly passed: boolean;
+  readonly severity: "error" | "warning";
+  readonly source_line?: number | null;
+  readonly detail?: string | null;
+}
+
+export interface ImporterDiagnosticItem {
+  readonly line: number;
+  readonly construct: string;
+  readonly symbol: string;
+  readonly message: string;
+  readonly severity: "partial" | "unsupported";
+}
+
+export interface Mx3ExpectExpression {
+  readonly line: number;
+  readonly label: string;
+  readonly actual_expr: string;
+  readonly expected_value: number | null;
+  readonly tolerance: number | null;
+}
+
+export interface Mx3TranslateResponse {
+  readonly translator_source: "fullmag_importer" | "static_analyzer";
+  readonly study_py: string;
+  readonly diagnostics: readonly ImporterDiagnosticItem[];
+  readonly fidelity_status: FidelityStatusKind;
+  readonly extracted_expects: readonly Mx3ExpectExpression[];
+  readonly detected_grid: readonly [number, number, number] | null;
+  readonly detected_cell_m: readonly [number, number, number] | null;
+  readonly stages_detected: number;
+}
+
+export interface PlannerCapabilityCell {
+  readonly cell_id: string;
+  readonly engine: SolverEngineKind;
+  readonly label: string;
+  readonly discretization: SolverDiscretization | null;
+  readonly device: SolverDevice;
+  readonly precision: SolverPrecision;
+  readonly fem_demag?: FemDemagStrategy | null;
+  readonly requires_airbox: boolean;
+  readonly supported: boolean;
+  readonly precision_policy_id: string | null;
+  readonly reason: string;
+}
+
+export interface StudyVariantConfigRecord {
+  readonly variant_id: string;
+  readonly label: string;
+  readonly spec: SolverExecutionSpec;
+  readonly enabled: boolean;
+  readonly auto_generated_script?: string | null;
+  readonly override_script?: string | null;
+}
+
+export interface RenderVariantsRequest {
+  readonly study_py: string;
+  readonly reference_mx3?: string | null;
+  readonly variants: readonly StudyVariantConfigRecord[];
+  readonly include_mumax3_oracle?: boolean;
+  readonly mumax3_include_sweep?: boolean;
+  readonly mumax3_force_rerun?: boolean;
+  readonly sweep_param_name?: string | null;
+  readonly sweep_param_unit?: string | null;
+  readonly sweep_points?: readonly { readonly label: string; readonly value: number }[];
+}
+
+export interface RenderedVariantJobPreview {
+  readonly job_index: number;
+  readonly node_id: string;
+  readonly variant_id: string;
+  readonly label: string;
+  readonly spec: SolverExecutionSpec;
+  readonly script_filename: string;
+  readonly script_source: "auto_generated" | "user_override" | "reference_mx3";
+  readonly effective_script: string;
+  readonly blocked: boolean;
+  readonly block_reason: string | null;
+  readonly target_environment_id: string;
+  readonly preferred_worker_hint: string;
+  readonly cache_policy: string;
+}
+
+export interface RenderVariantsResponse {
+  readonly total_simulations: number;
+  readonly runnable_simulations: number;
+  readonly blocked_simulations: number;
+  readonly jobs: readonly RenderedVariantJobPreview[];
+  readonly worker_summary: readonly {
+    readonly worker_hint: string;
+    readonly environment_id: string;
+    readonly job_count: number;
+  }[];
+  readonly capabilities: readonly PlannerCapabilityCell[];
+}
+
+export interface CampaignDagNodeRecord {
+  readonly node_id: string;
+  readonly kind: "root" | "oracle" | "variant_run" | "aggregation";
+  readonly branch_id: string;
+  readonly branch_label: string;
+  readonly title: string;
+  readonly subtitle: string;
+  readonly lab_run_id: string | null;
+  readonly attempt_id: string | null;
+  readonly spec: SolverExecutionSpec | null;
+  readonly resolved_spec: ResolvedSolverSpec | null;
+  readonly status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  readonly execution_status: ExecutionStatusKind | null;
+  readonly fidelity_status: FidelityStatusKind | null;
+  readonly physics_verdict: PhysicsVerdictKind | null;
+  readonly verdict: Verdict | null;
+  readonly progress_pct: number;
+  readonly worker_id: string | null;
+  readonly duration_ms: number | null;
+  readonly vram_peak_bytes: number | null;
+  readonly ram_peak_bytes: number | null;
+  readonly cache_hit: boolean;
+  readonly primary_metric_label: string | null;
+  readonly primary_metric_value: number | null;
+  readonly primary_metric_unit: string | null;
+  readonly tolerance_budget_pct: number | null;
+}
+
+export interface CampaignDagEdgeRecord {
+  readonly from_node_id: string;
+  readonly to_node_id: string;
+  readonly style: "solid" | "reference_dashed";
+}
+
+export interface ComparisonCampaignRecord {
+  readonly campaign_id: string;
+  readonly scenario_id: string;
+  readonly version_id: string;
+  readonly title: string;
+  readonly target_ref_kind: TargetRefKind | null;
+  readonly target_ref: string | null;
+  readonly target_checkout: string | null;
+  readonly target_commit_sha: string | null;
+  readonly target_node_id: string | null;
+  readonly target_dirty: boolean;
+  readonly baseline_mode: "oracle_mumax3" | "baseline_variant" | "analytical";
+  readonly baseline_run_id: string | null;
+  readonly sweep_param_name: string | null;
+  readonly sweep_param_unit: string | null;
+  readonly status: "queued" | "running" | "completed" | "cancelled";
+  readonly execution_summary: {
+    readonly total: number;
+    readonly completed: number;
+    readonly running: number;
+    readonly queued: number;
+    readonly failed: number;
+    readonly unsupported: number;
+  };
+  readonly fidelity_status: FidelityStatusKind;
+  readonly physics_summary: {
+    readonly passed: number;
+    readonly warn: number;
+    readonly failed: number;
+    readonly blocked: number;
+  };
+  readonly run_ids: readonly string[];
+  readonly nodes: readonly CampaignDagNodeRecord[];
+  readonly edges: readonly CampaignDagEdgeRecord[];
+  readonly requested_by: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface CreateCampaignInput {
+  readonly version_id?: string | null;
+  readonly title?: string | null;
+  readonly target_ref_kind?: TargetRefKind | null;
+  readonly target_ref?: string | null;
+  readonly target_checkout?: string | null;
+  readonly target_commit?: string | null;
+  readonly target_node_id?: string | null;
+  readonly provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
+  readonly force_rerun?: boolean;
+  readonly include_mumax3_oracle?: boolean;
+  readonly mumax3_include_sweep?: boolean;
+  readonly mumax3_force_rerun?: boolean;
+  readonly baseline_mode?: "oracle_mumax3" | "baseline_variant" | "analytical";
+  readonly variants: readonly StudyVariantConfigRecord[];
+  readonly sweep_param_name?: string | null;
+  readonly sweep_param_unit?: string | null;
+  readonly sweep_points?: readonly { readonly label: string; readonly value: number }[];
+  readonly requested_by?: string;
+  readonly idempotency_key?: string | null;
+}
+
+export interface AttemptNumericMetricRecord {
+  readonly metric_id: string;
+  readonly attempt_id: string;
+  readonly lab_run_id: string;
+  readonly scenario_id: string;
+  readonly version_id: string;
+  readonly campaign_id: string | null;
+  readonly metric_key: string;
+  readonly unit: string;
+  readonly actual_value: number;
+  readonly expected_value: number | null;
+  readonly abs_error: number | null;
+  readonly rel_error: number | null;
+  readonly tolerance_budget_pct: number | null;
+  readonly solver_engine: SolverEngineKind;
+  readonly discretization: SolverDiscretization | null;
+  readonly device: SolverDevice;
+  readonly precision: SolverPrecision;
+  readonly variant_label: string;
+  readonly sweep_param_name: string | null;
+  readonly sweep_param_numeric: number | null;
+  readonly commit_sha: string | null;
+  readonly commit_date: string | null;
+  readonly ref_name: string | null;
+  readonly is_dirty: boolean;
+  readonly verdict: Verdict | null;
+  readonly duration_ms: number | null;
+  readonly vram_peak_bytes: number | null;
+  readonly ram_peak_bytes: number | null;
+  readonly gpu_label: string | null;
+  readonly created_at: string;
+}
+
+export interface AlignedSeriesChannel {
+  readonly run_id: string;
+  readonly label: string;
+  readonly solver_engine: SolverEngineKind;
+  readonly discretization: SolverDiscretization | null;
+  readonly device: SolverDevice;
+  readonly precision: SolverPrecision;
+  readonly is_baseline: boolean;
+  /** Times for these trajectory and residual samples. Omitted by legacy responses. */
+  readonly x_values?: readonly number[];
+  readonly y_values: readonly number[];
+  readonly delta_values: readonly number[];
+  readonly max_abs_error: number;
+  readonly l2_error: number;
+  readonly rel_l2_error: number | null;
+  readonly rms_error: number;
+  readonly tolerance_budget_pct: number | null;
+  readonly passed: boolean | null;
+  readonly duration_ms: number | null;
+  readonly speedup_vs_baseline: number | null;
+  readonly vram_peak_bytes: number | null;
+  readonly ram_peak_bytes: number | null;
+  readonly execution_status: ExecutionStatusKind | null;
+  readonly fidelity_status: FidelityStatusKind | null;
+  readonly physics_verdict: PhysicsVerdictKind | null;
+}
+
+export interface StudyResultsComparisonResponse {
+  readonly scenario_id: string;
+  readonly campaign_id: string | null;
+  readonly metric_key: string;
+  readonly x_label: string;
+  readonly x_unit: string;
+  readonly y_unit: string;
+  readonly baseline_run_id: string | null;
+  readonly x_values: readonly number[];
+  readonly atol: number | null;
+  readonly rtol: number | null;
+  readonly available_metrics: readonly string[];
+  readonly channels: readonly AlignedSeriesChannel[];
+  readonly scalar_rows: readonly {
+    readonly metric_key: string;
+    readonly unit: string;
+    readonly expected_value: number | null;
+    readonly values_by_run_id: Record<
+      string,
+      {
+        readonly actual: number;
+        readonly abs_error: number | null;
+        readonly rel_error: number | null;
+        readonly tolerance_budget_pct: number | null;
+      }
+    >;
+  }[];
+}
+
+export interface ConvergenceOrderSeries {
+  readonly series_key: string;
+  readonly label: string;
+  readonly solver_engine: SolverEngineKind;
+  readonly discretization: SolverDiscretization | null;
+  readonly device: SolverDevice;
+  readonly precision: SolverPrecision;
+  readonly points: readonly {
+    readonly run_id: string;
+    readonly param_label: string;
+    readonly param_value: number;
+    readonly error: number;
+    readonly passed: boolean | null;
+  }[];
+  readonly observed_order_p: number | null;
+  readonly segment_orders: readonly number[];
+  readonly plateau_detected: boolean;
+  readonly finest_passed: boolean | null;
+}
+
+export interface StudyConvergenceResponse {
+  readonly scenario_id: string;
+  readonly campaign_id: string | null;
+  readonly metric_key: string;
+  readonly sweep_param_name: string;
+  readonly sweep_param_unit: string;
+  readonly threshold: number | null;
+  readonly target_order_p: number | null;
+  readonly series: readonly ConvergenceOrderSeries[];
+}
+
+export interface CheckoutTrendPoint {
+  readonly commit_sha: string;
+  readonly short_sha: string;
+  readonly commit_date: string | null;
+  readonly ref_label: string | null;
+  readonly is_dirty: boolean;
+  readonly run_count: number;
+  readonly median_value: number;
+  readonly min_value: number;
+  readonly max_value: number;
+  readonly stddev_value: number;
+  readonly median_abs_error: number | null;
+  readonly median_duration_ms: number | null;
+  readonly median_vram_bytes: number | null;
+  readonly criteria_versions: readonly string[];
+  readonly gpu_labels: readonly string[];
+  readonly runs: readonly {
+    readonly lab_run_id: string;
+    readonly version_id: string;
+    readonly actual_value: number;
+    readonly abs_error: number | null;
+    readonly verdict: Verdict | null;
+    readonly duration_ms: number | null;
+    readonly created_at: string;
+  }[];
+}
+
+export interface StudyCheckoutTrendsResponse {
+  readonly scenario_id: string;
+  readonly metric_key: string;
+  readonly unit: string;
+  readonly available_metrics: readonly string[];
+  readonly threshold: number | null;
+  readonly series: readonly {
+    readonly series_key: string;
+    readonly label: string;
+    readonly solver_engine: SolverEngineKind;
+    readonly discretization: SolverDiscretization | null;
+    readonly device: SolverDevice;
+    readonly precision: SolverPrecision;
+    readonly points: readonly CheckoutTrendPoint[];
+  }[];
+}
+
+export interface DraftCriteriaEvalRequest {
+  readonly lab_run_id: string;
+  readonly assertions: readonly ScenarioAssertion[];
+  readonly inline_references?: readonly ReferenceArtifactInput[];
+}
+
+export interface DraftCriteriaEvalItem {
+  readonly assertion_id: string;
+  readonly kind: AssertionKind;
+  readonly metric_key: string;
+  readonly observed: number | null;
+  readonly expected: number | null;
+  readonly unit: string;
+  readonly deviation: number | null;
+  readonly allowed: number | null;
+  readonly passed: boolean;
+  readonly reason: string | null;
+}
+
+export interface DraftCriteriaEvalResponse {
+  readonly lab_run_id: string;
+  readonly scenario_id: string;
+  readonly would_pass: boolean;
+  readonly results: readonly DraftCriteriaEvalItem[];
 }

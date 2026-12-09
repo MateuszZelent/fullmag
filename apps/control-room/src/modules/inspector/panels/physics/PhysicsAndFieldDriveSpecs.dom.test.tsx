@@ -293,6 +293,7 @@ const mocks = vi.hoisted(() => ({
     scene_revision: 44,
   },
   physicsGraphModules: [] as Record<string, unknown>[],
+  physicsGraphSceneRevision: 44,
   commitTransaction: vi
     .fn()
     .mockResolvedValue({ committed_scene: { revision: 45, scene_revision: 45 }, scene_revision: 45 }),
@@ -508,10 +509,11 @@ vi.mock("@/kernel/resources/geometryLifecycleResources", async (importOriginal) 
 }));
 
 vi.mock("@/kernel/resources/physicsGraphResources", () => ({
+  PHYSICS_GRAPH_RESOURCE_KEY: "model.physics-graph",
   usePhysicsGraphResource: () => ({
     data: {
       schema_version: "physics_graph.v1",
-      scene_revision: 44,
+      scene_revision: mocks.physicsGraphSceneRevision,
       modules: mocks.physicsGraphModules,
       edges: [],
     },
@@ -704,12 +706,12 @@ describe("Physics, Transport, Spin & FieldDrive Specs (Wave 4 Parity)", () => {
     mocks.openDocs.mockClear();
   });
 
-  it("wires 40 distinct route IDs and components in MODEL_PHYSICS_ROUTES", () => {
-    expect(MODEL_PHYSICS_ROUTES).toHaveLength(40);
+  it("wires 44 distinct route IDs and components in MODEL_PHYSICS_ROUTES", () => {
+    expect(MODEL_PHYSICS_ROUTES).toHaveLength(44);
     const ids = new Set(MODEL_PHYSICS_ROUTES.map((r) => r.id));
     const components = new Set(MODEL_PHYSICS_ROUTES.map((r) => r.component));
-    expect(ids.size).toBe(40);
-    expect(components.size).toBe(40);
+    expect(ids.size).toBe(44);
+    expect(components.size).toBe(44);
   });
 
   it("preserves authored params on ObjectPhysics toggle, supports Present removal, blocks Magnetoelastic HTTP 400, and passes typed creation refs", async () => {
@@ -1422,5 +1424,136 @@ describe("Physics, Transport, Spin & FieldDrive Specs (Wave 4 Parity)", () => {
       expect.objectContaining({ kind: "physics.field-drives" }),
       "inspector",
     );
+  });
+
+  it("matches backend external_field to zeeman and never flashes 'Module absent from current physics graph' before or after Apply (Bug #9d)", async () => {
+    const prevExternalField = (mocks.sceneData.study as Record<string, unknown>).external_field;
+    const prevSceneRev = mocks.sceneData.revision;
+    const prevSceneRevField = mocks.sceneData.scene_revision;
+    const prevGraphRev = mocks.physicsGraphSceneRevision;
+    const prevModules = mocks.physicsGraphModules;
+
+    try {
+      // 1. Before Apply: Zeeman disabled (no study.external_field), other modules exist in graph.
+      delete (mocks.sceneData.study as Record<string, unknown>).external_field;
+      mocks.sceneData.revision = 44;
+      mocks.sceneData.scene_revision = 44;
+      mocks.physicsGraphSceneRevision = 44;
+      mocks.physicsGraphModules = [
+        {
+          id: "global:demag",
+          kind: "demag",
+          source_path: "study.demag_enabled",
+          activation: "active",
+          capability: { status: "supported", lane: "fem" },
+          depends_on: [],
+          applies_to: [{ kind: "global" }],
+          presentation: { family: "demag", title: "Demag" },
+        },
+      ];
+
+      const zeemanSelection: Selection = {
+        kind: "physics.module",
+        label: "External magnetic field (Zeeman)",
+        moduleSource: "explorer",
+        nodeId: "model:physics:global:module:zeeman",
+        objectId: null,
+        ref: {
+          kind: "physics.module",
+          nodeId: "model:physics:global:module:zeeman",
+          physicsActivation: "inactive",
+          physicsModuleId: "zeeman",
+          physicsModuleKind: "zeeman",
+          physicsScopeKind: "global",
+          type: "physics-module",
+        },
+      };
+
+      mounted = mountWave4TestElement(
+        <PhysicsModuleInspectorPanel selection={zeemanSelection} />,
+      );
+      expect(mounted.host.textContent).toContain("External Zeeman Field");
+      expect(mounted.host.textContent).not.toContain(
+        "Module absent from current physics graph",
+      );
+
+      // Enable Zeeman and Apply -> must invalidate PHYSICS_GRAPH_RESOURCE_KEY ("model.physics-graph")
+      const enableSwitch = findElement(
+        mounted.host,
+        (el) => el.getAttribute("role") === "switch",
+      );
+      expect(enableSwitch).not.toBeNull();
+      act(() => {
+        enableSwitch?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+      const applyBtn = findElement(
+        mounted.host,
+        (el) => el.tagName === "BUTTON" && Boolean(el.textContent?.includes("Apply")),
+      );
+      expect(applyBtn).not.toBeNull();
+      mocks.invalidate.mockClear();
+      await act(async () => {
+        applyBtn?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+      expect(mocks.invalidate).toHaveBeenCalledWith("model.physics-graph", 45);
+      expect(mocks.invalidate).toHaveBeenCalledWith(MODEL_PHYSICS_GRAPH_PATH, 45);
+
+      // 2. Immediately after Apply: scene committed at rev 45 with external_field,
+      // while physicsGraph is still behind at rev 44 without external_field -> NO flash!
+      (mocks.sceneData.study as Record<string, unknown>).external_field = [0, 0, 0.05];
+      mocks.sceneData.revision = 45;
+      mocks.sceneData.scene_revision = 45;
+      mocks.physicsGraphSceneRevision = 44;
+      mounted.rerender(
+        <PhysicsModuleInspectorPanel
+          selection={{
+            ...zeemanSelection,
+            ref: {
+              ...(zeemanSelection.ref as NonNullable<Selection["ref"]> & { type: "physics-module" }),
+              physicsModuleId: "global:external_field",
+              physicsActivation: "active",
+            },
+          }}
+        />,
+      );
+      expect(mounted.host.textContent).not.toContain(
+        "Module absent from current physics graph",
+      );
+
+      // 3. After physicsGraph refetches at rev 45 with backend kind "external_field":
+      // selecting with physicsModuleId: "zeeman" / physicsModuleKind: "zeeman" matches canonical kind!
+      mocks.physicsGraphSceneRevision = 45;
+      mocks.physicsGraphModules = [
+        ...mocks.physicsGraphModules,
+        {
+          id: "global:external_field",
+          kind: "external_field",
+          source_path: "study.external_field",
+          activation: "active",
+          capability: { status: "supported", lane: "fem" },
+          depends_on: [],
+          applies_to: [{ kind: "global" }],
+          presentation: { family: "zeeman", title: "External Field" },
+        },
+      ];
+      mounted.rerender(
+        <PhysicsModuleInspectorPanel selection={zeemanSelection} />,
+      );
+      expect(mounted.host.textContent).not.toContain(
+        "Module absent from current physics graph",
+      );
+      expect(mounted.host.textContent).toContain("global:external_field");
+      expect(mounted.host.textContent).toContain("study.external_field");
+    } finally {
+      if (prevExternalField === undefined) {
+        delete (mocks.sceneData.study as Record<string, unknown>).external_field;
+      } else {
+        (mocks.sceneData.study as Record<string, unknown>).external_field = prevExternalField;
+      }
+      mocks.sceneData.revision = prevSceneRev;
+      mocks.sceneData.scene_revision = prevSceneRevField;
+      mocks.physicsGraphSceneRevision = prevGraphRev;
+      mocks.physicsGraphModules = prevModules;
+    }
   });
 });

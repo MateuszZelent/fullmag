@@ -815,6 +815,13 @@ async fn publish_geometry_mesh_build_under_transition(
     }).await?;
     *next_sequence = seq;
     drop(next_sequence);
+    let build_handle = crate::live_geometry_mesh_build::begin_geometry_mesh_build_under_transition(
+        &state,
+        context,
+        &command_id,
+        task_scene.revision,
+    )
+    .await?;
     let task_state = Arc::clone(&state);
     let task_context = context.clone();
     let task_command_id = command_id.clone();
@@ -822,8 +829,13 @@ async fn publish_geometry_mesh_build_under_transition(
     // publish, so scene edits and Stop are not blocked while Gmsh runs.
     tokio::spawn(async move {
         let result = complete_geometry_mesh_build(
-            &task_state, &task_context, &task_command_id, task_scene,
-        ).await;
+            &task_state,
+            &task_context,
+            &task_command_id,
+            task_scene,
+            build_handle,
+        )
+        .await;
         if let Err(error) = result {
             tracing::warn!(command_id = %task_command_id, error = %error,
                 "geometry-only mesh build could not publish its terminal outcome");
@@ -843,33 +855,39 @@ async fn complete_geometry_mesh_build(
     context: &crate::types::CurrentLiveRequestContext,
     command_id: &str,
     scene: SceneDocument,
+    build_handle: crate::types::ActiveGeometryMeshBuildHandle,
 ) -> Result<(), ApiError> {
-    let outcome =
-        crate::live_geometry_mesh_build::build_and_publish_geometry_mesh(state, context, command_id, scene)
-            .await;
-    let error = outcome.err().map(|error| error.message);
-    let completed = error.is_none();
-    let _transition = state.current_live_session_transition.lock().await;
-    let snapshot = state.current_live_state.read().await.as_ref().cloned()
-        .ok_or_else(|| ApiError::not_found("no current workspace"))?;
-    crate::ensure_current_live_request_context(&snapshot, context,
-        state.current_live_session_epoch.load(std::sync::atomic::Ordering::Acquire))?;
-    crate::live_command_journal::mutate(state, &snapshot, |ledger| {
-        let record = ledger.iter_mut().find(|record| record.command.command_id == command_id)
-            .ok_or_else(|| ApiError::conflict("mesh build command record missing"))?;
-        if record.status != CommandLifecycleState::Accepted {
-            return Ok(((), false));
+    let cancel_handle = build_handle.cancel.clone();
+    let outcome = crate::live_geometry_mesh_build::build_and_publish_geometry_mesh_with_handle(
+        state,
+        context,
+        command_id,
+        scene,
+        build_handle,
+    )
+    .await;
+    let (cancelled, error_message) = match outcome {
+        Ok(()) => (false, None),
+        Err(error) => {
+            let is_cancelled = cancel_handle.is_cancelled()
+                || error.code.as_deref() == Some(crate::script::PYTHON_HELPER_CANCELLED_CODE);
+            if is_cancelled {
+                (true, None)
+            } else {
+                (false, Some(error.message))
+            }
         }
-        record.status = if completed { CommandLifecycleState::Completed } else { CommandLifecycleState::Failed };
-        record.completed_at_unix_ms = Some(crate::session::unix_time_millis_now());
-        record.completion_status = Some(if completed { crate::types::CommandCompletionState::Completed }
-            else { crate::types::CommandCompletionState::Failed });
-        record.error = error.clone();
-        Ok(((), true))
-    }).await?;
-    let display_revision = state.current_display_selection.read().await.revision;
-    let realtime = crate::current_live_realtime_state_from_snapshot(state, &snapshot, display_revision).await;
-    crate::publish_current_live_realtime_batch_changed(state, &realtime, completed, 0).await
+    };
+    let _transition = state.current_live_session_transition.lock().await;
+    let _ = crate::live_geometry_mesh_build::finalize_geometry_mesh_build_terminal_under_transition(
+        state,
+        context,
+        command_id,
+        cancelled,
+        error_message,
+    )
+    .await?;
+    Ok(())
 }
 
 fn fdm_grid_refresh_targets_active_fdm_lane(snapshot: &SessionStateResponse) -> bool {

@@ -71,6 +71,28 @@ describe("modeDiagnostics", () => {
     expect(phasor0.values[0]).toBeCloseTo(1.0, 6);
     expect(phasorPi2.values[0]).toBeCloseTo(0.0, 6);
 
+    // Phase-invariant envelope peak componentMaxAmplitude stays strictly constant across phi
+    // so harmonic phasor playback can lock a stable symmetric [-M, +M] colorbar range
+    const phases = [0, Math.PI / 6, Math.PI / 4, Math.PI / 2, Math.PI, (3 * Math.PI) / 2];
+    const complexMixed: ComplexModeVector = {
+      reX: [3, -1, 0],
+      imX: [4, 2, 0], // max |m_x| = hypot(3, 4) = 5
+      reY: [0, 0, 6],
+      imY: [0, 0, 8], // max |m_y| = hypot(6, 8) = 10
+      reZ: [0, 0, 0],
+      imZ: [0, 0, 0],
+    };
+    for (const phi of phases) {
+      const px = computeModeScalarField(complexMixed, "phasor", phi, [0, 0, 1], { component: "x" });
+      const py = computeModeScalarField(complexMixed, "phasor", phi, [0, 0, 1], { component: "y" });
+      expect(px.componentMaxAmplitude).toBeCloseTo(5.0, 10);
+      expect(py.componentMaxAmplitude).toBeCloseTo(10.0, 10);
+      for (let i = 0; i < px.values.length; i += 1) {
+        expect(Math.abs(px.values[i]!)).toBeLessThanOrEqual(px.componentMaxAmplitude + 1e-12);
+        expect(Math.abs(py.values[i]!)).toBeLessThanOrEqual(py.componentMaxAmplitude + 1e-12);
+      }
+    }
+
     // Phase representation carries amplitude mask in [0, 1] and recommends cyclic twilight
     const phase = computeModeScalarField(vec, "phase", 0, [0, 0, 1]);
     expect(phase.recommendedColormap).toBe("twilight");

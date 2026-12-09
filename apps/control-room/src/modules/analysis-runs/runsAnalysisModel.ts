@@ -552,15 +552,28 @@ export function buildEntriesFromProjectRuns(
   });
 }
 
+function isInternalModalFieldStorePath(path: string): boolean {
+  const normalized = path.trim().replace(/\\/g, "/").toLowerCase();
+  return (
+    normalized.endsWith("/mode_fields.zarr") ||
+    normalized === "mode_fields.zarr" ||
+    normalized.includes("/mode_fields.zarr/") ||
+    normalized.includes("/frequency_domain/") ||
+    normalized.includes("/eigen/")
+  );
+}
+
 export function buildEntriesFromTrajectorySummaries(
   trajectories: readonly TrajectoryFileSummary[],
 ): RunShelfEntry[] {
-  return trajectories.map((traj) =>
-    buildEntryFromAnalysisSource(
-      buildStandaloneSourceFromPath(traj.path, traj.format),
-      { status: "ready" },
-    ),
-  );
+  return trajectories
+    .filter((traj) => !isInternalModalFieldStorePath(traj.path))
+    .map((traj) =>
+      buildEntryFromAnalysisSource(
+        buildStandaloneSourceFromPath(traj.path, traj.format),
+        { status: "ready" },
+      ),
+    );
 }
 
 export function buildMemberEntriesFromFolderBatch(

@@ -4,27 +4,19 @@ import { useCallback, useContext, useEffect, useState, useSyncExternalStore, typ
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
+  AnalyzeCalculationRunsShelf,
   useAnalysisContextSelector,
   useAnalysisContextStore,
   useDerivedDatasetRegistry,
   type AnalyzeModulePanelProps,
 } from "@/kernel/analysis";
-import type { VirtualAntennaPreset } from "@/shared/domain/analysis/spectroscopyFitting";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
-import { Switch } from "@/shared/ui/Switch";
 import {
   formatResonanceNumber,
   resolveResonanceBundle,
 } from "../resonanceModel";
 import { resonanceModuleStore, useResonanceSelector } from "../resonanceStore";
-
-const PRESETS: readonly { id: VirtualAntennaPreset; label: string }[] = [
-  { id: "uniform", label: "Uniform RF" },
-  { id: "microstrip", label: "Microstrip" },
-  { id: "cpw", label: "CPW" },
-  { id: "ubls", label: "μ-BLS Spot" },
-];
 
 export function ResonanceLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const kernel = useContext(KernelContext);
@@ -98,25 +90,10 @@ export function ResonanceLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element
         </Badge>
       </div>
 
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          padding: "var(--fm-space-2)",
-          border: "1px solid var(--fm-border-default)",
-          borderRadius: "var(--fm-radius-md)",
-          background: "var(--fm-bg-surface)",
-          fontSize: "var(--fm-font-size-xs)",
-        }}
-      >
-        <span>ANALYTIC MODEL Kittel / Gilbert</span>
-        <Switch
-          checked={analyticOverlayEnabled}
-          onCheckedChange={(v) => analysisContext.setAnalyticOverlayEnabled(v)}
-          aria-label="Toggle ANALYTIC MODEL Kittel and Gilbert overlays"
-        />
-      </div>
+      <AnalyzeCalculationRunsShelf
+        moduleId="analysis.resonance"
+        title="FMR / Resonance Runs"
+      />
 
       <div style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-1)" }}>
         <span style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)", fontWeight: 600 }}>
@@ -132,8 +109,7 @@ export function ResonanceLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element
               color: "var(--fm-text-muted)",
             }}
           >
-            No FMR or sweep maps registered yet — rendering Kittel &amp; Gilbert{" "}
-            <strong>ANALYTIC MODEL</strong>.
+            No FMR or sweep maps registered yet — configure Kittel / Gilbert models in the right inspector.
           </div>
         ) : (
           bundle.availableDerivedDatasets.map((ds) => {
@@ -155,25 +131,6 @@ export function ResonanceLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element
             );
           })
         )}
-      </div>
-
-      <div style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-1)" }}>
-        <span style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)", fontWeight: 600 }}>
-          Virtual Antenna / μ-BLS
-        </span>
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "var(--fm-space-1)" }}>
-          {PRESETS.map((p) => (
-            <Button
-              key={p.id}
-              size="sm"
-              variant={antennaPreset === p.id ? "primary" : "ghost"}
-              aria-pressed={antennaPreset === p.id}
-              onClick={() => resonanceModuleStore.setAntennaPreset(p.id)}
-            >
-              {p.label}
-            </Button>
-          ))}
-        </div>
       </div>
 
       <div style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-1)" }}>

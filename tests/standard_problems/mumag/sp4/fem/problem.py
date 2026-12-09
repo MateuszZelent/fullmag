@@ -52,9 +52,8 @@ def _validate_compatibility_topology(
     ):
         raise ValueError(
             "FULLMAG_SP4_COMPATIBILITY=mumax3 requires "
-            "FULLMAG_SP4_TOPOLOGY_VARIANT=all_tet: mixed_p1 contains pyramid "
-            "cells and resolves Poisson-Robin to a P1 scalar potential, so it "
-            "cannot provide a MuMax3-compatible FEM texture or energy"
+            f"FULLMAG_SP4_TOPOLOGY_VARIANT=all_tet: {topology_variant} is not "
+            "part of the MuMax3/FDM compatibility profile"
         )
     if compatibility_mode == MUMAX3_COMPATIBILITY_MODE and airbox != "baseline":
         raise ValueError(
@@ -184,28 +183,28 @@ def build_study(request: SP4RunRequest):
     body.alpha = CONTRACT.alpha
     body.m = (fm.init.UniformMagnetization(CONTRACT.initial_m) if request.initial_state is None else fm.load_magnetization(request.initial_state, format="json"))
     if request.topology_variant == "all_tet":
-        if request.compatibility_mode == MUMAX3_COMPATIBILITY_MODE:
-            # The MuMax3 comparison lane needs the independent P2 scalar
-            # potential (mixed meshes with pyramids are intentionally P1).
-            # Do not add component-restricted sub-box fields here: Gmsh's
-            # component-volume restriction is not a safe global background
-            # field for a shared airbox and would refine the overlapping air
-            # slab at the 1 nm target. The 3 nm body mesh already matches the
-            # MuMax3 cell scale and the P2 potential controls the demag error.
-            body.mesh(
-                maximum_element_size=mesh.hmax_m,
-                algorithm_2d=1,
-                algorithm_3d=1,
-                # Native OCC Delaunay can leave a sub-threshold sliver in the
-                # 3 nm film/airbox fragment.  Netgen relocates the generated
-                # first-order tetrahedra before MeshIR extraction while
-                # preserving the conformal CAD boundaries and region markers.
-                optimize="Netgen",
-                optimize_iterations=1,
-                order=1,
-            )
-        else:
-            body.mesh(maximum_element_size=mesh.hmax_m, order=1)
+        # Both mumax3 and native all_tet lanes use the independent P2 scalar
+        # potential (no pyramid cells) and Netgen optimization so baseline vs
+        # expanded airbox studies remain apples-to-apples without OCC Delaunay
+        # slivers in the film/airbox fragment.
+        body.mesh(
+            maximum_element_size=mesh.hmax_m,
+            algorithm_2d=1,
+            algorithm_3d=1,
+            optimize="Netgen",
+            optimize_iterations=1,
+            order=1,
+        )
+    elif request.topology_variant == "pure_prism_p2":
+        body.mesh.thin_film(
+            minimum_element_size=mesh.hmax_m,
+            maximum_element_size=mesh.hmax_m,
+            layers=request.layers,
+            topology="prismatic",
+            exact_layers=True,
+            transition="pure_prism",
+            order=1,
+        )
     else:
         body.mesh.thin_film(
             minimum_element_size=mesh.hmax_m,
@@ -217,7 +216,13 @@ def build_study(request: SP4RunRequest):
             order=1,
         )
     study.demag(realization="poisson_robin")
-    study.fem_demag_solver(solver="CG", preconditioner="AMG", rtol=1e-12, max_iterations=500)
+    demag_max_iterations = 1000 if request.topology_variant == "pure_prism_p2" else 500
+    study.fem_demag_solver(
+        solver="CG",
+        preconditioner="AMG",
+        rtol=1e-12,
+        max_iterations=demag_max_iterations,
+    )
     study.build_domain_mesh()
     table_quantities = [
         "step",

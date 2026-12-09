@@ -2338,10 +2338,10 @@ FrequencyDomainContractResult solve_gpu_floquet_shared_domain(
         ? std::strcmp(assembly.gauge_policy, "none") == 0
         : std::strcmp(assembly.boundary_kind, "pure_neumann") == 0 &&
           std::strcmp(assembly.gauge_policy, "require_invertible") == 0;
-    if (!has_nontrivial_magnetic_phase || !gauge_supported) {
+    if ((!coercive_boundary && !has_nontrivial_magnetic_phase) || !gauge_supported) {
         return floquet_cudss_request_error(
             request, "cudss_floquet_phase_or_gauge_unsupported",
-            "FEM GPU cuDSS Floquet needs a nontrivial signed phase on a magnetic seam and an invertible potential block");
+            "FEM GPU cuDSS Floquet needs a coercive outer boundary or a nontrivial signed phase on a magnetic seam, and an invertible potential block");
     }
 
     const bool is_window =

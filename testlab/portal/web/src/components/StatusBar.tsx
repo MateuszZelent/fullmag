@@ -27,7 +27,7 @@ export function StatusBar({
     <section
       className="fm-slot"
       data-slot-id="status-bar"
-      aria-label="Pasek stanu TestLab"
+      aria-label="Pasek stanu FullMagValid"
     >
       <footer className="fm-status-bar" data-testid="status-bar">
         <span

@@ -391,6 +391,9 @@ pub enum StudyPrimitiveStageKind {
     Eigenmodes,
     FrequencyResponse,
     Hysteresis,
+    IvSweep,
+    BiasCurrentSweep,
+    RfFrequencySweep,
     AntennaFieldSolve,
     ChangeDevice,
     AddFieldDrive,
@@ -416,6 +419,9 @@ impl StudyPrimitiveStageKind {
         Self::Eigenmodes,
         Self::FrequencyResponse,
         Self::Hysteresis,
+        Self::IvSweep,
+        Self::BiasCurrentSweep,
+        Self::RfFrequencySweep,
         Self::AntennaFieldSolve,
         Self::ChangeDevice,
         Self::AddFieldDrive,
@@ -1280,6 +1286,8 @@ pub struct ScriptBuilderGeometryEntry {
     pub allocated_region_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub material_parameter_fields: Vec<SceneMaterialParameterAssignment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voronoi_fields: Vec<crate::SceneVoronoiParameterField>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub absorbing_boundary: Option<fullmag_ir::AbsorbingBoundaryIR>,
     /// Authored presentation only; this map never selects or activates physics.
@@ -1487,6 +1495,14 @@ pub struct ScriptBuilderState {
     pub spin_torques: Vec<crate::SceneSpinTorque>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oersted_terms: Vec<crate::SceneOerstedField>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnel_barriers: Vec<crate::SceneTunnelBarrier>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exchange_bias_interfaces: Vec<crate::SceneExchangeBiasInterface>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interfacial_anisotropies: Vec<crate::SceneInterfacialAnisotropy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_circuits: Vec<crate::SceneExternalCircuit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub antenna_port_modes: Vec<fullmag_ir::AntennaPortModeIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -180,11 +180,14 @@ pub(crate) fn resolve_fem_eigen_execution_resolution<'a>(
     let dynamic_resolution_scope = resolution
         .selection_reason
         .starts_with("fem_eigen.floquet_airbox_dynamic_demag.");
-    let explicit_gpu_floquet_resolution = resolution.selection_reason
-        == "fem_eigen.floquet_airbox_dynamic_demag.explicit_gpu"
-        && resolution.requested_device == ExecutionDevice::Gpu
-        && resolution.resolved_device == ExecutionDevice::Gpu
-        && bounded_floquet_gpu;
+    let gpu_floquet_resolution =
+        ((resolution.selection_reason == "fem_eigen.floquet_airbox_dynamic_demag.explicit_gpu"
+            && resolution.requested_device == ExecutionDevice::Gpu)
+            || (resolution.selection_reason
+                == "fem_eigen.floquet_airbox_dynamic_demag.auto_runtime_gpu"
+                && resolution.requested_device == ExecutionDevice::Auto))
+            && resolution.resolved_device == ExecutionDevice::Gpu
+            && bounded_floquet_gpu;
     let resolution_scope_valid = match resolution.resolved_engine {
         FemEigenEngineIR::K0PoissonAirboxCpuSchurSlepc => bounded_k0,
         // A path's Gamma sample is normalized to the K0 physical lane while
@@ -193,7 +196,7 @@ pub(crate) fn resolve_fem_eigen_execution_resolution<'a>(
         FemEigenEngineIR::FloquetAirboxCpuSchurSlepc => {
             bounded_floquet || (bounded_k0 && dynamic_resolution_scope)
         }
-        FemEigenEngineIR::GpuModalDeviceKrylov => bounded_k0 || explicit_gpu_floquet_resolution,
+        FemEigenEngineIR::GpuModalDeviceKrylov => bounded_k0 || gpu_floquet_resolution,
         FemEigenEngineIR::Auto => unreachable!("auto engine was rejected above"),
     };
     if !resolution_scope_valid {

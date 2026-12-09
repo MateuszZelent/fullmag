@@ -217,6 +217,7 @@ class AuthoringDoc:
     antennas: dict[str, list[dict[str, object]]] = field(default_factory=dict)
     transports: dict[str, list[dict[str, object]]] = field(default_factory=dict)
     mechanics: dict[str, list[dict[str, object]]] = field(default_factory=dict)
+    mtj: dict[str, list[dict[str, object]]] = field(default_factory=dict)
     mesh: dict[str, object] = field(default_factory=dict)
     stages: list[dict[str, object]] = field(default_factory=list)
     execution_intent: dict[str, object] = field(default_factory=dict)
@@ -1125,6 +1126,16 @@ def authoring_doc_from_scene_document(scene: Mapping[str, object]) -> AuthoringD
                 scene_map.get("mechanical_interfaces")
             ),
         },
+        mtj={
+            "tunnel_barriers": _copy_dict_list(scene_map.get("tunnel_barriers")),
+            "exchange_bias_interfaces": _copy_dict_list(
+                scene_map.get("exchange_bias_interfaces")
+            ),
+            "interfacial_anisotropies": _copy_dict_list(
+                scene_map.get("interfacial_anisotropies")
+            ),
+            "external_circuits": _copy_dict_list(scene_map.get("external_circuits")),
+        },
         mesh=mesh,
         stages=_copy_dict_list(study.get("stages")),
         execution_intent=_normalize_execution_intent(study),
@@ -1311,6 +1322,16 @@ def authoring_doc_from_builder_draft(
             "mechanical_interfaces": _copy_dict_list(
                 merged.get("mechanical_interfaces")
             ),
+        },
+        mtj={
+            "tunnel_barriers": _copy_dict_list(merged.get("tunnel_barriers")),
+            "exchange_bias_interfaces": _copy_dict_list(
+                merged.get("exchange_bias_interfaces")
+            ),
+            "interfacial_anisotropies": _copy_dict_list(
+                merged.get("interfacial_anisotropies")
+            ),
+            "external_circuits": _copy_dict_list(merged.get("external_circuits")),
         },
         mesh=mesh,
         stages=_copy_dict_list(merged.get("stages")),

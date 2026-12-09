@@ -898,22 +898,36 @@ class StorageTests(unittest.TestCase):
         (next_dir / "trace").write_bytes(b"z" * 32)
         next_env = wt_path / "apps" / "control-room" / "next-env.d.ts"
         next_env.write_text("// keep\n", encoding="utf-8")
+        stray_target = wt_path / "target" / "debug"
+        stray_target.mkdir(parents=True, exist_ok=True)
+        (stray_target / "blob.rlib").write_bytes(b"t" * 64)
 
         dry = storage.cleanup_worktree_ephemera(wt_layout, dry_run=True)
         self.assertTrue(dry["dry_run"])
-        self.assertEqual(dry["reclaimed_bytes"], 128 * 4 + 32)
+        self.assertEqual(dry["reclaimed_bytes"], 128 * 4 + 32 + 64)
         self.assertTrue((storage_root / "builds" / wt_id).exists())
+        self.assertTrue((wt_path / "target").exists())
 
         actual = storage.cleanup_worktree_ephemera(wt_layout, dry_run=False)
         self.assertFalse(actual["dry_run"])
-        self.assertEqual(actual["reclaimed_bytes"], 128 * 4 + 32)
+        self.assertEqual(actual["reclaimed_bytes"], 128 * 4 + 32 + 64)
         for category in ("builds", "runtimes", "runs", "tmp"):
             self.assertFalse((storage_root / category / wt_id).exists())
             self.assertTrue((storage_root / category / sibling_id / "keep.bin").exists())
         self.assertFalse(next_dir.exists())
+        self.assertFalse((wt_path / "target").exists())
         self.assertTrue(next_env.exists())
         self.assertTrue(user_data.exists())
         self.assertTrue(results_file.exists())
+
+        if os.name == "posix":
+            outside = self.project / "outside-target-keep"
+            outside.mkdir(parents=True, exist_ok=True)
+            (wt_path / "target").symlink_to(outside)
+            with self.assertRaisesRegex(storage.StorageError, "symlinked Cargo target"):
+                storage.cleanup_worktree_ephemera(wt_layout, dry_run=False)
+            self.assertTrue(outside.exists())
+            (wt_path / "target").unlink()
 
     def test_remove_ephemeral_paths_recovers_host_readonly_without_docker(self):
         storage_root = self.project / "storage"

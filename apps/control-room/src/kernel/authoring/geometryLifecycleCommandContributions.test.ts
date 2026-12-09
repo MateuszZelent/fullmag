@@ -470,6 +470,78 @@ describe("geometry lifecycle command contributions", () => {
     expect(onScopedStatusInvalidated).toHaveBeenCalledWith(completionStatusToken);
   });
 
+  it("invalidates MODEL_SCENE_PATH with opaque token after shared-domain and object mesh builds even when scene revision exceeds mesh revision", async () => {
+    const registry = registryWithLifecycleCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const resources = new ResourceInvalidationController(bus);
+    const onSceneInvalidated = vi.fn();
+    const onStatusInvalidated = vi.fn();
+    resources.subscribe(MODEL_SCENE_PATH, onSceneInvalidated);
+    resources.subscribe(SESSION_STATUS_RESOURCE_KEY, onStatusInvalidated);
+    // Simulate scene already at numeric revision 12 while mesh completes at numeric revision 2.
+    resources.invalidate(MODEL_SCENE_PATH, 12);
+    resources.invalidate(SESSION_STATUS_RESOURCE_KEY, 100);
+    onSceneInvalidated.mockClear();
+    onStatusInvalidated.mockClear();
+
+    const sharedSubmit = vi.fn(async () => ({ accepted: true, command_id: "cmd-shared-rev" }));
+    const sharedDetail = vi.fn(async () => ({
+      command_id: "cmd-shared-rev",
+      status: "completed",
+      seq: 2,
+      resource_invalidations: [
+        { resource_key: "meshing/shared-domain/manifest", revision: 2 },
+      ],
+    }));
+
+    expect(
+      await registry.execute("mesh.build-shared-domain", {
+        api: { commands: { submit: sharedSubmit, detail: sharedDetail } } as never,
+        bus,
+        resources,
+        resourceData: sessionStatus("fem"),
+        source: "test",
+      }),
+    ).toEqual({ commandId: "cmd-shared-rev", status: "completed" });
+
+    expect(resources.getRevision(MODEL_SCENE_PATH)).toBe("mesh-completion:cmd-shared-rev:2");
+    expect(onSceneInvalidated).toHaveBeenCalledWith("mesh-completion:cmd-shared-rev:2");
+
+    // Reset back to higher numeric revisions and test object-scoped mesh.build-selected.
+    resources.invalidate(MODEL_SCENE_PATH, 15);
+    resources.invalidate(SESSION_STATUS_RESOURCE_KEY, 120);
+    onSceneInvalidated.mockClear();
+    onStatusInvalidated.mockClear();
+
+    const selection = new SelectionController(bus);
+    selectBox(selection);
+    const objSubmit = vi.fn(async () => ({ accepted: true, command_id: "cmd-obj-rev" }));
+    const objDetail = vi.fn(async () => ({
+      command_id: "cmd-obj-rev",
+      status: "completed",
+      seq: 3,
+      resource_invalidations: [
+        { resource_key: "meshing/objects/box/topology", revision: 3 },
+      ],
+    }));
+
+    expect(
+      await registry.execute("mesh.build-selected", {
+        api: { commands: { submit: objSubmit, detail: objDetail } } as never,
+        bus,
+        resources,
+        resourceData: sessionStatus("fem"),
+        selection,
+        source: "test",
+      }),
+    ).toEqual({ commandId: "cmd-obj-rev", status: "completed" });
+
+    expect(typeof resources.getRevision(MODEL_SCENE_PATH)).toBe("string");
+    expect(typeof resources.getRevision(SESSION_STATUS_RESOURCE_KEY)).toBe("string");
+    expect(onSceneInvalidated).toHaveBeenCalledOnce();
+    expect(onStatusInvalidated).toHaveBeenCalledOnce();
+  });
+
   it("disables object-scoped commands without object selection", () => {
     const registry = registryWithLifecycleCommands();
     const selection = new SelectionController(new EventBus<KernelEventMap>());
@@ -2457,6 +2529,39 @@ describe("geometry lifecycle command contributions", () => {
     expect(registry.isEnabled("geometry.add-sphere", femContext)).toBe(false);
     expect(csgCapabilityDisabled(femContext, "difference")).toBe(false);
     expect(csgCapabilityDisabled(femContext, "intersection")).toBe(true);
+  });
+
+  it("registers mesh.cancel-build calling cancelCurrent and invalidating mesh and queue resources with opaque tokens", async () => {
+    const registry = registryWithLifecycleCommands();
+    const bus = new EventBus<KernelEventMap>();
+    const resources = new ResourceInvalidationController(bus);
+    const sessionScopeKey = "session=sess-cancel&epoch=1";
+    resources.invalidate(MESHING_BUILDS_CURRENT_PATH, 99);
+    resources.invalidate(SIMULATION_COMMANDS_PATH, 99);
+    resources.invalidate(SESSION_STATUS_RESOURCE_KEY, 99);
+    resources.invalidate(MESHING_BUILDS_PATH, 99);
+
+    const cancelCurrent = vi.fn(async () => ({ cancelled: true }));
+    const result = await registry.execute("mesh.cancel-build", {
+      api: {
+        meshing: {
+          builds: {
+            cancelCurrent,
+          },
+        },
+      } as never,
+      bus,
+      resources,
+      sessionScopeKey,
+      source: "inspector",
+    });
+
+    expect(result.status).toBe("completed");
+    expect(cancelCurrent).toHaveBeenCalledWith({ sessionScopeKey });
+    expect(typeof resources.getRevision(MESHING_BUILDS_CURRENT_PATH)).toBe("string");
+    expect(typeof resources.getRevision(SIMULATION_COMMANDS_PATH)).toBe("string");
+    expect(typeof resources.getRevision(SESSION_STATUS_RESOURCE_KEY)).toBe("string");
+    expect(typeof resources.getRevision(MESHING_BUILDS_PATH)).toBe("string");
   });
 
 });

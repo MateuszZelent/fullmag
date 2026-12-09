@@ -966,6 +966,28 @@ where
             add_required_cas_object(required, &output.object_ref, "study output manifest")?;
             if retained::is_retained_codec(&output.codec_id, &output.codec_version)? {
                 required.extend(walk.discover(&output.object_ref, None, Some(&output.codec_version), read_cas, ranges)?);
+            } else if crate::modal_eigen_manifest_refs::is_modal_eigen_manifest_codec(
+                &output.codec_id,
+                &output.codec_version,
+            )? {
+                let Some(modal_bytes) = read_cas(&output.object_ref)? else {
+                    continue;
+                };
+                if modal_bytes.len()
+                    > crate::modal_eigen_manifest_refs::MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES
+                    || crate::hex_sha256(&modal_bytes) != output.object_ref
+                {
+                    bail!("modal eigen manifest CAS object exceeds budget or differs from reference");
+                }
+                let member_refs =
+                    crate::modal_eigen_manifest_refs::extract_verified_member_refs_for_study_output(
+                        &modal_bytes,
+                        &manifest,
+                        output,
+                    )?;
+                for (member_ref, _) in member_refs {
+                    add_required_cas_object(required, &member_ref, "modal eigen manifest")?;
+                }
             }
         }
     }
@@ -989,6 +1011,35 @@ where
                 required.extend(walk.discover(
                     &artifact.object_ref, Some(artifact.byte_length), artifact.schema_id.rsplit_once('@').map(|(_, version)| version), read_cas, ranges,
                 )?);
+                continue;
+            }
+            if crate::modal_eigen_manifest_refs::is_modal_eigen_manifest_solution_schema(
+                &artifact.schema_id,
+            )? {
+                if artifact.byte_length == 0
+                    || artifact.byte_length
+                        > crate::modal_eigen_manifest_refs::MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES
+                            as u64
+                {
+                    bail!("modal eigen manifest exceeds metadata budget");
+                }
+                let Some(modal_bytes) = read_cas(&artifact.object_ref)? else {
+                    continue;
+                };
+                if modal_bytes.len() as u64 != artifact.byte_length
+                    || crate::hex_sha256(&modal_bytes) != artifact.object_ref
+                {
+                    bail!("modal eigen manifest CAS object does not match its reference");
+                }
+                let member_refs =
+                    crate::modal_eigen_manifest_refs::extract_verified_member_refs_for_solution_member(
+                        &modal_bytes,
+                        solution,
+                        member,
+                    )?;
+                for (member_ref, _) in member_refs {
+                    add_required_cas_object(required, &member_ref, "modal eigen manifest")?;
+                }
                 continue;
             }
             let typed_metadata = matches!(
@@ -1595,6 +1646,44 @@ fn collect_artifact_objects(
             add_cas_object(store, objects, &output.object_ref)?;
             if retained::is_retained_codec(&output.codec_id, &output.codec_version)? {
                 retained::collect_source_objects(store, &output.object_ref, None, &output.codec_version, objects)?;
+            } else if crate::modal_eigen_manifest_refs::is_modal_eigen_manifest_codec(
+                &output.codec_id,
+                &output.codec_version,
+            )? {
+                let byte_count = store
+                    .cas()
+                    .verified_length(&output.object_ref)?
+                    .context("modal eigen manifest CAS object is missing")?;
+                if byte_count == 0
+                    || byte_count
+                        > crate::modal_eigen_manifest_refs::MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES
+                            as u64
+                {
+                    bail!("modal eigen manifest exceeds metadata budget");
+                }
+                let range = store
+                    .cas()
+                    .get_verified_range(
+                        &output.object_ref,
+                        0,
+                        byte_count,
+                        crate::modal_eigen_manifest_refs::MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES
+                            as u64,
+                    )?
+                    .context("modal eigen manifest CAS object disappeared")?;
+                let member_refs =
+                    crate::modal_eigen_manifest_refs::extract_verified_member_refs_for_study_output(
+                        &range.bytes,
+                        &manifest,
+                        output,
+                    )?;
+                for (member_ref, member_len) in member_refs {
+                    add_cas_object(store, objects, &member_ref)?;
+                    if objects.get(&member_ref).map(|object| object.byte_count) != Some(member_len)
+                    {
+                        bail!("modal eigen manifest member CAS object length mismatch");
+                    }
+                }
             }
         }
     }
@@ -1739,6 +1828,44 @@ fn collect_solution_revision_objects(
             if retained::is_retained_solution_schema(&artifact.schema_id)? {
                 retained::collect_source_objects(store, &artifact.object_ref, Some(artifact.byte_length),
                     artifact.schema_id.rsplit_once('@').context("retained schema version absent")?.1, objects)?;
+                continue;
+            }
+            if crate::modal_eigen_manifest_refs::is_modal_eigen_manifest_solution_schema(
+                &artifact.schema_id,
+            )? {
+                if artifact.byte_length == 0
+                    || artifact.byte_length
+                        > crate::modal_eigen_manifest_refs::MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES
+                            as u64
+                {
+                    bail!("modal eigen manifest exceeds metadata budget");
+                }
+                let range = store
+                    .cas()
+                    .get_verified_range(
+                        &artifact.object_ref,
+                        0,
+                        artifact.byte_length,
+                        crate::modal_eigen_manifest_refs::MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES
+                            as u64,
+                    )?
+                    .context("modal eigen manifest CAS object is missing")?;
+                if range.object_length != artifact.byte_length {
+                    bail!("modal eigen manifest CAS object length mismatch");
+                }
+                let member_refs =
+                    crate::modal_eigen_manifest_refs::extract_verified_member_refs_for_solution_member(
+                        &range.bytes,
+                        solution,
+                        member,
+                    )?;
+                for (member_ref, member_len) in member_refs {
+                    add_cas_object(store, objects, &member_ref)?;
+                    if objects.get(&member_ref).map(|object| object.byte_count) != Some(member_len)
+                    {
+                        bail!("modal eigen manifest member CAS object length mismatch");
+                    }
+                }
                 continue;
             }
             if artifact.schema_id == crate::solution_tensor_source::SOLUTION_TENSOR_SCHEMA {
@@ -2875,6 +3002,178 @@ mod accepted_provenance_closure_tests {
             (Some(stale_current), contiguous),
         )]);
         assert!(validate_solution_histories(&histories).is_err());
+    }
+
+    #[test]
+    fn accepted_provenance_expands_modal_eigen_manifest_v2_members_for_study_output_and_solution_set() {
+        use crate::frequency_domain_artifact_generation::{
+            GenerationBody, GenerationCommit, GenerationMember, PublicationOwner, IMMUTABLE_SCHEMA,
+            generation_id,
+        };
+        let (_directory, _live_root, original, _output) = nonempty_fixture();
+        let store = SessionStore::open_existing(&original.source_root).unwrap();
+        let run_id = "run-accepted";
+        let step_id = "step:relax";
+        let task_id = crate::task_id_for_study_step(run_id, step_id).unwrap();
+        let attempt_id = "attempt-1";
+
+        let m_bytes = br#"{"schema_version":"frequency_domain_manifest.v1"}"#;
+        let s_bytes = br#"{"schema_version":"eigen_solver_diagnostics.v1"}"#;
+        let sp_bytes = br#"{"schema_version":"eigen_spectrum.v2","modes":[]}"#;
+        let blob_bytes = vec![5u8; 2048];
+        let m_ref = store.cas().put(m_bytes).unwrap();
+        let s_ref = store.cas().put(s_bytes).unwrap();
+        let sp_ref = store.cas().put(sp_bytes).unwrap();
+        let blob_ref = store.cas().put(&blob_bytes).unwrap();
+
+        let members_spec = [
+            ("frequency_domain/manifest.v1.json", m_ref.as_str(), m_bytes.len() as u64),
+            ("eigen/diagnostics/solver.v1.json", s_ref.as_str(), s_bytes.len() as u64),
+            ("eigen/spectrum.v2.json", sp_ref.as_str(), sp_bytes.len() as u64),
+            ("eigen/mode_fields/sample_0000/mode_0000/vector.bin", blob_ref.as_str(), blob_bytes.len() as u64),
+            ("eigen/mode_fields/sample_0000/mode_0000.zarr/0.0.0", blob_ref.as_str(), blob_bytes.len() as u64),
+        ];
+        let body = GenerationBody {
+            schema_version: IMMUTABLE_SCHEMA.to_string(),
+            producer: Some(PublicationOwner {
+                run_id: run_id.to_string(),
+                stage_id: step_id.to_string(),
+                stage_kind: "eigenmodes".to_string(),
+            }),
+            members: members_spec
+                .iter()
+                .map(|(p, h, l)| ((*p).to_string(), GenerationMember { byte_length: *l, sha256: format!("sha256:{h}") }))
+                .collect(),
+        };
+        let gen_id = generation_id(&body).unwrap();
+        let commit = GenerationCommit { generation_id: gen_id.clone(), content: body };
+        let logical_bytes: u64 = members_spec.iter().map(|(_, _, l)| *l).sum();
+        let unique_cas_bytes: u64 =
+            m_bytes.len() as u64 + s_bytes.len() as u64 + sp_bytes.len() as u64 + blob_bytes.len() as u64;
+        let members_json: BTreeMap<String, serde_json::Value> = members_spec
+            .iter()
+            .map(|(p, h, l)| ((*p).to_string(), serde_json::json!({"object_ref": *h, "byte_length": *l})))
+            .collect();
+        let modal_bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": "fullmag.study.modal_eigen_manifest.v2",
+            "generation_id": gen_id,
+            "commit": commit,
+            "owner": {
+                "session_id": "session-prov",
+                "run_id": run_id,
+                "step_id": step_id,
+                "stage_kind": "eigenmodes",
+                "task_id": task_id,
+                "attempt_id": attempt_id,
+                "ownership_epoch": 1,
+                "runtime_id": "runtime:modal:attempt-1:epoch-1"
+            },
+            "logical_bytes": logical_bytes,
+            "unique_cas_bytes": unique_cas_bytes,
+            "member_count": members_spec.len(),
+            "members": members_json,
+            "recovery": null
+        }))
+        .unwrap();
+        let modal_ref = store.cas().put(&modal_bytes).unwrap();
+
+        let catalog_path = original.source_root.join(format!("runs/{run_id}/artifact_catalog.json"));
+        let mut catalog: FmsArtifactCatalog = serde_json::from_slice(&fs::read(&catalog_path).unwrap()).unwrap();
+        let study_manifest = FmsStudyOutputManifest {
+            schema_version: crate::types::FMS_STUDY_OUTPUT_MANIFEST_SCHEMA.into(),
+            run_id: run_id.into(),
+            task_id: task_id.clone(),
+            step_id: step_id.into(),
+            attempt_id: attempt_id.into(),
+            ownership_epoch: 1,
+            accepted_state_ref: None,
+            observation_source: None,
+            outputs: vec![crate::types::FmsStudyOutputManifestEntry {
+                port_id: "modal_artifacts".into(),
+                case_id: "default".into(),
+                data_kind: "artifact".into(),
+                codec_id: "fullmag.study.modal_eigen_manifest".into(),
+                codec_version: "v2".into(),
+                artifact_id: "artifact-modal".into(),
+                object_ref: modal_ref.clone(),
+                content_sha256: modal_ref.clone(),
+            }],
+        };
+        let study_manifest_ref = store.cas().put(&serde_json::to_vec(&study_manifest).unwrap()).unwrap();
+        catalog.entries[0].artifact_type = "study_output_manifest".into();
+        catalog.entries[0].object_ref = Some(study_manifest_ref.clone());
+        catalog.entries[0].content_sha256 = study_manifest_ref.clone();
+        fs::write(&catalog_path, serde_json::to_vec_pretty(&catalog).unwrap()).unwrap();
+
+        let assessment = fullmag_quantities::ScientificAssessment {
+            status: fullmag_quantities::ScientificAssessmentStatus::Unassessed,
+            reason: Some("recovered".into()),
+            evidence_artifact_ids: Vec::new(),
+        };
+        let solution = fullmag_quantities::SolutionSet {
+            schema_version: fullmag_quantities::SOLUTION_SET_SCHEMA_VERSION.into(),
+            solution_set_id: "recovered-modal-prov".into(),
+            revision: 1,
+            run_id: run_id.into(),
+            manifest_state: fullmag_quantities::SolutionSetManifestState::Closed,
+            execution_status: fullmag_quantities::SolutionExecutionStatus::Failed,
+            scientific_assessment: assessment.clone(),
+            provenance: fullmag_quantities::SolutionSetProvenance {
+                run_spec_digest: format!("sha256:{}", "a".repeat(64)),
+                model_digest: format!("sha256:{}", "b".repeat(64)),
+                physics_digest: format!("sha256:{}", "c".repeat(64)),
+                discretization_digest: format!("sha256:{}", "d".repeat(64)),
+                resolved_plan_digest: format!("sha256:{}", "e".repeat(64)),
+                acquisition_digest: format!("sha256:{}", "f".repeat(64)),
+                seed_digest: None,
+            },
+            members: vec![fullmag_quantities::SolutionMember {
+                member_id: "member-1".into(),
+                task_id,
+                attempt_id: attempt_id.into(),
+                ownership_epoch: 1,
+                case_id: Some("default".into()),
+                stage_id: step_id.into(),
+                execution_status: fullmag_quantities::SolutionExecutionStatus::Failed,
+                scientific_assessment: assessment,
+                artifacts: vec![fullmag_quantities::SolutionArtifactRef {
+                    artifact_id: "recovered-modal".into(),
+                    kind: fullmag_quantities::SolutionArtifactKind::Other,
+                    schema_id: "fullmag.study.modal_eigen_manifest@v2".into(),
+                    object_ref: modal_ref.clone(),
+                    byte_length: modal_bytes.len() as u64,
+                    accepted_state: None,
+                }],
+            }],
+            coverage: Vec::new(),
+        };
+        store.publish_solution_set(&solution).unwrap();
+        drop(store);
+
+        let plan = plan_accepted_provenance(&original.source_root, &context()).unwrap();
+        let cas_refs: BTreeSet<String> = plan.cas_objects.iter().map(|o| o.object_ref.clone()).collect();
+        for expected in [&m_ref, &s_ref, &sp_ref, &blob_ref, &modal_ref, &study_manifest_ref] {
+            assert!(cas_refs.contains(expected), "missing {expected} in accepted provenance");
+        }
+
+        let detached = detached_for(&plan);
+        let store = SessionStore::open_existing(&original.source_root).unwrap();
+        plan.manifest
+            .validate_detached_records_with_exact_cas(&detached, |hash| {
+                store.cas().get_bounded(hash, MAX_ACCEPTED_PROVENANCE_RECORD_BYTES as u64)
+            })
+            .unwrap();
+
+        let mut missing_member = plan.manifest.clone();
+        missing_member.cas_objects.retain(|o| o.object_ref != blob_ref);
+        missing_member.closure_sha256 = missing_member.expected_closure_sha256().unwrap();
+        assert!(
+            missing_member
+                .validate_detached_records_with_exact_cas(&detached, |hash| {
+                    store.cas().get_bounded(hash, MAX_ACCEPTED_PROVENANCE_RECORD_BYTES as u64)
+                })
+                .is_err()
+        );
     }
 }
 

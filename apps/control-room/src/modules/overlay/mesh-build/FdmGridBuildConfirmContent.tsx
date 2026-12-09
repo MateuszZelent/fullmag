@@ -8,7 +8,9 @@ export interface FdmGridBuildConfirmContentProps {
   commandStatus: string;
   errorMessage?: string | null;
   gridExtentMismatch?: FdmGridExtentMismatch | null;
+  onConfigurePhysics?: () => void;
   onEditGridSizing?: () => void;
+  physicsBlockReason?: string | null;
   geometryBounds?: {
     max: [number, number, number];
     min: [number, number, number];
@@ -91,6 +93,12 @@ export function FdmGridBuildConfirmFooter({
 }
 
 export function conciseFdmGridBuildError(message: string): { message: string; action: string } {
+  if (/scene_incomplete_physics|IncompletePhysicsError|interaction or material anisotropy/i.test(message)) {
+    return {
+      message: "The model has no enabled interaction or material anisotropy.",
+      action: "Enable Exchange or Demag in Physics/Study, or configure material anisotropy, then rebuild the FDM grid.",
+    };
+  }
   if (/FDM requires at least .*default_cell|FDM requires default_cell|cell-count sizing needs/i.test(message)) {
     return {
       message: "The requested FDM cell count could not be converted to a cell size.",
@@ -171,7 +179,9 @@ export function FdmGridBuildConfirmContent({
   commandId,
   errorMessage,
   gridExtentMismatch = null,
+  onConfigurePhysics,
   onEditGridSizing,
+  physicsBlockReason = null,
   geometryBounds,
   gridMemoryMB,
   gridShape,
@@ -191,7 +201,7 @@ export function FdmGridBuildConfirmContent({
 }: FdmGridBuildConfirmContentProps) {
   const phase = mode ?? "pre-build";
   const errorSummary = errorMessage ? conciseFdmGridBuildError(errorMessage) : null;
-  const preflightReady = ready && gridExtentMismatch === null;
+  const preflightReady = ready && gridExtentMismatch === null && physicsBlockReason === null;
 
   const kpis = [
     { label: "Grid", value: formatShape(gridShape) },
@@ -307,7 +317,34 @@ export function FdmGridBuildConfirmContent({
         </section>
       ) : null}
 
-      {!preflightReady && phase === "pre-build" && !gridExtentMismatch ? (
+      {physicsBlockReason && phase === "pre-build" ? (
+        <section
+          aria-label="FDM physics requirement"
+          className="flex items-start gap-2.5 rounded-md border border-[var(--fm-danger)] bg-[color-mix(in_srgb,var(--fm-danger)_10%,var(--fm-bg-panel))] px-3.5 py-2.5"
+          role="alert"
+        >
+          <AlertTriangle
+            aria-hidden="true"
+            className="mt-0.5 shrink-0 text-[var(--fm-danger-text)]"
+            size={15}
+          />
+          <div className="min-w-0 space-y-1">
+            <h3 className="m-0 text-xs font-semibold text-[var(--fm-danger-text)]">
+              Physics interactions required
+            </h3>
+            <p className="m-0 text-xs text-[var(--fm-text-secondary)]">
+              {physicsBlockReason}
+            </p>
+            {onConfigurePhysics ? (
+              <Button size="sm" type="button" variant="secondary" onClick={onConfigurePhysics}>
+                Configure Physics
+              </Button>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
+
+      {!preflightReady && phase === "pre-build" && !gridExtentMismatch && !physicsBlockReason ? (
         <div className="flex items-center gap-2 rounded-md border border-[var(--fm-border-subtle)] bg-[var(--fm-bg-panel)] px-3.5 py-2 text-xs text-[var(--fm-text-muted)]">
           <Loader2
             aria-hidden="true"

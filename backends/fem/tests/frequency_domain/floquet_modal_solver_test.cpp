@@ -18,6 +18,7 @@
 #include <limits>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1178,8 +1179,30 @@ void executes_native_sparse_matshell_above_dense_bound(bool force_inner_failure 
         had_previous_action_diagnostic ? previous_action_diagnostic : "";
     check(set_action_diagnostic_environment("1") == 0,
           "action-only diagnostic opt-in can be enabled for the prepared native regression");
+    const char *previous_aug_shift =
+        std::getenv("FULLMAG_FLOQUET_AUGMENTED_SHIFT");
+    const bool had_previous_aug_shift = previous_aug_shift != nullptr;
+    const std::string previous_aug_shift_value =
+        had_previous_aug_shift ? previous_aug_shift : "";
+    if (force_inner_failure) {
+        // The forced-inner-failure contract tests magnetic-only GMRES
+        // divergence at max_linear_iterations=1; exact augmented MUMPS solves
+        // this fixture in one FGMRES iteration.
+        check(setenv("FULLMAG_FLOQUET_AUGMENTED_SHIFT", "0", 1) == 0,
+              "forced inner failure disables exact augmented MUMPS to exercise GMRES divergence");
+    }
     const auto result = fd::solve_floquet_shared_domain_sparse_modal_spectrum(
         operator_view, spectral);
+    if (force_inner_failure) {
+        if (had_previous_aug_shift) {
+            check(setenv("FULLMAG_FLOQUET_AUGMENTED_SHIFT",
+                         previous_aug_shift_value.c_str(), 1) == 0,
+                  "augmented shift environment is restored after forced inner failure");
+        } else {
+            check(unsetenv("FULLMAG_FLOQUET_AUGMENTED_SHIFT") == 0,
+                  "augmented shift environment is cleared after forced inner failure");
+        }
+    }
     if (had_previous_action_diagnostic) {
         check(set_action_diagnostic_environment(
                   previous_action_diagnostic_value.c_str()) == 0,
@@ -2838,6 +2861,112 @@ void run_audit_floquet_physics_verification_suite()
 #endif
 }
 
+void verifies_floquet_sylvester_inertia_and_mumps_symbolic_reuse()
+{
+#if FULLMAG_FEM_WITH_SLEPC && !defined(PETSC_USE_COMPLEX)
+    // Build a 4-DOF complex Hermitian reciprocal Floquet operator with known
+    // positive eigenfrequencies via two decoupled 2x2 gyrotropic blocks coupled
+    // to a 2-DOF Hermitian positive-definite scalar potential block P.
+    // Block 0: a_qq = diag(4, 9), b_qq = [[0, 1], [-1, 0]], a_qphi = [[-1, 0], [0, 0]],
+    //   p_00 = 2, a_phiq = [[1/mu0, 0], [0, 0]] -> S_00 = 4 - (-1)*(1/2)*(1/mu0)
+    //   Choose mu0 = 1.0 so A_qphi = -A_phiq^H cleanly:
+    //   S_0 = diag(4 + 0.5, 9) = diag(4.5, 9) -> omega_0 = sqrt(4.5 * 9) = sqrt(40.5) ~ 6.36396 rad/s
+    // Block 1: a_qq = diag(16, 25), b_qq = [[0, 1], [-1, 0]], a_qphi = [[0, 0], [0, i]],
+    //   p_11 = 1, a_phiq = [[0, 0], [0, i]] (-a_phiq^H = [[0, 0], [0, +i]] = a_qphi!)
+    //   S_1 = diag(16, 25 - (i)*(1)*(i)) = diag(16, 26) -> omega_1 = sqrt(16 * 26) = sqrt(416) ~ 20.39608 rad/s
+    auto make_csr = [](std::uint32_t rows, std::uint32_t cols,
+                       const std::vector<std::tuple<std::uint32_t, std::uint32_t, std::complex<double>>> &entries) {
+        fd::PoissonAirboxSharedDomainComplexCsrMatrix m{};
+        m.row_count = rows;
+        m.column_count = cols;
+        m.row_offsets.assign(rows + 1u, 0u);
+        for (const auto &e : entries) {
+            ++m.row_offsets[std::get<0>(e) + 1u];
+        }
+        for (std::uint32_t r = 0u; r < rows; ++r) {
+            m.row_offsets[r + 1u] += m.row_offsets[r];
+        }
+        m.column_indices.resize(entries.size());
+        m.values.resize(entries.size());
+        std::vector<std::uint32_t> cursor = m.row_offsets;
+        for (const auto &e : entries) {
+            const std::uint32_t pos = cursor[std::get<0>(e)]++;
+            m.column_indices[pos] = std::get<1>(e);
+            m.values[pos] = std::get<2>(e);
+        }
+        return m;
+    };
+    using C = std::complex<double>;
+    const auto a_qq = make_csr(4u, 4u, {
+        {0u, 0u, C(4.0, 0.0)}, {1u, 1u, C(9.0, 0.0)},
+        {2u, 2u, C(16.0, 0.0)}, {3u, 3u, C(25.0, 0.0)},
+    });
+    const auto b_qq = make_csr(4u, 4u, {
+        {0u, 1u, C(1.0, 0.0)}, {1u, 0u, C(-1.0, 0.0)},
+        {2u, 3u, C(1.0, 0.0)}, {3u, 2u, C(-1.0, 0.0)},
+    });
+    const auto p = make_csr(2u, 2u, {
+        {0u, 0u, C(2.0, 0.0)}, {1u, 1u, C(1.0, 0.0)},
+    });
+    const auto a_qphi = make_csr(4u, 2u, {
+        {0u, 0u, C(-1.0, 0.0)},
+        {3u, 1u, C(0.0, 1.0)},
+    });
+    const auto a_phiq = make_csr(2u, 4u, {
+        {0u, 0u, C(1.0, 0.0)},
+        {1u, 3u, C(0.0, 1.0)},
+    });
+
+    fd::FloquetSharedDomainSparseModalOperator op{};
+    op.a_qq = &a_qq;
+    op.b_qq = &b_qq;
+    op.p = &p;
+    op.a_qphi = &a_qphi;
+    op.a_phiq = &a_phiq;
+    op.q_complex_dof_count = 4u;
+    op.phi_dof_count = 2u;
+    op.mu0_T_m_A = 1.0;
+
+    constexpr double kTwoPi = 6.283185307179586476925286766559;
+    const double f0 = std::sqrt(40.5) / kTwoPi;   // ~ 1.01286 Hz
+    const double f1 = std::sqrt(416.0) / kTwoPi;  // ~ 3.24614 Hz
+
+    for (const auto conv : {
+             fd::FrequencyDomainPhaseConvention::exp_i_omega_t,
+             fd::FrequencyDomainPhaseConvention::exp_minus_i_omega_t}) {
+        fd::FloquetSharedDomainSparseModalSolveContext ctx{};
+        std::int64_t n_below = 0, n_mid = 0, n_above = 0, n_far = 0;
+        std::uint64_t sym = 0u, num = 0u;
+        check(fd::query_floquet_shared_domain_sylvester_inertia(
+                  op, conv, 0.5 * f0, &ctx, &n_below, &sym, &num),
+              "Floquet Sylvester inertia probe below f0 succeeds");
+        check(sym == 1u && num == 1u,
+              "first Floquet inertia probe performs 1 symbolic and 1 numeric factorization");
+        check(fd::query_floquet_shared_domain_sylvester_inertia(
+                  op, conv, 0.5 * (f0 + f1), &ctx, &n_mid, &sym, &num),
+              "Floquet Sylvester inertia probe between f0 and f1 succeeds");
+        check(sym == 1u && num == 2u,
+              "second Floquet inertia probe reuses MUMPS METIS symbolic ordering");
+        check(fd::query_floquet_shared_domain_sylvester_inertia(
+                  op, conv, 1.5 * f1, &ctx, &n_above, &sym, &num),
+              "Floquet Sylvester inertia probe above f1 succeeds");
+        check(fd::query_floquet_shared_domain_sylvester_inertia(
+                  op, conv, 5.0 * f1, &ctx, &n_far, &sym, &num),
+              "Floquet Sylvester inertia probe far above f1 succeeds");
+        check(sym == 1u && num == 4u,
+              "four distinct shifts share 1 symbolic analysis and 4 numeric factorizations");
+        check(n_mid - n_below == 1,
+              "Sylvester inertia counts exactly 1 positive Floquet mode in (0.5*f0, mid)");
+        check(n_above - n_mid == 1,
+              "Sylvester inertia counts exactly 1 positive Floquet mode in (mid, 1.5*f1)");
+        check(n_far - n_above == 0,
+              "Sylvester inertia certifies 0 modes in empty high-frequency band");
+        check(ctx.close(), "Floquet inertia reuse context closes cleanly");
+    }
+    std::printf("PASS: verifies_floquet_sylvester_inertia_and_mumps_symbolic_reuse\n");
+#endif
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -2869,6 +2998,7 @@ int main(int argc, char **argv)
     normalizes_si_scale_floquet_pencil();
     refills_native_floquet_nev_before_tangent_mass_cap();
     run_audit_floquet_physics_verification_suite();
+    verifies_floquet_sylvester_inertia_and_mumps_symbolic_reuse();
     captures_near_pole_failure_probe();
     std::printf("PASS: fem_floquet_modal_solver_contract\n");
     return 0;

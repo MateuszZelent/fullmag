@@ -34,6 +34,7 @@ mod study_artifact;
 mod study_frequency_response_artifact;
 pub mod fem_equilibrium_handoff;
 mod modal_eigen_bundle;
+mod modal_eigen_manifest;
 
 pub use study_frequency_response_artifact::{
     decode_frequency_response_index_bundle, decode_frequency_response_point_bundle,
@@ -49,6 +50,13 @@ pub use modal_eigen_bundle::{
     decode_modal_eigen_bundle, encode_modal_eigen_bundle, ModalEigenBundle,
     MODAL_EIGEN_BUNDLE_CODEC_ID, MODAL_EIGEN_BUNDLE_CODEC_VERSION,
     MODAL_EIGEN_BUNDLE_MAX_BYTES, MODAL_EIGEN_OUTPUT_PORT,
+};
+pub use modal_eigen_manifest::{
+    decode_modal_eigen_manifest_v2, encode_modal_eigen_manifest_v2,
+    modal_eigen_manifest_v2_member_refs, ModalEigenManifestMember, ModalEigenManifestOwner,
+    ModalEigenManifestRecovery, ModalEigenManifestV2, MODAL_EIGEN_MANIFEST_CODEC_ID,
+    MODAL_EIGEN_MANIFEST_CODEC_VERSION, MODAL_EIGEN_MANIFEST_MAX_MEMBERS,
+    MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES, MODAL_EIGEN_MANIFEST_SCHEMA_V2,
 };
 
 mod study_execution_materialization;

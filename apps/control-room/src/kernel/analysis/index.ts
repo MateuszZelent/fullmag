@@ -19,6 +19,8 @@ export type {
   AnalyzeModuleWorkspaceProps,
   AnalyzeRightToolPanelDescriptor,
   AnalyzeSpatialCapabilities,
+  AnalyzeSpatialColorbarCorner,
+  AnalyzeSpatialColorbarLayout,
   AnalyzeSpatialPlanarQuality,
   AnalyzeSpatialQuantityOption,
   AnalyzeSpatialRenderMode3D,
@@ -48,6 +50,28 @@ export type {
   SavedRunAnalysisSource,
   StandaloneFileAnalysisSource,
 } from "./analysisContextTypes";
+
+export {
+  AnalyzeCalculationRunsShelf,
+  type AnalyzeCalculationRunsShelfProps,
+} from "./AnalyzeCalculationRunsShelf";
+
+export {
+  AnalysisRunCatalogStore,
+  analysisRunCatalogStore,
+  buildModuleRunDisplayLabels,
+  catalogItemToAnalysisSource,
+  extractRunIdFromAnalysisSource,
+  findCatalogRunForSource,
+  findDefaultRunForModule,
+  formatBytesCompact,
+  getModuleRunLabelPrefix,
+  isRunCompatibleWithModule,
+  isRunRecovered,
+  isRunResultsAvailable,
+  useAnalysisRunCatalogSelector,
+  type AnalysisRunCatalogState,
+} from "./analysisRunCatalogStore";
 
 export {
   ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,

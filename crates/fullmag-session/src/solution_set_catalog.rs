@@ -139,6 +139,72 @@ impl SolutionSetCatalog {
         Ok(solutions)
     }
 
+    /// Delete every durable SolutionSet owned by `run_id` while the caller
+    /// already holds the session-store writer lease. Unlinks `manifest.json`
+    /// first so a crash mid-deletion never leaves a readable solution set
+    /// pointing to a deleted run.
+    pub(crate) fn delete_for_run_locked(&self, run_id: &str) -> Result<usize> {
+        crate::repository_path::validate_store_id(run_id)?;
+        let solutions_root = checked_path(&self.root, "solutions")?;
+        if !solutions_root.exists() {
+            return Ok(0);
+        }
+        let mut dirs_to_remove: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(&solutions_root)? {
+            let entry = entry?;
+            let dir_path = entry.path();
+            reject_link(&dir_path)?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let directory_name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("non-UTF8 solution-set catalog directory"))?;
+            validate_directory_name(&directory_name)?;
+            let manifest_path = checked_path(&self.root, &format!("solutions/{directory_name}/manifest.json"))?;
+            let owns_run = if manifest_path.exists() {
+                let solution = read_solution_set(&manifest_path)?;
+                solution.run_id == run_id
+            } else {
+                // Check immutable revisions in case manifest was never promoted.
+                let rev_dir = dir_path.join("revisions");
+                let mut found = false;
+                if rev_dir.is_dir() {
+                    for rev in fs::read_dir(&rev_dir)? {
+                        let rev = rev?;
+                        if rev.file_type()?.is_file() {
+                            if let Ok(solution) = read_solution_set(&rev.path()) {
+                                if solution.run_id == run_id {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                found
+            };
+            if owns_run {
+                dirs_to_remove.push(dir_path);
+            }
+        }
+        let mut deleted = 0usize;
+        for dir in dirs_to_remove {
+            let manifest = dir.join("manifest.json");
+            if manifest.exists() {
+                reject_link(&manifest)?;
+                fs::remove_file(&manifest)?;
+            }
+            fs::remove_dir_all(&dir)?;
+            deleted += 1;
+        }
+        if deleted > 0 {
+            crate::durability::sync_directory(&solutions_root)?;
+        }
+        Ok(deleted)
+    }
+
     /// Return a bounded page of published SolutionSet references for one run.
     ///
     /// Discovery scans immutable catalog directory names and reads at most
@@ -402,6 +468,20 @@ impl SolutionSetCatalog {
                             for (object_ref, byte_length) in chunks {
                                 register_durable_object(&mut objects, &object_ref, byte_length)?;
                             }
+                        } else if crate::modal_eigen_manifest_refs::is_modal_eigen_manifest_solution_schema(
+                            &artifact.schema_id,
+                        )? {
+                            let cas = self.existing_cas()?;
+                            let members =
+                                crate::modal_eigen_manifest_refs::verify_modal_eigen_manifest_solution_artifact(
+                                    &cas,
+                                    solution,
+                                    member,
+                                    artifact,
+                                )?;
+                            for (object_ref, byte_length) in members {
+                                register_durable_object(&mut objects, &object_ref, byte_length)?;
+                            }
                         }
                     }
                 }
@@ -658,14 +738,25 @@ impl SolutionSetCatalog {
                 for artifact in &member.artifacts {
                     // Keep unknown schemas opaque until their typed contract
                     // is explicitly introduced.
-                    if artifact.schema_id != crate::solution_tensor_source::SOLUTION_TENSOR_SCHEMA {
-                        continue;
+                    if artifact.schema_id == crate::solution_tensor_source::SOLUTION_TENSOR_SCHEMA {
+                        if cas.is_none() {
+                            cas = Some(self.existing_cas()?);
+                        }
+                        let _ =
+                            verified_tensor_chunks(cas.as_ref().expect("CAS initialized"), artifact)?;
+                    } else if crate::modal_eigen_manifest_refs::is_modal_eigen_manifest_solution_schema(
+                        &artifact.schema_id,
+                    )? {
+                        if cas.is_none() {
+                            cas = Some(self.existing_cas()?);
+                        }
+                        let _ = crate::modal_eigen_manifest_refs::verify_modal_eigen_manifest_solution_artifact(
+                            cas.as_ref().expect("CAS initialized"),
+                            solution,
+                            member,
+                            artifact,
+                        )?;
                     }
-                    if cas.is_none() {
-                        cas = Some(self.existing_cas()?);
-                    }
-                    let _ =
-                        verified_tensor_chunks(cas.as_ref().expect("CAS initialized"), artifact)?;
                 }
             }
         }
@@ -1575,5 +1666,148 @@ mod tests {
             page.items[0].manifest_digest,
             solution_manifest_digest(&value).expect("canonical manifest digest")
         );
+    }
+
+    #[test]
+    fn durable_objects_include_modal_eigen_manifest_v2_members_and_retire_pins() {
+        use crate::frequency_domain_artifact_generation::{
+            GenerationBody, GenerationCommit, GenerationMember, PublicationOwner, IMMUTABLE_SCHEMA,
+            generation_id,
+        };
+        let directory = tempfile::tempdir().expect("temporary session store");
+        let store = SessionStore::open(directory.path()).expect("open session store");
+        let run_id = "run-modal-sol";
+        let step_id = "eigen";
+        let task_id = crate::task_id_for_study_step(run_id, step_id).unwrap();
+        let attempt_id = "attempt-1";
+
+        let manifest_bytes = br#"{"schema_version":"frequency_domain_manifest.v1"}"#;
+        let solver_bytes = br#"{"schema_version":"eigen_solver_diagnostics.v1"}"#;
+        let spectrum_bytes = br#"{"schema_version":"eigen_spectrum.v2","modes":[]}"#;
+        let shared_blob = vec![7u8; 4096];
+
+        let manifest_ref = store.cas().put(manifest_bytes).unwrap();
+        let solver_ref = store.cas().put(solver_bytes).unwrap();
+        let spectrum_ref = store.cas().put(spectrum_bytes).unwrap();
+        let shared_ref = store.cas().put(&shared_blob).unwrap();
+
+        let members_spec = [
+            ("frequency_domain/manifest.v1.json", manifest_ref.as_str(), manifest_bytes.len() as u64),
+            ("eigen/diagnostics/solver.v1.json", solver_ref.as_str(), solver_bytes.len() as u64),
+            ("eigen/spectrum.v2.json", spectrum_ref.as_str(), spectrum_bytes.len() as u64),
+            ("eigen/mode_fields/sample_0000/mode_0000/vector.bin", shared_ref.as_str(), shared_blob.len() as u64),
+            ("eigen/mode_fields/sample_0000/mode_0000.zarr/0.0.0", shared_ref.as_str(), shared_blob.len() as u64),
+        ];
+        let body = GenerationBody {
+            schema_version: IMMUTABLE_SCHEMA.to_string(),
+            producer: Some(PublicationOwner {
+                run_id: run_id.to_string(),
+                stage_id: step_id.to_string(),
+                stage_kind: "eigenmodes".to_string(),
+            }),
+            members: members_spec
+                .iter()
+                .map(|(p, h, l)| ((*p).to_string(), GenerationMember { byte_length: *l, sha256: format!("sha256:{h}") }))
+                .collect(),
+        };
+        let gen_id = generation_id(&body).unwrap();
+        let commit = GenerationCommit { generation_id: gen_id.clone(), content: body };
+        let logical_bytes: u64 = members_spec.iter().map(|(_, _, l)| *l).sum();
+        let unique_cas_bytes: u64 = manifest_bytes.len() as u64
+            + solver_bytes.len() as u64
+            + spectrum_bytes.len() as u64
+            + shared_blob.len() as u64;
+        let v2_members: BTreeMap<String, serde_json::Value> = members_spec
+            .iter()
+            .map(|(p, h, l)| ((*p).to_string(), json!({"object_ref": *h, "byte_length": *l})))
+            .collect();
+        let modal_manifest = json!({
+            "schema_version": "fullmag.study.modal_eigen_manifest.v2",
+            "generation_id": gen_id,
+            "commit": commit,
+            "owner": {
+                "session_id": "session-1",
+                "run_id": run_id,
+                "step_id": step_id,
+                "stage_kind": "eigenmodes",
+                "task_id": task_id,
+                "attempt_id": attempt_id,
+                "ownership_epoch": 1,
+                "runtime_id": "runtime:modal:attempt-1:epoch-1"
+            },
+            "logical_bytes": logical_bytes,
+            "unique_cas_bytes": unique_cas_bytes,
+            "member_count": members_spec.len(),
+            "members": v2_members,
+            "recovery": null
+        });
+        let modal_bytes = serde_json::to_vec(&modal_manifest).unwrap();
+        let modal_ref = store.cas().put(&modal_bytes).unwrap();
+
+        let mut value =
+            solution_with_artifact(modal_ref.clone(), modal_bytes.len() as u64);
+        value.solution_set_id = "recovered-modal-test".to_string();
+        value.run_id = run_id.to_string();
+        value.manifest_state = SolutionSetManifestState::Closed;
+        value.execution_status = SolutionExecutionStatus::Failed;
+        value.members[0].task_id = task_id.clone();
+        value.members[0].attempt_id = attempt_id.to_string();
+        value.members[0].stage_id = step_id.to_string();
+        value.members[0].execution_status = SolutionExecutionStatus::Failed;
+        value.members[0].artifacts = vec![SolutionArtifactRef {
+            artifact_id: "modal-manifest".to_string(),
+            kind: SolutionArtifactKind::Other,
+            schema_id: "fullmag.study.modal_eigen_manifest@v2".to_string(),
+            object_ref: modal_ref.clone(),
+            byte_length: modal_bytes.len() as u64,
+            accepted_state: None,
+        }];
+
+        store.publish_solution_set(&value).expect("publish modal v2 solution");
+        let pins = store.cas().pinned_refs().unwrap();
+        assert!(!pins.contains(&modal_ref));
+        assert!(!pins.contains(&manifest_ref));
+        assert!(!pins.contains(&solver_ref));
+        assert!(!pins.contains(&spectrum_ref));
+        assert!(!pins.contains(&shared_ref));
+
+        let _lease = store.write_transaction().unwrap();
+        let durable = store.solution_sets().durable_objects_locked().unwrap();
+        assert_eq!(durable.get(&modal_ref), Some(&(modal_bytes.len() as u64)));
+        assert_eq!(durable.get(&manifest_ref), Some(&(manifest_bytes.len() as u64)));
+        assert_eq!(durable.get(&solver_ref), Some(&(solver_bytes.len() as u64)));
+        assert_eq!(durable.get(&spectrum_ref), Some(&(spectrum_bytes.len() as u64)));
+        assert_eq!(durable.get(&shared_ref), Some(&(shared_blob.len() as u64)));
+        drop(_lease);
+
+        // Simulate crash between manifest publication and pin retirement: SessionStore::open
+        // must retire all member pins via release_solution_set_pins (store.rs:7697).
+        let crash_dir = tempfile::tempdir().expect("temporary crash recovery store");
+        let crash_store = SessionStore::open(crash_dir.path()).expect("open crash store");
+        let cm_ref = crash_store.cas().put(manifest_bytes).unwrap();
+        let cs_ref = crash_store.cas().put(solver_bytes).unwrap();
+        let csp_ref = crash_store.cas().put(spectrum_bytes).unwrap();
+        let cshared_ref = crash_store.cas().put(&shared_blob).unwrap();
+        let cmodal_ref = crash_store.cas().put(&modal_bytes).unwrap();
+        let mut crash_sol = value.clone();
+        crash_sol.solution_set_id = "recovered-modal-crash".to_string();
+        {
+            let _lease = crash_store.write_transaction().unwrap();
+            crash_store.solution_sets().publish_locked(&crash_sol).unwrap();
+        }
+        assert!(crash_store.cas().pinned_refs().unwrap().contains(&cshared_ref));
+        assert!(crash_store.cas().pinned_refs().unwrap().contains(&cmodal_ref));
+        drop(crash_store);
+        let reopened = SessionStore::open(crash_dir.path()).expect("reopen crash store");
+        let reopened_pins = reopened.cas().pinned_refs().unwrap();
+        for obj in [&cm_ref, &cs_ref, &csp_ref, &cshared_ref, &cmodal_ref] {
+            assert!(!reopened_pins.contains(obj), "expected {obj} pin retired on reopen");
+        }
+
+        // Mismatched member attempt_id must fail publication.
+        let mut mismatched = value;
+        mismatched.solution_set_id = "recovered-modal-mismatch".to_string();
+        mismatched.members[0].attempt_id = "attempt-other".to_string();
+        assert!(reopened.publish_solution_set(&mismatched).is_err());
     }
 }

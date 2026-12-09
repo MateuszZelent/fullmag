@@ -2,8 +2,10 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import {
   buildSessionErrorScopeKey,
+  countScopedSessionErrors,
   createSessionErrorStore,
   formatSessionErrorsForAiReport,
+  liveProblemsToSessionErrorEntries,
   mergeErrorLists,
   sessionErrorStore,
   splitBackendScopeKey,
@@ -1538,6 +1540,67 @@ describe("sessionErrorStore", () => {
         storageKey: truncatedKey,
       }),
     ]);
+  });
+
+  it("scopes error counts to activeSessionId and folds in deduplicated live problems", () => {
+    const store = createSessionErrorStore({ storage: createMemoryStorage() });
+    // Pre-session/startup error recorded while sessionId === null.
+    store.record({
+      category: "frontend",
+      message: "Startup transient error",
+      severity: "error",
+      source: "console.error",
+      title: "Console error",
+    });
+
+    // Without active session (null === null) or unscoped (undefined), error is counted.
+    expect(countScopedSessionErrors(store.getSnapshot())).toBe(1);
+    expect(countScopedSessionErrors(store.getSnapshot(), null)).toBe(1);
+    // When an active session is open whose ID differs from snapshot.sessionId, stale errors are ignored.
+    expect(countScopedSessionErrors(store.getSnapshot(), "session-b")).toBe(0);
+
+    // Live problem errors are folded in for the active session even when recorded errors do not match.
+    const liveProblems = [
+      {
+        code: "MESH_BUILD_FAILED",
+        detail: "Last good unavailable",
+        id: "mesh:1",
+        message: "Airbox mesh failed",
+        revision: "1",
+        severity: "error" as const,
+        source: "Mesh",
+      },
+      {
+        code: "GEOM_WARN",
+        detail: "Thin slab",
+        id: "geometry:w1",
+        message: "Thin slab warning",
+        revision: "1",
+        severity: "warning" as const,
+        source: "Geometry",
+      },
+    ];
+    expect(countScopedSessionErrors(store.getSnapshot(), "session-b", liveProblems)).toBe(1);
+
+    // Deduplication: if the exact same live problem is already recorded on session-b, count remains 1.
+    const scopeB = buildSessionErrorScopeKey(
+      "http://localhost:8081",
+      "session=session-b&epoch=e1&request_scope_epoch=r1",
+    )!;
+    store.setSessionScope("session-b", scopeB);
+    store.clear();
+    const projected = liveProblemsToSessionErrorEntries(liveProblems, "session-b");
+    const errEntry = projected.find((entry) => entry.severity === "error")!;
+    store.record({
+      category: errEntry.category,
+      code: errEntry.code,
+      message: errEntry.message,
+      path: errEntry.path,
+      severity: "error",
+      source: errEntry.source,
+      title: errEntry.title,
+    });
+    expect(countScopedSessionErrors(store.getSnapshot(), "session-b", liveProblems)).toBe(1);
   });
 });
 

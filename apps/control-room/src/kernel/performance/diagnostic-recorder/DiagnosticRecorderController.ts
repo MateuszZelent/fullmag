@@ -381,28 +381,70 @@ function requestDiagnosticEntryToRecord(
   };
 }
 
+function isSamplingWindowEntry(entry: RequestDiagnosticEntry): boolean {
+  return (
+    entry.messageType === "viewport-frame-window" ||
+    entry.path === "fullmag.viewport3d.frame-window" ||
+    entry.method === "SAMPLE"
+  );
+}
+
+function isSamplingWindowRecord(record: DiagnosticAnyRecord): boolean {
+  return (
+    record.kind === "viewport-frame-window" ||
+    record.name === "fullmag.viewport3d.frame-window"
+  );
+}
+
+const BROWSER_MAIN_THREAD_CRITICAL_MS = 1_000;
+const PERFORMANCE_MEASURE_CRITICAL_MS = 500;
+const PERFORMANCE_WARNING_MS = 50;
+
+function isBrowserMainThreadEntry(entry: RequestDiagnosticEntry): boolean {
+  return (
+    entry.messageType === "longtask" ||
+    entry.messageType === "long-animation-frame" ||
+    entry.path === "fullmag.browser.longtask" ||
+    entry.path === "fullmag.browser.long-animation-frame"
+  );
+}
+
 function performanceDiagnosticEntryToRecord(
   entry: RequestDiagnosticEntry,
 ): DiagnosticRecord {
+  const samplingWindow = isSamplingWindowEntry(entry);
+  const parsedDetail = parseDiagnosticDetail(entry.detail);
   const detail = {
-    ...parseDiagnosticDetail(entry.detail),
+    ...parsedDetail,
+    ...(samplingWindow &&
+    typeof entry.durationMs === "number" &&
+    Number.isFinite(entry.durationMs) &&
+    parsedDetail.windowMs === undefined
+      ? { windowMs: Number(entry.durationMs.toFixed(1)) }
+      : {}),
     bucket: classifyPerformanceBucket(entry.path),
     method: entry.method,
     messageType: entry.messageType,
   };
+  const blockingDurationMs = samplingWindow ? null : entry.durationMs;
   return {
     byteLength: entry.byteLength ?? null,
     detail: redactDiagnosticDetail(detail),
     droppedCount: 0,
-    durationMs: entry.durationMs,
+    durationMs: blockingDurationMs,
     id: "",
     kind: entry.messageType ?? "performance",
     lane: classifyPerformanceLane(entry.path),
     name: entry.path,
-    severity: performanceDiagnosticSeverity(entry.durationMs),
+    severity: samplingWindow
+      ? "info"
+      : performanceDiagnosticSeverity(
+          blockingDurationMs,
+          isBrowserMainThreadEntry(entry),
+        ),
     startTimeMs:
-      typeof entry.durationMs === "number"
-        ? Math.max(0, entry.timestampMs - entry.durationMs)
+      typeof blockingDurationMs === "number"
+        ? Math.max(0, entry.timestampMs - blockingDurationMs)
         : null,
     timestampMs: entry.timestampMs,
   };
@@ -459,10 +501,14 @@ function classifyPerformanceBucket(path: string): string {
 
 function performanceDiagnosticSeverity(
   durationMs: number | null,
+  browserMainThread = false,
 ): DiagnosticRecordSeverity {
   if (typeof durationMs !== "number") return "info";
-  if (durationMs >= 100) return "critical";
-  if (durationMs >= 50) return "warning";
+  const criticalMs = browserMainThread
+    ? BROWSER_MAIN_THREAD_CRITICAL_MS
+    : PERFORMANCE_MEASURE_CRITICAL_MS;
+  if (durationMs >= criticalMs) return "critical";
+  if (durationMs >= PERFORMANCE_WARNING_MS) return "warning";
   return "info";
 }
 
@@ -509,7 +555,10 @@ function buildSummary(
     droppedCount,
     recordCount: records.length,
     slowestRecord: records
-      .filter((record) => typeof record.durationMs === "number")
+      .filter(
+        (record) =>
+          typeof record.durationMs === "number" && !isSamplingWindowRecord(record),
+      )
       .toSorted((left, right) => (right.durationMs ?? 0) - (left.durationMs ?? 0))[0] ?? null,
     warningCount: records.filter((record) => record.severity === "warning").length,
   };

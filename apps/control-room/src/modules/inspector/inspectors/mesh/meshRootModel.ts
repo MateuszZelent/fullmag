@@ -67,6 +67,18 @@ export function inactiveFdmSizingDraftPatch(
     : { cellSizeM: baseline.cellSizeM };
 }
 
+const MIN_NARROW_REGION_RESOLUTION = 0.1;
+const MAX_NARROW_REGION_RESOLUTION = 2.0;
+const DEFAULT_NARROW_REGION_RESOLUTION = 0.5;
+
+function clampNarrowRegionResolution(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_NARROW_REGION_RESOLUTION;
+  return Math.min(
+    MAX_NARROW_REGION_RESOLUTION,
+    Math.max(MIN_NARROW_REGION_RESOLUTION, value),
+  );
+}
+
 export interface MeshRootDraft {
   lane: "fdm" | "fem";
   zStackMode: "single_3d" | "multilayer";
@@ -83,7 +95,6 @@ export interface MeshRootDraft {
   narrowRegionResolution: number;
   enableNarrowRegionRefinement: boolean;
   elementsAcrossThickness: number;
-  anisotropyLimit: number;
   optimizeMethod: string;
   optimizeQuality: boolean;
 }
@@ -136,9 +147,8 @@ export function buildMeshRootBaseline(input: {
   const universeCfg =
     asRecord(universePolicyData?.config) ??
     asRecord(universePolicyData?.effective_config);
-  const narrowObj =
-    asRecord(sharedCfg?.narrow_region_resolution) ??
-    asRecord(universeCfg?.narrow_region_resolution);
+  const sharedNarrowRegions = asNumber(sharedCfg?.narrow_regions);
+  const sharedNarrowResolution = asNumber(sharedCfg?.narrow_region_resolution);
 
   const optRaw = sharedCfg?.optimize;
   const optimizeMethod =
@@ -158,11 +168,6 @@ export function buildMeshRootBaseline(input: {
     multilayerAvailable;
 
   return {
-    anisotropyLimit:
-      asNumber(narrowObj?.anisotropy_limit) ??
-      asNumber(sharedCfg?.anisotropy_limit) ??
-      asNumber(universeCfg?.anisotropy_limit) ??
-      5,
     cellSizeM: [
       authoredCell[0] && authoredCell[0] > 0
         ? authoredCell[0]
@@ -185,19 +190,11 @@ export function buildMeshRootBaseline(input: {
       asNumber(universeCfg?.airbox_curvature_factor) ??
       0.35,
     elementsAcrossThickness:
-      asNumber(narrowObj?.elements_across_thickness) ??
-      asNumber(sharedCfg?.elements_across_thickness) ??
-      asNumber(universeCfg?.elements_across_thickness) ??
-      2,
+      sharedNarrowRegions !== null && sharedNarrowRegions > 0
+        ? Math.max(1, Math.round(sharedNarrowRegions))
+        : 2,
     enableNarrowRegionRefinement:
-      typeof narrowObj?.enable_narrow_region_refinement === "boolean"
-        ? narrowObj.enable_narrow_region_refinement
-        : typeof sharedCfg?.enable_narrow_region_refinement === "boolean"
-          ? (sharedCfg.enable_narrow_region_refinement as boolean)
-          : Boolean(
-              asNumber(sharedCfg?.narrow_region_resolution) ??
-                asNumber(universeCfg?.airbox_narrow_region_resolution),
-            ),
+      (sharedNarrowRegions ?? 0) > 0 || (sharedNarrowResolution ?? 0) > 0,
     fftSmoothSnap: typeof demagRec?.explain === "boolean" ? demagRec.explain : true,
     gridCountX:
       commonCells[0] && commonCells[0] > 0
@@ -233,10 +230,11 @@ export function buildMeshRootBaseline(input: {
       asNumber(universeCfg?.airbox_hmin) ??
       2e-9,
     lane: femActive ? "fem" : "fdm",
-    narrowRegionResolution:
-      asNumber(sharedCfg?.narrow_region_resolution) ??
-      asNumber(universeCfg?.airbox_narrow_region_resolution) ??
-      2,
+    narrowRegionResolution: clampNarrowRegionResolution(
+      sharedNarrowResolution ??
+        asNumber(universeCfg?.airbox_narrow_region_resolution) ??
+        DEFAULT_NARROW_REGION_RESOLUTION,
+    ),
     optimizeMethod,
     optimizeQuality,
     sizingMode:
@@ -421,6 +419,9 @@ export async function applyMeshRootFemPolicy(input: {
     input;
   const reqOptions = sessionScopeKey ? { sessionScopeKey } : undefined;
 
+  const clampedNarrowResolution = clampNarrowRegionResolution(
+    draft.narrowRegionResolution,
+  );
   const baseShared = draftFromSharedDomainResource(sharedPolicyData ?? null);
   const nextSharedDraft: SharedDomainPolicyDraft = {
     ...baseShared,
@@ -429,7 +430,9 @@ export async function applyMeshRootFemPolicy(input: {
     growthRate: String(draft.growthRate),
     hMax: String(draft.hmaxM),
     hMin: String(draft.hminM),
-    narrowRegionResolution: String(draft.narrowRegionResolution),
+    narrowRegionResolution: draft.enableNarrowRegionRefinement
+      ? String(clampedNarrowResolution)
+      : "",
     optimize: draft.optimizeQuality,
     optimizeMethod: draft.optimizeMethod || "Netgen",
   };
@@ -439,16 +442,16 @@ export async function applyMeshRootFemPolicy(input: {
   }
   const configPayload: JsonObject = {
     ...builtShared.config,
-    ...(draft.enableNarrowRegionRefinement
-      ? {
-          anisotropy_limit: draft.anisotropyLimit,
-          elements_across_thickness: draft.elementsAcrossThickness,
-          enable_narrow_region_refinement: true,
-        }
-      : {
-          enable_narrow_region_refinement: false,
-        }),
+    narrow_regions: draft.enableNarrowRegionRefinement
+      ? Math.max(1, Math.round(draft.elementsAcrossThickness))
+      : 0,
   };
+  delete configPayload.elements_across_thickness;
+  delete configPayload.anisotropy_limit;
+  delete configPayload.enable_narrow_region_refinement;
+  if (!draft.enableNarrowRegionRefinement) {
+    delete configPayload.narrow_region_resolution;
+  }
 
   const nextShared = await kernel.api.meshing.sharedDomain.replacePolicy(
     { config: configPayload },
@@ -478,15 +481,36 @@ export async function applyMeshRootFemPolicy(input: {
   if (uniResource.config !== null && uniResource.config !== undefined) {
     const baseUniDraft = draftFromUniverseMeshPolicyResource(uniResource);
     const existingAirboxHmax = asNumber(baseUniDraft.airboxHmax);
+    const existingUniNarrow = asNumber(baseUniDraft.narrowRegionResolution);
+    const desiredUniNarrow = draft.enableNarrowRegionRefinement
+      ? clampedNarrowResolution
+      : null;
+    const narrowResolutionChanged =
+      desiredUniNarrow !== null &&
+      (existingUniNarrow === null ||
+        Math.abs(desiredUniNarrow - existingUniNarrow) > 1e-12);
     // Backend rejects `airbox_narrow_region_resolution` unless `airbox_hmax`
     // (maximum_element_size) is explicitly configured on the universe policy.
-    if (existingAirboxHmax !== null && existingAirboxHmax > 0) {
+    // Only write universe policy when narrowRegionResolution actually changed,
+    // and rebase expected_revision to the freshly committed mesh revision to avoid 409.
+    if (
+      existingAirboxHmax !== null &&
+      existingAirboxHmax > 0 &&
+      narrowResolutionChanged
+    ) {
+      const rebasedUniResource: MeshUniverseConfigResource = {
+        ...uniResource,
+        revision:
+          typeof nextShared?.revision === "number"
+            ? nextShared.revision
+            : uniResource.revision,
+      };
       const uniDraft = rebaseAirboxMeshPolicyDraft(
         {
           ...baseUniDraft,
-          narrowRegionResolution: String(draft.narrowRegionResolution),
+          narrowRegionResolution: String(desiredUniNarrow),
         },
-        universePolicyData ?? null,
+        rebasedUniResource,
       );
       const builtUni = buildAirboxMeshPolicyReplaceRequest(uniDraft, {
         lane: "fem",
@@ -502,7 +526,25 @@ export async function applyMeshRootFemPolicy(input: {
         requestAirboxHmax !== null &&
         requestAirboxHmax > 0
       ) {
-        await kernel.api.meshing.replaceUniversePolicy(builtUni.request, reqOptions);
+        const nextUni = await kernel.api.meshing.replaceUniversePolicy(
+          builtUni.request,
+          reqOptions,
+        );
+        const nextUniRev =
+          typeof nextUni?.revision === "number" ? nextUni.revision : nextRev;
+        if (sessionScopeKey && nextUni && typeof nextUni.revision === "number") {
+          meshPolicyResourceCache.publishCommittedMeshPolicyResource?.(
+            kernel.resources,
+            geometryLifecycleResources.MESH_UNIVERSE_POLICY_RESOURCE_KEY,
+            sessionScopeKey,
+            nextUni,
+            kernel.api.resourceCacheScope,
+          );
+        }
+        kernel.resources.invalidate(
+          geometryLifecycleResources.MESH_UNIVERSE_POLICY_RESOURCE_KEY,
+          nextUniRev,
+        );
       }
     }
   }
@@ -577,8 +619,15 @@ export function buildEffectiveFemDefaultsPatch(
   if (hmin !== null && hmin > 0) patch.hminM = hmin;
   if (growth !== null && growth > 0) patch.growthRate = growth;
   if (curv !== null && curv > 0) patch.curvatureFactor = curv;
+  const effNarrowRegions = asNumber(
+    sharedEffective?.narrow_regions ?? asRecord(sharedPolicyData?.config)?.narrow_regions,
+  );
   if (narrow !== null && narrow > 0) {
-    patch.narrowRegionResolution = narrow;
+    patch.narrowRegionResolution = clampNarrowRegionResolution(narrow);
+    patch.enableNarrowRegionRefinement = true;
+  }
+  if (effNarrowRegions !== null && effNarrowRegions > 0) {
+    patch.elementsAcrossThickness = Math.max(1, Math.round(effNarrowRegions));
     patch.enableNarrowRegionRefinement = true;
   }
   return patch;

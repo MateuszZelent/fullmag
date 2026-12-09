@@ -6,7 +6,8 @@
 
 use crate::{
     KnownSceneOerstedField, KnownSceneSpinTorque, SceneCurrentTransport, SceneDocument,
-    SceneRegionRef, SceneSpinInterface, SceneSpinTransport,
+    SceneExchangeBiasInterface, SceneExternalCircuit, SceneInterfacialAnisotropy, SceneRegionRef,
+    SceneSpinInterface, SceneSpinTransport, SceneSurfaceSelector, SceneTunnelBarrier,
 };
 use fullmag_ir::{DriveActivationIR, FieldTargetIR, PhysicsObjectIR, PhysicsObjectTypeIR};
 use serde::{Deserialize, Serialize};
@@ -709,6 +710,205 @@ pub fn normalize_physics_graph(scene: &SceneDocument) -> Result<PhysicsGraphIR, 
         }
     }
 
+    let mut tunnel_barrier_statuses = BTreeMap::new();
+    for (index, record) in scene.tunnel_barriers.iter().enumerate() {
+        let source_path = format!("/tunnel_barriers/{index}");
+        match record {
+            SceneTunnelBarrier::Known(tb) => {
+                let applies_to =
+                    validate_mtj_selector_scope(&tb.surface_selector, &object_ids, &source_path)?;
+                let activation = if tb.enabled {
+                    PhysicsActivation::Active
+                } else {
+                    PhysicsActivation::Inactive
+                };
+                tunnel_barrier_statuses.insert(tb.id.clone(), activation);
+                push_module(
+                    &mut modules,
+                    PhysicsModuleIR {
+                        id: tb.id.clone(),
+                        kind: "tunnel_barrier".to_string(),
+                        applies_to,
+                        solve_domain: Vec::new(),
+                        depends_on: Vec::new(),
+                        activation,
+                        authored_state: "authored".to_string(),
+                        capability: "semantic_only".to_string(),
+                        source_path,
+                        presentation: presentation("tunnel_barrier", "MTJ tunnel barrier"),
+                        family_payload: serde_json::to_value(tb).expect("tunnel barrier payload"),
+                    },
+                )?;
+            }
+            SceneTunnelBarrier::Unsupported(raw) => {
+                let id = unsupported_id(&raw.payload, "unsupported_tunnel_barrier", &source_path);
+                tunnel_barrier_statuses.insert(id.clone(), PhysicsActivation::Unsupported);
+                push_module(
+                    &mut modules,
+                    unsupported_module(id, "tunnel_barrier", source_path, &raw.payload),
+                )?;
+            }
+        }
+    }
+
+    for (index, record) in scene.exchange_bias_interfaces.iter().enumerate() {
+        let source_path = format!("/exchange_bias_interfaces/{index}");
+        match record {
+            SceneExchangeBiasInterface::Known(eb) => {
+                let applies_to =
+                    validate_mtj_selector_scope(&eb.surface_selector, &object_ids, &source_path)?;
+                let activation = if eb.enabled {
+                    PhysicsActivation::Active
+                } else {
+                    PhysicsActivation::Inactive
+                };
+                push_module(
+                    &mut modules,
+                    PhysicsModuleIR {
+                        id: eb.id.clone(),
+                        kind: "exchange_bias".to_string(),
+                        applies_to,
+                        solve_domain: Vec::new(),
+                        depends_on: Vec::new(),
+                        activation,
+                        authored_state: "authored".to_string(),
+                        capability: "semantic_only".to_string(),
+                        source_path,
+                        presentation: presentation("exchange_bias", "Interfacial exchange bias"),
+                        family_payload: serde_json::to_value(eb).expect("exchange bias payload"),
+                    },
+                )?;
+            }
+            SceneExchangeBiasInterface::Unsupported(raw) => {
+                let id = unsupported_id(&raw.payload, "unsupported_exchange_bias", &source_path);
+                push_module(
+                    &mut modules,
+                    unsupported_module(id, "exchange_bias", source_path, &raw.payload),
+                )?;
+            }
+        }
+    }
+
+    for (index, record) in scene.interfacial_anisotropies.iter().enumerate() {
+        let source_path = format!("/interfacial_anisotropies/{index}");
+        match record {
+            SceneInterfacialAnisotropy::Known(ipma) => {
+                let applies_to =
+                    validate_mtj_selector_scope(&ipma.surface_selector, &object_ids, &source_path)?;
+                let own_activation = if ipma.enabled {
+                    PhysicsActivation::Active
+                } else {
+                    PhysicsActivation::Inactive
+                };
+                let (depends_on, activation) = match ipma.tunnel_barrier_id.as_deref() {
+                    Some(tb_id) if !tb_id.trim().is_empty() => {
+                        let dep_activation = dependency_activation(
+                            own_activation,
+                            tb_id,
+                            &tunnel_barrier_statuses,
+                        );
+                        edges.push(PhysicsEdgeIR {
+                            kind: "interfacial_anisotropy_to_tunnel_barrier".to_string(),
+                            source_id: ipma.id.clone(),
+                            target_id: tb_id.to_string(),
+                            status: dep_activation,
+                            reason: (dep_activation == PhysicsActivation::Blocked)
+                                .then(|| "ipma_requires_tunnel_barrier".to_string()),
+                        });
+                        (vec![tb_id.to_string()], dep_activation)
+                    }
+                    _ => (Vec::new(), own_activation),
+                };
+                push_module(
+                    &mut modules,
+                    PhysicsModuleIR {
+                        id: ipma.id.clone(),
+                        kind: "interfacial_anisotropy".to_string(),
+                        applies_to,
+                        solve_domain: Vec::new(),
+                        depends_on,
+                        activation,
+                        authored_state: "authored".to_string(),
+                        capability: "semantic_only".to_string(),
+                        source_path,
+                        presentation: presentation(
+                            "interfacial_anisotropy",
+                            "Interfacial PMA & VCMA",
+                        ),
+                        family_payload: serde_json::to_value(ipma)
+                            .expect("interfacial anisotropy payload"),
+                    },
+                )?;
+            }
+            SceneInterfacialAnisotropy::Unsupported(raw) => {
+                let id = unsupported_id(
+                    &raw.payload,
+                    "unsupported_interfacial_anisotropy",
+                    &source_path,
+                );
+                push_module(
+                    &mut modules,
+                    unsupported_module(id, "interfacial_anisotropy", source_path, &raw.payload),
+                )?;
+            }
+        }
+    }
+
+    for (index, record) in scene.external_circuits.iter().enumerate() {
+        let source_path = format!("/external_circuits/{index}");
+        match record {
+            SceneExternalCircuit::Known(circ) => {
+                let own_activation = if circ.enabled {
+                    PhysicsActivation::Active
+                } else {
+                    PhysicsActivation::Inactive
+                };
+                let (depends_on, activation) = if !circ.tunnel_barrier_id.trim().is_empty() {
+                    let dep_activation = dependency_activation(
+                        own_activation,
+                        &circ.tunnel_barrier_id,
+                        &tunnel_barrier_statuses,
+                    );
+                    edges.push(PhysicsEdgeIR {
+                        kind: "circuit_to_tunnel_barrier".to_string(),
+                        source_id: circ.id.clone(),
+                        target_id: circ.tunnel_barrier_id.clone(),
+                        status: dep_activation,
+                        reason: (dep_activation == PhysicsActivation::Blocked)
+                            .then(|| "circuit_requires_tunnel_barrier".to_string()),
+                    });
+                    (vec![circ.tunnel_barrier_id.clone()], dep_activation)
+                } else {
+                    (Vec::new(), PhysicsActivation::Blocked)
+                };
+                push_module(
+                    &mut modules,
+                    PhysicsModuleIR {
+                        id: circ.id.clone(),
+                        kind: "external_circuit".to_string(),
+                        applies_to: vec![PhysicsScopeRef::Global],
+                        solve_domain: Vec::new(),
+                        depends_on,
+                        activation,
+                        authored_state: "authored".to_string(),
+                        capability: "semantic_only".to_string(),
+                        source_path,
+                        presentation: presentation("external_circuit", "External MTJ circuit"),
+                        family_payload: serde_json::to_value(circ)
+                            .expect("external circuit payload"),
+                    },
+                )?;
+            }
+            SceneExternalCircuit::Unsupported(raw) => {
+                let id = unsupported_id(&raw.payload, "unsupported_external_circuit", &source_path);
+                push_module(
+                    &mut modules,
+                    unsupported_module(id, "external_circuit", source_path, &raw.payload),
+                )?;
+            }
+        }
+    }
+
     modules.sort_by(|left, right| module_sort_key(left).cmp(&module_sort_key(right)));
     edges.sort_by(|left, right| {
         (&left.kind, &left.source_id, &left.target_id).cmp(&(
@@ -842,7 +1042,11 @@ fn module_sort_key(module: &PhysicsModuleIR) -> (u8, &str) {
         "elasticity" => 7,
         "magnetoelastic" => 8,
         "acoustic_drive" => 9,
-        _ => 10,
+        "tunnel_barrier" => 10,
+        "exchange_bias" => 11,
+        "interfacial_anisotropy" => 12,
+        "external_circuit" => 13,
+        _ => 14,
     };
     (rank, module.id.as_str())
 }
@@ -1191,6 +1395,31 @@ fn oersted_details(
             serde_json::to_value(field).expect("Oersted payload"),
         ),
     }
+}
+
+fn validate_mtj_selector_scope(
+    selector: &SceneSurfaceSelector,
+    object_ids: &BTreeSet<&str>,
+    source_path: &str,
+) -> Result<Vec<PhysicsScopeRef>, PhysicsGraphError> {
+    let referenced = selector.referenced_object_ids();
+    for oid in &referenced {
+        if !object_ids.contains(oid) {
+            return Err(PhysicsGraphError::MissingObject {
+                object_id: (*oid).to_string(),
+                source_path: source_path.to_string(),
+            });
+        }
+    }
+    let scope = match referenced.as_slice() {
+        [single] => vec![PhysicsScopeRef::Object {
+            object_id: (*single).to_string(),
+        }],
+        _ => vec![PhysicsScopeRef::CrossObject {
+            object_ids: referenced.into_iter().map(str::to_string).collect(),
+        }],
+    };
+    Ok(scope)
 }
 
 fn unsupported_id(payload: &BTreeMap<String, Value>, prefix: &str, source_path: &str) -> String {

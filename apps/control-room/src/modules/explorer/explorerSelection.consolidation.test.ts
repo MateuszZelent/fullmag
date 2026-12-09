@@ -229,7 +229,7 @@ describe("Explorer selection and Inspector route catalog", () => {
     expect(buildRuntimeDiagnosticTree([])[0]?.selectable).not.toBe(false);
   });
 
-  it("splits the 179 canonical routes across 5 disjoint domain registries and redirects legacy/U1..U14 aliases cleanly", () => {
+  it("splits the 183 canonical routes across 5 disjoint domain registries and redirects legacy/U1..U14 aliases cleanly", () => {
     expect(
       MAGNETIC_TEXTURE_ROUTES.length +
         MODEL_PHYSICS_ROUTES.length +
@@ -237,14 +237,20 @@ describe("Explorer selection and Inspector route catalog", () => {
         STUDY_RESULTS_START_ROUTES.length +
         SCRIPT_COMMAND_ROUTES.length +
         1,
-    ).toBe(179);
-    expect(INSPECTOR_ROUTES).toHaveLength(179);
+    ).toBe(183);
+    expect(INSPECTOR_ROUTES).toHaveLength(183);
     expect(resolveInspectorRoute("object.geometry.node")?.id).toBe("geometry-node");
     expect(resolveInspectorRoute("script.command")?.id).toBe("script-command");
     expect(resolveInspectorRoute("script.incomplete")?.id).toBe("script-incomplete");
     expect(resolveInspectorRoute("script.constant")?.id).toBe("script-constant");
     expect(resolveInspectorRoute("script.cell")?.id).toBe("script-cell");
     expect(resolveInspectorRoute("script.document")?.id).toBe("script-document");
+    expect(resolveInspectorRoute("physics.tunnel-barrier")?.id).toBe("physics-tunnel-barrier");
+    expect(resolveInspectorRoute("physics.exchange-bias")?.id).toBe("physics-exchange-bias");
+    expect(resolveInspectorRoute("physics.interfacial-anisotropy")?.id).toBe(
+      "physics-interfacial-anisotropy",
+    );
+    expect(resolveInspectorRoute("physics.external-circuit")?.id).toBe("physics-external-circuit");
 
     // Disjoint selectionKinds across all 5 domain registries
     const seen = new Set<string>();

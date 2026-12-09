@@ -1,0 +1,39 @@
+# FullMagValid — zdalny runner na stacji roboczej zespołu
+
+Ten zestaw pozwala podłączyć dowolną stację roboczą z sieci uczelnianej (`150.254.0.0/16`) do centralnego Hubu **FullMagValid** (`https://valid.fullmag.mzelent.pl:8443`) bez uruchamiania lokalnego portalu i bez dostępu sieciowego do bazy SQLite.
+
+## Podłączenie nowej stacji w 3 krokach
+
+1. Otwórz `https://valid.fullmag.mzelent.pl:8443` i zaloguj się przez GitHub.
+2. Kliknij ikonę klucza (**Stacje robocze i tokeny API**) w górnym pasku, utwórz token `fmv_...` dla tej stacji (np. `Runner solvera (Docker)`) i skopiuj wygenerowaną konfigurację `.env`.
+3. Zapisz plik `testlab/deploy/remote-runner/.env` (na bazie `.env.example`) i uruchom wybranego runnera:
+
+```bash
+# Tylko runner solverów (CPU / GPU):
+docker compose --env-file testlab/deploy/remote-runner/.env -f testlab/deploy/remote-runner/compose.yaml --profile solver up -d --build
+
+# Tylko runner UI (Playwright):
+docker compose --env-file testlab/deploy/remote-runner/.env -f testlab/deploy/remote-runner/compose.yaml --profile ui up -d --build
+
+# Oba runnery jednocześnie:
+docker compose --env-file testlab/deploy/remote-runner/.env -f testlab/deploy/remote-runner/compose.yaml --profile all up -d --build
+
+# Oba runnery + GPU NVIDIA i lokalny MuMax3 Oracle (bez /var/run/docker.sock):
+docker compose --env-file testlab/deploy/remote-runner/.env \
+  -f testlab/deploy/remote-runner/compose.yaml \
+  -f testlab/deploy/remote-runner/compose.mumax3-gpu.yaml \
+  --profile all up -d --build
+```
+
+### MuMax3 Oracle na stacji roboczej z GPU
+
+Nakładka `compose.mumax3-gpu.yaml` przekazuje GPU NVIDIA do `runner-solver`, montuje binarkę `mumax3` oraz biblioteki `libcufft`/`libcurand` w trybie **tylko do odczytu** (bez `/var/run/docker.sock`) i zapisuje skompilowane kernele PTX w nazwanym wolumenie `mumax3_kernel_cache`. Worker automatycznie wykrywa `FULLMAGVALID_MUMAX3_BIN` i dopisuje `mumax3` do swoich `capabilities`. Upewnij się, że token workera w Hubie ma włączone środowisko `env-mumax3-oracle`.
+
+### Provisioner checkoutów (`systemd --user`)
+
+Aby utrzymać lokalnego agenta `fullmag-provisioner` z automatycznym restartem po restarcie WSL/Linux, uruchom `testlab/deploy/remote-runner/start-provisioner.mjs` jako usługę `systemd --user` z `Restart=always`.
+
+## Bezpieczeństwo i odwoływanie dostępu
+
+- Cała komunikacja odbywa się wyłącznie wychodząco (HTTPS TLS 1.3 + `Authorization: Bearer fmv_...`) — stacja robocza nie musi otwierać żadnych portów przychodzących.
+- W razie kompromitacji lub wycofania stacji wystarczy kliknąć **Unieważnij** w oknie tokenów Hubu — dostęp wygasa natychmiastowo.

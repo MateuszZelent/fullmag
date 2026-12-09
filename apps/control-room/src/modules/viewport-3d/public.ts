@@ -63,6 +63,7 @@ export {
 export { SessionPreviewViewport } from "./SessionPreviewViewport";
 export { buildTopologySurfaceIndicesForElements } from "./viewport3dTopologyIndexModel";
 export {
+  captureStandaloneViewport3DCanvas,
   captureStandaloneViewport3DPng,
   StandaloneFieldViewport3D,
   type StandaloneField3DGeometry,

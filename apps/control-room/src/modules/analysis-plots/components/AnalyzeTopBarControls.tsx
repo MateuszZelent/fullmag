@@ -1,6 +1,6 @@
 "use client";
 
-import { Layers } from "lucide-react";
+import { Check, ChevronDown, Layers } from "lucide-react";
 import { useCallback, useMemo, useRef, useSyncExternalStore } from "react";
 
 import {
@@ -12,6 +12,13 @@ import {
   type AnalyzeSplitMode,
   type AnalyzeViewSurface,
 } from "@/kernel/analysis";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from "@/shared/ui/DropdownMenu";
 import { useToolbarRovingFocus } from "@/shared/ui/useToolbarRovingFocus";
 import { cn } from "@/shared/utils/className";
 
@@ -156,6 +163,40 @@ export function AnalyzeTopBarControls({
           </button>
         ))}
       </div>
+
+      {/* Compact overflow menu for narrow topbars (<= 540px) so split modes stay reachable */}
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button
+            aria-label="Analyze split layout options"
+            className="fm-analyze-topbar__group fm-analyze-topbar__btn fm-analyze-topbar__split-overflow"
+            data-split-overflow-trigger="true"
+            type="button"
+          >
+            <span>
+              {resolved.splitButtons.find((b) => b.pressed)?.shortLabel ?? "Split"}
+            </span>
+            <ChevronDown aria-hidden="true" size={12} />
+          </button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end">
+          <DropdownMenuLabel>Split layout</DropdownMenuLabel>
+          {resolved.splitButtons.map((btn) => (
+            <DropdownMenuItem
+              disabled={btn.disabled}
+              key={btn.id}
+              onSelect={() => handleSplitSelect(btn.id, btn.disabled)}
+            >
+              <span className="fm-viewport-tabs__menu-item">
+                <span>{btn.label}</span>
+                {btn.pressed ? (
+                  <Check aria-hidden="true" className="fm-viewport-tabs__menu-check" size={13} />
+                ) : null}
+              </span>
+            </DropdownMenuItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>
     </div>
   );
 }

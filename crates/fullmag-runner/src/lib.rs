@@ -177,6 +177,8 @@ pub fn validate_accepted_fdm_multilayer_execution_lane(
 
 #[allow(dead_code)]
 pub(crate) mod fem;
+pub use fem::reconstruct_element_demag_field_from_full_potential;
+pub use fullmag_engine::fem::MeshTopology;
 #[path = "fem_reference.rs"]
 mod fem_baseline;
 mod fem_eigen;
@@ -928,6 +930,10 @@ pub fn frequency_domain_manifest_v1() -> FrequencyDomainManifest {
         phase_convention: FrequencyDomainPhaseConvention::ExpIOmegaT,
     });
 
+    let eigenmodes_gpu = frequency_domain_gpu_modal_availability_v1();
+    let capabilities =
+        frequency_domain_capability_snapshot_from_availability(&eigenmodes, &eigenmodes_gpu);
+
     FrequencyDomainManifest {
         schema_version: "frequency_domain_manifest.v1".to_string(),
         existing_frequency_response_namespace_preserved: true,
@@ -935,10 +941,11 @@ pub fn frequency_domain_manifest_v1() -> FrequencyDomainManifest {
         eigen_namespace: "eigen".to_string(),
         floquet_nonzero_k_response_supported: response.floquet_response_available,
         floquet_nonzero_k_demag_supported: response.dynamic_demag_k_available
-            || eigenmodes.dynamic_demag_k_available,
+            || eigenmodes.dynamic_demag_k_available
+            || eigenmodes_gpu.dynamic_demag_k_available,
         response: response.into(),
         eigenmodes: eigenmodes.into(),
-        capabilities: frequency_domain_capability_snapshot_v1(),
+        capabilities,
     }
 }
 
@@ -965,6 +972,139 @@ fn frequency_domain_gpu_response_availability_v1() -> crate::native_fem::Frequen
     })
 }
 
+fn frequency_domain_gpu_modal_availability_v1() -> crate::native_fem::FrequencyDomainAvailability {
+    native_frequency_domain_availability(FrequencyDomainAvailabilityRequest {
+        study_kind: FrequencyDomainStudyKind::Eigenmodes,
+        requires_driven_solver: false,
+        requires_modal_solver: true,
+        requires_static_periodic_boundary: false,
+        requires_floquet_boundary: true,
+        requires_nonzero_k_dynamic_demag: true,
+        requires_gpu: true,
+        strict_device: true,
+        floquet_k_vector_rad_per_m: Some([1.0, 0.0, 0.0]),
+        phase_convention: FrequencyDomainPhaseConvention::ExpIOmegaT,
+    })
+}
+
+fn modal_cpu_capability_from_availability(
+    availability: &crate::native_fem::FrequencyDomainAvailability,
+) -> FrequencyDomainCapabilityEntry {
+    if availability.status == "ok" && availability.modal_solver_available {
+        return capability(
+            "production_executable",
+            "native_fem_modal_cpu executes shared-domain k=0 open/periodic airbox and nonzero-k Floquet dynamic-demag eigensolves via PETSc/SLEPc and MUMPS augmented LDL^T shifts",
+        );
+    }
+    capability(
+        "unsupported",
+        if availability.reason.is_empty() {
+            "not implemented in the current production frequency-domain backend"
+        } else {
+            availability.reason.as_str()
+        },
+    )
+}
+
+fn modal_gpu_capability_from_availability(
+    availability: &crate::native_fem::FrequencyDomainAvailability,
+) -> FrequencyDomainCapabilityEntry {
+    if availability.status == "ok"
+        && availability.modal_solver_available
+        && availability.gpu_available
+    {
+        return capability(
+            "production_executable",
+            "native_fem_modal_gpu_cudss executes shared-domain k=0 open/periodic airbox and nonzero-k Floquet dynamic-demag eigensolves via cuDSS Hermitian augmented LDL^T with Sylvester inertia windowing",
+        );
+    }
+    capability(
+        "unsupported",
+        if availability.reason.is_empty() {
+            "not implemented in the current production frequency-domain backend"
+        } else {
+            availability.reason.as_str()
+        },
+    )
+}
+
+fn floquet_modal_boundary_capability_from_availability(
+    cpu_modal: &crate::native_fem::FrequencyDomainAvailability,
+    gpu_modal: &crate::native_fem::FrequencyDomainAvailability,
+) -> FrequencyDomainCapabilityEntry {
+    if (cpu_modal.status == "ok" && cpu_modal.floquet_modal_available)
+        || (gpu_modal.status == "ok" && gpu_modal.floquet_modal_available)
+    {
+        return capability(
+            "production_executable",
+            "shared-domain nonzero-k Floquet modal boundary enforcement is production-executable on native CPU (PETSc/SLEPc + MUMPS) and GPU (cuDSS) modal lanes",
+        );
+    }
+    capability(
+        "semantic_only",
+        "Floquet modal semantics exist, but production operator enforcement is not available",
+    )
+}
+
+fn floquet_dynamic_demag_k_capability_from_availability(
+    cpu_modal: &crate::native_fem::FrequencyDomainAvailability,
+    gpu_modal: &crate::native_fem::FrequencyDomainAvailability,
+) -> FrequencyDomainCapabilityEntry {
+    if (cpu_modal.status == "ok" && cpu_modal.dynamic_demag_k_available)
+        || (gpu_modal.status == "ok" && gpu_modal.dynamic_demag_k_available)
+    {
+        return capability(
+            "partial_production_executable",
+            "phase-aware nonzero-k Floquet dynamic demag-k is production-executable for FEM modal eigensolves on CPU (MUMPS augmented Schur) and GPU (cuDSS Hermitian augmented); driven frequency-response dynamic demag-k remains gated",
+        );
+    }
+    capability(
+        "unsupported",
+        "nonzero-k Floquet demag requires a phase-aware dynamic demag-k operator",
+    )
+}
+
+fn dispersion_production_cpu_capability_from_availability(
+    cpu_modal: &crate::native_fem::FrequencyDomainAvailability,
+) -> FrequencyDomainCapabilityEntry {
+    if cpu_modal.status == "ok"
+        && cpu_modal.floquet_modal_available
+        && cpu_modal.dynamic_demag_k_available
+    {
+        return capability(
+            "production_executable",
+            "managed native CPU Floquet k-path dispersion executes shared-domain dynamic demag-k (MUMPS augmented Schur + Sylvester inertia) and Bloch/Floquet tangent payload slices",
+        );
+    }
+    capability(
+        "partial_production_executable",
+        "managed native CPU selected-spectrum no-demag Full2x2 Floquet k-path dispersion is executable for the labelled Bloch/Floquet tangent payload slice; dynamic demag-k, broader sparse/matrix-free validation, and production GPU remain gated",
+    )
+}
+
+fn dispersion_production_gpu_capability_from_availability(
+    gpu_modal: &crate::native_fem::FrequencyDomainAvailability,
+) -> FrequencyDomainCapabilityEntry {
+    if gpu_modal.status == "ok"
+        && gpu_modal.floquet_modal_available
+        && gpu_modal.dynamic_demag_k_available
+        && gpu_modal.gpu_available
+    {
+        return capability(
+            "production_executable",
+            "native modal GPU Floquet k-path dispersion executes shared-domain P1 double-precision dynamic demag-k via cuDSS Hermitian augmented LDL^T with Sylvester inertia windowing",
+        );
+    }
+    capability(
+        "unsupported",
+        if gpu_modal.reason.is_empty() {
+            "native modal GPU dispersion requires CUDA runtime and cuDSS modal eigensolver support"
+        } else {
+            gpu_modal.reason.as_str()
+        },
+    )
+}
+
 fn magnetic_gpu_capability_from_availability(
     availability: &crate::native_fem::FrequencyDomainAvailability,
 ) -> FrequencyDomainCapabilityEntry {
@@ -987,9 +1127,11 @@ fn magnetic_gpu_capability_from_availability(
     )
 }
 
-fn frequency_domain_capability_snapshot_v1() -> FrequencyDomainCapabilitySnapshot {
+fn frequency_domain_capability_snapshot_from_availability(
+    cpu_modal: &crate::native_fem::FrequencyDomainAvailability,
+    gpu_modal: &crate::native_fem::FrequencyDomainAvailability,
+) -> FrequencyDomainCapabilitySnapshot {
     let unsupported = "not implemented in the current production frequency-domain backend";
-    let dynamic_demag_k = "nonzero-k Floquet demag requires a phase-aware dynamic demag-k operator";
     let gpu_response = frequency_domain_gpu_response_availability_v1();
     FrequencyDomainCapabilitySnapshot {
         schema_version: "frequency_domain_capabilities.v1".to_string(),
@@ -998,8 +1140,8 @@ fn frequency_domain_capability_snapshot_v1() -> FrequencyDomainCapabilitySnapsho
                 "reference_executable",
                 "runner FEM eigen reference path emits modal artifacts",
             ),
-            production_cpu: capability("unsupported", unsupported),
-            production_gpu: capability("unsupported", unsupported),
+            production_cpu: modal_cpu_capability_from_availability(cpu_modal),
+            production_gpu: modal_gpu_capability_from_availability(gpu_modal),
             k_path: capability(
                 "reference_executable",
                 "runner FEM eigen reference path emits k-path dispersion artifacts",
@@ -1021,15 +1163,14 @@ fn frequency_domain_capability_snapshot_v1() -> FrequencyDomainCapabilitySnapsho
         boundary: FrequencyDomainBoundaryCapabilities {
             static_periodic: capability(
                 "partial_production_executable",
-                "k=0 static-periodic driven response is production-enforced on the native FEM response lanes when mesh.periodic_node_pairs metadata is present; nonzero-k no-demag Floquet response is a separate phase-projected slice and Floquet dynamic demag-k remains unsupported",
+                "k=0 static-periodic driven response is production-enforced on the native FEM response lanes when mesh.periodic_node_pairs metadata is present; nonzero-k no-demag Floquet response is a separate phase-projected slice and driven Floquet dynamic demag-k remains gated",
             ),
-            floquet_modal: capability(
-                "semantic_only",
-                "Floquet modal semantics exist, but production operator enforcement is not available",
+            floquet_modal: floquet_modal_boundary_capability_from_availability(
+                cpu_modal, gpu_modal,
             ),
             floquet_response: capability(
                 "partial_production_executable",
-                "driven nonzero-k Floquet response is executable for the no-demag phase-projected tangent slice; dynamic demag-k remains gated",
+                "driven nonzero-k Floquet response is executable for the no-demag phase-projected tangent slice; driven dynamic demag-k remains gated",
             ),
             periodic_pair_diagnostics: capability(
                 "reference_executable",
@@ -1041,25 +1182,21 @@ fn frequency_domain_capability_snapshot_v1() -> FrequencyDomainCapabilitySnapsho
                 "semantic_only",
                 "static FEM demag PBC semantics are documented but not promoted for frequency-domain production solves",
             ),
-            floquet_dynamic_k: capability("unsupported", dynamic_demag_k),
+            floquet_dynamic_k: floquet_dynamic_demag_k_capability_from_availability(
+                cpu_modal, gpu_modal,
+            ),
         },
         dispersion: FrequencyDomainDispersionCapabilities {
             reference_cpu: capability(
                 "reference_executable",
                 "reference/MVP FEM modal k-path dispersion emits spectrum, branches, dispersion.csv, and mode-field artifacts on the CPU reference lane",
             ),
-            production_cpu: capability(
-                "partial_production_executable",
-                "managed native CPU selected-spectrum no-demag Full2x2 Floquet k-path dispersion is executable for the labelled Bloch/Floquet tangent payload slice; dynamic demag-k, broader sparse/matrix-free validation, and production GPU remain gated",
-            ),
+            production_cpu: dispersion_production_cpu_capability_from_availability(cpu_modal),
             production_cpu_gamma_k_path: capability(
                 "partial_production_executable",
                 "managed production CPU selected-spectrum adapter is validated for gamma-equivalent k-path samples; this is a provenance bridge and not nonzero-k Bloch/Floquet dispersion",
             ),
-            production_gpu: capability(
-                "unsupported",
-                "native modal GPU dispersion is unavailable until a real modal GPU eigensolver and matching Floquet operator exist; driven-response GPU Floquet smoke must not be reused as modal dispersion",
-            ),
+            production_gpu: dispersion_production_gpu_capability_from_availability(gpu_modal),
             k_path: capability(
                 "reference_executable",
                 "runner FEM eigen reference path emits dispersion.csv",
@@ -1140,6 +1277,11 @@ impl From<crate::native_fem::FrequencyDomainAvailability> for FrequencyDomainAva
 mod frequency_domain_manifest_tests {
     use super::{
         frequency_domain_manifest_v1, magnetic_gpu_capability_from_availability,
+        modal_cpu_capability_from_availability, modal_gpu_capability_from_availability,
+        floquet_modal_boundary_capability_from_availability,
+        floquet_dynamic_demag_k_capability_from_availability,
+        dispersion_production_cpu_capability_from_availability,
+        dispersion_production_gpu_capability_from_availability,
         native_fem::FrequencyDomainSweepProgress,
     };
     use crate::native_fem::FrequencyDomainAvailability;
@@ -1205,8 +1347,27 @@ mod frequency_domain_manifest_tests {
             manifest.response.status == "ok"
         );
         assert!(!manifest.floquet_nonzero_k_response_supported);
-        assert!(!manifest.eigenmodes.modal_solver_available);
-        assert!(!manifest.floquet_nonzero_k_demag_supported);
+        let modal_cpu_ok = manifest.eigenmodes.status == "ok";
+        assert_eq!(manifest.eigenmodes.modal_solver_available, modal_cpu_ok);
+        assert_eq!(manifest.eigenmodes.floquet_modal_available, modal_cpu_ok);
+        assert_eq!(manifest.eigenmodes.dynamic_demag_k_available, modal_cpu_ok);
+        assert_eq!(
+            manifest.floquet_nonzero_k_demag_supported,
+            manifest.eigenmodes.dynamic_demag_k_available
+                || manifest.capabilities.modal.production_gpu.status == "production_executable"
+        );
+        assert_eq!(
+            manifest.capabilities.modal.production_cpu.status,
+            if modal_cpu_ok {
+                "production_executable"
+            } else {
+                "unsupported"
+            }
+        );
+        assert!(matches!(
+            manifest.capabilities.modal.production_gpu.status.as_str(),
+            "unsupported" | "production_executable"
+        ));
         assert_eq!(
             manifest.capabilities.response.magnetic_cpu.status,
             "partial_production_executable"
@@ -1226,7 +1387,11 @@ mod frequency_domain_manifest_tests {
         );
         assert_eq!(
             manifest.capabilities.demag.floquet_dynamic_k.status,
-            "unsupported"
+            if manifest.floquet_nonzero_k_demag_supported {
+                "partial_production_executable"
+            } else {
+                "unsupported"
+            }
         );
         assert_eq!(
             manifest.capabilities.dispersion.reference_cpu.status,
@@ -1234,7 +1399,11 @@ mod frequency_domain_manifest_tests {
         );
         assert_eq!(
             manifest.capabilities.dispersion.production_cpu.status,
-            "partial_production_executable"
+            if modal_cpu_ok {
+                "production_executable"
+            } else {
+                "partial_production_executable"
+            }
         );
         assert_eq!(
             manifest
@@ -1256,19 +1425,93 @@ mod frequency_domain_manifest_tests {
             .production_cpu
             .reason
             .contains("Bloch/Floquet tangent payload"));
-        assert_eq!(
-            manifest.capabilities.dispersion.production_gpu.status,
-            "unsupported"
-        );
-        assert!(manifest
-            .capabilities
-            .dispersion
-            .production_gpu
-            .reason
-            .contains("modal GPU"));
+        assert!(matches!(
+            manifest.capabilities.dispersion.production_gpu.status.as_str(),
+            "unsupported" | "production_executable"
+        ));
         assert_eq!(
             manifest.capabilities.visualization.mode_3d_overlay.status,
             "reference_executable"
+        );
+    }
+
+    #[test]
+    fn modal_and_floquet_capabilities_reflect_native_availability() {
+        let cpu_ok = FrequencyDomainAvailability {
+            status: "ok".to_string(),
+            study_kind: "eigenmodes".to_string(),
+            driven_response_available: false,
+            modal_solver_available: true,
+            static_periodic_response_available: false,
+            floquet_modal_available: true,
+            floquet_response_available: false,
+            dynamic_demag_k_available: true,
+            gpu_available: false,
+            reason: String::new(),
+            diagnostics_json: "{\"execution_lane\":\"native_fem_modal_cpu\"}".to_string(),
+        };
+        let gpu_ok = FrequencyDomainAvailability {
+            gpu_available: true,
+            diagnostics_json: "{\"execution_lane\":\"native_fem_modal_gpu_cudss\"}".to_string(),
+            ..cpu_ok.clone()
+        };
+        let unavailable = FrequencyDomainAvailability {
+            status: "unavailable".to_string(),
+            study_kind: "eigenmodes".to_string(),
+            driven_response_available: false,
+            modal_solver_available: false,
+            static_periodic_response_available: false,
+            floquet_modal_available: false,
+            floquet_response_available: false,
+            dynamic_demag_k_available: false,
+            gpu_available: false,
+            reason: "built without native modal".to_string(),
+            diagnostics_json: "{}".to_string(),
+        };
+
+        assert_eq!(
+            modal_cpu_capability_from_availability(&cpu_ok).status,
+            "production_executable"
+        );
+        assert_eq!(
+            modal_gpu_capability_from_availability(&gpu_ok).status,
+            "production_executable"
+        );
+        assert_eq!(
+            floquet_modal_boundary_capability_from_availability(&cpu_ok, &unavailable).status,
+            "production_executable"
+        );
+        assert_eq!(
+            floquet_dynamic_demag_k_capability_from_availability(&cpu_ok, &gpu_ok).status,
+            "partial_production_executable"
+        );
+        assert_eq!(
+            dispersion_production_cpu_capability_from_availability(&cpu_ok).status,
+            "production_executable"
+        );
+        assert_eq!(
+            dispersion_production_gpu_capability_from_availability(&gpu_ok).status,
+            "production_executable"
+        );
+        assert_eq!(
+            modal_cpu_capability_from_availability(&unavailable).status,
+            "unsupported"
+        );
+        assert_eq!(
+            modal_gpu_capability_from_availability(&unavailable).status,
+            "unsupported"
+        );
+        assert_eq!(
+            floquet_modal_boundary_capability_from_availability(&unavailable, &unavailable).status,
+            "semantic_only"
+        );
+        assert_eq!(
+            floquet_dynamic_demag_k_capability_from_availability(&unavailable, &unavailable).status,
+            "unsupported"
+        );
+        assert_eq!(
+            dispersion_production_gpu_capability_from_availability(&unavailable).status,
+            "unsupported"
         );
     }
 
@@ -4883,11 +5126,7 @@ fn run_planned_problem_with_artifact_context(
     attach_plan_integrator_resolution(&mut executed, plan);
     physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
     spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed, until_seconds)?;
-    executed
-        .auxiliary_artifacts
-        .extend(spin_wave_sampling::requested_finite_k_artifacts(
-            problem, plan, output_dir,
-        )?);
+    spin_wave_sampling::append_requested_finite_k_artifacts(problem, plan, output_dir, &mut executed)?;
     append_parallel_execution_provenance(&mut executed, &parallel_execution)?;
     append_fdm_multilayer_observation_snapshot(plan, &mut executed)?;
 
@@ -5036,6 +5275,12 @@ fn fem_eigen_progress_update(
     }
     if let Some(window_elapsed_seconds) = progress.window_elapsed_seconds {
         progress_scalars.insert("window_elapsed_seconds".to_string(), window_elapsed_seconds);
+    }
+    if let Some(current_sample) = progress.current_sample {
+        progress_scalars.insert("current_sample".to_string(), f64::from(current_sample));
+    }
+    if let Some(total_samples) = progress.total_samples {
+        progress_scalars.insert("total_samples".to_string(), f64::from(total_samples));
     }
     if let Some(parallel) = progress.parallel_execution.as_ref() {
         progress_scalars.insert("parallel_telemetry_available".to_string(), 1.0);
@@ -5649,11 +5894,7 @@ fn run_planned_problem_with_callback_artifact_context(
     attach_plan_integrator_resolution(&mut executed, plan);
     physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
     spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed, until_seconds)?;
-    executed
-        .auxiliary_artifacts
-        .extend(spin_wave_sampling::requested_finite_k_artifacts(
-            problem, plan, output_dir,
-        )?);
+    spin_wave_sampling::append_requested_finite_k_artifacts(problem, plan, output_dir, &mut executed)?;
     append_parallel_execution_provenance(&mut executed, &parallel_execution)?;
     append_fdm_multilayer_observation_snapshot(plan, &mut executed)?;
 
@@ -6538,11 +6779,7 @@ fn run_planned_problem_with_live_preview_artifact_context(
     attach_plan_integrator_resolution(&mut executed, plan);
     physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
     spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed, until_seconds)?;
-    executed
-        .auxiliary_artifacts
-        .extend(spin_wave_sampling::requested_finite_k_artifacts(
-            problem, plan, output_dir,
-        )?);
+    spin_wave_sampling::append_requested_finite_k_artifacts(problem, plan, output_dir, &mut executed)?;
     append_parallel_execution_provenance(&mut executed, &parallel_execution)?;
     append_fdm_multilayer_observation_snapshot(plan, &mut executed)?;
 

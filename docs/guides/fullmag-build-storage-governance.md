@@ -542,7 +542,14 @@ zadania pozostaje regułą workflow; ręczne polecenie nie jest blokowane z powo
 braku takiego wpisu. Domyślny storage otrzymuje marker podczas inicjalizacji;
 niestandardowy root musi mieć wcześniej zatwierdzony marker projektu.
 Surowe polecenie uruchomione poza wrapperem może ominąć sam wrapper; dlatego
-pełna ochrona wymaga kontrolowanych uprawnień i mountów hosta.
+pełna ochrona wymaga kontrolowanych uprawnień i mountów hosta. Dodatkowo skrypty
+`build.rs` głównych crate'ów (`fullmag-build-info`, `fullmag-fem-sys`,
+`fullmag-fdm-sys`, `fullmag-postprocess-sys`) wpinają strażnik
+`scripts/rust/cargo_target_guard.rs`, który fail-closed odrzuca zapis artefaktów
+Cargo do `<repo-root>/target` poza CI i jawnym `FULLMAG_ALLOW_IN_TREE_TARGET=1`,
+`Cargo.toml` wymusza kompaktowy `[profile.dev]` (`debug = "line-tables-only"`,
+`[profile.dev.package."*"] debug = 0`), a `cleanup_worktree_ephemera` oraz
+`worktree-gc` wykrywają i sprzątają zbłąkane `<worktree>/target`.
 
 Obecność adapterów nie dowodzi działania wszystkich
 launcherów, `justfile`, Make, Compose i helperów Linux. Przed oznaczeniem

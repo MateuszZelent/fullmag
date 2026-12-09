@@ -658,7 +658,17 @@ fn validate_native_fem_preflight(
         fullmag_runner::accepted_fem_static_pbc_lane(fem_plan)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     } else if !fem_plan.mesh.periodic_node_pairs.is_empty() {
-        bail!("accepted FEM preflight rejects static PBC without a native FemStaticPbcLane attestation for a certified Relax handoff");
+        // Non-handoff static PBC (Relax or TimeEvolution) requires a qualified native
+        // FemStaticPbcLane; certified Relax-to-Eigen handoff additionally requires the
+        // runner-emitted FemStaticPbcLane attestation verified in accepted_relax_equilibrium.
+        if fullmag_runner::accepted_fem_static_pbc_lane(fem_plan)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?
+            .is_none()
+        {
+            bail!(
+                "accepted FEM preflight rejects static PBC without a native FemStaticPbcLane attestation"
+            );
+        }
     }
     Ok(())
 }
@@ -837,6 +847,7 @@ mod source_contract_tests {
             .0;
         assert!(source.contains("AcceptedFemExecutionOutcome::Cancelled"));
         assert!(source.contains("FemStaticPbcLane attestation"));
+        assert!(source.contains("fullmag_runner::accepted_fem_static_pbc_lane(fem_plan)"));
         assert!(!source.contains("runner was cancelled before final-state publication"));
     }
 

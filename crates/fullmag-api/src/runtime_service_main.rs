@@ -1307,6 +1307,138 @@ fn docker_host_cpu_placements(
     Ok((compute_cpu_ids, preparation_cpu_ids))
 }
 
+const DOCKER_STORAGE_MIN_RESERVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+fn existing_storage_probe_path(path: &Path) -> Result<&Path> {
+    path.ancestors()
+        .find(|ancestor| ancestor.is_dir())
+        .with_context(|| format!("no existing directory ancestor for {}", path.display()))
+}
+
+#[cfg(unix)]
+fn static_filesystem_total_bytes(path: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let existing = existing_storage_probe_path(path)?;
+    let c_path = std::ffi::CString::new(existing.as_os_str().as_bytes())
+        .context("storage path contains an embedded NUL byte")?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    let result = unsafe { libc::statvfs(c_path.as_ptr(), stats.as_mut_ptr()) };
+    if result != 0 {
+        bail!(
+            "statvfs failed for {}: {}",
+            existing.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    let stats = unsafe { stats.assume_init() };
+    u64::from(stats.f_blocks)
+        .checked_mul(u64::from(stats.f_frsize))
+        .context("total filesystem storage capacity overflow")
+}
+
+#[cfg(windows)]
+fn static_filesystem_total_bytes(path: &Path) -> Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let existing = existing_storage_probe_path(path)?;
+    let wide = existing
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let mut total = 0_u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            &mut total,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        bail!(
+            "GetDiskFreeSpaceExW failed for {}: {}",
+            existing.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(total)
+}
+
+fn static_filesystem_storage_budget_bytes(store_root: &Path) -> Result<u64> {
+    let total = static_filesystem_total_bytes(store_root)?;
+    let reserve = DOCKER_STORAGE_MIN_RESERVE_BYTES.max(total / 20);
+    let budget = total.saturating_sub(reserve);
+    if budget == 0 {
+        bail!(
+            "filesystem at {} has {total} total bytes, which does not exceed the {reserve} byte static safety reserve",
+            store_root.display()
+        );
+    }
+    Ok(budget)
+}
+
+fn existing_ledger_storage_bytes(
+    application_state_root: &Path,
+    ledger_root: &Path,
+) -> Result<Option<u64>> {
+    match HostResourceLedger::existing_policy_for_application(application_state_root, ledger_root) {
+        Ok(Some(policy)) => return Ok(Some(policy.total_budget.storage_bytes)),
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            // A fresh application state joining an existing persisted host ledger
+            // has no HOST_LEDGER_ROOTS.json entry yet until bind/initialize pins it.
+            // Fall back to reading the existing ledger document's storage budget so
+            // restart-safe binding can reconstruct the exact matching policy; the
+            // subsequent HostResourceLedger call still performs full validation.
+            let marker_path = ledger_root.join("HOST_RESOURCE_LEDGER.init.json");
+            let document_path = ledger_root.join("HOST_RESOURCE_LEDGER.json");
+            let marker_meta = std::fs::symlink_metadata(&marker_path).ok();
+            let doc_meta = std::fs::symlink_metadata(&document_path).ok();
+            if let (Some(marker_meta), Some(doc_meta)) = (marker_meta, doc_meta) {
+                if marker_meta.file_type().is_file() && doc_meta.file_type().is_file() {
+                    let bytes = fullmag_session::repository_path::read_bounded_regular_file(
+                        ledger_root,
+                        "HOST_RESOURCE_LEDGER.json",
+                        1024 * 1024,
+                    )?;
+                    let document: serde_json::Value = serde_json::from_slice(&bytes)
+                        .context("parse existing host resource ledger document")?;
+                    if let Some(storage_bytes) = document
+                        .pointer("/policy/total_budget/storage_bytes")
+                        .and_then(serde_json::Value::as_u64)
+                    {
+                        return Ok(Some(storage_bytes));
+                    }
+                }
+            }
+            return Err(error);
+        }
+    }
+}
+
+fn resolve_docker_host_storage_bytes(
+    store_root: &Path,
+    existing_ledger_storage: Option<u64>,
+) -> Result<u64> {
+    let storage_bytes = match std::env::var("FULLMAG_DOCKER_STORAGE_BYTES") {
+        Ok(value) => value
+            .parse::<u64>()
+            .context("parse FULLMAG_DOCKER_STORAGE_BYTES")?,
+        Err(std::env::VarError::NotPresent) => match existing_ledger_storage {
+            Some(existing) => existing,
+            None => static_filesystem_storage_budget_bytes(store_root)?,
+        },
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("FULLMAG_DOCKER_STORAGE_BYTES must be valid UTF-8")
+        }
+    };
+    if storage_bytes == 0 {
+        bail!("Docker host profile storage capacity must be positive");
+    }
+    Ok(storage_bytes)
+}
+
 fn initialize_docker_host(args: impl Iterator<Item = OsString>) -> Result<()> {
     let args = parse_docker_host_init_args(args)?;
     let host_capacity_scope =
@@ -1469,14 +1601,15 @@ fn initialize_docker_host(args: impl Iterator<Item = OsString>) -> Result<()> {
     if args.device_access == DockerHostDeviceAccess::Gpu && gpu_vram_bytes_by_uuid.is_empty() {
         bail!("Docker host profile requires at least one full physical NVIDIA GPU");
     }
-    let storage_bytes = std::env::var("FULLMAG_DOCKER_STORAGE_BYTES")
-        .ok()
-        .map(|value| value.parse::<u64>().context("parse FULLMAG_DOCKER_STORAGE_BYTES"))
-        .transpose()?
-        .unwrap_or(7 * 1024 * 1024 * 1024);
-    if storage_bytes == 0 {
-        bail!("Docker host profile storage capacity must be positive");
-    }
+    let application_state_root =
+        fullmag_runtime_control::python_runtime::validated_state_override(
+            std::env::var_os("FULLMAG_STATE_ROOT").map(PathBuf::from),
+        )?
+        .context("Docker host initialization requires explicit FULLMAG_STATE_ROOT")?;
+    let existing_ledger_storage =
+        existing_ledger_storage_bytes(&application_state_root, &args.ledger_root)?;
+    let storage_bytes =
+        resolve_docker_host_storage_bytes(&args.store_root, existing_ledger_storage)?;
     let policy = HostResourceLedgerPolicy {
         schema_version: match args.device_access {
             DockerHostDeviceAccess::Cpu => HOST_RESOURCE_LEDGER_POLICY_SCHEMA_V3,
@@ -1519,11 +1652,6 @@ fn initialize_docker_host(args: impl Iterator<Item = OsString>) -> Result<()> {
     }
     persisted_readiness.inventory_sha256 = Some(provisional.inventory_sha256.clone());
     persisted_readiness.capabilities_sha256 = Some(capabilities_sha256.clone());
-    let application_state_root =
-        fullmag_runtime_control::python_runtime::validated_state_override(
-            std::env::var_os("FULLMAG_STATE_ROOT").map(PathBuf::from),
-        )?
-        .context("Docker host initialization requires explicit FULLMAG_STATE_ROOT")?;
     let policy = if capacity_migration_descriptor_sha256.is_some() {
         let (existing, pins) = fullmag_runtime_control::retry_store_writer_busy(|| {
             HostResourceLedger::inspect_capacity_migration_for_application(
@@ -1829,11 +1957,15 @@ fn initialize_fdm_host(args: impl Iterator<Item = OsString>) -> Result<()> {
             .saturating_mul(1000),
     );
     let memory_bytes = measured_memory_bytes.min(64 * 1024 * 1024 * 1024);
-    let storage_bytes = std::env::var("FULLMAG_DOCKER_STORAGE_BYTES")
-        .ok()
-        .map(|value| value.parse::<u64>().context("parse FULLMAG_DOCKER_STORAGE_BYTES"))
-        .transpose()?
-        .unwrap_or(7 * 1024 * 1024 * 1024);
+    let application_state_root =
+        fullmag_runtime_control::python_runtime::validated_state_override(
+            std::env::var_os("FULLMAG_STATE_ROOT").map(PathBuf::from),
+        )?
+        .context("FDM host initialization requires explicit FULLMAG_STATE_ROOT")?;
+    let existing_ledger_storage =
+        existing_ledger_storage_bytes(&application_state_root, &args.ledger_root)?;
+    let storage_bytes =
+        resolve_docker_host_storage_bytes(&args.store_root, existing_ledger_storage)?;
     let mut gpu_vram_bytes_by_uuid = BTreeMap::new();
     if args.device_access == DockerHostDeviceAccess::Gpu {
         let devices = required_reported(&provisional.gpus, "NVIDIA GPU inventory")?;
@@ -1863,11 +1995,6 @@ fn initialize_fdm_host(args: impl Iterator<Item = OsString>) -> Result<()> {
         allowed_cpu_ids,
     };
     policy.validate()?;
-    let application_state_root =
-        fullmag_runtime_control::python_runtime::validated_state_override(
-            std::env::var_os("FULLMAG_STATE_ROOT").map(PathBuf::from),
-        )?
-        .context("FDM host initialization requires explicit FULLMAG_STATE_ROOT")?;
     let ledger = fullmag_runtime_control::retry_store_writer_busy(|| {
         HostResourceLedger::initialize_for_application(
             &application_state_root,
@@ -4719,5 +4846,118 @@ mod tests {
         config.startup_timeout_seconds = 10;
         config.compute_resources[0].kind = fullmag_session::FmsResourceKind::Storage;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn docker_host_storage_preserves_existing_7gib_ledger_and_uses_static_fs_capacity_when_fresh() {
+        const SEVEN_GIB: u64 = 7 * 1024 * 1024 * 1024;
+        const TWELVE_GIB: u64 = 12 * 1024 * 1024 * 1024;
+        struct EnvGuard {
+            previous: Option<OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.previous.take() {
+                    Some(value) => unsafe {
+                        std::env::set_var("FULLMAG_DOCKER_STORAGE_BYTES", value);
+                    },
+                    None => unsafe {
+                        std::env::remove_var("FULLMAG_DOCKER_STORAGE_BYTES");
+                    },
+                }
+            }
+        }
+        let _env_guard = EnvGuard {
+            previous: std::env::var_os("FULLMAG_DOCKER_STORAGE_BYTES"),
+        };
+        unsafe {
+            std::env::remove_var("FULLMAG_DOCKER_STORAGE_BYTES");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("store");
+        std::fs::create_dir_all(&store_root).unwrap();
+
+        // 1. Existing ledger with 7 GiB -> resolve_docker_host_storage_bytes returns 7 GiB.
+        assert_eq!(
+            resolve_docker_host_storage_bytes(&store_root, Some(SEVEN_GIB)).unwrap(),
+            SEVEN_GIB,
+        );
+
+        // 1b. Persisted HostResourceLedger with 7 GiB -> existing_ledger_storage_bytes preserves
+        //     7 GiB and bind_measured_capacity_policy_for_application succeeds on restart (both
+        //     with the original application state root and a fresh state root joining the ledger).
+        let app_state_1 = dir.path().join("state1");
+        let app_state_2 = dir.path().join("state2");
+        let ledger_root = dir.path().join("ledger");
+        std::fs::create_dir_all(&app_state_1).unwrap();
+        std::fs::create_dir_all(&app_state_2).unwrap();
+        let policy = HostResourceLedgerPolicy {
+            schema_version: HOST_RESOURCE_LEDGER_POLICY_SCHEMA_V1.into(),
+            host_id: "docker-restart-host".into(),
+            topology_sha256: "a".repeat(64),
+            revision: 1,
+            owner_epoch: 1,
+            total_budget: FmsResourceBudget {
+                cpu_millis: 4000,
+                memory_bytes: SEVEN_GIB,
+                gpu_memory_bytes: 0,
+                storage_bytes: SEVEN_GIB,
+            },
+            gpu_vram_bytes_by_uuid: BTreeMap::new(),
+            allowed_cpu_ids: BTreeSet::from([0, 1, 2, 3]),
+        };
+        let _ledger =
+            HostResourceLedger::initialize_for_application(&app_state_1, &ledger_root, policy.clone())
+                .unwrap();
+        let persisted_existing =
+            existing_ledger_storage_bytes(&app_state_1, &ledger_root).unwrap();
+        assert_eq!(persisted_existing, Some(SEVEN_GIB));
+        let restart_storage =
+            resolve_docker_host_storage_bytes(&store_root, persisted_existing).unwrap();
+        assert_eq!(restart_storage, SEVEN_GIB);
+        let mut restart_policy = policy.clone();
+        restart_policy.total_budget.storage_bytes = restart_storage;
+        HostResourceLedger::bind_measured_capacity_policy_for_application(
+            &app_state_1,
+            &ledger_root,
+            restart_policy.clone(),
+        )
+        .unwrap();
+        let fresh_state_existing =
+            existing_ledger_storage_bytes(&app_state_2, &ledger_root).unwrap();
+        assert_eq!(fresh_state_existing, Some(SEVEN_GIB));
+        HostResourceLedger::bind_measured_capacity_policy_for_application(
+            &app_state_2,
+            &ledger_root,
+            restart_policy,
+        )
+        .unwrap();
+
+        // 2. Fresh ledger without FULLMAG_DOCKER_STORAGE_BYTES -> static total fs capacity minus reserve (> 7 GiB on large disk).
+        let fresh = resolve_docker_host_storage_bytes(&store_root, None).unwrap();
+        let expected_static = static_filesystem_storage_budget_bytes(&store_root).unwrap();
+        assert_eq!(fresh, expected_static);
+        assert_eq!(
+            static_filesystem_storage_budget_bytes(&store_root.join("uncreated-subdir")).unwrap(),
+            expected_static
+        );
+        assert!(
+            fresh > SEVEN_GIB,
+            "fresh host storage budget {fresh} should exceed legacy 7 GiB cap on test filesystem"
+        );
+
+        // 3. Explicit FULLMAG_DOCKER_STORAGE_BYTES override -> returns parsed override verbatim.
+        unsafe {
+            std::env::set_var("FULLMAG_DOCKER_STORAGE_BYTES", TWELVE_GIB.to_string());
+        }
+        assert_eq!(
+            resolve_docker_host_storage_bytes(&store_root, None).unwrap(),
+            TWELVE_GIB,
+        );
+        assert_eq!(
+            resolve_docker_host_storage_bytes(&store_root, Some(SEVEN_GIB)).unwrap(),
+            TWELVE_GIB,
+        );
     }
 }

@@ -1373,6 +1373,7 @@
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
   background: transparent;
+  container: analyze-drawer / inline-size;
 }
 
 .fm-analyze-left-drawer__status {

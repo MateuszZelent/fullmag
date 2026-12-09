@@ -41,6 +41,7 @@ _CANONICAL_DOMAINS = frozenset(
         "couplings_boundaries",
         "mechanics",
         "transport_spin",
+        "mtj",
         "antennas_fields",
         "mesh_workflow",
         "outputs_monitors",
@@ -742,6 +743,7 @@ def build_script_plan(
     raw_body.extend(domains.geometry_materials.emit_geometry_materials(doc, inner_surface))
     raw_body.extend(domains.mechanics.emit_mechanics(doc, inner_surface))
     raw_body.extend(domains.transport_spin.emit_transport_spin(doc, inner_surface))
+    raw_body.extend(domains.mtj.emit_mtj(doc, inner_surface))
     raw_body.extend(domains.antennas_fields.emit_antennas_fields(doc, inner_surface))
     raw_body.extend(
         domains.couplings_boundaries.emit_couplings_boundaries(
@@ -920,6 +922,7 @@ def render_loaded_problem_as_script(
         geometry_materials,
         mechanics,
         mesh_workflow,
+        mtj,
         outputs_monitors,
         runtime_solver,
         stages as stages_domain,
@@ -1043,6 +1046,14 @@ def render_loaded_problem_as_script(
     if mechanics_lines:
         lines.append("")
         lines.extend(mechanics_lines)
+    mtj_lines = mtj._render_mtj_interfaces_and_circuits(
+        base_problem,
+        overrides=overrides,
+        surface=surface,
+    )
+    if mtj_lines:
+        lines.append("")
+        lines.extend(mtj_lines)
     geom_viz_lines = geometry_materials._render_geometry_visualization_hints(
         base_problem, magnet_vars, base_problem.runtime_metadata
     )

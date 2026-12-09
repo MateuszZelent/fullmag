@@ -877,4 +877,146 @@ describe("PropertyRow scientific quantity, scrub, table, and accessibility contr
       dom.restore();
     }
   });
+
+  it("supports_allowEmpty_quantity_for_optional_inherited_lengths", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+
+    interface OptionalLengthDraft {
+      hmax: number | null;
+    }
+
+    const baseline: OptionalLengthDraft = { hmax: null };
+    const setFieldSpy = vi.fn();
+
+    const lengthRow: InspectorRowSpec<OptionalLengthDraft> = {
+      key: "hmax",
+      label: "Maximum element size",
+      type: "quantity",
+      allowEmpty: true,
+      defaultDisplayUnit: "nm",
+      min: 0,
+      minExclusive: true,
+      placeholder: "Inherit",
+      units: [
+        { unit: "nm", toSiFactor: 1e-9 },
+        { unit: "µm", toSiFactor: 1e-6 },
+        { unit: "m", toSiFactor: 1 },
+      ],
+    };
+
+    function OptionalHarness() {
+      const [draft, setDraft] = useState<OptionalLengthDraft>(baseline);
+      const [displayUnit, setDisplayUnit] = useState("nm");
+      const ctx: InspectorActionContext<OptionalLengthDraft> = {
+        specId: "object.mesh",
+        selection: EMPTY_SELECTION,
+        draft,
+        baseline,
+        setField: (key, val) => {
+          setFieldSpy(key, val);
+          setDraft((prev) => ({ ...prev, [key]: val }));
+        },
+        patchDraft: (partial) => setDraft((prev) => ({ ...prev, ...partial })),
+        revertField: (key) => setDraft((prev) => ({ ...prev, [key]: baseline[key] })),
+        focusField: () => undefined,
+        selectNode: () => undefined,
+        openCodePreview: () => undefined,
+        notify: () => undefined,
+      };
+      return (
+        <PropertyRow
+          ctx={ctx}
+          displayUnit={displayUnit}
+          forceShowErrors
+          liveRow={false}
+          row={lengthRow}
+          onDisplayUnitChange={setDisplayUnit}
+        />
+      );
+    }
+
+    try {
+      await act(async () => {
+        root.render(<OptionalHarness />);
+      });
+
+      const input = findElement(
+        container,
+        (el) => el.tagName === "INPUT" && el.getAttribute("data-slot") === "input-group-control",
+        "optional quantity input",
+      );
+      const rowEl = findElement(
+        container,
+        (el) => el.getAttribute("data-slot") === "inspector-row",
+        "optional quantity row",
+      );
+
+      // Initial null value renders empty with no validation error.
+      expect(input.value).toBe("");
+      expect(input.getAttribute("aria-invalid")).toBe("false");
+      expect(
+        findElements(container, (el) => el.getAttribute("data-slot") === "field-error"),
+      ).toHaveLength(0);
+
+      // Switching unit while null keeps input empty and does not dirty the draft.
+      const unitTrigger = findElement(
+        container,
+        (el) => el.getAttribute("aria-label") === "Maximum element size unit",
+        "unit dropdown trigger",
+      );
+      await act(async () => {
+        unitTrigger.click();
+      });
+      const umOption = findElement(
+        container,
+        (el) => el.getAttribute("data-unit-option") === "µm",
+        "µm option",
+      );
+      await act(async () => {
+        umOption.click();
+      });
+      expect(input.value).toBe("");
+      expect(rowEl.getAttribute("data-dirty")).toBe("false");
+      expect(setFieldSpy).not.toHaveBeenCalled();
+
+      // Switch back to nm, type 5 -> commits 5e-9 SI.
+      await act(async () => {
+        unitTrigger.click();
+      });
+      const nmOption = findElement(
+        container,
+        (el) => el.getAttribute("data-unit-option") === "nm",
+        "nm option",
+      );
+      await act(async () => {
+        nmOption.click();
+      });
+      await act(async () => {
+        focusInput(input);
+        setInputValue(input, "5");
+        blurInput(input);
+      });
+      expect(setFieldSpy).toHaveBeenLastCalledWith("hmax", 5e-9);
+      expect(input.value).toBe("5");
+
+      // Clearing the input commits null without parse or validation error.
+      await act(async () => {
+        focusInput(input);
+        setInputValue(input, "");
+        blurInput(input);
+      });
+      expect(setFieldSpy).toHaveBeenLastCalledWith("hmax", null);
+      expect(input.value).toBe("");
+      expect(input.getAttribute("aria-invalid")).toBe("false");
+      expect(
+        findElements(container, (el) => el.getAttribute("data-slot") === "field-error"),
+      ).toHaveLength(0);
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
 });
