@@ -34,6 +34,9 @@ pub(crate) struct FemEigenProgress {
     pub total_subwindows: Option<u32>,
     pub subwindow_elapsed_seconds: Option<f64>,
     pub window_elapsed_seconds: Option<f64>,
+    /// 1-based sample position across a multi-sample k-path / bias-field sweep.
+    pub current_sample: Option<u32>,
+    pub total_samples: Option<u32>,
     /// Latest real adaptive FEM CPU admission sample, when available.
     pub parallel_execution: Option<LiveParallelExecutionTelemetry>,
 }
@@ -187,6 +190,8 @@ pub(super) fn native_modal_progress_event(
         total_subwindows: subwindow_position.map(|(_, total)| total),
         subwindow_elapsed_seconds: as_f64("subwindow_elapsed_seconds"),
         window_elapsed_seconds: as_f64("window_elapsed_seconds"),
+        current_sample: None,
+        total_samples: None,
         parallel_execution: None,
     })
 }

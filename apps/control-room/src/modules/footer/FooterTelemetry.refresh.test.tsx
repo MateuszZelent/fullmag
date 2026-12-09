@@ -884,6 +884,7 @@ describe("FooterTelemetry board polish and sub-views", () => {
       expect(container.textContent).toContain("48%");
       expect(container.textContent).toContain("solving sparse LOBPCG");
       expect(container.textContent).toContain("Solving modes");
+      expect(container.textContent).not.toContain("Not reported");
       expect(cardLabels(container)).not.toContain("Stage steps");
     } finally {
       await act(async () => root.unmount());
