@@ -13,6 +13,7 @@ import {
   groupScenariosByFamily,
   mergeStudyVariantsWithDefaults,
   parseCustomSweepPoints,
+  sampleTrajectoryAtX,
 } from "../src/model/v3Helpers.ts";
 
 describe("v3Helpers", () => {
@@ -222,4 +223,16 @@ describe("v3Helpers", () => {
       { label: "32", value: 32 },
     ]);
   });
+});
+
+it("samples each trajectory at the same physical time without extrapolating", () => {
+  const earlier = [1, 2];
+  const later = [2, 3];
+  assert.equal(sampleTrajectoryAtX(earlier, [10, 20], 1), 10);
+  assert.equal(sampleTrajectoryAtX(later, [20, 30], 1), undefined);
+  assert.equal(sampleTrajectoryAtX(earlier, [10, 20], 2), 20);
+  assert.equal(sampleTrajectoryAtX(later, [20, 30], 2), 20);
+  assert.equal(sampleTrajectoryAtX(later, [20, 30], 2.5), 25);
+  assert.equal(sampleTrajectoryAtX(earlier, [10, 20], 2.5), undefined);
+  assert.equal(sampleTrajectoryAtX([], [42], 2), undefined);
 });

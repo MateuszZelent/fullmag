@@ -8,13 +8,13 @@ import type {
 import { testlabApi } from "../api/client";
 import {
   fidelityStatusLabel,
-  findNearestXIndex,
   formatBytes,
   formatDurationMs,
   formatScientific,
   getSeriesColor,
   isInverseSweepParam,
   physicsVerdictLabel,
+  sampleTrajectoryAtX,
 } from "../model/v3Helpers";
 
 export interface ConvergenceChartsViewProps {
@@ -71,7 +71,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
     hiddenRunIds: {},
   });
   const [residualScale, setResidualScale] = useState<"linear" | "log10">("linear");
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [hoverX, setHoverX] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [manualRefreshTick, setManualRefreshTick] = useState(0);
@@ -134,7 +134,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
     if (isScopeChange) {
       setComparison(null);
       setConvergence(null);
-      setHoverIdx(null);
+      setHoverX(null);
     }
     setLoading(true);
     setError(null);
@@ -152,6 +152,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
     ])
       .then(([cmp, conv]) => {
         if (cancelled) return;
+        setHoverX(null);
         setComparison(cmp);
         setConvergence(conv);
       })
@@ -183,11 +184,23 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
     [comparison, activeHiddenRunIds],
   );
 
+  const trajectoryDomain = useMemo(() => {
+    if (!comparison) return null;
+    let min = Infinity;
+    let max = -Infinity;
+    for (const ch of visibleChannels) {
+      const xs = ch.x_values ?? comparison.x_values;
+      const count = Math.min(xs.length, ch.y_values.length);
+      if (count === 0) continue;
+      min = Math.min(min, xs[0]!);
+      max = Math.max(max, xs[count - 1]!);
+    }
+    return Number.isFinite(min) && Number.isFinite(max) && min < max ? { min, max } : null;
+  }, [comparison, visibleChannels]);
+
   // Draw synchronized Trajectory & Residual Canvas 2D charts
   useEffect(() => {
-    if (subView !== "trajectories" || !comparison) return;
-    const xs = comparison.x_values;
-    if (xs.length < 2) return;
+    if (subView !== "trajectories" || !comparison || !trajectoryDomain) return;
 
     const palette = readThemePalette();
     const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -212,12 +225,12 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
       ctx.fillStyle = palette.bg;
       ctx.fillRect(0, 0, cssW, cssH);
 
-      const xMin = xs[0]!;
-      const xMax = xs[xs.length - 1]!;
+      const { min: xMin, max: xMax } = trajectoryDomain;
       const xSpan = Math.max(1e-30, xMax - xMin);
 
       const allY: number[] = [];
       for (const ch of visibleChannels) {
+        if ((ch.x_values ?? comparison.x_values).length === 0) continue;
         const vals = mode === "trajectory" ? ch.y_values : ch.delta_values;
         for (const v of vals) {
           if (!Number.isFinite(v)) continue;
@@ -318,6 +331,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
       // Plot each series
       comparison.channels.forEach((ch, idx) => {
         if (activeHiddenRunIds[ch.run_id]) return;
+        const xs = ch.x_values ?? comparison.x_values;
         const vals = mode === "trajectory" ? ch.y_values : ch.delta_values;
         if (vals.length === 0) return;
         const color = getSeriesColor(idx, ch.solver_engine);
@@ -347,8 +361,8 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
       });
 
       // Synchronized crosshair
-      if (hoverIdx !== null && hoverIdx >= 0 && hoverIdx < xs.length) {
-        const px = toX(xs[hoverIdx]!);
+      if (hoverX !== null && hoverX >= xMin && hoverX <= xMax) {
+        const px = toX(hoverX);
         ctx.strokeStyle = palette.textPrimary;
         ctx.lineWidth = 1;
         ctx.setLineDash([3, 3]);
@@ -372,7 +386,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
 
     drawLineChart(trajCanvasRef.current, "trajectory");
     drawLineChart(resCanvasRef.current, "residual");
-  }, [comparison, visibleChannels, activeHiddenRunIds, residualScale, hoverIdx, subView, renderTick]);
+  }, [comparison, visibleChannels, activeHiddenRunIds, residualScale, hoverX, subView, renderTick, trajectoryDomain]);
 
   const extConvergence = convergence as ExtendedConvergenceResponse | null;
   const convergenceUseInverse = extConvergence
@@ -571,22 +585,18 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
   }, [extConvergence, convergenceUseInverse, convergenceXAxisLabel, subView, renderTick]);
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!comparison || comparison.x_values.length < 2) return;
+    if (!trajectoryDomain) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const padLeft = 66;
     const padRight = 20;
     const plotW = Math.max(1, rect.width - padLeft - padRight);
     const relX = (e.clientX - rect.left - padLeft) / plotW;
     if (relX < 0 || relX > 1) {
-      setHoverIdx(null);
+      setHoverX(null);
       return;
     }
-    const xs = comparison.x_values;
-    const xMin = xs[0]!;
-    const xMax = xs[xs.length - 1]!;
-    const targetX = xMin + relX * (xMax - xMin);
-    const idx = findNearestXIndex(xs, targetX);
-    setHoverIdx(idx >= 0 ? idx : null);
+    const { min, max } = trajectoryDomain;
+    setHoverX(min + relX * (max - min));
   };
 
   return (
@@ -744,23 +754,25 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                   })}
                 </div>
 
-                {comparison.x_values.length >= 2 ? (
+                {trajectoryDomain ? (
                   <div className="tl-charts-stack">
                     <div>
                       <div className="tl-chart-caption">
                         <strong>
                           Przebieg: <code>{comparison.metric_key}</code> [{comparison.y_unit}]
                         </strong>
-                        {hoverIdx !== null ? (
+                        {hoverX !== null && hoverX >= trajectoryDomain.min && hoverX <= trajectoryDomain.max ? (
                           <span className="tl-mono" style={{ fontSize: 11 }}>
-                            {comparison.x_label} = {formatScientific(comparison.x_values[hoverIdx], 3)}{" "}
+                            {comparison.x_label} = {formatScientific(hoverX, 3)}{" "}
                             {comparison.x_unit}
                             {visibleChannels
                               .slice(0, 4)
-                              .map(
-                                (ch) =>
-                                  ` · ${ch.label}: ${formatScientific(ch.y_values[hoverIdx], 4)}`,
-                              )
+                              .map((ch) => {
+                                const y = sampleTrajectoryAtX(
+                                  ch.x_values ?? comparison.x_values, ch.y_values, hoverX,
+                                );
+                                return y === undefined ? "" : ` · ${ch.label}: ${formatScientific(y, 4)}`;
+                              })
                               .join("")}
                           </span>
                         ) : (
@@ -774,7 +786,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                         className="tl-canvas-chart"
                         style={{ height: 220 }}
                         onPointerMove={handleCanvasPointerMove}
-                        onPointerLeave={() => setHoverIdx(null)}
+                        onPointerLeave={() => setHoverX(null)}
                       />
                     </div>
 
@@ -794,7 +806,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                         className="tl-canvas-chart"
                         style={{ height: 185 }}
                         onPointerMove={handleCanvasPointerMove}
-                        onPointerLeave={() => setHoverIdx(null)}
+                        onPointerLeave={() => setHoverX(null)}
                       />
                     </div>
                   </div>

@@ -395,8 +395,13 @@ test("End-to-end v3 campaign, fidelity gate, oracle cache isolation, convergence
       uploadJson(assign.attempt_id, "w-cpu", assign.lease_token, assign.lease_generation, "series.json", {
         x_label: "t",
         x_unit: "ns",
-        x: [0, 0.5, 1.0],
-        channels: { mz: { unit: "1", values: [0.1, 0.6 - sweepErrors[i]!, 0.998 - sweepErrors[i]!] } },
+        x: i === 0 ? [0, 0.5] : i === 1 ? [0.5, 1.0] : [0, 0.5, 1.0],
+        channels: {
+          mz: {
+            unit: "1",
+            values: (i === 0 ? [0.1, 0.6] : i === 1 ? [0.6, 0.998] : [0.1, 0.6, 0.998]),
+          },
+        },
       });
       const completed = store.completeAttempt(assign.attempt_id, {
         worker_id: "w-cpu",
@@ -457,7 +462,19 @@ test("End-to-end v3 campaign, fidelity gate, oracle cache isolation, convergence
     });
     assert.equal(comparison.channels.length, 4);
     assert.equal(comparison.baseline_run_id, oracleCompleted.lab_run_id);
-    assert.equal(comparison.x_values.length, 3);
+    assert.deepEqual(comparison.x_values, [0, 0.5, 1.0]);
+    for (const [i, expectedX, expectedY] of [
+      [0, [0, 0.5], [0.1, 0.6]],
+      [1, [0.5, 1.0], [0.6, 0.998]],
+      [2, [0, 0.5, 1.0], [0.1, 0.6, 0.998]],
+    ] as const) {
+      const curve = comparison.channels.find((ch) => ch.run_id === completedCpuRuns[i]);
+      assert.ok(curve);
+      assert.deepEqual(curve.x_values ?? comparison.x_values, expectedX);
+      assert.deepEqual(curve.y_values, expectedY);
+      assert.deepEqual(curve.delta_values, expectedX.map(() => 0));
+      assert.equal(curve.max_abs_error, 0);
+    }
 
     // Verify convergence order p == 2.0 on energy_ratio_R over dt = 40, 20, 10 fs!
     const convergence = store.getStudyConvergence({

@@ -1944,6 +1944,8 @@ export interface AlignedSeriesChannel {
   readonly device: SolverDevice;
   readonly precision: SolverPrecision;
   readonly is_baseline: boolean;
+  /** Times for these trajectory and residual samples. Omitted by legacy responses. */
+  readonly x_values?: readonly number[];
   readonly y_values: readonly number[];
   readonly delta_values: readonly number[];
   readonly max_abs_error: number;
