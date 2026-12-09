@@ -66,6 +66,12 @@ jobs:
           python -m pip install 'pytest>=9,<10'
           python -m pip install -e 'packages/fullmag-py[meshing,figures]'
 
+      - name: Verify sampled FFT, PSD and linewidth contracts
+        run: >-
+          python -B -m pytest -q
+          packages/fullmag-py/tests/test_spectrum_trace_psd.py
+          packages/fullmag-py/tests/test_stno_analysis.py
+
       - name: Run MuMax3 Zarr field-state input regressions
         run: python -B -m pytest -q packages/fullmag-py/tests/test_zarr_state_layouts.py
 
