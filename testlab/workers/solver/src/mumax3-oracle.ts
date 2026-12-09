@@ -20,6 +20,7 @@ import {
   type ResolvedSolverSpec,
 } from "@testlab/contracts";
 import {
+  isRealGpuUuid,
   ProcessTelemetryCollector,
   type AttemptExecutionContext,
   type AttemptExecutionResult,
@@ -387,6 +388,10 @@ export class Mumax3OracleAdapter {
     mkdirSync(ctx.outputDir, { recursive: true });
     writeFileSync(runMx3Path, mx3Bytes);
 
+    const allocatedGpu = assignment.allocated_gpu ?? null;
+    const realGpuUuid = isRealGpuUuid(allocatedGpu?.uuid) ? allocatedGpu!.uuid.trim() : null;
+    const executionNodeId = assignment.allocated_node_id ?? allocatedGpu?.node_id ?? null;
+
     let spawnBin: string;
     let spawnArgs: string[];
     const dockerContainerName = this.dockerImage
@@ -400,7 +405,7 @@ export class Mumax3OracleAdapter {
         "--name",
         dockerContainerName!,
         "--gpus",
-        "all",
+        realGpuUuid ? `device=${realGpuUuid}` : "all",
         "--network",
         "none",
         "--cap-drop=ALL",
@@ -445,6 +450,7 @@ export class Mumax3OracleAdapter {
       targetExecutionId,
       requestedProfile: assignment.requested_profile,
       resolvedProfile: "mumax3-cuda-fp32",
+      targetGpuUuid: realGpuUuid,
       samplePeriodMs: this.samplePeriodMs,
       gpuProbe: this.gpuProbe,
     });
@@ -454,7 +460,11 @@ export class Mumax3OracleAdapter {
     const stderrChunks: Buffer[] = [];
     let stdoutPartial = "";
     let stderrPartial = "";
-    ctx.appendLog("execution", `▶ MuMax3 Oracle: ${spawnBin} ${spawnArgs.join(" ")}`, "step");
+    ctx.appendLog(
+      "execution",
+      `▶ MuMax3 Oracle${realGpuUuid ? ` [GPU ${realGpuUuid}]` : ""}: ${spawnBin} ${spawnArgs.join(" ")}`,
+      "step",
+    );
 
     const exitCode = await new Promise<number | null>((resolve, reject) => {
       const childEnv: Record<string, string> = {
@@ -472,6 +482,15 @@ export class Mumax3OracleAdapter {
         if (typeof val === "string" && val.length > 0) {
           childEnv[safeKey] = val;
         }
+      }
+      // Pin native MuMax3 strictly to the assigned GPU UUID, overriding inherited env.
+      if (realGpuUuid) {
+        childEnv.CUDA_VISIBLE_DEVICES = realGpuUuid;
+        childEnv.NVIDIA_VISIBLE_DEVICES = realGpuUuid;
+        childEnv.TESTLAB_ALLOCATED_GPU_UUID = realGpuUuid;
+      }
+      if (executionNodeId) {
+        childEnv.TESTLAB_ALLOCATED_NODE_ID = executionNodeId;
       }
       const child = spawn(spawnBin, spawnArgs, {
         cwd: ctx.outputDir,
@@ -589,6 +608,21 @@ export class Mumax3OracleAdapter {
       "utf8",
     );
 
+    const stdoutGpuMatch = `${stdoutText}\n${stderrText}`.match(
+      /CUDA\s+\d+:\s+([^(\r\n]+?)(?:\s*\(|\r?$)/m,
+    );
+    const stdoutGpuModel = stdoutGpuMatch?.[1]?.trim() || null;
+    const telemetryGpu = collectedTelemetry.summary.gpu_devices?.[0] ?? null;
+    const confirmedGpuUuid =
+      telemetryGpu?.device_id?.trim() ||
+      (collectedTelemetry.summary.gpu_device_id &&
+      !collectedTelemetry.summary.gpu_device_id.includes(",")
+        ? collectedTelemetry.summary.gpu_device_id.trim()
+        : null) ||
+      null;
+    const confirmedGpuModel =
+      telemetryGpu?.model?.trim() || stdoutGpuModel || null;
+
     const resolvedSpec: ResolvedSolverSpec = {
       engine: "mumax3",
       discretization: "fdm",
@@ -596,7 +630,10 @@ export class Mumax3OracleAdapter {
       precision: "single",
       fdm_precision_policy: "mumax3_native_fp32",
       oracle_version: oracleVersion,
-      gpu_name: collectedTelemetry.summary.gpu_device_id ?? null,
+      gpu_name: confirmedGpuModel ?? confirmedGpuUuid ?? null,
+      gpu_model: confirmedGpuModel,
+      gpu_uuid: confirmedGpuUuid,
+      host_node_id: executionNodeId,
       cuda_version: collectedTelemetry.summary.gpu_driver_version ?? null,
       script_sha256: scriptSha256,
     };
@@ -613,6 +650,10 @@ export class Mumax3OracleAdapter {
       target_execution_id: targetExecutionId,
       resolved_lane: "fdm_gpu",
       resolved_solver_spec: resolvedSpec,
+      host_node_id: executionNodeId,
+      allocated_gpu_uuid: realGpuUuid,
+      confirmed_gpu_uuid: confirmedGpuUuid,
+      confirmed_gpu_model: confirmedGpuModel,
       fidelity_status: fidelityStatus,
       fidelity_checks: expectRes.checks,
       script_sha256: scriptSha256,
@@ -661,6 +702,9 @@ export class Mumax3OracleAdapter {
       fidelityStatus,
       fidelityChecks: expectRes.checks,
       targetExecutionId,
+      executionNodeId,
+      confirmedGpuUuid,
+      confirmedGpuModel,
       solverDurationMs,
       telemetry: collectedTelemetry.summary,
       message: ok

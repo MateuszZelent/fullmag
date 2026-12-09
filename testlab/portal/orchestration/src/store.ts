@@ -32,6 +32,7 @@ import {
   workerTypeForMode,
   type ActorRole,
   type AlignedSeriesChannel,
+  type AllocatedGpuRecord,
   type ApiTokenRecord,
   type ApiTokenScope,
   type AttemptArtifactRecord,
@@ -73,6 +74,7 @@ import {
   type FidelityStatusKind,
   type FrozenScenarioPin,
   type GitHubIssueLinkRecord,
+  type GpuDeviceDescriptor,
   type GpuDeviceTelemetrySummary,
   type HubUserRole,
   type ImporterDiagnosticItem,
@@ -547,6 +549,72 @@ function validatePublishedCandidateFiles(
       );
     }
   }
+}
+
+function isRealGpuUuid(uuid: string | null | undefined): uuid is string {
+  if (typeof uuid !== "string") return false;
+  const trimmed = uuid.trim();
+  return trimmed.length > 0 && !trimmed.startsWith("node:");
+}
+
+function normalizeGpuDevices(raw: unknown): GpuDeviceDescriptor[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: GpuDeviceDescriptor[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const uuid = typeof obj.uuid === "string" ? obj.uuid.trim() : "";
+    if (!uuid || seen.has(uuid)) continue;
+    seen.add(uuid);
+    const model =
+      typeof obj.model === "string" && obj.model.trim().length > 0
+        ? obj.model.trim()
+        : typeof obj.name === "string" && obj.name.trim().length > 0
+          ? obj.name.trim()
+          : "NVIDIA GPU";
+    const indexVal =
+      typeof obj.index === "number" && Number.isInteger(obj.index) && obj.index >= 0
+        ? obj.index
+        : null;
+    const vramVal =
+      typeof obj.vram_total_mb === "number" && Number.isFinite(obj.vram_total_mb) && obj.vram_total_mb > 0
+        ? Math.round(obj.vram_total_mb)
+        : null;
+    out.push({
+      uuid,
+      model,
+      index: indexVal,
+      vram_total_mb: vramVal,
+    });
+  }
+  return out;
+}
+
+function parseGpuDevicesJson(raw: unknown): GpuDeviceDescriptor[] | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    return normalizeGpuDevices(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+function formatGpuDevicesLabel(
+  devices: readonly GpuDeviceDescriptor[],
+  fallback?: string | null,
+): string | null {
+  if (devices.length === 0) {
+    return fallback?.trim() || null;
+  }
+  const counts = new Map<string, number>();
+  for (const d of devices) {
+    counts.set(d.model, (counts.get(d.model) ?? 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .map(([model, count]) => (count > 1 ? `${count}× ${model}` : model))
+    .join(", ");
 }
 
 function nowIso(): string {
@@ -2168,6 +2236,9 @@ export class TestLabStore {
         attempt_id: String(r.attempt_id),
         environment_id: String(r.environment_id),
         resource_kind: r.resource_kind as ResourceReservationRecord["resource_kind"],
+        node_id: r.node_id === null || r.node_id === undefined ? null : String(r.node_id),
+        gpu_uuid: r.gpu_uuid === null || r.gpu_uuid === undefined ? null : String(r.gpu_uuid),
+        gpu_model: r.gpu_model === null || r.gpu_model === undefined ? null : String(r.gpu_model),
         lease_generation: Number(r.lease_generation),
         holder_worker_id: String(r.holder_worker_id),
         status: r.status as ResourceReservationRecord["status"],
@@ -2302,6 +2373,26 @@ export class TestLabStore {
           row.requested_node_id === null || row.requested_node_id === undefined
             ? null
             : String(row.requested_node_id),
+        allocated_node_id:
+          row.allocated_node_id === null || row.allocated_node_id === undefined
+            ? null
+            : String(row.allocated_node_id),
+        allocated_gpu_uuid:
+          row.allocated_gpu_uuid === null || row.allocated_gpu_uuid === undefined
+            ? null
+            : String(row.allocated_gpu_uuid),
+        allocated_gpu_model:
+          row.allocated_gpu_model === null || row.allocated_gpu_model === undefined
+            ? null
+            : String(row.allocated_gpu_model),
+        confirmed_gpu_uuid:
+          row.confirmed_gpu_uuid === null || row.confirmed_gpu_uuid === undefined
+            ? null
+            : String(row.confirmed_gpu_uuid),
+        confirmed_gpu_model:
+          row.confirmed_gpu_model === null || row.confirmed_gpu_model === undefined
+            ? null
+            : String(row.confirmed_gpu_model),
         requested_lane: isExecutionLane(row.requested_lane) ? row.requested_lane : null,
         executed_commit_date:
           row.executed_commit_date === null || row.executed_commit_date === undefined
@@ -2513,6 +2604,26 @@ export class TestLabStore {
         row.requested_node_id === null || row.requested_node_id === undefined
           ? null
           : String(row.requested_node_id),
+      allocated_node_id:
+        row.allocated_node_id === null || row.allocated_node_id === undefined
+          ? null
+          : String(row.allocated_node_id),
+      allocated_gpu_uuid:
+        row.allocated_gpu_uuid === null || row.allocated_gpu_uuid === undefined
+          ? null
+          : String(row.allocated_gpu_uuid),
+      allocated_gpu_model:
+        row.allocated_gpu_model === null || row.allocated_gpu_model === undefined
+          ? null
+          : String(row.allocated_gpu_model),
+      confirmed_gpu_uuid:
+        row.confirmed_gpu_uuid === null || row.confirmed_gpu_uuid === undefined
+          ? null
+          : String(row.confirmed_gpu_uuid),
+      confirmed_gpu_model:
+        row.confirmed_gpu_model === null || row.confirmed_gpu_model === undefined
+          ? null
+          : String(row.confirmed_gpu_model),
       requested_lane: isExecutionLane(row.requested_lane) ? row.requested_lane : null,
       executed_commit_date:
         row.executed_commit_date === null || row.executed_commit_date === undefined
@@ -3452,12 +3563,18 @@ export class TestLabStore {
       typeof input.node_id === "string" && input.node_id.trim().length > 0
         ? input.node_id.trim()
         : null;
+    const hasExplicitGpuDevices = Array.isArray(input.gpu_devices);
+    const gpuDevicesJson = hasExplicitGpuDevices
+      ? JSON.stringify(normalizeGpuDevices(input.gpu_devices))
+      : null;
     const now = nowIso();
 
     this.runInTransaction(() => {
       const existing = this.db
-        .prepare("SELECT worker_id, worker_type FROM workers WHERE worker_id = ?")
-        .get(workerId) as { worker_id: string; worker_type: string } | undefined;
+        .prepare("SELECT worker_id, worker_type, gpu_devices_json FROM workers WHERE worker_id = ?")
+        .get(workerId) as
+        | { worker_id: string; worker_type: string; gpu_devices_json: string | null }
+        | undefined;
       if (existing) {
         if (existing.worker_type !== input.worker_type) {
           throw new ConflictError(
@@ -3465,12 +3582,23 @@ export class TestLabStore {
             "WORKER_TYPE_IMMUTABLE",
           );
         }
+        const stillBusy = this.db
+          .prepare(
+            `SELECT 1 FROM resource_reservations
+              WHERE holder_worker_id = ? AND status = 'active'
+              LIMIT 1`,
+          )
+          .get(workerId);
+        const nextGpuDevicesJson = hasExplicitGpuDevices
+          ? gpuDevicesJson
+          : existing.gpu_devices_json;
         this.db
           .prepare(
             `UPDATE workers
                 SET supported_modes_json = ?, capabilities_json = ?,
                     environment_ids_json = ?, node_id = COALESCE(?, node_id),
-                    status = 'online', last_heartbeat_at = ?
+                    gpu_devices_json = ?,
+                    status = ?, last_heartbeat_at = ?
               WHERE worker_id = ?`,
           )
           .run(
@@ -3478,6 +3606,8 @@ export class TestLabStore {
             JSON.stringify(capabilities),
             JSON.stringify(environmentIds),
             nodeId,
+            nextGpuDevicesJson,
+            stillBusy ? "busy" : "online",
             now,
             workerId,
           );
@@ -3486,8 +3616,8 @@ export class TestLabStore {
           .prepare(
             `INSERT INTO workers (
               worker_id, worker_type, node_id, supported_modes_json, capabilities_json,
-              environment_ids_json, status, last_heartbeat_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'online', ?, ?)`,
+              environment_ids_json, gpu_devices_json, status, last_heartbeat_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'online', ?, ?)`,
           )
           .run(
             workerId,
@@ -3496,6 +3626,7 @@ export class TestLabStore {
             JSON.stringify(modes),
             JSON.stringify(capabilities),
             JSON.stringify(environmentIds),
+            gpuDevicesJson,
             now,
             now,
           );
@@ -3517,6 +3648,7 @@ export class TestLabStore {
     return rows.map((row) => {
       const lastHb = String(row.last_heartbeat_at);
       const isOnline = Date.parse(lastHb) >= staleThreshold && row.status !== "offline";
+      const gpuDevices = parseGpuDevicesJson(row.gpu_devices_json);
       return {
         worker_id: String(row.worker_id),
         worker_type: row.worker_type as WorkerType,
@@ -3524,6 +3656,7 @@ export class TestLabStore {
         supported_modes: JSON.parse(String(row.supported_modes_json)) as ScenarioMode[],
         capabilities: JSON.parse(String(row.capabilities_json)) as string[],
         environment_ids: JSON.parse(String(row.environment_ids_json)) as string[],
+        ...(gpuDevices !== null ? { gpu_devices: gpuDevices } : {}),
         status: isOnline ? (row.status as WorkerRegistrationRecord["status"]) : "offline",
         last_heartbeat_at: lastHb,
         created_at: String(row.created_at),
@@ -3627,6 +3760,10 @@ export class TestLabStore {
         typeof request.node_id === "string" && request.node_id.trim().length > 0
           ? request.node_id.trim()
           : null;
+      const requestHasExplicitGpus = Array.isArray(request.gpu_devices);
+      let explicitWorkerGpus: GpuDeviceDescriptor[] | null = requestHasExplicitGpus
+        ? normalizeGpuDevices(request.gpu_devices)
+        : null;
 
       if (existingWorker) {
         if (String(existingWorker.worker_type) !== request.worker_type) {
@@ -3637,6 +3774,9 @@ export class TestLabStore {
         }
         if (!effectiveNodeId && typeof existingWorker.node_id === "string" && existingWorker.node_id.trim()) {
           effectiveNodeId = existingWorker.node_id.trim();
+        }
+        if (!requestHasExplicitGpus) {
+          explicitWorkerGpus = parseGpuDevicesJson(existingWorker.gpu_devices_json);
         }
         const registeredCaps = JSON.parse(String(existingWorker.capabilities_json)) as string[];
         const registeredEnvs = JSON.parse(String(existingWorker.environment_ids_json)) as string[];
@@ -3657,9 +3797,15 @@ export class TestLabStore {
           restrictedEnvs = new Set(reqEnvs);
         }
 
+        const nextGpuJson = requestHasExplicitGpus
+          ? JSON.stringify(explicitWorkerGpus ?? [])
+          : (existingWorker.gpu_devices_json as string | null) ?? null;
+
         this.db
-          .prepare("UPDATE workers SET node_id = COALESCE(?, node_id), last_heartbeat_at = ? WHERE worker_id = ?")
-          .run(effectiveNodeId, now, workerId);
+          .prepare(
+            "UPDATE workers SET node_id = COALESCE(?, node_id), gpu_devices_json = ?, last_heartbeat_at = ? WHERE worker_id = ?",
+          )
+          .run(effectiveNodeId, nextGpuJson, now, workerId);
       } else {
         effectiveCapabilities = Array.isArray(request.capabilities)
           ? request.capabilities.map(String)
@@ -3674,8 +3820,8 @@ export class TestLabStore {
           .prepare(
             `INSERT INTO workers (
               worker_id, worker_type, node_id, supported_modes_json, capabilities_json,
-              environment_ids_json, status, last_heartbeat_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'online', ?, ?)`,
+              environment_ids_json, gpu_devices_json, status, last_heartbeat_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'online', ?, ?)`,
           )
           .run(
             workerId,
@@ -3684,10 +3830,22 @@ export class TestLabStore {
             JSON.stringify(allowedModes),
             JSON.stringify(effectiveCapabilities),
             JSON.stringify(initialEnvs),
+            requestHasExplicitGpus ? JSON.stringify(explicitWorkerGpus ?? []) : null,
             now,
             now,
           );
       }
+
+      const resolvedNodeId = effectiveNodeId ?? "local-node";
+      const nodeRow = effectiveNodeId
+        ? (this.db
+            .prepare("SELECT gpu_devices_json, gpu_available, gpu_label FROM runner_nodes WHERE node_id = ?")
+            .get(effectiveNodeId) as
+            | { gpu_devices_json?: string | null; gpu_available?: number; gpu_label?: string | null }
+            | undefined)
+        : undefined;
+      const nodeDiscoveredGpus = parseGpuDevicesJson(nodeRow?.gpu_devices_json) ?? [];
+      const nodeGpuByUuid = new Map(nodeDiscoveredGpus.map((d) => [d.uuid, d]));
 
       const candidates = this.db
         .prepare(
@@ -3745,7 +3903,13 @@ export class TestLabStore {
             continue;
           }
         }
-        if (profileRequiresGpu(requestedProfile) || candidateSolverEngine === "mumax3") {
+        const attemptRequiresGpu =
+          profileRequiresGpu(requestedProfile) ||
+          candidateSolverEngine === "mumax3" ||
+          candidate.device === "gpu" ||
+          candidate.requested_lane === "fdm_gpu" ||
+          candidate.requested_lane === "fem_gpu";
+        if (attemptRequiresGpu) {
           if (!environment.hardware_profile.gpu_available || !environment.capabilities.includes("gpu")) {
             this.db
               .prepare("UPDATE run_attempts SET wait_reason = ?, updated_at = ? WHERE attempt_id = ?")
@@ -3756,11 +3920,12 @@ export class TestLabStore {
               );
             continue;
           }
-          const workerHasGpu =
+          const workerHasGpuCapability =
             effectiveCapabilities.length === 0 ||
             effectiveCapabilities.includes("gpu") ||
-            effectiveCapabilities.includes("nvidia-telemetry");
-          if (!workerHasGpu) {
+            effectiveCapabilities.includes("nvidia-telemetry") ||
+            (explicitWorkerGpus !== null && explicitWorkerGpus.length > 0);
+          if (!workerHasGpuCapability) {
             this.db
               .prepare("UPDATE run_attempts SET wait_reason = ?, updated_at = ? WHERE attempt_id = ?")
               .run(
@@ -3770,29 +3935,24 @@ export class TestLabStore {
               );
             continue;
           }
+          if (explicitWorkerGpus !== null && explicitWorkerGpus.length === 0) {
+            this.db
+              .prepare("UPDATE run_attempts SET wait_reason = ?, updated_at = ? WHERE attempt_id = ?")
+              .run(
+                `Wykonawca ${workerId} na węźle ${resolvedNodeId} nie ma widocznych kart GPU dla profilu ${requestedProfile}`,
+                now,
+                attemptId,
+              );
+            continue;
+          }
         }
 
         const requiredResources = requiredResourcesForExecution(mode, uiScope);
         let blockedResource: string | null = null;
-        for (const resourceKind of requiredResources) {
-          const busy = this.db
-            .prepare(
-              `SELECT reservation_id, attempt_id, status
-                 FROM resource_reservations
-                WHERE environment_id = ?
-                  AND resource_kind = ?
-                  AND status IN ('active', 'held_reconciling')
-                LIMIT 1`,
-            )
-            .get(envId, resourceKind) as
-            | { reservation_id: string; attempt_id: string; status: string }
-            | undefined;
-          if (busy) {
-            blockedResource = `${resourceKind} (zajęty przez próbę ${busy.attempt_id}, stan ${busy.status})`;
-            break;
-          }
+        let allocatedGpu: AllocatedGpuRecord | null = null;
 
-          // Also respect active authoring/demonstration sessions reserving the same environment & resource.
+        for (const resourceKind of requiredResources) {
+          // Respect active authoring/demonstration sessions reserving the same environment & resource.
           const activeSession = this.db
             .prepare(
               `SELECT session_id, mode, ui_scope
@@ -3813,6 +3973,94 @@ export class TestLabStore {
           ) {
             blockedResource = `${resourceKind} (zajęty przez sesję demonstracji ${activeSession.session_id})`;
             break;
+          }
+
+          if (resourceKind === "solver_compute" && attemptRequiresGpu) {
+            // Shared cross-environment per-(node_id, gpu_uuid) pool across Fullmag FDM/FEM and MuMax3.
+            // If worker explicitly reported visible GPUs, ONLY those cards are eligible for this worker
+            // (cards invisible inside a container are strictly excluded).
+            const workerVisibleGpus: GpuDeviceDescriptor[] =
+              explicitWorkerGpus !== null
+                ? explicitWorkerGpus.map((d) => {
+                    const nodeMeta = nodeGpuByUuid.get(d.uuid);
+                    return {
+                      uuid: d.uuid,
+                      model:
+                        d.model && d.model !== "NVIDIA GPU"
+                          ? d.model
+                          : (nodeMeta?.model ?? d.model),
+                      index: d.index ?? nodeMeta?.index ?? null,
+                      vram_total_mb: d.vram_total_mb ?? nodeMeta?.vram_total_mb ?? null,
+                    };
+                  })
+                : nodeDiscoveredGpus.length > 0
+                  ? nodeDiscoveredGpus
+                  : [
+                      {
+                        uuid: `node:${resolvedNodeId}:gpu-0`,
+                        model:
+                          nodeRow?.gpu_label ??
+                          environment.hardware_profile.gpu_label ??
+                          "CUDA GPU",
+                        index: 0,
+                        vram_total_mb: null,
+                      },
+                    ];
+
+            if (workerVisibleGpus.length === 0) {
+              blockedResource = `gpu (brak widocznych kart GPU u wykonawcy ${workerId} na węźle ${resolvedNodeId})`;
+              break;
+            }
+
+            const busyGpuRows = this.db
+              .prepare(
+                `SELECT gpu_uuid, attempt_id, status
+                   FROM resource_reservations
+                  WHERE node_id = ?
+                    AND gpu_uuid IS NOT NULL
+                    AND status IN ('active', 'held_reconciling')`,
+              )
+              .all(resolvedNodeId) as Array<{
+              gpu_uuid: string;
+              attempt_id: string;
+              status: string;
+            }>;
+            const busyByUuid = new Map(busyGpuRows.map((r) => [r.gpu_uuid, r]));
+            const freeGpu = workerVisibleGpus.find((g) => !busyByUuid.has(g.uuid)) ?? null;
+            if (!freeGpu) {
+              const holders = workerVisibleGpus
+                .map((g) => {
+                  const holder = busyByUuid.get(g.uuid);
+                  return holder ? `${g.uuid}→${holder.attempt_id} (${holder.status})` : g.uuid;
+                })
+                .join(", ");
+              blockedResource = `GPU na węźle ${resolvedNodeId} (wszystkie ${workerVisibleGpus.length} karty zajęte: ${holders})`;
+              break;
+            }
+
+            allocatedGpu = {
+              node_id: resolvedNodeId,
+              uuid: freeGpu.uuid,
+              model: freeGpu.model,
+            };
+          } else {
+            const busy = this.db
+              .prepare(
+                `SELECT reservation_id, attempt_id, status
+                   FROM resource_reservations
+                  WHERE environment_id = ?
+                    AND resource_kind = ?
+                    AND gpu_uuid IS NULL
+                    AND status IN ('active', 'held_reconciling')
+                  LIMIT 1`,
+              )
+              .get(envId, resourceKind) as
+              | { reservation_id: string; attempt_id: string; status: string }
+              | undefined;
+            if (busy) {
+              blockedResource = `${resourceKind} (zajęty przez próbę ${busy.attempt_id}, stan ${busy.status})`;
+              break;
+            }
           }
         }
 
@@ -3838,6 +4086,9 @@ export class TestLabStore {
                 SET status = 'claimed',
                     wait_reason = NULL,
                     claimed_by_worker_id = ?,
+                    allocated_node_id = ?,
+                    allocated_gpu_uuid = ?,
+                    allocated_gpu_model = ?,
                     lease_token = ?,
                     lease_generation = ?,
                     lease_expires_at = ?,
@@ -3845,25 +4096,55 @@ export class TestLabStore {
                     updated_at = ?
               WHERE attempt_id = ?`,
           )
-          .run(workerId, leaseToken, nextGeneration, leaseExpiresAt, now, now, attemptId);
+          .run(
+            workerId,
+            resolvedNodeId,
+            allocatedGpu?.uuid ?? null,
+            allocatedGpu?.model ?? null,
+            leaseToken,
+            nextGeneration,
+            leaseExpiresAt,
+            now,
+            now,
+            attemptId,
+          );
 
         this.db
-          .prepare("UPDATE lab_runs SET status = 'running', updated_at = ? WHERE lab_run_id = ?")
-          .run(now, String(candidate.lab_run_id));
+          .prepare(
+            `UPDATE lab_runs
+                SET status = 'running',
+                    allocated_node_id = COALESCE(?, allocated_node_id),
+                    allocated_gpu_uuid = COALESCE(?, allocated_gpu_uuid),
+                    allocated_gpu_model = COALESCE(?, allocated_gpu_model),
+                    updated_at = ?
+              WHERE lab_run_id = ?`,
+          )
+          .run(
+            resolvedNodeId,
+            allocatedGpu?.uuid ?? null,
+            allocatedGpu?.model ?? null,
+            now,
+            String(candidate.lab_run_id),
+          );
 
         for (const resourceKind of requiredResources) {
+          const resGpu = resourceKind === "solver_compute" ? allocatedGpu : null;
           this.db
             .prepare(
               `INSERT INTO resource_reservations (
                 reservation_id, attempt_id, environment_id, resource_kind,
+                node_id, gpu_uuid, gpu_model,
                 lease_generation, holder_worker_id, status, acquired_at, expires_at, released_at
-              ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL)`,
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL)`,
             )
             .run(
               `res_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
               attemptId,
               envId,
               resourceKind,
+              resolvedNodeId,
+              resGpu?.uuid ?? null,
+              resGpu?.model ?? null,
               nextGeneration,
               workerId,
               now,
@@ -3881,10 +4162,14 @@ export class TestLabStore {
           level: "info",
           source: "portal",
           event_type: "attempt.claimed",
-          message: `Przydzielono próbę ${attemptId} wykonawcy ${workerId} (${request.worker_type}, gen ${nextGeneration}).`,
+          message: allocatedGpu
+            ? `Przydzielono próbę ${attemptId} wykonawcy ${workerId} (${request.worker_type}, gen ${nextGeneration}) na węźle ${resolvedNodeId} — GPU ${allocatedGpu.model ?? "CUDA"} (${allocatedGpu.uuid}).`
+            : `Przydzielono próbę ${attemptId} wykonawcy ${workerId} (${request.worker_type}, gen ${nextGeneration}).`,
           payload: {
             worker_id: workerId,
             worker_type: request.worker_type,
+            node_id: resolvedNodeId,
+            allocated_gpu: allocatedGpu,
             lease_generation: nextGeneration,
             required_resources: requiredResources,
           },
@@ -3948,6 +4233,8 @@ export class TestLabStore {
           package_sha256: version.package_sha256,
           layout: version.layout,
           required_resources: requiredResources,
+          allocated_node_id: resolvedNodeId,
+          allocated_gpu: allocatedGpu,
           lease_token: leaseToken,
           lease_generation: nextGeneration,
           lease_expires_at: leaseExpiresAt,
@@ -5586,8 +5873,63 @@ export class TestLabStore {
         }
       }
 
+      const allocatedNodeId =
+        typeof attempt.allocated_node_id === "string" && attempt.allocated_node_id.trim().length > 0
+          ? attempt.allocated_node_id.trim()
+          : typeof req.execution_node_id === "string" && req.execution_node_id.trim().length > 0
+            ? req.execution_node_id.trim()
+            : typeof req.resolved_solver_spec?.host_node_id === "string" &&
+                req.resolved_solver_spec.host_node_id.trim().length > 0
+              ? req.resolved_solver_spec.host_node_id.trim()
+              : null;
+      const allocatedGpuUuid =
+        typeof attempt.allocated_gpu_uuid === "string" && attempt.allocated_gpu_uuid.trim().length > 0
+          ? attempt.allocated_gpu_uuid.trim()
+          : null;
+      const allocatedGpuModel =
+        typeof attempt.allocated_gpu_model === "string" && attempt.allocated_gpu_model.trim().length > 0
+          ? attempt.allocated_gpu_model.trim()
+          : null;
+      const runtimeConfirmedGpuUuid =
+        (typeof req.confirmed_gpu_uuid === "string" && req.confirmed_gpu_uuid.trim().length > 0
+          ? req.confirmed_gpu_uuid.trim()
+          : null) ??
+        (typeof req.resolved_solver_spec?.gpu_uuid === "string" &&
+        req.resolved_solver_spec.gpu_uuid.trim().length > 0
+          ? req.resolved_solver_spec.gpu_uuid.trim()
+          : null) ??
+        (persistedTelemetry?.gpu_device_id && !persistedTelemetry.gpu_device_id.includes(",")
+          ? persistedTelemetry.gpu_device_id.trim()
+          : null);
+      const runtimeConfirmedGpuModel =
+        (typeof req.confirmed_gpu_model === "string" && req.confirmed_gpu_model.trim().length > 0
+          ? req.confirmed_gpu_model.trim()
+          : null) ??
+        (typeof req.resolved_solver_spec?.gpu_model === "string" &&
+        req.resolved_solver_spec.gpu_model.trim().length > 0
+          ? req.resolved_solver_spec.gpu_model.trim()
+          : null) ??
+        (typeof req.resolved_solver_spec?.gpu_name === "string" &&
+        req.resolved_solver_spec.gpu_name.trim().length > 0 &&
+        !req.resolved_solver_spec.gpu_name.trim().startsWith("GPU-")
+          ? req.resolved_solver_spec.gpu_name.trim()
+          : null) ??
+        persistedTelemetry?.gpu_devices?.[0]?.model ??
+        allocatedGpuModel;
+      const hasGpuUuidMismatch =
+        isRealGpuUuid(allocatedGpuUuid) &&
+        isRealGpuUuid(runtimeConfirmedGpuUuid) &&
+        allocatedGpuUuid !== runtimeConfirmedGpuUuid;
+      const effectiveGpuUuid = runtimeConfirmedGpuUuid ?? allocatedGpuUuid;
+      const effectiveGpuModel = runtimeConfirmedGpuModel ?? allocatedGpuModel;
+
       let finalVerdict: Verdict;
       let evaluationReasons: string[] = [...portalIncompleteReasons, ...evidenceReasons];
+      if (hasGpuUuidMismatch) {
+        evaluationReasons.push(
+          `GPU_UUID_MISMATCH:allocated=${allocatedGpuUuid}:confirmed=${runtimeConfirmedGpuUuid}`,
+        );
+      }
       if (hasCommitMismatch) {
         evaluationReasons.push(
           hasBinaryCommitMismatch
@@ -5597,7 +5939,7 @@ export class TestLabStore {
       }
       if (req.status === "cancelled") {
         finalVerdict = "cancelled";
-      } else if (hasCommitMismatch) {
+      } else if (hasCommitMismatch || hasGpuUuidMismatch) {
         finalVerdict = "infra_error";
       } else if (laneMismatch) {
         finalVerdict = "failed";
@@ -5755,6 +6097,10 @@ export class TestLabStore {
         assertions: persistedEvidence,
         telemetry_summary: persistedTelemetry,
         artifacts: uploadedArtifacts,
+        host_node_id: allocatedNodeId,
+        gpu_model: effectiveGpuModel,
+        gpu_uuid: effectiveGpuUuid,
+        executed_commit_sha: effectiveExecutedSha,
         certified_at: now,
       };
 
@@ -5817,6 +6163,9 @@ export class TestLabStore {
                   executed_product_version = COALESCE(?, executed_product_version),
                   resolved_lane = COALESCE(?, resolved_lane),
                   resolved_solver_spec_json = COALESCE(?, resolved_solver_spec_json),
+                  allocated_node_id = COALESCE(?, allocated_node_id),
+                  confirmed_gpu_uuid = COALESCE(?, confirmed_gpu_uuid),
+                  confirmed_gpu_model = COALESCE(?, confirmed_gpu_model),
                   execution_status = ?,
                   fidelity_status = ?,
                   fidelity_checks_json = ?,
@@ -5848,6 +6197,9 @@ export class TestLabStore {
           executedProductVersion,
           resolvedLane,
           resolvedSolverSpecJson,
+          allocatedNodeId,
+          effectiveGpuUuid,
+          effectiveGpuModel,
           threePart.executionStatus,
           threePart.fidelityStatus,
           fidelityChecksJson,
@@ -5904,6 +6256,9 @@ export class TestLabStore {
                   executed_product_version = COALESCE(?, executed_product_version),
                   resolved_lane = COALESCE(?, resolved_lane),
                   resolved_solver_spec_json = COALESCE(?, resolved_solver_spec_json),
+                  allocated_node_id = COALESCE(?, allocated_node_id),
+                  confirmed_gpu_uuid = COALESCE(?, confirmed_gpu_uuid),
+                  confirmed_gpu_model = COALESCE(?, confirmed_gpu_model),
                   execution_status = ?,
                   fidelity_status = ?,
                   fidelity_checks_json = ?,
@@ -5929,6 +6284,9 @@ export class TestLabStore {
           executedProductVersion,
           resolvedLane,
           resolvedSolverSpecJson,
+          allocatedNodeId,
+          effectiveGpuUuid,
+          effectiveGpuModel,
           threePart.executionStatus,
           threePart.fidelityStatus,
           fidelityChecksJson,
@@ -5968,9 +6326,13 @@ export class TestLabStore {
         vramPeakBytes: persistedTelemetry?.vram_peak_bytes ?? null,
         ramPeakBytes: persistedTelemetry?.ram_peak_bytes ?? null,
         gpuLabel:
+          effectiveGpuModel ??
           req.resolved_solver_spec?.gpu_name ??
           persistedTelemetry?.gpu_device_id ??
           null,
+        nodeId: allocatedNodeId,
+        gpuUuid: effectiveGpuUuid,
+        gpuModel: effectiveGpuModel,
         evidence: persistedEvidence,
         uploadedArtifacts,
         now,
@@ -6021,9 +6383,16 @@ export class TestLabStore {
           .run(now, attemptId);
       }
 
+      const workerStillBusy = this.db
+        .prepare(
+          `SELECT 1 FROM resource_reservations
+            WHERE holder_worker_id = ? AND status = 'active'
+            LIMIT 1`,
+        )
+        .get(req.worker_id);
       this.db
-        .prepare("UPDATE workers SET status = 'online', last_heartbeat_at = ? WHERE worker_id = ?")
-        .run(now, req.worker_id);
+        .prepare("UPDATE workers SET status = ?, last_heartbeat_at = ? WHERE worker_id = ?")
+        .run(workerStillBusy ? "busy" : "online", now, req.worker_id);
 
       // Finalize any still-running worker stages and record the portal verification stage cleanly.
       const terminalFallbackStatus: AttemptStageStatus =
@@ -6224,9 +6593,18 @@ export class TestLabStore {
         .run(now, attemptId);
 
       if (attempt.claimed_by_worker_id) {
-        this.db
-          .prepare("UPDATE workers SET status = 'online' WHERE worker_id = ? AND status = 'busy'")
-          .run(String(attempt.claimed_by_worker_id));
+        const workerStillBusy = this.db
+          .prepare(
+            `SELECT 1 FROM resource_reservations
+              WHERE holder_worker_id = ? AND status = 'active'
+              LIMIT 1`,
+          )
+          .get(String(attempt.claimed_by_worker_id));
+        if (!workerStillBusy) {
+          this.db
+            .prepare("UPDATE workers SET status = 'online' WHERE worker_id = ? AND status = 'busy'")
+            .run(String(attempt.claimed_by_worker_id));
+        }
       }
 
       this.appendEventInternal({
@@ -8895,6 +9273,7 @@ export class TestLabStore {
     readonly capabilities?: readonly string[];
     readonly gpu_available?: boolean;
     readonly gpu_label?: string | null;
+    readonly gpu_devices?: readonly GpuDeviceDescriptor[];
   }): RunnerNodeRecord {
     const nodeId = input.node_id.trim();
     if (!nodeId) {
@@ -8907,8 +9286,9 @@ export class TestLabStore {
       ? input.checkouts.map((c) => ({ ...c, node_id: nodeId }))
       : [];
     const capabilities = Array.isArray(input.capabilities) ? input.capabilities.map(String) : [];
-    const gpuAvailable = input.gpu_available === true ? 1 : 0;
-    const gpuLabel = input.gpu_label?.trim() || null;
+    const gpuDevices = normalizeGpuDevices(input.gpu_devices);
+    const gpuAvailable = input.gpu_available === true || gpuDevices.length > 0 ? 1 : 0;
+    const gpuLabel = formatGpuDevicesLabel(gpuDevices, input.gpu_label);
     const now = nowIso();
 
     const existing = this.db
@@ -8921,7 +9301,7 @@ export class TestLabStore {
           `UPDATE runner_nodes
               SET hostname = ?, display_name = ?, main_repo = ?,
                   checkouts_json = ?, capabilities_json = ?,
-                  gpu_available = ?, gpu_label = ?, last_heartbeat_at = ?
+                  gpu_available = ?, gpu_label = ?, gpu_devices_json = ?, last_heartbeat_at = ?
             WHERE node_id = ?`,
         )
         .run(
@@ -8932,6 +9312,7 @@ export class TestLabStore {
           JSON.stringify(capabilities),
           gpuAvailable,
           gpuLabel,
+          JSON.stringify(gpuDevices),
           now,
           nodeId,
         );
@@ -8940,8 +9321,8 @@ export class TestLabStore {
         .prepare(
           `INSERT INTO runner_nodes (
             node_id, hostname, display_name, main_repo, checkouts_json,
-            capabilities_json, gpu_available, gpu_label, last_heartbeat_at, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            capabilities_json, gpu_available, gpu_label, gpu_devices_json, last_heartbeat_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           nodeId,
@@ -8952,6 +9333,7 @@ export class TestLabStore {
           JSON.stringify(capabilities),
           gpuAvailable,
           gpuLabel,
+          JSON.stringify(gpuDevices),
           now,
           now,
         );
@@ -8962,6 +9344,7 @@ export class TestLabStore {
   private mapRunnerNode(row: Record<string, unknown>): RunnerNodeRecord {
     const lastHb = String(row.last_heartbeat_at);
     const online = Date.now() - Date.parse(lastHb) < 45_000;
+    const gpuDevices = parseGpuDevicesJson(row.gpu_devices_json) ?? [];
     return {
       node_id: String(row.node_id),
       hostname: String(row.hostname),
@@ -8969,8 +9352,12 @@ export class TestLabStore {
       main_repo: row.main_repo === null || row.main_repo === undefined ? null : String(row.main_repo),
       checkouts: JSON.parse(String(row.checkouts_json ?? "[]")) as ProvisionerCheckoutInfo[],
       capabilities: JSON.parse(String(row.capabilities_json ?? "[]")) as string[],
-      gpu_available: Boolean(Number(row.gpu_available ?? 0)),
-      gpu_label: row.gpu_label === null || row.gpu_label === undefined ? null : String(row.gpu_label),
+      gpu_available: Boolean(Number(row.gpu_available ?? 0)) || gpuDevices.length > 0,
+      gpu_label:
+        row.gpu_label === null || row.gpu_label === undefined
+          ? formatGpuDevicesLabel(gpuDevices, null)
+          : String(row.gpu_label),
+      gpu_devices: gpuDevices,
       status: online ? "online" : "offline",
       last_heartbeat_at: lastHb,
       created_at: String(row.created_at),
@@ -9561,6 +9948,26 @@ export class TestLabStore {
       requested_by: String(row.requested_by),
       machine_id:
         row.machine_id === null || row.machine_id === undefined ? null : String(row.machine_id),
+      host_node_id:
+        row.allocated_node_id !== null && row.allocated_node_id !== undefined
+          ? String(row.allocated_node_id)
+          : row.requested_node_id !== null && row.requested_node_id !== undefined
+            ? String(row.requested_node_id)
+            : row.machine_id !== null && row.machine_id !== undefined
+              ? String(row.machine_id)
+              : null,
+      gpu_model:
+        row.confirmed_gpu_model !== null && row.confirmed_gpu_model !== undefined
+          ? String(row.confirmed_gpu_model)
+          : row.allocated_gpu_model !== null && row.allocated_gpu_model !== undefined
+            ? String(row.allocated_gpu_model)
+            : null,
+      gpu_uuid:
+        row.confirmed_gpu_uuid !== null && row.confirmed_gpu_uuid !== undefined
+          ? String(row.confirmed_gpu_uuid)
+          : row.allocated_gpu_uuid !== null && row.allocated_gpu_uuid !== undefined
+            ? String(row.allocated_gpu_uuid)
+            : null,
       duration_ms: durationMs,
       assertions_total: assertionsTotal,
       assertions_failed: assertionsFailed,
@@ -10369,6 +10776,9 @@ export class TestLabStore {
     vramPeakBytes: number | null;
     ramPeakBytes: number | null;
     gpuLabel: string | null;
+    nodeId?: string | null;
+    gpuUuid?: string | null;
+    gpuModel?: string | null;
     evidence: readonly AttemptEvidenceRecord[];
     uploadedArtifacts: readonly AttemptArtifactRecord[];
     now: string;
@@ -10400,8 +10810,8 @@ export class TestLabStore {
         tolerance_budget_pct, solver_engine, discretization, device, precision,
         variant_label, sweep_param_name, sweep_param_numeric, commit_sha,
         commit_date, ref_name, is_dirty, verdict, duration_ms, vram_peak_bytes,
-        ram_peak_bytes, gpu_label, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ram_peak_bytes, gpu_label, node_id, gpu_uuid, gpu_model, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
 
     const recordedKeys = new Set<string>();
@@ -10447,6 +10857,9 @@ export class TestLabStore {
         params.vramPeakBytes,
         params.ramPeakBytes,
         params.gpuLabel,
+        params.nodeId ?? null,
+        params.gpuUuid ?? null,
+        params.gpuModel ?? null,
         params.now,
       );
     };
@@ -11477,6 +11890,38 @@ export class TestLabStore {
         verdict: run.verdict,
         progress_pct: progressPct,
         worker_id: latestAttempt?.claimed_by_worker_id ?? node.worker_id,
+        host_node_id:
+          latestAttempt?.allocated_node_id ??
+          run.allocated_node_id ??
+          run.resolved_solver_spec?.host_node_id ??
+          run.machine_id ??
+          run.requested_node_id ??
+          node.host_node_id ??
+          null,
+        gpu_model:
+          latestAttempt?.confirmed_gpu_model ??
+          latestAttempt?.allocated_gpu_model ??
+          run.confirmed_gpu_model ??
+          run.allocated_gpu_model ??
+          run.resolved_solver_spec?.gpu_model ??
+          run.resolved_solver_spec?.gpu_name ??
+          node.gpu_model ??
+          null,
+        gpu_uuid:
+          latestAttempt?.confirmed_gpu_uuid ??
+          latestAttempt?.allocated_gpu_uuid ??
+          run.confirmed_gpu_uuid ??
+          run.allocated_gpu_uuid ??
+          run.resolved_solver_spec?.gpu_uuid ??
+          latestAttempt?.telemetry?.gpu_device_id ??
+          node.gpu_uuid ??
+          null,
+        commit_sha:
+          run.executed_commit_sha ??
+          run.target_commit ??
+          run.requested_commit_sha ??
+          node.commit_sha ??
+          null,
         duration_ms: latestAttempt?.solver_duration_ms ?? node.duration_ms,
         vram_peak_bytes: latestAttempt?.telemetry?.vram_peak_bytes ?? node.vram_peak_bytes,
         ram_peak_bytes: latestAttempt?.telemetry?.ram_peak_bytes ?? node.ram_peak_bytes,
@@ -12245,6 +12690,35 @@ export class TestLabStore {
 
       const runDisqualified =
         run.fidelity_status === "diverged" || run.verdict !== "passed";
+      const channelCommitSha =
+        run.executed_commit_sha ?? run.target_commit ?? run.requested_commit_sha ?? null;
+      const channelHostNodeId =
+        attempt?.allocated_node_id ??
+        run.allocated_node_id ??
+        run.resolved_solver_spec?.host_node_id ??
+        run.machine_id ??
+        run.requested_node_id ??
+        null;
+      const channelGpuModel =
+        attempt?.confirmed_gpu_model ??
+        attempt?.allocated_gpu_model ??
+        run.confirmed_gpu_model ??
+        run.allocated_gpu_model ??
+        run.resolved_solver_spec?.gpu_model ??
+        (run.resolved_solver_spec?.gpu_name && !run.resolved_solver_spec.gpu_name.startsWith("GPU-")
+          ? run.resolved_solver_spec.gpu_name
+          : null) ??
+        attempt?.telemetry?.gpu_devices?.[0]?.model ??
+        null;
+      const channelGpuUuid =
+        attempt?.confirmed_gpu_uuid ??
+        attempt?.allocated_gpu_uuid ??
+        run.confirmed_gpu_uuid ??
+        run.allocated_gpu_uuid ??
+        run.resolved_solver_spec?.gpu_uuid ??
+        attempt?.telemetry?.gpu_device_id ??
+        null;
+
       if (baselineSeries && baselineChannel && runSeries && runChan) {
         const aligned = alignAndCompareSeries(
           { x: baselineSeries.xValues, y: baselineChannel },
@@ -12262,6 +12736,10 @@ export class TestLabStore {
             precision: prec,
             is_baseline: run.lab_run_id === baselineRun?.lab_run_id,
             x_values: aligned.xValues,
+            commit_sha: channelCommitSha,
+            host_node_id: channelHostNodeId,
+            gpu_model: channelGpuModel,
+            gpu_uuid: channelGpuUuid,
             y_values: aligned.candidateY,
             delta_values: aligned.deltaValues,
             max_abs_error: aligned.maxAbsError,
@@ -12291,6 +12769,10 @@ export class TestLabStore {
         precision: prec,
         is_baseline: run.lab_run_id === baselineRun?.lab_run_id,
         x_values: [],
+        commit_sha: channelCommitSha,
+        host_node_id: channelHostNodeId,
+        gpu_model: channelGpuModel,
+        gpu_uuid: channelGpuUuid,
         y_values: scalar ? [scalar.actual] : [],
         delta_values: scalar && scalar.abs_error !== null ? [scalar.abs_error] : [],
         max_abs_error: scalar?.abs_error ?? 0,
@@ -12535,6 +13017,7 @@ export class TestLabStore {
   getStudyCheckoutTrends(params: {
     scenarioId: string;
     metricKey?: string | null;
+    gpuUuid?: string | null;
     limitCommits?: number;
   }): StudyCheckoutTrendsResponse {
     const scenario = this.getScenario(params.scenarioId);
@@ -12546,7 +13029,12 @@ export class TestLabStore {
       .prepare(
         `SELECT m.*,
                 r.requested_solver_spec_json AS run_requested_solver_spec_json,
-                r.resolved_solver_spec_json AS run_resolved_solver_spec_json
+                r.resolved_solver_spec_json AS run_resolved_solver_spec_json,
+                r.allocated_node_id AS run_allocated_node_id,
+                r.allocated_gpu_uuid AS run_allocated_gpu_uuid,
+                r.allocated_gpu_model AS run_allocated_gpu_model,
+                r.confirmed_gpu_uuid AS run_confirmed_gpu_uuid,
+                r.confirmed_gpu_model AS run_confirmed_gpu_model
            FROM attempt_numeric_metrics m
            LEFT JOIN lab_runs r ON r.lab_run_id = m.lab_run_id
           WHERE m.scenario_id = ?
@@ -12562,8 +13050,54 @@ export class TestLabStore {
       availableMetrics[0] ??
       "value";
 
-    const matchingRows = allRows.filter((r) => String(r.metric_key) === selectedMetric);
-    const unit = matchingRows[0]?.unit ? String(matchingRows[0].unit) : "1";
+    const resolveRowGpuUuid = (r: Record<string, unknown>): string | null => {
+      const candidate =
+        r.gpu_uuid ?? r.run_confirmed_gpu_uuid ?? r.run_allocated_gpu_uuid ?? null;
+      return typeof candidate === "string" && candidate.trim().length > 0
+        ? candidate.trim()
+        : null;
+    };
+    const resolveRowGpuModel = (r: Record<string, unknown>): string | null => {
+      const candidate =
+        r.gpu_model ?? r.run_confirmed_gpu_model ?? r.run_allocated_gpu_model ?? r.gpu_label ?? null;
+      return typeof candidate === "string" && candidate.trim().length > 0
+        ? candidate.trim()
+        : null;
+    };
+    const resolveRowHostNode = (r: Record<string, unknown>): string | null => {
+      const candidate = r.node_id ?? r.run_allocated_node_id ?? null;
+      return typeof candidate === "string" && candidate.trim().length > 0
+        ? candidate.trim()
+        : null;
+    };
+
+    const metricRows = allRows.filter((r) => String(r.metric_key) === selectedMetric);
+    const availableGpuMap = new Map<
+      string,
+      { readonly gpu_uuid: string; readonly gpu_model: string | null; readonly host_node_id: string | null }
+    >();
+    for (const r of metricRows) {
+      const uuid = resolveRowGpuUuid(r);
+      if (uuid && !availableGpuMap.has(uuid)) {
+        availableGpuMap.set(uuid, {
+          gpu_uuid: uuid,
+          gpu_model: resolveRowGpuModel(r),
+          host_node_id: resolveRowHostNode(r),
+        });
+      }
+    }
+    const selectedGpuUuid =
+      typeof params.gpuUuid === "string" && params.gpuUuid.trim().length > 0
+        ? params.gpuUuid.trim()
+        : null;
+    const matchingRows = selectedGpuUuid
+      ? metricRows.filter((r) => resolveRowGpuUuid(r) === selectedGpuUuid)
+      : metricRows;
+    const unit = matchingRows[0]?.unit
+      ? String(matchingRows[0].unit)
+      : metricRows[0]?.unit
+        ? String(metricRows[0].unit)
+        : "1";
     const assertion = scenario.latest_version.manifest.assertions.find(
       (a) =>
         (a.kind === "numeric.close" || a.kind === "parity.close") &&
@@ -12676,7 +13210,18 @@ export class TestLabStore {
           median_vram_bytes: vrams.length > 0 ? median(vrams) : null,
           criteria_versions: Array.from(new Set(rows.map((r) => String(r.version_id)))),
           gpu_labels: Array.from(
-            new Set(rows.map((r) => (r.gpu_label ? String(r.gpu_label) : "")).filter(Boolean)),
+            new Set(
+              rows
+                .map((r) => resolveRowGpuModel(r) ?? "")
+                .filter(Boolean),
+            ),
+          ),
+          gpu_uuids: Array.from(
+            new Set(
+              rows
+                .map((r) => resolveRowGpuUuid(r) ?? "")
+                .filter(Boolean),
+            ),
           ),
           runs: rows.map((r) => ({
             lab_run_id: String(r.lab_run_id),
@@ -12685,6 +13230,13 @@ export class TestLabStore {
             abs_error: r.abs_error === null ? null : Number(r.abs_error),
             verdict: r.verdict === null ? null : (String(r.verdict) as Verdict),
             duration_ms: r.duration_ms === null ? null : Number(r.duration_ms),
+            vram_peak_bytes:
+              r.vram_peak_bytes === null || r.vram_peak_bytes === undefined
+                ? null
+                : Number(r.vram_peak_bytes),
+            host_node_id: resolveRowHostNode(r),
+            gpu_model: resolveRowGpuModel(r),
+            gpu_uuid: resolveRowGpuUuid(r),
             created_at: String(r.created_at),
           })),
         });
@@ -12705,6 +13257,8 @@ export class TestLabStore {
       metric_key: selectedMetric,
       unit,
       available_metrics: availableMetrics,
+      available_gpus: Array.from(availableGpuMap.values()),
+      selected_gpu_uuid: selectedGpuUuid,
       threshold,
       series,
     };

@@ -26,6 +26,7 @@ COPY workers/ui/package.json ./workers/ui/
 RUN npm ci --no-audit --no-fund
 
 COPY contracts ./contracts
+COPY adapters/fullmag-provisioner ./adapters/fullmag-provisioner
 COPY portal ./portal
 COPY workers ./workers
 

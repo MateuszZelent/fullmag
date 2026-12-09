@@ -644,11 +644,13 @@ export function RunPipelineView(props: RunPipelineViewProps) {
           <span>
             Środowisko: <code>{liveRun.environment_id}</code>
           </span>
-          {liveRun.target_checkout ? (
+          {liveRun.target_checkout || liveRun.executed_commit_sha || liveRun.target_commit ? (
             <span>
               <GitBranch size={12} style={{ verticalAlign: "-2px", marginRight: 3 }} aria-hidden="true" />
-              Checkout: <code>{liveRun.target_checkout}</code>
-              {liveRun.target_commit ? ` (${liveRun.target_commit.slice(0, 8)})` : ""}
+              Checkout: <code>{liveRun.target_checkout ?? liveRun.requested_ref ?? "SHA"}</code>
+              {(liveRun.executed_commit_sha ?? liveRun.target_commit)
+                ? ` (${(liveRun.executed_commit_sha ?? liveRun.target_commit)!.slice(0, 8)})`
+                : ""}
             </span>
           ) : null}
           <span>
@@ -660,9 +662,35 @@ export function RunPipelineView(props: RunPipelineViewProps) {
           <span>
             Zlecił: <code>{liveRun.requested_by}</code>
           </span>
-          {liveRun.machine_id ? (
+          {(attempt?.allocated_node_id ?? liveRun.allocated_node_id ?? liveRun.machine_id) ? (
             <span>
-              Stacja: <code>{liveRun.machine_id}</code>
+              Host: <code>{attempt?.allocated_node_id ?? liveRun.allocated_node_id ?? liveRun.machine_id}</code>
+            </span>
+          ) : null}
+          {(attempt?.confirmed_gpu_uuid ?? attempt?.allocated_gpu_uuid ?? liveRun.confirmed_gpu_uuid ?? liveRun.allocated_gpu_uuid) ? (
+            <span
+              title={
+                attempt?.confirmed_gpu_uuid ??
+                attempt?.allocated_gpu_uuid ??
+                liveRun.confirmed_gpu_uuid ??
+                liveRun.allocated_gpu_uuid ??
+                undefined
+              }
+            >
+              GPU:{" "}
+              <code>
+                {attempt?.confirmed_gpu_model ??
+                  attempt?.allocated_gpu_model ??
+                  liveRun.confirmed_gpu_model ??
+                  liveRun.allocated_gpu_model ??
+                  "CUDA"}{" "}
+                (
+                {attempt?.confirmed_gpu_uuid ??
+                  attempt?.allocated_gpu_uuid ??
+                  liveRun.confirmed_gpu_uuid ??
+                  liveRun.allocated_gpu_uuid}
+                )
+              </code>
             </span>
           ) : null}
         </div>
@@ -964,7 +992,8 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                 <span className="tl-pill">RAM szczyt: {formatBytes(attempt.telemetry.ram_peak_bytes)}</span>
                 {attempt.telemetry.gpu_device_id ? (
                   <span className="tl-pill">
-                    GPU ({attempt.telemetry.gpu_device_id}): śr. {attempt.telemetry.gpu_avg_util_pct ?? "—"}% · VRAM:{" "}
+                    GPU ({attempt.confirmed_gpu_model ?? attempt.allocated_gpu_model ?? attempt.telemetry.gpu_devices?.[0]?.model ?? "CUDA"} ·{" "}
+                    {attempt.telemetry.gpu_device_id}): śr. {attempt.telemetry.gpu_avg_util_pct ?? "—"}% · VRAM:{" "}
                     {formatBytes(attempt.telemetry.vram_peak_bytes)}
                   </span>
                 ) : null}

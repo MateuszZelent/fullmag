@@ -152,7 +152,8 @@ test("analyzeMx3Source detects mid-stage m reset and alpha mutation and emits FE
   });
   assert.match(fkScript, /study\.engine\("fem"\)/);
   assert.match(fkScript, /study\.device\("cpu", precision="double"\)/);
-  assert.match(fkScript, /film\.mesh\.thin_film\(/);
+  assert.match(fkScript, /film\.mesh\(/);
+  assert.doesNotMatch(fkScript, /film\.mesh\.thin_film\(/);
   assert.match(fkScript, /study\.build_domain_mesh\(\)/);
   assert.doesNotMatch(fkScript, /study\.universe\.mesh\(/);
   assert.doesNotMatch(fkScript, /study\.universe\(/);
@@ -1283,6 +1284,662 @@ test("Hardening regressions: target_dirty isolation, uncached diverged MuMax3, i
     });
     assert.notEqual(noSpecDone.verdict, "passed");
     assert.equal(noSpecDone.physics_verdict, "incomplete");
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("PR #713 regressions: NX geometry parity (MuMax3 vs Fullmag), FEM mesh geometry/refinement, demag(enabled=False), multiline solver(), and per-stage B_ext", () => {
+  // 1. NX sweep MUST preserve identical physical magnet length across MuMax3, Fullmag FDM, and Fullmag FEM
+  const mx3Rod = [
+    "SetGridsize(32, 1, 1)",
+    "SetCellsize(1e-9, 4e-9, 4e-9)",
+    "Msat = 800e3",
+    "Aex = 13e-12",
+    "EnableDemag = false",
+    "m = uniform(1, 0, 0.1)",
+    "alpha = 0.5",
+    "Run(1e-12)",
+  ].join("\n");
+  const translatedRod = analyzeMx3Source(mx3Rod);
+  const sweepSpecBase = {
+    sweep_param_name: "nx",
+    sweep_param_value: "16",
+    sweep_param_numeric: 16,
+    sweep_param_unit: "cells",
+  };
+  const mx3At16 = generateVariantScript(
+    translatedRod.study_py,
+    {
+      engine: "mumax3",
+      discretization: "fdm",
+      device: "gpu",
+      precision: "single",
+      ...sweepSpecBase,
+    },
+    mx3Rod,
+  );
+  // Original Lx = 32 * 1 nm = 32 nm. At nx = 16, MuMax3 MUST scale cell_x to 2 nm (16 * 2 nm = 32 nm)!
+  assert.match(mx3At16, /SetGridsize\(16,\s*1,\s*1\)/);
+  assert.match(mx3At16, /SetCellsize\(2e-9,\s*4e-9,\s*4e-9\)/);
+
+  const fdmAt16 = generateVariantScript(translatedRod.study_py, {
+    engine: "fullmag",
+    discretization: "fdm",
+    device: "cpu",
+    precision: "double",
+    ...sweepSpecBase,
+  });
+  // Fullmag keeps fm.Box(3.2e-8, 4e-9, 4e-9) and sets cell_x = 2e-9 (same 32 nm magnet!)
+  assert.match(fdmAt16, /fm\.Box\(3\.2e-8,\s*4e-9,\s*4e-9\)/);
+  assert.match(fdmAt16, /study\.cell\(2e-9,\s*4e-9,\s*4e-9\)/);
+
+  // 2. FEM on non-thin-film rod (64 x 4 x 4 nm) MUST emit rod.mesh(...) (NOT thin_film!) and refine with NX
+  const regionalPy = [
+    "import fullmag as fm",
+    "L = 64.0e-9",
+    "W = 4.0e-9",
+    "NX = 16",
+    "DX = L / NX",
+    'study = fm.study("regional_exchange_spatial_convergence")',
+    'study.engine("fdm")',
+    'study.device("auto", precision="double")',
+    'study.mode("strict")',
+    "study.cell(DX, W, W)",
+    'rod = study.geometry(fm.Box(L, W, W), name="rod")',
+    "rod.Ms = 800.0e3",
+    "rod.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))",
+    'right_half = rod.add_region("right_half", fm.Box(L / 2.0, W, W).translate((L / 4.0, 0.0, 0.0)))',
+    "right_half.material.Ms = 1_600.0e3",
+    "study.exchange()",
+    "study.disable_demag()",
+    'study.solver(gamma=2.211e5, integrator="rk4", fix_dt=10.0e-15)',
+    'study.stages.add_run(1.0e-12, stage_id="exchange_decay")',
+  ].join("\n");
+
+  const femRod8 = generateVariantScript(regionalPy, {
+    engine: "fullmag",
+    discretization: "fem",
+    device: "gpu",
+    precision: "double",
+    fem_demag: "poisson_robin",
+    fem_airbox: { padding_factor: 3, boundary: "poisson_robin", hmax_nm: 4, hmin_nm: 1.5, growth_rate: 1.3 },
+    sweep_param_name: "nx",
+    sweep_param_value: "8",
+    sweep_param_numeric: 8,
+  });
+  const femRod32 = generateVariantScript(regionalPy, {
+    engine: "fullmag",
+    discretization: "fem",
+    device: "gpu",
+    precision: "double",
+    fem_demag: "poisson_robin",
+    fem_airbox: { padding_factor: 3, boundary: "poisson_robin", hmax_nm: 4, hmin_nm: 1.5, growth_rate: 1.3 },
+    sweep_param_name: "nx",
+    sweep_param_value: "32",
+    sweep_param_numeric: 32,
+  });
+  assert.doesNotMatch(femRod8, /rod\.mesh\.thin_film\(/);
+  assert.match(femRod8, /rod\.mesh\(/);
+  assert.match(femRod8, /maximum_element_size=8e-9/);
+  assert.doesNotMatch(femRod32, /rod\.mesh\.thin_film\(/);
+  assert.match(femRod32, /rod\.mesh\(/);
+  assert.match(femRod32, /maximum_element_size=2e-9/);
+  assert.match(femRod32, /minimum_element_size=1e-9/);
+  assert.doesNotMatch(femRod32, /3\.0 \* L/);
+  assert.doesNotMatch(femRod32, /study\.fem_demag_solver\(/);
+
+  // 3. Explicit study.demag(enabled=False) MUST be preserved (never overwritten to enabled!)
+  //    AND multiline study.solver(...) MUST preserve gamma, dt_max, max_err when updating integrator
+  const customEditedPy = [
+    "import fullmag as fm",
+    "GAMMA_FULLMAG = 2.211e5",
+    'study = fm.study("edited_custom")',
+    'study.engine("fdm")',
+    'study.device("auto", precision="double")',
+    'study.mode("strict")',
+    'film = study.geometry(fm.Box(128.0e-9, 128.0e-9, 4.0e-9), name="film")',
+    "film.Ms = 800.0e3",
+    "film.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))",
+    "study.exchange()",
+    "study.demag(enabled=False)",
+    "study.solver(",
+    "    gamma=GAMMA_FULLMAG,",
+    "    dt_max=1.0e-12,",
+    "    max_err=1.0e-6,",
+    ")",
+    'study.stages.add_run(1.0e-9, stage_id="run_1")',
+  ].join("\n");
+
+  const editedFem = generateVariantScript(customEditedPy, {
+    engine: "fullmag",
+    discretization: "fem",
+    device: "gpu",
+    precision: "double",
+    integrator: "rk4",
+    fem_demag: "poisson_robin",
+    fem_airbox: { padding_factor: 3, boundary: "poisson_robin", hmax_nm: 6, hmin_nm: 2, growth_rate: 1.3 },
+  });
+  assert.match(editedFem, /study\.demag\(enabled=False\)/);
+  assert.doesNotMatch(editedFem, /study\.demag\(realization=/);
+  assert.doesNotMatch(editedFem, /study\.fem_demag_solver\(/);
+  assert.match(editedFem, /gamma=GAMMA_FULLMAG/);
+  assert.match(editedFem, /dt_max=1\.0e-12/);
+  assert.match(editedFem, /max_err=1\.0e-6/);
+  assert.match(editedFem, /integrator="rk4"/);
+
+  const editedFdm = generateVariantScript(customEditedPy, {
+    engine: "fullmag",
+    discretization: "fdm",
+    device: "cpu",
+    precision: "double",
+    integrator: "rk4",
+  });
+  assert.match(editedFdm, /study\.demag\(enabled=False\)/);
+  assert.match(editedFdm, /gamma=GAMMA_FULLMAG/);
+  assert.match(editedFdm, /dt_max=1\.0e-12/);
+
+  // 4. Multi-stage .mx3 B_ext timing MUST be preserved per stage (not hoisted before Stage 1!)
+  const sp4Mx3 = [
+    "SetGridsize(128, 32, 1)",
+    "SetCellsize(3.90625e-9, 3.90625e-9, 3e-9)",
+    "Msat = 800e3",
+    "Aex = 13e-12",
+    "alpha = 0.02",
+    "m = uniform(1, 0.1, 0)",
+    "B_ext = vector(0, 0, 0)",
+    "Relax()",
+    "B_ext = vector(-24.6e-3, 4.3e-3, 0)",
+    "Run(1e-9)",
+  ].join("\n");
+  const translatedSp4 = analyzeMx3Source(sp4Mx3);
+  assert.equal(translatedSp4.stages_detected, 2);
+  assert.ok(translatedSp4.diagnostics.some((d) => d.symbol === "B_ext"));
+  const relaxIdx = translatedSp4.study_py.indexOf("study.stages.add_relax(");
+  const bExtIdx = translatedSp4.study_py.indexOf("study.b_ext(-0.0246, 0.0043, 0)");
+  const runIdx = translatedSp4.study_py.indexOf("study.stages.add_run(");
+  assert.ok(relaxIdx > 0 && bExtIdx > relaxIdx && runIdx > bExtIdx, translatedSp4.study_py);
+});
+
+test("PR #713 multi-GPU per-UUID scheduling acceptance: 2-GPU concurrency across FDM/FEM/MuMax3, 1-GPU cross-env serialization, hidden-GPU exclusion, mismatch fail-closed, and GPU-filtered checkout trends", () => {
+  const { dir, store } = createTempStore();
+  try {
+    const commitShaA = "1111111111111111111111111111111111111111";
+    const commitShaB = "2222222222222222222222222222222222222222";
+
+    const scenario = store.createScenarioDraft({
+      scenario_id: "multi-gpu-acceptance-study",
+      title: "Multi-GPU Acceptance Study",
+      goal: "Verify per-GPU UUID scheduling across FDM GPU, FEM GPU, and MuMax3.",
+      mode: "solver_headless",
+      target: "fullmag-solver",
+      profile: "fullmag-solver-gpu",
+      evidence_tier: "legacy_compat",
+      entrypoint_source: "# study\n",
+      package_files: { "reference.mx3": "SetGridsize(16,16,1)\nRun(1e-9)\n" },
+      steps: [{ step_id: "s1", action: "Run" }],
+      assertions: [
+        { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+        {
+          assertion_id: "a2",
+          step_id: "s1",
+          kind: "numeric.close",
+          actual: { artifact: "observables.json", field: "mz_final" },
+          reference: { field: "mz_final" },
+          expected_value: 0.99,
+          atol: 0.05,
+          rtol: 0,
+          unit: "1",
+        },
+      ],
+    });
+
+    // 1. Register a 2-GPU host with TWO identical RTX 4090 models distinguished by UUID.
+    const gpu0 = { uuid: "GPU-aaaa-1111", model: "NVIDIA GeForce RTX 4090", index: 0, vram_total_mb: 24564 };
+    const gpu1 = { uuid: "GPU-bbbb-2222", model: "NVIDIA GeForce RTX 4090", index: 1, vram_total_mb: 24564 };
+    const dualNode = store.upsertRunnerNode({
+      node_id: "node-dual-4090",
+      hostname: "ws-dual-4090",
+      display_name: "Dual RTX 4090 Workstation",
+      gpu_available: true,
+      gpu_devices: [gpu0, gpu1],
+      capabilities: ["gpu", "nvidia-telemetry", "mumax3"],
+    });
+    assert.equal(dualNode.gpu_devices?.length, 2);
+    assert.equal(dualNode.gpu_label, "2× NVIDIA GeForce RTX 4090");
+
+    store.registerWorker({
+      worker_id: "w-dual-gpu",
+      worker_type: "runner-solver",
+      node_id: "node-dual-4090",
+      capabilities: ["python3", "cpu", "gpu", "mumax3", "nvidia-telemetry", "docker-isolated"],
+      environment_ids: ["env-fullmag-solver-gpu", "env-mumax3-oracle"],
+      gpu_devices: [gpu0, gpu1],
+    });
+
+    // Enqueue 3 independent GPU runs: FDM GPU, FEM GPU, MuMax3.
+    const { run: runFdm } = store.enqueueRun({
+      scenario_id: scenario.scenario_id,
+      environment_id: "env-fullmag-solver-gpu",
+      requested_profile: "fullmag-solver-gpu",
+      requested_node_id: "node-dual-4090",
+      requested_commit_sha: commitShaA,
+      target_commit: commitShaA,
+      requested_ref: "master",
+      force_rerun: true,
+      requested_solver_spec: {
+        engine: "fullmag",
+        discretization: "fdm",
+        device: "gpu",
+        precision: "double",
+      },
+    });
+    const { run: runFem } = store.enqueueRun({
+      scenario_id: scenario.scenario_id,
+      environment_id: "env-fullmag-solver-gpu",
+      requested_profile: "fullmag-solver-gpu",
+      requested_node_id: "node-dual-4090",
+      requested_commit_sha: commitShaA,
+      target_commit: commitShaA,
+      requested_ref: "master",
+      force_rerun: true,
+      requested_solver_spec: {
+        engine: "fullmag",
+        discretization: "fem",
+        device: "gpu",
+        precision: "double",
+      },
+    });
+    const { run: runMumax } = store.enqueueRun({
+      scenario_id: scenario.scenario_id,
+      environment_id: "env-mumax3-oracle",
+      requested_profile: "mumax3-cuda-fp32",
+      requested_node_id: "node-dual-4090",
+      requested_commit_sha: commitShaA,
+      target_commit: commitShaA,
+      requested_ref: "master",
+      force_rerun: true,
+      requested_solver_spec: {
+        engine: "mumax3",
+        discretization: "fdm",
+        device: "gpu",
+        precision: "single",
+        oracle_cache_policy: "force_rerun",
+      },
+    });
+
+    const claimDual = () =>
+      store.claimNextAttempt({
+        worker_id: "w-dual-gpu",
+        worker_type: "runner-solver",
+        node_id: "node-dual-4090",
+        supported_modes: ["solver_headless"],
+        capabilities: ["python3", "cpu", "gpu", "mumax3", "nvidia-telemetry", "docker-isolated"],
+        environment_ids: ["env-fullmag-solver-gpu", "env-mumax3-oracle"],
+        gpu_devices: [gpu0, gpu1],
+      });
+
+    // Two start concurrently on distinct GPU UUIDs!
+    const a1 = claimDual();
+    const a2 = claimDual();
+    assert.ok(a1 && a2, "2-GPU host must allow 2 concurrent GPU claims");
+    assert.equal(a1.allocated_node_id, "node-dual-4090");
+    assert.equal(a2.allocated_node_id, "node-dual-4090");
+    assert.equal(a1.allocated_gpu?.uuid, "GPU-aaaa-1111");
+    assert.equal(a2.allocated_gpu?.uuid, "GPU-bbbb-2222");
+    assert.notEqual(a1.allocated_gpu?.uuid, a2.allocated_gpu?.uuid);
+
+    // Third MUST wait while both GPUs are held!
+    const a3WhileBusy = claimDual();
+    assert.equal(a3WhileBusy, null);
+    const queuedThird = store.getRun(runMumax.lab_run_id);
+    assert.match(queuedThird?.attempts[0]?.wait_reason ?? "", /node-dual-4090/);
+
+    const completeRun = (
+      assignment: NonNullable<typeof a1>,
+      opts: {
+        gpuUuid: string;
+        vramBytes: number;
+        mzVal: number;
+        commitSha: string;
+        spec: { engine: "fullmag" | "mumax3"; discretization: "fdm" | "fem"; precision: "single" | "double" };
+      },
+    ) => {
+      store.uploadAttemptArtifact(assignment.attempt_id, {
+        worker_id: "w-dual-gpu",
+        lease_token: assignment.lease_token,
+        lease_generation: assignment.lease_generation,
+        relative_path: "observables.json",
+        content_type: "application/json",
+        content_base64: Buffer.from(JSON.stringify({ mz_final: opts.mzVal })).toString("base64"),
+      });
+      return store.completeAttempt(assignment.attempt_id, {
+        worker_id: "w-dual-gpu",
+        lease_token: assignment.lease_token,
+        lease_generation: assignment.lease_generation,
+        status: "completed",
+        solver_completed: true,
+        solver_exit_code: 0,
+        target_confirmed_stopped: true,
+        target_execution_id: `native_${assignment.attempt_id}`,
+        executed_commit_sha: opts.commitSha,
+        execution_node_id: "node-dual-4090",
+        confirmed_gpu_uuid: opts.gpuUuid,
+        confirmed_gpu_model: "NVIDIA GeForce RTX 4090",
+        resolved_lane: opts.spec.discretization === "fem" ? "fem_gpu" : "fdm_gpu",
+        resolved_solver_spec: {
+          engine: opts.spec.engine,
+          discretization: opts.spec.discretization,
+          device: "gpu",
+          precision: opts.spec.precision,
+          host_node_id: "node-dual-4090",
+          gpu_uuid: opts.gpuUuid,
+          gpu_model: "NVIDIA GeForce RTX 4090",
+          gpu_name: "NVIDIA GeForce RTX 4090",
+        },
+        solver_duration_ms: 150,
+        telemetry: {
+          target_execution_id: `native_${assignment.attempt_id}`,
+          requested_profile: assignment.requested_profile,
+          resolved_profile: assignment.requested_profile,
+          telemetry_profile_version: "telemetry/v1-gpu",
+          telemetry_complete: true,
+          missing_required_metrics: [],
+          cpu_time_s: 0.2,
+          cpu_avg_pct: 40,
+          cpu_peak_pct: 60,
+          ram_peak_bytes: 256 * 1024 * 1024,
+          gpu_device_id: opts.gpuUuid,
+          gpu_driver_version: "560.35",
+          gpu_avg_util_pct: 75,
+          gpu_peak_util_pct: 90,
+          vram_peak_bytes: opts.vramBytes,
+          gpu_devices: [
+            {
+              device_id: opts.gpuUuid,
+              model: "NVIDIA GeForce RTX 4090",
+              driver_version: "560.35",
+              gpu_avg_util_pct: 75,
+              gpu_peak_util_pct: 90,
+              vram_peak_bytes: opts.vramBytes,
+            },
+          ],
+          telemetry_jsonl_path: "telemetry.jsonl",
+          telemetry_jsonl_sha256: "a".repeat(64),
+        },
+      });
+    };
+
+    // Release GPU 0 (#1 completes) while GPU 1 (#2) is still running.
+    completeRun(a1, {
+      gpuUuid: "GPU-aaaa-1111",
+      vramBytes: 1_000_000_000,
+      mzVal: 0.991,
+      commitSha: commitShaA,
+      spec: { engine: "fullmag", discretization: "fdm", precision: "double" },
+    });
+    assert.equal(
+      store.listWorkers().find((w) => w.worker_id === "w-dual-gpu")?.status,
+      "busy",
+      "Worker must stay busy while second GPU reservation is still active",
+    );
+
+    // Third run (MuMax3) now immediately claims the freed GPU-aaaa-1111!
+    const a3 = claimDual();
+    assert.ok(a3, "3rd GPU test must start after confirmed release of GPU-aaaa-1111");
+    assert.equal(a3.lab_run_id, runMumax.lab_run_id);
+    assert.equal(a3.allocated_gpu?.uuid, "GPU-aaaa-1111");
+
+    completeRun(a2, {
+      gpuUuid: "GPU-bbbb-2222",
+      vramBytes: 2_500_000_000,
+      mzVal: 0.992,
+      commitSha: commitShaA,
+      spec: { engine: "fullmag", discretization: "fem", precision: "double" },
+    });
+    completeRun(a3, {
+      gpuUuid: "GPU-aaaa-1111",
+      vramBytes: 700_000_000,
+      mzVal: 0.99,
+      commitSha: commitShaA,
+      spec: { engine: "mumax3", discretization: "fdm", precision: "single" },
+    });
+    assert.equal(store.listWorkers().find((w) => w.worker_id === "w-dual-gpu")?.status, "online");
+
+    // Verify Results & Trends provenance (host, GPU model, GPU UUID, checkout SHA) + GPU UUID filter.
+    const comparison = store.compareStudyResults({
+      scenarioId: scenario.scenario_id,
+      runIds: [runFdm.lab_run_id, runFem.lab_run_id, runMumax.lab_run_id],
+      metricKey: "mz_final",
+    });
+    assert.equal(comparison.channels.length, 3);
+    for (const ch of comparison.channels) {
+      assert.equal(ch.host_node_id, "node-dual-4090");
+      assert.equal(ch.gpu_model, "NVIDIA GeForce RTX 4090");
+      assert.ok(ch.gpu_uuid === "GPU-aaaa-1111" || ch.gpu_uuid === "GPU-bbbb-2222");
+      assert.equal(ch.commit_sha, commitShaA);
+    }
+
+    const allTrends = store.getStudyCheckoutTrends({
+      scenarioId: scenario.scenario_id,
+      metricKey: "mz_final",
+    });
+    assert.equal(allTrends.available_gpus?.length, 2);
+    const gpu1OnlyTrends = store.getStudyCheckoutTrends({
+      scenarioId: scenario.scenario_id,
+      metricKey: "mz_final",
+      gpuUuid: "GPU-bbbb-2222",
+    });
+    assert.equal(gpu1OnlyTrends.selected_gpu_uuid, "GPU-bbbb-2222");
+    assert.equal(gpu1OnlyTrends.series.length, 1);
+    assert.equal(gpu1OnlyTrends.series[0]!.points[0]!.median_vram_bytes, 2_500_000_000);
+    assert.deepEqual(gpu1OnlyTrends.series[0]!.points[0]!.gpu_uuids, ["GPU-bbbb-2222"]);
+    assert.equal(gpu1OnlyTrends.series[0]!.points[0]!.runs[0]!.host_node_id, "node-dual-4090");
+
+    // 2. 1-GPU Host Acceptance: FDM GPU, FEM GPU, and MuMax3 MUST execute strictly serially even across distinct environments & workers!
+    const soloGpu = { uuid: "GPU-solo-0001", model: "NVIDIA GeForce RTX 4090", index: 0, vram_total_mb: 24564 };
+    store.upsertRunnerNode({
+      node_id: "node-solo-4090",
+      hostname: "ws-solo-4090",
+      gpu_available: true,
+      gpu_devices: [soloGpu],
+    });
+    store.registerWorker({
+      worker_id: "w-solo-fullmag",
+      worker_type: "runner-solver",
+      node_id: "node-solo-4090",
+      capabilities: ["python3", "cpu", "gpu", "nvidia-telemetry"],
+      environment_ids: ["env-fullmag-solver-gpu"],
+      gpu_devices: [soloGpu],
+    });
+    store.registerWorker({
+      worker_id: "w-solo-mumax",
+      worker_type: "runner-solver",
+      node_id: "node-solo-4090",
+      capabilities: ["mumax3", "gpu", "nvidia-telemetry"],
+      environment_ids: ["env-mumax3-oracle"],
+      gpu_devices: [soloGpu],
+    });
+
+    store.enqueueRun({
+      scenario_id: scenario.scenario_id,
+      environment_id: "env-fullmag-solver-gpu",
+      requested_profile: "fullmag-solver-gpu",
+      requested_node_id: "node-solo-4090",
+      target_commit: commitShaB,
+      force_rerun: true,
+      requested_solver_spec: { engine: "fullmag", discretization: "fdm", device: "gpu", precision: "double" },
+    });
+    store.enqueueRun({
+      scenario_id: scenario.scenario_id,
+      environment_id: "env-fullmag-solver-gpu",
+      requested_profile: "fullmag-solver-gpu",
+      requested_node_id: "node-solo-4090",
+      target_commit: commitShaB,
+      force_rerun: true,
+      requested_solver_spec: { engine: "fullmag", discretization: "fem", device: "gpu", precision: "double" },
+    });
+    store.enqueueRun({
+      scenario_id: scenario.scenario_id,
+      environment_id: "env-mumax3-oracle",
+      requested_profile: "mumax3-cuda-fp32",
+      requested_node_id: "node-solo-4090",
+      target_commit: commitShaB,
+      force_rerun: true,
+      requested_solver_spec: { engine: "mumax3", discretization: "fdm", device: "gpu", precision: "single", oracle_cache_policy: "force_rerun" },
+    });
+
+    const soloClaimFm = () =>
+      store.claimNextAttempt({
+        worker_id: "w-solo-fullmag",
+        worker_type: "runner-solver",
+        node_id: "node-solo-4090",
+        supported_modes: ["solver_headless"],
+        capabilities: ["python3", "cpu", "gpu", "nvidia-telemetry"],
+        environment_ids: ["env-fullmag-solver-gpu"],
+        gpu_devices: [soloGpu],
+      });
+    const soloClaimMx = () =>
+      store.claimNextAttempt({
+        worker_id: "w-solo-mumax",
+        worker_type: "runner-solver",
+        node_id: "node-solo-4090",
+        supported_modes: ["solver_headless"],
+        capabilities: ["mumax3", "gpu", "nvidia-telemetry"],
+        environment_ids: ["env-mumax3-oracle"],
+        gpu_devices: [soloGpu],
+      });
+
+    const s1 = soloClaimFm();
+    assert.ok(s1);
+    assert.equal(s1.allocated_gpu?.uuid, "GPU-solo-0001");
+    // Both second Fullmag worker claim AND MuMax3 worker claim on the SAME 1-GPU host must be blocked!
+    assert.equal(soloClaimFm(), null);
+    assert.equal(soloClaimMx(), null);
+
+    // Release s1 -> MuMax3 can now run on GPU-solo-0001, blocking Fullmag FEM until MuMax3 completes.
+    store.completeAttempt(s1.attempt_id, {
+      worker_id: "w-solo-fullmag",
+      lease_token: s1.lease_token,
+      lease_generation: s1.lease_generation,
+      status: "completed",
+      solver_completed: true,
+      solver_exit_code: 0,
+      target_confirmed_stopped: true,
+      confirmed_gpu_uuid: "GPU-solo-0001",
+      confirmed_gpu_model: "NVIDIA GeForce RTX 4090",
+    });
+    const s2 = soloClaimMx();
+    assert.ok(s2);
+    assert.equal(s2.allocated_gpu?.uuid, "GPU-solo-0001");
+    assert.equal(soloClaimFm(), null);
+    store.completeAttempt(s2.attempt_id, {
+      worker_id: "w-solo-mumax",
+      lease_token: s2.lease_token,
+      lease_generation: s2.lease_generation,
+      status: "completed",
+      solver_completed: true,
+      solver_exit_code: 0,
+      target_confirmed_stopped: true,
+      confirmed_gpu_uuid: "GPU-solo-0001",
+      confirmed_gpu_model: "NVIDIA GeForce RTX 4090",
+    });
+    const s3 = soloClaimFm();
+    assert.ok(s3);
+    assert.equal(s3.allocated_gpu?.uuid, "GPU-solo-0001");
+
+    // 3. Container-hidden GPU exclusion & fail-closed GPU UUID mismatch check.
+    store.registerWorker({
+      worker_id: "w-container-hidden-all",
+      worker_type: "runner-solver",
+      node_id: "node-dual-4090",
+      capabilities: ["python3", "cpu", "gpu", "nvidia-telemetry"],
+      environment_ids: ["env-fullmag-solver-gpu"],
+      gpu_devices: [],
+    });
+    store.registerWorker({
+      worker_id: "w-container-gpu1-only",
+      worker_type: "runner-solver",
+      node_id: "node-dual-4090",
+      capabilities: ["python3", "cpu", "gpu", "nvidia-telemetry"],
+      environment_ids: ["env-fullmag-solver-gpu"],
+      gpu_devices: [gpu1],
+    });
+    store.enqueueRun({
+      scenario_id: scenario.scenario_id,
+      environment_id: "env-fullmag-solver-gpu",
+      requested_profile: "fullmag-solver-gpu",
+      requested_node_id: "node-dual-4090",
+      force_rerun: true,
+      requested_solver_spec: { engine: "fullmag", discretization: "fdm", device: "gpu", precision: "double" },
+    });
+    store.enqueueRun({
+      scenario_id: scenario.scenario_id,
+      environment_id: "env-fullmag-solver-gpu",
+      requested_profile: "fullmag-solver-gpu",
+      requested_node_id: "node-dual-4090",
+      force_rerun: true,
+      requested_solver_spec: { engine: "fullmag", discretization: "fem", device: "gpu", precision: "double" },
+    });
+
+    // Container with 0 visible GPUs must NEVER claim GPU runs even though host has 2 idle GPUs.
+    assert.equal(
+      store.claimNextAttempt({
+        worker_id: "w-container-hidden-all",
+        worker_type: "runner-solver",
+        node_id: "node-dual-4090",
+        supported_modes: ["solver_headless"],
+        capabilities: ["python3", "cpu", "gpu", "nvidia-telemetry"],
+        environment_ids: ["env-fullmag-solver-gpu"],
+        gpu_devices: [],
+      }),
+      null,
+    );
+
+    // Container seeing only GPU-bbbb-2222 gets GPU-bbbb-2222 and CANNOT touch hidden GPU-aaaa-1111.
+    const c1 = store.claimNextAttempt({
+      worker_id: "w-container-gpu1-only",
+      worker_type: "runner-solver",
+      node_id: "node-dual-4090",
+      supported_modes: ["solver_headless"],
+      capabilities: ["python3", "cpu", "gpu", "nvidia-telemetry"],
+      environment_ids: ["env-fullmag-solver-gpu"],
+      gpu_devices: [gpu1],
+    });
+    assert.ok(c1);
+    assert.equal(c1.allocated_gpu?.uuid, "GPU-bbbb-2222");
+    assert.equal(
+      store.claimNextAttempt({
+        worker_id: "w-container-gpu1-only",
+        worker_type: "runner-solver",
+        node_id: "node-dual-4090",
+        supported_modes: ["solver_headless"],
+        capabilities: ["python3", "cpu", "gpu", "nvidia-telemetry"],
+        environment_ids: ["env-fullmag-solver-gpu"],
+        gpu_devices: [gpu1],
+      }),
+      null,
+    );
+
+    // Completing c1 with a DIFFERENT confirmed_gpu_uuid must fail closed with GPU_UUID_MISMATCH!
+    const mismatchedRun = store.completeAttempt(c1.attempt_id, {
+      worker_id: "w-container-gpu1-only",
+      lease_token: c1.lease_token,
+      lease_generation: c1.lease_generation,
+      status: "completed",
+      solver_completed: true,
+      solver_exit_code: 0,
+      target_confirmed_stopped: true,
+      confirmed_gpu_uuid: "GPU-aaaa-1111",
+      confirmed_gpu_model: "NVIDIA GeForce RTX 4090",
+    });
+    assert.equal(mismatchedRun.verdict, "infra_error");
+    assert.ok(
+      mismatchedRun.attempts[0]?.result?.verification_reasons.some((r) =>
+        r.includes("GPU_UUID_MISMATCH"),
+      ),
+    );
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

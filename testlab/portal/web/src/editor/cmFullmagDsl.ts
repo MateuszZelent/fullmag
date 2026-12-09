@@ -344,8 +344,8 @@ const FULLMAG_DSL_ENTRIES: readonly DslEntry[] = [
     label: "add_region",
     owner: "MagnetHandle",
     kind: "method",
-    signature: 'region = film.add_region(shape, name="region_1")',
-    summary: "Define a spatial sub-region with local material overrides.",
+    signature: 'region = film.add_region("region_1", shape); region.material.Ms = ...',
+    summary: "Define a named spatial sub-region with local material overrides via region.material.<param>.",
   },
   {
     label: "mesh",
