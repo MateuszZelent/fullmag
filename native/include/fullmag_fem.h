@@ -2722,6 +2722,7 @@ typedef struct {
 #define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN (1u << 5)
 #define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2 (1u << 6)
 #define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P1 (1u << 7)
+#define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_LUMPED_NODAL_LLG (1u << 8)
 
 typedef struct {
     uint32_t node_a;
@@ -5767,6 +5768,14 @@ FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_piezo_v1(
     double *out_strain,
     double *out_stress,
     uint64_t tensor_capacity);
+
+FULLMAG_FEM_API int fullmag_fem_compute_p2_tet4_edge_dofs(
+    const fullmag_fem_mesh_desc *mesh,
+    uint32_t *out_edge_dofs,
+    uint64_t out_edge_dof_count,
+    uint64_t *out_phi_dof_count,
+    char *error_buffer,
+    size_t error_buffer_len);
 
 #if defined(__cplusplus)
 static_assert(sizeof(fullmag_fem_region_piezo_v1) == 208,

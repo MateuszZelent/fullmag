@@ -112,6 +112,55 @@ fn element_demag_field(
     Ok(field)
 }
 
+const TET4_LOCAL_EDGE_PAIRS: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+
+/// Exact volume-averaged demagnetizing field `-average_K(grad(phi_P2))` on an
+/// affine tetrahedron for quadratic Lagrange H1(P2) potential `phi_p2_full`.
+///
+/// On an affine tet4 with barycentric coordinates `lambda_i` and constant P1
+/// gradients `g_i = grad(lambda_i)`:
+///   - vertex basis `psi_i = lambda_i (2 lambda_i - 1)` has `avg(grad psi_i) = 0`
+///     since `avg(lambda_i) = 1/4`;
+///   - edge-midpoint basis `psi_{ij} = 4 lambda_i lambda_j` has
+///     `avg(grad psi_{ij}) = g_i + g_j`.
+/// Therefore `-avg_K(grad phi_P2) = -sum_{0<=i<j<=3} phi_{edge(i,j)} (g_i + g_j)`.
+pub(super) fn element_demag_field_p2(
+    phi_p2_full: &[Complex64],
+    edge_dofs: &[u32; 6],
+    gradients: &[[f64; 3]; 4],
+) -> Result<[Complex64; 3], RunError> {
+    let mut field = [Complex64::new(0.0, 0.0); 3];
+    for (pair_idx, &(local_i, local_j)) in TET4_LOCAL_EDGE_PAIRS.iter().enumerate() {
+        let phi_edge = phi_p2_full
+            .get(edge_dofs[pair_idx] as usize)
+            .ok_or_else(|| RunError {
+                message: "physical P2 potential element references an out-of-range edge DOF".into(),
+            })?;
+        if !phi_edge.re.is_finite() || !phi_edge.im.is_finite() {
+            return Err(RunError {
+                message: "physical P2 potential contains non-finite edge coefficient".into(),
+            });
+        }
+        for axis in 0..3 {
+            let g_sum = gradients[local_i][axis] + gradients[local_j][axis];
+            if !g_sum.is_finite() {
+                return Err(RunError {
+                    message: "physical P2 potential element has a non-finite gradient".into(),
+                });
+            }
+            field[axis] -= phi_edge * g_sum;
+        }
+    }
+    for component in &field {
+        if !component.re.is_finite() || !component.im.is_finite() {
+            return Err(RunError {
+                message: "physical P2 demag field is non-finite".into(),
+            });
+        }
+    }
+    Ok(field)
+}
+
 fn required_source_identity(provenance: &serde_json::Value, key: &str) -> Result<String, RunError> {
     provenance
         .get(key)
@@ -125,14 +174,41 @@ fn required_source_identity(provenance: &serde_json::Value, key: &str) -> Result
         })
 }
 
-/// The phases must use the same class representatives as native C_phi.
-/// Gradients are element-wise: no nodal recovery across material interfaces.
 pub(super) fn physical_potential_artifacts(
     topology: &MeshTopology,
     reduced: &[Complex64],
     scalar_class_count: usize,
     classes: &[u32],
     phases: &[Complex64],
+    sample_index: usize,
+    mode_index: usize,
+    provenance: &serde_json::Value,
+) -> Result<Vec<AuxiliaryArtifact>, RunError> {
+    physical_potential_artifacts_with_p2(
+        topology,
+        reduced,
+        scalar_class_count,
+        classes,
+        phases,
+        None,
+        sample_index,
+        mode_index,
+        provenance,
+    )
+}
+
+/// The phases must use the same class representatives as native C_phi.
+/// Gradients are element-wise: no nodal recovery across material interfaces.
+/// When `p2_demag` is supplied as `Some((phi_p2_full, tet_edge_dofs))`,
+/// `demag_element_full.bin` stores the exact volume-averaged P2 gradient
+/// `-avg_K(grad phi_P2)` rather than the vertex-trace P1 approximation (Audit H2).
+pub(super) fn physical_potential_artifacts_with_p2(
+    topology: &MeshTopology,
+    reduced: &[Complex64],
+    scalar_class_count: usize,
+    classes: &[u32],
+    phases: &[Complex64],
+    p2_demag: Option<(&[Complex64], &[[u32; 6]])>,
     sample_index: usize,
     mode_index: usize,
     provenance: &serde_json::Value,
@@ -144,9 +220,31 @@ pub(super) fn physical_potential_artifacts(
     }
     let full = expand_potential(reduced, scalar_class_count, classes, phases)?;
     let mut fields = Vec::with_capacity(topology.elements.len() * 3);
-    for (nodes, gradients) in topology.elements.iter().zip(&topology.grad_phi) {
-        fields.extend(element_demag_field(&full, nodes, gradients)?);
-    }
+    let (potential_meta_extra, demag_reconstruction, demag_source_order) =
+        if let Some((phi_p2_full, tet_edge_dofs)) = p2_demag {
+            if tet_edge_dofs.len() != topology.elements.len() {
+                return Err(RunError {
+                    message: format!(
+                        "P2 edge DOF table length {} does not match tet4 element count {}",
+                        tet_edge_dofs.len(),
+                        topology.elements.len()
+                    ),
+                });
+            }
+            for (edge_dofs, gradients) in tet_edge_dofs.iter().zip(&topology.grad_phi) {
+                fields.extend(element_demag_field_p2(phi_p2_full, edge_dofs, gradients)?);
+            }
+            (
+                Some((2_u64, phi_p2_full.len(), "h1_p2_vertex_nodal_trace")),
+                "-volume_average(grad(phi_p2))",
+                2_u64,
+            )
+        } else {
+            for (nodes, gradients) in topology.elements.iter().zip(&topology.grad_phi) {
+                fields.extend(element_demag_field(&full, nodes, gradients)?);
+            }
+            (None, "-grad(phi_full)", 1_u64)
+        };
     let source_mesh_topology_sha256 =
         required_source_identity(provenance, "source_mesh_topology_sha256")?;
     let operator_input_signature_sha256 =
@@ -157,6 +255,40 @@ pub(super) fn physical_potential_artifacts(
     let h_path = format!("{prefix}/demag_element_full.bin");
     let phi_bytes = complex_bytes(full);
     let h_bytes = complex_bytes(fields);
+    let mut potential_obj = serde_json::json!({
+        "path": phi_path,
+        "sha256": format!("sha256:{:x}", Sha256::digest(&phi_bytes)),
+        "dtype": "float64",
+        "byte_order": "little",
+        "layout": "node_major_real_imag",
+        "association": "source_mesh_nodes",
+        "count": topology.n_nodes,
+        "unit": "A"
+    });
+    if let (Some(obj), Some((source_order, dof_count, projection))) =
+        (potential_obj.as_object_mut(), potential_meta_extra)
+    {
+        obj.insert("source_order".to_string(), serde_json::json!(source_order));
+        obj.insert("potential_dof_count".to_string(), serde_json::json!(dof_count));
+        obj.insert("export_projection".to_string(), serde_json::json!(projection));
+    }
+    let mut demag_obj = serde_json::json!({
+        "path": h_path,
+        "sha256": format!("sha256:{:x}", Sha256::digest(&h_bytes)),
+        "dtype": "float64",
+        "byte_order": "little",
+        "layout": "element_major_xyz_real_imag",
+        "association": "source_mesh_tet4_elements",
+        "count": topology.elements.len(),
+        "unit": "A/m",
+        "reconstruction": demag_reconstruction,
+        "recovery": "none"
+    });
+    if demag_source_order >= 2 {
+        if let Some(obj) = demag_obj.as_object_mut() {
+            obj.insert("source_order".to_string(), serde_json::json!(demag_source_order));
+        }
+    }
     let manifest = serde_json::json!({
         "schema_version": "fem_modal_physical_potential.v1",
         "sample_index": sample_index, "mode_index": mode_index,
@@ -166,13 +298,8 @@ pub(super) fn physical_potential_artifacts(
         "source_mesh_topology_sha256": source_mesh_topology_sha256,
         "operator_input_signature_sha256": operator_input_signature_sha256,
         "phase_constraint_sha256": phase_constraint_sha256,
-        "potential": {"path": phi_path, "sha256": format!("sha256:{:x}", Sha256::digest(&phi_bytes)),
-            "dtype": "float64", "byte_order": "little", "layout": "node_major_real_imag",
-            "association": "source_mesh_nodes", "count": topology.n_nodes, "unit": "A"},
-        "demag_field": {"path": h_path, "sha256": format!("sha256:{:x}", Sha256::digest(&h_bytes)),
-            "dtype": "float64", "byte_order": "little", "layout": "element_major_xyz_real_imag",
-            "association": "source_mesh_tet4_elements", "count": topology.elements.len(),
-            "unit": "A/m", "reconstruction": "-grad(phi_full)", "recovery": "none"}
+        "potential": potential_obj,
+        "demag_field": demag_obj
     });
     Ok(vec![
         AuxiliaryArtifact {
@@ -274,5 +401,51 @@ mod tests {
                 Complex64::new(0.0, 0.0)
             ]
         );
+    }
+
+    #[test]
+    fn tet4_p2_edge_bubble_and_linear_produce_exact_volume_averaged_negative_gradient() {
+        // Reference tetrahedron N0=1-x-y-z, N1=x, N2=y, N3=z.
+        let gradients = [
+            [-1.0, -1.0, -1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let edge_dofs = [4_u32, 5, 6, 7, 8, 9];
+        // 1) Pure P2 edge bubble phi = (2 - 3i) * 4 * lambda_0 * lambda_1:
+        //    all vertex values are 0, only edge (0,1) midpoint DOF #4 is (2 - 3i).
+        //    Exact volume average of -grad(phi) = -(2 - 3i) * (g_0 + g_1) = -(2 - 3i) * [0, -1, -1].
+        let mut phi_bubble = vec![Complex64::new(0.0, 0.0); 10];
+        let c = Complex64::new(2.0, -3.0);
+        phi_bubble[4] = c;
+        let field_bubble = element_demag_field_p2(&phi_bubble, &edge_dofs, &gradients).unwrap();
+        assert!((field_bubble[0] - Complex64::new(0.0, 0.0)).norm() < 1e-14);
+        assert!((field_bubble[1] - c).norm() < 1e-14);
+        assert!((field_bubble[2] - c).norm() < 1e-14);
+
+        // 2) Linear function phi(x,y,z) = 3x - 2y + 5z: midpoint values are averages of vertices.
+        let v = [
+            Complex64::new(0.0, 0.0),
+            Complex64::new(3.0, 0.0),
+            Complex64::new(-2.0, 0.0),
+            Complex64::new(5.0, 0.0),
+        ];
+        let phi_linear = [
+            v[0],
+            v[1],
+            v[2],
+            v[3],
+            0.5 * (v[0] + v[1]),
+            0.5 * (v[0] + v[2]),
+            0.5 * (v[0] + v[3]),
+            0.5 * (v[1] + v[2]),
+            0.5 * (v[1] + v[3]),
+            0.5 * (v[2] + v[3]),
+        ];
+        let field_linear = element_demag_field_p2(&phi_linear, &edge_dofs, &gradients).unwrap();
+        assert!((field_linear[0] - Complex64::new(-3.0, 0.0)).norm() < 1e-14);
+        assert!((field_linear[1] - Complex64::new(2.0, 0.0)).norm() < 1e-14);
+        assert!((field_linear[2] - Complex64::new(-5.0, 0.0)).norm() < 1e-14);
     }
 }

@@ -33,7 +33,7 @@ use super::eigen_native_result::{
 };
 use super::eigen_output::{json_artifact, k_vector_json, requested_mode_indices_for_result};
 use super::eigen_physical_potential::{
-    doubled_real_split_to_complex, physical_potential_artifacts,
+    doubled_real_split_to_complex, physical_potential_artifacts_with_p2,
 };
 use super::eigen_policy::{
     native_cpu_modal_window_has_bloch_floquet_payload_path, native_modal_damping_policy,
@@ -117,6 +117,7 @@ pub(super) fn native_modal_window_completeness_policy(
 }
 
 fn physical_potential_artifacts_for_path_selector<F>(
+    mesh: Option<&fullmag_ir::MeshIR>,
     topology: &MeshTopology,
     potential_payloads: &[(&[Complex64], &[Complex64])],
     scalar_class_count: usize,
@@ -150,6 +151,7 @@ where
         .get("potential_order")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(1);
+    let mut cached_p2_edges: Option<(Vec<[u32; 6]>, usize)> = None;
     let mut artifacts = Vec::new();
     for raw_mode_index in selected {
         let mode_index = raw_mode_index as usize;
@@ -158,10 +160,41 @@ where
         else {
             continue;
         };
+        let mut use_p2_full: Option<&[Complex64]> = None;
         let reduced = if !phi_vector.is_empty() {
             if phi_vector.len() == scalar_class_count {
                 phi_vector.to_vec()
             } else if potential_order >= 2 && phi_vector.len() > scalar_class_count {
+                if cached_p2_edges.is_none() {
+                    let source_mesh = mesh.ok_or_else(|| RunError {
+                        message: "P2 physical potential export requires source mesh for exact edge-DOF demag gradient".to_string(),
+                    })?;
+                    let is_identity_open_map = scalar_class_count == topology.n_nodes
+                        && scalar_classes
+                            .iter()
+                            .enumerate()
+                            .all(|(idx, &cls)| cls as usize == idx)
+                        && phases
+                            .iter()
+                            .all(|p| (*p - Complex64::new(1.0, 0.0)).norm() <= 1e-12);
+                    if !is_identity_open_map {
+                        return Err(RunError {
+                            message: "P2 volume-averaged demag export requires identity open-airbox scalar class mapping".to_string(),
+                        });
+                    }
+                    let (edge_dofs, expected_phi_dofs) =
+                        native_fem::compute_p2_tet4_edge_dofs(source_mesh)?;
+                    if phi_vector.len() != expected_phi_dofs {
+                        return Err(RunError {
+                            message: format!(
+                                "native P2 phi payload length {} does not match MFEM H1(P2) DOF count {}",
+                                phi_vector.len(),
+                                expected_phi_dofs
+                            ),
+                        });
+                    }
+                    cached_p2_edges = Some((edge_dofs, expected_phi_dofs));
+                }
                 if let Some(object) = provenance.as_object_mut() {
                     object.insert(
                         "potential_export_projection".to_string(),
@@ -172,6 +205,7 @@ where
                         serde_json::json!(phi_vector.len()),
                     );
                 }
+                use_p2_full = Some(phi_vector);
                 phi_vector[..scalar_class_count].to_vec()
             } else {
                 return Err(RunError {
@@ -190,12 +224,17 @@ where
                 ),
             });
         };
-        artifacts.extend(physical_potential_artifacts(
+        let p2_demag = match (use_p2_full, cached_p2_edges.as_ref()) {
+            (Some(phi_full), Some((edge_dofs, _))) => Some((phi_full, edge_dofs.as_slice())),
+            _ => None,
+        };
+        artifacts.extend(physical_potential_artifacts_with_p2(
             topology,
             &reduced,
             scalar_class_count,
             scalar_classes,
             phases,
+            p2_demag,
             sample_index,
             mode_index,
             &provenance,
@@ -254,6 +293,7 @@ mod path_potential_publication_tests {
         };
         let mut provenance_called = false;
         let artifacts = physical_potential_artifacts_for_path_selector(
+            None,
             &topology,
             &payloads,
             1,
@@ -329,6 +369,7 @@ mod path_potential_publication_tests {
         let empty: [Complex64; 0] = [];
         let payloads = [(phi.as_slice(), empty.as_slice()), (phi.as_slice(), empty.as_slice())];
         let legacy_single_k = physical_potential_artifacts_for_path_selector(
+            None,
             &topology,
             &payloads,
             1,
@@ -1597,6 +1638,7 @@ pub(super) fn execute_native_modal_window(
             })
             .collect::<Vec<_>>();
         auxiliary_artifacts.extend(physical_potential_artifacts_for_path_selector(
+            Some(&plan.mesh),
             topology,
             &potential_payloads,
             *scalar_class_count,

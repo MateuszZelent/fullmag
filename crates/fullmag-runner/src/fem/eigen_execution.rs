@@ -2592,8 +2592,14 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
         interrupt_after_materialization!(action, "writing_artifacts");
     }
 
-    let mut fourier_projector =
-        StreamingFourierProjector::from_outputs(outputs, &plan.mesh, &topology.magnetic_node_volumes)?;
+    let mut fourier_projector = StreamingFourierProjector::from_outputs_with_context(
+        outputs,
+        &plan.mesh,
+        &topology.magnetic_node_volumes,
+        Some(&plan.material),
+        &plan.object_segments,
+        &plan.mesh_parts,
+    )?;
 
     for mode_index in 0..total_modes {
         let (

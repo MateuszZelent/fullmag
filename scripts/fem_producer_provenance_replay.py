@@ -83,7 +83,7 @@ SOURCE_REPLAY_QUALIFIED = "qualified_payload_replay"
 SOURCE_REPLAY_REJECTED = "rejected"
 
 _SHA256_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
-_MAX_REPLAY_JSON_BYTES = 4 * 1024 * 1024
+_MAX_REPLAY_JSON_BYTES = 64 * 1024 * 1024
 _RAW_SOURCE_SNAPSHOT_RE = re.compile(r"[0-9a-f]{64}\Z")
 _PROVENANCE_FIELDS = frozenset(
     {
@@ -424,6 +424,7 @@ def _validate_identity_source_bindings(
     node_count: int,
     equilibrium_content_sha256: str,
     equilibrium_artifact_schema: str | None,
+    equilibrium_handoff_content_sha256: str | None = None,
     payload_refs: Mapping[str, Mapping[str, Any]],
     payload_values: Mapping[str, Mapping[str, Any]],
     payload_paths: Mapping[str, Path],
@@ -455,7 +456,18 @@ def _validate_identity_source_bindings(
     equal("producer_source_snapshot_sha256", build["source_snapshot_sha256"])
     equal("cross_build_policy", provenance["cross_build_policy"])
     equal("source_mesh_topology_sha256", provenance["source_mesh_topology_sha256"])
-    equal("equilibrium_content_sha256", equilibrium_content_sha256)
+    identity_eq_digest = identity.get("equilibrium_content_sha256")
+    handoff_schema = str(identity.get("handoff_schema_version") or "")
+    expected_identity_eq_digest = (
+        equilibrium_handoff_content_sha256
+        if handoff_schema.startswith("AcceptedFemRelaxStageHandoff")
+        and equilibrium_handoff_content_sha256 is not None
+        else equilibrium_content_sha256
+    )
+    if identity_eq_digest not in {
+        d for d in (expected_identity_eq_digest, equilibrium_content_sha256) if d is not None
+    }:
+        _fail("linearization identity equilibrium_content_sha256 does not match producer m0 bytes")
 
     producer_build = _identity_build_identity(
         identity.get("producer_build_identity"),
@@ -1038,6 +1050,7 @@ def replay_producer_provenance(
         material=material,
         node_count=node_count,
         equilibrium_content_sha256=_m0_content_digest(m0),
+        equilibrium_handoff_content_sha256=_m0_handoff_content_digest(m0),
         equilibrium_artifact_schema=equilibrium_artifact_schema,
         payload_refs={name: _mapping(payloads[name], f"producer provenance.payloads.{name}") for name, _ in expected_paths},
         payload_values=payload_values,
@@ -1108,6 +1121,16 @@ def replay_producer_provenance(
 def _m0_content_digest(m0: list[list[float]]) -> str:
     digest = hashlib.sha256()
     digest.update(b"RecomputedFemLinearizationCertificate.m0.v1\0")
+    digest.update(struct.pack("<Q", len(m0)))
+    for vector in m0:
+        for value in vector:
+            digest.update(struct.pack("<d", _finite_number(value, "m0")))
+    return "sha256:" + digest.hexdigest()
+
+
+def _m0_handoff_content_digest(m0: list[list[float]]) -> str:
+    digest = hashlib.sha256()
+    digest.update(b"AcceptedFemRelaxStageHandoff.m0.v1\0")
     digest.update(struct.pack("<Q", len(m0)))
     for vector in m0:
         for value in vector:

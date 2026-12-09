@@ -389,7 +389,7 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
         />
       </KernelContext.Provider>,
     );
-    expect(host.textContent).toContain("Finite sample (k=0)");
+    expect(host.textContent).toContain("Finite sample (open BC)");
     expect(host.textContent).toContain("v2_volume_weighted_mean");
     const singleList = host.querySelector('[data-testid="fourier-single-point-list"]');
     expect(singleList).toBeTruthy();
@@ -408,6 +408,8 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
     expect(
       host.querySelector('[data-testid="dispersion-selected-mode-bar"]')?.textContent,
     ).toContain("Spectrum only");
+    // Audit L2: Candidate strip must render exactly once (not duplicated 3x)
+    expect(host.querySelectorAll('[data-testid="fourier-k-candidates-strip"]')).toHaveLength(1);
 
     // 2) Signed +k vs -k separation + near-degenerate cluster subspace weight
     const signedPayload: NativeEigenFourierSpectrumPayload = {
@@ -521,5 +523,43 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
     expect(acceptedBeta!.runId).toBe("run-beta");
     expect(acceptedBeta!.generationId).toBe("gen-beta-2");
     expect(acceptedBeta!.modeId).toBe("mode-0010");
+
+    // Audit H7: Asymmetric k-grid must match true -k partner by vector norm, not reversed array index
+    const asymPayload: NativeEigenFourierSpectrumPayload = {
+      schemaVersion: "eigen_fourier_spectrum.v2",
+      weighting: "fem_volume",
+      normalization: "v2_volume_weighted_mean",
+      components: ["z"],
+      kVectorsRadPerM: [
+        [-5e6, 0, 0],
+        [0, 0, 0],
+        [5e6, 0, 0],
+        [10e6, 0, 0],
+        [20e6, 0, 0],
+      ],
+      modes: [
+        {
+          modeIndex: 0,
+          modeId: "mode-0000",
+          frequencyGHz: 1.2,
+          // Strong at +5 and -5 (indices 2 and 0)
+          intensityTotal: [0.9, 0.05, 1.0, 0.02, 0.01],
+          intensityByComponent: { z: [0.9, 0.05, 1.0, 0.02, 0.01] },
+        },
+        {
+          modeIndex: 1,
+          modeId: "mode-0001",
+          frequencyGHz: 2.1,
+          // Strong at +20 (index 4), reversed index 0 is -5 (NOT -20!)
+          intensityTotal: [0.85, 0.02, 0.02, 0.05, 1.0],
+          intensityByComponent: { z: [0.85, 0.02, 0.02, 0.05, 1.0] },
+        },
+      ],
+    };
+    const asymGrid = buildFourierDispersionHeatmap(asymPayload, { component: "z" });
+    expect(asymGrid.modePeaks[0]?.kCoordRadPerUm).toBeCloseTo(5, 6);
+    expect(asymGrid.modePeaks[0]?.mirrorKCoordRadPerUm).toBeCloseTo(-5, 6);
+    expect(asymGrid.modePeaks[1]?.kCoordRadPerUm).toBeCloseTo(20, 6);
+    expect(asymGrid.modePeaks[1]?.mirrorKCoordRadPerUm).toBeNull();
   });
 });

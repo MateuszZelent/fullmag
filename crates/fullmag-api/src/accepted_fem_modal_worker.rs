@@ -230,14 +230,39 @@ fn capture_bundle(root: &Path, max_bytes: usize) -> Result<Vec<u8>> {
         .len()
         .checked_add(20)
         .context("modal bundle size overflow")?;
+    let mut family_bytes: BTreeMap<String, usize> = BTreeMap::new();
     for (path, member) in &capture.commit.content.members {
+        let entry_bytes = usize::try_from(member.byte_length).context("modal bundle size overflow")?;
         used = used
             .checked_add(path.len() + 10)
-            .and_then(|total| total.checked_add(usize::try_from(member.byte_length).ok()?))
+            .and_then(|total| total.checked_add(entry_bytes))
             .context("modal bundle size overflow")?;
+        let family = {
+            let mut parts = path.split('/');
+            match (parts.next(), parts.next()) {
+                (Some(a), Some(b)) => format!("{a}/{b}"),
+                (Some(a), None) => a.to_string(),
+                _ => path.clone(),
+            }
+        };
+        *family_bytes.entry(family).or_insert(0) += entry_bytes;
     }
     if used > max_bytes {
-        bail!("native FEM modal generation exceeds the accepted artifact budget");
+        let mut ranked: Vec<(String, usize)> = family_bytes.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top_families = ranked
+            .into_iter()
+            .take(5)
+            .map(|(k, v)| format!("{k}={:.2} MiB", v as f64 / (1024.0 * 1024.0)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "native FEM modal generation exceeds the accepted artifact budget \
+             (used_bytes={used} [{:.2} MiB] > max_bytes={max_bytes} [{:.2} MiB]; \
+             top families: {top_families}; reduce saved mode field indices or omit all_modes=True)",
+            used as f64 / (1024.0 * 1024.0),
+            max_bytes as f64 / (1024.0 * 1024.0),
+        );
     }
     let mut payloads = BTreeMap::new();
     for (path, member) in &capture.commit.content.members {

@@ -144,10 +144,17 @@ study.stages.add_eigenmodes(
 )
 
 # %% Stage 3 (opt-in): Localized Gaussian RF spot (interior vs edge; h_0 vs h_0/2 linearity)
-spot_center_m = (0.0, 0.0, 0.0) if SPOT_POSITION == "interior" else (0.35 * LX_M, 0.25 * LY_M, 0.0)
+# Place the edge spot ~1*sigma (50 nm) inside the corner so edge-localized modes and
+# boundary reflections are strongly excited rather than buried 3.5*sigma from the edge.
+SPOT_SIGMA_M = 50.0e-9
+spot_center_m = (
+    (0.0, 0.0, 0.0)
+    if SPOT_POSITION == "interior"
+    else (0.5 * LX_M - SPOT_SIGMA_M, 0.5 * LY_M - SPOT_SIGMA_M, 0.0)
+)
 spot_profile = fm.SpatialRfProfile.gaussian_spot(
     center_m=spot_center_m,
-    sigma_m=50.0e-9,
+    sigma_m=SPOT_SIGMA_M,
     k_src_rad_per_m=(0.0, 0.0, 0.0),
 )
 if INCLUDE_RF_STAGE:

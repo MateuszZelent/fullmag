@@ -13418,6 +13418,7 @@ export interface components {
             mode_index: number;
             /** Format: double */
             phase_alignment_rad: number;
+            phase_component?: string | null;
             /** Format: double */
             weight: number;
         };
@@ -13429,9 +13430,11 @@ export interface components {
             mode_indices: number[];
             /** Format: double */
             subspace_weight: number;
+            subspace_weight_kind?: string | null;
         };
         EigenFourierKQueryResponse: {
             candidates: components["schemas"]["EigenFourierKQueryCandidate"][];
+            cluster_subspace_weight_kind?: string | null;
             clusters: components["schemas"]["EigenFourierKQueryCluster"][];
             component: string;
             generation_id?: string | null;

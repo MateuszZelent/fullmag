@@ -3557,20 +3557,128 @@ fn build_native_production_payload(
     } else {
         None
     };
+    let gamma0 = plan.gyromagnetic_ratio;
+    let rf_region_node_mask: Option<Vec<bool>> = match plan.excitation.spatial_profile.as_ref() {
+        Some(fullmag_ir::SpatialRfProfileIR::GaussianSpot {
+            region_id: Some(target_region),
+            ..
+        }) => {
+            let trimmed = target_region.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let mut mask = vec![false; plan.mesh.nodes.len()];
+                let mut matched_part = false;
+                for seg in &plan.object_segments {
+                    if seg.object_id == trimmed || seg.geometry_id.as_deref() == Some(trimmed) {
+                        matched_part = true;
+                        let start = seg.element_start as usize;
+                        let end = start.saturating_add(seg.element_count as usize);
+                        for cell_idx in start..end {
+                            if let Some(conn) = plan.mesh.cells.item_nodes(cell_idx) {
+                                for &nid in conn {
+                                    if let Some(slot) = mask.get_mut(nid as usize) {
+                                        *slot = true;
+                                    }
+                                }
+                            }
+                        }
+                        let n_start = seg.node_start as usize;
+                        let n_end = n_start.saturating_add(seg.node_count as usize);
+                        for nid in n_start..n_end {
+                            if let Some(slot) = mask.get_mut(nid) {
+                                *slot = true;
+                            }
+                        }
+                    }
+                }
+                for part in &plan.mesh_parts {
+                    if part.id == trimmed
+                        || part.label == trimmed
+                        || part.object_id.as_deref() == Some(trimmed)
+                        || part.geometry_id.as_deref() == Some(trimmed)
+                    {
+                        matched_part = true;
+                        for &nid in &part.node_indices {
+                            if let Some(slot) = mask.get_mut(nid as usize) {
+                                *slot = true;
+                            }
+                        }
+                        match &part.element_selector {
+                            fullmag_ir::FemMeshPartSelector::ElementRange { start, count } => {
+                                let s = *start as usize;
+                                let e = s.saturating_add(*count as usize);
+                                for cell_idx in s..e {
+                                    if let Some(conn) = plan.mesh.cells.item_nodes(cell_idx) {
+                                        for &nid in conn {
+                                            if let Some(slot) = mask.get_mut(nid as usize) {
+                                                *slot = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            fullmag_ir::FemMeshPartSelector::ElementMarkerSet { markers } => {
+                                for (cell_idx, &marker) in plan.mesh.element_markers.iter().enumerate() {
+                                    if markers.contains(&marker) {
+                                        if let Some(conn) = plan.mesh.cells.item_nodes(cell_idx) {
+                                            for &nid in conn {
+                                                if let Some(slot) = mask.get_mut(nid as usize) {
+                                                    *slot = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            fullmag_ir::FemMeshPartSelector::NodeRange { start, count } => {
+                                let s = *start as usize;
+                                let e = s.saturating_add(*count as usize);
+                                for nid in s..e {
+                                    if let Some(slot) = mask.get_mut(nid) {
+                                        *slot = true;
+                                    }
+                                }
+                            }
+                            fullmag_ir::FemMeshPartSelector::BoundaryFaceRange { .. } => {}
+                        }
+                    }
+                }
+                if !matched_part {
+                    return None;
+                }
+                Some(mask)
+            }
+        }
+        _ => None,
+    };
     let mut drive_tangent_real = Vec::with_capacity(equilibrium_magnetization.len() * 2);
     let mut drive_tangent_imag = Vec::with_capacity(equilibrium_magnetization.len() * 2);
     for (node_index, m) in equilibrium_magnetization.iter().enumerate() {
         let (e1, e2) = tangent_basis(*m)?;
         let full_node_index = magnetic_node_indices[node_index];
-        let (spatial_env, spatial_phase) = match plan.excitation.spatial_profile.as_ref() {
-            Some(profile) => {
-                let pos = plan.mesh.nodes.get(full_node_index).copied().unwrap_or([0.0; 3]);
-                profile.evaluate_envelope_and_phase(pos)
+        let in_rf_region = rf_region_node_mask
+            .as_ref()
+            .map_or(true, |mask| mask.get(full_node_index).copied().unwrap_or(false));
+        let (spatial_env, spatial_phase) = if !in_rf_region {
+            (0.0, 0.0)
+        } else {
+            match plan.excitation.spatial_profile.as_ref() {
+                Some(profile) => {
+                    let pos = plan.mesh.nodes.get(full_node_index).copied().unwrap_or([0.0; 3]);
+                    profile.evaluate_envelope_and_phase(pos)
+                }
+                None => (1.0, 0.0),
             }
-            None => (1.0, 0.0),
         };
-        let tangent_e1 = dot3(excitation, e1) * spatial_env;
-        let tangent_e2 = dot3(excitation, e2) * spatial_env;
+        let h1 = dot3(excitation, e1) * spatial_env;
+        let h2 = dot3(excitation, e2) * spatial_env;
+        // Audit C2: Canonical local-LLG gyromagnetic RHS b = -gamma0 * T^T (m0 x h_omega).
+        // In right-handed tangent basis (e1, e2) with m0 x e1 = e2 and m0 x e2 = -e1:
+        //   b_e1 = +gamma0 * h2,  b_e2 = -gamma0 * h1   [units: s^-1]
+        // matching operator_terms.cpp (apply_tangent_rhs_operator) and driven_response_cudss.cpp.
+        let rhs_e1 = gamma0 * h2;
+        let rhs_e2 = -gamma0 * h1;
         let node_phase = plan.excitation.phase_rad
             + spatial_phase
             + floquet_node_phases
@@ -3579,10 +3687,10 @@ fn build_native_production_payload(
                 .unwrap_or(0.0);
         let node_phase_cos = node_phase.cos();
         let node_phase_sin = node_phase.sin();
-        drive_tangent_real.push(tangent_e1 * node_phase_cos);
-        drive_tangent_real.push(tangent_e2 * node_phase_cos);
-        drive_tangent_imag.push(tangent_e1 * node_phase_sin);
-        drive_tangent_imag.push(tangent_e2 * node_phase_sin);
+        drive_tangent_real.push(rhs_e1 * node_phase_cos);
+        drive_tangent_real.push(rhs_e2 * node_phase_cos);
+        drive_tangent_imag.push(rhs_e1 * node_phase_sin);
+        drive_tangent_imag.push(rhs_e2 * node_phase_sin);
     }
     if trace_enabled {
         eprintln!(
@@ -7244,10 +7352,15 @@ mod tests {
                 .expect("qualified nonzero-k Floquet CPU response should build a native payload");
             assert!(payload.static_periodic_node_pairs.is_empty());
             assert_eq!(payload.floquet_periodic_pairs.len(), 1);
-            assert_eq!(payload.drive_tangent_real[0], 1.0);
-            assert_eq!(payload.drive_tangent_imag[0], 0.0);
-            assert!((payload.drive_tangent_real[2] - 1.0_f64.cos()).abs() < 1.0e-12);
-            assert!((payload.drive_tangent_imag[2] + 1.0_f64.sin()).abs() < 1.0e-12);
+            let g0 = floquet.gyromagnetic_ratio;
+            assert!(payload.drive_tangent_real[0].abs() < 1.0e-12);
+            assert!((payload.drive_tangent_real[1] + g0).abs() <= 1.0e-9 * g0);
+            assert!(payload.drive_tangent_imag[0].abs() < 1.0e-12);
+            assert!(payload.drive_tangent_imag[1].abs() < 1.0e-12);
+            assert!(payload.drive_tangent_real[2].abs() < 1.0e-12);
+            assert!((payload.drive_tangent_real[3] + g0 * 1.0_f64.cos()).abs() <= 1.0e-9 * g0);
+            assert!(payload.drive_tangent_imag[2].abs() < 1.0e-12);
+            assert!((payload.drive_tangent_imag[3] - g0 * 1.0_f64.sin()).abs() <= 1.0e-9 * g0);
         }
 
         let supported = minimal_frequency_response_plan();
@@ -7262,6 +7375,72 @@ mod tests {
             super::production_cpu_frequency_response_rejection_reason(&dmi)
                 .expect("DMI should require native FEM production CPU")
                 .contains("requires the native FEM production CPU solver")
+        );
+    }
+
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    #[test]
+    fn production_rf_payload_matches_macrospin_gyromagnetic_susceptibility() {
+        // Audit C2: Verify that build_native_production_cpu_payload emits exact
+        // local-LLG gyromagnetic RHS b = -gamma0 * T^T (m0 x h_omega) so that
+        // solving (i*omega*(I - alpha*J) - L_local) * q = b yields the exact
+        // macrospin susceptibility chi_xx(0) = +1/H0 and Im(chi_xx(w0)) = -1/(2*alpha*H0).
+        let mut plan = minimal_frequency_response_plan();
+        let h0 = 8.0e4_f64;
+        let alpha = 0.01_f64;
+        let hx = 10.0_f64;
+        let gamma0 = plan.gyromagnetic_ratio;
+        plan.equilibrium_magnetization = vec![[0.0, 0.0, 1.0]; plan.mesh.nodes.len()];
+        plan.external_field = Some([0.0, 0.0, h0]);
+        plan.material.damping = alpha;
+        plan.excitation.field_au_per_m = [hx, 0.0, 0.0];
+        plan.excitation.phase_rad = 0.0;
+        plan.excitation.spatial_profile = None;
+        let payload = super::build_native_production_cpu_payload(&plan)
+            .expect("macrospin plan must produce native production payload");
+
+        let (e1, e2) = super::tangent_basis([0.0, 0.0, 1.0]).unwrap();
+        let b1 = num_complex::Complex64::new(payload.drive_tangent_real[0], payload.drive_tangent_imag[0]);
+        let b2 = num_complex::Complex64::new(payload.drive_tangent_real[1], payload.drive_tangent_imag[1]);
+        let omega0 = gamma0 * h0;
+        let solve_at = |omega: f64| {
+            let iw = num_complex::Complex64::new(0.0, omega);
+            // (i*omega*(I - alpha*J) - L_local) with J=[[0,-1],[1,0]], L_local=[[0,-omega0],[omega0,0]]
+            let a00 = iw;
+            let a01 = num_complex::Complex64::new(omega0, alpha * omega);
+            let a10 = -a01;
+            let a11 = iw;
+            let det = a00 * a11 - a01 * a10;
+            let q1 = (a11 * b1 - a01 * b2) / det;
+            let q2 = (-a10 * b1 + a00 * b2) / det;
+            // Project back to laboratory x component: mx = q1 * e1_x + q2 * e2_x
+            let mx = q1 * e1[0] + q2 * e2[0];
+            mx / hx
+        };
+        let chi_dc = solve_at(0.0);
+        assert!(
+            (chi_dc.re - 1.0 / h0).abs() < 1e-12 / h0 && chi_dc.im.abs() < 1e-12 / h0,
+            "DC susceptibility chi_xx(0) must equal +1/H0; got {chi_dc:?}"
+        );
+        let chi_res = solve_at(omega0);
+        let expected_im = -1.0 / (2.0 * alpha * h0);
+        assert!(
+            chi_res.im < 0.0
+                && ((chi_res.im - expected_im) / expected_im).abs() < 1e-3,
+            "Resonant absorption Im(chi_xx(w0)) must match -1/(2*alpha*H0)={expected_im}; got {chi_res:?}"
+        );
+
+        // Verify region_id fail-closed behavior when referencing an unknown mesh part
+        let mut bad_region_plan = plan.clone();
+        bad_region_plan.excitation.spatial_profile = Some(fullmag_ir::SpatialRfProfileIR::GaussianSpot {
+            center_m: [0.0, 0.0, 0.0],
+            sigma_m: 10e-9,
+            k_src_rad_per_m: [0.0, 0.0, 0.0],
+            region_id: Some("nonexistent_region".to_string()),
+        });
+        assert!(
+            super::build_native_production_cpu_payload(&bad_region_plan).is_none(),
+            "unknown RF spatial_profile region_id must fail closed"
         );
     }
 
@@ -7572,10 +7751,15 @@ mod tests {
                 .expect("valid nonzero-k Floquet GPU response should build a native payload");
             assert!(payload.static_periodic_node_pairs.is_empty());
             assert_eq!(payload.floquet_periodic_pairs.len(), 1);
-            assert_eq!(payload.drive_tangent_real[0], 1.0);
-            assert_eq!(payload.drive_tangent_imag[0], 0.0);
+            let g0 = floquet.gyromagnetic_ratio;
+            assert!(payload.drive_tangent_real[0].abs() < 1.0e-12);
+            assert!((payload.drive_tangent_real[1] + g0).abs() <= 1.0e-9 * g0);
+            assert!(payload.drive_tangent_imag[0].abs() < 1.0e-12);
+            assert!(payload.drive_tangent_imag[1].abs() < 1.0e-12);
             assert!(payload.drive_tangent_real[2].abs() < 1.0e-12);
-            assert!((payload.drive_tangent_imag[2] + 1.0).abs() < 1.0e-12);
+            assert!(payload.drive_tangent_real[3].abs() <= 1.0e-9 * g0);
+            assert!(payload.drive_tangent_imag[2].abs() < 1.0e-12);
+            assert!((payload.drive_tangent_imag[3] - g0).abs() <= 1.0e-9 * g0);
         }
 
         #[cfg(feature = "fem-gpu")]

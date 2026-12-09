@@ -781,6 +781,53 @@ impl PackedNativeMesh {
     }
 }
 
+/// Audit H2: Resolve exact MFEM H1(P2) edge midpoint DOF indices for every tet4
+/// element in canonical local-edge order [(0,1),(0,2),(0,3),(1,2),(1,3),(2,3)].
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) fn compute_p2_tet4_edge_dofs(
+    mesh: &fullmag_ir::MeshIR,
+) -> Result<(Vec<[u32; 6]>, usize), crate::types::RunError> {
+    let mut packed = PackedNativeMesh::new(mesh);
+    packed.normalize_v3_one_owner_material_interfaces(mesh);
+    let desc = packed.descriptor(mesh);
+    let n_elements = mesh.cells.types.len();
+    let mut raw_dofs = vec![0_u32; n_elements * 6];
+    let mut phi_dof_count: u64 = 0;
+    let mut err_buf = [0 as std::ffi::c_char; 512];
+    let rc = unsafe {
+        ffi::fullmag_fem_compute_p2_tet4_edge_dofs(
+            &desc,
+            raw_dofs.as_mut_ptr(),
+            raw_dofs.len() as u64,
+            &mut phi_dof_count,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+        )
+    };
+    if rc != 0 {
+        let msg = unsafe { std::ffi::CStr::from_ptr(err_buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        return Err(crate::types::RunError {
+            message: format!("failed to resolve MFEM P2 tet4 edge DOFs: {msg}"),
+        });
+    }
+    let edges = raw_dofs
+        .chunks_exact(6)
+        .map(|chunk| [chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5]])
+        .collect::<Vec<_>>();
+    Ok((edges, phi_dof_count as usize))
+}
+
+#[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
+pub(crate) fn compute_p2_tet4_edge_dofs(
+    _mesh: &fullmag_ir::MeshIR,
+) -> Result<(Vec<[u32; 6]>, usize), crate::types::RunError> {
+    Err(crate::types::RunError {
+        message: "P2 tet4 edge DOF map requires native MFEM backend support".to_string(),
+    })
+}
+
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 struct PackedNativeMixedBodyCertificate {
     body_markers: Vec<u32>,
@@ -4931,6 +4978,7 @@ impl NativeFemBackend {
                         Some("legacy") => 1,
                         Some("dipole") | None => 2,
                         Some("user") => 3,
+                        Some("local_dipole") => 4,
                         _ => 2,
                     },
                     _ => 0,

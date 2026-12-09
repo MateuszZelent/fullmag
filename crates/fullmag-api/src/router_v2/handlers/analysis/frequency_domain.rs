@@ -1282,6 +1282,8 @@ pub struct EigenFourierKQueryCandidate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub complex_amplitude_im: Option<f64>,
     pub phase_alignment_rad: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase_component: Option<String>,
     pub cluster_id: usize,
     pub cluster_size: usize,
     pub cluster_subspace_weight: f64,
@@ -1295,6 +1297,8 @@ pub struct EigenFourierKQueryCluster {
     pub mode_ids: Vec<String>,
     pub center_frequency_hz: f64,
     pub subspace_weight: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subspace_weight_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1309,6 +1313,8 @@ pub struct EigenFourierKQueryResponse {
     pub source_schema_version: String,
     pub normalization: String,
     pub sampling_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_subspace_weight_kind: Option<String>,
     pub requested_k_rad_per_m: [f64; 3],
     pub resolved_k_rad_per_m: [f64; 3],
     pub resolved_k_index: usize,
@@ -1316,6 +1322,172 @@ pub struct EigenFourierKQueryResponse {
     pub component: String,
     pub candidates: Vec<EigenFourierKQueryCandidate>,
     pub clusters: Vec<EigenFourierKQueryCluster>,
+}
+
+fn try_load_generation_mesh_volumes(
+    artifact_dir: &FsPath,
+    generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
+) -> Option<(Vec<[f64; 3]>, Vec<f64>)> {
+    const MESH_CANDIDATES: [&str; 4] = [
+        "eigen/source_mesh.json",
+        "fem_mesh.json",
+        "mesh/fem_mesh.json",
+        "mesh.json",
+    ];
+    let mut mesh_val = None;
+    for rel in MESH_CANDIDATES {
+        if let Ok(Some((val, _))) =
+            super::results::read_result_artifact_snapshot_in_generation(artifact_dir, rel, generation)
+        {
+            mesh_val = Some(val);
+            break;
+        }
+    }
+    let val = mesh_val?;
+    let mesh_obj = val.get("mesh").unwrap_or(&val);
+    let nodes_arr = mesh_obj.get("nodes").and_then(Value::as_array)?;
+    let mut nodes = Vec::with_capacity(nodes_arr.len());
+    for item in nodes_arr {
+        let arr = item.as_array()?;
+        if arr.len() < 3 {
+            return None;
+        }
+        nodes.push([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?]);
+    }
+    if nodes.is_empty() {
+        return None;
+    }
+    let markers: Option<Vec<u64>> = mesh_obj
+        .get("element_markers")
+        .or_else(|| mesh_obj.get("cell_markers"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_u64).collect());
+    let has_mag_marker = markers
+        .as_ref()
+        .is_some_and(|m| m.iter().any(|&v| v == 1));
+    let mut volumes = vec![0.0_f64; nodes.len()];
+    let mut accumulate_tet = |idx: usize, a: usize, b: usize, c: usize, d: usize| {
+        if has_mag_marker {
+            if markers.as_ref().and_then(|m| m.get(idx).copied()) != Some(1) {
+                return;
+            }
+        }
+        if a >= nodes.len() || b >= nodes.len() || c >= nodes.len() || d >= nodes.len() {
+            return;
+        }
+        let p0 = nodes[a];
+        let p1 = nodes[b];
+        let p2 = nodes[c];
+        let p3 = nodes[d];
+        let ax = p1[0] - p0[0];
+        let ay = p1[1] - p0[1];
+        let az = p1[2] - p0[2];
+        let bx = p2[0] - p0[0];
+        let by = p2[1] - p0[1];
+        let bz = p2[2] - p0[2];
+        let cx = p3[0] - p0[0];
+        let cy = p3[1] - p0[1];
+        let cz = p3[2] - p0[2];
+        let vol = (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx))
+            .abs()
+            / 6.0;
+        if vol.is_finite() && vol > 0.0 {
+            let q = 0.25 * vol;
+            volumes[a] += q;
+            volumes[b] += q;
+            volumes[c] += q;
+            volumes[d] += q;
+        }
+    };
+    if let Some(elems) = mesh_obj.get("elements").and_then(Value::as_array) {
+        for (idx, item) in elems.iter().enumerate() {
+            if let Some(arr) = item.as_array() {
+                if arr.len() == 4 {
+                    if let (Some(a), Some(b), Some(c), Some(d)) = (
+                        arr[0].as_u64(),
+                        arr[1].as_u64(),
+                        arr[2].as_u64(),
+                        arr[3].as_u64(),
+                    ) {
+                        accumulate_tet(idx, a as usize, b as usize, c as usize, d as usize);
+                    }
+                }
+            }
+        }
+    } else if let Some(cells) = mesh_obj.get("cells") {
+        if let Some(conn) = cells.get("connectivity").and_then(Value::as_array) {
+            for (idx, item) in conn.iter().enumerate() {
+                if let Some(arr) = item.as_array() {
+                    if arr.len() == 4 {
+                        if let (Some(a), Some(b), Some(c), Some(d)) = (
+                            arr[0].as_u64(),
+                            arr[1].as_u64(),
+                            arr[2].as_u64(),
+                            arr[3].as_u64(),
+                        ) {
+                            accumulate_tet(idx, a as usize, b as usize, c as usize, d as usize);
+                        }
+                    }
+                }
+            }
+        } else if let (Some(offsets), Some(cnodes)) = (
+            cells.get("offsets").and_then(Value::as_array),
+            cells.get("nodes").and_then(Value::as_array),
+        ) {
+            for idx in 0..offsets.len().saturating_sub(1) {
+                let start = offsets[idx].as_u64()? as usize;
+                let end = offsets[idx + 1].as_u64()? as usize;
+                if end == start + 4 && end <= cnodes.len() {
+                    accumulate_tet(
+                        idx,
+                        cnodes[start].as_u64()? as usize,
+                        cnodes[start + 1].as_u64()? as usize,
+                        cnodes[start + 2].as_u64()? as usize,
+                        cnodes[start + 3].as_u64()? as usize,
+                    );
+                }
+            }
+        }
+    }
+    if volumes.iter().any(|&v| v > 0.0) {
+        Some((nodes, volumes))
+    } else {
+        None
+    }
+}
+
+fn try_load_generation_mode_field(
+    artifact_dir: &FsPath,
+    sample_index: u32,
+    mode_index: u32,
+    n_nodes: usize,
+    generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
+) -> Option<(Vec<[f64; 3]>, Vec<[f64; 3]>)> {
+    let payload_path =
+        eigen_mode_field_preferred_payload_path(artifact_dir, sample_index, mode_index, generation)
+            .ok()?;
+    let (bytes, _) = super::results::read_frequency_domain_field_payload_in_generation(
+        artifact_dir,
+        &payload_path,
+        generation,
+    )
+    .ok()??;
+    if bytes.len() != n_nodes * 48 {
+        return None;
+    }
+    let mut real = Vec::with_capacity(n_nodes);
+    let mut imag = Vec::with_capacity(n_nodes);
+    for chunk in bytes.chunks_exact(48) {
+        let rx = f64::from_le_bytes(chunk[0..8].try_into().ok()?);
+        let ix = f64::from_le_bytes(chunk[8..16].try_into().ok()?);
+        let ry = f64::from_le_bytes(chunk[16..24].try_into().ok()?);
+        let iy = f64::from_le_bytes(chunk[24..32].try_into().ok()?);
+        let rz = f64::from_le_bytes(chunk[32..40].try_into().ok()?);
+        let iz = f64::from_le_bytes(chunk[40..48].try_into().ok()?);
+        real.push([rx, ry, rz]);
+        imag.push([ix, iy, iz]);
+    }
+    Some((real, imag))
 }
 
 pub(crate) fn evaluate_fourier_k_query_from_artifact(
@@ -1453,8 +1625,8 @@ pub(crate) fn evaluate_fourier_k_query_from_artifact(
     }
     let cluster_tol_hz = params.cluster_tol_hz.unwrap_or(1.0e6).max(0.0);
 
-    // Check which 3D mode fields are persisted in this artifact directory / generation
-    let saved_mode_indices: BTreeSet<u64> = {
+    // Audit H6: Check which 3D mode fields are persisted in THIS generation, keyed by (sample_index, mode_index)
+    let saved_mode_keys: BTreeSet<(u64, u64)> = {
         let mut set = BTreeSet::new();
         if let Ok(Some((spec_val, _))) =
             super::results::read_result_artifact_snapshot_in_generation(
@@ -1464,7 +1636,11 @@ pub(crate) fn evaluate_fourier_k_query_from_artifact(
             )
         {
             if let Some(samples) = spec_val.get("samples").and_then(Value::as_array) {
-                for sample in samples {
+                for (s_pos, sample) in samples.iter().enumerate() {
+                    let s_idx = sample
+                        .get("sample_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(s_pos as u64);
                     if let Some(modes) = sample.get("modes").and_then(Value::as_array) {
                         for m in modes {
                             let idx = m.get("index").or_else(|| m.get("mode_index")).and_then(Value::as_u64);
@@ -1480,7 +1656,7 @@ pub(crate) fn evaluate_fourier_k_query_from_artifact(
                                         .is_some()
                                 });
                             if let (Some(idx), true) = (idx, has_field) {
-                                set.insert(idx);
+                                set.insert((s_idx, idx));
                             }
                         }
                     }
@@ -1489,6 +1665,16 @@ pub(crate) fn evaluate_fourier_k_query_from_artifact(
         }
         set
     };
+    let phase_origin_override: Option<[f64; 3]> = value
+        .get("phase_origin_m")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            if arr.len() >= 3 {
+                Some([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?])
+            } else {
+                None
+            }
+        });
 
     let modes_arr = value
         .get("modes")
@@ -1504,6 +1690,7 @@ pub(crate) fn evaluate_fourier_k_query_from_artifact(
         amp_re: Option<f64>,
         amp_im: Option<f64>,
         phase_alignment_rad: f64,
+        phase_component: Option<String>,
         field_available: bool,
     }
 
@@ -1550,30 +1737,61 @@ pub(crate) fn evaluate_fourier_k_query_from_artifact(
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0)
         };
-        let amp_key = if component == "total" { "z" } else { component.as_str() };
-        let amp_re = entry
-            .get("amplitudes_real_by_component")
-            .and_then(|map| map.get(amp_key))
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.get(best_k_idx))
-            .and_then(Value::as_f64);
-        let amp_im = entry
-            .get("amplitudes_imag_by_component")
-            .and_then(|map| map.get(amp_key))
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.get(best_k_idx))
-            .and_then(Value::as_f64);
-        let phase_alignment_rad = match (amp_re, amp_im) {
-            (Some(re), Some(im)) if re.hypot(im) > 1.0e-15 => -im.atan2(re),
-            _ => 0.0,
+        // Audit M3: For component=="total", select the dominant component (max |F_p|^2)
+        // instead of silently assuming "z"; leave phase_component None if amplitude is zero.
+        let (amp_re, amp_im, chosen_comp) = if component == "total" {
+            let mut best: Option<(f64, f64, f64, &str)> = None;
+            for cand_comp in ["x", "y", "z"] {
+                let r = entry
+                    .get("amplitudes_real_by_component")
+                    .and_then(|map| map.get(cand_comp))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.get(best_k_idx))
+                    .and_then(Value::as_f64);
+                let i = entry
+                    .get("amplitudes_imag_by_component")
+                    .and_then(|map| map.get(cand_comp))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.get(best_k_idx))
+                    .and_then(Value::as_f64);
+                if let (Some(re), Some(im)) = (r, i) {
+                    let pwr = re * re + im * im;
+                    if best.map_or(true, |(b_pwr, _, _, _)| pwr > b_pwr) {
+                        best = Some((pwr, re, im, cand_comp));
+                    }
+                }
+            }
+            match best {
+                Some((_, re, im, c)) => (Some(re), Some(im), Some(c.to_string())),
+                None => (None, None, None),
+            }
+        } else {
+            let r = entry
+                .get("amplitudes_real_by_component")
+                .and_then(|map| map.get(component.as_str()))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.get(best_k_idx))
+                .and_then(Value::as_f64);
+            let i = entry
+                .get("amplitudes_imag_by_component")
+                .and_then(|map| map.get(component.as_str()))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.get(best_k_idx))
+                .and_then(Value::as_f64);
+            (r, i, Some(component.clone()))
         };
-        let field_available = saved_mode_indices.contains(&mode_index)
-            || artifact_dir
-                .join(format!("eigen/modes/sample_0000/mode_{:04}.json", mode_index))
-                .is_file()
-            || artifact_dir
-                .join(format!("eigen/modes/mode_{:04}.zarr", mode_index))
-                .exists();
+        let (phase_alignment_rad, phase_component) = match (amp_re, amp_im) {
+            (Some(re), Some(im)) if re.hypot(im) > 1.0e-15 => (-im.atan2(re), chosen_comp),
+            _ => (0.0, None),
+        };
+        // Audit H6: Strict generation-pinned check (never leak stale unpinned files on disk)
+        let mode_json_rel = format!("eigen/modes/sample_0000/mode_{:04}.json", mode_index);
+        let field_available = saved_mode_keys.contains(&(0, mode_index))
+            || field_artifact_present(artifact_dir, &mode_json_rel, generation).unwrap_or(false)
+            || (generation.is_none()
+                && artifact_dir
+                    .join(format!("eigen/modes/mode_{:04}.zarr", mode_index))
+                    .exists());
         raw_modes.push(RawModeEntry {
             mode_index,
             mode_id,
@@ -1587,8 +1805,118 @@ pub(crate) fn evaluate_fourier_k_query_from_artifact(
             amp_re,
             amp_im,
             phase_alignment_rad,
+            phase_component,
             field_available,
         });
+    }
+
+    // Audit H4: If an off-grid k was requested (or multi-mode clusters exist) and ALL
+    // filtered modes have saved generation-pinned 3D fields + mesh, evaluate the exact
+    // off-grid Fourier projection and mass-metric Gram cluster weights directly.
+    let all_fields_available = !raw_modes.is_empty() && raw_modes.iter().all(|m| m.field_available);
+    let mesh_volumes = if raw_modes.iter().any(|m| m.field_available) {
+        try_load_generation_mesh_volumes(artifact_dir, generation)
+    } else {
+        None
+    };
+    if all_fields_available && sampling_mode == "nearest_grid_sample" {
+        if let Some((ref mesh_nodes, ref node_volumes)) = mesh_volumes {
+            let mut mode_inputs = Vec::with_capacity(raw_modes.len());
+            let mut loaded_all = true;
+            for m in &raw_modes {
+                if let Some((real, imag)) = try_load_generation_mode_field(
+                    artifact_dir,
+                    0,
+                    m.mode_index as u32,
+                    mesh_nodes.len(),
+                    generation,
+                ) {
+                    mode_inputs.push(fullmag_runner::FourierKQueryModeInput {
+                        mode_index: m.mode_index as usize,
+                        mode_id: m.mode_id.clone(),
+                        frequency_hz: m.frequency_hz,
+                        frequency_imag_hz: m.frequency_imag_hz,
+                        real,
+                        imag,
+                    });
+                } else {
+                    loaded_all = false;
+                    break;
+                }
+            }
+            if loaded_all {
+                if let Ok(exact) = fullmag_runner::evaluate_exact_fourier_k_query(
+                    mesh_nodes,
+                    node_volumes,
+                    &mode_inputs,
+                    requested_k,
+                    &component,
+                    cluster_tol_hz,
+                    phase_origin_override,
+                ) {
+                    let candidates = exact
+                        .candidates
+                        .into_iter()
+                        .map(|c| {
+                            let amp_norm = c.complex_amplitude.norm();
+                            EigenFourierKQueryCandidate {
+                                mode_index: c.mode_index as u64,
+                                mode_id: c.mode_id,
+                                frequency_hz: c.frequency_hz,
+                                frequency_imag_hz: c.frequency_imag_hz,
+                                weight: c.weight,
+                                complex_amplitude_re: Some(c.complex_amplitude.re),
+                                complex_amplitude_im: Some(c.complex_amplitude.im),
+                                phase_alignment_rad: c.phase_alignment_rad,
+                                phase_component: if amp_norm > 1.0e-15 {
+                                    Some(if component == "total" {
+                                        "dominant".to_string()
+                                    } else {
+                                        component.clone()
+                                    })
+                                } else {
+                                    None
+                                },
+                                cluster_id: c.cluster_id,
+                                cluster_size: c.cluster_size,
+                                cluster_subspace_weight: c.cluster_subspace_weight,
+                                field_available: true,
+                            }
+                        })
+                        .collect();
+                    let clusters = exact
+                        .clusters
+                        .into_iter()
+                        .map(|cl| EigenFourierKQueryCluster {
+                            cluster_id: cl.cluster_id,
+                            mode_indices: cl.mode_indices.into_iter().map(|i| i as u64).collect(),
+                            mode_ids: cl.mode_ids,
+                            center_frequency_hz: cl.center_frequency_hz,
+                            subspace_weight: cl.subspace_weight,
+                            subspace_weight_kind: Some("gram_mass_metric".to_string()),
+                        })
+                        .collect();
+                    return Ok(EigenFourierKQueryResponse {
+                        schema_version: "frequency_domain_eigen_fourier_query.v1".to_string(),
+                        status: "ready".to_string(),
+                        run_id,
+                        generation_id: resolved_gen_id,
+                        source_artifact_path: source_path,
+                        source_schema_version,
+                        normalization: "v2_volume_weighted_mean".to_string(),
+                        sampling_mode: "exact_from_mode_fields".to_string(),
+                        cluster_subspace_weight_kind: Some("gram_mass_metric".to_string()),
+                        requested_k_rad_per_m: requested_k,
+                        resolved_k_rad_per_m: requested_k,
+                        resolved_k_index: best_k_idx,
+                        k_distance_rad_per_m: 0.0,
+                        component,
+                        candidates,
+                        clusters,
+                    });
+                }
+            }
+        }
     }
 
     // Group near-degenerate modes by frequency within cluster_tol_hz
@@ -1612,12 +1940,75 @@ pub(crate) fn evaluate_fourier_k_query_from_artifact(
     }
     let mut mode_cluster = vec![(0_usize, 1_usize, 0.0_f64); raw_modes.len()];
     let mut clusters = Vec::with_capacity(cluster_groups.len());
+    let mut any_gram_cluster = false;
+    let mut any_fallback_cluster = false;
     for (cluster_id, group) in cluster_groups.iter().enumerate() {
         let r = group.len();
         let center_frequency_hz =
             group.iter().map(|&idx| raw_modes[idx].frequency_hz).sum::<f64>() / (r as f64);
-        // Orthonormal eigenmode basis cluster weight sum_j |F_j(k_*)|^2
-        let subspace_weight: f64 = group.iter().map(|&idx| raw_modes[idx].weight).sum();
+        // Audit H4: For multi-mode clusters whose fields are all saved in this generation,
+        // compute exact mass-metric Gram subspace weight a G^{-1} a^\dagger; otherwise
+        // explicitly report intensity_sum_assuming_orthonormal_basis.
+        let mut gram_weight: Option<f64> = None;
+        if r > 1 && group.iter().all(|&idx| raw_modes[idx].field_available) {
+            if let Some((ref mesh_nodes, ref node_volumes)) = mesh_volumes {
+                let mut cluster_inputs = Vec::with_capacity(r);
+                let mut ok = true;
+                for &idx in group {
+                    let m = &raw_modes[idx];
+                    if let Some((real, imag)) = try_load_generation_mode_field(
+                        artifact_dir,
+                        0,
+                        m.mode_index as u32,
+                        mesh_nodes.len(),
+                        generation,
+                    ) {
+                        cluster_inputs.push(fullmag_runner::FourierKQueryModeInput {
+                            mode_index: m.mode_index as usize,
+                            mode_id: m.mode_id.clone(),
+                            frequency_hz: m.frequency_hz,
+                            frequency_imag_hz: m.frequency_imag_hz,
+                            real,
+                            imag,
+                        });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    if let Ok(cl_res) = fullmag_runner::evaluate_exact_fourier_k_query(
+                        mesh_nodes,
+                        node_volumes,
+                        &cluster_inputs,
+                        resolved_k,
+                        &component,
+                        f64::INFINITY,
+                        phase_origin_override,
+                    ) {
+                        if let Some(cl0) = cl_res.clusters.first() {
+                            gram_weight = Some(cl0.subspace_weight);
+                        }
+                    }
+                }
+            }
+        }
+        let (subspace_weight, weight_kind) = if let Some(gw) = gram_weight {
+            any_gram_cluster = true;
+            (gw, "gram_mass_metric".to_string())
+        } else {
+            if r > 1 {
+                any_fallback_cluster = true;
+            }
+            (
+                group.iter().map(|&idx| raw_modes[idx].weight).sum(),
+                if r == 1 {
+                    "single_mode_intensity".to_string()
+                } else {
+                    "intensity_sum_assuming_orthonormal_basis".to_string()
+                },
+            )
+        };
         for &idx in group {
             mode_cluster[idx] = (cluster_id, r, subspace_weight);
         }
@@ -1627,8 +2018,18 @@ pub(crate) fn evaluate_fourier_k_query_from_artifact(
             mode_ids: group.iter().map(|&idx| raw_modes[idx].mode_id.clone()).collect(),
             center_frequency_hz,
             subspace_weight,
+            subspace_weight_kind: Some(weight_kind),
         });
     }
+    let overall_cluster_weight_kind = if any_gram_cluster && !any_fallback_cluster {
+        "gram_mass_metric"
+    } else if any_gram_cluster && any_fallback_cluster {
+        "mixed_gram_and_intensity_sum"
+    } else if any_fallback_cluster {
+        "intensity_sum_assuming_orthonormal_basis"
+    } else {
+        "single_mode_intensity"
+    };
 
     let mut candidates: Vec<EigenFourierKQueryCandidate> = raw_modes
         .into_iter()
@@ -1644,6 +2045,7 @@ pub(crate) fn evaluate_fourier_k_query_from_artifact(
                 complex_amplitude_re: m.amp_re,
                 complex_amplitude_im: m.amp_im,
                 phase_alignment_rad: m.phase_alignment_rad,
+                phase_component: m.phase_component,
                 cluster_id,
                 cluster_size,
                 cluster_subspace_weight,
@@ -1667,6 +2069,7 @@ pub(crate) fn evaluate_fourier_k_query_from_artifact(
         source_schema_version,
         normalization,
         sampling_mode,
+        cluster_subspace_weight_kind: Some(overall_cluster_weight_kind.to_string()),
         requested_k_rad_per_m: requested_k,
         resolved_k_rad_per_m: resolved_k,
         resolved_k_index: best_k_idx,

@@ -5901,6 +5901,398 @@ int main()
                                          std::max(1.0e-30, std::abs(expected_total_d2));
                 check(rel_err_2 <= 1.0e-5 && rel_err_2 < rel_err_1,
                       "finite_airbox_p2_matches_tangent_llg_jacobian: central-difference retraction must match P1/P2 Schur Hessian with O(eps^2) convergence");
+
+                // 4c) Full vector nodal LLG Jacobian check (Audit C1 + H1):
+                // Compare assembled lumped-nodal P1/P2 Schur operator B_E^{-1} K v against
+                // central finite difference of the full discrete nodal LLG RHS (Zeeman +
+                // exchange + uniaxial Ku1 + P2 demag + gyrotropic + Gilbert alpha=0.05).
+                {
+                    const double aex_val = 15.0e-12;
+                    const double ku1_val = 161.95e3;
+                    const double alpha_val = 0.05;
+                    const double gamma0_val = 2.211e5;
+                    const double mu0_val = fullmag::fem::kMu0;
+                    const double ms_val = 521.0e3;
+                    const double u_axis[3] = {0.0, 0.0, 1.0};
+
+                    // Assemble lumped nodal volume w_i, exchange matrix K_ex, and coupling S = int N_i grad(psi_a) dV
+                    std::vector<double> w_lumped(static_cast<std::size_t>(n_nodes), 0.0);
+                    mfem::SparseMatrix k_ex_mat(static_cast<int>(n_nodes), static_cast<int>(n_nodes));
+                    std::vector<std::vector<std::pair<std::size_t, std::array<double, 3>>>> s_cols(
+                        static_cast<std::size_t>(n_nodes));
+                    mfem::Array<int> m_dofs, p_dofs;
+                    mfem::Vector m_shape;
+                    mfem::DenseMatrix m_dshape, p_dshape;
+                    for (int elem = 0; elem < slab_mesh.GetNE(); ++elem) {
+                        if (mag_mask[static_cast<std::size_t>(elem)] == 0u) continue;
+                        fespace.GetElementDofs(elem, m_dofs);
+                        phi_p2_space.GetElementDofs(elem, p_dofs);
+                        const mfem::FiniteElement *m_fe = fespace.GetFE(elem);
+                        const mfem::FiniteElement *p_fe = phi_p2_space.GetFE(elem);
+                        mfem::ElementTransformation *tr = slab_mesh.GetElementTransformation(elem);
+                        const mfem::IntegrationRule &ir = mfem::IntRules.Get(
+                            p_fe->GetGeomType(), 2 * p_fe->GetOrder());
+                        m_shape.SetSize(m_dofs.Size());
+                        m_dshape.SetSize(m_dofs.Size(), 3);
+                        p_dshape.SetSize(p_dofs.Size(), 3);
+                        for (int qp = 0; qp < ir.GetNPoints(); ++qp) {
+                            const mfem::IntegrationPoint &ip = ir.IntPoint(qp);
+                            tr->SetIntPoint(&ip);
+                            m_fe->CalcShape(ip, m_shape);
+                            m_fe->CalcPhysDShape(*tr, m_dshape);
+                            p_fe->CalcPhysDShape(*tr, p_dshape);
+                            const double w = tr->Weight() * ip.weight;
+                            for (int a = 0; a < m_dofs.Size(); ++a) {
+                                const std::size_t na = static_cast<std::size_t>(m_dofs[a]);
+                                w_lumped[na] += m_shape[a] * w;
+                                for (int b = 0; b < m_dofs.Size(); ++b) {
+                                    const std::size_t nb = static_cast<std::size_t>(m_dofs[b]);
+                                    const double gg =
+                                        m_dshape(a, 0) * m_dshape(b, 0) +
+                                        m_dshape(a, 1) * m_dshape(b, 1) +
+                                        m_dshape(a, 2) * m_dshape(b, 2);
+                                    k_ex_mat.Add(static_cast<int>(na), static_cast<int>(nb), gg * w);
+                                }
+                                for (int b = 0; b < p_dofs.Size(); ++b) {
+                                    const std::size_t pd = static_cast<std::size_t>(
+                                        p_dofs[b] >= 0 ? p_dofs[b] : -1 - p_dofs[b]);
+                                    const double ps = p_dofs[b] >= 0 ? 1.0 : -1.0;
+                                    s_cols[na].push_back({pd, {
+                                        ps * m_shape[a] * p_dshape(b, 0) * w,
+                                        ps * m_shape[a] * p_dshape(b, 1) * w,
+                                        ps * m_shape[a] * p_dshape(b, 2) * w}});
+                                }
+                            }
+                        }
+                    }
+                    k_ex_mat.Finalize();
+
+                    auto eval_h_internal = [&](const std::vector<double> &m_xyz) {
+                        std::vector<double> rhs_p(p_dim, 0.0);
+                        for (std::size_t nd = 0u; nd < static_cast<std::size_t>(n_nodes); ++nd) {
+                            if (id_mag[nd] == std::numeric_limits<std::uint32_t>::max()) continue;
+                            for (const auto &entry : s_cols[nd]) {
+                                rhs_p[entry.first] += ms_val * (
+                                    m_xyz[3u * nd + 0u] * entry.second[0] +
+                                    m_xyz[3u * nd + 1u] * entry.second[1] +
+                                    m_xyz[3u * nd + 2u] * entry.second[2]);
+                            }
+                        }
+                        const std::vector<double> phi = solve_p2(rhs_p);
+                        std::vector<double> h_int(3u * static_cast<std::size_t>(n_nodes), 0.0);
+                        mfem::Vector mx_v(static_cast<int>(n_nodes)), my_v(static_cast<int>(n_nodes)), mz_v(static_cast<int>(n_nodes));
+                        mfem::Vector kx_v(static_cast<int>(n_nodes)), ky_v(static_cast<int>(n_nodes)), kz_v(static_cast<int>(n_nodes));
+                        for (std::size_t nd = 0u; nd < static_cast<std::size_t>(n_nodes); ++nd) {
+                            mx_v[static_cast<int>(nd)] = m_xyz[3u * nd + 0u];
+                            my_v[static_cast<int>(nd)] = m_xyz[3u * nd + 1u];
+                            mz_v[static_cast<int>(nd)] = m_xyz[3u * nd + 2u];
+                        }
+                        k_ex_mat.Mult(mx_v, kx_v);
+                        k_ex_mat.Mult(my_v, ky_v);
+                        k_ex_mat.Mult(mz_v, kz_v);
+                        for (std::size_t nd = 0u; nd < static_cast<std::size_t>(n_nodes); ++nd) {
+                            if (id_mag[nd] == std::numeric_limits<std::uint32_t>::max()) continue;
+                            const double wi = w_lumped[nd];
+                            double sd[3] = {0.0, 0.0, 0.0};
+                            for (const auto &entry : s_cols[nd]) {
+                                sd[0] += entry.second[0] * phi[entry.first];
+                                sd[1] += entry.second[1] * phi[entry.first];
+                                sd[2] += entry.second[2] * phi[entry.first];
+                            }
+                            const double m_dot_u =
+                                m_xyz[3u * nd + 0u] * u_axis[0] +
+                                m_xyz[3u * nd + 1u] * u_axis[1] +
+                                m_xyz[3u * nd + 2u] * u_axis[2];
+                            const double ex_pref = -2.0 * aex_val / (mu0_val * ms_val * wi);
+                            const double ani_pref = 2.0 * ku1_val / (mu0_val * ms_val);
+                            h_int[3u * nd + 0u] = ex_pref * kx_v[static_cast<int>(nd)] + ani_pref * m_dot_u * u_axis[0] - sd[0] / wi;
+                            h_int[3u * nd + 1u] = ex_pref * ky_v[static_cast<int>(nd)] + ani_pref * m_dot_u * u_axis[1] - sd[1] / wi;
+                            h_int[3u * nd + 2u] = ex_pref * kz_v[static_cast<int>(nd)] + ani_pref * m_dot_u * u_axis[2] - sd[2] / wi;
+                        }
+                        return h_int;
+                    };
+
+                    // Add a static Zeeman balancing field so m0 is an exact discrete stationary equilibrium!
+                    const std::vector<double> h_int0 = eval_h_internal(m0);
+                    std::vector<double> h_ext_bal(3u * static_cast<std::size_t>(n_nodes), 0.0);
+                    std::vector<double> h_eff0_exact(3u * static_cast<std::size_t>(n_nodes), 0.0);
+                    for (std::size_t nd = 0u; nd < static_cast<std::size_t>(n_nodes); ++nd) {
+                        if (id_mag[nd] == std::numeric_limits<std::uint32_t>::max()) continue;
+                        const double h_par0 = 5.0e4;
+                        for (int a = 0; a < 3; ++a) {
+                            h_eff0_exact[3u * nd + a] = h_par0 * m0[3u * nd + a];
+                            h_ext_bal[3u * nd + a] = h_eff0_exact[3u * nd + a] - h_int0[3u * nd + a];
+                        }
+                    }
+
+                    auto eval_nodal_llg_rhs_tangent = [&](double eps_scale) {
+                        std::vector<double> m_ret(3u * static_cast<std::size_t>(n_nodes), 0.0);
+                        for (std::size_t nd = 0u; nd < static_cast<std::size_t>(n_nodes); ++nd) {
+                            double mx = m0[3u * nd + 0u];
+                            double my = m0[3u * nd + 1u];
+                            double mz = m0[3u * nd + 2u];
+                            const std::uint32_t cls = id_mag[nd];
+                            if (cls != std::numeric_limits<std::uint32_t>::max()) {
+                                const double q0 = eps_scale * v_pert[2u * cls + 0u];
+                                const double q1 = eps_scale * v_pert[2u * cls + 1u];
+                                mx += q0 * frames[nd].e1[0] + q1 * frames[nd].e2[0];
+                                my += q0 * frames[nd].e1[1] + q1 * frames[nd].e2[1];
+                                mz += q0 * frames[nd].e1[2] + q1 * frames[nd].e2[2];
+                                const double norm = std::sqrt(mx * mx + my * my + mz * mz);
+                                mx /= norm; my /= norm; mz /= norm;
+                            }
+                            m_ret[3u * nd + 0u] = mx;
+                            m_ret[3u * nd + 1u] = my;
+                            m_ret[3u * nd + 2u] = mz;
+                        }
+                        const std::vector<double> h_int = eval_h_internal(m_ret);
+                        const double gbar = gamma0_val / (1.0 + alpha_val * alpha_val);
+                        std::vector<double> rhs_tan(q_dim, 0.0);
+                        for (std::size_t nd = 0u; nd < static_cast<std::size_t>(n_nodes); ++nd) {
+                            const std::uint32_t cls = id_mag[nd];
+                            if (cls == std::numeric_limits<std::uint32_t>::max()) continue;
+                            const double mx = m_ret[3u * nd + 0u], my = m_ret[3u * nd + 1u], mz = m_ret[3u * nd + 2u];
+                            const double hx = h_int[3u * nd + 0u] + h_ext_bal[3u * nd + 0u];
+                            const double hy = h_int[3u * nd + 1u] + h_ext_bal[3u * nd + 1u];
+                            const double hz = h_int[3u * nd + 2u] + h_ext_bal[3u * nd + 2u];
+                            const double px = my * hz - mz * hy;
+                            const double py = mz * hx - mx * hz;
+                            const double pz = mx * hy - my * hx;
+                            const double dx = my * pz - mz * py;
+                            const double dy = mz * px - mx * pz;
+                            const double dz = mx * py - my * px;
+                            const double rx = -gbar * (px + alpha_val * dx);
+                            const double ry = -gbar * (py + alpha_val * dy);
+                            const double rz = -gbar * (pz + alpha_val * dz);
+                            rhs_tan[2u * cls + 0u] = rx * frames[nd].e1[0] + ry * frames[nd].e1[1] + rz * frames[nd].e1[2];
+                            rhs_tan[2u * cls + 1u] = rx * frames[nd].e2[0] + ry * frames[nd].e2[1] + rz * frames[nd].e2[2];
+                        }
+                        return rhs_tan;
+                    };
+
+                    // Assemble lumped-nodal P1/P2 A_qq and B_qq with exchange + Ku1 + h_eff0 + damping
+                    const char *kHexDigest =
+                        "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+                    FullmagFemModalLinearizationDescriptor lumped_desc{};
+                    lumped_desc.abi_version = FULLMAG_FEM_MODAL_LINEARIZATION_DESCRIPTOR_V1_ABI_VERSION;
+                    lumped_desc.struct_size = sizeof(lumped_desc);
+                    lumped_desc.schema_version = FULLMAG_FEM_MODAL_LINEARIZATION_DESCRIPTOR_SCHEMA;
+                    lumped_desc.node_count = n_nodes;
+                    lumped_desc.tangent_dof_count = 2u * n_nodes;
+                    lumped_desc.coordinate_unit = "m";
+                    lumped_desc.magnetisation_unit = "A/m";
+                    lumped_desc.time_unit = "s";
+                    lumped_desc.frequency_unit = "Hz";
+                    lumped_desc.angular_frequency_unit = "rad/s";
+                    lumped_desc.linearization_state_digest = kHexDigest;
+                    lumped_desc.equilibrium_digest = kHexDigest;
+                    lumped_desc.exchange_term_digest = kHexDigest;
+                    lumped_desc.field_term_digest = kHexDigest;
+                    lumped_desc.anisotropy_term_digest = kHexDigest;
+                    lumped_desc.operator_input_digest = kHexDigest;
+                    lumped_desc.term_presence_mask =
+                        FULLMAG_FEM_MODAL_LINEARIZATION_TERM_EXCHANGE |
+                        FULLMAG_FEM_MODAL_LINEARIZATION_TERM_FIELD |
+                        FULLMAG_FEM_MODAL_LINEARIZATION_TERM_ANISOTROPY;
+                    std::vector<double> tan_xyz(6u * static_cast<std::size_t>(n_nodes), 0.0);
+                    for (std::size_t nd = 0u; nd < static_cast<std::size_t>(n_nodes); ++nd) {
+                        for (int a = 0; a < 3; ++a) {
+                            tan_xyz[6u * nd + static_cast<std::size_t>(a)] = frames[nd].e1[a];
+                            tan_xyz[6u * nd + 3u + static_cast<std::size_t>(a)] = frames[nd].e2[a];
+                        }
+                    }
+                    std::vector<double> alpha_nodes(static_cast<std::size_t>(n_nodes), alpha_val);
+                    lumped_desc.tangent_frame_xyz = tan_xyz.data();
+                    lumped_desc.tangent_frame_xyz_count = tan_xyz.size();
+                    lumped_desc.equilibrium_m0_xyz = m0.data();
+                    lumped_desc.equilibrium_m0_xyz_count = m0.size();
+                    lumped_desc.effective_field_h_eff0_xyz = h_eff0_exact.data();
+                    lumped_desc.effective_field_h_eff0_xyz_count = h_eff0_exact.size();
+                    lumped_desc.external_field_h_ext0_xyz = h_ext_bal.data();
+                    lumped_desc.external_field_h_ext0_xyz_count = h_ext_bal.size();
+                    lumped_desc.alpha_per_node = alpha_nodes.data();
+                    lumped_desc.alpha_per_node_count = alpha_nodes.size();
+                    lumped_desc.exchange_edges = nullptr;
+                    lumped_desc.exchange_edge_count = 0u;
+                    lumped_desc.uniform_saturation_magnetisation_a_per_m = ms_val;
+                    FullmagFemModalExchangeMaterialView lumped_ex_view{};
+                    lumped_ex_view.abi_version = FULLMAG_FEM_MODAL_EXCHANGE_MATERIAL_VIEW_V1_ABI_VERSION;
+                    lumped_ex_view.struct_size = sizeof(lumped_ex_view);
+                    lumped_ex_view.schema_version = FULLMAG_FEM_MODAL_EXCHANGE_MATERIAL_VIEW_SCHEMA;
+                    lumped_ex_view.material_kind = FULLMAG_FEM_MODAL_EXCHANGE_MATERIAL_KIND_AEX;
+                    lumped_ex_view.exchange_stiffness_j_per_m = aex_val;
+                    FullmagFemModalInteractionsExtensionV1 lumped_ext{};
+                    lumped_ext.abi_version = FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_ABI_VERSION;
+                    lumped_ext.struct_size = sizeof(lumped_ext);
+                    lumped_ext.schema_version = FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_SCHEMA;
+                    lumped_ext.flags =
+                        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2 |
+                        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_LUMPED_NODAL_LLG;
+                    lumped_ext.uniform_ku1_j_per_m3 = ku1_val;
+                    lumped_ext.uniform_uniaxial_axis_xyz[2] = 1.0;
+
+                    fd::PoissonAirboxSharedDomainCsrMatrix a_qq_lumped{};
+                    char a_qq_err[256]{};
+                    check(fd::assemble_native_magnetic_a_qq(
+                              lumped_desc,
+                              &fespace,
+                              mag_mask.data(),
+                              mag_mask.size(),
+                              &a_qq_lumped,
+                              a_qq_err,
+                              &lumped_ex_view,
+                              frames.data(),
+                              n_nodes,
+                              -1.0,
+                              nullptr,
+                              &lumped_ext,
+                              nullptr,
+                              nullptr,
+                              0u,
+                              id_mag.data(),
+                              n_nodes) == fd::FrequencyDomainStatus::ok,
+                          a_qq_err);
+
+                    fd::PoissonAirboxSharedDomainAssemblyRequest lumped_req = req_p2;
+                    lumped_req.include_lumped_mass = true;
+                    lumped_req.include_gilbert_damping = true;
+                    lumped_req.uniform_alpha = alpha_val;
+                    lumped_req.gamma0_m_per_a_s = gamma0_val;
+                    const auto a_qq_lumped_view = a_qq_lumped.view();
+                    lumped_req.magnetic_a_qq_csr = &a_qq_lumped_view;
+                    fd::PoissonAirboxSharedDomainAssemblyResult res_lumped{};
+                    check(fd::assemble_poisson_airbox_shared_domain(lumped_req, &res_lumped) ==
+                              fd::FrequencyDomainStatus::ok,
+                          res_lumped.error_message);
+
+                    // Compute K * v = (A_qq - A_qphi P^{-1} A_phiq) * v
+                    const std::vector<double> a_qq_v = csr_matvec(res_lumped.a_qq, v_pert);
+                    const std::vector<double> kv = [&]() {
+                        std::vector<double> out(q_dim, 0.0);
+                        for (std::size_t i = 0u; i < q_dim; ++i) {
+                            out[i] = a_qq_v[i] - a_qphi_phi_v[i];
+                        }
+                        return out;
+                    }();
+                    // Solve block-diagonal 2x2 B_E * (J_analytic v) = K * v
+                    std::vector<double> j_analytic(q_dim, 0.0);
+                    for (std::size_t cls = 0u; cls < static_cast<std::size_t>(mag_cls); ++cls) {
+                        double b00 = 0.0, b01 = 0.0, b10 = 0.0, b11 = 0.0;
+                        const std::uint64_t r0 = 2u * cls, r1 = 2u * cls + 1u;
+                        for (std::uint32_t e = res_lumped.b_qq.row_offsets[r0]; e < res_lumped.b_qq.row_offsets[r0 + 1u]; ++e) {
+                            if (res_lumped.b_qq.column_indices[e] == r0) b00 = res_lumped.b_qq.values[e];
+                            if (res_lumped.b_qq.column_indices[e] == r1) b01 = res_lumped.b_qq.values[e];
+                        }
+                        for (std::uint32_t e = res_lumped.b_qq.row_offsets[r1]; e < res_lumped.b_qq.row_offsets[r1 + 1u]; ++e) {
+                            if (res_lumped.b_qq.column_indices[e] == r0) b10 = res_lumped.b_qq.values[e];
+                            if (res_lumped.b_qq.column_indices[e] == r1) b11 = res_lumped.b_qq.values[e];
+                        }
+                        const double det = b00 * b11 - b01 * b10;
+                        check(std::abs(det) > 0.0, "lumped B_E 2x2 block must be invertible");
+                        j_analytic[r0] = (b11 * kv[r0] - b01 * kv[r1]) / det;
+                        j_analytic[r1] = (-b10 * kv[r0] + b00 * kv[r1]) / det;
+                    }
+
+                    auto fd_vec_err = [&](double eps) {
+                        const auto fp = eval_nodal_llg_rhs_tangent(+eps);
+                        const auto fm = eval_nodal_llg_rhs_tangent(-eps);
+                        double diff_sq = 0.0, ref_sq = 0.0;
+                        for (std::size_t i = 0u; i < q_dim; ++i) {
+                            const double j_fd = (fp[i] - fm[i]) / (2.0 * eps);
+                            const double d = j_fd - j_analytic[i];
+                            diff_sq += d * d;
+                            ref_sq += j_analytic[i] * j_analytic[i];
+                        }
+                        return std::sqrt(diff_sq) / std::max(1.0e-30, std::sqrt(ref_sq));
+                    };
+                    const double vec_err_1 = fd_vec_err(1.0e-4);
+                    const double vec_err_2 = fd_vec_err(1.0e-5);
+                    check(vec_err_2 < 1.0e-7 && vec_err_2 < vec_err_1 * 0.05,
+                          "finite_airbox_p2_lumped_nodal_llg_matches_vector_fd_jacobian: full vector B_E^{-1} K v must match central-FD nodal LLG Jacobian (Zeeman+Ex+Ku1+P2Demag+alpha=0.05) to < 1e-7 with O(eps^2)");
+                    std::printf(
+                        "PASS: finite_airbox_p2_lumped_nodal_llg_matches_vector_fd_jacobian (err_1e-4=%.3e, err_1e-5=%.3e)\n",
+                        vec_err_1,
+                        vec_err_2);
+
+                    // 4d) Audit H2: Verify MFEM GetEdgeInteriorDofs + barycenter P2 demag average formula
+                    {
+                        const int n_edges = slab_mesh.GetNEdges();
+                        std::unordered_map<std::uint64_t, int> edge_interior_by_pair;
+                        mfem::Array<int> ev, ed;
+                        for (int e = 0; e < n_edges; ++e) {
+                            slab_mesh.GetEdgeVertices(e, ev);
+                            phi_p2_space.GetEdgeInteriorDofs(e, ed);
+                            check(ev.Size() == 2 && ed.Size() == 1 && ed[0] >= 0,
+                                  "H2: GetEdgeInteriorDofs must return exactly 1 interior DOF per edge");
+                            const std::uint32_t a = static_cast<std::uint32_t>(std::min(ev[0], ev[1]));
+                            const std::uint32_t b = static_cast<std::uint32_t>(std::max(ev[0], ev[1]));
+                            edge_interior_by_pair[(static_cast<std::uint64_t>(a) << 32u) | b] = ed[0];
+                        }
+                        // Deterministic P2 potential with strong quadratic bubble content
+                        std::vector<double> phi_test(p_dim, 0.0);
+                        for (std::size_t i = 0; i < p_dim; ++i) {
+                            phi_test[i] = std::sin(0.37 * static_cast<double>(i + 1)) +
+                                          0.5 * std::cos(0.91 * static_cast<double>(i + 3));
+                        }
+                        static constexpr int kPairs[6][2] = {{0,1},{0,2},{0,3},{1,2},{1,3},{2,3}};
+                        double max_h2_err = 0.0;
+                        mfem::Array<int> elem_v, p2_edofs, p1_edofs;
+                        mfem::DenseMatrix p2_dshape, p1_dshape;
+                        for (int elem = 0; elem < slab_mesh.GetNE(); ++elem) {
+                            slab_mesh.GetElementVertices(elem, elem_v);
+                            phi_p2_space.GetElementDofs(elem, p2_edofs);
+                            fespace.GetElementDofs(elem, p1_edofs);
+                            const mfem::FiniteElement *p2_fe = phi_p2_space.GetFE(elem);
+                            const mfem::FiniteElement *p1_fe = fespace.GetFE(elem);
+                            mfem::ElementTransformation *tr = slab_mesh.GetElementTransformation(elem);
+                            // Reference exact volume average via degree-2 Gauss quadrature in MFEM
+                            const mfem::IntegrationRule &ir = mfem::IntRules.Get(p2_fe->GetGeomType(), 2);
+                            p2_dshape.SetSize(p2_edofs.Size(), 3);
+                            p1_dshape.SetSize(4, 3);
+                            double vol = 0.0;
+                            double h_mfem[3] = {0.0, 0.0, 0.0};
+                            for (int qp = 0; qp < ir.GetNPoints(); ++qp) {
+                                const mfem::IntegrationPoint &ip = ir.IntPoint(qp);
+                                tr->SetIntPoint(&ip);
+                                p2_fe->CalcPhysDShape(*tr, p2_dshape);
+                                const double w = tr->Weight() * ip.weight;
+                                vol += w;
+                                for (int d = 0; d < p2_edofs.Size(); ++d) {
+                                    const int gd = p2_edofs[d] >= 0 ? p2_edofs[d] : -1 - p2_edofs[d];
+                                    const double s = p2_edofs[d] >= 0 ? 1.0 : -1.0;
+                                    for (int axis = 0; axis < 3; ++axis) {
+                                        h_mfem[axis] -= s * phi_test[static_cast<std::size_t>(gd)] * p2_dshape(d, axis) * w;
+                                    }
+                                }
+                            }
+                            for (int axis = 0; axis < 3; ++axis) h_mfem[axis] /= vol;
+
+                            // Rust H2 formula: -sum_{i<j} phi_{edge(i,j)} (g_i + g_j)
+                            const mfem::IntegrationPoint &ip0 = ir.IntPoint(0);
+                            tr->SetIntPoint(&ip0);
+                            p1_fe->CalcPhysDShape(*tr, p1_dshape);
+                            double h_formula[3] = {0.0, 0.0, 0.0};
+                            for (int p = 0; p < 6; ++p) {
+                                const int li = kPairs[p][0], lj = kPairs[p][1];
+                                const std::uint32_t va = static_cast<std::uint32_t>(std::min(elem_v[li], elem_v[lj]));
+                                const std::uint32_t vb = static_cast<std::uint32_t>(std::max(elem_v[li], elem_v[lj]));
+                                const int edof = edge_interior_by_pair.at((static_cast<std::uint64_t>(va) << 32u) | vb);
+                                const double pe = phi_test[static_cast<std::size_t>(edof)];
+                                for (int axis = 0; axis < 3; ++axis) {
+                                    h_formula[axis] -= pe * (p1_dshape(li, axis) + p1_dshape(lj, axis));
+                                }
+                            }
+                            for (int axis = 0; axis < 3; ++axis) {
+                                const double err = std::abs(h_formula[axis] - h_mfem[axis]) /
+                                                   std::max(1.0, std::abs(h_mfem[axis]));
+                                max_h2_err = std::max(max_h2_err, err);
+                            }
+                        }
+                        check(max_h2_err < 1.0e-13,
+                              "H2: P2 edge-midpoint volume average formula must match MFEM quadrature to < 1e-13");
+                        std::printf("PASS: audit_h2_p2_edge_interior_demag_average (max_rel_err=%.3e)\n", max_h2_err);
+                    }
+                }
                 std::printf("PASS: finite_airbox_p2_matches_tangent_llg_jacobian\n");
             }
         }

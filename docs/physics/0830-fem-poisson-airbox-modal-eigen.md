@@ -3077,13 +3077,16 @@ Statyczny demag równowagi odtwarza się w tej samej przestrzeni $V_\phi$ i z ty
 
 rejestrując wartość maksymalną i indeks węzła. Przy nie-wymuszonym certyfikacie typu `torque` flaga `FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE` przerywa złożenie fail-closed, gdy $\tau_{\max}^{V_\phi} > \tau_{\mathrm{cert}}$.
 
-Zgodność dyskretnego Hesjanu Schura $L$ weryfikuje różnica centralna po lokalnej retrakcji węzłowej $\mathcal R(q) = \operatorname{normalize}(\mathbf m_0 + T_h q)$ dla rzeczywistych perturbacji $v$:
+Zgodność dyskretnego Hesjanu Schura $L$ na rozmaitości sfery jednostkowej $S^2$ weryfikuje różnica centralna po lokalnej retrakcji węzłowej $\mathcal R(q) = \operatorname{normalize}(\mathbf m_0 + T_h q)$ dla rzeczywistych perturbacji $v$, uwzględniająca człon krzywiznowy retrakcji (Weingartena) $-\langle \mathbf m_0, \nabla_{\mathbf m} E_h(\mathbf m_0)\rangle v$:
 
 ```{math}
 :label: eq-open-airbox-central-diff-hessian
 \frac{T_h^{\mathsf T}\!\left[\nabla_{\mathbf m}E_h(\mathcal R(+\epsilon v)) - \nabla_{\mathbf m}E_h(\mathcal R(-\epsilon v))\right]}{2\epsilon}
-= L v + \mathcal O(\epsilon^2).
+- \bigl(\mathbf m_0 \cdot \nabla_{\mathbf m} E_h(\mathbf m_0)\bigr) v
+= L v + \mathcal O(\epsilon^2),
 ```
+
+oraz pełna węzłowa weryfikacja wektorowa Jakobianu LLG w trybie `FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_LUMPED_NODAL_LLG`, w którym złożony operator $B_E^{-1} K v$ odpowiada różnicy centralnej prawej strony dyskretnego równania LLG z dokładnością $\mathcal O(\epsilon^2)$ (złożenie zeemana, wymiany, anizotropii, demagnetyzacji P2, członu żyroskopowego i tłumienia Gilberta $\alpha$).
 
 | Symbol | Znaczenie | Jednostka SI |
 | --- | --- | --- |

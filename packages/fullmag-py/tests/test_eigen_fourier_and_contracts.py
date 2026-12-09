@@ -609,11 +609,13 @@ def test_spatial_rf_profile_and_frequency_response_ir_roundtrip() -> None:
     assert exc["phase_rad"] == pytest.approx(0.25)
     assert exc["spatial_profile"] == spot.to_ir()
 
-    # Validation rejects non-positive sigma_m, non-finite center/k_src, empty region_id
+    # Validation rejects non-positive/bool sigma_m, non-finite center/k_src, empty region_id
     with pytest.raises(ValueError, match="sigma_m"):
         fm.SpatialRfProfile.gaussian_spot(center_m=(0.0, 0.0, 0.0), sigma_m=0.0)
     with pytest.raises(ValueError, match="sigma_m"):
         fm.SpatialRfProfile.gaussian_spot(center_m=(0.0, 0.0, 0.0), sigma_m=-10e-9)
+    with pytest.raises(ValueError, match="sigma_m"):
+        fm.SpatialRfProfile.gaussian_spot(center_m=(0.0, 0.0, 0.0), sigma_m=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="center_m"):
         fm.SpatialRfProfile.gaussian_spot(center_m=(math.nan, 0.0, 0.0), sigma_m=10e-9)
     with pytest.raises(ValueError, match="region_id"):

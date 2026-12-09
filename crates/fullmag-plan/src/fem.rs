@@ -8186,7 +8186,7 @@ fn plan_fem_eigen_with_mechanics_proxy(
     } else {
         *magnetostatic_bc
     };
-    let effective_k_sampling = if promote_isolated_open_demag_to_open_airbox_k0
+    let mut effective_k_sampling = if promote_isolated_open_demag_to_open_airbox_k0
         && k_sampling.is_none()
     {
         Some(fullmag_ir::KSamplingIR::Single {
@@ -8204,6 +8204,16 @@ fn plan_fem_eigen_with_mechanics_proxy(
             air_box_config.as_ref(),
             effective_k_sampling.as_ref(),
         )?;
+        // Audit M5: Canonicalize accepted near-zero k_vector (<= 1e-12) to exact
+        // [0.0, 0.0, 0.0] so downstream strict zero checks always agree.
+        if let Some(fullmag_ir::KSamplingIR::Single { k_vector }) = &mut effective_k_sampling {
+            if k_vector
+                .iter()
+                .all(|component| component.is_finite() && component.abs() <= 1.0e-12)
+            {
+                *k_vector = [0.0, 0.0, 0.0];
+            }
+        }
         Some(resolve_open_airbox_k0_execution(problem)?)
     } else if k0_kittel_periodic_airbox_execution_requested(
         effective_magnetostatic_bc,

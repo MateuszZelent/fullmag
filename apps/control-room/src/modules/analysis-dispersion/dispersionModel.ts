@@ -2656,6 +2656,10 @@ export interface FourierDispersionSpectrumGrid {
 
 export function parseNativeFourierSpectrumPayload(
   raw: unknown,
+  context?: {
+    readonly runId?: string;
+    readonly generationId?: string;
+  },
 ): NativeEigenFourierSpectrumPayload | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
@@ -2753,14 +2757,22 @@ export function parseNativeFourierSpectrumPayload(
       : schemaVersion === "eigen_fourier_spectrum.v2"
         ? "v2_volume_weighted_mean"
         : "v1_fem_volume";
+  const resolvedRunId =
+    typeof obj.run_id === "string" && obj.run_id.trim().length > 0
+      ? obj.run_id
+      : context?.runId;
+  const resolvedGenerationId =
+    typeof obj.generation_id === "string" && obj.generation_id.trim().length > 0
+      ? obj.generation_id
+      : context?.generationId;
   return {
     schemaVersion,
     weighting: typeof obj.weighting === "string" ? obj.weighting : "fem_volume",
     normalization,
     ...(typeof obj.observable === "string" ? { observable: obj.observable } : {}),
     ...(typeof obj.window === "string" ? { window: obj.window } : {}),
-    ...(typeof obj.run_id === "string" ? { runId: obj.run_id } : {}),
-    ...(typeof obj.generation_id === "string" ? { generationId: obj.generation_id } : {}),
+    ...(resolvedRunId ? { runId: resolvedRunId } : {}),
+    ...(resolvedGenerationId ? { generationId: resolvedGenerationId } : {}),
     components,
     kVectorsRadPerM: kVectors,
     modes,
@@ -2855,12 +2867,33 @@ export function buildFourierDispersionHeatmap(
       }
     }
     const peakK = kAxisRadPerUm[bestIdx] ?? 0;
-    const mirrorIdx = nK - 1 - bestIdx;
+    // Audit H7: Match true opposite-sign wavevector partner ||k_j + k_best|| <= tol
+    // rather than assuming symmetric reversed-index ordering (nK - 1 - bestIdx).
+    const bestVec = payload.kVectorsRadPerM[bestIdx]!;
+    const bestVecNorm = Math.hypot(bestVec[0], bestVec[1], bestVec[2]);
+    const oppositeTol = Math.max(1e-6 * bestVecNorm, 1e-3);
+    let mirrorIdx = -1;
+    let bestOppDist = oppositeTol;
+    if (bestVecNorm > 1e-3) {
+      for (let ik = 0; ik < nK; ik++) {
+        if (ik === bestIdx) continue;
+        const cand = payload.kVectorsRadPerM[ik]!;
+        const dist = Math.hypot(
+          cand[0] + bestVec[0],
+          cand[1] + bestVec[1],
+          cand[2] + bestVec[2],
+        );
+        if (dist <= bestOppDist) {
+          bestOppDist = dist;
+          mirrorIdx = ik;
+        }
+      }
+    }
     const mirrorVal = mirrorIdx >= 0 && mirrorIdx < nK ? (weights[mirrorIdx] ?? 0) : 0;
     const mirrorIntensityRatio =
-      bestVal > 0 && mirrorIdx !== bestIdx ? Math.min(1, Math.max(0, mirrorVal / bestVal)) : 0;
+      bestVal > 0 && mirrorIdx >= 0 ? Math.min(1, Math.max(0, mirrorVal / bestVal)) : 0;
     const mirrorKCoordRadPerUm =
-      Math.abs(peakK) > 0.25 && mirrorIdx !== bestIdx && mirrorIntensityRatio >= 0.35
+      Math.abs(peakK) > 0.25 && mirrorIdx >= 0 && mirrorIntensityRatio >= 0.35
         ? (kAxisRadPerUm[mirrorIdx] ?? -peakK)
         : null;
     modePeaks.push({

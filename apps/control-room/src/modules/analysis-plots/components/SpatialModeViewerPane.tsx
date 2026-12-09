@@ -309,7 +309,7 @@ function useResolvedSpatialField(
       return `study-result:${savedStudyStageResultPayloadLeaseId(ref.studyStageResult)}`;
     }
     if (!ref.runId || !ref.quantityId) return "";
-    return `${ref.id}|${ref.runId}|${ref.projectId ?? ""}|${ref.stageId ?? ""}|${ref.quantityId}|${ref.folderPath ?? ""}|${ref.snapshotId ?? ""}`;
+    return `${ref.id}|${ref.runId}|${ref.generationId ?? ""}|${ref.projectId ?? ""}|${ref.stageId ?? ""}|${ref.quantityId}|${ref.folderPath ?? ""}|${ref.snapshotId ?? ""}`;
   }, [api, cachedSync, ref]);
 
   useEffect(() => {
@@ -350,6 +350,7 @@ function useResolvedSpatialField(
         const useLiveSessionApi =
           !ref.folderPath &&
           !ref.projectId &&
+          !ref.generationId &&
           isAnalysisComplexField &&
           typeof api?.data?.fields?.vector === "function" &&
           Boolean(liveSessionScopeKey) &&
@@ -380,6 +381,7 @@ function useResolvedSpatialField(
               stageId: ref.stageId,
               snapshotId: isAnalysisComplexField ? undefined : ref.snapshotId,
               component: ref.component,
+              ...(ref.generationId ? { artifactGenerationId: ref.generationId } : {}),
               decode: true,
             },
             api ? { api } : undefined,
@@ -412,6 +414,7 @@ function useResolvedSpatialField(
                   projectId: ref.projectId,
                   stageId: ref.stageId,
                   snapshotId: isAnalysisComplexField ? undefined : ref.snapshotId,
+                  ...(ref.generationId ? { artifactGenerationId: ref.generationId } : {}),
                   decode: true,
                 },
                 api ? { api } : undefined,

@@ -11204,6 +11204,12 @@
             "format": "double",
             "type": "number"
           },
+          "phase_component": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "weight": {
             "format": "double",
             "type": "number"
@@ -11250,6 +11256,12 @@
           "subspace_weight": {
             "format": "double",
             "type": "number"
+          },
+          "subspace_weight_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -11268,6 +11280,12 @@
               "$ref": "#/components/schemas/EigenFourierKQueryCandidate"
             },
             "type": "array"
+          },
+          "cluster_subspace_weight_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "clusters": {
             "items": {

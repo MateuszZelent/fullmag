@@ -1740,6 +1740,8 @@ class SpatialRfProfile:
         k_src_rad_per_m: Sequence[float] = (0.0, 0.0, 0.0),
         region_id: str | None = None,
     ) -> "SpatialRfProfile":
+        if sigma_m is None or isinstance(sigma_m, bool):
+            raise ValueError("gaussian_spot SpatialRfProfile requires positive finite sigma_m")
         return cls(
             kind="gaussian_spot",
             center_m=_normalize_finite_vec3(center_m, "center_m"),

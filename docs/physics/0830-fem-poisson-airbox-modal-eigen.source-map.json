@@ -1489,7 +1489,7 @@
     {
       "id": "source-gpu-window-discovery",
       "path": "backends/fem/gpu/frequency_domain/modal_petsc_slepc.cpp",
-      "symbol": "solve_gpu_frequency_window",
+      "symbol": "solve_gpu_frequency_window_locked",
       "responsibility": "Retain certified interior modes from shifted GPU solves for global cluster selection."
     },
     {
@@ -1968,7 +1968,7 @@
     },
     {
       "id": "source-scene-pbc-script",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/render.py",
       "symbol": "render_scene_document_as_script",
       "responsibility": "Recreate editable public scripts without losing the independently authored PBC policy."
     },

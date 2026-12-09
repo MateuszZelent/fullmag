@@ -177,6 +177,10 @@ pub fn validate_accepted_fdm_multilayer_execution_lane(
 
 #[allow(dead_code)]
 pub(crate) mod fem;
+pub use fem::{
+    evaluate_exact_fourier_k_query, FourierKClusterSummary, FourierKQueryModeInput,
+    FourierKQueryResult, FourierKRankedCandidate,
+};
 #[path = "fem_reference.rs"]
 mod fem_baseline;
 mod fem_eigen;

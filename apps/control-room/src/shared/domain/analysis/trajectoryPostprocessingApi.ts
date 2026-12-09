@@ -793,6 +793,11 @@ export interface TrajectoryPostprocessingClient {
     query?: RunScopedDatasetsQuery,
     options?: TrajectoryRequestOptions,
   ): Promise<RunScopedFrequencyDomainResource>;
+  fetchRunScopedFourierSpectrumV2(
+    runId: string,
+    query?: RunScopedDatasetsQuery,
+    options?: TrajectoryRequestOptions,
+  ): Promise<RunScopedFrequencyDomainResource>;
   fetchRunScopedMagneticResponseSweep(
     runId: string,
     query?: RunScopedDatasetsQuery,
@@ -1120,6 +1125,10 @@ function buildRunScopedDeletePath(runId: string): string {
 
 function buildRunScopedFourierSpectrumPath(runId: string): string {
   return `${ANALYSIS_SESSIONLESS_PATHS.runsBase}/${encodeURIComponent(runId)}/frequency-domain/eigen/fourier-spectrum.v1`;
+}
+
+function buildRunScopedFourierSpectrumV2Path(runId: string): string {
+  return `${ANALYSIS_SESSIONLESS_PATHS.runsBase}/${encodeURIComponent(runId)}/frequency-domain/eigen/fourier-spectrum.v2`;
 }
 
 function buildRunScopedMagneticResponseSweepPath(runId: string): string {
@@ -1589,6 +1598,26 @@ export function createTrajectoryPostprocessingClient(
       );
     },
 
+    async fetchRunScopedFourierSpectrumV2(
+      runId: string,
+      query?: RunScopedDatasetsQuery,
+      reqOptions?: TrajectoryRequestOptions,
+    ): Promise<RunScopedFrequencyDomainResource> {
+      return transport.requestJson<RunScopedFrequencyDomainResource>(
+        buildRunScopedFourierSpectrumV2Path(runId),
+        {
+          method: "GET",
+          query: query
+            ? {
+                folder_path: query.folder_path,
+                project_id: query.project_id,
+              }
+            : undefined,
+          signal: reqOptions?.signal,
+        },
+      );
+    },
+
     async fetchRunScopedMagneticResponseSweep(
       runId: string,
       query?: RunScopedDatasetsQuery,
@@ -1846,6 +1875,18 @@ export async function fetchRunScopedFourierSpectrumV1(
     ? clientOrOptions
     : createTrajectoryPostprocessingClient(clientOrOptions);
   return client.fetchRunScopedFourierSpectrumV1(runId, query, reqOptions);
+}
+
+export async function fetchRunScopedFourierSpectrumV2(
+  runId: string,
+  query?: RunScopedDatasetsQuery,
+  clientOrOptions?: TrajectoryPostprocessingClient | TrajectoryPostprocessingClientOptions,
+  reqOptions?: TrajectoryRequestOptions,
+): Promise<RunScopedFrequencyDomainResource> {
+  const client = isClient(clientOrOptions)
+    ? clientOrOptions
+    : createTrajectoryPostprocessingClient(clientOrOptions);
+  return client.fetchRunScopedFourierSpectrumV2(runId, query, reqOptions);
 }
 
 export async function fetchRunScopedMagneticResponseSweep(

@@ -342,7 +342,12 @@ pub(super) fn shared_domain_robin_beta_m(plan: &FemEigenPlanIR) -> Result<Option
     ) {
         return Ok(None);
     }
-    let coefficient_factor = config.robin_beta_factor.unwrap_or(2.0);
+    let coefficient_factor = match config.robin_beta_mode.as_deref() {
+        Some("legacy") => 1.0,
+        Some("dipole") | None => 2.0,
+        Some("user") => config.robin_beta_factor.unwrap_or(2.0),
+        _ => config.robin_beta_factor.unwrap_or(2.0),
+    };
     if !coefficient_factor.is_finite() || coefficient_factor <= 0.0 {
         return Err(RunError {
             message: "shared-domain Robin beta factor must be positive".to_string(),

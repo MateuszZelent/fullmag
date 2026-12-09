@@ -39,6 +39,10 @@ pub(crate) mod eigen_native_result;
 pub(crate) mod eigen_native_window;
 pub(crate) mod eigen_operator;
 pub(crate) mod eigen_output;
+pub use eigen_output::{
+    evaluate_exact_fourier_k_query, FourierKClusterSummary, FourierKQueryModeInput,
+    FourierKQueryResult, FourierKRankedCandidate,
+};
 mod eigen_path;
 pub(crate) mod eigen_physical_potential;
 #[cfg(test)]

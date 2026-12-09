@@ -45,6 +45,7 @@ ALLOWED_MODAL_ALGEBRAIC_FORMS = {
     "gyrotropic_generalized",
     "k0_macrospin_field_generalized_to_gyrotropic_modal",
     "full_coupled_poisson_airbox_augmented_gauge",
+    "full_coupled_descriptor",
     "schur_reduced_descriptor",
 }
 ALLOWED_TRACKING_SCORE_SUMMARY_SOURCES = {
@@ -2915,18 +2916,59 @@ def validate_mode_diagnostics_fields(
     )
     if eigenvalue_mapping not in ALLOWED_MODAL_EIGENVALUE_MAPPINGS:
         fail(f"{payload_path}.eigenvalue_mapping is invalid")
-    residual_absolute_l2 = require_finite_number(
-        payload.get("residual_absolute_l2"),
-        f"{payload_path}.residual_absolute_l2",
+    block_residuals = payload.get("block_residuals")
+    native_descriptor_certified = (
+        isinstance(block_residuals, dict)
+        and block_residuals.get("scope") == "native_descriptor"
+        and block_residuals.get("full_descriptor_certified") is True
     )
     residual_relative_l2 = require_finite_number(
         payload.get("residual_relative_l2"),
         f"{payload_path}.residual_relative_l2",
     )
-    residual_linf = require_finite_number(
-        payload.get("residual_linf"),
-        f"{payload_path}.residual_linf",
-    )
+    if native_descriptor_certified:
+        eps_full = require_finite_number(
+            block_residuals.get("eps_full"),
+            f"{payload_path}.block_residuals.eps_full",
+        )
+        eps_q = require_finite_number(
+            block_residuals.get("eps_q"),
+            f"{payload_path}.block_residuals.eps_q",
+        )
+        eps_phi = require_finite_number(
+            block_residuals.get("eps_phi"),
+            f"{payload_path}.block_residuals.eps_phi",
+        )
+        if eps_full < 0.0 or eps_q < 0.0 or eps_phi < 0.0:
+            fail(f"{payload_path}.block_residuals must be non-negative")
+        require_close(
+            eps_full,
+            residual_relative_l2,
+            f"{payload_path}.block_residuals.eps_full",
+            relative_tolerance=1.0e-12,
+            absolute_tolerance=1.0e-15,
+        )
+        raw_abs = payload.get("residual_absolute_l2")
+        residual_absolute_l2 = (
+            None
+            if raw_abs is None
+            else require_finite_number(raw_abs, f"{payload_path}.residual_absolute_l2")
+        )
+        raw_linf = payload.get("residual_linf")
+        residual_linf = (
+            None
+            if raw_linf is None
+            else require_finite_number(raw_linf, f"{payload_path}.residual_linf")
+        )
+    else:
+        residual_absolute_l2 = require_finite_number(
+            payload.get("residual_absolute_l2"),
+            f"{payload_path}.residual_absolute_l2",
+        )
+        residual_linf = require_finite_number(
+            payload.get("residual_linf"),
+            f"{payload_path}.residual_linf",
+        )
     mass_norm = require_finite_number(
         payload.get("mass_norm"),
         f"{payload_path}.mass_norm",
@@ -2962,11 +3004,11 @@ def validate_mode_diagnostics_fields(
         payload.get("tangent_leakage_max_abs"),
         f"{payload_path}.tangent_leakage_max_abs",
     )
-    if residual_absolute_l2 < 0.0:
+    if residual_absolute_l2 is not None and residual_absolute_l2 < 0.0:
         fail(f"{payload_path}.residual_absolute_l2 must be non-negative")
     if residual_relative_l2 < 0.0:
         fail(f"{payload_path}.residual_relative_l2 must be non-negative")
-    if residual_linf < 0.0:
+    if residual_linf is not None and residual_linf < 0.0:
         fail(f"{payload_path}.residual_linf must be non-negative")
     if mass_norm <= 0.0:
         fail(f"{payload_path}.mass_norm must be positive")
@@ -3542,6 +3584,61 @@ def validate_solver_window_diagnostics(
                 )
                 require_close(sample_requested[0], requested[0], f"{sample_name}.diagnostics.requested_window_hz[0]")
                 require_close(sample_requested[1], requested[1], f"{sample_name}.diagnostics.requested_window_hz[1]")
+            if (
+                executed.get("subwindows") is None
+                and certification_method == "guarded_hermitian_inertia"
+                and isinstance(executed.get("window_certificate"), dict)
+            ):
+                wc = executed["window_certificate"]
+                neg_lo = require_non_negative_int(
+                    wc.get("negative_at_lower"),
+                    f"{sample_name}.diagnostics.window_certificate.negative_at_lower",
+                )
+                neg_hi = require_non_negative_int(
+                    wc.get("negative_at_upper"),
+                    f"{sample_name}.diagnostics.window_certificate.negative_at_upper",
+                )
+                cert_count = require_non_negative_int(
+                    wc.get("certified_count"),
+                    f"{sample_name}.diagnostics.window_certificate.certified_count",
+                )
+                if neg_hi < neg_lo or cert_count != neg_hi - neg_lo:
+                    fail(
+                        f"{sample_name}.diagnostics.window_certificate inertia counts are inconsistent"
+                    )
+                partition = require_object_list(
+                    wc.get("partition"),
+                    f"{sample_name}.diagnostics.window_certificate.partition",
+                )
+                if not partition:
+                    fail(f"{sample_name}.diagnostics.window_certificate.partition must not be empty")
+                prev_upper_hz: float | None = None
+                for part_pos, part in enumerate(partition):
+                    pname = f"{sample_name}.diagnostics.window_certificate.partition[{part_pos}]"
+                    part_lo = require_finite_number(part.get("lower_hz"), f"{pname}.lower_hz")
+                    part_hi = require_finite_number(part.get("upper_hz"), f"{pname}.upper_hz")
+                    if part_lo >= part_hi:
+                        fail(f"{pname}.lower_hz must be < upper_hz")
+                    if part_lo < requested[0] - 1.0 or part_hi > requested[1] + 1.0:
+                        fail(f"{pname} must lie within requested_window_hz")
+                    if prev_upper_hz is not None:
+                        require_close(part_lo, prev_upper_hz, f"{pname}.lower_hz")
+                    prev_upper_hz = part_hi
+                    p_neg_lo = require_non_negative_int(
+                        part.get("negative_at_lower"), f"{pname}.negative_at_lower"
+                    )
+                    p_neg_hi = require_non_negative_int(
+                        part.get("negative_at_upper"), f"{pname}.negative_at_upper"
+                    )
+                    if p_neg_hi < p_neg_lo:
+                        fail(f"{pname}.negative_at_upper must be >= negative_at_lower")
+                    p_acc = require_non_negative_int(
+                        part.get("accepted_count"), f"{pname}.accepted_count"
+                    )
+                    if p_acc > p_neg_hi - p_neg_lo:
+                        fail(f"{pname}.accepted_count must not exceed inertia span")
+                continue
+
             subwindows = require_object_list(
                 executed.get("subwindows"),
                 f"{sample_name}.diagnostics.subwindows",
@@ -7711,8 +7808,13 @@ def validate_finite_layer_p2_and_fourier_v2(
     bundle_reader: ArtifactBundleReader | None = None,
 ) -> dict[str, object]:
     """Validate finite-layer P1/P2 provenance and Fourier v1/v2 artifacts (Audit Stage 6/6)."""
+    effective_root = (
+        bundle_reader.generation.member_root
+        if bundle_reader is not None and bundle_reader.generation is not None
+        else root
+    )
     diag_path = root / "eigen" / "diagnostics" / "solver.v1.json"
-    if not diag_path.is_file():
+    if not (effective_root / "eigen" / "diagnostics" / "solver.v1.json").is_file():
         fail(f"missing finite-layer solver diagnostics: {diag_path}")
     diag = json.loads(
         _read_artifact_bytes(
@@ -7731,21 +7833,27 @@ def validate_finite_layer_p2_and_fourier_v2(
         fail(f"finite-layer solver.v1.json expected magnetization_order == 1, got {mag_order!r}")
     if pot_order not in (1, 2):
         fail(f"finite-layer solver.v1.json expected potential_order in {{1, 2}}, got {pot_order!r}")
+    if pot_order == 1 and not diag.get("pyramid_cells_present", False) and diag.get("potential_order_reason") != "pyramid5_fallback":
+        fail("finite-layer solver.v1.json reported potential_order == 1 without explicit pyramid fallback provenance")
     q_dofs = diag.get("q_dof_count")
     phi_dofs = diag.get("phi_dof_count")
-    if not isinstance(q_dofs, int) or q_dofs <= 0:
+    if isinstance(q_dofs, bool) or not isinstance(q_dofs, int) or q_dofs <= 0:
         fail(f"finite-layer solver.v1.json requires positive integer q_dof_count, got {q_dofs!r}")
-    if not isinstance(phi_dofs, int) or phi_dofs <= 0:
+    if isinstance(phi_dofs, bool) or not isinstance(phi_dofs, int) or phi_dofs <= 0:
         fail(f"finite-layer solver.v1.json requires positive integer phi_dof_count, got {phi_dofs!r}")
+    if pot_order == 2 and phi_dofs <= (q_dofs // 2):
+        fail(f"finite-layer P2 potential requires phi_dof_count ({phi_dofs}) > magnetic node count ({q_dofs // 2})")
     torque = diag.get("static_demag_p1_max_transverse_torque_a_per_m")
-    if torque is not None and (isinstance(torque, bool) or not isinstance(torque, (int, float)) or not math.isfinite(float(torque)) or float(torque) < 0.0):
+    if torque is None:
+        fail("finite-layer solver.v1.json missing static_demag_p1_max_transverse_torque_a_per_m")
+    if isinstance(torque, bool) or not isinstance(torque, (int, float)) or not math.isfinite(float(torque)) or float(torque) < 0.0:
         fail(f"invalid static_demag_p1_max_transverse_torque_a_per_m: {torque!r}")
 
     v1_path = root / "eigen" / "fourier_spectrum.v1.json"
     v2_path = root / "eigen" / "fourier_spectrum.v2.json"
-    if not v1_path.is_file():
+    if not (effective_root / "eigen" / "fourier_spectrum.v1.json").is_file():
         fail(f"missing backward-compatible Fourier spectrum v1: {v1_path}")
-    if not v2_path.is_file():
+    if not (effective_root / "eigen" / "fourier_spectrum.v2.json").is_file():
         fail(f"missing normalized Fourier spectrum v2: {v2_path}")
 
     v1 = json.loads(

@@ -26,6 +26,7 @@ pub(super) const MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE: u32 = 1 << 
 pub(super) const MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN: u32 = 1 << 5;
 pub(super) const MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2: u32 = 1 << 6;
 pub(super) const MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P1: u32 = 1 << 7;
+pub(super) const MODAL_INTERACTIONS_FLAG_LUMPED_NODAL_LLG: u32 = 1 << 8;
 pub(crate) const SHARED_DOMAIN_K0_RUNTIME_UNAVAILABLE_REASON: &str =
     "k0_poisson_airbox_real_fem_assembly_unavailable";
 pub(super) const SHARED_DOMAIN_K0_RUNTIME_UNAVAILABLE_DETAIL: &str =

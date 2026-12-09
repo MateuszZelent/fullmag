@@ -2952,6 +2952,8 @@ def evaluate_finite_layer_convergence_gate(
         f_c_val = finite_number(f_c, f"coarse_freqs_hz[{idx}]")
         f_f_val = finite_number(f_f, f"fine_freqs_hz[{idx}]")
         mac_val = finite_number(mac, f"mac_values[{idx}]")
+        if mac_val < -1.0e-12 or mac_val > 1.0 + 1.0e-9:
+            fail(f"mac_values[{idx}] must lie in [0, 1], got {mac_val!r}")
         df_abs = abs(f_f_val - f_c_val)
         allowed_df = max(abs_freq_floor_hz, rel_freq_tol * abs(f_f_val))
         freq_ok = df_abs <= allowed_df
@@ -2973,12 +2975,18 @@ def evaluate_finite_layer_convergence_gate(
                 "passed": freq_ok and mac_ok,
             }
         )
-    if potential_order_fine is not None and potential_order_fine != 2:
+    if potential_order_fine is None:
+        failures.append("missing fine-mesh potential_order_fine provenance (requires potential_order == 2)")
+    elif potential_order_fine != 2:
         failures.append(f"expected fine-mesh P2 potential_order == 2, got {potential_order_fine}")
-    if max_torque_a_per_m is not None and torque_tol_a_per_m is not None:
+    if max_torque_a_per_m is None or torque_tol_a_per_m is None:
+        failures.append("missing stationary torque gate provenance (max_torque_a_per_m and torque_tol_a_per_m required)")
+    else:
         t_val = finite_number(max_torque_a_per_m, "max_torque_a_per_m")
         t_tol = finite_number(torque_tol_a_per_m, "torque_tol_a_per_m")
-        if t_val > t_tol:
+        if t_val < 0.0 or t_tol <= 0.0:
+            failures.append(f"invalid stationary torque bounds: max={t_val!r}, tol={t_tol!r}")
+        elif t_val > t_tol:
             failures.append(f"stationary torque {t_val:.3e} A/m exceeds tolerance {t_tol:.3e} A/m")
     return {
         "passed": len(failures) == 0,

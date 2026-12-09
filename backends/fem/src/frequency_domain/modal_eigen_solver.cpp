@@ -2997,11 +2997,17 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
                 perturbative_damping,
                 request.operator_request.alpha);
         if (assembly_status != FrequencyDomainStatus::ok) {
+            const std::string failed_diag =
+                shared_domain_operator_provenance_json(
+                    shared_domain_assembly,
+                    "k0_shared_domain_assembly_failed");
             return validation_error_result(
                 "modal_eigen",
                 shared_domain_assembly.error_message,
                 "shared_domain_assembly_failed",
-                request.operator_request.operator_diagnostics_json);
+                !failed_diag.empty()
+                    ? failed_diag.c_str()
+                    : request.operator_request.operator_diagnostics_json);
         }
         k0_shared_domain_provenance =
             shared_domain_operator_provenance_json(
