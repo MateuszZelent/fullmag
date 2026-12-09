@@ -91,6 +91,7 @@ export function WorkspaceLimitsSettings() {
           : null,
         gpus: gpu.data?.status === "available"
           ? gpu.data.devices.map((device) => ({
+            deviceIndex: device.index,
             name: device.name,
             freeBytes: availableBytes(device.memory_total_mb, device.memory_used_mb),
           }))

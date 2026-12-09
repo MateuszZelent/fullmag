@@ -47,7 +47,7 @@ function makeProps(overrides: Partial<LimitsBudgetPanelProps> = {}): LimitsBudge
     capacity: {
       storageFreeBytes: 16 * GiB,
       ramFreeBytes: null,
-      gpus: [{ name: "GPU 0", freeBytes: 3 * GiB }],
+      gpus: [{ deviceIndex: 0, name: "GPU 0", freeBytes: 3 * GiB }],
     },
     onChange: async () => undefined,
     ...overrides,

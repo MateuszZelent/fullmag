@@ -26,7 +26,7 @@ export type WorkspaceLimitChange =
 export interface LimitsCapacity {
   storageFreeBytes: number | null;
   ramFreeBytes: number | null;
-  gpus: readonly { name: string; freeBytes: number | null }[];
+  gpus: readonly { deviceIndex: number; name: string; freeBytes: number | null }[];
 }
 
 export interface LimitsBudgetPanelProps {
@@ -335,9 +335,9 @@ export function LimitsBudgetPanel({
           {capacity.gpus.length === 0 ? (
             <CapacityMetric label="GPU memory" value="Capacity unavailable" />
           ) : (
-            capacity.gpus.map((gpu, index) => (
+            capacity.gpus.map((gpu) => (
               <CapacityMetric
-                key={`${gpu.name}-${index}`}
+                key={gpu.deviceIndex}
                 label={`${gpu.name} free VRAM`}
                 value={displayCapacityBytes(gpu.freeBytes)}
               />

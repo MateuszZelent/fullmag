@@ -26,10 +26,12 @@ interface ScriptImportLimitDialogProps {
   scopeLabel: string;
 }
 
+const sizeFormatter = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 ** 2) return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(bytes / 1024)} KiB`;
-  return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(bytes / 1024 ** 2)} MiB`;
+  if (bytes < 1024 ** 2) return `${sizeFormatter.format(bytes / 1024)} KiB`;
+  return `${sizeFormatter.format(bytes / 1024 ** 2)} MiB`;
 }
 
 export function ScriptImportLimitDialog({
@@ -48,6 +50,14 @@ export function ScriptImportLimitDialog({
     challenge.approval_id !== null &&
     !hardBlocked;
   const canRaise = importLimitRaiseChanges(challenge) !== null;
+  type Warning = ProjectFromScriptLimitGateResource["warnings"][number];
+  const largestByLimit = new Map<Warning["limit_id"], Warning>();
+  for (const warning of challenge.warnings) {
+    const largest = largestByLimit.get(warning.limit_id);
+    if (!largest || warning.required_value > largest.required_value) {
+      largestByLimit.set(warning.limit_id, warning);
+    }
+  }
 
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
@@ -74,10 +84,10 @@ export function ScriptImportLimitDialog({
 
         <div className="space-y-3 px-4 py-4 sm:px-5">
           <div className="overflow-hidden rounded-[var(--fm-radius-section)] border border-[var(--fm-border-subtle)] bg-[var(--fm-glass)]">
-            {challenge.warnings.map((warning, index) => (
+            {Array.from(largestByLimit.values(), (warning) => (
               <article
                 className="border-t border-[var(--fm-border-subtle)] px-3 py-3 first:border-t-0 sm:px-4"
-                key={`${warning.limit_id}-${index}`}
+                key={warning.limit_id}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="m-0 text-sm font-medium">{warning.label}</h3>

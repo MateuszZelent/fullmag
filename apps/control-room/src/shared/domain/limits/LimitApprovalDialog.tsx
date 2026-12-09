@@ -166,8 +166,8 @@ function LimitApprovalDialogContent({
         <div className="space-y-3 px-4 py-4 sm:px-5">
           {approval.warnings.length > 0 ? (
             <div aria-label="Limit warnings" className="overflow-hidden rounded-[var(--fm-radius-section)] border border-[var(--fm-border-subtle)] bg-[var(--fm-glass)]">
-              {approval.warnings.map((warning, index) => (
-                <WarningRow key={`${warning.limit_id}-${index}`} warning={warning} />
+              {approval.warnings.map((warning) => (
+                <WarningRow key={warning.limit_id} warning={warning} />
               ))}
             </div>
           ) : (
