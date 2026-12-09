@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { SESSION_LIMIT_APPROVALS_PATH, WORKSPACE_LIMITS_PATH } from "@/kernel/api/apiPaths";
 import type { LimitApprovalResource, LimitDecisionRequest } from "@/kernel/api/apiTypes";
@@ -8,11 +8,11 @@ import { useKernel } from "@/kernel/KernelContext";
 import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
 import { useResource } from "@/kernel/resources/useResource";
 import { useSessionScopedResourceKey } from "@/kernel/resources/useSessionScopedResourceKey";
-import { SESSION_STATUS_RESOURCE_KEY, useSessionStatusSelector } from "@/kernel/resources/useSessionStatus";
+import { useSessionStatusSelector } from "@/kernel/resources/useSessionStatus";
 import { LimitApprovalDialog } from "@/shared/domain/limits/LimitApprovalDialog";
 import { Button } from "@/shared/ui/Button";
 
-const ACTIVE_RUN_STATES = new Set(["running", "preparing", "queued", "stopping"]);
+const ACTIVE_RUN_STATES = new Set(["activating", "meshing", "preparing", "queued", "running", "stopping"]);
 
 function approvalRevision(data: LimitApprovalResource[]) {
   return data.map(({ id, revision }) => `${id}:${revision}`).join("|");
@@ -41,19 +41,23 @@ export function LimitApprovalNotice() {
     enabled: active,
     load,
     resourceKey,
-    revisionKey: SESSION_STATUS_RESOURCE_KEY,
     resolveRevision: approvalRevision,
     notifyOnError: false,
   });
   const refresh = result.refetch;
-  // Workers can publish a budget decision point between solver state changes.
+  const lastActiveRun = useRef<string | null>(null);
+  const solverActive = active && ACTIVE_RUN_STATES.has(solverState);
   useEffect(() => {
-    if (!active || !ACTIVE_RUN_STATES.has(solverState)) return;
+    const leftActiveRun = active && !solverActive && lastActiveRun.current === resourceKey;
+    lastActiveRun.current = solverActive ? resourceKey : null;
+    // A worker can publish a final notice between the last poll and stopping.
+    if (leftActiveRun) refresh();
+    if (!solverActive) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") refresh();
     }, 2_500);
     return () => window.clearInterval(timer);
-  }, [active, solverState, refresh]);
+  }, [active, resourceKey, solverActive, refresh]);
 
   const [closedId, setClosedId] = useState<string | null>(null);
   const [reviewId, setReviewId] = useState<string | null>(null);

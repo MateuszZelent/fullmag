@@ -2889,6 +2889,8 @@ async function qualifyMagneticTextureMutationStability(page, inspector, fixture)
   );
   assert(mutationRequests.length <= 14,
     `Magnetic texture request budget exceeded: ${JSON.stringify(mutationRequests)}.`);
+  assert(!mutationRequests.includes("GET /v2/sessions/current/workspace/limit-approvals"),
+    "Editing Magnetic Texture refreshed budget approvals for the existing idle run.");
   assert(!mutationRequests.some((entry) => entry.includes("/data/fields/m/samples/vector")),
     "Viewport requested magnetization vectors while the applied initial state was pending.");
   const transactionMutationCount = mutationRequests.filter(
