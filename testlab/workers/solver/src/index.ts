@@ -68,7 +68,14 @@ rusage_path = sys.argv[2]
 exit_code = 0
 try:
     sys.argv = [script_path]
-    runpy.run_path(script_path, run_name="__main__")
+    try:
+        from fullmagvalid_harness import run_script_under_supervisor
+    except ImportError:
+        run_script_under_supervisor = None
+    if run_script_under_supervisor is not None:
+        run_script_under_supervisor(script_path, os.environ.get("TESTLAB_OUTPUT_DIR") or os.getcwd())
+    else:
+        runpy.run_path(script_path, run_name="__main__")
 except SystemExit as exc:
     code = exc.code
     if code is None:

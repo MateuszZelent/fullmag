@@ -27,7 +27,9 @@ import type {
   ScenarioVersionRecord,
 } from "@testlab/contracts";
 import { testlabApi } from "../api/client";
+import { inferEditorLanguageFromFilename } from "../editor/cmLanguages";
 import { formatScientific } from "../model/v3Helpers";
+import { FullmagCodeEditor } from "./FullmagCodeEditor";
 import type { StudyLiveScriptDraft } from "./StudyVariantsCampaignTab";
 
 export interface StudyDefinitionTabProps {
@@ -721,33 +723,37 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         {hasMx3File && editorLayout === "split" ? (
           <div className="tl-split-editor" data-testid="def-split-editor">
             <div className="tl-field">
-              <label className="tl-label" htmlFor="def-mx3-editor">
+              <span className="tl-label">
                 Oryginał MuMax3 (<code>reference.mx3</code>)
-                {dirtyFiles["reference.mx3"] ? " · zmieniony" : ""}
-              </label>
-              <textarea
+              </span>
+              <FullmagCodeEditor
                 id="def-mx3-editor"
-                className="tl-textarea tl-code-editor"
-                rows={17}
-                spellCheck={false}
+                language="mx3"
+                fileLabel="reference.mx3"
+                statusBadge={dirtyFiles["reference.mx3"] ? "zmieniony" : null}
+                ariaLabel="Oryginał MuMax3 (reference.mx3)"
                 value={fileContents["reference.mx3"] ?? ""}
-                onChange={(e) => handleEditFile("reference.mx3", e.target.value)}
-                data-testid="def-mx3-textarea"
+                onChange={(next) => handleEditFile("reference.mx3", next)}
+                minHeight={360}
+                maxHeight={560}
+                testId="def-mx3-textarea"
               />
             </div>
             <div className="tl-field">
-              <label className="tl-label" htmlFor="def-py-editor">
+              <span className="tl-label">
                 Skrypt bazowy Fullmag (<code>{version.entrypoint}</code>)
-                {dirtyFiles[version.entrypoint] ? " · zmieniony" : ""}
-              </label>
-              <textarea
+              </span>
+              <FullmagCodeEditor
                 id="def-py-editor"
-                className="tl-textarea tl-code-editor"
-                rows={17}
-                spellCheck={false}
+                language="python"
+                fileLabel={version.entrypoint}
+                statusBadge={dirtyFiles[version.entrypoint] ? "zmieniony" : null}
+                ariaLabel={`Skrypt bazowy Fullmag (${version.entrypoint})`}
                 value={fileContents[version.entrypoint] ?? ""}
-                onChange={(e) => handleEditFile(version.entrypoint, e.target.value)}
-                data-testid="definition-code-editor"
+                onChange={(next) => handleEditFile(version.entrypoint, next)}
+                minHeight={360}
+                maxHeight={560}
+                testId="definition-code-editor"
               />
             </div>
           </div>
@@ -776,15 +782,17 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               {loadingFile && fileContents[activeFile] === undefined ? (
                 <p style={{ fontSize: 12, color: "var(--fm-text-secondary)" }}>Wczytywanie pliku…</p>
               ) : (
-                <textarea
-                  className="tl-textarea tl-code-editor"
-                  rows={16}
-                  spellCheck={false}
+                <FullmagCodeEditor
+                  language={inferEditorLanguageFromFilename(activeFile)}
+                  fileLabel={activeFile}
+                  statusBadge={dirtyFiles[activeFile] ? "zmieniony" : null}
                   readOnly={activeFile === "scenario.yaml"}
-                  aria-label={`Zawartość pliku ${activeFile}`}
+                  ariaLabel={`Zawartość pliku ${activeFile}`}
                   value={fileContents[activeFile] ?? ""}
-                  onChange={(e) => handleEditActiveFile(e.target.value)}
-                  data-testid="definition-code-editor"
+                  onChange={handleEditActiveFile}
+                  minHeight={360}
+                  maxHeight={560}
+                  testId="definition-code-editor"
                 />
               )}
               {activeFile === "scenario.yaml" ? (

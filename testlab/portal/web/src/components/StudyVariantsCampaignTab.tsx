@@ -32,6 +32,7 @@ import {
   mergeStudyVariantsWithDefaults,
   parseCustomSweepPoints,
 } from "../model/v3Helpers";
+import { FullmagCodeEditor } from "./FullmagCodeEditor";
 
 export interface StudyLiveScriptDraft {
   readonly versionId: string;
@@ -1008,36 +1009,42 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
 
                 {activeTabInfo.isOracle ? (
                   <>
-                    <textarea
-                      className="tl-textarea tl-code-editor"
-                      rows={13}
-                      spellCheck={false}
+                    <FullmagCodeEditor
+                      language="mx3"
+                      fileLabel={activeRenderedJob?.script_filename ?? "reference.mx3"}
                       readOnly
-                      aria-label="Skrypt referencyjny MuMax3 (.mx3)"
+                      ariaLabel="Skrypt referencyjny MuMax3 (.mx3)"
                       value={activeRenderedJob?.effective_script ?? effectiveMx3Source}
-                      data-testid="study-variant-script-editor"
+                      minHeight={300}
+                      maxHeight={520}
+                      testId="study-variant-script-editor"
                     />
                     <p style={{ margin: "4px 0 0", fontSize: 11, color: "var(--fm-text-muted)" }}>
                       Edycja <code>reference.mx3</code> dostępna w zakładce „1. Skrypt i translacja”.
                     </p>
                   </>
                 ) : (
-                  <textarea
-                    className="tl-textarea tl-code-editor"
-                    rows={14}
-                    spellCheck={false}
-                    aria-label={`Wygenerowany skrypt wariantu ${activeTabInfo.label}`}
+                  <FullmagCodeEditor
+                    language="python"
+                    fileLabel={
+                      activeRenderedJob?.script_filename ??
+                      `variants/${activeTabInfo.variant?.variant_id}.py`
+                    }
+                    statusBadge={activeTabInfo.variant?.override_script ? "Override" : null}
+                    ariaLabel={`Wygenerowany skrypt wariantu ${activeTabInfo.label}`}
                     value={
                       activeTabInfo.variant?.override_script ??
                       activeRenderedJob?.effective_script ??
                       effectiveStudyPy
                     }
-                    onChange={(e) => {
+                    onChange={(next) => {
                       if (activeTabInfo.variant) {
-                        setVariantOverrideScript(activeTabInfo.variant.variant_id, e.target.value);
+                        setVariantOverrideScript(activeTabInfo.variant.variant_id, next);
                       }
                     }}
-                    data-testid="study-variant-script-editor"
+                    minHeight={320}
+                    maxHeight={540}
+                    testId="study-variant-script-editor"
                   />
                 )}
               </div>

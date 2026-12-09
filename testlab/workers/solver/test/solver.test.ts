@@ -598,6 +598,100 @@ print("HARNESS_OK")
       });
       assert.match(harnessOut, /HARNESS_OK/);
 
+      // 1b. Pure canonical fm.study(...) script (ZERO fullmagvalid_harness import!) auto-executed by supervisor
+      const canonicalSupervisorPy = `
+import json, os, sys, tempfile, types
+from pathlib import Path
+sys.path.insert(0, ${JSON.stringify(harnessDir)})
+from fullmagvalid_harness import run_script_under_supervisor
+
+# Lightweight stub of fullmag + fullmag.world mimicking StudyBuilder capture & Simulation.run
+captured = []
+class _Step:
+    def __init__(self, t, e_total, mx, my, mz):
+        self.time = t
+        self.e_total = e_total
+        self.e_ani = e_total
+        self.mx = mx
+        self.my = my
+        self.mz = mz
+
+class _Res:
+    def __init__(self, steps, precision="double", device="cpu"):
+        self.status = "completed"
+        self.steps = steps
+        self.precision = precision
+        self.device = device
+        self.mode = "strict"
+
+class _Sim:
+    def __init__(self, prob):
+        self.prob = prob
+    def run(self, until=None, output_dir=None):
+        alpha = self.prob.magnets[0].material.alpha
+        if alpha > 0.5:
+            return _Res([_Step(0.0, -1.0, 0.99, 0.0, 0.1), _Step(until or 1e-9, -2.0, 0.0, 0.0, 1.0)])
+        return _Res([_Step(0.0, -1.0, 0.99, 0.0, 0.1), _Step(until or 1e-9, -1.0 - 1e-8, 0.99, 0.0, 0.1)])
+
+class _Study:
+    def __init__(self):
+        self._alpha = 1.0
+        self.stages = self
+    def engine(self, e): return self
+    def device(self, d, precision="double"): return self
+    def mode(self, m): return self
+    def add_run(self, until, stage_id=None):
+        mat = types.SimpleNamespace(alpha=self._alpha)
+        mag = types.SimpleNamespace(material=mat, m0=types.SimpleNamespace(value=(0.99, 0.0, 0.1)))
+        prob = types.SimpleNamespace(magnets=[mag], runtime=types.SimpleNamespace(backend="fdm", device="cpu"))
+        captured.append(types.SimpleNamespace(stage_id=stage_id, problem=prob, default_until_seconds=until, action=None))
+
+fm_mod = types.ModuleType("fullmag")
+world_mod = types.ModuleType("fullmag.world")
+fm_mod.Simulation = _Sim
+fm_mod.study = lambda name: _Study()
+world_mod.begin_script_capture = lambda p: captured.clear()
+world_mod.capture_workspace_problem = lambda: None
+world_mod.capture_declared_stages = lambda: list(captured)
+world_mod.finish_script_capture = lambda: []
+sys.modules["fullmag"] = fm_mod
+sys.modules["fullmag.world"] = world_mod
+
+with tempfile.TemporaryDirectory() as td:
+    script_file = Path(td) / "scenario.py"
+    script_file.write_text(
+        "import fullmag as fm\\n"
+        "study = fm.study('canonical_anisenergy')\\n"
+        "study.engine('fdm')\\n"
+        "study.device('cpu', precision='double')\\n"
+        "study.mode('strict')\\n"
+        "study.stages.add_run(1e-9, stage_id='stage_1')\\n"
+        "study._alpha = 0.0\\n"
+        "study.stages.add_run(1e-9, stage_id='stage_2')\\n",
+        encoding="utf-8",
+    )
+    out_dir = Path(td) / "out"
+    os.environ["FULLMAGVALID_SOLVER_SPEC_JSON"] = json.dumps({
+        "engine": "fullmag", "discretization": "fdm", "device": "cpu", "precision": "double"
+    })
+    run_script_under_supervisor(script_file, out_dir)
+    obs = json.loads((out_dir / "observables.json").read_text(encoding="utf-8"))
+    ser = json.loads((out_dir / "series.json").read_text(encoding="utf-8"))
+    exe = json.loads((out_dir / "fullmag_execution.json").read_text(encoding="utf-8"))
+    assert obs["stages_executed"] == 2, obs
+    assert abs(obs["energy_ratio_R"] - 1e-8) < 1e-12, obs
+    assert len(ser["x"]) >= 3 and "e_total" in ser["channels"], ser
+    assert exe["provenance_verified"] is True, exe
+    assert exe["resolved_lane"] == "fdm_cpu", exe
+    assert exe["fidelity_status"] == "verified", exe
+
+print("CANONICAL_SUPERVISOR_OK")
+`;
+      const canonOut = execFileSync(process.env.TESTLAB_PYTHON_BIN ?? "python3", ["-B", "-c", canonicalSupervisorPy], {
+        encoding: "utf8",
+      });
+      assert.match(canonOut, /CANONICAL_SUPERVISOR_OK/);
+
       // 2. Symlink exfiltration + symlink-loop DoS defense in outputDir
       const outsideSecretPath = path.join(scratchDir, "host_secret.txt");
       writeFileSync(outsideSecretPath, "TOP_SECRET_DO_NOT_EXFILTRATE\n", "utf8");

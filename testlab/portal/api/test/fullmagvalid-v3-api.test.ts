@@ -115,7 +115,9 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       };
       assert.equal(renderBody.plan.total_simulations, 3); // 1 MuMax3 + 2 FEM sweep points
       assert.equal(renderBody.plan.runnable_simulations, 3);
-      assert.match(renderBody.plan.jobs[1]!.effective_script, /FEM_AIRBOX_CONFIG/);
+      assert.match(renderBody.plan.jobs[1]!.effective_script, /study\.engine\("fem"\)/);
+      assert.match(renderBody.plan.jobs[1]!.effective_script, /study\.universe\.mesh\(/);
+      assert.match(renderBody.plan.jobs[1]!.effective_script, /study\.build_domain_mesh\(\)/);
 
       // 4. Create multi-file study & verify file listing + path traversal defense
       const createRes = await fetch(`${baseUrl}/api/scenarios`, {
@@ -372,12 +374,12 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       );
       assert.equal(anisPyRes.status, 200);
       const anisPyBody = (await anisPyRes.json()) as { file: { content: string } };
-      assert.match(anisPyBody.file.content, /from fullmagvalid_harness import/);
-      assert.match(anisPyBody.file.content, /check_id="m0_stage1"/);
-      assert.match(anisPyBody.file.content, /check_id="m0_stage2"/);
-      assert.match(anisPyBody.file.content, /check_id="alpha_stage1"/);
-      assert.match(anisPyBody.file.content, /check_id="alpha_stage2"/);
-      assert.match(anisPyBody.file.content, /energy_ratio_R/);
+      assert.match(anisPyBody.file.content, /import fullmag as fm/);
+      assert.match(anisPyBody.file.content, /study = fm\.study\("anisenergy_parity_convergence"\)/);
+      assert.match(anisPyBody.file.content, /film\.alpha = 1\.0/);
+      assert.match(anisPyBody.file.content, /film\.alpha = 0\.0/);
+      assert.match(anisPyBody.file.content, /study\.stages\.add_run\(/);
+      assert.doesNotMatch(anisPyBody.file.content, /from fullmagvalid_harness import/);
 
       // 2. Verify regional-exchange-spatial-convergence metadata, default_variants, and package files
       const regRes = await fetch(`${baseUrl}/api/scenarios/regional-exchange-spatial-convergence`);
@@ -412,11 +414,13 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       );
       assert.equal(regPyRes.status, 200);
       const regPyBody = (await regPyRes.json()) as { file: { content: string } };
-      assert.match(regPyBody.file.content, /from fullmagvalid_harness import/);
+      assert.match(regPyBody.file.content, /import fullmag as fm/);
+      assert.match(regPyBody.file.content, /study = fm\.study\("regional_exchange_spatial_convergence"\)/);
       assert.match(regPyBody.file.content, /energy_relative/);
       assert.match(regPyBody.file.content, /field_relative_l2/);
       assert.match(regPyBody.file.content, /amplitude_relative/);
-      assert.match(regPyBody.file.content, /AirBoxPolicy/);
+      assert.match(regPyBody.file.content, /rod\.add_region\(/);
+      assert.doesNotMatch(regPyBody.file.content, /from fullmagvalid_harness import/);
 
       // 3. Verify 100% universality for any arbitrary scenario directory (including nested variants/*.py & symlink rejection)
       const customRoot = mkdtempSync(path.join(os.tmpdir(), "fmv-v3-universal-"));
