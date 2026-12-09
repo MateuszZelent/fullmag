@@ -1027,6 +1027,7 @@ export function useMeshBuildCurrent(options: ResourceHookOptions = {}) {
   const { resourceKey, sessionIdentity } = useSessionScopedResourceKey(
     MESH_BUILD_CURRENT_RESOURCE_KEY,
   );
+  const hasMeshBuildApi = typeof api?.meshing?.builds?.current === "function";
   const load = useCallback(
     ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) =>
       api.meshing.builds.current({ sessionScopeKey, signal }),
@@ -1034,7 +1035,7 @@ export function useMeshBuildCurrent(options: ResourceHookOptions = {}) {
   );
 
   return useResource<MeshActiveBuildResource>({
-    enabled: options.enabled !== false && sessionIdentity !== null,
+    enabled: options.enabled !== false && sessionIdentity !== null && hasMeshBuildApi,
     load,
     resolveRevision: resolveJsonResourceRevision,
     resourceKey,
@@ -1048,6 +1049,7 @@ export function useMeshBuildLatestSuccessful(
   const { resourceKey, sessionIdentity } = useSessionScopedResourceKey(
     MESH_BUILD_LATEST_SUCCESSFUL_RESOURCE_KEY,
   );
+  const hasMeshBuildApi = typeof api?.meshing?.builds?.latestSuccessful === "function";
   const load = useCallback(
     ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) =>
       api.meshing.builds.latestSuccessful({ sessionScopeKey, signal }),
@@ -1055,7 +1057,7 @@ export function useMeshBuildLatestSuccessful(
   );
 
   return useResource<MeshLastSuccessfulBuildResource>({
-    enabled: options.enabled !== false && sessionIdentity !== null,
+    enabled: options.enabled !== false && sessionIdentity !== null && hasMeshBuildApi,
     load,
     resolveRevision: resolveJsonResourceRevision,
     resourceKey,

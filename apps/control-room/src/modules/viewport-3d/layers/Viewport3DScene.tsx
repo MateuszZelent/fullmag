@@ -222,6 +222,10 @@ import {
   type TextureInspectorDraftBinding,
 } from "@/shared/domain/magnetization-texture/textureDraftBridge";
 
+import { VortexCoreOverlayLayer, type VortexCoreOverlayModel } from "./VortexCoreOverlayLayer";
+import { SpatialFftModeLayer } from "./SpatialFftModeLayer";
+import type { SpatialFftOverlayModel } from "./useSpatialFftOverlay";
+
 const EMPTY_REGION_OVERLAYS: readonly RegionOverlayInput[] = [];
 
 interface Viewport3DSceneProps {
@@ -371,6 +375,8 @@ interface Viewport3DSceneProps {
   viewCubeVisible: boolean;
   visualProfileId: Viewport3DVisualProfileId;
   qualityProfileId?: Viewport3DVisualProfileId;
+  vortexCoreOverlay?: VortexCoreOverlayModel | null;
+  spatialFftOverlay?: SpatialFftOverlayModel | null;
 }
 
 interface Viewport3DViewportSize {
@@ -2540,6 +2546,8 @@ export function Viewport3DScene({
   viewCubeVisible,
   visualProfileId,
   qualityProfileId,
+  vortexCoreOverlay = null,
+  spatialFftOverlay = null,
 }: Viewport3DSceneProps) {
   // The renderer reconciles separately and may still run worker-producing
   // effects while the enclosing DOM viewport is being removed.
@@ -3065,6 +3073,20 @@ export function Viewport3DScene({
               : colors.textSecondary ?? colors.wire
           }
           model={frozenSpinsOverlayModel}
+          tracker={tracker}
+        />
+      ) : null}
+      {vortexCoreOverlay ? (
+        <VortexCoreOverlayLayer
+          colors={colors}
+          model={vortexCoreOverlay}
+          tracker={tracker}
+        />
+      ) : null}
+      {spatialFftOverlay ? (
+        <SpatialFftModeLayer
+          colors={colors}
+          model={spatialFftOverlay}
           tracker={tracker}
         />
       ) : null}

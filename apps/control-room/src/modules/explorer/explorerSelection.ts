@@ -811,6 +811,38 @@ export function selectionRefFromNode(node: ExplorerNode): SelectionRef | null {
         type: "oersted-field",
       };
     }
+    if (node.physicsModuleKind === "tunnel_barrier") {
+      return {
+        kind: "physics.tunnel-barrier",
+        nodeId: node.id,
+        tunnelBarrierId: node.physicsModuleId,
+        type: "tunnel-barrier",
+      };
+    }
+    if (node.physicsModuleKind === "exchange_bias") {
+      return {
+        kind: "physics.exchange-bias",
+        nodeId: node.id,
+        exchangeBiasId: node.physicsModuleId,
+        type: "exchange-bias",
+      };
+    }
+    if (node.physicsModuleKind === "interfacial_anisotropy") {
+      return {
+        kind: "physics.interfacial-anisotropy",
+        nodeId: node.id,
+        interfacialAnisotropyId: node.physicsModuleId,
+        type: "interfacial-anisotropy",
+      };
+    }
+    if (node.physicsModuleKind === "external_circuit") {
+      return {
+        kind: "physics.external-circuit",
+        nodeId: node.id,
+        externalCircuitId: node.physicsModuleId,
+        type: "external-circuit",
+      };
+    }
     if (node.physicsModuleKind === "regional_field_drive") {
       return {
         fieldDriveId: node.physicsModuleId,
@@ -993,6 +1025,10 @@ export function selectionFromExplorerNode(node: ExplorerNode): Omit<Selection, "
       ref?.type === "spin-interface" ||
       ref?.type === "spin-torque" ||
       ref?.type === "oersted-field" ||
+      ref?.type === "tunnel-barrier" ||
+      ref?.type === "exchange-bias" ||
+      ref?.type === "interfacial-anisotropy" ||
+      ref?.type === "external-circuit" ||
       ref?.type === "physics-field-drive" ||
       ref?.type === "physics-module")
       ? ref.kind

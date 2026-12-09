@@ -342,6 +342,7 @@ fn build_zl_stt(plan: &FdmPlanIR) -> Option<ZhangLiSttConfig> {
         formula: match plan.zhang_li_formula_version.as_deref() {
             Some("zhang_li.mumax3.v1") => ZhangLiFormula::Mumax3V1,
             Some("zhang_li.fullmag.v1") => ZhangLiFormula::FullmagV1,
+            Some("zhang_li.fullmag.v2") => ZhangLiFormula::FullmagV2,
             _ => ZhangLiFormula::LegacyFullmagV0,
         },
         current_density: j,

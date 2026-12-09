@@ -36,6 +36,8 @@ const mockState = vi.hoisted(() => ({
   bDemagStatus: "idle" as "idle" | "loading" | "ready" | "error",
   buildCurrent: null as Record<string, unknown> | null,
   buildLatest: null as Record<string, unknown> | null,
+  commandQueue: { commands: [] as Array<Record<string, unknown>>, revision: 1 },
+  isCommandEnabled: vi.fn((_id: string) => true),
   diagnostics: {
     diagnostics: [] as Array<Record<string, unknown>>,
     scene_revision: 4,
@@ -219,7 +221,7 @@ vi.mock("@/kernel/KernelContext", async () => {
       execute: kernelSpies.executeCommand,
       getSessionScopeKey: () =>
         "session=session-fdm-airbox&epoch=1&request_scope_epoch=1",
-      isEnabled: () => true,
+      isEnabled: (id: string) => mockState.isCommandEnabled(id),
     },
     diagnosticRecorder: { record: vi.fn() },
     layout: {
@@ -309,6 +311,14 @@ vi.mock("@/kernel/resources/studyRuntimeResources", () => ({
   shouldLoadRuntimeMeshBuild: () => true,
   shouldLoadRuntimeMeshManifest: () => true,
   shouldLoadRuntimeMeshSummary: () => true,
+  useCommandQueueResource: () => ({
+    data: mockState.commandQueue,
+    error: null,
+    refetch: vi.fn(),
+    refreshError: null,
+    revision: mockState.commandQueue.revision,
+    status: "ready" as const,
+  }),
   useFieldMetaResource: () => ({
     data: mockState.bDemagMeta,
     error: null,
@@ -888,6 +898,99 @@ describe("Wave 5 Slice 3 — Airbox & Boundary Faces 100% Feature-Parity Suite",
     expect(harness.container.textContent).toContain("Backend-effective Values");
     assertCleanInspectorDom(harness.container);
 
+    // When backend effective_config reports zero padding [0, 0, 0] in FEM mode,
+    // Load Effective Defaults must populate positive padding from the scene object envelope instead of [0, 0, 0].
+    mockState.policy = {
+      config: null,
+      effective_config: {
+        airbox_hmax: 4e-8,
+        mode: "auto",
+        padding: [0, 0, 0],
+      },
+      revision: 3,
+    };
+    await act(async () => {
+      harness.root.render(
+        createElement(
+          InspectorEditSessionProvider,
+          null,
+          createElement(AirboxMeshParametersInspectorSpecPanel, {
+            selection: {
+              kind: "airbox.mesh.parameters",
+              label: "Parameters",
+              moduleSource: "explorer",
+              nodeId: "model:airbox:mesh:parameters",
+              objectId: null,
+              ref: null,
+            },
+          }),
+        ),
+      );
+    });
+    const loadDefaultsButton = findElement(
+      harness.container,
+      (el) =>
+        el.tagName === "BUTTON" &&
+        Boolean(el.textContent?.includes("Load Effective Defaults")),
+    );
+    expect(loadDefaultsButton).not.toBeNull();
+    await act(async () => {
+      loadDefaultsButton!.click();
+    });
+    const applyZeroDefaultsBtn = findElement(
+      harness.container,
+      (el) =>
+        el.tagName === "BUTTON" &&
+        Boolean(el.textContent?.includes("Apply Policy")),
+    );
+    expect(applyZeroDefaultsBtn).not.toBeNull();
+    kernelSpies.replaceUniversePolicy.mockClear();
+    await act(async () => {
+      applyZeroDefaultsBtn!.click();
+    });
+    const seededPadding = (
+      kernelSpies.replaceUniversePolicy.mock.calls[0]?.[0] as {
+        config?: { padding?: number[] };
+      } | undefined
+    )?.config?.padding;
+    expect(Array.isArray(seededPadding)).toBe(true);
+    expect(seededPadding?.every((v) => typeof v === "number" && v > 0)).toBe(true);
+    kernelSpies.replaceUniversePolicy.mockClear();
+
+    // Restore original mockState.policy before build-history restore check below
+    mockState.policy = {
+      config: null,
+      effective_config: {
+        airbox_curvature_factor: 0.35,
+        airbox_grading: "geometric",
+        airbox_growth_rate: 1.3,
+        airbox_hmax: 5e-8,
+        airbox_hmin: 8e-9,
+        airbox_narrow_region_resolution: 3,
+        mode: "auto",
+        padding: [1e-7, 1e-7, 1e-7],
+      },
+      revision: 2,
+    };
+    await act(async () => {
+      harness.root.render(
+        createElement(
+          InspectorEditSessionProvider,
+          null,
+          createElement(AirboxMeshParametersInspectorSpecPanel, {
+            selection: {
+              kind: "airbox.mesh.parameters",
+              label: "Parameters",
+              moduleSource: "explorer",
+              nodeId: "model:airbox:mesh:parameters",
+              objectId: null,
+              ref: null,
+            },
+          }),
+        ),
+      );
+    });
+
     // Emit build-history restore event over kernel bus
     await act(async () => {
       busHolder.current!.emit("mesh:build-history-restore-requested", {
@@ -1415,6 +1518,83 @@ describe("Wave 5 Slice 3 — Airbox & Boundary Faces 100% Feature-Parity Suite",
       "study.cancel-build-and-run",
       expect.anything(),
     );
+
+    // When no build is active (only idle / pending phases, empty queue), do NOT treat pending as active
+    kernelSpies.executeCommand.mockClear();
+    mockState.buildCurrent = {
+      active_build: null,
+      mesh_pipeline_status: [],
+      revision: 1,
+    };
+    mockState.commandQueue = { commands: [], revision: 1 };
+    await act(async () => {
+      harness.root.render(
+        createElement(
+          InspectorEditSessionProvider,
+          null,
+          createElement(AirboxMeshBuildInspectorSpecPanel, {
+            selection: {
+              kind: "airbox.mesh.build",
+              label: "Build",
+              moduleSource: "explorer",
+              nodeId: "model:airbox:mesh:build",
+              objectId: null,
+              ref: null,
+            },
+          }),
+        ),
+      );
+    });
+    expect(
+      findElements(
+        harness.container,
+        (el) => el.tagName === "BUTTON" && el.textContent?.trim() === "Cancel",
+      ),
+    ).toHaveLength(0);
+
+    // When command queue has an active mesh_build command and study.cancel-build-and-run is disabled,
+    // show Cancel and dispatch mesh.cancel-build (NEVER study.stop!)
+    mockState.isCommandEnabled.mockReturnValue(false);
+    mockState.commandQueue = {
+      commands: [{ command_id: "cmd-mesh-1", kind: "mesh_build", seq: 1, status: "running" }],
+      revision: 2,
+    };
+    await act(async () => {
+      harness.root.render(
+        createElement(
+          InspectorEditSessionProvider,
+          null,
+          createElement(AirboxMeshBuildInspectorSpecPanel, {
+            selection: {
+              kind: "airbox.mesh.build",
+              label: "Build",
+              moduleSource: "explorer",
+              nodeId: "model:airbox:mesh:build",
+              objectId: null,
+              ref: null,
+            },
+          }),
+        ),
+      );
+    });
+    const queueCancelBtn = findElements(
+      harness.container,
+      (el) => el.tagName === "BUTTON" && el.textContent?.trim() === "Cancel",
+    )[0];
+    expect(queueCancelBtn).toBeTruthy();
+    await act(async () => {
+      queueCancelBtn!.click();
+    });
+    expect(kernelSpies.executeCommand).toHaveBeenCalledWith(
+      "mesh.cancel-build",
+      expect.anything(),
+    );
+    expect(kernelSpies.executeCommand).not.toHaveBeenCalledWith(
+      "study.stop",
+      expect.anything(),
+    );
+    mockState.isCommandEnabled.mockReturnValue(true);
+    mockState.commandQueue = { commands: [], revision: 1 };
   });
 
   it("boundary-faces.root: reads outer_boundary carriers, converts areaUnit in table, wires real 3D display, and commits canonical merge_patch on study", async () => {

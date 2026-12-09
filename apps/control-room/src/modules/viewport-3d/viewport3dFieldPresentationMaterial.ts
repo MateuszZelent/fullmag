@@ -50,7 +50,7 @@ export class Viewport3DFieldPresentationMaterial extends MeshStandardMaterial {
         .replace("#include <begin_vertex>", `#include <begin_vertex>\n${projection}\n${VIEWPORT_3D_TRIM_VERTEX_BODY_GLSL}`);
       shader.fragmentShader = shader.fragmentShader
         .replace("#include <common>", `#include <common>\n${fragment.declarations}`)
-        .replace("#include <color_fragment>", `#include <color_fragment>\n{\n${color}\n  diffuseColor.rgb *= srgbToLinearVec3(base);\n  fmEvaluateTrimAndPeel(diffuseColor.rgb, diffuseColor.a);\n}`);
+        .replace("#include <color_fragment>", `#include <color_fragment>\n{\n${color}\n  diffuseColor.rgb *= srgbToLinearVec3(base);\n  if (fmAmplitudeAlphaEnabled == 1) {\n    diffuseColor.a *= clamp(vAlphaWeight, 0.0, 1.0);\n    if (diffuseColor.a < 0.01) discard;\n  }\n  fmEvaluateTrimAndPeel(diffuseColor.rgb, diffuseColor.a);\n}`);
     };
   }
 

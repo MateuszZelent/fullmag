@@ -1,7 +1,8 @@
 use crate::eigen_contract::{EigenSpectrumScopeIR, KPointIR, SampleSelectorIR};
 use crate::study::{
     AutosaveFormatIR, AutosaveLayoutIR, EquilibriumSourceIR, FieldAutosaveIR, KSamplingIR,
-    OutputIR, SamplingIR, SamplingPeriodPolicyIR, StageAutosaveIR, TableAutosaveIR,
+    ModalStorageProfileIR, OutputIR, SamplingIR, SamplingPeriodPolicyIR, StageAutosaveIR,
+    TableAutosaveIR,
 };
 use crate::FrequencyResponseOutputIR;
 use serde::de::{DeserializeSeed, SeqAccess, Visitor};
@@ -128,6 +129,10 @@ enum OutputV04Wire {
         branches: Vec<u32>,
         #[serde(default)]
         sample_selector: Option<SampleSelectorV04Wire>,
+        #[serde(default)]
+        profile: ModalStorageProfileIR,
+        #[serde(default)]
+        legacy_export: bool,
     },
     DispersionCurve {
         name: String,
@@ -222,12 +227,16 @@ impl From<OutputV04Wire> for OutputIR {
                 indices,
                 branches,
                 sample_selector,
+                profile,
+                legacy_export,
             } => Self::EigenMode {
                 field,
                 all_modes,
                 indices,
                 branches,
                 sample_selector: sample_selector.map(Into::into),
+                profile,
+                legacy_export,
             },
             OutputV04Wire::DispersionCurve {
                 name,

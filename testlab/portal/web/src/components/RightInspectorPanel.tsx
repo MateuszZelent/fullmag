@@ -63,7 +63,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
         <div className="fm-inspector__header">
           <div className="fm-inspector__path-bar">
             <span style={{ fontSize: 12, color: "var(--fm-text-muted)" }}>
-              TestLab / Szczegóły
+              FullMagValid / Szczegóły
             </span>
           </div>
           <div className="tl-inspector-identity">
@@ -103,7 +103,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
         <div className="fm-inspector__path-bar">
           <nav className="fm-inspector__breadcrumbs" aria-label="Ścieżka inspektora">
             <ol className="fm-inspector__breadcrumb-list">
-              <li className="fm-inspector__breadcrumb-item">TestLab</li>
+              <li className="fm-inspector__breadcrumb-item">FullMagValid</li>
               <li className="fm-inspector__breadcrumb-separator" aria-hidden="true">
                 <ChevronRight size={12} />
               </li>
@@ -228,6 +228,32 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                     <dd>{focusEnv?.name ?? focusRun.environment_id}</dd>
                   </div>
                   <div className="tl-kv-row">
+                    <dt>Żądana rewizja</dt>
+                    <dd>
+                      {focusRun.requested_ref ?? focusRun.target_checkout ?? "—"}
+                      {focusRun.requested_commit_sha ? ` (${focusRun.requested_commit_sha.slice(0, 8)})` : ""}
+                    </dd>
+                  </div>
+                  <div className="tl-kv-row">
+                    <dt>Wykonany SHA</dt>
+                    <dd>
+                      {focusRun.executed_commit_sha
+                        ? focusRun.executed_commit_sha.slice(0, 12)
+                        : focusRun.target_commit
+                          ? focusRun.target_commit.slice(0, 12)
+                          : "oczekuje"}
+                      {focusRun.commit_mismatch ? " (MISMATCH!)" : ""}
+                    </dd>
+                  </div>
+                  <div className="tl-kv-row">
+                    <dt>Tor CPU/GPU</dt>
+                    <dd>{focusRun.resolved_lane ?? focusRun.requested_lane ?? "—"}</dd>
+                  </div>
+                  <div className="tl-kv-row">
+                    <dt>Proweniencja</dt>
+                    <dd>{focusRun.provenance_completeness ?? "legacy"}</dd>
+                  </div>
+                  <div className="tl-kv-row">
                     <dt>Wersja badanego SW</dt>
                     <dd>{focusAttempt?.target_software_version ?? "oczekuje na wykonawcę"}</dd>
                   </div>
@@ -262,6 +288,29 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                     <dt>entrypoint</dt>
                     <dd>{version.entrypoint}</dd>
                   </div>
+                  <div className="tl-kv-row">
+                    <dt>Poziom / Obszar</dt>
+                    <dd>
+                      {version.test_level} · {version.product_area}
+                    </dd>
+                  </div>
+                  <div className="tl-kv-row">
+                    <dt>Poziom dowodu</dt>
+                    <dd>{version.evidence_tier}</dd>
+                  </div>
+                  <div className="tl-kv-row">
+                    <dt>Adapter / Tor</dt>
+                    <dd>
+                      {version.execution_adapter}
+                      {version.requested_lane ? ` · ${version.requested_lane}` : ""}
+                    </dd>
+                  </div>
+                  {version.watch_paths && version.watch_paths.length > 0 ? (
+                    <div className="tl-kv-row">
+                      <dt>Śledzone ścieżki</dt>
+                      <dd>{version.watch_paths.join(", ")}</dd>
+                    </div>
+                  ) : null}
                   <div className="tl-kv-row">
                     <dt>Kroki / Asercje</dt>
                     <dd>

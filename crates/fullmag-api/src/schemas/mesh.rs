@@ -1416,6 +1416,13 @@ pub struct MeshActiveBuildResource {
     pub last_build_error: Option<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, ToSchema)]
+pub struct MeshBuildCancelResponse {
+    pub cancelled: bool,
+    pub command_id: String,
+    pub status: String,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, ToSchema)]
 pub struct MeshBuildHistoryResource {
     pub revision: u64,

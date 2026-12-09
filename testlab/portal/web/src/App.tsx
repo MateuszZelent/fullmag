@@ -1,30 +1,36 @@
 import {
+  ArrowLeft,
   CalendarClock,
   Cpu,
-  FileCode2,
-  FilePlus2,
-  FileText,
+  LayoutGrid,
   ListChecks,
   MonitorPlay,
   Plus,
   Server,
+  Sparkles,
   Workflow,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type {
   AttemptEventRecord,
+  ComparisonCampaignRecord,
   EnvironmentRecord,
+  ExecutionLane,
+  HubUpdateStatusSnapshot,
   LabRunRecord,
   PipelineRunRecord,
   PortalStatusSnapshot,
   PortalStreamMessage,
   ProvisionerCheckoutInfo,
+  RunnerNodeRecord,
   ScenarioDetailRecord,
   ScenarioMode,
   ScenarioRecord,
   ScenarioVersionRecord,
   ScheduleRecord,
+  SuiteRunRecord,
+  TargetRefKind,
   TestPipelineRecord,
   TestSuiteRecord,
   UiScope,
@@ -33,16 +39,25 @@ import type {
 } from "@testlab/contracts";
 import { validateScenarioDraftInput } from "@testlab/contracts";
 
-import { ApiClientError, testlabApi } from "./api/client";
+import {
+  ApiClientError,
+  type AuthStatusResponse,
+  type RemoteStatusResponse,
+  setApiUnauthorizedHandler,
+  testlabApi,
+} from "./api/client";
 import { AppHeader } from "./components/AppHeader";
+import { ApiTokensModal, GitHubAuthGate } from "./components/AuthGateAndTokens";
+import { HubUpdateModal } from "./components/HubUpdateModal";
 import { BottomDock, type BottomDockTabId } from "./components/BottomDock";
 import { CommandPalette, type CommandPaletteAction } from "./components/CommandPalette";
-import { CommandRibbon, type RibbonTabId } from "./components/CommandRibbon";
 import { EnvironmentsView } from "./components/EnvironmentsView";
+import { FullmagCodeEditor } from "./components/FullmagCodeEditor";
 import { LeftNavigationPanel } from "./components/LeftNavigationPanel";
 import { QueueView } from "./components/QueueView";
+import { RegressionMatrixView } from "./components/RegressionMatrixView";
 import { RightInspectorPanel } from "./components/RightInspectorPanel";
-import { ScenarioCard } from "./components/ScenarioCard";
+import { ScenarioCard, type ScenarioCardSubTab } from "./components/ScenarioCard";
 import { ScenarioDraftForm } from "./components/ScenarioDraftForm";
 import { SchedulesView } from "./components/SchedulesView";
 import {
@@ -52,6 +67,7 @@ import {
   type RightSectionId,
 } from "./components/SideRail";
 import { StatusBar } from "./components/StatusBar";
+import { StudyWizard } from "./components/StudyWizard";
 import { SuitesPipelinesView } from "./components/SuitesPipelinesView";
 import { useTheme } from "./hooks/useTheme";
 import {
@@ -63,6 +79,16 @@ import {
   upsertScenarioRecord,
   type DraftFormState,
 } from "./model/draftFormModel";
+import {
+  buildTargetRevisionPayload,
+  createDefaultTargetRevision,
+  summarizeFreshnessCounts,
+  type TargetRevisionSelection,
+} from "./model/v2Helpers";
+import {
+  createDefaultStudyVariants,
+  isPhysicalSolverStudy,
+} from "./model/v3Helpers";
 
 function createClientIdempotencyKey(prefix: string): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -71,27 +97,44 @@ function createClientIdempotencyKey(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-type CenterTabId = "card" | "draft" | "yaml" | "queue" | "suites" | "schedules" | "environments";
+type CenterTabId =
+  | "card"
+  | "wizard"
+  | "matrix"
+  | "draft"
+  | "yaml"
+  | "queue"
+  | "suites"
+  | "schedules"
+  | "environments";
 
 interface PersistedLayout {
   leftOpen: boolean;
   rightOpen: boolean;
   bottomExpanded: boolean;
-  ribbonExpanded: boolean;
   leftWidth: number;
   rightWidth: number;
   bottomHeight: number;
 }
 
-const LAYOUT_STORAGE_KEY = "testlab.workspace.layout.v1";
+const LAYOUT_STORAGE_KEY = "testlab.workspace.layout.v3";
 const DEFAULT_LAYOUT: PersistedLayout = {
   leftOpen: true,
-  rightOpen: true,
+  rightOpen: false,
   bottomExpanded: false,
-  ribbonExpanded: true,
-  leftWidth: 272,
-  rightWidth: 380,
+  leftWidth: 276,
+  rightWidth: 360,
   bottomHeight: 220,
+};
+
+const EMPTY_FILTERS: Record<LeftSectionId, string> = {
+  solver_headless: "",
+  ui: "",
+  matrix: "",
+  suites: "",
+  runs: "",
+  schedules: "",
+  environments: "",
 };
 
 function readPersistedLayout(): PersistedLayout {
@@ -107,10 +150,6 @@ function readPersistedLayout(): PersistedLayout {
         typeof parsed.bottomExpanded === "boolean"
           ? parsed.bottomExpanded
           : DEFAULT_LAYOUT.bottomExpanded,
-      ribbonExpanded:
-        typeof parsed.ribbonExpanded === "boolean"
-          ? parsed.ribbonExpanded
-          : DEFAULT_LAYOUT.ribbonExpanded,
       leftWidth:
         typeof parsed.leftWidth === "number" && parsed.leftWidth >= 200 && parsed.leftWidth <= 400
           ? parsed.leftWidth
@@ -136,9 +175,8 @@ function readPersistedLayout(): PersistedLayout {
 export function App() {
   const { theme, toggleTheme } = useTheme();
 
-  // Shell layout state (Control Room parity)
+  // Shell layout state (Control Room parity — single clean navigation, right inspector closed by default)
   const [layout, setLayout] = useState<PersistedLayout>(readPersistedLayout);
-  const [ribbonTab, setRibbonTab] = useState<RibbonTabId>("scenarios");
   const [leftSection, setLeftSection] = useState<LeftSectionId>("solver_headless");
   const [lastActiveMode, setLastActiveMode] = useState<ScenarioMode>("solver_headless");
   const [rightSection, setRightSection] = useState<RightSectionId>("details");
@@ -146,6 +184,15 @@ export function App() {
   const [bottomTab, setBottomTab] = useState<BottomDockTabId>("events");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const centerScrollRef = useRef<HTMLDivElement | null>(null);
+
+  // Auth & tokens modal state
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authInitFailed, setAuthInitFailed] = useState(false);
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [tokensModalOpen, setTokensModalOpen] = useState(false);
+  const [hubUpdateModalOpen, setHubUpdateModalOpen] = useState(false);
+  const [hubUpdateStatus, setHubUpdateStatus] = useState<HubUpdateStatusSnapshot | null>(null);
 
   // Server data
   const [connected, setConnected] = useState(true);
@@ -157,17 +204,29 @@ export function App() {
   const [events, setEvents] = useState<AttemptEventRecord[]>([]);
   const [workers, setWorkers] = useState<WorkerRegistrationRecord[]>([]);
   const [suites, setSuites] = useState<TestSuiteRecord[]>([]);
+  const [suiteRuns, setSuiteRuns] = useState<SuiteRunRecord[]>([]);
   const [pipelines, setPipelines] = useState<TestPipelineRecord[]>([]);
   const [pipelineRuns, setPipelineRuns] = useState<PipelineRunRecord[]>([]);
   const [schedules, setSchedules] = useState<ScheduleRecord[]>([]);
+  const [remoteStatus, setRemoteStatus] = useState<RemoteStatusResponse | null>(null);
+  const [runnerNodes, setRunnerNodes] = useState<RunnerNodeRecord[]>([]);
+  const [syncingRemote, setSyncingRemote] = useState(false);
+  const [rerunningImpacted, setRerunningImpacted] = useState(false);
+  const [historyRefreshNonce, setHistoryRefreshNonce] = useState(0);
+  const [campaignRefreshNonce, setCampaignRefreshNonce] = useState(0);
+  const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
+  const [targetRevision, setTargetRevision] = useState<TargetRevisionSelection>(
+    createDefaultTargetRevision,
+  );
+  const [scenarioCardSubTab, setScenarioCardSubTab] = useState<ScenarioCardSubTab>("dag");
   const [provisionerAvailable, setProvisionerAvailable] = useState(false);
   const [provisionerReason, setProvisionerReason] = useState<string | undefined>(undefined);
   const [checkouts, setCheckouts] = useState<ProvisionerCheckoutInfo[]>([]);
   const [selectedCheckout, setSelectedCheckout] = useState<string>("");
   const [provisionMode, setProvisionMode] = useState<"reuse_or_build" | "rebuild">("reuse_or_build");
 
-  // Selection & filter state
-  const [filterText, setFilterText] = useState("");
+  // Selection & per-section isolated filter state
+  const [filterBySection, setFilterBySection] = useState<Record<LeftSectionId, string>>(EMPTY_FILTERS);
   const [selectedScenario, setSelectedScenario] = useState<ScenarioDetailRecord | null>(null);
   const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
@@ -251,18 +310,33 @@ export function App() {
     }
   }, [centerTab, selectedScenario?.scenario_id, selectedRunId]);
 
+  const runsRef = useRef(runs);
+  runsRef.current = runs;
+
   const loadScenarioDetail = useCallback(
-    async (scenarioId: string, options?: { openCardTab?: boolean }) => {
+    async (
+      scenarioId: string,
+      options?: { openCardTab?: boolean; subTab?: ScenarioCardSubTab },
+    ) => {
       const seq = ++detailRequestSeqRef.current;
       try {
-        const detail = await testlabApi.getScenario(scenarioId);
-        // Discard stale responses and never hijack an active draft editor unless explicitly requested.
+        const detail = await testlabApi.getScenario(scenarioId, "master");
+        // Discard stale responses and never hijack an active draft/wizard editor unless explicitly requested.
         if (seq !== detailRequestSeqRef.current) return;
-        if (!options?.openCardTab && centerTabRef.current === "draft") return;
+        if (!options?.openCardTab && (centerTabRef.current === "draft" || centerTabRef.current === "wizard")) return;
         setSelectedScenario(detail);
         setSelectedVersionId(detail.latest_version_id);
+        setSelectedCampaignId(null);
         setSelectedRunId(null);
         setSelectedRunVersion(null);
+        if (options?.subTab) {
+          setScenarioCardSubTab(options.subTab);
+        } else if (isPhysicalSolverStudy(detail)) {
+          const hasAnyRuns = runsRef.current.some((r) => r.scenario_id === detail.scenario_id);
+          setScenarioCardSubTab(hasAnyRuns ? "dag" : "definition");
+        } else {
+          setScenarioCardSubTab("overview");
+        }
         if (options?.openCardTab !== false) {
           setCenterTab("card");
         }
@@ -271,6 +345,19 @@ export function App() {
       }
     },
     [],
+  );
+
+  const handleSelectScenarioSubTab = useCallback(
+    (tab: ScenarioCardSubTab) => {
+      setScenarioCardSubTab(tab);
+      if (typeof window !== "undefined" && selectedScenario) {
+        const url = new URL(window.location.href);
+        url.searchParams.set("scenario", selectedScenario.scenario_id);
+        url.searchParams.set("tab", tab);
+        window.history.replaceState({}, "", url.toString());
+      }
+    },
+    [selectedScenario],
   );
 
   const refreshPortal = useCallback(async () => {
@@ -283,25 +370,32 @@ export function App() {
         eventData,
         workerData,
         suiteData,
+        suiteRunData,
         pipelineData,
         pipelineRunData,
         scheduleData,
         provData,
+        remoteData,
+        nodesData,
       ] = await Promise.all([
         testlabApi.getStatus(),
         testlabApi.listEnvironments(),
-        testlabApi.listScenarios(),
+        testlabApi.listScenarios({ include_freshness: true, ref_name: "master" }),
         testlabApi.listRuns(),
         testlabApi.listEvents(80),
         testlabApi.listWorkers(),
         testlabApi.listSuites().catch(() => [] as TestSuiteRecord[]),
+        testlabApi.listSuiteRuns().catch(() => [] as SuiteRunRecord[]),
         testlabApi.listPipelines().catch(() => [] as TestPipelineRecord[]),
         testlabApi.listPipelineRuns().catch(() => [] as PipelineRunRecord[]),
         testlabApi.listSchedules().catch(() => [] as ScheduleRecord[]),
         testlabApi.listProvisionerCheckouts().catch(() => ({
           available: false,
           checkouts: [] as ProvisionerCheckoutInfo[],
+          nodes: [] as RunnerNodeRecord[],
         })),
+        testlabApi.getRemoteStatus().catch(() => null),
+        testlabApi.listRunnerNodes().catch(() => [] as RunnerNodeRecord[]),
       ]);
 
       setConnected(true);
@@ -312,9 +406,13 @@ export function App() {
       setEvents(eventData);
       setWorkers(workerData);
       setSuites(suiteData);
+      setSuiteRuns(suiteRunData);
       setPipelines(pipelineData);
       setPipelineRuns(pipelineRunData);
       setSchedules(scheduleData);
+      setRemoteStatus(remoteData);
+      const effectiveNodes = nodesData.length > 0 ? nodesData : (provData.nodes ?? []);
+      setRunnerNodes(effectiveNodes);
       setProvisionerAvailable(provData.available);
       setProvisionerReason("reason" in provData ? provData.reason : undefined);
       const discoveredCheckouts = provData.checkouts ?? [];
@@ -324,25 +422,100 @@ export function App() {
         const healthyFirst = discoveredCheckouts.find((c) => c.healthy);
         return healthyFirst?.checkout_id ?? discoveredCheckouts[0]?.checkout_id ?? "master";
       });
+      setSelectedScenario((prev) => {
+        if (!prev) return prev;
+        const freshItem = scenarioData.find((s) => s.scenario_id === prev.scenario_id);
+        return freshItem ? { ...prev, freshness: freshItem.freshness ?? prev.freshness } : prev;
+      });
+      setHistoryRefreshNonce((n) => n + 1);
 
       setSelectedEnvId((prev) =>
         resolvePreferredEnvironmentId(envData, activeModeRef.current, prev),
       );
-    } catch {
+    } catch (error) {
+      if (error instanceof ApiClientError && error.status === 401 && error.code === "AUTH_REQUIRED") {
+        // Handled globally via setApiUnauthorizedHandler(markSessionExpired).
+        return;
+      }
       setConnected(false);
     }
   }, []);
 
+  const markSessionExpired = useCallback(() => {
+    setTokensModalOpen(false);
+    setHubUpdateModalOpen(false);
+    setHubUpdateStatus(null);
+    setAuthStatus((prev) => ({
+      auth_mode: "github_oauth",
+      authenticated: false,
+      user: null,
+      actor: null,
+      is_admin: false,
+      github_repo: prev?.github_repo ?? null,
+      public_origin: prev?.public_origin ?? null,
+    }));
+    setAuthError("Sesja wygasła — zaloguj się ponownie przez GitHub.");
+  }, []);
+
   useEffect(() => {
+    setApiUnauthorizedHandler(markSessionExpired);
+    return () => setApiUnauthorizedHandler(null);
+  }, [markSessionExpired]);
+
+  const checkAuthStatus = useCallback(async () => {
+    setAuthLoading(true);
+    setAuthInitFailed(false);
+    try {
+      const st = await testlabApi.getAuthStatus();
+      setAuthStatus(st);
+      setAuthError(null);
+      setConnected(true);
+    } catch {
+      setConnected(false);
+      setAuthInitFailed(true);
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  const isAuthLocked = Boolean(
+    authStatus && authStatus.auth_mode === "github_oauth" && !authStatus.authenticated,
+  );
+  const isAuthReady = !authLoading && !authInitFailed && Boolean(authStatus) && !isAuthLocked;
+
+  useEffect(() => {
+    void checkAuthStatus();
+  }, [checkAuthStatus]);
+
+  useEffect(() => {
+    if (!isAuthReady || !authStatus?.is_admin) return;
+    void testlabApi.getHubUpdateStatus().then(setHubUpdateStatus).catch(() => {});
+  }, [isAuthReady, authStatus?.is_admin, remoteStatus?.master?.commit_sha]);
+
+  useEffect(() => {
+    if (!isAuthReady) return;
     void refreshPortal();
-  }, [refreshPortal]);
+  }, [isAuthReady, refreshPortal]);
 
   // Global live SSE subscription so queue, status bar, runs, events, and pipeline runs update automatically.
   useEffect(() => {
-    if (typeof EventSource === "undefined") return;
+    if (!isAuthReady || typeof EventSource === "undefined") return;
     const es = new EventSource("/api/stream");
     es.onopen = () => setConnected(true);
-    es.onerror = () => setConnected(false);
+    es.onerror = () => {
+      setConnected(false);
+      if (authStatus?.auth_mode === "github_oauth") {
+        void testlabApi
+          .getAuthStatus()
+          .then((st) => {
+            if (!st.authenticated) {
+              es.close();
+              markSessionExpired();
+            }
+          })
+          .catch(() => {});
+      }
+    };
 
     const onRunUpdated = (ev: MessageEvent) => {
       try {
@@ -356,6 +529,20 @@ export function App() {
             : [updatedRun, ...prev];
         });
         void testlabApi.getStatus().then(setStatus).catch(() => {});
+        if (updatedRun.status === "completed" || updatedRun.status === "cancelled") {
+          setHistoryRefreshNonce((n) => n + 1);
+          void testlabApi
+            .listScenarios({ include_freshness: true, ref_name: "master" })
+            .then((freshScenarios) => {
+              setScenarios(freshScenarios);
+              setSelectedScenario((prev) => {
+                if (!prev) return prev;
+                const match = freshScenarios.find((s) => s.scenario_id === prev.scenario_id);
+                return match ? { ...prev, freshness: match.freshness ?? prev.freshness } : prev;
+              });
+            })
+            .catch(() => {});
+        }
       } catch {
         // Ignore.
       }
@@ -388,38 +575,214 @@ export function App() {
       }
     };
 
+    const onSuiteRunUpdated = (ev: MessageEvent) => {
+      try {
+        const msg = JSON.parse(ev.data) as PortalStreamMessage;
+        const sr = (msg.payload as { suite_run?: SuiteRunRecord }).suite_run;
+        if (!sr) return;
+        setSuiteRuns((prev) => {
+          const exists = prev.some((s) => s.suite_run_id === sr.suite_run_id);
+          return exists
+            ? prev.map((s) => (s.suite_run_id === sr.suite_run_id ? sr : s))
+            : [sr, ...prev];
+        });
+      } catch {
+        // Ignore.
+      }
+    };
+
+    let disposed = false;
+    let remoteRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let remoteRefreshInFlight = false;
+    let remoteRefreshPending = false;
+    const flushRemoteRefresh = () => {
+      if (disposed) return;
+      if (remoteRefreshInFlight) {
+        remoteRefreshPending = true;
+        return;
+      }
+      remoteRefreshInFlight = true;
+      remoteRefreshPending = false;
+      void Promise.all([
+        testlabApi.getRemoteStatus().then((data) => {
+          if (!disposed) setRemoteStatus(data);
+        }).catch(() => {}),
+        testlabApi
+          .listScenarios({ include_freshness: true, ref_name: "master" })
+          .then((freshScenarios) => {
+            if (disposed) return;
+            setScenarios(freshScenarios);
+            setSelectedScenario((prev) => {
+              if (!prev) return prev;
+              const match = freshScenarios.find((s) => s.scenario_id === prev.scenario_id);
+              return match ? { ...prev, freshness: match.freshness ?? prev.freshness } : prev;
+            });
+          })
+          .catch(() => {}),
+      ]).finally(() => {
+        remoteRefreshInFlight = false;
+        if (disposed) return;
+        setHistoryRefreshNonce((n) => n + 1);
+        if (remoteRefreshPending) {
+          remoteRefreshPending = false;
+          remoteRefreshTimer = setTimeout(flushRemoteRefresh, 400);
+        }
+      });
+    };
+
+    const onRemoteUpdated = () => {
+      if (disposed) return;
+      if (remoteRefreshTimer !== null) {
+        clearTimeout(remoteRefreshTimer);
+      }
+      remoteRefreshTimer = setTimeout(() => {
+        remoteRefreshTimer = null;
+        flushRemoteRefresh();
+      }, 400);
+    };
+
+    const onCampaignUpdated = (ev: MessageEvent) => {
+      try {
+        const msg = JSON.parse(ev.data) as PortalStreamMessage;
+        const camp = (msg.payload as { campaign?: ComparisonCampaignRecord }).campaign;
+        if (camp) {
+          setCampaignRefreshNonce((n) => n + 1);
+        }
+      } catch {
+        // Ignore malformed SSE payload.
+      }
+    };
+
     es.addEventListener("run.updated", onRunUpdated as EventListener);
     es.addEventListener("event.created", onEventCreated as EventListener);
     es.addEventListener("pipeline_run.updated", onPipelineRunUpdated as EventListener);
+    es.addEventListener("suite_run.updated", onSuiteRunUpdated as EventListener);
+    es.addEventListener("remote.updated", onRemoteUpdated as EventListener);
+    es.addEventListener("campaign.updated", onCampaignUpdated as EventListener);
 
     return () => {
+      disposed = true;
+      if (remoteRefreshTimer !== null) {
+        clearTimeout(remoteRefreshTimer);
+      }
       es.close();
     };
-  }, []);
+  }, [authStatus?.auth_mode, isAuthReady, markSessionExpired]);
 
   // Honor deep-links returned by `testlab publish` (`/?scenario=<id>&version=<version_id>`)
+  // and GitHub Issues reports (`/?run=<lab_run_id>`).
   useEffect(() => {
+    if (!isAuthReady) return;
     const params = new URLSearchParams(window.location.search);
+    const linkedRun = params.get("run");
+    if (linkedRun) {
+      void (async () => {
+        try {
+          const run = await testlabApi.getRun(linkedRun);
+          setRuns((prev) =>
+            prev.some((r) => r.lab_run_id === run.lab_run_id) ? prev : [run, ...prev],
+          );
+          selectLeftSection("runs");
+          setSelectedRunId(run.lab_run_id);
+          setCenterTab("queue");
+        } catch {
+          // Ignore stale deep-link run IDs.
+        }
+      })();
+      return;
+    }
+
+    const linkedView = params.get("view");
+    if (linkedView === "matrix") {
+      selectLeftSection("matrix");
+      setCenterTab("matrix");
+      return;
+    }
+
     const linkedScenario = params.get("scenario");
     const linkedVersion = params.get("version");
+    const linkedTab = params.get("tab");
     if (!linkedScenario) return;
     void (async () => {
       try {
-        const detail = await testlabApi.getScenario(linkedScenario);
+        const detail = await testlabApi.getScenario(linkedScenario, "master");
         selectLeftSection(detail.mode);
         setSelectedScenario(detail);
         setSelectedVersionId(linkedVersion || detail.latest_version_id);
         setSelectedRunId(null);
+        if (
+          linkedTab === "definition" ||
+          linkedTab === "variants" ||
+          linkedTab === "dag" ||
+          linkedTab === "results" ||
+          linkedTab === "overview" ||
+          linkedTab === "history" ||
+          linkedTab === "assertions" ||
+          linkedTab === "yaml"
+        ) {
+          setScenarioCardSubTab(linkedTab);
+        } else {
+          setScenarioCardSubTab(isPhysicalSolverStudy(detail) ? "definition" : "overview");
+        }
         setCenterTab("card");
       } catch {
         // Ignore stale deep-link IDs.
       }
     })();
-  }, [selectLeftSection]);
+  }, [isAuthReady, selectLeftSection]);
 
-  // Select first scenario in current mode if nothing is selected and not editing a draft
+  const handleCloseTokensModal = useCallback(() => {
+    setTokensModalOpen(false);
+    setHubUpdateModalOpen(false);
+    setHubUpdateStatus(null);
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await testlabApi.logout();
+    } catch {
+      // Ignore logout transport errors and still refresh auth status.
+    }
+    setTokensModalOpen(false);
+    setHubUpdateModalOpen(false);
+    setHubUpdateStatus(null);
+    setStatus(null);
+    setEnvironments([]);
+    setScenarios([]);
+    setRuns([]);
+    setEvents([]);
+    setWorkers([]);
+    setSuites([]);
+    setSuiteRuns([]);
+    setPipelines([]);
+    setPipelineRuns([]);
+    setSchedules([]);
+    setRemoteStatus(null);
+    setRunnerNodes([]);
+    setCheckouts([]);
+    setSelectedScenario(null);
+    setSelectedVersionId(null);
+    setSelectedRunId(null);
+    setSelectedRunVersion(null);
+    setDraftState(createNeutralDraftState("solver_headless"));
+    setDraftDirty(false);
+    setEditingScenarioId(null);
+    try {
+      const st = await testlabApi.getAuthStatus();
+      setAuthStatus(st);
+      setAuthError(null);
+    } catch {
+      setAuthStatus((prev) =>
+        prev
+          ? { ...prev, authenticated: false, user: null, actor: null, is_admin: false }
+          : null,
+      );
+    }
+  }, []);
+
+  // Select first scenario in current mode if nothing is selected and not editing a draft or wizard
   useEffect(() => {
-    if (centerTab === "draft" || centerTab === "queue") return;
+    if (centerTab === "draft" || centerTab === "wizard" || centerTab === "queue") return;
     if (leftSection !== "solver_headless" && leftSection !== "ui") return;
     if (selectedScenario && selectedScenario.mode === leftSection) {
       return;
@@ -453,21 +816,23 @@ export function App() {
           ...(isNarrow ? { rightOpen: false } : {}),
         };
       });
-      if (section === "runs") {
-        setRibbonTab("runs");
+      if (section === "matrix") {
+        setCenterTab("matrix");
+      } else if (section === "runs") {
         setCenterTab("queue");
       } else if (section === "environments") {
-        setRibbonTab("environments");
         setCenterTab("environments");
       } else if (section === "suites") {
-        setRibbonTab("suites");
         setCenterTab("suites");
       } else if (section === "schedules") {
-        setRibbonTab("suites");
         setCenterTab("schedules");
       } else {
-        setRibbonTab("scenarios");
-        if (centerTab !== "card" && centerTab !== "draft" && centerTab !== "yaml") {
+        if (
+          centerTab !== "card" &&
+          centerTab !== "draft" &&
+          centerTab !== "wizard" &&
+          centerTab !== "yaml"
+        ) {
           setCenterTab("card");
         }
         // Keep environment selector aligned with selected primary mode without clobbering a compatible env.
@@ -517,7 +882,7 @@ export function App() {
       setDraftError(null);
       setDraftIssues([]);
       setBannerNotice(null);
-      setCenterTab("draft");
+      setCenterTab(mode === "solver_headless" ? "wizard" : "draft");
       const envForMode = resolveCompatibleEnvironment(environments, mode, null, "");
       if (envForMode) setSelectedEnvId(envForMode.environment_id);
     },
@@ -600,13 +965,75 @@ export function App() {
     }
   }, [draftState, editingScenarioId, refreshPortal, savingDraft, selectLeftSection]);
 
+  const handleSyncRemote = useCallback(async () => {
+    if (syncingRemote) return;
+    setSyncingRemote(true);
+    try {
+      const res = await testlabApi.syncRemote();
+      setBannerNotice(
+        `Zsynchronizowano remote (${res.summary.refs_synced} gałęzi, ${res.summary.prs_synced} PR, ${res.summary.diffs_synced} diffów, ${res.summary.ci_reports_ingested} raportów CI).`,
+      );
+      await refreshPortal();
+    } catch (error) {
+      setBannerNotice(
+        error instanceof Error
+          ? `Błąd synchronizacji remote: ${error.message}`
+          : "Błąd synchronizacji remote.",
+      );
+    } finally {
+      setSyncingRemote(false);
+    }
+  }, [refreshPortal, syncingRemote]);
+
+  const handleRerunImpacted = useCallback(
+    async (options: { refName: string; includeNeverRun: boolean }) => {
+      if (rerunningImpacted) return;
+      setRerunningImpacted(true);
+      setBannerNotice(null);
+      try {
+        const res = await testlabApi.rerunImpactedScenarios({
+          ref_name: options.refName || "master",
+          include_never_run: options.includeNeverRun,
+          force_rerun: false,
+        });
+        setBannerNotice(
+          res.enqueued.length > 0
+            ? `Dodano do kolejki ${res.enqueued.length} testów wymagających powtórzenia (${res.ref_name}${res.target_commit ? ` @ ${res.target_commit.slice(0, 8)}` : ""})${res.skipped.length > 0 ? ` · pominięto: ${res.skipped.length}` : ""}.`
+            : res.skipped.length > 0
+              ? `Nie zakolejkowano nowych testów (pominięto: ${res.skipped.length}).`
+              : "Brak testów wymagających powtórzenia dla wybranej gałęzi.",
+        );
+        await refreshPortal();
+        if (res.enqueued[0]) {
+          setSelectedRunId(res.enqueued[0].lab_run_id);
+        }
+      } catch (error) {
+        setBannerNotice(
+          error instanceof Error
+            ? `Błąd masowego ponowienia: ${error.message}`
+            : "Błąd masowego ponowienia.",
+        );
+      } finally {
+        setRerunningImpacted(false);
+      }
+    },
+    [refreshPortal, rerunningImpacted],
+  );
+
   const handleEnqueueRun = useCallback(
     async (
       scenarioId: string,
       versionId?: string,
       overrides?: {
         readonly environmentId?: string;
+        readonly targetRefKind?: TargetRefKind | null;
+        readonly targetRef?: string | null;
+        readonly targetNodeId?: string | null;
         readonly targetCheckout?: string | null;
+        readonly targetCommit?: string | null;
+        readonly targetDirty?: boolean;
+        readonly requestedLane?: ExecutionLane | null;
+        readonly forceRerun?: boolean;
         readonly provisionMode?: "reuse_or_build" | "rebuild" | "none" | null;
       },
     ) => {
@@ -617,21 +1044,36 @@ export function App() {
         const detail =
           selectedScenario?.scenario_id === scenarioId
             ? selectedScenario
-            : await testlabApi.getScenario(scenarioId);
+            : await testlabApi.getScenario(scenarioId, "master");
         const targetVer =
           (versionId ? detail.versions.find((v) => v.version_id === versionId) : null) ??
           detail.latest_version;
         const preferredEnvId = overrides?.environmentId ?? selectedEnvId;
+        const effectiveLane =
+          overrides?.requestedLane !== undefined
+            ? overrides.requestedLane
+            : targetRevision.requestedLane || targetVer.requested_lane || null;
+        const effectiveProfile =
+          effectiveLane === "fdm_gpu" || effectiveLane === "fem_gpu"
+            ? targetVer.profile.includes("gpu")
+              ? targetVer.profile
+              : "fullmag-solver-gpu"
+            : effectiveLane === "fdm_cpu" || effectiveLane === "fem_cpu"
+              ? targetVer.profile.includes("gpu")
+                ? "fullmag-solver"
+                : targetVer.profile
+              : targetVer.profile;
+
         const compatibleEnv = resolveCompatibleEnvironment(
           environments,
           targetVer.mode,
-          targetVer.profile,
+          effectiveProfile,
           preferredEnvId,
           targetVer.target,
         );
         if (!compatibleEnv) {
           setBannerNotice(
-            `Brak zgodnego środowiska dla profilu '${targetVer.profile}' (tryb ${targetVer.mode}) — zlecenie wstrzymane bez fallbacku.`,
+            `Brak zgodnego środowiska dla profilu '${effectiveProfile}' (tryb ${targetVer.mode}) — zlecenie wstrzymane bez fallbacku.`,
           );
           return;
         }
@@ -640,15 +1082,28 @@ export function App() {
           setSelectedEnvId(compatibleEnv.environment_id);
         }
 
+        const baseRev = buildTargetRevisionPayload(targetRevision, checkouts);
+        const targetRefKind =
+          overrides?.targetRefKind !== undefined ? overrides.targetRefKind : baseRev.target_ref_kind;
+        const targetRef =
+          overrides?.targetRef !== undefined ? overrides.targetRef : baseRev.target_ref;
+        const targetCommit =
+          overrides?.targetCommit !== undefined ? overrides.targetCommit : baseRev.target_commit;
+        const targetCheckout =
+          overrides?.targetCheckout !== undefined ? overrides.targetCheckout : baseRev.target_checkout;
+        const targetNodeId =
+          overrides?.targetNodeId !== undefined ? overrides.targetNodeId : baseRev.target_node_id;
+        const targetDirty =
+          overrides?.targetDirty !== undefined ? overrides.targetDirty : baseRev.target_dirty;
+        const forceRerun =
+          overrides?.forceRerun !== undefined ? overrides.forceRerun : baseRev.force_rerun;
+
         const usesFullmagProvision = compatibleEnv.capabilities.includes("fullmag-checkout-provision");
-        const preferredCheckout =
-          overrides?.targetCheckout !== undefined ? overrides.targetCheckout : selectedCheckout;
-        const effectiveCheckout = usesFullmagProvision ? preferredCheckout || "master" : null;
         const effectiveProvisionMode = usesFullmagProvision
           ? (overrides?.provisionMode ?? provisionMode)
           : null;
 
-        const signature = `${scenarioId}|${versionId ?? ""}|${compatibleEnv.environment_id}|${targetVer.profile}|${effectiveCheckout ?? ""}`;
+        const signature = `${scenarioId}|${versionId ?? ""}|${compatibleEnv.environment_id}|${effectiveProfile}|${effectiveLane ?? ""}|${targetRefKind ?? ""}|${targetRef ?? ""}|${targetCommit ?? ""}|${targetCheckout ?? ""}|${targetNodeId ?? ""}|${forceRerun ? "force" : "dedup"}`;
         if (!runIdemRef.current || runIdemRef.current.signature !== signature) {
           runIdemRef.current = {
             signature,
@@ -660,10 +1115,17 @@ export function App() {
           scenario_id: scenarioId,
           version_id: versionId,
           environment_id: compatibleEnv.environment_id,
-          requested_profile: targetVer.profile,
-          target_checkout: effectiveCheckout,
+          requested_profile: effectiveProfile,
+          requested_lane: effectiveLane,
+          target_ref_kind: targetRefKind,
+          target_ref: targetRef,
+          target_node_id: targetNodeId,
+          target_checkout: targetCheckout,
+          target_commit: targetCommit,
+          target_dirty: targetDirty,
+          force_rerun: forceRerun,
           provision_mode: effectiveProvisionMode,
-          requested_by: "operator",
+          requested_by: authStatus?.actor ?? "operator",
           idempotency_key: runIdemRef.current.key,
         });
 
@@ -672,9 +1134,20 @@ export function App() {
         setSelectedRunId(res.lab_run_id);
         setCenterTab("queue");
         setBottomTab("events");
-        setBannerNotice(
-          `Uruchomiono pipeline ${res.lab_run_id} (próba ${res.attempt_id ?? "—"}) w środowisku ${compatibleEnv.name}${effectiveCheckout ? ` · checkout ${effectiveCheckout}` : ""}.`,
-        );
+        const shaTag = res.run.requested_commit_sha ?? res.run.target_commit;
+        if (res.dedup_status === "cache_hit") {
+          setBannerNotice(
+            `Wynik pobrany z centralnego cache FullMagValid (${res.lab_run_id}${shaTag ? ` @ ${shaTag.slice(0, 8)}` : ""}) — commit został już czysto zweryfikowany.`,
+          );
+        } else if (res.dedup_status === "in_progress") {
+          setBannerNotice(
+            `Podpięto do już trwającego uruchomienia ${res.lab_run_id} na tym samym commicie.`,
+          );
+        } else {
+          setBannerNotice(
+            `Zlecono ${res.lab_run_id} w środowisku ${compatibleEnv.name}${shaTag ? ` @ ${shaTag.slice(0, 8)}` : ""}${res.run.requested_ref ? ` (${res.run.requested_ref})` : ""}.`,
+          );
+        }
         await refreshPortal();
       } catch (error) {
         if (error instanceof ApiClientError && error.status >= 400 && error.status < 500) {
@@ -687,14 +1160,31 @@ export function App() {
         setQueueingRun(false);
       }
     },
-    [environments, provisionMode, queueingRun, refreshPortal, selectedCheckout, selectedEnvId, selectedScenario],
+    [
+      authStatus?.actor,
+      checkouts,
+      environments,
+      provisionMode,
+      queueingRun,
+      refreshPortal,
+      selectedEnvId,
+      selectedScenario,
+      targetRevision,
+    ],
   );
 
   const handleRerunRun = useCallback(
     (run: LabRunRecord) =>
       handleEnqueueRun(run.scenario_id, run.version_id, {
         environmentId: run.environment_id,
+        targetRefKind: run.executed_commit_sha || run.target_commit ? "commit_sha" : run.requested_target_kind ?? null,
+        targetRef: run.requested_ref ?? null,
+        targetNodeId: run.requested_node_id ?? null,
         targetCheckout: run.target_checkout,
+        targetCommit: run.executed_commit_sha ?? run.target_commit,
+        targetDirty: Boolean(run.target_dirty),
+        requestedLane: run.resolved_lane ?? run.requested_lane ?? null,
+        forceRerun: true,
         provisionMode: run.provision_mode,
       }),
     [handleEnqueueRun],
@@ -815,17 +1305,53 @@ export function App() {
     [refreshPortal, selectedScenario],
   );
 
+  const handleRerunCampaignOnCommit = useCallback(
+    async (commitSha: string) => {
+      if (!selectedScenario || queueingRun) return;
+      setQueueingRun(true);
+      setBannerNotice(null);
+      try {
+        const activeVer =
+          selectedScenario.versions.find((v) => v.version_id === selectedVersionId) ??
+          selectedScenario.latest_version;
+        const variants =
+          activeVer.default_variants && activeVer.default_variants.length > 0
+            ? activeVer.default_variants
+            : createDefaultStudyVariants();
+        const campaign = await testlabApi.createStudyCampaign(selectedScenario.scenario_id, {
+          title: `Seria na ${commitSha.slice(0, 7)}`,
+          version_id: activeVer.version_id,
+          target_ref_kind: "commit_sha",
+          target_commit: commitSha,
+          variants,
+          include_mumax3_oracle: activeVer.source_kind === "mx3",
+        });
+        setSelectedCampaignId(campaign.campaign_id);
+        setScenarioCardSubTab("dag");
+        setCampaignRefreshNonce((n) => n + 1);
+        setBannerNotice(
+          `Zakolejkowano kampanię ${campaign.campaign_id} na rewizji ${commitSha.slice(0, 7)} (${campaign.execution_summary.total} zadań).`,
+        );
+        await refreshPortal();
+      } catch (err) {
+        setBannerNotice(
+          err instanceof Error
+            ? `Błąd uruchomienia serii na commicie: ${err.message}`
+            : "Błąd uruchomienia serii na commicie.",
+        );
+      } finally {
+        setQueueingRun(false);
+      }
+    },
+    [queueingRun, refreshPortal, selectedScenario, selectedVersionId],
+  );
+
   // Global keyboard shortcuts (Control Room conventions + Alt+1 / Alt+2 mode switches)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         setPaletteOpen((open) => !open);
-        return;
-      }
-      if ((event.ctrlKey || event.metaKey) && event.key === "F1") {
-        event.preventDefault();
-        setLayout((prev) => ({ ...prev, ribbonExpanded: !prev.ribbonExpanded }));
         return;
       }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "b") {
@@ -837,14 +1363,12 @@ export function App() {
         event.preventDefault();
         selectLeftSection("solver_headless");
         setLayout((prev) => ({ ...prev, leftOpen: true }));
-        setRibbonTab("scenarios");
         return;
       }
       if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === "2") {
         event.preventDefault();
         selectLeftSection("ui");
         setLayout((prev) => ({ ...prev, leftOpen: true }));
-        setRibbonTab("scenarios");
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -980,6 +1504,21 @@ export function App() {
         onRun: () => handleStartNewDraft("ui", "interface_and_solver"),
       },
       {
+        id: "open-matrix",
+        label: "Otwórz macierz regresji i świeżość testów",
+        detail: "Remote",
+        onRun: () => {
+          selectLeftSection("matrix");
+          setCenterTab("matrix");
+        },
+      },
+      {
+        id: "sync-remote",
+        label: "Synchronizuj zdalne repozytorium (origin/master, PR, CI)",
+        detail: "GitHub",
+        onRun: () => void handleSyncRemote(),
+      },
+      {
         id: "open-queue",
         label: "Otwórz kolejkę i uruchomienia",
         detail: "SQLite",
@@ -989,13 +1528,24 @@ export function App() {
         },
       },
       {
+        id: "open-tokens",
+        label: "Stacje robocze i tokeny API (fmv_…)",
+        detail: "Tokeny",
+        onRun: () => setTokensModalOpen(true),
+      },
+      {
         id: "toggle-theme",
         label: "Przełącz motyw (Catppuccin Mocha / Latte)",
         detail: theme,
         onRun: toggleTheme,
       },
     ],
-    [handleStartNewDraft, selectLeftSection, theme, toggleTheme],
+    [handleStartNewDraft, handleSyncRemote, selectLeftSection, theme, toggleTheme],
+  );
+
+  const freshnessSummary = useMemo(
+    () => summarizeFreshnessCounts(scenarios),
+    [scenarios],
   );
 
   const selectedVersionObj = selectedScenario
@@ -1018,10 +1568,59 @@ export function App() {
     }
   }, [environments, selectedEnvId, selectedVersionObj]);
 
+  if (authLoading) {
+    return (
+      <div className="tl-auth-gate" data-testid="auth-loading-gate">
+        <div className="tl-auth-card" style={{ textAlign: "center" }}>
+          <div className="fm-header__logo tl-header-logo-mark" style={{ margin: "0 auto 12px" }} aria-hidden="true">
+            FV
+          </div>
+          <h1 className="tl-auth-title">FullMagValid</h1>
+          <p className="tl-auth-subtitle">Sprawdzanie sesji zespołu…</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (authInitFailed) {
+    return (
+      <div className="tl-auth-gate" data-testid="auth-network-error-gate">
+        <div className="tl-auth-card" style={{ textAlign: "center" }}>
+          <div className="fm-header__logo tl-header-logo-mark" style={{ margin: "0 auto 12px" }} aria-hidden="true">
+            FV
+          </div>
+          <h1 className="tl-auth-title">FullMagValid</h1>
+          <p className="tl-auth-copy">
+            Nie udało się połączyć z centralnym serwerem FullMagValid. Sprawdź połączenie z siecią uczelnianą lub stan usługi Hubu.
+          </p>
+          <button
+            type="button"
+            className="fm-button fm-button--primary tl-auth-cta"
+            onClick={() => void checkAuthStatus()}
+          >
+            Spróbuj ponownie
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (isAuthLocked) {
+    return (
+      <GitHubAuthGate
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        publicOrigin={authStatus?.public_origin ?? null}
+        githubRepo={authStatus?.github_repo ?? null}
+        errorMessage={authError}
+      />
+    );
+  }
+
   return (
     <div className="fm-workspace-frame" data-workspace-surface="live">
       <a className="fm-skip-link" href="#fm-main-content">
-        Przejdź do obszaru pracy TestLab
+        Przejdź do obszaru pracy FullMagValid
       </a>
 
       <main className="fm-workspace-shell" data-workspace-surface="live">
@@ -1035,10 +1634,13 @@ export function App() {
           activeCancelableRun={activeCancelableRun}
           connected={connected}
           theme={theme}
-          ribbonExpanded={layout.ribbonExpanded}
           leftOpen={layout.leftOpen}
           rightOpen={layout.rightOpen}
           bottomExpanded={layout.bottomExpanded}
+          remoteMaster={remoteStatus?.master ?? null}
+          impactedCount={freshnessSummary.needs_rerun}
+          syncingRemote={syncingRemote}
+          onSyncRemote={() => void handleSyncRemote()}
           onNewDraft={handleStartNewDraft}
           onEnqueueSelected={() => {
             if (selectedScenario) {
@@ -1051,9 +1653,6 @@ export function App() {
           onCancelRun={(id) => void handleCancelRun(id)}
           onOpenCommandPalette={() => setPaletteOpen(true)}
           onToggleTheme={toggleTheme}
-          onToggleRibbon={() =>
-            setLayout((prev) => ({ ...prev, ribbonExpanded: !prev.ribbonExpanded }))
-          }
           onToggleLeftPanel={() =>
             setLayout((prev) => ({ ...prev, leftOpen: !prev.leftOpen }))
           }
@@ -1065,43 +1664,12 @@ export function App() {
           }
           onRefresh={() => void refreshPortal()}
           onSelectSection={handleSelectLeftSection}
-        />
-
-        <CommandRibbon
-          activeTab={ribbonTab}
-          onSelectTab={setRibbonTab}
-          expanded={layout.ribbonExpanded}
-          onToggleExpanded={() =>
-            setLayout((prev) => ({ ...prev, ribbonExpanded: !prev.ribbonExpanded }))
-          }
-          activeMode={activeMode}
-          leftOpen={layout.leftOpen}
-          rightOpen={layout.rightOpen}
-          bottomExpanded={layout.bottomExpanded}
-          hasSelectedScenario={Boolean(selectedScenario)}
-          queueing={queueingRun}
-          onNewDraft={handleStartNewDraft}
-          onEditAsNewVersion={handleEditAsNewVersion}
-          onShowYaml={() => setCenterTab("yaml")}
-          onEnqueueSelected={() => {
-            if (selectedScenario) {
-              void handleEnqueueRun(
-                selectedScenario.scenario_id,
-                selectedVersionId ?? selectedScenario.latest_version_id,
-              );
-            }
-          }}
-          onRefresh={() => void refreshPortal()}
-          onToggleLeftPanel={() =>
-            setLayout((prev) => ({ ...prev, leftOpen: !prev.leftOpen }))
-          }
-          onToggleRightPanel={() =>
-            setLayout((prev) => ({ ...prev, rightOpen: !prev.rightOpen }))
-          }
-          onToggleBottomDock={() =>
-            setLayout((prev) => ({ ...prev, bottomExpanded: !prev.bottomExpanded }))
-          }
-          onSelectSection={handleSelectLeftSection}
+          authStatus={authStatus}
+          onOpenTokensModal={() => setTokensModalOpen(true)}
+          onOpenHubUpdateModal={() => setHubUpdateModalOpen(true)}
+          hubUpdateAvailable={Boolean(hubUpdateStatus?.update_available)}
+          hubUpdateInProgress={Boolean(hubUpdateStatus?.in_progress)}
+          onLogout={() => void handleLogout()}
         />
 
         {/* Workspace Body matching Control Room WorkspaceDockLayout */}
@@ -1118,6 +1686,7 @@ export function App() {
                   open={layout.leftOpen}
                   activeSection={leftSection}
                   pendingQueueCount={status?.counts.queue_pending ?? 0}
+                  impactedCount={freshnessSummary.needs_rerun}
                   onSelectSection={handleSelectLeftSection}
                 />
 
@@ -1136,7 +1705,7 @@ export function App() {
                           <section
                             className="fm-slot"
                             data-slot-id="panel-left"
-                            aria-label="Panel nawigacji TestLab"
+                            aria-label="Panel nawigacji FullMagValid"
                           >
                             <LeftNavigationPanel
                               activeSection={leftSection}
@@ -1145,8 +1714,13 @@ export function App() {
                               runs={runs}
                               selectedRunId={selectedRunId}
                               environments={environments}
-                              filterText={filterText}
-                              onFilterChange={setFilterText}
+                              suites={suites}
+                              pipelines={pipelines}
+                              schedules={schedules}
+                              filterText={filterBySection[leftSection] ?? ""}
+                              onFilterChange={(val) =>
+                                setFilterBySection((prev) => ({ ...prev, [leftSection]: val }))
+                              }
                               onSelectScenario={(id) => void loadScenarioDetail(id, { openCardTab: true })}
                               onSelectRun={(runId) => {
                                 setSelectedRunId(runId);
@@ -1186,106 +1760,100 @@ export function App() {
                       <section
                         className="fm-slot"
                         data-slot-id="viewport-main"
-                        aria-label="Obszar pracy TestLab"
+                        aria-label="Obszar pracy FullMagValid"
                         style={{ height: "100%" }}
                       >
                         <div className="tl-center-shell">
-                          <div className="tl-center-tabs-bar">
-                            <div className="tl-center-tabs" role="tablist" aria-label="Widoki obszaru pracy">
-                              <button
-                                type="button"
-                                role="tab"
-                                className="tl-center-tab"
-                                aria-selected={centerTab === "card"}
-                                onClick={() => setCenterTab("card")}
-                              >
-                                <FileText size={13} aria-hidden="true" />
-                                <span>Karta scenariusza</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="tab"
-                                className="tl-center-tab"
-                                aria-selected={centerTab === "draft"}
-                                onClick={() => {
-                                  if (!editingScenarioId && !draftDirty && draftState.mode !== activeMode) {
-                                    setDraftState(
-                                      createNeutralDraftState(
-                                        activeMode,
-                                        activeMode === "ui" ? "interface_only" : "interface_only",
-                                      ),
-                                    );
-                                  }
-                                  setCenterTab("draft");
-                                }}
-                              >
-                                <FilePlus2 size={13} aria-hidden="true" />
-                                <span>
-                                  {editingScenarioId ? `Nowa wersja (${editingScenarioId})` : "Nowy szkic"}
-                                </span>
-                              </button>
-                              <button
-                                type="button"
-                                role="tab"
-                                className="tl-center-tab"
-                                aria-selected={centerTab === "yaml"}
-                                disabled={!selectedScenario}
-                                onClick={() => setCenterTab("yaml")}
-                              >
-                                <FileCode2 size={13} aria-hidden="true" />
-                                <span>Manifest testlab/v1</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="tab"
-                                className="tl-center-tab"
-                                aria-selected={centerTab === "queue"}
-                                onClick={() => setCenterTab("queue")}
-                              >
-                                <ListChecks size={13} aria-hidden="true" />
-                                <span>Pipeline / Kolejka ({runs.length})</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="tab"
-                                className="tl-center-tab"
-                                aria-selected={centerTab === "suites"}
-                                onClick={() => setCenterTab("suites")}
-                              >
-                                <Workflow size={13} aria-hidden="true" />
-                                <span>Zestawy ({suites.length})</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="tab"
-                                className="tl-center-tab"
-                                aria-selected={centerTab === "schedules"}
-                                onClick={() => setCenterTab("schedules")}
-                              >
-                                <CalendarClock size={13} aria-hidden="true" />
-                                <span>Harmonogramy ({schedules.length})</span>
-                              </button>
-                              <button
-                                type="button"
-                                role="tab"
-                                className="tl-center-tab"
-                                aria-selected={centerTab === "environments"}
-                                onClick={() => setCenterTab("environments")}
-                              >
-                                <Server size={13} aria-hidden="true" />
-                                <span>Środowiska</span>
-                              </button>
+                          <div className="tl-context-bar" data-testid="workspace-context-bar">
+                            <div className="tl-context-bar__left">
+                              {centerTab === "wizard" ? (
+                                <>
+                                  <Sparkles size={14} aria-hidden="true" style={{ color: "var(--fm-hue-physics)" }} />
+                                  <span className="tl-context-bar__crumb">Kreator badania fizycznego</span>
+                                </>
+                              ) : centerTab === "matrix" ? (
+                                <>
+                                  <LayoutGrid size={14} aria-hidden="true" />
+                                  <span className="tl-context-bar__crumb">Macierz regresji i świeżość</span>
+                                </>
+                              ) : centerTab === "queue" ? (
+                                <>
+                                  <ListChecks size={14} aria-hidden="true" />
+                                  <span className="tl-context-bar__crumb">Kolejka i uruchomienia ({runs.length})</span>
+                                </>
+                              ) : centerTab === "suites" ? (
+                                <>
+                                  <Workflow size={14} aria-hidden="true" />
+                                  <span className="tl-context-bar__crumb">Zestawy i pipeline’y ({suites.length})</span>
+                                </>
+                              ) : centerTab === "schedules" ? (
+                                <>
+                                  <CalendarClock size={14} aria-hidden="true" />
+                                  <span className="tl-context-bar__crumb">Harmonogramy ({schedules.length})</span>
+                                </>
+                              ) : centerTab === "environments" ? (
+                                <>
+                                  <Server size={14} aria-hidden="true" />
+                                  <span className="tl-context-bar__crumb">Środowiska i stacje robocze</span>
+                                </>
+                              ) : (
+                                <>
+                                  {activeMode === "solver_headless" ? (
+                                    <Cpu size={14} aria-hidden="true" style={{ color: "var(--fm-hue-physics)" }} />
+                                  ) : (
+                                    <MonitorPlay size={14} aria-hidden="true" style={{ color: "var(--fm-hue-geometry)" }} />
+                                  )}
+                                  <span className="tl-context-bar__crumb">
+                                    {activeMode === "solver_headless" ? "Solvery bez UI" : "UI i solvery przez UI"}
+                                  </span>
+                                  {selectedScenario ? (
+                                    <>
+                                      <span className="tl-context-bar__sep" aria-hidden="true">/</span>
+                                      <span className="tl-context-bar__active">
+                                        {selectedScenario.latest_version.manifest.title}
+                                      </span>
+                                    </>
+                                  ) : null}
+                                </>
+                              )}
                             </div>
 
-                            <span
-                              className={`tl-pill tl-center-mode-badge ${
-                                activeMode === "solver_headless" ? "tl-pill--solver" : "tl-pill--ui"
-                              }`}
-                            >
-                              {activeMode === "solver_headless"
-                                ? "Tryb: Solvery bez UI"
-                                : "Tryb: UI i solvery przez UI"}
-                            </span>
+                            <div className="tl-context-bar__right">
+                              {(centerTab === "wizard" || centerTab === "draft" || centerTab === "yaml") &&
+                              selectedScenario ? (
+                                <button
+                                  type="button"
+                                  className="fm-button fm-button--ghost"
+                                  style={{ minHeight: 24, paddingInline: 8, fontSize: 11 }}
+                                  onClick={() => setCenterTab("card")}
+                                >
+                                  <ArrowLeft size={12} aria-hidden="true" />
+                                  <span>Wróć do karty</span>
+                                </button>
+                              ) : null}
+                              {(status?.counts.queue_pending ?? 0) > 0 ? (
+                                <button
+                                  type="button"
+                                  className="tl-pill tl-pill--warn"
+                                  style={{ cursor: "pointer" }}
+                                  onClick={() => {
+                                    selectLeftSection("runs");
+                                    setCenterTab("queue");
+                                  }}
+                                >
+                                  W kolejce: {status?.counts.queue_pending}
+                                </button>
+                              ) : null}
+                              <span
+                                className={`tl-pill tl-center-mode-badge ${
+                                  activeMode === "solver_headless" ? "tl-pill--solver" : "tl-pill--ui"
+                                }`}
+                              >
+                                {activeMode === "solver_headless"
+                                  ? "Solvery bez UI"
+                                  : "UI i solvery przez UI"}
+                              </span>
+                            </div>
                           </div>
 
                           <div className="tl-center-scroll" ref={centerScrollRef}>
@@ -1313,7 +1881,48 @@ export function App() {
                               </div>
                             ) : null}
 
-                            {centerTab === "draft" ? (
+                            {centerTab === "wizard" ? (
+                              <StudyWizard
+                                targetRevision={targetRevision}
+                                checkouts={checkouts}
+                                onCancel={() => setCenterTab("card")}
+                                onCreated={(saved, campaign) => {
+                                  setScenarios((prev) => upsertScenarioRecord(prev, saved));
+                                  setSelectedScenario(saved);
+                                  setSelectedVersionId(saved.latest_version_id);
+                                  setSelectedCampaignId(campaign?.campaign_id ?? null);
+                                  selectLeftSection("solver_headless");
+                                  setScenarioCardSubTab("dag");
+                                  setCenterTab("card");
+                                  setCampaignRefreshNonce((n) => n + 1);
+                                  setBannerNotice(
+                                    campaign
+                                      ? `Utworzono badanie '${saved.scenario_id}' i zakolejkowano kampanię ${campaign.campaign_id} (${campaign.execution_summary.total} zadań).`
+                                      : `Zapisano badanie '${saved.scenario_id}' (${saved.latest_version_id}).`,
+                                  );
+                                  void refreshPortal();
+                                }}
+                              />
+                            ) : centerTab === "matrix" ? (
+                              <RegressionMatrixView
+                                remoteStatus={remoteStatus}
+                                syncingRemote={syncingRemote}
+                                rerunningImpacted={rerunningImpacted}
+                                refreshNonce={historyRefreshNonce}
+                                onSyncRemote={() => void handleSyncRemote()}
+                                onRerunImpacted={(opts) => void handleRerunImpacted(opts)}
+                                onOpenScenarioHistory={(sid) => {
+                                  void loadScenarioDetail(sid, {
+                                    openCardTab: true,
+                                    subTab: "history",
+                                  });
+                                }}
+                                onOpenRun={(rid) => {
+                                  setSelectedRunId(rid);
+                                  setCenterTab("queue");
+                                }}
+                              />
+                            ) : centerTab === "draft" ? (
                               <ScenarioDraftForm
                                 state={draftState}
                                 editingScenarioId={editingScenarioId}
@@ -1351,10 +1960,19 @@ export function App() {
                               <SuitesPipelinesView
                                 scenarios={scenarios}
                                 suites={suites}
+                                suiteRuns={suiteRuns}
                                 pipelines={pipelines}
                                 pipelineRuns={pipelineRuns}
+                                environments={environments}
                                 selectedEnvId={selectedEnvId}
-                                selectedCheckout={selectedCheckout}
+                                onSelectEnvironment={setSelectedEnvId}
+                                targetRevision={targetRevision}
+                                onChangeTargetRevision={setTargetRevision}
+                                remoteStatus={remoteStatus}
+                                syncingRemote={syncingRemote}
+                                onSyncRemote={() => void handleSyncRemote()}
+                                nodes={runnerNodes}
+                                checkouts={checkouts}
                                 onRefresh={() => void refreshPortal()}
                                 onOpenRun={(rid) => {
                                   setSelectedRunId(rid);
@@ -1377,11 +1995,20 @@ export function App() {
                               <EnvironmentsView
                                 environments={environments}
                                 workers={workers}
+                                nodes={runnerNodes}
                                 provisionerAvailable={provisionerAvailable}
                                 provisionerReason={provisionerReason}
                                 checkouts={checkouts}
                                 selectedCheckout={selectedCheckout}
-                                onSelectCheckout={setSelectedCheckout}
+                                onSelectCheckout={(checkoutId, nodeId) => {
+                                  setSelectedCheckout(checkoutId);
+                                  setTargetRevision((prev) => ({
+                                    ...prev,
+                                    kind: "worktree",
+                                    checkoutId,
+                                    nodeId: nodeId ?? prev.nodeId,
+                                  }));
+                                }}
                                 onSelectEnvironment={setSelectedEnvId}
                                 onRefresh={() => void refreshPortal()}
                               />
@@ -1398,17 +2025,58 @@ export function App() {
                                     </p>
                                   </div>
                                 </div>
-                                <pre className="tl-code-block">{selectedVersionObj.manifest_yaml}</pre>
+                                <FullmagCodeEditor
+                                  language="yaml"
+                                  readOnly
+                                  fileLabel={selectedVersionObj.layout.manifest_path}
+                                  ariaLabel="Manifest YAML scenariusza"
+                                  minHeight={380}
+                                  maxHeight={640}
+                                  value={selectedVersionObj.manifest_yaml}
+                                  testId="yaml-tab-editor"
+                                />
                               </div>
                             ) : selectedScenario ? (
                               <ScenarioCard
                                 scenario={selectedScenario}
                                 selectedVersionId={selectedVersionId}
+                                activeSubTab={scenarioCardSubTab}
+                                onSelectSubTab={handleSelectScenarioSubTab}
                                 onSelectVersion={setSelectedVersionId}
                                 onEditAsNewVersion={handleEditAsNewVersion}
                                 onEnqueueRun={(verId) =>
                                   void handleEnqueueRun(selectedScenario.scenario_id, verId)
                                 }
+                                onRepeatCommit={(commitSha, verId) =>
+                                  void handleEnqueueRun(selectedScenario.scenario_id, verId, {
+                                    targetRefKind: "commit_sha",
+                                    targetRef: null,
+                                    targetCommit: commitSha,
+                                    targetCheckout: null,
+                                    targetDirty: false,
+                                    forceRerun: true,
+                                  })
+                                }
+                                onRunCurrentBranch={(verId) =>
+                                  void handleEnqueueRun(selectedScenario.scenario_id, verId, {
+                                    targetRefKind:
+                                      targetRevision.kind === "branch"
+                                        ? "branch"
+                                        : "latest_remote_master",
+                                    targetRef:
+                                      targetRevision.kind === "branch"
+                                        ? targetRevision.refName || "master"
+                                        : "master",
+                                    targetCommit: null,
+                                    targetCheckout: null,
+                                    targetDirty: false,
+                                    forceRerun: false,
+                                  })
+                                }
+                                onOpenRun={(rid) => {
+                                  setSelectedRunId(rid);
+                                  setCenterTab("queue");
+                                }}
                                 onVerifyVersion={(verId) => void handleVerifyVersion(verId)}
                                 onActivateVersion={(verId, approved) =>
                                   void handleActivateVersion(verId, approved)
@@ -1417,12 +2085,40 @@ export function App() {
                                 onDeleteScenario={(sid) => void handleDeleteScenario(sid)}
                                 onOpenYamlTab={() => setCenterTab("yaml")}
                                 queueing={queueingRun}
+                                historyRefreshNonce={historyRefreshNonce}
+                                campaignRefreshNonce={campaignRefreshNonce}
+                                recentRuns={runs.filter(
+                                  (r) => r.scenario_id === selectedScenario.scenario_id,
+                                )}
+                                selectedCampaignId={selectedCampaignId}
+                                onSelectCampaignId={setSelectedCampaignId}
+                                onCampaignCreated={(campaign) => {
+                                  setCampaignRefreshNonce((n) => n + 1);
+                                  setBannerNotice(
+                                    `Zakolejkowano kampanię ${campaign.campaign_id} (${campaign.execution_summary.total} zadań).`,
+                                  );
+                                  void refreshPortal();
+                                }}
+                                onScenarioUpdated={(updated, newVerId) => {
+                                  setScenarios((prev) => upsertScenarioRecord(prev, updated));
+                                  setSelectedScenario(updated);
+                                  setSelectedVersionId(newVerId);
+                                  setBannerNotice(
+                                    `Zapisano nową rewizję badania ${newVerId} w bazie SQLite.`,
+                                  );
+                                  void refreshPortal();
+                                }}
+                                onRerunCampaignOnCommit={(sha) => void handleRerunCampaignOnCommit(sha)}
+                                targetRevision={targetRevision}
+                                onChangeTargetRevision={setTargetRevision}
+                                remoteStatus={remoteStatus}
+                                syncingRemote={syncingRemote}
+                                onSyncRemote={() => void handleSyncRemote()}
+                                nodes={runnerNodes}
                                 environments={environments}
                                 selectedEnvironmentId={selectedEnvId}
                                 onSelectEnvironment={setSelectedEnvId}
                                 checkouts={checkouts}
-                                selectedCheckout={selectedCheckout}
-                                onSelectCheckout={setSelectedCheckout}
                                 provisionMode={provisionMode}
                                 onSelectProvisionMode={setProvisionMode}
                               />
@@ -1431,7 +2127,7 @@ export function App() {
                                 <div className="tl-surface-card__header">
                                   <div>
                                     <h2 className="tl-surface-card__title">
-                                      TestLab — wybierz tryb i utwórz szkic scenariusza
+                                      FullMagValid — wybierz tryb i utwórz szkic scenariusza
                                     </h2>
                                     <p className="tl-surface-card__subtitle">
                                       Oba główne tryby korzystają ze wspólnej powłoki Control Room,
@@ -1550,7 +2246,7 @@ export function App() {
                           <section
                             className="fm-slot"
                             data-slot-id="panel-right"
-                            aria-label="Prawy panel szczegółów TestLab"
+                            aria-label="Prawy panel szczegółów FullMagValid"
                             style={{ height: "100%" }}
                           >
                             <RightInspectorPanel
@@ -1643,6 +2339,21 @@ export function App() {
         actions={paletteActions}
         onSelectScenario={(id) => void loadScenarioDetail(id, { openCardTab: true })}
         onClose={() => setPaletteOpen(false)}
+      />
+
+      <ApiTokensModal
+        open={tokensModalOpen}
+        isAdmin={Boolean(authStatus?.is_admin)}
+        environments={environments}
+        publicOrigin={authStatus?.public_origin ?? null}
+        onClose={handleCloseTokensModal}
+      />
+
+      <HubUpdateModal
+        open={hubUpdateModalOpen}
+        isAdmin={Boolean(authStatus?.is_admin)}
+        onClose={() => setHubUpdateModalOpen(false)}
+        onStatusChange={setHubUpdateStatus}
       />
     </div>
   );

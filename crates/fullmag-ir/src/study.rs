@@ -2152,6 +2152,29 @@ pub(crate) fn study_flag_is_false(value: &bool) -> bool {
     !*value
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModalStorageProfileIR {
+    Visualization,
+    #[default]
+    Scientific,
+    Qualification,
+}
+
+impl ModalStorageProfileIR {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Scientific)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Visualization => "visualization",
+            Self::Scientific => "scientific",
+            Self::Qualification => "qualification",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OutputIR {
@@ -2205,6 +2228,10 @@ pub enum OutputIR {
         branches: Vec<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sample_selector: Option<SampleSelectorIR>,
+        #[serde(default, skip_serializing_if = "ModalStorageProfileIR::is_default")]
+        profile: ModalStorageProfileIR,
+        #[serde(default, skip_serializing_if = "study_flag_is_false")]
+        legacy_export: bool,
     },
     DispersionCurve {
         name: String,
@@ -2652,6 +2679,110 @@ mod fem_linear_solver_policy_tests {
             let roundtrip: FemLinearSolverPolicy =
                 serde_json::from_value(json).expect("policy must deserialize");
             assert_eq!(roundtrip, policy);
+        }
+    }
+}
+
+#[cfg(test)]
+mod modal_storage_profile_tests {
+    use super::{ModalStorageProfileIR, OutputIR};
+
+    #[test]
+    fn eigen_mode_output_defaults_missing_profile_to_scientific_and_roundtrips_all_profiles() {
+        let legacy_json =
+            r#"{"kind":"eigen_mode","field":"mode","all_modes":true,"indices":[],"branches":[]}"#;
+        let parsed: OutputIR =
+            serde_json::from_str(legacy_json).expect("legacy eigen_mode without profile must parse");
+        assert!(matches!(
+            parsed,
+            OutputIR::EigenMode {
+                profile: ModalStorageProfileIR::Scientific,
+                legacy_export: false,
+                ..
+            }
+        ));
+        let serialized_default =
+            serde_json::to_value(&parsed).expect("default eigen_mode must serialize");
+        assert!(serialized_default.get("profile").is_none());
+        assert!(serialized_default.get("legacy_export").is_none());
+
+        for (profile, wire_name) in [
+            (ModalStorageProfileIR::Visualization, "visualization"),
+            (ModalStorageProfileIR::Scientific, "scientific"),
+            (ModalStorageProfileIR::Qualification, "qualification"),
+        ] {
+            for legacy_export in [false, true] {
+                let output = OutputIR::EigenMode {
+                    field: "mode".to_string(),
+                    all_modes: true,
+                    indices: Vec::new(),
+                    branches: Vec::new(),
+                    sample_selector: None,
+                    profile,
+                    legacy_export,
+                };
+                let json = serde_json::to_value(&output).expect("eigen_mode must serialize");
+                if profile == ModalStorageProfileIR::Scientific {
+                    assert!(json.get("profile").is_none());
+                } else {
+                    assert_eq!(json["profile"], wire_name);
+                }
+                if legacy_export {
+                    assert_eq!(json["legacy_export"], true);
+                } else {
+                    assert!(json.get("legacy_export").is_none());
+                }
+                let roundtrip: OutputIR =
+                    serde_json::from_value(json).expect("eigen_mode must roundtrip");
+                assert_eq!(roundtrip, output);
+
+                let explicit_json = serde_json::json!({
+                    "kind": "eigen_mode",
+                    "field": "mode",
+                    "all_modes": true,
+                    "indices": [],
+                    "branches": [],
+                    "profile": wire_name,
+                    "legacy_export": legacy_export,
+                });
+                let explicit_parsed: OutputIR =
+                    serde_json::from_value(explicit_json).expect("explicit profile must parse");
+                assert_eq!(explicit_parsed, output);
+            }
+        }
+    }
+
+    #[test]
+    fn eigen_mode_output_rejects_invalid_profile_and_non_bool_legacy_export() {
+        for bad_profile in [
+            serde_json::json!("unknown"),
+            serde_json::json!("Scientific"),
+            serde_json::Value::Null,
+            serde_json::json!(123),
+        ] {
+            let err = serde_json::from_value::<OutputIR>(serde_json::json!({
+                "kind": "eigen_mode",
+                "field": "mode",
+                "all_modes": true,
+                "profile": bad_profile,
+            }))
+            .expect_err("invalid profile must fail deserialization");
+            assert!(!err.to_string().is_empty());
+        }
+
+        for bad_legacy in [
+            serde_json::Value::Null,
+            serde_json::json!(1),
+            serde_json::json!("true"),
+        ] {
+            let err = serde_json::from_value::<OutputIR>(serde_json::json!({
+                "kind": "eigen_mode",
+                "field": "mode",
+                "all_modes": true,
+                "legacy_export": bad_legacy,
+            }))
+            .expect_err("non-bool legacy_export must fail deserialization");
+            assert!(!err.to_string().is_empty());
         }
     }
 }

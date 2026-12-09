@@ -22,6 +22,16 @@ fn run() -> Result<()> {
         worker_startup_gate::verify_runtime_owner_build()?;
         return accepted_study_worker::completed_inspection_recovery::run();
     }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--recover-modal-publication")) {
+        worker_startup_gate::verify_runtime_owner_build()?;
+        return accepted_study_worker::recovered_modal_publication::run_cli_from_args(
+            std::env::args_os().skip(2),
+        );
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--export-modal-zarr")) {
+        worker_startup_gate::verify_runtime_owner_build()?;
+        return crate::export_modal_zarr::run_cli_from_args(std::env::args_os().skip(2));
+    }
     let args = parse_args()?;
     worker_startup_gate::verify_runtime_owner_build()?;
     if args.startup_gate {

@@ -831,4 +831,37 @@ describe("analysis-resonance plugin (FMR, Virtual Antenna, Kittel & Gilbert Deci
     expect(bundleA2ExplicitStaleId.spectrumBadge).toBe("ANALYTIC MODEL");
     expect(bundleA2ExplicitStaleId.activeDerivedDataset).toBeNull();
   });
+
+  it("consumes native run-scoped magnetic_response_sweep payload as SIMULATED spectrum", () => {
+    const registry = createDerivedDatasetRegistry();
+    const nativePayload = {
+      points: [
+        { frequency_hz: 1.0e9, chi_real: 0.2, chi_imag: 0.4 },
+        { frequency_hz: 1.5e9, chi_real: 0.0, chi_imag: 2.5 },
+        { frequency_hz: 2.0e9, chi_real: -0.2, chi_imag: 0.5 },
+      ],
+    };
+    const bundle = resolveResonanceBundle({
+      activeSource: {
+        kind: "saved-run",
+        id: "saved-run:fr-1",
+        runId: "fr-1",
+        label: "FMR #1",
+      },
+      activeDerivedDatasetId: null,
+      registry,
+      material: { ...DEFAULT_RESONANCE_MATERIAL },
+      analyticOverlayEnabled: true,
+      antennaPreset: "uniform",
+      antennaConfig: {},
+      useAntennaReweighting: false,
+      fitModel: "lorentzian",
+      fitChannel: "chi_imag",
+      cursorWindowGHz: null,
+      nativeResponseSweepPayload: nativePayload,
+    });
+    expect(bundle.isAnalyticSpectrum).toBe(false);
+    expect(bundle.spectrumBadge).toBe("SIMULATED");
+    expect(bundle.spectrum.freqsGHz).toEqual([1.0, 1.5, 2.0]);
+  });
 });

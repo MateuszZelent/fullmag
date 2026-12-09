@@ -19,6 +19,7 @@ import {
   type DerivedDatasetRegistry,
 } from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
+import { AnalyzeCalculationRunsShelf } from "@/kernel/analysis";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { EmptyState } from "@/shared/ui/EmptyState";
@@ -134,6 +135,11 @@ export function PostprocessLeftPanel({
       className="flex min-w-0 flex-col gap-fm-3 p-fm-3"
       data-slot="postprocess-left-panel"
     >
+      <AnalyzeCalculationRunsShelf
+        moduleId="analysis.postprocess"
+        title="Calculation Runs"
+      />
+
       {/* Active Source & Manual Trajectory Opener */}
       <section className="flex min-w-0 flex-col gap-fm-2">
         <div className="flex items-center justify-between gap-fm-2">

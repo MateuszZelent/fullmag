@@ -9,6 +9,12 @@
 #ifndef FULLMAG_FEM_WITH_SLEPC
 #define FULLMAG_FEM_WITH_SLEPC 0
 #endif
+#ifndef FULLMAG_HAS_CUDA_RUNTIME
+#define FULLMAG_HAS_CUDA_RUNTIME 0
+#endif
+#ifndef FULLMAG_FEM_CUDSS_SHIFT_ENABLED
+#define FULLMAG_FEM_CUDSS_SHIFT_ENABLED 0
+#endif
 
 namespace fullmag::fem::frequency_domain {
 
@@ -88,12 +94,35 @@ constexpr const char *kCpuModalEigenDiagnosticsJson =
     "\"driven_response_available\":false,"
     "\"modal_solver_available\":true,"
     "\"static_periodic_response_available\":false,"
+    "\"floquet_modal_available\":true,"
+    "\"floquet_response_available\":false,"
+    "\"dynamic_demag_k_available\":true,"
+    "\"gpu_available\":false,"
+    "\"execution_lane\":\"native_fem_modal_cpu\","
+    "\"scope\":\"slepc_shift_invert_operator_payload_and_floquet_dynamic_demag_k\"}";
+
+constexpr const char *kGpuModalEigenDiagnosticsJson =
+    "{\"schema_version\":\"frequency_domain_availability.v1\","
+    "\"driven_response_available\":false,"
+    "\"modal_solver_available\":true,"
+    "\"static_periodic_response_available\":false,"
+    "\"floquet_modal_available\":true,"
+    "\"floquet_response_available\":false,"
+    "\"dynamic_demag_k_available\":true,"
+    "\"gpu_available\":true,"
+    "\"execution_lane\":\"native_fem_modal_gpu_cudss\","
+    "\"scope\":\"cudss_hermitian_augmented_k0_and_floquet_dynamic_demag_k\"}";
+
+constexpr const char *kModalEigenNoGpuDiagnosticsJson =
+    "{\"schema_version\":\"frequency_domain_availability.v1\","
+    "\"driven_response_available\":false,"
+    "\"modal_solver_available\":false,"
+    "\"static_periodic_response_available\":false,"
     "\"floquet_modal_available\":false,"
     "\"floquet_response_available\":false,"
     "\"dynamic_demag_k_available\":false,"
     "\"gpu_available\":false,"
-    "\"execution_lane\":\"native_fem_modal_cpu\","
-    "\"scope\":\"slepc_shift_invert_operator_payload\"}";
+    "\"scope\":\"modal_eigen_gpu_requires_cuda_and_cudss\"}";
 
 constexpr const char *kModalEigenNoSlepcDiagnosticsJson =
     "{\"schema_version\":\"frequency_domain_availability.v1\","
@@ -318,17 +347,32 @@ FrequencyDomainAvailabilityResult frequency_domain_availability(
     result.status = FrequencyDomainStatus::unavailable;
     result.diagnostics_json = kUnavailableDiagnosticsJson;
 
-    if (request.requires_nonzero_k_dynamic_demag) {
-        result.error_message =
-            "nonzero-k Floquet dynamic demag is not implemented for native FEM frequency-domain";
-        return result;
-    }
-
     if (request.requires_modal_solver ||
         request.study_kind == FrequencyDomainStudyKind::modal_dynamic_matrix) {
+        if (request.requires_gpu) {
+#if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_FEM_CUDSS_SHIFT_ENABLED
+            result.status = FrequencyDomainStatus::ok;
+            result.modal_solver_available = true;
+            result.floquet_modal_available = true;
+            result.dynamic_demag_k_available = true;
+            result.gpu_available = true;
+            result.error_message = "";
+            result.diagnostics_json = kGpuModalEigenDiagnosticsJson;
+            return result;
+#else
+            if (request.strict_device) {
+                result.error_message =
+                    "native FEM modal dynamic-matrix GPU solver requires CUDA runtime and cuDSS support";
+                result.diagnostics_json = kModalEigenNoGpuDiagnosticsJson;
+                return result;
+            }
+#endif
+        }
 #if FULLMAG_FEM_WITH_SLEPC
         result.status = FrequencyDomainStatus::ok;
         result.modal_solver_available = true;
+        result.floquet_modal_available = true;
+        result.dynamic_demag_k_available = true;
         result.error_message = "";
         result.diagnostics_json = kCpuModalEigenDiagnosticsJson;
 #else
@@ -336,6 +380,12 @@ FrequencyDomainAvailabilityResult frequency_domain_availability(
             "native FEM modal dynamic-matrix solver requires PETSc/SLEPc support";
         result.diagnostics_json = kModalEigenNoSlepcDiagnosticsJson;
 #endif
+        return result;
+    }
+
+    if (request.requires_nonzero_k_dynamic_demag) {
+        result.error_message =
+            "nonzero-k Floquet dynamic demag is not implemented for native FEM driven frequency response";
         return result;
     }
 

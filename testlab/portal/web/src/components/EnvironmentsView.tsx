@@ -1,19 +1,21 @@
-import { CheckCircle2, GitBranch, RefreshCw, Server } from "lucide-react";
+import { CheckCircle2, Cpu, GitBranch, RefreshCw, Server } from "lucide-react";
 
 import type {
   EnvironmentRecord,
   ProvisionerCheckoutInfo,
+  RunnerNodeRecord,
   WorkerRegistrationRecord,
 } from "@testlab/contracts";
 
 export interface EnvironmentsViewProps {
   readonly environments: readonly EnvironmentRecord[];
   readonly workers: readonly WorkerRegistrationRecord[];
+  readonly nodes?: readonly RunnerNodeRecord[];
   readonly provisionerAvailable: boolean;
   readonly provisionerReason?: string;
   readonly checkouts: readonly ProvisionerCheckoutInfo[];
   readonly selectedCheckout: string;
-  readonly onSelectCheckout: (checkoutId: string) => void;
+  readonly onSelectCheckout: (checkoutId: string, nodeId?: string | null) => void;
   readonly onSelectEnvironment: (envId: string) => void;
   readonly onRefresh: () => void;
 }
@@ -44,6 +46,54 @@ export function EnvironmentsView(props: EnvironmentsViewProps) {
           </button>
         </div>
 
+        {props.nodes && props.nodes.length > 0 ? (
+          <div style={{ marginBottom: 14 }}>
+            <h4 className="tl-section-kicker">Stacje robocze provisionera ({props.nodes.length})</h4>
+            <table className="tl-table">
+              <thead>
+                <tr>
+                  <th scope="col">Stacja (node_id)</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">GPU</th>
+                  <th scope="col">Checkouty</th>
+                  <th scope="col">Repozytorium</th>
+                </tr>
+              </thead>
+              <tbody>
+                {props.nodes.map((node) => (
+                  <tr key={node.node_id}>
+                    <td>
+                      <strong>{node.display_name}</strong>
+                      <div style={{ fontSize: 11, fontFamily: "var(--fm-font-mono)", color: "var(--fm-text-muted)" }}>
+                        {node.node_id}
+                      </div>
+                    </td>
+                    <td>
+                      <span className={`tl-pill ${node.status === "online" ? "tl-pill--ok" : "tl-pill--warn"}`}>
+                        {node.status}
+                      </span>
+                    </td>
+                    <td>
+                      {node.gpu_available ? (
+                        <span className="tl-pill tl-pill--solver">
+                          <Cpu size={11} aria-hidden="true" />
+                          {node.gpu_label ?? "CUDA GPU"}
+                        </span>
+                      ) : (
+                        <span className="tl-pill">CPU</span>
+                      )}
+                    </td>
+                    <td>{node.checkouts.length}</td>
+                    <td style={{ fontFamily: "var(--fm-font-mono)", fontSize: 11 }}>
+                      {node.main_repo ?? "—"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : null}
+
         {!props.provisionerAvailable ? (
           <div className="tl-alert tl-alert--warn">
             <strong>Provisioner Fullmaga niepodłączony:</strong>{" "}
@@ -68,9 +118,19 @@ export function EnvironmentsView(props: EnvironmentsViewProps) {
               {props.checkouts.map((co) => {
                 const selected = props.selectedCheckout === co.checkout_id;
                 return (
-                  <tr key={co.checkout_id}>
+                  <tr key={`${co.node_id ?? "local"}:${co.checkout_id}`}>
                     <td>
                       <strong>{co.label}</strong>
+                      {co.node_id ? (
+                        <span className="tl-pill tl-pill--mono" style={{ marginLeft: 6 }}>
+                          {co.node_id}
+                        </span>
+                      ) : null}
+                      {co.dirty ? (
+                        <span className="tl-pill tl-pill--warn" style={{ marginLeft: 6 }}>
+                          DIRTY
+                        </span>
+                      ) : null}
                       <div style={{ fontSize: 11, fontFamily: "var(--fm-font-mono)", color: "var(--fm-text-muted)" }}>
                         {co.path}
                       </div>
@@ -94,7 +154,7 @@ export function EnvironmentsView(props: EnvironmentsViewProps) {
                         className={`fm-button ${selected ? "fm-button--primary" : "fm-button--secondary"}`}
                         style={{ minHeight: 26, paddingInline: 10, fontSize: 11 }}
                         onClick={() => {
-                          props.onSelectCheckout(co.checkout_id);
+                          props.onSelectCheckout(co.checkout_id, co.node_id ?? null);
                           props.onSelectEnvironment("env-fullmag-ui");
                         }}
                       >

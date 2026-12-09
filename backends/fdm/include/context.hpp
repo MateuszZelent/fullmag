@@ -161,12 +161,22 @@ struct DeviceMultilayerPushMap {
     uint64_t *offsets = nullptr;
     uint64_t *indices = nullptr;
     double *weights = nullptr;
+    bool pre_normalized = false;
 };
 
 struct DeviceMultilayerPullMap {
     uint64_t cell_count = 0;
     uint64_t *indices = nullptr;
     double *weights = nullptr;
+};
+
+struct DeviceMultilayerPullCsrMap {
+    uint64_t cell_count = 0;
+    uint64_t entry_count = 0;
+    uint64_t *offsets = nullptr;
+    uint64_t *indices = nullptr;
+    double *weights = nullptr;
+    bool active = false;
 };
 
 // Lab-frame fixed-strain energy coefficients [J/m3], ordered xx,yy,zz,yz,xz,xy,constant.
@@ -218,6 +228,7 @@ struct DeviceMultilayerLayer {
     bool periodic_x = false;
     bool periodic_y = false;
     DeviceMultilayerPushMap push_map;
+    DeviceMultilayerPullCsrMap pull_csr_map;
     uint64_t mtj_iec_row_count = 0;
     uint32_t *mtj_iec_target_cells = nullptr;
     uint32_t *mtj_iec_row_offsets = nullptr;
@@ -3733,6 +3744,21 @@ bool context_get_multilayer_tier2_telemetry_v1(
     bool &out_abi_error);
 #endif
 void context_destroy_multilayer_mtj_observables(Context &ctx);
+
+/// Replace a v2 multilayer layer's push/pull maps with exact volume-weighted CSR.
+bool context_set_multilayer_layer_volume_transfer_v1(
+    Context &ctx,
+    uint32_t layer_index,
+    const uint64_t *push_offsets,
+    const uint64_t *push_indices,
+    const double *push_weights,
+    uint64_t push_cell_count,
+    uint64_t push_entry_count,
+    const uint64_t *pull_offsets,
+    const uint64_t *pull_indices,
+    const double *pull_weights,
+    uint64_t pull_cell_count,
+    uint64_t pull_entry_count);
 
 /// Populate only H_demag for the current state without advancing time.
 bool context_refresh_demag_observable(Context &ctx);

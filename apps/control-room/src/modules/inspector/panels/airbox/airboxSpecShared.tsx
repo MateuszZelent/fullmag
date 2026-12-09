@@ -5,6 +5,7 @@ import { createElement, useCallback, useMemo, useSyncExternalStore } from "react
 
 import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import type {
+  CommandQueueStatusResource,
   DomainMetaResource,
   FdmMultilayerLayoutResource,
   FdmRegionMembershipResource,
@@ -207,6 +208,13 @@ export function useSafeMeshBuildLatestSuccessful(options?: {
   return hook
     ? hook(options)
     : idleResource<MeshLastSuccessfulBuildResource>();
+}
+
+export function useSafeCommandQueueResource(options?: {
+  enabled?: boolean;
+}): ResourceResult<CommandQueueStatusResource> {
+  const hook = studyRuntimeResources.useCommandQueueResource;
+  return hook ? hook(options) : idleResource<CommandQueueStatusResource>();
 }
 
 export function useSafeMeshSharedDomainQualityGatesResource(options?: {

@@ -145,7 +145,15 @@ const mocks = vi.hoisted(() => ({
   replaceMaskFieldDrive: vi.fn().mockResolvedValue({ committed_scene: {}, scene_revision: 8 }),
   commitTransaction: vi.fn().mockResolvedValue({ committed_scene: { revision: 8 }, scene_revision: 8 }),
   createMaterial: vi.fn().mockResolvedValue({ committed_scene: { revision: 8 }, scene_revision: 8 }),
+  physicsGraphModules: [
+    {
+      id: "orphan-drive",
+      kind: "regional_field_drive",
+      applies_to: [{ kind: "object", object_id: "deleted-obj" }],
+    },
+  ] as Record<string, unknown>[],
   sceneSessionScopeKey: null as string | null,
+  invalidate: vi.fn(),
   publishCommittedSceneResource: vi.fn(),
 }));
 
@@ -182,7 +190,7 @@ vi.mock("@/kernel/KernelContext", () => ({
       setPanelVisible: vi.fn(),
     },
     resources: {
-      invalidate: vi.fn(),
+      invalidate: mocks.invalidate,
       setOptimisticData: vi.fn(),
     },
     selection: {
@@ -236,16 +244,11 @@ vi.mock("@/kernel/resources/frozenSpinsResources", () => ({
 }));
 
 vi.mock("@/kernel/resources/physicsGraphResources", () => ({
+  PHYSICS_GRAPH_RESOURCE_KEY: "model.physics-graph",
   usePhysicsGraphResource: () => ({
     data: {
       schema_version: "physics_graph.v1",
-      modules: [
-        {
-          id: "orphan-drive",
-          kind: "regional_field_drive",
-          applies_to: [{ kind: "object", object_id: "deleted-obj" }],
-        },
-      ],
+      modules: mocks.physicsGraphModules,
       edges: [],
     },
     status: "ready",
@@ -572,5 +575,62 @@ describe("ModelScopeSpecs (Task 13)", () => {
         !el.hasAttribute("disabled"),
     );
     expect(rebindBtn).not.toBeNull();
+  });
+
+  it("matches backend external_field to Zeeman in GlobalPhysicsScopeInspectorPanel and invalidates PHYSICS_GRAPH_RESOURCE_KEY on toggle", async () => {
+    const prevModules = mocks.physicsGraphModules;
+    try {
+      mocks.physicsGraphModules = [
+        {
+          id: "global:external_field",
+          kind: "external_field",
+          activation: "active",
+          applies_to: [{ kind: "global" }],
+        },
+      ];
+      mounted = mountWave4TestElement(
+        <GlobalPhysicsScopeInspectorPanel
+          selection={makeSelection("physics.scope.global", "model:physics:global", "Global Physics")}
+        />,
+      );
+
+      // Clicking Configure Zeeman passes the matched graph module ID ("global:external_field").
+      mocks.setSelection.mockClear();
+      const configureZeeman = findElement(
+        mounted.host,
+        (el) =>
+          el.tagName === "BUTTON" &&
+          el.getAttribute("aria-label") === "Configure External magnetic field (Zeeman)",
+      );
+      expect(configureZeeman).not.toBeNull();
+      act(() => {
+        configureZeeman?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+      expect(mocks.setSelection).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ref: expect.objectContaining({
+            physicsModuleId: "global:external_field",
+            physicsModuleKind: "zeeman",
+          }),
+        }),
+        "inspector",
+      );
+
+      // Toggling Zeeman invalidates PHYSICS_GRAPH_RESOURCE_KEY ("model.physics-graph").
+      mocks.invalidate.mockClear();
+      const zeemanSwitch = findElement(
+        mounted.host,
+        (el) =>
+          el.getAttribute("role") === "switch" &&
+          el.getAttribute("aria-label") === "Toggle External magnetic field (Zeeman)",
+      );
+      expect(zeemanSwitch).not.toBeNull();
+      await act(async () => {
+        zeemanSwitch?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      });
+      expect(mocks.invalidate).toHaveBeenCalledWith("model.physics-graph", expect.anything());
+    } finally {
+      mocks.physicsGraphModules = prevModules;
+    }
   });
 });

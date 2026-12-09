@@ -6703,6 +6703,16 @@
           "gpu_telemetry": {
             "type": "boolean"
           },
+          "mtj_authoring": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MtjAuthoringCapabilityMap"
+              }
+            ]
+          },
           "node_fields": {
             "type": "boolean"
           },
@@ -10589,6 +10599,14 @@
           },
           "generation_id": {
             "type": "string"
+          },
+          "source_scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -11391,6 +11409,64 @@
           }
         ]
       },
+      "ExchangeBiasCommitResource": {
+        "properties": {
+          "committed_scene": {
+            "$ref": "#/components/schemas/SceneResource"
+          },
+          "resource": {
+            "$ref": "#/components/schemas/SceneExchangeBiasInterface"
+          },
+          "scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "scene_revision",
+          "resource",
+          "committed_scene"
+        ],
+        "type": "object"
+      },
+      "ExchangeBiasListResource": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SceneExchangeBiasInterface"
+            },
+            "type": "array"
+          },
+          "scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "scene_revision",
+          "items"
+        ],
+        "type": "object"
+      },
+      "ExchangeBiasMutationRequest": {
+        "properties": {
+          "base_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resource": {
+            "$ref": "#/components/schemas/SceneExchangeBiasInterface"
+          }
+        },
+        "required": [
+          "base_revision",
+          "resource"
+        ],
+        "type": "object"
+      },
       "ExecutionBackendSchema": {
         "enum": [
           "auto",
@@ -11708,6 +11784,64 @@
           "error"
         ],
         "type": "string"
+      },
+      "ExternalCircuitCommitResource": {
+        "properties": {
+          "committed_scene": {
+            "$ref": "#/components/schemas/SceneResource"
+          },
+          "resource": {
+            "$ref": "#/components/schemas/SceneExternalCircuit"
+          },
+          "scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "scene_revision",
+          "resource",
+          "committed_scene"
+        ],
+        "type": "object"
+      },
+      "ExternalCircuitListResource": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SceneExternalCircuit"
+            },
+            "type": "array"
+          },
+          "scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "scene_revision",
+          "items"
+        ],
+        "type": "object"
+      },
+      "ExternalCircuitMutationRequest": {
+        "properties": {
+          "base_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resource": {
+            "$ref": "#/components/schemas/SceneExternalCircuit"
+          }
+        },
+        "required": [
+          "base_revision",
+          "resource"
+        ],
+        "type": "object"
       },
       "FdmCommonTransformLayoutResource": {
         "properties": {
@@ -22067,6 +22201,64 @@
         ],
         "type": "object"
       },
+      "InterfacialAnisotropyCommitResource": {
+        "properties": {
+          "committed_scene": {
+            "$ref": "#/components/schemas/SceneResource"
+          },
+          "resource": {
+            "$ref": "#/components/schemas/SceneInterfacialAnisotropy"
+          },
+          "scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "scene_revision",
+          "resource",
+          "committed_scene"
+        ],
+        "type": "object"
+      },
+      "InterfacialAnisotropyListResource": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SceneInterfacialAnisotropy"
+            },
+            "type": "array"
+          },
+          "scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "scene_revision",
+          "items"
+        ],
+        "type": "object"
+      },
+      "InterfacialAnisotropyMutationRequest": {
+        "properties": {
+          "base_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resource": {
+            "$ref": "#/components/schemas/SceneInterfacialAnisotropy"
+          }
+        },
+        "required": [
+          "base_revision",
+          "resource"
+        ],
+        "type": "object"
+      },
       "ItemDetail": {
         "description": "Inspector document of one workspace item.",
         "oneOf": [
@@ -22260,6 +22452,241 @@
           "kind",
           "name",
           "model"
+        ],
+        "type": "object"
+      },
+      "KnownSceneExchangeBiasInterface": {
+        "additionalProperties": false,
+        "properties": {
+          "J_eb": {
+            "format": "double",
+            "type": "number"
+          },
+          "K_rot": {
+            "format": "double",
+            "type": "number"
+          },
+          "af_anisotropy_Jpm3": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "af_grain_size_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "af_model": {
+            "$ref": "#/components/schemas/SceneExchangeBiasAfModel"
+          },
+          "af_seed": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "af_thickness_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "direction": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "formula_version": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "surface_selector": {
+            "$ref": "#/components/schemas/SceneSurfaceSelector"
+          }
+        },
+        "required": [
+          "id",
+          "surface_selector",
+          "J_eb",
+          "direction"
+        ],
+        "type": "object"
+      },
+      "KnownSceneExternalCircuit": {
+        "additionalProperties": false,
+        "properties": {
+          "bias_tee_c": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "bias_tee_l": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "bottom_terminal_id": {
+            "type": "string"
+          },
+          "c_pad": {
+            "format": "double",
+            "type": "number"
+          },
+          "dc_bias_current": {
+            "format": "double",
+            "type": "number"
+          },
+          "dc_bias_voltage": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "dc_envelope": {},
+          "enabled": {
+            "type": "boolean"
+          },
+          "field_line_drive": {},
+          "id": {
+            "type": "string"
+          },
+          "l_field_line": {
+            "format": "double",
+            "type": "number"
+          },
+          "r_load": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "r_series": {
+            "format": "double",
+            "type": "number"
+          },
+          "r_shunt": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "rf_frequency_hz": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "rf_phase_rad": {
+            "format": "double",
+            "type": "number"
+          },
+          "rf_power_dbm": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "top_terminal_id": {
+            "type": "string"
+          },
+          "topology": {
+            "$ref": "#/components/schemas/SceneExternalCircuitTopology"
+          },
+          "tunnel_barrier_id": {
+            "type": "string"
+          },
+          "z0": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "topology"
+        ],
+        "type": "object"
+      },
+      "KnownSceneInterfacialAnisotropy": {
+        "additionalProperties": false,
+        "properties": {
+          "K_s": {
+            "format": "double",
+            "type": "number"
+          },
+          "barrier_thickness": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "formula_version": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "normal": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "surface_selector": {
+            "$ref": "#/components/schemas/SceneSurfaceSelector"
+          },
+          "tunnel_barrier_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vcma_xi": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "surface_selector",
+          "K_s",
+          "normal"
         ],
         "type": "object"
       },
@@ -22719,6 +23146,132 @@
           "solver",
           "requested_execution",
           "constitutive_version"
+        ],
+        "type": "object"
+      },
+      "KnownSceneTunnelBarrier": {
+        "additionalProperties": false,
+        "properties": {
+          "barrier_formulation": {
+            "$ref": "#/components/schemas/SceneTunnelBarrierFormulation"
+          },
+          "barrier_thickness_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "bdr_c1_ap": {
+            "format": "double",
+            "type": "number"
+          },
+          "bdr_c1_p": {
+            "format": "double",
+            "type": "number"
+          },
+          "bdr_c2_ap": {
+            "format": "double",
+            "type": "number"
+          },
+          "bdr_c2_p": {
+            "format": "double",
+            "type": "number"
+          },
+          "breakdown_policy": {
+            "$ref": "#/components/schemas/SceneTunnelBreakdownPolicy"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "formula_version": {
+            "type": "string"
+          },
+          "g_ap": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "g_p": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "ra_p": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "reaction_on_reference": {
+            "type": "boolean"
+          },
+          "refresh_epsilon_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "refresh_mode": {
+            "$ref": "#/components/schemas/SceneTunnelRefreshMode"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "surface_selector": {
+            "$ref": "#/components/schemas/SceneSurfaceSelector"
+          },
+          "tmr_0": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "torkance_dl_a1": {
+            "format": "double",
+            "type": "number"
+          },
+          "torkance_dl_a2": {
+            "format": "double",
+            "type": "number"
+          },
+          "torkance_fl_b0": {
+            "format": "double",
+            "type": "number"
+          },
+          "torkance_fl_b1": {
+            "format": "double",
+            "type": "number"
+          },
+          "torkance_fl_b2": {
+            "format": "double",
+            "type": "number"
+          },
+          "v_breakdown": {
+            "format": "double",
+            "type": "number"
+          },
+          "v_half": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "surface_selector"
         ],
         "type": "object"
       },
@@ -26691,6 +27244,25 @@
         },
         "type": "object"
       },
+      "MeshBuildCancelResponse": {
+        "properties": {
+          "cancelled": {
+            "type": "boolean"
+          },
+          "command_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cancelled",
+          "command_id",
+          "status"
+        ],
+        "type": "object"
+      },
       "MeshBuildCommandRequest": {
         "properties": {
           "mesh_options": {
@@ -30335,6 +30907,1090 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "MtjAuthoringCapability": {
+        "properties": {
+          "authoring_allowed": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "authoring_allowed",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "MtjAuthoringCapabilityMap": {
+        "properties": {
+          "contract_version": {
+            "type": "string"
+          },
+          "exchange_bias": {
+            "$ref": "#/components/schemas/MtjAuthoringCapability"
+          },
+          "external_circuit": {
+            "$ref": "#/components/schemas/MtjAuthoringCapability"
+          },
+          "fdm_multilayer_cpu": {
+            "$ref": "#/components/schemas/MtjAuthoringCapability"
+          },
+          "fdm_multilayer_gpu": {
+            "$ref": "#/components/schemas/MtjAuthoringCapability"
+          },
+          "fem_swept_prism_cpu": {
+            "$ref": "#/components/schemas/MtjAuthoringCapability"
+          },
+          "fem_swept_prism_gpu": {
+            "$ref": "#/components/schemas/MtjAuthoringCapability"
+          },
+          "interfacial_anisotropy": {
+            "$ref": "#/components/schemas/MtjAuthoringCapability"
+          },
+          "interlayer_exchange": {
+            "$ref": "#/components/schemas/MtjAuthoringCapability"
+          },
+          "mtj_sweeps": {
+            "$ref": "#/components/schemas/MtjAuthoringCapability"
+          },
+          "thermal_sllg": {
+            "$ref": "#/components/schemas/MtjAuthoringCapability"
+          },
+          "tunnel_barrier": {
+            "$ref": "#/components/schemas/MtjAuthoringCapability"
+          },
+          "valet_fert_3d": {
+            "$ref": "#/components/schemas/MtjAuthoringCapability"
+          },
+          "validation_state": {
+            "description": "Authoring parity does not promote scientific runtime qualification (`unvalidated` here).",
+            "type": "string"
+          },
+          "voronoi_granular": {
+            "$ref": "#/components/schemas/MtjAuthoringCapability"
+          }
+        },
+        "required": [
+          "contract_version",
+          "validation_state",
+          "interlayer_exchange",
+          "exchange_bias",
+          "interfacial_anisotropy",
+          "voronoi_granular",
+          "tunnel_barrier",
+          "external_circuit",
+          "mtj_sweeps",
+          "fdm_multilayer_cpu",
+          "fdm_multilayer_gpu",
+          "fem_swept_prism_cpu",
+          "fem_swept_prism_gpu",
+          "thermal_sllg",
+          "valet_fert_3d"
+        ],
+        "type": "object"
+      },
+      "MtjAuthoringDeleteRequest": {
+        "properties": {
+          "base_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "base_revision"
+        ],
+        "type": "object"
+      },
+      "MtjAuthoringOperation": {
+        "enum": [
+          "create",
+          "replace",
+          "delete"
+        ],
+        "type": "string"
+      },
+      "MtjBiasCurrentSweepPointSchema": {
+        "properties": {
+          "current_a": {
+            "format": "double",
+            "type": "number"
+          },
+          "delta_f_fwhm_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "diagnostic_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "f_peak_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "m_avg": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "mean_orbit_radius_m": {
+            "format": "double",
+            "type": "number"
+          },
+          "mtj_breakdown_ratio": {
+            "format": "double",
+            "type": "number"
+          },
+          "mtj_joule_power_w": {
+            "format": "double",
+            "type": "number"
+          },
+          "mtj_resistance_ohm": {
+            "format": "double",
+            "type": "number"
+          },
+          "mtj_tmr": {
+            "format": "double",
+            "type": "number"
+          },
+          "p_rf_w": {
+            "format": "double",
+            "type": "number"
+          },
+          "per_layer_m_avg": {
+            "additionalProperties": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "point_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          },
+          "v_mtj_mean_v": {
+            "format": "double",
+            "type": "number"
+          },
+          "v_rms_v": {
+            "format": "double",
+            "type": "number"
+          },
+          "vortex_core_chirality": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "vortex_core_local_energy_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "vortex_core_polarity": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "vortex_core_radius_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "vortex_core_x_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "vortex_core_y_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "vortex_multi_core_detected": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "point_index",
+          "current_a",
+          "v_mtj_mean_v",
+          "v_rms_v",
+          "mtj_resistance_ohm",
+          "mtj_tmr",
+          "mtj_joule_power_w",
+          "mtj_breakdown_ratio",
+          "f_peak_hz",
+          "delta_f_fwhm_hz",
+          "p_rf_w",
+          "mean_orbit_radius_m",
+          "status",
+          "m_avg"
+        ],
+        "type": "object"
+      },
+      "MtjBiasCurrentSweepResource": {
+        "properties": {
+          "manifest": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MtjSweepManifestSchema"
+              }
+            ]
+          },
+          "points": {
+            "items": {
+              "$ref": "#/components/schemas/MtjBiasCurrentSweepPointSchema"
+            },
+            "type": "array"
+          },
+          "stage_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "stage_id",
+          "points"
+        ],
+        "type": "object"
+      },
+      "MtjIvSweepPointSchema": {
+        "properties": {
+          "converged": {
+            "type": "boolean"
+          },
+          "diagnostic_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "m_avg": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "max_barrier_voltage_v": {
+            "format": "double",
+            "type": "number"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "mtj_breakdown_ratio": {
+            "format": "double",
+            "type": "number"
+          },
+          "mtj_conductance_s": {
+            "format": "double",
+            "type": "number"
+          },
+          "mtj_current_a": {
+            "format": "double",
+            "type": "number"
+          },
+          "mtj_joule_power_w": {
+            "format": "double",
+            "type": "number"
+          },
+          "mtj_resistance_ohm": {
+            "format": "double",
+            "type": "number"
+          },
+          "mtj_tmr": {
+            "format": "double",
+            "type": "number"
+          },
+          "mtj_voltage_v": {
+            "format": "double",
+            "type": "number"
+          },
+          "per_layer_m_avg": {
+            "additionalProperties": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "point_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "settle_steps": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_value": {
+            "format": "double",
+            "type": "number"
+          },
+          "status": {
+            "type": "string"
+          },
+          "vortex_core_chirality": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "vortex_core_local_energy_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "vortex_core_polarity": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "vortex_core_radius_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "vortex_core_x_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "vortex_core_y_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "vortex_multi_core_detected": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "point_index",
+          "mode",
+          "source_value",
+          "mtj_voltage_v",
+          "mtj_current_a",
+          "mtj_resistance_ohm",
+          "mtj_conductance_s",
+          "mtj_tmr",
+          "mtj_joule_power_w",
+          "max_barrier_voltage_v",
+          "mtj_breakdown_ratio",
+          "status",
+          "settle_steps",
+          "converged",
+          "m_avg"
+        ],
+        "type": "object"
+      },
+      "MtjIvSweepResource": {
+        "properties": {
+          "manifest": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MtjSweepManifestSchema"
+              }
+            ]
+          },
+          "points": {
+            "items": {
+              "$ref": "#/components/schemas/MtjIvSweepPointSchema"
+            },
+            "type": "array"
+          },
+          "stage_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "stage_id",
+          "points"
+        ],
+        "type": "object"
+      },
+      "MtjRfFrequencySweepResource": {
+        "properties": {
+          "manifest": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MtjSweepManifestSchema"
+              }
+            ]
+          },
+          "points": {
+            "items": {
+              "$ref": "#/components/schemas/MtjSpinDiodeSweepPointSchema"
+            },
+            "type": "array"
+          },
+          "stage_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "stage_id",
+          "points"
+        ],
+        "type": "object"
+      },
+      "MtjSpatialFftMetadataResource": {
+        "properties": {
+          "available_points": {
+            "items": {
+              "$ref": "#/components/schemas/MtjSpatialFftPointSummary"
+            },
+            "type": "array"
+          },
+          "binary_url": {
+            "type": "string"
+          },
+          "frequency_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "grid_xyz": {
+            "items": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "layer_index": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "layer_object_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "n_comp": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "point_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "quantity_id": {
+            "type": "string"
+          },
+          "sample_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_component": {
+            "type": "string"
+          },
+          "stage_id": {
+            "type": "string"
+          },
+          "time_sample_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window_function": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "stage_id",
+          "point_index",
+          "frequency_hz",
+          "window_function",
+          "source_component",
+          "grid_xyz",
+          "sample_count",
+          "time_sample_count",
+          "n_comp",
+          "quantity_id",
+          "binary_url",
+          "available_points"
+        ],
+        "type": "object"
+      },
+      "MtjSpatialFftPointSummary": {
+        "properties": {
+          "frequency_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "point_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rf_power_dbm": {
+            "format": "double",
+            "type": "number"
+          },
+          "snapshot_zarr_group": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "point_index",
+          "frequency_hz",
+          "rf_power_dbm",
+          "snapshot_zarr_group"
+        ],
+        "type": "object"
+      },
+      "MtjSpinDiodeSweepPointSchema": {
+        "properties": {
+          "dc_bias_current_a": {
+            "format": "double",
+            "type": "number"
+          },
+          "diagnostic_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "field_vector_t": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "frequency_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "lockin_weight_s": {
+            "format": "double",
+            "type": "number"
+          },
+          "lockin_window_end_s": {
+            "format": "double",
+            "type": "number"
+          },
+          "lockin_window_start_s": {
+            "format": "double",
+            "type": "number"
+          },
+          "mtj_breakdown_ratio": {
+            "format": "double",
+            "type": "number"
+          },
+          "mtj_resistance_ohm": {
+            "format": "double",
+            "type": "number"
+          },
+          "mtj_tmr": {
+            "format": "double",
+            "type": "number"
+          },
+          "point_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rf_power_dbm": {
+            "format": "double",
+            "type": "number"
+          },
+          "rf_power_w": {
+            "format": "double",
+            "type": "number"
+          },
+          "rf_to_dc_efficiency": {
+            "format": "double",
+            "type": "number"
+          },
+          "snapshot_zarr_group": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "spin_diode_in_phase_v": {
+            "format": "double",
+            "type": "number"
+          },
+          "spin_diode_quadrature_v": {
+            "format": "double",
+            "type": "number"
+          },
+          "spin_diode_rectified_voltage_v": {
+            "format": "double",
+            "type": "number"
+          },
+          "spin_diode_sensitivity_v_per_w": {
+            "format": "double",
+            "type": "number"
+          },
+          "status": {
+            "type": "string"
+          },
+          "steps_per_cycle": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vortex_core_chirality": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "vortex_core_local_energy_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "vortex_core_polarity": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "vortex_core_radius_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "vortex_core_x_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "vortex_core_y_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "vortex_multi_core_detected": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "point_index",
+          "frequency_hz",
+          "rf_power_dbm",
+          "rf_power_w",
+          "field_vector_t",
+          "dc_bias_current_a",
+          "spin_diode_rectified_voltage_v",
+          "spin_diode_in_phase_v",
+          "spin_diode_quadrature_v",
+          "spin_diode_sensitivity_v_per_w",
+          "rf_to_dc_efficiency",
+          "mtj_resistance_ohm",
+          "mtj_tmr",
+          "mtj_breakdown_ratio",
+          "lockin_window_start_s",
+          "lockin_window_end_s",
+          "lockin_weight_s",
+          "steps_per_cycle",
+          "status"
+        ],
+        "type": "object"
+      },
+      "MtjSweepExecutionProvenanceSchema": {
+        "properties": {
+          "fallback": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_backend": {
+            "type": "string"
+          },
+          "requested_device": {
+            "type": "string"
+          },
+          "requested_precision": {
+            "type": "string"
+          },
+          "resolved_backend": {
+            "type": "string"
+          },
+          "resolved_device": {
+            "type": "string"
+          },
+          "resolved_precision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "requested_backend",
+          "requested_device",
+          "requested_precision",
+          "resolved_backend",
+          "resolved_device",
+          "resolved_precision"
+        ],
+        "type": "object"
+      },
+      "MtjSweepManifestSchema": {
+        "properties": {
+          "circuit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "completed_points": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "diagnostic_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "execution_provenance": {},
+          "max_breakdown_ratio": {
+            "format": "double",
+            "type": "number"
+          },
+          "point_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "points_json": {
+            "type": "string"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "stop_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "study_kind": {
+            "type": "string"
+          },
+          "zarr_store": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "study_kind",
+          "status",
+          "point_count",
+          "completed_points",
+          "max_breakdown_ratio",
+          "zarr_store",
+          "points_json"
+        ],
+        "type": "object"
+      },
+      "MtjValidationCandidate": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "tunnel_barrier"
+                ],
+                "type": "string"
+              },
+              "operation": {
+                "$ref": "#/components/schemas/MtjAuthoringOperation"
+              },
+              "path_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "resource": {
+                "$ref": "#/components/schemas/SceneTunnelBarrier"
+              }
+            },
+            "required": [
+              "operation",
+              "resource",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "exchange_bias"
+                ],
+                "type": "string"
+              },
+              "operation": {
+                "$ref": "#/components/schemas/MtjAuthoringOperation"
+              },
+              "path_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "resource": {
+                "$ref": "#/components/schemas/SceneExchangeBiasInterface"
+              }
+            },
+            "required": [
+              "operation",
+              "resource",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "interfacial_anisotropy"
+                ],
+                "type": "string"
+              },
+              "operation": {
+                "$ref": "#/components/schemas/MtjAuthoringOperation"
+              },
+              "path_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "resource": {
+                "$ref": "#/components/schemas/SceneInterfacialAnisotropy"
+              }
+            },
+            "required": [
+              "operation",
+              "resource",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "external_circuit"
+                ],
+                "type": "string"
+              },
+              "operation": {
+                "$ref": "#/components/schemas/MtjAuthoringOperation"
+              },
+              "path_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "resource": {
+                "$ref": "#/components/schemas/SceneExternalCircuit"
+              }
+            },
+            "required": [
+              "operation",
+              "resource",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "scene"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "MtjValidationIssue": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "severity",
+          "path",
+          "message"
+        ],
+        "type": "object"
+      },
+      "MtjValidationRequest": {
+        "properties": {
+          "base_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "candidate": {
+            "$ref": "#/components/schemas/MtjValidationCandidate"
+          },
+          "validation_version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "validation_version",
+          "base_revision",
+          "candidate"
+        ],
+        "type": "object"
+      },
+      "MtjValidationResponse": {
+        "properties": {
+          "capability_status": {
+            "type": "string"
+          },
+          "issues": {
+            "items": {
+              "$ref": "#/components/schemas/MtjValidationIssue"
+            },
+            "type": "array"
+          },
+          "requested_lane": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolved_lane": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "valid": {
+            "type": "boolean"
+          },
+          "validation_version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "validation_version",
+          "scene_revision",
+          "valid",
+          "issues",
+          "capability_status"
+        ],
         "type": "object"
       },
       "NullableF64PatchValue": {
@@ -37882,6 +39538,82 @@
         ],
         "type": "object"
       },
+      "RecoverModalPublicationRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt_id": {
+            "type": "string"
+          },
+          "ownership_epoch": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "attempt_id",
+          "ownership_epoch",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "RecoverModalPublicationResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "already_recovered": {
+            "type": "boolean"
+          },
+          "generation_id": {
+            "type": "string"
+          },
+          "logical_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "member_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "solution_set_id": {
+            "type": "string"
+          },
+          "unique_cas_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "run_id",
+          "solution_set_id",
+          "generation_id",
+          "mode_count",
+          "member_count",
+          "logical_bytes",
+          "unique_cas_bytes",
+          "already_recovered"
+        ],
+        "type": "object"
+      },
       "RecoveryClearResponse": {
         "properties": {
           "cleared": {
@@ -41103,6 +42835,24 @@
         ],
         "type": "string"
       },
+      "SceneAxialCapSelector": {
+        "enum": [
+          "top",
+          "bottom"
+        ],
+        "type": "string"
+      },
+      "SceneBoxFaceSelector": {
+        "enum": [
+          "top",
+          "bottom",
+          "left",
+          "right",
+          "front",
+          "back"
+        ],
+        "type": "string"
+      },
       "SceneChargeBoundary": {
         "oneOf": [
           {
@@ -41601,11 +43351,47 @@
         ],
         "type": "string"
       },
+      "SceneExchangeBiasAfModel": {
+        "enum": [
+          "static_unidirectional",
+          "mauri_domain_wall",
+          "granular_thermal_af"
+        ],
+        "type": "string"
+      },
+      "SceneExchangeBiasInterface": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/KnownSceneExchangeBiasInterface"
+          },
+          {
+            "$ref": "#/components/schemas/UnsupportedAuthoringRecord"
+          }
+        ]
+      },
       "SceneExchangeCouplingMode": {
         "enum": [
           "harmonic_mean",
           "explicit",
           "disabled"
+        ],
+        "type": "string"
+      },
+      "SceneExternalCircuit": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/KnownSceneExternalCircuit"
+          },
+          {
+            "$ref": "#/components/schemas/UnsupportedAuthoringRecord"
+          }
+        ]
+      },
+      "SceneExternalCircuitTopology": {
+        "enum": [
+          "four_terminal",
+          "two_terminal_with_field_line",
+          "series_rectenna"
         ],
         "type": "string"
       },
@@ -41733,6 +43519,16 @@
               "kind"
             ],
             "type": "object"
+          }
+        ]
+      },
+      "SceneInterfacialAnisotropy": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/KnownSceneInterfacialAnisotropy"
+          },
+          {
+            "$ref": "#/components/schemas/UnsupportedAuthoringRecord"
           }
         ]
       },
@@ -42502,6 +44298,14 @@
         ],
         "type": "object"
       },
+      "SceneMultilayerAxis": {
+        "enum": [
+          "x",
+          "y",
+          "z"
+        ],
+        "type": "string"
+      },
       "SceneObjectRegion": {
         "properties": {
           "enabled": {
@@ -42801,6 +44605,12 @@
             "additionalProperties": true,
             "description": "Authored presentation metadata; it does not select physics modules.",
             "type": "object"
+          },
+          "voronoi_fields": {
+            "items": {
+              "$ref": "#/components/schemas/SceneVoronoiParameterField"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -43645,8 +45455,26 @@
             },
             "type": "array"
           },
+          "exchange_bias_interfaces": {
+            "items": {
+              "$ref": "#/components/schemas/SceneExchangeBiasInterface"
+            },
+            "type": "array"
+          },
+          "external_circuits": {
+            "items": {
+              "$ref": "#/components/schemas/SceneExternalCircuit"
+            },
+            "type": "array"
+          },
           "field_drives": {
             "$ref": "#/components/schemas/FieldDriveListStateResource"
+          },
+          "interfacial_anisotropies": {
+            "items": {
+              "$ref": "#/components/schemas/SceneInterfacialAnisotropy"
+            },
+            "type": "array"
           },
           "magnetization_assets": {
             "items": {
@@ -43804,6 +45632,12 @@
               "object",
               "null"
             ]
+          },
+          "tunnel_barriers": {
+            "items": {
+              "$ref": "#/components/schemas/SceneTunnelBarrier"
+            },
+            "type": "array"
           },
           "universe": {
             "additionalProperties": true,
@@ -44456,6 +46290,114 @@
         ],
         "type": "object"
       },
+      "SceneSurfaceSelector": {
+        "oneOf": [
+          {
+            "properties": {
+              "face": {
+                "$ref": "#/components/schemas/SceneBoxFaceSelector"
+              },
+              "kind": {
+                "enum": [
+                  "box_face"
+                ],
+                "type": "string"
+              },
+              "object_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "object_id",
+              "face",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "cap": {
+                "$ref": "#/components/schemas/SceneAxialCapSelector"
+              },
+              "kind": {
+                "enum": [
+                  "axial_cap"
+                ],
+                "type": "string"
+              },
+              "object_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "object_id",
+              "cap",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "interface_marker"
+                ],
+                "type": "string"
+              },
+              "marker_name": {
+                "type": "string"
+              },
+              "minus_object_id": {
+                "type": "string"
+              },
+              "normal": {
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              "plus_object_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "marker_name",
+              "minus_object_id",
+              "plus_object_id",
+              "normal",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "axis": {
+                "$ref": "#/components/schemas/SceneMultilayerAxis"
+              },
+              "kind": {
+                "enum": [
+                  "multilayer_face_pair"
+                ],
+                "type": "string"
+              },
+              "lower_object_id": {
+                "type": "string"
+              },
+              "upper_object_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "lower_object_id",
+              "upper_object_id",
+              "axis",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "SceneTextureMapping": {
         "properties": {
           "axis_extent_mode": {
@@ -44777,6 +46719,115 @@
           "double"
         ],
         "type": "string"
+      },
+      "SceneTunnelBarrier": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/KnownSceneTunnelBarrier"
+          },
+          {
+            "$ref": "#/components/schemas/UnsupportedAuthoringRecord"
+          }
+        ]
+      },
+      "SceneTunnelBarrierFormulation": {
+        "enum": [
+          "broken_h1_robin",
+          "volumetric_effective_sigma"
+        ],
+        "type": "string"
+      },
+      "SceneTunnelBreakdownPolicy": {
+        "enum": [
+          "abort_stage",
+          "warn_and_record"
+        ],
+        "type": "string"
+      },
+      "SceneTunnelRefreshMode": {
+        "enum": [
+          "per_rk_stage",
+          "unit_bias_linear_scaling",
+          "magnetization_threshold"
+        ],
+        "type": "string"
+      },
+      "SceneVoronoiAxisDistribution": {
+        "enum": [
+          "uniform3d",
+          "uniform_in_plane",
+          "cone_around_axis"
+        ],
+        "type": "string"
+      },
+      "SceneVoronoiParameterField": {
+        "properties": {
+          "axis_distribution": {
+            "$ref": "#/components/schemas/SceneVoronoiAxisDistribution"
+          },
+          "cone_angle_rad": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "cone_axis": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "gb_exchange_scale": {
+            "format": "double",
+            "type": "number"
+          },
+          "grain_size": {
+            "format": "double",
+            "type": "number"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "ku1_mean": {
+            "format": "double",
+            "type": "number"
+          },
+          "ku1_std": {
+            "format": "double",
+            "type": "number"
+          },
+          "ms_std": {
+            "format": "double",
+            "type": "number"
+          },
+          "object_id": {
+            "type": "string"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "seed": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "object_id",
+          "grain_size",
+          "seed",
+          "ms_std",
+          "ku1_mean",
+          "ku1_std",
+          "axis_distribution",
+          "gb_exchange_scale"
+        ],
+        "type": "object"
       },
       "ScientificAssessmentStatusResource": {
         "enum": [
@@ -54941,6 +56992,64 @@
         ],
         "type": "object"
       },
+      "TunnelBarrierCommitResource": {
+        "properties": {
+          "committed_scene": {
+            "$ref": "#/components/schemas/SceneResource"
+          },
+          "resource": {
+            "$ref": "#/components/schemas/SceneTunnelBarrier"
+          },
+          "scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "scene_revision",
+          "resource",
+          "committed_scene"
+        ],
+        "type": "object"
+      },
+      "TunnelBarrierListResource": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SceneTunnelBarrier"
+            },
+            "type": "array"
+          },
+          "scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "scene_revision",
+          "items"
+        ],
+        "type": "object"
+      },
+      "TunnelBarrierMutationRequest": {
+        "properties": {
+          "base_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resource": {
+            "$ref": "#/components/schemas/SceneTunnelBarrier"
+          }
+        },
+        "required": [
+          "base_revision",
+          "resource"
+        ],
+        "type": "object"
+      },
       "UniverseFitRequest": {
         "properties": {
           "base_revision": {
@@ -57296,6 +59405,7 @@
       "ZhangLiFormulaVersion": {
         "enum": [
           "zhang_li.fullmag.v1",
+          "zhang_li.fullmag.v2",
           "zhang_li.mumax3.v1",
           "zhang_li.legacy_fullmag.v0"
         ],
@@ -57356,6 +59466,75 @@
         },
         "tags": [
           "platform"
+        ]
+      }
+    },
+    "/v2/analysis/runs/{run_id}/recover-modal-publication": {
+      "post": {
+        "operationId": "analysis_post_analysis_runs_run_id_recover_modal_publication",
+        "parameters": [
+          {
+            "description": "Target accepted analysis run ID",
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoverModalPublicationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoverModalPublicationResponse"
+                }
+              }
+            },
+            "description": "Recovered modal generation published or replayed as closed failed SolutionSet"
+          },
+          "400": {
+            "description": "Invalid run_id or recovery request parameters"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Persistent session store or run_id not found"
+          },
+          "409": {
+            "description": "Recovery preconditions failed, lease or generation verification failed, or conflicting recovery exists"
+          }
+        },
+        "tags": [
+          "analysis"
         ]
       }
     },
@@ -63058,6 +65237,62 @@
         ]
       }
     },
+    "/v2/sessions/current/analysis/bias-current-sweep/{stage_id}": {
+      "get": {
+        "operationId": "analysis_get_sessions_current_analysis_bias_current_sweep_stage_id",
+        "parameters": [
+          {
+            "description": "Study stage identifier",
+            "in": "path",
+            "name": "stage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MtjBiasCurrentSweepResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "MTJ bias-current sweep artifact not found"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
     "/v2/sessions/current/analysis/eigen/branches.v2": {
       "get": {
         "operationId": "analysis_get_sessions_current_analysis_eigen_branches_v2",
@@ -63585,6 +65820,50 @@
               }
             },
             "description": "Frequency-domain eigen diagnostics v2 resource"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/current/analysis/frequency-domain/eigen/diagnostics/solver.v1": {
+      "get": {
+        "operationId": "analysis_get_sessions_current_analysis_frequency_domain_eigen_diagnostics_solver_v1",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FrequencyDomainJsonArtifactResource"
+                }
+              }
+            },
+            "description": "Frequency-domain eigen solver diagnostics v1 resource"
           },
           "401": {
             "content": {
@@ -65320,6 +67599,62 @@
                 }
               }
             }
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/current/analysis/iv-sweep/{stage_id}": {
+      "get": {
+        "operationId": "analysis_get_sessions_current_analysis_iv_sweep_stage_id",
+        "parameters": [
+          {
+            "description": "Study stage identifier",
+            "in": "path",
+            "name": "stage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MtjIvSweepResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "MTJ I-V sweep artifact not found"
           }
         },
         "tags": [
@@ -67522,6 +69857,252 @@
                 }
               }
             }
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/current/analysis/rf-frequency-sweep/{stage_id}": {
+      "get": {
+        "operationId": "analysis_get_sessions_current_analysis_rf_frequency_sweep_stage_id",
+        "parameters": [
+          {
+            "description": "Study stage identifier",
+            "in": "path",
+            "name": "stage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MtjRfFrequencySweepResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "MTJ RF spin-diode sweep artifact not found"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/current/analysis/spatial-fft/{stage_id}": {
+      "get": {
+        "operationId": "analysis_get_sessions_current_analysis_spatial_fft_stage_id",
+        "parameters": [
+          {
+            "description": "Study stage identifier",
+            "in": "path",
+            "name": "stage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional RF sweep point index (defaults to 0)",
+            "in": "query",
+            "name": "point_index",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Optional target frequency in Hz (defaults to point RF frequency)",
+            "in": "query",
+            "name": "frequency_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "description": "Temporal window function: hann | rectangular",
+            "in": "query",
+            "name": "window_function",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Magnetization component: mx | my | mz | amplitude",
+            "in": "query",
+            "name": "source_component",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MtjSpatialFftMetadataResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "400": {
+            "description": "Invalid query parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "MTJ spatial FFT snapshot artifact not found"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/current/analysis/spatial-fft/{stage_id}/field.bin": {
+      "get": {
+        "operationId": "analysis_get_sessions_current_analysis_spatial_fft_stage_id_field_bin",
+        "parameters": [
+          {
+            "description": "Study stage identifier",
+            "in": "path",
+            "name": "stage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional RF sweep point index (defaults to 0)",
+            "in": "query",
+            "name": "point_index",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Optional target frequency in Hz (defaults to point RF frequency)",
+            "in": "query",
+            "name": "frequency_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "description": "Temporal window function: hann | rectangular",
+            "in": "query",
+            "name": "window_function",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Magnetization component: mx | my | mz | amplitude",
+            "in": "query",
+            "name": "source_component",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {}
+            },
+            "description": "FMVP v2 binary spatial-FFT field ([amplitude, phase_rad])"
+          },
+          "400": {
+            "description": "Invalid query parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "MTJ spatial FFT snapshot artifact not found"
           }
         },
         "tags": [
@@ -79687,6 +82268,63 @@
         ]
       }
     },
+    "/v2/sessions/current/meshing/builds/current/cancel": {
+      "post": {
+        "operationId": "meshing_post_sessions_current_meshing_builds_current_cancel",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeshBuildCancelResponse"
+                }
+              }
+            },
+            "description": "Active geometry-only mesh build cancelled"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active workspace"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "No active mesh build is running for this session"
+          }
+        },
+        "tags": [
+          "meshing"
+        ]
+      }
+    },
     "/v2/sessions/current/meshing/builds/latest-successful": {
       "get": {
         "operationId": "meshing_get_sessions_current_meshing_builds_latest_successful",
@@ -82456,6 +85094,566 @@
         ]
       }
     },
+    "/v2/sessions/current/model/exchange-bias-interfaces": {
+      "get": {
+        "operationId": "model_get_sessions_current_model_exchange_bias_interfaces",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExchangeBiasListResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "post": {
+        "operationId": "model_post_sessions_current_model_exchange_bias_interfaces",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExchangeBiasMutationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExchangeBiasCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/current/model/exchange-bias-interfaces/{id}": {
+      "delete": {
+        "operationId": "model_delete_sessions_current_model_exchange_bias_interfaces_id",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MtjAuthoringDeleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExchangeBiasCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "get": {
+        "operationId": "model_get_sessions_current_model_exchange_bias_interfaces_id",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SceneExchangeBiasInterface"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "patch": {
+        "operationId": "model_patch_sessions_current_model_exchange_bias_interfaces_id",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExchangeBiasMutationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExchangeBiasCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/current/model/external-circuits": {
+      "get": {
+        "operationId": "model_get_sessions_current_model_external_circuits",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalCircuitListResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "post": {
+        "operationId": "model_post_sessions_current_model_external_circuits",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExternalCircuitMutationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalCircuitCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/current/model/external-circuits/{id}": {
+      "delete": {
+        "operationId": "model_delete_sessions_current_model_external_circuits_id",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MtjAuthoringDeleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalCircuitCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "get": {
+        "operationId": "model_get_sessions_current_model_external_circuits_id",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SceneExternalCircuit"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "patch": {
+        "operationId": "model_patch_sessions_current_model_external_circuits_id",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExternalCircuitMutationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalCircuitCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
     "/v2/sessions/current/model/field-drives": {
       "get": {
         "operationId": "model_get_sessions_current_model_field_drives",
@@ -83600,6 +86798,286 @@
         ]
       }
     },
+    "/v2/sessions/current/model/interfacial-anisotropies": {
+      "get": {
+        "operationId": "model_get_sessions_current_model_interfacial_anisotropies",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InterfacialAnisotropyListResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "post": {
+        "operationId": "model_post_sessions_current_model_interfacial_anisotropies",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InterfacialAnisotropyMutationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InterfacialAnisotropyCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/current/model/interfacial-anisotropies/{id}": {
+      "delete": {
+        "operationId": "model_delete_sessions_current_model_interfacial_anisotropies_id",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MtjAuthoringDeleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InterfacialAnisotropyCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "get": {
+        "operationId": "model_get_sessions_current_model_interfacial_anisotropies_id",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SceneInterfacialAnisotropy"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "patch": {
+        "operationId": "model_patch_sessions_current_model_interfacial_anisotropies_id",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InterfacialAnisotropyMutationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InterfacialAnisotropyCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
     "/v2/sessions/current/model/magnetization-assets/{asset_id}": {
       "get": {
         "operationId": "model_get_sessions_current_model_magnetization_assets_asset_id",
@@ -84130,6 +87608,63 @@
           },
           "404": {
             "description": "No active workspace or material not found"
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/current/model/mtj-validation": {
+      "post": {
+        "operationId": "model_post_sessions_current_model_mtj_validation",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MtjValidationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MtjValidationResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
           }
         },
         "tags": [
@@ -87535,6 +91070,286 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TransportValidationResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/current/model/tunnel-barriers": {
+      "get": {
+        "operationId": "model_get_sessions_current_model_tunnel_barriers",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TunnelBarrierListResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "post": {
+        "operationId": "model_post_sessions_current_model_tunnel_barriers",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TunnelBarrierMutationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TunnelBarrierCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/current/model/tunnel-barriers/{id}": {
+      "delete": {
+        "operationId": "model_delete_sessions_current_model_tunnel_barriers_id",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MtjAuthoringDeleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TunnelBarrierCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "get": {
+        "operationId": "model_get_sessions_current_model_tunnel_barriers_id",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SceneTunnelBarrier"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "patch": {
+        "operationId": "model_patch_sessions_current_model_tunnel_barriers_id",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TunnelBarrierMutationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TunnelBarrierCommitResource"
                 }
               }
             },
@@ -91177,6 +94992,71 @@
         ]
       }
     },
+    "/v2/sessions/{session_id}/analysis/bias-current-sweep/{stage_id}": {
+      "get": {
+        "operationId": "analysis_get_sessions_session_id_analysis_bias_current_sweep_stage_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Study stage identifier",
+            "in": "path",
+            "name": "stage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MtjBiasCurrentSweepResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "MTJ bias-current sweep artifact not found"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
     "/v2/sessions/{session_id}/analysis/eigen/branches.v2": {
       "get": {
         "operationId": "analysis_get_sessions_session_id_analysis_eigen_branches_v2",
@@ -91803,6 +95683,59 @@
               }
             },
             "description": "Frequency-domain eigen diagnostics v2 resource"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/diagnostics/solver.v1": {
+      "get": {
+        "operationId": "analysis_get_sessions_session_id_analysis_frequency_domain_eigen_diagnostics_solver_v1",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FrequencyDomainJsonArtifactResource"
+                }
+              }
+            },
+            "description": "Frequency-domain eigen solver diagnostics v1 resource"
           },
           "401": {
             "content": {
@@ -93835,6 +97768,71 @@
                 }
               }
             }
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/analysis/iv-sweep/{stage_id}": {
+      "get": {
+        "operationId": "analysis_get_sessions_session_id_analysis_iv_sweep_stage_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Study stage identifier",
+            "in": "path",
+            "name": "stage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MtjIvSweepResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "MTJ I-V sweep artifact not found"
           }
         },
         "tags": [
@@ -96199,6 +100197,279 @@
                 }
               }
             }
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/analysis/rf-frequency-sweep/{stage_id}": {
+      "get": {
+        "operationId": "analysis_get_sessions_session_id_analysis_rf_frequency_sweep_stage_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Study stage identifier",
+            "in": "path",
+            "name": "stage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MtjRfFrequencySweepResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "MTJ RF spin-diode sweep artifact not found"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/analysis/spatial-fft/{stage_id}": {
+      "get": {
+        "operationId": "analysis_get_sessions_session_id_analysis_spatial_fft_stage_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Study stage identifier",
+            "in": "path",
+            "name": "stage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional RF sweep point index (defaults to 0)",
+            "in": "query",
+            "name": "point_index",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Optional target frequency in Hz (defaults to point RF frequency)",
+            "in": "query",
+            "name": "frequency_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "description": "Temporal window function: hann | rectangular",
+            "in": "query",
+            "name": "window_function",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Magnetization component: mx | my | mz | amplitude",
+            "in": "query",
+            "name": "source_component",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MtjSpatialFftMetadataResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "400": {
+            "description": "Invalid query parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "MTJ spatial FFT snapshot artifact not found"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/analysis/spatial-fft/{stage_id}/field.bin": {
+      "get": {
+        "operationId": "analysis_get_sessions_session_id_analysis_spatial_fft_stage_id_field_bin",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Study stage identifier",
+            "in": "path",
+            "name": "stage_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional RF sweep point index (defaults to 0)",
+            "in": "query",
+            "name": "point_index",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Optional target frequency in Hz (defaults to point RF frequency)",
+            "in": "query",
+            "name": "frequency_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "description": "Temporal window function: hann | rectangular",
+            "in": "query",
+            "name": "window_function",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Magnetization component: mx | my | mz | amplitude",
+            "in": "query",
+            "name": "source_component",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {}
+            },
+            "description": "FMVP v2 binary spatial-FFT field ([amplitude, phase_rad])"
+          },
+          "400": {
+            "description": "Invalid query parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "MTJ spatial FFT snapshot artifact not found"
           }
         },
         "tags": [
@@ -109151,6 +113422,72 @@
         ]
       }
     },
+    "/v2/sessions/{session_id}/meshing/builds/current/cancel": {
+      "post": {
+        "operationId": "meshing_post_sessions_session_id_meshing_builds_current_cancel",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeshBuildCancelResponse"
+                }
+              }
+            },
+            "description": "Active geometry-only mesh build cancelled"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active workspace"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "No active mesh build is running for this session"
+          }
+        },
+        "tags": [
+          "meshing"
+        ]
+      }
+    },
     "/v2/sessions/{session_id}/meshing/builds/latest-successful": {
       "get": {
         "operationId": "meshing_get_sessions_session_id_meshing_builds_latest_successful",
@@ -112316,6 +116653,656 @@
         ]
       }
     },
+    "/v2/sessions/{session_id}/model/exchange-bias-interfaces": {
+      "get": {
+        "operationId": "model_get_sessions_session_id_model_exchange_bias_interfaces",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExchangeBiasListResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "post": {
+        "operationId": "model_post_sessions_session_id_model_exchange_bias_interfaces",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExchangeBiasMutationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExchangeBiasCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/model/exchange-bias-interfaces/{id}": {
+      "delete": {
+        "operationId": "model_delete_sessions_session_id_model_exchange_bias_interfaces_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MtjAuthoringDeleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExchangeBiasCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "get": {
+        "operationId": "model_get_sessions_session_id_model_exchange_bias_interfaces_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SceneExchangeBiasInterface"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "patch": {
+        "operationId": "model_patch_sessions_session_id_model_exchange_bias_interfaces_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExchangeBiasMutationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExchangeBiasCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/model/external-circuits": {
+      "get": {
+        "operationId": "model_get_sessions_session_id_model_external_circuits",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalCircuitListResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "post": {
+        "operationId": "model_post_sessions_session_id_model_external_circuits",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExternalCircuitMutationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalCircuitCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/model/external-circuits/{id}": {
+      "delete": {
+        "operationId": "model_delete_sessions_session_id_model_external_circuits_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MtjAuthoringDeleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalCircuitCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "get": {
+        "operationId": "model_get_sessions_session_id_model_external_circuits_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SceneExternalCircuit"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "patch": {
+        "operationId": "model_patch_sessions_session_id_model_external_circuits_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExternalCircuitMutationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalCircuitCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
     "/v2/sessions/{session_id}/model/field-drives": {
       "get": {
         "operationId": "model_get_sessions_session_id_model_field_drives",
@@ -113622,6 +118609,331 @@
         ]
       }
     },
+    "/v2/sessions/{session_id}/model/interfacial-anisotropies": {
+      "get": {
+        "operationId": "model_get_sessions_session_id_model_interfacial_anisotropies",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InterfacialAnisotropyListResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "post": {
+        "operationId": "model_post_sessions_session_id_model_interfacial_anisotropies",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InterfacialAnisotropyMutationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InterfacialAnisotropyCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/model/interfacial-anisotropies/{id}": {
+      "delete": {
+        "operationId": "model_delete_sessions_session_id_model_interfacial_anisotropies_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MtjAuthoringDeleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InterfacialAnisotropyCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "get": {
+        "operationId": "model_get_sessions_session_id_model_interfacial_anisotropies_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SceneInterfacialAnisotropy"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "patch": {
+        "operationId": "model_patch_sessions_session_id_model_interfacial_anisotropies_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InterfacialAnisotropyMutationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InterfacialAnisotropyCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
     "/v2/sessions/{session_id}/model/magnetization-assets/{asset_id}": {
       "get": {
         "operationId": "model_get_sessions_session_id_model_magnetization_assets_asset_id",
@@ -114233,6 +119545,72 @@
           },
           "404": {
             "description": "No active workspace or material not found"
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/model/mtj-validation": {
+      "post": {
+        "operationId": "model_post_sessions_session_id_model_mtj_validation",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MtjValidationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MtjValidationResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
           }
         },
         "tags": [
@@ -118160,6 +123538,331 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TransportValidationResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/model/tunnel-barriers": {
+      "get": {
+        "operationId": "model_get_sessions_session_id_model_tunnel_barriers",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TunnelBarrierListResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "post": {
+        "operationId": "model_post_sessions_session_id_model_tunnel_barriers",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TunnelBarrierMutationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TunnelBarrierCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/model/tunnel-barriers/{id}": {
+      "delete": {
+        "operationId": "model_delete_sessions_session_id_model_tunnel_barriers_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MtjAuthoringDeleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TunnelBarrierCommitResource"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "get": {
+        "operationId": "model_get_sessions_session_id_model_tunnel_barriers_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SceneTunnelBarrier"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      },
+      "patch": {
+        "operationId": "model_patch_sessions_session_id_model_tunnel_barriers_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TunnelBarrierMutationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TunnelBarrierCommitResource"
                 }
               }
             },
@@ -123637,6 +129340,9 @@
     "eigenmodes",
     "frequency_response",
     "hysteresis",
+    "iv_sweep",
+    "bias_current_sweep",
+    "rf_frequency_sweep",
     "antenna_field_solve",
     "change_device",
     "add_field_drive",

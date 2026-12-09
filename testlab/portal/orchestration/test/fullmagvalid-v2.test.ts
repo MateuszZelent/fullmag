@@ -1,0 +1,785 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+
+import {
+  evaluateScenarioFreshness,
+  matchesGlobPattern,
+  TestLabStore,
+} from "../dist/index.js";
+
+function withStore<T>(fn: (store: TestLabStore) => T): T {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-v2-"));
+  const store = new TestLabStore({
+    dbPath: path.join(dir, "fmv.sqlite"),
+    artifactsDir: path.join(dir, "artifacts"),
+  });
+  try {
+    return fn(store);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe("FullMagValid v2: Continuous Remote Freshness & Path-Impact Analysis", () => {
+  it("matches repository globs accurately and classifies current / stale_unrelated / needs_rerun", () => {
+    assert.equal(matchesGlobPattern("crates/fullmag-engine/src/llg.rs", "crates/fullmag-engine/**"), true);
+    assert.equal(matchesGlobPattern("crates/fullmag-fdm-cpu/src/demag.rs", "crates/fullmag-fdm-*/**"), true);
+    assert.equal(matchesGlobPattern("docs/physics/0100-intro.md", "crates/fullmag-engine/**"), false);
+
+    const shaOld = "a".repeat(40);
+    const shaNew = "b".repeat(40);
+
+    // 1. Current (green)
+    const current = evaluateScenarioFreshness({
+      scenario_id: "sp4-fdm",
+      product_area: "fdm",
+      active_version_id: "sp4-fdm@v1",
+      ref_name: "master",
+      remote_head_sha: shaNew,
+      remote_head_date: "2026-12-07T12:00:00Z",
+      last_verified_run: {
+        lab_run_id: "run_1",
+        verdict: "passed",
+        executed_commit_sha: shaNew,
+        version_id: "sp4-fdm@v1",
+        created_at: "2026-12-07T12:05:00Z",
+      },
+      commit_diff: null,
+    });
+    assert.equal(current.status, "current");
+    assert.equal(current.commits_behind, 0);
+
+    // 2. Unrelated changes (yellow / stale_unrelated) — docs & control-room only
+    const unrelated = evaluateScenarioFreshness({
+      scenario_id: "sp4-fdm",
+      product_area: "fdm",
+      active_version_id: "sp4-fdm@v1",
+      ref_name: "master",
+      remote_head_sha: shaNew,
+      remote_head_date: "2026-12-07T12:00:00Z",
+      last_verified_run: {
+        lab_run_id: "run_1",
+        verdict: "passed",
+        executed_commit_sha: shaOld,
+        version_id: "sp4-fdm@v1",
+        created_at: "2026-12-06T12:00:00Z",
+      },
+      commit_diff: {
+        base_sha: shaOld,
+        head_sha: shaNew,
+        status: "ahead",
+        ahead_by: 3,
+        behind_by: 0,
+        changed_files: ["docs/readme.md", "apps/control-room/src/App.tsx"],
+        source: "github_api",
+        synced_at: "2026-12-07T12:01:00Z",
+      },
+    });
+    assert.equal(unrelated.status, "stale_unrelated");
+    assert.equal(unrelated.commits_behind, 3);
+    assert.equal(unrelated.impacting_files.length, 0);
+    assert.equal(unrelated.unrelated_files_count, 2);
+
+    // 3. Direct engine change (RED / needs_rerun)
+    const impacted = evaluateScenarioFreshness({
+      scenario_id: "sp4-fdm",
+      product_area: "fdm",
+      active_version_id: "sp4-fdm@v1",
+      ref_name: "master",
+      remote_head_sha: shaNew,
+      remote_head_date: "2026-12-07T12:00:00Z",
+      last_verified_run: {
+        lab_run_id: "run_1",
+        verdict: "passed",
+        executed_commit_sha: shaOld,
+        version_id: "sp4-fdm@v1",
+        created_at: "2026-12-06T12:00:00Z",
+      },
+      commit_diff: {
+        base_sha: shaOld,
+        head_sha: shaNew,
+        status: "ahead",
+        ahead_by: 2,
+        behind_by: 0,
+        changed_files: ["docs/readme.md", "crates/fullmag-engine/src/llg.rs"],
+        source: "github_api",
+        synced_at: "2026-12-07T12:01:00Z",
+      },
+    });
+    assert.equal(impacted.status, "needs_rerun");
+    assert.deepEqual(impacted.impacting_files, ["crates/fullmag-engine/src/llg.rs"]);
+    assert.equal(impacted.unrelated_files_count, 1);
+
+    // 4. Scenario definition version changed -> RED / needs_rerun
+    const driftedVersion = evaluateScenarioFreshness({
+      scenario_id: "sp4-fdm",
+      product_area: "fdm",
+      active_version_id: "sp4-fdm@v2",
+      ref_name: "master",
+      remote_head_sha: shaNew,
+      remote_head_date: "2026-12-07T12:00:00Z",
+      last_verified_run: {
+        lab_run_id: "run_1",
+        verdict: "passed",
+        executed_commit_sha: shaNew,
+        version_id: "sp4-fdm@v1",
+        created_at: "2026-12-07T12:00:00Z",
+      },
+      commit_diff: null,
+    });
+    assert.equal(driftedVersion.status, "needs_rerun");
+    assert.equal(driftedVersion.scenario_version_changed, true);
+  });
+
+  it("enqueues only impacted (needs_rerun) scenarios pinned to remote master HEAD", () => {
+    withStore((store) => {
+      const sha1 = "1".repeat(40);
+      const sha2 = "2".repeat(40);
+
+      store.syncDeclarativeCatalog([
+        {
+          scenario_id: "unit-storage-guard",
+          title: "Storage guard unit suite",
+          goal: "Verify storage preflight guards",
+          mode: "solver_headless",
+          target: "fullmag-repo-unit",
+          profile: "repo-unit-isolated",
+          test_level: "unit",
+          purposes: ["smoke", "pr_gate"],
+          product_area: "storage_build",
+          evidence_tier: "source_unit",
+          execution_adapter: "repo_command",
+          repo_suite_key: "contract-guard-storage",
+          watch_paths: ["scripts/fullmag_storage.py", "scripts/test_fullmag_storage.py"],
+          steps: [{ step_id: "s1", action: "Run storage unittest" }],
+          assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+        },
+        {
+          scenario_id: "unit-docs-guard",
+          title: "Docs guard unit suite",
+          goal: "Verify docs links",
+          mode: "solver_headless",
+          target: "fullmag-repo-unit",
+          profile: "repo-unit-isolated",
+          test_level: "contract",
+          purposes: ["pr_gate"],
+          product_area: "docs_contracts",
+          evidence_tier: "source_unit",
+          execution_adapter: "repo_command",
+          repo_suite_key: "docs-guard",
+          watch_paths: ["docs/**"],
+          steps: [{ step_id: "s1", action: "Run docs checks" }],
+          assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+        },
+      ]);
+
+      // Both passed on sha1
+      store.ingestExternalReport({
+        scenario_id: "unit-storage-guard",
+        provider: "github_actions",
+        external_run_id: "1001",
+        ref_name: "master",
+        commit_sha: sha1,
+        verdict: "passed",
+        cases: [{ name: "test_storage", status: "passed" }],
+      });
+      store.ingestExternalReport({
+        scenario_id: "unit-docs-guard",
+        provider: "github_actions",
+        external_run_id: "1002",
+        ref_name: "master",
+        commit_sha: sha1,
+        verdict: "passed",
+        cases: [{ name: "test_docs", status: "passed" }],
+      });
+
+      // Remote master advances to sha2 touching ONLY scripts/fullmag_storage.py
+      store.upsertRemoteRef({
+        ref_name: "master",
+        ref_kind: "branch",
+        commit_sha: sha2,
+        commit_date: "2026-12-07T14:00:00Z",
+        source: "github_api",
+      });
+      store.upsertCommitDiff({
+        base_sha: sha1,
+        head_sha: sha2,
+        status: "ahead",
+        ahead_by: 1,
+        behind_by: 0,
+        changed_files: ["scripts/fullmag_storage.py"],
+        source: "github_api",
+      });
+
+      assert.equal(store.getScenarioFreshness("unit-storage-guard", "master")?.status, "needs_rerun");
+      assert.equal(store.getScenarioFreshness("unit-docs-guard", "master")?.status, "stale_unrelated");
+
+      const rerunOut = store.enqueueImpactedScenarios({ ref_name: "master", requested_by: "kkingstoun" });
+      assert.equal(rerunOut.target_commit, sha2);
+      assert.equal(rerunOut.enqueued.length, 1);
+      assert.equal(rerunOut.enqueued[0]?.scenario_id, "unit-storage-guard");
+      assert.equal(rerunOut.enqueued[0]?.requested_commit_sha, sha2);
+    });
+  });
+});
+
+describe("FullMagValid v2: Graduated Evidence Tiers, Regression Summary & CI Ingest", () => {
+  it("enforces runtime_solver lane matching, rejects fabricated exec_ IDs, and flags unknown snapshots", () => {
+    withStore((store) => {
+      const ref = store.registerReferenceArtifact({
+        name: "ref-sp4",
+        unit: "1",
+        source_description: "SP4",
+        approved_by: "physicist",
+        data: { mx: 0.9 },
+      });
+      store.createScenarioDraft({
+        scenario_id: "fullmag-sp4-gpu",
+        title: "SP4 GPU lane test",
+        goal: "Ensure GPU lane cannot fall back silently to CPU",
+        mode: "solver_headless",
+        target: "fullmag-solver",
+        profile: "fullmag-solver-gpu",
+        requested_lane: "fdm_gpu",
+        evidence_tier: "runtime_solver",
+        steps: [{ step_id: "s1", action: "Run SP4 on GPU" }],
+        assertions: [
+          { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+          {
+            assertion_id: "a2",
+            step_id: "s1",
+            kind: "numeric.close",
+            actual: { artifact: "out.json", field: "mx" },
+            reference: { field: "mx", sha256: ref.sha256 },
+            unit: "1",
+            atol: 1e-3,
+            rtol: 1e-3,
+          },
+        ],
+      });
+
+      const sha = "a".repeat(40);
+      store.registerWorker({
+        worker_id: "w-gpu",
+        worker_type: "runner-solver",
+        capabilities: ["gpu", "nvidia-telemetry"],
+        environment_ids: ["env-fullmag-solver-gpu"],
+      });
+
+      // Case 1: Worker reports resolved_lane='fdm_cpu' for requested 'fdm_gpu' -> MUST FAIL (LANE_MISMATCH)!
+      store.enqueueRun({
+        scenario_id: "fullmag-sp4-gpu",
+        environment_id: "env-fullmag-solver-gpu",
+        requested_profile: "fullmag-solver-gpu",
+        requested_lane: "fdm_gpu",
+        target_commit: sha,
+        force_rerun: true,
+      });
+      const claim1 = store.claimNextAttempt({
+        worker_id: "w-gpu",
+        worker_type: "runner-solver",
+        capabilities: ["gpu", "nvidia-telemetry"],
+        environment_ids: ["env-fullmag-solver-gpu"],
+      })!;
+      store.uploadAttemptArtifact(claim1.attempt_id, {
+        worker_id: "w-gpu",
+        lease_token: claim1.lease_token,
+        lease_generation: claim1.lease_generation,
+        relative_path: "out.json",
+        content_type: "application/json",
+        content_base64: Buffer.from(JSON.stringify({ unit: "1", mx: 0.9 })).toString("base64"),
+      });
+      const done1 = store.completeAttempt(claim1.attempt_id, {
+        worker_id: "w-gpu",
+        lease_token: claim1.lease_token,
+        lease_generation: claim1.lease_generation,
+        status: "completed",
+        verify_artifacts: true,
+        solver_completed: true,
+        target_execution_id: "fullmag-run-001",
+        resolved_profile: "fullmag-solver-gpu",
+        resolved_lane: "fdm_cpu",
+        build_identity: {
+          built_at_utc: "2026-12-07T11:00:00Z",
+          git_commit: sha,
+          worktree_state: "clean",
+          source_snapshot_sha256: "unknown",
+        },
+        solver_duration_ms: 80,
+        telemetry: {
+          target_execution_id: "fullmag-run-001",
+          requested_profile: "fullmag-solver-gpu",
+          resolved_profile: "fullmag-solver-gpu",
+          telemetry_profile_version: "telemetry/v1-gpu",
+          telemetry_complete: true,
+          missing_required_metrics: [],
+          cpu_time_s: 0.1,
+          cpu_avg_pct: 40,
+          cpu_peak_pct: 50,
+          ram_peak_bytes: 1024 * 1024,
+          gpu_device_id: "gpu-0",
+          gpu_driver_version: "560",
+          gpu_avg_util_pct: 75,
+          gpu_peak_util_pct: 90,
+          vram_peak_bytes: 256 * 1024 * 1024,
+          telemetry_jsonl_path: null,
+          telemetry_jsonl_sha256: null,
+        },
+      });
+      assert.equal(done1.verdict, "failed");
+      assert.equal(done1.provenance_completeness, "incomplete_snapshot");
+      assert.ok(done1.missing_provenance_fields?.includes("build_identity.source_snapshot_sha256"));
+      assert.ok(done1.attempts[0]?.result?.verification_reasons.some((r) => r.startsWith("LANE_MISMATCH")));
+
+      // Case 2: Worker fabricates target_execution_id='exec_fake123' -> incomplete (UNVERIFIED_EXECUTION_ID)
+      store.enqueueRun({
+        scenario_id: "fullmag-sp4-gpu",
+        environment_id: "env-fullmag-solver-gpu",
+        requested_profile: "fullmag-solver-gpu",
+        requested_lane: "fdm_gpu",
+        target_commit: sha,
+        force_rerun: true,
+      });
+      const claim2 = store.claimNextAttempt({
+        worker_id: "w-gpu",
+        worker_type: "runner-solver",
+        capabilities: ["gpu", "nvidia-telemetry"],
+        environment_ids: ["env-fullmag-solver-gpu"],
+      })!;
+      store.uploadAttemptArtifact(claim2.attempt_id, {
+        worker_id: "w-gpu",
+        lease_token: claim2.lease_token,
+        lease_generation: claim2.lease_generation,
+        relative_path: "out.json",
+        content_type: "application/json",
+        content_base64: Buffer.from(JSON.stringify({ unit: "1", mx: 0.9 })).toString("base64"),
+      });
+      const done2 = store.completeAttempt(claim2.attempt_id, {
+        worker_id: "w-gpu",
+        lease_token: claim2.lease_token,
+        lease_generation: claim2.lease_generation,
+        status: "completed",
+        verify_artifacts: true,
+        solver_completed: true,
+        target_execution_id: "exec_fake123",
+        resolved_profile: "fullmag-solver-gpu",
+        resolved_lane: "fdm_gpu",
+        build_identity: {
+          built_at_utc: "2026-12-07T11:00:00Z",
+          git_commit: sha,
+          worktree_state: "clean",
+          source_snapshot_sha256: "d".repeat(64),
+        },
+        solver_duration_ms: 80,
+        telemetry: {
+          target_execution_id: "exec_fake123",
+          requested_profile: "fullmag-solver-gpu",
+          resolved_profile: "fullmag-solver-gpu",
+          telemetry_profile_version: "telemetry/v1-gpu",
+          telemetry_complete: true,
+          missing_required_metrics: [],
+          cpu_time_s: 0.1,
+          cpu_avg_pct: 40,
+          cpu_peak_pct: 50,
+          ram_peak_bytes: 1024 * 1024,
+          gpu_device_id: "gpu-0",
+          gpu_driver_version: "560",
+          gpu_avg_util_pct: 75,
+          gpu_peak_util_pct: 90,
+          vram_peak_bytes: 256 * 1024 * 1024,
+          telemetry_jsonl_path: null,
+          telemetry_jsonl_sha256: null,
+        },
+      });
+      assert.equal(done2.verdict, "incomplete");
+      assert.ok(done2.attempts[0]?.result?.verification_reasons.includes("UNVERIFIED_EXECUTION_ID"));
+    });
+  });
+
+  it("enforces strict non-mutating CI ingest, idempotent replay vs new run_attempt, and regression summary diff", () => {
+    withStore((store) => {
+      // Unknown scenario MUST be rejected
+      assert.throws(() => {
+        store.ingestExternalReport({
+          scenario_id: "unknown-ci-scenario",
+          provider: "github_actions",
+          external_run_id: "9001",
+          commit_sha: "a".repeat(40),
+          verdict: "passed",
+          cases: [{ name: "t1", status: "passed" }],
+        });
+      }, /nie istnieje w katalogu FullMagValid/);
+
+      store.syncDeclarativeCatalog([
+        {
+          scenario_id: "contract-guard-storage",
+          title: "Contract Guard Storage",
+          goal: "Run storage guards",
+          mode: "solver_headless",
+          target: "fullmag-repo-unit",
+          profile: "repo-unit-isolated",
+          test_level: "unit",
+          purposes: ["smoke", "pr_gate"],
+          product_area: "storage_build",
+          evidence_tier: "source_unit",
+          execution_adapter: "repo_command",
+          repo_suite_key: "contract-guard-storage",
+          steps: [{ step_id: "s1", action: "Run storage tests" }],
+          assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+        },
+      ]);
+
+      const shaPass = "1".repeat(40);
+      const shaFail = "2".repeat(40);
+
+      // 1. PASS on shaPass (attempt 1)
+      const first = store.ingestExternalReport({
+        scenario_id: "contract-guard-storage",
+        provider: "github_actions",
+        external_run_id: "5001",
+        external_run_attempt: 1,
+        job_name: "storage-guards (ubuntu-latest)",
+        external_job_url: "https://github.com/MateuszZelent/fullmag/actions/runs/5001",
+        ref_name: "master",
+        commit_sha: shaPass,
+        verdict: "passed",
+        started_at: "2026-12-07T09:00:00Z",
+        finished_at: "2026-12-07T09:00:10Z",
+        cases: [
+          { name: "test_root_resolution", status: "passed", duration_ms: 12 },
+          { name: "test_worktree_cleanup", status: "passed", duration_ms: 15 },
+        ],
+      });
+      assert.equal(first.deduplicated, false);
+      assert.equal(first.run.verdict, "passed");
+
+      // Re-sending identical report keeps 1 observation (deduplicated=true)
+      const replay = store.ingestExternalReport({
+        scenario_id: "contract-guard-storage",
+        provider: "github_actions",
+        external_run_id: "5001",
+        external_run_attempt: 1,
+        job_name: "storage-guards (ubuntu-latest)",
+        ref_name: "master",
+        commit_sha: shaPass,
+        verdict: "passed",
+        cases: [
+          { name: "test_root_resolution", status: "passed", duration_ms: 12 },
+          { name: "test_worktree_cleanup", status: "passed", duration_ms: 15 },
+        ],
+      });
+      assert.equal(replay.deduplicated, true);
+      assert.equal(replay.run.lab_run_id, first.run.lab_run_id);
+
+      // Re-running workflow (external_run_attempt = 2) creates a distinct observation!
+      const rerunAttempt = store.ingestExternalReport({
+        scenario_id: "contract-guard-storage",
+        provider: "github_actions",
+        external_run_id: "5001",
+        external_run_attempt: 2,
+        job_name: "storage-guards (ubuntu-latest)",
+        ref_name: "master",
+        commit_sha: shaPass,
+        verdict: "passed",
+        started_at: "2026-12-07T09:10:00Z",
+        finished_at: "2026-12-07T09:10:12Z",
+        cases: [
+          { name: "test_root_resolution", status: "passed", duration_ms: 11 },
+          { name: "test_worktree_cleanup", status: "passed", duration_ms: 14 },
+        ],
+      });
+      assert.equal(rerunAttempt.deduplicated, false);
+      assert.notEqual(rerunAttempt.run.lab_run_id, first.run.lab_run_id);
+
+      // 2. Regression FAIL on shaFail
+      const failed = store.ingestExternalReport({
+        scenario_id: "contract-guard-storage",
+        provider: "github_actions",
+        external_run_id: "5002",
+        external_run_attempt: 1,
+        job_name: "storage-guards (ubuntu-latest)",
+        external_job_url: "https://github.com/MateuszZelent/fullmag/actions/runs/5002",
+        ref_name: "master",
+        commit_sha: shaFail,
+        verdict: "failed",
+        started_at: "2026-12-07T10:00:00Z",
+        finished_at: "2026-12-07T10:00:08Z",
+        cases: [
+          { name: "test_root_resolution", status: "passed", duration_ms: 10 },
+          {
+            name: "test_worktree_cleanup",
+            status: "failed",
+            duration_ms: 9,
+            message: "Expected stray target check to fail closed",
+          },
+        ],
+      });
+      assert.equal(failed.run.verdict, "failed");
+
+      // Golden Acceptance Criterion: history + regression summary pinpoints exact changed case!
+      const history = store.listScenarioHistory("contract-guard-storage");
+      assert.equal(history.total, 3);
+      assert.equal(history.items[0]?.executed_commit_sha, shaFail);
+      assert.equal(history.items[0]?.cases_total, 2);
+      assert.equal(history.items[0]?.cases_failed, 1);
+
+      const summary = store.getScenarioRegressionSummary("contract-guard-storage", { branch: "master" });
+      assert.equal(summary.state, "regressed");
+      assert.equal(summary.last_comparable_pass?.executed_commit_sha, shaPass);
+      assert.equal(summary.first_failure?.executed_commit_sha, shaFail);
+      assert.equal(summary.changed_cases.length, 1);
+      assert.equal(summary.changed_cases[0]?.name, "test_worktree_cleanup");
+      assert.equal(summary.changed_cases[0]?.pass_status, "passed");
+      assert.equal(summary.changed_cases[0]?.fail_status, "failed");
+
+      // Regression Matrix
+      const matrix = store.getRegressionMatrix({ branch: "master" });
+      assert.equal(matrix.rows.length, 1);
+      assert.equal(matrix.rows[0]?.cells[shaFail]?.verdict, "failed");
+      assert.equal(matrix.rows[0]?.cells[shaPass]?.verdict, "passed");
+    });
+  });
+
+  it("enforces hardening invariants: CI ingest tier checks, URL/SHA validation, behind/diverged unknown, runSuite idempotency, and binary mismatch", () => {
+    withStore((store) => {
+      // 1. behind/diverged diff MUST classify as unknown (fail-closed, never stale_unrelated)
+      const behindFreshness = evaluateScenarioFreshness({
+        scenario_id: "fdm-test",
+        product_area: "fdm",
+        active_version_id: "fdm-test@v1",
+        ref_name: "master",
+        remote_head_sha: "b".repeat(40),
+        remote_head_date: "2026-12-07T12:00:00Z",
+        last_verified_run: {
+          lab_run_id: "r1",
+          verdict: "passed",
+          executed_commit_sha: "a".repeat(40),
+          version_id: "fdm-test@v1",
+          created_at: "2026-12-07T10:00:00Z",
+        },
+        commit_diff: {
+          base_sha: "a".repeat(40),
+          head_sha: "b".repeat(40),
+          status: "behind",
+          ahead_by: 0,
+          behind_by: 3,
+          changed_files: [],
+          source: "github_api",
+          synced_at: "2026-12-07T12:00:00Z",
+        },
+      });
+      assert.equal(behindFreshness.status, "unknown");
+
+      // 2. Register a strict runtime_solver scenario and test CI ingest cannot forge PASS or poison cache
+      store.syncDeclarativeCatalog([
+        {
+          scenario_id: "strict-fdm-solver",
+          title: "Strict FDM Solver",
+          goal: "Verify FDM CPU physics",
+          mode: "solver_headless",
+          target: "fullmag-solver",
+          profile: "fullmag-solver-cpu",
+          test_level: "physics_validation",
+          purposes: ["regression"],
+          product_area: "fdm",
+          evidence_tier: "runtime_solver",
+          execution_adapter: "fullmag_solver",
+          requested_lane: "fdm_cpu",
+          steps: [{ step_id: "s1", action: "Run FDM" }],
+          assertions: [
+            { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+            {
+              assertion_id: "a2",
+              step_id: "s1",
+              kind: "numeric.close",
+              actual: { artifact: "out.json", field: "mx" },
+              reference: { field: "mx", source: "sp4" },
+              unit: "1",
+              atol: 1e-3,
+              rtol: 1e-3,
+            },
+          ],
+        },
+      ]);
+
+      // Reject all-zero SHA and non-https external_job_url
+      assert.throws(() => {
+        store.ingestExternalReport({
+          scenario_id: "strict-fdm-solver",
+          provider: "github_actions",
+          external_run_id: "z1",
+          commit_sha: "0".repeat(40),
+          verdict: "passed",
+        });
+      }, /commit_sha/);
+
+      assert.throws(() => {
+        store.ingestExternalReport({
+          scenario_id: "strict-fdm-solver",
+          provider: "github_actions",
+          external_run_id: "z2",
+          external_job_url: "javascript:alert(1)",
+          commit_sha: "c".repeat(40),
+          verdict: "passed",
+        });
+      }, /https:\/\//);
+
+      // Missing build_identity / target_execution_id / resolved_lane on runtime_solver downgrades PASS -> incomplete and skips cache
+      const forged = store.ingestExternalReport({
+        scenario_id: "strict-fdm-solver",
+        provider: "github_actions",
+        external_run_id: "z3",
+        commit_sha: "c".repeat(40),
+        verdict: "passed",
+      });
+      assert.equal(forged.run.verdict, "incomplete");
+      const cacheCheck = store.lookupValidationCache({
+        scenario_id: "strict-fdm-solver",
+        target_commit: "c".repeat(40),
+        requested_lane: "fdm_cpu",
+      });
+      assert.equal(cacheCheck.status, "miss");
+
+      // 3. runSuite idempotent replay returns existing suite_run without UNIQUE constraint error
+      const suite = store.createSuite({
+        name: "Idem Suite",
+        scenario_ids: ["strict-fdm-solver"],
+      });
+      const sr1 = store.runSuite(suite.suite_id, {
+        target_commit: "d".repeat(40),
+        idempotency_key: "suite-idem-001",
+      });
+      const sr2 = store.runSuite(suite.suite_id, {
+        target_commit: "d".repeat(40),
+        idempotency_key: "suite-idem-001",
+      });
+      assert.equal(sr2.suite_run.suite_run_id, sr1.suite_run.suite_run_id);
+
+      // 4. BINARY_COMMIT_MISMATCH detected when worker checkout SHA differs from binary build_identity.git_commit
+      store.registerWorker({
+        worker_id: "w-cpu-bin",
+        worker_type: "runner-solver",
+        capabilities: ["cpu"],
+        environment_ids: ["env-fullmag-solver"],
+      });
+      const enqBin = store.enqueueRun({
+        scenario_id: "strict-fdm-solver",
+        environment_id: "env-fullmag-solver",
+        requested_lane: "fdm_cpu",
+        force_rerun: true,
+      });
+      assert.equal(enqBin.reused, false);
+      const claimBin = store.claimNextAttempt({
+        worker_id: "w-cpu-bin",
+        worker_type: "runner-solver",
+        capabilities: ["cpu"],
+        environment_ids: ["env-fullmag-solver"],
+      })!;
+      const completedBin = store.completeAttempt(claimBin.attempt_id, {
+        worker_id: "w-cpu-bin",
+        lease_token: claimBin.lease_token,
+        lease_generation: claimBin.lease_generation,
+        status: "completed",
+        verify_artifacts: true,
+        solver_completed: true,
+        executed_commit_sha: "1".repeat(40),
+        target_execution_id: "fullmag-run-bin-1",
+        resolved_lane: "fdm_cpu",
+        build_identity: {
+          built_at_utc: "2026-12-07T10:00:00Z",
+          git_commit: "2".repeat(40),
+          worktree_state: "dirty",
+          source_snapshot_sha256: "e".repeat(64),
+        },
+      });
+      assert.equal(completedBin.verdict, "infra_error");
+      assert.equal(completedBin.commit_mismatch, true);
+      assert.equal(completedBin.target_dirty, true);
+    });
+  });
+
+  it("coalesces batch remote ref upserts into at most one SSE event and emits zero events when unchanged", () => {
+    withStore((store) => {
+      const remoteEvents: unknown[] = [];
+      const unsubscribe = store.subscribe((msg) => {
+        if (msg.type === "remote.updated") {
+          remoteEvents.push(msg.payload);
+        }
+      });
+      try {
+        const refs = Array.from({ length: 120 }, (_, i) => ({
+          ref_name: i === 0 ? "master" : `branch-${i}`,
+          ref_kind: "branch" as const,
+          commit_sha: `${i.toString(16).padStart(4, "0")}${"a".repeat(36)}`,
+          source: "provisioner_git" as const,
+        }));
+
+        const first = store.upsertRemoteRefsBatch(refs);
+        assert.equal(first.upserted, 120);
+        assert.equal(first.changed, 120);
+        assert.equal(remoteEvents.length, 1);
+
+        // Identical re-sync emits ZERO SSE events
+        const second = store.upsertRemoteRefsBatch(refs);
+        assert.equal(second.upserted, 120);
+        assert.equal(second.changed, 0);
+        assert.equal(remoteEvents.length, 1);
+
+        // Changing one ref emits exactly ONE coalesced SSE event
+        const mutated = refs.map((r, idx) =>
+          idx === 0 ? { ...r, commit_sha: "b".repeat(40) } : r,
+        );
+        const third = store.upsertRemoteRefsBatch(mutated);
+        assert.equal(third.changed, 1);
+        assert.equal(remoteEvents.length, 2);
+      } finally {
+        unsubscribe();
+      }
+    });
+  });
+
+  it("evaluates freshness across 100 scenarios and 2100 changed files without blocking the event loop", () => {
+    const changedFiles = Array.from({ length: 2100 }, (_, i) =>
+      i === 1500
+        ? "crates/fullmag-fdm-cpu/src/demag_fft.rs"
+        : `docs/reports/2026/sample_file_${i}/nested/output_${i}.md`,
+    );
+    const t0 = performance.now();
+    for (let s = 0; s < 100; s += 1) {
+      const res = evaluateScenarioFreshness({
+        scenario_id: `perf-scenario-${s}`,
+        product_area: "fdm",
+        watch_paths: null,
+        active_version_id: "v1",
+        ref_name: "master",
+        remote_head_sha: "5".repeat(40),
+        remote_head_date: "2026-12-08T00:00:00Z",
+        last_verified_run: {
+          lab_run_id: `run-${s}`,
+          verdict: "passed",
+          executed_commit_sha: "a".repeat(40),
+          version_id: "v1",
+          created_at: "2026-12-07T00:00:00Z",
+        },
+        commit_diff: {
+          base_sha: "a".repeat(40),
+          head_sha: "5".repeat(40),
+          status: "ahead",
+          ahead_by: 313,
+          behind_by: 0,
+          changed_files: changedFiles,
+          source: "provisioner_git",
+          synced_at: "2026-12-08T09:26:16Z",
+        },
+      });
+      assert.equal(res.status, "needs_rerun");
+      assert.deepEqual(res.impacting_files, ["crates/fullmag-fdm-cpu/src/demag_fft.rs"]);
+    }
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 500, `Expected < 500 ms for 100x2100 freshness evaluation, got ${elapsedMs.toFixed(1)} ms`);
+  });
+});

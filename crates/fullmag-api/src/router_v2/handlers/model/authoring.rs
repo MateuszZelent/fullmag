@@ -4523,6 +4523,7 @@ fn apply_create_object_transaction(
         regions: Vec::new(),
         allocated_region_ids: Vec::new(),
         material_parameter_fields: Vec::new(),
+        voronoi_fields: Vec::new(),
         absorbing_boundary: None,
         visualization_hint: Default::default(),
         notes: None,
@@ -5774,7 +5775,7 @@ fn apply_object_patch(
     Ok(())
 }
 
-fn check_base_scene_revision(
+pub(crate) fn check_base_scene_revision(
     scene: &SceneDocument,
     base_revision: Option<u64>,
 ) -> Result<(), ApiError> {
@@ -6775,6 +6776,55 @@ fn cascade_cleanup_scene_references(
             }) if removed_current_transports.contains(source)
         )
     });
+
+    // 5b. MTJ stack authoring (exchange bias, interfacial anisotropy, tunnel barriers -> circuits)
+    if region_id.is_none() {
+        scene.exchange_bias_interfaces.retain(|item| {
+            item.known().is_none_or(|eb| {
+                !eb.surface_selector
+                    .referenced_object_ids()
+                    .into_iter()
+                    .any(|oid| matches_deleted_object(oid, object_id, object_name))
+            })
+        });
+        let mut removed_barrier_ids = std::collections::BTreeSet::new();
+        scene.tunnel_barriers.retain(|item| {
+            let hit = item.known().is_some_and(|tb| {
+                tb.surface_selector
+                    .referenced_object_ids()
+                    .into_iter()
+                    .any(|oid| matches_deleted_object(oid, object_id, object_name))
+            });
+            if hit {
+                if let Some(id) = item.id() {
+                    removed_barrier_ids.insert(id.to_string());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        scene.interfacial_anisotropies.retain(|item| {
+            item.known().is_none_or(|ipma| {
+                let obj_hit = ipma
+                    .surface_selector
+                    .referenced_object_ids()
+                    .into_iter()
+                    .any(|oid| matches_deleted_object(oid, object_id, object_name));
+                let tb_hit = ipma
+                    .tunnel_barrier_id
+                    .as_deref()
+                    .is_some_and(|tb_id| removed_barrier_ids.contains(tb_id));
+                !(obj_hit || tb_hit)
+            })
+        });
+        if !removed_barrier_ids.is_empty() {
+            scene.external_circuits.retain(|item| {
+                item.known()
+                    .is_none_or(|circ| !removed_barrier_ids.contains(circ.tunnel_barrier_id.as_str()))
+            });
+        }
+    }
 
     // 6. Antenna port modes -> field solve stages -> target projections -> solved drives / spectra
     let mut removed_port_mode_ids = std::collections::BTreeSet::new();
@@ -7787,6 +7837,7 @@ fn apply_separate_object_transaction(
                 regions: Vec::new(),
                 allocated_region_ids: Vec::new(),
                 material_parameter_fields: Vec::new(),
+                voronoi_fields: Vec::new(),
                 absorbing_boundary: None,
                 notes: None,
                 visible: source.visible,
@@ -7918,6 +7969,7 @@ fn apply_separate_object_transaction(
                 regions: Vec::new(),
                 allocated_region_ids: Vec::new(),
                 material_parameter_fields: Vec::new(),
+                voronoi_fields: Vec::new(),
                 absorbing_boundary: None,
                 notes: None,
                 visible: source.visible,
@@ -8260,6 +8312,7 @@ fn apply_array_3d_transaction(
                     regions: Vec::new(),
                     allocated_region_ids: Vec::new(),
                     material_parameter_fields: Vec::new(),
+                    voronoi_fields: Vec::new(),
                     absorbing_boundary: None,
                     notes: None,
                     visible: source.visible,

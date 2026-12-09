@@ -38,6 +38,7 @@ import {
 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import {
   buildHysteresisChartOption,
+  getPointYValue,
   resolveHysteresisChartPointById,
   type HysteresisChartColors,
   type YAxisKey,
@@ -410,20 +411,7 @@ export function getHysteresisPointYValue(
   point: HysteresisPointSchema,
   yAxisKey: YAxisKey,
 ): number {
-  switch (yAxisKey) {
-    case "m_parallel":
-      return point.m_parallel;
-    case "m_oop":
-      return point.m_oop;
-    case "m_ip":
-      return point.m_ip;
-    case "m_avg_x":
-      return point.m_avg[0] ?? 0;
-    case "m_avg_y":
-      return point.m_avg[1] ?? 0;
-    case "m_avg_z":
-      return point.m_avg[2] ?? 0;
-  }
+  return getPointYValue(point, yAxisKey);
 }
 
 /**
@@ -712,7 +700,28 @@ export function selectHysteresisPointIntoContext({
   readonly revision?: number | null;
   readonly store?: AnalysisContextStore;
   readonly viewStore?: HysteresisViewStore;
-}): ActiveResultFieldRef {
+}): ActiveResultFieldRef | null {
+  viewStore.patch({ activePointId: point.point_id });
+  store.patchFocus({
+    stageId,
+    pointIndex: point.point_id,
+    fieldValueT: point.field_value_mT * 1e-3,
+  });
+
+  // Never emit a snapshot-less hysteresis field reference, because the plain field endpoint
+  // falls back to `fields/m/latest.json` and would mislabel the final state as point H_i.
+  const hasSnapshot =
+    typeof point.snapshot_id === "string" && point.snapshot_id.trim().length > 0;
+  if (!hasSnapshot) {
+    const fieldLabel = formatFieldWithUnit(point.field_value_mT, settings.fieldUnit, 2);
+    store.setActiveResultFieldRef(null);
+    store.setAnalyticOnlyNotice(
+      true,
+      `No spatial magnetization snapshot was recorded at H = ${fieldLabel} (pt #${point.point_id}).`,
+    );
+    return null;
+  }
+
   const fieldRef = buildHysteresisResultFieldRef({
     point,
     source,
@@ -720,13 +729,8 @@ export function selectHysteresisPointIntoContext({
     settings,
     revision,
   });
-  viewStore.patch({ activePointId: point.point_id });
+  store.setAnalyticOnlyNotice(false, null);
   store.setActiveResultFieldRef(fieldRef);
-  store.patchFocus({
-    stageId,
-    pointIndex: point.point_id,
-    fieldValueT: point.field_value_mT * 1e-3,
-  });
   return fieldRef;
 }
 
@@ -1594,10 +1598,36 @@ export function buildCompareMetricsDeltas(
   });
 }
 
+export interface HysteresisCsvExportMetadata {
+  readonly runId?: string;
+  readonly stageId?: string;
+  readonly revision?: number | null;
+  readonly yAxisKey?: string;
+  readonly metrics?: HysteresisMetricsSchema | null;
+}
+
 export function exportHysteresisPointsCsv(
   points: readonly HysteresisPointSchema[],
   unit: HysteresisFieldUnit,
+  meta?: HysteresisCsvExportMetadata,
 ): string {
+  const metaLines: string[] = [];
+  if (meta) {
+    metaLines.push(
+      `# fullmag_hysteresis_csv field_unit=${unit} magnetization_normalization=unit_normalized_m_over_Ms`,
+    );
+    if (meta.runId || meta.stageId || meta.revision != null) {
+      metaLines.push(
+        `# run_id=${meta.runId ?? ""} stage_id=${meta.stageId ?? ""} revision=${meta.revision ?? ""} y_axis=${meta.yAxisKey ?? "m_parallel"}`,
+      );
+    }
+    if (meta.metrics) {
+      const m = meta.metrics;
+      metaLines.push(
+        `# metrics_mT H_c_plus=${m.H_c_plus ?? ""} H_c_minus=${m.H_c_minus ?? ""} M_r_plus=${m.M_r_plus ?? ""} M_r_minus=${m.M_r_minus ?? ""} loop_area=${m.loop_area ?? ""}`,
+      );
+    }
+  }
   const header = [
     "point_id",
     unit === "mT" ? "H_mT" : "H_kA_per_m",
@@ -1626,7 +1656,7 @@ export function exportHysteresisPointsCsv(
     ].join(","),
   );
 
-  return [header, ...rows].join("\n");
+  return [...metaLines, header, ...rows].join("\n");
 }
 
 export function generateHysteresisPythonScript(

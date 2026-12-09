@@ -1302,15 +1302,6 @@ pub fn try_compute_newell_kernels_shifted_pair(
     destination_cell: [f64; 3],
     offset: [f64; 3],
 ) -> Result<NewellKernels, KernelBuildError> {
-    validate_shifted_pair_inputs(nx, ny, nz, source_cell, destination_cell, offset)?;
-
-    if offset == [0.0; 3] && source_cell == destination_cell {
-        let kernels =
-            compute_newell_kernels(nx, ny, nz, source_cell[0], source_cell[1], source_cell[2]);
-        ensure_newell_kernels_finite(&kernels)?;
-        return Ok(kernels);
-    }
-
     let px = nx
         .checked_mul(2)
         .ok_or_else(|| KernelBuildError::UnsupportedGeometry {
@@ -1326,6 +1317,83 @@ pub fn try_compute_newell_kernels_shifted_pair(
         .ok_or_else(|| KernelBuildError::UnsupportedGeometry {
             reason: "z kernel extent overflows usize".to_string(),
         })?;
+    try_compute_newell_kernels_shifted_pair_with_fft_shape(
+        nx,
+        ny,
+        nz,
+        source_cell,
+        destination_cell,
+        offset,
+        px,
+        py,
+        pz,
+    )
+}
+
+/// Smooth-padded variant of [`try_compute_newell_kernels_shifted_pair`]:
+/// uses 2/3/5-smooth `(px, py)` and `pz = 1` when `nz == 1` so all self and
+/// shifted cross-layer pairs in a multilayer plan share one FFT shape.
+pub fn try_compute_newell_kernels_shifted_pair_smooth(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    source_cell: [f64; 3],
+    destination_cell: [f64; 3],
+    offset: [f64; 3],
+) -> Result<NewellKernels, KernelBuildError> {
+    try_compute_newell_kernels_shifted_pair_with_fft_shape(
+        nx,
+        ny,
+        nz,
+        source_cell,
+        destination_cell,
+        offset,
+        padded_fft_axis_smooth(nx),
+        padded_fft_axis_smooth(ny),
+        padded_fft_z_smooth(nz),
+    )
+}
+
+pub fn try_compute_newell_kernels_shifted_pair_with_fft_shape(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    source_cell: [f64; 3],
+    destination_cell: [f64; 3],
+    offset: [f64; 3],
+    px: usize,
+    py: usize,
+    pz: usize,
+) -> Result<NewellKernels, KernelBuildError> {
+    validate_shifted_pair_inputs(nx, ny, nz, source_cell, destination_cell, offset)?;
+
+    let min_px = if nx <= 1 { 1 } else { 2 * nx - 1 };
+    let min_py = if ny <= 1 { 1 } else { 2 * ny - 1 };
+    let min_pz = if nz <= 1 { 1 } else { 2 * nz - 1 };
+    if px < min_px || py < min_py || pz < min_pz {
+        return Err(KernelBuildError::UnsupportedGeometry {
+            reason: format!(
+                "shifted pair FFT shape ({px}, {py}, {pz}) is smaller than linear convolution minimum ({min_px}, {min_py}, {min_pz})"
+            ),
+        });
+    }
+
+    if offset == [0.0; 3] && source_cell == destination_cell {
+        let kernels = compute_newell_kernels_with_fft_shape(
+            nx,
+            ny,
+            nz,
+            source_cell[0],
+            source_cell[1],
+            source_cell[2],
+            px,
+            py,
+            pz,
+        );
+        ensure_newell_kernels_finite(&kernels)?;
+        return Ok(kernels);
+    }
+
     let padded_len = px
         .checked_mul(py)
         .and_then(|value| value.checked_mul(pz))

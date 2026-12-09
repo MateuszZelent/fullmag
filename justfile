@@ -2208,6 +2208,23 @@ verify-frozen-spins-qualification:
     just verify-frozen-spins-authoring
     if command -v python3 >/dev/null 2>&1; then python3 -m unittest scripts.test_verify_frozen_spins_qualification -v && python3 scripts/verify_frozen_spins_qualification.py; else python -m unittest scripts.test_verify_frozen_spins_qualification -v && python scripts/verify_frozen_spins_qualification.py; fi
 
+verify-mtj-v1-scope:
+    if command -v python3 >/dev/null 2>&1; then python3 scripts/validate_mtj_v1_scope.py; else python scripts/validate_mtj_v1_scope.py; fi
+
+capture-mtj-source-identity output="artifacts/qualification/mtj/source-baseline.json":
+    if command -v python3 >/dev/null 2>&1; then python3 scripts/capture_mtj_source_identity.py --repo-root . --output "{{output}}"; else python scripts/capture_mtj_source_identity.py --repo-root . --output "{{output}}"; fi
+
+verify-mtj-clean-source:
+    if command -v python3 >/dev/null 2>&1; then python3 scripts/capture_mtj_source_identity.py --repo-root . --output artifacts/qualification/mtj/source-baseline.json --require-clean; else python scripts/capture_mtj_source_identity.py --repo-root . --output artifacts/qualification/mtj/source-baseline.json --require-clean; fi
+
+run-mtj-qualification backend_container frontend_container cuda_device="0":
+    if command -v python3 >/dev/null 2>&1; then python3 scripts/run_mtj_qualification.py --repo-root . --backend-container "{{backend_container}}" --frontend-container "{{frontend_container}}" --cuda-device "{{cuda_device}}"; else python scripts/run_mtj_qualification.py --repo-root . --backend-container "{{backend_container}}" --frontend-container "{{frontend_container}}" --cuda-device "{{cuda_device}}"; fi
+
+verify-mtj-qualification:
+    just verify-mtj-v1-scope
+    just verify-mtj-clean-source
+    if command -v python3 >/dev/null 2>&1; then python3 -m unittest scripts.test_verify_mtj_qualification -v && python3 scripts/verify_mtj_qualification.py; else python -m unittest scripts.test_verify_mtj_qualification -v && python scripts/verify_mtj_qualification.py; fi
+
 verify-fdm-gpu-m1-charge-native-contract:
     docker compose --profile fem-gpu run --rm --no-deps \
       -v "${FULLMAG_MANAGED_NATIVE_ROOT:-/mnt/fullmag-zfn2-native}:${FULLMAG_MANAGED_NATIVE_ROOT:-/mnt/fullmag-zfn2-native}" \

@@ -262,6 +262,42 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             post(handlers::analysis::run_postprocessing_als_baseline),
         )
         .route(
+            "/v2/analysis/runs",
+            get(handlers::analysis::list_analysis_runs),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id",
+            delete(handlers::analysis::delete_analysis_run),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/recover-modal-publication",
+            post(handlers::analysis::recover_modal_publication_handler),
+        )
+        .route(
+            "/v2/sessions/current/analysis/runs/:run_id",
+            delete(handlers::analysis::delete_analysis_run),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-spectrum.v1",
+            get(handlers::analysis::get_sessionless_run_eigen_fourier_spectrum_v1),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/frequency-domain/eigen/spectrum.v2",
+            get(handlers::analysis::get_sessionless_run_eigen_spectrum_v2),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/frequency-domain/eigen/diagnostics/solver.v1",
+            get(handlers::analysis::get_sessionless_run_eigen_solver_diagnostics_v1),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/frequency-domain/response/magnetic-sweep",
+            get(handlers::analysis::get_sessionless_run_response_magnetic_sweep),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/frequency-domain/fmr/peaks",
+            get(handlers::analysis::get_sessionless_run_fmr_peaks),
+        )
+        .route(
             "/v2/analysis/runs/:run_id/tables",
             get(handlers::analysis::list_sessionless_run_tables),
         )
@@ -378,6 +414,54 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
         .route(
             "/v2/sessions/current/model/transport-validation",
             post(handlers::model::validate_transport_candidate),
+        )
+        .route(
+            "/v2/sessions/current/model/tunnel-barriers",
+            get(handlers::model::get_tunnel_barriers)
+                .post(handlers::model::create_tunnel_barrier),
+        )
+        .route(
+            "/v2/sessions/current/model/tunnel-barriers/:id",
+            get(handlers::model::get_tunnel_barrier)
+                .patch(handlers::model::patch_tunnel_barrier)
+                .delete(handlers::model::delete_tunnel_barrier),
+        )
+        .route(
+            "/v2/sessions/current/model/exchange-bias-interfaces",
+            get(handlers::model::get_exchange_bias_interfaces)
+                .post(handlers::model::create_exchange_bias_interface),
+        )
+        .route(
+            "/v2/sessions/current/model/exchange-bias-interfaces/:id",
+            get(handlers::model::get_exchange_bias_interface)
+                .patch(handlers::model::patch_exchange_bias_interface)
+                .delete(handlers::model::delete_exchange_bias_interface),
+        )
+        .route(
+            "/v2/sessions/current/model/interfacial-anisotropies",
+            get(handlers::model::get_interfacial_anisotropies)
+                .post(handlers::model::create_interfacial_anisotropy),
+        )
+        .route(
+            "/v2/sessions/current/model/interfacial-anisotropies/:id",
+            get(handlers::model::get_interfacial_anisotropy)
+                .patch(handlers::model::patch_interfacial_anisotropy)
+                .delete(handlers::model::delete_interfacial_anisotropy),
+        )
+        .route(
+            "/v2/sessions/current/model/external-circuits",
+            get(handlers::model::get_external_circuits)
+                .post(handlers::model::create_external_circuit),
+        )
+        .route(
+            "/v2/sessions/current/model/external-circuits/:id",
+            get(handlers::model::get_external_circuit)
+                .patch(handlers::model::patch_external_circuit)
+                .delete(handlers::model::delete_external_circuit),
+        )
+        .route(
+            "/v2/sessions/current/model/mtj-validation",
+            post(handlers::model::validate_mtj_candidate),
         )
         .route(
             "/v2/sessions/current/model/spin-torques",
@@ -653,6 +737,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
         .route(
             "/v2/sessions/current/meshing/builds/current",
             get(handlers::meshing::get_mesh_active_build),
+        )
+        .route(
+            "/v2/sessions/current/meshing/builds/current/cancel",
+            post(handlers::meshing::cancel_mesh_active_build),
         )
         .route(
             "/v2/sessions/current/meshing/builds/latest-successful",
@@ -1315,6 +1403,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             get(handlers::analysis::get_frequency_domain_eigen_diagnostics_v2),
         )
         .route(
+            "/v2/sessions/current/analysis/frequency-domain/eigen/diagnostics/solver.v1",
+            get(handlers::analysis::get_frequency_domain_eigen_solver_diagnostics_v1),
+        )
+        .route(
             "/v2/sessions/current/analysis/frequency-domain/eigen/modes/:sample_index/:mode_index",
             get(handlers::analysis::get_frequency_domain_eigen_mode),
         )
@@ -1409,6 +1501,26 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
         .route(
             "/v2/sessions/current/analysis/results/runs/:run_id/datasets/:dataset_id",
             get(handlers::analysis::get_analysis_result_dataset_manifest),
+        )
+        .route(
+            "/v2/sessions/current/analysis/iv-sweep/:stage_id",
+            get(handlers::analysis::get_mtj_iv_sweep),
+        )
+        .route(
+            "/v2/sessions/current/analysis/bias-current-sweep/:stage_id",
+            get(handlers::analysis::get_mtj_bias_current_sweep),
+        )
+        .route(
+            "/v2/sessions/current/analysis/rf-frequency-sweep/:stage_id",
+            get(handlers::analysis::get_mtj_rf_frequency_sweep),
+        )
+        .route(
+            "/v2/sessions/current/analysis/spatial-fft/:stage_id",
+            get(handlers::analysis::get_mtj_spatial_fft_metadata),
+        )
+        .route(
+            "/v2/sessions/current/analysis/spatial-fft/:stage_id/field.bin",
+            get(handlers::analysis::get_mtj_spatial_fft_field_binary),
         )
         .route(
             "/v2/sessions/current/analysis/hysteresis/:stage_id/points",

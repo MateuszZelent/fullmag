@@ -177,6 +177,72 @@ describe("Runtime Explorer Inspector panels", () => {
     expect(html).not.toContain("Requested execution");
   });
 
+  it("shows Cancel mesh build for active mesh_build/remesh command receipts and hides it for terminal ones", async () => {
+    const { KernelContext } = await import("@/kernel/KernelContext");
+    const { vi } = await import("vitest");
+    const execute = vi.fn(async () => ({ status: "completed" as const }));
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const activeSel = selection("jobs.command");
+
+    const activeMeshCommand: RuntimeExplorerDetail = {
+      ...detail,
+      category: "job",
+      condition: "ready",
+      facts: [
+        { label: "Command", value: "mesh_build" },
+        { label: "Sequence", value: "3" },
+        { label: "Completion", value: "unavailable" },
+      ],
+      lifecycleStatus: "running",
+    };
+
+    try {
+      runtimeExplorerDetailStore.publish([{ detail: activeMeshCommand, id: activeSel.nodeId! }]);
+      await act(async () =>
+        root.render(
+          <KernelContext.Provider
+            value={{ commands: { execute } } as never}
+          >
+            <RuntimeCommandJobInspectorPanel selection={activeSel} />
+          </KernelContext.Provider>,
+        ),
+      );
+
+      const cancelBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+        btn.textContent?.includes("Cancel mesh build"),
+      );
+      expect(cancelBtn).toBeTruthy();
+      await act(async () => {
+        cancelBtn!.click();
+      });
+      expect(execute).toHaveBeenCalledWith(
+        "mesh.cancel-build",
+        expect.objectContaining({ sourceDetail: "jobs.command" }),
+      );
+
+      // Terminal receipt must NOT render Cancel mesh build
+      await act(async () => {
+        runtimeExplorerDetailStore.publish([
+          {
+            detail: { ...activeMeshCommand, lifecycleStatus: "completed" },
+            id: activeSel.nodeId!,
+          },
+        ]);
+      });
+      const terminalCancelBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+        btn.textContent?.includes("Cancel mesh build"),
+      );
+      expect(terminalCancelBtn).toBeUndefined();
+    } finally {
+      await act(async () => root.unmount());
+      runtimeExplorerDetailStore.clear();
+      dom.restore();
+    }
+  });
+
   it("renders contract gaps as unavailable rather than healthy", async () => {
     const html = await renderPanel(
       RuntimeHealthDiagnosticInspectorPanel,

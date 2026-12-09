@@ -169,6 +169,7 @@ export function TabRouteSync() {
       activeAnalyzeTabId,
       activeSessionId: effectiveActiveSessionId,
       localSessionCount: liveSessions.length,
+      localSessions: liveSessions,
       currentSessionName: effectiveSessionName,
       instances: byPort,
       previewId: sessionPreviewSelection.getSnapshot(),

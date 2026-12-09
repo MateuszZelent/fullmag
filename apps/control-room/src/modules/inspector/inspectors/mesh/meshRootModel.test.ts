@@ -12,8 +12,8 @@ const baseline: MeshRootDraft = {
   lane: "fdm", zStackMode: "single_3d", sizingMode: "cell_count",
   cellSizeM: [2e-9, 2e-9, 2e-9], gridCountX: 300, gridCountY: 160, gridCountZ: 6,
   fftSmoothSnap: true, hmaxM: 5e-9, hminM: 2e-9, growthRate: 1.3, curvatureFactor: 0.35,
-  narrowRegionResolution: 2, enableNarrowRegionRefinement: false, elementsAcrossThickness: 2,
-  anisotropyLimit: 5, optimizeMethod: "Netgen", optimizeQuality: true,
+  narrowRegionResolution: 0.5, enableNarrowRegionRefinement: false, elementsAcrossThickness: 2,
+  optimizeMethod: "Netgen", optimizeQuality: true,
 };
 
 describe("MeshRoot FDM sizing transactions", () => {
@@ -64,5 +64,42 @@ describe("MeshRoot FDM sizing transactions", () => {
 
   it("clears hidden cell size when switching to cell-count mode", () => {
     expect(inactiveFdmSizingDraftPatch("cell_count", baseline)).toEqual({ cellSizeM: baseline.cellSizeM });
+  });
+});
+
+describe("MeshRoot FEM narrow-region contract alignment", () => {
+  it("defaults narrowRegionResolution to 0.5 and reads elementsAcrossThickness from canonical narrow_regions", () => {
+    const emptyBaseline = buildMeshRootBaseline({
+      domainGrid: null,
+      femActive: true,
+      multilayerAvailable: false,
+      sceneData: null,
+      sharedPolicyData: { config: {}, effective_config: {}, revision: 1 } as never,
+      universePolicyData: null,
+    });
+    expect(emptyBaseline.narrowRegionResolution).toBe(0.5);
+    expect(emptyBaseline.elementsAcrossThickness).toBe(2);
+    expect(emptyBaseline.enableNarrowRegionRefinement).toBe(false);
+
+    const authoredBaseline = buildMeshRootBaseline({
+      domainGrid: null,
+      femActive: true,
+      multilayerAvailable: false,
+      sceneData: null,
+      sharedPolicyData: {
+        config: {
+          hmax: "4e-9",
+          hmin: "1e-9",
+          narrow_regions: 3,
+          narrow_region_resolution: "0.75",
+        },
+        effective_config: {},
+        revision: 4,
+      } as never,
+      universePolicyData: null,
+    });
+    expect(authoredBaseline.elementsAcrossThickness).toBe(3);
+    expect(authoredBaseline.narrowRegionResolution).toBe(0.75);
+    expect(authoredBaseline.enableNarrowRegionRefinement).toBe(true);
   });
 });

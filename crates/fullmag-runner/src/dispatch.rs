@@ -5727,8 +5727,11 @@ mod tests {
         plan.stt_degree = Some(0.4);
         plan.spin_torque_contract = Some(fullmag_ir::FemSpinTorquePlanIR {
             formula_version: formula_version.to_string(),
-            operator_version: (formula_version == "zhang_li.fullmag.v1")
-                .then(|| "zl_central_reference_v1".to_string()),
+            operator_version: matches!(
+                formula_version,
+                "zhang_li.fullmag.v1" | "zhang_li.fullmag.v2"
+            )
+            .then(|| "zl_central_reference_v1".to_string()),
             realization_version: (formula_version == "slonczewski.fullmag.v2")
                 .then(|| "slonczewski_thin_layer_homogenized.v1".to_string()),
             target: Some(fullmag_ir::RegionRefIR {
@@ -5736,7 +5739,11 @@ mod tests {
                 region_id: None,
             }),
             stack_normal: (formula_version == "slonczewski.fullmag.v2").then_some([0.0, 0.0, 1.0]),
-            lande_g: (formula_version == "zhang_li.fullmag.v1").then_some(2.0),
+            lande_g: matches!(
+                formula_version,
+                "zhang_li.fullmag.v1" | "zhang_li.fullmag.v2"
+            )
+            .then_some(2.0),
             active_node_mask: Some(vec![true; 4]),
             active_element_mask: Some(vec![true]),
             sot_current_density: None,
@@ -7640,6 +7647,8 @@ mod tests {
                 indices: vec![1],
                 branches: vec![],
                 sample_selector: None,
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
         ];
         assert_eq!(
@@ -10130,19 +10139,21 @@ mod tests {
 
     #[test]
     fn auto_fem_canonical_zhang_li_remains_gpu_eligible() {
-        let resolution = apply_fem_gpu_plan_constraints(
-            &canonical_stt_fem_plan("zhang_li.fullmag.v1"),
-            EngineResolution {
-                engine: FemEngine::NativeGpu,
-                fallback: None,
-            },
-            false,
-            None,
-        )
-        .expect("auto FEM must keep canonical Zhang-Li on the native GPU lane");
+        for formula_version in ["zhang_li.fullmag.v1", "zhang_li.fullmag.v2"] {
+            let resolution = apply_fem_gpu_plan_constraints(
+                &canonical_stt_fem_plan(formula_version),
+                EngineResolution {
+                    engine: FemEngine::NativeGpu,
+                    fallback: None,
+                },
+                false,
+                None,
+            )
+            .expect("auto FEM must keep canonical Zhang-Li on the native GPU lane");
 
-        assert_eq!(resolution.engine, FemEngine::NativeGpu);
-        assert!(resolution.fallback.is_none());
+            assert_eq!(resolution.engine, FemEngine::NativeGpu);
+            assert!(resolution.fallback.is_none());
+        }
     }
 
     #[test]

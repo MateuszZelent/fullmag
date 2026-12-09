@@ -204,9 +204,11 @@ export function ModeThumbnailStrip({
                 <span style={{ fontSize: 10, color: "var(--fm-text-muted)" }}>
                   {Number.isFinite(mode.eta) || Number.isFinite(mode.veffRatio)
                     ? `η=${formatEigenNumber(mode.eta, 2)} · V=${formatEigenNumber(mode.veffRatio, 2)}`
-                    : mode.hasSpatialVector
-                      ? "2D/3D ready"
-                      : "spectrum only"}
+                    : mode.componentParticipation
+                      ? `my ${(mode.componentParticipation.y * 100).toFixed(0)}% · mz ${(mode.componentParticipation.z * 100).toFixed(0)}%`
+                      : mode.hasSpatialVector
+                        ? "2D/3D ready"
+                        : "spectrum only"}
                 </span>
               </button>
             );

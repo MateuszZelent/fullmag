@@ -1303,6 +1303,48 @@ class CanonicalLlgSolverContractTests(unittest.TestCase):
             self.assertAlmostEqual(float(run_stage["adaptive_timestep"]["atol"]), 5e-7, places=14)
             self.assertAlmostEqual(float(run_stage["adaptive_timestep"]["rtol"]), 0.0, places=14)
 
+    def test_inheriting_run_with_null_stage_timestep_placeholders_retains_global_policy(
+        self,
+    ) -> None:
+        src = textwrap.dedent(
+            """
+            import fullmag as fm
+            study = fm.study("fixed_global_inheriting_run")
+            study.engine("fdm")
+            film = study.geometry(fm.Box(300e-9, 300e-9, 5e-9), name="Py Layer")
+            film.Ms = 800e3
+            film.Aex = 13e-12
+            film.alpha = 0.01
+            film.m = fm.texture.uniform(1, 0, 0)
+            study.solver(integrator="rk45", fix_dt=1e-13)
+            study.stages.add_relax(stage_id="relax_1", algorithm="llg_overdamped", tolA=1e-4, max_steps=50000, relax_alpha=1, dt=5e-14)
+            study.stages.add_run(stage_id="run_2", until=1e-9)
+            """
+        )
+        with TemporaryDirectory() as tmp_dir:
+            p = Path(tmp_dir) / "fixed_global_run.py"
+            p.write_text(src, encoding="utf-8")
+            loaded = fm.load_problem_from_script(p, lightweight_assets=True)
+            scene = build_scene_document_from_builder(export_builder_draft(loaded))
+            overrides = builder_overrides_from_scene_document(scene)
+            # Simulate SceneDocument projecting explicit null timestep placeholders
+            # on a plain inheriting add_run stage after an add_relax stage.
+            overrides["stages"][1]["fixed_timestep"] = None
+            overrides["stages"][1]["adaptive_timestep"] = None
+            rewritten = rewrite_loaded_problem_script(loaded, overrides=overrides)[
+                "rendered_source"
+            ]
+            self.assertNotIn('study.solver(integrator="rk45")\n', rewritten)
+            p_out = Path(tmp_dir) / "fixed_global_run_out.py"
+            p_out.write_text(rewritten, encoding="utf-8")
+            reloaded = fm.load_problem_from_script(p_out, lightweight_assets=True)
+            self.assertEqual(reloaded.stages[1].problem.study.dynamics.integrator, "rk45")
+            self.assertAlmostEqual(
+                float(reloaded.stages[1].problem.study.dynamics.fixed_timestep),
+                1e-13,
+                places=20,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

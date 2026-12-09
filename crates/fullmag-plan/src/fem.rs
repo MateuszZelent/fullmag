@@ -2489,9 +2489,10 @@ fn floquet_airbox_dynamic_demag_cpu_plan_supported(
         && requested_demag_realization.requires_airbox()
 }
 
-/// Explicit GPU Floquet cuDSS admission (O-2, C-2): supports single-k and KPath,
-/// Nearest and FrequencyWindow (including f_min == 0), all conservative Hermitian
-/// interactions, alpha >= 0 under Ignore, and 1st-order perturbative damping under Include.
+/// GPU Floquet cuDSS admission (O-2, C-2): supports explicit GPU requests and
+/// auto + runtime GPU override, single-k and KPath, Nearest and FrequencyWindow
+/// (including f_min == 0), all conservative Hermitian interactions, alpha >= 0
+/// under Ignore, and 1st-order perturbative damping under Include.
 fn floquet_airbox_dynamic_demag_gpu_plan_supported(
     problem: &ProblemIR,
     operator: &fullmag_ir::EigenOperatorConfigIR,
@@ -2504,14 +2505,21 @@ fn floquet_airbox_dynamic_demag_gpu_plan_supported(
     requested_demag_realization: fullmag_ir::RequestedFemDemagIR,
     fe_order: u32,
 ) -> bool {
-    let explicitly_requested = matches!(
-        problem
-            .problem_meta
-            .runtime_metadata
-            .get("runtime_selection")
-            .and_then(|value| value.get("device"))
-            .and_then(serde_json::Value::as_str),
-        Some("gpu" | "cuda")
+    let requested_device = problem
+        .problem_meta
+        .runtime_metadata
+        .get("runtime_selection")
+        .and_then(|value| value.get("device"))
+        .and_then(serde_json::Value::as_str);
+    let runtime_device = problem
+        .problem_meta
+        .runtime_metadata
+        .get("runtime_device_override")
+        .and_then(|value| value.get("device"))
+        .and_then(serde_json::Value::as_str);
+    let gpu_selected = matches!(
+        (requested_device, runtime_device),
+        (Some("gpu" | "cuda"), _) | (None | Some("auto"), Some("gpu" | "cuda"))
     );
     let nonzero_k = match k_sampling {
         Some(fullmag_ir::KSamplingIR::Single { k_vector }) => {
@@ -2529,7 +2537,7 @@ fn floquet_airbox_dynamic_demag_gpu_plan_supported(
         }
         None => false,
     };
-    explicitly_requested
+    gpu_selected
         && fe_order == 1
         && operator.include_demag
         && enable_demag
@@ -6669,22 +6677,42 @@ fn resolve_floquet_airbox_dynamic_demag_execution(
         .and_then(serde_json::Value::as_str);
 
     if explicit_gpu {
-        if requested_device != fullmag_ir::ExecutionDevice::Gpu {
-            return Err(PlanError {
-                reasons: vec![
-                    "fem_eigen.floquet_airbox_dynamic_demag_gpu_requires_explicit_gpu_request; fallback=none"
-                        .to_string(),
-                ],
-            });
-        }
-        if runtime_device == fullmag_ir::ExecutionDevice::Cpu || runtime_fallback_reason.is_some() {
-            return Err(PlanError {
-                reasons: vec![
-                    "fem_eigen.floquet_airbox_dynamic_demag_explicit_gpu_rejects_runtime_override_or_fallback; fallback=none"
-                        .to_string(),
-                ],
-            });
-        }
+        let selection_reason = match requested_device {
+            fullmag_ir::ExecutionDevice::Gpu => {
+                if runtime_device == fullmag_ir::ExecutionDevice::Cpu
+                    || runtime_fallback_reason.is_some()
+                {
+                    return Err(PlanError {
+                        reasons: vec![
+                            "fem_eigen.floquet_airbox_dynamic_demag_explicit_gpu_rejects_runtime_override_or_fallback; fallback=none"
+                                .to_string(),
+                        ],
+                    });
+                }
+                "fem_eigen.floquet_airbox_dynamic_demag.explicit_gpu"
+            }
+            fullmag_ir::ExecutionDevice::Auto
+                if runtime_device == fullmag_ir::ExecutionDevice::Gpu =>
+            {
+                if runtime_fallback_reason.is_some() {
+                    return Err(PlanError {
+                        reasons: vec![
+                            "fem_eigen.floquet_airbox_dynamic_demag_auto_gpu_rejects_fallback_reason; fallback=none"
+                                .to_string(),
+                        ],
+                    });
+                }
+                "fem_eigen.floquet_airbox_dynamic_demag.auto_runtime_gpu"
+            }
+            _ => {
+                return Err(PlanError {
+                    reasons: vec![
+                        "fem_eigen.floquet_airbox_dynamic_demag_gpu_requires_gpu_request_or_auto_runtime_gpu; fallback=none"
+                            .to_string(),
+                    ],
+                });
+            }
+        };
         return Ok(FemEigenExecutionResolutionIR {
             requested_device,
             resolved_device: fullmag_ir::ExecutionDevice::Gpu,
@@ -6694,7 +6722,7 @@ fn resolve_floquet_airbox_dynamic_demag_execution(
             resolved_engine: FemEigenEngineIR::GpuModalDeviceKrylov,
             fallback_used: false,
             fallback_reason: None,
-            selection_reason: "fem_eigen.floquet_airbox_dynamic_demag.explicit_gpu".to_string(),
+            selection_reason: selection_reason.to_string(),
         });
     }
 
@@ -8256,9 +8284,14 @@ fn plan_fem_eigen_with_mechanics_proxy(
             ),
         ),
     ];
-    if floquet_airbox_dynamic_demag_cpu_path {
+    if floquet_airbox_dynamic_demag_gpu_path {
         provenance_notes.push(
-            "FEM nonzero-k Floquet dynamic demag resolved to the bounded CPU Poisson-airbox Schur provider; GPU and non-airbox realizations remain fail-closed"
+            "FEM nonzero-k Floquet dynamic demag resolved to the GPU cuDSS Hermitian augmented modal solver"
+                .to_string(),
+        );
+    } else if floquet_airbox_dynamic_demag_cpu_path {
+        provenance_notes.push(
+            "FEM nonzero-k Floquet dynamic demag resolved to the CPU Poisson-airbox Schur/MUMPS modal solver; non-airbox realizations remain fail-closed"
                 .to_string(),
         );
     }

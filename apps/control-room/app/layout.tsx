@@ -4,8 +4,8 @@ import "./globals.css";
 import {
   DEFAULT_THEME_MODE,
   DEFAULT_THEME_PREFERENCE,
-  THEME_BOOTSTRAP_SCRIPT,
 } from "@/design/theme/themePreference";
+import { ThemePrepaintScript } from "@/design/theme/ThemePrepaintScript";
 import { ThemeProvider } from "@/design/theme/ThemeProvider";
 
 export const metadata: Metadata = {
@@ -31,11 +31,7 @@ export default function RootLayout({
     >
       <head>
         <meta name="color-scheme" content="light dark" />
-        <script
-          id="fm-theme-prepaint"
-          suppressHydrationWarning
-          dangerouslySetInnerHTML={{ __html: THEME_BOOTSTRAP_SCRIPT }}
-        />
+        <ThemePrepaintScript />
         <link
           rel="preload"
           href="/fonts/InterVariable-v4.1.woff2"

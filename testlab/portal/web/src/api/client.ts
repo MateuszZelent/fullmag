@@ -1,35 +1,126 @@
 import type {
+  ApiTokenRecord,
+  ApiTokenScope,
   AttemptArtifactRecord,
   AttemptEventRecord,
   AttemptLogEntry,
   AttemptStageRecord,
+  AuthUserRecord,
   CertifiedAttemptResult,
+  ComparisonCampaignRecord,
+  CreateCampaignInput,
+  DraftCriteriaEvalRequest,
+  DraftCriteriaEvalResponse,
   EnvironmentRecord,
+  ExecutionLane,
+  GitHubIssueLinkRecord,
+  HubUpdateSettings,
+  HubUpdateStatusSnapshot,
   LabRunRecord,
+  Mx3TranslateResponse,
   PipelineRunRecord,
+  PlannerCapabilityCell,
   PortalStatusSnapshot,
+  ProductArea,
   ProvisionerCheckoutInfo,
   ReconcileAttemptInput,
   ReferenceArtifactInput,
   ReferenceArtifactRecord,
+  RegressionMatrixResponse,
+  RemoteRefRecord,
+  RenderVariantsRequest,
+  RenderVariantsResponse,
+  RunDedupStatus,
+  RunnerNodeRecord,
   ScenarioDetailRecord,
   ScenarioDraftInput,
+  ScenarioFreshnessRecord,
+  ScenarioHistoryResponse,
   ScenarioMode,
   ScenarioRecord,
+  ScenarioRegressionSummary,
   ScenarioVersionDiffRecord,
   ScenarioVersionRecord,
   ScheduleInput,
   ScheduleOccurrenceRecord,
   ScheduleRecord,
+  StudyCheckoutTrendsResponse,
+  StudyConvergenceResponse,
+  StudyResultsComparisonResponse,
+  SuiteRunRecord,
+  TargetRefKind,
+  TestLevel,
   TestPipelineInput,
   TestPipelineRecord,
   TestSuiteInput,
   TestSuiteRecord,
+  ValidationCacheLookupResult,
   ValidationIssue,
   VersionActivationRecord,
   VersionQualificationRecord,
   WorkerRegistrationRecord,
+  WorkerType,
 } from "@testlab/contracts";
+
+export interface RemoteSyncSummaryDto {
+  readonly synced_at: string;
+  readonly repo: string;
+  readonly github_configured: boolean;
+  readonly refs_synced: number;
+  readonly prs_synced: number;
+  readonly diffs_synced: number;
+  readonly ci_reports_ingested: number;
+  readonly errors: readonly string[];
+}
+
+export interface RemoteStatusResponse {
+  readonly repo: string;
+  readonly github_configured: boolean;
+  readonly master: RemoteRefRecord | null;
+  readonly branches: readonly RemoteRefRecord[];
+  readonly prs: readonly RemoteRefRecord[];
+  readonly last_sync: RemoteSyncSummaryDto | null;
+}
+
+export interface ResolvedTargetRevisionResponse {
+  readonly target_ref_kind: TargetRefKind;
+  readonly requested_ref: string | null;
+  readonly target_checkout: string | null;
+  readonly target_commit: string | null;
+  readonly target_dirty: boolean;
+  readonly requested_node_id: string | null;
+  readonly source: "github_api" | "cached_remote" | "direct_sha" | "runner_node";
+}
+
+export interface RerunImpactedResponse {
+  readonly ref_name: string;
+  readonly target_commit: string | null;
+  readonly enqueued: readonly {
+    readonly scenario_id: string;
+    readonly lab_run_id: string;
+    readonly dedup_status: string;
+  }[];
+  readonly skipped: readonly {
+    readonly scenario_id: string;
+    readonly reason: string;
+  }[];
+}
+
+export interface AuthStatusResponse {
+  readonly auth_mode: "disabled" | "github_oauth";
+  readonly authenticated: boolean;
+  readonly user: AuthUserRecord | null;
+  readonly actor: string | null;
+  readonly is_admin: boolean;
+  readonly github_repo: string | null;
+  readonly public_origin: string | null;
+}
+
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setApiUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
 
 export class ApiClientError extends Error {
   readonly status: number;
@@ -52,6 +143,7 @@ export class ApiClientError extends Error {
 
 async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
+    credentials: "include",
     ...init,
     headers: {
       Accept: "application/json",
@@ -61,12 +153,26 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   });
 
   const text = await response.text();
-  const parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  let parsed: Record<string, unknown> = {};
+  if (text) {
+    try {
+      const candidate = JSON.parse(text) as unknown;
+      if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+        parsed = candidate as Record<string, unknown>;
+      }
+    } catch {
+      parsed = { error: text.slice(0, 300) };
+    }
+  }
 
   if (!response.ok) {
+    const code = typeof parsed.code === "string" ? parsed.code : "API_ERROR";
+    if (response.status === 401 && code === "AUTH_REQUIRED" && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
     throw new ApiClientError(
       response.status,
-      typeof parsed.code === "string" ? parsed.code : "API_ERROR",
+      code,
       typeof parsed.error === "string" ? parsed.error : `HTTP ${response.status}`,
       Array.isArray(parsed.issues) ? (parsed.issues as ValidationIssue[]) : [],
     );
@@ -76,8 +182,112 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const testlabApi = {
+  getAuthStatus(): Promise<AuthStatusResponse> {
+    return apiRequest<AuthStatusResponse>("/api/auth/status");
+  },
+
+  logout(): Promise<{ ok: boolean }> {
+    return apiRequest<{ ok: boolean }>("/api/auth/logout", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  },
+
+  async listApiTokens(): Promise<ApiTokenRecord[]> {
+    const res = await apiRequest<{ tokens: ApiTokenRecord[] }>("/api/auth/tokens");
+    return res.tokens;
+  },
+
+  createApiToken(input: {
+    label: string;
+    scopes: ApiTokenScope[];
+    worker_id?: string | null;
+    worker_type?: WorkerType | null;
+    allowed_environment_ids?: string[];
+  }): Promise<{ token_plaintext: string; token: ApiTokenRecord }> {
+    return apiRequest("/api/auth/tokens", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  },
+
+  revokeApiToken(tokenId: string): Promise<{ revoked: boolean; token_id: string }> {
+    return apiRequest(`/api/auth/tokens/${encodeURIComponent(tokenId)}`, {
+      method: "DELETE",
+    });
+  },
+
   getStatus(): Promise<PortalStatusSnapshot> {
     return apiRequest<PortalStatusSnapshot>("/api/status");
+  },
+
+  getRemoteStatus(): Promise<RemoteStatusResponse> {
+    return apiRequest<RemoteStatusResponse>("/api/remote/status");
+  },
+
+  syncRemote(): Promise<{
+    summary: RemoteSyncSummaryDto;
+    master: RemoteRefRecord | null;
+    branches: readonly RemoteRefRecord[];
+    prs: readonly RemoteRefRecord[];
+  }> {
+    return apiRequest("/api/remote/sync", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  },
+
+  async resolveTargetRevision(input: {
+    target_ref_kind?: TargetRefKind | null;
+    target_ref?: string | null;
+    target_commit?: string | null;
+    target_checkout?: string | null;
+    target_node_id?: string | null;
+    target_dirty?: boolean;
+  }): Promise<ResolvedTargetRevisionResponse> {
+    const res = await apiRequest<{ resolved: ResolvedTargetRevisionResponse }>(
+      "/api/remote/resolve",
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    );
+    return res.resolved;
+  },
+
+  async listRunnerNodes(): Promise<RunnerNodeRecord[]> {
+    const res = await apiRequest<{ nodes: RunnerNodeRecord[] }>("/api/nodes");
+    return res.nodes;
+  },
+
+  getRegressionMatrix(params?: {
+    branch?: string;
+    test_level?: TestLevel | "";
+    product_area?: ProductArea | "";
+    purpose?: string;
+    lane?: ExecutionLane | "";
+    limit_commits?: number;
+  }): Promise<RegressionMatrixResponse> {
+    const search = new URLSearchParams();
+    if (params?.branch) search.set("branch", params.branch);
+    if (params?.test_level) search.set("test_level", params.test_level);
+    if (params?.product_area) search.set("product_area", params.product_area);
+    if (params?.purpose) search.set("purpose", params.purpose);
+    if (params?.lane) search.set("lane", params.lane);
+    if (params?.limit_commits) search.set("limit_commits", String(params.limit_commits));
+    const qs = search.toString();
+    return apiRequest<RegressionMatrixResponse>(`/api/matrix${qs ? `?${qs}` : ""}`);
+  },
+
+  rerunImpactedScenarios(input: {
+    ref_name?: string;
+    include_never_run?: boolean;
+    force_rerun?: boolean;
+  } = {}): Promise<RerunImpactedResponse> {
+    return apiRequest<RerunImpactedResponse>("/api/freshness/rerun-impacted", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
   },
 
   async listEnvironments(): Promise<EnvironmentRecord[]> {
@@ -85,10 +295,23 @@ export const testlabApi = {
     return res.environments;
   },
 
-  async listScenarios(params?: { mode?: ScenarioMode; q?: string }): Promise<ScenarioRecord[]> {
+  async listScenarios(params?: {
+    mode?: ScenarioMode;
+    q?: string;
+    test_level?: TestLevel;
+    purpose?: string;
+    product_area?: ProductArea;
+    include_freshness?: boolean;
+    ref_name?: string;
+  }): Promise<ScenarioRecord[]> {
     const search = new URLSearchParams();
     if (params?.mode) search.set("mode", params.mode);
     if (params?.q) search.set("q", params.q);
+    if (params?.test_level) search.set("test_level", params.test_level);
+    if (params?.purpose) search.set("purpose", params.purpose);
+    if (params?.product_area) search.set("product_area", params.product_area);
+    if (params?.include_freshness) search.set("include_freshness", "1");
+    if (params?.ref_name) search.set("ref_name", params.ref_name);
     const qs = search.toString();
     const res = await apiRequest<{ scenarios: ScenarioRecord[] }>(
       `/api/scenarios${qs ? `?${qs}` : ""}`,
@@ -96,11 +319,69 @@ export const testlabApi = {
     return res.scenarios;
   },
 
-  async getScenario(scenarioId: string): Promise<ScenarioDetailRecord> {
+  async getScenario(scenarioId: string, refName?: string): Promise<ScenarioDetailRecord> {
+    const qs = refName ? `?ref_name=${encodeURIComponent(refName)}` : "";
     const res = await apiRequest<{ scenario: ScenarioDetailRecord }>(
-      `/api/scenarios/${encodeURIComponent(scenarioId)}`,
+      `/api/scenarios/${encodeURIComponent(scenarioId)}${qs}`,
     );
     return res.scenario;
+  },
+
+  async getScenarioFreshness(
+    scenarioId: string,
+    refName = "master",
+  ): Promise<ScenarioFreshnessRecord> {
+    const res = await apiRequest<{ freshness: ScenarioFreshnessRecord }>(
+      `/api/scenarios/${encodeURIComponent(scenarioId)}/freshness?ref_name=${encodeURIComponent(refName)}`,
+    );
+    return res.freshness;
+  },
+
+  getScenarioHistory(
+    scenarioId: string,
+    params?: {
+      branch?: string;
+      commit?: string;
+      verdict?: string;
+      lane?: string;
+      environment_id?: string;
+      include_dirty?: boolean;
+      limit?: number;
+      offset?: number;
+    },
+  ): Promise<ScenarioHistoryResponse> {
+    const search = new URLSearchParams();
+    if (params?.branch) search.set("branch", params.branch);
+    if (params?.commit) search.set("commit", params.commit);
+    if (params?.verdict) search.set("verdict", params.verdict);
+    if (params?.lane) search.set("lane", params.lane);
+    if (params?.environment_id) search.set("environment_id", params.environment_id);
+    if (params?.include_dirty === false) search.set("include_dirty", "0");
+    if (params?.limit) search.set("limit", String(params.limit));
+    if (params?.offset) search.set("offset", String(params.offset));
+    const qs = search.toString();
+    return apiRequest<ScenarioHistoryResponse>(
+      `/api/scenarios/${encodeURIComponent(scenarioId)}/history${qs ? `?${qs}` : ""}`,
+    );
+  },
+
+  async getScenarioRegressionSummary(
+    scenarioId: string,
+    params?: {
+      branch?: string;
+      environment_id?: string;
+      lane?: string;
+    },
+  ): Promise<ScenarioRegressionSummary> {
+    const search = new URLSearchParams();
+    if (params?.branch) search.set("branch", params.branch);
+    if (params?.environment_id) search.set("environment_id", params.environment_id);
+    if (params?.lane) search.set("lane", params.lane);
+    const qs = search.toString();
+    const res = await apiRequest<{ summary: ScenarioRegressionSummary }>(
+      `/api/scenarios/${encodeURIComponent(scenarioId)}/regression-summary${qs ? `?${qs}` : ""}`,
+    );
+    return res.summary;
   },
 
   async deleteScenario(
@@ -160,15 +441,56 @@ export const testlabApi = {
     version_id?: string;
     environment_id?: string;
     requested_profile?: string;
+    requested_lane?: ExecutionLane | null;
+    target_ref_kind?: TargetRefKind | null;
+    target_ref?: string | null;
+    target_node_id?: string | null;
     target_checkout?: string | null;
+    target_commit?: string | null;
+    target_dirty?: boolean;
+    machine_id?: string | null;
+    force_rerun?: boolean;
     provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
     requested_by?: string;
     idempotency_key?: string;
-  }): Promise<{ lab_run_id: string; attempt_id: string | null; reused: boolean; run: LabRunRecord }> {
+  }): Promise<{
+    lab_run_id: string;
+    attempt_id: string | null;
+    reused: boolean;
+    dedup_status: RunDedupStatus;
+    run: LabRunRecord;
+  }> {
     return apiRequest("/api/runs", {
       method: "POST",
       headers: input.idempotency_key ? { "Idempotency-Key": input.idempotency_key } : undefined,
       body: JSON.stringify(input),
+    });
+  },
+
+  async checkRunsCache(
+    items: readonly {
+      scenario_id: string;
+      version_id?: string | null;
+      target_commit: string | null;
+      target_dirty?: boolean;
+      requested_profile?: string | null;
+    }[],
+  ): Promise<Array<{ scenario_id: string } & ValidationCacheLookupResult>> {
+    const res = await apiRequest<{
+      results: Array<{ scenario_id: string } & ValidationCacheLookupResult>;
+    }>("/api/runs/check-cache", {
+      method: "POST",
+      body: JSON.stringify({ items }),
+    });
+    return res.results;
+  },
+
+  reportRunGitHubIssue(
+    labRunId: string,
+  ): Promise<{ link: GitHubIssueLinkRecord; run: LabRunRecord | null }> {
+    return apiRequest(`/api/runs/${encodeURIComponent(labRunId)}/github-issue`, {
+      method: "POST",
+      body: JSON.stringify({}),
     });
   },
 
@@ -215,7 +537,9 @@ export const testlabApi = {
   },
 
   async readArtifactText(attemptId: string, relativePath: string): Promise<string> {
-    const res = await fetch(this.artifactDownloadUrl(attemptId, relativePath));
+    const res = await fetch(this.artifactDownloadUrl(attemptId, relativePath), {
+      credentials: "include",
+    });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.text();
   },
@@ -224,6 +548,7 @@ export const testlabApi = {
     available: boolean;
     reason?: string;
     checkouts: ProvisionerCheckoutInfo[];
+    nodes?: RunnerNodeRecord[];
   }> {
     return apiRequest("/api/provisioner/checkouts");
   },
@@ -243,12 +568,35 @@ export const testlabApi = {
 
   async runSuite(
     suiteId: string,
-    input: { environment_id?: string | null; target_checkout?: string | null } = {},
-  ): Promise<{ suite: TestSuiteRecord; runs: LabRunRecord[] }> {
+    input: {
+      environment_id?: string | null;
+      target_checkout?: string | null;
+      target_commit?: string | null;
+      target_ref_kind?: TargetRefKind | null;
+      target_ref?: string | null;
+      target_node_id?: string | null;
+      requested_lane?: ExecutionLane | null;
+      target_dirty?: boolean;
+      force_rerun?: boolean;
+      provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
+    } = {},
+  ): Promise<{ suite: TestSuiteRecord; suite_run?: SuiteRunRecord; runs: LabRunRecord[] }> {
     return apiRequest(`/api/suites/${encodeURIComponent(suiteId)}/run`, {
       method: "POST",
       body: JSON.stringify(input),
     });
+  },
+
+  async listSuiteRuns(): Promise<SuiteRunRecord[]> {
+    const res = await apiRequest<{ suite_runs: SuiteRunRecord[] }>("/api/suite-runs");
+    return res.suite_runs;
+  },
+
+  async getSuiteRun(suiteRunId: string): Promise<SuiteRunRecord> {
+    const res = await apiRequest<{ suite_run: SuiteRunRecord }>(
+      `/api/suite-runs/${encodeURIComponent(suiteRunId)}`,
+    );
+    return res.suite_run;
   },
 
   async listPipelines(): Promise<TestPipelineRecord[]> {
@@ -266,7 +614,17 @@ export const testlabApi = {
 
   async startPipelineRun(
     pipelineId: string,
-    input: { environment_id?: string | null; target_checkout?: string | null } = {},
+    input: {
+      environment_id?: string | null;
+      target_checkout?: string | null;
+      target_commit?: string | null;
+      target_ref_kind?: TargetRefKind | null;
+      target_ref?: string | null;
+      target_node_id?: string | null;
+      target_dirty?: boolean;
+      force_rerun?: boolean;
+      provision_mode?: "reuse_or_build" | "rebuild" | "none" | null;
+    } = {},
   ): Promise<{ pipeline_run: PipelineRunRecord; reused: boolean }> {
     return apiRequest(`/api/pipelines/${encodeURIComponent(pipelineId)}/run`, {
       method: "POST",
@@ -442,5 +800,172 @@ export const testlabApi = {
       method: "POST",
       body: JSON.stringify({ actor_role: "activator", ...input }),
     });
+  },
+
+  async getHubUpdateStatus(): Promise<HubUpdateStatusSnapshot> {
+    const res = await apiRequest<{ update: HubUpdateStatusSnapshot }>("/api/admin/hub-update/status");
+    return res.update;
+  },
+
+  async updateHubUpdateSettings(patch: Partial<HubUpdateSettings>): Promise<HubUpdateStatusSnapshot> {
+    const res = await apiRequest<{ update: HubUpdateStatusSnapshot }>("/api/admin/hub-update/settings", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+    return res.update;
+  },
+
+  async triggerHubUpdate(): Promise<HubUpdateStatusSnapshot> {
+    const res = await apiRequest<{ update: HubUpdateStatusSnapshot }>("/api/admin/hub-update", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    return res.update;
+  },
+
+  // ── FullMagValid v3: Physical Study Workbench, Planner Matrix, .mx3 Translation, Campaigns & Convergence ──
+
+  async getPlannerCapabilities(): Promise<PlannerCapabilityCell[]> {
+    const res = await apiRequest<{ capabilities: PlannerCapabilityCell[] }>(
+      "/api/planner/capabilities",
+    );
+    return res.capabilities;
+  },
+
+  async listVersionFiles(versionId: string): Promise<string[]> {
+    const res = await apiRequest<{ files: string[] }>(
+      `/api/versions/${encodeURIComponent(versionId)}/files`,
+    );
+    return res.files;
+  },
+
+  async readVersionFile(
+    versionId: string,
+    relPath: string,
+  ): Promise<{ readonly relative_path: string; readonly content: string; readonly sha256: string }> {
+    const encodedPath = relPath
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+    const res = await apiRequest<{
+      file: { readonly relative_path: string; readonly content: string; readonly sha256: string };
+    }>(`/api/versions/${encodeURIComponent(versionId)}/files/${encodedPath}`);
+    return res.file;
+  },
+
+  async translateMx3(mx3Source: string): Promise<Mx3TranslateResponse> {
+    const res = await apiRequest<{ translation: Mx3TranslateResponse }>(
+      "/api/studies/translate-mx3",
+      {
+        method: "POST",
+        body: JSON.stringify({ mx3_source: mx3Source }),
+      },
+    );
+    return res.translation;
+  },
+
+  async renderStudyVariants(
+    req: RenderVariantsRequest,
+    scenarioId?: string | null,
+  ): Promise<RenderVariantsResponse> {
+    const url = scenarioId
+      ? `/api/studies/${encodeURIComponent(scenarioId)}/render-variants`
+      : "/api/studies/render-variants";
+    const res = await apiRequest<{ plan: RenderVariantsResponse }>(url, {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+    return res.plan;
+  },
+
+  async createStudyCampaign(
+    scenarioId: string,
+    input: CreateCampaignInput,
+  ): Promise<ComparisonCampaignRecord> {
+    const res = await apiRequest<{ campaign: ComparisonCampaignRecord }>(
+      `/api/studies/${encodeURIComponent(scenarioId)}/campaigns`,
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    );
+    return res.campaign;
+  },
+
+  async listStudyCampaigns(scenarioId: string, limit = 20): Promise<ComparisonCampaignRecord[]> {
+    const res = await apiRequest<{ campaigns: ComparisonCampaignRecord[] }>(
+      `/api/studies/${encodeURIComponent(scenarioId)}/campaigns?limit=${limit}`,
+    );
+    return res.campaigns;
+  },
+
+  async getCampaignDetail(campaignId: string): Promise<ComparisonCampaignRecord> {
+    const res = await apiRequest<{ campaign: ComparisonCampaignRecord }>(
+      `/api/campaigns/${encodeURIComponent(campaignId)}`,
+    );
+    return res.campaign;
+  },
+
+  async compareStudyResults(
+    scenarioId: string,
+    params?: {
+      campaignId?: string | null;
+      runIds?: readonly string[];
+      metric?: string | null;
+      baselineRunId?: string | null;
+    },
+  ): Promise<StudyResultsComparisonResponse> {
+    const search = new URLSearchParams();
+    if (params?.campaignId) search.set("campaign_id", params.campaignId);
+    if (params?.runIds && params.runIds.length > 0) search.set("run_ids", params.runIds.join(","));
+    if (params?.metric) search.set("metric", params.metric);
+    if (params?.baselineRunId) search.set("baseline_run_id", params.baselineRunId);
+    const qs = search.toString();
+    const res = await apiRequest<{ comparison: StudyResultsComparisonResponse }>(
+      `/api/studies/${encodeURIComponent(scenarioId)}/results/compare${qs ? `?${qs}` : ""}`,
+    );
+    return res.comparison;
+  },
+
+  async getStudyConvergence(
+    scenarioId: string,
+    params?: { campaignId?: string | null; metric?: string | null },
+  ): Promise<StudyConvergenceResponse> {
+    const search = new URLSearchParams();
+    if (params?.campaignId) search.set("campaign_id", params.campaignId);
+    if (params?.metric) search.set("metric", params.metric);
+    const qs = search.toString();
+    const res = await apiRequest<{ convergence: StudyConvergenceResponse }>(
+      `/api/studies/${encodeURIComponent(scenarioId)}/results/convergence${qs ? `?${qs}` : ""}`,
+    );
+    return res.convergence;
+  },
+
+  async getStudyCheckoutTrends(
+    scenarioId: string,
+    params?: { metric?: string | null; limitCommits?: number },
+  ): Promise<StudyCheckoutTrendsResponse> {
+    const search = new URLSearchParams();
+    if (params?.metric) search.set("metric", params.metric);
+    if (params?.limitCommits) search.set("limit_commits", String(params.limitCommits));
+    const qs = search.toString();
+    const res = await apiRequest<{ trends: StudyCheckoutTrendsResponse }>(
+      `/api/studies/${encodeURIComponent(scenarioId)}/checkout-trends${qs ? `?${qs}` : ""}`,
+    );
+    return res.trends;
+  },
+
+  async evaluateDraftCriteria(
+    scenarioId: string,
+    req: DraftCriteriaEvalRequest,
+  ): Promise<DraftCriteriaEvalResponse> {
+    const res = await apiRequest<{ evaluation: DraftCriteriaEvalResponse }>(
+      `/api/studies/${encodeURIComponent(scenarioId)}/evaluate-draft-criteria`,
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      },
+    );
+    return res.evaluation;
   },
 };

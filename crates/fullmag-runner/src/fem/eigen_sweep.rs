@@ -1405,6 +1405,7 @@ fn merge_bias_field_sweep_runs_with_terminal(
                     if !include_completed_sample
                         && (artifact.relative_path.starts_with("eigen/modes/")
                             || artifact.relative_path.starts_with("eigen/mode_fields")
+                            || artifact.relative_path.starts_with("eigen/coefficients.zarr")
                             || (artifact.relative_path.starts_with("eigen/metadata/sample_")
                                 && artifact.relative_path.contains("_mode_")))
                     {
@@ -1931,6 +1932,20 @@ fn update_sweep_manifest(
             .get_mut("artifacts")
             .and_then(serde_json::Value::as_object_mut)
         {
+            let coefficients_format =
+                crate::fem::eigen_path::eigen_path_coefficients_storage_format(artifacts);
+            artifacts_object.insert(
+                "coefficients_zarr_store_path".to_string(),
+                if coefficients_format == "zarr" {
+                    serde_json::json!("eigen/coefficients.zarr")
+                } else {
+                    serde_json::Value::Null
+                },
+            );
+            artifacts_object.insert(
+                "coefficients_storage_format".to_string(),
+                serde_json::json!(coefficients_format),
+            );
             artifacts_object.insert(
                 "mode_metadata_paths".to_string(),
                 serde_json::json!(mode_metadata_paths),

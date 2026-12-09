@@ -60,6 +60,9 @@ typedef enum {
     FULLMAG_FEM_STT_FORMULA_ZHANG_LI_V1 = 2,
     /* Corrected canonical Slonczewski evaluator (Omega_J uses hbar/e). */
     FULLMAG_FEM_STT_FORMULA_SLONCZEWSKI_V2 = 3,
+    /* Corrected canonical Zhang-Li evaluator: electron-drift sign for conventional J_c
+     * (u_e = -(g mu_B P / (2 e Ms)) J_c, equivalent to T_G = +(u.grad)m - beta m x (u.grad)m). */
+    FULLMAG_FEM_STT_FORMULA_ZHANG_LI_V2 = 4,
 } fullmag_fem_stt_formula_version;
 
 typedef enum {

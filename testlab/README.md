@@ -1,8 +1,14 @@
-# TestLab
+# FullMagValid (dawniej TestLab)
 
-Samodzielna, wewnętrzna aplikacja WWW do zarządzania testami solverów bez UI (`solver_headless`) oraz testami UI / UI z solverem (`ui`).
+Samodzielna, centralna platforma walidacji zespołu Fullmag do zarządzania testami solverów bez UI (`solver_headless`) oraz testami UI / UI z solverem (`ui`), z logowaniem GitHub OAuth, odwoływalnymi tokenami stacji roboczych (`fmv_...`), międzyzespołową deduplikacją commitów oraz automatycznym zgłaszaniem regresji do GitHub Issues.
 
-## Uruchomienie (Docker Compose)
+## Tryby wdrożenia
+
+1. **Centralny Hub natywnie na Windows (zalecane dla zespołu)**:
+   - Zobacz [`deploy/windows/README.md`](deploy/windows/README.md) (`install-hub.ps1`, `migrate-from-docker.ps1`, `Caddyfile.template` z Cloudflare DNS-01 TLS 1.3 na porcie `8443`).
+2. **Zdalne stacje robocze (tylko runnery w Dockerze)**:
+   - Zobacz [`deploy/remote-runner/README.md`](deploy/remote-runner/README.md) (`deploy/remote-runner/compose.yaml`).
+3. **Lokalny tryb deweloperski (Docker Compose)**:
 
 Uruchomienie portalu oraz obu wykonawców (`portal`, `runner-solver`, `runner-ui`):
 
@@ -46,7 +52,7 @@ docker exec -i testlab-portal-1 env TESTLAB_URL=http://127.0.0.1:8080 TESTLAB_CL
 - `authoring/templates/` — neutralne szablony `ui/` (`scenario.yaml`, `scenario.spec.ts`) i `solver_headless/` (`scenario.yaml`, `scenario.py`)
 - `portal/web/` — frontend React + TypeScript oparty na szablonie powłoki Fullmag Control Room (katalog, szkice, diff wersji, kwalifikacja, aktywacja/rollback, kolejka, raporty asercji, telemetria, linki do artefaktów)
 - `portal/api/` — serwer HTTP Node.js + TypeScript serwujący API (`/api/*`, wzorce `/api/references`, sesje demonstracji, diff/verify/activate/rollback, uzgodnienia `/api/attempts/:id/reconcile`, poświadczenia workerów) oraz zbudowany frontend
-- `portal/orchestration/` — trwała baza SQLite (migracje `001`–`005`, ścisłe ograniczenia `CHECK`, atomowe pakiety, scenariusze, wersje, wzorce, kolejka, rezerwacje, protokół dzierżawy, niezależna weryfikacja `numeric.close`, UI i telemetrii)
+- `portal/orchestration/` — trwała baza SQLite (migracje `001`–`007`, ścisłe ograniczenia `CHECK`, atomowe pakiety, scenariusze, wersje, wzorce, kolejka, rezerwacje, protokół dzierżawy, niezależna weryfikacja `numeric.close`, sesje użytkowników, tokeny API SHA-256, deduplikacja `validation_key` i linki GitHub Issues)
 - `portal/verification/` — niezależna ocena `numeric.close` (z kontrolą rangi skalar/wektor), kompletności dowodów oraz profili telemetrii CPU/GPU
 - `workers/common/` — `WorkerProtocolClient`, pętla `WorkerRunnerLoop`, kolektor telemetrii `ProcessTelemetryCollector` (`telemetry.jsonl` z obsługą wielu kart GPU)
 - `workers/playwright/` — biblioteka `@testlab/playwright` (`test`, `lab.check(...)`, zaufany obserwator i nagłówek sesji `X-TestLab-Session`)

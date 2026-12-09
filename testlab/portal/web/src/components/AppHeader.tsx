@@ -1,16 +1,29 @@
 import {
+  AlertOctagon,
+  ArrowUpCircle,
+  GitBranch,
+  KeyRound,
+  LogOut,
   Menu,
   Moon,
-  Play,
   Plus,
+  RefreshCw,
   Search,
   Square,
   Sun,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import type { EnvironmentRecord, LabRunRecord, ScenarioMode } from "@testlab/contracts";
+import type {
+  EnvironmentRecord,
+  LabRunRecord,
+  RemoteRefRecord,
+  ScenarioMode,
+} from "@testlab/contracts";
+import type { AuthStatusResponse } from "../api/client";
 import type { PortalTheme } from "../hooks/useTheme";
+import { shortSha } from "../model/v2Helpers";
+import type { LeftSectionId } from "./SideRail";
 
 export interface AppHeaderProps {
   readonly environments: readonly EnvironmentRecord[];
@@ -22,21 +35,31 @@ export interface AppHeaderProps {
   readonly activeCancelableRun: LabRunRecord | null;
   readonly connected: boolean;
   readonly theme: PortalTheme;
-  readonly ribbonExpanded: boolean;
+  readonly ribbonExpanded?: boolean;
   readonly leftOpen: boolean;
   readonly rightOpen: boolean;
   readonly bottomExpanded: boolean;
+  readonly remoteMaster?: RemoteRefRecord | null;
+  readonly impactedCount?: number;
+  readonly syncingRemote?: boolean;
+  readonly onSyncRemote?: () => void;
   readonly onNewDraft: (mode: ScenarioMode, uiScope?: "interface_only" | "interface_and_solver") => void;
   readonly onEnqueueSelected: () => void;
   readonly onCancelRun: (runId: string) => void;
   readonly onOpenCommandPalette: () => void;
   readonly onToggleTheme: () => void;
-  readonly onToggleRibbon: () => void;
+  readonly onToggleRibbon?: () => void;
   readonly onToggleLeftPanel: () => void;
   readonly onToggleRightPanel: () => void;
   readonly onToggleBottomDock: () => void;
   readonly onRefresh: () => void;
-  readonly onSelectSection: (section: "solver_headless" | "ui" | "suites" | "runs" | "schedules" | "environments") => void;
+  readonly onSelectSection: (section: LeftSectionId) => void;
+  readonly authStatus?: AuthStatusResponse | null;
+  readonly onOpenTokensModal?: () => void;
+  readonly onOpenHubUpdateModal?: () => void;
+  readonly hubUpdateAvailable?: boolean;
+  readonly hubUpdateInProgress?: boolean;
+  readonly onLogout?: () => void;
 }
 
 type MenuKey = "katalog" | "uruchomienia" | "widok" | "srodowiska" | "pomoc";
@@ -104,7 +127,7 @@ export function AppHeader(props: AppHeaderProps) {
         {
           kind: "action",
           id: "new-solver",
-          label: "Nowy szkic: Solvery bez UI",
+          label: "Nowe badanie: Solvery bez UI (Kreator v3)",
           shortcut: "Alt+1",
           onSelect: () => props.onNewDraft("solver_headless"),
         },
@@ -155,6 +178,12 @@ export function AppHeader(props: AppHeaderProps) {
         { kind: "separator", id: "sep-uruchomienia" },
         {
           kind: "action",
+          id: "open-matrix",
+          label: "Macierz regresji i świeżość testów",
+          onSelect: () => props.onSelectSection("matrix"),
+        },
+        {
+          kind: "action",
           id: "open-queue",
           label: "Otwórz kolejkę i historię",
           onSelect: () => props.onSelectSection("runs"),
@@ -183,13 +212,6 @@ export function AppHeader(props: AppHeaderProps) {
           id: "toggle-bottom",
           label: props.bottomExpanded ? "Zwiń dolny dok" : "Rozwiń dolny dok",
           onSelect: props.onToggleBottomDock,
-        },
-        {
-          kind: "action",
-          id: "toggle-ribbon",
-          label: props.ribbonExpanded ? "Zwiń pasek poleceń" : "Rozwiń pasek poleceń",
-          shortcut: "Ctrl+F1",
-          onSelect: props.onToggleRibbon,
         },
         { kind: "separator", id: "sep-widok" },
         {
@@ -222,6 +244,17 @@ export function AppHeader(props: AppHeaderProps) {
           label: "Harmonogramy",
           onSelect: () => props.onSelectSection("schedules"),
         },
+        ...(props.onOpenTokensModal
+          ? [
+              { kind: "separator", id: "sep-tokens" } as const,
+              {
+                kind: "action" as const,
+                id: "open-tokens-modal",
+                label: "Stacje robocze i tokeny API…",
+                onSelect: props.onOpenTokensModal,
+              },
+            ]
+          : []),
       ],
     },
     {
@@ -229,8 +262,8 @@ export function AppHeader(props: AppHeaderProps) {
       label: "Pomoc",
       entries: [
         { kind: "info", id: "info-manifest", label: "Format manifestu: testlab/v1" },
-        { kind: "info", id: "info-stage", label: "Etap 1: Szkielet aplikacji" },
-        { kind: "info", id: "info-shortcuts", label: "Klawiatura: Alt+1 / Alt+2 / ↑↓" },
+        { kind: "info", id: "info-stage", label: "FullMagValid v3 · Walidacja i zbieżność solverów" },
+        { kind: "info", id: "info-shortcuts", label: "Klawiatura: Ctrl+K / Ctrl+B / Alt+1 / Alt+2" },
       ],
     },
   ];
@@ -266,22 +299,22 @@ export function AppHeader(props: AppHeaderProps) {
     <section
       className="fm-slot"
       data-slot-id="app-menu"
-      aria-label="Nagłówek aplikacji TestLab"
+      aria-label="Nagłówek aplikacji FullMagValid"
     >
       <header className="fm-header">
         <div className="fm-header__brand">
           <div className="fm-header__logo tl-header-logo-mark" aria-hidden="true">
-            TL
+            FV
           </div>
           <div className="fm-header__brand-copy">
-            <span className="fm-header__title">TestLab</span>
+            <span className="fm-header__title">FullMagValid</span>
             <span className="fm-header__subtitle" title={selectedEnv?.name ?? "Brak środowiska"}>
-              {selectedEnv ? selectedEnv.name : "Portal testowy"}
+              {selectedEnv ? selectedEnv.name : "Platforma walidacji Fullmag"}
             </span>
           </div>
         </div>
 
-        <nav className="fm-header__nav" aria-label="Menu główne TestLab" ref={menubarRef}>
+        <nav className="fm-header__nav" aria-label="Menu główne FullMagValid" ref={menubarRef}>
           <div className="fm-header__menubar" role="menubar">
             {menuGroups.map((group) => (
               <div key={group.id} className="tl-header-menu-wrap">
@@ -310,7 +343,7 @@ export function AppHeader(props: AppHeaderProps) {
             type="button"
             className="fm-header__nav-item"
             data-testid="header-compact-menu-trigger"
-            aria-label="Menu główne TestLab"
+            aria-label="Menu główne FullMagValid"
             aria-expanded={openMenu === "compact"}
             aria-haspopup="menu"
             onClick={() => setOpenMenu((m) => (m === "compact" ? null : "compact"))}
@@ -322,7 +355,7 @@ export function AppHeader(props: AppHeaderProps) {
             <div
               className="tl-menu-popover tl-compact-menu-popover"
               role="menu"
-              aria-label="Menu główne TestLab"
+              aria-label="Menu główne FullMagValid"
               data-testid="header-compact-menu-popover"
             >
               {menuGroups.map((group, groupIdx) => (
@@ -348,6 +381,51 @@ export function AppHeader(props: AppHeaderProps) {
         </button>
 
         <div className="fm-header__actions">
+          <div className="tl-header-remote-pill" data-testid="header-remote-status">
+            <button
+              type="button"
+              className={`tl-header-remote-pill__main ${
+                (props.impactedCount ?? 0) > 0 ? "tl-header-remote-pill__main--danger" : ""
+              }`}
+              title={
+                props.remoteMaster
+                  ? `origin/master @ ${props.remoteMaster.commit_sha}${props.impactedCount ? ` · ${props.impactedCount} testów wymaga powtórzenia` : " · Kliknij, aby otworzyć macierz regresji"}`
+                  : "Otwórz monitor zdalnego repozytorium i macierz regresji"
+              }
+              onClick={() => props.onSelectSection("matrix")}
+            >
+              {(props.impactedCount ?? 0) > 0 ? (
+                <AlertOctagon size={12} aria-hidden="true" />
+              ) : (
+                <GitBranch size={12} aria-hidden="true" />
+              )}
+              <span className="tl-header-remote-pill__sha">
+                master@{props.remoteMaster ? shortSha(props.remoteMaster.commit_sha) : "—"}
+              </span>
+              {(props.impactedCount ?? 0) > 0 ? (
+                <span className="tl-header-remote-pill__badge">
+                  {props.impactedCount} do powtórki
+                </span>
+              ) : null}
+            </button>
+            {props.onSyncRemote ? (
+              <button
+                type="button"
+                className="tl-header-remote-pill__sync"
+                aria-label="Synchronizuj zdalne repozytorium"
+                title="Synchronizuj origin/master, gałęzie i raporty CI"
+                disabled={props.syncingRemote}
+                onClick={props.onSyncRemote}
+              >
+                <RefreshCw
+                  size={11}
+                  className={props.syncingRemote ? "tl-spin" : undefined}
+                  aria-hidden="true"
+                />
+              </button>
+            ) : null}
+          </div>
+
           <label className="sr-only" htmlFor="tl-env-selector">
             Wybrane środowisko
           </label>
@@ -377,18 +455,7 @@ export function AppHeader(props: AppHeaderProps) {
             }
           >
             <Plus size={14} aria-hidden="true" />
-            <span>Nowy szkic</span>
-          </button>
-
-          <button
-            type="button"
-            className="fm-button fm-button--secondary tl-header-cta"
-            disabled={!props.canEnqueueSelected || Boolean(props.queueing)}
-            onClick={props.onEnqueueSelected}
-            title="Dodaj zaznaczony scenariusz do trwałej kolejki"
-          >
-            <Play size={13} aria-hidden="true" />
-            <span>{props.queueing ? "Kolejkowanie…" : "Uruchom"}</span>
+            <span>{props.activeMode === "solver_headless" ? "Nowe badanie" : "Nowy szkic UI"}</span>
           </button>
 
           {props.activeCancelableRun ? (
@@ -405,6 +472,62 @@ export function AppHeader(props: AppHeaderProps) {
 
           <span className="fm-header__separator" aria-hidden="true" />
 
+          {props.onOpenHubUpdateModal && props.authStatus?.is_admin ? (
+            <button
+              type="button"
+              className="fm-header__action-btn"
+              style={{ position: "relative" }}
+              aria-label={
+                props.hubUpdateAvailable
+                  ? "Dostępna aktualizacja Hubu FullMagValid"
+                  : "Ustawienia i aktualizacja Hubu FullMagValid"
+              }
+              title={
+                props.hubUpdateInProgress
+                  ? "Trwa aktualizacja Hubu…"
+                  : props.hubUpdateAvailable
+                    ? "Dostępna aktualizacja Hubu (origin/master)"
+                    : "Ustawienia i aktualizacja Hubu"
+              }
+              data-testid="header-hub-update-button"
+              onClick={props.onOpenHubUpdateModal}
+            >
+              <ArrowUpCircle
+                size={15}
+                className={props.hubUpdateInProgress ? "tl-spin" : undefined}
+                aria-hidden="true"
+              />
+              {props.hubUpdateAvailable || props.hubUpdateInProgress ? (
+                <span
+                  aria-hidden="true"
+                  style={{
+                    position: "absolute",
+                    top: 4,
+                    right: 4,
+                    width: 7,
+                    height: 7,
+                    borderRadius: "50%",
+                    background: props.hubUpdateInProgress ? "#f9e2af" : "#89b4fa",
+                    boxShadow: "0 0 0 2px var(--fm-bg-elevated, #1e1e2e)",
+                  }}
+                />
+              ) : null}
+            </button>
+          ) : null}
+
+          {props.onOpenTokensModal ? (
+            <button
+              type="button"
+              className="fm-header__action-btn"
+              aria-label="Stacje robocze i tokeny API"
+              title="Stacje robocze i tokeny API (fmv_...)"
+              data-testid="header-tokens-button"
+              onClick={props.onOpenTokensModal}
+            >
+              <KeyRound size={15} aria-hidden="true" />
+            </button>
+          ) : null}
+
           <button
             type="button"
             className="fm-header__action-btn"
@@ -416,9 +539,34 @@ export function AppHeader(props: AppHeaderProps) {
             {props.theme === "dark" ? <Sun size={16} aria-hidden="true" /> : <Moon size={16} aria-hidden="true" />}
           </button>
 
+          {props.authStatus?.user ? (
+            <div className="tl-user-pill" data-testid="header-user-badge">
+              {props.authStatus.user.avatar_url?.startsWith("https://") ? (
+                <img
+                  src={props.authStatus.user.avatar_url}
+                  alt={props.authStatus.user.github_login}
+                  className="tl-user-pill__avatar"
+                />
+              ) : null}
+              <span className="tl-user-pill__login">@{props.authStatus.user.github_login}</span>
+              {props.onLogout ? (
+                <button
+                  type="button"
+                  className="tl-user-pill__logout"
+                  aria-label="Wyloguj z FullMagValid"
+                  title="Wyloguj"
+                  data-testid="header-logout-button"
+                  onClick={props.onLogout}
+                >
+                  <LogOut size={13} aria-hidden="true" />
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
           <div
             className="fm-header__session-indicator"
-            title={props.connected ? "Portal TestLab API połączony" : "Brak połączenia z API"}
+            title={props.connected ? "Portal FullMagValid API połączony" : "Brak połączenia z API"}
           >
             <span
               className="fm-header__session-dot"

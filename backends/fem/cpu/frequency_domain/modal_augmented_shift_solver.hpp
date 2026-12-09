@@ -46,6 +46,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -77,6 +78,7 @@ struct AugmentedShiftSolver {
     double mu0_t_m_a = fullmag::fem::kMu0;
     double potential_row_scale = 1.0;
     int rhs_rotation_sign = 0;
+    int icntl14_percent = 50;
     std::vector<double> equilibration{};
     bool symbolic_analysis_done = false;
     std::uint64_t symbolic_analysis_count = 0;
@@ -116,6 +118,7 @@ inline void destroy_augmented_shift_solver(AugmentedShiftSolver *solver) noexcep
     solver->pinned_phi_diag = 0.0;
     solver->potential_row_scale = 1.0;
     solver->rhs_rotation_sign = 0;
+    solver->icntl14_percent = 50;
     solver->equilibration.clear();
     solver->symbolic_analysis_done = false;
     solver->symbolic_analysis_count = 0;
@@ -660,7 +663,20 @@ inline bool factor_augmented_shift_matrix(PetscInt split_q_count, AugmentedShift
         return false;
     }
 #if defined(PETSC_HAVE_MUMPS)
-    auto attempt_factor = [&](bool use_symmetric_ldlt) -> bool {
+    auto is_mumps_workspace_error = [](Mat factor) noexcept -> bool {
+        if (factor == nullptr) {
+            return false;
+        }
+        PetscInt infog1 = 0;
+        if (MatMumpsGetInfog(factor, 1, &infog1) != 0) {
+            return false;
+        }
+        return infog1 == -8 || infog1 == -9 || infog1 == -13;
+    };
+    auto attempt_factor = [&](bool use_symmetric_ldlt, int icntl14, bool *workspace_error) -> bool {
+        if (workspace_error != nullptr) {
+            *workspace_error = false;
+        }
         if (out->ksp != nullptr) {
             KSPDestroy(&out->ksp);
         }
@@ -699,18 +715,38 @@ inline bool factor_augmented_shift_matrix(PetscInt split_q_count, AugmentedShift
         }
         if (ok) {
             // Extra workspace headroom for delayed pivots of the indefinite,
-            // gyrotropic system (default 20%).
-            ok = MatMumpsSetIcntl(factor, 14, 50) == 0 &&
+            // gyrotropic system (default 20%, escalated on workspace error).
+            ok = MatMumpsSetIcntl(factor, 14, icntl14) == 0 &&
                 KSPSetErrorIfNotConverged(out->ksp, PETSC_TRUE) == 0 &&
                 KSPSetUp(out->ksp) == 0;
         }
         if (ok) {
             out->symmetric_ldlt = use_symmetric_ldlt;
+            out->icntl14_percent = icntl14;
             read_mumps_diagnostics(factor, out);
-        } else if (out->ksp != nullptr) {
-            KSPDestroy(&out->ksp);
+        } else {
+            if (workspace_error != nullptr) {
+                *workspace_error = is_mumps_workspace_error(factor);
+            }
+            if (out->ksp != nullptr) {
+                KSPDestroy(&out->ksp);
+            }
         }
         return ok;
+    };
+
+    auto attempt_with_escalation = [&](bool use_symmetric_ldlt) -> bool {
+        constexpr int kIcntl14Schedule[] = {50, 120, 250};
+        for (int icntl14 : kIcntl14Schedule) {
+            bool workspace_error = false;
+            if (attempt_factor(use_symmetric_ldlt, icntl14, &workspace_error)) {
+                return true;
+            }
+            if (!workspace_error) {
+                break;
+            }
+        }
+        return false;
     };
 
     // A failed factorization (for example MUMPS workspace exhaustion or
@@ -719,12 +755,12 @@ inline bool factor_augmented_shift_matrix(PetscInt split_q_count, AugmentedShift
     PetscPushErrorHandler(PetscReturnErrorHandler, nullptr);
     bool factored = false;
     if (out->symmetric_ldlt) {
-        factored = attempt_factor(true);
+        factored = attempt_with_escalation(true);
         if (!factored) {
-            factored = attempt_factor(false);
+            factored = attempt_with_escalation(false);
         }
     } else {
-        factored = attempt_factor(false);
+        factored = attempt_with_escalation(false);
     }
     PetscPopErrorHandler();
 
@@ -911,6 +947,25 @@ inline bool update_augmented_shift_solver(
         KSPSetUp(solver->ksp) == 0 &&
         KSPGetPC(solver->ksp, &pc) == 0 &&
         PCFactorGetMatrix(pc, &factor) == 0;
+    if (!ok && KSPGetPC(solver->ksp, &pc) == 0 && PCFactorGetMatrix(pc, &factor) == 0) {
+        PetscInt infog1 = 0;
+        if (MatMumpsGetInfog(factor, 1, &infog1) == 0 &&
+            (infog1 == -8 || infog1 == -9 || infog1 == -13)) {
+            constexpr int kIcntl14Escalations[] = {120, 250};
+            for (int next_icntl14 : kIcntl14Escalations) {
+                if (next_icntl14 <= solver->icntl14_percent) {
+                    continue;
+                }
+                if (MatMumpsSetIcntl(factor, 14, next_icntl14) == 0 &&
+                    KSPSetOperators(solver->ksp, solver->matrix, solver->matrix) == 0 &&
+                    KSPSetUp(solver->ksp) == 0) {
+                    solver->icntl14_percent = next_icntl14;
+                    ok = true;
+                    break;
+                }
+            }
+        }
+    }
     if (ok) {
         detail::read_mumps_diagnostics(factor, solver);
         ++solver->numeric_factorization_count;
@@ -1094,6 +1149,679 @@ inline bool create_augmented_shift_solver_from_blocks(
     }
 
     return augmented_shift_detail::factor_augmented_shift_matrix(q_rows, out);
+}
+
+// Lightweight non-owning view of a complex CSR matrix for Floquet direct
+// augmented shift assembly with shift-invariant MUMPS METIS symbolic reuse.
+struct ComplexCsrMatrixView {
+    std::uint64_t row_count = 0u;
+    std::uint64_t column_count = 0u;
+    const std::uint32_t *row_offsets = nullptr;
+    const std::uint32_t *column_indices = nullptr;
+    const std::complex<double> *values = nullptr;
+};
+
+struct FloquetAugmentedShiftProblem {
+    ComplexCsrMatrixView a_qq{};
+    ComplexCsrMatrixView b_qq{};
+    ComplexCsrMatrixView a_qphi{};
+    ComplexCsrMatrixView a_phiq{};
+    ComplexCsrMatrixView p{};
+    std::uint64_t q_complex_count = 0u;
+    std::uint64_t phi_complex_count = 0u;
+    int phase_sign = 1;
+    double mu0_t_m_a = fullmag::fem::kMu0;
+};
+
+namespace augmented_shift_detail {
+
+inline bool complex_csr_shape_matches(
+    const ComplexCsrMatrixView &matrix,
+    std::uint64_t rows,
+    std::uint64_t columns) noexcept
+{
+    return matrix.row_count == rows && matrix.column_count == columns &&
+        matrix.row_offsets != nullptr &&
+        (matrix.row_offsets[rows] == 0u ||
+         (matrix.column_indices != nullptr && matrix.values != nullptr));
+}
+
+inline std::complex<double> complex_csr_lookup(
+    const ComplexCsrMatrixView &matrix,
+    std::uint64_t row,
+    std::uint32_t column) noexcept
+{
+    const std::uint32_t begin = matrix.row_offsets[row];
+    const std::uint32_t end = matrix.row_offsets[row + 1u];
+    const std::uint32_t *first = matrix.column_indices + begin;
+    const std::uint32_t *last = matrix.column_indices + end;
+    const std::uint32_t *found = std::lower_bound(first, last, column);
+    if (found != last && *found == column) {
+        return matrix.values[static_cast<std::size_t>(found - matrix.column_indices)];
+    }
+    return std::complex<double>{0.0, 0.0};
+}
+
+inline double complex_csr_max_abs(const ComplexCsrMatrixView &matrix) noexcept
+{
+    double scale = 0.0;
+    const std::uint64_t nnz = matrix.row_offsets[matrix.row_count];
+    for (std::uint64_t i = 0u; i < nnz; ++i) {
+        scale = std::max(scale, std::abs(matrix.values[i]));
+    }
+    return scale;
+}
+
+inline bool complex_csr_is_sorted(const ComplexCsrMatrixView &matrix) noexcept
+{
+    for (std::uint64_t row = 0u; row < matrix.row_count; ++row) {
+        const std::uint32_t begin = matrix.row_offsets[row];
+        const std::uint32_t end = matrix.row_offsets[row + 1u];
+        if (begin > end) {
+            return false;
+        }
+        for (std::uint32_t entry = begin; entry < end; ++entry) {
+            const auto &v = matrix.values[entry];
+            if (matrix.column_indices[entry] >= matrix.column_count ||
+                !std::isfinite(v.real()) || !std::isfinite(v.imag()) ||
+                (entry > begin &&
+                 matrix.column_indices[entry - 1u] >= matrix.column_indices[entry])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Verify left == right_conj_transpose_scale * right^H within tight tolerance.
+inline bool complex_csr_hermitian_relation(
+    const ComplexCsrMatrixView &left,
+    const ComplexCsrMatrixView &right,
+    double right_scale) noexcept
+{
+    if (left.row_count != right.column_count ||
+        left.column_count != right.row_count ||
+        !std::isfinite(right_scale)) {
+        return false;
+    }
+    const double scale = std::max({
+        complex_csr_max_abs(left),
+        std::abs(right_scale) * complex_csr_max_abs(right),
+        std::numeric_limits<double>::min()});
+    const double tol = 1.0e-10 * scale;
+    for (std::uint64_t row = 0u; row < left.row_count; ++row) {
+        for (std::uint32_t e = left.row_offsets[row]; e < left.row_offsets[row + 1u]; ++e) {
+            const std::uint32_t col = left.column_indices[e];
+            const auto expected =
+                right_scale * std::conj(complex_csr_lookup(right, col, static_cast<std::uint32_t>(row)));
+            if (std::abs(left.values[e] - expected) > tol) {
+                return false;
+            }
+        }
+    }
+    for (std::uint64_t row = 0u; row < right.row_count; ++row) {
+        for (std::uint32_t e = right.row_offsets[row]; e < right.row_offsets[row + 1u]; ++e) {
+            const std::uint32_t col = right.column_indices[e];
+            const auto expected = right_scale * std::conj(right.values[e]);
+            const auto actual = complex_csr_lookup(left, col, static_cast<std::uint32_t>(row));
+            if (std::abs(actual - expected) > tol) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline bool detect_floquet_hermitian_reciprocity(
+    const FloquetAugmentedShiftProblem &problem) noexcept
+{
+    if (!std::isfinite(problem.mu0_t_m_a) || problem.mu0_t_m_a <= 0.0) {
+        return false;
+    }
+    if (!complex_csr_is_sorted(problem.a_qq) ||
+        !complex_csr_is_sorted(problem.b_qq) ||
+        !complex_csr_is_sorted(problem.a_qphi) ||
+        !complex_csr_is_sorted(problem.a_phiq) ||
+        !complex_csr_is_sorted(problem.p)) {
+        return false;
+    }
+    return complex_csr_hermitian_relation(problem.a_qq, problem.a_qq, 1.0) &&
+        complex_csr_hermitian_relation(problem.b_qq, problem.b_qq, -1.0) &&
+        complex_csr_hermitian_relation(problem.p, problem.p, 1.0) &&
+        complex_csr_hermitian_relation(problem.a_qphi, problem.a_phiq, -problem.mu0_t_m_a);
+}
+
+inline bool compute_floquet_equilibration(
+    const FloquetAugmentedShiftProblem &problem,
+    double operator_scale,
+    double shift_omega,
+    double pot_scale,
+    std::vector<double> *out_equilibration)
+{
+    if (out_equilibration == nullptr) {
+        return false;
+    }
+    const std::uint64_t q = problem.q_complex_count;
+    const std::uint64_t phi = problem.phi_complex_count;
+    const std::size_t q_sz = static_cast<std::size_t>(q);
+    const std::size_t phi_sz = static_cast<std::size_t>(phi);
+    const std::size_t total = 2u * (q_sz + phi_sz);
+    out_equilibration->assign(total, 1.0);
+
+    const double abs_op = std::abs(operator_scale);
+    const double abs_shift_op = std::abs(operator_scale * shift_omega);
+    const double abs_pot = std::abs(pot_scale);
+    for (std::uint64_t row = 0u; row < q; ++row) {
+        double norm = 0.0;
+        for (std::uint32_t e = problem.a_qq.row_offsets[row];
+             e < problem.a_qq.row_offsets[row + 1u]; ++e) {
+            const auto &v = problem.a_qq.values[e];
+            norm += abs_op * (std::abs(v.real()) + std::abs(v.imag()));
+        }
+        for (std::uint32_t e = problem.b_qq.row_offsets[row];
+             e < problem.b_qq.row_offsets[row + 1u]; ++e) {
+            const auto &v = problem.b_qq.values[e];
+            norm += abs_shift_op * (std::abs(v.real()) + std::abs(v.imag()));
+        }
+        for (std::uint32_t e = problem.a_qphi.row_offsets[row];
+             e < problem.a_qphi.row_offsets[row + 1u]; ++e) {
+            const auto &v = problem.a_qphi.values[e];
+            norm += abs_op * (std::abs(v.real()) + std::abs(v.imag()));
+        }
+        if (!std::isfinite(norm)) {
+            return false;
+        }
+        const double d = norm > 0.0 ? (1.0 / std::sqrt(norm)) : 1.0;
+        (*out_equilibration)[static_cast<std::size_t>(row)] = d;
+        (*out_equilibration)[q_sz + static_cast<std::size_t>(row)] = d;
+    }
+    const std::size_t phi_real = 2u * q_sz;
+    const std::size_t phi_imag = 2u * q_sz + phi_sz;
+    for (std::uint64_t row = 0u; row < phi; ++row) {
+        double norm = 0.0;
+        for (std::uint32_t e = problem.a_phiq.row_offsets[row];
+             e < problem.a_phiq.row_offsets[row + 1u]; ++e) {
+            const auto &v = problem.a_phiq.values[e];
+            norm += abs_pot * (std::abs(v.real()) + std::abs(v.imag()));
+        }
+        for (std::uint32_t e = problem.p.row_offsets[row];
+             e < problem.p.row_offsets[row + 1u]; ++e) {
+            const auto &v = problem.p.values[e];
+            norm += abs_pot * (std::abs(v.real()) + std::abs(v.imag()));
+        }
+        if (!std::isfinite(norm)) {
+            return false;
+        }
+        const double d = norm > 0.0 ? (1.0 / std::sqrt(norm)) : 1.0;
+        (*out_equilibration)[phi_real + static_cast<std::size_t>(row)] = d;
+        (*out_equilibration)[phi_imag + static_cast<std::size_t>(row)] = d;
+    }
+    return true;
+}
+
+// Populate the real-split symmetric Floquet augmented matrix
+//   H_tau = [[scale * R0(A_qq - i*s*tau*B_qq),  scale * R0(A_qphi)],
+//            [pot_scale * R0(A_phiq),           pot_scale * R0(P) ]]
+// equilibrated as D H_tau D.  Every structural entry emitted depends solely on
+// the raw CSR blocks (never on tau or scale), guaranteeing a strictly
+// shift-invariant sparsity pattern across all shifts.
+inline bool populate_floquet_augmented_matrix(
+    const FloquetAugmentedShiftProblem &problem,
+    double operator_scale,
+    double shift_omega,
+    AugmentedShiftSolver *solver)
+{
+    if (solver == nullptr || solver->matrix == nullptr) {
+        return false;
+    }
+    const std::uint64_t q = problem.q_complex_count;
+    const std::uint64_t phi = problem.phi_complex_count;
+    const PetscInt q_count = static_cast<PetscInt>(q);
+    const PetscInt phi_count = static_cast<PetscInt>(phi);
+    const PetscInt q_imag = q_count;
+    const PetscInt phi_real = 2 * q_count;
+    const PetscInt phi_imag = 2 * q_count + phi_count;
+    const double pot_scale = solver->symmetric_ldlt
+        ? (-operator_scale * solver->mu0_t_m_a)
+        : 1.0;
+    solver->potential_row_scale = pot_scale;
+
+    if (!compute_floquet_equilibration(
+            problem, operator_scale, shift_omega, pot_scale, &solver->equilibration)) {
+        return false;
+    }
+    const auto &eq = solver->equilibration;
+    Mat matrix = solver->matrix;
+    const double tau_s = shift_omega * static_cast<double>(problem.phase_sign);
+
+    std::vector<PetscInt> columns;
+    std::vector<PetscScalar> values;
+    auto insert_row = [&](PetscInt row) noexcept {
+        return columns.empty() ||
+            MatSetValues(
+                matrix, 1, &row,
+                static_cast<PetscInt>(columns.size()), columns.data(),
+                values.data(), ADD_VALUES) == 0;
+    };
+
+    for (std::uint64_t row = 0u; row < q; ++row) {
+        const PetscInt r_re = static_cast<PetscInt>(row);
+        const PetscInt r_im = q_imag + r_re;
+        const double d_re = eq[static_cast<std::size_t>(r_re)];
+        const double d_im = eq[static_cast<std::size_t>(r_im)];
+
+        // Real q row: scale * (A_r + tau*s*B_i) q_r + scale * (-A_i + tau*s*B_r) q_i
+        //             + scale * A_qphi_r phi_r - scale * A_qphi_i phi_i.
+        columns.clear();
+        values.clear();
+        for (std::uint32_t e = problem.a_qq.row_offsets[row];
+             e < problem.a_qq.row_offsets[row + 1u]; ++e) {
+            const PetscInt c = static_cast<PetscInt>(problem.a_qq.column_indices[e]);
+            const auto &v = problem.a_qq.values[e];
+            if (v.real() != 0.0) {
+                columns.push_back(c);
+                values.push_back(static_cast<PetscScalar>(
+                    d_re * eq[static_cast<std::size_t>(c)] * operator_scale * v.real()));
+            }
+            if (v.imag() != 0.0) {
+                const PetscInt gc = q_imag + c;
+                columns.push_back(gc);
+                values.push_back(static_cast<PetscScalar>(
+                    d_re * eq[static_cast<std::size_t>(gc)] * operator_scale * (-v.imag())));
+            }
+        }
+        for (std::uint32_t e = problem.b_qq.row_offsets[row];
+             e < problem.b_qq.row_offsets[row + 1u]; ++e) {
+            const PetscInt c = static_cast<PetscInt>(problem.b_qq.column_indices[e]);
+            const auto &v = problem.b_qq.values[e];
+            if (v.imag() != 0.0) {
+                columns.push_back(c);
+                values.push_back(static_cast<PetscScalar>(
+                    d_re * eq[static_cast<std::size_t>(c)] * operator_scale * (tau_s * v.imag())));
+            }
+            if (v.real() != 0.0) {
+                const PetscInt gc = q_imag + c;
+                columns.push_back(gc);
+                values.push_back(static_cast<PetscScalar>(
+                    d_re * eq[static_cast<std::size_t>(gc)] * operator_scale * (tau_s * v.real())));
+            }
+        }
+        for (std::uint32_t e = problem.a_qphi.row_offsets[row];
+             e < problem.a_qphi.row_offsets[row + 1u]; ++e) {
+            const PetscInt c = static_cast<PetscInt>(problem.a_qphi.column_indices[e]);
+            const auto &v = problem.a_qphi.values[e];
+            if (v.real() != 0.0) {
+                const PetscInt gc = phi_real + c;
+                columns.push_back(gc);
+                values.push_back(static_cast<PetscScalar>(
+                    d_re * eq[static_cast<std::size_t>(gc)] * operator_scale * v.real()));
+            }
+            if (v.imag() != 0.0) {
+                const PetscInt gc = phi_imag + c;
+                columns.push_back(gc);
+                values.push_back(static_cast<PetscScalar>(
+                    d_re * eq[static_cast<std::size_t>(gc)] * operator_scale * (-v.imag())));
+            }
+        }
+        if (!insert_row(r_re)) {
+            return false;
+        }
+
+        // Imag q row: scale * (A_i - tau*s*B_r) q_r + scale * (A_r + tau*s*B_i) q_i
+        //             + scale * A_qphi_i phi_r + scale * A_qphi_r phi_i.
+        columns.clear();
+        values.clear();
+        for (std::uint32_t e = problem.a_qq.row_offsets[row];
+             e < problem.a_qq.row_offsets[row + 1u]; ++e) {
+            const PetscInt c = static_cast<PetscInt>(problem.a_qq.column_indices[e]);
+            const auto &v = problem.a_qq.values[e];
+            if (v.imag() != 0.0) {
+                columns.push_back(c);
+                values.push_back(static_cast<PetscScalar>(
+                    d_im * eq[static_cast<std::size_t>(c)] * operator_scale * v.imag()));
+            }
+            if (v.real() != 0.0) {
+                const PetscInt gc = q_imag + c;
+                columns.push_back(gc);
+                values.push_back(static_cast<PetscScalar>(
+                    d_im * eq[static_cast<std::size_t>(gc)] * operator_scale * v.real()));
+            }
+        }
+        for (std::uint32_t e = problem.b_qq.row_offsets[row];
+             e < problem.b_qq.row_offsets[row + 1u]; ++e) {
+            const PetscInt c = static_cast<PetscInt>(problem.b_qq.column_indices[e]);
+            const auto &v = problem.b_qq.values[e];
+            if (v.real() != 0.0) {
+                columns.push_back(c);
+                values.push_back(static_cast<PetscScalar>(
+                    d_im * eq[static_cast<std::size_t>(c)] * operator_scale * (-tau_s * v.real())));
+            }
+            if (v.imag() != 0.0) {
+                const PetscInt gc = q_imag + c;
+                columns.push_back(gc);
+                values.push_back(static_cast<PetscScalar>(
+                    d_im * eq[static_cast<std::size_t>(gc)] * operator_scale * (tau_s * v.imag())));
+            }
+        }
+        for (std::uint32_t e = problem.a_qphi.row_offsets[row];
+             e < problem.a_qphi.row_offsets[row + 1u]; ++e) {
+            const PetscInt c = static_cast<PetscInt>(problem.a_qphi.column_indices[e]);
+            const auto &v = problem.a_qphi.values[e];
+            if (v.imag() != 0.0) {
+                const PetscInt gc = phi_real + c;
+                columns.push_back(gc);
+                values.push_back(static_cast<PetscScalar>(
+                    d_im * eq[static_cast<std::size_t>(gc)] * operator_scale * v.imag()));
+            }
+            if (v.real() != 0.0) {
+                const PetscInt gc = phi_imag + c;
+                columns.push_back(gc);
+                values.push_back(static_cast<PetscScalar>(
+                    d_im * eq[static_cast<std::size_t>(gc)] * operator_scale * v.real()));
+            }
+        }
+        if (!insert_row(r_im)) {
+            return false;
+        }
+    }
+
+    for (std::uint64_t row = 0u; row < phi; ++row) {
+        const PetscInt p_re = phi_real + static_cast<PetscInt>(row);
+        const PetscInt p_im = phi_imag + static_cast<PetscInt>(row);
+        const double d_re = eq[static_cast<std::size_t>(p_re)];
+        const double d_im = eq[static_cast<std::size_t>(p_im)];
+
+        // Real phi row: pot_scale * (A_phiq_r q_r - A_phiq_i q_i + P_r phi_r - P_i phi_i).
+        columns.clear();
+        values.clear();
+        for (std::uint32_t e = problem.a_phiq.row_offsets[row];
+             e < problem.a_phiq.row_offsets[row + 1u]; ++e) {
+            const PetscInt c = static_cast<PetscInt>(problem.a_phiq.column_indices[e]);
+            const auto &v = problem.a_phiq.values[e];
+            if (v.real() != 0.0) {
+                columns.push_back(c);
+                values.push_back(static_cast<PetscScalar>(
+                    d_re * eq[static_cast<std::size_t>(c)] * pot_scale * v.real()));
+            }
+            if (v.imag() != 0.0) {
+                const PetscInt gc = q_imag + c;
+                columns.push_back(gc);
+                values.push_back(static_cast<PetscScalar>(
+                    d_re * eq[static_cast<std::size_t>(gc)] * pot_scale * (-v.imag())));
+            }
+        }
+        for (std::uint32_t e = problem.p.row_offsets[row];
+             e < problem.p.row_offsets[row + 1u]; ++e) {
+            const PetscInt c = static_cast<PetscInt>(problem.p.column_indices[e]);
+            const auto &v = problem.p.values[e];
+            if (v.real() != 0.0) {
+                const PetscInt gc = phi_real + c;
+                columns.push_back(gc);
+                values.push_back(static_cast<PetscScalar>(
+                    d_re * eq[static_cast<std::size_t>(gc)] * pot_scale * v.real()));
+            }
+            if (v.imag() != 0.0) {
+                const PetscInt gc = phi_imag + c;
+                columns.push_back(gc);
+                values.push_back(static_cast<PetscScalar>(
+                    d_re * eq[static_cast<std::size_t>(gc)] * pot_scale * (-v.imag())));
+            }
+        }
+        if (!insert_row(p_re)) {
+            return false;
+        }
+
+        // Imag phi row: pot_scale * (A_phiq_i q_r + A_phiq_r q_i + P_i phi_r + P_r phi_i).
+        columns.clear();
+        values.clear();
+        for (std::uint32_t e = problem.a_phiq.row_offsets[row];
+             e < problem.a_phiq.row_offsets[row + 1u]; ++e) {
+            const PetscInt c = static_cast<PetscInt>(problem.a_phiq.column_indices[e]);
+            const auto &v = problem.a_phiq.values[e];
+            if (v.imag() != 0.0) {
+                columns.push_back(c);
+                values.push_back(static_cast<PetscScalar>(
+                    d_im * eq[static_cast<std::size_t>(c)] * pot_scale * v.imag()));
+            }
+            if (v.real() != 0.0) {
+                const PetscInt gc = q_imag + c;
+                columns.push_back(gc);
+                values.push_back(static_cast<PetscScalar>(
+                    d_im * eq[static_cast<std::size_t>(gc)] * pot_scale * v.real()));
+            }
+        }
+        for (std::uint32_t e = problem.p.row_offsets[row];
+             e < problem.p.row_offsets[row + 1u]; ++e) {
+            const PetscInt c = static_cast<PetscInt>(problem.p.column_indices[e]);
+            const auto &v = problem.p.values[e];
+            if (v.imag() != 0.0) {
+                const PetscInt gc = phi_real + c;
+                columns.push_back(gc);
+                values.push_back(static_cast<PetscScalar>(
+                    d_im * eq[static_cast<std::size_t>(gc)] * pot_scale * v.imag()));
+            }
+            if (v.real() != 0.0) {
+                const PetscInt gc = phi_imag + c;
+                columns.push_back(gc);
+                values.push_back(static_cast<PetscScalar>(
+                    d_im * eq[static_cast<std::size_t>(gc)] * pot_scale * v.real()));
+            }
+        }
+        if (!insert_row(p_im)) {
+            return false;
+        }
+    }
+
+    if (MatAssemblyBegin(matrix, MAT_FINAL_ASSEMBLY) != 0 ||
+        MatAssemblyEnd(matrix, MAT_FINAL_ASSEMBLY) != 0) {
+        return false;
+    }
+    if (solver->symmetric_ldlt) {
+        if (MatSetOption(matrix, MAT_SYMMETRIC, PETSC_TRUE) != 0 ||
+            MatSetOption(matrix, MAT_SPD, PETSC_FALSE) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace augmented_shift_detail
+
+inline bool floquet_augmented_shift_problem_is_hermitian_reciprocal(
+    const FloquetAugmentedShiftProblem &problem) noexcept
+{
+    return augmented_shift_detail::detect_floquet_hermitian_reciprocity(problem);
+}
+
+// Assemble and factor the shift-invariant Floquet augmented matrix directly
+// from complex CSR blocks.  Locks the sparsity pattern with
+// MAT_NEW_NONZERO_LOCATION_ERR so subsequent shifts reuse the single MUMPS
+// METIS symbolic analysis and ordering via SAME_NONZERO_PATTERN.
+inline bool create_floquet_augmented_shift_solver(
+    const FloquetAugmentedShiftProblem &problem,
+    double operator_scale,
+    double shift_omega,
+    AugmentedShiftSolver *out)
+{
+    namespace detail = augmented_shift_detail;
+    if (out == nullptr || !kAugmentedShiftSolverAvailable) {
+        return false;
+    }
+    destroy_augmented_shift_solver(out);
+    const std::uint64_t q = problem.q_complex_count;
+    const std::uint64_t phi = problem.phi_complex_count;
+    if (q == 0u || phi == 0u ||
+        (problem.phase_sign != 1 && problem.phase_sign != -1) ||
+        !std::isfinite(operator_scale) || operator_scale <= 0.0 ||
+        !std::isfinite(shift_omega) ||
+        !std::isfinite(problem.mu0_t_m_a) || problem.mu0_t_m_a <= 0.0 ||
+        !detail::complex_csr_shape_matches(problem.a_qq, q, q) ||
+        !detail::complex_csr_shape_matches(problem.b_qq, q, q) ||
+        !detail::complex_csr_shape_matches(problem.a_qphi, q, phi) ||
+        !detail::complex_csr_shape_matches(problem.a_phiq, phi, q) ||
+        !detail::complex_csr_shape_matches(problem.p, phi, phi)) {
+        return false;
+    }
+
+    const std::uint64_t dimension = 2u * (q + phi);
+    if (dimension > static_cast<std::uint64_t>(std::numeric_limits<PetscInt>::max())) {
+        return false;
+    }
+    const PetscInt q_count = static_cast<PetscInt>(q);
+    const PetscInt phi_count = static_cast<PetscInt>(phi);
+    const PetscInt rows = static_cast<PetscInt>(dimension);
+
+    std::vector<PetscInt> row_nonzeros(static_cast<std::size_t>(rows), 0);
+    for (std::uint64_t row = 0u; row < q; ++row) {
+        const std::uint64_t a_cnt = static_cast<std::uint64_t>(
+            problem.a_qq.row_offsets[row + 1u] - problem.a_qq.row_offsets[row]);
+        const std::uint64_t b_cnt = static_cast<std::uint64_t>(
+            problem.b_qq.row_offsets[row + 1u] - problem.b_qq.row_offsets[row]);
+        const std::uint64_t qp_cnt = static_cast<std::uint64_t>(
+            problem.a_qphi.row_offsets[row + 1u] - problem.a_qphi.row_offsets[row]);
+        const std::uint64_t upper = 2u * (a_cnt + b_cnt + qp_cnt);
+        const PetscInt cap = static_cast<PetscInt>(std::min<std::uint64_t>(upper, dimension));
+        row_nonzeros[static_cast<std::size_t>(row)] = cap;
+        row_nonzeros[static_cast<std::size_t>(q + row)] = cap;
+    }
+    for (std::uint64_t row = 0u; row < phi; ++row) {
+        const std::uint64_t pq_cnt = static_cast<std::uint64_t>(
+            problem.a_phiq.row_offsets[row + 1u] - problem.a_phiq.row_offsets[row]);
+        const std::uint64_t p_cnt = static_cast<std::uint64_t>(
+            problem.p.row_offsets[row + 1u] - problem.p.row_offsets[row]);
+        const std::uint64_t upper = 2u * (pq_cnt + p_cnt);
+        const PetscInt cap = static_cast<PetscInt>(std::min<std::uint64_t>(upper, dimension));
+        row_nonzeros[static_cast<std::size_t>(2u * q + row)] = cap;
+        row_nonzeros[static_cast<std::size_t>(2u * q + phi + row)] = cap;
+    }
+
+    Mat matrix = nullptr;
+    if (MatCreateSeqAIJ(PETSC_COMM_SELF, rows, rows, 0, row_nonzeros.data(), &matrix) != 0) {
+        return false;
+    }
+    out->matrix = matrix;
+    out->phi_count = 2 * phi_count;
+    out->effective_phi_count = 2 * phi_count;
+    out->symmetric_ldlt = detail::detect_floquet_hermitian_reciprocity(problem);
+    out->gauge_augmented = false;
+    out->single_node_pin_gauge = false;
+    out->mu0_t_m_a = problem.mu0_t_m_a;
+    out->rhs_rotation_sign = problem.phase_sign;
+    if (MatSetOption(matrix, MAT_NEW_NONZERO_ALLOCATION_ERR, PETSC_FALSE) != 0 ||
+        !detail::populate_floquet_augmented_matrix(problem, operator_scale, shift_omega, out)) {
+        destroy_augmented_shift_solver(out);
+        return false;
+    }
+    (void)MatSetOption(matrix, MAT_NEW_NONZERO_LOCATION_ERR, PETSC_TRUE);
+    return detail::factor_augmented_shift_matrix(2 * q_count, out);
+}
+
+// Update an existing Floquet AugmentedShiftSolver to a new shift_omega while
+// reusing its locked sparsity pattern and single MUMPS METIS symbolic ordering.
+inline bool update_floquet_augmented_shift_solver(
+    const FloquetAugmentedShiftProblem &problem,
+    double operator_scale,
+    double shift_omega,
+    AugmentedShiftSolver *solver)
+{
+    namespace detail = augmented_shift_detail;
+    if (solver == nullptr || !kAugmentedShiftSolverAvailable) {
+        return false;
+    }
+    if (!solver->symbolic_analysis_done || solver->matrix == nullptr ||
+        solver->ksp == nullptr ||
+        solver->split_q_count != static_cast<PetscInt>(2u * problem.q_complex_count) ||
+        solver->phi_count != static_cast<PetscInt>(2u * problem.phi_complex_count) ||
+        solver->rhs_rotation_sign != problem.phase_sign ||
+        std::abs(solver->mu0_t_m_a - problem.mu0_t_m_a) > 1.0e-18) {
+        return create_floquet_augmented_shift_solver(
+            problem, operator_scale, shift_omega, solver);
+    }
+#if defined(PETSC_HAVE_MUMPS)
+    if (MatZeroEntries(solver->matrix) != 0 ||
+        !detail::populate_floquet_augmented_matrix(
+            problem, operator_scale, shift_omega, solver)) {
+        return false;
+    }
+    PetscPushErrorHandler(PetscReturnErrorHandler, nullptr);
+    PC pc = nullptr;
+    Mat factor = nullptr;
+    bool ok =
+        KSPSetOperators(solver->ksp, solver->matrix, solver->matrix) == 0 &&
+        KSPSetUp(solver->ksp) == 0 &&
+        KSPGetPC(solver->ksp, &pc) == 0 &&
+        PCFactorGetMatrix(pc, &factor) == 0;
+    if (!ok && KSPGetPC(solver->ksp, &pc) == 0 && PCFactorGetMatrix(pc, &factor) == 0) {
+        PetscInt infog1 = 0;
+        if (MatMumpsGetInfog(factor, 1, &infog1) == 0 &&
+            (infog1 == -8 || infog1 == -9 || infog1 == -13)) {
+            constexpr int kIcntl14Escalations[] = {120, 250};
+            for (int next_icntl14 : kIcntl14Escalations) {
+                if (next_icntl14 <= solver->icntl14_percent) {
+                    continue;
+                }
+                if (MatMumpsSetIcntl(factor, 14, next_icntl14) == 0 &&
+                    KSPSetOperators(solver->ksp, solver->matrix, solver->matrix) == 0 &&
+                    KSPSetUp(solver->ksp) == 0) {
+                    solver->icntl14_percent = next_icntl14;
+                    ok = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (ok) {
+        detail::read_mumps_diagnostics(factor, solver);
+        ++solver->numeric_factorization_count;
+    }
+    PetscPopErrorHandler();
+    return ok;
+#else
+    return false;
+#endif
+}
+
+// Query exact complex negative Sylvester inertia n_-(H_f) at frequency_hz for a
+// Hermitian reciprocal Floquet problem using MUMPS LDL^T INFOG(12)/2.
+inline bool query_floquet_augmented_shift_inertia(
+    const FloquetAugmentedShiftProblem &problem,
+    double operator_scale,
+    double frequency_hz,
+    AugmentedShiftSolver *solver,
+    std::int64_t *out_n_neg_complex)
+{
+    if (solver == nullptr || out_n_neg_complex == nullptr ||
+        !std::isfinite(frequency_hz) || frequency_hz < 0.0 ||
+        !std::isfinite(operator_scale) || !(operator_scale > 0.0)) {
+        return false;
+    }
+    constexpr double kTwoPi = 6.283185307179586476925286766559;
+    constexpr double kJitters[] = {0.0, 1.0e-9, -1.0e-9, 1.0e-7, -1.0e-7};
+    for (double jitter : kJitters) {
+        double probed_hz = frequency_hz;
+        if (jitter != 0.0) {
+            const double delta = frequency_hz > 0.0
+                ? std::abs(frequency_hz * jitter)
+                : std::abs(jitter) * 1.0e3;
+            probed_hz = frequency_hz + (jitter > 0.0 ? delta : -delta);
+            if (probed_hz < 0.0) {
+                continue;
+            }
+        }
+        const double shift_omega = kTwoPi * probed_hz;
+        if (!update_floquet_augmented_shift_solver(
+                problem, operator_scale, shift_omega, solver)) {
+            return false;
+        }
+        if (!solver->symmetric_ldlt) {
+            return false;
+        }
+        if (solver->inertia_valid) {
+            *out_n_neg_complex = solver->inertia_neg_real / 2;
+            return true;
+        }
+    }
+    return false;
 }
 
 // y = S_sigma^{-1} r: the q-block of K_sigma^{-1} [r; 0].

@@ -250,4 +250,37 @@ describe("evaluateFemMeshReadinessGuide", () => {
       "failed",
     );
   });
+
+  it("requires positive Airbox padding when demag is enabled and does not claim Ready to build", () => {
+    const guide = evaluateFemMeshReadinessGuide({
+      geometryValidation: { valid: true },
+      scene: {
+        objects: [
+          {
+            geometry: { kind: "box" },
+            id: "wg_1",
+            material_ref: "permalloy",
+            name: "Py Layer",
+          },
+        ],
+        revision: 3,
+        study: { demag_enabled: true },
+      },
+      universePolicy: {
+        config: null,
+        effective_config: { mode: "auto", padding: [0, 0, 0] },
+        revision: 0,
+      },
+    });
+
+    const airboxStep = guide.steps.find((s) => s.id === "airbox-domain");
+    expect(airboxStep?.optional).toBe(false);
+    expect(["missing", "blocked"]).toContain(airboxStep?.status);
+    expect(guide.totalRequiredSteps).toBe(4);
+    expect(guide.nextRecommendedStep?.id).toBe("airbox-domain");
+    expect(guide.headline).toBe(
+      "Configure positive Airbox padding before building the FEM mesh",
+    );
+    expect(guide.headline).not.toContain("Ready to build");
+  });
 });

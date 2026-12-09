@@ -232,15 +232,33 @@ export function RunsCenterWorkspace({
   );
 
   const launchModule = useCallback(
-    async (moduleId: AnalyzeModuleId, derivedDatasetId?: string) => {
+    async (
+      moduleId: AnalyzeModuleId,
+      options?: {
+        readonly derivedDatasetId?: string;
+        readonly datasetId?: string;
+        readonly stageId?: string;
+        readonly datasetRevision?: string;
+      },
+    ) => {
       if (!activeSource) {
         store.setActiveModuleId(moduleId);
         return;
       }
+      const focus =
+        options?.datasetId || options?.stageId || options?.datasetRevision
+          ? {
+              ...(options.datasetId ? { datasetId: options.datasetId } : {}),
+              ...(options.stageId ? { stageId: options.stageId } : {}),
+              ...(options.datasetRevision ? { datasetRevision: options.datasetRevision } : {}),
+            }
+          : undefined;
       const input: OpenAnalyzeForSourceInput = {
         source: activeSource,
         moduleId,
-        ...(derivedDatasetId ? { derivedDatasetId } : {}),
+        viewSurface: "charts",
+        ...(options?.derivedDatasetId ? { derivedDatasetId: options.derivedDatasetId } : {}),
+        ...(focus ? { focus } : {}),
       };
       if (onOpenSource) {
         await onOpenSource(input);
@@ -491,7 +509,14 @@ export function RunsCenterWorkspace({
                           size="sm"
                           variant="ghost"
                           onClick={() =>
-                            void launchModule(targetModule, descriptor.derivedDatasetId)
+                            void launchModule(targetModule, {
+                              ...(descriptor.derivedDatasetId
+                                ? { derivedDatasetId: descriptor.derivedDatasetId }
+                                : {}),
+                              datasetId: descriptor.datasetId,
+                              ...(descriptor.stageId ? { stageId: descriptor.stageId } : {}),
+                              ...(descriptor.revision ? { datasetRevision: descriptor.revision } : {}),
+                            })
                           }
                         >
                           Open in {targetManifest?.label ?? "Analyze"}

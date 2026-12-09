@@ -85,6 +85,27 @@ function revisionsMatch(
   );
 }
 
+export function validBoundsSpans(
+  min: readonly (number | undefined)[] | null | undefined,
+  max: readonly (number | undefined)[] | null | undefined,
+): [number, number, number] | null {
+  if (!min || !max || min.length < 3 || max.length < 3) return null;
+  const dx = Number(max[0]) - Number(min[0]);
+  const dy = Number(max[1]) - Number(min[1]);
+  const dz = Number(max[2]) - Number(min[2]);
+  if (
+    !Number.isFinite(dx) ||
+    !Number.isFinite(dy) ||
+    !Number.isFinite(dz) ||
+    dx <= 0 ||
+    dy <= 0 ||
+    dz <= 0
+  ) {
+    return null;
+  }
+  return [dx, dy, dz];
+}
+
 export function BoundaryFacesRootInspectorSpecPanel({
   selection,
 }: InspectorPanelProps): ReactNode {
@@ -144,28 +165,26 @@ export function BoundaryFacesRootInspectorSpecPanel({
 
   const spans = useMemo<[number, number, number] | null>(() => {
     const b = domainMeta.data?.bounds;
-    if (b) {
-      return [
-        Math.max(1e-12, b.max[0] - b.min[0]),
-        Math.max(1e-12, b.max[1] - b.min[1]),
-        Math.max(1e-12, b.max[2] - b.min[2]),
-      ];
+    const domainSpans = b ? validBoundsSpans(b.min, b.max) : null;
+    if (domainSpans) {
+      return domainSpans;
     }
     const mb = aggregateAirboxBounds(findAirboxParts(manifest.data?.mesh_parts));
-    if (mb) {
-      return [
-        Math.max(1e-12, mb.max[0]! - mb.min[0]!),
-        Math.max(1e-12, mb.max[1]! - mb.min[1]!),
-        Math.max(1e-12, mb.max[2]! - mb.min[2]!),
-      ];
+    const meshSpans = mb ? validBoundsSpans(mb.min, mb.max) : null;
+    if (meshSpans) {
+      return meshSpans;
     }
     const manualSz = asTuple3(asRecord(policyRes.data?.config)?.size);
-    if (manualSz) {
-      return [
-        Math.max(1e-12, manualSz[0]),
-        Math.max(1e-12, manualSz[1]),
-        Math.max(1e-12, manualSz[2]),
-      ];
+    if (
+      manualSz &&
+      Number.isFinite(manualSz[0]) &&
+      Number.isFinite(manualSz[1]) &&
+      Number.isFinite(manualSz[2]) &&
+      manualSz[0] > 0 &&
+      manualSz[1] > 0 &&
+      manualSz[2] > 0
+    ) {
+      return [manualSz[0], manualSz[1], manualSz[2]];
     }
     return null;
   }, [domainMeta.data?.bounds, manifest.data?.mesh_parts, policyRes.data?.config]);

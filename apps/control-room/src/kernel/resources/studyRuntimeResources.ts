@@ -876,7 +876,7 @@ export function useCommandQueueResource({
   return useResource<CommandQueueStatusResource>({
     enabled: enabled && sessionIdentity !== null,
     load,
-    resolveRevision: (data) => data.revision,
+    resolveRevision: (data) => data?.revision ?? null,
     resourceKey,
   });
 }

@@ -244,6 +244,7 @@ vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
 }));
 
 vi.mock("@/kernel/resources/physicsGraphResources", () => ({
+  PHYSICS_GRAPH_RESOURCE_KEY: "model.physics-graph",
   usePhysicsGraphResource: () => ({
     data: {
       schema_version: "physics_graph.v1",

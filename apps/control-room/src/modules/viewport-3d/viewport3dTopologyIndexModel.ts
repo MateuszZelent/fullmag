@@ -532,14 +532,81 @@ function collectTopologyBoundaryFaces(
   );
 
   const boundary: number[][] = [];
+  const positions = topology.positions;
   for (let id = 0; id < faces.size; id += 1) {
     if (counts[id] !== 1) continue;
     const cell = firstCells[id] ?? 0;
     const start = cellStart(cells, cell);
     const localFace = CELL_FACES[cellType(cells, cell)]?.[firstLocalFaces[id] ?? 0] ?? [];
-    boundary.push(localFace.map((corner) => cells.nodes[start + corner] ?? 0));
+    const face = localFace.map((corner) => cells.nodes[start + corner] ?? 0);
+    boundary.push(orientBoundaryFaceOutward(face, cells, cell, positions));
   }
   return boundary;
+}
+
+/**
+ * Ensures every extracted boundary face has consistent outward right-handed
+ * winding relative to its owning interior cell centroid, regardless of whether
+ * individual mesh cells have positive or negative Jacobian orientation.
+ */
+function orientBoundaryFaceOutward(
+  face: number[],
+  cells: ReturnType<typeof topologyCellCsr>,
+  cell: number,
+  positions: ArrayLike<number> | undefined,
+): number[] {
+  if (!positions || face.length < 3) return face;
+  const start = cellStart(cells, cell);
+  const end = cellEnd(cells, cell);
+  const cellVertCount = end - start;
+  if (cellVertCount < 4) return face;
+
+  let cx = 0;
+  let cy = 0;
+  let cz = 0;
+  for (let i = start; i < end; i += 1) {
+    const idx = (cells.nodes[i] ?? 0) * 3;
+    cx += positions[idx] ?? 0;
+    cy += positions[idx + 1] ?? 0;
+    cz += positions[idx + 2] ?? 0;
+  }
+  cx /= cellVertCount;
+  cy /= cellVertCount;
+  cz /= cellVertCount;
+
+  const i0 = (face[0] ?? 0) * 3;
+  const i1 = (face[1] ?? 0) * 3;
+  const i2 = (face[2] ?? 0) * 3;
+  const x0 = positions[i0] ?? 0;
+  const y0 = positions[i0 + 1] ?? 0;
+  const z0 = positions[i0 + 2] ?? 0;
+  const e1x = (positions[i1] ?? 0) - x0;
+  const e1y = (positions[i1 + 1] ?? 0) - y0;
+  const e1z = (positions[i1 + 2] ?? 0) - z0;
+  const e2x = (positions[i2] ?? 0) - x0;
+  const e2y = (positions[i2 + 1] ?? 0) - y0;
+  const e2z = (positions[i2 + 2] ?? 0) - z0;
+  const nx = e1y * e2z - e1z * e2y;
+  const ny = e1z * e2x - e1x * e2z;
+  const nz = e1x * e2y - e1y * e2x;
+
+  let fx = 0;
+  let fy = 0;
+  let fz = 0;
+  for (let i = 0; i < face.length; i += 1) {
+    const idx = (face[i] ?? 0) * 3;
+    fx += positions[idx] ?? 0;
+    fy += positions[idx + 1] ?? 0;
+    fz += positions[idx + 2] ?? 0;
+  }
+  fx /= face.length;
+  fy /= face.length;
+  fz /= face.length;
+
+  if (nx * (fx - cx) + ny * (fy - cy) + nz * (fz - cz) < 0) {
+    face.reverse();
+  }
+  return face;
 }
 
 export function buildTopologySurfaceEdgeIndices(

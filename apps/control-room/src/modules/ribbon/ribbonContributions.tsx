@@ -163,6 +163,10 @@ import {
   RIBBON_PHYSICS_CREATE_MECHANICAL_INTERFACE_COMMAND,
   RIBBON_PHYSICS_CREATE_SPIN_INTERFACE_COMMAND,
   RIBBON_PHYSICS_CREATE_SPIN_TRANSPORT_COMMAND,
+  RIBBON_PHYSICS_CREATE_TUNNEL_BARRIER_COMMAND,
+  RIBBON_PHYSICS_CREATE_EXCHANGE_BIAS_COMMAND,
+  RIBBON_PHYSICS_CREATE_INTERFACIAL_ANISOTROPY_COMMAND,
+  RIBBON_PHYSICS_CREATE_EXTERNAL_CIRCUIT_COMMAND,
   RIBBON_RESULTS_COMPARE_MODES_AB_COMMAND,
   RIBBON_RESULTS_COMPARE_RUNS_COMMAND,
   RIBBON_RESULTS_COPY_PYTHON_COMMAND,
@@ -276,6 +280,40 @@ function physicsInteractionMenu(
           commandId: RIBBON_PHYSICS_CREATE_SPIN_INTERFACE_COMMAND,
         },
         separator("physics-resources:separator"),
+        {
+          type: "label",
+          id: "physics-mtj:label",
+          label: "MTJ & Interface Resources",
+        },
+        {
+          type: "item",
+          id: "physics-mtj:tunnel-barrier",
+          label: "Tunnel Barrier",
+          disabled: false,
+          commandId: RIBBON_PHYSICS_CREATE_TUNNEL_BARRIER_COMMAND,
+        },
+        {
+          type: "item",
+          id: "physics-mtj:exchange-bias",
+          label: "Exchange Bias",
+          disabled: false,
+          commandId: RIBBON_PHYSICS_CREATE_EXCHANGE_BIAS_COMMAND,
+        },
+        {
+          type: "item",
+          id: "physics-mtj:interfacial-anisotropy",
+          label: "Interfacial Anisotropy",
+          disabled: false,
+          commandId: RIBBON_PHYSICS_CREATE_INTERFACIAL_ANISOTROPY_COMMAND,
+        },
+        {
+          type: "item",
+          id: "physics-mtj:external-circuit",
+          label: "External Circuit",
+          disabled: false,
+          commandId: RIBBON_PHYSICS_CREATE_EXTERNAL_CIRCUIT_COMMAND,
+        },
+        separator("physics-mtj:separator"),
       ]
     : [];
   if (specs.length === 0) {

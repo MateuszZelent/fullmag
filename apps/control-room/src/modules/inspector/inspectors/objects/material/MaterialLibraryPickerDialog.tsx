@@ -541,7 +541,7 @@ export function MaterialLibraryPickerDialog({
                 return (
                   <Button
                     key={preset.id}
-                    className="flex h-auto w-full flex-col items-stretch justify-start gap-2 rounded-lg border border-[var(--fm-border-subtle)] bg-[var(--fm-bg-panel)] px-3.5 py-2.5 text-left transition-colors hover:border-[var(--fm-border-control)] hover:bg-[var(--fm-bg-elevated)] focus-visible:border-[var(--fm-accent)]"
+                    className="flex h-auto w-full shrink-0 flex-col items-stretch justify-start gap-2 whitespace-normal rounded-lg border border-[var(--fm-border-subtle)] bg-[var(--fm-bg-panel)] px-3.5 py-2.5 text-left transition-colors hover:border-[var(--fm-border-control)] hover:bg-[var(--fm-bg-elevated)] focus-visible:border-[var(--fm-accent)]"
                     data-preset-id={preset.id}
                     size="sm"
                     type="button"
@@ -558,11 +558,11 @@ export function MaterialLibraryPickerDialog({
                         </Badge>
                       </span>
                       {lexMeters !== null ? (
-                        <span className="shrink-0 rounded border border-[var(--fm-border-subtle)] bg-[var(--fm-field-bg)] px-2 py-0.5 font-mono text-xs tabular-nums text-[var(--fm-accent-text)]">
+                        <span className="shrink-0 rounded border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)] px-2 py-0.5 font-mono text-xs tabular-nums text-[var(--fm-accent-text)]">
                           l_ex {(lexMeters * 1e9).toFixed(1)} nm
                         </span>
                       ) : (
-                        <span className="shrink-0 rounded border border-[var(--fm-border-subtle)] bg-[var(--fm-field-bg)] px-2 py-0.5 font-mono text-xs tabular-nums text-[var(--fm-text-secondary)]">
+                        <span className="shrink-0 rounded border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)] px-2 py-0.5 font-mono text-xs tabular-nums text-[var(--fm-text-secondary)]">
                           Non-magnetic
                         </span>
                       )}
@@ -572,9 +572,9 @@ export function MaterialLibraryPickerDialog({
                       {paramPills.map((pill) => (
                         <span
                           key={pill.symbol}
-                          className="inline-flex items-baseline gap-1 rounded border border-[var(--fm-border-muted)] bg-[var(--fm-field-bg)] px-2 py-0.5 font-mono text-xs tabular-nums"
+                          className="inline-flex items-baseline gap-1 rounded border border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)] px-2 py-0.5 font-mono text-xs tabular-nums"
                         >
-                          <span className="text-[var(--fm-text-muted)]">
+                          <span className="text-[var(--fm-text-secondary)]">
                             {pill.symbol}
                           </span>
                           <span className="font-medium text-[var(--fm-text-primary)]">

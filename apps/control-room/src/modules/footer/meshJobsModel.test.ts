@@ -171,4 +171,52 @@ describe("meshJobsModel", () => {
     expect(summary).toContain("Published Output:");
     expect(summary).toContain("Viewport Delivery:");
   });
+
+  it("reads element count and scene revision from nested last_success payloads", () => {
+    const directLastSuccess = buildMeshJobsModel({
+      latestSuccessfulBuild: {
+        last_success: {
+          element_count: 5432,
+          source_scene_revision: 9,
+        },
+      },
+    });
+    expect(directLastSuccess.latestRows).toEqual([
+      { label: "Scene revision", value: "9" },
+      { label: "Elements", value: "5432" },
+    ]);
+
+    const nestedReportLastSuccess = buildMeshJobsModel({
+      latestSuccessfulBuild: {
+        last_success: {
+          build_report: { element_count: 4321 },
+          source_scene_revision: 8,
+        },
+      },
+    });
+    expect(nestedReportLastSuccess.latestRows).toEqual([
+      { label: "Scene revision", value: "8" },
+      { label: "Elements", value: "4321" },
+    ]);
+  });
+
+  it("surfaces active mesh build status from the command queue when active_build is absent", () => {
+    const model = buildMeshJobsModel({
+      activeBuild: {
+        active_build: null,
+        mesh_pipeline_status: [{ id: "remesh", status: "completed" }],
+      },
+      activeCommand: {
+        command_id: "cmd-mesh-9",
+        kind: "mesh_build",
+        status: "running",
+      },
+    });
+
+    expect(model.activeTitle).not.toBe("No active mesh build");
+    expect(model.activeTitle.toLowerCase()).toContain("running");
+    expect(model.isActiveBuild).toBe(true);
+    expect(model.phaseRows).toHaveLength(1);
+    expect(model.phaseRows[0]).toMatchObject({ id: "remesh", status: "completed" });
+  });
 });

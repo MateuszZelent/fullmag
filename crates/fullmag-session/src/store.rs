@@ -248,6 +248,34 @@ impl std::fmt::Display for CheckpointStillReferenced {
 
 impl std::error::Error for CheckpointStillReferenced {}
 
+/// A run cannot be deleted because it has active/running tasks, active leases,
+/// or durable references from another active record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunDeletionBlocked {
+    pub run_id: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for RunDeletionBlocked {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "run `{}` cannot be deleted: {}",
+            self.run_id, self.reason
+        )
+    }
+}
+
+impl std::error::Error for RunDeletionBlocked {}
+
+/// Outcome of deleting a non-active run and its owned modal/field artifacts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedRunSummary {
+    pub run_id: String,
+    pub deleted_solution_sets: usize,
+    pub removed_bytes_estimate: u64,
+}
+
 /// The internal session store backed by a directory tree and a CAS.
 pub struct SessionStore {
     root: PathBuf,
@@ -415,6 +443,19 @@ impl SessionStore {
                             &chunk.object_ref,
                             chunk.length as u64,
                         )?;
+                    }
+                } else if crate::modal_eigen_manifest_refs::is_modal_eigen_manifest_solution_schema(
+                    &artifact.schema_id,
+                )? {
+                    let members =
+                        crate::modal_eigen_manifest_refs::verify_modal_eigen_manifest_solution_artifact(
+                            &self.cas,
+                            solution,
+                            member,
+                            artifact,
+                        )?;
+                    for (member_ref, member_len) in members {
+                        register_solution_object(&mut referenced_objects, &member_ref, member_len)?;
                     }
                 }
                 register_solution_object(
@@ -7085,6 +7126,212 @@ impl SessionStore {
         Ok(true)
     }
 
+    /// Delete one non-active run directory (`runs/<run_id>/`) and all owned
+    /// solution-set records (`solutions/<hash>/`) under the store writer lock.
+    ///
+    /// Fail-closed invariants:
+    /// - Rejects any run with active compute or preparation leases.
+    /// - Rejects any run with `Preparing`, `Running`, or `Stopping` tasks (and
+    ///   when `allow_inactive_queued` is false, also rejects `Accepted`/`Queued`
+    ///   tasks unless the run already has a failed/cancelled/interrupted task).
+    /// - Rejects any run referenced by an active batch or legacy session manifest.
+    /// - Removes owned `SolutionSet` directories and run commit markers first
+    ///   so an interrupted deletion never leaves a half-deleted readable run.
+    /// - Never deletes shared CAS blobs directly; `gc_preview`/`gc_apply`
+    ///   reclaim unreferenced objects safely.
+    pub fn delete_terminal_run(
+        &self,
+        run_id: &str,
+        allow_inactive_queued: bool,
+    ) -> Result<Option<DeletedRunSummary>> {
+        validate_store_id(run_id)?;
+        let _lease = self.write_transaction()?;
+        let run_dir = checked_path(&self.root, &format!("runs/{run_id}"))?;
+        if !run_dir.exists() {
+            return Ok(None);
+        }
+        reject_link(&run_dir)?;
+        if !run_dir.is_dir() {
+            anyhow::bail!("run path is not a directory: {}", run_dir.display());
+        }
+
+        // 1. Refuse if any compute or preparation lease is still Active.
+        for lease in self.list_resource_leases_for_run_locked(run_id)? {
+            if lease.state == FmsResourceLeaseState::Active {
+                return Err(RunDeletionBlocked {
+                    run_id: run_id.to_string(),
+                    reason: format!("active compute lease `{}` on `{}`", lease.lease_token, lease.resource_id),
+                }
+                .into());
+            }
+        }
+        for lease in self.list_preparation_resource_leases_for_run_locked(run_id)? {
+            if lease.state == FmsResourceLeaseState::Active {
+                return Err(RunDeletionBlocked {
+                    run_id: run_id.to_string(),
+                    reason: format!(
+                        "active preparation lease `{}` on `{}`",
+                        lease.lease_token, lease.resource_id
+                    ),
+                }
+                .into());
+            }
+        }
+
+        // 2. Refuse if tasks are actively running/preparing/stopping (or
+        //    awaiting initial catalog materialization / queued without failure).
+        let intent_exists = run_dir.join("run_intent.json").exists();
+        let catalog = self.read_run_catalog(run_id)?;
+        if intent_exists && catalog.is_none() && !allow_inactive_queued {
+            return Err(RunDeletionBlocked {
+                run_id: run_id.to_string(),
+                reason: "run is still awaiting catalog materialization".to_string(),
+            }
+            .into());
+        }
+        if let Some(catalog) = catalog.as_ref() {
+            let has_terminal_failure = catalog.tasks.iter().any(|task| {
+                matches!(
+                    task.lifecycle,
+                    FmsTaskLifecycle::Failed
+                        | FmsTaskLifecycle::Cancelled
+                        | FmsTaskLifecycle::Interrupted
+                )
+            });
+            for task in &catalog.tasks {
+                match task.lifecycle {
+                    FmsTaskLifecycle::Preparing
+                    | FmsTaskLifecycle::Running
+                    | FmsTaskLifecycle::Stopping => {
+                        return Err(RunDeletionBlocked {
+                            run_id: run_id.to_string(),
+                            reason: format!(
+                                "task `{}` is currently {:?}",
+                                task.task_id, task.lifecycle
+                            ),
+                        }
+                        .into());
+                    }
+                    FmsTaskLifecycle::Accepted | FmsTaskLifecycle::Queued => {
+                        if !allow_inactive_queued && !has_terminal_failure {
+                            return Err(RunDeletionBlocked {
+                                run_id: run_id.to_string(),
+                                reason: format!(
+                                    "task `{}` is still queued ({:?})",
+                                    task.task_id, task.lifecycle
+                                ),
+                            }
+                            .into());
+                        }
+                    }
+                    FmsTaskLifecycle::Succeeded
+                    | FmsTaskLifecycle::Failed
+                    | FmsTaskLifecycle::Cancelled
+                    | FmsTaskLifecycle::Interrupted => {}
+                }
+            }
+        }
+
+        // 3. Refuse if an active batch owns this run.
+        if let Some(intent) = self.read_run_intent(run_id)? {
+            let owning_batch_id = intent
+                .specification
+                .get("batch_id")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    intent
+                        .specification
+                        .get("batch")
+                        .and_then(|b| b.get("batch_id"))
+                        .and_then(serde_json::Value::as_str)
+                });
+            if let Some(batch_id) = owning_batch_id {
+                if let Some(progress) = self.read_batch_expansion_progress(batch_id)? {
+                    let batch_active = matches!(
+                        progress.state,
+                        FmsBatchExpansionState::Pending
+                            | FmsBatchExpansionState::Expanding
+                            | FmsBatchExpansionState::Paused
+                    );
+                    if batch_active {
+                        return Err(RunDeletionBlocked {
+                            run_id: run_id.to_string(),
+                            reason: format!("referenced by active batch `{batch_id}`"),
+                        }
+                        .into());
+                    }
+                }
+            }
+        }
+
+        // 4. Refuse if a legacy session manifest still pins this run's manifest.
+        let run_manifest_ref = format!("runs/{run_id}/run_manifest.json");
+        if let Some(session_manifest) = self.current_session()? {
+            if session_manifest.run_refs.iter().any(|r| r == &run_manifest_ref) {
+                return Err(RunDeletionBlocked {
+                    run_id: run_id.to_string(),
+                    reason: "referenced by active session manifest run_refs".to_string(),
+                }
+                .into());
+            }
+        }
+
+        // 5. Walk tree without following symlinks and estimate bytes to remove.
+        fn inspect_tree_no_symlinks(dir: &Path) -> Result<u64> {
+            let mut total = 0u64;
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                reject_link(&path)?;
+                let meta = fs::symlink_metadata(&path)?;
+                if meta.is_dir() {
+                    total = total.saturating_add(inspect_tree_no_symlinks(&path)?);
+                } else {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+            Ok(total)
+        }
+        let removed_bytes_estimate = inspect_tree_no_symlinks(&run_dir)?;
+
+        // 6. Remove owned SolutionSets first so SessionStore::open() remains
+        //    referentially intact even on a crash mid-delete.
+        let deleted_solution_sets = self.solution_sets.delete_for_run_locked(run_id)?;
+
+        // 7. Unlink authoritative commit markers first + fsync run_dir.
+        for marker in [
+            "run_intent.json",
+            "run_manifest.json",
+            "run_catalog.json",
+            "artifact_catalog.json",
+            "start_release.json",
+            "preparation_receipt.json",
+        ] {
+            let path = run_dir.join(marker);
+            if path.exists() {
+                reject_link(&path)?;
+                fs::remove_file(&path)?;
+            }
+        }
+        sync_directory(&run_dir)?;
+
+        // 8. Remove the entire run directory (including worker-attempts/ modes
+        //    and analysis artifacts) and sync parent runs/ directory.
+        fs::remove_dir_all(&run_dir)?;
+        sync_directory(run_dir.parent().expect("run directory has a parent"))?;
+
+        // 9. Retire any orphaned attempt-scoped CAS pins owned by this deleted
+        //    terminal run (e.g. from a worker killed or stopped before publication).
+        self.cas
+            .release_pin_scope_prefix(&crate::cas::run_pin_scope_prefix(run_id))?;
+
+        Ok(Some(DeletedRunSummary {
+            run_id: run_id.to_string(),
+            deleted_solution_sets,
+            removed_bytes_estimate,
+        }))
+    }
+
     // ── Tensor storage ─────────────────────────────────────────────────
 
     /// Store a magnetization vector `Vec<[f64; 3]>` and return the CAS hash.
@@ -7109,6 +7356,16 @@ impl SessionStore {
     /// Store arbitrary bytes in CAS.
     pub fn store_blob(&self, data: &[u8]) -> Result<String> {
         self.cas.put(data)
+    }
+
+    /// Stream a verified file into CAS with bounded memory, pinning it durably.
+    pub fn put_verified_cas_file(
+        &self,
+        source: &Path,
+        expected_hash: &str,
+        expected_length: u64,
+    ) -> Result<String> {
+        self.cas.put_file(source, expected_hash, expected_length)
     }
 
     // ── JSON documents ─────────────────────────────────────────────────
@@ -7387,7 +7644,9 @@ impl SessionStore {
         let mut candidates = Vec::new();
         for hash in self.cas.list()? {
             if !live.contains(&hash) {
-                self.cas.get(&hash)?.context("CAS candidate disappeared")?;
+                self.cas
+                    .verified_length(&hash)?
+                    .context("CAS candidate disappeared")?;
                 candidates.push(hash);
             }
         }
@@ -7419,7 +7678,7 @@ impl SessionStore {
         Ok(fresh.candidates.len())
     }
 
-    /// Retire pins backed by immutable checkpoint or SolutionSet roots.
+    /// Retire pins backed by immutable checkpoint, artifact catalog, or SolutionSet roots.
     /// Mutable recovery/run records alone cannot retire another in-flight
     /// ingest's hash pin.
     pub fn release_published_pins(&self) -> Result<()> {
@@ -7433,21 +7692,63 @@ impl SessionStore {
         }
         let mut permanent = HashSet::new();
         for reference in &graph.file_refs {
-            if !reference.ends_with("/checkpoint.json") {
-                continue;
+            if reference.ends_with("/checkpoint.json") {
+                let parts: Vec<_> = reference.split('/').collect();
+                if parts.len() != 5 || parts[0] != "runs" || parts[2] != "checkpoints" {
+                    continue;
+                }
+                let checkpoint = self
+                    .read_checkpoint(parts[1], parts[3])?
+                    .context("checkpoint disappeared under lease")?;
+                permanent.extend(
+                    crate::reachability::walk_checkpoint(&self.root, &checkpoint)?.object_refs,
+                );
+            } else if reference.ends_with("/artifact_catalog.json") {
+                let parts: Vec<_> = reference.split('/').collect();
+                if parts.len() != 3 || parts[0] != "runs" || parts[2] != "artifact_catalog.json" {
+                    continue;
+                }
+                permanent.extend(
+                    crate::reachability::walk_store_artifact_catalog(&self.root, parts[1])?
+                        .object_refs,
+                );
             }
-            let parts: Vec<_> = reference.split('/').collect();
-            if parts.len() != 5 || parts[0] != "runs" || parts[2] != "checkpoints" {
-                continue;
-            }
-            let checkpoint = self
-                .read_checkpoint(parts[1], parts[3])?
-                .context("checkpoint disappeared under lease")?;
-            permanent
-                .extend(crate::reachability::walk_checkpoint(&self.root, &checkpoint)?.object_refs);
         }
         permanent.extend(self.solution_sets.durable_objects_locked()?.into_keys());
         self.cas.release_referenced_pins(&permanent)
+    }
+
+    /// Retire temporary CAS pins owned by a single publication scope plus any
+    /// legacy v1 pins for the specific catalog object refs just published for
+    /// `run_id`, without scanning the entire repository or other runs.
+    pub fn release_scoped_publication_pins(
+        &self,
+        scope_id: &str,
+        run_id: &str,
+        published_v1_refs: &HashSet<String>,
+    ) -> Result<()> {
+        let _lease = self.write_transaction()?;
+        if !published_v1_refs.is_empty() {
+            let catalog = self
+                .read_artifact_catalog(run_id)?
+                .with_context(|| format!("missing durable artifact catalog for run `{run_id}`"))?;
+            let durable_refs: HashSet<String> = catalog
+                .entries
+                .iter()
+                .filter(|entry| entry.status == crate::FmsArtifactStatus::Published)
+                .filter_map(|entry| entry.object_ref.clone())
+                .collect();
+            let verified_v1: HashSet<String> = published_v1_refs
+                .iter()
+                .filter(|object_ref| durable_refs.contains(*object_ref))
+                .cloned()
+                .collect();
+            if !verified_v1.is_empty() {
+                self.cas.release_referenced_pins(&verified_v1)?;
+            }
+        }
+        self.cas.release_pin_scope(scope_id)?;
+        Ok(())
     }
 
     fn release_solution_set_pins(&self) -> Result<()> {
@@ -7496,7 +7797,7 @@ fn repository_generation(root: &Path) -> Result<String> {
             if child.file_type()?.is_dir() {
                 visit(root, &path, entries)?;
             } else if child.file_type()?.is_file() {
-                entries.push((relative, crate::cas::hex_sha256(&fs::read(path)?)));
+                entries.push((relative, crate::cas::hex_sha256_file(&path)?));
             } else {
                 anyhow::bail!("unsupported repository entry");
             }
@@ -12473,5 +12774,677 @@ mod windows_folder_observation_retry_tests {
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|io| io.raw_os_error() == Some(61))
         }));
+    }
+
+    #[test]
+    fn delete_terminal_run_removes_completed_run_and_keeps_store_openable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("session-store");
+        let store = SessionStore::open(&store_path).unwrap();
+        let run_id = "run-delete-ok";
+        let intent = FmsRunIntent::new(
+            run_id,
+            "intent-delete-ok",
+            serde_json::json!({ "run_id": run_id, "solver": "fem" }),
+        );
+        store.commit_run_intent(&intent).unwrap();
+        let now = chrono::Utc::now();
+        let catalog = FmsRunCatalog {
+            schema_version: FMS_RUN_CATALOG_SCHEMA.into(),
+            run_id: run_id.into(),
+            revision: 1,
+            updated_at: now,
+            tasks: vec![FmsTaskCatalogEntry {
+                task_id: task_id_for_study_step(run_id, "eigen").unwrap(),
+                input_fingerprint: "b".repeat(64),
+                lifecycle: FmsTaskLifecycle::Succeeded,
+                readiness: FmsTaskReadiness::Ready,
+                observation: None,
+                attempt_id: Some("attempt-1".into()),
+                ownership_epoch: Some(1),
+                resolved_input_fingerprint: None,
+                artifact_ids: Vec::new(),
+                resource_id: None,
+                coordinator_watermark: None,
+                coordinator_genesis: None,
+            }],
+        };
+        store.commit_run_catalog(&catalog).unwrap();
+        let analysis_file = store_path
+            .join("runs")
+            .join(run_id)
+            .join("worker-attempts")
+            .join("eigen")
+            .join("attempt-1")
+            .join("epoch-1")
+            .join("analysis")
+            .join("eigen")
+            .join("fourier_spectrum.v1.json");
+        std::fs::create_dir_all(analysis_file.parent().unwrap()).unwrap();
+        std::fs::write(&analysis_file, br#"{"modes":[]}"#).unwrap();
+
+        let deleted = store
+            .delete_terminal_run(run_id, true)
+            .unwrap()
+            .expect("expected summary for deleted run");
+        assert_eq!(deleted.run_id, run_id);
+        assert!(deleted.removed_bytes_estimate > 0);
+        assert!(!store_path.join("runs").join(run_id).exists());
+        assert!(store.list_run_intents().unwrap().is_empty());
+
+        // Store must reopen cleanly with zero corrupt manifests.
+        let reopened = SessionStore::open_existing(&store_path).unwrap();
+        assert!(reopened.list_run_intents().unwrap().is_empty());
+        assert!(reopened.delete_terminal_run(run_id, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn delete_terminal_run_refuses_active_running_task_or_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("session-store");
+        let store = SessionStore::open(&store_path).unwrap();
+        let run_id = "run-delete-blocked";
+        let intent = FmsRunIntent::new(
+            run_id,
+            "intent-delete-blocked",
+            serde_json::json!({ "run_id": run_id }),
+        );
+        store.commit_run_intent(&intent).unwrap();
+        let now = chrono::Utc::now();
+        let catalog = FmsRunCatalog {
+            schema_version: FMS_RUN_CATALOG_SCHEMA.into(),
+            run_id: run_id.into(),
+            revision: 1,
+            updated_at: now,
+            tasks: vec![FmsTaskCatalogEntry {
+                task_id: task_id_for_study_step(run_id, "relax").unwrap(),
+                input_fingerprint: "c".repeat(64),
+                lifecycle: FmsTaskLifecycle::Running,
+                readiness: FmsTaskReadiness::Ready,
+                observation: Some(FmsObservationState::Live),
+                attempt_id: Some("attempt-1".into()),
+                ownership_epoch: Some(1),
+                resolved_input_fingerprint: None,
+                artifact_ids: Vec::new(),
+                resource_id: Some("gpu-0".into()),
+                coordinator_watermark: None,
+                coordinator_genesis: None,
+            }],
+        };
+        store.commit_run_catalog(&catalog).unwrap();
+
+        let err = store.delete_terminal_run(run_id, true).unwrap_err();
+        assert!(
+            err.chain().any(|c| c.is::<RunDeletionBlocked>()),
+            "expected RunDeletionBlocked, got: {err:#}"
+        );
+        assert!(store_path.join("runs").join(run_id).is_dir());
+    }
+}
+
+#[cfg(test)]
+mod modal_manifest_v2_tests {
+    use super::*;
+    use chrono::Utc;
+    use std::collections::HashMap;
+
+    #[test]
+    fn modal_manifest_v2_members_are_reachable_from_study_output_and_solution_set_and_protected_from_gc() {
+        use crate::frequency_domain_artifact_generation::{
+            GenerationBody, GenerationCommit, GenerationMember, PublicationOwner, IMMUTABLE_SCHEMA,
+            generation_id,
+        };
+        use fullmag_quantities::{
+            SOLUTION_SET_SCHEMA_VERSION, ScientificAssessment, ScientificAssessmentStatus,
+            SolutionArtifactKind, SolutionArtifactRef, SolutionExecutionStatus, SolutionMember,
+            SolutionSet, SolutionSetManifestState, SolutionSetProvenance,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path().join("session-store")).unwrap();
+        let staging = dir.path().join("staging-files");
+        fs::create_dir_all(&staging).unwrap();
+        let now = Utc::now();
+
+        let write_and_ingest = |name: &str, bytes: &[u8]| -> (String, u64) {
+            let hash = crate::cas::hex_sha256(bytes);
+            let len = bytes.len() as u64;
+            let file_path = staging.join(name);
+            fs::write(&file_path, bytes).unwrap();
+            let got = store.put_verified_cas_file(&file_path, &hash, len).unwrap();
+            assert_eq!(got, hash);
+            (hash, len)
+        };
+
+        let build_manifest_v2 = |run_id: &str,
+                                 step_id: &str,
+                                 task_id: &str,
+                                 attempt_id: &str,
+                                 members_spec: &[(&str, &str, u64)],
+                                 recovery: Option<serde_json::Value>|
+         -> Vec<u8> {
+            let body = GenerationBody {
+                schema_version: IMMUTABLE_SCHEMA.to_string(),
+                producer: Some(PublicationOwner {
+                    run_id: run_id.to_string(),
+                    stage_id: step_id.to_string(),
+                    stage_kind: "eigenmodes".to_string(),
+                }),
+                members: members_spec
+                    .iter()
+                    .map(|(p, h, l)| {
+                        (
+                            (*p).to_string(),
+                            GenerationMember {
+                                byte_length: *l,
+                                sha256: format!("sha256:{h}"),
+                            },
+                        )
+                    })
+                    .collect(),
+            };
+            let gen_id = generation_id(&body).unwrap();
+            let commit = GenerationCommit {
+                generation_id: gen_id.clone(),
+                content: body,
+            };
+            let logical_bytes: u64 = members_spec.iter().map(|(_, _, l)| *l).sum();
+            let mut unique = BTreeMap::new();
+            let mut unique_cas_bytes = 0u64;
+            let mut members = BTreeMap::new();
+            for (p, h, l) in members_spec {
+                if unique.insert(*h, *l).is_none() {
+                    unique_cas_bytes += *l;
+                }
+                members.insert(
+                    (*p).to_string(),
+                    serde_json::json!({ "object_ref": *h, "byte_length": *l }),
+                );
+            }
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": "fullmag.study.modal_eigen_manifest.v2",
+                "generation_id": gen_id,
+                "commit": commit,
+                "owner": {
+                    "session_id": "session-modal-v2",
+                    "run_id": run_id,
+                    "step_id": step_id,
+                    "stage_kind": "eigenmodes",
+                    "task_id": task_id,
+                    "attempt_id": attempt_id,
+                    "ownership_epoch": 1,
+                    "runtime_id": format!("runtime:modal:{attempt_id}:epoch-1"),
+                },
+                "logical_bytes": logical_bytes,
+                "unique_cas_bytes": unique_cas_bytes,
+                "member_count": members_spec.len(),
+                "members": members,
+                "recovery": recovery,
+            }))
+            .unwrap()
+        };
+
+        // Shared large member referenced by 2 paths in run 1 AND also referenced in run 2.
+        let shared_blob = vec![0x5a_u8; 131_072];
+        let (shared_ref, shared_len) = write_and_ingest("shared.bin", &shared_blob);
+
+        // Run 1: study_output_manifest referencing modal_eigen_manifest@v2
+        let run1 = "run-modal-v2-1";
+        let step_id = "eigen";
+        let task1 = task_id_for_study_step(run1, step_id).unwrap();
+        let attempt1 = "attempt-1";
+        let intent1 = FmsRunIntent::new(run1, "intent-1", serde_json::json!({ "run_id": run1 }));
+        store.commit_run_intent(&intent1).unwrap();
+        store
+            .commit_run(&FmsRunManifest {
+                run_id: run1.into(),
+                status: RunStatus::Completed,
+                study_kind: "modal_eigen".into(),
+                backend: "fem".into(),
+                precision: "f64".into(),
+                started_at: now,
+                finished_at: Some(now),
+                total_steps: 1,
+                total_time_s: 1.0,
+                plan_ref: None,
+                live_state_ref: None,
+                latest_checkpoint_ref: None,
+                artifact_index_ref: None,
+            })
+            .unwrap();
+        store
+            .commit_run_catalog(&FmsRunCatalog {
+                schema_version: FMS_RUN_CATALOG_SCHEMA.into(),
+                run_id: run1.into(),
+                revision: 1,
+                updated_at: now,
+                tasks: vec![FmsTaskCatalogEntry {
+                    task_id: task1.clone(),
+                    input_fingerprint: "a".repeat(64),
+                    lifecycle: FmsTaskLifecycle::Running,
+                    readiness: FmsTaskReadiness::Ready,
+                    observation: Some(FmsObservationState::Live),
+                    attempt_id: Some(attempt1.into()),
+                    ownership_epoch: Some(1),
+                    resolved_input_fingerprint: None,
+                    artifact_ids: Vec::new(),
+                    resource_id: Some("gpu-0".into()),
+                    coordinator_watermark: None,
+                    coordinator_genesis: None,
+                }],
+            })
+            .unwrap();
+        let lease1 = FmsResourceLease {
+            schema_version: FMS_RESOURCE_LEASE_SCHEMA.into(),
+            resource_id: "gpu-0".into(),
+            kind: FmsResourceKind::Gpu,
+            budget: FmsResourceBudget {
+                cpu_millis: 1000,
+                memory_bytes: 1024,
+                gpu_memory_bytes: 1024,
+                storage_bytes: 1024,
+            },
+            run_id: run1.into(),
+            task_id: task1.clone(),
+            attempt_id: attempt1.into(),
+            ownership_epoch: 1,
+            lease_token: "lease-1".into(),
+            state: FmsResourceLeaseState::Active,
+            acquired_at: now,
+            heartbeat_at: now,
+            heartbeat_sequence: 0,
+            released_at: None,
+            host_launch_binding: None,
+        };
+        store.commit_resource_lease(&lease1).unwrap();
+
+        let (r1_m_ref, r1_m_len) =
+            write_and_ingest("r1-manifest.json", br#"{"run":1,"kind":"manifest"}"#);
+        let (r1_s_ref, r1_s_len) =
+            write_and_ingest("r1-solver.json", br#"{"run":1,"kind":"solver"}"#);
+        let (r1_sp_ref, r1_sp_len) =
+            write_and_ingest("r1-spectrum.json", br#"{"run":1,"kind":"spectrum"}"#);
+        let modal1_bytes = build_manifest_v2(
+            run1,
+            step_id,
+            &task1,
+            attempt1,
+            &[
+                ("frequency_domain/manifest.v1.json", &r1_m_ref, r1_m_len),
+                ("eigen/diagnostics/solver.v1.json", &r1_s_ref, r1_s_len),
+                ("eigen/spectrum.v2.json", &r1_sp_ref, r1_sp_len),
+                ("eigen/mode_fields/sample_0000/mode_0000/vector.bin", &shared_ref, shared_len),
+                ("eigen/mode_fields/sample_0000/mode_0000.zarr/0.0.0", &shared_ref, shared_len),
+            ],
+            None,
+        );
+        let (modal1_ref, _) = write_and_ingest("r1-modal-v2.json", &modal1_bytes);
+        let study_manifest1 = FmsStudyOutputManifest {
+            schema_version: FMS_STUDY_OUTPUT_MANIFEST_SCHEMA.into(),
+            run_id: run1.into(),
+            task_id: task1.clone(),
+            step_id: step_id.into(),
+            attempt_id: attempt1.into(),
+            ownership_epoch: 1,
+            accepted_state_ref: None,
+            observation_source: None,
+            outputs: vec![FmsStudyOutputManifestEntry {
+                port_id: "modal_artifacts".into(),
+                case_id: "default".into(),
+                data_kind: "artifact".into(),
+                codec_id: "fullmag.study.modal_eigen_manifest".into(),
+                codec_version: "v2".into(),
+                artifact_id: "artifact-modal-r1".into(),
+                object_ref: modal1_ref.clone(),
+                content_sha256: modal1_ref.clone(),
+            }],
+        };
+        let study_manifest1_bytes = serde_json::to_vec(&study_manifest1).unwrap();
+        let (study_manifest1_ref, _) =
+            write_and_ingest("r1-study-manifest.json", &study_manifest1_bytes);
+        let output_entry1 = FmsArtifactCatalogEntry {
+            artifact_id: "artifact-modal-r1".into(),
+            task_id: task1.clone(),
+            attempt_id: attempt1.into(),
+            ownership_epoch: 1,
+            logical_path: format!("outputs/{task1}/{attempt1}/modal_artifacts/default.json"),
+            artifact_type: "artifact".into(),
+            content_sha256: modal1_ref.clone(),
+            object_ref: Some(modal1_ref.clone()),
+            status: FmsArtifactStatus::Published,
+            required: true,
+            study_output: Some(FmsStudyArtifactOutput {
+                step_id: step_id.into(),
+                port_id: "modal_artifacts".into(),
+                case_id: "default".into(),
+            }),
+        };
+        let manifest_entry1 = FmsArtifactCatalogEntry {
+            artifact_id: "artifact-study-manifest-r1".into(),
+            task_id: task1.clone(),
+            attempt_id: attempt1.into(),
+            ownership_epoch: 1,
+            logical_path: format!("outputs/{task1}/{attempt1}/study-output-manifest.v3.json"),
+            artifact_type: "study_output_manifest".into(),
+            content_sha256: study_manifest1_ref.clone(),
+            object_ref: Some(study_manifest1_ref.clone()),
+            status: FmsArtifactStatus::Published,
+            required: true,
+            study_output: None,
+        };
+        store
+            .append_artifact_catalog_entries_for_lease(&lease1, &[output_entry1, manifest_entry1])
+            .unwrap();
+        store.release_resource_lease(&lease1).unwrap();
+        let current_catalog1 = store.read_run_catalog(run1).unwrap().unwrap();
+        store
+            .commit_run_catalog(&FmsRunCatalog {
+                schema_version: FMS_RUN_CATALOG_SCHEMA.into(),
+                run_id: run1.into(),
+                revision: current_catalog1.revision + 1,
+                updated_at: Utc::now(),
+                tasks: vec![FmsTaskCatalogEntry {
+                    task_id: task1.clone(),
+                    input_fingerprint: "a".repeat(64),
+                    lifecycle: FmsTaskLifecycle::Succeeded,
+                    readiness: FmsTaskReadiness::Ready,
+                    observation: Some(FmsObservationState::Live),
+                    attempt_id: Some(attempt1.into()),
+                    ownership_epoch: Some(1),
+                    resolved_input_fingerprint: None,
+                    artifact_ids: vec![
+                        "artifact-modal-r1".into(),
+                        "artifact-study-manifest-r1".into(),
+                    ],
+                    resource_id: Some("gpu-0".into()),
+                    coordinator_watermark: None,
+                    coordinator_genesis: None,
+                }],
+            })
+            .unwrap();
+
+        // Run 2: failed run with recovered SolutionSet referencing modal_eigen_manifest@v2
+        let run2 = "run-modal-v2-2";
+        let task2 = task_id_for_study_step(run2, step_id).unwrap();
+        let attempt2 = "attempt-2";
+        let intent2 = FmsRunIntent::new(run2, "intent-2", serde_json::json!({ "run_id": run2 }));
+        store.commit_run_intent(&intent2).unwrap();
+        store
+            .commit_run(&FmsRunManifest {
+                run_id: run2.into(),
+                status: RunStatus::Failed,
+                study_kind: "modal_eigen".into(),
+                backend: "fem".into(),
+                precision: "f64".into(),
+                started_at: now,
+                finished_at: Some(now),
+                total_steps: 1,
+                total_time_s: 1.0,
+                plan_ref: None,
+                live_state_ref: None,
+                latest_checkpoint_ref: None,
+                artifact_index_ref: None,
+            })
+            .unwrap();
+        store
+            .commit_run_catalog(&FmsRunCatalog {
+                schema_version: FMS_RUN_CATALOG_SCHEMA.into(),
+                run_id: run2.into(),
+                revision: 1,
+                updated_at: now,
+                tasks: vec![FmsTaskCatalogEntry {
+                    task_id: task2.clone(),
+                    input_fingerprint: "b".repeat(64),
+                    lifecycle: FmsTaskLifecycle::Failed,
+                    readiness: FmsTaskReadiness::Ready,
+                    observation: None,
+                    attempt_id: Some(attempt2.into()),
+                    ownership_epoch: Some(1),
+                    resolved_input_fingerprint: None,
+                    artifact_ids: Vec::new(),
+                    resource_id: None,
+                    coordinator_watermark: None,
+                    coordinator_genesis: None,
+                }],
+            })
+            .unwrap();
+
+        let (r2_m_ref, r2_m_len) =
+            write_and_ingest("r2-manifest.json", br#"{"run":2,"kind":"manifest"}"#);
+        let (r2_s_ref, r2_s_len) =
+            write_and_ingest("r2-solver.json", br#"{"run":2,"kind":"solver"}"#);
+        let (r2_sp_ref, r2_sp_len) =
+            write_and_ingest("r2-spectrum.json", br#"{"run":2,"kind":"spectrum"}"#);
+        let _ = write_and_ingest("r2-shared.bin", &shared_blob);
+        let modal2_bytes = build_manifest_v2(
+            run2,
+            step_id,
+            &task2,
+            attempt2,
+            &[
+                ("frequency_domain/manifest.v1.json", &r2_m_ref, r2_m_len),
+                ("eigen/diagnostics/solver.v1.json", &r2_s_ref, r2_s_len),
+                ("eigen/spectrum.v2.json", &r2_sp_ref, r2_sp_len),
+                ("eigen/mode_fields/sample_0000/mode_0000/vector.bin", &shared_ref, shared_len),
+                ("eigen/mode_fields/sample_0000/mode_0000.zarr/0.0.0", &shared_ref, shared_len),
+            ],
+            Some(serde_json::json!({
+                "source_attempt_id": attempt2,
+                "source_ownership_epoch": 1,
+                "source_exit_receipt_id": "exit-receipt-2",
+                "recovered_at": "2026-12-07T20:00:00Z",
+                "verification_mode": "full_member_sha256_and_owner_verified"
+            })),
+        );
+        let (modal2_ref, modal2_len) = write_and_ingest("r2-modal-v2.json", &modal2_bytes);
+        let assessment = ScientificAssessment {
+            status: ScientificAssessmentStatus::Unassessed,
+            reason: Some("recovered".into()),
+            evidence_artifact_ids: Vec::new(),
+        };
+        let solution2 = SolutionSet {
+            schema_version: SOLUTION_SET_SCHEMA_VERSION.into(),
+            solution_set_id: "recovered-modal-run2".into(),
+            revision: 1,
+            run_id: run2.into(),
+            manifest_state: SolutionSetManifestState::Closed,
+            execution_status: SolutionExecutionStatus::Failed,
+            scientific_assessment: assessment.clone(),
+            provenance: SolutionSetProvenance {
+                run_spec_digest: format!("sha256:{}", intent2.payload_sha256),
+                model_digest: format!("sha256:{}", "b".repeat(64)),
+                physics_digest: format!("sha256:{}", "c".repeat(64)),
+                discretization_digest: format!("sha256:{}", "d".repeat(64)),
+                resolved_plan_digest: format!("sha256:{}", "e".repeat(64)),
+                acquisition_digest: format!("sha256:{}", "f".repeat(64)),
+                seed_digest: None,
+            },
+            members: vec![SolutionMember {
+                member_id: "member-r2".into(),
+                task_id: task2,
+                attempt_id: attempt2.into(),
+                ownership_epoch: 1,
+                case_id: Some("default".into()),
+                stage_id: step_id.into(),
+                execution_status: SolutionExecutionStatus::Failed,
+                scientific_assessment: assessment,
+                artifacts: vec![SolutionArtifactRef {
+                    artifact_id: "recovered-modal-artifact".into(),
+                    kind: SolutionArtifactKind::Other,
+                    schema_id: "fullmag.study.modal_eigen_manifest@v2".into(),
+                    object_ref: modal2_ref.clone(),
+                    byte_length: modal2_len,
+                    accepted_state: None,
+                }],
+            }],
+            coverage: Vec::new(),
+        };
+        store.publish_solution_set(&solution2).unwrap();
+
+        // publish_solution_set retires Run 2 + shared pins; release_published_pins retires Run 1 pins.
+        let pins_after_solution = store.cas().pinned_refs().unwrap();
+        assert!(!pins_after_solution.contains(&modal2_ref));
+        assert!(!pins_after_solution.contains(&r2_m_ref));
+        assert!(!pins_after_solution.contains(&r2_s_ref));
+        assert!(!pins_after_solution.contains(&r2_sp_ref));
+        assert!(!pins_after_solution.contains(&shared_ref));
+
+        store.release_published_pins().unwrap();
+        assert!(
+            store.cas().pinned_refs().unwrap().is_empty(),
+            "all published study_output_manifest + SolutionSet pins should be retired"
+        );
+
+        // 1. No member CAS objects are GC candidates while both runs exist.
+        assert!(store.gc_preview().unwrap().candidates.is_empty());
+
+        // 3. Archive export -> reachability archive walker -> import preserves all member objects.
+        let script = b"print('modal v2')".to_vec();
+        let mut session = FmsSessionManifest::new("session-modal-v2", "modal-v2", SaveProfile::Archive);
+        session.run_refs = vec![
+            format!("runs/{run1}/run_manifest.json"),
+            format!("runs/{run2}/run_manifest.json"),
+        ];
+        let workspace = FmsWorkspaceManifest {
+            workspace_id: "local-live".into(),
+            problem_name: "modal".into(),
+            project_ref: "project/".into(),
+            script_ref: "project/main.py".into(),
+            script_sha256: crate::cas::hex_sha256(&script),
+            ui_state_ref: "project/ui_state.json".into(),
+            scene_document_ref: "project/scene_document.json".into(),
+            script_builder_ref: None,
+            model_builder_graph_ref: None,
+            asset_index_ref: None,
+        };
+        let profile = FmsExportProfile::for_profile(SaveProfile::Archive);
+        let documents = HashMap::from([("main.py".to_string(), script)]);
+        let mut archive_cursor = std::io::Cursor::new(Vec::new());
+        crate::fms::pack_fms(
+            &mut archive_cursor,
+            &store,
+            &session,
+            &workspace,
+            &profile,
+            &documents,
+            &crate::fms::PackOptions::default(),
+        )
+        .unwrap();
+        let archive_bytes = archive_cursor.into_inner();
+        let preflight = crate::fms::preflight_fms(std::io::Cursor::new(&archive_bytes), &[]).unwrap();
+        preflight.reachability.require_complete().unwrap();
+        for expected in [
+            &shared_ref,
+            &r1_m_ref,
+            &r1_s_ref,
+            &r1_sp_ref,
+            &modal1_ref,
+            &study_manifest1_ref,
+            &r2_m_ref,
+            &r2_s_ref,
+            &r2_sp_ref,
+            &modal2_ref,
+        ] {
+            assert!(
+                preflight.reachability.object_refs.contains(expected),
+                "archive reachability missing {expected}"
+            );
+        }
+        let restored_dir = tempfile::tempdir().unwrap();
+        let restored = SessionStore::open(restored_dir.path().join("restored")).unwrap();
+        crate::fms::unpack_fms(std::io::Cursor::new(archive_bytes), &restored).unwrap();
+        assert_eq!(restored.cas().verified_length(&shared_ref).unwrap(), Some(shared_len));
+        assert_eq!(restored.cas().verified_length(&modal1_ref).unwrap(), Some(modal1_bytes.len() as u64));
+        assert_eq!(restored.cas().verified_length(&modal2_ref).unwrap(), Some(modal2_len));
+
+        // 2. Deleting run 1 keeps shared member protected by run 2; deleting run 2 makes all GC candidates.
+        assert!(store.delete_terminal_run(run1, false).unwrap().is_some());
+        let plan_after_run1 = store.gc_preview().unwrap();
+        assert!(!plan_after_run1.candidates.contains(&shared_ref));
+        assert!(!plan_after_run1.candidates.contains(&modal2_ref));
+        assert!(!plan_after_run1.candidates.contains(&r2_m_ref));
+        assert!(plan_after_run1.candidates.contains(&modal1_ref));
+        assert!(plan_after_run1.candidates.contains(&study_manifest1_ref));
+        assert!(plan_after_run1.candidates.contains(&r1_m_ref));
+        assert!(plan_after_run1.candidates.contains(&r1_s_ref));
+        assert!(plan_after_run1.candidates.contains(&r1_sp_ref));
+
+        assert!(store.delete_terminal_run(run2, false).unwrap().is_some());
+        let plan_after_run2 = store.gc_preview().unwrap();
+        for expected in [
+            &shared_ref,
+            &r1_m_ref,
+            &r1_s_ref,
+            &r1_sp_ref,
+            &modal1_ref,
+            &study_manifest1_ref,
+            &r2_m_ref,
+            &r2_s_ref,
+            &r2_sp_ref,
+            &modal2_ref,
+        ] {
+            assert!(
+                plan_after_run2.candidates.contains(expected),
+                "expected {expected} to become GC candidate after deleting both runs"
+            );
+        }
+        let removed = store.gc_apply(store.root(), &plan_after_run2).unwrap();
+        assert_eq!(removed, plan_after_run2.candidates.len());
+        assert!(store.cas().list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn gc_preview_and_follow_store_object_ref_verify_via_streaming_length_not_full_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path().join("session-store")).unwrap();
+
+        let reachable_bytes = vec![0x11_u8; 3 * 1024 * 1024 + 17];
+        let reachable_ref = store.cas().put(&reachable_bytes).unwrap();
+        let mut intent = FmsRunIntent::new(
+            "run-streaming-gc",
+            "intent-streaming-gc",
+            serde_json::json!({
+                "run_id": "run-streaming-gc",
+                "snapshot": { "definition_sha256": reachable_ref },
+                "immutable_assets": []
+            }),
+        );
+        intent.definition_object_ref = Some(reachable_ref.clone());
+        store.commit_run_intent(&intent).unwrap();
+
+        let unreachable_bytes = vec![0x22_u8; 2 * 1024 * 1024 + 29];
+        let unreachable_ref = crate::cas::hex_sha256(&unreachable_bytes);
+        let unreachable_path = store.root().join("objects/sha256").join(&unreachable_ref);
+        fs::write(&unreachable_path, &unreachable_bytes).unwrap();
+
+        let plan = store.gc_preview().unwrap();
+        assert_eq!(plan.candidates, vec![unreachable_ref.clone()]);
+
+        let mut corrupted_unreachable = unreachable_bytes;
+        corrupted_unreachable[1024 * 1024] ^= 0xff;
+        fs::write(&unreachable_path, &corrupted_unreachable).unwrap();
+        let err = store.gc_preview().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("CAS integrity error"),
+            "unexpected gc_preview error: {err:#}"
+        );
+
+        fs::remove_file(&unreachable_path).unwrap();
+        let reachable_path = store.root().join("objects/sha256").join(&reachable_ref);
+        let mut corrupted_reachable = reachable_bytes;
+        corrupted_reachable[1024 * 1024] ^= 0xff;
+        fs::write(&reachable_path, &corrupted_reachable).unwrap();
+        let walk_err =
+            crate::reachability::walk_store_root(store.root(), crate::reachability::ReachabilityMode::Gc)
+                .unwrap_err();
+        assert!(
+            format!("{walk_err:#}").contains("CAS integrity error"),
+            "unexpected reachability error: {walk_err:#}"
+        );
+        let gc_err = store.gc_preview().unwrap_err();
+        assert!(
+            format!("{gc_err:#}").contains("CAS integrity error"),
+            "unexpected gc_preview error for reachable object: {gc_err:#}"
+        );
     }
 }

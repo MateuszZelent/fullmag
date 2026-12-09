@@ -40,6 +40,10 @@ import {
   useExplorerStoreSelector,
 } from "@/modules/explorer/public";
 import {
+  useProblemsProjection,
+  type ProblemProjectionRow,
+} from "@/modules/footer/public";
+import {
   setInspectorActiveTab,
   useInspectorActiveTab,
   useInspectorStagedDirtyCount,
@@ -60,6 +64,7 @@ import { useToolbarRovingFocus } from "@/shared/ui/useToolbarRovingFocus";
 
 import { useSessionErrorCount } from "../diagnostics/sessionErrorStore";
 import { useKernel } from "../KernelContext";
+import { useSessionStatusSelector } from "../resources/useSessionStatus";
 import { analyzeShellState, useAnalyzeShellState } from "./analyzeShellState";
 import { useLayoutSelector } from "./useLayout";
 import { isAnalyzeViewportModule } from "./ViewportTabHost.model";
@@ -98,6 +103,36 @@ interface RenderableRailItem {
 }
 
 const RAIL_TOOLBAR_ITEM_SELECTOR = "button.fm-side-rail__item";
+const EMPTY_PROBLEM_ROWS: readonly ProblemProjectionRow[] = [];
+
+interface LeftRailLiveErrorScope {
+  readonly activeSessionId: string | null;
+  readonly problemRows: readonly ProblemProjectionRow[];
+}
+
+function LeftRailSessionErrorBridge({
+  onChange,
+}: {
+  onChange: (scope: LeftRailLiveErrorScope) => void;
+}) {
+  const activeSessionId = useSessionStatusSelector(
+    (resource) => resource.data?.session?.session_id ?? null,
+  );
+  const problemsProjection = useProblemsProjection({
+    enabled: Boolean(activeSessionId),
+    includeGeometryDiagnostics: false,
+    includeResourceGaps: false,
+  });
+  const problemRows = activeSessionId
+    ? problemsProjection.rows
+    : EMPTY_PROBLEM_ROWS;
+
+  useEffect(() => {
+    onChange({ activeSessionId, problemRows });
+  }, [activeSessionId, onChange, problemRows]);
+
+  return null;
+}
 
 function useAnalyzeModuleRegistryRevision(): number {
   const revisionRef = useRef(0);
@@ -127,7 +162,22 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
   const isAnalyze = isAnalyzeViewportModule(activeViewportId);
 
   const explorerTab = useExplorerStoreSelector((explorer) => explorer.activeTab);
-  const sessionErrorCount = useSessionErrorCount();
+  const [liveErrorScope, setLiveErrorScope] = useState<LeftRailLiveErrorScope>({
+    activeSessionId: null,
+    problemRows: EMPTY_PROBLEM_ROWS,
+  });
+  const handleLiveErrorScopeChange = useCallback((next: LeftRailLiveErrorScope) => {
+    setLiveErrorScope((prev) =>
+      prev.activeSessionId === next.activeSessionId &&
+      prev.problemRows === next.problemRows
+        ? prev
+        : next,
+    );
+  }, []);
+  const sessionErrorCount = useSessionErrorCount(
+    liveErrorScope.activeSessionId,
+    liveErrorScope.problemRows,
+  );
   const inspectorTab = useInspectorActiveTab();
   const inspectorTabs = useInspectorTabs();
   const stagedDirtyCount = useInspectorStagedDirtyCount();
@@ -455,6 +505,9 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
 
   return (
     <TooltipProvider delayDuration={300}>
+      {side === "left" && kernel.api && kernel.resources ? (
+        <LeftRailSessionErrorBridge onChange={handleLiveErrorScopeChange} />
+      ) : null}
       <div
         aria-label={
           side === "left"

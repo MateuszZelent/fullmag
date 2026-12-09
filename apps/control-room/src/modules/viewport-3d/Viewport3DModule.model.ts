@@ -274,19 +274,36 @@ export interface Viewport3DInspectHover {
   screenPosition: Viewport3DInspectScreenPosition;
 }
 
+import {
+  getLatestMeshTopologyRenderedConfirmation,
+  recordMeshTopologyRenderedConfirmation,
+  resetMeshTopologyRenderedConfirmations,
+  type MeshTopologyRenderedConfirmation,
+} from "@/shared/domain/mesh/meshViewportDeliveryConfirmation";
+
+export {
+  getLatestMeshTopologyRenderedConfirmation,
+  recordMeshTopologyRenderedConfirmation,
+  resetMeshTopologyRenderedConfirmations,
+  type MeshTopologyRenderedConfirmation,
+};
+
 export function notifyMeshTopologyRendered({
   bus,
   lastRevision,
   meshRevision,
   rendererId,
+  sessionId,
 }: {
   bus: Pick<ModuleProps["kernel"]["bus"], "emit">;
   lastRevision: { current: number | string | null };
   meshRevision: number | string | null;
   rendererId: string;
+  sessionId?: string | null;
 }) {
   if (meshRevision === null || lastRevision.current === meshRevision) return;
   lastRevision.current = meshRevision;
+  recordMeshTopologyRenderedConfirmation({ meshRevision, rendererId }, sessionId);
   bus.emit("mesh:topology-rendered", { meshRevision, rendererId });
 }
 

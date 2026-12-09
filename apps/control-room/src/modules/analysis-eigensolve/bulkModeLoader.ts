@@ -9,6 +9,7 @@
  * (exclusively via the generated OpenAPI transport, 100% API-hygiene compliant).
  */
 
+import { analysisRunCatalogStore } from "@/kernel/analysis";
 import { normalizeControlRoomApiBase } from "@/kernel/api/apiRuntimeTarget";
 import { asDecodedComplexFieldVector } from "@/kernel/api/codecs/fieldVectorCodec";
 import {
@@ -227,12 +228,18 @@ async function defaultRunScopedVectorFetcher(
   }
   const liveVectorFn = (clientOptions?.api as LiveFieldVectorApiLike | undefined)?.data?.fields
     ?.vector;
+  const activeLiveRunId = analysisRunCatalogStore.get().activeSessionRunId;
+  const isTargetActiveLiveRun =
+    request.runId === "current" ||
+    request.runId === "run:current" ||
+    (activeLiveRunId !== null && request.runId === activeLiveRunId);
   const useLiveSessionApi =
     !request.folderPath &&
     !request.projectId &&
     isAnalysisComplexField &&
     typeof liveVectorFn === "function" &&
-    (request.runId === "current" || Boolean(sessionScopeKey));
+    Boolean(sessionScopeKey) &&
+    isTargetActiveLiveRun;
   if (useLiveSessionApi && liveVectorFn) {
     const liveRes = await liveVectorFn(
       request.quantityId,

@@ -36,11 +36,13 @@ import type { TableRowsLike } from "@/shared/domain/analysis/scalarTableChart";
 import type { TrajectoryPostprocessingClient } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import {
   adjacentHysteresisPointIndex,
+  HYSTERESIS_Y_AXIS_OPTIONS,
   resolveHysteresisChartPointById,
   resolveHysteresisKeyboardNavigationIndex,
   resolveHysteresisScrubberPointIndex,
   type YAxisKey,
 } from "@/shared/domain/study/HysteresisChart";
+import { MtjIvSweepCard } from "./MtjIvSweepCard";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { EmptyState } from "@/shared/ui/EmptyState";
@@ -323,6 +325,39 @@ export function HysteresisCenterWorkspace({
   const handleChartPointSelect = useCallback(
     (params: ScientificEChartPointSelectParams) => {
       if (!stageData) return;
+      // When the user clicks a pinned comparison overlay series (`compare:<sourceId>`),
+      // resolve the point strictly inside THAT overlay's run — never hijack Active Run A!
+      const compareOverlay =
+        typeof params.seriesId === "string" && params.seriesId.startsWith("compare:")
+          ? overlays.find((ov) => `compare:${ov.source.id}` === params.seriesId) ?? null
+          : typeof params.seriesName === "string" && params.seriesName.endsWith(" (compare)")
+            ? overlays.find((ov) => `${ov.label} (compare)` === params.seriesName) ?? null
+            : null;
+      if (compareOverlay) {
+        const clickedPointId =
+          Array.isArray(params.value) && typeof params.value[2] === "number"
+            ? params.value[2]
+            : null;
+        const overlayPoint =
+          (clickedPointId !== null
+            ? compareOverlay.points.find((pt) => pt.point_id === clickedPointId)
+            : null) ??
+          compareOverlay.points[params.dataIndex] ??
+          null;
+        if (overlayPoint) {
+          selectHysteresisPointIntoContext({
+            point: overlayPoint,
+            source: compareOverlay.source,
+            stageId: compareOverlay.stageId,
+            settings,
+            revision: null,
+            store,
+            viewStore,
+          });
+        }
+        return;
+      }
+
       if (Array.isArray(params.value) && typeof params.value[2] === "number") {
         const matched = resolveHysteresisChartPointById(
           stageData.points,
@@ -338,7 +373,7 @@ export function HysteresisCenterWorkspace({
       const fallbackPoint = stageData.points[params.dataIndex] ?? null;
       if (fallbackPoint) selectPoint(fallbackPoint);
     },
-    [selectPoint, stageData],
+    [overlays, selectPoint, settings, stageData, store, viewStore],
   );
 
   const handleKeyDown = useCallback(
@@ -440,7 +475,10 @@ export function HysteresisCenterWorkspace({
       {/* Key Loop Metrics Strip */}
       <section
         aria-label="Hysteresis loop metrics"
-        className="grid min-w-0 grid-cols-2 gap-2 sm:grid-cols-5"
+        className="grid min-w-0 gap-2"
+        style={{
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 118px), 1fr))",
+        }}
       >
         {metricCards.map((card) => (
           <div
@@ -537,12 +575,11 @@ export function HysteresisCenterWorkspace({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="m_parallel">M∥ (Parallel)</SelectItem>
-                <SelectItem value="m_oop">M_oop (z)</SelectItem>
-                <SelectItem value="m_ip">M_ip (In-plane)</SelectItem>
-                <SelectItem value="m_avg_x">⟨mx⟩</SelectItem>
-                <SelectItem value="m_avg_y">⟨my⟩</SelectItem>
-                <SelectItem value="m_avg_z">⟨mz⟩</SelectItem>
+                {HYSTERESIS_Y_AXIS_OPTIONS.map((option) => (
+                  <SelectItem key={option.key} value={option.key}>
+                    {option.label}
+                  </SelectItem>
+                ))}
               </SelectContent>
             </Select>
 
@@ -704,6 +741,22 @@ export function HysteresisCenterWorkspace({
           </ul>
         ) : null}
       </section>
+
+      <MtjIvSweepCard
+        stageId={stageData?.stageId ?? target?.stageId ?? null}
+        enabled={
+          activeSource.kind === "active-study" &&
+          (points.some(
+            (pt) =>
+              pt.mtj_resistance_ohm != null ||
+              pt.mtj_voltage_v != null ||
+              pt.mtj_current_a != null ||
+              pt.mtj_conductance_s != null ||
+              pt.mtj_tmr != null,
+          ) ||
+            /mtj|iv|bias/i.test(stageData?.stageId ?? target?.stageId ?? ""))
+        }
+      />
 
       {/* Non-live Archived Run Scalar Traces (strictly separated from Live Charts) */}
       <section

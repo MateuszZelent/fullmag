@@ -3,6 +3,12 @@
 import { useCallback, useMemo, useState } from "react";
 
 import {
+  buildActiveStudySourceId,
+  mapProductKindToDatasetKind,
+  type ActiveStudyAnalysisSource,
+  type AnalyzeModuleId,
+} from "@/kernel/analysis";
+import {
   useAnalysisResultBranchesResource,
   useAnalysisResultDatasetCatalogResource,
   useAnalysisResultDatasetManifestResource,
@@ -672,6 +678,66 @@ function CurrentResultsNavigator({
     );
     if (selectionForAnalysis && selectionForAnalysis !== selectedResultSelection) {
       onSelectResult(selectionForAnalysis);
+    }
+    const manifest = resultManifest.data;
+    const effectiveSel = selectionForAnalysis ?? selectedResultSelection;
+    if (kernel.analysisContext && effectiveSel) {
+      const datasetKind = mapProductKindToDatasetKind(
+        manifest?.product_kind ?? "",
+        manifest?.title ?? effectiveSel.datasetId,
+      );
+      const targetModuleId: AnalyzeModuleId =
+        datasetKind === "dispersion_1d" ||
+        datasetKind === "dispersion_2d_ifc" ||
+        datasetKind === "dsf_3d"
+          ? "analysis.dispersion"
+          : datasetKind === "eigen_spectrum"
+            ? "analysis.eigensolve"
+            : datasetKind === "fmr_spectrum" ||
+                datasetKind === "fmr_field_map" ||
+                datasetKind === "folder_sweep_map" ||
+                manifest?.product_kind === "driven_response"
+              ? "analysis.resonance"
+              : datasetKind === "hysteresis_loop"
+                ? "analysis.hysteresis"
+                : datasetKind === "time_trajectory" || datasetKind === "stft_spectrogram"
+                  ? "analysis.postprocess"
+                  : "analysis.time-tables";
+      const sessionId = kernel.api?.getActiveSessionId?.() ?? "current";
+      const apiBaseUrl =
+        typeof kernel.api?.getBaseUrl === "function" ? kernel.api.getBaseUrl() : null;
+      const sessionScopeKey = kernel.api?.getSessionScopeKey?.() ?? null;
+      const runId = effectiveSel.runId || manifest?.run_id || "current";
+      const source: ActiveStudyAnalysisSource = {
+        kind: "active-study",
+        id: buildActiveStudySourceId({
+          apiBaseUrl,
+          sessionId,
+          sessionScopeKey,
+          runId,
+        }),
+        sessionId,
+        runId,
+        status: "completed",
+        label: manifest?.title ?? effectiveSel.datasetId,
+      };
+      kernel.analysisContext.applyOpenTarget({
+        source,
+        moduleId: targetModuleId,
+        viewSurface: "charts",
+        focus: {
+          datasetId: effectiveSel.datasetId,
+          ...(effectiveSel.stageId ? { stageId: effectiveSel.stageId } : {}),
+          ...(effectiveSel.datasetRevision
+            ? { datasetRevision: effectiveSel.datasetRevision }
+            : {}),
+          ...(effectiveSel.branchId ? { branchId: effectiveSel.branchId } : {}),
+          ...(effectiveSel.itemId ? { modeId: effectiveSel.itemId } : {}),
+          ...(typeof effectiveSel.sampleIndex === "number"
+            ? { sampleIndex: effectiveSel.sampleIndex }
+            : {}),
+        },
+      });
     }
     void kernel.commands.execute(
       "analysis-plots.open",

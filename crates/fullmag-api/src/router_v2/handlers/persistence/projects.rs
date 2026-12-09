@@ -2963,7 +2963,9 @@ fn known_omitted_scene_default(path: &[&str], value: &Value) -> bool {
             | "magnetization_constraints" | "current_transports" | "spin_transports"
             | "spin_torques" | "oersted_fields" | "antenna_port_modes"
             | "antenna_field_solve_stages" | "antenna_target_projections"
-            | "solved_antenna_drives" | "antenna_spectrum_requests")),
+            | "solved_antenna_drives" | "antenna_spectrum_requests"
+            | "tunnel_barriers" | "exchange_bias_interfaces"
+            | "interfacial_anisotropies" | "external_circuits")),
         ["current_modules"] => (empty_array && *field == "modules")
             || (value.is_null() && *field == "excitation_analysis"),
         ["field_drives"] => empty_array && *field == "drives",

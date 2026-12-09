@@ -228,6 +228,7 @@ pub enum ZhangLiFormula {
     #[default]
     LegacyFullmagV0,
     FullmagV1,
+    FullmagV2,
     Mumax3V1,
 }
 

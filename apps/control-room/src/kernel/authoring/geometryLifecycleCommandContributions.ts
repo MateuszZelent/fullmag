@@ -688,10 +688,13 @@ function invalidateObjectMeshResources(
   context: CommandContext,
   objectId: string,
   revision: string | number,
+  commandId: string,
 ): void {
+  const completionToken = `object-mesh-completion:${commandId}:${objectId}:${revision}`;
   context.resources?.invalidate(MESHING_BUILDS_PATH, revision);
   context.resources?.invalidate(MESHING_BUILDS_CURRENT_PATH, revision);
   context.resources?.invalidate(MODEL_READINESS_PATH, revision);
+  context.resources?.invalidate(SESSION_STATUS_RESOURCE_KEY, completionToken);
   context.resources?.invalidate(MESHING_SUMMARY_PATH, revision);
   context.resources?.invalidate(MESHING_SEMANTICS_PATH, revision);
   context.resources?.invalidate(MESHING_BUILDS_LATEST_SUCCESSFUL_PATH, revision);
@@ -709,6 +712,7 @@ function invalidateObjectMeshResources(
     objectResourceKey(MESHING_OBJECT_QUALITY_PATH, objectId),
     revision,
   );
+  context.resources?.invalidate(MODEL_SCENE_PATH, completionToken);
 }
 
 function invalidateSharedDomainMeshResources(
@@ -716,13 +720,11 @@ function invalidateSharedDomainMeshResources(
   revision: string | number,
   commandId: string,
 ): void {
+  const completionToken = `mesh-completion:${commandId}:${revision}`;
   context.resources?.invalidate(MESHING_BUILDS_PATH, revision);
   context.resources?.invalidate(MODEL_READINESS_PATH, revision);
   // Compute pins its mesh revision from the session status resource.
-  context.resources?.invalidate(
-    SESSION_STATUS_RESOURCE_KEY,
-    `mesh-completion:${commandId}:${revision}`,
-  );
+  context.resources?.invalidate(SESSION_STATUS_RESOURCE_KEY, completionToken);
   context.resources?.invalidate(MESHING_SUMMARY_PATH, revision);
   context.resources?.invalidate(MESHING_SEMANTICS_PATH, revision);
   context.resources?.invalidate(MESHING_BUILDS_CURRENT_PATH, revision);
@@ -737,7 +739,9 @@ function invalidateSharedDomainMeshResources(
     MESHING_SHARED_DOMAIN_REALIZED_SIZE_FIELDS_PATH,
     revision,
   );
-  context.resources?.invalidate(MODEL_SCENE_PATH, revision);
+  // Use an opaque token so MODEL_SCENE_PATH always refetches cleared mesh:dirty tags
+  // even when scene_revision is numerically larger than mesh_revision.
+  context.resources?.invalidate(MODEL_SCENE_PATH, completionToken);
 }
 
 function currentMeshRevision(context: CommandContext): number | null {
@@ -756,6 +760,8 @@ function authoritativeMeshCommandRevision(detail: CommandDetailResource): number
   });
   return matching?.revision ?? 0;
 }
+
+let meshCancelInvalidationSeq = 0;
 
 function invalidateMeshBuildStatus(context: CommandContext, revision: string | number): void {
   context.resources?.invalidate(MESHING_BUILDS_PATH, revision);
@@ -909,7 +915,7 @@ async function observeMeshBuildOperation(
   let meshRevision: number | undefined;
   if (terminal.status === "completed") {
     meshRevision = authoritativeMeshCommandRevision(terminal.detail);
-    if (objectId) invalidateObjectMeshResources(context, objectId, meshRevision);
+    if (objectId) invalidateObjectMeshResources(context, objectId, meshRevision, commandId);
     else invalidateSharedDomainMeshResources(context, meshRevision, commandId);
   } else if (terminal.detail) {
     invalidateMeshBuildStatus(context, terminal.detail.seq);
@@ -3020,6 +3026,39 @@ export const GEOMETRY_LIFECYCLE_COMMANDS: CommandContribution[] = [
         mesh_reason: "shared-domain",
         mesh_target: { kind: "study_domain" },
       });
+    },
+  },
+  {
+    id: "mesh.cancel-build",
+    title: "Cancel Mesh Build",
+    category: "Mesh",
+    group: "mesh",
+    scope: "workspace",
+    isEnabled: (context) => Boolean(context.api?.meshing?.builds?.cancelCurrent),
+    disabledReason: (context) =>
+      context.api?.meshing?.builds?.cancelCurrent
+        ? null
+        : "Control-room API is unavailable.",
+    run: async (context) => {
+      const obsolete = obsoleteSessionResult(context);
+      if (obsolete) return obsolete;
+      if (!context.api?.meshing?.builds?.cancelCurrent) {
+        return { message: "Control-room API is unavailable.", status: "failed" };
+      }
+      await context.api.meshing.builds.cancelCurrent(
+        sessionRequestOptions(context),
+      );
+      const obsoleteAfterCancel = obsoleteSessionResult(context);
+      if (obsoleteAfterCancel) return obsoleteAfterCancel;
+      const cancelToken = `mesh-cancel:${Date.now()}:${++meshCancelInvalidationSeq}`;
+      context.resources?.invalidate(MESHING_BUILDS_CURRENT_PATH, cancelToken);
+      context.resources?.invalidate(SIMULATION_COMMANDS_PATH, cancelToken);
+      context.resources?.invalidate(SESSION_STATUS_RESOURCE_KEY, cancelToken);
+      context.resources?.invalidate(MESHING_BUILDS_PATH, cancelToken);
+      return {
+        message: "Mesh build cancellation requested.",
+        status: "completed",
+      };
     },
   },
   {

@@ -40,6 +40,7 @@ import { Button } from "@/shared/ui/Button";
 import { Progress } from "@/shared/ui/Progress";
 
 import { MeshJobsPanel } from "./MeshJobsPanel";
+import { useProblemsProjection } from "./useProblemsProjection";
 import {
   buildRunProgressModel,
   estimateRemainingMs,
@@ -74,6 +75,7 @@ export function RunProgressPanel({
   const currentRun = useCurrentRunResource();
   const meshBuild = useMeshBuildCurrent();
   const preparation = useSimulationPreparation();
+  const problemsProjection = useProblemsProjection({ includeResourceGaps: false });
 
   const model = buildRunProgressModel({
     commandQueue: commandQueue.data,
@@ -111,6 +113,7 @@ export function RunProgressPanel({
       meshIndicatorState={meshIndicatorState}
       model={model}
       onOpenProblems={handleOpenProblems}
+      problemCount={problemsProjection.rows.length}
     />
   );
 }
@@ -168,12 +171,14 @@ export function RunProgressView({
   meshIndicatorState = "idle",
   model,
   onOpenProblems,
+  problemCount,
   renderMeshPanel,
 }: {
   initialView?: OperationsViewMode;
   meshIndicatorState?: MeshIndicatorState;
   model: RunProgressModel;
   onOpenProblems?: () => void;
+  problemCount?: number;
   renderMeshPanel?: () => ReactNode;
 }) {
   const live = LIVE_PHASES.has(model.phase);
@@ -219,7 +224,9 @@ export function RunProgressView({
       model.activity.filter((row) => row.tone === "danger" || row.tone === "warning").length,
     [model.activity],
   );
-  const hasProblemsSignal = Boolean(model.failure) || attentionCount > 0 || meshIndicatorState === "failed";
+  const resolvedProblemCount = problemCount ?? attentionCount;
+  const hasProblemsSignal =
+    Boolean(model.failure) || resolvedProblemCount > 0 || meshIndicatorState === "failed";
 
   const hasSteps = model.steps.length > 0;
   const hasActivity = model.activity.length > 0;
@@ -350,8 +357,8 @@ export function RunProgressView({
             >
               <AlertTriangle size={12} aria-hidden="true" />
               <span>Problems</span>
-              {attentionCount > 0 ? (
-                <span className="fm-run-progress__problems-count">{attentionCount}</span>
+              {resolvedProblemCount > 0 ? (
+                <span className="fm-run-progress__problems-count">{resolvedProblemCount}</span>
               ) : null}
               <ArrowUpRight size={11} aria-hidden="true" />
             </Button>

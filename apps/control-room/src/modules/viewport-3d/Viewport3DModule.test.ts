@@ -1947,6 +1947,31 @@ describe("notifyMeshTopologyRendered", () => {
 
     expect(emit).not.toHaveBeenCalled();
   });
+
+  it("stores a sticky viewport delivery confirmation per session and resets cleanly", async () => {
+    const modelMod = await import("./Viewport3DModule.model");
+    expect(typeof modelMod.getLatestMeshTopologyRenderedConfirmation).toBe("function");
+    expect(typeof modelMod.resetMeshTopologyRenderedConfirmations).toBe("function");
+
+    modelMod.resetMeshTopologyRenderedConfirmations();
+    const emit = vi.fn();
+    notifyMeshTopologyRendered({
+      bus: { emit },
+      lastRevision: { current: null },
+      meshRevision: 42,
+      rendererId: "viewport-3d-main",
+      sessionId: "sess-a",
+    });
+
+    expect(modelMod.getLatestMeshTopologyRenderedConfirmation("sess-a")).toEqual({
+      meshRevision: 42,
+      rendererId: "viewport-3d-main",
+    });
+    expect(modelMod.getLatestMeshTopologyRenderedConfirmation("sess-b")).toBeNull();
+
+    modelMod.resetMeshTopologyRenderedConfirmations();
+    expect(modelMod.getLatestMeshTopologyRenderedConfirmation("sess-a")).toBeNull();
+  });
 });
 
 describe("Viewport3DModule scene wiring", () => {

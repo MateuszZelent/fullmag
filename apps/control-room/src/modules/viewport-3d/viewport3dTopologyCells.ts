@@ -13,10 +13,13 @@ export type Viewport3DTopologyCells = Pick<
   | "cellTypes"
   | "indices"
   | "nodeCount"
->;
+> & {
+  positions?: DecodedTopology["positions"];
+};
 
 export const CELL_FACES: Readonly<Record<number, readonly (readonly number[])[]>> = {
-  1: [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]],
+  // Right-handed outward-oriented face windings for canonical cell vertex orderings.
+  1: [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
   2: [[0, 1, 2], [3, 5, 4], [0, 3, 4, 1], [1, 4, 5, 2], [2, 5, 3, 0]],
   3: [[0, 3, 2, 1], [0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]],
   4: [

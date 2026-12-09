@@ -56,6 +56,7 @@ import { dispersionModuleStore, useDispersionSelector } from "../dispersionStore
 
 export interface Dispersion3DCanvasProps {
   readonly bundle: ResolvedDispersionBundle;
+  readonly analyticBadgeLabel?: string | null;
 }
 
 const REGIME_OPTIONS: readonly { label: string; value: DispersionUiRegime }[] = [
@@ -77,7 +78,10 @@ const DISPERSION_3D_COORD_OPTIONS: readonly { readonly value: Dispersion3DCoordi
  * - 3D slab & H_0 field gizmo inset
  * - Dual-mode export: 2D PNG (1×/2×/4×, viewport/transparent) & 3D model (GLB/glTF/VTU/VTU.zip)
  */
-export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Element {
+export function Dispersion3DCanvas({
+  bundle,
+  analyticBadgeLabel,
+}: Dispersion3DCanvasProps): JSX.Element {
   const analysisContext = useAnalysisContextStore();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -320,7 +324,7 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
     if (dragRef.current.moved) {
       dispersionModuleStore.patchState({
         azimuthDeg: dragRef.current.startAz + dx * 0.45,
-        elevationDeg: Math.max(8, Math.min(82, dragRef.current.startEl + dy * 0.35)),
+        elevationDeg: Math.max(-85, Math.min(85, dragRef.current.startEl + dy * 0.35)),
       });
     }
   };
@@ -386,7 +390,9 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
             </span>
           </h3>
           <Badge variant={bundle.isAnalyticModel ? "warning" : "accent"}>
-            {bundle.provenanceBadge}
+            {bundle.isAnalyticModel && analyticBadgeLabel
+              ? analyticBadgeLabel
+              : bundle.provenanceBadge}
           </Badge>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", flexWrap: "wrap" }}>
@@ -461,14 +467,28 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
         <ContextMenuTrigger asChild>
           <div
             ref={hostRef}
-            style={{ position: "relative", minHeight: 280, flex: "1 1 auto", minInlineSize: 0 }}
+            style={{
+              position: "relative",
+              height: "clamp(250px, 38vh, 360px)",
+              minHeight: 240,
+              flex: "0 0 auto",
+              minInlineSize: 0,
+              overflow: "hidden",
+            }}
           >
             <canvas
               ref={canvasRef}
               tabIndex={0}
               role="application"
               aria-roledescription="interactive 3D dispersion surface"
-              style={{ width: "100%", height: "100%", display: "block", cursor: "grab" }}
+              style={{
+                position: "absolute",
+                inset: 0,
+                width: "100%",
+                height: "100%",
+                display: "block",
+                cursor: "grab",
+              }}
               onPointerDown={onPointerDown}
               onPointerMove={onPointerMove}
               onPointerUp={onPointerUp}
@@ -492,7 +512,7 @@ export function Dispersion3DCanvas({ bundle }: Dispersion3DCanvasProps): JSX.Ele
                 } else if (event.key === "ArrowDown") {
                   event.preventDefault();
                   dispersionModuleStore.patchState({
-                    elevationDeg: Math.max(5, state.elevationDeg - stepEl),
+                    elevationDeg: Math.max(-85, state.elevationDeg - stepEl),
                   });
                 } else if (event.key === "+" || event.key === "=") {
                   event.preventDefault();

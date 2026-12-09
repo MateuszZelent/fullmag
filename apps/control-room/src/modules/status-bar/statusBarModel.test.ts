@@ -415,6 +415,18 @@ describe("streamlined status bar presentation models", () => {
       tone: "neutral",
     });
 
+    // Legacy run payload with only resolved_device keeps the resolved FEM/FDM method visible.
+    const legacyCpuRun = buildStatusBarEngineModel({
+      requested_device: "cpu",
+      resolved_device: "cpu",
+    });
+    expect(buildStatusBarCompactExecutionModel(legacyCpuRun, femMethod)).toMatchObject({
+      detail: null,
+      label: "FEM CPU",
+      state: "resolved",
+      tone: "neutral",
+    });
+
     // Fallback warning stays explicit inline.
     const fallbackRun = buildStatusBarEngineModel({
       requested_backend: "fem",

@@ -194,6 +194,7 @@ export function buildSpinTorqueResource(
     const formulaVersion = (draft.formulaVersion.trim() ||
       "zhang_li.legacy_fullmag.v0") as
       | "zhang_li.fullmag.v1"
+      | "zhang_li.fullmag.v2"
       | "zhang_li.mumax3.v1"
       | "zhang_li.legacy_fullmag.v0";
     const isLegacy = formulaVersion === "zhang_li.legacy_fullmag.v0";

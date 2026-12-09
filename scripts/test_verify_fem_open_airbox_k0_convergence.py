@@ -865,6 +865,164 @@ class OpenAirboxConvergenceVerifierTests(unittest.TestCase):
             "observed_decrease_with_incomplete_run_evidence",
         )
 
+    def _write_coefficients_zarr_generation(
+        self, root: Path, *, tamper_q_digest: bool = False
+    ) -> dict[str, dict[str, object]]:
+        members: dict[str, dict[str, object]] = {}
+
+        def record(rel: str, payload: bytes) -> str:
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+            digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+            members[rel] = {"byte_length": len(payload), "sha256": digest}
+            return digest
+
+        mass_weights = [2.0, 3.0]
+        mass_bytes = struct.pack("<2d", *mass_weights)
+        mass_rel = "eigen/coefficients.zarr/basis/mass_weights/0"
+        mass_sha = record(mass_rel, mass_bytes)
+        record(
+            "eigen/coefficients.zarr/.zgroup",
+            json.dumps({"zarr_format": 2}).encode("utf-8"),
+        )
+        record(
+            "eigen/coefficients.zarr/basis/mass_weights/.zarray",
+            json.dumps({"zarr_format": 2, "shape": [2], "chunks": [2], "dtype": "<f8", "order": "C"}).encode("utf-8"),
+        )
+
+        # Two modes: mode 1 is i * mode 0 in q, so overlap == 1.0
+        mode_vectors = [
+            ([(1.0, 0.5), (2.0, -0.25), (-3.0, 1.5), (4.0, -2.0)], [(0.5, 0.25), (-0.75, 0.5)]),
+            ([(-0.5, 1.0), (0.25, 2.0), (-1.5, -3.0), (2.0, 4.0)], [(-0.25, 0.5), (-0.5, -0.75)]),
+        ]
+        for idx, (q_pairs, phi_pairs) in enumerate(mode_vectors):
+            q_flat = [val for pair in q_pairs for val in pair]
+            q_bytes = struct.pack(f"<{len(q_flat)}d", *q_flat)
+            q_rel = f"eigen/coefficients.zarr/sample_0000/mode_{idx:04d}/q_complex/0.0"
+            q_sha = record(q_rel, q_bytes)
+            if tamper_q_digest and idx == 0:
+                q_sha = "sha256:" + ("0" * 64)
+
+            phi_flat = [val for pair in phi_pairs for val in pair]
+            phi_bytes = struct.pack(f"<{len(phi_flat)}d", *phi_flat)
+            phi_rel = f"eigen/coefficients.zarr/sample_0000/mode_{idx:04d}/phi_reduced_complex/0.0"
+            phi_sha = record(phi_rel, phi_bytes)
+
+            mode_doc = {
+                "schema_version": "eigen_mode.v2",
+                "sample_index": 0,
+                "raw_mode_index": idx,
+                "frequency_hz": 1.0e9 * (idx + 1),
+                "source_mesh_topology_sha256": "sha256:" + ("a" * 64),
+                "q_dof_count": 4,
+                "coefficients": {
+                    "storage_format": "zarr",
+                    "zarr_store_path": "eigen/coefficients.zarr",
+                    "zarr_dtype": "<f8",
+                    "zarr_compressor": None,
+                    "complex_order": ["real", "imag"],
+                    "mass_weights_zarr_array_path": "eigen/coefficients.zarr/basis/mass_weights",
+                    "mass_weights_zarr_chunk_path": mass_rel,
+                    "mass_weights_sha256": mass_sha,
+                    "mass_weights_shape": [2],
+                    "mass_weights_count": 2,
+                    "q_dof_count": 4,
+                    "q_complex_zarr_array_path": f"eigen/coefficients.zarr/sample_0000/mode_{idx:04d}/q_complex",
+                    "q_complex_zarr_chunk_path": q_rel,
+                    "q_complex_sha256": q_sha,
+                    "q_complex_shape": [4, 2],
+                    "phi_dof_count": 2,
+                    "phi_reduced_complex_zarr_array_path": f"eigen/coefficients.zarr/sample_0000/mode_{idx:04d}/phi_reduced_complex",
+                    "phi_reduced_complex_zarr_chunk_path": phi_rel,
+                    "phi_reduced_complex_sha256": phi_sha,
+                    "phi_reduced_complex_shape": [2, 2],
+                },
+            }
+            record(
+                f"eigen/modes/sample_0000/mode_{idx:04d}.json",
+                json.dumps(mode_doc).encode("utf-8"),
+            )
+
+        summary_doc = {
+            "solver_diagnostics": {
+                "source_mesh_topology_sha256": "sha256:" + ("a" * 64),
+                "q_dof_count": 4,
+            }
+        }
+        record("eigen/metadata/eigen_summary.json", json.dumps(summary_doc).encode("utf-8"))
+        return members
+
+    def test_load_modes_and_mass_metric_read_coefficients_zarr_without_inline_json(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            members = self._write_coefficients_zarr_generation(root)
+
+            modes = verifier.load_modes(root, members)
+            metric = verifier.load_mesh_mass_metric(root, modes, members)
+
+            self.assertEqual(len(modes), 2)
+            self.assertEqual(metric["status"], "available", metric.get("errors"))
+            self.assertEqual(metric["_weights"], [2.0, 3.0])
+            q0_re, q0_im = verifier.complex_q_vector(modes[0])
+            self.assertEqual(q0_re, [1.0, 2.0, -3.0, 4.0])
+            self.assertEqual(q0_im, [0.5, -0.25, 1.5, -2.0])
+            self.assertEqual(modes[0]["phi_real"], [0.5, -0.75])
+            self.assertEqual(modes[0]["phi_imag"], [0.25, 0.5])
+            self.assertAlmostEqual(
+                verifier.phase_invariant_overlap(modes[0], modes[1], metric["_weights"]),
+                1.0,
+            )
+
+    def test_coefficients_zarr_rejects_sha256_mismatch_and_supports_legacy_inline_json(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            members = self._write_coefficients_zarr_generation(root, tamper_q_digest=True)
+            with self.assertRaises(verifier.VerificationError):
+                verifier.load_modes(root, members)
+
+        with tempfile.TemporaryDirectory() as legacy_tmp:
+            legacy = Path(legacy_tmp)
+            legacy_members: dict[str, dict[str, object]] = {}
+
+            def record_legacy(rel: str, obj: dict[str, object]) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                path = legacy / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(raw)
+                legacy_members[rel] = {
+                    "byte_length": len(raw),
+                    "sha256": "sha256:" + hashlib.sha256(raw).hexdigest(),
+                }
+
+            record_legacy(
+                "eigen/modes/sample_0000/mode_0000.json",
+                {
+                    "raw_mode_index": 0,
+                    "q_dof_count": 2,
+                    "q_real": [1.0, 0.0],
+                    "q_imag": [0.0, 1.0],
+                    "phi_real": [0.25],
+                    "phi_imag": [-0.5],
+                    "source_mesh_topology_sha256": "sha256:" + ("b" * 64),
+                },
+            )
+            record_legacy(
+                "eigen/metadata/eigen_summary.json",
+                {
+                    "node_mass_weights": [1.5],
+                    "solver_diagnostics": {
+                        "source_mesh_topology_sha256": "sha256:" + ("b" * 64),
+                        "q_dof_count": 2,
+                    },
+                },
+            )
+            modes = verifier.load_modes(legacy, legacy_members)
+            metric = verifier.load_mesh_mass_metric(legacy, modes, legacy_members)
+            self.assertEqual(metric["status"], "available", metric.get("errors"))
+            self.assertEqual(metric["_weights"], [1.5])
+            self.assertEqual(verifier.complex_q_vector(modes[0]), ([1.0, 0.0], [0.0, 1.0]))
+
 
 if __name__ == "__main__":
     unittest.main()

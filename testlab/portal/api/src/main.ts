@@ -1,97 +1,146 @@
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { WorkerCredentialBinding } from "@testlab/contracts";
+import type { DeclarativeCatalogEntry } from "@testlab/contracts";
 import { TestLabStore } from "@testlab/orchestration";
 
+import { loadDeclarativeCatalogFromFile } from "./catalog-loader.js";
+import { loadPortalConfig } from "./config.js";
+import { GitHubRemoteSync } from "./github-sync.js";
+import { HubUpdaterController } from "./hub-updater.js";
 import { createPortalServer } from "./server.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const serverStartedAt = new Date().toISOString();
+const config = loadPortalConfig(process.env, path.resolve(__dirname, "../../web/dist"));
 
-function loadWorkerCredentialsFromEnv(): WorkerCredentialBinding[] {
-  const credentials: WorkerCredentialBinding[] = [];
+const store = new TestLabStore({ dbPath: config.dbPath, artifactsDir: config.artifactsDir });
 
-  const rawJson = process.env.TESTLAB_WORKER_CREDENTIALS_JSON?.trim();
-  if (rawJson) {
-    const parsed = JSON.parse(rawJson) as unknown;
-    if (!Array.isArray(parsed)) {
-      throw new Error("TESTLAB_WORKER_CREDENTIALS_JSON must be a JSON array of worker credential bindings.");
-    }
-    for (const item of parsed) {
-      if (item && typeof item === "object") {
-        const rec = item as Record<string, unknown>;
-        if (
-          typeof rec.token === "string" &&
-          rec.token.trim().length > 0 &&
-          typeof rec.worker_id === "string" &&
-          (rec.worker_type === "runner-solver" || rec.worker_type === "runner-ui")
-        ) {
-          credentials.push({
-            token: rec.token.trim(),
-            worker_id: rec.worker_id.trim(),
-            worker_type: rec.worker_type,
-            allowed_environment_ids: Array.isArray(rec.allowed_environment_ids)
-              ? rec.allowed_environment_ids.map(String)
-              : [],
-          });
-        }
-      }
-    }
-  }
+// Load and sync trusted declarative catalog (repo-suites.json) on startup.
+let catalogEntries: DeclarativeCatalogEntry[] = [];
+const candidateCatalogPaths = [
+  config.catalogPath,
+  path.resolve(__dirname, "../../../catalog/repo-suites.json"),
+  path.resolve(process.cwd(), "catalog/repo-suites.json"),
+].filter((p): p is string => Boolean(p));
 
-  const solverToken = process.env.TESTLAB_SOLVER_WORKER_TOKEN?.trim();
-  if (solverToken) {
-    const solverId = process.env.TESTLAB_SOLVER_WORKER_ID?.trim() || "runner-solver-1";
-    const solverEnvs = (
-      process.env.TESTLAB_SOLVER_WORKER_ENVS ?? "env-solver-cpu,env-solver-gpu,env-fullmag-solver"
-    )
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    credentials.push({
-      token: solverToken,
-      worker_id: solverId,
-      worker_type: "runner-solver",
-      allowed_environment_ids: solverEnvs,
+for (const catalogFile of candidateCatalogPaths) {
+  if (!existsSync(catalogFile)) continue;
+  try {
+    catalogEntries = loadDeclarativeCatalogFromFile(catalogFile, {
+      scenariosDir: process.env.FULLMAGVALID_SCENARIOS_DIR ?? null,
     });
+    const syncStats = store.syncDeclarativeCatalog(catalogEntries);
+    console.log(
+      JSON.stringify({
+        event: "fullmagvalid.catalog.synced",
+        catalogFile,
+        hydratedPackages: catalogEntries.filter(
+          (e) => e.package_files && Object.keys(e.package_files).length > 0,
+        ).length,
+        ...syncStats,
+      }),
+    );
+    break;
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        event: "fullmagvalid.catalog.load_error",
+        catalogFile,
+        message: err instanceof Error ? err.message : String(err),
+      }),
+    );
   }
-
-  const uiToken = process.env.TESTLAB_UI_WORKER_TOKEN?.trim();
-  if (uiToken) {
-    const uiId = process.env.TESTLAB_UI_WORKER_ID?.trim() || "runner-ui-1";
-    const uiEnvs = (process.env.TESTLAB_UI_WORKER_ENVS ?? "env-app-ui,env-fullmag-ui")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    credentials.push({
-      token: uiToken,
-      worker_id: uiId,
-      worker_type: "runner-ui",
-      allowed_environment_ids: uiEnvs,
-    });
-  }
-
-  return credentials;
 }
 
-const host = process.env.TESTLAB_HOST ?? "0.0.0.0";
-const port = Number(process.env.TESTLAB_PORT ?? "8080");
-const dbPath = process.env.TESTLAB_DB_PATH ?? "/var/lib/testlab/db/testlab.sqlite";
-const artifactsDir = process.env.TESTLAB_ARTIFACTS_DIR ?? "/var/lib/testlab/artifacts";
-const webDistDir =
-  process.env.TESTLAB_WEB_DIST_DIR ?? path.resolve(__dirname, "../../web/dist");
-const provisionerUrl = process.env.TESTLAB_PROVISIONER_URL?.trim() || null;
-const provisionerToken = process.env.TESTLAB_PROVISIONER_TOKEN?.trim() || null;
-const workerCredentials = loadWorkerCredentialsFromEnv();
+const hubUpdater = new HubUpdaterController({
+  store,
+  repo: config.githubRemote.repo,
+  config: config.hubUpdater,
+  serverStartedAt,
+});
 
-const store = new TestLabStore({ dbPath, artifactsDir });
+// Single shared GitHubRemoteSync instance for background polling, /api/remote/status, and /api/remote/sync
+const remoteSync = new GitHubRemoteSync({
+  store,
+  config: config.githubRemote,
+  getExtraDiffBaseShas: () => {
+    const sha = hubUpdater.getInstalledCommitSha();
+    return sha ? [sha] : [];
+  },
+});
+
 const server = createPortalServer({
   store,
-  webDistDir,
-  workerCredentials,
-  provisionerUrl,
-  provisionerToken,
+  webDistDir: config.webDistDir,
+  serverStartedAt,
+  workerCredentials: config.workerCredentials,
+  provisionerUrl: config.provisionerUrl,
+  provisionerToken: config.provisionerToken,
+  authMode: config.authMode,
+  publicOrigin: config.publicOrigin,
+  trustProxy: config.trustProxy,
+  githubOAuth: config.githubOAuth,
+  githubIssues: config.githubIssues,
+  githubRemote: config.githubRemote,
+  githubRemoteSync: remoteSync,
+  hubUpdater,
+  catalogEntries,
 });
+
+let shuttingDown = false;
+let remoteSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+// Background continuous remote HEAD, diff-impact, and GitHub Actions CI artifact syncer
+if (remoteSync.configured) {
+  const scheduleNextRemoteSync = (delayMs: number) => {
+    remoteSyncTimer = setTimeout(async () => {
+      try {
+        const summary = await remoteSync.syncAll();
+        if (summary.errors.length > 0) {
+          console.warn(
+            JSON.stringify({
+              event: "fullmagvalid.remote_sync.partial",
+              ...summary,
+            }),
+          );
+        }
+        try {
+          const autoRes = await hubUpdater.maybeAutoUpdate();
+          if (autoRes.triggered) {
+            console.log(
+              JSON.stringify({
+                event: "fullmagvalid.hub_updater.auto_triggered",
+                reason: autoRes.reason,
+              }),
+            );
+          }
+        } catch (autoErr) {
+          console.error(
+            JSON.stringify({
+              event: "fullmagvalid.hub_updater.auto_error",
+              message: autoErr instanceof Error ? autoErr.message : String(autoErr),
+            }),
+          );
+        }
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: "fullmagvalid.remote_sync.error",
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      } finally {
+        if (!shuttingDown) {
+          scheduleNextRemoteSync(config.githubRemote.syncIntervalS * 1000);
+        }
+      }
+    }, delayMs);
+    remoteSyncTimer.unref();
+  };
+  scheduleNextRemoteSync(3_000);
+}
 
 // Background scheduler ticker (idempotent logical keys guard against duplicates across restarts).
 const scheduleTimer = setInterval(() => {
@@ -100,7 +149,7 @@ const scheduleTimer = setInterval(() => {
   } catch (err) {
     console.error(
       JSON.stringify({
-        event: "testlab.portal.scheduler_error",
+        event: "fullmagvalid.portal.scheduler_error",
         message: err instanceof Error ? err.message : String(err),
       }),
     );
@@ -108,24 +157,31 @@ const scheduleTimer = setInterval(() => {
 }, 15_000);
 scheduleTimer.unref();
 
-server.listen(port, host, () => {
+server.listen(config.port, config.host, () => {
   console.log(
     JSON.stringify({
-      event: "testlab.portal.listening",
-      host,
-      port,
-      dbPath,
-      artifactsDir,
-      webDistDir,
+      event: "fullmagvalid.portal.listening",
+      host: config.host,
+      port: config.port,
+      dbPath: config.dbPath,
+      artifactsDir: config.artifactsDir,
+      webDistDir: config.webDistDir,
+      authMode: config.authMode,
+      publicOrigin: config.publicOrigin,
+      githubRemoteConfigured: remoteSync.configured,
+      catalogCount: catalogEntries.length,
     }),
   );
 });
 
-let shuttingDown = false;
 function shutdown(signal: string): void {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(JSON.stringify({ event: "testlab.portal.shutdown", signal }));
+  if (remoteSyncTimer !== null) {
+    clearTimeout(remoteSyncTimer);
+    remoteSyncTimer = null;
+  }
+  console.log(JSON.stringify({ event: "fullmagvalid.portal.shutdown", signal }));
   server.close(() => {
     store.close();
     process.exit(0);

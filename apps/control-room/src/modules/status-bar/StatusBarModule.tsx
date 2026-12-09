@@ -210,6 +210,10 @@ export default function StatusBarModule() {
     (status) => status.data?.domain.generation_id ?? null,
     { enabled: liveEnabled },
   );
+  const domainSourceSceneRevision = useSessionStatusSelector(
+    (status) => status.data?.domain?.source_scene_revision ?? null,
+    { enabled: liveEnabled },
+  );
   const meshRevision = useSessionStatusSelector(
     (status) => status.data?.resources.mesh_revision ?? null,
     { enabled: liveEnabled },
@@ -372,8 +376,10 @@ export default function StatusBarModule() {
     activeBuildStatus:
       typeof activeBuild?.status === "string" ? activeBuild.status : null,
     domainGenerationId: mounted ? domainGenerationId : null,
-    manifestSourceSceneRevision: femMeshActive
-      ? meshManifest.data?.source_scene_revision
+    manifestSourceSceneRevision: mounted
+      ? (femMeshActive
+          ? (meshManifest.data?.source_scene_revision ?? domainSourceSceneRevision)
+          : domainSourceSceneRevision)
       : null,
     meshBuildRevision: mounted ? meshBuildRevision : null,
     meshRevision: mounted ? meshRevision : null,
@@ -423,7 +429,7 @@ export default function StatusBarModule() {
       state: statusFreshness,
       title: apiErrorDetails
         ? `${apiErrorDetails.errorMessage} (${apiErrorDetails.apiBase})`
-        : kernel.api.getBaseUrl(),
+        : kernel.api?.getBaseUrl?.() ?? "",
     },
     {
       label: "Realtime",
@@ -514,6 +520,7 @@ export default function StatusBarModule() {
             data-state={compactExecution.state}
             data-tone={compactExecution.tone}
             data-method={method.method ?? "unresolved"}
+            aria-label="Simulation method"
             onClick={() => handleItemClick("diagnostics")}
           >
             <span className="fm-status-bar__engine-label">
