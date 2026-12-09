@@ -1194,6 +1194,9 @@ export async function startMtjFixtureServer(options = {}) {
       forceNextMutationConflict = true;
     },
     sceneRevision: () => sceneRevision,
+    recentSessionErrors: () => sessionErrorState.entries.slice(-12).map(({ source, title, message }) => ({
+      source, title, message,
+    })),
     baseUrl: `http://127.0.0.1:${address.port}`,
     close: () => {
       server.closeAllConnections?.();
@@ -1234,10 +1237,13 @@ async function collectBrowserDiagnostics() {
       bodyText: (document.body?.innerText || "").slice(0, 1500),
       explorerNodes: Array.from(document.querySelectorAll(".fm-explorer [data-node-id]")).map((n) => n.getAttribute("data-node-id")),
       inspectorText: (document.querySelector(".fm-inspector")?.innerText || "").slice(0, 1000),
+      moduleErrors: Array.from(document.querySelectorAll(".fm-slot__error, .fm-inspector-contexts [role=alert]"))
+        .map((node) => (node.innerText || "").slice(0, 600)),
     })`);
     return {
       ...domDiag,
       browserErrors: [...browserErrors],
+      sessionErrors: activeFixtureServer?.recentSessionErrors() ?? [],
       recentRequests: activeFixtureServer?.requests.slice(-20).map((r) => `${r.method} ${r.path}`) ?? [],
       unhandledRequests: activeFixtureServer?.unhandledRequests ?? [],
     };
@@ -1245,6 +1251,7 @@ async function collectBrowserDiagnostics() {
     return {
       diagnosticError: diagErr instanceof Error ? diagErr.message : String(diagErr),
       browserErrors: [...browserErrors],
+      sessionErrors: activeFixtureServer?.recentSessionErrors() ?? [],
       recentRequests: activeFixtureServer?.requests.slice(-20).map((r) => `${r.method} ${r.path}`) ?? [],
       unhandledRequests: activeFixtureServer?.unhandledRequests ?? [],
     };
@@ -1522,7 +1529,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       const attached = await cdp.send("Target.attachToTarget", { flatten: true, targetId: target.targetId });
       sessionId = attached.sessionId;
       cdp.on("Runtime.exceptionThrown", (event) => {
-        browserErrors.push(event.exceptionDetails?.text ?? "Runtime exception");
+        browserErrors.push(event.exceptionDetails?.exception?.description ?? event.exceptionDetails?.text ?? "Runtime exception");
       });
       cdp.on("Log.entryAdded", (event) => {
         const err = browserLogError(event.entry);
