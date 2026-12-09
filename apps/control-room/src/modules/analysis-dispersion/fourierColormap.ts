@@ -5,7 +5,7 @@ import type {
   AnalysisContextStore,
   AnalysisSource,
 } from "@/kernel/analysis";
-import { analysisRunCatalogStore, extractRunIdFromAnalysisSource } from "@/kernel/analysis";
+import { analysisRunCatalogStore, analysisRunMatchesSource, extractRunIdFromAnalysisSource } from "@/kernel/analysis";
 import type { BlochDispersionModePoint } from "@/shared/domain/analysis/blochDispersionLoader";
 import {
   formatBlochWavevector,
@@ -140,6 +140,7 @@ export function buildCanonicalEigenModeFieldRef(
 ): ActiveResultFieldRef {
   const catalog = analysisRunCatalogStore.get();
   const runId =
+    mode.runId ??
     extractRunIdFromAnalysisSource(activeSource) ??
     catalog.activeSessionRunId ??
     catalog.runs[0]?.run_id ??
@@ -210,8 +211,7 @@ export function syncFourierModeFieldSelection(
   options: { readonly expectedGenerationId?: string } = {},
 ): ActiveResultFieldRef | null {
   const state = analysisContext.get();
-  const activeRunId = extractRunIdFromAnalysisSource(state.activeSource);
-  if (mode.runId && activeRunId && mode.runId !== activeRunId) {
+  if (!analysisRunMatchesSource(mode.runId, state.activeSource)) {
     return null;
   }
   if (
@@ -221,10 +221,7 @@ export function syncFourierModeFieldSelection(
   ) {
     return null;
   }
-  if (mode.fieldAvailable === false) {
-    if (state.activeResultFieldRef?.sourceKind === "eigen-mode") analysisContext.setActiveResultFieldRef(null);
-    return null;
-  }
+  if (mode.fieldAvailable === false) return null;
   const ref = buildCanonicalEigenModeFieldRef(
     mode,
     state.activeSource,
@@ -249,8 +246,9 @@ export function jumpToFourierModeVisualization(
   mode: SelectedFourierMode,
   target: FourierModeJumpTarget,
   analysisContext: AnalysisContextStore,
-): ActiveResultFieldRef {
+): ActiveResultFieldRef | null {
   const state = analysisContext.get();
+  if (!analysisRunMatchesSource(mode.runId, state.activeSource)) return null;
   const ref = buildCanonicalEigenModeFieldRef(
     mode,
     state.activeSource,
@@ -265,6 +263,14 @@ export function jumpToFourierModeVisualization(
     frequencyHz: mode.frequencyGHz * 1e9,
     ...(kVec ? { kRadPerM: [kVec[0], kVec[1]] as readonly [number, number] } : {}),
   });
+
+  if (mode.fieldAvailable === false) {
+    if (target === "eigensolve") {
+      analysisContext.setActiveModuleId("analysis.eigensolve");
+      analysisContext.setViewSurface("charts");
+    }
+    return null;
+  }
 
   if (target === "pin-b") {
     if (!state.activeResultFieldRef) {
@@ -294,7 +300,11 @@ export function buildCanonicalBlochModeFieldRef(
   mode: BlochDispersionModePoint,
   activeSource: AnalysisSource | null,
   existingRef?: ActiveResultFieldRef | null,
-): ActiveResultFieldRef {
+): ActiveResultFieldRef | null {
+  if (!analysisRunMatchesSource(mode.runId, activeSource)) return null;
+  if (activeSource?.kind === "saved-run" &&
+      ((mode.folderPath && mode.folderPath !== activeSource.folderPath) ||
+       (mode.projectId && mode.projectId !== activeSource.projectId))) return null;
   const catalog = analysisRunCatalogStore.get();
   const runId =
     mode.runId ??
@@ -353,13 +363,14 @@ export function buildCanonicalBlochModeFieldRef(
 export function syncBlochModeFieldSelection(
   mode: BlochDispersionModePoint,
   analysisContext: AnalysisContextStore,
-): ActiveResultFieldRef {
+): ActiveResultFieldRef | null {
   const state = analysisContext.get();
   const ref = buildCanonicalBlochModeFieldRef(
     mode,
     state.activeSource,
     state.activeResultFieldRef,
   );
+  if (!ref || !mode.hasSpatialVector) return null;
   analysisContext.setAnalyticOnlyNotice(false);
   analysisContext.setActiveResultFieldRef(ref);
   analysisContext.patchFocus({
@@ -375,7 +386,7 @@ export function jumpToBlochModeVisualization(
   mode: BlochDispersionModePoint,
   target: FourierModeJumpTarget,
   analysisContext: AnalysisContextStore,
-): ActiveResultFieldRef {
+): ActiveResultFieldRef | null {
   const state = analysisContext.get();
   const ref = buildCanonicalBlochModeFieldRef(
     mode,
@@ -383,6 +394,7 @@ export function jumpToBlochModeVisualization(
     state.activeResultFieldRef,
   );
 
+  if (!ref || (!mode.hasSpatialVector && target !== "eigensolve")) return null;
   analysisContext.setAnalyticOnlyNotice(false);
   analysisContext.patchFocus({
     modeId: mode.id,
@@ -390,6 +402,12 @@ export function jumpToBlochModeVisualization(
     frequencyHz: mode.frequencyGHz * 1e9,
     kRadPerM: [mode.kVectorRadPerM[0], mode.kVectorRadPerM[1]],
   });
+
+  if (!mode.hasSpatialVector) {
+    analysisContext.setActiveModuleId("analysis.eigensolve");
+    analysisContext.setViewSurface("charts");
+    return null;
+  }
 
   if (target === "pin-b") {
     if (!state.activeResultFieldRef) {

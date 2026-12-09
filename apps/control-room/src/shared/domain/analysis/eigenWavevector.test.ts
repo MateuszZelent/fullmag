@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { parseNativeBlochDispersionPayload } from "./blochDispersionLoader";
+import { groupBlochDispersionBands, parseNativeBlochDispersionPayload } from "./blochDispersionLoader";
 import {
   computeBlochPathCoordinatesRadPerUm,
   extractFourierModePeaksFromPayload,
@@ -148,6 +148,32 @@ describe("eigenWavevector domain helpers", () => {
     expect(bent.isCollinear).toBe(false);
     expect(bent.axisLabel).toBe("k-path s (rad/μm)");
     expect(bent.coordsRadPerUm).toEqual([0, 3, 6, 9]);
+  });
+
+  it("preserves per-sample field indices and tracked branches across a crossing", () => {
+    const items = [0, 1].flatMap((sample) => [0, 1].map((local) => ({
+      sample_id: `k-${sample}`, sample_index: sample, k_vector: [sample * 1e6, 0, 0],
+      display_index: local + 8, branch_id: String(local ^ sample), frequency_hz: (2 + local) * 1e9,
+      item_id: `s${sample}-m${local}`, field_ref: null, status: { completeness: "spectrum_only" },
+    })));
+    const parsed = parseNativeBlochDispersionPayload({ items });
+    expect(parsed?.branchCount).toBe(2);
+    expect(parsed?.modes.map((mode) => [mode.sampleIndex, mode.modeIndex, mode.branchId])).toEqual([
+      [0, 8, "0"], [0, 9, "1"], [1, 8, "1"], [1, 9, "0"],
+    ]);
+    expect(groupBlochDispersionBands(parsed!.modes).map((branch) => branch.modes.map((mode) => mode.id))).toEqual([
+      ["s0-m0", "s1-m1"], ["s0-m1", "s1-m0"],
+    ]);
+    expect(parsed?.modes.every((mode) => !mode.hasSpatialVector)).toBe(true);
+    const native = parseNativeBlochDispersionPayload({
+      schema_version: "eigen_spectrum.v3",
+      samples: [0, 1].map((sample) => ({
+        sample_index: sample, k_vector: [sample * 1e6, 0, 0],
+        modes: [{ raw_mode_index: 35, frequency_hz: 3e9, mode_field_available: true }],
+      })),
+    });
+    expect(native?.branchCount).toBe(1);
+    expect(native?.modes[1]?.quantityId).toBe("analysis:eigen:sample-0001:mode-0035");
   });
 
   it("parses multi-k Bloch dispersion payloads and returns null for single-k k=0 FMR runs", () => {

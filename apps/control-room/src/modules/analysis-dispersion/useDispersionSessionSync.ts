@@ -27,7 +27,7 @@ import {
 
 let activeSyncedSpectrumKey: string | null = null;
 let activeSyncedMaterialKey: string | null = null;
-let inFlightSourceKey: string | null = null;
+let inFlightSource: { key: string; controller: AbortController } | null = null;
 
 /**
  * Keeps `dispersionModuleStore` synchronized with the active session's native
@@ -45,6 +45,11 @@ export function useDispersionSessionSync(): void {
     activeSource && (activeSource.kind === "saved-run" || activeSource.kind === "active-study")
       ? activeSource.runId
       : null;
+  const catalogSessionRun = useAnalysisRunCatalogSelector((s) => s.activeSessionRunId);
+  const requestedRun = activeSourceKind === "active-study" &&
+    (activeSourceRunId === "current" || activeSourceRunId === "run:current")
+    ? catalogSessionRun
+    : activeSourceRunId;
   const activeSourceFolderPath =
     activeSource?.kind === "saved-run" ? activeSource.folderPath : undefined;
   const activeSourceProjectId =
@@ -72,7 +77,7 @@ export function useDispersionSessionSync(): void {
     if (!kernelApi) {
       activeSyncedSpectrumKey = null;
       activeSyncedMaterialKey = null;
-      inFlightSourceKey = null;
+      inFlightSource = null;
       dispersionModuleStore.setNativeFourierSpectrum(null);
       dispersionModuleStore.setNativeBlochDispersion(null);
       return;
@@ -81,21 +86,22 @@ export function useDispersionSessionSync(): void {
     const apiBaseUrl =
       typeof kernelApi.getBaseUrl === "function" ? kernelApi.getBaseUrl() : "";
     const recoveryStateKey = `${activeCatalogRunLifecycle}:${activeCatalogRunRecoveryStatus}:${activeCatalogRunRecoveredGenId}`;
-    const sourceKey = `${apiBaseUrl}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}::${activeSourceRunId ?? ""}::${recoveryStateKey}`;
+    const sourceKey = `${apiBaseUrl}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}::${activeSourceRunId ?? ""}::${requestedRun ?? ""}::${activeSourceFolderPath ?? ""}::${activeSourceProjectId ?? ""}::${recoveryStateKey}`;
     const currentSpectrum = dispersionModuleStore.get().nativeFourierSpectrum;
     const currentBloch = dispersionModuleStore.get().nativeBlochDispersion;
     if (
       (activeSyncedSpectrumKey === sourceKey && (currentSpectrum !== null || currentBloch !== null)) ||
-      inFlightSourceKey === sourceKey
+      inFlightSource?.key === sourceKey
     ) {
       return;
     }
 
     const controller = new AbortController();
     let alive = true;
-    inFlightSourceKey = sourceKey;
-    if (activeSyncedSpectrumKey !== sourceKey && currentSpectrum !== null) {
+    inFlightSource = { key: sourceKey, controller };
+    if (activeSyncedSpectrumKey !== sourceKey) {
       dispersionModuleStore.setNativeFourierSpectrum(null);
+      dispersionModuleStore.setNativeBlochDispersion(null);
     }
 
     const syncSceneMaterial = () => {
@@ -146,6 +152,7 @@ export function useDispersionSessionSync(): void {
     syncSceneMaterial();
 
     const loadFourierSpectrum = async () => {
+      if (activeSourceKind && activeSourceKind !== "saved-run" && activeSourceKind !== "active-study") return null;
       const useRunScoped =
         activeSourceKind === "saved-run" &&
         activeSourceRunId &&
@@ -240,7 +247,7 @@ export function useDispersionSessionSync(): void {
           | null
           | undefined;
         const parsedFourier =
-          resource?.status === "ready"
+          resource?.status === "ready" && (!requestedRun || !resourceMeta?.run_id || requestedRun === resourceMeta.run_id)
             ? parseNativeFourierSpectrumPayload(resource.payload, {
                 ...(activeSourceRunId ? { runId: activeSourceRunId } : {}),
                 ...(typeof resourceMeta?.run_id === "string" && resourceMeta.run_id
@@ -271,16 +278,16 @@ export function useDispersionSessionSync(): void {
         dispersionModuleStore.setNativeBlochDispersion(parsedBloch);
       })
       .finally(() => {
-        if (inFlightSourceKey === sourceKey) {
-          inFlightSourceKey = null;
+        if (inFlightSource?.controller === controller) {
+          inFlightSource = null;
         }
       });
 
     return () => {
       alive = false;
       controller.abort();
-      if (inFlightSourceKey === sourceKey) {
-        inFlightSourceKey = null;
+      if (inFlightSource?.controller === controller) {
+        inFlightSource = null;
       }
     };
   }, [
@@ -288,11 +295,13 @@ export function useDispersionSessionSync(): void {
     activeCatalogRunRecoveredGenId,
     activeCatalogRunRecoveryStatus,
     activeSessionScopeKey,
+    activeSource,
     activeSourceFolderPath,
     activeSourceId,
     activeSourceKind,
     activeSourceProjectId,
     activeSourceRunId,
+    requestedRun,
     kernelApi,
   ]);
 

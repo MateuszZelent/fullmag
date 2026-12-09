@@ -45,6 +45,7 @@ export interface BlochDispersionModePoint {
   readonly sampleId: string;
   readonly sampleLabel: string;
   readonly modeIndex: number;
+  readonly branchId?: string;
   readonly label: string;
   readonly frequencyGHz: number;
   readonly kVectorRadPerM: readonly [number, number, number];
@@ -69,6 +70,22 @@ export interface NativeBlochDispersionPayload {
   readonly fMinGHz: number;
   readonly fMaxGHz: number;
   readonly branchCount: number;
+}
+
+export function groupBlochDispersionBands(modes: readonly BlochDispersionModePoint[]) {
+  const byBranch = new Map<string, BlochDispersionModePoint[]>();
+  for (const mode of modes) {
+    const id = mode.branchId ?? String(mode.modeIndex);
+    const list = byBranch.get(id) ?? [];
+    list.push(mode);
+    byBranch.set(id, list);
+  }
+  return Array.from(byBranch.entries())
+    .sort(([a], [b]) => a.localeCompare(b, "en", { numeric: true }))
+    .map(([id, list]) => ({
+      label: /^\d+$/.test(id) ? `Branch ${Number(id) + 1}` : id,
+      modes: list.sort((a, b) => a.sampleIndex - b.sampleIndex),
+    }));
 }
 
 function parseKVector3(raw: unknown): readonly [number, number, number] | null {
@@ -159,6 +176,7 @@ export function parseNativeBlochDispersionPayload(
           ? sampleRec.sample_id
           : `sample-${resolvedSampleIndex}`;
       const sampleK =
+        sampleRec.k_vector ??
         sampleRec.k_rad_per_m ??
         sampleRec.k_vector_rad_per_m ??
         sampleRec.k_point ??
@@ -207,6 +225,7 @@ export function parseNativeBlochDispersionPayload(
     readonly sampleId: string;
     readonly rawSampleLabel: string | null;
     readonly modeIndex: number;
+    readonly branchId: string;
     readonly label: string;
     readonly frequencyGHz: number;
     readonly kVectorRadPerM: readonly [number, number, number];
@@ -226,8 +245,8 @@ export function parseNativeBlochDispersionPayload(
     }
   >();
 
-  for (let i = 0; i < rawRecords.length; i += 1) {
-    const rec = rawRecords[i]!;
+  const modesPerSample = new Map<string, number>();
+  for (const rec of rawRecords) {
     const freqGHz = resolveFrequencyGHz(rec);
     if (freqGHz === null) continue;
 
@@ -240,6 +259,7 @@ export function parseNativeBlochDispersionPayload(
     const axisMatch = sampleIdRaw ? kByToken.get(sampleIdRaw) ?? null : null;
 
     const kVec =
+      parseKVector3(rec.k_vector) ??
       parseKVector3(rec.k_rad_per_m) ??
       parseKVector3(rec.k_vector_rad_per_m) ??
       parseKVector3(rec.k_point) ??
@@ -253,7 +273,7 @@ export function parseNativeBlochDispersionPayload(
         ? Math.trunc(rec.sample_index)
         : axisMatch
           ? axisMatch.index
-          : sampleMap.size;
+          : (sampleIdRaw ? sampleMap.get(sampleIdRaw)?.sampleIndex : undefined) ?? sampleMap.size;
     const sampleId = sampleIdRaw ?? `sample-${sampleIndex}`;
     const rawSampleLabel =
       typeof rec.sample_label === "string" && rec.sample_label.trim().length > 0
@@ -269,12 +289,14 @@ export function parseNativeBlochDispersionPayload(
       });
     }
 
-    const modeIndex =
-      typeof rec.mode_index === "number" && Number.isFinite(rec.mode_index)
-        ? Math.trunc(rec.mode_index)
-        : typeof rec.modeIndex === "number" && Number.isFinite(rec.modeIndex)
-          ? Math.trunc(rec.modeIndex)
-          : i;
+    const sampleOrdinal = modesPerSample.get(sampleId) ?? 0;
+    modesPerSample.set(sampleId, sampleOrdinal + 1);
+    const modeIndex = [rec.display_index, rec.raw_mode_index, rec.mode_index, rec.modeIndex, rec.index]
+      .find((value): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0)
+      ?? sampleOrdinal;
+    const branchId = typeof rec.branch_id === "number" || (typeof rec.branch_id === "string" && rec.branch_id.length > 0)
+      ? String(rec.branch_id)
+      : String(modeIndex);
     const id =
       typeof rec.id === "string" && rec.id.length > 0
         ? rec.id
@@ -324,7 +346,9 @@ export function parseNativeBlochDispersionPayload(
     const hasSpatialVector =
       typeof rec.mode_field_available === "boolean"
         ? rec.mode_field_available
-        : Boolean(directFieldId || fieldRef || rawModeFieldId || quantityId);
+        : fieldRef?.status === "unavailable" || (rec.status as { completeness?: string } | null)?.completeness === "spectrum_only"
+          ? false
+          : Boolean(directFieldId || fieldRef || rawModeFieldId || quantityId);
 
     prelim.push({
       id,
@@ -332,6 +356,7 @@ export function parseNativeBlochDispersionPayload(
       sampleId,
       rawSampleLabel,
       modeIndex,
+      branchId,
       label,
       frequencyGHz: freqGHz,
       kVectorRadPerM: kVec,
@@ -378,11 +403,11 @@ export function parseNativeBlochDispersionPayload(
 
   let fMinGHz = Number.POSITIVE_INFINITY;
   let fMaxGHz = Number.NEGATIVE_INFINITY;
-  const branchIndices = new Set<number>();
+  const branchIds = new Set<string>();
   const modes: BlochDispersionModePoint[] = prelim.map((m) => {
     if (m.frequencyGHz < fMinGHz) fMinGHz = m.frequencyGHz;
     if (m.frequencyGHz > fMaxGHz) fMaxGHz = m.frequencyGHz;
-    branchIndices.add(m.modeIndex);
+    branchIds.add(m.branchId);
     const sInfo = sampleCoordById.get(m.sampleId);
     const paddedSample = String(Math.max(0, m.sampleIndex)).padStart(4, "0");
     const paddedMode = String(Math.max(0, m.modeIndex)).padStart(4, "0");
@@ -395,6 +420,7 @@ export function parseNativeBlochDispersionPayload(
       sampleId: m.sampleId,
       sampleLabel: sInfo?.label ?? m.rawSampleLabel ?? `sample-${m.sampleIndex}`,
       modeIndex: m.modeIndex,
+      branchId: m.branchId,
       label: m.label,
       frequencyGHz: m.frequencyGHz,
       kVectorRadPerM: m.kVectorRadPerM,
@@ -419,7 +445,7 @@ export function parseNativeBlochDispersionPayload(
     kMaxRadPerUm: Number.isFinite(kMaxRadPerUm) ? kMaxRadPerUm : 1,
     fMinGHz: Number.isFinite(fMinGHz) ? fMinGHz : 0,
     fMaxGHz: Number.isFinite(fMaxGHz) ? fMaxGHz : 1,
-    branchCount: branchIndices.size,
+    branchCount: branchIds.size,
   };
 }
 
@@ -535,6 +561,8 @@ export async function loadNativeBlochDispersionForSource(
 
   try {
     const catalog = await listDatasets(runId, query, signal);
+    const isCurrent = source.kind === "active-study" && (runId === "current" || runId === "run:current");
+    if (!isCurrent && catalog?.run_id && catalog.run_id !== runId) return null;
     const datasets = Array.isArray(catalog?.items) ? catalog.items : [];
     const eigenDataset = datasets.find(
       (ds) =>
@@ -546,8 +574,9 @@ export async function loadNativeBlochDispersionForSource(
       if (source.kind === "active-study" && typeof liveSpectrumV3Fn === "function") {
         const specV3 = await liveSpectrumV3Fn({ sessionScopeKey, signal }).catch(() => null);
         if (specV3?.status === "ready" && specV3.payload) {
+          if (!isCurrent && specV3.run_id && specV3.run_id !== runId) return null;
           return parseNativeBlochDispersionPayload(specV3.payload, null, {
-            runId,
+            runId: specV3.run_id ?? catalog?.run_id ?? runId,
             discretization: source.discretization ?? "fem",
           });
         }
@@ -601,7 +630,7 @@ export async function loadNativeBlochDispersionForSource(
         ? eigenDataset.stage_id.trim()
         : eigenDataset.dataset_id;
     const parsedFromItems = parseNativeBlochDispersionPayload({ items: allItems }, manifest, {
-      runId,
+      runId: eigenDataset.run_id ?? catalog?.run_id ?? runId,
       ...(folderPath ? { folderPath } : {}),
       ...(projectId ? { projectId } : {}),
       stageId: resolvedStageId,
@@ -618,8 +647,9 @@ export async function loadNativeBlochDispersionForSource(
     if (loadSpecV3) {
       const specV3 = await loadSpecV3(signal).catch(() => null);
       if (specV3?.status === "ready" && specV3.payload) {
+        if (!isCurrent && specV3.run_id && specV3.run_id !== runId) return null;
         return parseNativeBlochDispersionPayload(specV3.payload, manifest, {
-          runId,
+          runId: specV3.run_id ?? eigenDataset.run_id ?? catalog?.run_id ?? runId,
           ...(folderPath ? { folderPath } : {}),
           ...(projectId ? { projectId } : {}),
           stageId: resolvedStageId,

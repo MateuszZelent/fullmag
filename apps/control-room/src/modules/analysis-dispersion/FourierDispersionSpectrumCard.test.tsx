@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { AnalysisContextStore } from "@/kernel/analysis";
+import { AnalysisContextStore, analysisRunCatalogStore } from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
 
 import { DISPERSION_RIGHT_TOOL_PANELS } from "./components/DispersionRightToolPanels";
@@ -17,6 +17,7 @@ import {
   type NativeEigenFourierSpectrumPayload,
 } from "./dispersionModel";
 import { dispersionModuleStore } from "./dispersionStore";
+import { useDispersionSessionSync } from "./useDispersionSessionSync";
 import {
   syncBlochModeFieldSelection,
   syncFourierModeFieldSelection,
@@ -120,6 +121,56 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
       colormapSelect!.dispatchEvent(new Event("change", { bubbles: true }));
     });
     expect(dispersionModuleStore.get().fourierColormap).toBe("viridis");
+  });
+
+  it("binds a field from the current-study alias to its concrete run", () => {
+    const source = { kind: "active-study", id: "active-study:current", sessionId: "session",
+      runId: "current", status: "running", label: "Active" } as const;
+    const context = new AnalysisContextStore({ activeSource: source });
+    analysisRunCatalogStore.setRunsForTesting([], "live-A");
+    const mode = { modeIndex: 2, frequencyGHz: 1.2, kCoordRadPerUm: 1, peakIntensity: 1, fieldAvailable: true };
+    try {
+      expect(syncFourierModeFieldSelection({ ...mode, runId: "live-A" }, context)?.runId).toBe("live-A");
+      expect(syncFourierModeFieldSelection({ ...mode, runId: "obsolete-run" }, context)).toBeNull();
+      expect(context.get().activeResultFieldRef?.runId).toBe("live-A");
+    } finally {
+      analysisRunCatalogStore.reset();
+    }
+  });
+
+  it("clears the previous Bloch data while the next source is still loading", () => {
+    function SessionSync() { useDispersionSessionSync(); return null; }
+    const source = { kind: "active-study", id: "study-A", sessionId: "session",
+      runId: "A", status: "running", label: "A" } as const;
+    const context = new AnalysisContextStore({ activeSource: source });
+    const api = { analysis: { frequencyDomain: { eigenFourierSpectrumV2: () => new Promise(() => {}) } } };
+    mount(<KernelContext.Provider value={{ analysisContext: context, api } as never}><SessionSync /></KernelContext.Provider>);
+    const stored = { samples: [], modes: [], axisLabel: "k", isCollinear: true,
+      kMinRadPerUm: 0, kMaxRadPerUm: 1, fMinGHz: 1, fMaxGHz: 2, branchCount: 2 };
+    act(() => dispersionModuleStore.setNativeBlochDispersion(stored));
+    expect(dispersionModuleStore.get().nativeBlochDispersion).toBe(stored);
+    act(() => context.setActiveSource({ ...source, id: "study-B", runId: "B", label: "B" }));
+    expect(dispersionModuleStore.get().nativeBlochDispersion).toBeNull();
+  });
+
+  it("does not query the old spectrum after a saved source changes", async () => {
+    const source = { kind: "saved-run", id: "saved-run:B", runId: "B", label: "B", folderPath: "folder-B" } as const;
+    const contextStore = new AnalysisContextStore({ activeSource: source });
+    const mode = { modeIndex: 2, modeId: "mode-0002", frequencyGHz: 1.2, intensityTotal: [1], intensityByComponent: {} };
+    const payload = { ...MOCK_PAYLOAD, runId: "A", generationId: "generation-A",
+      kVectorsRadPerM: [[0, 0, 0]] as const, modes: [mode] };
+    const calls: string[] = [];
+    const api = { getSessionScopeKey: () => null,
+      analysis: { eigen: { fourierQuery: async (runId: string) => { calls.push(runId); return {}; } } } };
+    const host = mount(
+      <KernelContext.Provider value={{ analysisContext: contextStore, api } as never}>
+        <FourierDispersionSpectrumCard material={DEFAULT_DISPERSION_MATERIAL} payload={payload} physicsRegime="de" />
+      </KernelContext.Provider>,
+    );
+    const row = host.querySelector<HTMLButtonElement>('[data-testid="fourier-single-point-list"] button')!;
+    await act(async () => { row.click(); });
+    expect(calls).toEqual([]);
+    expect(contextStore.get().activeResultFieldRef).toBeNull();
   });
 
   it("uses the generation-pinned query at the clicked k and opens the returned sparse field", async () => {
@@ -386,7 +437,7 @@ describe("Interactive Fourier Dispersion Plot, Inspector & Mode Jump", () => {
         frequencyGHz: 2.15,
         kVectorRadPerM: [12e6, 0, 0],
         kCoordRadPerUm: 12,
-        axisLabel: "k_x",
+        sampleId: "sample-0003",
         sampleLabel: "X",
         discretization: "fem",
         hasSpatialVector: true,

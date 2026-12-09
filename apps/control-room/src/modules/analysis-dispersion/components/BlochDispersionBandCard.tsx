@@ -10,10 +10,11 @@ import {
   type ResolvedChartThemePalette,
   type ScientificEChartPointSelectParams,
 } from "@/shared/charts/ScientificEChart";
-import type {
-  BlochDispersionModePoint,
-  NativeBlochDispersionPayload,
+import {
+  groupBlochDispersionBands,
+  type NativeBlochDispersionPayload,
 } from "@/shared/domain/analysis/blochDispersionLoader";
+import { escapeHtml } from "@/shared/analysis-charts/scientificChartFormatting";
 import { formatBlochWavevector } from "@/shared/domain/analysis/eigenWavevector";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
@@ -40,20 +41,7 @@ export function BlochDispersionBandCard({
   const analysisContext = useAnalysisContextStore();
   const selectedBlochMode = useDispersionSelector((s) => s.selectedBlochMode);
 
-  const branches = useMemo(() => {
-    const byBranch = new Map<number, BlochDispersionModePoint[]>();
-    for (const m of payload.modes) {
-      const list = byBranch.get(m.modeIndex) ?? [];
-      list.push(m);
-      byBranch.set(m.modeIndex, list);
-    }
-    return Array.from(byBranch.entries())
-      .sort((a, b) => a[0] - b[0])
-      .map(([branchIndex, list]) => ({
-        branchIndex,
-        modes: [...list].sort((a, b) => a.sampleIndex - b.sampleIndex),
-      }));
-  }, [payload.modes]);
+  const branches = useMemo(() => groupBlochDispersionBands(payload.modes), [payload.modes]);
 
   const activeMode = useMemo(() => {
     if (!selectedBlochMode) return null;
@@ -68,10 +56,10 @@ export function BlochDispersionBandCard({
       const samplePosByIndex = new Map<number, number>();
       payload.samples.forEach((s, idx) => samplePosByIndex.set(s.sampleIndex, idx));
 
-      const series = branches.map(({ branchIndex, modes }, idx) => {
+      const series = branches.map(({ label, modes }, idx) => {
         const color = palette.series[idx % palette.series.length] ?? palette.accent;
         return {
-          name: `Branch ${branchIndex + 1}`,
+          name: label,
           type: "line" as const,
           symbol: "circle",
           lineStyle: { width: 1.75, color },
@@ -113,9 +101,9 @@ export function BlochDispersionBandCard({
               compact: false,
             });
             return [
-              `<strong>${m.label}</strong> (Branch ${m.modeIndex + 1})`,
+              `<strong>${escapeHtml(m.label)}</strong>`,
               `f = ${formatScientificNumber(m.frequencyGHz, 3, "GHz")}`,
-              `${kTxt}`,
+              escapeHtml(kTxt),
               m.hasSpatialVector ? "Click to inspect 2D/3D Bloch mode" : "Spectrum only",
             ].join("<br/>");
           },
@@ -269,6 +257,7 @@ export function BlochDispersionBandCard({
             }}
           >
             <Button
+              disabled={!activeMode.hasSpatialVector}
               onClick={() =>
                 jumpToBlochModeVisualization(activeMode, "split-2d", analysisContext)
               }
@@ -280,6 +269,7 @@ export function BlochDispersionBandCard({
               <span>+2D</span>
             </Button>
             <Button
+              disabled={!activeMode.hasSpatialVector}
               onClick={() =>
                 jumpToBlochModeVisualization(activeMode, "split-3d", analysisContext)
               }
@@ -291,6 +281,7 @@ export function BlochDispersionBandCard({
               <span>+3D</span>
             </Button>
             <Button
+              disabled={!activeMode.hasSpatialVector}
               onClick={() =>
                 jumpToBlochModeVisualization(activeMode, "pin-b", analysisContext)
               }

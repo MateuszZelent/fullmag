@@ -794,7 +794,7 @@ export function FourierDispersionSpectrumCard({
         const revision = ++pickRevision.current;
         const commit = (mode: SelectedFourierMode) => {
           dispersionModuleStore.setSelectedFourierMode(mode);
-          syncFourierModeFieldSelection(mode, analysisContext);
+          syncFourierModeFieldSelection(mode, analysisContext, { expectedGenerationId: payload.generationId });
         };
         if (!queryAtK) {
           commit(nearest);
