@@ -133,9 +133,15 @@ test("analyzeMx3Source detects mid-stage m reset and alpha mutation and emits FE
       growth_rate: 1.25,
     },
   });
-  assert.match(femScript, /FEM_AIRBOX_CONFIG/);
-  assert.match(femScript, /"padding_factor": 4/);
-  assert.match(femScript, /"hmax_nm": 5/);
+  assert.match(femScript, /import fullmag as fm/);
+  assert.match(femScript, /study\.engine\("fem"\)/);
+  assert.match(femScript, /study\.device\("gpu", precision="double"\)/);
+  assert.match(femScript, /study\.universe\.mesh\(/);
+  assert.match(femScript, /maximum_element_size=5e-9/);
+  assert.match(femScript, /growth_rate=1\.25/);
+  assert.match(femScript, /film\.mesh\.thin_film\(/);
+  assert.match(femScript, /study\.build_domain_mesh\(\)/);
+  assert.doesNotMatch(femScript, /VARIANT_DEFAULT_SPEC|fullmagvalid_harness/);
 
   const fkScript = generateVariantScript(translated.study_py, {
     engine: "fullmag",
@@ -144,7 +150,12 @@ test("analyzeMx3Source detects mid-stage m reset and alpha mutation and emits FE
     precision: "double",
     fem_demag: "fredkin_koehler",
   });
-  assert.match(fkScript, /FEM_AIRBOX_CONFIG = None/);
+  assert.match(fkScript, /study\.engine\("fem"\)/);
+  assert.match(fkScript, /study\.device\("cpu", precision="double"\)/);
+  assert.match(fkScript, /film\.mesh\.thin_film\(/);
+  assert.match(fkScript, /study\.build_domain_mesh\(\)/);
+  assert.doesNotMatch(fkScript, /study\.universe\.mesh\(/);
+  assert.doesNotMatch(fkScript, /study\.universe\(/);
 
   const plan = renderVariantPlan({
     study_py: translated.study_py,

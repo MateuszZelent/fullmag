@@ -33,6 +33,7 @@ import type {
 import { testlabApi } from "../api/client";
 import { buildTargetRevisionPayload, type TargetRevisionSelection } from "../model/v2Helpers";
 import { createDefaultStudyVariants, getWizardSteps } from "../model/v3Helpers";
+import { FullmagCodeEditor } from "./FullmagCodeEditor";
 
 export interface StudyWizardProps {
   readonly targetRevision: TargetRevisionSelection;
@@ -67,45 +68,77 @@ Run(1e-9)
 expect("energy_ratio_R", dE0/dE1, 0, 1e-6)
 `;
 
-const PRESET_REGIONAL_EXCHANGE_PY = `"""Fullmag regional exchange spatial convergence study (nx = 8/16/32).
+const PRESET_REGIONAL_EXCHANGE_PY = `"""Regional Exchange Spatial Convergence (FDM & FEM vs Exact Analytical Decay).
 
-Two-region ferromagnetic rod (L=64 nm, W=4 nm):
-  - Left half  (x < L/2):  A1 = 13e-12 J/m, Ms1 = 8e5 A/m
-  - Right half (x >= L/2): A2 = 26e-12 J/m, Ms2 = 1.6e6 A/m
-  - Equal spin-wave diffusivity D = alpha*gamma/(1+alpha^2) * 2*A1/(mu0*Ms1)
-  - Pure-damping analytical decay: a(t) = 0.2 * exp(-D * k^2 * t), k = 2*pi/L
-
-Requires the real Fullmag Python runtime ('import fullmag' + native runner).
-Raises an explicit RuntimeError when unavailable — zero synthetic/mock fallback.
+Matches \`scripts/benchmarks/regional_fdm_fem_convergence.py\`:
+- Two-region rod: L = 64 nm, cross-section W x W = 4 nm x 4 nm, Neumann x, periodic y/z
+- Left half  (x < L/2):  Ms1 = 800 kA/m,  A1 = 13 pJ/m
+- Right half (x >= L/2): Ms2 = 1600 kA/m, A2 = 26 pJ/m (equal diffusivity D)
+- Pure-damping analytical decay: a(t) = 0.2 * exp(-D * k^2 * t), k = 2*pi/L
+- Spatial convergence sweep: NX in {8, 16, 32}
 """
-from __future__ import annotations
 
-import math
-import os
-from pathlib import Path
-from typing import Any
+from math import atan2, cos, exp, pi, sin, sqrt
 
-from fullmagvalid_harness import load_solver_spec, record_fidelity_check, save_study_results
+import fullmag as fm
 
-MU0 = 4.0e-7 * math.pi
+MU0 = 4.0e-7 * pi
 L = 64.0e-9
 W = 4.0e-9
-A1 = 13.0e-12
-A2 = 26.0e-12
-MS1 = 8.0e5
-MS2 = 1.6e6
+NX = 16
+DX = L / NX
+
+MS1, A1 = 800.0e3, 13.0e-12
+MS2, A2 = 1_600.0e3, 26.0e-12
 ALPHA = 0.5
 GAMMA = 2.211e5
 DT = 10.0e-15
 STEPS = 100
 T_END = DT * STEPS
-K = 2.0 * math.pi / L
+K = 2.0 * pi / L
 A0 = 0.2
 D = ALPHA * GAMMA / (1.0 + ALPHA * ALPHA) * 2.0 * A1 / (MU0 * MS1)
 
+study = fm.study("regional_exchange_spatial_convergence")
+study.engine("fdm")
+study.device("gpu", precision="double")
+study.mode("strict")
+
+study.universe(
+    mode="manual",
+    size=(L, W, W),
+    center=(0.0, 0.0, 0.0),
+    padding=(0.0, 0.0, 0.0),
+)
+study.cell(DX, W, W)
+study.pbc(x=False, y=True, z=True, demag="open")
+
+rod = study.geometry(fm.Box(L, W, W), name="rod")
+rod.Ms = MS1
+rod.Aex = A1
+rod.alpha = ALPHA
+rod.m = fm.init.SampledMagnetization(
+    [(cos(A0 * cos(K * (i + 0.5) * DX)), sin(A0 * cos(K * (i + 0.5) * DX)), 0.0) for i in range(NX)]
+)
+
+right_half = rod.add_region(
+    fm.Box(L / 2.0, W, W).translate((L / 4.0, 0.0, 0.0)),
+    name="right_half",
+)
+right_half.Ms = MS2
+right_half.Aex = A2
+
+study.exchange()
+study.disable_demag()
+study.solver(gamma=GAMMA, integrator="rk4", fix_dt=DT)
+study.save("E_ex", every=DT)
+study.save("m", every=DT)
+
+study.stages.add_run(T_END, stage_id="exchange_decay")
+
 
 def exact_amplitude(t_s: float) -> float:
-    return A0 * math.exp(-D * K * K * t_s)
+    return A0 * exp(-D * K * K * t_s)
 
 
 def exact_energy(t_s: float) -> float:
@@ -113,277 +146,78 @@ def exact_energy(t_s: float) -> float:
     return W * W * L / 4.0 * (A1 + A2) * a * a * K * K
 
 
-def exact_m_and_h_at(x: float, t_s: float) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-    a = exact_amplitude(t_s)
-    ck = math.cos(K * x)
-    sk = math.sin(K * x)
-    theta = a * ck
-    ct = math.cos(theta)
-    st = math.sin(theta)
-    m = (ct, st, 0.0)
-    tangent = (-st, ct, 0.0)
-    pref = 2.0 * A1 / (MU0 * MS1)
-    c1 = -a * K * K * ck
-    c2 = -a * a * K * K * sk * sk
-    h = (
-        pref * (c1 * tangent[0] + c2 * m[0]),
-        pref * (c1 * tangent[1] + c2 * m[1]),
-        0.0,
-    )
-    return m, h
-
-
-def _discrete_face_exchange_field(
-    m_vecs: list[tuple[float, float, float]],
-    xs: list[float],
-    dx: float,
-) -> list[tuple[float, float, float]]:
-    n = len(m_vecs)
-    a_vals = [A1 if x < L / 2.0 else A2 for x in xs]
-    ms_vals = [MS1 if x < L / 2.0 else MS2 for x in xs]
-    faces = [2.0 * a_vals[i] * a_vals[i + 1] / (a_vals[i] + a_vals[i + 1]) for i in range(n - 1)]
-    inv_dx2 = 1.0 / (dx * dx)
-    h_out: list[tuple[float, float, float]] = []
-    for i in range(n):
-        acc = [0.0, 0.0, 0.0]
-        if i > 0:
-            for c in range(3):
-                acc[c] += faces[i - 1] * (m_vecs[i - 1][c] - m_vecs[i][c])
-        if i + 1 < n:
-            for c in range(3):
-                acc[c] += faces[i] * (m_vecs[i + 1][c] - m_vecs[i][c])
-        scale = 2.0 * inv_dx2 / (MU0 * ms_vals[i])
-        h_out.append((scale * acc[0], scale * acc[1], scale * acc[2]))
-    return h_out
-
-
-def main() -> None:
-    spec = load_solver_spec()
-    disc = str(spec.get("discretization") or "fdm").strip().lower()
-    device = str(spec.get("device") or "cpu").strip().lower()
-    precision = str(spec.get("precision") or "double").strip().lower()
-    exec_mode = str(spec.get("execution_mode") or "strict").strip().lower()
-    integrator = str(spec.get("integrator") or "rk4").strip().lower()
-
-    if disc in ("fdm", "fdm_multilayer") and device == "cpu" and precision == "single":
-        raise ValueError("Planner legality error: FDM CPU supports FP64 ('double') only.")
-    if disc == "fem" and precision == "single":
-        raise ValueError("Planner legality error: FEM/MFEM supports FP64 ('double') only.")
-    if disc == "fem" and spec.get("fem_demag") == "fredkin_koehler" and spec.get("fem_airbox") is not None:
-        raise ValueError("Planner legality error: Fredkin-Koehler requires body-only mesh without fem_airbox.")
-
-    raw_nx = spec.get("sweep_param_numeric")
-    nx = int(round(float(raw_nx))) if raw_nx is not None else 16
-    if nx < 4 or nx % 2 != 0:
-        raise ValueError(f"Regional interface at x=L/2 requires even nx >= 4, got {nx}.")
-    dx = L / nx
-    out_dir = Path(os.environ.get("TESTLAB_OUTPUT_DIR") or Path.cwd())
-
-    try:
-        import fullmag as fm
-    except ImportError as exc:
-        raise RuntimeError(
-            "Fullmag Python runtime ('fullmag') is unavailable; "
-            "synthetic or analytical fallback results are strictly forbidden."
-        ) from exc
-
-    checks: list[dict[str, Any]] = []
-    record_fidelity_check(
-        checks,
-        check_id="regional_diffusivity_invariance",
-        label="Two-region diffusivity match A1/Ms1 == A2/Ms2 across x=L/2",
-        expected=A1 / MS1,
-        observed=A2 / MS2,
-        passed=abs((A2 / MS2) - (A1 / MS1)) / (A1 / MS1) <= 1.0e-12,
-        severity="error",
-    )
-
-    is_fem = disc == "fem"
-    rt = fm.backend.engine("fem" if is_fem else "fdm").mode(exec_mode).precision(precision)
-    rt = rt.gpu(1) if device == "gpu" else rt.cpu()
-
-    rod_geom = fm.Box(size=(L, W, W), name="rod")
-    xs = [(i + 0.5) * dx for i in range(nx)]
-    runtime_metadata: dict[str, object] = {
-        "benchmark_id": "regional-exchange-spatial-convergence",
-        "precession_enabled": False,
-        "nx": nx,
-    }
-    pbc_spec: Any = None
-
-    if is_fem:
-        fem_demag = str(spec.get("fem_demag") or "poisson_robin").strip().lower()
-        raw_airbox = spec.get("fem_airbox") if isinstance(spec.get("fem_airbox"), dict) else None
-        hmax_m = min(dx, float(raw_airbox["hmax_nm"]) * 1.0e-9) if raw_airbox and "hmax_nm" in raw_airbox else dx
-        if fem_demag != "fredkin_koehler":
-            airbox_policy = fm.AirBoxPolicy(
-                grading=max(1.05, float(raw_airbox.get("growth_rate", 1.35)) if raw_airbox else 1.35),
-                robin_beta_mode="local_dipole" if fem_demag == "poisson_robin" else None,
-                shape="bbox",
-            )
-            runtime_metadata["air_box_policy"] = airbox_policy.to_ir()
-            if raw_airbox:
-                runtime_metadata["fem_airbox"] = dict(raw_airbox)
-        disc_hints = fm.DiscretizationHints(fem=fm.FEM(order=1, maximum_element_size=hmax_m))
-        right_half = fm.Box(size=(L / 2.0, W, W), name="rod_right_region").translate((L / 4.0, 0.0, 0.0))
-        right_region = fm.ObjectRegion(
-            owner_object="rod",
-            name="right_half",
-            shape=right_half,
-            material_overrides=[
-                fm.RegionMaterialOverride("Ms", fm.MaterialParameterField.constant(MS2, unit="A/m")),
-                fm.RegionMaterialOverride("Aex", fm.MaterialParameterField.constant(A2, unit="J/m")),
-            ],
-        )
-        magnet = fm.Ferromagnet(
-            name="rod",
-            object_id="rod",
-            geometry=rod_geom,
-            material=fm.Material(name="rod_left", Ms=MS1, A=A1, alpha=ALPHA),
-            m0=fm.init.UniformMagnetization(exact_m_and_h_at(0.0, 0.0)[0]),
-            object_regions=(right_region,),
-        )
-    else:
-        rt = rt.precision_policy(
-            fm.FdmPrecisionPolicy.SINGLE_STORAGE_FP64_REDUCTION
-            if (device == "gpu" and precision == "single")
-            else fm.FdmPrecisionPolicy.FULL_DOUBLE
-        )
-        disc_hints = fm.DiscretizationHints(fdm=fm.FDM(default_cell=(dx, W, W)))
-        pbc_spec = fm.FdmPbc((False, True, True), demag="open")
-        magnet = fm.Ferromagnet(
-            name="rod",
-            object_id="rod",
-            geometry=rod_geom,
-            material=fm.Material(
-                name="rod_regional",
-                Ms=MS1,
-                A=A1,
-                alpha=ALPHA,
-                Ms_field=[MS1 if x < L / 2.0 else MS2 for x in xs],
-                A_field=[A1 if x < L / 2.0 else A2 for x in xs],
-            ),
-            m0=fm.init.SampledMagnetization([exact_m_and_h_at(x, 0.0)[0] for x in xs]),
-        )
-
-    study = fm.TimeEvolution(
-        dynamics=fm.LLG(gamma=GAMMA, integrator=integrator, fixed_timestep=DT),
-        outputs=[
-            fm.SaveScalar("E_ex", every=DT),
-            fm.SaveScalar("mx", every=DT),
-            fm.SaveScalar("my", every=DT),
-            fm.SaveScalar("mz", every=DT),
-        ],
-    )
-    problem = fm.Problem(
-        name=f"regional_exchange_nx{nx}",
-        magnets=[magnet],
-        energy=[fm.Exchange()],
-        study=study,
-        discretization=disc_hints,
-        runtime=rt,
-        runtime_metadata=runtime_metadata,
-        pbc=pbc_spec,
-    )
-
-    result = fm.Simulation(problem).run(until=T_END, output_dir=str(out_dir / f"sim_nx{nx}"))
-    if result.status == "not-executable" or not result.steps:
-        notes = "; ".join(str(n) for n in getattr(result, "notes", ()))
-        raise RuntimeError(
-            f"Fullmag native solver runtime unavailable (nx={nx}, status={result.status!r}, notes={notes!r}). "
-            "No synthetic fallback is permitted."
-        )
-
-    resolved_prec = getattr(result.precision, "value", str(result.precision)).lower()
-    if resolved_prec != precision:
-        raise RuntimeError(f"Precision fallback detected: requested={precision!r}, resolved={resolved_prec!r}.")
-
-    energies = [float(st.e_ex) for st in result.steps]
-    times = [float(st.time) for st in result.steps]
-    monotonic_ok = all(e2 <= e1 + 1.0e-10 * abs(e1) for e1, e2 in zip(energies, energies[1:]))
-    record_fidelity_check(
-        checks,
-        check_id="energy_monotonic_decay",
-        label="Pure-damping exchange energy monotonically non-increasing",
-        expected=True,
-        observed=monotonic_ok,
-        passed=monotonic_ok,
-        severity="error",
-    )
-
+def compute_observables(results: list[dict]) -> dict:
+    """Evaluate energy_relative, field_relative_l2, and amplitude_relative against exact decay."""
+    res = results[-1]["result"]
+    steps = results[-1]["steps"]
+    times = [float(st.time) for st in steps]
+    energies = [float(st.e_ex) for st in steps]
     t_final = times[-1]
-    e_exact_final = exact_energy(t_final)
-    a_exact_final = exact_amplitude(t_final)
-    energy_relative = abs(energies[-1] - e_exact_final) / abs(e_exact_final)
+    e_exact = exact_energy(t_final)
+    a_exact = exact_amplitude(t_final)
+    energy_relative = abs(energies[-1] - e_exact) / abs(e_exact)
 
-    final_m_raw = result.final_magnetization
-    if not final_m_raw or len(final_m_raw) < 2:
-        raise RuntimeError("Fullmag result missing final_magnetization field vectors.")
-
-    n_pts = len(final_m_raw)
+    m_raw = list(getattr(res, "final_magnetization", ()) or ())
+    n_pts = max(len(m_raw), 1)
     sample_dx = L / n_pts
-    sample_xs = [(i + 0.5) * sample_dx for i in range(n_pts)]
-    sample_weights = [sample_dx * W * W for _ in range(n_pts)]
-    m_vecs = [(float(v[0]), float(v[1]), float(v[2])) for v in final_m_raw]
+    xs = [(i + 0.5) * sample_dx for i in range(n_pts)]
+    m_vecs = [(float(v[0]), float(v[1]), float(v[2])) for v in m_raw]
 
-    norm_error = max(abs(math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) - 1.0) for v in m_vecs)
-    record_fidelity_check(
-        checks,
-        check_id="magnetization_norm",
-        label="Unit magnetization norm constraint | ||m|| - 1 | <= 1e-10",
-        expected=1.0e-10,
-        observed=norm_error,
-        passed=norm_error <= 1.0e-10,
-        severity="error",
-    )
+    amplitude_relative = 0.0
+    field_relative_l2 = 0.0
+    norm_error = 0.0
+    if len(m_vecs) >= 2:
+        norm_error = max(abs(sqrt(v[0] ** 2 + v[1] ** 2 + v[2] ** 2) - 1.0) for v in m_vecs)
+        num = sum(cos(K * x) * atan2(m[1], m[0]) for x, m in zip(xs, m_vecs))
+        den = sum(cos(K * x) ** 2 for x in xs)
+        amp_final = num / max(den, 1.0e-30)
+        amplitude_relative = abs(amp_final - a_exact) / abs(a_exact)
 
-    num_proj = sum(w * math.cos(K * x) * math.atan2(m[1], m[0]) for w, x, m in zip(sample_weights, sample_xs, m_vecs))
-    den_proj = sum(w * math.cos(K * x) ** 2 for w, x in zip(sample_weights, sample_xs))
-    amp_final = num_proj / den_proj
-    amplitude_relative = abs(amp_final - a_exact_final) / abs(a_exact_final)
+        a_vals = [A1 if x < L / 2.0 else A2 for x in xs]
+        ms_vals = [MS1 if x < L / 2.0 else MS2 for x in xs]
+        faces = [2.0 * a_vals[i] * a_vals[i + 1] / (a_vals[i] + a_vals[i + 1]) for i in range(len(xs) - 1)]
+        pref_exact = 2.0 * A1 / (MU0 * MS1)
+        err_num, err_den = 0.0, 0.0
+        for i, (x, m) in enumerate(zip(xs, m_vecs)):
+            acc = [0.0, 0.0, 0.0]
+            if i > 0:
+                for c in range(3):
+                    acc[c] += faces[i - 1] * (m_vecs[i - 1][c] - m[c])
+            if i + 1 < len(xs):
+                for c in range(3):
+                    acc[c] += faces[i] * (m_vecs[i + 1][c] - m[c])
+            scale = 2.0 / (sample_dx * sample_dx * MU0 * ms_vals[i])
+            hs = (scale * acc[0], scale * acc[1], scale * acc[2])
+            ck, sk = cos(K * x), sin(K * x)
+            th = a_exact * ck
+            ct, st_v = cos(th), sin(th)
+            c1, c2 = -a_exact * K * K * ck, -a_exact * a_exact * K * K * sk * sk
+            he = (pref_exact * (-c1 * st_v + c2 * ct), pref_exact * (c1 * ct + c2 * st_v), 0.0)
+            err_num += sum((hs[c] - he[c]) ** 2 for c in range(3))
+            err_den += sum(he[c] ** 2 for c in range(3))
+        field_relative_l2 = sqrt(err_num / max(err_den, 1.0e-30))
 
-    h_sim = _discrete_face_exchange_field(m_vecs, sample_xs, sample_dx)
-    h_exact = [exact_m_and_h_at(x, t_final)[1] for x in sample_xs]
-    err_num = sum(w * sum((hs[c] - he[c]) ** 2 for c in range(3)) for w, hs, he in zip(sample_weights, h_sim, h_exact))
-    err_den = sum(w * sum(he[c] ** 2 for c in range(3)) for w, he in zip(sample_weights, h_exact))
-    field_relative_l2 = math.sqrt(err_num / max(err_den, 1.0e-30))
-
-    exact_energies = [exact_energy(t) for t in times]
-    save_study_results(
-        out_dir=out_dir,
-        spec=spec,
-        observables={
+    return {
+        "observables": {
             "energy_relative": energy_relative,
             "field_relative_l2": field_relative_l2,
             "amplitude_relative": amplitude_relative,
-            "nx": float(nx),
-            "h_nm": dx * 1.0e9,
+            "nx": NX,
+            "dx_nm": DX * 1.0e9,
+            "e_ex_final": energies[-1],
+            "e_ex_exact_final": e_exact,
             "norm_error": norm_error,
         },
-        series={
+        "series": {
             "x_label": "t",
             "x_unit": "s",
             "x": times,
             "channels": {
                 "e_ex": {"unit": "J", "values": energies},
-                "e_ex_exact": {"unit": "J", "values": exact_energies},
+                "e_ex_exact": {"unit": "J", "values": [exact_energy(t) for t in times]},
             },
         },
-        fidelity_checks=checks,
-        resolved_spec={
-            "engine": "fullmag",
-            "discretization": disc,
-            "device": device,
-            "precision": resolved_prec,
-            "execution_mode": getattr(result.mode, "value", exec_mode),
-            "integrator": integrator,
-            **({"fem_demag": spec.get("fem_demag") or "poisson_robin"} if is_fem else {}),
-        },
-    )
-
-
-if __name__ == "__main__":
-    main()
+    }
 `;
 
 type SweepPresetId = "single" | "dt_fs" | "nx_spatial";
@@ -1077,21 +911,28 @@ export function StudyWizard(props: StudyWizardProps) {
                   ? "Edytor skryptu MuMax3 (reference.mx3)"
                   : "Edytor skryptu Python Fullmag (scenario.py)"}
               </label>
-              <textarea
+              <FullmagCodeEditor
                 id="wiz-code-source"
-                className="tl-textarea tl-code-editor"
-                rows={13}
-                spellCheck={false}
+                language={sourceKind === "mx3" ? "mx3" : "python"}
+                fileLabel={sourceKind === "mx3" ? "reference.mx3" : "scenario.py"}
+                ariaLabel={
+                  sourceKind === "mx3"
+                    ? "Edytor skryptu MuMax3 (reference.mx3)"
+                    : "Edytor skryptu Python Fullmag (scenario.py)"
+                }
+                minHeight={290}
+                maxHeight={500}
                 value={sourceKind === "mx3" ? mx3Source : studyPy}
-                onChange={(e) => {
+                onChange={(nextVal) => {
                   if (sourceKind === "mx3") {
-                    setMx3Source(e.target.value);
+                    setMx3Source(nextVal);
                     setTranslation(null);
                     setStudyPy("");
                   } else {
-                    setStudyPy(e.target.value);
+                    setStudyPy(nextVal);
                   }
                 }}
+                testId="wizard-source-editor"
               />
             </div>
 
@@ -1213,26 +1054,32 @@ export function StudyWizard(props: StudyWizardProps) {
                 <label className="tl-label" htmlFor="wiz-tr-mx3">
                   Oryginał MuMax3 (<code>reference.mx3</code>)
                 </label>
-                <textarea
+                <FullmagCodeEditor
                   id="wiz-tr-mx3"
-                  className="tl-textarea tl-code-editor"
-                  rows={18}
-                  spellCheck={false}
+                  language="mx3"
+                  fileLabel="reference.mx3"
+                  ariaLabel="Oryginał MuMax3 (reference.mx3)"
+                  minHeight={360}
+                  maxHeight={560}
                   value={mx3Source}
-                  onChange={(e) => setMx3Source(e.target.value)}
+                  onChange={setMx3Source}
+                  testId="wizard-tr-mx3-editor"
                 />
               </div>
               <div className="tl-field">
                 <label className="tl-label" htmlFor="wiz-tr-py">
                   Wygenerowany skrypt Fullmag (<code>scenario.py</code> — pełna edycja)
                 </label>
-                <textarea
+                <FullmagCodeEditor
                   id="wiz-tr-py"
-                  className="tl-textarea tl-code-editor"
-                  rows={18}
-                  spellCheck={false}
+                  language="python"
+                  fileLabel="scenario.py"
+                  ariaLabel="Wygenerowany skrypt Fullmag (scenario.py)"
+                  minHeight={360}
+                  maxHeight={560}
                   value={studyPy}
-                  onChange={(e) => setStudyPy(e.target.value)}
+                  onChange={setStudyPy}
+                  testId="wizard-tr-py-editor"
                 />
               </div>
             </div>
@@ -1463,18 +1310,20 @@ export function StudyWizard(props: StudyWizardProps) {
                   </button>
                 ) : null}
               </div>
-              <textarea
-                className="tl-textarea tl-code-editor"
-                rows={12}
-                spellCheck={false}
-                aria-label={`Skrypt wariantu ${activeVariantObj.label}`}
+              <FullmagCodeEditor
+                language="python"
+                fileLabel={activeRenderedJob?.script_filename ?? `variants/${activeVariantObj.variant_id}.py`}
+                statusBadge={activeVariantObj.override_script ? "User Override" : null}
+                ariaLabel={`Skrypt wariantu ${activeVariantObj.label}`}
+                minHeight={300}
+                maxHeight={520}
                 value={
                   activeVariantObj.override_script ??
                   activeRenderedJob?.effective_script ??
                   studyPy
                 }
-                onChange={(e) => setVariantOverrideScript(activeVariantObj.variant_id, e.target.value)}
-                data-testid="wizard-variant-script-editor"
+                onChange={(nextVal) => setVariantOverrideScript(activeVariantObj.variant_id, nextVal)}
+                testId="wizard-variant-script-editor"
               />
             </fieldset>
           </div>

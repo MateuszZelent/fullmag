@@ -3330,6 +3330,118 @@ dialog.tl-native-dialog::backdrop {
   box-shadow: var(--fm-focus-ring);
 }
 
+/* CodeMirror 6 interactive editor shell (ported from Control Room ScriptEditorModule) */
+.tl-cm-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--fm-border-control);
+  border-radius: var(--fm-radius-field);
+  background: var(--fm-editor-bg);
+  overflow: hidden;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.tl-cm-shell:focus-within {
+  border-color: var(--fm-accent);
+  box-shadow: var(--fm-focus-ring);
+}
+
+.tl-cm-shell--readonly {
+  border-color: var(--fm-border-subtle);
+}
+
+.tl-cm-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--fm-editor-gutter);
+  border-bottom: 1px solid var(--fm-border-subtle);
+  font-size: 11px;
+}
+
+.tl-cm-toolbar__left,
+.tl-cm-toolbar__right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.tl-cm-lang-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--fm-radius-pill);
+  border: 1px solid color-mix(in srgb, var(--fm-accent) 40%, var(--fm-border-subtle));
+  background: color-mix(in srgb, var(--fm-accent) 12%, transparent);
+  color: var(--fm-accent-text, var(--fm-accent));
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.tl-cm-file-label {
+  font-family: var(--fm-font-mono);
+  font-size: 11px;
+  color: var(--fm-text-secondary);
+}
+
+.tl-cm-meta {
+  font-family: var(--fm-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--fm-editor-gutter-text);
+  margin-right: 2px;
+}
+
+.tl-cm-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--fm-border-subtle);
+  border-radius: var(--fm-radius-field);
+  background: transparent;
+  color: var(--fm-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tl-cm-tool-btn:hover {
+  border-color: var(--fm-border-strong);
+  background: var(--fm-bg-hover);
+  color: var(--fm-text-primary);
+}
+
+.tl-cm-tool-btn--active {
+  border-color: color-mix(in srgb, var(--fm-accent) 55%, var(--fm-border-subtle));
+  background: color-mix(in srgb, var(--fm-accent) 14%, transparent);
+  color: var(--fm-text-primary);
+}
+
+.tl-cm-host {
+  width: 100%;
+  min-width: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.tl-cm-host > .cm-editor {
+  flex: 1 1 auto;
+  min-height: inherit;
+  max-height: inherit;
+}
+
 .tl-fidelity-banner {
   padding: 10px 12px;
   border-radius: var(--fm-radius-field);

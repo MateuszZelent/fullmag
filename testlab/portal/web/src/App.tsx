@@ -52,6 +52,7 @@ import { HubUpdateModal } from "./components/HubUpdateModal";
 import { BottomDock, type BottomDockTabId } from "./components/BottomDock";
 import { CommandPalette, type CommandPaletteAction } from "./components/CommandPalette";
 import { EnvironmentsView } from "./components/EnvironmentsView";
+import { FullmagCodeEditor } from "./components/FullmagCodeEditor";
 import { LeftNavigationPanel } from "./components/LeftNavigationPanel";
 import { QueueView } from "./components/QueueView";
 import { RegressionMatrixView } from "./components/RegressionMatrixView";
@@ -2024,7 +2025,16 @@ export function App() {
                                     </p>
                                   </div>
                                 </div>
-                                <pre className="tl-code-block">{selectedVersionObj.manifest_yaml}</pre>
+                                <FullmagCodeEditor
+                                  language="yaml"
+                                  readOnly
+                                  fileLabel={selectedVersionObj.layout.manifest_path}
+                                  ariaLabel="Manifest YAML scenariusza"
+                                  minHeight={380}
+                                  maxHeight={640}
+                                  value={selectedVersionObj.manifest_yaml}
+                                  testId="yaml-tab-editor"
+                                />
                               </div>
                             ) : selectedScenario ? (
                               <ScenarioCard

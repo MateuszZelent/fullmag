@@ -132,12 +132,6 @@ function formatPythonInt(val: number): string {
   return String(rounded);
 }
 
-function formatSafePythonNumber(val: unknown, fallback: number): string {
-  const num = typeof val === "number" ? val : Number(val);
-  const chosen = Number.isFinite(num) ? (Object.is(num, -0) ? 0 : num) : fallback;
-  return String(chosen);
-}
-
 function formatScaledNumber(val: number): string {
   if (!Number.isFinite(val)) {
     throw new Error(`Non-finite scaled numeric value: ${String(val)}`);
@@ -891,9 +885,13 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   let aexVal = 13e-12;
   let ku1Val = 0.0;
   let anisUVal: [number, number, number] = [0, 0, 1];
+  let dindVal = 0.0;
+  let dbulkVal = 0.0;
+  let bExtVal: [number, number, number] | null = null;
   let enableDemag = true;
   let initialAlpha = 0.02;
   let fixDtVal: number | null = null;
+  let tableAutoSaveS: number | null = null;
 
   const diagnostics: ImporterDiagnosticItem[] = [];
   const extractedExpects: Mx3ExpectExpression[] = [];
@@ -974,6 +972,15 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       continue;
     }
 
+    if (/^TableAutoSave\s*\(/i.test(stripped)) {
+      const inner = extractCallInner(stripped.replace(/;$/, ""), /^TableAutoSave\s*\(/i);
+      const parsed = inner !== null ? parseSimpleNumberExpr(inner) : null;
+      if (parsed !== null && parsed > 0) {
+        tableAutoSaveS = parsed;
+      }
+      continue;
+    }
+
     const assignMatch = stripped.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$/);
     if (assignMatch) {
       const lhs = assignMatch[1] ?? "";
@@ -998,6 +1005,17 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
           ku1Val = parsed;
         } else {
           recordUnsupportedExpr(lineNo, "Ku1", "unsupported_numeric_expression", rhs, `${ku1Val}`);
+        }
+      } else if (lhs === "Dind") {
+        const parsed = parseSimpleNumberExpr(rhs);
+        if (parsed !== null) dindVal = parsed;
+      } else if (lhs === "Dbulk") {
+        const parsed = parseSimpleNumberExpr(rhs);
+        if (parsed !== null) dbulkVal = parsed;
+      } else if (lhs === "B_ext") {
+        const parsedVec = parseMx3Vector3(rhs);
+        if (parsedVec !== null) {
+          bExtVal = parsedVec;
         }
       } else if (lhs === "anisU") {
         const parsedVec = parseMx3Vector3(rhs);
@@ -1037,7 +1055,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
               symbol: "alpha",
               message:
                 `Zmiana tlumienia 'alpha = ${formatPythonFloat(parsed)}' po wczesniejszym etapie (linia ${lineNo}). ` +
-                "Standardowy emitter.py:722 oznacza mutacje miedzy etapami jako nieobslugiwane; wygenerowany study.py wymusza jawna aktualizacje alpha.",
+                "Standardowy emitter.py:722 oznacza mutacje miedzy etapami jako nieobslugiwane; wygenerowany skrypt Fullmaga aktualizuje film.alpha przed kolejnym etapem.",
               severity: "unsupported",
             });
           }
@@ -1057,7 +1075,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
             symbol: "m",
             message:
               `Ponowne ustawienie magnetyzacji 'm = uniform(${parsedVec.join(", ")})' miedzy etapami (linia ${lineNo}). ` +
-              "Standardowy emitter.py:722 pomija reset m miedzy etapami, powodujac rozbieznosc warunkow poczatkowych; wygenerowany study.py wymusza jawny reset stanu m.",
+              "Standardowy emitter.py:722 pomija reset m miedzy etapami, powodujac rozbieznosc warunkow poczatkowych; wygenerowany skrypt Fullmaga wykonuje jawny reset film.m przed kolejnym etapem.",
             severity: "unsupported",
           });
         }
@@ -1128,6 +1146,9 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
 
   const g = grid ?? [32, 32, 1];
   const c = cell ?? [4e-9, 4e-9, 4e-9];
+  const lx = g[0] * c[0];
+  const ly = g[1] * c[1];
+  const lz = g[2] * c[2];
   const effectiveStages: readonly StagePlan[] =
     stages.length > 0
       ? stages
@@ -1136,306 +1157,111 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   const fmtVec3 = (v: readonly [number, number, number]): string =>
     `(${formatPythonFloat(v[0])}, ${formatPythonFloat(v[1])}, ${formatPythonFloat(v[2])})`;
 
-  const stageLines = effectiveStages
-    .map((stage, idx) => {
-      const stageIdx = idx + 1;
-      const linesOut: string[] = [`    # Stage ${stageIdx} (source .mx3 line ${formatPythonInt(stage.line)})`];
-      if (stage.resetM !== null) {
-        linesOut.push(
-          `    # FIDELITY FIX: explicit mid-stage m reset from .mx3 line ${formatPythonInt(stage.line)}`,
-        );
-      }
-      const kindLiteral = stage.kind === "run" ? pyStringLiteral("llg") : pyStringLiteral(stage.kind);
-      const durationField =
-        stage.kind === "run"
-          ? formatPythonFloat(stage.durationS ?? 1e-9)
-          : "None";
-      const resetMField =
-        stage.resetM !== null ? `_normalize_vec3(${fmtVec3(stage.resetM)})` : "None";
-      linesOut.push(
-        `    stages_spec.append({`,
-        `        "stage_index": ${formatPythonInt(stageIdx)},`,
-        `        "kind": ${kindLiteral},`,
-        `        "duration_s": ${durationField},`,
-        `        "alpha": ${formatPythonFloat(stage.alpha)},`,
-        `        "reset_m": ${resetMField},`,
-        `        "source_line": ${formatPythonInt(stage.line)},`,
-        `    })`,
+  const outLines: string[] = [
+    '"""Auto-translated Fullmag physical study from MuMax3 (.mx3).',
+    "",
+    `Grid: ${g[0]} x ${g[1]} x ${g[2]} cells (${formatScaledNumber(c[0])} x ${formatScaledNumber(c[1])} x ${formatScaledNumber(c[2])} m),`,
+    `domain: ${formatScaledNumber(lx)} x ${formatScaledNumber(ly)} x ${formatScaledNumber(lz)} m.`,
+    '"""',
+    "",
+    "import fullmag as fm",
+    "",
+    'study = fm.study("mx3_translated_study")',
+    'study.engine("fdm")',
+    'study.device("gpu", precision="double")',
+    'study.mode("strict")',
+    "",
+    "study.universe(",
+    '    mode="manual",',
+    `    size=(${formatScaledNumber(lx)}, ${formatScaledNumber(ly)}, ${formatScaledNumber(lz)}),`,
+    "    center=(0.0, 0.0, 0.0),",
+    "    padding=(0.0, 0.0, 0.0),",
+    ")",
+    `study.cell(${formatScaledNumber(c[0])}, ${formatScaledNumber(c[1])}, ${formatScaledNumber(c[2])})`,
+    "",
+    `film = study.geometry(fm.Box(${formatScaledNumber(lx)}, ${formatScaledNumber(ly)}, ${formatScaledNumber(lz)}), name="film")`,
+    `film.Ms = ${formatScaledNumber(msatVal)}`,
+    `film.Aex = ${formatScaledNumber(aexVal)}`,
+  ];
+
+  if (ku1Val !== 0.0) {
+    outLines.push(`film.Ku1 = ${formatScaledNumber(ku1Val)}`);
+    outLines.push(`film.anisU = ${fmtVec3(anisUVal)}`);
+  }
+  if (dindVal !== 0.0) {
+    outLines.push(`film.Dind = ${formatScaledNumber(dindVal)}`);
+  }
+  if (dbulkVal !== 0.0) {
+    outLines.push(`film.Dbulk = ${formatScaledNumber(dbulkVal)}`);
+  }
+  outLines.push(`film.alpha = ${formatPythonFloat(effectiveStages[0]!.alpha)}`);
+  outLines.push(`film.m = fm.init.UniformMagnetization(${fmtVec3(initialMVec)})`);
+  outLines.push("");
+
+  if (bExtVal !== null && (bExtVal[0] !== 0 || bExtVal[1] !== 0 || bExtVal[2] !== 0)) {
+    outLines.push(
+      `study.b_ext(${formatScaledNumber(bExtVal[0])}, ${formatScaledNumber(bExtVal[1])}, ${formatScaledNumber(bExtVal[2])})`,
+    );
+  }
+  outLines.push("study.exchange()");
+  if (enableDemag) {
+    outLines.push("study.demag()");
+  } else {
+    outLines.push("study.disable_demag()");
+  }
+
+  const solverArgs: string[] = ['integrator="rk4"'];
+  if (fixDtVal !== null) {
+    solverArgs.push(`fix_dt=${formatScaledNumber(fixDtVal)}`);
+  }
+  outLines.push(`study.solver(${solverArgs.join(", ")})`);
+
+  const saveEvery = tableAutoSaveS ?? 20.0e-12;
+  outLines.push("");
+  outLines.push(`study.save("E_total", every=${formatScaledNumber(saveEvery)})`);
+  if (ku1Val !== 0.0) {
+    outLines.push(`study.save("E_ani", every=${formatScaledNumber(saveEvery)})`);
+  }
+  outLines.push(`study.save("m", every=${formatScaledNumber(saveEvery)})`);
+
+  let prevAlpha = effectiveStages[0]!.alpha;
+  for (let idx = 0; idx < effectiveStages.length; idx += 1) {
+    const st = effectiveStages[idx]!;
+    const stageNum = idx + 1;
+    outLines.push("");
+    const hasReset = st.resetM !== null;
+    const hasAlphaChange = idx > 0 && Math.abs(st.alpha - prevAlpha) > 1e-15;
+    if (hasReset || hasAlphaChange) {
+      outLines.push(
+        `# Stage ${stageNum} (.mx3 line ${formatPythonInt(st.line)}) — FIDELITY FIX: explicit state/parameter update`,
       );
-      return linesOut.join("\n");
-    })
-    .join("\n\n");
-
-  const studyPy = `"""Auto-translated Fullmag Physical Study (from MuMax3 .mx3 source).
-
-Edit this script freely. FullMagValid passes solver variant configuration via
-FULLMAGVALID_SOLVER_SPEC_JSON and records execution provenance + fidelity checks.
-Requires the real Fullmag Python runtime (\`import fullmag\`); raises RuntimeError
-if unavailable (no synthetic fallback).
-"""
-from __future__ import annotations
-
-import math
-import os
-from pathlib import Path
-from typing import Any
-
-from fullmagvalid_harness import load_solver_spec, record_fidelity_check, save_study_results
-
-
-def _normalize_vec3(vec: tuple[float, float, float]) -> tuple[float, float, float]:
-    norm = math.sqrt(vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2])
-    if not math.isfinite(norm) or norm <= 0.0:
-        return (1.0, 0.0, 0.0)
-    return (vec[0] / norm, vec[1] / norm, vec[2] / norm)
-
-
-def _vec_close(a: tuple[float, float, float], b: tuple[float, float, float], tol: float = 1e-12) -> bool:
-    return all(abs(float(x) - float(y)) <= tol for x, y in zip(a, b))
-
-
-def build_study_config() -> dict[str, Any]:
-    spec = load_solver_spec()
-    return {
-        "grid": (${formatPythonInt(g[0])}, ${formatPythonInt(g[1])}, ${formatPythonInt(g[2])}),
-        "cell_m": ${fmtVec3(c)},
-        "Msat": ${formatPythonFloat(msatVal)},
-        "Aex": ${formatPythonFloat(aexVal)},
-        "Ku1": ${formatPythonFloat(ku1Val)},
-        "anisU": ${fmtVec3(anisUVal)},
-        "enable_demag": ${enableDemag ? "True" : "False"},
-        "initial_m": _normalize_vec3(${fmtVec3(initialMVec)}),
-        "fix_dt_s": ${fixDtVal !== null ? formatPythonFloat(fixDtVal) : "None"},
-        "solver_spec": spec,
+    } else {
+      outLines.push(`# Stage ${stageNum} (.mx3 line ${formatPythonInt(st.line)})`);
     }
-
-
-def _build_runtime_and_discretization(fm: Any, cfg: dict[str, Any]) -> tuple[Any, Any, dict[str, object]]:
-    spec = cfg["solver_spec"]
-    disc = str(spec.get("discretization") or "fdm").strip().lower()
-    device = str(spec.get("device") or "cpu").strip().lower()
-    precision = str(spec.get("precision") or "double").strip().lower()
-    exec_mode = str(spec.get("execution_mode") or "strict").strip().lower()
-
-    is_fem = disc == "fem"
-    rt = fm.backend.engine("fem" if is_fem else "fdm").mode(exec_mode).precision(precision)
-    rt = rt.gpu(1) if device == "gpu" else rt.cpu()
-
-    runtime_metadata: dict[str, object] = {}
-    if is_fem:
-        airbox_cfg = spec.get("fem_airbox") if isinstance(spec.get("fem_airbox"), dict) else None
-        cell_m = cfg["cell_m"]
-        hmax_m = float(airbox_cfg["hmax_nm"]) * 1.0e-9 if airbox_cfg and "hmax_nm" in airbox_cfg else max(cell_m)
-        disc_hints = fm.DiscretizationHints(fem=fm.FEM(order=1, maximum_element_size=hmax_m))
-        if airbox_cfg is not None:
-            runtime_metadata["fem_airbox"] = dict(airbox_cfg)
-    else:
-        if device == "gpu" and precision == "single":
-            rt = rt.precision_policy(fm.FdmPrecisionPolicy.SINGLE_STORAGE_FP64_REDUCTION)
-        else:
-            rt = rt.precision_policy(fm.FdmPrecisionPolicy.FULL_DOUBLE)
-        disc_hints = fm.DiscretizationHints(fdm=fm.FDM(default_cell=cfg["cell_m"]))
-
-    return rt, disc_hints, runtime_metadata
-
-
-def main() -> None:
-    cfg = build_study_config()
-    spec = cfg["solver_spec"]
-    out_dir = Path(os.environ.get("TESTLAB_OUTPUT_DIR") or Path.cwd())
-
-    try:
-        import fullmag as fm
-    except ImportError as exc:
-        raise RuntimeError(
-            "Fullmag Python API ('fullmag') is not installed or not on PYTHONPATH. "
-            "Auto-translated study requires the real Fullmag runtime (no synthetic fallback)."
-        ) from exc
-
-    disc = str(spec.get("discretization") or "fdm").strip().lower()
-    device = str(spec.get("device") or "cpu").strip().lower()
-    precision = str(spec.get("precision") or "double").strip().lower()
-    exec_mode = str(spec.get("execution_mode") or "strict").strip().lower()
-    integrator = str(spec.get("integrator") or "rk4").strip().lower()
-    runtime, disc_hints, runtime_metadata = _build_runtime_and_discretization(fm, cfg)
-
-    nx, ny, nz = cfg["grid"]
-    dx, dy, dz = cfg["cell_m"]
-    sample_geom = fm.Box(size=(nx * dx, ny * dy, nz * dz), name="sample")
-    energy_terms = [fm.Exchange()] + ([fm.Demag()] if cfg["enable_demag"] else [])
-
-    fidelity_checks: list[dict[str, Any]] = []
-    stages_spec: list[dict[str, Any]] = []
-
-${stageLines}
-
-    dt_s = cfg["fix_dt_s"]
-    sweep_name = str(spec.get("sweep_param_name") or "").strip().lower()
-    if sweep_name in ("dt", "fixdt") and spec.get("sweep_param_si") is not None:
-        dt_s = float(spec["sweep_param_si"])
-
-    current_m0 = cfg["initial_m"]
-    x_t: list[float] = []
-    mx_vals: list[float] = []
-    my_vals: list[float] = []
-    mz_vals: list[float] = []
-    e_total_vals: list[float] = []
-    t_offset_s = 0.0
-    last_result: Any = None
-
-    for st_cfg in stages_spec:
-        idx = int(st_cfg["stage_index"])
-        alpha = float(st_cfg["alpha"])
-        if st_cfg["reset_m"] is not None:
-            current_m0 = st_cfg["reset_m"]
-
-        mat = fm.Material(
-            name=f"stage_{idx}_mat",
-            Ms=cfg["Msat"],
-            A=cfg["Aex"],
-            alpha=alpha,
-            Ku1=cfg["Ku1"],
-            anisU=cfg["anisU"],
-        )
-        magnet = fm.Ferromagnet(
-            name="sample",
-            object_id="sample",
-            geometry=sample_geom,
-            material=mat,
-            m0=fm.init.UniformMagnetization(current_m0),
-        )
-
-        if st_cfg["kind"] == "llg":
-            duration_s = float(st_cfg["duration_s"])
-            sample_every = max(dt_s or 1e-12, duration_s / 50.0)
-            llg_kwargs: dict[str, Any] = {"integrator": integrator}
-            if dt_s is not None:
-                llg_kwargs["fixed_timestep"] = dt_s
-            study: Any = fm.TimeEvolution(
-                dynamics=fm.LLG(**llg_kwargs),
-                outputs=[
-                    fm.SaveScalar("E_total", every=sample_every),
-                    fm.SaveScalar("mx", every=sample_every),
-                    fm.SaveScalar("my", every=sample_every),
-                    fm.SaveScalar("mz", every=sample_every),
-                ],
-            )
-        else:
-            study = fm.Relaxation()
-
-        prob = fm.Problem(
-            name=f"mx3_stage_{idx}",
-            magnets=[magnet],
-            energy=energy_terms,
-            study=study,
-            discretization=disc_hints,
-            runtime=runtime,
-            runtime_metadata=dict(runtime_metadata),
-        )
-
-        obs_m0 = tuple(float(c) for c in prob.magnets[0].m0.value)
-        obs_alpha = float(prob.magnets[0].material.alpha)
-        if st_cfg["reset_m"] is not None:
-            record_fidelity_check(
-                fidelity_checks,
-                check_id=f"stage_{idx}_m_reset",
-                label=f"Stage {idx} explicit magnetization reset",
-                expected=list(current_m0),
-                observed=list(obs_m0),
-                passed=_vec_close(obs_m0, current_m0),
-                severity="error",
-                source_line=int(st_cfg["source_line"]),
-            )
-        record_fidelity_check(
-            fidelity_checks,
-            check_id=f"stage_{idx}_alpha",
-            label=f"Stage {idx} damping alpha",
-            expected=alpha,
-            observed=obs_alpha,
-            passed=math.isclose(obs_alpha, alpha, rel_tol=0.0, abs_tol=1e-12),
-            severity="error",
-            source_line=int(st_cfg["source_line"]),
-        )
-
-        run_kwargs: dict[str, Any] = {"output_dir": str(out_dir / f"stage_{idx}")}
-        if st_cfg["kind"] == "llg":
-            run_kwargs["until"] = float(st_cfg["duration_s"])
-        res = fm.Simulation(prob).run(**run_kwargs)
-        if getattr(res, "status", None) == "not-executable" or not getattr(res, "steps", None):
-            notes = "; ".join(str(n) for n in getattr(res, "notes", ()))
-            raise RuntimeError(
-                f"Fullmag native solver runtime unavailable for stage {idx} "
-                f"(status={getattr(res, 'status', None)!r}, notes={notes!r}). "
-                "Silent fallback or synthetic results are strictly forbidden."
-            )
-
-        resolved_prec = getattr(res.precision, "value", str(getattr(res, "precision", precision))).lower()
-        if resolved_prec != precision:
-            raise RuntimeError(
-                f"Precision fallback detected in stage {idx}: "
-                f"requested={precision!r}, resolved={resolved_prec!r}."
-            )
-
-        for step in res.steps:
-            t_val = t_offset_s + float(step.time)
-            if x_t and t_val <= x_t[-1]:
-                continue
-            x_t.append(t_val)
-            mx_vals.append(float(step.mx))
-            my_vals.append(float(step.my))
-            mz_vals.append(float(step.mz))
-            e_total_vals.append(float(step.e_total))
-
-        if st_cfg["kind"] == "llg":
-            t_offset_s += float(st_cfg["duration_s"])
-        elif res.steps:
-            t_offset_s += float(res.steps[-1].time)
-        last_result = res
-
-    if last_result is None or not last_result.steps:
-        raise RuntimeError("No simulation steps were produced by Fullmag runtime.")
-
-    final_step = last_result.steps[-1]
-    observables: dict[str, Any] = {
-        "stages_executed": len(stages_spec),
-        "mx_final": float(final_step.mx),
-        "my_final": float(final_step.my),
-        "mz_final": float(final_step.mz),
-        "e_total_final": float(final_step.e_total),
+    if (st.resetM !== null) {
+      outLines.push(`film.m = fm.init.UniformMagnetization(${fmtVec3(st.resetM)})`);
     }
-    series: dict[str, Any] = {
-        "x_label": "t",
-        "x_unit": "s",
-        "x": x_t,
-        "channels": {
-            "mx": {"unit": "1", "values": mx_vals},
-            "my": {"unit": "1", "values": my_vals},
-            "mz": {"unit": "1", "values": mz_vals},
-            "e_total": {"unit": "J", "values": e_total_vals},
-        },
+    if (hasAlphaChange) {
+      outLines.push(`film.alpha = ${formatPythonFloat(st.alpha)}`);
     }
-    resolved_spec: dict[str, Any] = {
-        "engine": "fullmag",
-        "discretization": disc,
-        "device": device,
-        "precision": getattr(last_result.precision, "value", precision),
-        "execution_mode": getattr(last_result.mode, "value", exec_mode),
-        "integrator": integrator,
-        **({"fem_demag": spec.get("fem_demag")} if disc == "fem" and spec.get("fem_demag") else {}),
+    prevAlpha = st.alpha;
+
+    if (st.kind === "run") {
+      outLines.push(
+        `study.stages.add_run(${formatScaledNumber(st.durationS ?? 1e-9)}, stage_id="stage_${formatPythonInt(stageNum)}")`,
+      );
+    } else if (st.kind === "relax") {
+      outLines.push(
+        `study.stages.add_relax(stage_id="relax_${formatPythonInt(stageNum)}", algorithm="projected_gradient_bb", max_steps=6000, tolT=1.0e-6)`,
+      );
+    } else {
+      outLines.push(
+        `study.stages.add_minimize(stage_id="minimize_${formatPythonInt(stageNum)}", tolT=1.0e-6, max_steps=50000)`,
+      );
     }
-    save_study_results(
-        out_dir=out_dir,
-        spec=spec,
-        observables=observables,
-        series=series,
-        fidelity_checks=fidelity_checks,
-        resolved_spec=resolved_spec,
-    )
+  }
 
-
-if __name__ == "__main__":
-    main()
-`;
+  const studyPy = `${outLines.join("\n")}\n`;
 
   const fidelityStatus: FidelityStatusKind =
     diagnostics.length > 0 ? "warning" : "verified";
@@ -1452,6 +1278,393 @@ if __name__ == "__main__":
   };
 }
 
+function stripCallStatement(source: string, callRegex: RegExp): string {
+  const lines = source.split("\n");
+  const out: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    if (callRegex.test(line)) {
+      let depth = 0;
+      let started = false;
+      while (i < lines.length) {
+        const cur = lines[i]!.replace(/#.*$/, "");
+        for (const ch of cur) {
+          if (ch === "(") {
+            depth += 1;
+            started = true;
+          } else if (ch === ")") {
+            depth = Math.max(0, depth - 1);
+          }
+        }
+        i += 1;
+        if (started && depth === 0) break;
+      }
+      continue;
+    }
+    out.push(line);
+    i += 1;
+  }
+  return out.join("\n");
+}
+
+function replaceOrInsertCall(
+  source: string,
+  callRegex: RegExp,
+  replacement: string,
+  anchorRegex: RegExp,
+  position: "after" | "before" = "after",
+): string {
+  const lines = source.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    if (callRegex.test(lines[i]!)) {
+      let endIdx = i;
+      let depth = 0;
+      let started = false;
+      while (endIdx < lines.length) {
+        const cur = lines[endIdx]!.replace(/#.*$/, "");
+        for (const ch of cur) {
+          if (ch === "(") {
+            depth += 1;
+            started = true;
+          } else if (ch === ")") {
+            depth = Math.max(0, depth - 1);
+          }
+        }
+        if (started && depth === 0) break;
+        endIdx += 1;
+      }
+      const next = [...lines.slice(0, i), ...replacement.split("\n"), ...lines.slice(endIdx + 1)];
+      return next.join("\n");
+    }
+  }
+
+  for (let i = 0; i < lines.length; i += 1) {
+    if (anchorRegex.test(lines[i]!)) {
+      let endIdx = i;
+      let depth = 0;
+      let started = false;
+      while (endIdx < lines.length) {
+        const cur = lines[endIdx]!.replace(/#.*$/, "");
+        for (const ch of cur) {
+          if (ch === "(") {
+            depth += 1;
+            started = true;
+          } else if (ch === ")") {
+            depth = Math.max(0, depth - 1);
+          }
+        }
+        if (started && depth === 0) break;
+        endIdx += 1;
+      }
+      const insertAt = position === "after" ? endIdx + 1 : i;
+      const next = [...lines.slice(0, insertAt), ...replacement.split("\n"), ...lines.slice(insertAt)];
+      return next.join("\n");
+    }
+  }
+  return `${source.trimEnd()}\n${replacement}\n`;
+}
+
+function extractBoxDimensionsFromStudy(source: string): [number, number, number] | null {
+  const boxMatch = source.match(/fm\.Box\s*\(([^)]+)\)/);
+  if (boxMatch?.[1]) {
+    const inner = boxMatch[1].replace(/size\s*=\s*\(([^)]+)\)/, "$1");
+    const parts = splitTopLevelArgs(inner);
+    if (parts && parts.length >= 3) {
+      const lx = parseSimpleNumberExpr(parts[0]!);
+      const ly = parseSimpleNumberExpr(parts[1]!);
+      const lz = parseSimpleNumberExpr(parts[2]!);
+      if (lx !== null && ly !== null && lz !== null && lx > 0 && ly > 0 && lz > 0) {
+        return [lx, ly, lz];
+      }
+    }
+  }
+  const uniMatch = source.match(/size\s*=\s*\(\s*([^,()]+)\s*,\s*([^,()]+)\s*,\s*([^,()]+)\s*\)/);
+  if (uniMatch) {
+    const lx = parseSimpleNumberExpr(uniMatch[1]!);
+    const ly = parseSimpleNumberExpr(uniMatch[2]!);
+    const lz = parseSimpleNumberExpr(uniMatch[3]!);
+    if (lx !== null && ly !== null && lz !== null && lx > 0 && ly > 0 && lz > 0) {
+      return [lx, ly, lz];
+    }
+  }
+  return null;
+}
+
+function updateStudySolverCall(
+  source: string,
+  studyVar: string,
+  integrator: string | null | undefined,
+  sweepDtS: number | null,
+): string {
+  const solverRe = new RegExp(`^(\\s*)${studyVar}\\.solver\\(([^\\n)]*)\\)`, "m");
+  const match = source.match(solverRe);
+  if (!match) {
+    const parts: string[] = [];
+    if (integrator) parts.push(`integrator=${pyStringLiteral(integrator)}`);
+    if (sweepDtS !== null) parts.push(`fix_dt=${formatScaledNumber(sweepDtS)}`);
+    if (parts.length === 0) return source;
+    return replaceOrInsertCall(
+      source,
+      new RegExp(`^\\s*${studyVar}\\.solver\\(`),
+      `${studyVar}.solver(${parts.join(", ")})`,
+      new RegExp(`^\\s*${studyVar}\\.(?:demag|disable_demag|exchange)\\(`),
+      "after",
+    );
+  }
+
+  let argsText = (match[2] ?? "").trim();
+  if (integrator) {
+    if (/\bintegrator\s*=/.test(argsText)) {
+      argsText = argsText.replace(/\bintegrator\s*=\s*(?:"[^"]*"|'[^']*')/, `integrator=${pyStringLiteral(integrator)}`);
+    } else {
+      argsText = argsText ? `${argsText}, integrator=${pyStringLiteral(integrator)}` : `integrator=${pyStringLiteral(integrator)}`;
+    }
+  }
+  if (sweepDtS !== null) {
+    const dtLiteral = formatScaledNumber(sweepDtS);
+    if (/\bfix_dt\s*=/.test(argsText)) {
+      argsText = argsText.replace(/\bfix_dt\s*=\s*[^,)]+/, `fix_dt=${dtLiteral}`);
+    } else {
+      argsText = argsText ? `${argsText}, fix_dt=${dtLiteral}` : `fix_dt=${dtLiteral}`;
+    }
+  }
+  return source.replace(solverRe, `$1${studyVar}.solver(${argsText})`);
+}
+
+function safePositiveNumber(val: unknown, fallback: number): number {
+  const num = typeof val === "number" ? val : Number(val);
+  return Number.isFinite(num) && num > 0 ? num : fallback;
+}
+
+function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutionSpec): string {
+  const studyMatch = baseStudyPy.match(/^\s*([A-Za-z_]\w*)\s*=\s*fm\.study\s*\(/m);
+  const studyVar = studyMatch?.[1] ?? "study";
+  const bodyMatch = baseStudyPy.match(
+    new RegExp(`^\\s*([A-Za-z_]\\w*)\\s*=\\s*${studyVar}\\.geometry\\s*\\(`, "m"),
+  );
+  const bodyVar = bodyMatch?.[1] ?? "film";
+
+  const disc = spec.discretization ?? "fdm";
+  const isFem = disc === "fem";
+  const demagStrategy = isFem ? (spec.fem_demag ?? "poisson_robin") : null;
+  const airbox =
+    isFem && demagStrategy !== "fredkin_koehler"
+      ? (spec.fem_airbox ?? DEFAULT_AIRBOX)
+      : null;
+
+  const boxDims = extractBoxDimensionsFromStudy(baseStudyPy);
+  let code = baseStudyPy.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trimEnd();
+
+  // Strip any previous auto-generated variant banner comments to stay idempotent.
+  code = code.replace(/^(?:# FullMagValid variant:.*\n|# Target:.*\n)+/m, "");
+
+  // 1. Engine, Device + Precision, Execution Mode
+  code = replaceOrInsertCall(
+    code,
+    new RegExp(`^\\s*${studyVar}\\.engine\\(`),
+    `${studyVar}.engine(${pyStringLiteral(isFem ? "fem" : "fdm")})`,
+    new RegExp(`^\\s*${studyVar}\\s*=\\s*fm\\.study\\(`),
+    "after",
+  );
+  code = replaceOrInsertCall(
+    code,
+    new RegExp(`^\\s*${studyVar}\\.device\\(`),
+    `${studyVar}.device(${pyStringLiteral(spec.device)}, precision=${pyStringLiteral(spec.precision)})`,
+    new RegExp(`^\\s*${studyVar}\\.engine\\(`),
+    "after",
+  );
+  code = replaceOrInsertCall(
+    code,
+    new RegExp(`^\\s*${studyVar}\\.mode\\(`),
+    `${studyVar}.mode(${pyStringLiteral(spec.execution_mode ?? "strict")})`,
+    new RegExp(`^\\s*${studyVar}\\.device\\(`),
+    "after",
+  );
+
+  // 2. Sweep parameter updates (dt, nx/ny/nz, or matching top-level numeric constant)
+  const sweepName = (spec.sweep_param_name ?? "").trim();
+  const sweepSi = resolveSweepNumericSi(spec);
+  let sweepDtS: number | null = null;
+  if (sweepName && sweepSi !== null) {
+    if (/^(?:dt|fix_dt|fixdt)$/i.test(sweepName)) {
+      sweepDtS = sweepSi;
+      if (/^\s*DT\s*=\s*[^\n]+$/m.test(code)) {
+        code = code.replace(/^(\s*DT\s*=\s*)[^\n]+$/m, `$1${formatScaledNumber(sweepSi)}`);
+      }
+    } else if (/^(?:nx|ny|nz)$/i.test(sweepName)) {
+      const dimInt = Math.max(1, Math.round(sweepSi));
+      const upperName = sweepName.toUpperCase();
+      const constRe = new RegExp(`^(\\s*(?:${upperName}|${sweepName})\\s*=\\s*)[^\\n]+$`, "m");
+      if (constRe.test(code)) {
+        code = code.replace(constRe, `$1${dimInt}`);
+      } else if (!isFem && boxDims) {
+        const axis = sweepName.toLowerCase() === "nx" ? 0 : sweepName.toLowerCase() === "ny" ? 1 : 2;
+        const cellMatch = code.match(new RegExp(`${studyVar}\\.cell\\(([^)]+)\\)`));
+        const cellParts = cellMatch?.[1] ? splitTopLevelArgs(cellMatch[1]) : null;
+        if (cellParts && cellParts.length === 3) {
+          cellParts[axis] = formatScaledNumber(boxDims[axis]! / dimInt);
+          code = code.replace(
+            new RegExp(`${studyVar}\\.cell\\([^)]+\\)`),
+            `${studyVar}.cell(${cellParts.join(", ")})`,
+          );
+        }
+      }
+    } else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(sweepName)) {
+      const upperName = sweepName.toUpperCase();
+      const constRe = new RegExp(`^(\\s*(?:${sweepName}|${upperName})\\s*=\\s*)[^\\n]+$`, "m");
+      if (constRe.test(code)) {
+        code = code.replace(constRe, `$1${formatScaledNumber(sweepSi)}`);
+      }
+    }
+  }
+
+  // 3. Discretization-specific canonical Fullmag DSL blocks (FDM vs FEM Airbox vs FEM Fredkin-Koehler)
+  const demagDisabled = new RegExp(`^\\s*${studyVar}\\.disable_demag\\s*\\(`, "m").test(code);
+
+  if (isFem) {
+    // FEM does not use study.cell(...)
+    code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.cell\\(`));
+
+    const hmaxM = safePositiveNumber(airbox?.hmax_nm ?? DEFAULT_AIRBOX.hmax_nm, DEFAULT_AIRBOX.hmax_nm) * 1.0e-9;
+    const hminM = safePositiveNumber(airbox?.hmin_nm ?? DEFAULT_AIRBOX.hmin_nm ?? 2.0, 2.0) * 1.0e-9;
+    const growth = safePositiveNumber(airbox?.growth_rate ?? DEFAULT_AIRBOX.growth_rate, DEFAULT_AIRBOX.growth_rate);
+    const pad = safePositiveNumber(airbox?.padding_factor ?? DEFAULT_AIRBOX.padding_factor, DEFAULT_AIRBOX.padding_factor);
+
+    if (airbox) {
+      const uniSizeExpr = boxDims
+        ? `(${formatScaledNumber(boxDims[0] * pad)}, ${formatScaledNumber(boxDims[1] * pad)}, ${formatScaledNumber(Math.max(boxDims[2] * pad, Math.min(boxDims[0], boxDims[1])))})`
+        : `(3.0 * L, 3.0 * W, 3.0 * W)`;
+      const universeBlock = [
+        `${studyVar}.universe(`,
+        '    mode="manual",',
+        `    size=${uniSizeExpr},`,
+        "    center=(0.0, 0.0, 0.0),",
+        "    padding=(0.0, 0.0, 0.0),",
+        ")",
+      ].join("\n");
+      const universeMeshBlock = [
+        `${studyVar}.universe.mesh(`,
+        `    maximum_element_size=${formatScaledNumber(hmaxM)},`,
+        `    growth_rate=${formatPythonFloat(growth)},`,
+        '    grading="geometric",',
+        ")",
+      ].join("\n");
+
+      code = replaceOrInsertCall(
+        code,
+        new RegExp(`^\\s*${studyVar}\\.universe\\(`),
+        universeBlock,
+        new RegExp(`^\\s*${studyVar}\\.mode\\(`),
+        "after",
+      );
+      code = replaceOrInsertCall(
+        code,
+        new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\(`),
+        universeMeshBlock,
+        new RegExp(`^\\s*${studyVar}\\.universe\\(`),
+        "after",
+      );
+    } else {
+      // Fredkin-Koehler BEM-FEM uses body-only mesh (NO airbox universe).
+      code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\(`));
+      code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\(`));
+      code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\(`));
+    }
+
+    const bodyMeshBlock = [
+      `${bodyVar}.mesh.thin_film(`,
+      `    minimum_element_size=${formatScaledNumber(hminM)},`,
+      `    maximum_element_size=${formatScaledNumber(hmaxM)},`,
+      `    interface_maximum_element_size=${formatScaledNumber(hminM)},`,
+      "    layers=1,",
+      "    order=1,",
+      '    topology="tetrahedral",',
+      ")",
+    ].join("\n");
+    code = replaceOrInsertCall(
+      code,
+      new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\(`),
+      bodyMeshBlock,
+      new RegExp(`^\\s*${bodyVar}\\.m\\s*=`),
+      "after",
+    );
+
+    if (!demagDisabled) {
+      const realization = demagStrategy === "fredkin_koehler" ? "fredkin_koehler" : (airbox?.boundary ?? demagStrategy ?? "poisson_robin");
+      code = replaceOrInsertCall(
+        code,
+        new RegExp(`^\\s*${studyVar}\\.demag\\(`),
+        `${studyVar}.demag(realization=${pyStringLiteral(realization)})`,
+        new RegExp(`^\\s*${studyVar}\\.exchange\\(`),
+        "after",
+      );
+      if (airbox) {
+        code = replaceOrInsertCall(
+          code,
+          new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\(`),
+          `${studyVar}.fem_demag_solver(solver="CG", preconditioner="AMG", rtol=1.0e-12, max_iterations=1000)`,
+          new RegExp(`^\\s*${studyVar}\\.demag\\(`),
+          "after",
+        );
+      }
+    } else if (airbox) {
+      code = replaceOrInsertCall(
+        code,
+        new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\(`),
+        `${studyVar}.fem_demag_solver(solver="CG", preconditioner="AMG", rtol=1.0e-12, max_iterations=1000)`,
+        new RegExp(`^\\s*${studyVar}\\.disable_demag\\(`),
+        "after",
+      );
+    }
+
+    code = updateStudySolverCall(code, studyVar, spec.integrator, sweepDtS);
+    code = replaceOrInsertCall(
+      code,
+      new RegExp(`^\\s*${studyVar}\\.build_domain_mesh\\(`),
+      `${studyVar}.build_domain_mesh()`,
+      new RegExp(`^\\s*${studyVar}\\.solver\\(`),
+      "after",
+    );
+  } else {
+    // FDM structured grid: strip FEM-only mesh/airbox/solver directives cleanly.
+    code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\(`));
+    code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\(`));
+    code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\(`));
+    code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.build_domain_mesh\\(`));
+
+    if (!new RegExp(`^\\s*${studyVar}\\.cell\\(`, "m").test(code)) {
+      code = replaceOrInsertCall(
+        code,
+        new RegExp(`^\\s*${studyVar}\\.cell\\(`),
+        `${studyVar}.cell(4.0e-9, 4.0e-9, 4.0e-9)`,
+        new RegExp(`^\\s*${studyVar}\\.(?:universe|mode)\\(`),
+        "after",
+      );
+    }
+    if (!demagDisabled && new RegExp(`^\\s*${studyVar}\\.demag\\(`, "m").test(code)) {
+      code = replaceOrInsertCall(
+        code,
+        new RegExp(`^\\s*${studyVar}\\.demag\\(`),
+        `${studyVar}.demag()`,
+        new RegExp(`^\\s*${studyVar}\\.exchange\\(`),
+        "after",
+      );
+    }
+    code = updateStudySolverCall(code, studyVar, spec.integrator, sweepDtS);
+  }
+
+  // Collapse any runs of 3+ blank lines left by stripped blocks.
+  code = code.replace(/\n{3,}/g, "\n\n").trimEnd();
+
+  const safeLabel = sanitizeCommentText(spec.label ?? solverSpecToProfileKey(spec));
+  const targetDetail = isFem
+    ? `fem/${spec.device}/${spec.precision} (${demagStrategy}${airbox ? `, airbox ${airbox.padding_factor}x` : ", body-only"})`
+    : `fdm/${spec.device}/${spec.precision}`;
+  const header = `# FullMagValid variant: ${safeLabel}\n# Target: ${targetDetail}`;
+  return injectPythonHeaderAfterFutureImports(code, header);
+}
+
 export function generateVariantScript(
   baseStudyPy: string,
   spec: SolverExecutionSpec,
@@ -1462,64 +1675,20 @@ export function generateVariantScript(
     return injectMumax3SweepParam(mx3, spec);
   }
 
+  if (/\bfm\.study\s*\(/.test(baseStudyPy)) {
+    return transformCanonicalStudyScript(baseStudyPy, spec);
+  }
+
+  // Fallback for non-canonical custom Python scripts (preserves script untouched with a concise header).
   const disc = spec.discretization ?? "fdm";
-  const isFem = disc === "fem";
-  const demagStrategy = isFem ? (spec.fem_demag ?? "poisson_robin") : null;
-  const airbox =
-    isFem && demagStrategy !== "fredkin_koehler"
-      ? (spec.fem_airbox ?? DEFAULT_AIRBOX)
-      : null;
-
-  const femBlock = isFem
-    ? airbox
-      ? [
-          "# ── FEM Geometry, Gmsh Mesh & Airbox Configuration (editable) ──",
-          `FEM_DEMAG_STRATEGY = ${pyStringLiteral(String(demagStrategy))}`,
-          "FEM_AIRBOX_CONFIG = {",
-          `    "padding_factor": ${formatSafePythonNumber(airbox.padding_factor, DEFAULT_AIRBOX.padding_factor)},`,
-          `    "boundary": ${pyStringLiteral(String(airbox.boundary))},`,
-          `    "hmax_nm": ${formatSafePythonNumber(airbox.hmax_nm, DEFAULT_AIRBOX.hmax_nm)},`,
-          `    "hmin_nm": ${formatSafePythonNumber(airbox.hmin_nm ?? 2.0, 2.0)},`,
-          `    "growth_rate": ${formatSafePythonNumber(airbox.growth_rate, DEFAULT_AIRBOX.growth_rate)},`,
-          "}",
-          "# Fullmag FEM uses fm.Airbox(padding_factor=..., boundary=...) + fm.GmshMesh(hmax=...)",
-        ].join("\n")
-      : [
-          "# ── FEM Fredkin-Koehler Configuration (body-only mesh, NO Airbox) ──",
-          'FEM_DEMAG_STRATEGY = "fredkin_koehler"',
-          "FEM_AIRBOX_CONFIG = None",
-          "# Fredkin-Koehler BEM-FEM requires body-only Gmsh mesh without Airbox.",
-        ].join("\n")
-    : [
-        "# ── FDM Structured Grid Configuration ──",
-        `FDM_PRECISION_POLICY = ${pyStringLiteral(
-          spec.device === "gpu" && spec.precision === "single"
-            ? FDM_CUDA_FP32_PRECISION_POLICY_ID
-            : "full_double.v1",
-        )}`,
-      ].join("\n");
-
   const safeLabel = sanitizeCommentText(spec.label ?? solverSpecToProfileKey(spec));
-  const safeEngine = sanitizeCommentText(String(spec.engine));
   const safeDisc = sanitizeCommentText(String(disc));
   const safeDevice = sanitizeCommentText(String(spec.device));
   const safePrecision = sanitizeCommentText(String(spec.precision));
-
   const header = [
-    `# Auto-generated FullMagValid v3 variant script`,
-    `# Variant: ${safeLabel}`,
-    `# Target: engine=${safeEngine} discretization=${safeDisc} device=${safeDevice} precision=${safePrecision}`,
-    "import os",
-    "import json",
-    "",
-    `VARIANT_DEFAULT_SPEC = json.loads(${pyStringLiteral(JSON.stringify(spec))})`,
-    'os.environ.setdefault("FULLMAGVALID_SOLVER_SPEC_JSON", json.dumps(VARIANT_DEFAULT_SPEC))',
-    "",
-    femBlock,
-    "",
-    "# ── Base Physical Study Script ──",
+    `# FullMagValid variant: ${safeLabel}`,
+    `# Target: engine=${sanitizeCommentText(String(spec.engine))} discretization=${safeDisc} device=${safeDevice} precision=${safePrecision}`,
   ].join("\n");
-
   return injectPythonHeaderAfterFutureImports(baseStudyPy, header);
 }
 
