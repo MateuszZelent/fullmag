@@ -97,6 +97,7 @@ struct CudssModalShift::Impl {
     std::size_t warm_solve_count = 0;
     std::size_t last_csr_upload_count = 0;
     std::size_t last_csr_upload_bytes = 0;
+    CudssSymbolicMemoryObservation symbolic_memory_observation{};
     bool use_hermitian = true;
     bool solve_prepared = false;
     std::unique_ptr<CudssDeviceGraph> device_replay;
@@ -253,7 +254,7 @@ struct CudssModalShift::Impl {
 
     const char *check_device_memory_budget(
         std::optional<std::size_t> device_budget_cap_bytes,
-        bool include_live_free_memory = true) const noexcept
+        bool include_live_free_memory = true) noexcept
     {
         // cuDSS 0.8 reports stable and peak device bytes in slots 0 and 1.
         std::array<std::int64_t, 16> estimates{};
@@ -298,6 +299,7 @@ struct CudssModalShift::Impl {
             return nullptr;
         }
 
+        symbolic_memory_observation = {};
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
         if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess ||
@@ -309,6 +311,12 @@ struct CudssModalShift::Impl {
         const std::size_t reserve = std::max(minimum_reserve_bytes, total_bytes / 20u);
         const std::size_t available = free_bytes > reserve ? free_bytes - reserve : 0;
         const std::size_t budget = std::min(available, device_budget_cap_bytes.value_or(available));
+        symbolic_memory_observation.available = true;
+        symbolic_memory_observation.estimated_peak_device_bytes = peak;
+        symbolic_memory_observation.effective_hard_capacity_bytes = static_cast<std::uint64_t>(budget);
+        symbolic_memory_observation.device_free_bytes_at_analysis = static_cast<std::uint64_t>(free_bytes);
+        symbolic_memory_observation.device_hard_reserve_bytes = static_cast<std::uint64_t>(reserve);
+        symbolic_memory_observation.device_total_bytes_at_analysis = static_cast<std::uint64_t>(total_bytes);
         if (peak > budget) {
             std::fprintf(stderr,
                          "fullmag: modal cuDSS factorization rejected before launch: "
@@ -648,6 +656,11 @@ std::uint32_t CudssModalShift::cudss_matrix_view_code() const noexcept
     return state_->use_hermitian
         ? FULLMAG_FEM_CUDSS_MVIEW_LOWER
         : FULLMAG_FEM_CUDSS_MVIEW_FULL;
+}
+
+CudssSymbolicMemoryObservation CudssModalShift::symbolic_memory_observation() const noexcept
+{
+    return state_->symbolic_memory_observation;
 }
 
 double2 *CudssModalShift::rhs() noexcept { return state_->rhs; }

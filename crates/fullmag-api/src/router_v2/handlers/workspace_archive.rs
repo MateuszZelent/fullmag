@@ -23,11 +23,11 @@ use tokio::sync::mpsc;
 
 use crate::error::ApiError;
 
-/// Largest folder (sum of file sizes) that is archived.
-pub(crate) const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// Most files that are archived.
-/// Stays below the 65 535 entries a classic (non-zip64) archive can hold.
-pub(crate) const MAX_ARCHIVE_FILES: usize = 60_000;
+pub(crate) use crate::resource_limits::{
+    WORKSPACE_ARCHIVE_MAX_BYTES as MAX_ARCHIVE_BYTES,
+    WORKSPACE_ARCHIVE_MAX_FILES as MAX_ARCHIVE_FILES,
+};
+
 const CHUNK_BYTES: usize = 64 * 1024;
 /// Held by a running writer and meaningless to a reader.
 const SKIPPED_NAMES: [&str; 1] = [".fullmag-active.lock"];

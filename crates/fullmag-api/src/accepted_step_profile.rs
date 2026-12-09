@@ -8,7 +8,7 @@ use std::path::Path;
 
 const FILE: &str = "worker_step_profile.v1.json";
 const SCHEMA: &str = "worker_step_profile.v1";
-const MAX_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_BYTES: u64 = crate::resource_limits::STEP_PROFILE_MAX_BYTES;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

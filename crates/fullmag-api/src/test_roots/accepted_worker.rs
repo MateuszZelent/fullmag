@@ -20,6 +20,10 @@ mod accepted_field_materialization_worker;
 mod accepted_live_demand;
 #[path = "../accepted_observation_spool.rs"]
 mod accepted_observation_spool;
+#[path = "../resource_limits.rs"]
+mod resource_limits;
+#[path = "../resource_limit_approval.rs"]
+mod resource_limit_approval;
 #[path = "../error.rs"]
 mod error;
 #[path = "../accepted_study_worker.rs"]

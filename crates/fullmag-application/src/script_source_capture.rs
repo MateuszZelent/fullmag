@@ -323,7 +323,17 @@ fn response(
                 bail!("material version {key} was not found in the shared catalog");
             }
         }
-        bail!("accepted source capture helper refused export");
+        // Surface only known protocol errors. The child's traceback can
+        // contain authored source text and host paths.
+        match String::from_utf8_lossy(&output.stderr).lines().last().map(str::trim) {
+            Some("RuntimeError: source_capture_aggregate_budget:source") => {
+                bail!("authored source directory exceeds the {SOURCE_LIMIT} byte capture limit");
+            }
+            Some("RuntimeError: source_capture_aggregate_budget:runtime") => {
+                bail!("Python runtime inventory exceeds the {RUNTIME_LIMIT} byte capture limit");
+            }
+            _ => bail!("accepted source capture helper refused export"),
+        }
     }
     let stdout=String::from_utf8(output.stdout)?;
     let value=stdout.lines().rev().find(|line| {let value=line.trim();value.starts_with('{') && value.ends_with('}')})
