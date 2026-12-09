@@ -15,6 +15,12 @@ pub(crate) const DISK_SCRIPT_IMPORT_MAX_BYTES: u64 = 8 * MIB;
 pub(crate) const SCRIPT_TEXT_IMPORT_MAX_BYTES: u64 = MIB;
 pub(crate) const STEP_PROFILE_MAX_BYTES: u64 = 32 * MIB;
 pub(crate) const JSON_REQUEST_MAX_BYTES: u64 = 128 * MIB;
+pub(crate) const PROJECT_ARCHIVE_MAX_BYTES: usize = 64 * MIB as usize;
+pub(crate) const WORKSPACE_ARCHIVE_MAX_BYTES: u64 = 2 * GIB;
+// Classic ZIP supports at most 65 535 entries.
+pub(crate) const WORKSPACE_ARCHIVE_MAX_FILES: usize = 60_000;
+pub(crate) const WORKSPACE_HISTORY_MAX_ENTRIES: usize = 500;
+pub(crate) const BOUNDED_PYTHON_HELPER_LOG_LIMIT: u64 = MIB;
 pub(crate) const PYTHON_HELPER_TIMEOUT_SECONDS: u64 = 30;
 pub(crate) const SOURCE_CAPTURE_TIMEOUT_SECONDS: u64 = 90;
 pub(crate) const SCENE_PREPARATION_WAIT_SECONDS: u64 = 1800;
@@ -346,19 +352,19 @@ const REGISTRY: &[WorkspaceLimit] = &[
         LimitId::ProjectArchiveInputBytes, LimitCategory::ImportWorkspace,
         "Project archive request",
         "Bounds the uploaded bytes held while opening a portable project archive.",
-        LimitUnit::Bytes, Some(crate::schemas::projects::PROJECT_ARCHIVE_MAX_BYTES as u64),
+        LimitUnit::Bytes, Some(PROJECT_ARCHIVE_MAX_BYTES as u64),
     ),
     safety(
         LimitId::WorkspaceArchiveBytes, LimitCategory::ImportWorkspace,
         "Workspace archive contents",
         "Bounds work and aggregate storage required to read a portable workspace archive.",
-        LimitUnit::Bytes, Some(crate::router_v2::handlers::workspace_archive::MAX_ARCHIVE_BYTES),
+        LimitUnit::Bytes, Some(WORKSPACE_ARCHIVE_MAX_BYTES),
     ),
     safety(
         LimitId::WorkspaceArchiveFiles, LimitCategory::ImportWorkspace,
         "Workspace archive entry count",
         "Bounds archive enumeration and path validation.",
-        LimitUnit::Count, Some(crate::router_v2::handlers::workspace_archive::MAX_ARCHIVE_FILES as u64),
+        LimitUnit::Count, Some(WORKSPACE_ARCHIVE_MAX_FILES as u64),
     ),
     safety(
         LimitId::OutputHistoryMetadataBytes, LimitCategory::StorageArtifacts,
@@ -382,7 +388,7 @@ const REGISTRY: &[WorkspaceLimit] = &[
         LimitId::WorkspaceHistoryPageEntries, LimitCategory::ImportWorkspace,
         "Workspace history response entries",
         "Bounds the number of events returned in one workspace history response.",
-        LimitUnit::Count, Some(crate::router_v2::handlers::workspace_items::MAX_HISTORY_LIMIT as u64),
+        LimitUnit::Count, Some(WORKSPACE_HISTORY_MAX_ENTRIES as u64),
     ),
     safety(
         LimitId::RecoveryLogBytes, LimitCategory::StorageArtifacts,
@@ -394,7 +400,7 @@ const REGISTRY: &[WorkspaceLimit] = &[
         LimitId::PythonHelperLogBytes, LimitCategory::ImportWorkspace,
         "Python helper diagnostics",
         "Bounds retained diagnostics from a script helper child process.",
-        LimitUnit::Bytes, Some(crate::script::BOUNDED_PYTHON_HELPER_LOG_LIMIT),
+        LimitUnit::Bytes, Some(BOUNDED_PYTHON_HELPER_LOG_LIMIT),
     ),
     safety(
         LimitId::PythonHelperDeadline, LimitCategory::Timeouts,

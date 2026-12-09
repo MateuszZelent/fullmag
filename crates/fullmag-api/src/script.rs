@@ -1,6 +1,7 @@
 //! Script builder and Python helper invocation.
 
 use crate::error::ApiError;
+use crate::resource_limits::BOUNDED_PYTHON_HELPER_LOG_LIMIT;
 use crate::types::*;
 use fullmag_application::script_source_capture::{
     material_catalog_input, runtime_helper_loads_authored_script, MATERIAL_CATALOG_UNAVAILABLE,
@@ -30,7 +31,6 @@ pub(crate) const PYTHON_HELPER_TIMEOUT_CODE: &str = "python_helper_timeout";
 /// Code of a cancellable progress helper killed in response to user cancellation.
 pub(crate) const PYTHON_HELPER_CANCELLED_CODE: &str = "python_helper_cancelled";
 const BOUNDED_PYTHON_HELPER_POLL_INTERVAL: Duration = Duration::from_millis(20);
-pub(crate) const BOUNDED_PYTHON_HELPER_LOG_LIMIT: u64 = 1024 * 1024;
 // A direct applied-script run config realizes the solver's geometry assets
 // and serializes the shared-domain mesh with the stage inputs. Keep its file
 // output and runtime bounded independently of ordinary authoring helpers.

@@ -72,6 +72,7 @@ jobs:
           RUST_MIN_STACK: 8388608
         run: |
           set -o pipefail
+          cargo test --locked -p fullmag-api --bin fullmag-api-accepted-worker resource_limits::tests::
           cargo test --locked -p fullmag-api --bin fullmag-api resource_limits::tests::
           cargo test --locked -p fullmag-api --bin fullmag-api resource_limit_approval::tests::
           cargo test --locked -p fullmag-api --bin fullmag-api modal_limits::tests::

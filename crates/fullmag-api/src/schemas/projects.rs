@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use utoipa::ToSchema;
 
-pub(crate) const PROJECT_ARCHIVE_MAX_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) use crate::resource_limits::PROJECT_ARCHIVE_MAX_BYTES;
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub(crate) struct ProjectCreateRequest {
