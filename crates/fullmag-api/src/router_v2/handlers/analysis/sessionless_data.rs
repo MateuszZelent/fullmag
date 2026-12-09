@@ -289,8 +289,13 @@ where
 pub(crate) async fn find_live_session_artifact_dir(
     state: &Arc<AppState>,
     run_id: &str,
+    project_id: Option<&str>,
 ) -> Option<PathBuf> {
-    find_live_session_by_run_id(state, run_id, crate::session::current_artifact_dir).await
+    find_live_session_by_run_id(state, run_id, |snapshot| {
+        let dir = crate::session::current_artifact_dir(snapshot)?;
+        project_id.is_none_or(|pid| super::results::saved_run_dir_matches_project(state, run_id, &dir, pid))
+            .then_some(dir)
+    }).await
 }
 
 pub(crate) async fn resolve_run_or_folder_artifact_dir(
@@ -316,6 +321,22 @@ pub(crate) async fn resolve_run_or_folder_artifact_dir(
         })
     };
 
+    if let Some(project) = project_id.map(str::trim).filter(|id| !id.is_empty()) {
+        let requested = if matches!(run_id, "run:current" | "current") {
+            active_snapshot.as_ref().map(|(id, _)| id.as_str()).unwrap_or_default()
+        } else {
+            run_id
+        };
+        let active_dir = active_snapshot.as_ref().map(|(_, dir)| dir.as_path());
+        if let Some(saved) = resolve_saved_run_artifact_dir_with_project(state, active_dir, requested, Some(project)) {
+            return Ok(saved);
+        }
+        if let Some(dir) = find_live_session_artifact_dir(state, requested, Some(project)).await {
+            return Ok(dir);
+        }
+        return Err(ApiError::not_found(format!("RESULT_RUN_NOT_FOUND: run '{run_id}' was not found in project '{project}'")));
+    }
+
     if run_id == "run:current"
         || run_id == "current"
         || active_snapshot
@@ -330,10 +351,8 @@ pub(crate) async fn resolve_run_or_folder_artifact_dir(
         )));
     }
 
-    if project_id.map(str::trim).is_none_or(str::is_empty) {
-        if let Some(live_dir) = find_live_session_artifact_dir(state, run_id).await {
-            return Ok(live_dir);
-        }
+    if let Some(live_dir) = find_live_session_artifact_dir(state, run_id, None).await {
+        return Ok(live_dir);
     }
 
     let active_dir = active_snapshot.as_ref().map(|(_, dir)| dir.as_path());
@@ -1377,7 +1396,8 @@ async fn resolve_table_source_path(
     }
     match resolve_run_or_folder_artifact_dir(state, run_id, None, project_id).await {
         Ok(dir) => Ok(Some(dir)),
-        Err(err) if run_id == "active-study" || run_id == "current" => {
+        Err(err) if project_id.map(str::trim).is_none_or(str::is_empty)
+            && (run_id == "active-study" || run_id == "current") => {
             let has_live = state.current_live_state.read().await.is_some();
             if has_live {
                 Ok(None)
@@ -2732,4 +2752,56 @@ mod tests {
         assert_eq!(list.tables.len(), 1);
         assert_eq!(list.tables[0].total_rows, 2);
     }
+
+    #[tokio::test]
+    async fn explicit_project_resolves_its_own_run_even_when_the_default_session_uses_the_same_id() {
+        let tmp = TempDir::new().unwrap();
+        let run = "run-shared-name";
+        let selected = tmp.path().join("projects/project-saved/runs").join(run);
+        let other = tmp.path().join("projects/project-live/runs").join(run);
+        for dir in [&selected, &other] {
+            fs::create_dir_all(dir.join("eigen")).unwrap();
+            fs::write(dir.join("eigen/spectrum.v2.json"), br#"{"schema_version":"eigen_spectrum.v2","samples":[]}"#).unwrap();
+        }
+        let base = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let mut state = (*base).clone();
+        state.current_workspace_root = tmp.path().to_path_buf();
+        let state = Arc::new(state);
+        {
+            let mut slot = state.current_live_state.write().await;
+            let snapshot = slot.as_mut().unwrap();
+            snapshot.session.run_id = run.to_owned();
+            snapshot.session.artifact_dir = other.to_string_lossy().to_string();
+            if let Some(active) = &mut snapshot.run {
+                active.run_id = run.to_owned();
+                active.artifact_dir = snapshot.session.artifact_dir.clone();
+            }
+        }
+        // A second open session can also own this same external run_id without having
+        // published a copy into the projects index. Check each candidate's ownership.
+        let second = tmp.path().join("other-live-artifacts");
+        fs::create_dir_all(&second).unwrap();
+        fs::write(second.join("manifest.json"), br#"{"project_id":"project-other-live"}"#).unwrap();
+        let mut snapshot = state.current_live_state.read().await.clone().unwrap();
+        snapshot.session.session_id = "other-open-session".into();
+        snapshot.session.artifact_dir = second.to_string_lossy().to_string();
+        if let Some(active) = &mut snapshot.run { active.artifact_dir = snapshot.session.artifact_dir.clone(); }
+        let ctx = Arc::new(crate::types::LiveSessionContext::new(16, 1));
+        *ctx.current_live_state.write().await = Some(snapshot);
+        state.live_sessions.write().unwrap().insert("other-open-session".into(), ctx);
+        let app = build_v2_router().with_state(state.clone());
+        for id in [run, "current", "run:current"] {
+            assert_eq!(resolve_run_or_folder_artifact_dir(&state, id, None, Some("project-other-live")).await.unwrap(), second);
+            assert_eq!(resolve_run_or_folder_artifact_dir(&state, id, None, Some("project-saved")).await.unwrap(), selected);
+            let err = resolve_run_or_folder_artifact_dir(&state, id, None, Some("project-absent")).await.unwrap_err();
+            assert_eq!(err.status, StatusCode::NOT_FOUND);
+            for resource in ["datasets", "tables"] {
+                let url = format!("/v2/analysis/runs/{id}/{resource}?project_id=project-absent");
+                let response = app.clone().oneshot(Request::builder().uri(url).body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            }
+        }
+        assert_eq!(resolve_run_or_folder_artifact_dir(&state, run, None, None).await.unwrap(), other);
+    }
+
 }
