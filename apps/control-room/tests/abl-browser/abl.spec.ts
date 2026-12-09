@@ -411,6 +411,8 @@ test("ABL editor updates the live FDM damping field and canonical script", async
     expect(await group.evaluate((element, original) => element === original, panel)).toBe(true);
   };
   await field("Reference origin / center x").focus();
+  // Let transitions from the setup edits finish before measuring the save itself.
+  await expect.poll(async () => (await inspectorSnapshot()).animations).toBe(0);
   const baseline = await inspectorSnapshot();
   expect(baseline.focus).toBe("Reference origin / center x");
   expect(baseline.animations).toBe(0);

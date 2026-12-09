@@ -195,6 +195,7 @@ def load_workflow(path: Path) -> dict:
 CONTRACT_SCOPES = frozenset(
     {
         "bootstrap",
+        "full",
         "rust",
         "bias-field-artifacts",
         "browser",
@@ -209,7 +210,7 @@ CONTRACT_SCOPES = frozenset(
         "retention",
     }
 )
-# Every automatic lane also runs for an explicit default dispatch.
+# Every automatic lane also runs for an explicit default or full dispatch.
 ADDITIONAL_MANUAL_SCOPES = {
     "rust-contracts": "rust",
     "native-modal-cabi-contract": "native-modal",
@@ -239,16 +240,36 @@ def test_required_contexts_and_proof_output_are_fail_closed() -> None:
     for job_id in automatic_jobs:
         job = jobs[job_id]
         assert "continue-on-error" not in json.dumps(job)
-        scopes = ["bootstrap"]
+        terms = "(inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full')"
         if job_id in ADDITIONAL_MANUAL_SCOPES:
-            scopes.append(ADDITIONAL_MANUAL_SCOPES[job_id])
-        terms = " || ".join(f"inputs.contract_scope == '{scope}'" for scope in scopes)
+            terms += f" || inputs.contract_scope == '{ADDITIONAL_MANUAL_SCOPES[job_id]}'"
         assert job["if"] == "${{ github.event_name != 'workflow_dispatch' || " + terms + " }}"
         if "uses" in job:
             called = load_workflow(REPO_ROOT / job["uses"])
             assert "continue-on-error" not in json.dumps(called["jobs"])
-    assert jobs["automatic-results"]["if"] == "${{ always() && github.event_name != 'workflow_dispatch' }}"
+    assert jobs["automatic-results"]["if"] == (
+        "${{ always() && (github.event_name != 'workflow_dispatch' || inputs.contract_scope == 'full') }}"
+    )
     assert 'all(.[]; .result == "success")' in jobs["automatic-results"]["steps"][0]["run"]
+
+    extended = jobs["qualification-results"]
+    assert events["workflow_call"]["inputs"]["qualification"]["default"] is False
+    assert set(automatic_jobs).isdisjoint(extended["needs"])
+    assert set(automatic_jobs) | set(extended["needs"]) == jobs.keys() - {
+        "automatic-results", "qualification-results"
+    }
+    assert extended["if"] == (
+        "${{ always() && (inputs.qualification || (github.event_name == 'workflow_dispatch' "
+        "&& inputs.contract_scope == 'full')) }}"
+    )
+    assert 'all(.[]; .result == "success")' in extended["steps"][0]["run"]
+    for job_id in extended["needs"]:
+        job = jobs[job_id]
+        assert "continue-on-error" not in json.dumps(job)
+        assert "inputs.qualification" in job["if"] and "inputs.contract_scope == 'full'" in job["if"]
+        if "uses" in job:
+            called = load_workflow(REPO_ROOT / job["uses"])
+            assert "continue-on-error" not in json.dumps(called["jobs"])
 
     browser_steps = jobs["browser-fixture-smoke"]["steps"]
     preproof_steps = [

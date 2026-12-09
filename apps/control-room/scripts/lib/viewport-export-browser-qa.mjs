@@ -336,16 +336,18 @@ export async function runViewportExportBrowserQa(page, {
     );
     await choose(page, "Grid and axes", FRAME_OPTIONS.off, "fm-view-frame", timeoutMs);
     await setAnnotations(page, settings, false, timeoutMs);
-    await waitForRenderedFrame(page);
-    const transparentWithoutAnnotations = await exportPng(page, settings, {
-      assertCanvas,
-      expectedQuality: originalSettings.quality,
-      label: "transparent geometry",
-      pngDecoder,
-      canvasHandle,
-      expectedCaptureDpr,
-      timeout: timeoutMs,
-    });
+    const captureVariant = async (label) => {
+      await waitForRenderedFrame(page);
+      return exportPng(page, settings, {
+        assertCanvas, expectedQuality: originalSettings.quality, label, pngDecoder,
+        canvasHandle, expectedCaptureDpr, timeout: timeoutMs,
+      });
+    };
+    // Ready controls do not guarantee a settled raster: the first export
+    // can differ from its repeat even without changing any settings. Verify
+    // a stable reference before exercising axis framing.
+    const { reference: transparentWithoutAnnotations, attempts: transparentReferenceAttempts } =
+      await readStableViewportPngReference(captureVariant);
     const transparentStats = assertTransparentGeometryPng(
       transparentWithoutAnnotations.decoded,
     );
@@ -354,13 +356,6 @@ export async function runViewportExportBrowserQa(page, {
       ["position", "target", "up", "projection"].map((key) => element.getAttribute(`data-camera-${key}`)),
     );
     const cameraBefore = await readCamera();
-    const captureVariant = async (label) => {
-      await waitForRenderedFrame(page);
-      return exportPng(page, settings, {
-        assertCanvas, expectedQuality: originalSettings.quality, label, pngDecoder,
-        canvasHandle, expectedCaptureDpr, timeout: timeoutMs,
-      });
-    };
     await setExportSwitch(page, ORIENTATION_SWITCH, true, timeoutMs);
     const oriented = await captureVariant("transparent geometry with orientation widgets");
     const orientationDelta = compareOrientationWidgets(transparentWithoutAnnotations.decoded, oriented.decoded);
@@ -377,7 +372,9 @@ export async function runViewportExportBrowserQa(page, {
     await setExportSwitch(page, ALIGN_SWITCH, false, timeoutMs);
     const restored = await captureVariant("transparent geometry after axis framing");
     const restorationDelta = compareRasters(transparentWithoutAnnotations.decoded, restored.decoded);
-    if (restorationDelta.changedPixels !== 0) throw new Error("Unaligned PNG changed after the aligned capture");
+    if (restorationDelta.changedPixels !== 0) {
+      throw new Error(`Unaligned PNG changed after the aligned capture: ${JSON.stringify(restorationDelta)}`);
+    }
     if (cameraBefore.some((value) => value === null) || JSON.stringify(await readCamera()) !== JSON.stringify(cameraBefore)) {
       throw new Error("Axis framing did not preserve the live viewport camera");
     }
@@ -434,6 +431,7 @@ export async function runViewportExportBrowserQa(page, {
       axis_framing: {
         changed_pixels: alignmentDelta.changedPixels,
         changed_pixels_with_orientation: alignedOrientationDelta.changedPixels,
+        unchanged_reference_capture_attempts: transparentReferenceAttempts,
         changed_pixels_after_restoring: restorationDelta.changedPixels,
         live_camera_preserved: true,
       },
@@ -895,6 +893,21 @@ function assertTransparentGeometryPng(decoded) {
     visible_scene_pixels_without_annotations: visiblePixels,
     geometry_visible: true,
   };
+}
+
+export async function readStableViewportPngReference(capture) {
+  const maxAttempts = 6;
+  let previous = await capture("transparent geometry reference 1");
+  let difference;
+  for (let attempt = 2; attempt <= maxAttempts; attempt += 1) {
+    const current = await capture(`transparent geometry reference ${attempt}`);
+    difference = compareRasters(previous.decoded, current.decoded);
+    if (difference.changedPixels === 0) return { reference: current, attempts: attempt };
+    previous = current;
+  }
+  throw new Error(
+    `Transparent PNG did not stabilize before axis framing after ${maxAttempts} captures: ${JSON.stringify(difference)}`,
+  );
 }
 
 function compareRasters(left, right) {
