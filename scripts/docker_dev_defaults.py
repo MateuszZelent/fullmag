@@ -119,7 +119,7 @@ def _dotenv_value(raw: str, *, path: Path, line: int) -> str:
     return re.split(r"\s+#", value, maxsplit=1)[0].rstrip()
 
 
-def _read_dotenv(path: Path) -> dict[str, str]:
+def _read_dotenv(path: Path, *, extra_keys: tuple[str, ...] = ()) -> dict[str, str]:
     data = _bounded_regular(path, _MAX_DOTENV_BYTES, "main .env")
     if data is None:
         return {}
@@ -136,7 +136,7 @@ def _read_dotenv(path: Path) -> dict[str, str]:
         if not match:
             continue
         key = match.group(1)
-        if key not in {_SOURCE_ENV, *_PORT_ENVS, *GROUP_BUDGET_ENVS, *TOOLCHAIN_ENVS,
+        if key not in {_SOURCE_ENV, *_PORT_ENVS, *GROUP_BUDGET_ENVS, *TOOLCHAIN_ENVS, *extra_keys,
                        "FULLMAG_PROJECT_STORAGE_ROOT", "FULLMAG_SCRIPT_OUTPUT_DIRECTORY"}:
             continue
         if key in values:
@@ -299,6 +299,19 @@ def resolve_defaults(
             else:
                 resolved_port = DEFAULT_PORT
     return ScriptDefaults(source_root=selected, port=resolved_port)
+
+
+def configured_results_archive_root(repo: Path) -> Path | None:
+    """Read the host archive root from the main checkout without opening it."""
+    name = "FULLMAG_RESULTS_ARCHIVE_ROOT"
+    dotenv = _read_dotenv(_known_checkouts(repo)[0] / ".env", extra_keys=(name,))
+    raw = os.environ.get(name, "").strip() or dotenv.get(name, "").strip()
+    if not raw:
+        return None
+    root = Path(raw)
+    if not root.is_absolute() or ".." in root.parts or root == Path(root.anchor):
+        raise DiscoveryError(f"{name} must be an absolute archive directory")
+    return root
 
 
 def configured_toolchain_environment(

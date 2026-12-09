@@ -2511,7 +2511,19 @@ def up(args: argparse.Namespace) -> None:
         ensure_up(args)
     except (BuildControlError, storage.StorageError, ValueError, OSError, subprocess.SubprocessError) as error:
         raise _fail(str(error)) from error
+    if sys.platform == "linux":
+        from docker_dev_defaults import DiscoveryError
+        from docker_result_archive import ensure_workspace_archive
 
+        try:
+            repo = Path(args.repo_root).resolve(strict=True)
+            _, layout = _select_source(repo, args.source_root, admit_linux_mounts=True)
+            project = _compose_identity(layout)["project_name"]
+            ensure_workspace_archive(
+                repo, Path(str(layout["storage_root"])), _workspace_state_root(layout, project), project
+            )
+        except (DiscoveryError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            print(f"Fullmag results archive: {error}", file=sys.stderr)
 
 
 def recreate(args: argparse.Namespace) -> None:

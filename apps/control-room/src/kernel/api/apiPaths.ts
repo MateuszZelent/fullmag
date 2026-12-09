@@ -1381,6 +1381,12 @@ export const WORKSPACE_ITEM_HISTORY_PATH = openApiV2Path(
 export const WORKSPACE_ITEM_FRAMES_PATH = openApiV2Path(
   "/v2/workspace/items/{id}/frames",
 );
+export const WORKSPACE_ARCHIVED_RESULTS_PATH = openApiV2Path(
+  "/v2/workspace/archived-results",
+);
+export const WORKSPACE_ARCHIVED_RESULT_RESTORE_PATH = openApiV2Path(
+  "/v2/workspace/archived-results/{id}/restore",
+);
 export const WORKSPACE_SETTING_PATH = openApiV2Path("/v2/workspace/settings/{key}");
 export const WORKSPACE_ROOTS_PATH = openApiV2Path("/v2/workspace/roots");
 export const WORKSPACE_SCAN_PATH = openApiV2Path("/v2/workspace/scan");

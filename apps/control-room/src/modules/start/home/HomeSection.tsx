@@ -5,9 +5,10 @@ import { useMemo, useState, useSyncExternalStore, type Ref } from "react";
 import { homeSubline, resolveContinue } from "../model/continueModel";
 import { startSettings } from "../model/startSettings";
 import type { ComputeProbeState, RecentEntry } from "../model/types";
-import type { ApiWorkspaceItem } from "../model/workspaceApiTypes";
+import type { ApiWorkspaceArchivedResult, ApiWorkspaceItem } from "../model/workspaceApiTypes";
 import { useContinueLive } from "../model/useContinueLive";
 import type { RecentIndexController } from "../model/useRecentIndex";
+import type { WorkspaceArchivedResultsController } from "../model/useWorkspaceArchivedResults";
 import type { WorkspaceResultsView, WorkspaceScriptsView } from "../model/workspaceSource";
 
 import { SectionHeader } from "../ui/SectionHeader";
@@ -40,6 +41,7 @@ export interface HomeSectionProps {
   readonly recent: RecentIndexController;
   readonly scripts: WorkspaceScriptsView;
   readonly results: WorkspaceResultsView;
+  readonly archivedResults: WorkspaceArchivedResultsController;
   readonly onAddPath: ((path: string) => Promise<string | null>) | null;
   /** Runs the native script picker; the same flow as the palette command. */
   readonly onOpenScript: () => void;
@@ -53,6 +55,7 @@ export interface HomeSectionProps {
   readonly onOpenRecent: (entry: RecentEntry) => Promise<string | null>;
   /** Opens a result folder in read-only saved playback. */
   readonly onOpenResult: (item: ApiWorkspaceItem) => Promise<string | null>;
+  readonly onOpenArchivedResult: (entry: ApiWorkspaceArchivedResult) => Promise<string | null>;
   /** Restores the checkpoint into the open session; resolves to a failure message. */
   readonly onResumeContinue: (checkpointId: string, entry: RecentEntry) => Promise<string | null>;
   /** Deletes the checkpoint in the open session's runtime; resolves to a failure message. */
@@ -82,6 +85,7 @@ export function HomeSection({
   recent,
   scripts,
   results,
+  archivedResults,
   onAddPath,
   onOpenScript,
   canOpenScript,
@@ -89,6 +93,7 @@ export function HomeSection({
   name,
   onOpenRecent,
   onOpenResult,
+  onOpenArchivedResult,
   onResumeContinue,
   onDiscardContinue,
   onRunCommand,
@@ -187,6 +192,7 @@ export function HomeSection({
         recent={recent}
         scripts={scripts}
         results={results}
+        archivedResults={archivedResults}
         onAddPath={onAddPath}
         browseDisabledReason={browseDisabledReason}
         onBrowse={() => onRunCommand("start.browse")}
@@ -195,6 +201,7 @@ export function HomeSection({
         scriptFlowNotice={scriptFlowNotice}
         onOpen={onOpenRecent}
         onOpenResult={onOpenResult}
+        onOpenArchivedResult={onOpenArchivedResult}
       />
       {onOpenInstance ? (
         <OtherInstances instances={otherInstances} onOpen={onOpenInstance} />

@@ -650,6 +650,8 @@ export const openApiV2PathLiterals = [
   "/v2/sessions/{session_id}/workspace/ribbon",
   "/v2/sessions/{session_id}/workspace/selection",
   "/v2/sessions/{session_id}/workspace/tree/active-node",
+  "/v2/workspace/archived-results",
+  "/v2/workspace/archived-results/{id}/restore",
   "/v2/workspace/items",
   "/v2/workspace/items/{id}",
   "/v2/workspace/items/{id}/archive",
