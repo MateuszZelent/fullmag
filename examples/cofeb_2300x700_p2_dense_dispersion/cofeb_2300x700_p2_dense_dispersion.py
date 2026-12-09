@@ -4,7 +4,7 @@ Matches the exact physical parameters of CoFeB 160 Scientific (Phase 1B):
 - Film: 2300 x 700 x 1.7 nm inside 3.9 x 2.3 x 1.6 um open airbox (geometric grading 450 nm, growth 2.2)
 - Material: Ms = 521 kA/m, Aex = 15 pJ/m, Ku1 = 164,814 J/m^3 along +z, B_ext = 25 mT @ 88 deg
 - Mesh: h_xy = 14 nm, 1 layer P1 magnetization + P2 scalar potential (23,134 P1 nodes, 128,654 tets)
-- Eigenmodes: 160 certified modes in [0.25, 3.25] GHz (open_airbox_k0, lumped nodal LLG + P1/P2; 32 representative 3D mode fields saved, all 160 projected)
+- Eigenmodes: up to 160 requested modes in [0.25, 3.25] GHz (open_airbox_k0, lumped nodal LLG + P1/P2; 32 representative 3D mode fields saved, all 160 projected)
 - Dense Fourier v2 projection: kx in [-40, +40] rad/um, 321 points (dk = 0.25 rad/um),
   complex amplitudes, delta_m observable, v2_volume_weighted_mean normalization.
 """
