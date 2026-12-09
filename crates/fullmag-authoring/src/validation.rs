@@ -4370,11 +4370,11 @@ mod tests {
         scene.study.requested_backend = "fem".into();
         for mask in 0u8..8 {
             let axes = std::array::from_fn(|i| if mask & (1 << i) == 0 { Open } else { Periodic });
-            scene.study.pbc = Some(fullmag_ir::FdmPeriodicityIR {
+            scene.study.pbc = Some(Some(fullmag_ir::FdmPeriodicityIR {
                 axes,
                 demag: fullmag_ir::FdmDemagPeriodicityIR::PeriodicAirboxK0,
                 image_counts: None,
-            });
+            }));
             let result = validate_scene_document_for_authoring(&scene);
             if mask == 0 || mask == 7 {
                 let error = result.expect_err("an airbox requires both periodic and open axes");
