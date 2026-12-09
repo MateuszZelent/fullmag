@@ -9,6 +9,71 @@ from pathlib import Path
 from docker_build_control import BuildControlError, canonical
 
 
+def original_control(control, token):
+    """Keep control I/O in the existing lease helper until it releases its own marker."""
+    from copy import copy
+    from docker_dev_host import docker_argv
+    from docker_volume_activation_reconcile import _probe_helper_absence, _validate_helper, _validate_helper_logged
+    if not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token):
+        raise BuildControlError("Held FEM study requires its original activation token")
+    name = "fullmag-control-" + token
+    if _probe_helper_absence(name) is not None:
+        # A previously completed operation is authenticated again using its cold records.
+        return control
+    _, helper = _validate_helper(control, name, token)
+    control._inspect_operation_helper({"receipt": {"attempt": token, "helper_container": name,
+                                      "phase": "activation"}}, expected_id=helper)
+    _validate_helper_logged(helper)
+    held = copy(control)
+    def helper_args(script, *, name=None, initialize=False):
+        if name is not None:
+            # The existing helper validator regenerates the canonical lease process command.
+            return control.helper_args(script, name=name, initialize=initialize)
+        if initialize:
+            raise BuildControlError("Held FEM study cannot initialize a new control volume")
+        fence = ("test ! -L /control/active; test -f /control/active; "
+                 "test \"$(stat -c %h /control/active)\" = 1; "
+                 "test \"$(cat /control/active)\" = '" + token + "'; ")
+        return [*docker_argv("exec"), "-i", "--user", "65532:65532", helper, "/bin/bash",
+                "-euo", "pipefail", "-c", control._namespace_guard(fence + script)]
+    held.helper_args = helper_args
+    held.cold_held_control = control
+    return held
+
+
+def pending_reader_pin(control, development, identifier, original, row):
+    """Authenticate a never-started disposable read of this development's ledger profile."""
+    from docker_build_control import MAX_DOCUMENT_BYTES, control_read_script
+    def require(ok):
+        if not ok:
+            raise BuildControlError("Unexpected pending control-volume reader")
+    require(isinstance(identifier, str) and re.fullmatch(r"[a-f0-9]{64}", identifier)
+            and isinstance(development, str) and re.fullmatch(r"[a-f0-9]{32}", development))
+    relative = "development/attempts/" + development + "/group-ledger.json"
+    template = getattr(control, "cold_held_control", control)
+    argv = template.helper_args(control_read_script(control.path(relative), MAX_DOCUMENT_BYTES))
+    cmd = argv[argv.index("--entrypoint") + 3:]
+    config, host = row["Config"], row["HostConfig"]
+    def without(document, *keys):
+        return {key: value for key, value in document.items() if key not in keys}
+    zero = "0001-01-01T00:00:00Z"
+    require(row.get("Id") == identifier and row.get("Image") == original["Image"]
+            and row.get("Mounts") == original["Mounts"] and row.get("RestartCount") == 0
+            and row.get("ExecIDs") in (None, []) and isinstance(row.get("Created"), str)
+            and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z", row["Created"])
+            and row["State"] == {"Status": "created", "Running": False, "Paused": False,
+                "Restarting": False, "OOMKilled": False, "Dead": False, "Pid": 0, "ExitCode": 0,
+                "Error": "", "StartedAt": zero, "FinishedAt": zero}
+            and config.get("Hostname") == identifier[:12] and config.get("Cmd") == cmd
+            and without(config, "Hostname", "Cmd") == without(original["Config"], "Hostname", "Cmd")
+            and host.get("AutoRemove") is True and host.get("ReadonlyRootfs") is True
+            and host.get("NetworkMode") == "none" and host.get("OomKillDisable") in (False, None)
+            and host.get("RestartPolicy") == {"Name": "no", "MaximumRetryCount": 0}
+            and without(host, "OomKillDisable") == without(original["HostConfig"], "OomKillDisable"))
+    return {"container_id": identifier, "created_at": row["Created"], "image_id": row["Image"],
+            "control_record": relative, "command_sha256": hashlib.sha256(canonical(cmd)).hexdigest()}
+
+
 def failure_log_pin(owner, raw):
     """Require the final cause recorded by the failed preparation child in this generation."""
     children = owner.get("children", [])

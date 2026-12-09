@@ -120,7 +120,7 @@ def lock_for_probe(descriptor):
             fcntl.flock(descriptor,fcntl.LOCK_EX|fcntl.LOCK_NB)
             return
         except BlockingIOError:
-            if not CATALOG_FAILURE or time.monotonic()>=deadline: raise
+            if not (CATALOG_FAILURE or HELD_FEM_STUDY) or time.monotonic()>=deadline: raise
             time.sleep(0.02)
 ledger=pathlib.Path('/host-ledger/ledger')
 lf=os.open(ledger/'WRITER.lock',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
@@ -383,7 +383,8 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
     reviewed_sha = getattr(args, "expected_plan_sha256", None)
     if held_study:
         from docker_volume_held_fem_study import (
-            confirm_helper_release, failure_log_pin, held_plan, plan_digest, verify_frozen_store, verify_stopped_study,
+            confirm_helper_release, failure_log_pin, held_plan, pending_reader_pin, plan_digest,
+            verify_frozen_store, verify_stopped_study,
         )
         from docker_volume_fresh_runtime import _retained_group_ledger_binding
     if catalog_failure:
@@ -420,7 +421,7 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
             verify_stopped_study(control, completed, previous, actual)
             return completed
     name = "fullmag-control-" + attempt
-    _, helper_id = _validate_helper(control, name, attempt)
+    original_helper, helper_id = _validate_helper(control, name, attempt)
     if _read_raw(control, "active") != (attempt + "\n").encode():
         _fail("Original activation does not own the control lease")
     receipt_raw = _read_raw(control, root + "/receipt.json")
@@ -455,6 +456,16 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
         backend_id=ids["backend"],
     )
     expected_consumers = set(ids.values()) | {helper_id}
+    reader = getattr(args, "held_read_helper", None)
+    def observe_reader():
+        rows = json.loads(docker_capture("inspect", reader, timeout=30).stdout)
+        if len(rows) != 1 or reader in {*ids.values(), helper_id}:
+            _fail("Pending ledger reader is not a distinct, exact container")
+        return pending_reader_pin(control, args.attempt, reader, original_helper, rows[0])
+    reader_proof = None
+    if reader is not None and saved_preflight is None:
+        reader_proof = observe_reader()
+        expected_consumers.add(reader)
     if held_study:
         binding = _retained_group_ledger_binding(control, {"receipt": {"inputs": operation_inputs}}, actual)
         if (not binding["private"] or binding["volume_name"] != control.volume
@@ -479,6 +490,8 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
         store["ledger_role"] = binding
         verify_frozen_store(Path(previous["state_root"]), store)
     def recheck():
+        if reader in expected_consumers and observe_reader() != reader_proof:
+            _fail("The reviewed pending ledger reader changed")
         if (_project_container_ids(control.project) != expected_consumers
             or _volume_consumer_ids(control.volume) != expected_consumers):
             _fail("The selected group/control volume has another consumer")
@@ -522,11 +535,25 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
         if held_study:
             plan = held_plan(control=control, inputs=operation_inputs, ids=ids, actual=actual, helper_id=helper_id,
                              activation=attempt, receipt_raw=final_raw, marker_raw=marker_raw, before=before, store=store)
+            if reader_proof is not None:
+                plan["unstarted_ledger_reader"] = reader_proof
             digest = plan_digest(plan)
             if getattr(args, "preview", False):
                 return {"state": "preview-passed", "stop_applied": False, "plan_sha256": digest, "plan": plan}
             if digest != reviewed_sha:
                 _fail("Held FEM study/lease/owner plan differs from the reviewed digest")
+            if reader_proof is not None:
+                from docker_volume_fresh_runtime import _assert_exact_absence
+                if observe_reader() != reader_proof:
+                    _fail("Pending ledger reader changed immediately before retirement")
+                # This reader never acquired a process. A running container cannot be removed
+                # by this operation. Preserve every volume and the original activation helper.
+                docker_capture("rm", reader, timeout=60)
+                _assert_exact_absence(reader, "unstarted ledger reader")
+                expected_consumers.remove(reader)
+                last, last_store = recheck()
+                if any(last[k] != before[k] for k in evidence_keys) or not same_store(last_store, store):
+                    _fail("Held FEM study changed during pending ledger reader retirement")
             preflight.update(held_study_plan=plan, held_study_plan_sha256=digest)
         _publish_immutable(control, abort_root + "/preflight.json", canonical(preflight) + b"\n")
         docker_capture("stop", "--time", "60", ids["backend"], timeout=90)
@@ -655,14 +682,15 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
         "activation_state": outcome, "execution_state": "not-started",
         "restart_policy": "fresh-state-only", "preparation_abort_path": abort_root + "/terminal.json",
         "preparation_abort_sha256": hashlib.sha256(terminal_raw).hexdigest()}
-    _publish_immutable(control, root + "/terminal.json", canonical(helper_terminal) + b"\n")
-    if held_study:
-        try:
-            _wait_for_helper_exit(helper_id)
-        except BuildControlError:
-            confirm_helper_release(control, terminal)
-    else:
+    try:
+        _publish_immutable(control, root + "/terminal.json", canonical(helper_terminal) + b"\n")
         _wait_for_helper_exit(helper_id)
+    except BuildControlError:
+        if not held_study:
+            raise
+        # The original PID 1 can observe the terminal and exit during the publishing
+        # exec's final sync. Confirm the full cold handoff before accepting that race.
+        confirm_helper_release(getattr(control, "cold_held_control", control), terminal)
     return terminal
 
 

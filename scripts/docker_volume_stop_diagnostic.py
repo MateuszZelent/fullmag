@@ -2100,6 +2100,9 @@ def _reconcile_read_timeout_attempt(
 
 def stop_diagnostic(args: argparse.Namespace) -> dict[str, object]:
     held_study = bool(getattr(args, "held_fem_study", False))
+    reader = getattr(args, "held_read_helper", None)
+    if reader is not None and (not held_study or not isinstance(reader, str) or CONTAINER_RE.fullmatch(reader) is None):
+        _fail("A pending ledger reader requires the exact container ID and the held FEM study")
     apply = bool(getattr(args, "apply", False))
     if apply and not held_study:
         _fail("Explicit diagnostic apply requires --held-fem-study")
@@ -2165,7 +2168,11 @@ def stop_diagnostic(args: argparse.Namespace) -> dict[str, object]:
     )
     helper_image = configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
     control = BuildControl(identity, helper_image)
-    control.prepare()
+    if held_study:
+        from docker_volume_held_fem_study import original_control
+        control = original_control(control, args.pending_activation)
+    else:
+        control.prepare()
 
     previous_root = "development/attempts/" + args.attempt
     terminal_raw = _read_raw(control, previous_root + "/terminal.json")

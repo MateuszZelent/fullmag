@@ -128,6 +128,81 @@ class HeldStudyTests(unittest.TestCase):
             with self.assertRaises(BuildControlError):
                 archive_pin(changed, reviewed, retire_only=retire)
 
+    def test_only_the_unstarted_generated_ledger_reader_can_be_retired(self):
+        from docker_build_control import MAX_DOCUMENT_BYTES, control_read_script
+        from docker_volume_held_fem_study import pending_reader_pin
+        token, helper_id = "1" * 32, "2" * 64
+        relative = "development/attempts/" + token + "/group-ledger.json"
+        script = control_read_script("/control/" + relative, MAX_DOCUMENT_BYTES)
+        helper_args = lambda body: ["run", "--entrypoint", "/bin/bash", "image", "-euo", "pipefail", "-c", body]
+        control = SimpleNamespace(path=lambda path: "/control/" + path, helper_args=helper_args)
+        zero = "0001-01-01T00:00:00Z"
+        config = {"Image": "image", "Cmd": ["lease"], "Entrypoint": ["/bin/bash"], "Hostname": "original",
+                  "User": "65532:65532", "Labels": {"com.docker.compose.service": "build-control"}}
+        host = {"AutoRemove": True, "ReadonlyRootfs": True, "NetworkMode": "none",
+                "RestartPolicy": {"Name": "no", "MaximumRetryCount": 0}, "OomKillDisable": False}
+        original = {"Image": "sha256:" + "3" * 64, "Mounts": [{"Name": "private", "Destination": "/control"}],
+                    "HostConfig": host, "Config": config}
+        reader = {**original, "Id": helper_id, "Created": "2026-12-09T18:30:33.272156643Z", "ExecIDs": None,
+                  "RestartCount": 0, "State": {"Status": "created", "Running": False, "Paused": False,
+                      "Restarting": False, "OOMKilled": False, "Dead": False, "Pid": 0, "ExitCode": 0,
+                      "Error": "", "StartedAt": zero, "FinishedAt": zero},
+                  "Config": dict(config, Cmd=helper_args(script)[4:], Hostname=helper_id[:12]),
+                  "HostConfig": dict(host, OomKillDisable=None)}
+        proof = pending_reader_pin(control, token, helper_id, original, reader)
+        self.assertEqual((proof["container_id"], proof["control_record"]), (helper_id, relative))
+        invalid = [{"State": dict(reader["State"], StartedAt=reader["Created"])}, {"ExecIDs": ["active"]},
+                   {"Id": "4" * 64}, {"Mounts": [{"Destination": "/state"}]}, {"RestartCount": 1},
+                   {"Config": dict(reader["Config"], Cmd=helper_args(script + "; arbitrary command")[4:])},
+                   {"HostConfig": dict(host, NetworkMode="host")}, {"HostConfig": dict(host, AutoRemove=False)}]
+        for change in invalid:
+            with self.subTest(change=change), self.assertRaises(BuildControlError):
+                pending_reader_pin(control, token, helper_id, original, dict(reader, **change))
+
+    def test_control_reads_and_publications_use_the_existing_activation_helper(self):
+        from docker_volume_held_fem_study import original_control
+        token, identifier = "a" * 32, "b" * 64
+        control = SimpleNamespace(_namespace_guard=lambda script: "namespace; " + script,
+                                  _inspect_operation_helper=lambda *args, **kwargs: identifier,
+                                  helper_args=lambda *args, **kwargs: ["original-template"])
+        with patch("docker_volume_activation_reconcile._probe_helper_absence", return_value=None), \
+                patch("docker_volume_activation_reconcile._validate_helper", return_value=({}, identifier)), \
+                patch("docker_volume_activation_reconcile._validate_helper_logged"):
+            held = original_control(control, token)
+            cmd = held.helper_args("read-or-publish")
+            self.assertIn("exec", cmd)
+            self.assertNotIn("run", cmd)
+            self.assertIn(identifier, cmd)
+            self.assertIn(token, cmd[-1])
+            self.assertTrue(cmd[-1].startswith("namespace; "))
+            self.assertTrue(cmd[-1].endswith("read-or-publish"))
+            self.assertEqual(held.helper_args("lease-protocol", name="check-template"), ["original-template"])
+            with self.assertRaises(BuildControlError):
+                held.helper_args("initialize", initialize=True)
+        with patch("docker_volume_activation_reconcile._probe_helper_absence", return_value="verified-absent"):
+            self.assertIs(original_control(control, token), control)
+
+    def test_guest_observation_retries_brief_contention_but_requires_the_writer_lock(self):
+        import ast
+        from unittest.mock import Mock
+        from docker_volume_preparation_abort import _store_probe
+        with patch("docker_volume_preparation_abort.docker_capture", return_value=SimpleNamespace(stdout=b"{}")) as run:
+            _store_probe("backend", {}, held_fem_study=True)
+        program = ast.parse(run.call_args.args[-1])
+        lock = next(node for node in program.body if isinstance(node, ast.FunctionDef) and node.name == "lock_for_probe")
+        for times, attempts, succeeds in [([0, .1], [BlockingIOError(), None], True), ([0, 3], [BlockingIOError()], False)]:
+            flock = Mock(side_effect=attempts)
+            clock = SimpleNamespace(monotonic=Mock(side_effect=times), sleep=Mock())
+            variables = dict(time=clock, fcntl=SimpleNamespace(flock=flock, LOCK_EX=2, LOCK_NB=4),
+                             CATALOG_FAILURE=False, HELD_FEM_STUDY=True)
+            exec(compile(ast.Module(body=[lock], type_ignores=[]), "<actual store probe>", "exec"), variables)
+            if succeeds:
+                variables["lock_for_probe"](17)
+                self.assertEqual(flock.call_count, 2)
+            else:
+                with self.assertRaises(BlockingIOError):
+                    variables["lock_for_probe"](17)
+
     def test_refuses_unrelated_archive_options_and_ambiguous_stop(self):
         from docker_volume_stop_diagnostic import stop_diagnostic
         args = SimpleNamespace(held_fem_study_plan_sha256="f" * 64, fresh_state=True)

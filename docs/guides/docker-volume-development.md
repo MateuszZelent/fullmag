@@ -507,6 +507,11 @@ oczekującą dzierżawę drugiego zadania po takim błędzie. Dla tej generacji 
 `stop-diagnostic-volume --held-fem-study --pending-activation <activation> --preview`
 z oryginalnymi `--attempt`, `--config-sha256`, `--source-root` i `--port`.
 Sprawdź identyfikatory kontenerów, przyjętego runu i dzierżawy w planie.
+Jeżeli wcześniejszy podgląd pozostawił jednorazowy kontener w stanie `Created`
+podczas odczytu `group-ledger.json`, podaj jego pełny ID przez `--held-read-helper`.
+Plan identyfikuje dokładną komendę odczytu i pierwotny mount grupy. Wykonanie
+usuwa ten nieuruchomiony kontener i ponownie sprawdza dowody przed zatrzymaniem
+backendu. Wszystkie wolumeny pozostają przypisane grupie.
 Do wykonania przekaż te same argumenty z `--apply --expected-plan-sha256 <plan_sha256>`
 w miejscu `--preview`. Po potwierdzeniu stopu użyj `recreate-volume --fresh-state
 --retire-only --held-fem-study-plan-sha256 <plan_sha256>` z tymi samymi pinami
