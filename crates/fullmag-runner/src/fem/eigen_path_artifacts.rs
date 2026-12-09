@@ -6895,7 +6895,7 @@ mod deferred_physical_potential_tests {
         let mut scientific = base_artifacts.clone();
         materialize_selected_path_physical_potential_artifacts_for_profile(
             &plan,
-            &[sample.clone()],
+            std::slice::from_ref(&sample),
             &selected,
             &selected,
             ModalStorageProfileIR::Scientific,
@@ -6929,7 +6929,7 @@ mod deferred_physical_potential_tests {
         qualification[0].bytes = serde_json::to_vec(&qualification_mode).unwrap();
         materialize_selected_path_physical_potential_artifacts_for_profile(
             &plan,
-            &[sample],
+            std::slice::from_ref(&sample),
             &selected,
             &selected,
             ModalStorageProfileIR::Qualification,
@@ -6953,7 +6953,7 @@ mod deferred_physical_potential_tests {
         manifest_artifact.bytes = serde_json::to_vec(&invalid_manifest).unwrap();
         assert!(materialize_selected_path_physical_potential_artifacts_for_profile(
             &plan,
-            &[sample.clone()],
+            std::slice::from_ref(&sample),
             &selected,
             &selected,
             ModalStorageProfileIR::Scientific,

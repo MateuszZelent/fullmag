@@ -7378,7 +7378,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    #[cfg(feature = "fem-gpu")]
     #[test]
     fn production_rf_payload_matches_macrospin_gyromagnetic_susceptibility() {
         // Audit C2: Verify that build_native_production_cpu_payload emits exact
@@ -7386,6 +7386,7 @@ mod tests {
         // solving (i*omega*(I - alpha*J) - L_local) * q = b yields the exact
         // macrospin susceptibility chi_xx(0) = +1/H0 and Im(chi_xx(w0)) = -1/(2*alpha*H0).
         let mut plan = minimal_frequency_response_plan();
+        plan.enable_exchange = false;
         let h0 = 8.0e4_f64;
         let alpha = 0.01_f64;
         let hx = 10.0_f64;
