@@ -6213,6 +6213,11 @@ pub(crate) fn validate_study_mechanics_contract(
         }
         Some(MechanicsIR::PrescribedStrain | MechanicsIR::Disabled) | None => {}
     }
+    if let StudyIR::FrequencyResponse { excitation, .. } = study {
+        if let Some(profile) = &excitation.spatial_profile {
+            errors.extend(profile.validation_errors("study.excitation.spatial_profile"));
+        }
+    }
     if let StudyIR::Eigenmodes {
         equilibrium_mechanics: Some(state),
         ..

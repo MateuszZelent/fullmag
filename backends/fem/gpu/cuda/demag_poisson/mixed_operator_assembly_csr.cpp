@@ -297,6 +297,7 @@ bool assemble_mixed_demag_operators_with_csr(
     mfem::FiniteElementSpace *potential_fes = input.potential_fes;
     mfem::FiniteElementSpace *state_fes = input.state_fes;
     const bool dg0_lumped = input.dg0_lumped;
+    const bool nodal_ms = !ctx.material_fields.Ms_field.empty();
     const int expected_potential_order = input.expected_potential_order;
     const uint64_t state_rows = input.state_rows;
     const uint64_t potential_rows = input.potential_rows;
@@ -507,7 +508,7 @@ bool assemble_mixed_demag_operators_with_csr(
                     ? ctx.material_fields.runtime->realization().ms_a_per_m(
                           static_cast<size_t>(elem))
                     : 0.0;
-            } else if (!ctx.material_fields.Ms_field.empty()) {
+            } else if (nodal_ms) {
                 ms = 0.0;
                 for (int k = 0; k < state_ndof; ++k) {
                     ms += state_shape(k) * scalar_ms_value(
@@ -526,9 +527,11 @@ bool assemble_mixed_demag_operators_with_csr(
                 }
                 if (magnetic_element) {
                     magnetic_state_node[static_cast<size_t>(node_i)] = true;
-                    const double phys_projection_weight = dg0_lumped
-                        ? projection_weight * ms
-                        : projection_weight;
+                    // The lumped moment uses the nodal material value even
+                    // though the field projection uses the interpolated Ms.
+                    const double mass_ms = nodal_ms ? scalar_ms_value(ctx, node_i)
+                                                    : (dg0_lumped ? ms : 1.0);
+                    const double phys_projection_weight = projection_weight * mass_ms;
                     if (!add_finite(
                             recovery_weight[static_cast<size_t>(node_i)],
                             phys_projection_weight,
@@ -585,7 +588,7 @@ bool assemble_mixed_demag_operators_with_csr(
                     }
                     if (magnetic_element) {
                         const size_t recovery_position = recovery_positions[pair];
-                        const double phys_weight = dg0_lumped
+                        const double phys_weight = (dg0_lumped || nodal_ms)
                             ? -signed_weight * ms
                             : -signed_weight;
                         if (!add_finite(

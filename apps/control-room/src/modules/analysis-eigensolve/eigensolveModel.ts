@@ -25,6 +25,16 @@ import type {
 } from "@/kernel/api/apiTypes";
 import { minMaxFinite } from "@/shared/charts/ScientificEChart";
 import {
+  extractFourierModePeaksFromPayload,
+  formatModeWavevectorBadge,
+  formatSignedWavevectorScalar,
+  getModeWavevectorSortKey,
+  isZeroWavevector,
+  type ExtractedFourierModePeaks,
+  type FourierModePeakSummary,
+  type WavevectorAxisLabel,
+} from "@/shared/domain/analysis/eigenWavevector";
+import {
   DEFAULT_GAMMA_GHZ_PER_T,
   DEFAULT_PERMALLOY_PARAMS,
   type MagnonicsMaterialParams,
@@ -44,6 +54,7 @@ import {
   fetchRunScopedDatasetItems,
   fetchRunScopedDatasetManifest,
   fetchRunScopedDatasets,
+  fetchRunScopedFourierSpectrumV1,
   type ControlRoomApiTargetLike,
   type RunScopedDatasetsQuery,
   type TrajectoryPostprocessingClient,
@@ -56,7 +67,7 @@ import {
   type ModeVectorCacheScope,
 } from "./bulkModeLoader";
 
-export type EigenModeSortKey = "frequency" | "eta" | "veff" | "alpha_eff";
+export type EigenModeSortKey = "frequency" | "wavevector" | "eta" | "veff" | "alpha_eff";
 export type StiffnessDisplayUnit = "GHz" | "mT";
 
 export const UNICODE_MINUS = "\u2212";
@@ -106,6 +117,12 @@ export interface EigenSpectrumContext {
   readonly freqRangeGHz: readonly [number, number] | null;
   readonly hasComponentParticipation: boolean;
   readonly hasEta: boolean;
+  /** True when `k = 0` modes carry spatial Fourier projection peak wavevectors (`fourier_spectrum.v1`). */
+  readonly hasFourierProjection: boolean;
+  readonly fourierAxisLabel: WavevectorAxisLabel | null;
+  readonly fourierKRangeRadPerUm: readonly [number, number] | null;
+  /** True when modes have meaningful wavevector data (multi-k Bloch, fixed non-zero k, or Fourier k_peak). */
+  readonly hasWavevectorData: boolean;
 }
 
 export interface EigenModeEntry {
@@ -147,6 +164,8 @@ export interface EigenModeEntry {
   readonly sampleLabel?: string | null;
   readonly branchId?: string;
   readonly kVectorRadPerM?: readonly [number, number, number];
+  /** Optional spatial Fourier projection dominant wavevector summary for `k = 0` eigenmodes. */
+  readonly fourierPeak?: FourierModePeakSummary | null;
   readonly pathS?: number | null;
   /** Optional static bias field magnitude |B0| in mT from solver metadata. */
   readonly externalFieldMT?: number | null;
@@ -344,6 +363,10 @@ export function resolveEigenSpectrumContext(
   let externalFieldMT: number | null = null;
   let hasComponentParticipation = false;
   let hasEta = false;
+  let hasFourierProjection = false;
+  let fourierAxisLabel: WavevectorAxisLabel | null = null;
+  let minFourierK = Number.POSITIVE_INFINITY;
+  let maxFourierK = Number.NEGATIVE_INFINITY;
 
   for (const mode of modes) {
     if (Number.isFinite(mode.frequencyGHz)) {
@@ -355,6 +378,13 @@ export function resolveEigenSpectrumContext(
     }
     if (mode.componentParticipation) hasComponentParticipation = true;
     if (Number.isFinite(mode.eta)) hasEta = true;
+    if (mode.fourierPeak && Number.isFinite(mode.fourierPeak.peakKRadPerUm)) {
+      hasFourierProjection = true;
+      if (fourierAxisLabel === null) fourierAxisLabel = mode.fourierPeak.axisLabel;
+      const pk = mode.fourierPeak.peakKRadPerUm;
+      if (pk < minFourierK) minFourierK = pk;
+      if (pk > maxFourierK) maxFourierK = pk;
+    }
 
     const kVec = mode.kVectorRadPerM ?? null;
     const kKey =
@@ -385,11 +415,19 @@ export function resolveEigenSpectrumContext(
   const sampleCount = kPoints.length;
   const freqRangeGHz: readonly [number, number] | null =
     Number.isFinite(minF) && Number.isFinite(maxF) ? [minF, maxF] : null;
+  const fourierKRangeRadPerUm: readonly [number, number] | null =
+    hasFourierProjection && Number.isFinite(minFourierK) && Number.isFinite(maxFourierK)
+      ? [minFourierK, maxFourierK]
+      : null;
   const fieldPart =
     externalFieldMT !== null ? `B₀ = ${formatEigenNumber(externalFieldMT, 1, "mT")}` : null;
   const freqPart = freqRangeGHz
     ? `${formatEigenNumber(freqRangeGHz[0], 2)}–${formatEigenNumber(freqRangeGHz[1], 2, "GHz")}`
     : null;
+  const fourierRangePart =
+    fourierKRangeRadPerUm && fourierAxisLabel
+      ? `FT ${fourierAxisLabel}* ∈ [${formatSignedWavevectorScalar(fourierKRangeRadPerUm[0], 1)}, ${formatSignedWavevectorScalar(fourierKRangeRadPerUm[1], 1)}] rad/μm`
+      : null;
 
   if (sampleCount > 1) {
     const pathLabels = kPoints
@@ -410,6 +448,10 @@ export function resolveEigenSpectrumContext(
       freqRangeGHz,
       hasComponentParticipation,
       hasEta,
+      hasFourierProjection,
+      fourierAxisLabel,
+      fourierKRangeRadPerUm,
+      hasWavevectorData: true,
     };
   }
 
@@ -421,6 +463,26 @@ export function resolveEigenSpectrumContext(
     onlyK?.label != null && (onlyK.label === "Γ" || onlyK.label.toLowerCase() === "gamma");
 
   if (isZeroK || isGammaLabel) {
+    if (hasFourierProjection) {
+      return {
+        kind: "k0_fmr",
+        shortBadge: "k = 0 · FT k-proj",
+        title: "Eigenmode Spectrum · k = 0 (Spatial FT k-projection)",
+        subtitle: [fourierRangePart, fieldPart, `${modes.length} modes`, freqPart]
+          .filter(Boolean)
+          .join(" · "),
+        sampleCount: 1,
+        kPoints,
+        externalFieldMT,
+        freqRangeGHz,
+        hasComponentParticipation,
+        hasEta,
+        hasFourierProjection: true,
+        fourierAxisLabel,
+        fourierKRangeRadPerUm,
+        hasWavevectorData: true,
+      };
+    }
     return {
       kind: "k0_fmr",
       shortBadge: "k = 0 · FMR",
@@ -434,6 +496,10 @@ export function resolveEigenSpectrumContext(
       freqRangeGHz,
       hasComponentParticipation,
       hasEta,
+      hasFourierProjection: false,
+      fourierAxisLabel: null,
+      fourierKRangeRadPerUm: null,
+      hasWavevectorData: false,
     };
   }
 
@@ -451,6 +517,31 @@ export function resolveEigenSpectrumContext(
       freqRangeGHz,
       hasComponentParticipation,
       hasEta,
+      hasFourierProjection,
+      fourierAxisLabel,
+      fourierKRangeRadPerUm,
+      hasWavevectorData: true,
+    };
+  }
+
+  if (hasFourierProjection) {
+    return {
+      kind: "finite_fmr",
+      shortBadge: "k = 0 · FT k-proj",
+      title: "Eigenmode Spectrum · k = 0 (Spatial FT k-projection)",
+      subtitle: [fourierRangePart, fieldPart, `${modes.length} modes`, freqPart]
+        .filter(Boolean)
+        .join(" · "),
+      sampleCount,
+      kPoints,
+      externalFieldMT,
+      freqRangeGHz,
+      hasComponentParticipation,
+      hasEta,
+      hasFourierProjection: true,
+      fourierAxisLabel,
+      fourierKRangeRadPerUm,
+      hasWavevectorData: true,
     };
   }
 
@@ -465,6 +556,10 @@ export function resolveEigenSpectrumContext(
     freqRangeGHz,
     hasComponentParticipation,
     hasEta,
+    hasFourierProjection: false,
+    fourierAxisLabel: null,
+    fourierKRangeRadPerUm: null,
+    hasWavevectorData: false,
   };
 }
 
@@ -476,6 +571,12 @@ export function sortEigenModes(
   sortBy: EigenModeSortKey,
 ): EigenModeEntry[] {
   const copy = [...modes];
+  const sampleKeys = new Set<string>();
+  for (const mode of modes) {
+    sampleKeys.add(mode.sampleId ?? `sample-${mode.sampleIndex ?? 0}`);
+    if (sampleKeys.size > 1) break;
+  }
+  const isMultiK = sampleKeys.size > 1;
   const finDesc = (a: number, b: number) => {
     const fa = Number.isFinite(a) ? a : Number.NEGATIVE_INFINITY;
     const fb = Number.isFinite(b) ? b : Number.NEGATIVE_INFINITY;
@@ -487,6 +588,23 @@ export function sortEigenModes(
     return fa - fb;
   };
   copy.sort((a, b) => {
+    if (sortBy === "wavevector") {
+      const ka = getModeWavevectorSortKey({
+        kVectorRadPerM: a.kVectorRadPerM,
+        fourierPeak: a.fourierPeak,
+        pathS: a.pathS,
+        sampleIndex: a.sampleIndex,
+        isMultiK,
+      });
+      const kb = getModeWavevectorSortKey({
+        kVectorRadPerM: b.kVectorRadPerM,
+        fourierPeak: b.fourierPeak,
+        pathS: b.pathS,
+        sampleIndex: b.sampleIndex,
+        isMultiK,
+      });
+      return finAsc(ka, kb) || a.frequencyGHz - b.frequencyGHz || a.modeIndex - b.modeIndex;
+    }
     if (sortBy === "eta") {
       return finDesc(a.eta, b.eta) || a.frequencyGHz - b.frequencyGHz;
     }
@@ -506,6 +624,29 @@ export function buildModeFieldRef(
   mode: EigenModeEntry,
   sourceId: string,
 ): ActiveResultFieldRef {
+  const isBlochNonZero =
+    mode.kVectorRadPerM != null && !isZeroWavevector(mode.kVectorRadPerM);
+  const resolvedKVector = isBlochNonZero
+    ? mode.kVectorRadPerM
+    : mode.fourierPeak
+      ? mode.fourierPeak.peakKVectorRadPerM
+      : mode.kVectorRadPerM;
+  const kProvenance: "bloch" | "fourier-peak" | undefined = isBlochNonZero
+    ? "bloch"
+    : mode.fourierPeak
+      ? "fourier-peak"
+      : mode.kVectorRadPerM
+        ? "bloch"
+        : undefined;
+  const wavevectorLabel = formatModeWavevectorBadge({
+    kVectorRadPerM: mode.kVectorRadPerM,
+    sampleLabel: mode.sampleLabel,
+    fourierPeak: mode.fourierPeak,
+    isMultiK: mode.sampleIndex != null && (mode.sampleIndex > 0 || Boolean(mode.sampleLabel)),
+    compact: false,
+    includeK0Context: false,
+  });
+
   return {
     id: `eigen-mode:${mode.id}`,
     sourceId,
@@ -517,9 +658,13 @@ export function buildModeFieldRef(
     ...(mode.stageId ? { stageId: mode.stageId } : {}),
     ...(mode.hasSpatialVector && mode.quantityId ? { quantityId: mode.quantityId } : {}),
     ...(mode.hasSpatialVector && mode.snapshotId ? { snapshotId: mode.snapshotId } : {}),
+    ...(mode.sampleIndex != null ? { sampleIndex: mode.sampleIndex } : {}),
     modeIndex: mode.modeIndex,
     modeId: mode.id,
     frequencyHz: mode.frequencyGHz * 1e9,
+    ...(resolvedKVector ? { kVectorRadPerM: resolvedKVector } : {}),
+    ...(wavevectorLabel ? { wavevectorLabel } : {}),
+    ...(kProvenance ? { kProvenance } : {}),
     representation: "amplitude",
     showNodes: true,
     showArrows: false,
@@ -535,10 +680,13 @@ export function selectEigenModeIntoContext(
 ): ActiveResultFieldRef {
   const sourceId = store.get().activeSource?.id ?? mode.runId ?? "eigensolve";
   const ref = buildModeFieldRef(mode, sourceId);
+  const kVec = ref.kVectorRadPerM;
   store.setActiveResultFieldRef(ref);
   store.patchFocus({
     modeId: mode.id,
+    ...(mode.sampleIndex != null ? { sampleIndex: mode.sampleIndex } : {}),
     frequencyHz: mode.frequencyGHz * 1e9,
+    ...(kVec ? { kRadPerM: [kVec[0], kVec[1]] as readonly [number, number] } : {}),
   });
   return ref;
 }
@@ -1135,12 +1283,16 @@ export interface NativeEigenModeLoaderDeps {
   readonly fetchSpectrumV3?: (
     signal?: AbortSignal,
   ) => Promise<FrequencyDomainJsonArtifactResource | null>;
+  readonly fetchFourierSpectrumV1?: (
+    signal?: AbortSignal,
+  ) => Promise<{ readonly status?: string; readonly payload?: unknown } | null>;
 }
 
 function enrichModesWithManifestAndSpectrum(
   modes: readonly EigenModeEntry[],
   manifest: AnalysisResultDatasetManifestResource | null,
   spectrumV3: FrequencyDomainJsonArtifactResource | null,
+  fourierPeaks: ExtractedFourierModePeaks | null = null,
 ): EigenModeEntry[] {
   const kByToken = new Map<
     string,
@@ -1199,12 +1351,15 @@ function enrichModesWithManifestAndSpectrum(
     const residualRelativeL2 = mode.residualRelativeL2 ?? specMatch?.residualRelativeL2 ?? null;
     const imaginaryFrequencyGHz =
       mode.imaginaryFrequencyGHz ?? specMatch?.imaginaryFrequencyGHz ?? null;
+    const fourierPeak =
+      mode.fourierPeak ?? fourierPeaks?.peaksByModeIndex.get(mode.modeIndex) ?? null;
 
     return {
       ...mode,
       ...(sampleIndex !== undefined ? { sampleIndex } : {}),
       ...(sampleLabel !== null ? { sampleLabel } : {}),
       ...(kVectorRadPerM ? { kVectorRadPerM } : {}),
+      ...(fourierPeak ? { fourierPeak } : {}),
       ...(pathS !== null ? { pathS } : {}),
       ...(externalFieldMT !== null ? { externalFieldMT } : {}),
       ...(dominantPolarization !== null ? { dominantPolarization } : {}),
@@ -1246,6 +1401,11 @@ export async function loadNativeEigenModesForSource(
           options?: { sessionScopeKey?: string; signal?: AbortSignal },
         ) => Promise<FrequencyDomainJsonArtifactResource>;
       };
+      readonly frequencyDomain?: {
+        readonly eigenFourierSpectrumV1?: (
+          options?: { sessionScopeKey?: string; signal?: AbortSignal },
+        ) => Promise<FrequencyDomainJsonArtifactResource>;
+      };
       readonly results?: {
         readonly datasets?: (
           runId: string,
@@ -1265,6 +1425,7 @@ export async function loadNativeEigenModesForSource(
   const liveDatasetsFn = maybeLiveApi?.analysis?.results?.datasets;
   const liveItemsFn = maybeLiveApi?.analysis?.results?.items;
   const liveSpectrumV3Fn = maybeLiveApi?.analysis?.eigen?.eigenSpectrumV3;
+  const liveFourierSpectrumV1Fn = maybeLiveApi?.analysis?.frequencyDomain?.eigenFourierSpectrumV1;
   const useLiveApi =
     source.kind === "active-study" &&
     !folderPath &&
@@ -1366,13 +1527,60 @@ export async function loadNativeEigenModesForSource(
     (source.kind === "active-study" && typeof liveSpectrumV3Fn === "function"
       ? (sig?: AbortSignal) => liveSpectrumV3Fn({ sessionScopeKey, signal: sig })
       : null);
+  const loadFourierSpectrumV1 =
+    deps.fetchFourierSpectrumV1 ??
+    (deps.fetchDatasets
+      ? null
+      : async (
+          sig?: AbortSignal,
+        ): Promise<{ readonly status?: string; readonly payload?: unknown } | null> => {
+          const isSavedScoped =
+            source.kind === "saved-run" &&
+            runId !== "current" &&
+            runId !== "run:current";
+          if (isSavedScoped) {
+            return fetchRunScopedFourierSpectrumV1(
+              runId,
+              query,
+              deps.client ?? { sessionless: true, ...deps.clientOptions },
+              { signal: sig },
+            );
+          }
+          if (typeof liveFourierSpectrumV1Fn === "function") {
+            try {
+              const liveRes = await liveFourierSpectrumV1Fn({
+                sessionScopeKey,
+                signal: sig,
+              });
+              if (liveRes?.status === "ready" && liveRes.payload) {
+                return liveRes;
+              }
+            } catch {
+              // Fall through to run-scoped lookup when live route returns 404.
+            }
+          }
+          if (runId !== "current" && runId !== "run:current") {
+            return fetchRunScopedFourierSpectrumV1(
+              runId,
+              query,
+              deps.client ?? { sessionless: true, ...deps.clientOptions },
+              { signal: sig },
+            );
+          }
+          return null;
+        });
 
-  const [manifest, spectrumV3] = await Promise.all([
+  const [manifest, spectrumV3, fourierSpectrumV1] = await Promise.all([
     loadManifest
       ? loadManifest(runId, eigenDataset.dataset_id, query, signal).catch(() => null)
       : Promise.resolve(null),
     loadSpectrumV3 ? loadSpectrumV3(signal).catch(() => null) : Promise.resolve(null),
+    loadFourierSpectrumV1 ? loadFourierSpectrumV1(signal).catch(() => null) : Promise.resolve(null),
   ]);
+  const fourierPeaks =
+    fourierSpectrumV1?.status === "ready" && fourierSpectrumV1.payload
+      ? extractFourierModePeaksFromPayload(fourierSpectrumV1.payload)
+      : null;
 
   const combinedPage = lastPage ? { ...lastPage, items: allItems } : { items: allItems };
   const resolvedStageId =
@@ -1385,7 +1593,7 @@ export async function loadNativeEigenModesForSource(
     stageId: resolvedStageId,
     discretization: source.discretization ?? "fem",
   });
-  const modes = enrichModesWithManifestAndSpectrum(rawModes, manifest, spectrumV3);
+  const modes = enrichModesWithManifestAndSpectrum(rawModes, manifest, spectrumV3, fourierPeaks);
   return { datasetId: eigenDataset.dataset_id, modes };
 }
 
@@ -1510,6 +1718,10 @@ export function resolveEigensolveBundle(input: {
   readonly allowClientStiffnessEstimate: boolean;
   readonly material: MagnonicsMaterialParams;
   readonly explicitModes?: readonly EigenModeEntry[];
+  readonly fallbackActiveRef?: Pick<
+    ActiveResultFieldRef,
+    "modeId" | "modeIndex" | "sampleIndex"
+  > | null;
   readonly api?: ControlRoomApiTargetLike | null;
   readonly cacheScope?: ModeVectorCacheScope | null;
   readonly ownerKey?: string | null;
@@ -1620,8 +1832,24 @@ export function resolveEigensolveBundle(input: {
   });
 
   const sortedModes = sortEigenModes(enrichedModes, input.sortBy);
-  const selectedMode =
-    sortedModes.find((m) => m.id === input.selectedModeId) ?? sortedModes[0] ?? null;
+  const matchedBySelectedId = input.selectedModeId
+    ? sortedModes.find((m) => m.id === input.selectedModeId)
+    : undefined;
+  const matchedByFallbackRef =
+    !matchedBySelectedId && input.fallbackActiveRef
+      ? (input.fallbackActiveRef.modeId
+          ? sortedModes.find((m) => m.id === input.fallbackActiveRef!.modeId)
+          : undefined) ??
+        (input.fallbackActiveRef.modeIndex != null
+          ? sortedModes.find(
+              (m) =>
+                m.modeIndex === input.fallbackActiveRef!.modeIndex &&
+                (input.fallbackActiveRef!.sampleIndex == null ||
+                  (m.sampleIndex ?? 0) === input.fallbackActiveRef!.sampleIndex),
+            )
+          : undefined)
+      : undefined;
+  const selectedMode = matchedBySelectedId ?? matchedByFallbackRef ?? sortedModes[0] ?? null;
   const spectrumContext = resolveEigenSpectrumContext(enrichedModes);
 
   const selectedVector = selectedMode ? resolveModeVector(selectedMode) : undefined;

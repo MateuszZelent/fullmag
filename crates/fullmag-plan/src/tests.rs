@@ -14071,6 +14071,48 @@ fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
     assert_eq!(resolution.resolved_device, fullmag_ir::ExecutionDevice::Cpu);
     assert!(!resolution.fallback_used);
 
+    for (label, k_vector) in [
+        ("transverse to the selected x seam", [0.0, 1.0e7, 0.0]),
+        ("reciprocal-lattice phase", [std::f64::consts::TAU, 0.0, 0.0]),
+    ] {
+        let mut zero_phase_cpu_ir = ir.clone();
+        if let fullmag_ir::StudyIR::Eigenmodes { k_sampling, .. } =
+            &mut zero_phase_cpu_ir.study
+        {
+            *k_sampling = Some(fullmag_ir::KSamplingIR::Single { k_vector });
+        }
+        let err = match plan(&zero_phase_cpu_ir) {
+            Ok(_) => panic!("CPU Floquet route accepted {label}"),
+            Err(err) => err,
+        };
+        assert!(err.reasons.iter().any(|reason| {
+            reason.contains(
+                "fem_eigen.floquet_airbox_dynamic_demag_cpu_requires_nontrivial_seam_phase"
+            )
+        }));
+    }
+
+    for (first, last, expected_supported) in [(0., 1., true), (1., 3., false)] {
+        let mut path_ir = ir.clone();
+        let fullmag_ir::StudyIR::Eigenmodes { k_sampling, .. } = &mut path_ir.study else {
+            unreachable!();
+        };
+        *k_sampling = Some(fullmag_ir::KSamplingIR::Path {
+            points: [first, last].map(|factor| fullmag_ir::KPointIR {
+                label: None, k_vector: [factor * std::f64::consts::PI, 0., 0.],
+            }).into(),
+            samples_per_segment: vec![2],
+            closed: false,
+        });
+        let result = plan(&path_ir);
+        if expected_supported {
+            result.expect("Gamma, pi/2 and pi are supported samples");
+        } else {
+            let error = result.expect_err("the path pi to 3*pi emits unsupported reciprocal point 2*pi");
+            assert!(error.reasons.iter().any(|reason| reason.contains("requires_nontrivial_seam_phase")));
+        }
+    }
+
     let mut uniform_ku1_ir = ir.clone();
     uniform_ku1_ir.materials[0].ms_field = None;
     uniform_ku1_ir.materials[0].uniaxial_anisotropy = Some(161_950.0);
@@ -14426,6 +14468,30 @@ fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
             samples_per_segment: vec![2, 1, 2],
             closed: false,
         });
+    }
+    let transverse_error = plan(&ir)
+        .expect_err("a transverse DE wavevector has zero seam phase on this x-only strip");
+    assert!(transverse_error.reasons.iter().any(|reason|
+        reason.contains("requires_nontrivial_seam_phase")));
+
+    // The two comparison directions require real x and y seam maps. Use the
+    // checked-in periodic FEM fixture; its refinement region has the same material.
+    let mut reference_mesh: fullmag_ir::MeshIR = serde_json::from_slice(include_bytes!(
+        "../../../examples/assets/fem_periodic_antidot_llg_qualification.mesh.json"
+    )).unwrap();
+    for marker in &mut reference_mesh.element_markers {
+        if *marker == 2 {
+            *marker = 1;
+        }
+    }
+    ir.materials[0].ms_field = None;
+    ir.geometry_assets.as_mut().unwrap().fem_domain_mesh_asset.as_mut().unwrap().mesh =
+        Some(reference_mesh);
+    if let fullmag_ir::StudyIR::Eigenmodes {
+        spin_wave_bc: fullmag_ir::SpinWaveBoundaryConditionIR::Config(config), ..
+    } = &mut ir.study {
+        config.boundary_pair_id = None;
+        config.pair_ids = vec!["x_faces".to_string(), "y_faces".to_string()];
     }
     let planned = plan(&ir).expect(
         "DE/BV analytic metadata should remain a postsolve comparison on the numeric Floquet-airbox lane",
@@ -15638,6 +15704,7 @@ fn fem_frequency_response_mesh_asset_problem() -> ProblemIR {
         excitation: fullmag_ir::FrequencyExcitationIR {
             field_au_per_m: [0.0, 0.0, 1.0],
             phase_rad: 0.375,
+            spatial_profile: None,
         },
         frequencies_hz: fullmag_ir::FrequencySweepIR {
             values_hz: vec![1.0e9, 2.0e9],
@@ -15768,6 +15835,7 @@ fn fdm_frequency_response_remains_explicitly_not_executable() {
         excitation: fullmag_ir::FrequencyExcitationIR {
             field_au_per_m: [0.0, 0.0, 1.0],
             phase_rad: 0.0,
+            spatial_profile: None,
         },
         frequencies_hz: fullmag_ir::FrequencySweepIR {
             values_hz: vec![1.0e9, 2.0e9],
@@ -15833,6 +15901,7 @@ fn frequency_response_planner_controls_do_not_validate_time_integrator_settings(
         excitation: fullmag_ir::FrequencyExcitationIR {
             field_au_per_m: [0.0, 0.0, 1.0],
             phase_rad: 0.0,
+            spatial_profile: None,
         },
         frequencies_hz: fullmag_ir::FrequencySweepIR {
             values_hz: vec![1.0e9, 2.0e9],
@@ -15892,6 +15961,7 @@ fn frequency_response_planner_controls_ignore_invalid_time_integrator_alias() {
         excitation: fullmag_ir::FrequencyExcitationIR {
             field_au_per_m: [0.0, 0.0, 1.0],
             phase_rad: 0.0,
+            spatial_profile: None,
         },
         frequencies_hz: fullmag_ir::FrequencySweepIR {
             values_hz: vec![1.0e9],

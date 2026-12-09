@@ -39,6 +39,14 @@ pub(crate) mod eigen_native_result;
 pub(crate) mod eigen_native_window;
 pub(crate) mod eigen_operator;
 pub(crate) mod eigen_output;
+pub use eigen_output::{
+    evaluate_exact_fourier_k_query, FourierKClusterSummary, FourierKQueryModeInput,
+    evaluate_exact_fourier_k_query_with_projection, FourierKQueryProjection,
+    fourier_projection_nodes_path, FourierKQueryResult, FourierKRankedCandidate,
+    FOURIER_PROJECTION_NODE_RECORD_BYTES,
+    FOURIER_PROJECTION_NODES_ENCODING, FOURIER_PROJECTION_NODES_PATH,
+    FOURIER_PROJECTION_NODES_SCHEMA,
+};
 mod eigen_path;
 pub(crate) mod eigen_physical_potential;
 pub use eigen_physical_potential::reconstruct_element_demag_field_from_full_potential;

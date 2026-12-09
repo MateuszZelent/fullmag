@@ -20,6 +20,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/analysis/runs/{run_id}/frequency-domain/eigen/fourier-query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-query` */
+        get: operations["analysis_get_analysis_runs_run_id_frequency_domain_eigen_fourier_query"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/analysis/runs/{run_id}/frequency-domain/eigen/fourier-spectrum.v2": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-spectrum.v2` */
+        get: operations["analysis_get_analysis_runs_run_id_frequency_domain_eigen_fourier_spectrum_v2"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/analysis/runs/{run_id}/recover-modal-publication": {
         parameters: {
             query?: never;
@@ -1204,6 +1238,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_query"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1": {
         parameters: {
             query?: never;
@@ -1212,6 +1262,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_spectrum_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v2": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_spectrum_v2"];
         put?: never;
         post?: never;
         delete?: never;
@@ -5915,6 +5981,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/fourier-query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_query"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/fourier-spectrum.v1": {
         parameters: {
             query?: never;
@@ -5923,6 +6005,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_spectrum_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/fourier-spectrum.v2": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_spectrum_v2"];
         put?: never;
         post?: never;
         delete?: never;
@@ -13348,6 +13446,59 @@ export interface components {
         } | {
             /** @enum {string} */
             kind: "unmapped";
+        };
+        EigenFourierKQueryCandidate: {
+            cluster_id: number;
+            cluster_size: number;
+            /** Format: double */
+            cluster_subspace_weight: number;
+            /** Format: double */
+            complex_amplitude_im?: number | null;
+            /** Format: double */
+            complex_amplitude_re?: number | null;
+            field_available: boolean;
+            /** Format: double */
+            frequency_hz: number;
+            /** Format: double */
+            frequency_imag_hz: number;
+            mode_id: string;
+            /** Format: int64 */
+            mode_index: number;
+            /** Format: double */
+            phase_alignment_rad: number;
+            phase_component?: string | null;
+            /** Format: double */
+            weight: number;
+        };
+        EigenFourierKQueryCluster: {
+            /** Format: double */
+            center_frequency_hz: number;
+            cluster_id: number;
+            mode_ids: string[];
+            mode_indices: number[];
+            /** Format: double */
+            subspace_weight: number;
+            subspace_weight_kind?: string | null;
+        };
+        EigenFourierKQueryResponse: {
+            candidates: components["schemas"]["EigenFourierKQueryCandidate"][];
+            cluster_subspace_weight_kind?: string | null;
+            clusters: components["schemas"]["EigenFourierKQueryCluster"][];
+            component: string;
+            exact_evaluation_unavailable_reason?: string | null;
+            generation_id?: string | null;
+            /** Format: double */
+            k_distance_rad_per_m: number;
+            normalization: string;
+            requested_k_rad_per_m: number[];
+            resolved_k_index: number;
+            resolved_k_rad_per_m: number[];
+            run_id?: string | null;
+            sampling_mode: string;
+            schema_version: string;
+            source_artifact_path: string;
+            source_schema_version: string;
+            status: string;
         };
         EigenModeResourceRef: {
             artifact_revision: string;
@@ -25786,6 +25937,111 @@ export interface operations {
             };
         };
     };
+    analysis_get_analysis_runs_run_id_frequency_domain_eigen_fourier_query: {
+        parameters: {
+            query: {
+                /** @description Optional explicit absolute host directory for standalone/external simulation folders. */
+                folder_path?: string;
+                /** @description Optional project identifier when resolving a durable project run. */
+                project_id?: string;
+                kx: number;
+                ky: number;
+                kz: number;
+                f_min_hz?: number;
+                f_max_hz?: number;
+                component?: string;
+                cluster_tol_hz?: number;
+                generation_id?: string;
+            };
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Run-scoped generation-pinned wavevector k mode candidate ranking */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EigenFourierKQueryResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Run or Fourier spectrum not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Requested generation_id does not match run generation */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_get_analysis_runs_run_id_frequency_domain_eigen_fourier_spectrum_v2: {
+        parameters: {
+            query?: {
+                /** @description Optional explicit absolute host directory for standalone/external simulation folders. */
+                folder_path?: string;
+                /** @description Optional project identifier when resolving a durable project run. */
+                project_id?: string;
+            };
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Run-scoped FEM normalized Fourier dispersion spectrum v2 I(k, f) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Run or Fourier spectrum v2 not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     analysis_post_analysis_runs_run_id_recover_modal_publication: {
         parameters: {
             query?: never;
@@ -30232,6 +30488,56 @@ export interface operations {
             };
         };
     };
+    analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_query: {
+        parameters: {
+            query: {
+                kx: number;
+                ky: number;
+                kz: number;
+                f_min_hz?: number;
+                f_max_hz?: number;
+                component?: string;
+                cluster_tol_hz?: number;
+                generation_id?: string;
+            };
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Generation-pinned wavevector k mode candidate and cluster ranking */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EigenFourierKQueryResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Requested generation_id does not match active generation */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_spectrum_v1: {
         parameters: {
             query?: never;
@@ -30245,6 +30551,40 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Frequency-domain finite-sample FEM-volume-weighted Fourier dispersion spectrum I(k, f) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_spectrum_v2: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Frequency-domain finite-sample normalized Fourier dispersion spectrum v2 I(k, f) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -49837,6 +50177,59 @@ export interface operations {
             };
         };
     };
+    analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_query: {
+        parameters: {
+            query: {
+                kx: number;
+                ky: number;
+                kz: number;
+                f_min_hz?: number;
+                f_max_hz?: number;
+                component?: string;
+                cluster_tol_hz?: number;
+                generation_id?: string;
+            };
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Generation-pinned wavevector k mode candidate and cluster ranking */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EigenFourierKQueryResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Requested generation_id does not match active generation */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_spectrum_v1: {
         parameters: {
             query?: never;
@@ -49853,6 +50246,43 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Frequency-domain finite-sample FEM-volume-weighted Fourier dispersion spectrum I(k, f) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_spectrum_v2: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Frequency-domain finite-sample normalized Fourier dispersion spectrum v2 I(k, f) */
             200: {
                 headers: {
                     [name: string]: unknown;

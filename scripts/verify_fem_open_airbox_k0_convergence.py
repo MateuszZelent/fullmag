@@ -3141,5 +3141,76 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def evaluate_finite_layer_convergence_gate(
+    coarse_freqs_hz: list[float],
+    fine_freqs_hz: list[float],
+    mac_values: list[float],
+    *,
+    potential_order_fine: int | None = None,
+    max_torque_a_per_m: float | None = None,
+    torque_tol_a_per_m: float | None = None,
+    min_mac: float = 0.95,
+    abs_freq_floor_hz: float = 10.0e6,
+    rel_freq_tol: float = 0.01,
+) -> dict[str, Any]:
+    """Evaluate Audit §9 Gate 7 mesh/airbox convergence for matched well-separated modes.
+
+    Requires |f_fine - f_coarse| <= max(10 MHz, 1% * f_fine) and MAC_M >= 0.95,
+    plus optional P2 potential_order and stationary transverse-torque gate checks.
+    """
+    if not coarse_freqs_hz or len(coarse_freqs_hz) != len(fine_freqs_hz) or len(mac_values) != len(fine_freqs_hz):
+        fail("coarse_freqs_hz, fine_freqs_hz, and mac_values must be non-empty and have equal lengths")
+    failures: list[str] = []
+    mode_reports: list[dict[str, Any]] = []
+    for idx, (f_c, f_f, mac) in enumerate(zip(coarse_freqs_hz, fine_freqs_hz, mac_values)):
+        f_c_val = finite_number(f_c, f"coarse_freqs_hz[{idx}]")
+        f_f_val = finite_number(f_f, f"fine_freqs_hz[{idx}]")
+        mac_val = finite_number(mac, f"mac_values[{idx}]")
+        if mac_val < -1.0e-12 or mac_val > 1.0 + 1.0e-9:
+            fail(f"mac_values[{idx}] must lie in [0, 1], got {mac_val!r}")
+        df_abs = abs(f_f_val - f_c_val)
+        allowed_df = max(abs_freq_floor_hz, rel_freq_tol * abs(f_f_val))
+        freq_ok = df_abs <= allowed_df
+        mac_ok = mac_val >= min_mac
+        if not freq_ok:
+            failures.append(
+                f"mode {idx}: |df|={df_abs * 1e-6:.3f} MHz exceeds max({abs_freq_floor_hz * 1e-6:.1f} MHz, {rel_freq_tol * 100:.1f}% f) = {allowed_df * 1e-6:.3f} MHz"
+            )
+        if not mac_ok:
+            failures.append(f"mode {idx}: MAC_M={mac_val:.4f} < {min_mac:.2f}")
+        mode_reports.append(
+            {
+                "mode_index": idx,
+                "coarse_freq_hz": f_c_val,
+                "fine_freq_hz": f_f_val,
+                "delta_freq_hz": df_abs,
+                "allowed_delta_freq_hz": allowed_df,
+                "mac_m": mac_val,
+                "passed": freq_ok and mac_ok,
+            }
+        )
+    if potential_order_fine is None:
+        failures.append("missing fine-mesh potential_order_fine provenance (requires potential_order == 2)")
+    elif potential_order_fine != 2:
+        failures.append(f"expected fine-mesh P2 potential_order == 2, got {potential_order_fine}")
+    if max_torque_a_per_m is None or torque_tol_a_per_m is None:
+        failures.append("missing stationary torque gate provenance (max_torque_a_per_m and torque_tol_a_per_m required)")
+    else:
+        t_val = finite_number(max_torque_a_per_m, "max_torque_a_per_m")
+        t_tol = finite_number(torque_tol_a_per_m, "torque_tol_a_per_m")
+        if t_val < 0.0 or t_tol <= 0.0:
+            failures.append(f"invalid stationary torque bounds: max={t_val!r}, tol={t_tol!r}")
+        elif t_val > t_tol:
+            failures.append(f"stationary torque {t_val:.3e} A/m exceeds tolerance {t_tol:.3e} A/m")
+    return {
+        "passed": len(failures) == 0,
+        "potential_order_fine": potential_order_fine,
+        "max_torque_a_per_m": max_torque_a_per_m,
+        "torque_tol_a_per_m": torque_tol_a_per_m,
+        "modes": mode_reports,
+        "failures": failures,
+    }
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

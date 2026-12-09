@@ -59,6 +59,7 @@ export {
 export {
   AnalysisRunCatalogStore,
   analysisRunCatalogStore,
+  analysisRunMatchesSource,
   buildModuleRunDisplayLabels,
   catalogItemToAnalysisSource,
   extractRunIdFromAnalysisSource,

@@ -724,6 +724,10 @@ PoissonAirboxSchurMatShellCertificateKey make_certificate_key(
     PoissonAirboxSchurMatShellCertificateKey key{};
     key.mesh_signature = fnv_mix_u64(kFnvOffset, problem.q_dof_count);
     key.mesh_signature = fnv_mix_u64(key.mesh_signature, problem.phi_dof_count);
+    if (problem.potential_order > 1u || problem.magnetization_order > 1u) {
+        key.mesh_signature = fnv_mix_u64(key.mesh_signature, problem.magnetization_order);
+        key.mesh_signature = fnv_mix_u64(key.mesh_signature, problem.potential_order);
+    }
     key.material_signature = hash_csr(problem.B_qq, fnv_mix_string(kFnvOffset, "B_qq"));
     if (problem.phi_mean_weights != nullptr) {
         for (std::uint64_t index = 0; index < problem.phi_mean_weights_count; ++index) {
@@ -3696,6 +3700,7 @@ void write_production_schur_diagnostics(
         "\"refinement_last_ksp_reason_code\":%d,"
         "\"q_dof_count\":%llu,\"split_dof_count\":%s,"
         "\"phi_dof_count\":%llu,\"augmented_dof_count\":%llu,"
+        "\"magnetization_order\":%u,\"potential_order\":%u,"
         "\"periodic_mesh_certificate\":{\"schema_version\":\"%s\","
         "\"magnetic_pair_count\":%llu,\"airbox_pair_count\":%llu},"
         "\"metrics\":{\"full_residual_reconstruction_relative_error\":%.17g,"
@@ -3842,6 +3847,8 @@ void write_production_schur_diagnostics(
         split_dof_count_json,
         static_cast<unsigned long long>(result.phi_dof_count),
         static_cast<unsigned long long>(result.augmented_dof_count),
+        problem.magnetization_order,
+        problem.potential_order,
         problem.periodic_mesh_certificate_schema != nullptr
             ? problem.periodic_mesh_certificate_schema
             : "",

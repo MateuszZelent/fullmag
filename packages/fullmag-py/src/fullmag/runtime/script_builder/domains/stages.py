@@ -1197,6 +1197,22 @@ def _render_stages(
                 )
             if abs(study.excitation_phase_rad) > 1e-15:
                 call_parts.append(f"excitation_phase_rad={_py_number(study.excitation_phase_rad)}")
+            if study.excitation_spatial_profile is not None:
+                sp = study.excitation_spatial_profile
+                if getattr(sp, "kind", None) == "gaussian_spot":
+                    sp_parts = [
+                        f"center_m={_py_tuple3(sp.center_m)}",
+                        f"sigma_m={_py_number(sp.sigma_m)}",
+                    ]
+                    if getattr(sp, "k_src_rad_per_m", (0.0, 0.0, 0.0)) != (0.0, 0.0, 0.0):
+                        sp_parts.append(f"k_src_rad_per_m={_py_tuple3(sp.k_src_rad_per_m)}")
+                    if getattr(sp, "region_id", None) is not None:
+                        sp_parts.append(f"region_id={_py_repr(sp.region_id)}")
+                    call_parts.append(
+                        f"excitation_spatial_profile=fm.SpatialRfProfile.gaussian_spot({', '.join(sp_parts)})"
+                    )
+                elif getattr(sp, "kind", None) == "uniform":
+                    call_parts.append("excitation_spatial_profile=fm.SpatialRfProfile.uniform()")
             call_parts.append(f"include_demag={study.include_demag!r}")
             equilibrium_source = _override_string(stage_override, "frequency_equilibrium_source", study.equilibrium_source) or study.equilibrium_source
             equilibrium_artifact = _override_string(stage_override, "frequency_equilibrium_artifact", study.equilibrium_artifact)

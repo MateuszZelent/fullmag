@@ -1,4 +1,3 @@
-use super::eigen_constants::GAMMA_K_TOLERANCE_RAD_PER_M;
 use super::eigen_constants::SHARED_DOMAIN_K0_RUNTIME_UNAVAILABLE_REASON;
 use super::eigen_policy::{
     k_sampling_is_single_k0, native_cpu_modal_window_has_bloch_floquet_payload_path,
@@ -121,31 +120,11 @@ pub(crate) fn native_cpu_modal_window_has_floquet_dynamic_demag_path(
             .is_some_and(|realization| realization.is_poisson())
         || !native_shared_domain_mesh_metadata_valid(plan)
         || !native_floquet_pair_sets_match(plan, true)
+        || !fullmag_plan::eigen_policy_floquet_phase_is_nontrivial(plan)
     {
         return false;
     }
-
-    match plan.k_sampling.as_ref() {
-        Some(fullmag_ir::KSamplingIR::Single { k_vector }) => {
-            k_vector.iter().all(|value| value.is_finite())
-                && k_vector
-                    .iter()
-                    .any(|value| value.abs() > GAMMA_K_TOLERANCE_RAD_PER_M)
-        }
-        Some(fullmag_ir::KSamplingIR::Path { points, .. }) => {
-            !points.is_empty()
-                && points
-                    .iter()
-                    .all(|point| point.k_vector.iter().all(|value| value.is_finite()))
-                && points.iter().any(|point| {
-                    point
-                        .k_vector
-                        .iter()
-                        .any(|value| value.abs() > GAMMA_K_TOLERANCE_RAD_PER_M)
-                })
-        }
-        None => false,
-    }
+    true
 }
 
 /// Explicit-GPU Floquet admission for the cuDSS modal path (O-2, C-2, R-10):
@@ -173,28 +152,11 @@ pub(crate) fn native_gpu_modal_window_has_floquet_dynamic_demag_path(
         || !native_floquet_pair_sets_match(plan, true)
         || !native_gpu_floquet_material_is_valid(plan)
         || plan.count == 0
+        || !fullmag_plan::eigen_policy_floquet_phase_is_nontrivial(plan)
     {
         return false;
     }
-    match plan.k_sampling.as_ref() {
-        Some(fullmag_ir::KSamplingIR::Single { k_vector }) => {
-            k_vector.iter().all(|value| value.is_finite())
-                && k_vector
-                    .iter()
-                    .any(|value| value.abs() > GAMMA_K_TOLERANCE_RAD_PER_M)
-                && native_gpu_floquet_has_nontrivial_phase(plan, *k_vector)
-        }
-        Some(fullmag_ir::KSamplingIR::Path { points, .. }) => {
-            !points.is_empty()
-                && points
-                    .iter()
-                    .all(|point| point.k_vector.iter().all(|value| value.is_finite()))
-                && points
-                    .iter()
-                    .any(|point| native_gpu_floquet_has_nontrivial_phase(plan, point.k_vector))
-        }
-        None => false,
-    }
+    true
 }
 
 fn native_gpu_floquet_material_is_valid(plan: &FemEigenPlanIR) -> bool {
@@ -231,42 +193,6 @@ fn native_gpu_floquet_material_is_valid(plan: &FemEigenPlanIR) -> bool {
         .into_iter()
         .flatten()
         .all(|values| values.iter().all(|value| value.is_finite()))
-}
-
-fn native_gpu_floquet_has_nontrivial_phase(
-    plan: &FemEigenPlanIR,
-    k_vector: [f64; 3],
-) -> bool {
-    let requested = plan.spin_wave_bc.boundary_pair_ids();
-    plan.mesh.periodic_boundary_pairs.iter().any(|pair| {
-        if !(requested.is_empty() || requested.contains(&pair.pair_id.as_str())) {
-            return false;
-        }
-        let translation = pair.translation.or_else(|| {
-            let np = plan
-                .mesh
-                .periodic_node_pairs
-                .iter()
-                .find(|np| np.pair_id == pair.pair_id)?;
-            let a = *plan.mesh.nodes.get(np.node_a as usize)?;
-            let b = *plan.mesh.nodes.get(np.node_b as usize)?;
-            Some([b[0] - a[0], b[1] - a[1], b[2] - a[2]])
-        });
-        translation.is_some_and(|translation| {
-            if !translation.iter().all(|value| value.is_finite()) {
-                return false;
-            }
-            let angle = -k_vector
-                .iter()
-                .zip(translation)
-                .map(|(k, distance)| k * distance)
-                .sum::<f64>();
-            let wrapped = (angle + std::f64::consts::PI)
-                .rem_euclid(std::f64::consts::TAU)
-                - std::f64::consts::PI;
-            wrapped.abs() > 1.0e-12
-        })
-    })
 }
 
 fn native_floquet_pair_sets_match(plan: &FemEigenPlanIR, allow_implicit_all: bool) -> bool {

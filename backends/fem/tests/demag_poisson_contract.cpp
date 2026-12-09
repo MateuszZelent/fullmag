@@ -2847,6 +2847,31 @@ void mixed_p1_gpu_rhs_and_magnetic_recovery_match_cpu_mfem() {
     std::vector<double> cpu_field;
     double energy = 0.0;
     uint64_t energy_ns = 0;
+    check_result(fullmag::fem::recover_demag_poisson_field_quadrature(
+                     ctx, u_true, cpu_field, energy, m_xyz, &energy_ns, error),
+                 error, "mixed nodal-Ms CPU/MFEM recovery oracle");
+    // On the unit prism the N0-weighted means are <x>=1/4 and <z>=1/3.
+    // For phi=z and Ms=0.8+0.1*x-0.05*z this fixes the node-0 field.
+    mfem::GridFunction linear_potential(&fes);
+    mfem::FunctionCoefficient height([](const mfem::Vector &x) { return x[2]; });
+    linear_potential.ProjectCoefficient(height);
+    mfem::Vector linear_true;
+    linear_potential.GetTrueDofs(linear_true);
+    const auto linear_hz = apply_demag_recovery_csr(nodal_ms_workspace.recovery_z, linear_true);
+    check_near(linear_hz[0], -97.0 / 96.0, 2.0e-12,
+               "GPU nodal-Ms recovery has the analytic moment-weighted prism field");
+    const auto nodal_hx = apply_demag_recovery_csr(nodal_ms_workspace.recovery_x, u_true);
+    const auto nodal_hy = apply_demag_recovery_csr(nodal_ms_workspace.recovery_y, u_true);
+    const auto nodal_hz = apply_demag_recovery_csr(nodal_ms_workspace.recovery_z, u_true);
+    for (size_t node = 0; node < nodal_hx.size(); ++node) {
+        check_near(nodal_hx[node], cpu_field[3u * node], 2.0e-12,
+                   "GPU nodal-Ms recovery Hx matches CPU quadrature");
+        check_near(nodal_hy[node], cpu_field[3u * node + 1u], 2.0e-12,
+                   "GPU nodal-Ms recovery Hy matches CPU quadrature");
+        check_near(nodal_hz[node], cpu_field[3u * node + 2u], 2.0e-12,
+                   "GPU nodal-Ms recovery Hz matches CPU quadrature");
+    }
+    ctx.material_fields.Ms_field.clear();
     check_result(fullmag::fem::recover_demag_poisson_field(
                      ctx, u_true, cpu_field, energy, m_xyz, &energy_ns, error),
                  error, "mixed CPU/MFEM P2-to-P1 field recovery");
@@ -4588,6 +4613,111 @@ void demag_recovery_parallel_path_avoids_full_per_thread_node_buffers() {
 }
 
 #if FULLMAG_HAS_MFEM_STACK
+void nodal_ms_recovery_matches_lumped_modal_dual_mass() {
+    mfem::Mesh mesh = independent_all_tet_poisson_mesh();
+    mfem::H1_FECollection state_fec(1, 3);
+    mfem::FiniteElementSpace state_fes(&mesh, &state_fec);
+    const size_t node_count = static_cast<size_t>(state_fes.GetNDofs());
+
+    fullmag::fem::Context ctx;
+    ctx.mfem_context.mesh = &mesh;
+    ctx.mfem_context.fes = &state_fes;
+    ctx.mesh.n_nodes = static_cast<uint32_t>(node_count);
+    ctx.mesh.magnetic_element_mask.assign(static_cast<size_t>(mesh.GetNE()), 1u);
+    ctx.mesh.magnetic_node_mask.assign(node_count, 1u);
+    ctx.material_fields.material.saturation_magnetisation = 1.0;
+    ctx.material_fields.Ms_field.resize(node_count);
+    for (size_t node = 0; node < node_count; ++node) {
+        ctx.material_fields.Ms_field[node] = 1.0 + 0.2 * static_cast<double>(node);
+    }
+    ctx.integration_weights.mfem_lumped_mass.assign(node_count, 1.0);
+
+    std::string error;
+    check_result(
+        fullmag::fem::initialize_demag_poisson_recovery_workspace(ctx, state_fes, error),
+        error,
+        "nodal-Ms recovery workspace");
+
+    mfem::GridFunction potential_grid(&state_fes);
+    mfem::FunctionCoefficient potential_function(
+        [](const mfem::Vector &x) { return x[0]; });
+    potential_grid.ProjectCoefficient(potential_function);
+    mfem::Vector potential;
+    potential_grid.GetTrueDofs(potential);
+
+    std::vector<double> expected_numerator(node_count, 0.0);
+    std::vector<double> expected_mass(node_count, 0.0);
+    mfem::Array<int> dofs;
+    mfem::Vector shape;
+    for (int element = 0; element < mesh.GetNE(); ++element) {
+        const mfem::FiniteElement *fe = state_fes.GetFE(element);
+        mfem::ElementTransformation *transformation = mesh.GetElementTransformation(element);
+        state_fes.GetElementDofs(element, dofs);
+        shape.SetSize(dofs.Size());
+        const mfem::IntegrationRule &rule =
+            mfem::IntRules.Get(fe->GetGeomType(), 2);
+        for (int q = 0; q < rule.GetNPoints(); ++q) {
+            const mfem::IntegrationPoint &point = rule.IntPoint(q);
+            transformation->SetIntPoint(&point);
+            fe->CalcShape(point, shape);
+            const double weight = point.weight * transformation->Weight();
+            double ms_q = 0.0;
+            for (int local = 0; local < dofs.Size(); ++local) {
+                const int dof = dofs[local];
+                const size_t node = static_cast<size_t>(dof >= 0 ? dof : -1 - dof);
+                const double sign = dof >= 0 ? 1.0 : -1.0;
+                ms_q += sign * shape(local) * ctx.material_fields.Ms_field[node];
+            }
+            for (int local = 0; local < dofs.Size(); ++local) {
+                const int dof = dofs[local];
+                const size_t node = static_cast<size_t>(dof >= 0 ? dof : -1 - dof);
+                const double sign = dof >= 0 ? 1.0 : -1.0;
+                expected_numerator[node] +=
+                    sign * shape(local) * ms_q * weight;
+                expected_mass[node] += sign * shape(local) * weight;
+            }
+        }
+    }
+
+    std::vector<double> m_xyz(3u * node_count, 0.0);
+    std::vector<double> cached_field, quadrature_field;
+    double cached_energy = 0.0, quadrature_energy = 0.0;
+    check_result(
+        fullmag::fem::recover_demag_poisson_field(
+            ctx, potential, cached_field, cached_energy, m_xyz, nullptr, error),
+        error,
+        "nodal-Ms cached recovery");
+    const auto cached_visual = ctx.demag.h_visual_xyz;
+    check_result(
+        fullmag::fem::recover_demag_poisson_field_quadrature(
+            ctx, potential, quadrature_field, quadrature_energy, m_xyz, nullptr, error),
+        error,
+        "nodal-Ms quadrature recovery");
+
+    for (size_t node = 0; node < node_count; ++node) {
+        const double denominator = ctx.material_fields.Ms_field[node] * expected_mass[node];
+        check(denominator > 0.0, "nodal-Ms projection mass is positive");
+        const double expected_hx = -expected_numerator[node] / denominator;
+        check_near(cached_field[3u * node], expected_hx, 1.0e-12,
+                   "cached H uses interpolated Ms numerator and nodal Ms lumped denominator");
+        check_near(quadrature_field[3u * node], expected_hx, 1.0e-12,
+                   "quadrature H uses interpolated Ms numerator and nodal Ms lumped denominator");
+        check_near(cached_visual[3u * node], -1.0, 1.0e-12,
+                   "visual H remains the unweighted physical gradient");
+        check_near(cached_field[3u * node + 1u], 0.0, 1.0e-12,
+                   "nodal-Ms recovery has no spurious y field");
+        check_near(cached_field[3u * node + 2u], 0.0, 1.0e-12,
+                   "nodal-Ms recovery has no spurious z field");
+    }
+    check_cpu_transfer_vectors(cached_field, quadrature_field, 1.0,
+                               "nodal-Ms cached and quadrature recovery agree");
+    check_near(cached_energy, 0.0, 1.0e-30, "zero magnetization has zero nodal-Ms energy");
+    check_near(quadrature_energy, 0.0, 1.0e-30,
+               "zero magnetization has zero nodal-Ms quadrature energy");
+
+    fullmag::fem::destroy_demag_poisson_recovery_workspace(ctx);
+}
+
 void demag_recovery_uses_negative_scalar_potential_gradient() {
     mfem::Mesh mesh = mfem::Mesh::MakeCartesian3D(
         1, 1, 1, mfem::Element::TETRAHEDRON, 1.0, 1.0, 1.0);
@@ -5340,6 +5470,7 @@ int main(int argc, char **argv) {
     run_contract_case("demag_recovery_is_owned_by_poisson_recovery_module", demag_recovery_is_owned_by_poisson_recovery_module);
     run_contract_case("demag_recovery_parallel_path_avoids_full_per_thread_node_buffers", demag_recovery_parallel_path_avoids_full_per_thread_node_buffers);
 #if FULLMAG_HAS_MFEM_STACK
+    run_contract_case("nodal_ms_recovery_matches_lumped_modal_dual_mass", nodal_ms_recovery_matches_lumped_modal_dual_mass);
     run_contract_case("demag_recovery_uses_negative_scalar_potential_gradient", demag_recovery_uses_negative_scalar_potential_gradient);
 #endif
     run_contract_case("demag_recovery_finalizes_periodic_field_before_energy", demag_recovery_finalizes_periodic_field_before_energy);

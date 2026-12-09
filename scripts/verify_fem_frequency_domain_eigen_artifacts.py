@@ -45,6 +45,7 @@ ALLOWED_MODAL_ALGEBRAIC_FORMS = {
     "gyrotropic_generalized",
     "k0_macrospin_field_generalized_to_gyrotropic_modal",
     "full_coupled_poisson_airbox_augmented_gauge",
+    "full_coupled_descriptor",
     "schur_reduced_descriptor",
 }
 ALLOWED_TRACKING_SCORE_SUMMARY_SOURCES = {
@@ -2936,38 +2937,48 @@ def require_physical_potential_manifest(
         if storage_format not in {"zarr_chunk", "raw_binary"}:
             fail(f"{manifest_rel}.potential.storage_format invalid: {storage_format!r}")
         rep_id = potential.get("representation_identity")
-        if rep_id not in {"open_k0_identity_map", "expanded_full_potential"}:
-            fail(f"{manifest_rel}.potential.representation_identity invalid: {rep_id!r}")
-        require_equal(potential.get("dtype"), "float64", f"{manifest_rel}.potential.dtype")
-        require_equal(potential.get("byte_order"), "little", f"{manifest_rel}.potential.byte_order")
-        require_equal(
-            potential.get("layout"), "node_major_real_imag", f"{manifest_rel}.potential.layout"
-        )
-        require_equal(
-            potential.get("association"),
-            "source_mesh_nodes",
-            f"{manifest_rel}.potential.association",
-        )
-        require_equal(potential.get("unit"), "A", f"{manifest_rel}.potential.unit")
-
-        demag = manifest.get("demag_field")
-        if not isinstance(demag, dict):
-            fail(f"{manifest_rel}.demag_field must be an object")
-        require_equal(
-            demag.get("storage"), "on_demand_p1_gradient", f"{manifest_rel}.demag_field.storage"
-        )
-        require_equal(
-            demag.get("reconstruction"),
-            "-grad(phi_full)",
-            f"{manifest_rel}.demag_field.reconstruction",
-        )
-        require_equal(demag.get("recovery"), "none", f"{manifest_rel}.demag_field.recovery")
-        if demag.get("path") is not None:
-            fail(
-                f"{manifest_rel}.demag_field.path must be absent or null for on-demand v2 physical potential"
+        if rep_id == "open_k0_identity_map_h1_p2":
+            _validate_scientific_h1_p2_potential_v2(
+                manifest,
+                potential,
+                metadata,
+                metadata_path,
+                manifest_rel,
+                pot_rel,
             )
-        require_non_negative_int(demag.get("count"), f"{manifest_rel}.demag_field.count")
-        require_equal(demag.get("unit"), "A/m", f"{manifest_rel}.demag_field.unit")
+        else:
+            if rep_id not in {"open_k0_identity_map", "expanded_full_potential"}:
+                fail(f"{manifest_rel}.potential.representation_identity invalid: {rep_id!r}")
+            require_equal(potential.get("dtype"), "float64", f"{manifest_rel}.potential.dtype")
+            require_equal(potential.get("byte_order"), "little", f"{manifest_rel}.potential.byte_order")
+            require_equal(
+                potential.get("layout"), "node_major_real_imag", f"{manifest_rel}.potential.layout"
+            )
+            require_equal(
+                potential.get("association"),
+                "source_mesh_nodes",
+                f"{manifest_rel}.potential.association",
+            )
+            require_equal(potential.get("unit"), "A", f"{manifest_rel}.potential.unit")
+
+            demag = manifest.get("demag_field")
+            if not isinstance(demag, dict):
+                fail(f"{manifest_rel}.demag_field must be an object")
+            require_equal(
+                demag.get("storage"), "on_demand_p1_gradient", f"{manifest_rel}.demag_field.storage"
+            )
+            require_equal(
+                demag.get("reconstruction"),
+                "-grad(phi_full)",
+                f"{manifest_rel}.demag_field.reconstruction",
+            )
+            require_equal(demag.get("recovery"), "none", f"{manifest_rel}.demag_field.recovery")
+            if demag.get("path") is not None:
+                fail(
+                    f"{manifest_rel}.demag_field.path must be absent or null for on-demand v2 physical potential"
+                )
+            require_non_negative_int(demag.get("count"), f"{manifest_rel}.demag_field.count")
+            require_equal(demag.get("unit"), "A/m", f"{manifest_rel}.demag_field.unit")
     elif schema == "fem_modal_physical_potential.v1":
         demag = manifest.get("demag_field")
         if isinstance(demag, dict) and demag.get("path") is not None:
@@ -3000,6 +3011,167 @@ def require_physical_potential_manifest(
             _verify_sha256_prefixed(
                 demag_raw, demag.get("sha256"), f"{manifest_rel}.demag_field.sha256"
             )
+
+
+def _validate_scientific_h1_p2_potential_v2(
+    manifest: dict,
+    potential: dict,
+    metadata: dict,
+    metadata_path: str,
+    manifest_rel: str,
+    potential_rel: str,
+) -> None:
+    prefix = f"{manifest_rel}.potential"
+    require_equal(
+        potential.get("storage_format"), "zarr_chunk", f"{prefix}.storage_format"
+    )
+    require_equal(potential.get("dtype"), "float64", f"{prefix}.dtype")
+    require_equal(potential.get("byte_order"), "little", f"{prefix}.byte_order")
+    require_equal(potential.get("layout"), "dof_major_real_imag", f"{prefix}.layout")
+    require_equal(
+        potential.get("association"),
+        "native_mfem_h1_p2_true_dofs",
+        f"{prefix}.association",
+    )
+    require_equal(potential.get("basis"), "native_mfem_h1_p2", f"{prefix}.basis")
+    require_equal(
+        potential.get("dof_layout"),
+        "native_mfem_h1_p2_true_dof_order",
+        f"{prefix}.dof_layout",
+    )
+    require_equal(potential.get("unit"), "A", f"{prefix}.unit")
+
+    require_equal(
+        manifest.get("phasor_convention"),
+        "exp(+i*omega*t)",
+        f"{manifest_rel}.phasor_convention",
+    )
+    require_equal(
+        manifest.get("reconstruction"),
+        "phi(x) = sum_i phi_i * N_i^MFEM_H1_P2(x)",
+        f"{manifest_rel}.reconstruction",
+    )
+    require_equal(
+        manifest.get("normalization"),
+        "same_complex_scale_as_published_magnetization_mode",
+        f"{manifest_rel}.normalization",
+    )
+
+    source_identity = metadata.get("source_mesh_identity")
+    if not isinstance(source_identity, dict):
+        fail(f"{metadata_path}.source_mesh_identity must be an object for Scientific H1(P2)")
+    topology_sha = require_sha256_token(
+        manifest.get("source_mesh_topology_sha256"),
+        f"{manifest_rel}.source_mesh_topology_sha256",
+    )
+    require_equal(
+        topology_sha,
+        require_sha256_token(
+            source_identity.get("topology_fingerprint"),
+            f"{metadata_path}.source_mesh_identity.topology_fingerprint",
+        ),
+        f"{manifest_rel}.source_mesh_topology_sha256 vs {metadata_path}.source_mesh_identity.topology_fingerprint",
+    )
+    provenance = manifest.get("provenance")
+    if not isinstance(provenance, dict):
+        fail(f"{manifest_rel}.provenance must be an object")
+    require_equal(
+        provenance.get("source_mesh_topology_sha256"),
+        topology_sha,
+        f"{manifest_rel}.provenance.source_mesh_topology_sha256",
+    )
+    for field in ("operator_input_signature_sha256", "phase_constraint_sha256"):
+        identity = require_sha256_token(manifest.get(field), f"{manifest_rel}.{field}")
+        require_equal(provenance.get(field), identity, f"{manifest_rel}.provenance.{field}")
+
+    node_count = require_non_negative_int(manifest.get("node_count"), f"{manifest_rel}.node_count")
+    if node_count <= 0:
+        fail(f"{manifest_rel}.node_count must be positive")
+    require_equal(
+        node_count,
+        require_non_negative_int(
+            source_identity.get("node_count"),
+            f"{metadata_path}.source_mesh_identity.node_count",
+        ),
+        f"{manifest_rel}.node_count vs {metadata_path}.source_mesh_identity.node_count",
+    )
+    scalar_class_count = require_non_negative_int(
+        manifest.get("scalar_class_count"), f"{manifest_rel}.scalar_class_count"
+    )
+    require_equal(scalar_class_count, node_count, f"{manifest_rel}.scalar_class_count vs node_count")
+    element_count = require_non_negative_int(
+        manifest.get("element_count"), f"{manifest_rel}.element_count"
+    )
+    if element_count <= 0:
+        fail(f"{manifest_rel}.element_count must be positive")
+
+    vertex_count = require_non_negative_int(
+        potential.get("vertex_trace_count"), f"{prefix}.vertex_trace_count"
+    )
+    require_equal(vertex_count, node_count, f"{prefix}.vertex_trace_count vs {manifest_rel}.node_count")
+    require_equal(
+        potential.get("vertex_trace_layout"),
+        "source_mesh_node_order",
+        f"{prefix}.vertex_trace_layout",
+    )
+    potential_count = require_non_negative_int(potential.get("count"), f"{prefix}.count")
+    if potential_count <= vertex_count:
+        fail(f"{prefix}.count must include H1(P2) edge DOFs beyond the vertex trace")
+
+    coefficients = metadata.get("coefficients")
+    if not isinstance(coefficients, dict):
+        fail(f"{metadata_path}.coefficients must be an object for Scientific H1(P2)")
+    phi_count = require_non_negative_int(
+        coefficients.get("phi_dof_count"), f"{metadata_path}.coefficients.phi_dof_count"
+    )
+    require_equal(
+        potential_count,
+        phi_count,
+        f"{prefix}.count vs {metadata_path}.coefficients.phi_dof_count",
+    )
+    require_equal(
+        potential_rel,
+        coefficients.get("phi_reduced_complex_zarr_chunk_path"),
+        f"{prefix}.path vs {metadata_path}.coefficients.phi_reduced_complex_zarr_chunk_path",
+    )
+    require_equal(
+        potential.get("sha256"),
+        coefficients.get("phi_reduced_complex_sha256"),
+        f"{prefix}.sha256 vs {metadata_path}.coefficients.phi_reduced_complex_sha256",
+    )
+    require_equal(
+        coefficients.get("phi_reduced_complex_shape"),
+        [potential_count, 2],
+        f"{metadata_path}.coefficients.phi_reduced_complex_shape vs {prefix}.count",
+    )
+
+    demag = manifest.get("demag_field")
+    if not isinstance(demag, dict):
+        fail(f"{manifest_rel}.demag_field must be an object")
+    require_equal(
+        demag.get("storage"),
+        "on_demand_mfem_h1_p2_volume_average_gradient",
+        f"{manifest_rel}.demag_field.storage",
+    )
+    require_equal(
+        demag.get("reconstruction"),
+        "-MFEM_volume_average(grad(phi_h1_p2))",
+        f"{manifest_rel}.demag_field.reconstruction",
+    )
+    require_equal(
+        demag.get("recovery"), "MFEM_IntRules_order_8", f"{manifest_rel}.demag_field.recovery"
+    )
+    require_equal(
+        demag.get("association"), "source_mesh_elements", f"{manifest_rel}.demag_field.association"
+    )
+    require_equal(
+        require_non_negative_int(demag.get("count"), f"{manifest_rel}.demag_field.count"),
+        element_count,
+        f"{manifest_rel}.demag_field.count vs element_count",
+    )
+    require_equal(demag.get("unit"), "A/m", f"{manifest_rel}.demag_field.unit")
+    if demag.get("path") is not None:
+        fail(f"{manifest_rel}.demag_field.path must be absent for on-demand H1(P2) reconstruction")
 
 
 def require_mode_metadata_summaries(metadata: dict, metadata_path: str) -> None:
@@ -3308,18 +3480,59 @@ def validate_mode_diagnostics_fields(
     )
     if eigenvalue_mapping not in ALLOWED_MODAL_EIGENVALUE_MAPPINGS:
         fail(f"{payload_path}.eigenvalue_mapping is invalid")
-    residual_absolute_l2 = require_finite_number(
-        payload.get("residual_absolute_l2"),
-        f"{payload_path}.residual_absolute_l2",
+    block_residuals = payload.get("block_residuals")
+    native_descriptor_certified = (
+        isinstance(block_residuals, dict)
+        and block_residuals.get("scope") == "native_descriptor"
+        and block_residuals.get("full_descriptor_certified") is True
     )
     residual_relative_l2 = require_finite_number(
         payload.get("residual_relative_l2"),
         f"{payload_path}.residual_relative_l2",
     )
-    residual_linf = require_finite_number(
-        payload.get("residual_linf"),
-        f"{payload_path}.residual_linf",
-    )
+    if native_descriptor_certified:
+        eps_full = require_finite_number(
+            block_residuals.get("eps_full"),
+            f"{payload_path}.block_residuals.eps_full",
+        )
+        eps_q = require_finite_number(
+            block_residuals.get("eps_q"),
+            f"{payload_path}.block_residuals.eps_q",
+        )
+        eps_phi = require_finite_number(
+            block_residuals.get("eps_phi"),
+            f"{payload_path}.block_residuals.eps_phi",
+        )
+        if eps_full < 0.0 or eps_q < 0.0 or eps_phi < 0.0:
+            fail(f"{payload_path}.block_residuals must be non-negative")
+        require_close(
+            eps_full,
+            residual_relative_l2,
+            f"{payload_path}.block_residuals.eps_full",
+            relative_tolerance=1.0e-12,
+            absolute_tolerance=1.0e-15,
+        )
+        raw_abs = payload.get("residual_absolute_l2")
+        residual_absolute_l2 = (
+            None
+            if raw_abs is None
+            else require_finite_number(raw_abs, f"{payload_path}.residual_absolute_l2")
+        )
+        raw_linf = payload.get("residual_linf")
+        residual_linf = (
+            None
+            if raw_linf is None
+            else require_finite_number(raw_linf, f"{payload_path}.residual_linf")
+        )
+    else:
+        residual_absolute_l2 = require_finite_number(
+            payload.get("residual_absolute_l2"),
+            f"{payload_path}.residual_absolute_l2",
+        )
+        residual_linf = require_finite_number(
+            payload.get("residual_linf"),
+            f"{payload_path}.residual_linf",
+        )
     mass_norm = require_finite_number(
         payload.get("mass_norm"),
         f"{payload_path}.mass_norm",
@@ -3355,11 +3568,11 @@ def validate_mode_diagnostics_fields(
         payload.get("tangent_leakage_max_abs"),
         f"{payload_path}.tangent_leakage_max_abs",
     )
-    if residual_absolute_l2 < 0.0:
+    if residual_absolute_l2 is not None and residual_absolute_l2 < 0.0:
         fail(f"{payload_path}.residual_absolute_l2 must be non-negative")
     if residual_relative_l2 < 0.0:
         fail(f"{payload_path}.residual_relative_l2 must be non-negative")
-    if residual_linf < 0.0:
+    if residual_linf is not None and residual_linf < 0.0:
         fail(f"{payload_path}.residual_linf must be non-negative")
     if mass_norm <= 0.0:
         fail(f"{payload_path}.mass_norm must be positive")
@@ -3964,6 +4177,61 @@ def validate_solver_window_diagnostics(
                 )
                 require_close(sample_requested[0], requested[0], f"{sample_name}.diagnostics.requested_window_hz[0]")
                 require_close(sample_requested[1], requested[1], f"{sample_name}.diagnostics.requested_window_hz[1]")
+            if (
+                executed.get("subwindows") is None
+                and certification_method == "guarded_hermitian_inertia"
+                and isinstance(executed.get("window_certificate"), dict)
+            ):
+                wc = executed["window_certificate"]
+                neg_lo = require_non_negative_int(
+                    wc.get("negative_at_lower"),
+                    f"{sample_name}.diagnostics.window_certificate.negative_at_lower",
+                )
+                neg_hi = require_non_negative_int(
+                    wc.get("negative_at_upper"),
+                    f"{sample_name}.diagnostics.window_certificate.negative_at_upper",
+                )
+                cert_count = require_non_negative_int(
+                    wc.get("certified_count"),
+                    f"{sample_name}.diagnostics.window_certificate.certified_count",
+                )
+                if neg_hi < neg_lo or cert_count != neg_hi - neg_lo:
+                    fail(
+                        f"{sample_name}.diagnostics.window_certificate inertia counts are inconsistent"
+                    )
+                partition = require_object_list(
+                    wc.get("partition"),
+                    f"{sample_name}.diagnostics.window_certificate.partition",
+                )
+                if not partition:
+                    fail(f"{sample_name}.diagnostics.window_certificate.partition must not be empty")
+                prev_upper_hz: float | None = None
+                for part_pos, part in enumerate(partition):
+                    pname = f"{sample_name}.diagnostics.window_certificate.partition[{part_pos}]"
+                    part_lo = require_finite_number(part.get("lower_hz"), f"{pname}.lower_hz")
+                    part_hi = require_finite_number(part.get("upper_hz"), f"{pname}.upper_hz")
+                    if part_lo >= part_hi:
+                        fail(f"{pname}.lower_hz must be < upper_hz")
+                    if part_lo < requested[0] - 1.0 or part_hi > requested[1] + 1.0:
+                        fail(f"{pname} must lie within requested_window_hz")
+                    if prev_upper_hz is not None:
+                        require_close(part_lo, prev_upper_hz, f"{pname}.lower_hz")
+                    prev_upper_hz = part_hi
+                    p_neg_lo = require_non_negative_int(
+                        part.get("negative_at_lower"), f"{pname}.negative_at_lower"
+                    )
+                    p_neg_hi = require_non_negative_int(
+                        part.get("negative_at_upper"), f"{pname}.negative_at_upper"
+                    )
+                    if p_neg_hi < p_neg_lo:
+                        fail(f"{pname}.negative_at_upper must be >= negative_at_lower")
+                    p_acc = require_non_negative_int(
+                        part.get("accepted_count"), f"{pname}.accepted_count"
+                    )
+                    if p_acc > p_neg_hi - p_neg_lo:
+                        fail(f"{pname}.accepted_count must not exceed inertia span")
+                continue
+
             subwindows = require_object_list(
                 executed.get("subwindows"),
                 f"{sample_name}.diagnostics.subwindows",
@@ -7449,6 +7717,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--require-finite-layer-p2-fourier-v2",
+        action="store_true",
+        help=(
+            "require finite-layer P1/P2 solver provenance (magnetization_order, "
+            "potential_order, phi_dof_count, stationary torque) and a valid "
+            "eigen/fourier_spectrum.v2.json artifact (with v1 validated independently when present)"
+        ),
+    )
+    parser.add_argument(
         "--require-reference-full-2x2-floquet",
         action="store_true",
         help=(
@@ -8137,6 +8414,8 @@ def main(argv: list[str] | None = None) -> int:
         known_mode_summaries,
         requested_window_hz,
     )
+    if args.require_finite_layer_p2_fourier_v2:
+        validate_finite_layer_p2_and_fourier_v2(root, bundle_reader)
     try:
         bundle_reader.ensure_current()
     except (OSError, ValueError) as error:
@@ -8149,5 +8428,271 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def validate_finite_layer_p2_and_fourier_v2(
+    root: Path,
+    bundle_reader: ArtifactBundleReader | None = None,
+) -> dict[str, object]:
+    """Validate finite-layer P1/P2 provenance and Fourier v1/v2 artifacts (Audit Stage 6/6)."""
+    effective_root = (
+        bundle_reader.generation.member_root
+        if bundle_reader is not None and bundle_reader.generation is not None
+        else root
+    )
+    diag_path = root / "eigen" / "diagnostics" / "solver.v1.json"
+    if not (effective_root / "eigen" / "diagnostics" / "solver.v1.json").is_file():
+        fail(f"missing finite-layer solver diagnostics: {diag_path}")
+    diag = json.loads(
+        _read_artifact_bytes(
+            diag_path,
+            maximum_bytes=16 * 1024 * 1024,
+            bundle_reader=bundle_reader,
+            name="eigen/diagnostics/solver.v1.json",
+        ).decode("utf-8")
+    )
+    if not isinstance(diag, dict):
+        fail("eigen/diagnostics/solver.v1.json must be a JSON object")
+
+    mag_order = diag.get("magnetization_order")
+    pot_order = diag.get("potential_order")
+    if mag_order != 1:
+        fail(f"finite-layer solver.v1.json expected magnetization_order == 1, got {mag_order!r}")
+    if pot_order not in (1, 2):
+        fail(f"finite-layer solver.v1.json expected potential_order in {{1, 2}}, got {pot_order!r}")
+    if pot_order == 1 and not diag.get("pyramid_cells_present", False) and diag.get("potential_order_reason") != "pyramid5_fallback":
+        fail("finite-layer solver.v1.json reported potential_order == 1 without explicit pyramid fallback provenance")
+    q_dofs = diag.get("q_dof_count")
+    phi_dofs = diag.get("phi_dof_count")
+    if isinstance(q_dofs, bool) or not isinstance(q_dofs, int) or q_dofs <= 0:
+        fail(f"finite-layer solver.v1.json requires positive integer q_dof_count, got {q_dofs!r}")
+    if isinstance(phi_dofs, bool) or not isinstance(phi_dofs, int) or phi_dofs <= 0:
+        fail(f"finite-layer solver.v1.json requires positive integer phi_dof_count, got {phi_dofs!r}")
+    if pot_order == 2 and phi_dofs <= (q_dofs // 2):
+        fail(f"finite-layer P2 potential requires phi_dof_count ({phi_dofs}) > magnetic node count ({q_dofs // 2})")
+    torque = diag.get("static_demag_p1_max_transverse_torque_a_per_m")
+    if torque is None:
+        fail("finite-layer solver.v1.json missing static_demag_p1_max_transverse_torque_a_per_m")
+    if isinstance(torque, bool) or not isinstance(torque, (int, float)) or not math.isfinite(float(torque)) or float(torque) < 0.0:
+        fail(f"invalid static_demag_p1_max_transverse_torque_a_per_m: {torque!r}")
+
+    v2_path = root / "eigen" / "fourier_spectrum.v2.json"
+    if not (effective_root / "eigen" / "fourier_spectrum.v2.json").is_file():
+        fail(f"missing normalized Fourier spectrum v2: {v2_path}")
+
+    v2 = json.loads(
+        _read_artifact_bytes(
+            v2_path,
+            maximum_bytes=64 * 1024 * 1024,
+            bundle_reader=bundle_reader,
+            name="eigen/fourier_spectrum.v2.json",
+        ).decode("utf-8")
+    )
+    if not isinstance(v2, dict) or v2.get("schema_version") != "eigen_fourier_spectrum.v2":
+        fail("eigen/fourier_spectrum.v2.json must have schema_version == 'eigen_fourier_spectrum.v2'")
+    components, _window = _fourier_metadata(v2)
+    k_vecs = _fourier_k_vectors(v2.get("k_vectors_rad_per_m"), "fourier_spectrum.v2.json.k_vectors_rad_per_m")
+    resolved_k = _fourier_resolve_k_grid(v2.get("k_grid"), len(k_vecs))
+    _fourier_compare_k_vectors(
+        resolved_k,
+        k_vecs,
+        "fourier_spectrum.v2.json k_grid vs k_vectors_rad_per_m",
+    )
+
+    modes_v2 = _fourier_mode_list(v2.get("modes"), "fourier_spectrum.v2.json.modes")
+    if not modes_v2:
+        fail("fourier_spectrum.v2.json requires non-empty modes array")
+    seen_mode_indices: set[int] = set()
+    for idx, mode_v2 in enumerate(modes_v2):
+        prefix_v2 = f"fourier_spectrum.v2.json.modes[{idx}]"
+        mode_index_v2 = require_non_negative_int(mode_v2.get("mode_index"), f"{prefix_v2}.mode_index")
+        if mode_index_v2 in seen_mode_indices:
+            fail(f"{prefix_v2}.mode_index duplicates a prior Fourier mode")
+        seen_mode_indices.add(mode_index_v2)
+        require_equal(mode_v2.get("mode_id"), f"mode-{mode_index_v2:04d}", f"{prefix_v2}.mode_id")
+        require_finite_number(mode_v2.get("frequency_hz"), f"{prefix_v2}.frequency_hz")
+        require_finite_number(mode_v2.get("frequency_imag_hz"), f"{prefix_v2}.frequency_imag_hz")
+        _fourier_validate_mode(mode_v2, components, len(k_vecs), prefix_v2, v2=True)
+
+    # V1 is a legacy, unnormalized projection without observable/window/region
+    # metadata. Validate it independently when present, but do not use it as an
+    # oracle for V2 values or require it for a V2 artifact.
+    v1_path = root / "eigen" / "fourier_spectrum.v1.json"
+    if (effective_root / "eigen" / "fourier_spectrum.v1.json").is_file():
+        v1 = json.loads(
+            _read_artifact_bytes(
+                v1_path,
+                maximum_bytes=64 * 1024 * 1024,
+                bundle_reader=bundle_reader,
+                name="eigen/fourier_spectrum.v1.json",
+            ).decode("utf-8")
+        )
+        if not isinstance(v1, dict) or v1.get("schema_version") != "eigen_fourier_spectrum.v1":
+            fail("eigen/fourier_spectrum.v1.json must have schema_version == 'eigen_fourier_spectrum.v1'")
+        require_equal(v1.get("weighting"), "fem_volume", "fourier_spectrum.v1.json.weighting")
+        v1_components = _fourier_components(v1.get("components"), "fourier_spectrum.v1.json.components")
+        v1_k_vecs = _fourier_k_vectors(
+            v1.get("k_vectors_rad_per_m"), "fourier_spectrum.v1.json.k_vectors_rad_per_m"
+        )
+        modes_v1 = _fourier_mode_list(v1.get("modes"), "fourier_spectrum.v1.json.modes")
+        seen_v1_mode_indices: set[int] = set()
+        for idx, mode_v1 in enumerate(modes_v1):
+            prefix_v1 = f"fourier_spectrum.v1.json.modes[{idx}]"
+            mode_index_v1 = require_non_negative_int(mode_v1.get("mode_index"), f"{prefix_v1}.mode_index")
+            if mode_index_v1 in seen_v1_mode_indices:
+                fail(f"{prefix_v1}.mode_index duplicates a prior Fourier mode")
+            seen_v1_mode_indices.add(mode_index_v1)
+            require_finite_number(mode_v1.get("frequency_hz"), f"{prefix_v1}.frequency_hz")
+            require_finite_number(mode_v1.get("frequency_imag_hz"), f"{prefix_v1}.frequency_imag_hz")
+            _fourier_validate_mode(
+                mode_v1, v1_components, len(v1_k_vecs), prefix_v1, v2=False
+            )
+    return {
+        "magnetization_order": mag_order,
+        "potential_order": pot_order,
+        "q_dof_count": q_dofs,
+        "phi_dof_count": phi_dofs,
+        "fourier_v2_k_count": len(k_vecs),
+        "fourier_v2_mode_count": len(modes_v2),
+    }
+
+
+def _fourier_vector3(value: object, name: str) -> list[float]:
+    if not isinstance(value, list) or len(value) != 3:
+        fail(f"{name} must be a three-element array")
+    return [require_finite_number(item, f"{name}[{axis}]") for axis, item in enumerate(value)]
+
+
+def _fourier_k_vectors(value: object, name: str) -> list[list[float]]:
+    if not isinstance(value, list) or not value:
+        fail(f"{name} must be a non-empty array")
+    return [_fourier_vector3(item, f"{name}[{index}]") for index, item in enumerate(value)]
+
+
+def _fourier_mode_list(value: object, name: str) -> list[dict]:
+    if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+        fail(f"{name} must be an object array")
+    return value
+
+
+def _fourier_resolve_k_grid(grid: object, count: int) -> list[list[float]]:
+    name = "fourier_spectrum.v2.json.k_grid"
+    if not isinstance(grid, dict):
+        fail(f"{name} must be an object")
+    kind = grid.get("kind")
+    if kind == "explicit":
+        vectors = _fourier_k_vectors(grid.get("k_vectors_rad_per_m"), f"{name}.k_vectors_rad_per_m")
+        if len(vectors) != count:
+            fail(f"{name} vector count disagrees with emitted k vectors")
+        return vectors
+    if kind == "line":
+        direction = _fourier_vector3(grid.get("direction"), f"{name}.direction")
+        norm = math.hypot(*direction)
+        lo = require_finite_number(grid.get("k_min_rad_per_m"), f"{name}.k_min_rad_per_m")
+        hi = require_finite_number(grid.get("k_max_rad_per_m"), f"{name}.k_max_rad_per_m")
+        n = require_non_negative_int(grid.get("count"), f"{name}.count")
+        if norm <= 1.0e-15 or lo > hi or n != count or n < 1:
+            fail(f"{name} has invalid direction, bounds, or count")
+        unit = [x / norm for x in direction]
+        scalars = [0.5 * (lo + hi)] if n == 1 else [lo + i * (hi - lo) / (n - 1) for i in range(n)]
+        return [[x * k for x in unit] for k in scalars]
+    if kind == "plane":
+        origin = _fourier_vector3(grid.get("origin_rad_per_m"), f"{name}.origin_rad_per_m")
+        e1, e2 = _fourier_vector3(grid.get("e1"), f"{name}.e1"), _fourier_vector3(grid.get("e2"), f"{name}.e2")
+        n1, n2 = (require_non_negative_int(grid.get(key), f"{name}.{key}") for key in ("n1", "n2"))
+        bounds = [require_finite_number(grid.get(key), f"{name}.{key}") for key in (
+            "k1_min_rad_per_m", "k1_max_rad_per_m", "k2_min_rad_per_m", "k2_max_rad_per_m"
+        )]
+        norm1, norm2 = math.hypot(*e1), math.hypot(*e2)
+        cross = [e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0]]
+        if (n1 < 1 or n2 < 1 or n1*n2 != count or n1*n2 > 1_000_000
+                or norm1 <= 1.0e-15 or norm2 <= 1.0e-15
+                or math.hypot(*cross) <= 1.0e-9*norm1*norm2
+                or bounds[0] > bounds[1] or bounds[2] > bounds[3]):
+            fail(f"{name} has invalid axes, bounds, or sample counts")
+        u1, u2 = ([x/norm1 for x in e1], [x/norm2 for x in e2])
+        at = lambda i, n, lo, hi: 0.5*(lo+hi) if n == 1 else lo+i*(hi-lo)/(n-1)
+        return [[origin[a] + at(i,n1,bounds[0],bounds[1])*u1[a] + at(j,n2,bounds[2],bounds[3])*u2[a]
+                 for a in range(3)] for j in range(n2) for i in range(n1)]
+    fail(f"{name}.kind must be line, explicit, or plane")
+
+
+def _fourier_compare_k_vectors(actual: list[list[float]], expected: list[list[float]], name: str) -> None:
+    if len(actual) != len(expected):
+        fail(f"{name} length mismatch")
+    for i, (left, right) in enumerate(zip(actual, expected)):
+        for axis, (a, b) in enumerate(zip(left, right)):
+            if not math.isclose(a, b, rel_tol=1.0e-12, abs_tol=1.0e-12):
+                fail(f"{name}[{i}][{axis}] disagrees: {a!r} vs {b!r}")
+
+
+def _fourier_components(value: object, name: str) -> list[str]:
+    if (not isinstance(value, list) or not value
+            or any(not isinstance(component, str) or component not in {"x", "y", "z"} for component in value)
+            or len(set(value)) != len(value)):
+        fail(f"{name} must be a unique non-empty subset of x, y, z")
+    return value
+
+
+def _fourier_metadata(v2: dict) -> tuple[list[str], str]:
+    prefix = "fourier_spectrum.v2.json"
+    require_equal(v2.get("weighting"), "fem_volume", f"{prefix}.weighting")
+    require_equal(v2.get("normalization"), "v2_volume_weighted_mean", f"{prefix}.normalization")
+    require_equal(v2.get("phase_convention"), "exp_minus_i_k_dot_r_minus_r0", f"{prefix}.phase_convention")
+    observable = require_non_empty_string(v2.get("observable"), f"{prefix}.observable")
+    unit = {"delta_m": "1", "delta_M": "A/m"}.get(observable)
+    if unit is None:
+        fail(f"{prefix}.observable must be delta_m or delta_M")
+    require_equal(v2.get("observable_unit"), unit, f"{prefix}.observable_unit")
+    window = require_non_empty_string(v2.get("window"), f"{prefix}.window")
+    if window not in {"uniform", "hann", "tukey"}:
+        fail(f"{prefix}.window is unsupported")
+    region = v2.get("region_id")
+    if region is not None and (not isinstance(region, str) or not region.strip()):
+        fail(f"{prefix}.region_id must be null or a non-empty string")
+    _fourier_vector3(v2.get("phase_origin_m"), f"{prefix}.phase_origin_m")
+    if require_finite_number(v2.get("total_weight_m3"), f"{prefix}.total_weight_m3") <= 0.0:
+        fail(f"{prefix}.total_weight_m3 must be positive")
+    components = _fourier_components(v2.get("components"), f"{prefix}.components")
+    return components, window
+
+
+def _fourier_arrays(mode: dict, field: str, components: list[str], nk: int, name: str) -> dict[str, list[float]]:
+    payload = mode.get(field)
+    if not isinstance(payload, dict) or set(payload) != set(components):
+        fail(f"{name}.{field} keys must exactly match components")
+    result = {}
+    for component in components:
+        values = payload[component]
+        if not isinstance(values, list) or len(values) != nk:
+            fail(f"{name}.{field}.{component} length mismatch")
+        result[component] = [require_finite_number(v, f"{name}.{field}.{component}[{i}]") for i, v in enumerate(values)]
+    return result
+
+
+def _fourier_close(actual: float, expected: float, name: str) -> None:
+    if not math.isclose(actual, expected, rel_tol=1.0e-9, abs_tol=1.0e-300):
+        fail(f"{name}: got {actual!r}, expected {expected!r}")
+
+
+def _fourier_validate_mode(mode: dict, components: list[str], nk: int, name: str, *, v2: bool) -> None:
+    total = mode.get("intensity_total")
+    if not isinstance(total, list) or len(total) != nk:
+        fail(f"{name}.intensity_total length mismatch")
+    total = [require_finite_number(v, f"{name}.intensity_total[{i}]") for i, v in enumerate(total)]
+    by_component = _fourier_arrays(mode, "intensity_by_component", components, nk, name)
+    for i, value in enumerate(total):
+        powers = [by_component[c][i] for c in components]
+        if value < 0.0 or any(power < 0.0 for power in powers):
+            fail(f"{name}.intensity_total and component intensities must be non-negative")
+        _fourier_close(value, sum(powers), f"{name}.intensity_total[{i}]")
+    real, imag = mode.get("amplitudes_real_by_component"), mode.get("amplitudes_imag_by_component")
+    if (real is None) != (imag is None):
+        fail(f"{name} must publish both real and imaginary component amplitudes")
+    if real is None:
+        return
+    real = _fourier_arrays(mode, "amplitudes_real_by_component", components, nk, name)
+    imag = _fourier_arrays(mode, "amplitudes_imag_by_component", components, nk, name)
+    for c in components:
+        for i, (re, im) in enumerate(zip(real[c], imag[c])):
+            _fourier_close(by_component[c][i], re*re + im*im, f"{name}.intensity_by_component.{c}[{i}]")
 if __name__ == "__main__":
     raise SystemExit(main())
