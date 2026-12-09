@@ -4,6 +4,7 @@ import { fieldVectorResourceKey } from "@/kernel/api/fieldQueryIdentity";
 import {
   buildBulkLoadRequestsFromModes,
   buildModeFieldRef,
+  findEigenModeForFieldRef,
   loadNativeEigenModesForSource,
   parseNativeEigenModesPayload,
   type EigenModeEntry,
@@ -55,6 +56,17 @@ const source = {
 };
 
 describe("Eigensolve publication, loading and dispersion regressions", () => {
+  it("reconciles an aliased mode only within the selected dataset, stage and Bloch sample", () => {
+    const first = { ...makeMode("mode-a", 0, "a", 0, 0, 1), datasetId: "dataset-1" };
+    const second = { ...makeMode("mode-b", 0, "a", 1, 1, 2), datasetId: "dataset-1" };
+    const modes = [first, second];
+    const ref = { ...buildModeFieldRef(second, source.id), modeId: "legacy-mode-b" };
+    expect(findEigenModeForFieldRef(modes, ref)).toBe(second);
+    expect(findEigenModeForFieldRef(modes, { ...ref, stageId: "stage-2" })).toBeUndefined();
+    expect(findEigenModeForFieldRef(modes, { ...ref, datasetId: "dataset-2" })).toBeUndefined();
+    expect(findEigenModeForFieldRef(modes, { ...ref, sampleIndex: undefined })).toBeUndefined();
+  });
+
   it("retains previously loaded modes while refreshing the same source publication", () => {
     const store = createEigensolveModuleStore();
     const prior = makeMode("mode-a", 0, "branch-a", 0, 0, 1.2);

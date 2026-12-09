@@ -1,6 +1,6 @@
 "use client";
 
-import { useContext, useEffect, useRef, useState, type JSX } from "react";
+import { useContext, useEffect, useState, type JSX } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
@@ -18,10 +18,6 @@ import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { eigensolveBulkModeLoader } from "../bulkModeLoader";
 import {
-  getEigenmodeListFocusIndex,
-  getEigenmodePageWindow,
-} from "../eigensolveModeListNavigation";
-import {
   formatEigenNumber,
   resolveEigensolveBundle,
   selectEigenModeIntoContext,
@@ -34,6 +30,7 @@ import {
   useEigensolveApiScope,
   useEigensolveSelector,
 } from "../eigensolveStore";
+import { useEigenmodeListNavigation } from "../useEigenmodeListNavigation";
 
 const SORT_OPTIONS: readonly { label: string; accessibleLabel: string; value: EigenModeSortKey }[] = [
   { label: "f", accessibleLabel: "Sort by frequency f", value: "frequency" },
@@ -46,7 +43,7 @@ const SORT_OPTIONS: readonly { label: string; accessibleLabel: string; value: Ei
 const SORT_STATUS_LABELS: Readonly<Record<EigenModeSortKey, string>> = {
   frequency: "frequency, low to high",
   wavevector: "wavevector k, low to high",
-  eta: "RF coupling efficiency, high to low",
+  eta: "source-reported modal weight, high to low",
   veff: "effective mode volume, low to high",
   alpha_eff: "effective damping, low to high",
 };
@@ -63,11 +60,6 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
   const focusStageId = useAnalysisContextSelector((s) => s.focus?.stageId ?? null);
   const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
   const [, setRev] = useState(0);
-  const [rovingModeId, setRovingModeId] = useState<string | null>(null);
-  const [requestedModePage, setRequestedModePage] = useState(0);
-  const [pendingFocusModeId, setPendingFocusModeId] = useState<string | null>(null);
-  const modeButtonRefs = useRef(new Map<string, HTMLButtonElement>());
-  const lastPagedSelectionId = useRef<string | null>(null);
 
   useEffect(() => {
     const unsubReg = derivedRegistry.subscribe(() => setRev((n) => n + 1));
@@ -145,11 +137,20 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
         (m) => (m.sampleId ?? `sample-${m.sampleIndex ?? 0}`) === activeKSampleFilter,
       )
     : bundle.sortedModes;
-  const modePage = getEigenmodePageWindow(visibleModes.length, requestedModePage, 100);
-  const pageModes = visibleModes.slice(modePage.start, modePage.end);
-  const rovingFocusModeId = pageModes.some((mode) => mode.id === rovingModeId)
-    ? rovingModeId
-    : pageModes.find((mode) => mode.id === selectedModeId)?.id ?? pageModes[0]?.id ?? null;
+  const {
+    page: modePage,
+    pageModes,
+    rovingFocusModeId,
+    setRovingModeId,
+    registerModeButton,
+    onModeKeyDown,
+    requestPage,
+  } = useEigenmodeListNavigation(
+    visibleModes,
+    selectedModeId,
+    100,
+    JSON.stringify([scopedSourceKey, sortBy, activeKSampleFilter]),
+  );
   const activeKPointLabel = activeKSampleFilter
     ? kPoints.find((pt) => pt.sampleId === activeKSampleFilter)?.label ?? null
     : null;
@@ -157,19 +158,6 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
     visibleModes.length > 0
       ? `Sorted by ${SORT_STATUS_LABELS[sortBy]}${activeKPointLabel ? `, filtered to ${activeKPointLabel}` : ""}, ${visibleModes.length} modes`
       : "";
-
-  useEffect(() => {
-    if (lastPagedSelectionId.current === selectedModeId) return;
-    lastPagedSelectionId.current = selectedModeId;
-    const selectedIndex = visibleModes.findIndex((mode) => mode.id === selectedModeId);
-    if (selectedIndex >= 0) setRequestedModePage(Math.floor(selectedIndex / 100));
-  }, [selectedModeId, visibleModes]);
-
-  useEffect(() => {
-    if (!pendingFocusModeId) return;
-    modeButtonRefs.current.get(pendingFocusModeId)?.focus();
-    setPendingFocusModeId(null);
-  }, [modePage.pageIndex, pendingFocusModeId]);
 
   return (
     <div
@@ -342,34 +330,13 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
             return (
               <Button
                 key={mode.id}
-                ref={(element) => {
-                  if (element) modeButtonRefs.current.set(mode.id, element);
-                  else modeButtonRefs.current.delete(mode.id);
-                }}
+                ref={(element) => registerModeButton(mode.id, element)}
                 size="sm"
                 variant={active ? "primary" : "ghost"}
                 tabIndex={mode.id === rovingFocusModeId ? 0 : -1}
                 aria-pressed={active}
                 title={kFull ? `${mode.label} · ${formatEigenNumber(mode.frequencyGHz, 3, "GHz")} · ${kFull}` : undefined}
-                onKeyDown={(event) => {
-                  const nextIndex = getEigenmodeListFocusIndex(
-                    modePage.start + pageIndex,
-                    visibleModes.length,
-                    event.key,
-                  );
-                  if (nextIndex === null) return;
-                  event.preventDefault();
-                  const nextMode = visibleModes[nextIndex];
-                  if (!nextMode) return;
-                  setRovingModeId(nextMode.id);
-                  const nextPage = Math.floor(nextIndex / 100);
-                  if (nextPage === modePage.pageIndex) {
-                    modeButtonRefs.current.get(nextMode.id)?.focus();
-                  } else {
-                    setPendingFocusModeId(nextMode.id);
-                    setRequestedModePage(nextPage);
-                  }
-                }}
+                onKeyDown={(event) => onModeKeyDown(event, pageIndex)}
                 onClick={() => {
                   setRovingModeId(mode.id);
                   eigensolveModuleStore.setSelectedModeForOwner(scopedSourceKey, mode.id);
@@ -431,7 +398,7 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
             variant="ghost"
             aria-label="Previous eigenmode page"
             disabled={modePage.pageIndex === 0}
-            onClick={() => setRequestedModePage(modePage.pageIndex - 1)}
+            onClick={() => requestPage(modePage.pageIndex - 1)}
           >
             Previous
           </Button>
@@ -443,7 +410,7 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
             variant="ghost"
             aria-label="Next eigenmode page"
             disabled={modePage.pageIndex >= modePage.pageCount - 1}
-            onClick={() => setRequestedModePage(modePage.pageIndex + 1)}
+            onClick={() => requestPage(modePage.pageIndex + 1)}
           >
             Next
           </Button>

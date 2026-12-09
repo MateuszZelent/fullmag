@@ -165,6 +165,8 @@ export interface EigenModeEntry {
   readonly runId?: string;
   readonly folderPath?: string;
   readonly stageId?: string;
+  readonly datasetId?: string;
+  readonly datasetRevision?: string;
   readonly sampleIndex?: number;
   readonly sampleId?: string;
   readonly sampleLabel?: string | null;
@@ -689,6 +691,8 @@ export function buildModeFieldRef(
     ...(mode.runId ? { runId: mode.runId } : {}),
     ...(mode.folderPath ? { folderPath: mode.folderPath } : {}),
     ...(mode.stageId ? { stageId: mode.stageId } : {}),
+    ...(mode.datasetId ? { datasetId: mode.datasetId } : {}),
+    ...(mode.datasetRevision ? { datasetRevision: mode.datasetRevision } : {}),
     ...(mode.hasSpatialVector && mode.quantityId ? { quantityId: mode.quantityId } : {}),
     ...(mode.hasSpatialVector && mode.fieldId ? { fieldId: mode.fieldId } : {}),
     ...(mode.hasSpatialVector && mode.fieldQuantityId
@@ -714,6 +718,28 @@ export function buildModeFieldRef(
     plane: "xy",
     sliceFraction: 0.5,
   };
+}
+
+type EigenModeFieldSelection = Pick<
+  ActiveResultFieldRef,
+  "sourceKind" | "datasetId" | "stageId" | "modeId" | "modeIndex" | "sampleIndex"
+>;
+
+/** Reconciles legacy mode aliases only within a compatible dataset and sample. */
+export function findEigenModeForFieldRef(
+  modes: readonly EigenModeEntry[],
+  ref: EigenModeFieldSelection,
+): EigenModeEntry | undefined {
+  if (ref.sourceKind !== "eigen-mode") return undefined;
+  const candidates = modes.filter((mode) =>
+    (!ref.stageId || !mode.stageId || ref.stageId === mode.stageId) &&
+    (!ref.datasetId || !mode.datasetId || ref.datasetId === mode.datasetId) &&
+    (ref.sampleIndex == null || ref.sampleIndex === (mode.sampleIndex ?? 0)),
+  );
+  const exact = candidates.filter((mode) => mode.id === ref.modeId);
+  if (exact.length > 0) return exact.length === 1 ? exact[0] : undefined;
+  const byIndex = candidates.filter((mode) => mode.modeIndex === ref.modeIndex);
+  return byIndex.length === 1 ? byIndex[0] : undefined;
 }
 
 /** Loads a single mode thumbnail click into `analysisContextStore.setActiveResultFieldRef`. */
@@ -1772,7 +1798,12 @@ export async function loadNativeEigenModesForSource(
     stageId: resolvedStageId,
     discretization: source.discretization ?? "fem",
   });
-  const modes = enrichModesWithManifestAndSpectrum(rawModes, manifest, spectrumV3, fourierPeaks);
+  const modes = enrichModesWithManifestAndSpectrum(rawModes, manifest, spectrumV3, fourierPeaks)
+    .map((mode) => ({
+      ...mode,
+      datasetId: eigenDataset.dataset_id,
+      ...(datasetRevision ? { datasetRevision } : {}),
+    }));
   return { datasetId: eigenDataset.dataset_id, modes };
 }
 
@@ -1915,10 +1946,7 @@ export function resolveEigensolveBundle(input: {
   readonly allowClientStiffnessEstimate: boolean;
   readonly material: MagnonicsMaterialParams;
   readonly explicitModes?: readonly EigenModeEntry[];
-  readonly fallbackActiveRef?: Pick<
-    ActiveResultFieldRef,
-    "modeId" | "modeIndex" | "sampleIndex"
-  > | null;
+  readonly fallbackActiveRef?: EigenModeFieldSelection | null;
   readonly api?: ControlRoomApiTargetLike | null;
   readonly cacheScope?: ModeVectorCacheScope | null;
   readonly ownerKey?: string | null;
@@ -2040,17 +2068,7 @@ export function resolveEigensolveBundle(input: {
     : undefined;
   const matchedByFallbackRef =
     !matchedBySelectedId && input.fallbackActiveRef
-      ? (input.fallbackActiveRef.modeId
-          ? sortedModes.find((m) => m.id === input.fallbackActiveRef!.modeId)
-          : undefined) ??
-        (input.fallbackActiveRef.modeIndex != null
-          ? sortedModes.find(
-              (m) =>
-                m.modeIndex === input.fallbackActiveRef!.modeIndex &&
-                (input.fallbackActiveRef!.sampleIndex == null ||
-                  (m.sampleIndex ?? 0) === input.fallbackActiveRef!.sampleIndex),
-            )
-          : undefined)
+      ? findEigenModeForFieldRef(sortedModes, input.fallbackActiveRef)
       : undefined;
   const selectedMode = matchedBySelectedId ?? matchedByFallbackRef ?? sortedModes[0] ?? null;
   const spectrumContext = resolveEigenSpectrumContext(enrichedModes);
