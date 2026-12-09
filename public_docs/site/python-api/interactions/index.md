@@ -4,8 +4,8 @@ status: implemented
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
-last_updated: 2026-11-26
-reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
+last_updated: 2026-12-08
+reviewed_revision: dcf914c366f231750616d9140c1118d06aec3545
 ---
 
 (public-docs-python-api-interactions-root)=
@@ -30,4 +30,5 @@ spin-transfer-torque
 spin-orbit-torque
 drift-diffusion-spin-torque
 inter-region-couplings
+mtj-interfaces
 ```

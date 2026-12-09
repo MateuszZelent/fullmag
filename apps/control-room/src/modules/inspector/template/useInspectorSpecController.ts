@@ -199,8 +199,10 @@ export function useInspectorSpecController<TDraft extends object>(
   const [scopedState, setScopedState] = useState<ScopedEditState<TDraft>>(() =>
     createEmptyScopedState(targetKey),
   );
-  const activeScoped =
-    scopedState.targetKey === targetKey ? scopedState : createEmptyScopedState<TDraft>(targetKey);
+  const activeScoped = useMemo(
+    () => scopedState.targetKey === targetKey ? scopedState : createEmptyScopedState<TDraft>(targetKey),
+    [scopedState, targetKey],
+  );
 
   const [applying, setApplying] = useState(false);
   const committedCleanRef = useRef(false);

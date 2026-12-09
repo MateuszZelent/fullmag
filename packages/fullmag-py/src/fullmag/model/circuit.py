@@ -6,7 +6,7 @@ and ``docs/specs/mtj-dynamics-runtime-contract-v1.md`` §3.4.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from fullmag._validation import (
@@ -63,10 +63,10 @@ class ExternalCircuit:
     field_line_drive: object | None = None
     id: str | None = None
     enabled: bool = True
-    _resolved_id: str = ""
-    _resolved_barrier_id: str | None = None
-    _dc_envelope_ir: dict[str, object] | None = None
-    _field_line_drive_ir: dict[str, object] | None = None
+    _resolved_id: str = field(init=False, repr=False, compare=False)
+    _resolved_barrier_id: str | None = field(init=False, repr=False, compare=False)
+    _dc_envelope_ir: dict[str, object] | None = field(init=False, repr=False, compare=False)
+    _field_line_drive_ir: dict[str, object] | None = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         topology = require_non_empty(str(self.topology), "topology").strip().lower()

@@ -12,6 +12,11 @@ import {
   startChromium,
 } from "./smoke-transport-authoring-ui-runtime.mjs";
 
+const SESSION_ID = "mtj-smoke";
+const SESSION_EPOCH = "mtj-smoke-epoch-1";
+const REQUEST_SCOPE_EPOCH = "mtj-smoke-scope-1";
+const API_INSTANCE_ID = "11111111-1111-4111-8111-111111111111";
+
 const workspaceUrl =
   process.env.CONTROL_ROOM_URL ?? "http://localhost:3100/workspace";
 const timeoutMs = Number(
@@ -67,8 +72,10 @@ function fixtureHeaders(extra = {}) {
     "access-control-allow-headers": "*",
     "access-control-allow-methods": "GET,POST,PATCH,PUT,DELETE,OPTIONS",
     "access-control-allow-origin": "*",
-    "access-control-expose-headers": "x-api-contract-version,etag,x-request-id",
+    "access-control-expose-headers":
+      "x-api-contract-version,x-fullmag-api-instance,etag,x-request-id",
     "x-api-contract-version": "1.0.0",
+    "x-fullmag-api-instance": API_INSTANCE_ID,
     ...extra,
   };
 }
@@ -87,27 +94,39 @@ function writeEmpty(response, status) {
   response.end();
 }
 
+function normalizeFixturePath(pathname) {
+  const prefix = `/v2/sessions/${SESSION_ID}`;
+  if (pathname === prefix) return "/v2/sessions/current";
+  if (pathname.startsWith(`${prefix}/`)) {
+    return `/v2/sessions/current${pathname.slice(prefix.length)}`;
+  }
+  return pathname;
+}
+
 export async function startMtjFixtureServer(options = {}) {
   const lane = options.lane ?? fixtureLane;
   const tunnelBarriers = [
     {
       id: "known-tunnel",
       enabled: true,
-      ra_p_ohm_m2: 1.2e-11,
-      tmr_0: 1.5,
-      v_half_v: 0.5,
-      v_breakdown_v: 1.2,
-      barrier_thickness_m: 1.1e-9,
-      formulation: "broken_h1_robin",
-      conductance_refresh_mode: "per_rk_stage",
-      breakdown_policy: "abort_stage",
-      apply_reaction_torque_on_reference: true,
-      selector: {
-        kind: "stack_interface_pair",
+      surface_selector: {
+        kind: "multilayer_face_pair",
         axis: "z",
         lower_object_id: "pinned_layer",
         upper_object_id: "free_layer",
       },
+      ra_p: 1.2e-11,
+      tmr_0: 1.5,
+      g_p: null,
+      g_ap: null,
+      v_half: 0.5,
+      v_breakdown: 1.2,
+      barrier_thickness_m: 1.1e-9,
+      refresh_mode: "per_rk_stage",
+      refresh_epsilon_m: 1e-4,
+      barrier_formulation: "broken_h1_robin",
+      breakdown_policy: "abort_stage",
+      reaction_on_reference: true,
       bdr_c1_p: 0,
       bdr_c1_ap: 0,
       bdr_c2_p: 0,
@@ -117,10 +136,12 @@ export async function startMtjFixtureServer(options = {}) {
       torkance_fl_b0: 0,
       torkance_fl_b1: 0,
       torkance_fl_b2: 0,
+      schema_version: "mtj_tunnel_barrier.v1",
+      formula_version: "tunnel_barrier_bdr_torkance.fullmag.v1",
     },
     {
       id: "future-tunnel",
-      kind: "Unsupported",
+      kind: "unsupported",
       variant: "FutureBarrierVariant",
       raw: { experimental: true },
     },
@@ -129,49 +150,113 @@ export async function startMtjFixtureServer(options = {}) {
     {
       id: "known-eb",
       enabled: true,
-      model: "unidirectional_j_eb",
-      j_eb_j_per_m2: 1.5e-4,
-      pinning_direction: [1, 0, 0],
-      selector: {
-        kind: "stack_interface_pair",
-        axis: "z",
-        lower_object_id: "afm_layer",
-        upper_object_id: "pinned_layer",
-      },
+      surface_selector: { kind: "box_face", object_id: "pinned_layer", face: "bottom" },
+      J_eb: 1.5e-4,
+      K_rot: 0,
+      direction: [1, 0, 0],
+      af_model: "static_unidirectional",
+      af_thickness_m: null,
+      af_anisotropy_Jpm3: null,
+      af_grain_size_m: null,
+      af_seed: null,
+      schema_version: "mtj_exchange_bias.v1",
+      formula_version: "exchange_bias_unidirectional.fullmag.v1",
     },
   ];
   const interfacialAnisotropies = [
     {
       id: "known-pma",
       enabled: true,
-      object_id: "free_layer",
-      k_s_j_per_m2: 1.1e-3,
-      vcma_xi_j_per_vm: 3e-14,
-      barrier_thickness_m: 1.1e-9,
-      easy_axis: [0, 0, 1],
-      surface_selector: { kind: "object_interface", object_id: "free_layer" },
+      surface_selector: { kind: "box_face", object_id: "free_layer", face: "bottom" },
+      K_s: 1.1e-3,
+      vcma_xi: 3e-14,
+      barrier_thickness: 1.1e-9,
+      tunnel_barrier_id: "known-tunnel",
+      normal: [0, 0, 1],
+      schema_version: "mtj_interfacial_anisotropy.v1",
+      formula_version: "interfacial_pma_vcma.fullmag.v1",
     },
   ];
   const externalCircuits = [
     {
       id: "known-circuit",
       enabled: true,
-      topology: "two_terminal_with_free_layer",
-      r_series_ohm: 50,
-      c_shunt_f: 1e-13,
-      l_series_h: 1e-10,
-      dc_bias_v: 0.25,
-      dc_bias_current_a: 0,
+      topology: "four_terminal",
+      tunnel_barrier_id: "known-tunnel",
+      top_terminal_id: "top",
+      bottom_terminal_id: "bottom",
+      z0: 50,
+      r_series: 10,
+      r_shunt: null,
+      c_pad: 1e-13,
+      l_field_line: 0,
+      bias_tee_c: null,
+      bias_tee_l: null,
+      r_load: null,
+      dc_bias_current: 0,
+      dc_bias_voltage: 0.25,
       rf_power_dbm: -10,
       rf_frequency_hz: 5e9,
-      include_oersted_field: false,
-      field_line_current_a: 0,
+      rf_phase_rad: 0,
+      field_line_drive: null,
+      dc_envelope: null,
+      schema_version: "mtj_external_circuit.v1",
     },
   ];
 
   let sceneRevision = 1;
   let physicsGraphEnabled = Boolean(options.initialPhysicsGraphEnabled);
   let forceNextMutationConflict = false;
+  const sessionErrorState = {
+    clearGeneration: 0,
+    entries: [],
+    revision: 0,
+    sessionId: SESSION_ID,
+  };
+  let visualizationState = {
+    active_quantity_id: "m",
+    auto_contrast: true,
+    camera: { position: [3, 2, 2], projection: "perspective", target: [0, 0, 0], up: [0, 0, 1] },
+    clip: { enabled: false, normal_axis: "z", offset: 0 },
+    colormap: "viridis",
+    contrast_max: null,
+    contrast_min: null,
+    diagnostics: { warnings: [] },
+    domains: { active_scope_id: null, active_scope_kind: "domain" },
+    fdm: { x_chosen_size: 1, y_chosen_size: 1 },
+    fem: { topology_mode: "surface", volume_edges_budget: 0 },
+    field_component: "magnitude",
+    layers: {
+      bounds: { visible: true },
+      points: { visible: false },
+      quantity_overlay: { visible: true },
+      surface: { opacity: 0.94, visible: true },
+      vectors: { density: 2, domain: "full_domain", visible: false },
+      wireframe: { visible: true },
+    },
+    max_points: 120_000,
+    overrides: [],
+    quantity: {
+      active_quantity_id: "m",
+      auto_contrast: true,
+      colormap: "viridis",
+      contrast_max: null,
+      contrast_min: null,
+      field_component: "magnitude",
+    },
+    revision: 1,
+    sampling: { max_glyphs: 192, max_points: 120_000 },
+    schema_version: 1,
+    slice: { layer: 0, mode: "xy" },
+    slice_layer: 0,
+    slice_mode: "xy",
+    trim: { enabled: false, max: [1, 1, 1], min: [0, 0, 0] },
+    vector_density: 2,
+    vector_glyphs: false,
+    view_mode: "3d",
+    x_chosen_size: 1,
+    y_chosen_size: 1,
+  };
   const requests = [];
   const unhandledRequests = [];
 
@@ -193,8 +278,11 @@ export async function startMtjFixtureServer(options = {}) {
         id: "pinned_layer",
         material_ref: null,
         name: "Pinned Layer",
+        physics_stack: [],
         region_name: "pinned_layer",
         regions: [],
+        role: "magnet",
+        tags: [],
         transform: { pivot: [0, 0, 0], rotation_quat: [0, 0, 0, 1], scale: [1, 1, 1], translation: [0, 0, 0] },
       },
       {
@@ -203,15 +291,36 @@ export async function startMtjFixtureServer(options = {}) {
         id: "free_layer",
         material_ref: null,
         name: "Free Layer",
+        physics_stack: [],
         region_name: "free_layer",
         regions: [],
+        role: "magnet",
+        tags: [],
         transform: { pivot: [0, 0, 0], rotation_quat: [0, 0, 0, 1], scale: [1, 1, 1], translation: [0, 0, 3.1e-9] },
       },
     ],
     outputs: { items: [] },
     revision: sceneRevision,
-    study: { stages: [] },
-    universe: null,
+    scene_revision: sceneRevision,
+    study: {
+      demag_enabled: true,
+      demag_realization: "auto",
+      exchange_enabled: true,
+      external_field: [0, 0, 0],
+      fem_demag_solver_policy: null,
+      requested_backend: lane,
+      requested_cpu_threads: 4,
+      requested_device: "cpu",
+      requested_mode: "strict",
+      requested_precision: "double",
+      solver: {},
+      stages: [],
+    },
+    universe: {
+      id: "universe",
+      name: "Universe",
+      size: [1e-6, 1e-6, 1e-6],
+    },
   });
 
   const physicsGraphFixture = () => {
@@ -235,19 +344,19 @@ export async function startMtjFixtureServer(options = {}) {
               makeModule(
                 item.id,
                 "tunnel_barrier",
-                item.kind === "Unsupported" ? "unsupported" : "broken_h1_robin",
+                item.kind === "unsupported" ? "unsupported" : "broken_h1_robin",
                 item.id,
                 [{ kind: "cross_object", object_ids: ["pinned_layer", "free_layer"] }],
-                item.kind === "Unsupported" ? "unsupported" : "active",
+                item.kind === "unsupported" ? "unsupported" : "active",
               ),
             ),
             ...exchangeBiasInterfaces.map((item) =>
               makeModule(
                 item.id,
                 "exchange_bias",
-                item.model,
+                item.af_model,
                 item.id,
-                [{ kind: "cross_object", object_ids: ["afm_layer", "pinned_layer"] }],
+                [{ kind: "cross_object", object_ids: ["pinned_layer", "free_layer"] }],
               ),
             ),
             ...interfacialAnisotropies.map((item) =>
@@ -256,7 +365,7 @@ export async function startMtjFixtureServer(options = {}) {
                 "interfacial_anisotropy",
                 "interfacial_pma",
                 item.id,
-                [{ kind: "object", object_id: item.object_id || "free_layer" }],
+                [{ kind: "object", object_id: "free_layer" }],
               ),
             ),
             ...externalCircuits.map((item) =>
@@ -277,30 +386,187 @@ export async function startMtjFixtureServer(options = {}) {
   };
 
   const server = createServer(async (request, response) => {
-    const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
+    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    const path = normalizeFixturePath(url.pathname);
     if (request.method === "OPTIONS") {
       writeEmpty(response, 204);
       return;
     }
-    const body = request.method === "GET" ? null : await readJson(request);
+    const body = request.method === "GET" || request.method === "DELETE" ? null : await readJson(request);
     requests.push({ body, method: request.method, path });
+
+    if (path === "/v2/sessions" && request.method === "GET") {
+      writeJson(response, {
+        schema_version: "2.0.0",
+        sessions: [
+          {
+            current: true,
+            name: "MTJ smoke",
+            session_id: SESSION_ID,
+            status: "active",
+          },
+        ],
+      });
+      return;
+    }
+
+    if (path === "/v2/platform/instances" && request.method === "GET") {
+      writeJson(response, {
+        first_port: 3197,
+        instances: [],
+        last_port: 3260,
+        schema_version: "1.0.0",
+        self_api_instance_id: API_INSTANCE_ID,
+      });
+      return;
+    }
+    if (path === "/v2/platform/health" && request.method === "GET") {
+      writeJson(response, {
+        active_session: true,
+        api_contract_version: "1.0.0",
+        status: "ok",
+        uptime_seconds: 1,
+      });
+      return;
+    }
+    if (path === "/v2/platform/dsl-schema" && request.method === "GET") {
+      writeJson(response, {
+        attributes: {},
+        commands: {},
+        enums: {},
+        param_groups: {},
+        quantities: [],
+        schema_sha256: "fixture-dsl-schema-sha256",
+        schema_version: "dsl_schema.v1",
+      });
+      return;
+    }
+    if (path === "/v2/platform/capabilities" && request.method === "GET") {
+      writeJson(response, { engines: [], profile_version: "fixture.v1" });
+      return;
+    }
+    if (path === "/v2/platform/compute/nodes" && request.method === "GET") {
+      writeJson(response, {
+        nodes: [],
+        schema_version: "compute_nodes.v1",
+        stale_after_seconds: 30,
+        state: "not_probed",
+      });
+      return;
+    }
+
+    if (path === "/v2/workspace/settings/telemetry.enabled" && request.method === "GET") {
+      writeJson(response, { is_default: true, key: "telemetry.enabled", value: false, writable: true });
+      return;
+    }
+    if (path === "/v2/workspace/settings/update.available" && request.method === "GET") {
+      writeJson(response, { is_default: true, key: "update.available", value: null, writable: false });
+      return;
+    }
+    if (path === "/v2/workspace/items" && request.method === "GET") {
+      writeJson(response, { items: [], outcome: { state: "ready" } });
+      return;
+    }
+    if (path === "/v2/analysis/runs" && request.method === "GET") {
+      writeJson(response, { schema_version: "analysis_run_catalog.v1", total_runs: 0, runs: [] });
+      return;
+    }
+    if (
+      (path === "/v2/analysis/postprocessing/trajectories/list" ||
+        path === "/v2/sessions/current/analysis/postprocessing/trajectories/list") &&
+      request.method === "GET"
+    ) {
+      writeJson(response, { trajectories: [], scanned_roots: [] });
+      return;
+    }
+
+    if (path === "/v2/sessions/current/diagnostics/session-errors") {
+      if (request.method === "GET") {
+        writeJson(response, sessionErrorState);
+        return;
+      }
+      if (request.method === "POST") {
+        if (body?.clearGeneration !== sessionErrorState.clearGeneration) {
+          writeJson(response, { code: "session_error_history_cleared" }, 409);
+          return;
+        }
+        for (const { eventId, ...event } of body?.events ?? []) {
+          if (sessionErrorState.entries.some((entry) => entry.fingerprint === eventId)) continue;
+          sessionErrorState.entries.push({ ...event, fingerprint: eventId, sessionId: SESSION_ID });
+          sessionErrorState.revision += 1;
+        }
+        writeJson(response, sessionErrorState);
+        return;
+      }
+      if (request.method === "DELETE") {
+        sessionErrorState.entries = [];
+        sessionErrorState.clearGeneration += 1;
+        sessionErrorState.revision += 1;
+        writeJson(response, sessionErrorState);
+        return;
+      }
+    }
+    if (path === "/v2/sessions/current/diagnostics/cpu" && request.method === "GET") {
+      writeJson(response, {
+        logical_cpus: 0,
+        memory_total_mb: 0,
+        memory_used_mb: 0,
+        model_name: null,
+        process_cpu_percent: 0,
+        process_rss_mb: 0,
+        process_threads: 0,
+        reason: "MTJ fixture does not probe host telemetry.",
+        sample_time_unix_ms: 1,
+        status: "unavailable",
+        utilization_cpu_percent: 0,
+      });
+      return;
+    }
+    if (path === "/v2/sessions/current/diagnostics/performance" && request.method === "GET") {
+      writeJson(response, {
+        elapsed_monotonic_ns: 0,
+        gpu_scope: "unavailable",
+        points: [],
+        reason: "MTJ fixture does not run a native worker.",
+        revision: `mtj-performance-${sceneRevision}`,
+        rows_dropped: 0,
+        sample_sequence: 0,
+        state: "unavailable",
+        unique_step_callback_records: 0,
+      });
+      return;
+    }
+    if (path === "/v2/sessions/current/diagnostics/gpu" && request.method === "GET") {
+      writeJson(response, {
+        devices: [],
+        reason: "MTJ fixture does not probe host telemetry.",
+        sample_time_unix_ms: 1,
+        status: "unavailable",
+      });
+      return;
+    }
 
     if (path === "/v2/sessions/current/model/mtj-validation" && request.method === "POST") {
       const candidate = body?.candidate ?? {};
-      const valid = candidate.resource?.v_breakdown_v == null || candidate.resource.v_breakdown_v > 0;
+      const vBreakdown = candidate.resource?.v_breakdown ?? candidate.resource?.v_breakdown_v;
+      const valid = vBreakdown == null || vBreakdown > 0;
       writeJson(response, {
-        execution: {
-          authoring_allowed: valid,
-          qualification: valid ? "semantic_only" : "unsupported",
-          reason: valid ? "Clone-only validation succeeded (unvalidated)." : "Breakdown voltage must be positive.",
-          status: valid ? "semantic_only" : "unsupported",
-        },
-        scene_revision: sceneRevision,
-        semantic: {
-          issues: valid ? [] : [{ code: "invalid_v_breakdown", message: "v_breakdown_v must be > 0", path: "candidate.resource.v_breakdown_v" }],
-          valid,
-        },
         validation_version: "mtj-authoring-validation.v1",
+        scene_revision: sceneRevision,
+        valid,
+        capability_status: valid ? "semantic_only" : "unsupported",
+        requested_lane: null,
+        resolved_lane: null,
+        issues: valid
+          ? []
+          : [
+              {
+                code: "invalid_v_breakdown",
+                message: "v_breakdown must be > 0",
+                path: "candidate.resource.v_breakdown",
+                severity: "error",
+              },
+            ],
       });
       return;
     }
@@ -321,11 +587,24 @@ export async function startMtjFixtureServer(options = {}) {
         }
         collection.push(structuredClone(body.resource));
         sceneRevision += 1;
-        writeJson(response, { resource: body.resource, scene_revision: sceneRevision });
+        writeJson(response, {
+          committed_scene: sceneFixture(),
+          resource: body.resource,
+          scene_revision: sceneRevision,
+        });
         return true;
       }
       if (path.startsWith(`${prefix}/`)) {
         const id = decodeURIComponent(path.slice(prefix.length + 1));
+        if (request.method === "GET") {
+          const item = collection.find((entry) => entry.id === id);
+          if (!item) {
+            writeJson(response, { code: "not_found", message: `Missing ${id}` }, 404);
+            return true;
+          }
+          writeJson(response, item);
+          return true;
+        }
         if (request.method === "PATCH") {
           if (forceNextMutationConflict || (body?.base_revision != null && body.base_revision !== sceneRevision)) {
             forceNextMutationConflict = false;
@@ -342,7 +621,11 @@ export async function startMtjFixtureServer(options = {}) {
           }
           collection[idx] = structuredClone(body.resource);
           sceneRevision += 1;
-          writeJson(response, { resource: body.resource, scene_revision: sceneRevision });
+          writeJson(response, {
+            committed_scene: sceneFixture(),
+            resource: body.resource,
+            scene_revision: sceneRevision,
+          });
           return true;
         }
         if (request.method === "DELETE") {
@@ -351,9 +634,15 @@ export async function startMtjFixtureServer(options = {}) {
             writeJson(response, { code: "not_found", message: `Missing ${id}` }, 404);
             return true;
           }
-          collection.splice(idx, 1);
+          const [removed] = collection.splice(idx, 1);
           sceneRevision += 1;
-          writeJson(response, { deleted: true, id, scene_revision: sceneRevision });
+          writeJson(response, {
+            committed_scene: sceneFixture(),
+            deleted: true,
+            id,
+            resource: removed,
+            scene_revision: sceneRevision,
+          });
           return true;
         }
       }
@@ -370,13 +659,92 @@ export async function startMtjFixtureServer(options = {}) {
     }
 
     if (path === "/v2/sessions/current/persistence/exports" && request.method === "POST") {
-      writeJson(response, { fms_base64: "Zml4dHVyZQ==", profile: body?.profile ?? "resume", session_id: "mtj-smoke", size_bytes: 7 });
+      writeJson(response, { fms_base64: "Zml4dHVyZQ==", profile: body?.profile ?? "resume", session_id: SESSION_ID, size_bytes: 7 });
       return;
     }
     if (path === "/v2/sessions/current/model/script" && request.method === "GET") {
+      const source = "import fullmag as fm\n# Canonical MTJ export fixture\n";
       writeJson(response, {
-        script: "import fullmag as fm\n# Canonical MTJ export fixture\n",
-        revision: sceneRevision,
+        binding_revision: 1,
+        bindings: [],
+        bytes: Buffer.byteLength(source),
+        canonical: true,
+        disk_drift: false,
+        disk_sha256: null,
+        disk_source: null,
+        disk_write_policy: "host_dialog_required",
+        managed_copy_path: null,
+        origin: "generated",
+        scene_revision: sceneRevision,
+        script_binding_id: "mtj-smoke-binding",
+        script_path: "/tmp/mtj-smoke.py",
+        script_revision: 1,
+        source,
+        source_sha256: "fixture-script-source-sha256",
+        unpatched_scene_drift: false,
+        unsaved_to_disk: true,
+      });
+      return;
+    }
+    if (path === "/v2/sessions/current/model/script/analyze" && request.method === "POST") {
+      const source = typeof body?.source === "string"
+        ? body.source
+        : "import fullmag as fm\n# Canonical MTJ export fixture\n";
+      writeJson(response, {
+        analysis: {
+          bindings: [],
+          cells: [],
+          commands: [],
+          constants: [],
+          cursor_context: {
+            cursor_byte: typeof body?.cursor_byte === "number" ? body.cursor_byte : 0,
+            kind: "document",
+            position: { col: 0, line: 1 },
+            span: { end: 0, start: 0 },
+          },
+          diagnostics: [],
+          has_syntax_errors: false,
+          line_count: source.split("\n").length,
+          style: {
+            fm_alias: "fm",
+            has_bom: false,
+            indent_width: 4,
+            line_ending: "lf",
+            quote_style: "double",
+            study_var: "study",
+            trailing_comma: false,
+            uses_tabs: false,
+          },
+          surface: "study_builder",
+        },
+        matches_applied: true,
+        scene_revision: sceneRevision,
+        script_revision: 1,
+        source_sha256: "fixture-script-source-sha256",
+      });
+      return;
+    }
+    if (path === "/v2/sessions/current/model/script/patch" && request.method === "POST") {
+      const source = typeof body?.source === "string"
+        ? body.source
+        : "import fullmag as fm\n# Canonical MTJ export fixture\n";
+      writeJson(response, {
+        base_scene_revision: body?.base_scene_revision ?? sceneRevision,
+        committed: Boolean(body?.commit),
+        derived_ops: [],
+        patched_source_sha256: "fixture-script-source-sha256",
+        result: {
+          applied_ops: 0,
+          edits: [],
+          patched_source: source,
+          rebase_conflicts: [],
+          rebase_safe: true,
+          unpatchable: [],
+        },
+        script_revision: 1,
+        source_sha256: "fixture-script-source-sha256",
+        target_scene_revision: body?.target_scene_revision ?? sceneRevision,
+        unpatched_scene_drift: false,
       });
       return;
     }
@@ -384,9 +752,10 @@ export async function startMtjFixtureServer(options = {}) {
       writeJson(response, {
         api_contract_version: "1.0.0",
         capabilities: {
-          algorithms_available: [],
+          algorithms_available: ["llg_overdamped"],
           binary_fields: true,
           cell_fields: lane === "fdm",
+          eigen_modes: false,
           node_fields: lane === "fem",
           explicit_topology: lane === "fem",
           structured_grid: lane === "fdm",
@@ -401,6 +770,9 @@ export async function startMtjFixtureServer(options = {}) {
             exchange_bias: { authoring_allowed: true, reason: "Semantic exchange bias.", status: "semantic_only" },
             interfacial_anisotropy: { authoring_allowed: true, reason: "Semantic interfacial PMA/VCMA.", status: "semantic_only" },
             external_circuit: { authoring_allowed: true, reason: "Semantic lumped circuit DAE.", status: "semantic_only" },
+            interlayer_exchange: { authoring_allowed: true, reason: "Semantic interlayer exchange.", status: "semantic_only" },
+            voronoi_granular: { authoring_allowed: true, reason: "Semantic Voronoi granular field.", status: "semantic_only" },
+            mtj_sweeps: { authoring_allowed: true, reason: "Semantic MTJ sweep protocols.", status: "semantic_only" },
           },
           active_lane: {
             schema_version: "active-lane-capabilities.v2",
@@ -412,14 +784,58 @@ export async function startMtjFixtureServer(options = {}) {
             operations: {},
           },
         },
-        display: {},
-        domain: { cell_count: 0, discretization: lane, generation_id: 0 },
+        display: {
+          active_quantity_id: "m",
+          field_component: "magnitude",
+          view_mode: "3d",
+          vector_glyphs: false,
+        },
+        domain: { cell_count: lane === "fem" ? 24 : 64, discretization: lane, generation_id: 1 },
         energies: {},
-        metrics: { steps_per_second: null, total: { steps: 0, time_seconds: 0 }, total_steps: 0, uptime_seconds: 0 },
-        resources: { command_completion_revision: 1, commands_revision: 1, mesh_revision: 0, scene_revision: sceneRevision, stages_revision: 1, workspace_revision: 0 },
+        lifecycle: {
+          commandability: "allowed",
+          connectivity: "connected",
+          session_resource: "active",
+          solver: "idle",
+        },
+        metrics: { steps_per_second: null, total: { steps: 0, time_seconds: 0 }, total_steps: 0, uptime_seconds: 1 },
+        resources: {
+          artifact_revision: 0,
+          artifacts_revision: 0,
+          command_completion_revision: 1,
+          commands_revision: 1,
+          display_revision: 0,
+          domain_generation_id: 1,
+          engine_log_revision: 0,
+          field_catalog_revision: 0,
+          field_revision: 0,
+          fields_revision: 0,
+          mesh_build_revision: 0,
+          mesh_revision: 0,
+          mode_composition_revision: 0,
+          region_coefficients_revision: 0,
+          region_initial_state_revision: 0,
+          region_membership_revision: 0,
+          region_topology_revision: 0,
+          scalars_revision: 0,
+          scene_revision: sceneRevision,
+          simulation_preparation_revision: 0,
+          solver_profile_revision: 0,
+          stages_revision: 1,
+          topology_revision: 0,
+          visualization_state_revision: visualizationState.revision,
+          workspace_revision: 0,
+        },
         run: null,
         runtime_bundle_version: "mtj-authoring-smoke",
-        session: { created_at: "2026-12-07T00:00:00.000Z", name: "MTJ smoke", session_id: "mtj-smoke", workspace_root: "/tmp/fullmag-mtj-smoke" },
+        session: {
+          created_at: "2026-12-07T00:00:00.000Z",
+          name: "MTJ smoke",
+          request_scope_epoch: REQUEST_SCOPE_EPOCH,
+          session_epoch: SESSION_EPOCH,
+          session_id: SESSION_ID,
+          workspace_root: "/tmp/fullmag-mtj-smoke",
+        },
         solver: { state: "idle" },
       });
       return;
@@ -427,7 +843,7 @@ export async function startMtjFixtureServer(options = {}) {
     if (path === "/v2/sessions/current/simulation/preparation") {
       writeJson(response, {
         preparation_id: "mtj-smoke-prep",
-        revision: 1,
+        revision: 0,
         status: "ready",
         started_at_unix_ms: 0,
         completed_at_unix_ms: 1,
@@ -446,6 +862,25 @@ export async function startMtjFixtureServer(options = {}) {
     }
     if (path === "/v2/sessions/current/model/physics-graph") {
       writeJson(response, physicsGraphFixture());
+      return;
+    }
+    if (path === "/v2/sessions/current/model/readiness") {
+      writeJson(response, {
+        blockers: [],
+        capabilities: {
+          move: { available: true, reason: null },
+          rotate: { available: true, reason: null },
+          scale: { available: true, reason: null },
+        },
+        checks: [],
+        ready_to_export: true,
+        ready_to_run: false,
+        scene_revision: sceneRevision,
+      });
+      return;
+    }
+    if (path === "/v2/sessions/current/model/frozen-spins") {
+      writeJson(response, { count: 0, definitions: [], revision: sceneRevision });
       return;
     }
     if (path === "/v2/sessions/current/model/regions") {
@@ -468,8 +903,16 @@ export async function startMtjFixtureServer(options = {}) {
       writeJson(response, { backend_target: lane, diagnostics: [], dirty: false, scene_revision: sceneRevision, status: "valid" });
       return;
     }
+    if (path === "/v2/sessions/current/model/geometry/diagnostics") {
+      writeJson(response, { backend_target: lane, diagnostics: [], scene_revision: sceneRevision, status: "valid" });
+      return;
+    }
     if (path === "/v2/sessions/current/model/geometry/capabilities") {
       writeJson(response, { csg_capabilities: [], primitive_capabilities: [], revision: sceneRevision });
+      return;
+    }
+    if (path === "/v2/sessions/current/model/geometry/realizations/current") {
+      writeJson(response, { geometry_realization_revision: sceneRevision, objects: [], scene_revision: sceneRevision });
       return;
     }
     if (path === "/v2/sessions/current/model/planar-monitors") {
@@ -492,8 +935,52 @@ export async function startMtjFixtureServer(options = {}) {
       writeJson(response, { config: null, effective_config: null, revision: sceneRevision });
       return;
     }
+    if (/^\/v2\/sessions\/current\/meshing\/policies\/objects\/[^/]+$/.test(path)) {
+      writeJson(response, { config: null, inherited_config: { hmax: 1e-8 }, revision: sceneRevision });
+      return;
+    }
     if (path === "/v2/sessions/current/meshing/builds/current") {
       writeJson(response, { active_build: null, effective_airbox_target: null, effective_per_object_targets: null, last_build_error: null, last_build_summary: null, mesh_pipeline_status: [], policy_diff: [], provenance: null, published_resources: null, resolved_policy: null, revision: sceneRevision, shared_domain_build_report: null });
+      return;
+    }
+    if (path === "/v2/sessions/current/meshing/builds/latest-successful") {
+      writeJson(response, {
+        effective_airbox_target: null,
+        effective_per_object_targets: null,
+        geometry_realization_revision: sceneRevision,
+        last_build_error: null,
+        last_success: null,
+        revision: sceneRevision,
+        source_scene_revision: sceneRevision,
+      });
+      return;
+    }
+    if (path === "/v2/sessions/current/meshing/builds") {
+      writeJson(response, { history: [], revision: sceneRevision });
+      return;
+    }
+    if (path === "/v2/sessions/current/meshing/summary") {
+      writeJson(response, { effective_airbox_target: null, revision: sceneRevision });
+      return;
+    }
+    if (path === "/v2/sessions/current/meshing/quality-gates") {
+      writeJson(response, { gates: { checks: [], status: "pass" }, revision: sceneRevision });
+      return;
+    }
+    if (path === "/v2/sessions/current/meshing/size-fields") {
+      writeJson(response, { realized_size_fields: { fields: [] }, revision: sceneRevision });
+      return;
+    }
+    if (path === "/v2/sessions/current/meshing/mesh/periodic_pairs.v1") {
+      writeJson(response, { pairs: [], revision: sceneRevision, schema_version: "periodic_pairs.v1", status: "unavailable", status_reasons: [] });
+      return;
+    }
+    if (path === "/v2/sessions/current/meshing/meshes/shared-domain/quality-gates") {
+      writeJson(response, { gates: null, mixed_certificate: { certificate_fingerprint: null, certificate_schema_version: null, certificate_status: null, family_gates: [], mesh_revision: sceneRevision, reason: "Fixture.", status: "unavailable", topology_fingerprint: null }, revision: sceneRevision });
+      return;
+    }
+    if (path === "/v2/sessions/current/meshing/meshes/shared-domain/realized-size-fields") {
+      writeJson(response, { realized_size_fields: { fields: [] }, revision: sceneRevision });
       return;
     }
     if (path === "/v2/sessions/current/model/current-transports") {
@@ -521,36 +1008,33 @@ export async function startMtjFixtureServer(options = {}) {
       return;
     }
     if (path === "/v2/sessions/current/visualization/state") {
-      writeJson(response, {
-        active_quantity_id: "m",
-        auto_contrast: true,
-        camera: { position: [3, 2, 2], projection: "perspective", target: [0, 0, 0], up: [0, 0, 1] },
-        clip: { enabled: false, normal_axis: "z", offset: 0 },
-        colormap: "viridis",
-        contrast_max: null,
-        contrast_min: null,
-        diagnostics: { warnings: [] },
-        domains: { active_scope_id: null, active_scope_kind: "domain" },
-        fdm: { x_chosen_size: 1, y_chosen_size: 1 },
-        fem: { topology_mode: "surface", volume_edges_budget: 0 },
-        field_component: "magnitude",
-        layers: { bounds: { visible: true }, points: { visible: false }, quantity_overlay: { visible: true }, surface: { opacity: 0.94, visible: true }, vectors: { density: 2, domain: "full_domain", visible: false }, wireframe: { visible: true } },
-        max_points: 120_000,
-        overrides: [],
-        quantity: { active_quantity_id: "m", auto_contrast: true, colormap: "viridis", contrast_max: null, contrast_min: null, field_component: "magnitude" },
+      if (request.method === "PATCH" && body && typeof body === "object") {
+        visualizationState = {
+          ...visualizationState,
+          ...body,
+          camera: body.camera ? { ...visualizationState.camera, ...body.camera } : visualizationState.camera,
+          layers: body.layers ? { ...visualizationState.layers, ...body.layers } : visualizationState.layers,
+          revision: visualizationState.revision + 1,
+        };
+      }
+      writeJson(response, visualizationState);
+      return;
+    }
+    if (path === "/v2/sessions/current/visualization/mode-compositions/active") {
+      const baseComposition = {
+        artifact_revision: "",
+        composition_id: "active",
+        layers: [],
+        lifecycle: { artifact_revision: 0, mesh_revision: 0, run_id: null, session_id: SESSION_ID },
+        phase_clock: { master_rate_hz: 1, synchronized: true },
         revision: sceneRevision,
-        sampling: { max_glyphs: 192, max_points: 120_000 },
-        schema_version: 1,
-        slice: { layer: 0, mode: "xy" },
-        slice_layer: 0,
-        slice_mode: "xy",
-        trim: { enabled: false, max: [1, 1, 1], min: [0, 0, 0] },
-        vector_density: 2,
-        vector_glyphs: false,
-        view_mode: "3d",
-        x_chosen_size: 1,
-        y_chosen_size: 1,
-      });
+        run_id: "",
+        schema_version: "mode-composition.v1",
+        stage_id: "",
+      };
+      writeJson(response, request.method === "PATCH"
+        ? { ...baseComposition, revision: sceneRevision + 1, ...(body?.phase_clock ? { phase_clock: body.phase_clock } : {}) }
+        : baseComposition);
       return;
     }
     if (path === "/v2/sessions/current/visualization/client-acks" && request.method === "POST") {
@@ -563,7 +1047,7 @@ export async function startMtjFixtureServer(options = {}) {
         requested_backend: lane, requested_device: "cpu", requested_mode: "strict", requested_precision: "double",
         resolved_backend: lane, resolved_device: "cpu", resolved_engine_id: lane === "fem" ? "fem_cpu_reference" : "fdm_cpu_reference",
         resolved_fallback: null, resolved_mode: "strict", resolved_precision: "double", resolved_runtime_family: "fixture", resolved_worker: null,
-        revision: sceneRevision, run_id: "mtj-smoke-run", session_id: "mtj-smoke", solver_time_seconds: 0,
+        revision: sceneRevision, run_id: "mtj-smoke-run", session_id: SESSION_ID, solver_time_seconds: 0,
         started_at: "2026-12-07T00:00:00.000Z", status: "idle", status_reason: null, total_stages: 1, total_steps: 0,
       });
       return;
@@ -577,17 +1061,67 @@ export async function startMtjFixtureServer(options = {}) {
       return;
     }
     if (path === "/v2/sessions/current/simulation/stages/execution") {
-      writeJson(response, { active_stage_index: null, completed_stage_indexes: [0], revision: 1, runtime_state: "idle", stages: [{ artifact_refs: ["fixture://m"], id: "fixture-stage", result: { quantity: "m" }, status: "completed" }], total_stages: 1 });
+      writeEmpty(response, 204);
+      return;
+    }
+    if (/^\/v2\/sessions\/current\/simulation\/objects\/[^/]+\/metrics$/.test(path)) {
+      const objectId = decodeURIComponent(path.split("/").at(-2) ?? "free_layer");
+      writeJson(response, {
+        energies: { anisotropy: null, demag: null, dmi: null, exchange: null, total: null, zeeman: null },
+        has_solver_sample: false,
+        magnetization_average: { mx: 1, my: 0, mz: 0 },
+        object_id: objectId,
+        revision: sceneRevision,
+        source: "fixture",
+        step: 0,
+        time_seconds: 0,
+      });
       return;
     }
     if (path === "/v2/sessions/current/persistence/checkpoints") {
       writeJson(response, { checkpoints: [], revision: sceneRevision });
       return;
     }
+    if (path === "/v2/sessions/current/data/quantities") {
+      writeJson(response, {
+        quantities: [{ component_mode: "vector", id: "m", label: "Magnetization", units: "A/m" }],
+        revision: sceneRevision,
+      });
+      return;
+    }
+    if (path === "/v2/sessions/current/data/observation-frames") {
+      writeJson(response, { frames: [], run_id: "mtj-smoke-run" });
+      return;
+    }
+    if (path === "/v2/sessions/current/data/domain/fdm-multilayer-layout") {
+      if (lane === "fem") {
+        writeEmpty(response, 204);
+        return;
+      }
+      writeJson(response, {
+        airbox: null,
+        available: false,
+        backend: "fdm",
+        common_transform_layout: null,
+        domain_generation_id: "mtj-domain-1",
+        execution_revision: sceneRevision,
+        layers: [],
+        layout_fingerprint: null,
+        layout_revision: sceneRevision,
+        observation_revision: sceneRevision,
+        requested_mode: "single_grid",
+        resolved_mode: "single_grid",
+        schema_version: "fdm-multilayer-layout.v1",
+        strategy: "single_grid",
+        unavailable_reason: "single_grid_session",
+      });
+      return;
+    }
     if (
       path === "/v2/sessions/current/meshing/meshes/shared-domain/manifest" ||
       path === "/v2/sessions/current/data/domain/topology" ||
       path === "/v2/sessions/current/data/fdm-region-membership" ||
+      path === "/v2/sessions/current/data/fdm-region-memberships" ||
       path === "/v2/sessions/current/analysis/frequency-domain/manifest.v1" ||
       path === "/v2/sessions/current/analysis/frequency-domain/eigen/spectrum.v2" ||
       path === "/v2/sessions/current/analysis/frequency-domain/eigen/branches.v2" ||
@@ -616,6 +1150,17 @@ export async function startMtjFixtureServer(options = {}) {
       writeJson(response, { domain_generation_id: "mtj-domain-1", quantities: [], revision: sceneRevision });
       return;
     }
+    if (path === "/v2/sessions/current/data/scalars") {
+      const columns = (url.searchParams.get("columns") ?? "").split(",").filter(Boolean);
+      writeJson(response, {
+        columns,
+        returned_rows: 0,
+        revision: sceneRevision,
+        rows: [],
+        total_rows: 0,
+      });
+      return;
+    }
 
     unhandledRequests.push({ method: request.method, path });
     writeJson(response, { code: "unsupported_fixture_request", message: `MTJ smoke fixture unhandled: ${request.method} ${path}` }, 404);
@@ -639,6 +1184,9 @@ export async function startMtjFixtureServer(options = {}) {
       forceNextMutationConflict = true;
     },
     sceneRevision: () => sceneRevision,
+    recentSessionErrors: () => sessionErrorState.entries.slice(-12).map(({ source, title, message }) => ({
+      source, title, message,
+    })),
     baseUrl: `http://127.0.0.1:${address.port}`,
     close: () => {
       server.closeAllConnections?.();
@@ -651,6 +1199,7 @@ export async function startMtjFixtureServer(options = {}) {
 
 let cdp = null;
 let sessionId = null;
+let activeFixtureServer = null;
 const browserErrors = [];
 
 async function evaluate(expression) {
@@ -669,7 +1218,37 @@ async function evaluate(expression) {
   return result.result?.value;
 }
 
-async function waitForCondition(predicate) {
+async function collectBrowserDiagnostics() {
+  if (!cdp || !sessionId) return {};
+  try {
+    const domDiag = await evaluate(`() => ({
+      url: location.href,
+      title: document.title,
+      bodyText: (document.body?.innerText || "").slice(0, 1500),
+      explorerNodes: Array.from(document.querySelectorAll(".fm-explorer [data-node-id]")).map((n) => n.getAttribute("data-node-id")),
+      inspectorText: (document.querySelector(".fm-inspector")?.innerText || "").slice(0, 1000),
+      moduleErrors: Array.from(document.querySelectorAll(".fm-slot__error, .fm-inspector-contexts [role=alert]"))
+        .map((node) => (node.innerText || "").slice(0, 600)),
+    })`);
+    return {
+      ...domDiag,
+      browserErrors: [...browserErrors],
+      sessionErrors: activeFixtureServer?.recentSessionErrors() ?? [],
+      recentRequests: activeFixtureServer?.requests.slice(-20).map((r) => `${r.method} ${r.path}`) ?? [],
+      unhandledRequests: activeFixtureServer?.unhandledRequests ?? [],
+    };
+  } catch (diagErr) {
+    return {
+      diagnosticError: diagErr instanceof Error ? diagErr.message : String(diagErr),
+      browserErrors: [...browserErrors],
+      sessionErrors: activeFixtureServer?.recentSessionErrors() ?? [],
+      recentRequests: activeFixtureServer?.requests.slice(-20).map((r) => `${r.method} ${r.path}`) ?? [],
+      unhandledRequests: activeFixtureServer?.unhandledRequests ?? [],
+    };
+  }
+}
+
+async function waitForCondition(predicate, description = "condition") {
   const deadline = Date.now() + timeoutMs;
   let lastError = null;
   while (Date.now() <= deadline) {
@@ -681,11 +1260,14 @@ async function waitForCondition(predicate) {
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error(`Browser condition timed out.${lastError ? ` ${lastError.message}` : ""}`);
+  const diagnostics = await collectBrowserDiagnostics();
+  throw new Error(
+    `Browser condition timed out (${description}).${lastError ? ` ${lastError.message}` : ""} diagnostics=${JSON.stringify(diagnostics)}`,
+  );
 }
 
-async function waitForEvaluate(fnSource) {
-  return waitForCondition(async () => evaluate(`(${fnSource})()`));
+async function waitForEvaluate(fnSource, description) {
+  return waitForCondition(async () => evaluate(`(${fnSource})()`), description ?? fnSource.slice(0, 120));
 }
 
 async function waitForVisible(selector) {
@@ -695,27 +1277,54 @@ async function waitForVisible(selector) {
     const style = getComputedStyle(node);
     const rect = node.getBoundingClientRect();
     return style.visibility !== "hidden" && style.display !== "none" && rect.width > 0 && rect.height > 0;
-  }`);
+  }`, `waitForVisible(${selector})`);
 }
 
 async function waitForText(selector, text) {
   await waitForEvaluate(
     `() => (document.querySelector(${JSON.stringify(selector)})?.textContent || "").includes(${JSON.stringify(text)})`,
+    `waitForText(${selector}, ${JSON.stringify(text)})`,
   );
 }
 
-async function clickSelector(selector) {
-  await waitForVisible(selector);
+async function ensureModelExplorerOpen() {
+  await waitForEvaluate(`() => {
+    const tab = document.querySelector('.fm-side-rail[data-side="left"] [data-rail-item="model"]');
+    return Boolean(tab || document.querySelector('.fm-explorer'));
+  }`, "wait for model side rail or explorer");
   await evaluate(`() => {
-    const node = document.querySelector(${JSON.stringify(selector)});
-    node.scrollIntoView({ block: "center", inline: "center" });
-    node.click();
+    const tab = document.querySelector('.fm-side-rail[data-side="left"] [data-rail-item="model"]');
+    if (tab && tab.getAttribute("data-active") !== "true") tab.click();
     return true;
   }`);
+  await waitForVisible(".fm-explorer");
+}
+
+async function clickExplorerRow(selector) {
+  const point = await waitForEvaluate(`() => {
+    const row = document.querySelector(${JSON.stringify(selector)});
+    const label = row?.querySelector(".fm-explorer-tree-row__label");
+    if (!label) return null;
+    label.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const rect = label.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    return row.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+  }`, `pointer target ${selector}`);
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await cdp.send("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 }, sessionId);
+  }
+  await waitForEvaluate(
+    `() => document.querySelector(${JSON.stringify(selector)})?.getAttribute("aria-selected") === "true"`,
+    `selected Explorer row ${selector}`,
+  );
 }
 
 async function clickTabByText(text) {
-  await waitForEvaluate(`() => Array.from(document.querySelectorAll('[role="tab"]')).some((n) => (n.textContent || "").trim() === ${JSON.stringify(text)})`);
+  await waitForEvaluate(
+    `() => Array.from(document.querySelectorAll('[role="tab"]')).some((n) => (n.textContent || "").trim() === ${JSON.stringify(text)})`,
+    `clickTabByText(${text})`,
+  );
   await evaluate(`() => {
     const node = Array.from(document.querySelectorAll('[role="tab"]')).find((n) => (n.textContent || "").trim() === ${JSON.stringify(text)});
     node.click();
@@ -724,18 +1333,32 @@ async function clickTabByText(text) {
 }
 
 async function clickVisibleButton(text) {
-  await waitForEvaluate(`() => Array.from(document.querySelectorAll('button')).some((b) => b.textContent.trim() === ${JSON.stringify(text)} && !b.disabled && b.getBoundingClientRect().width > 0)`);
+  await waitForEvaluate(`() => Array.from(document.querySelectorAll('button')).some((b) => (
+    (b.textContent || "").trim() === ${JSON.stringify(text)} ||
+    b.getAttribute("title") === ${JSON.stringify(text)} ||
+    b.getAttribute("aria-label") === ${JSON.stringify(text)}
+  ) && !b.disabled && b.getBoundingClientRect().width > 0)`, `clickVisibleButton(${text})`);
   await evaluate(`() => {
-    const b = Array.from(document.querySelectorAll('button')).find((entry) => entry.textContent.trim() === ${JSON.stringify(text)} && !entry.disabled && entry.getBoundingClientRect().width > 0);
+    const b = Array.from(document.querySelectorAll('button')).find((entry) => (
+      (entry.textContent || "").trim() === ${JSON.stringify(text)} ||
+      entry.getAttribute("title") === ${JSON.stringify(text)} ||
+      entry.getAttribute("aria-label") === ${JSON.stringify(text)}
+    ) && !entry.disabled && entry.getBoundingClientRect().width > 0);
     b.click();
     return true;
   }`);
 }
 
 async function openVisibleMenuButton(text) {
-  await waitForEvaluate(`() => Array.from(document.querySelectorAll('button')).some((b) => b.textContent.trim() === ${JSON.stringify(text)} && !b.disabled && b.getBoundingClientRect().width > 0)`);
+  await waitForEvaluate(`() => Array.from(document.querySelectorAll('button')).some((b) => {
+    const norm = (b.textContent || "").replace(/\\s+/g, " ").trim();
+    return (norm === ${JSON.stringify(text)} || b.getAttribute("title") === ${JSON.stringify(text)} || b.getAttribute("aria-label") === ${JSON.stringify(text)}) && !b.disabled && b.getBoundingClientRect().width > 0;
+  })`, `openVisibleMenuButton(${text})`);
   await evaluate(`() => {
-    const button = Array.from(document.querySelectorAll('button')).find((entry) => entry.textContent.trim() === ${JSON.stringify(text)} && !entry.disabled && entry.getBoundingClientRect().width > 0);
+    const button = Array.from(document.querySelectorAll('button')).find((entry) => {
+      const norm = (entry.textContent || "").replace(/\\s+/g, " ").trim();
+      return (norm === ${JSON.stringify(text)} || entry.getAttribute("title") === ${JSON.stringify(text)} || entry.getAttribute("aria-label") === ${JSON.stringify(text)}) && !entry.disabled && entry.getBoundingClientRect().width > 0;
+    });
     button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
     button.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
     button.click();
@@ -744,7 +1367,10 @@ async function openVisibleMenuButton(text) {
 }
 
 async function clickVisibleMenuItem(text) {
-  await waitForEvaluate(`() => Array.from(document.querySelectorAll('[role="menuitem"]')).some((node) => (node.textContent || "").trim().includes(${JSON.stringify(text)}) && node.getAttribute("aria-disabled") !== "true")`);
+  await waitForEvaluate(
+    `() => Array.from(document.querySelectorAll('[role="menuitem"]')).some((node) => (node.textContent || "").trim().includes(${JSON.stringify(text)}) && node.getAttribute("aria-disabled") !== "true")`,
+    `clickVisibleMenuItem(${text})`,
+  );
   await evaluate(`() => {
     const node = Array.from(document.querySelectorAll('[role="menuitem"]')).find((entry) => (entry.textContent || "").trim().includes(${JSON.stringify(text)}) && entry.getAttribute("aria-disabled") !== "true");
     node.click();
@@ -752,11 +1378,44 @@ async function clickVisibleMenuItem(text) {
   }`);
 }
 
+const FIND_INSPECTOR_CONTROL_FN = `function findInspectorControl(label) {
+  const inspector = document.querySelector(".fm-inspector");
+  if (!inspector) return null;
+  const byAria = inspector.querySelector('[aria-label=' + JSON.stringify(label) + ']');
+  if (byAria) return byAria;
+  for (const labelEl of inspector.querySelectorAll("label")) {
+    if ((labelEl.textContent || "").trim() === label) {
+      if (labelEl.htmlFor) {
+        const linked = document.getElementById(labelEl.htmlFor);
+        if (linked) return linked;
+      }
+      const nested = labelEl.querySelector("input, textarea, select");
+      if (nested) return nested;
+    }
+  }
+  return null;
+}`;
+
+async function waitForControl(label) {
+  await waitForEvaluate(`() => {
+    ${FIND_INSPECTOR_CONTROL_FN}
+    const node = findInspectorControl(${JSON.stringify(label)});
+    if (!node) return false;
+    const rect = node.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }`, `waitForControl(${label})`);
+}
+
 async function setControl(label, value) {
-  await waitForVisible(`.fm-inspector [aria-label="${label}"]`);
+  await waitForControl(label);
   await evaluate(`() => {
-    const control = document.querySelector('.fm-inspector [aria-label=${JSON.stringify(label)}]');
-    const prototype = control instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    ${FIND_INSPECTOR_CONTROL_FN}
+    const control = findInspectorControl(${JSON.stringify(label)});
+    const prototype = control instanceof HTMLTextAreaElement
+      ? HTMLTextAreaElement.prototype
+      : control instanceof HTMLSelectElement
+        ? HTMLSelectElement.prototype
+        : HTMLInputElement.prototype;
     Object.getOwnPropertyDescriptor(prototype, "value").set.call(control, ${JSON.stringify(value)});
     control.dispatchEvent(new Event("input", { bubbles: true }));
     control.dispatchEvent(new Event("change", { bubbles: true }));
@@ -764,10 +1423,29 @@ async function setControl(label, value) {
   }`);
 }
 
+const BUTTON_LABEL_WITHOUT_KBD_FN = `function buttonLabelWithoutKbd(button) {
+  return Array.from(button.childNodes)
+    .filter((node) => !(node instanceof HTMLElement && node.tagName === "KBD"))
+    .map((node) => node.textContent || "")
+    .join("")
+    .replace(/\\s+/g, " ")
+    .trim();
+}`;
+
 async function clickEnabledInspectorButton(text) {
-  await waitForEvaluate(`() => Array.from(document.querySelectorAll('.fm-inspector button')).some((b) => b.textContent.trim() === ${JSON.stringify(text)} && !b.disabled)`);
+  await waitForEvaluate(`() => {
+    ${BUTTON_LABEL_WITHOUT_KBD_FN}
+    return Array.from(document.querySelectorAll('.fm-inspector button')).some((b) => {
+      const label = buttonLabelWithoutKbd(b);
+      return (label === ${JSON.stringify(text)} || label.startsWith(${JSON.stringify(text)} + " ")) && !b.disabled && b.getBoundingClientRect().width > 0;
+    });
+  }`, `clickEnabledInspectorButton(${text})`);
   await evaluate(`() => {
-    const b = Array.from(document.querySelectorAll('.fm-inspector button')).find((entry) => entry.textContent.trim() === ${JSON.stringify(text)} && !entry.disabled);
+    ${BUTTON_LABEL_WITHOUT_KBD_FN}
+    const b = Array.from(document.querySelectorAll('.fm-inspector button')).find((entry) => {
+      const label = buttonLabelWithoutKbd(entry);
+      return (label === ${JSON.stringify(text)} || label.startsWith(${JSON.stringify(text)} + " ")) && !entry.disabled && entry.getBoundingClientRect().width > 0;
+    });
     b.click();
     return true;
   }`);
@@ -812,6 +1490,7 @@ async function startChromiumForSmoke() {
         "--ignore-gpu-blocklist",
         ...(isWindowsExe ? [] : ["--no-sandbox"]),
         "--remote-debugging-port=0",
+        "--remote-allow-origins=*",
         "--use-angle=swiftshader-webgl",
         "--use-gl=angle",
         `--user-data-dir=${profileDir}`,
@@ -845,11 +1524,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     removeProfile: removeProfileDirectory,
     run: async ({ cdp: acquiredCdp, fixtureServer }) => {
       cdp = acquiredCdp;
+      activeFixtureServer = fixtureServer;
       const target = await cdp.send("Target.createTarget", { url: "about:blank" });
       const attached = await cdp.send("Target.attachToTarget", { flatten: true, targetId: target.targetId });
       sessionId = attached.sessionId;
       cdp.on("Runtime.exceptionThrown", (event) => {
-        browserErrors.push(event.exceptionDetails?.text ?? "Runtime exception");
+        browserErrors.push(event.exceptionDetails?.exception?.description ?? event.exceptionDetails?.text ?? "Runtime exception");
       });
       cdp.on("Log.entryAdded", (event) => {
         const err = browserLogError(event.entry);
@@ -858,6 +1538,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       await cdp.send("Runtime.enable", {}, sessionId);
       await cdp.send("Log.enable", {}, sessionId);
       await cdp.send("Page.enable", {}, sessionId);
+      await cdp.send("Emulation.setDeviceMetricsOverride", {
+        deviceScaleFactor: 1,
+        height: 900,
+        mobile: false,
+        width: 1440,
+      }, sessionId);
       await cdp.send(
         "Page.addScriptToEvaluateOnNewDocument",
         {
@@ -866,8 +1552,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         sessionId,
       );
       await cdp.send("Page.navigate", { url: workspaceUrl }, sessionId);
-      await waitForVisible(".fm-explorer");
-      await clickTabByText("Model");
+      await ensureModelExplorerOpen();
       await clickVisibleButton("Expand All");
 
       // Empty graph must expose zero ghost MTJ nodes.
@@ -878,38 +1563,49 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         throw new Error(`Empty physics graph exposed ghost MTJ nodes: ${JSON.stringify(emptyMtjLeaks)}`);
       }
 
-      // Activate MTJ physics graph and verify Explorer hierarchy & Unsupported lock.
+      // Activate MTJ physics graph and verify Explorer hierarchy & unsupported lock.
       fixtureServer.activatePhysicsGraph();
       await cdp.send("Page.reload", { ignoreCache: true }, sessionId);
-      await waitForVisible(".fm-explorer");
-      await clickTabByText("Model");
+      await ensureModelExplorerOpen();
+      await waitForVisible('[data-node-id="model:physics:global"]');
+      await waitForVisible('[data-node-id="model:physics:cross-object"]');
       await clickVisibleButton("Expand All");
       await waitForVisible('[data-node-id="model:physics:cross-object:module:known-tunnel"]');
       await waitForVisible('[data-node-id="model:physics:cross-object:module:future-tunnel"]');
       await waitForVisible('[data-node-id="model:object:free_layer:physics:module:known-pma"]');
       await waitForVisible('[data-node-id="model:physics:global:module:known-circuit"]');
 
-      // Unsupported(_) variant must be read-only.
-      await clickSelector('[data-node-id="model:physics:cross-object:module:future-tunnel"]');
-      await waitForVisible('.fm-inspector [aria-label="Opaque payload"]');
+      // unsupported variant must be read-only.
+      await clickExplorerRow('[data-node-id="model:physics:cross-object:module:future-tunnel"]');
+      await waitForVisible('.fm-inspector [data-slot="opaque-readonly-payload"]');
       const unsupportedButtons = await evaluate(`() => Array.from(document.querySelectorAll('.fm-inspector button'))
-        .map((b) => (b.textContent || "").trim())
-        .filter((t) => t === "Apply" || t === "Create")`);
+        .map((b) => (b.textContent || "").replace(/\\s+/g, " ").trim())
+        .filter((t) => t.startsWith("Apply") || t.startsWith("Create"))`);
       if (unsupportedButtons.length > 0) {
         throw new Error(`Unsupported MTJ record exposed mutating buttons: ${JSON.stringify(unsupportedButtons)}`);
       }
 
       // Inspect known tunnel barrier and verify clone-only validation does not mutate sceneRevision.
-      await clickSelector('[data-node-id="model:physics:cross-object:module:known-tunnel"]');
+      await clickExplorerRow('[data-node-id="model:physics:cross-object:module:known-tunnel"]');
+      await waitForText(".fm-inspector", "known-tunnel");
       await waitForText(".fm-inspector", "Capability: semantic_only (unvalidated)");
       const revBeforeValidate = fixtureServer.sceneRevision();
       await setControl("RA_P (Ohm m^2)", "1.5e-11");
-      await waitForCondition(async () =>
-        fixtureServer.requests.some((r) => r.method === "POST" && r.path === "/v2/sessions/current/model/mtj-validation"),
+      await waitForCondition(
+        async () =>
+          fixtureServer.requests.some(
+            (r) =>
+              r.method === "POST" &&
+              r.path === "/v2/sessions/current/model/mtj-validation" &&
+              r.body?.candidate?.resource?.ra_p === 1.5e-11,
+          ),
+        "clone-only mtj-validation request after editing RA_P to 1.5e-11",
       );
       if (fixtureServer.sceneRevision() !== revBeforeValidate) {
         throw new Error("Clone-only MTJ validation incremented sceneRevision.");
       }
+
+      await clickEnabledInspectorButton("Revert");
 
       // Open Ribbon -> Physics -> Add Physics -> verify all 4 MTJ items & create new barrier.
       await clickTabByText("Physics");
@@ -921,16 +1617,32 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         }
       }
       await clickVisibleMenuItem("Tunnel Barrier");
-      await waitForVisible('.fm-inspector [aria-label="Tunnel barrier ID"]');
+      await waitForControl("Tunnel barrier ID");
       await setControl("Tunnel barrier ID", "added-tb");
       await clickEnabledInspectorButton("Create");
-      await waitForCondition(async () =>
-        fixtureServer.requests.some((r) => r.method === "POST" && r.path === "/v2/sessions/current/model/tunnel-barriers"),
+      await waitForCondition(
+        async () => fixtureServer.requests.some((r) => r.method === "POST"
+          && r.path === "/v2/sessions/current/model/tunnel-barriers"
+          && r.body?.resource?.id === "added-tb"
+          && r.body.resource.formula_version === "tunnel_barrier_bdr_torkance.fullmag.v1"),
+        "POST the new tunnel barrier with its solver formula version",
       );
+      await waitForEvaluate(`() => {
+        ${FIND_INSPECTOR_CONTROL_FN}
+        const id = findInspectorControl("Tunnel barrier ID");
+        const row = document.querySelector('[data-node-id="model:physics:cross-object:module:added-tb"]');
+        return id?.value === "added-tb" && id.disabled && row?.getAttribute("aria-selected") === "true";
+      }`, "saved barrier selected in the Explorer with an immutable Inspector ID");
 
-      // Verify HTTP 409 conflict surfacing + Refresh & Rebase recovery.
+      // Verify HTTP 409 conflict surfacing on stale replace.
+      await clickExplorerRow('[data-node-id="model:physics:cross-object:module:known-tunnel"]');
+      await waitForText(".fm-inspector", "known-tunnel");
+      await waitForText(".fm-inspector", "Capability: semantic_only (unvalidated)");
+      await waitForEvaluate(`() => {
+        ${FIND_INSPECTOR_CONTROL_FN}
+        return findInspectorControl("RA_P (Ohm m^2)")?.value === "1.2e-11";
+      }`, "wait for known-tunnel RA_P baseline (1.2e-11)");
       fixtureServer.forceNextConflict();
-      await clickSelector('[data-node-id="model:physics:cross-object:module:known-tunnel"]');
       await setControl("RA_P (Ohm m^2)", "1.8e-11");
       await clickEnabledInspectorButton("Apply");
       await waitForText(".fm-inspector", "Revision conflict detected (HTTP 409)");
@@ -939,7 +1651,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       }
 
       // Verify WebGL 3D <canvas> is visible, not lost, and has non-zero drawing buffer.
-      const canvasMetrics = await waitForEvaluate(`() => {
+      const readCanvas = `() => {
         const canvases = Array.from(document.querySelectorAll("canvas"));
         for (const c of canvases) {
           const rect = c.getBoundingClientRect();
@@ -955,19 +1667,30 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
           };
         }
         return null;
-      }`);
-      if (!canvasMetrics || canvasMetrics.isContextLost || canvasMetrics.drawingBufferWidth <= 0 || canvasMetrics.drawingBufferHeight <= 0) {
-        throw new Error(`Invalid WebGL canvas metrics: ${JSON.stringify(canvasMetrics)}`);
-      }
-
-      // Verify responsive width 900px + dark/light toggle without overflow or WebGL loss.
-      for (const width of [900, 1440]) {
+      }`;
+      const canvasMetrics = [];
+      for (const [width, theme] of [[900, "light"], [1440, "dark"]]) {
         await cdp.send("Emulation.setDeviceMetricsOverride", {
           deviceScaleFactor: 1,
           height: 900,
           mobile: false,
           width,
         }, sessionId);
+        await evaluate(`() => {
+          if (document.documentElement.dataset.theme !== ${JSON.stringify(theme)}) {
+            window.dispatchEvent(new Event("fullmag:theme-toggle"));
+          }
+        }`);
+        await waitForEvaluate(`() => {
+          const inspector = document.querySelector(".fm-inspector");
+          return document.documentElement.dataset.theme === ${JSON.stringify(theme)}
+            && inspector?.getBoundingClientRect().width > 0;
+        }`, `${width}px Inspector in ${theme} theme`);
+        const canvas = await waitForEvaluate(readCanvas, `WebGL canvas at ${width}px in ${theme} theme`);
+        if (canvas.isContextLost || canvas.drawingBufferWidth <= 0 || canvas.drawingBufferHeight <= 0) {
+          throw new Error(`Invalid WebGL canvas at ${width}px in ${theme} theme: ${JSON.stringify(canvas)}`);
+        }
+        canvasMetrics.push({ width, theme, ...canvas });
         const overflow = await evaluate(`() => {
           const inspector = document.querySelector(".fm-inspector");
           return inspector ? { cw: inspector.clientWidth, sw: inspector.scrollWidth } : { cw: 0, sw: 0 };
@@ -976,13 +1699,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
           throw new Error(`Inspector horizontal overflow at ${width}px: ${JSON.stringify(overflow)}`);
         }
       }
-      await evaluate(`() => {
-        const root = document.documentElement;
-        const prev = root.getAttribute("data-theme") || "dark";
-        root.setAttribute("data-theme", prev === "dark" ? "light" : "dark");
-        root.setAttribute("data-theme", prev);
-        return true;
-      }`);
 
       const failure = mtjAuthoringSmokeFailure(browserErrors, fixtureServer.unhandledRequests);
       if (failure !== null) throw new Error(failure);

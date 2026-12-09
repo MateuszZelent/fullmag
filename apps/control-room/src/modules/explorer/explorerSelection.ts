@@ -25,7 +25,7 @@ import { analysisResultSelectionRef } from "@/shared/domain/analysis/results";
 
 import type { ExplorerNode } from "./explorerTypes";
 import { legacyStatusFacets } from "./builders/explorerNodeState";
-import { MASK_FIELD_DRIVE_MODULE_KIND } from "./builders/physicsGraphTree";
+import { buildPhysicsGraphTree, MASK_FIELD_DRIVE_MODULE_KIND } from "./builders/physicsGraphTree";
 
 type StudyStageSelectionKind = Extract<
   SelectionRef,
@@ -1013,6 +1013,18 @@ const FREQUENCY_DOMAIN_RESULT_KINDS = new Set<ExplorerNode["kind"]>([
 
 function isFrequencyDomainSelectionNode(node: ExplorerNode): boolean {
   return FREQUENCY_DOMAIN_RESULT_KINDS.has(node.kind);
+}
+
+/** Resolve the same graph identity and scope that the Model Explorer presents. */
+export function selectionForPhysicsGraphModule(
+  graph: unknown,
+  kind: string,
+  id: string,
+): Omit<Selection, "moduleSource"> | null {
+  const node = buildPhysicsGraphTree({ graph })
+    .flatMap((scope) => scope.children ?? [])
+    .find((entry) => entry.physicsModuleKind === kind && entry.physicsModuleId === id);
+  return node ? selectionFromExplorerNode(node) : null;
 }
 
 /** The selection an Explorer node stands for (also used by the Inspector path). */

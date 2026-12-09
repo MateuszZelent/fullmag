@@ -894,7 +894,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Surface or interface normal vector (nx, ny, nz).",
           "name": "normal",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "Literal['positive', 'negative']",
@@ -5893,14 +5894,13 @@
         },
         {
           "annotation": "float",
-          "control": "quantity",
+          "control": "number",
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "keyword_only",
-          "meaning": "Z0 parameter for ArchWaveguide (m).",
+          "meaning": "Z0 parameter for ArchWaveguide (float).",
           "name": "z0",
-          "required": false,
-          "unit": "m"
+          "required": false
         },
         {
           "annotation": "str",
@@ -10904,6 +10904,7 @@
       "aliases": [
         "ExchangeBiasInterface"
       ],
+      "doc_path": "python-api/interactions/mtj-interfaces.md",
       "domain": "couplings_boundaries",
       "id": "fm.ExchangeBiasInterface",
       "name": "ExchangeBiasInterface",
@@ -10913,35 +10914,47 @@
           "annotation": "object",
           "control": "expression",
           "kind": "positional_or_keyword",
-          "meaning": "Target entity, object, or eigenmode selection target.",
+          "meaning": "pinned magnetic body",
           "name": "target",
-          "required": true
+          "problem_ir": "surface_selector",
+          "required": true,
+          "unit": "1",
+          "validation": "geometry/magnet handle with `object_id`/`_name`/`name`, or non-empty string"
         },
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "kind": "positional_or_keyword",
-          "meaning": "J eb parameter for ExchangeBiasInterface (float).",
+          "meaning": "unidirectional exchange-bias areal coupling constant",
           "name": "J_eb",
-          "required": true
+          "problem_ir": "J_eb",
+          "required": true,
+          "unit": "J/m^2",
+          "validation": "finite float `>= 0.0`"
         },
         {
           "annotation": "Sequence[float]",
           "control": "vec3",
           "kind": "positional_or_keyword",
-          "meaning": "Unit or unnormalized 3D direction vector.",
+          "meaning": "pinned unidirectional exchange-bias axis",
           "name": "direction",
-          "required": true
+          "problem_ir": "direction",
+          "required": true,
+          "unit": "1",
+          "validation": "3 finite components with norm `> 1e-12`; normalized to unit vector"
         },
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "K rot parameter for ExchangeBiasInterface (float).",
+          "meaning": "uniaxial areal energy coefficient along the pinning direction",
           "name": "K_rot",
-          "required": false
+          "problem_ir": "K_rot",
+          "required": false,
+          "unit": "J/m^2",
+          "validation": "finite float `>= 0.0`"
         },
         {
           "annotation": "SurfaceSelector | str",
@@ -10949,9 +10962,11 @@
           "default": "bottom",
           "default_repr": "'bottom'",
           "kind": "positional_or_keyword",
-          "meaning": "Surface selector parameter for ExchangeBiasInterface (SurfaceSelector | str).",
+          "meaning": "pinned interface face selector",
           "name": "surface_selector",
-          "required": false
+          "problem_ir": "surface_selector",
+          "required": false,
+          "validation": "`SurfaceSelector`, box face, `axial_cap:<top|bottom>`, or `marker:<name>`"
         },
         {
           "annotation": "str",
@@ -10959,56 +10974,70 @@
           "default": "static_unidirectional",
           "default_repr": "'static_unidirectional'",
           "kind": "positional_or_keyword",
-          "meaning": "Af model parameter for ExchangeBiasInterface (str).",
+          "meaning": "antiferromagnetic pinning constitutive model",
           "name": "af_model",
-          "required": false
+          "problem_ir": "af_model",
+          "required": false,
+          "validation": "`\"static_unidirectional\"`, `\"mauri_domain_wall\"`, or `\"granular_thermal_af\"`"
         },
         {
           "annotation": "float | None",
           "control": "quantity",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Af thickness m parameter for ExchangeBiasInterface (m).",
+          "meaning": "antiferromagnetic pinning layer thickness",
           "name": "af_thickness_m",
+          "problem_ir": "af_thickness_m",
           "required": false,
-          "unit": "m"
-        },
-        {
-          "annotation": "float | None",
-          "control": "number",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "meaning": "Af anisotropy jpm3 parameter for ExchangeBiasInterface (float | None).",
-          "name": "af_anisotropy_Jpm3",
-          "required": false
+          "unit": "m",
+          "validation": "finite float `> 0.0` when provided"
         },
         {
           "annotation": "float | None",
           "control": "quantity",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Af grain size m parameter for ExchangeBiasInterface (m).",
-          "name": "af_grain_size_m",
+          "meaning": "antiferromagnetic uniaxial anisotropy constant",
+          "name": "af_anisotropy_Jpm3",
+          "problem_ir": "af_anisotropy_Jpm3",
           "required": false,
-          "unit": "m"
+          "unit": "J/m^3",
+          "validation": "finite float `>= 0.0` when provided"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "antiferromagnetic grain diameter for thermal AF",
+          "name": "af_grain_size_m",
+          "problem_ir": "af_grain_size_m",
+          "required": false,
+          "unit": "m",
+          "validation": "finite float `> 0.0` when provided"
         },
         {
           "annotation": "int | None",
-          "control": "integer",
+          "control": "number",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Af seed parameter for ExchangeBiasInterface (int | None).",
+          "meaning": "deterministic PRNG seed for granular AF grains",
           "name": "af_seed",
-          "required": false
+          "problem_ir": "af_seed",
+          "required": false,
+          "unit": "1",
+          "validation": "non-negative integer (`int` and not `bool`) when provided"
         },
         {
           "annotation": "str | None",
           "control": "text",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Id parameter for ExchangeBiasInterface (str | None).",
+          "meaning": "stable exchange-bias module identifier",
           "name": "id",
-          "required": false
+          "problem_ir": "id",
+          "required": false,
+          "validation": "non-empty string when provided; defaults to `eb:<target_id>`"
         },
         {
           "annotation": "bool",
@@ -11016,9 +11045,11 @@
           "default": true,
           "default_repr": "True",
           "kind": "positional_or_keyword",
-          "meaning": "Enable or disable this feature or stage.",
+          "meaning": "interface activation flag",
           "name": "enabled",
-          "required": false
+          "problem_ir": "enabled",
+          "required": false,
+          "validation": "boolean (`bool`)"
         }
       ],
       "summary": "Interfacial exchange-bias pinning contract matching ``1010`` and §3.2.",
@@ -11216,6 +11247,7 @@
       "aliases": [
         "ExternalCircuit"
       ],
+      "doc_path": "python-api/interactions/mtj-interfaces.md",
       "domain": "couplings_boundaries",
       "id": "fm.ExternalCircuit",
       "name": "ExternalCircuit",
@@ -11225,27 +11257,33 @@
           "annotation": "str",
           "control": "text",
           "kind": "positional_or_keyword",
-          "meaning": "Domain mesh topology mode.",
+          "meaning": "external circuit network topology coupled to the MTJ",
           "name": "topology",
-          "required": true
+          "problem_ir": "topology",
+          "required": true,
+          "validation": "`\"four_terminal\"`, `\"two_terminal_with_field_line\"`, or `\"series_rectenna\"`"
         },
         {
           "annotation": "str | None",
           "control": "text",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Tunnel barrier id parameter for ExternalCircuit (str | None).",
+          "meaning": "target `TunnelBarrierInterface` identifier",
           "name": "tunnel_barrier_id",
-          "required": false
+          "problem_ir": "tunnel_barrier_id",
+          "required": false,
+          "validation": "non-empty string; must match `tunnel_barrier.id` if both provided"
         },
         {
           "annotation": "object | None",
           "control": "expression",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Tunnel barrier parameter for ExternalCircuit (object | None).",
+          "meaning": "convenience object reference resolving `tunnel_barrier_id` at init",
           "name": "tunnel_barrier",
-          "required": false
+          "problem_ir": "tunnel_barrier_id",
+          "required": false,
+          "validation": "`TunnelBarrierInterface` handle with non-empty `id`"
         },
         {
           "annotation": "str",
@@ -11253,9 +11291,11 @@
           "default": "top",
           "default_repr": "'top'",
           "kind": "positional_or_keyword",
-          "meaning": "Top terminal id parameter for ExternalCircuit (str).",
+          "meaning": "top electrode terminal label in KCL network",
           "name": "top_terminal_id",
-          "required": false
+          "problem_ir": "top_terminal_id",
+          "required": false,
+          "validation": "non-empty terminal identifier"
         },
         {
           "annotation": "str",
@@ -11263,9 +11303,11 @@
           "default": "bottom",
           "default_repr": "'bottom'",
           "kind": "positional_or_keyword",
-          "meaning": "Bottom terminal id parameter for ExternalCircuit (str).",
+          "meaning": "bottom reference electrode terminal label",
           "name": "bottom_terminal_id",
-          "required": false
+          "problem_ir": "bottom_terminal_id",
+          "required": false,
+          "validation": "non-empty terminal identifier"
         },
         {
           "annotation": "float",
@@ -11273,76 +11315,99 @@
           "default": 50.0,
           "default_repr": "50.0",
           "kind": "positional_or_keyword",
-          "meaning": "Z0 parameter for ExternalCircuit (m).",
+          "meaning": "RF source/measurement transmission-line characteristic impedance",
           "name": "z0",
+          "problem_ir": "z0",
           "required": false,
-          "unit": "m"
+          "unit": "Ohm",
+          "validation": "finite float `> 0.0`"
         },
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "R series parameter for ExternalCircuit (float).",
+          "meaning": "lumped series lead/contact resistance",
           "name": "r_series",
-          "required": false
+          "problem_ir": "r_series",
+          "required": false,
+          "unit": "Ohm",
+          "validation": "finite float `>= 0.0`"
         },
         {
           "annotation": "float | None",
-          "control": "number",
+          "control": "quantity",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "R shunt parameter for ExternalCircuit (float | None).",
+          "meaning": "optional parallel shunt leakage/termination resistance",
           "name": "r_shunt",
-          "required": false
+          "problem_ir": "r_shunt",
+          "required": false,
+          "unit": "Ohm",
+          "validation": "finite float `> 0.0` when provided"
         },
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "C pad parameter for ExternalCircuit (float).",
+          "meaning": "parasitic bond-pad capacitance shunting the MTJ node",
           "name": "c_pad",
-          "required": false
+          "problem_ir": "c_pad",
+          "required": false,
+          "unit": "F",
+          "validation": "finite float `>= 0.0`"
         },
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "L field line parameter for ExternalCircuit (float).",
+          "meaning": "series rectenna / RF field-line inductance",
           "name": "l_field_line",
-          "required": false
+          "problem_ir": "l_field_line",
+          "required": false,
+          "unit": "H",
+          "validation": "finite `>= 0.0`; must be `0.0` unless `topology == \"series_rectenna\"`"
         },
         {
           "annotation": "float | None",
-          "control": "number",
+          "control": "quantity",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Bias tee c parameter for ExternalCircuit (float | None).",
+          "meaning": "bias-tee DC-blocking RF branch capacitance",
           "name": "bias_tee_c",
-          "required": false
+          "problem_ir": "bias_tee_c",
+          "required": false,
+          "unit": "F",
+          "validation": "finite `> 0.0`; must be set iff `bias_tee_l` is set"
         },
         {
           "annotation": "float | None",
-          "control": "number",
+          "control": "quantity",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Bias tee l parameter for ExternalCircuit (float | None).",
+          "meaning": "bias-tee RF-choke DC branch inductance",
           "name": "bias_tee_l",
-          "required": false
+          "problem_ir": "bias_tee_l",
+          "required": false,
+          "unit": "H",
+          "validation": "finite `> 0.0`; must be set iff `bias_tee_c` is set"
         },
         {
           "annotation": "float | None",
-          "control": "number",
+          "control": "quantity",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "R load parameter for ExternalCircuit (float | None).",
+          "meaning": "DC load / spin-diode detection resistance",
           "name": "r_load",
-          "required": false
+          "problem_ir": "r_load",
+          "required": false,
+          "unit": "Ohm",
+          "validation": "finite float `> 0.0` when provided"
         },
         {
           "annotation": "float",
@@ -11350,47 +11415,59 @@
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "Dc bias current parameter for ExternalCircuit (A).",
+          "meaning": "applied DC bias current source",
           "name": "dc_bias_current",
+          "problem_ir": "dc_bias_current",
           "required": false,
-          "unit": "A"
-        },
-        {
-          "annotation": "float | None",
-          "control": "number",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "meaning": "Dc bias voltage parameter for ExternalCircuit (float | None).",
-          "name": "dc_bias_voltage",
-          "required": false
-        },
-        {
-          "annotation": "object | None",
-          "control": "expression",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "meaning": "Dc envelope parameter for ExternalCircuit (object | None).",
-          "name": "dc_envelope",
-          "required": false
-        },
-        {
-          "annotation": "float | None",
-          "control": "number",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "meaning": "Rf power dbm parameter for ExternalCircuit (float | None).",
-          "name": "rf_power_dbm",
-          "required": false
+          "unit": "A",
+          "validation": "finite float; non-zero value is mutually exclusive with `dc_bias_voltage`"
         },
         {
           "annotation": "float | None",
           "control": "quantity",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Rf frequency hz parameter for ExternalCircuit (Hz).",
-          "name": "rf_frequency_hz",
+          "meaning": "applied DC voltage source",
+          "name": "dc_bias_voltage",
+          "problem_ir": "dc_bias_voltage",
           "required": false,
-          "unit": "Hz"
+          "unit": "V",
+          "validation": "finite float; mutually exclusive with non-zero `dc_bias_current`"
+        },
+        {
+          "annotation": "object | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "optional time-varying envelope multiplying DC bias",
+          "name": "dc_envelope",
+          "problem_ir": "dc_envelope",
+          "required": false,
+          "validation": "`TimeEnvelope` with `.to_ir()`, `Mapping`, `drive_id` `str`, or `None`"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "incident RF available power $P_{\\mathrm{RF}}$",
+          "name": "rf_power_dbm",
+          "problem_ir": "rf_power_dbm",
+          "required": false,
+          "unit": "dBm",
+          "validation": "finite float in `[-120.0, 30.0]`; requires `rf_frequency_hz > 0.0`"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "RF carrier excitation frequency",
+          "name": "rf_frequency_hz",
+          "problem_ir": "rf_frequency_hz",
+          "required": false,
+          "unit": "Hz",
+          "validation": "finite float `>= 0.0` (`> 0.0` when `rf_power_dbm` is set)"
         },
         {
           "annotation": "float",
@@ -11398,28 +11475,34 @@
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "Rf phase rad parameter for ExternalCircuit (rad).",
+          "meaning": "initial RF excitation carrier phase offset",
           "name": "rf_phase_rad",
+          "problem_ir": "rf_phase_rad",
           "required": false,
-          "unit": "rad"
+          "unit": "rad",
+          "validation": "finite float"
         },
         {
           "annotation": "object | None",
           "control": "expression",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Field line drive parameter for ExternalCircuit (object | None).",
+          "meaning": "coupled RF Oersted field-line excitation descriptor",
           "name": "field_line_drive",
-          "required": false
+          "problem_ir": "field_line_drive",
+          "required": false,
+          "validation": "forbidden for `\"four_terminal\"`, required for `\"series_rectenna\"` without independent envelope"
         },
         {
           "annotation": "str | None",
           "control": "text",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Id parameter for ExternalCircuit (str | None).",
+          "meaning": "stable external circuit module identifier",
           "name": "id",
-          "required": false
+          "problem_ir": "id",
+          "required": false,
+          "validation": "non-empty string when provided; defaults to `circuit:<topology>`"
         },
         {
           "annotation": "bool",
@@ -11427,9 +11510,11 @@
           "default": true,
           "default_repr": "True",
           "kind": "positional_or_keyword",
-          "meaning": "Enable or disable this feature or stage.",
+          "meaning": "external circuit activation flag",
           "name": "enabled",
-          "required": false
+          "problem_ir": "enabled",
+          "required": false,
+          "validation": "boolean (`bool`)"
         }
       ],
       "summary": "Lumped external electrical circuit coupled to one ``TunnelBarrierInterface``.",
@@ -15865,6 +15950,7 @@
       "aliases": [
         "InterfacialAnisotropy"
       ],
+      "doc_path": "python-api/interactions/mtj-interfaces.md",
       "domain": "couplings_boundaries",
       "id": "fm.InterfacialAnisotropy",
       "name": "InterfacialAnisotropy",
@@ -15874,18 +15960,23 @@
           "annotation": "object",
           "control": "expression",
           "kind": "positional_or_keyword",
-          "meaning": "Target entity, object, or eigenmode selection target.",
+          "meaning": "magnetic body owning the interface",
           "name": "target",
-          "required": true
+          "problem_ir": "surface_selector",
+          "required": true,
+          "unit": "1",
+          "validation": "geometry/magnet handle with `object_id`/`_name`/`name`, or non-empty string"
         },
         {
           "annotation": "float",
           "control": "quantity",
           "kind": "positional_or_keyword",
-          "meaning": "K s parameter for InterfacialAnisotropy (s).",
+          "meaning": "interfacial perpendicular magnetic anisotropy energy density",
           "name": "K_s",
+          "problem_ir": "K_s",
           "required": true,
-          "unit": "s"
+          "unit": "J/m^2",
+          "validation": "finite float (positive prefers out-of-plane `normal`)"
         },
         {
           "annotation": "Sequence[float]",
@@ -15897,9 +15988,12 @@
           ],
           "default_repr": "(0.0, 0.0, 1.0)",
           "kind": "positional_or_keyword",
-          "meaning": "Surface or interface normal vector (nx, ny, nz).",
+          "meaning": "interface easy-axis normal vector",
           "name": "normal",
-          "required": false
+          "problem_ir": "normal",
+          "required": false,
+          "unit": "1",
+          "validation": "3 finite components with norm `> 1e-12`; normalized to unit vector"
         },
         {
           "annotation": "SurfaceSelector | str",
@@ -15907,46 +16001,58 @@
           "default": "bottom",
           "default_repr": "'bottom'",
           "kind": "positional_or_keyword",
-          "meaning": "Surface selector parameter for InterfacialAnisotropy (SurfaceSelector | str).",
+          "meaning": "interface surface selector on `target`",
           "name": "surface_selector",
-          "required": false
+          "problem_ir": "surface_selector",
+          "required": false,
+          "validation": "`SurfaceSelector`, box face, `axial_cap:<top|bottom>`, or `marker:<name>`"
         },
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "Vcma xi parameter for InterfacialAnisotropy (float).",
+          "meaning": "linear VCMA coefficient modulating surface anisotropy under electric field",
           "name": "vcma_xi",
-          "required": false
+          "problem_ir": "vcma_xi",
+          "required": false,
+          "unit": "J V^-1 m^-1",
+          "validation": "finite float; non-zero requires positive `barrier_thickness`"
         },
         {
           "annotation": "float | None",
-          "control": "number",
+          "control": "quantity",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Barrier thickness parameter for InterfacialAnisotropy (float | None).",
+          "meaning": "dielectric barrier thickness $t_{\\mathrm{ox}}$ entering $E = V_b / t_{\\mathrm{ox}}$",
           "name": "barrier_thickness",
-          "required": false
+          "problem_ir": "barrier_thickness",
+          "required": false,
+          "unit": "m",
+          "validation": "finite float `> 0.0`; required whenever `vcma_xi != 0.0`"
         },
         {
           "annotation": "str | None",
           "control": "text",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Tunnel barrier id parameter for InterfacialAnisotropy (str | None).",
+          "meaning": "coupled `TunnelBarrierInterface` ID supplying instantaneous $V_b$",
           "name": "tunnel_barrier_id",
-          "required": false
+          "problem_ir": "tunnel_barrier_id",
+          "required": false,
+          "validation": "non-empty string when provided; required in dynamic barrier IR when `vcma_xi != 0.0`"
         },
         {
           "annotation": "str | None",
           "control": "text",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Id parameter for InterfacialAnisotropy (str | None).",
+          "meaning": "stable interfacial anisotropy module identifier",
           "name": "id",
-          "required": false
+          "problem_ir": "id",
+          "required": false,
+          "validation": "non-empty string when provided; defaults to `ipma:<target_id>`"
         },
         {
           "annotation": "bool",
@@ -15954,9 +16060,11 @@
           "default": true,
           "default_repr": "True",
           "kind": "positional_or_keyword",
-          "meaning": "Enable or disable this feature or stage.",
+          "meaning": "interfacial PMA/VCMA activation flag",
           "name": "enabled",
-          "required": false
+          "problem_ir": "enabled",
+          "required": false,
+          "validation": "boolean (`bool`)"
         }
       ],
       "summary": "Interfacial PMA + optional linear VCMA term matching ``1010`` and §3.2.",
@@ -16060,7 +16168,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Surface selector parameter for InterlayerExchangeCoupling (object).",
           "name": "surface_selector",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "str | None",
@@ -21810,7 +21919,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Surface or interface normal vector (nx, ny, nz).",
           "name": "normal",
-          "required": true
+          "required": true,
+          "unit": "1"
         },
         {
           "annotation": "Vector3",
@@ -24111,13 +24221,14 @@
         },
         {
           "annotation": "float | Sequence[float]",
-          "control": "expression",
+          "control": "quantity",
           "default": -20.0,
           "default_repr": "-20.0",
           "kind": "positional_or_keyword",
-          "meaning": "Rf power dbm parameter for RfFrequencySweep (float | Sequence[float]).",
+          "meaning": "Rf power dbm parameter for RfFrequencySweep (dBm).",
           "name": "rf_power_dbm",
-          "required": false
+          "required": false,
+          "unit": "dBm"
         },
         {
           "annotation": "str | None",
@@ -25171,7 +25282,8 @@
           "kind": "keyword_only",
           "meaning": "Surface or interface normal vector (nx, ny, nz).",
           "name": "normal",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "Sequence[float] | None",
@@ -27900,7 +28012,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Surface or interface normal vector (nx, ny, nz).",
           "name": "normal",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "str | None",
@@ -29207,6 +29320,7 @@
       "aliases": [
         "TunnelBarrierInterface"
       ],
+      "doc_path": "python-api/interactions/mtj-interfaces.md",
       "domain": "couplings_boundaries",
       "id": "fm.TunnelBarrierInterface",
       "name": "TunnelBarrierInterface",
@@ -29216,162 +29330,213 @@
           "annotation": "object",
           "control": "expression",
           "kind": "positional_or_keyword",
-          "meaning": "Reference side parameter for TunnelBarrierInterface (object).",
+          "meaning": "reference/polarizer magnetic layer adjacent to barrier",
           "name": "reference_side",
-          "required": true
+          "problem_ir": "surface_selector",
+          "required": true,
+          "unit": "1",
+          "validation": "geometry/magnet handle or non-empty object name"
         },
         {
           "annotation": "object",
           "control": "expression",
           "kind": "positional_or_keyword",
-          "meaning": "Free side parameter for TunnelBarrierInterface (object).",
+          "meaning": "free magnetic layer adjacent to barrier",
           "name": "free_side",
-          "required": true
+          "problem_ir": "surface_selector",
+          "required": true,
+          "unit": "1",
+          "validation": "geometry/magnet handle or non-empty object name"
         },
         {
           "annotation": "float | None",
-          "control": "number",
+          "control": "quantity",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Ra p parameter for TunnelBarrierInterface (float | None).",
+          "meaning": "parallel-state resistance-area product $RA_{\\mathrm{P}} = 1/G_{\\mathrm{P}}$",
           "name": "ra_p",
-          "required": false
+          "problem_ir": "ra_p",
+          "required": false,
+          "unit": "Ohm m^2",
+          "validation": "finite `> 0.0`; must pair with `tmr_0` and is mutually exclusive with `(g_p, g_ap)`"
         },
         {
           "annotation": "float | None",
           "control": "number",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Tmr 0 parameter for TunnelBarrierInterface (float | None).",
+          "meaning": "zero-bias tunnel magnetoresistance ratio $(G_{\\mathrm{P}}-G_{\\mathrm{AP}})/G_{\\mathrm{AP}}$",
           "name": "tmr_0",
-          "required": false
+          "problem_ir": "tmr_0",
+          "required": false,
+          "unit": "1",
+          "validation": "finite `>= 0.0`; must pair with `ra_p` and is mutually exclusive with `(g_p, g_ap)`"
         },
         {
           "annotation": "float | None",
-          "control": "number",
+          "control": "quantity",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "G p parameter for TunnelBarrierInterface (float | None).",
+          "meaning": "parallel-state areal tunnel conductance $G_{\\mathrm{P}}$",
           "name": "g_p",
-          "required": false
+          "problem_ir": "g_p",
+          "required": false,
+          "unit": "S/m^2",
+          "validation": "finite `> 0.0`; must pair with `g_ap` and is mutually exclusive with `(ra_p, tmr_0)`"
         },
         {
           "annotation": "float | None",
-          "control": "number",
+          "control": "quantity",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "G ap parameter for TunnelBarrierInterface (float | None).",
+          "meaning": "antiparallel-state areal tunnel conductance $G_{\\mathrm{AP}}$",
           "name": "g_ap",
-          "required": false
+          "problem_ir": "g_ap",
+          "required": false,
+          "unit": "S/m^2",
+          "validation": "finite `> 0.0` and `<= g_p`; pairs with `g_p`"
         },
         {
           "annotation": "float | None",
-          "control": "number",
+          "control": "quantity",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "V half parameter for TunnelBarrierInterface (float | None).",
+          "meaning": "bias voltage at which effective TMR halves",
           "name": "v_half",
-          "required": false
+          "problem_ir": "v_half",
+          "required": false,
+          "unit": "V",
+          "validation": "finite float `> 0.0` when provided"
         },
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "Bdr c1 p parameter for TunnelBarrierInterface (float).",
+          "meaning": "linear BDR barrier-asymmetry conductance coefficient in P state",
           "name": "bdr_c1_p",
-          "required": false
+          "problem_ir": "bdr_c1_p",
+          "required": false,
+          "unit": "V^-1",
+          "validation": "finite float"
         },
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "Bdr c2 p parameter for TunnelBarrierInterface (float).",
+          "meaning": "quadratic BDR conductance nonlinearity in P state",
           "name": "bdr_c2_p",
-          "required": false
+          "problem_ir": "bdr_c2_p",
+          "required": false,
+          "unit": "V^-2",
+          "validation": "finite float `>= 0.0`"
         },
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "Bdr c1 ap parameter for TunnelBarrierInterface (float).",
+          "meaning": "linear BDR barrier-asymmetry conductance coefficient in AP state",
           "name": "bdr_c1_ap",
-          "required": false
+          "problem_ir": "bdr_c1_ap",
+          "required": false,
+          "unit": "V^-1",
+          "validation": "finite float"
         },
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "Bdr c2 ap parameter for TunnelBarrierInterface (float).",
+          "meaning": "quadratic BDR conductance nonlinearity in AP state",
           "name": "bdr_c2_ap",
-          "required": false
+          "problem_ir": "bdr_c2_ap",
+          "required": false,
+          "unit": "V^-2",
+          "validation": "finite float `>= 0.0`"
         },
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "Torkance dl a1 parameter for TunnelBarrierInterface (float).",
+          "meaning": "linear-in-$V_b$ damping-like torkance coefficient (scaled to $\\tau_{\\mathrm{DL}}$)",
           "name": "torkance_dl_a1",
-          "required": false
+          "problem_ir": "torkance_dl_a1",
+          "required": false,
+          "unit": "J m^-2 V^-1",
+          "validation": "finite float"
         },
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "Torkance dl a2 parameter for TunnelBarrierInterface (float).",
+          "meaning": "quadratic-in-$V_b$ damping-like torkance coefficient",
           "name": "torkance_dl_a2",
-          "required": false
+          "problem_ir": "torkance_dl_a2",
+          "required": false,
+          "unit": "J m^-2 V^-2",
+          "validation": "finite float"
         },
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "Torkance fl b0 parameter for TunnelBarrierInterface (float).",
+          "meaning": "zero-bias equilibrium interlayer-coupling / field-like offset",
           "name": "torkance_fl_b0",
-          "required": false
+          "problem_ir": "torkance_fl_b0",
+          "required": false,
+          "unit": "J/m^2",
+          "validation": "finite float"
         },
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "Torkance fl b1 parameter for TunnelBarrierInterface (float).",
+          "meaning": "linear-in-$V_b$ field-like torkance coefficient",
           "name": "torkance_fl_b1",
-          "required": false
+          "problem_ir": "torkance_fl_b1",
+          "required": false,
+          "unit": "J m^-2 V^-1",
+          "validation": "finite float"
         },
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "Torkance fl b2 parameter for TunnelBarrierInterface (float).",
+          "meaning": "quadratic-in-$V_b$ field-like torkance coefficient (spin-diode rectifier term)",
           "name": "torkance_fl_b2",
-          "required": false
+          "problem_ir": "torkance_fl_b2",
+          "required": false,
+          "unit": "J m^-2 V^-2",
+          "validation": "finite float"
         },
         {
           "annotation": "float",
-          "control": "number",
+          "control": "quantity",
           "default": 1.5,
           "default_repr": "1.5",
           "kind": "positional_or_keyword",
-          "meaning": "V breakdown parameter for TunnelBarrierInterface (float).",
+          "meaning": "dielectric barrier breakdown voltage threshold",
           "name": "v_breakdown",
-          "required": false
+          "problem_ir": "v_breakdown",
+          "required": false,
+          "unit": "V",
+          "validation": "finite float `> 0.0`"
         },
         {
           "annotation": "str",
@@ -29379,9 +29544,11 @@
           "default": "abort_stage",
           "default_repr": "'abort_stage'",
           "kind": "positional_or_keyword",
-          "meaning": "Breakdown policy parameter for TunnelBarrierInterface (str).",
+          "meaning": "runtime action when $|V_b| >= V_{\\mathrm{breakdown}}$",
           "name": "breakdown_policy",
-          "required": false
+          "problem_ir": "breakdown_policy",
+          "required": false,
+          "validation": "`\"abort_stage\"` or `\"warn_and_record\"`"
         },
         {
           "annotation": "str",
@@ -29389,19 +29556,23 @@
           "default": "per_rk_stage",
           "default_repr": "'per_rk_stage'",
           "kind": "positional_or_keyword",
-          "meaning": "Refresh mode parameter for TunnelBarrierInterface (str).",
+          "meaning": "electrostatic/transport operator refresh cadence during time stepping",
           "name": "refresh_mode",
-          "required": false
+          "problem_ir": "refresh_mode",
+          "required": false,
+          "validation": "`\"per_rk_stage\"`, `\"unit_bias_linear_scaling\"`, or `\"magnetization_threshold\"`"
         },
         {
           "annotation": "float | None",
-          "control": "quantity",
+          "control": "number",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Refresh epsilon m parameter for TunnelBarrierInterface (m).",
+          "meaning": "magnetization change threshold triggering barrier transport re-solve",
           "name": "refresh_epsilon_m",
+          "problem_ir": "refresh_epsilon_m",
           "required": false,
-          "unit": "m"
+          "unit": "1",
+          "validation": "finite float `> 0.0` when provided"
         },
         {
           "annotation": "str",
@@ -29409,19 +29580,23 @@
           "default": "broken_h1_robin",
           "default_repr": "'broken_h1_robin'",
           "kind": "positional_or_keyword",
-          "meaning": "Barrier formulation parameter for TunnelBarrierInterface (str).",
+          "meaning": "barrier potential discretization (`broken_h1_robin` discontinuous jump vs volumetric spacer)",
           "name": "barrier_formulation",
-          "required": false
+          "problem_ir": "barrier_formulation",
+          "required": false,
+          "validation": "`\"broken_h1_robin\"` or `\"volumetric_effective_sigma\"`"
         },
         {
           "annotation": "float | None",
           "control": "quantity",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Barrier thickness m parameter for TunnelBarrierInterface (m).",
+          "meaning": "physical tunnel barrier oxide thickness",
           "name": "barrier_thickness_m",
+          "problem_ir": "barrier_thickness_m",
           "required": false,
-          "unit": "m"
+          "unit": "m",
+          "validation": "finite float `> 0.0`; required for `\"volumetric_effective_sigma\"`"
         },
         {
           "annotation": "bool",
@@ -29429,27 +29604,33 @@
           "default": true,
           "default_repr": "True",
           "kind": "positional_or_keyword",
-          "meaning": "Reaction on reference parameter for TunnelBarrierInterface (bool).",
+          "meaning": "apply equal-and-opposite spin-transfer reaction torque onto `reference_side`",
           "name": "reaction_on_reference",
-          "required": false
+          "problem_ir": "reaction_on_reference",
+          "required": false,
+          "validation": "boolean (`bool`)"
         },
         {
           "annotation": "SurfaceSelector | str | None",
           "control": "expression",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Surface selector parameter for TunnelBarrierInterface (SurfaceSelector | str | None).",
+          "meaning": "explicit interface pairing across `reference_side` and `free_side`",
           "name": "surface_selector",
-          "required": false
+          "problem_ir": "surface_selector",
+          "required": false,
+          "validation": "`SurfaceSelector`, `'auto'`, `'marker:<name>'`, or `None` (`multilayer_face_pair` axis `z`)"
         },
         {
           "annotation": "str | None",
           "control": "text",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Id parameter for TunnelBarrierInterface (str | None).",
+          "meaning": "stable tunnel barrier module identifier referenced by circuits and VCMA",
           "name": "id",
-          "required": false
+          "problem_ir": "id",
+          "required": false,
+          "validation": "non-empty string when provided; defaults to `mgo:<ref>-><free>`"
         },
         {
           "annotation": "bool",
@@ -29457,9 +29638,11 @@
           "default": true,
           "default_repr": "True",
           "kind": "positional_or_keyword",
-          "meaning": "Enable or disable this feature or stage.",
+          "meaning": "tunnel barrier activation flag",
           "name": "enabled",
-          "required": false
+          "problem_ir": "enabled",
+          "required": false,
+          "validation": "boolean (`bool`)"
         }
       ],
       "summary": "Tunnel barrier conductance, BDR chord roll-off, and interfacial torkance (§3.3).",
@@ -31823,7 +32006,8 @@
           "kind": "keyword_only",
           "meaning": "Surface or interface normal vector (nx, ny, nz).",
           "name": "normal",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "Literal['finite', 'through_object']",
@@ -38004,14 +38188,13 @@
         },
         {
           "annotation": "float",
-          "control": "quantity",
+          "control": "number",
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "keyword_only",
-          "meaning": "Z0 parameter for fm.shapes.arch_waveguide (m).",
+          "meaning": "Z0 parameter for fm.shapes.arch_waveguide (float).",
           "name": "z0",
-          "required": false,
-          "unit": "m"
+          "required": false
         },
         {
           "annotation": "str",
@@ -38364,7 +38547,8 @@
           "kind": "keyword_only",
           "meaning": "Surface or interface normal vector (nx, ny, nz).",
           "name": "normal",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "Literal['finite', 'through_object']",
@@ -38852,14 +39036,13 @@
         },
         {
           "annotation": "float",
-          "control": "quantity",
+          "control": "number",
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "keyword_only",
-          "meaning": "Z0 parameter for fm.shapes.sin_waveguide (m).",
+          "meaning": "Z0 parameter for fm.shapes.sin_waveguide (float).",
           "name": "z0",
-          "required": false,
-          "unit": "m"
+          "required": false
         },
         {
           "annotation": "str",
@@ -38924,7 +39107,8 @@
           "kind": "keyword_only",
           "meaning": "Surface or interface normal vector (nx, ny, nz).",
           "name": "normal",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "Literal['positive', 'negative']",
@@ -49127,13 +49311,14 @@
         },
         {
           "annotation": "float | Sequence[float]",
-          "control": "expression",
+          "control": "quantity",
           "default": -20.0,
           "default_repr": "-20.0",
           "kind": "keyword_only",
-          "meaning": "Rf power dbm parameter for study.stages.add_rf_frequency_sweep (float | Sequence[float]).",
+          "meaning": "Rf power dbm parameter for study.stages.add_rf_frequency_sweep (dBm).",
           "name": "rf_power_dbm",
-          "required": false
+          "required": false,
+          "unit": "dBm"
         },
         {
           "annotation": "str | None",
@@ -51877,6 +52062,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "e40acd6dbf0d1354d0c9830f39f521bc192c411f7322bbb2edfea6e940b03258",
+  "schema_sha256": "94af490ebbd41ad26408de0901409b982d4ccc8118532d5bf9bf8ee2221b12b6",
   "schema_version": "dsl_schema.v1"
 }
