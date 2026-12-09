@@ -1246,6 +1246,8 @@ mod tests {
             indices: vec![],
             branches: vec![],
             sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         };
         let publication = OutputIR::EigenMode {
             field: "mode".into(),
@@ -1256,6 +1258,8 @@ mod tests {
                 sample_indices: vec![1],
                 sample_labels: vec!["X".into()],
             }),
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         };
         let request = worker_request_v2(
             plan,
@@ -1288,6 +1292,8 @@ mod tests {
             indices: vec![],
             branches: vec![7],
             sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         };
         let branch_request = worker_request_v2(
             roundtrip.plan.clone(),

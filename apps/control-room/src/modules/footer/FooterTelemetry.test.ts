@@ -1955,4 +1955,178 @@ describe("FooterTelemetry", () => {
     );
     expect(multiStageRows.map((row) => row.label)).toEqual(["Stage steps", "Run steps", "Mean dt", "Rate", "Solver"]);
   });
+
+  it("renders rich live Eigenmodes telemetry across startup, GPU shift-invert, KSP, publishing, and completed states", () => {
+    const modalExecution = (
+      stagePatch: Partial<StageExecutionResource["stages"][number]>,
+      runtimeState = "running",
+    ): StageExecutionResource => ({
+      active_stage_index: runtimeState === "running" ? 0 : null,
+      active_stage_kind: runtimeState === "running" ? "eigenmodes" : null,
+      completed_stage_indexes: runtimeState === "completed" ? [0] : [],
+      request_scope_epoch: status.session.request_scope_epoch,
+      revision: 20,
+      run_id: status.run!.run_id,
+      runtime_state: runtimeState,
+      session_epoch: status.session.session_epoch,
+      session_id: status.session.session_id,
+      stage_statuses: [stagePatch.status ?? runtimeState],
+      stages: [
+        {
+          converged: false,
+          index: 0,
+          kind: "eigenmodes",
+          label: "Eigenmodes",
+          stage_id: "eigenmodes",
+          status: runtimeState,
+          ...stagePatch,
+        },
+      ],
+      total_stages: 1,
+    });
+    const metricVal = (
+      model: ReturnType<typeof buildFooterTelemetryModel>,
+      id: string,
+    ) => model.metrics.find((metric) => metric.id === id)?.value;
+
+    // 1. Initial startup: informative phase & GPU solver fallback, zero "running" / "Not reported" placeholders.
+    const startingModel = buildFooterTelemetryModel(
+      currentStatus,
+      null,
+      null,
+      null,
+      modalExecution({
+        last_progress_unix_ms: 1_750_000_002_000,
+        progress_detail: "Starting modal solver; device=gpu; requested_modes=10",
+        progress_label: "Starting modal solver",
+        progress_percent: null,
+        started_at_unix_ms: 1_750_000_000_000,
+      }),
+      null,
+      null,
+      null,
+      { telemetryView: "eigensolve" },
+    );
+    expect(metricVal(startingModel, "eigensolve-phase")).toBe("Starting modal solver");
+    expect(metricVal(startingModel, "eigensolve-solver")).toBe("FEM modal solver (GPU)");
+    expect(metricVal(startingModel, "eigensolve-modes")).toBe("10 requested");
+    expect(metricVal(startingModel, "eigensolve-elapsed")).toBe("2.000 s");
+    expect(metricVal(startingModel, "eigensolve-residual")).toBe("Pending residual");
+    expect(startingModel.frequencyDomainProgress?.percentLabel).toBe("Starting…");
+    expect(startingModel.metrics.every((metric) => metric.value !== "Not reported")).toBe(true);
+    expect(startingModel.metrics.every((metric) => metric.value !== "running")).toBe(true);
+
+    // 2. Active native GPU frequency-window refinement with k-path, subwindow, modes, residual & DOF.
+    const solvingModel = buildFooterTelemetryModel(
+      currentStatus,
+      null,
+      null,
+      null,
+      modalExecution({
+        last_progress_unix_ms: 1_750_000_014_000,
+        metric_name: "residual_relative_l2",
+        metric_value: 3.4e-9,
+        progress_detail:
+          "Solving frequency window (refinement); device=gpu; solver=slepc_gpu_shift_invert; k_sample=2/5; subwindow=4/8; requested_modes=10; computed_modes=6; candidate_modes=8; iteration=19/200; residual=3.400e-9; active_nodes=4096; effective_dof=8192",
+        progress_label: "Solving frequency window (refinement)",
+        progress_percent: 62.5,
+        started_at_unix_ms: 1_750_000_000_000,
+      }),
+      null,
+      null,
+      null,
+      { nowMs: 1_750_000_015_000, telemetryView: "eigensolve" },
+    );
+    expect(metricVal(solvingModel, "eigensolve-phase")).toBe(
+      "Solving frequency window (refinement)",
+    );
+    expect(metricVal(solvingModel, "eigensolve-solver")).toBe(
+      "SLEPc shift-invert (GPU)",
+    );
+    expect(metricVal(solvingModel, "eigensolve-modes")).toBe("6 / 10 (8 cand.)");
+    expect(metricVal(solvingModel, "eigensolve-workload")).toBe("4,096 nodes · 8,192 DOF");
+    expect(metricVal(solvingModel, "eigensolve-progress")).toBe("iter 19/200");
+    expect(metricVal(solvingModel, "eigensolve-residual")).toBe("3.400e-9");
+    expect(metricVal(solvingModel, "eigensolve-elapsed")).toBe("15.000 s");
+    expect(metricVal(solvingModel, "eigensolve-results")).toBe("Solving modes");
+    expect(solvingModel.frequencyDomainProgress?.percentLabel).toBe("63%");
+    expect(solvingModel.frequencyDomainProgress?.pointLabel).toBe("k 2/5");
+    expect(solvingModel.frequencyDomainProgress?.subwindowLabel).toBe("window 4/8");
+
+    // 3. KSP linear solve distinguishes KSP residual norm from EPS eigenpair residual.
+    const kspModel = buildFooterTelemetryModel(
+      currentStatus,
+      null,
+      null,
+      null,
+      modalExecution({
+        last_progress_unix_ms: 1_750_000_020_000,
+        metric_name: "ksp_residual_norm",
+        metric_value: 9.1e-7,
+        progress_detail:
+          "Solving native shift-invert; device=gpu; solver=slepc_gpu_shift_invert; requested_modes=10; computed_modes=4; linear_iteration=42/500; ksp_norm=9.100e-7; linear_solver_role=shift_invert; linear_ksp_type=gmres",
+        progress_label: "Solving native shift-invert",
+        progress_percent: 70,
+        started_at_unix_ms: 1_750_000_000_000,
+      }),
+      null,
+      null,
+      null,
+      { telemetryView: "eigensolve" },
+    );
+    expect(metricVal(kspModel, "eigensolve-progress")).toBe("GMRES 42/500");
+    expect(metricVal(kspModel, "eigensolve-residual")).toBe("KSP 9.100e-7");
+
+    // 4. Publishing phase updates publication status cleanly (and does not fabricate 0/10 for adaptive pool).
+    const publishingModel = buildFooterTelemetryModel(
+      currentStatus,
+      null,
+      null,
+      null,
+      modalExecution({
+        last_progress_unix_ms: 1_750_000_030_000,
+        progress_detail:
+          "Publishing modal artifacts; device=cpu; solver=slepc_multi_shift_invert_production_cpu_dense; requested_modes=10",
+        progress_label: "Publishing modal artifacts",
+        progress_percent: 95,
+        started_at_unix_ms: 1_750_000_000_000,
+      }),
+      null,
+      null,
+      null,
+      { telemetryView: "eigensolve" },
+    );
+    expect(metricVal(publishingModel, "eigensolve-results")).toBe("Publishing artifacts");
+    expect(metricVal(publishingModel, "eigensolve-modes")).toBe("10 requested");
+
+    // 5. Completed modal stage reports certified modes, residual, and final duration.
+    const completedModel = buildFooterTelemetryModel(
+      currentStatus,
+      null,
+      null,
+      null,
+      modalExecution(
+        {
+          completed_at_unix_ms: 1_750_000_045_000,
+          converged: true,
+          metric_name: "max_residual_l2",
+          metric_value: 2.4e-9,
+          progress_detail: "10 certified modes · max residual 2.40e-9",
+          progress_label: "10 modes",
+          progress_percent: 100,
+          started_at_unix_ms: 1_750_000_000_000,
+          status: "completed",
+        },
+        "completed",
+      ),
+      null,
+      null,
+      null,
+      { telemetryView: "eigensolve" },
+    );
+    expect(metricVal(completedModel, "eigensolve-modes")).toBe("10 certified");
+    expect(metricVal(completedModel, "eigensolve-residual")).toBe("max 2.40e-9");
+    expect(metricVal(completedModel, "eigensolve-elapsed")).toBe("45.000 s");
+    expect(metricVal(completedModel, "eigensolve-results")).toBe("Modes published");
+  });
 });

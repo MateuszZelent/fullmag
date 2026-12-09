@@ -6,7 +6,6 @@ import {
   LogOut,
   Menu,
   Moon,
-  Play,
   Plus,
   RefreshCw,
   Search,
@@ -36,7 +35,7 @@ export interface AppHeaderProps {
   readonly activeCancelableRun: LabRunRecord | null;
   readonly connected: boolean;
   readonly theme: PortalTheme;
-  readonly ribbonExpanded: boolean;
+  readonly ribbonExpanded?: boolean;
   readonly leftOpen: boolean;
   readonly rightOpen: boolean;
   readonly bottomExpanded: boolean;
@@ -49,7 +48,7 @@ export interface AppHeaderProps {
   readonly onCancelRun: (runId: string) => void;
   readonly onOpenCommandPalette: () => void;
   readonly onToggleTheme: () => void;
-  readonly onToggleRibbon: () => void;
+  readonly onToggleRibbon?: () => void;
   readonly onToggleLeftPanel: () => void;
   readonly onToggleRightPanel: () => void;
   readonly onToggleBottomDock: () => void;
@@ -128,7 +127,7 @@ export function AppHeader(props: AppHeaderProps) {
         {
           kind: "action",
           id: "new-solver",
-          label: "Nowy szkic: Solvery bez UI",
+          label: "Nowe badanie: Solvery bez UI (Kreator v3)",
           shortcut: "Alt+1",
           onSelect: () => props.onNewDraft("solver_headless"),
         },
@@ -214,13 +213,6 @@ export function AppHeader(props: AppHeaderProps) {
           label: props.bottomExpanded ? "Zwiń dolny dok" : "Rozwiń dolny dok",
           onSelect: props.onToggleBottomDock,
         },
-        {
-          kind: "action",
-          id: "toggle-ribbon",
-          label: props.ribbonExpanded ? "Zwiń pasek poleceń" : "Rozwiń pasek poleceń",
-          shortcut: "Ctrl+F1",
-          onSelect: props.onToggleRibbon,
-        },
         { kind: "separator", id: "sep-widok" },
         {
           kind: "action",
@@ -270,8 +262,8 @@ export function AppHeader(props: AppHeaderProps) {
       label: "Pomoc",
       entries: [
         { kind: "info", id: "info-manifest", label: "Format manifestu: testlab/v1" },
-        { kind: "info", id: "info-stage", label: "FullMagValid v2 · Monitor remote i macierz regresji" },
-        { kind: "info", id: "info-shortcuts", label: "Klawiatura: Alt+1 / Alt+2 / ↑↓" },
+        { kind: "info", id: "info-stage", label: "FullMagValid v3 · Walidacja i zbieżność solverów" },
+        { kind: "info", id: "info-shortcuts", label: "Klawiatura: Ctrl+K / Ctrl+B / Alt+1 / Alt+2" },
       ],
     },
   ];
@@ -463,18 +455,7 @@ export function AppHeader(props: AppHeaderProps) {
             }
           >
             <Plus size={14} aria-hidden="true" />
-            <span>Nowy szkic</span>
-          </button>
-
-          <button
-            type="button"
-            className="fm-button fm-button--secondary tl-header-cta"
-            disabled={!props.canEnqueueSelected || Boolean(props.queueing)}
-            onClick={props.onEnqueueSelected}
-            title="Dodaj zaznaczony scenariusz do trwałej kolejki"
-          >
-            <Play size={13} aria-hidden="true" />
-            <span>{props.queueing ? "Kolejkowanie…" : "Uruchom"}</span>
+            <span>{props.activeMode === "solver_headless" ? "Nowe badanie" : "Nowy szkic UI"}</span>
           </button>
 
           {props.activeCancelableRun ? (

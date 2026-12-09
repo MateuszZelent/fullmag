@@ -12,6 +12,9 @@ import type {
   AttemptTestCaseInput,
   BuildIdentitySnapshot,
   ExecutionLane,
+  FidelityCheckRecord,
+  FidelityStatusKind,
+  ResolvedSolverSpec,
   ScenarioMode,
   Verdict,
   WorkerClaimAssignment,
@@ -144,6 +147,10 @@ export interface AttemptExecutionResult {
   readonly executedCommitDate?: string | null;
   readonly buildIdentity?: BuildIdentitySnapshot | null;
   readonly resolvedLane?: ExecutionLane | null;
+  readonly resolvedSolverSpec?: ResolvedSolverSpec | null;
+  readonly fidelityStatus?: FidelityStatusKind | null;
+  readonly fidelityChecks?: readonly FidelityCheckRecord[];
+  readonly unsupportedReason?: string | null;
   readonly targetExecutionId?: string | null;
   readonly solverDurationMs?: number | null;
   readonly evidence?: readonly Omit<AttemptEvidenceRecord, "evidence_id" | "attempt_id">[];
@@ -751,6 +758,10 @@ export class WorkerRunnerLoop {
         executed_commit_date: outcome.executedCommitDate,
         build_identity: outcome.buildIdentity,
         resolved_lane: outcome.resolvedLane,
+        resolved_solver_spec: outcome.resolvedSolverSpec,
+        fidelity_status: outcome.fidelityStatus,
+        fidelity_checks: outcome.fidelityChecks,
+        unsupported_reason: outcome.unsupportedReason,
         target_execution_id:
           outcome.targetExecutionId !== undefined
             ? outcome.targetExecutionId

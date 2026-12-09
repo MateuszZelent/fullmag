@@ -88,6 +88,35 @@ function serializeAssertion(assertion: ScenarioAssertion): string[] {
       if (assertion.reference.source) {
         lines.push(`      source: ${quoteYamlScalar(assertion.reference.source)}`);
       }
+      if (assertion.expected_value !== undefined && assertion.expected_value !== null) {
+        lines.push(`    expected_value: ${assertion.expected_value}`);
+      }
+      if (assertion.norm) {
+        lines.push(`    norm: ${assertion.norm}`);
+      }
+      if (assertion.source_line !== undefined && assertion.source_line !== null) {
+        lines.push(`    source_line: ${assertion.source_line}`);
+      }
+      lines.push(`    unit: ${quoteYamlScalar(assertion.unit)}`);
+      lines.push(`    atol: ${assertion.atol}`);
+      lines.push(`    rtol: ${assertion.rtol}`);
+      break;
+    case "parity.close":
+      lines.push(`    actual:`);
+      lines.push(`      artifact: ${quoteYamlScalar(assertion.actual.artifact)}`);
+      lines.push(`      field: ${quoteYamlScalar(assertion.actual.field)}`);
+      lines.push(`    baseline:`);
+      lines.push(`      source: ${assertion.baseline.source}`);
+      if (assertion.baseline.variant_id) {
+        lines.push(`      variant_id: ${quoteYamlScalar(assertion.baseline.variant_id)}`);
+      }
+      lines.push(`      field: ${quoteYamlScalar(assertion.baseline.field)}`);
+      if (assertion.norm) {
+        lines.push(`    norm: ${assertion.norm}`);
+      }
+      if (assertion.source_line !== undefined && assertion.source_line !== null) {
+        lines.push(`    source_line: ${assertion.source_line}`);
+      }
       lines.push(`    unit: ${quoteYamlScalar(assertion.unit)}`);
       lines.push(`    atol: ${assertion.atol}`);
       lines.push(`    rtol: ${assertion.rtol}`);

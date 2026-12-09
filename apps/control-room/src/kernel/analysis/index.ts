@@ -62,9 +62,13 @@ export {
   buildModuleRunDisplayLabels,
   catalogItemToAnalysisSource,
   extractRunIdFromAnalysisSource,
+  findCatalogRunForSource,
+  findDefaultRunForModule,
   formatBytesCompact,
   getModuleRunLabelPrefix,
   isRunCompatibleWithModule,
+  isRunRecovered,
+  isRunResultsAvailable,
   useAnalysisRunCatalogSelector,
   type AnalysisRunCatalogState,
 } from "./analysisRunCatalogStore";

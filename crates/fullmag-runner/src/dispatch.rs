@@ -7631,6 +7631,8 @@ mod tests {
                 indices: vec![1],
                 branches: vec![],
                 sample_selector: None,
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
         ];
         assert_eq!(

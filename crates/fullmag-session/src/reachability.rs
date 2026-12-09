@@ -508,6 +508,28 @@ pub fn walk_checkpoint(root: &Path, checkpoint: &FmsCheckpoint) -> Result<Reacha
     Ok(walker.report)
 }
 
+/// Validate one committed artifact catalog and return all reachable CAS
+/// object references (including transitive `modal_eigen_manifest@v2` members).
+pub(crate) fn walk_store_artifact_catalog(root: &Path, run_id: &str) -> Result<ReachabilityReport> {
+    let root = fs::canonicalize(root)
+        .with_context(|| format!("canonicalizing session store {}", root.display()))?;
+    validate_component(run_id)?;
+    let catalog_path = root.join("runs").join(run_id).join("artifact_catalog.json");
+    let mut walker = StoreWalker {
+        root,
+        mode: ReachabilityMode::Restore,
+        report: ReachabilityReport::new(),
+        seen_files: HashSet::new(),
+        seen_checkpoints: HashSet::new(),
+        tensor_descriptor_cache: None,
+        namespace_files: HashSet::new(),
+        unclassified_paths: HashSet::new(),
+    };
+    walker.walk_artifact_catalog_file(&catalog_path, run_id)?;
+    walker.report.require_complete()?;
+    Ok(walker.report)
+}
+
 struct StoreWalker {
     root: PathBuf,
     mode: ReachabilityMode,
@@ -582,10 +604,13 @@ impl StoreWalker {
                 }
                 // Native service ownership and logs contain no scientific CAS refs.
                 // They are neither archive roots nor GC sweep candidates.
-                "runtime-services" => {
-                    reject_link_chain(&self.root, "runtime-services")?;
+                "runtime-services"
+                | "compute"
+                | "supervisor-slots"
+                | "worker-exit-observations" => {
+                    reject_link_chain(&self.root, &name)?;
                     if !entry.file_type()?.is_dir() {
-                        bail!("runtime service operational root is not a directory");
+                        bail!("runtime service operational root `{name}` is not a directory");
                     }
                 }
                 // These are writer-owned transient namespaces.  They are not
@@ -1043,6 +1068,12 @@ impl StoreWalker {
                     artifact.byte_length,
                     source,
                 )?;
+                if crate::modal_eigen_manifest_refs::is_modal_eigen_manifest_solution_schema(
+                    &artifact.schema_id,
+                )? {
+                    self.follow_modal_eigen_manifest_artifact(artifact, solution, member, source)?;
+                    continue;
+                }
                 match artifact.schema_id.as_str() {
                     crate::solution_tensor_source::SOLUTION_TENSOR_SCHEMA => {
                         let _ = self.follow_solution_tensor_artifact(artifact, source)?;
@@ -1115,6 +1146,49 @@ impl StoreWalker {
         }
         self.tensor_descriptor_cache = Some((artifact.object_ref.clone(), descriptor.clone()));
         Ok(Some(descriptor))
+    }
+
+    fn follow_modal_eigen_manifest_artifact(
+        &mut self,
+        artifact: &fullmag_quantities::SolutionArtifactRef,
+        solution: &SolutionSet,
+        member: &fullmag_quantities::SolutionMember,
+        source: &str,
+    ) -> Result<()> {
+        if artifact.byte_length == 0
+            || artifact.byte_length
+                > crate::modal_eigen_manifest_refs::MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES as u64
+        {
+            bail!(
+                "modal eigen manifest `{}` exceeds metadata budget",
+                artifact.object_ref
+            );
+        }
+        let relative = format!("objects/sha256/{}", artifact.object_ref);
+        if !self.root.join(&relative).exists() {
+            return Ok(());
+        }
+        let bytes = crate::repository_path::read_bounded_regular_file(
+            &self.root,
+            &relative,
+            crate::modal_eigen_manifest_refs::MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES,
+        )?;
+        if bytes.len() as u64 != artifact.byte_length
+            || crate::cas::hex_sha256(&bytes) != artifact.object_ref
+        {
+            bail!(
+                "modal eigen manifest `{}` CAS identity/length mismatch",
+                artifact.object_ref
+            );
+        }
+        let member_refs =
+            crate::modal_eigen_manifest_refs::extract_verified_member_refs_for_solution_member(
+                &bytes, solution, member,
+            )?;
+        for (member_ref, member_len) in member_refs {
+            self.follow_solution_object_ref(&member_ref, member_len, source)?;
+        }
+        Ok(())
     }
 
     fn follow_materialized_dataset_artifact(
@@ -1625,6 +1699,22 @@ impl StoreWalker {
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let relative = format!("{prefix}/{name}");
+                let is_direct_run_entry =
+                    prefix.strip_prefix("runs/").is_some_and(|run| !run.contains('/'));
+                if is_direct_run_entry && name == "worker-attempts" {
+                    if !file_type.is_dir() {
+                        bail!("unsupported session run entry `{relative}`");
+                    }
+                    reject_link_chain(&self.root, &relative)?;
+                    continue;
+                }
+                if is_direct_run_entry && name == "live_demand.v1.json" {
+                    if !file_type.is_file() {
+                        bail!("unsupported session run entry `{relative}`");
+                    }
+                    reject_link_chain(&self.root, &relative)?;
+                    continue;
+                }
                 if file_type.is_dir() {
                     pending.push((entry.path(), relative));
                     continue;
@@ -2308,6 +2398,45 @@ impl StoreWalker {
                     &format!("objects/sha256/{reference}"), usize::try_from(budget)?)?;
                 Ok(bytes)
             })?);
+            let study_manifest = crate::typed_documents::read_study_manifest_projection(&bytes)?;
+            for output in &study_manifest.outputs {
+                if !crate::modal_eigen_manifest_refs::is_modal_eigen_manifest_codec(
+                    &output.codec_id,
+                    &output.codec_version,
+                )? {
+                    continue;
+                }
+                self.follow_store_object_ref(&output.object_ref, &relative, "modal eigen manifest")?;
+                let modal_rel = format!("objects/sha256/{}", output.object_ref);
+                if !self.root.join(&modal_rel).exists() {
+                    continue;
+                }
+                let modal_bytes = crate::repository_path::read_bounded_regular_file(
+                    &self.root,
+                    &modal_rel,
+                    crate::modal_eigen_manifest_refs::MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES,
+                )?;
+                if crate::cas::hex_sha256(&modal_bytes) != output.object_ref {
+                    bail!(
+                        "CAS SHA-256 mismatch for modal eigen manifest `{}`",
+                        output.object_ref
+                    );
+                }
+                let member_refs =
+                    crate::modal_eigen_manifest_refs::extract_verified_member_refs_for_study_output(
+                        &modal_bytes,
+                        &study_manifest,
+                        output,
+                    )?;
+                for (member_ref, member_len) in member_refs {
+                    self.follow_store_object_ref_with_length(
+                        &member_ref,
+                        Some(member_len),
+                        &relative,
+                        "modal eigen manifest member",
+                    )?;
+                }
+            }
         }
         for entry in &catalog.entries {
             let new_family = matches!(entry.artifact_type.as_str(), "accepted_primary_carrier"
@@ -2921,6 +3050,16 @@ impl StoreWalker {
         source: &str,
         kind: &str,
     ) -> Result<()> {
+        self.follow_store_object_ref_with_length(object_ref, None, source, kind)
+    }
+
+    fn follow_store_object_ref_with_length(
+        &mut self,
+        object_ref: &str,
+        expected_length: Option<u64>,
+        source: &str,
+        kind: &str,
+    ) -> Result<()> {
         validate_object_ref(object_ref)
             .with_context(|| format!("invalid {kind} object reference in `{source}`"))?;
         self.add_object(object_ref);
@@ -2931,9 +3070,13 @@ impl StoreWalker {
                 "{kind} `{source}` references missing object `{object_ref}`"
             ))?;
         } else {
-            let data = fs::read(&object_path)?;
-            if crate::cas::hex_sha256(&data) != object_ref {
-                bail!("CAS SHA-256 mismatch for {kind} object `{object_ref}`")
+            let actual_length = crate::cas::verified_file_length(&object_path, object_ref)?;
+            if let Some(expected) = expected_length {
+                if actual_length != expected {
+                    bail!(
+                        "{kind} `{source}` object `{object_ref}` length mismatch: expected {expected}, found {actual_length}"
+                    );
+                }
             }
         }
         Ok(())
@@ -3838,6 +3981,14 @@ impl<'a> ArchiveWalker<'a> {
         }
         for member in &solution.members {
             for artifact in &member.artifacts {
+                if crate::modal_eigen_manifest_refs::is_modal_eigen_manifest_solution_schema(
+                    &artifact.schema_id,
+                )? {
+                    self.add_archive_modal_eigen_manifest_artifact(
+                        artifact, solution, member, source,
+                    )?;
+                    continue;
+                }
                 match artifact.schema_id.as_str() {
                     crate::solution_tensor_source::SOLUTION_TENSOR_SCHEMA => {
                         let _ = self.add_archive_solution_tensor_artifact(artifact, source)?;
@@ -3935,6 +4086,46 @@ impl<'a> ArchiveWalker<'a> {
         }
         self.tensor_descriptor_cache = Some((artifact.object_ref.clone(), descriptor.clone()));
         Ok(Some(descriptor))
+    }
+
+    fn add_archive_modal_eigen_manifest_artifact(
+        &mut self,
+        artifact: &fullmag_quantities::SolutionArtifactRef,
+        solution: &SolutionSet,
+        member: &fullmag_quantities::SolutionMember,
+        source: &str,
+    ) -> Result<()> {
+        if artifact.byte_length == 0
+            || artifact.byte_length
+                > crate::modal_eigen_manifest_refs::MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES as u64
+        {
+            bail!(
+                "modal eigen manifest `{}` exceeds metadata budget",
+                artifact.object_ref
+            );
+        }
+        self.add_archive_solution_object(&artifact.object_ref, artifact.byte_length, source)?;
+        let Some(bytes) = self.bounded_archive_object(
+            &artifact.object_ref,
+            crate::modal_eigen_manifest_refs::MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES as u64,
+        )?
+        else {
+            return Ok(());
+        };
+        if bytes.len() as u64 != artifact.byte_length {
+            bail!(
+                "modal eigen manifest `{}` length mismatch",
+                artifact.object_ref
+            );
+        }
+        let member_refs =
+            crate::modal_eigen_manifest_refs::extract_verified_member_refs_for_solution_member(
+                &bytes, solution, member,
+            )?;
+        for (member_ref, member_len) in member_refs {
+            self.add_archive_solution_object(&member_ref, member_len, source)?;
+        }
+        Ok(())
     }
 
     fn add_archive_materialized_dataset_artifact(
@@ -4477,6 +4668,34 @@ impl<'a> ArchiveWalker<'a> {
                 |reference, budget| self.study_object_document(reference, budget))?);
             crate::typed_documents::inspect_published_frozen_outputs(&bytes, entry, &catalog,
                 |reference, budget| self.study_object_document(reference, budget))?;
+            let study_manifest = crate::typed_documents::read_study_manifest_projection(&bytes)?;
+            for output in &study_manifest.outputs {
+                if !crate::modal_eigen_manifest_refs::is_modal_eigen_manifest_codec(
+                    &output.codec_id,
+                    &output.codec_version,
+                )? {
+                    continue;
+                }
+                if !self.add_archive_payload(&output.object_ref, relative, None)? {
+                    continue;
+                }
+                let Some(modal_bytes) = self.bounded_archive_object(
+                    &output.object_ref,
+                    crate::modal_eigen_manifest_refs::MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES as u64,
+                )?
+                else {
+                    continue;
+                };
+                let member_refs =
+                    crate::modal_eigen_manifest_refs::extract_verified_member_refs_for_study_output(
+                        &modal_bytes,
+                        &study_manifest,
+                        output,
+                    )?;
+                for (member_ref, member_len) in member_refs {
+                    self.add_archive_solution_object(&member_ref, member_len, relative)?;
+                }
+            }
         }
         for entry in &catalog.entries {
             if matches!(entry.artifact_type.as_str(), "accepted_primary_carrier" | "output_history_index"
@@ -6495,5 +6714,490 @@ mod retained_evidence_range_tests {
         drop(memory);
         documents.insert(relative, damaged);
         assert!(walker(&documents, None).bounded_archive_object_range(&hash, 0, 16).is_err());
+    }
+}
+
+#[cfg(test)]
+mod modal_eigen_manifest_v2_tests {
+    use super::*;
+    use crate::frequency_domain_artifact_generation::{
+        GenerationBody, GenerationCommit, GenerationMember, PublicationOwner, IMMUTABLE_SCHEMA,
+        generation_id,
+    };
+    use crate::types::{
+        FMS_ARTIFACT_CATALOG_SCHEMA, FMS_STUDY_OUTPUT_MANIFEST_SCHEMA, FmsArtifactCatalog,
+        FmsArtifactCatalogEntry, FmsArtifactStatus, FmsStudyArtifactOutput,
+        FmsStudyOutputManifest, FmsStudyOutputManifestEntry,
+    };
+    use fullmag_quantities::{
+        SOLUTION_SET_SCHEMA_VERSION, ScientificAssessment, ScientificAssessmentStatus,
+        SolutionArtifactKind, SolutionArtifactRef, SolutionExecutionStatus, SolutionMember,
+        SolutionSet, SolutionSetManifestState, SolutionSetProvenance,
+    };
+    use serde_json::json;
+    use std::collections::{BTreeMap, HashMap};
+
+    fn make_modal_v2_manifest(
+        run_id: &str,
+        step_id: &str,
+        task_id: &str,
+        attempt_id: &str,
+        members_spec: &[(&str, &str, u64)],
+    ) -> Vec<u8> {
+        let body = GenerationBody {
+            schema_version: IMMUTABLE_SCHEMA.to_string(),
+            producer: Some(PublicationOwner {
+                run_id: run_id.to_string(),
+                stage_id: step_id.to_string(),
+                stage_kind: "eigenmodes".to_string(),
+            }),
+            members: members_spec
+                .iter()
+                .map(|(p, h, l)| ((*p).to_string(), GenerationMember { byte_length: *l, sha256: format!("sha256:{h}") }))
+                .collect(),
+        };
+        let gen_id = generation_id(&body).unwrap();
+        let commit = GenerationCommit { generation_id: gen_id.clone(), content: body };
+        let logical_bytes: u64 = members_spec.iter().map(|(_, _, l)| *l).sum();
+        let mut unique = BTreeMap::new();
+        let mut unique_cas_bytes = 0u64;
+        let mut members = BTreeMap::new();
+        for (p, h, l) in members_spec {
+            if unique.insert(*h, *l).is_none() {
+                unique_cas_bytes += *l;
+            }
+            members.insert((*p).to_string(), json!({"object_ref": *h, "byte_length": *l}));
+        }
+        serde_json::to_vec(&json!({
+            "schema_version": "fullmag.study.modal_eigen_manifest.v2",
+            "generation_id": gen_id,
+            "commit": commit,
+            "owner": {
+                "session_id": "session-reach",
+                "run_id": run_id,
+                "step_id": step_id,
+                "stage_kind": "eigenmodes",
+                "task_id": task_id,
+                "attempt_id": attempt_id,
+                "ownership_epoch": 1,
+                "runtime_id": "runtime:modal:attempt-1:epoch-1"
+            },
+            "logical_bytes": logical_bytes,
+            "unique_cas_bytes": unique_cas_bytes,
+            "member_count": members_spec.len(),
+            "members": members,
+            "recovery": null
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn modal_eigen_manifest_v2_reachability_covers_store_and_archive_walkers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::SessionStore::open(dir.path().join("store")).unwrap();
+        let run_id = "run-modal-reach";
+        let step_id = "eigen";
+        let task_id = crate::task_id_for_study_step(run_id, step_id).unwrap();
+        let attempt_id = "attempt-1";
+
+        let m_bytes = br#"{"schema_version":"frequency_domain_manifest.v1"}"#;
+        let s_bytes = br#"{"schema_version":"eigen_solver_diagnostics.v1"}"#;
+        let sp_bytes = br#"{"schema_version":"eigen_spectrum.v2","modes":[]}"#;
+        let blob_bytes = vec![9u8; 2048];
+        let m_ref = store.cas().put(m_bytes).unwrap();
+        let s_ref = store.cas().put(s_bytes).unwrap();
+        let sp_ref = store.cas().put(sp_bytes).unwrap();
+        let blob_ref = store.cas().put(&blob_bytes).unwrap();
+
+        let modal_bytes = make_modal_v2_manifest(
+            run_id,
+            step_id,
+            &task_id,
+            attempt_id,
+            &[
+                ("frequency_domain/manifest.v1.json", &m_ref, m_bytes.len() as u64),
+                ("eigen/diagnostics/solver.v1.json", &s_ref, s_bytes.len() as u64),
+                ("eigen/spectrum.v2.json", &sp_ref, sp_bytes.len() as u64),
+                ("eigen/mode_fields/sample_0000/mode_0000/vector.bin", &blob_ref, blob_bytes.len() as u64),
+                ("eigen/mode_fields/sample_0000/mode_0000.zarr/0.0.0", &blob_ref, blob_bytes.len() as u64),
+            ],
+        );
+        let modal_ref = store.cas().put(&modal_bytes).unwrap();
+        let study_manifest = FmsStudyOutputManifest {
+            schema_version: FMS_STUDY_OUTPUT_MANIFEST_SCHEMA.into(),
+            run_id: run_id.into(),
+            task_id: task_id.clone(),
+            step_id: step_id.into(),
+            attempt_id: attempt_id.into(),
+            ownership_epoch: 1,
+            accepted_state_ref: None,
+            observation_source: None,
+            outputs: vec![FmsStudyOutputManifestEntry {
+                port_id: "modal_artifacts".into(),
+                case_id: "default".into(),
+                data_kind: "artifact".into(),
+                codec_id: "fullmag.study.modal_eigen_manifest".into(),
+                codec_version: "v2".into(),
+                artifact_id: "artifact-modal-output".into(),
+                object_ref: modal_ref.clone(),
+                content_sha256: modal_ref.clone(),
+            }],
+        };
+        let study_manifest_bytes = serde_json::to_vec(&study_manifest).unwrap();
+        let study_manifest_ref = store.cas().put(&study_manifest_bytes).unwrap();
+        let catalog = FmsArtifactCatalog {
+            schema_version: FMS_ARTIFACT_CATALOG_SCHEMA.into(),
+            run_id: run_id.into(),
+            revision: 1,
+            updated_at: chrono::Utc::now(),
+            entries: vec![
+                FmsArtifactCatalogEntry {
+                    artifact_id: "artifact-modal-output".into(),
+                    task_id: task_id.clone(),
+                    attempt_id: attempt_id.into(),
+                    ownership_epoch: 1,
+                    logical_path: format!("outputs/{task_id}/{attempt_id}/modal_artifacts/default.json"),
+                    artifact_type: "artifact".into(),
+                    content_sha256: modal_ref.clone(),
+                    object_ref: Some(modal_ref.clone()),
+                    status: FmsArtifactStatus::Published,
+                    required: true,
+                    study_output: Some(FmsStudyArtifactOutput {
+                        step_id: step_id.into(),
+                        port_id: "modal_artifacts".into(),
+                        case_id: "default".into(),
+                    }),
+                },
+                FmsArtifactCatalogEntry {
+                    artifact_id: "artifact-study-manifest".into(),
+                    task_id: task_id.clone(),
+                    attempt_id: attempt_id.into(),
+                    ownership_epoch: 1,
+                    logical_path: format!("outputs/{task_id}/{attempt_id}/study-output-manifest.v3.json"),
+                    artifact_type: "study_output_manifest".into(),
+                    content_sha256: study_manifest_ref.clone(),
+                    object_ref: Some(study_manifest_ref.clone()),
+                    status: FmsArtifactStatus::Published,
+                    required: true,
+                    study_output: None,
+                },
+            ],
+        };
+        let catalog_bytes = serde_json::to_vec_pretty(&catalog).unwrap();
+        let catalog_rel = format!("runs/{run_id}/artifact_catalog.json");
+        fs::create_dir_all(store.root().join(format!("runs/{run_id}"))).unwrap();
+        fs::write(store.root().join(&catalog_rel), &catalog_bytes).unwrap();
+
+        let sol_run_id = "run-modal-sol-reach";
+        let sol_task_id = crate::task_id_for_study_step(sol_run_id, step_id).unwrap();
+        let sol_modal_bytes = make_modal_v2_manifest(
+            sol_run_id,
+            step_id,
+            &sol_task_id,
+            "attempt-2",
+            &[
+                ("frequency_domain/manifest.v1.json", &m_ref, m_bytes.len() as u64),
+                ("eigen/diagnostics/solver.v1.json", &s_ref, s_bytes.len() as u64),
+                ("eigen/spectrum.v2.json", &sp_ref, sp_bytes.len() as u64),
+                ("eigen/mode_fields/sample_0000/mode_0000/vector.bin", &blob_ref, blob_bytes.len() as u64),
+            ],
+        );
+        let sol_modal_ref = store.cas().put(&sol_modal_bytes).unwrap();
+        let assessment = ScientificAssessment {
+            status: ScientificAssessmentStatus::Unassessed,
+            reason: Some("recovered".into()),
+            evidence_artifact_ids: Vec::new(),
+        };
+        let solution = SolutionSet {
+            schema_version: SOLUTION_SET_SCHEMA_VERSION.into(),
+            solution_set_id: "recovered-modal-reach".into(),
+            revision: 1,
+            run_id: sol_run_id.into(),
+            manifest_state: SolutionSetManifestState::Closed,
+            execution_status: SolutionExecutionStatus::Failed,
+            scientific_assessment: assessment.clone(),
+            provenance: SolutionSetProvenance {
+                run_spec_digest: format!("sha256:{}", "a".repeat(64)),
+                model_digest: format!("sha256:{}", "b".repeat(64)),
+                physics_digest: format!("sha256:{}", "c".repeat(64)),
+                discretization_digest: format!("sha256:{}", "d".repeat(64)),
+                resolved_plan_digest: format!("sha256:{}", "e".repeat(64)),
+                acquisition_digest: format!("sha256:{}", "f".repeat(64)),
+                seed_digest: None,
+            },
+            members: vec![SolutionMember {
+                member_id: "member-1".into(),
+                task_id: sol_task_id,
+                attempt_id: "attempt-2".into(),
+                ownership_epoch: 1,
+                case_id: Some("default".into()),
+                stage_id: step_id.into(),
+                execution_status: SolutionExecutionStatus::Failed,
+                scientific_assessment: assessment,
+                artifacts: vec![SolutionArtifactRef {
+                    artifact_id: "recovered-modal".into(),
+                    kind: SolutionArtifactKind::Other,
+                    schema_id: "fullmag.study.modal_eigen_manifest@v2".into(),
+                    object_ref: sol_modal_ref.clone(),
+                    byte_length: sol_modal_bytes.len() as u64,
+                    accepted_state: None,
+                }],
+            }],
+            coverage: Vec::new(),
+        };
+        store.publish_solution_set(&solution).unwrap();
+
+        let store_report = walk_store_root(store.root(), ReachabilityMode::Gc).unwrap();
+        assert!(store_report.complete);
+        for expected in [&m_ref, &s_ref, &sp_ref, &blob_ref, &modal_ref, &sol_modal_ref, &study_manifest_ref] {
+            assert!(store_report.object_refs.contains(expected), "missing {expected} from store walk");
+        }
+
+        let sol_dir = crate::cas::hex_sha256(solution.solution_set_id.as_bytes());
+        let sol_bytes = serde_json::to_vec(&solution).unwrap();
+        let now = chrono::Utc::now();
+        let run_manifest_bytes = serde_json::to_vec(&crate::types::FmsRunManifest {
+            run_id: run_id.into(),
+            status: crate::types::RunStatus::Completed,
+            study_kind: "modal_eigen".into(),
+            backend: "fem".into(),
+            precision: "f64".into(),
+            started_at: now,
+            finished_at: Some(now),
+            total_steps: 1,
+            total_time_s: 1.0,
+            plan_ref: None,
+            live_state_ref: None,
+            latest_checkpoint_ref: None,
+            artifact_index_ref: None,
+        })
+        .unwrap();
+        let mut archive_docs = HashMap::from([
+            (format!("runs/{run_id}/run_manifest.json"), run_manifest_bytes),
+            (catalog_rel, catalog_bytes),
+            (format!("solutions/{sol_dir}/manifest.json"), sol_bytes.clone()),
+            (format!("solutions/{sol_dir}/revisions/{:020}.json", 1), sol_bytes),
+            (format!("objects/sha256/{study_manifest_ref}"), study_manifest_bytes),
+            (format!("objects/sha256/{modal_ref}"), modal_bytes),
+            (format!("objects/sha256/{sol_modal_ref}"), sol_modal_bytes),
+            (format!("objects/sha256/{m_ref}"), m_bytes.to_vec()),
+            (format!("objects/sha256/{s_ref}"), s_bytes.to_vec()),
+            (format!("objects/sha256/{sp_ref}"), sp_bytes.to_vec()),
+            (format!("objects/sha256/{blob_ref}"), blob_bytes.clone()),
+        ]);
+        let archive_report = walk_archive_documents(&archive_docs, ReachabilityMode::Restore).unwrap();
+        assert!(archive_report.complete);
+        for expected in [&m_ref, &s_ref, &sp_ref, &blob_ref, &modal_ref, &sol_modal_ref, &study_manifest_ref] {
+            assert!(archive_report.object_refs.contains(expected), "missing {expected} from archive walk");
+        }
+
+        // Removing a member blob marks archive restore incomplete
+        archive_docs.remove(&format!("objects/sha256/{blob_ref}"));
+        let missing_report = walk_archive_documents(&archive_docs, ReachabilityMode::Restore).unwrap();
+        assert!(!missing_report.complete);
+    }
+
+    #[test]
+    fn worker_attempts_directory_allows_store_gc_and_rejects_symlinks_while_archive_rejects() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::SessionStore::open(dir.path().join("store")).unwrap();
+        let run_id = "run-worker-attempts-gc";
+        let now = chrono::Utc::now();
+        let run_dir = store.root().join("runs").join(run_id);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let run_manifest_bytes = serde_json::to_vec(&crate::types::FmsRunManifest {
+            run_id: run_id.into(),
+            status: crate::types::RunStatus::Completed,
+            study_kind: "modal_eigen".into(),
+            backend: "fem".into(),
+            precision: "f64".into(),
+            started_at: now,
+            finished_at: Some(now),
+            total_steps: 1,
+            total_time_s: 1.0,
+            plan_ref: None,
+            live_state_ref: None,
+            latest_checkpoint_ref: None,
+            artifact_index_ref: None,
+        })
+        .unwrap();
+        std::fs::write(run_dir.join("run_manifest.json"), &run_manifest_bytes).unwrap();
+
+        let attempt_dir = run_dir
+            .join("worker-attempts")
+            .join("task-1")
+            .join("attempt-1")
+            .join("epoch-1");
+        std::fs::create_dir_all(attempt_dir.join("frequency_domain")).unwrap();
+        std::fs::write(attempt_dir.join("worker_execution_started.v1.json"), b"{}").unwrap();
+        std::fs::write(attempt_dir.join("worker_execution_completed.v1.json"), b"{}").unwrap();
+        std::fs::write(attempt_dir.join("frequency_domain/generation.v2.json"), b"{}").unwrap();
+
+        let report = walk_store_root(store.root(), ReachabilityMode::Gc).unwrap();
+        assert!(report.complete);
+        store.release_published_pins().unwrap();
+        assert!(store.gc_preview().unwrap().candidates.is_empty());
+
+        // ArchiveWalker must continue rejecting `worker-attempts/` inside untrusted `.fms` archives.
+        let archive_docs = HashMap::from([
+            (
+                format!("runs/{run_id}/run_manifest.json"),
+                run_manifest_bytes,
+            ),
+            (
+                format!("runs/{run_id}/worker-attempts/task-1/attempt-1/epoch-1/worker_execution_started.v1.json"),
+                b"{}".to_vec(),
+            ),
+        ]);
+        let restore_report = walk_archive_documents(&archive_docs, ReachabilityMode::Restore).unwrap();
+        assert!(!restore_report.complete);
+        assert!(
+            restore_report
+                .warnings
+                .iter()
+                .any(|w| w.contains("unknown archive run document")),
+            "{:?}",
+            restore_report.warnings
+        );
+        assert!(walk_archive_documents(&archive_docs, ReachabilityMode::Gc).is_err());
+
+        // Symlink at `runs/<run_id>/worker-attempts` must still be rejected.
+        #[cfg(unix)]
+        {
+            let sym_dir = tempfile::tempdir().unwrap();
+            let sym_store = crate::SessionStore::open(sym_dir.path().join("store")).unwrap();
+            let sym_run_dir = sym_store.root().join("runs/run-sym");
+            let outside_dir = sym_dir.path().join("outside");
+            std::fs::create_dir_all(&sym_run_dir).unwrap();
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, sym_run_dir.join("worker-attempts")).unwrap();
+            let err = walk_store_root(sym_store.root(), ReachabilityMode::Gc).unwrap_err();
+            assert!(
+                err.to_string().contains("symlink"),
+                "expected symlink rejection error, got: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_docker_operational_roots_and_live_demand_allow_store_gc_and_reject_symlinks_while_archive_rejects() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::SessionStore::open(dir.path().join("store")).unwrap();
+        let run_id = "run-live-docker-gc";
+        let now = chrono::Utc::now();
+        let run_dir = store.root().join("runs").join(run_id);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let run_manifest_bytes = serde_json::to_vec(&crate::types::FmsRunManifest {
+            run_id: run_id.into(),
+            status: crate::types::RunStatus::Completed,
+            study_kind: "modal_eigen".into(),
+            backend: "fem".into(),
+            precision: "f64".into(),
+            started_at: now,
+            finished_at: Some(now),
+            total_steps: 1,
+            total_time_s: 1.0,
+            plan_ref: None,
+            live_state_ref: None,
+            latest_checkpoint_ref: None,
+            artifact_index_ref: None,
+        })
+        .unwrap();
+        std::fs::write(run_dir.join("run_manifest.json"), &run_manifest_bytes).unwrap();
+        std::fs::write(run_dir.join("live_demand.v1.json"), b"{}").unwrap();
+
+        std::fs::create_dir_all(store.root().join("compute")).unwrap();
+        std::fs::write(store.root().join("compute/EXECUTION_PROFILES.json"), b"{}").unwrap();
+        std::fs::create_dir_all(store.root().join("supervisor-slots")).unwrap();
+        std::fs::create_dir_all(store.root().join("worker-exit-observations/worker-1")).unwrap();
+        std::fs::write(
+            store.root().join("worker-exit-observations/worker-1/exit.json"),
+            b"{}",
+        )
+        .unwrap();
+
+        let report = walk_store_root(store.root(), ReachabilityMode::Gc).unwrap();
+        assert!(report.complete);
+        store.release_published_pins().unwrap();
+        assert!(store.gc_preview().unwrap().candidates.is_empty());
+
+        // ArchiveWalker must continue rejecting operational roots inside untrusted `.fms` archives.
+        for bad_archive_path in [
+            "compute/EXECUTION_PROFILES.json".to_string(),
+            "supervisor-slots/slot-1.json".to_string(),
+            "worker-exit-observations/worker-1/exit.json".to_string(),
+        ] {
+            let archive_docs = HashMap::from([
+                (
+                    format!("runs/{run_id}/run_manifest.json"),
+                    run_manifest_bytes.clone(),
+                ),
+                (bad_archive_path.clone(), b"{}".to_vec()),
+            ]);
+            assert!(
+                walk_archive_documents(&archive_docs, ReachabilityMode::Restore).is_err(),
+                "expected ArchiveWalker restore rejection for {bad_archive_path}"
+            );
+            assert!(
+                walk_archive_documents(&archive_docs, ReachabilityMode::Gc).is_err(),
+                "expected ArchiveWalker gc rejection for {bad_archive_path}"
+            );
+        }
+
+        // ArchiveWalker must continue rejecting `runs/<run_id>/live_demand.v1.json`.
+        let live_demand_archive = HashMap::from([
+            (
+                format!("runs/{run_id}/run_manifest.json"),
+                run_manifest_bytes,
+            ),
+            (
+                format!("runs/{run_id}/live_demand.v1.json"),
+                b"{}".to_vec(),
+            ),
+        ]);
+        let restore_report =
+            walk_archive_documents(&live_demand_archive, ReachabilityMode::Restore).unwrap();
+        assert!(!restore_report.complete);
+        assert!(
+            restore_report
+                .warnings
+                .iter()
+                .any(|w| w.contains("unknown archive run document")),
+            "{:?}",
+            restore_report.warnings
+        );
+        assert!(walk_archive_documents(&live_demand_archive, ReachabilityMode::Gc).is_err());
+
+        // Symlinks on any operational root or `runs/<run_id>/live_demand.v1.json` must be rejected.
+        #[cfg(unix)]
+        {
+            for root_name in ["compute", "supervisor-slots", "worker-exit-observations"] {
+                let sym_dir = tempfile::tempdir().unwrap();
+                let sym_store = crate::SessionStore::open(sym_dir.path().join("store")).unwrap();
+                let outside_dir = sym_dir.path().join("outside");
+                std::fs::create_dir_all(&outside_dir).unwrap();
+                std::os::unix::fs::symlink(&outside_dir, sym_store.root().join(root_name))
+                    .unwrap();
+                let err = walk_store_root(sym_store.root(), ReachabilityMode::Gc).unwrap_err();
+                assert!(
+                    err.to_string().contains("symlink"),
+                    "expected symlink rejection error for {root_name}, got: {err:#}"
+                );
+            }
+
+            let sym_dir = tempfile::tempdir().unwrap();
+            let sym_store = crate::SessionStore::open(sym_dir.path().join("store")).unwrap();
+            let sym_run_dir = sym_store.root().join("runs/run-sym");
+            let outside_file = sym_dir.path().join("outside.json");
+            std::fs::create_dir_all(&sym_run_dir).unwrap();
+            std::fs::write(&outside_file, b"{}").unwrap();
+            std::os::unix::fs::symlink(&outside_file, sym_run_dir.join("live_demand.v1.json"))
+                .unwrap();
+            let err = walk_store_root(sym_store.root(), ReachabilityMode::Gc).unwrap_err();
+            assert!(
+                err.to_string().contains("symlink"),
+                "expected symlink rejection error for live_demand.v1.json, got: {err:#}"
+            );
+        }
     }
 }

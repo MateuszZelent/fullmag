@@ -976,6 +976,8 @@ fn fem_eigen_smoke_completes_without_errors() {
             indices: vec![0u32],
             branches: vec![],
             sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         },
     ];
 
@@ -1263,6 +1265,8 @@ fn fem_eigen_modes_are_non_trivial() {
             indices: vec![0u32, 1u32],
             branches: vec![],
             sample_selector: None,
+            profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+            legacy_export: false,
         },
     ];
 
@@ -1384,6 +1388,8 @@ fn dense_eigen_exports_relative_residuals() {
                 indices: vec![0u32, 1u32],
                 branches: vec![],
                 sample_selector: None,
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
         ],
     )
@@ -1500,6 +1506,8 @@ fn dense_eigen_exports_tangent_leakage() {
                 indices: vec![0u32],
                 branches: vec![],
                 sample_selector: None,
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
         ],
     )
@@ -1589,6 +1597,8 @@ fn dense_eigen_frequency_units_are_hz_and_rad_s() {
                 indices: vec![0u32],
                 branches: vec![],
                 sample_selector: None,
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
         ],
     )
@@ -1984,6 +1994,8 @@ fn fem_eigen_full_2x2_floquet_executes_nonidentity_tangent_frame_transport() {
                 indices: vec![0],
                 branches: vec![],
                 sample_selector: None,
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
             OutputIR::DispersionCurve {
                 name: "dispersion".to_string(),
@@ -3449,6 +3461,8 @@ fn fem_eigen_path_writes_v2_dispersion_artifacts() {
                 indices: vec![0],
                 branches: vec![],
                 sample_selector: None,
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
             OutputIR::DispersionCurve {
                 name: "dispersion".to_string(),
@@ -3944,6 +3958,8 @@ fn fem_eigen_path_executes_full_2x2_nonzero_k_floquet_phase_reduction() {
                 indices: vec![0],
                 branches: vec![],
                 sample_selector: None,
+                profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                legacy_export: false,
             },
         ],
     )

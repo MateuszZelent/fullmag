@@ -1,0 +1,238 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import type { CampaignDagEdgeRecord, CampaignDagNodeRecord, ScenarioRecord } from "@testlab/contracts";
+
+import {
+  computeDagLayout,
+  createDefaultStudyVariants,
+  formatBytes,
+  formatDurationMs,
+  formatScientific,
+  getWizardSteps,
+  groupScenariosByFamily,
+  mergeStudyVariantsWithDefaults,
+  parseCustomSweepPoints,
+  sampleTrajectoryAtX,
+} from "../src/model/v3Helpers.ts";
+
+describe("v3Helpers", () => {
+  it("builds dynamic 4-step wizard for MuMax3 (.mx3) and 3-step wizard for Fullmag Python", () => {
+    const mx3Steps = getWizardSteps("mx3");
+    assert.equal(mx3Steps.length, 4);
+    assert.equal(mx3Steps[1]!.id, "translate");
+
+    const pySteps = getWizardSteps("fullmag_python");
+    assert.equal(pySteps.length, 3);
+    assert.ok(!pySteps.some((s) => s.id === "translate"));
+  });
+
+  it("groups physical studies by study_family while separating repo/CI suites cleanly", () => {
+    const mk = (overrides: Partial<ScenarioRecord>): ScenarioRecord => ({
+      scenario_id: "s1",
+      title: "S1",
+      goal: "g",
+      author: "op",
+      mode: "solver_headless",
+      ui_scope: null,
+      status: "active",
+      active_version_id: "s1@v1",
+      latest_version_id: "s1@v1",
+      latest_version_number: 1,
+      layout: {
+        directory: "d",
+        manifest_path: "d/scenario.yaml",
+        entrypoint_path: "d/scenario.py",
+        entrypoint_filename: "scenario.py",
+        fixtures_dir: "d/fixtures",
+        runner_service: "runner-solver",
+      },
+      test_level: "physics_validation",
+      purposes: ["regression"],
+      product_area: "fdm",
+      evidence_tier: "runtime_solver",
+      execution_adapter: "fullmag_solver",
+      requested_lane: "fdm_cpu",
+      repo_suite_key: null,
+      watch_paths: [],
+      catalog_managed: false,
+      created_at: "2026-12-08T00:00:00Z",
+      updated_at: "2026-12-08T00:00:00Z",
+      ...overrides,
+    });
+
+    const groups = groupScenariosByFamily([
+      mk({ scenario_id: "ci-1", execution_adapter: "repo_command", test_level: "unit" }),
+      mk({ scenario_id: "anis-1", study_family: "anisotropy_energy" }),
+      mk({ scenario_id: "ex-1", study_family: "exchange_convergence" }),
+    ]);
+
+    assert.equal(groups[0]!.familyKey, "anisotropy_energy");
+    assert.equal(groups[1]!.familyKey, "exchange_convergence");
+    assert.equal(groups[2]!.familyKey, "repo_unit_ci");
+  });
+
+  it("computes non-overlapping DAG coordinates placing MuMax3 Oracle branch at the top", () => {
+    const mkNode = (
+      id: string,
+      kind: CampaignDagNodeRecord["kind"],
+      branch: string,
+    ): CampaignDagNodeRecord => ({
+      node_id: id,
+      kind,
+      branch_id: branch,
+      branch_label: branch,
+      title: id,
+      subtitle: "",
+      lab_run_id: null,
+      attempt_id: null,
+      spec: null,
+      resolved_spec: null,
+      status: "completed",
+      execution_status: "completed",
+      fidelity_status: "verified",
+      physics_verdict: "passed",
+      verdict: "passed",
+      progress_pct: 100,
+      worker_id: null,
+      duration_ms: null,
+      vram_peak_bytes: null,
+      ram_peak_bytes: null,
+      cache_hit: false,
+      primary_metric_label: null,
+      primary_metric_value: null,
+      primary_metric_unit: null,
+      tolerance_budget_pct: null,
+    });
+
+    const nodes = [
+      mkNode("root", "root", "root"),
+      mkNode("fdm-1", "variant_run", "fdm-cpu"),
+      mkNode("fdm-2", "variant_run", "fdm-cpu"),
+      mkNode("oracle-1", "oracle", "mumax3-oracle"),
+      mkNode("aggregation", "aggregation", "aggregation"),
+    ];
+    const edges: CampaignDagEdgeRecord[] = [
+      { from_node_id: "root", to_node_id: "oracle-1", style: "reference_dashed" },
+      { from_node_id: "root", to_node_id: "fdm-1", style: "solid" },
+      { from_node_id: "fdm-1", to_node_id: "fdm-2", style: "solid" },
+      { from_node_id: "fdm-2", to_node_id: "aggregation", style: "solid" },
+      { from_node_id: "oracle-1", to_node_id: "aggregation", style: "reference_dashed" },
+    ];
+
+    const layout = computeDagLayout(nodes, edges);
+    assert.equal(layout.positionedNodes.length, 5);
+    assert.equal(layout.edges.length, 5);
+    const oraclePos = layout.positionedNodes.find((p) => p.node.node_id === "oracle-1")!;
+    const fdm1Pos = layout.positionedNodes.find((p) => p.node.node_id === "fdm-1")!;
+    const fdm2Pos = layout.positionedNodes.find((p) => p.node.node_id === "fdm-2")!;
+    assert.ok(oraclePos.y < fdm1Pos.y, "MuMax3 oracle branch should be placed above solver branches");
+    assert.ok(fdm2Pos.x > fdm1Pos.x, "Sequential sweep points should advance horizontally");
+  });
+
+  it("provides default solver variants and formats scientific numbers, durations, and bytes cleanly", () => {
+    const variants = createDefaultStudyVariants();
+    assert.ok(variants.some((v) => v.spec.discretization === "fem" && v.spec.fem_demag === "poisson_robin"));
+    assert.ok(variants.some((v) => v.spec.discretization === "fem" && v.spec.fem_demag === "fredkin_koehler"));
+    assert.equal(formatScientific(5.78e-7, 2), "5.78e-7");
+    assert.equal(formatDurationMs(1420), "1.42 s");
+    assert.equal(formatBytes(2 * 1024 * 1024 * 1024), "2.00 GiB");
+  });
+
+  it("merges saved study variants with the full FDM/FEM catalog without losing custom variants", () => {
+    const merged = mergeStudyVariantsWithDefaults([
+      {
+        variant_id: "fdm-gpu-fp64",
+        label: "FDM GPU FP64",
+        enabled: true,
+        spec: {
+          engine: "fullmag",
+          discretization: "fdm",
+          device: "gpu",
+          precision: "double",
+          execution_mode: "strict",
+          integrator: "rk45",
+        },
+      },
+      {
+        variant_id: "custom-fem-dirichlet",
+        label: "Custom FEM Dirichlet",
+        enabled: true,
+        spec: {
+          engine: "fullmag",
+          discretization: "fem",
+          device: "cpu",
+          precision: "double",
+          execution_mode: "strict",
+          fem_demag: "poisson_dirichlet",
+          integrator: "rk4",
+        },
+      },
+    ]);
+
+    assert.equal(merged.length, 7);
+    const fdmGpu = merged.find((v) => v.variant_id === "fdm-gpu-fp64")!;
+    assert.equal(fdmGpu.enabled, true);
+    assert.equal(fdmGpu.spec.integrator, "rk45");
+    const fdmCpu = merged.find((v) => v.variant_id === "fdm-cpu-fp64")!;
+    assert.equal(fdmCpu.enabled, false, "Catalog defaults not listed in savedVariants start disabled");
+    assert.ok(merged.some((v) => v.variant_id === "fem-gpu-robin"));
+    assert.ok(merged.some((v) => v.variant_id === "custom-fem-dirichlet"));
+  });
+
+  it("deduplicates alias FEM variant_ids matching the same solver signature", () => {
+    const merged = mergeStudyVariantsWithDefaults([
+      {
+        variant_id: "fem-gpu-fp64-robin",
+        label: "FEM GPU FP64 (Poisson-Robin + Airbox)",
+        enabled: true,
+        spec: {
+          engine: "fullmag",
+          discretization: "fem",
+          device: "gpu",
+          precision: "double",
+          execution_mode: "strict",
+          fem_demag: "poisson_robin",
+          integrator: "rk4",
+        },
+      },
+    ]);
+
+    assert.equal(merged.length, 6, "Must not duplicate equivalent FEM GPU Poisson-Robin slot");
+    const femGpuSlots = merged.filter(
+      (v) =>
+        v.spec.discretization === "fem" &&
+        v.spec.device === "gpu" &&
+        v.spec.fem_demag === "poisson_robin",
+    );
+    assert.equal(femGpuSlots.length, 1);
+    assert.equal(femGpuSlots[0]?.variant_id, "fem-gpu-fp64-robin");
+    assert.equal(femGpuSlots[0]?.enabled, true);
+  });
+
+  it("parses arbitrary custom sweep points cleanly and ignores invalid tokens", () => {
+    const pts = parseCustomSweepPoints("40, 20; 10  abc 20", "fs");
+    assert.deepEqual(pts, [
+      { label: "40fs", value: 40 },
+      { label: "20fs", value: 20 },
+      { label: "10fs", value: 10 },
+    ]);
+    assert.deepEqual(parseCustomSweepPoints("8, 16, 32", ""), [
+      { label: "8", value: 8 },
+      { label: "16", value: 16 },
+      { label: "32", value: 32 },
+    ]);
+  });
+});
+
+it("samples each trajectory at the same physical time without extrapolating", () => {
+  const earlier = [1, 2];
+  const later = [2, 3];
+  assert.equal(sampleTrajectoryAtX(earlier, [10, 20], 1), 10);
+  assert.equal(sampleTrajectoryAtX(later, [20, 30], 1), undefined);
+  assert.equal(sampleTrajectoryAtX(earlier, [10, 20], 2), 20);
+  assert.equal(sampleTrajectoryAtX(later, [20, 30], 2), 20);
+  assert.equal(sampleTrajectoryAtX(later, [20, 30], 2.5), 25);
+  assert.equal(sampleTrajectoryAtX(earlier, [10, 20], 2.5), undefined);
+  assert.equal(sampleTrajectoryAtX([], [42], 2), undefined);
+});

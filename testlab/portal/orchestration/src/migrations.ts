@@ -943,6 +943,144 @@ const MIGRATIONS: readonly Migration[] = [
         ON remote_refs(ref_kind, synced_at DESC);
     `,
   },
+  {
+    id: "010_fullmagvalid_v3_studies_campaigns_metrics",
+    sql: `
+      -- 1. Study metadata on scenarios and scenario_versions
+      ALTER TABLE scenarios ADD COLUMN source_kind TEXT;
+      ALTER TABLE scenarios ADD COLUMN study_family TEXT;
+
+      ALTER TABLE scenario_versions ADD COLUMN source_kind TEXT;
+      ALTER TABLE scenario_versions ADD COLUMN study_family TEXT;
+      ALTER TABLE scenario_versions ADD COLUMN default_variants_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE scenario_versions ADD COLUMN fidelity_diagnostics_json TEXT NOT NULL DEFAULT '[]';
+
+      -- 2. Structured solver execution spec, 3-part verdict, and campaign membership on runs & attempts
+      ALTER TABLE lab_runs ADD COLUMN solver_engine TEXT;
+      ALTER TABLE lab_runs ADD COLUMN discretization TEXT;
+      ALTER TABLE lab_runs ADD COLUMN device TEXT;
+      ALTER TABLE lab_runs ADD COLUMN precision TEXT;
+      ALTER TABLE lab_runs ADD COLUMN requested_solver_spec_json TEXT;
+      ALTER TABLE lab_runs ADD COLUMN resolved_solver_spec_json TEXT;
+      ALTER TABLE lab_runs ADD COLUMN execution_status TEXT;
+      ALTER TABLE lab_runs ADD COLUMN fidelity_status TEXT;
+      ALTER TABLE lab_runs ADD COLUMN fidelity_checks_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE lab_runs ADD COLUMN physics_verdict TEXT;
+      ALTER TABLE lab_runs ADD COLUMN campaign_id TEXT;
+      ALTER TABLE lab_runs ADD COLUMN campaign_node_id TEXT;
+      ALTER TABLE lab_runs ADD COLUMN sweep_param_name TEXT;
+      ALTER TABLE lab_runs ADD COLUMN sweep_param_value TEXT;
+      ALTER TABLE lab_runs ADD COLUMN progress_pct REAL;
+
+      ALTER TABLE run_attempts ADD COLUMN solver_engine TEXT;
+      ALTER TABLE run_attempts ADD COLUMN discretization TEXT;
+      ALTER TABLE run_attempts ADD COLUMN device TEXT;
+      ALTER TABLE run_attempts ADD COLUMN precision TEXT;
+      ALTER TABLE run_attempts ADD COLUMN requested_solver_spec_json TEXT;
+      ALTER TABLE run_attempts ADD COLUMN resolved_solver_spec_json TEXT;
+      ALTER TABLE run_attempts ADD COLUMN execution_status TEXT;
+      ALTER TABLE run_attempts ADD COLUMN fidelity_status TEXT;
+      ALTER TABLE run_attempts ADD COLUMN fidelity_checks_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE run_attempts ADD COLUMN physics_verdict TEXT;
+      ALTER TABLE run_attempts ADD COLUMN campaign_id TEXT;
+      ALTER TABLE run_attempts ADD COLUMN campaign_node_id TEXT;
+      ALTER TABLE run_attempts ADD COLUMN sweep_param_name TEXT;
+      ALTER TABLE run_attempts ADD COLUMN sweep_param_value TEXT;
+      ALTER TABLE run_attempts ADD COLUMN progress_pct REAL;
+
+      -- 3. Comparison & Convergence Campaigns (DAG orchestration across variants, sweeps & MuMax3 oracle)
+      CREATE TABLE IF NOT EXISTS comparison_campaigns (
+        campaign_id TEXT PRIMARY KEY,
+        scenario_id TEXT NOT NULL REFERENCES scenarios(scenario_id) ON DELETE CASCADE,
+        version_id TEXT NOT NULL REFERENCES scenario_versions(version_id),
+        title TEXT NOT NULL,
+        target_ref_kind TEXT,
+        target_ref TEXT,
+        target_checkout TEXT,
+        target_commit_sha TEXT,
+        target_node_id TEXT,
+        target_dirty INTEGER NOT NULL DEFAULT 0 CHECK (target_dirty IN (0, 1)),
+        baseline_mode TEXT NOT NULL DEFAULT 'baseline_variant' CHECK (
+          baseline_mode IN ('oracle_mumax3', 'baseline_variant', 'analytical')
+        ),
+        baseline_run_id TEXT,
+        sweep_param_name TEXT,
+        sweep_param_unit TEXT,
+        status TEXT NOT NULL DEFAULT 'queued' CHECK (
+          status IN ('queued', 'running', 'completed', 'cancelled')
+        ),
+        plan_nodes_json TEXT NOT NULL DEFAULT '[]',
+        plan_edges_json TEXT NOT NULL DEFAULT '[]',
+        run_ids_json TEXT NOT NULL DEFAULT '[]',
+        requested_by TEXT NOT NULL,
+        idempotency_key TEXT UNIQUE,
+        request_payload_hash TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      -- 4. Indexed numeric metrics per attempt (powers convergence plots & checkout regression trends)
+      CREATE TABLE IF NOT EXISTS attempt_numeric_metrics (
+        metric_id TEXT PRIMARY KEY,
+        attempt_id TEXT NOT NULL REFERENCES run_attempts(attempt_id) ON DELETE CASCADE,
+        lab_run_id TEXT NOT NULL REFERENCES lab_runs(lab_run_id) ON DELETE CASCADE,
+        scenario_id TEXT NOT NULL REFERENCES scenarios(scenario_id) ON DELETE CASCADE,
+        version_id TEXT NOT NULL REFERENCES scenario_versions(version_id),
+        campaign_id TEXT,
+        metric_key TEXT NOT NULL,
+        unit TEXT NOT NULL DEFAULT '1',
+        actual_value REAL NOT NULL,
+        expected_value REAL,
+        abs_error REAL,
+        rel_error REAL,
+        tolerance_budget_pct REAL,
+        solver_engine TEXT NOT NULL DEFAULT 'fullmag',
+        discretization TEXT,
+        device TEXT NOT NULL DEFAULT 'cpu',
+        precision TEXT NOT NULL DEFAULT 'double',
+        variant_label TEXT NOT NULL DEFAULT 'default',
+        sweep_param_name TEXT,
+        sweep_param_numeric REAL,
+        commit_sha TEXT,
+        commit_date TEXT,
+        ref_name TEXT,
+        is_dirty INTEGER NOT NULL DEFAULT 0 CHECK (is_dirty IN (0, 1)),
+        verdict TEXT,
+        duration_ms INTEGER,
+        vram_peak_bytes INTEGER,
+        ram_peak_bytes INTEGER,
+        gpu_label TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE(attempt_id, metric_key)
+      );
+
+      -- 5. Independent MuMax3 Oracle cache (keyed by script SHA + MuMax3 version + GPU arch, NOT Fullmag commit)
+      CREATE TABLE IF NOT EXISTS oracle_result_cache (
+        oracle_cache_key TEXT PRIMARY KEY,
+        script_sha256 TEXT NOT NULL,
+        oracle_version TEXT NOT NULL,
+        gpu_arch TEXT NOT NULL,
+        lab_run_id TEXT NOT NULL REFERENCES lab_runs(lab_run_id) ON DELETE CASCADE,
+        attempt_id TEXT NOT NULL REFERENCES run_attempts(attempt_id) ON DELETE CASCADE,
+        observables_json TEXT NOT NULL DEFAULT '{}',
+        series_json TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_campaign
+        ON lab_runs(campaign_id, created_at ASC)
+        WHERE campaign_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_campaigns_scenario_created
+        ON comparison_campaigns(scenario_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_numeric_metrics_trends
+        ON attempt_numeric_metrics(scenario_id, metric_key, solver_engine, discretization, device, precision, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_numeric_metrics_campaign
+        ON attempt_numeric_metrics(campaign_id, metric_key)
+        WHERE campaign_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_oracle_cache_script
+        ON oracle_result_cache(script_sha256, created_at DESC);
+    `,
+  },
 ];
 
 export function applyMigrations(db: DatabaseSync): void {
@@ -1165,6 +1303,27 @@ export function seedDefaultEnvironments(db: DatabaseSync): void {
         ram_gib: 16,
         gpu_available: false,
         gpu_label: null,
+      }),
+    },
+    {
+      environment_id: "env-mumax3-oracle",
+      name: "MuMax3 Oracle (CUDA FP32 referencyjny)",
+      kind: "solver",
+      supported_modes_json: JSON.stringify(["solver_headless"]),
+      capabilities_json: JSON.stringify([
+        "mumax3",
+        "gpu",
+        "nvidia-telemetry",
+        "docker-isolated",
+      ]),
+      target_key: "mumax3-oracle",
+      default_profile: "mumax3-cuda-fp32",
+      target_url: null,
+      hardware_profile_json: JSON.stringify({
+        cpu_cores: 8,
+        ram_gib: 32,
+        gpu_available: true,
+        gpu_label: "MuMax3 CUDA FP32 Oracle",
       }),
     },
   ];

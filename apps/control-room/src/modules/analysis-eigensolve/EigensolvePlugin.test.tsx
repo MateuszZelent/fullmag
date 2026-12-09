@@ -15,11 +15,13 @@ vi.mock("echarts", () => ({
 import { KernelContext } from "@/kernel/KernelContext";
 import {
   analysisContextStore,
+  analysisRunCatalogStore,
   buildActiveStudySourceId,
   buildDerivedDatasetOwnerKey,
   createAnalysisContextStore,
   createDerivedDatasetRegistry,
 } from "@/kernel/analysis";
+import type { AnalysisRunCatalogItem } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import {
   findElement,
@@ -30,6 +32,7 @@ import { DEFAULT_PERMALLOY_PARAMS } from "@/shared/domain/analysis/magnonicsPhys
 import type { ComplexModeVector } from "@/shared/domain/analysis/modeDiagnostics";
 import { OverlapMatrixCard } from "./components/OverlapMatrixCard";
 import { eigensolveAnalysisPlugin } from "./eigensolveAnalysisPlugin";
+import { INITIAL_NATIVE_EIGEN_MODES_STATE } from "./eigensolveStore";
 import {
   buildModeVectorCacheKey,
   createBoundedModeLruLoader,
@@ -615,6 +618,12 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
       const observedUrls = observed.map((entry) => entry.url);
       expect(observedUrls).toContain(
         "https://proxy.example/team/backend/v2/analysis/runs/eig-remote/datasets",
+      );
+      expect(observedUrls).toContain(
+        "https://proxy.example/team/backend/v2/analysis/runs/eig-remote/frequency-domain/eigen/diagnostics/solver.v1",
+      );
+      expect(observedUrls).toContain(
+        "https://proxy.example/team/backend/v2/analysis/runs/eig-remote/frequency-domain/eigen/spectrum.v2",
       );
       expect(observedUrls).toContain(
         "https://proxy.example/team/backend/v2/analysis/runs/eig-remote/datasets/modal-eigen-stage-0/items?limit=200",
@@ -1508,6 +1517,640 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
     expect(result.modes.length).toBe(3);
     expect(result.modes[0]?.stageId).toBe("stage-eigen-gamma");
     expect(result.modes[2]?.stageId).toBe("stage-eigen-gamma");
+  });
+
+  it("displays 5-state modal publication honesty (Recovered tooltip, Incomplete window counts from solver.v1, fallback, failed, empty, solving) in EigensolveCenterWorkspace", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const originalCreateElement = dom.document.createElement.bind(dom.document);
+    dom.document.createElement = ((tagName: string) => {
+      const el = originalCreateElement(tagName);
+      if (tagName.toLowerCase() === "canvas") {
+        (el as unknown as { getContext?: () => null }).getContext = () => null;
+      }
+      return el;
+    }) as typeof dom.document.createElement;
+
+    let solverMode: "certified" | "spectrum_only" = "certified";
+    const api = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "https://eigen-honesty.example/api",
+      expectedApiInstance: null,
+      sessionId: "S1",
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/eigen/diagnostics/solver.v1")) {
+          if (solverMode === "spectrum_only") {
+            return new Response(JSON.stringify({ detail: "Not found" }), { status: 404 });
+          }
+          return new Response(
+            JSON.stringify({
+              schema_version: "analysis_frequency_domain_eigen_solver_diagnostics.v1",
+              payload: {
+                window_complete: false,
+                frequency_window_complete: false,
+                truncated_by_requested_count: true,
+                certified_mode_count: 230,
+                accepted_mode_count: 160,
+                requested_mode_count: 160,
+                spectrum_completeness: "incomplete_window",
+                mode_count: 160,
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/eigen/spectrum.v2")) {
+          return new Response(
+            JSON.stringify({
+              schema_version: "analysis_frequency_domain_eigen_spectrum.v1",
+              payload: {
+                window_complete: false,
+                spectrum_completeness: "incomplete_window",
+                mode_count: 160,
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/datasets")) {
+          return new Response(
+            JSON.stringify({
+              schema_version: "analysis_result_dataset_catalog.v1",
+              run_id: "cofeb-160",
+              items: [
+                {
+                  dataset_id: "modal-eigen-cofeb",
+                  dataset_revision: "rev-1",
+                  product_kind: "modal_eigen",
+                  title: "CoFeB Modal Eigenmodes",
+                  run_id: "cofeb-160",
+                  item_count: 2,
+                  sample_count: 1,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/items")) {
+          const isEmptyRun = url.includes("cofeb-empty");
+          return new Response(
+            JSON.stringify({
+              dataset_id: "modal-eigen-cofeb",
+              items: isEmptyRun
+                ? []
+                : [
+                    {
+                      item_id: "sample-0000/mode-0000",
+                      item_kind: "eigen_mode",
+                      sample_id: "sample-0000",
+                      mode_index: 0,
+                      frequency_hz: 12.1e9,
+                    },
+                    {
+                      item_id: "sample-0000/mode-0001",
+                      item_kind: "eigen_mode",
+                      sample_id: "sample-0000",
+                      mode_index: 1,
+                      frequency_hz: 13.4e9,
+                    },
+                  ],
+              next_cursor: null,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      },
+    });
+
+    const baseCatalogRun: AnalysisRunCatalogItem = {
+      run_id: "cofeb-160",
+      project_id: "proj-1",
+      session_id: "S1",
+      label: "CoFeB 160 Recovered",
+      lifecycle: "failed",
+      recovery_status: "recovered",
+      recovered_generation_id: "gen-cofeb-rec-160",
+      failure_reason: "Post-solver timeout",
+      backend: "fem",
+      device: "gpu",
+      precision: "double",
+      is_active_session_run: true,
+      can_delete: false,
+      capabilities: {
+        has_fourier_spectrum: true,
+        has_eigenmodes: true,
+        has_response: false,
+        has_hysteresis: false,
+        has_tables: false,
+      },
+      mode_count: 160,
+      saved_mode_count: 160,
+      k_point_count: 1,
+      tasks: [],
+    };
+
+    const store = createAnalysisContextStore();
+    const derived = createDerivedDatasetRegistry();
+    store.setActiveSource({
+      kind: "saved-run",
+      id: "saved-run:cofeb-160",
+      runId: "cofeb-160",
+      label: "Eigensolve #1",
+      discretization: "fem",
+      status: "completed",
+      capabilities: {
+        hasFourierSpectrum: true,
+        hasEigenmodes: true,
+      },
+    });
+    analysisRunCatalogStore.setRunsForTesting([baseCatalogRun], "cofeb-160");
+
+    const host = dom.document.createElement("div");
+    dom.document.body.appendChild(host);
+    const root = createRoot(host);
+    const CenterWorkspace = eigensolveAnalysisPlugin.CenterWorkspace;
+
+    const flush = async () => {
+      for (let i = 0; i < 6; i += 1) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 10));
+        });
+      }
+    };
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider
+            value={
+              {
+                api,
+                analysisContext: store,
+                derivedDatasets: derived,
+                commands: {
+                  execute: vi.fn(),
+                  subscribe: () => () => undefined,
+                  getSessionScopeKey: () => null,
+                },
+                session: { activeSessionId: "S1" },
+                project: null,
+              } as unknown as KernelApi
+            }
+          >
+            <CenterWorkspace
+              store={store}
+              datasetRegistry={derived}
+              isActive={true}
+            />
+          </KernelContext.Provider>,
+        );
+      });
+      await flush();
+
+      expect(host.textContent).toContain("Recovered");
+      expect(host.textContent).toContain("Incomplete window: 160 / 230 certified modes");
+      const recoveredBadge = Array.from(host.querySelectorAll(".fm-badge")).find((el) =>
+        el.textContent?.includes("Recovered"),
+      );
+      const badgeTitle =
+        recoveredBadge?.getAttribute("title") ?? recoveredBadge?.getAttribute("aria-label") ?? "";
+      expect(badgeTitle.toLowerCase()).toContain("failed");
+      expect(badgeTitle).toContain("gen-cofeb-rec-160");
+
+      // Publication failed state displays exact banner + failure reason.
+      await act(async () => {
+        analysisRunCatalogStore.setRunsForTesting(
+          [
+            {
+              ...baseCatalogRun,
+              recovery_status: null,
+              recovered_generation_id: null,
+              failure_reason: "Shift-invert solver stalled before publication",
+              mode_count: 0,
+            },
+          ],
+          "cofeb-160",
+        );
+      });
+      await flush();
+      expect(host.textContent).toContain("Publication failed — computed modes not published");
+      expect(host.textContent).toContain("Shift-invert solver stalled before publication");
+
+      // Solving state.
+      await act(async () => {
+        analysisRunCatalogStore.setRunsForTesting(
+          [{ ...baseCatalogRun, lifecycle: "running", recovery_status: null, mode_count: 0 }],
+          "cofeb-160",
+        );
+      });
+      await flush();
+      expect(host.textContent).toContain("Solving…");
+
+      // Published empty state.
+      await act(async () => {
+        eigensolveModuleStore.patchState({
+          nativeModes: INITIAL_NATIVE_EIGEN_MODES_STATE,
+        });
+        store.setActiveSource({
+          kind: "saved-run",
+          id: "saved-run:cofeb-empty",
+          runId: "cofeb-empty",
+          label: "Eigensolve #2",
+          discretization: "fem",
+          status: "completed",
+        });
+        analysisRunCatalogStore.setRunsForTesting(
+          [{ ...baseCatalogRun, run_id: "cofeb-empty", lifecycle: "succeeded", recovery_status: null, mode_count: 0 }],
+          null,
+        );
+      });
+      await flush();
+      expect(host.textContent).toContain("0 modes found in window");
+
+      // Graceful fallback when solver.v1 is 404 and spectrum.v2 has window_complete: false.
+      solverMode = "spectrum_only";
+      await act(async () => {
+        analysisRunCatalogStore.setRunsForTesting(
+          [{ ...baseCatalogRun, run_id: "cofeb-fallback", lifecycle: "succeeded", recovery_status: null, mode_count: 160 }],
+          "cofeb-fallback",
+        );
+        store.setActiveSource({
+          kind: "saved-run",
+          id: "saved-run:cofeb-fallback",
+          runId: "cofeb-fallback",
+          label: "Eigensolve #3",
+          discretization: "fem",
+          status: "completed",
+        });
+      });
+      await flush();
+      expect(host.textContent).toContain("Incomplete window: 160 modes");
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      analysisRunCatalogStore.reset();
+      eigensolveModuleStore.reset();
+      dom.restore();
+    }
+  });
+
+  it("supports stage/dataset-focused eigensolve views and mocked kernelApi without getBaseUrl in LeftPanel and CenterWorkspace", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const originalCreateElement = dom.document.createElement.bind(dom.document);
+    dom.document.createElement = ((tagName: string) => {
+      const el = originalCreateElement(tagName);
+      if (tagName.toLowerCase() === "canvas") {
+        (el as unknown as { getContext?: () => null }).getContext = () => null;
+      }
+      return el;
+    }) as typeof dom.document.createElement;
+
+    const api = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "https://eigen-focus.example/api",
+      expectedApiInstance: null,
+      sessionId: "S-focus",
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/datasets")) {
+          return new Response(
+            JSON.stringify({
+              schema_version: "analysis_result_dataset_catalog.v1",
+              run_id: "focus-run",
+              items: [
+                {
+                  dataset_id: "modal-eigen-focused",
+                  stage_id: "stage-eigen-focused",
+                  dataset_revision: "rev-1",
+                  product_kind: "modal_eigen",
+                  title: "Focused Eigenmodes",
+                  run_id: "focus-run",
+                  item_count: 2,
+                  sample_count: 1,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/items")) {
+          return new Response(
+            JSON.stringify({
+              dataset_id: "modal-eigen-focused",
+              items: [
+                {
+                  item_id: "sample-0000/mode-0000",
+                  item_kind: "eigen_mode",
+                  sample_id: "sample-0000",
+                  mode_index: 0,
+                  frequency_hz: 11.1e9,
+                },
+                {
+                  item_id: "sample-0000/mode-0001",
+                  item_kind: "eigen_mode",
+                  sample_id: "sample-0000",
+                  mode_index: 1,
+                  frequency_hz: 13.7e9,
+                },
+              ],
+              next_cursor: null,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      },
+    });
+
+    const store = createAnalysisContextStore();
+    const derived = createDerivedDatasetRegistry();
+    store.setActiveSource({
+      kind: "saved-run",
+      id: "saved-run:focus-run",
+      runId: "focus-run",
+      label: "Focused Eigen",
+      discretization: "fem",
+      status: "completed",
+    });
+    store.patchFocus({
+      datasetId: "modal-eigen-focused",
+      stageId: "stage-eigen-focused",
+    });
+
+    const host = dom.document.createElement("div");
+    dom.document.body.appendChild(host);
+    const root = createRoot(host);
+    const LeftPanel = eigensolveAnalysisPlugin.LeftPanel;
+    const CenterWorkspace = eigensolveAnalysisPlugin.CenterWorkspace;
+
+    const flush = async () => {
+      for (let i = 0; i < 6; i += 1) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 10));
+        });
+      }
+    };
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider
+            value={
+              {
+                api,
+                analysisContext: store,
+                derivedDatasets: derived,
+                commands: {
+                  execute: vi.fn(),
+                  subscribe: () => () => undefined,
+                  getSessionScopeKey: () => null,
+                },
+                session: { activeSessionId: "S-focus" },
+                project: null,
+              } as unknown as KernelApi
+            }
+          >
+            <LeftPanel store={store} datasetRegistry={derived} isActive={true} />
+            <CenterWorkspace store={store} datasetRegistry={derived} isActive={true} />
+          </KernelContext.Provider>,
+        );
+      });
+      await flush();
+
+      expect(host.textContent).toContain("2 modes");
+      expect(host.textContent).toContain("11.10");
+      expect(host.textContent).toContain("13.70");
+      expect(host.textContent).not.toContain("0 modes found in window");
+
+      // Re-render with a mocked kernelApi omitting getBaseUrl() -> must not throw TypeError.
+      const bareApi = {
+        getActiveSessionId: () => "S-focus",
+        getSessionScopeKey: () => null,
+      } as unknown as KernelApi["api"];
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider
+            value={
+              {
+                api: bareApi,
+                analysisContext: store,
+                derivedDatasets: derived,
+                commands: {
+                  execute: vi.fn(),
+                  subscribe: () => () => undefined,
+                  getSessionScopeKey: () => null,
+                },
+                session: { activeSessionId: "S-focus" },
+                project: null,
+              } as unknown as KernelApi
+            }
+          >
+            <LeftPanel store={store} datasetRegistry={derived} isActive={true} />
+            <CenterWorkspace store={store} datasetRegistry={derived} isActive={true} />
+          </KernelContext.Provider>,
+        );
+      });
+      await flush();
+      expect(host.textContent).toContain("Visual Mode Thumbnail Strip");
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      analysisRunCatalogStore.reset();
+      eigensolveModuleStore.reset();
+      dom.restore();
+    }
+  });
+
+  it("reloads native eigenmodes automatically when an already-open failed run transitions to recovered", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const originalCreateElement = dom.document.createElement.bind(dom.document);
+    dom.document.createElement = ((tagName: string) => {
+      const el = originalCreateElement(tagName);
+      if (tagName.toLowerCase() === "canvas") {
+        (el as unknown as { getContext?: () => null }).getContext = () => null;
+      }
+      return el;
+    }) as typeof dom.document.createElement;
+
+    let recoveredOnServer = false;
+    const api = new ControlRoomApi({
+      allowLocalAuthoringPin: false,
+      allowLocalBridgeCapability: false,
+      baseUrl: "https://eigen-recover.example/api",
+      expectedApiInstance: null,
+      sessionId: "S-recover",
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (!recoveredOnServer) {
+          return new Response(JSON.stringify({ detail: "not published yet" }), { status: 404 });
+        }
+        if (url.endsWith("/datasets")) {
+          return new Response(
+            JSON.stringify({
+              schema_version: "analysis_result_dataset_catalog.v1",
+              run_id: "recover-run-1",
+              items: [
+                {
+                  dataset_id: "modal-eigen-recovered",
+                  stage_id: "eigen",
+                  dataset_revision: "rev-rec-1",
+                  product_kind: "modal_eigen",
+                  title: "Recovered Modes",
+                  run_id: "recover-run-1",
+                  item_count: 1,
+                  sample_count: 1,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/items")) {
+          return new Response(
+            JSON.stringify({
+              dataset_id: "modal-eigen-recovered",
+              items: [
+                {
+                  item_id: "sample-0000/mode-0000",
+                  item_kind: "eigen_mode",
+                  sample_id: "sample-0000",
+                  mode_index: 0,
+                  frequency_hz: 7.42e9,
+                },
+              ],
+              next_cursor: null,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      },
+    });
+
+    const store = createAnalysisContextStore();
+    const derived = createDerivedDatasetRegistry();
+    const failedRun = {
+      run_id: "recover-run-1",
+      label: "CoFeB Recoverable",
+      lifecycle: "failed",
+      recovery_status: null,
+      failure_reason: "Post-solver publication failure",
+      stage_kinds: ["eigenmodes"],
+      is_active_session_run: false,
+      can_delete: true,
+      capabilities: {
+        has_fourier_spectrum: false,
+        has_eigenmodes: false,
+        has_response: false,
+        has_hysteresis: false,
+        has_tables: false,
+      },
+      tasks: [],
+    };
+    analysisRunCatalogStore.setRunsForTesting([failedRun], "recover-run-1");
+    store.setActiveSource({
+      kind: "saved-run",
+      id: "saved-run:recover-run-1",
+      runId: "recover-run-1",
+      label: "CoFeB Recoverable",
+      discretization: "fem",
+      status: "completed",
+    });
+
+    const host = dom.document.createElement("div");
+    dom.document.body.appendChild(host);
+    const root = createRoot(host);
+    const CenterWorkspace = eigensolveAnalysisPlugin.CenterWorkspace;
+
+    const flush = async () => {
+      for (let i = 0; i < 6; i += 1) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 10));
+        });
+      }
+    };
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider
+            value={
+              {
+                api,
+                analysisContext: store,
+                derivedDatasets: derived,
+                commands: {
+                  execute: vi.fn(),
+                  subscribe: () => () => undefined,
+                  getSessionScopeKey: () => null,
+                },
+                session: { activeSessionId: "S-recover" },
+                project: null,
+              } as unknown as KernelApi
+            }
+          >
+            <CenterWorkspace store={store} datasetRegistry={derived} isActive={true} />
+          </KernelContext.Provider>,
+        );
+      });
+      await flush();
+
+      expect(host.textContent).toContain("Publication failed");
+      expect(host.textContent).not.toContain("7.42");
+
+      // Simulate recovery completing for the exact same open run without reselecting source.
+      recoveredOnServer = true;
+      await act(async () => {
+        analysisRunCatalogStore.setRunsForTesting(
+          [
+            {
+              ...failedRun,
+              recovery_status: "recovered",
+              recovered_generation_id: "sha256:recoveredgen",
+              mode_count: 1,
+              saved_mode_count: 1,
+              capabilities: {
+                ...failedRun.capabilities,
+                has_eigenmodes: true,
+              },
+            },
+          ],
+          "recover-run-1",
+        );
+      });
+      await flush();
+
+      expect(host.textContent).toContain("Recovered");
+      expect(host.textContent).toContain("7.42");
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      analysisRunCatalogStore.reset();
+      eigensolveModuleStore.reset();
+      dom.restore();
+    }
   });
 
   it("classifies k=0 (FMR) vs multi-k Dispersion, enriches spectrum.v3 metadata, and computes airbox-safe uniform FMR coupling eta", async () => {
