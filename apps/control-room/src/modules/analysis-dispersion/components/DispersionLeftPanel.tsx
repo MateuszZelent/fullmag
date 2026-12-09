@@ -16,7 +16,7 @@ import { deriveModalPublicationUiState, isModalCatalogRun } from "@/modules/insp
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import {
-  buildFourierDispersionHeatmap,
+  getDefaultFourierDispersionHeatmap,
   resolveDispersionBundle,
 } from "../dispersionModel";
 import { useDispersionSelector } from "../dispersionStore";
@@ -53,7 +53,7 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
   const angleDeg = useDispersionSelector((s) => s.angleDeg);
   const { nativeFourierSpectrum, nativeBlochDispersion } = useScopedDispersionSpectra();
   const nativeFourierGrid = useMemo(
-    () => nativeFourierSpectrum ? buildFourierDispersionHeatmap(nativeFourierSpectrum) : null,
+    () => nativeFourierSpectrum ? getDefaultFourierDispersionHeatmap(nativeFourierSpectrum) : null,
     [nativeFourierSpectrum],
   );
   const nativeBlochPoints = nativeBlochDispersion

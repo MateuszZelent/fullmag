@@ -18,7 +18,7 @@ import {
   useRef,
   useState,
   type JSX,
-  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
 } from "react";
 
 import {
@@ -186,6 +186,7 @@ export function FourierDispersionSpectrumCard({
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const isSinglePointK = payload.kVectorsRadPerM.length === 1;
 
   const componentOptions = useMemo(() => {
     const opts: { label: string; value: string }[] = [{ label: "Total", value: "total" }];
@@ -207,9 +208,8 @@ export function FourierDispersionSpectrumCard({
         broadeningGHz,
         kernel,
         nFreqBins: freqBins,
-        dynamicRangeDb: Math.max(10, Math.min(80, Math.abs(dbMax - dbMin))),
       }),
-    [broadeningGHz, dbMax, dbMin, effectiveComponent, freqBins, kernel, payload],
+    [broadeningGHz, effectiveComponent, freqBins, kernel, payload],
   );
 
   // Active axis ranges (manual override or auto grid bounds)
@@ -671,7 +671,7 @@ export function FourierDispersionSpectrumCard({
       cancelAnimationFrame(raf);
       ro.disconnect();
     };
-  }, []);
+  }, [isSinglePointK]);
 
   const mapPointerToPhysical = useCallback(
     (clientX: number, clientY: number) => {
@@ -694,7 +694,9 @@ export function FourierDispersionSpectrumCard({
   );
 
   const projectionAxis = useMemo(
-    () => classifyWavevectorAxis(direction?.[0] ?? 0, direction?.[1] ?? 0, direction?.[2] ?? 0),
+    () => direction
+      ? classifyWavevectorAxis(direction[0], direction[1], direction[2])
+      : { axisLabel: "k-path s" as const, axisUnit: [0, 0, 0] as const },
     [direction],
   );
 
@@ -759,11 +761,12 @@ export function FourierDispersionSpectrumCard({
     [grid, payload, projectionAxis, viewFMax, viewFMin, viewKMax, viewKMin],
   );
 
-  const handleMouseDown = useCallback(
-    (event: ReactMouseEvent<HTMLCanvasElement>) => {
-      if (event.button !== 0) return;
+  const handlePointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLCanvasElement>) => {
+      if (event.button !== 0 || event.isPrimary === false) return;
       const hit = mapPointerToPhysical(event.clientX, event.clientY);
       if (!hit || !hit.inPlot) return;
+      event.currentTarget.setPointerCapture?.(event.pointerId);
       setDragBox({
         startX: hit.localX,
         startY: hit.localY,
@@ -775,7 +778,8 @@ export function FourierDispersionSpectrumCard({
   );
 
   const handlePointerMove = useCallback(
-    (event: ReactMouseEvent<HTMLCanvasElement>) => {
+    (event: ReactPointerEvent<HTMLCanvasElement>) => {
+      if (event.isPrimary === false) return;
       const hit = mapPointerToPhysical(event.clientX, event.clientY);
       if (!hit) return;
       if (dragBox) {
@@ -814,9 +818,9 @@ export function FourierDispersionSpectrumCard({
     [dragBox, findNearestModeAt, grid, mapPointerToPhysical, showPeaks],
   );
 
-  const handleMouseUp = useCallback(
-    (event: ReactMouseEvent<HTMLCanvasElement>) => {
-      if (!dragBox) return;
+  const handlePointerUp = useCallback(
+    (event: ReactPointerEvent<HTMLCanvasElement>) => {
+      if (!dragBox || event.isPrimary === false) return;
       const hit = mapPointerToPhysical(event.clientX, event.clientY);
       const dx = Math.abs((hit?.localX ?? dragBox.curX) - dragBox.startX);
       const dy = Math.abs((hit?.localY ?? dragBox.curY) - dragBox.startY);
@@ -887,6 +891,7 @@ export function FourierDispersionSpectrumCard({
               kVectorRadPerM: [kx, ky, kz], requestedKRadPerM: requested, samplingMode: sampling,
               fieldAvailable: candidate.field_available, phaseAlignmentRad: candidate.phase_alignment_rad,
               runId: result.run_id ?? payload.runId, generationId: result.generation_id ?? payload.generationId,
+              stageId: payload.stageId,
             });
           })
           .catch(() => {
@@ -968,7 +973,6 @@ export function FourierDispersionSpectrumCard({
     );
   };
 
-  const isSinglePointK = payload.kVectorsRadPerM.length === 1;
   const inspectedIndex = inspectedK?.payload === payload ? inspectedK.index : null;
   const activeKTargetRadPerM = useMemo<readonly [number, number, number]>(() => {
     if (inspectedIndex !== null) return grid.kVectorsRadPerM[inspectedIndex]!;
@@ -1235,6 +1239,7 @@ export function FourierDispersionSpectrumCard({
                     modeId: cand.modeId,
                     frequencyGHz: cand.frequencyGHz,
                     kCoordRadPerUm: plotCoordinateOfVector(kRanking.resolvedKRadPerM),
+                    axisLabel: projectionAxis.axisLabel,
                     peakIntensity: cand.weight,
                     kVectorRadPerM: kRanking.resolvedKRadPerM,
                     fieldAvailable: cand.fieldAvailable,
@@ -1242,6 +1247,7 @@ export function FourierDispersionSpectrumCard({
                     samplingMode: kRanking.samplingMode,
                     ...(payload.runId ? { runId: payload.runId } : {}),
                     ...(payload.generationId ? { generationId: payload.generationId } : {}),
+                    ...(payload.stageId ? { stageId: payload.stageId } : {}),
                   };
                   selectRankedMode(next);
                 }}
@@ -1250,7 +1256,7 @@ export function FourierDispersionSpectrumCard({
               >
                 <span>
                   {cand.modeId} · {cand.frequencyGHz.toFixed(3)} GHz
-                  {cand.clusterSize > 1 ? ` (cluster ×${cand.clusterSize})` : ""}
+                  {cand.clusterSize > 1 ? ` · frequency group ×${cand.clusterSize}` : ""}
                   {cand.fieldAvailable === false ? " [no 3D field]" : ""}
                 </span>
               </Button>
@@ -1272,19 +1278,22 @@ export function FourierDispersionSpectrumCard({
             ref={canvasRef}
             aria-label="Interactive 2D finite-sample FEM dispersion spectrum heatmap I(k, f). Click a mode to inspect and jump to 2D/3D visualization; drag to zoom; double-click to reset."
             onDoubleClick={() => dispersionModuleStore.resetFourierPlotRanges()}
-            onMouseDown={handleMouseDown}
-            onMouseLeave={() => {
+            onPointerDown={handlePointerDown}
+            onPointerLeave={() => setHoverInfo(null)}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onLostPointerCapture={() => setDragBox(null)}
+            onPointerCancel={() => {
               setHoverInfo(null);
               setDragBox(null);
             }}
-            onMouseMove={handlePointerMove}
-            onMouseUp={handleMouseUp}
             style={{
               position: "absolute",
               inset: 0,
               width: "100%",
               height: "100%",
               display: "block",
+              touchAction: "pan-y",
               cursor: dragBox ? "zoom-in" : "crosshair",
             }}
           />
@@ -1321,11 +1330,13 @@ export function FourierDispersionSpectrumCard({
           >
             <Badge variant="accent">Mode #{selectedMode.modeIndex + 1}</Badge>
             <strong>{formatScientificNumber(selectedMode.frequencyGHz, 3, "GHz")}</strong>
-            <span style={{ color: "var(--fm-text-secondary)" }}>
-              {selectedMode.isSymmetricStandingWave
-                ? `k = ±${Math.abs(selectedMode.kCoordRadPerUm).toFixed(2)}\u2009rad/μm`
-                : `k = ${formatScientificNumber(selectedMode.kCoordRadPerUm, 2, "rad/μm")}`}
-            </span>
+            {!isSinglePointK && (
+              <span style={{ color: "var(--fm-text-secondary)" }}>
+                {selectedMode.isSymmetricStandingWave
+                  ? `${selectedMode.axisLabel ?? "k"} = ±${Math.abs(selectedMode.kCoordRadPerUm).toFixed(2)}\u2009rad/μm`
+                  : `${selectedMode.axisLabel ?? "k"} = ${formatScientificNumber(selectedMode.kCoordRadPerUm, 2, "rad/μm")}`}
+              </span>
+            )}
             {selectedMode.kVectorRadPerM && (
               <span>k = ({selectedMode.kVectorRadPerM.map((v) => (v * 1e-6).toFixed(2)).join(", ")}) rad/μm</span>
             )}
@@ -1462,6 +1473,7 @@ export function FourierDispersionSpectrumCard({
                   samplingMode: kRanking.samplingMode,
                   runId: payload.runId,
                   generationId: payload.generationId,
+                  stageId: payload.stageId,
                 });
               }}
             >
@@ -1469,7 +1481,7 @@ export function FourierDispersionSpectrumCard({
               {kRanking.candidates.map((candidate) => (
                 <option key={candidate.modeId} value={candidate.modeId}>
                   {candidate.modeId} · {candidate.frequencyGHz.toFixed(3)} GHz
-                  {candidate.clusterSize > 1 ? ` · cluster ×${candidate.clusterSize}` : ""}
+                  {candidate.clusterSize > 1 ? ` · frequency group ×${candidate.clusterSize}` : ""}
                   {candidate.fieldAvailable === false ? " · no field" : ""}
                 </option>
               ))}

@@ -51,6 +51,7 @@ export interface SelectedFourierMode {
   readonly peakIntensity: number;
   readonly runId?: string;
   readonly generationId?: string;
+  readonly stageId?: string;
   readonly fieldAvailable?: boolean;
   readonly phaseAlignmentRad?: number;
   readonly requestedKRadPerM?: readonly [number, number, number];

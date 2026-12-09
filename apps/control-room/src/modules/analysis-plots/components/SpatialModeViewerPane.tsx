@@ -919,12 +919,12 @@ export function SpatialModeViewerPane({
 
   const [chordZeroCrossings, setChordZeroCrossings] = useState<number>(0);
 
-  const compareDiffIncompatibility = useMemo<string | null>(() => {
+  const compareDifference = useMemo(() => {
     if (mode !== "compare-ab" || !primarySlice || !secondarySlice) return null;
     const m0Dir = primaryResolved.data?.m0Dir ?? [0, 0, 1];
     const alignGlobalPhase =
       primaryRef?.sourceKind === "eigen-mode" && secondaryRef?.sourceKind === "eigen-mode";
-    const diff = computeModeSliceDifference(
+    return computeModeSliceDifference(
       primarySlice,
       secondarySlice,
       effectiveRepresentation,
@@ -939,9 +939,6 @@ export function SpatialModeViewerPane({
         alignGlobalPhase,
       },
     );
-    return diff.compatible
-      ? null
-      : (diff.incompatibilityReason ?? "Slices are physically incompatible for subtraction.");
   }, [
     effectiveComponent,
     effectiveRepresentation,
@@ -2202,14 +2199,19 @@ export function SpatialModeViewerPane({
 
             <div className="fm-spatial-viewer__compare-cell fm-spatial-viewer__compare-cell--diff">
               <div className="fm-spatial-viewer__compare-label">
-                <span>Diff (A − B)</span>
-                {isSquareNanodisk ? <span>1:1 disk</span> : null}
+                <span>Slice difference (A − B)</span>
+                {compareDifference?.compatible ? (
+                  <span>
+                    {compareDifference.overlapCellCount} shared cells · nearest-neighbor sampling
+                    {compareDifference.appliedGlobalPhaseGaugeRad != null ? " · global phase aligned" : ""}
+                  </span>
+                ) : null}
               </div>
               {secondarySlice ? (
-                compareDiffIncompatibility ? (
+                compareDifference?.compatible === false ? (
                   <AnalyzeStateNotice
                     compact
-                    message={compareDiffIncompatibility}
+                    message={compareDifference.incompatibilityReason ?? "Slices are physically incompatible for subtraction."}
                     state="partial"
                     title="Incompatible for A − B"
                   />

@@ -313,7 +313,7 @@ export function OverlapMatrixCard({
         ) : (
           <div
             role="grid"
-            aria-label="Hermitian mode overlap matrix"
+            aria-label="Pairwise Hermitian overlaps in the selected mode basis"
             style={{
               display: "grid",
               gridTemplateColumns: `52px repeat(${overlap.size}, minmax(36px, 1fr))`,

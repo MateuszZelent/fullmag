@@ -109,7 +109,7 @@
 
 .fm-analysis-plots__physical-context {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
   gap: var(--fm-space-1) var(--fm-space-3);
   min-width: 0;
   padding: var(--fm-space-2) var(--fm-space-3);
@@ -120,6 +120,11 @@
 
 .fm-analysis-plots__physical-context > * {
   min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+[data-slot="eigenmode-spectrum-card"] .fm-analysis-plots__header h3 {
+  white-space: normal;
   overflow-wrap: anywhere;
 }
 

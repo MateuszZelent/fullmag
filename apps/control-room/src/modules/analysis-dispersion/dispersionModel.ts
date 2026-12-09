@@ -2719,7 +2719,7 @@ export interface RankedFourierKModeCandidate {
   readonly phaseAlignmentRad: number;
   readonly clusterId: number;
   readonly clusterSize: number;
-  readonly clusterSubspaceWeight: number;
+  readonly clusterSampledPowerSum: number;
   readonly fieldAvailable?: boolean;
 }
 
@@ -2728,7 +2728,7 @@ export interface RankedFourierKCluster {
   readonly modeIndices: readonly number[];
   readonly modeIds: readonly string[];
   readonly centerFrequencyGHz: number;
-  readonly subspaceWeight: number;
+  readonly sampledPowerSum: number;
 }
 
 export interface FourierKRankingResult {
@@ -2945,9 +2945,25 @@ export function parseNativeFourierSpectrumPayload(
   };
 }
 
+const defaultFourierGrids = new WeakMap<
+  NativeEigenFourierSpectrumPayload,
+  FourierDispersionSpectrumGrid
+>();
+
+export function getDefaultFourierDispersionHeatmap(
+  payload: NativeEigenFourierSpectrumPayload,
+): FourierDispersionSpectrumGrid {
+  const cached = defaultFourierGrids.get(payload);
+  if (cached) return cached;
+
+  const grid = buildFourierDispersionHeatmap(payload);
+  defaultFourierGrids.set(payload, grid);
+  return grid;
+}
+
 /**
- * Synthesizes a 2D Lorentzian-broadened finite-sample FEM dispersion spectrum `I(k, f)`
- * directly from `eigen/fourier_spectrum.v1.json`.
+ * Synthesizes a broadened finite-sample spectrum I(k, f) from the saved
+ * spatial Fourier projections.
  */
 export function buildFourierDispersionHeatmap(
   payload: NativeEigenFourierSpectrumPayload,
@@ -3266,6 +3282,7 @@ export function pickNearestFourierMode(
           ...(options.payload?.generationId
             ? { generationId: options.payload.generationId }
             : {}),
+          ...(options.payload?.stageId ? { stageId: options.payload.stageId } : {}),
           ...(typeof sourceMode?.fieldAvailable === "boolean"
             ? { fieldAvailable: sourceMode.fieldAvailable }
             : {}),
@@ -3285,7 +3302,8 @@ export function pickNearestFourierMode(
  * Ranks all eigenmode candidates and near-degenerate clusters at a requested
  * 3D wavevector `k_*` (rad/m), explicitly distinguishing exact grid hits from
  * nearest-grid-sample lookups and preserving signed `+k` vs `-k`, stable mode
- * IDs, missing-field flags, and run/generation identity (Audit §5.2–§5.3, §8).
+ * IDs, missing-field flags, and run/generation identity. Frequency groups use
+ * sums of sampled modal powers. The exact field query can use a Gram metric.
  */
 export function rankFourierModesAtK(
   payload: NativeEigenFourierSpectrumPayload,
@@ -3339,11 +3357,12 @@ export function rankFourierModesAtK(
     const m = payload.modes[i]!;
     if (options.fMinGHz != null && m.frequencyGHz < options.fMinGHz) continue;
     if (options.fMaxGHz != null && m.frequencyGHz > options.fMaxGHz) continue;
-    const series =
-      comp !== "total" && m.intensityByComponent[comp]
-        ? m.intensityByComponent[comp]!
-        : m.intensityTotal;
-    const weight = Math.max(0, series[bestIdx] ?? 0);
+    const series = comp === "total" ? m.intensityTotal : m.intensityByComponent[comp];
+    const sampledPower = series?.[bestIdx];
+    if (series?.length !== kVecs.length || sampledPower == null || !Number.isFinite(sampledPower)) {
+      continue;
+    }
+    const weight = Math.max(0, sampledPower);
     let phaseAlignmentRad = 0;
     let largestAmplitude = 1e-15;
     for (const axis of comp === "total" ? ["x", "y", "z"] : [comp]) {
@@ -3387,7 +3406,7 @@ export function rankFourierModesAtK(
     }
   }
 
-  const clusterInfo = new Map<number, { clusterId: number; size: number; subspaceWeight: number }>();
+  const clusterInfo = new Map<number, { clusterId: number; size: number; sampledPowerSum: number }>();
   const clusters: RankedFourierKCluster[] = groups.map((group, clusterId) => {
     let fSum = 0;
     let wSum = 0;
@@ -3401,14 +3420,14 @@ export function rankFourierModesAtK(
       modeIds.push(m.modeId);
     }
     for (const idx of group) {
-      clusterInfo.set(idx, { clusterId, size: group.length, subspaceWeight: wSum });
+      clusterInfo.set(idx, { clusterId, size: group.length, sampledPowerSum: wSum });
     }
     return {
       clusterId,
       modeIndices,
       modeIds,
       centerFrequencyGHz: fSum / group.length,
-      subspaceWeight: wSum,
+      sampledPowerSum: wSum,
     };
   });
 
@@ -3424,7 +3443,7 @@ export function rankFourierModesAtK(
         phaseAlignmentRad: m.phaseAlignmentRad,
         clusterId: ci.clusterId,
         clusterSize: ci.size,
-        clusterSubspaceWeight: ci.subspaceWeight,
+        clusterSampledPowerSum: ci.sampledPowerSum,
         fieldAvailable: m.fieldAvailable,
       };
     })

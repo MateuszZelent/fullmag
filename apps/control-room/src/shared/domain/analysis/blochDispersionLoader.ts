@@ -17,6 +17,7 @@ import type {
   AnalysisResultItemPageResource,
   FrequencyDomainJsonArtifactResource,
 } from "@/kernel/api/apiTypes";
+import { parseCanonicalFieldVectorResourceKey } from "@/kernel/api/fieldQueryIdentity";
 import {
   computeBlochPathCoordinatesRadPerUm,
   formatBlochWavevector,
@@ -52,6 +53,10 @@ export interface BlochDispersionModePoint {
   readonly kCoordRadPerUm: number;
   readonly quantityId?: string;
   readonly snapshotId?: string;
+  readonly fieldResourceKey?: string;
+  readonly fieldRevision?: string;
+  readonly datasetId?: string;
+  readonly datasetRevision?: string;
   readonly hasSpatialVector: boolean;
   readonly runId?: string;
   readonly folderPath?: string;
@@ -171,6 +176,7 @@ export interface BlochDispersionParseContext {
   readonly projectId?: string;
   readonly stageId?: string;
   readonly datasetId?: string;
+  readonly datasetRevision?: string;
   readonly discretization?: "fdm" | "fem";
 }
 
@@ -289,6 +295,8 @@ export function parseNativeBlochDispersionPayload(
     readonly kVectorRadPerM: readonly [number, number, number];
     readonly quantityId?: string;
     readonly snapshotId?: string;
+    readonly fieldResourceKey?: string;
+    readonly fieldRevision?: string;
     readonly hasSpatialVector: boolean;
   }
 
@@ -404,10 +412,14 @@ export function parseNativeBlochDispersionPayload(
       : isAnalysisField(fieldRefFieldId)
         ? fieldRefFieldId
         : null;
+    const rawResourceKey = rec.mode_field_resource_key ?? fieldRef?.resource_key;
+    const fieldResourceKey = typeof rawResourceKey === "string" ? rawResourceKey : undefined;
+    const fieldRequest = fieldResourceKey ? parseCanonicalFieldVectorResourceKey(fieldResourceKey) : null;
+    const fieldRevision = typeof fieldRef?.field_revision === "string" ? fieldRef.field_revision : undefined;
     const quantityId =
       typeof rec.quantityId === "string" && rec.quantityId.length > 0
         ? rec.quantityId
-        : directFieldId ??
+        : fieldRequest?.quantityId ?? directFieldId ??
           rawModeFieldId ??
           (typeof fieldRef?.quantity_id === "string" && fieldRef.quantity_id.length > 0
             ? fieldRef.quantity_id
@@ -415,9 +427,7 @@ export function parseNativeBlochDispersionPayload(
     const snapshotId =
       typeof rec.snapshotId === "string" && rec.snapshotId.length > 0
         ? rec.snapshotId
-        : directFieldId
-          ? undefined
-          : fieldRefFieldId ?? undefined;
+        : fieldRequest?.snapshotId ?? (directFieldId ? undefined : fieldRefFieldId ?? undefined);
     const completeness = (rec.status as { completeness?: string } | null)?.completeness;
     const explicitUnavailable = fieldRef?.status === "unavailable" || completeness === "spectrum_only";
     const hasSpatialVector =
@@ -425,7 +435,7 @@ export function parseNativeBlochDispersionPayload(
         ? rec.mode_field_available
         : explicitUnavailable
           ? false
-          : Boolean(directFieldId || fieldRefFieldId || rawModeFieldId);
+          : Boolean(fieldRequest || directFieldId || fieldRefFieldId || rawModeFieldId);
 
     prelim.push({
       id,
@@ -439,6 +449,8 @@ export function parseNativeBlochDispersionPayload(
       kVectorRadPerM: kVec,
       ...(quantityId ? { quantityId } : {}),
       ...(snapshotId ? { snapshotId } : {}),
+      ...(fieldResourceKey ? { fieldResourceKey } : {}),
+      ...(fieldRevision ? { fieldRevision } : {}),
       hasSpatialVector,
     });
   }
@@ -510,11 +522,15 @@ export function parseNativeBlochDispersionPayload(
       kCoordRadPerUm: sInfo?.coord ?? 0,
       ...(m.quantityId ?? fallbackQuantityId ? { quantityId: m.quantityId ?? fallbackQuantityId } : {}),
       ...(m.snapshotId ? { snapshotId: m.snapshotId } : {}),
+      ...(m.fieldResourceKey ? { fieldResourceKey: m.fieldResourceKey } : {}),
+      ...(m.fieldRevision ? { fieldRevision: m.fieldRevision } : {}),
       hasSpatialVector: m.hasSpatialVector,
       ...(ctx.runId ? { runId: ctx.runId } : {}),
       ...(ctx.folderPath ? { folderPath: ctx.folderPath } : {}),
       ...(ctx.projectId ? { projectId: ctx.projectId } : {}),
       ...(ctx.stageId ? { stageId: ctx.stageId } : {}),
+      ...(ctx.datasetId ? { datasetId: ctx.datasetId } : {}),
+      ...(ctx.datasetRevision ? { datasetRevision: ctx.datasetRevision } : {}),
       discretization: ctx.discretization ?? "fem",
     };
   });
@@ -787,6 +803,7 @@ export async function loadNativeBlochDispersionForSource(
       ...(projectId ? { projectId } : {}),
       stageId: resolvedStageId,
       datasetId: eigenDataset.dataset_id,
+      datasetRevision: expectedRevision ?? eigenDataset.dataset_revision,
       discretization: source.discretization ?? "fem",
     });
     if (parsedFromItems) return parsedFromItems;
@@ -808,6 +825,7 @@ export async function loadNativeBlochDispersionForSource(
           ...(projectId ? { projectId } : {}),
           stageId: resolvedStageId,
           datasetId: eigenDataset.dataset_id,
+          datasetRevision: expectedRevision ?? eigenDataset.dataset_revision,
           discretization: source.discretization ?? "fem",
         });
       }

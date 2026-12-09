@@ -28,7 +28,7 @@ import { DISPERSION_RIGHT_TOOL_PANELS } from "./components/DispersionRightToolPa
 import { FourierDispersionSpectrumCard } from "./components/FourierDispersionSpectrumCard";
 import { Ifc2DCanvas } from "./components/Ifc2DCanvas";
 import {
-  buildFourierDispersionHeatmap,
+  getDefaultFourierDispersionHeatmap,
   formatScientificNumber,
   openDispersionFrequencySlice,
   resolveDispersionBundle,
@@ -80,7 +80,7 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
   const suppressRidgeCutoffArtifacts = useDispersionSelector((s) => s.suppressRidgeCutoffArtifacts);
 
   const nativeFourierGrid = useMemo(
-    () => (nativeFourierSpectrum ? buildFourierDispersionHeatmap(nativeFourierSpectrum) : null),
+    () => (nativeFourierSpectrum ? getDefaultFourierDispersionHeatmap(nativeFourierSpectrum) : null),
     [nativeFourierSpectrum],
   );
   const nativeBlochPoints = useMemo(

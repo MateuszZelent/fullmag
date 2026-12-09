@@ -468,6 +468,12 @@ point therefore leaves `overlap_prev` empty for a subspace edge and keeps the
 subspace decision in the internal confidence/diagnostic path until the V2
 artifact extension defines explicit principal-angle fields.
 
+Analyze displays pairwise overlaps in the selected mode basis. For a degenerate
+group, use principal angles to assess continuity of the subspace. The A/B
+slice difference samples the occupied intersection by nearest neighbor and
+can align a global complex phase. A cross-grid finite-element norm requires a
+common basis and its mass weights.
+
 The tracker forms candidate groups from numerical complex-frequency proximity,
 not a physical degeneracy classification.  With real and imaginary
 frequencies in Hz, the current private policy is
@@ -533,6 +539,12 @@ operator-input and phase hashes derive from their actual plan/state preimages.
 The test completion record is not evidence of an executed relaxation solver.
 
 ## Artifact contract
+
+On a saved Fourier grid, mode ranking uses the recorded power for the chosen
+component at the resolved grid sample. Nearby frequencies form groups with
+summed modal powers. The sum is invariant under a change of basis within a
+group when the basis is orthonormal in the projection metric. An exact
+field-based subspace projection uses the Gram metric of the mode vectors.
 
 The runner writes:
 
