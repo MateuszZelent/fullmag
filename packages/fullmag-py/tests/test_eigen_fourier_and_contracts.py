@@ -61,6 +61,32 @@ def _base_cofeb_problem(
 # ---------------------------------------------------------------------------
 
 
+def test_positional_fourier_projection_preserves_components_and_amplitudes() -> None:
+    projection = fm.FourierProjection(
+        "line", (1.0, 0.0, 0.0), 0.0, 1.0, 2, (), ("z",), "fem_volume", True,
+    )
+    assert projection.to_ir() == fm.FourierProjection.line(
+        k_min=0.0, k_max=1.0, count=2, components=("z",), include_complex_amplitudes=True,
+    ).to_ir()
+
+
+def test_positional_frequency_response_preserves_operator_and_equilibrium() -> None:
+    response = fm.FrequencyResponse(
+        (fm.SaveResponse("m_complex"),), (2.4e9,), (1.0, 0.0, 0.0), 0.25,
+        "linearized_llg", "relax",
+    )
+    assert response.to_ir()["equilibrium"] == {"kind": "relaxed_initial_state"}
+    assert response.to_ir()["operator"]["kind"] == "linearized_llg"
+
+
+def test_positional_frequency_response_stage_preserves_output_and_demag() -> None:
+    from fullmag.world import FrequencyResponseStageSpec
+
+    stage = FrequencyResponseStageSpec((2.4e9,), (1.0, 0.0, 0.0), 0.25, "m_complex", False)
+    assert stage.observable == "m_complex"
+    assert stage.include_demag is False
+
+
 def test_fourier_projection_line_and_explicit_ir_roundtrip() -> None:
     line = fm.FourierProjection.line(
         direction=(1.0, 0.0, 0.0),

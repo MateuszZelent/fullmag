@@ -13116,20 +13116,20 @@
           "control": "quantity",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "K min rad per m parameter for FourierProjection (m).",
+          "meaning": "K min rad per m parameter for FourierProjection (rad/m).",
           "name": "k_min_rad_per_m",
           "required": false,
-          "unit": "m"
+          "unit": "rad/m"
         },
         {
           "annotation": "float | None",
           "control": "quantity",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "K max rad per m parameter for FourierProjection (m).",
+          "meaning": "K max rad per m parameter for FourierProjection (rad/m).",
           "name": "k_max_rad_per_m",
           "required": false,
-          "unit": "m"
+          "unit": "rad/m"
         },
         {
           "annotation": "int | None",
@@ -13147,98 +13147,10 @@
           "default": [],
           "default_repr": "()",
           "kind": "positional_or_keyword",
-          "meaning": "K vectors rad per m parameter for FourierProjection (m).",
+          "meaning": "K vectors rad per m parameter for FourierProjection (rad/m).",
           "name": "k_vectors_rad_per_m",
           "required": false,
-          "unit": "m"
-        },
-        {
-          "annotation": "tuple[float, float, float] | None",
-          "control": "vec3",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "meaning": "Origin rad per m parameter for FourierProjection (m).",
-          "name": "origin_rad_per_m",
-          "required": false,
-          "unit": "m"
-        },
-        {
-          "annotation": "tuple[float, float, float] | None",
-          "control": "vec3",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "meaning": "E1 parameter for FourierProjection (tuple[float, float, float] | None).",
-          "name": "e1",
-          "required": false,
-          "unit": "1"
-        },
-        {
-          "annotation": "tuple[float, float, float] | None",
-          "control": "vec3",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "meaning": "E2 parameter for FourierProjection (tuple[float, float, float] | None).",
-          "name": "e2",
-          "required": false,
-          "unit": "1"
-        },
-        {
-          "annotation": "float | None",
-          "control": "quantity",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "meaning": "K1 min rad per m parameter for FourierProjection (m).",
-          "name": "k1_min_rad_per_m",
-          "required": false,
-          "unit": "m"
-        },
-        {
-          "annotation": "float | None",
-          "control": "quantity",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "meaning": "K1 max rad per m parameter for FourierProjection (m).",
-          "name": "k1_max_rad_per_m",
-          "required": false,
-          "unit": "m"
-        },
-        {
-          "annotation": "int | None",
-          "control": "integer",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "meaning": "N1 parameter for FourierProjection (int | None).",
-          "name": "n1",
-          "required": false
-        },
-        {
-          "annotation": "float | None",
-          "control": "quantity",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "meaning": "K2 min rad per m parameter for FourierProjection (m).",
-          "name": "k2_min_rad_per_m",
-          "required": false,
-          "unit": "m"
-        },
-        {
-          "annotation": "float | None",
-          "control": "quantity",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "meaning": "K2 max rad per m parameter for FourierProjection (m).",
-          "name": "k2_max_rad_per_m",
-          "required": false,
-          "unit": "m"
-        },
-        {
-          "annotation": "int | None",
-          "control": "integer",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "meaning": "N2 parameter for FourierProjection (int | None).",
-          "name": "n2",
-          "required": false
+          "unit": "rad/m"
         },
         {
           "annotation": "tuple[str, ...]",
@@ -13272,6 +13184,94 @@
           "kind": "positional_or_keyword",
           "meaning": "Include complex amplitudes parameter for FourierProjection (bool).",
           "name": "include_complex_amplitudes",
+          "required": false
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Origin rad per m parameter for FourierProjection (rad/m).",
+          "name": "origin_rad_per_m",
+          "required": false,
+          "unit": "rad/m"
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "E1 parameter for FourierProjection (tuple[float, float, float] | None).",
+          "name": "e1",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "E2 parameter for FourierProjection (tuple[float, float, float] | None).",
+          "name": "e2",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "K1 min rad per m parameter for FourierProjection (rad/m).",
+          "name": "k1_min_rad_per_m",
+          "required": false,
+          "unit": "rad/m"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "K1 max rad per m parameter for FourierProjection (rad/m).",
+          "name": "k1_max_rad_per_m",
+          "required": false,
+          "unit": "rad/m"
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "N1 parameter for FourierProjection (int | None).",
+          "name": "n1",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "K2 min rad per m parameter for FourierProjection (rad/m).",
+          "name": "k2_min_rad_per_m",
+          "required": false,
+          "unit": "rad/m"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "K2 max rad per m parameter for FourierProjection (rad/m).",
+          "name": "k2_max_rad_per_m",
+          "required": false,
+          "unit": "rad/m"
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "N2 parameter for FourierProjection (int | None).",
+          "name": "n2",
           "required": false
         },
         {
@@ -13388,24 +13388,6 @@
           "required": false,
           "unit": "rad",
           "validation": "Finite"
-        },
-        {
-          "annotation": "SpatialRfProfile | Mapping[str, object] | None",
-          "control": "expression",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "meaning": "Excitation spatial profile parameter for FrequencyResponse (SpatialRfProfile | Mapping[str, object] | None).",
-          "name": "excitation_spatial_profile",
-          "required": false
-        },
-        {
-          "annotation": "tuple[float, float, float] | None",
-          "control": "vec3",
-          "default_repr": "None",
-          "kind": "positional_or_keyword",
-          "meaning": "Excitation field t parameter for FrequencyResponse (tuple[float, float, float] | None).",
-          "name": "excitation_field_t",
-          "required": false
         },
         {
           "annotation": "str",
@@ -13604,6 +13586,25 @@
           "problem_ir": "`dynamics`",
           "required": false,
           "validation": "Typed `LLG` dynamics contract"
+        },
+        {
+          "annotation": "SpatialRfProfile | Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Excitation spatial profile parameter for FrequencyResponse (SpatialRfProfile | Mapping[str, object] | None).",
+          "name": "excitation_spatial_profile",
+          "required": false
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "vec3",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Excitation field t parameter for FrequencyResponse (T).",
+          "name": "excitation_field_t",
+          "required": false,
+          "unit": "T"
         }
       ],
       "summary": "Construct a Fullmag FrequencyResponse model object.",
@@ -26553,10 +26554,10 @@
           ],
           "default_repr": "(0.0, 0.0, 0.0)",
           "kind": "positional_or_keyword",
-          "meaning": "K src rad per m parameter for SpatialRfProfile (m).",
+          "meaning": "K src rad per m parameter for SpatialRfProfile (rad/m).",
           "name": "k_src_rad_per_m",
           "required": false,
-          "unit": "m"
+          "unit": "rad/m"
         },
         {
           "annotation": "str | None",
@@ -27316,10 +27317,10 @@
           "control": "quantity",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "K max rad per m parameter for SpinWaveExcitationAnalysis (m).",
+          "meaning": "K max rad per m parameter for SpinWaveExcitationAnalysis (rad/m).",
           "name": "k_max_rad_per_m",
           "required": false,
-          "unit": "m"
+          "unit": "rad/m"
         },
         {
           "annotation": "int",
@@ -33234,9 +33235,10 @@
           "control": "vec3",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Excitation field t parameter for fm.frequency_response (tuple[float, float, float] | None).",
+          "meaning": "Excitation field t parameter for fm.frequency_response (T).",
           "name": "excitation_field_t",
-          "required": false
+          "required": false,
+          "unit": "T"
         },
         {
           "annotation": "str | None",
@@ -33492,9 +33494,10 @@
           "control": "vec3",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Excitation field t parameter for fm.frequency_response_stage (tuple[float, float, float] | None).",
+          "meaning": "Excitation field t parameter for fm.frequency_response_stage (T).",
           "name": "excitation_field_t",
-          "required": false
+          "required": false,
+          "unit": "T"
         },
         {
           "annotation": "str | None",
@@ -39434,10 +39437,10 @@
           "control": "quantity",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "K max rad per m parameter for fm.spin_wave_excitation (m).",
+          "meaning": "K max rad per m parameter for fm.spin_wave_excitation (rad/m).",
           "name": "k_max_rad_per_m",
           "required": false,
-          "unit": "m"
+          "unit": "rad/m"
         },
         {
           "annotation": "int",
@@ -47378,10 +47381,10 @@
           "control": "quantity",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "K max rad per m parameter for study.spin_wave_excitation (m).",
+          "meaning": "K max rad per m parameter for study.spin_wave_excitation (rad/m).",
           "name": "k_max_rad_per_m",
           "required": false,
-          "unit": "m"
+          "unit": "rad/m"
         },
         {
           "annotation": "int",
@@ -47886,9 +47889,10 @@
           "control": "vec3",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Excitation field t parameter for study.stages.add_frequency_response (tuple[float, float, float] | None).",
+          "meaning": "Excitation field t parameter for study.stages.add_frequency_response (T).",
           "name": "excitation_field_t",
-          "required": false
+          "required": false,
+          "unit": "T"
         },
         {
           "annotation": "str | None",
@@ -51873,6 +51877,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "ae211f211ac6f36855104fe39827f08de7143c975f14dccff80607119744d2d8",
+  "schema_sha256": "e40acd6dbf0d1354d0c9830f39f521bc192c411f7322bbb2edfea6e940b03258",
   "schema_version": "dsl_schema.v1"
 }

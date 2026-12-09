@@ -1811,8 +1811,6 @@ class FrequencyResponse:
     frequencies_hz: Sequence[float]
     excitation_field_au_per_m: tuple[float, float, float] = (0.0, 0.0, 1.0)
     excitation_phase_rad: float = 0.0
-    excitation_spatial_profile: SpatialRfProfile | Mapping[str, object] | None = None
-    excitation_field_t: tuple[float, float, float] | None = None
     operator: str = "linearized_llg"
     equilibrium_source: str = "provided"
     equilibrium_artifact: str | None = None
@@ -1828,6 +1826,8 @@ class FrequencyResponse:
     equilibrium_mechanics: EquilibriumMechanicalState | None = None
     mechanical_damping_policy: str | None = None
     dynamics: LLG = field(default_factory=LLG)
+    excitation_spatial_profile: SpatialRfProfile | Mapping[str, object] | None = None
+    excitation_field_t: tuple[float, float, float] | None = None
 
     def __post_init__(self) -> None:
         if not self.outputs:

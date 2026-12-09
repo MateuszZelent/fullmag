@@ -2237,9 +2237,15 @@
     },
     {
       "id": "localized_rf_fourier_quantity",
-      "latex": "$F_{n,p}(\\mathbf k)$, $I_{n,p}(\\mathbf k)$",
-      "meaning": "Znormalizowana amplituda zespolona i moc projekcji Fouriera",
-      "si_unit": "$1$ (dla $\\delta\\mathbf m$) lub $\\mathrm{A\\,m^{-1}}$ (dla $\\delta\\mathbf M$)"
+      "latex": "$F_{n,p}(\\mathbf k)$",
+      "meaning": "Znormalizowana amplituda zespolona projekcji Fouriera",
+      "si_unit": "$1$ dla $\\delta\\mathbf m$, $\\mathrm{A\\,m^{-1}}$ dla $\\delta\\mathbf M$"
+    },
+    {
+      "id": "localized_rf_fourier_intensity",
+      "latex": "$I_{n,p}(\\mathbf k)$",
+      "meaning": "Intensywność projekcji Fouriera, $\\lvert F_{n,p}(\\mathbf k)\\rvert^2$",
+      "si_unit": "$1$ dla $\\delta\\mathbf m$, $\\mathrm{A^2\\,m^{-2}}$ dla $\\delta\\mathbf M$"
     }
   ],
   "sources": [

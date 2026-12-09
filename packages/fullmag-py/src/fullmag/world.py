@@ -4171,8 +4171,6 @@ class FrequencyResponseStageSpec:
     frequencies_hz: Sequence[float]
     excitation_field_au_per_m: tuple[float, float, float] | None = None
     excitation_phase_rad: float = 0.0
-    excitation_spatial_profile: SpatialRfProfile | Mapping[str, object] | None = None
-    excitation_field_t: tuple[float, float, float] | None = None
     observable: str | None = None
     include_demag: bool | None = None
     equilibrium_source: str = "provided"
@@ -4187,6 +4185,8 @@ class FrequencyResponseStageSpec:
     include_mechanics: bool | None = None
     equilibrium_mechanics: EquilibriumMechanicalState | None = None
     mechanical_damping_policy: str | None = None
+    excitation_spatial_profile: SpatialRfProfile | Mapping[str, object] | None = None
+    excitation_field_t: tuple[float, float, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)
