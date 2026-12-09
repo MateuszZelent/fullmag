@@ -1747,6 +1747,129 @@ void floquet_positive_tangent_mass_matches_independent_phase_reduction()
 }
 #endif
 
+#if FULLMAG_HAS_MFEM_STACK
+void p2_volume_average_gradient_workspace_uses_prism_face_dofs()
+{
+    const std::vector<double> nodes = {
+        0.0, 0.0, 0.0,
+        1.0, 0.0, 0.0,
+        0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0,
+        1.0, 0.0, 1.0,
+        0.0, 1.0, 1.0};
+    const std::vector<std::uint32_t> cell_types = {FULLMAG_FEM_CELL_PRISM6};
+    const std::vector<std::uint32_t> cell_offsets = {0u, 6u};
+    const std::vector<std::uint32_t> cell_nodes = {0u, 1u, 2u, 3u, 4u, 5u};
+    const std::vector<std::uint64_t> cell_ordinals = {0u};
+    const std::vector<std::uint32_t> cell_markers = {1u};
+    const std::vector<std::uint32_t> no_facet_offsets = {0u};
+    const fullmag_fem_mesh_desc mesh_desc{
+        FULLMAG_FEM_MESH_DESC_ABI_VERSION,
+        sizeof(fullmag_fem_mesh_desc),
+        nodes.data(), nodes.size(),
+        cell_types.data(), cell_types.size(),
+        cell_offsets.data(), cell_offsets.size(),
+        cell_nodes.data(), cell_nodes.size(),
+        cell_ordinals.data(), cell_ordinals.size(),
+        cell_markers.data(), cell_markers.size(),
+        nullptr, 0u,
+        nullptr, 0u,
+        no_facet_offsets.data(), no_facet_offsets.size(),
+        nullptr, 0u,
+        nullptr, 0u,
+        nullptr, 0u,
+        nullptr, 0u,
+        nullptr, 0u};
+
+    void *workspace = nullptr;
+    std::uint64_t phi_dof_count = 0u;
+    std::uint64_t element_count = 0u;
+    char error[512]{};
+    check(fullmag_fem_p2_volume_average_gradient_workspace_create_v1(
+              &mesh_desc, &workspace, &phi_dof_count, &element_count,
+              error, sizeof(error)) == 0,
+          error);
+    check(workspace != nullptr && element_count == 1u && phi_dof_count > 6u,
+          "P2 prism workspace must retain non-vertex H1 DOFs");
+
+    fullmag::fem::FemMeshRuntimeState source_mesh;
+    std::string import_error;
+    check(fullmag::fem::import_mesh_descriptor(mesh_desc, source_mesh, import_error),
+          import_error.c_str());
+    std::unique_ptr<mfem::Mesh> mesh;
+    check(fullmag::fem::build_mfem_mesh(source_mesh, mesh, import_error),
+          import_error.c_str());
+    mfem::H1_FECollection fec_p2(2, 3);
+    mfem::FiniteElementSpace space(mesh.get(), &fec_p2);
+    check(static_cast<std::uint64_t>(space.GetTrueVSize()) == phi_dof_count,
+          "prism test oracle must use the same complete MFEM H1(P2) true DOFs");
+
+    mfem::Array<int> face_dofs;
+    int face_dof = -1;
+    for (int face = 0; face < mesh->GetNumFaces(); ++face) {
+        space.GetFaceInteriorDofs(face, face_dofs);
+        if (face_dofs.Size() > 0) {
+            face_dof = face_dofs[0] >= 0 ? face_dofs[0] : -1 - face_dofs[0];
+            break;
+        }
+    }
+    check(face_dof >= 0 && static_cast<std::uint64_t>(face_dof) < phi_dof_count,
+          "P2 prism must expose a quadrilateral face-interior DOF");
+
+    std::vector<double> phi_re(static_cast<std::size_t>(phi_dof_count), 0.0);
+    std::vector<double> phi_im(static_cast<std::size_t>(phi_dof_count), 0.0);
+    phi_re[static_cast<std::size_t>(face_dof)] = 1.0;
+    phi_im[static_cast<std::size_t>(face_dof)] = -0.5;
+    std::vector<double> actual(6u * static_cast<std::size_t>(element_count), 0.0);
+    check(fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
+              workspace, phi_re.data(), phi_im.data(), phi_dof_count,
+              actual.data(), actual.size(), error, sizeof(error)) == 0,
+          error);
+
+    mfem::Vector true_re(static_cast<int>(phi_dof_count));
+    mfem::Vector true_im(static_cast<int>(phi_dof_count));
+    for (std::size_t dof = 0u; dof < phi_re.size(); ++dof) {
+        true_re[static_cast<int>(dof)] = phi_re[dof];
+        true_im[static_cast<int>(dof)] = phi_im[dof];
+    }
+    mfem::GridFunction field_re(&space), field_im(&space);
+    field_re.SetFromTrueDofs(true_re);
+    field_im.SetFromTrueDofs(true_im);
+    mfem::Vector grad_re(3), grad_im(3);
+    long double volume = 0.0L;
+    long double expected_re[3] = {0.0L, 0.0L, 0.0L};
+    long double expected_im[3] = {0.0L, 0.0L, 0.0L};
+    mfem::ElementTransformation *transformation = mesh->GetElementTransformation(0);
+    const mfem::FiniteElement *fe = space.GetFE(0);
+    const mfem::IntegrationRule &rule = mfem::IntRules.Get(fe->GetGeomType(), 8);
+    for (int q = 0; q < rule.GetNPoints(); ++q) {
+        const mfem::IntegrationPoint &point = rule.IntPoint(q);
+        transformation->SetIntPoint(&point);
+        const double weight = point.weight * transformation->Weight();
+        volume += static_cast<long double>(weight);
+        field_re.GetGradient(*transformation, grad_re);
+        field_im.GetGradient(*transformation, grad_im);
+        for (int axis = 0; axis < 3; ++axis) {
+            expected_re[axis] += static_cast<long double>(weight) * grad_re[axis];
+            expected_im[axis] += static_cast<long double>(weight) * grad_im[axis];
+        }
+    }
+    double face_field_norm = 0.0;
+    for (int axis = 0; axis < 3; ++axis) {
+        const double expected_real = static_cast<double>(-expected_re[axis] / volume);
+        const double expected_imag = static_cast<double>(-expected_im[axis] / volume);
+        check(std::abs(actual[2u * static_cast<std::size_t>(axis)] - expected_real) < 1.0e-12 &&
+                  std::abs(actual[2u * static_cast<std::size_t>(axis) + 1u] - expected_imag) < 1.0e-12,
+              "native prism P2 field must match the full MFEM basis volume integral");
+        face_field_norm += std::abs(actual[2u * static_cast<std::size_t>(axis)]) +
+                           std::abs(actual[2u * static_cast<std::size_t>(axis) + 1u]);
+    }
+    check(face_field_norm > 1.0e-12,
+          "quadrilateral face-interior coefficient must contribute to exported P2 field");
+    fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(workspace);
+}
+#endif
+
 } // namespace
 
 int main()
@@ -1754,6 +1877,8 @@ int main()
 #if FULLMAG_HAS_MFEM_STACK
     floquet_positive_tangent_mass_matches_independent_phase_reduction();
     std::printf("PASS: floquet_positive_tangent_mass_matches_independent_phase_reduction\n");
+    p2_volume_average_gradient_workspace_uses_prism_face_dofs();
+    std::printf("PASS: p2_volume_average_gradient_workspace_uses_prism_face_dofs\n");
     mfem::Mesh mesh = mfem::Mesh::MakeCartesian3D(
         1,
         1,
@@ -5431,6 +5556,134 @@ int main()
                           res_p2.p.row_count == n_phi_p2 &&
                           res_p2.p.column_count == n_phi_p2,
                       "finite_airbox_p2: mixed P1/P2 blocks must have rectangular (N_phi x 2*N_m) dimensions");
+
+                // Independent heterogeneous-P1 Ms oracle for the production
+                // mixed P1/P2 source block and its lumped gyrotropic mass.
+                // A_phiq uses M_s,h(x)=sum_i N_i M_s,i inside quadrature;
+                // B_qq uses the matching nodal dual mass M_s,i * int(N_i).
+                {
+                    std::vector<double> nodal_ms(static_cast<std::size_t>(n_nodes));
+                    for (std::uint64_t node = 0u; node < n_nodes; ++node) {
+                        nodal_ms[static_cast<std::size_t>(node)] =
+                            3.2e5 + 2.7e4 * static_cast<double>(node);
+                    }
+                    fd::PoissonAirboxSharedDomainAssemblyRequest req_p2_nodal = req_p2;
+                    req_p2_nodal.saturation_magnetization_a_per_m = nodal_ms.data();
+                    req_p2_nodal.saturation_magnetization_count = nodal_ms.size();
+                    req_p2_nodal.include_lumped_mass = true;
+                    fd::PoissonAirboxSharedDomainAssemblyResult res_p2_nodal{};
+                    check(fd::assemble_poisson_airbox_shared_domain(
+                              req_p2_nodal, &res_p2_nodal) == fd::FrequencyDomainStatus::ok,
+                          res_p2_nodal.error_message);
+
+                    const std::size_t phi_count = static_cast<std::size_t>(n_phi_p2);
+                    const std::size_t q_count = 2u * static_cast<std::size_t>(mag_cls);
+                    std::vector<double> expected_a_phiq(phi_count * q_count, 0.0);
+                    std::vector<double> expected_ms_mass(static_cast<std::size_t>(n_nodes), 0.0);
+                    mfem::Array<int> m_dofs, p_dofs;
+                    mfem::Vector m_shape;
+                    mfem::DenseMatrix p_dshape;
+                    for (int elem = 0; elem < slab_mesh.GetNE(); ++elem) {
+                        if (mag_mask[static_cast<std::size_t>(elem)] == 0u) continue;
+                        fespace.GetElementDofs(elem, m_dofs);
+                        phi_p2_space.GetElementDofs(elem, p_dofs);
+                        const mfem::FiniteElement *m_fe = fespace.GetFE(elem);
+                        const mfem::FiniteElement *p_fe = phi_p2_space.GetFE(elem);
+                        mfem::ElementTransformation *tr = slab_mesh.GetElementTransformation(elem);
+                        const int geometry_p1_order =
+                            p_fe->GetGeomType() == mfem::Geometry::PRISM ? 4 : 5;
+                        const mfem::IntegrationRule &ir = mfem::IntRules.Get(
+                            p_fe->GetGeomType(),
+                            std::max(geometry_p1_order,
+                                     2 * p_fe->GetOrder()));
+                        m_shape.SetSize(m_dofs.Size());
+                        p_dshape.SetSize(p_dofs.Size(), 3);
+                        for (int qp = 0; qp < ir.GetNPoints(); ++qp) {
+                            const mfem::IntegrationPoint &ip = ir.IntPoint(qp);
+                            tr->SetIntPoint(&ip);
+                            m_fe->CalcShape(ip, m_shape);
+                            p_fe->CalcPhysDShape(*tr, p_dshape);
+                            const double w = tr->Weight() * ip.weight;
+                            double ms_q = 0.0;
+                            for (int local = 0; local < m_dofs.Size(); ++local) {
+                                const std::uint64_t node = static_cast<std::uint64_t>(
+                                    m_dofs[local] >= 0 ? m_dofs[local] : -1 - m_dofs[local]);
+                                const double sign = m_dofs[local] >= 0 ? 1.0 : -1.0;
+                                ms_q += sign * m_shape[local] * nodal_ms[static_cast<std::size_t>(node)];
+                                expected_ms_mass[static_cast<std::size_t>(node)] +=
+                                    sign * m_shape[local] * nodal_ms[static_cast<std::size_t>(node)] * w;
+                            }
+                            for (int local_test = 0; local_test < p_dofs.Size(); ++local_test) {
+                                const std::uint64_t phi_node = static_cast<std::uint64_t>(
+                                    p_dofs[local_test] >= 0 ? p_dofs[local_test] : -1 - p_dofs[local_test]);
+                                const double phi_sign = p_dofs[local_test] >= 0 ? 1.0 : -1.0;
+                                for (int local_trial = 0; local_trial < m_dofs.Size(); ++local_trial) {
+                                    const std::uint64_t node = static_cast<std::uint64_t>(
+                                        m_dofs[local_trial] >= 0 ? m_dofs[local_trial] : -1 - m_dofs[local_trial]);
+                                    const double m_sign = m_dofs[local_trial] >= 0 ? 1.0 : -1.0;
+                                    const std::uint32_t magnetic_class = id_mag[static_cast<std::size_t>(node)];
+                                    if (magnetic_class == std::numeric_limits<std::uint32_t>::max()) continue;
+                                    for (std::uint32_t component = 0u; component < 2u; ++component) {
+                                        const double *frame = component == 0u
+                                            ? frames[static_cast<std::size_t>(node)].e1
+                                            : frames[static_cast<std::size_t>(node)].e2;
+                                        const double projection =
+                                            frame[0] * p_dshape(local_test, 0) +
+                                            frame[1] * p_dshape(local_test, 1) +
+                                            frame[2] * p_dshape(local_test, 2);
+                                        const std::size_t column =
+                                            2u * static_cast<std::size_t>(magnetic_class) + component;
+                                        expected_a_phiq[static_cast<std::size_t>(phi_node) * q_count + column] +=
+                                            -phi_sign * m_sign * ms_q * m_shape[local_trial] *
+                                            projection * w;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    double coupling_error = 0.0;
+                    double coupling_scale = 0.0;
+                    for (std::uint64_t row = 0u; row < res_p2_nodal.a_phiq.row_count; ++row) {
+                        for (std::uint64_t column = 0u; column < res_p2_nodal.a_phiq.column_count; ++column) {
+                            const double expected = expected_a_phiq[
+                                static_cast<std::size_t>(row) * q_count + static_cast<std::size_t>(column)];
+                            const double actual = matrix_value(res_p2_nodal.a_phiq, row, column);
+                            coupling_error = std::max(coupling_error, std::abs(actual - expected));
+                            coupling_scale = std::max(coupling_scale, std::abs(expected));
+                        }
+                    }
+                    check(coupling_scale > 0.0 && coupling_error <= 2.0e-12 * coupling_scale,
+                          "finite_airbox_p2: nodal Ms source block must match independent Ms_h P2-gradient quadrature");
+
+                    double mass_scale = 0.0;
+                    double mass_error = 0.0;
+                    for (std::uint64_t node = 0u; node < n_nodes; ++node) {
+                        const std::uint32_t magnetic_class = id_mag[static_cast<std::size_t>(node)];
+                        if (magnetic_class == std::numeric_limits<std::uint32_t>::max()) continue;
+                        const fd::TangentFrameNode &frame = frames[static_cast<std::size_t>(node)];
+                        const double m_cross_e2[3] = {
+                            frame.m[1] * frame.e2[2] - frame.m[2] * frame.e2[1],
+                            frame.m[2] * frame.e2[0] - frame.m[0] * frame.e2[2],
+                            frame.m[0] * frame.e2[1] - frame.m[1] * frame.e2[0]};
+                        const double gyrotropic_01 =
+                            frame.e1[0] * m_cross_e2[0] +
+                            frame.e1[1] * m_cross_e2[1] +
+                            frame.e1[2] * m_cross_e2[2];
+                        const double expected_b01 =
+                            -req_p2_nodal.mu0_T_m_A / req_p2_nodal.gamma0_m_per_a_s *
+                            expected_ms_mass[static_cast<std::size_t>(node)] * gyrotropic_01;
+                        const std::uint64_t row = 2u * magnetic_class;
+                        const std::uint64_t column = row + 1u;
+                        const double actual_b01 = matrix_value(res_p2_nodal.b_qq, row, column);
+                        mass_error = std::max(mass_error, std::abs(actual_b01 - expected_b01));
+                        mass_scale = std::max(mass_scale, std::abs(expected_b01));
+                        check(std::abs(matrix_value(res_p2_nodal.b_qq, column, row) + actual_b01) <=
+                                  2.0e-12 * std::max(1.0e-30, std::abs(actual_b01)),
+                              "finite_airbox_p2: nodal Ms lumped gyrotropic mass remains skew-symmetric");
+                    }
+                    check(mass_scale > 0.0 && mass_error <= 2.0e-12 * mass_scale,
+                          "finite_airbox_p2: B_qq must use the matching nodal Ms dual mass");
+                }
                 const auto [p2_sym_err, p2_sym_scale] = real_symmetry_error(res_p2.p);
                 check(p2_sym_scale > 0.0 && p2_sym_err <= 1.0e-12 * p2_sym_scale,
                       "finite_airbox_p2: P2 Poisson block P must be strictly symmetric");

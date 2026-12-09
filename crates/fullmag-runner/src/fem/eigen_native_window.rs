@@ -151,7 +151,7 @@ where
         .get("potential_order")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(1);
-    let mut cached_p2_edges: Option<(Vec<[u32; 6]>, usize)> = None;
+    let mut p2_gradient_workspace: Option<native_fem::P2VolumeAverageGradientWorkspace> = None;
     let mut artifacts = Vec::new();
     for raw_mode_index in selected {
         let mode_index = raw_mode_index as usize;
@@ -160,14 +160,15 @@ where
         else {
             continue;
         };
-        let mut use_p2_full: Option<&[Complex64]> = None;
+        let mut p2_element_fields: Option<Vec<[Complex64; 3]>> = None;
+        let mut p2_phi_dof_count = None;
         let reduced = if !phi_vector.is_empty() {
             if phi_vector.len() == scalar_class_count {
                 phi_vector.to_vec()
             } else if potential_order >= 2 && phi_vector.len() > scalar_class_count {
-                if cached_p2_edges.is_none() {
+                if p2_gradient_workspace.is_none() {
                     let source_mesh = mesh.ok_or_else(|| RunError {
-                        message: "P2 physical potential export requires source mesh for exact edge-DOF demag gradient".to_string(),
+                        message: "P2 physical potential export requires the source mesh for MFEM element-gradient recovery".to_string(),
                     })?;
                     let is_identity_open_map = scalar_class_count == topology.n_nodes
                         && scalar_classes
@@ -179,21 +180,30 @@ where
                             .all(|p| (*p - Complex64::new(1.0, 0.0)).norm() <= 1e-12);
                     if !is_identity_open_map {
                         return Err(RunError {
-                            message: "P2 volume-averaged demag export requires identity open-airbox scalar class mapping".to_string(),
+                            message: "P2 element-gradient export requires the identity open-airbox scalar class mapping".to_string(),
                         });
                     }
-                    let (edge_dofs, expected_phi_dofs) =
-                        native_fem::compute_p2_tet4_edge_dofs(source_mesh)?;
-                    if phi_vector.len() != expected_phi_dofs {
+                    let workspace =
+                        native_fem::P2VolumeAverageGradientWorkspace::new(source_mesh)?;
+                    if workspace.element_count() != topology.n_elements {
+                        return Err(RunError {
+                            message: format!(
+                                "MFEM P2 recovery workspace element count {} does not match mesh topology element count {}",
+                                workspace.element_count(),
+                                topology.n_elements
+                            ),
+                        });
+                    }
+                    if phi_vector.len() != workspace.phi_dof_count() {
                         return Err(RunError {
                             message: format!(
                                 "native P2 phi payload length {} does not match MFEM H1(P2) DOF count {}",
                                 phi_vector.len(),
-                                expected_phi_dofs
+                                workspace.phi_dof_count()
                             ),
                         });
                     }
-                    cached_p2_edges = Some((edge_dofs, expected_phi_dofs));
+                    p2_gradient_workspace = Some(workspace);
                 }
                 if let Some(object) = provenance.as_object_mut() {
                     object.insert(
@@ -205,7 +215,25 @@ where
                         serde_json::json!(phi_vector.len()),
                     );
                 }
-                use_p2_full = Some(phi_vector);
+                let phi_re = phi_vector.iter().map(|value| value.re).collect::<Vec<_>>();
+                let phi_im = phi_vector.iter().map(|value| value.im).collect::<Vec<_>>();
+                let recovered = p2_gradient_workspace
+                    .as_mut()
+                    .expect("P2 workspace is initialized above")
+                    .evaluate(&phi_re, &phi_im)?;
+                p2_element_fields = Some(
+                    recovered
+                        .into_iter()
+                        .map(|field| {
+                            [
+                                Complex64::new(field[0], field[1]),
+                                Complex64::new(field[2], field[3]),
+                                Complex64::new(field[4], field[5]),
+                            ]
+                        })
+                        .collect(),
+                );
+                p2_phi_dof_count = Some(phi_vector.len());
                 phi_vector[..scalar_class_count].to_vec()
             } else {
                 return Err(RunError {
@@ -224,17 +252,15 @@ where
                 ),
             });
         };
-        let p2_demag = match (use_p2_full, cached_p2_edges.as_ref()) {
-            (Some(phi_full), Some((edge_dofs, _))) => Some((phi_full, edge_dofs.as_slice())),
-            _ => None,
-        };
         artifacts.extend(physical_potential_artifacts_with_p2(
             topology,
             &reduced,
             scalar_class_count,
             scalar_classes,
             phases,
-            p2_demag,
+            p2_element_fields
+                .as_deref()
+                .zip(p2_phi_dof_count),
             sample_index,
             mode_index,
             &provenance,

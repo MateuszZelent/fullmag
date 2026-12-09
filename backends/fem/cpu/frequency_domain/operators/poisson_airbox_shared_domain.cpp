@@ -2277,6 +2277,13 @@ bool recompute_shared_domain_static_demag_p1(
             mag_fe->CalcShape(point, mag_shape);
             phi_fe->CalcPhysDShape(*transformation, phi_dshape);
             const double weight = transformation->Weight() * point.weight;
+            double ms_q = elem_dg0_ms;
+            if (dg0_ms_per_element == nullptr) {
+                ms_q = 0.0;
+                for (int local = 0; local < mag_dofs.Size(); ++local) {
+                    ms_q += mag_shape[local] * ms_at(node_of(mag_dofs[local]));
+                }
+            }
             double gradient[3] = {0.0, 0.0, 0.0};
             for (int local = 0; local < phi_dofs.Size(); ++local) {
                 const double p_sign = dof_sign_of(phi_dofs[local]);
@@ -2289,12 +2296,17 @@ bool recompute_shared_domain_static_demag_p1(
             for (int local = 0; local < mag_dofs.Size(); ++local) {
                 const int node_idx = node_of(mag_dofs[local]);
                 const std::size_t node = static_cast<std::size_t>(node_idx);
-                const double ms_w = dg0_ms_per_element != nullptr ? elem_dg0_ms : ms_at(node_idx);
+                const double numerator_ms = dg0_ms_per_element != nullptr
+                    ? elem_dg0_ms
+                    : ms_q;
+                const double denominator_ms = dg0_ms_per_element != nullptr
+                    ? elem_dg0_ms
+                    : ms_at(node_idx);
                 for (int axis = 0; axis < 3; ++axis) {
                     field_accumulator[3u * node + static_cast<std::size_t>(axis)] -=
-                        ms_w * mag_shape[local] * gradient[axis] * weight;
+                        numerator_ms * mag_shape[local] * gradient[axis] * weight;
                 }
-                mass_accumulator[node] += ms_w * mag_shape[local] * weight;
+                mass_accumulator[node] += denominator_ms * mag_shape[local] * weight;
             }
         }
     }
@@ -7660,6 +7672,249 @@ extern "C" int fullmag_fem_compute_p2_tet4_edge_dofs(
     }
 }
 
+namespace {
+
+struct P2VolumeAverageGradientWorkspace {
+    std::unique_ptr<mfem::Mesh> mesh;
+    std::unique_ptr<mfem::H1_FECollection> collection;
+    std::unique_ptr<mfem::FiniteElementSpace> space;
+    std::unique_ptr<mfem::GridFunction> real_field;
+    std::unique_ptr<mfem::GridFunction> imag_field;
+    std::uint64_t phi_dof_count = 0u;
+    std::uint64_t element_count = 0u;
+};
+
+void write_p2_gradient_workspace_error(
+    char *error_buffer,
+    std::size_t error_buffer_len,
+    const char *message)
+{
+    if (error_buffer != nullptr && error_buffer_len > 0u) {
+        std::strncpy(error_buffer, message == nullptr ? "unknown error" : message,
+                     error_buffer_len - 1u);
+        error_buffer[error_buffer_len - 1u] = '\0';
+    }
+}
+
+} // namespace
+
+extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_create_v1(
+    const fullmag_fem_mesh_desc *mesh_desc,
+    void **out_workspace,
+    std::uint64_t *out_phi_dof_count,
+    std::uint64_t *out_element_count,
+    char *error_buffer,
+    std::size_t error_buffer_len)
+{
+    write_p2_gradient_workspace_error(error_buffer, error_buffer_len, "");
+    if (out_workspace != nullptr) {
+        *out_workspace = nullptr;
+    }
+    if (out_phi_dof_count != nullptr) {
+        *out_phi_dof_count = 0u;
+    }
+    if (out_element_count != nullptr) {
+        *out_element_count = 0u;
+    }
+    if (mesh_desc == nullptr || out_workspace == nullptr ||
+        out_phi_dof_count == nullptr || out_element_count == nullptr) {
+        write_p2_gradient_workspace_error(
+            error_buffer, error_buffer_len,
+            "P2 volume-average gradient workspace create requires non-null outputs and mesh");
+        return -1;
+    }
+    try {
+        fullmag::fem::FemMeshRuntimeState source{};
+        std::string error;
+        if (!import_modal_shared_domain_mesh(*mesh_desc, source, error)) {
+            write_p2_gradient_workspace_error(error_buffer, error_buffer_len, error.c_str());
+            return -1;
+        }
+        auto workspace = std::make_unique<P2VolumeAverageGradientWorkspace>();
+        fullmag::fem::FemMarkerMaps marker_maps;
+        if (!fullmag::fem::build_mfem_mesh(source, workspace->mesh, error, &marker_maps)) {
+            write_p2_gradient_workspace_error(error_buffer, error_buffer_len, error.c_str());
+            return -1;
+        }
+        if (workspace->mesh == nullptr || workspace->mesh->Dimension() != 3 ||
+            workspace->mesh->GetNE() <= 0 ||
+            static_cast<std::uint64_t>(workspace->mesh->GetNE()) != source.n_elements) {
+            write_p2_gradient_workspace_error(
+                error_buffer, error_buffer_len,
+                "P2 volume-average gradient workspace requires a non-empty 3D source mesh");
+            return -1;
+        }
+        for (int element = 0; element < workspace->mesh->GetNE(); ++element) {
+            const auto geometry = workspace->mesh->GetElementGeometry(element);
+            if (geometry != mfem::Geometry::TETRAHEDRON &&
+                geometry != mfem::Geometry::PRISM &&
+                geometry != mfem::Geometry::CUBE) {
+                write_p2_gradient_workspace_error(
+                    error_buffer, error_buffer_len,
+                    "P2 volume-average gradient supports tet4, prism6, and hex8 elements");
+                return -1;
+            }
+        }
+        workspace->collection = std::make_unique<mfem::H1_FECollection>(
+            2, workspace->mesh->Dimension());
+        workspace->space = std::make_unique<mfem::FiniteElementSpace>(
+            workspace->mesh.get(), workspace->collection.get());
+        workspace->phi_dof_count =
+            static_cast<std::uint64_t>(workspace->space->GetTrueVSize());
+        workspace->element_count = static_cast<std::uint64_t>(workspace->mesh->GetNE());
+        if (workspace->phi_dof_count == 0u) {
+            write_p2_gradient_workspace_error(
+                error_buffer, error_buffer_len,
+                "P2 volume-average gradient workspace has no true DOFs");
+            return -1;
+        }
+        workspace->real_field = std::make_unique<mfem::GridFunction>(workspace->space.get());
+        workspace->imag_field = std::make_unique<mfem::GridFunction>(workspace->space.get());
+        for (int element = 0; element < workspace->mesh->GetNE(); ++element) {
+            const mfem::FiniteElement *fe = workspace->space->GetFE(element);
+            if (fe == nullptr || fe->GetOrder() != 2 || fe->GetDof() <= 0) {
+                write_p2_gradient_workspace_error(
+                    error_buffer, error_buffer_len,
+                    "P2 volume-average gradient workspace could not create an H1(P2) element basis");
+                return -1;
+            }
+        }
+        *out_phi_dof_count = workspace->phi_dof_count;
+        *out_element_count = workspace->element_count;
+        *out_workspace = workspace.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        write_p2_gradient_workspace_error(error_buffer, error_buffer_len, exception.what());
+    } catch (...) {
+        write_p2_gradient_workspace_error(
+            error_buffer, error_buffer_len,
+            "P2 volume-average gradient workspace creation failed with unknown exception");
+    }
+    return -1;
+}
+
+extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
+    void *opaque_workspace,
+    const double *phi_re,
+    const double *phi_im,
+    std::uint64_t phi_dof_count,
+    double *out_element_field_re_im,
+    std::uint64_t out_element_field_re_im_count,
+    char *error_buffer,
+    std::size_t error_buffer_len)
+{
+    write_p2_gradient_workspace_error(error_buffer, error_buffer_len, "");
+    if (opaque_workspace == nullptr || phi_re == nullptr || phi_im == nullptr ||
+        out_element_field_re_im == nullptr) {
+        write_p2_gradient_workspace_error(
+            error_buffer, error_buffer_len,
+            "P2 volume-average gradient evaluation requires non-null pointers");
+        return -1;
+    }
+    auto &workspace = *static_cast<P2VolumeAverageGradientWorkspace *>(opaque_workspace);
+    if (phi_dof_count != workspace.phi_dof_count ||
+        workspace.element_count > std::numeric_limits<std::uint64_t>::max() / 6u ||
+        out_element_field_re_im_count != 6u * workspace.element_count) {
+        write_p2_gradient_workspace_error(
+            error_buffer, error_buffer_len,
+            "P2 volume-average gradient input/output dimensions do not match workspace");
+        return -1;
+    }
+    try {
+        mfem::Vector real_true(static_cast<int>(workspace.phi_dof_count));
+        mfem::Vector imag_true(static_cast<int>(workspace.phi_dof_count));
+        for (std::uint64_t dof = 0u; dof < workspace.phi_dof_count; ++dof) {
+            if (!std::isfinite(phi_re[dof]) || !std::isfinite(phi_im[dof])) {
+                write_p2_gradient_workspace_error(
+                    error_buffer, error_buffer_len,
+                    "P2 volume-average gradient input contains a non-finite coefficient");
+                return -1;
+            }
+            real_true[static_cast<int>(dof)] = phi_re[dof];
+            imag_true[static_cast<int>(dof)] = phi_im[dof];
+        }
+        workspace.real_field->SetFromTrueDofs(real_true);
+        workspace.imag_field->SetFromTrueDofs(imag_true);
+
+        mfem::Vector grad_re(3), grad_im(3);
+        const auto output_index = [](std::uint64_t element, std::size_t axis) {
+            return static_cast<std::size_t>(element) * 6u + axis * 2u;
+        };
+        for (int element = 0; element < workspace.mesh->GetNE(); ++element) {
+            const mfem::FiniteElement *fe = workspace.space->GetFE(element);
+            mfem::ElementTransformation *transformation =
+                workspace.mesh->GetElementTransformation(element);
+            const mfem::IntegrationRule &rule = mfem::IntRules.Get(
+                fe->GetGeomType(), 2 * fe->GetOrder() + 4);
+            long double volume = 0.0L;
+            long double gradient_re[3] = {0.0L, 0.0L, 0.0L};
+            long double gradient_im[3] = {0.0L, 0.0L, 0.0L};
+            for (int q = 0; q < rule.GetNPoints(); ++q) {
+                const mfem::IntegrationPoint &point = rule.IntPoint(q);
+                transformation->SetIntPoint(&point);
+                const double jacobian_weight = transformation->Weight();
+                const double weight = point.weight * jacobian_weight;
+                if (!std::isfinite(jacobian_weight) || jacobian_weight <= 0.0 ||
+                    !std::isfinite(point.weight) || !std::isfinite(weight)) {
+                    write_p2_gradient_workspace_error(
+                        error_buffer, error_buffer_len,
+                        "P2 volume-average gradient requires finite quadrature weights and positive Jacobians");
+                    return -1;
+                }
+                workspace.real_field->GetGradient(*transformation, grad_re);
+                workspace.imag_field->GetGradient(*transformation, grad_im);
+                volume += static_cast<long double>(weight);
+                for (std::size_t axis = 0u; axis < 3u; ++axis) {
+                    if (!std::isfinite(grad_re[static_cast<int>(axis)]) ||
+                        !std::isfinite(grad_im[static_cast<int>(axis)])) {
+                        write_p2_gradient_workspace_error(
+                            error_buffer, error_buffer_len,
+                            "P2 volume-average gradient produced a non-finite element gradient");
+                        return -1;
+                    }
+                    gradient_re[axis] += static_cast<long double>(weight) *
+                        static_cast<long double>(grad_re[static_cast<int>(axis)]);
+                    gradient_im[axis] += static_cast<long double>(weight) *
+                        static_cast<long double>(grad_im[static_cast<int>(axis)]);
+                }
+            }
+            if (!(volume > 0.0L) || !std::isfinite(volume)) {
+                write_p2_gradient_workspace_error(
+                    error_buffer, error_buffer_len,
+                    "P2 volume-average gradient element has invalid volume");
+                return -1;
+            }
+            for (std::size_t axis = 0u; axis < 3u; ++axis) {
+                const double average_re = static_cast<double>(-gradient_re[axis] / volume);
+                const double average_im = static_cast<double>(-gradient_im[axis] / volume);
+                if (!std::isfinite(average_re) || !std::isfinite(average_im)) {
+                    write_p2_gradient_workspace_error(
+                        error_buffer, error_buffer_len,
+                        "P2 volume-average gradient element average is non-finite");
+                    return -1;
+                }
+                const std::size_t index = output_index(static_cast<std::uint64_t>(element), axis);
+                out_element_field_re_im[index] = average_re;
+                out_element_field_re_im[index + 1u] = average_im;
+            }
+        }
+        return 0;
+    } catch (const std::exception &exception) {
+        write_p2_gradient_workspace_error(error_buffer, error_buffer_len, exception.what());
+    } catch (...) {
+        write_p2_gradient_workspace_error(
+            error_buffer, error_buffer_len,
+            "P2 volume-average gradient evaluation failed with unknown exception");
+    }
+    return -1;
+}
+
+extern "C" void fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(
+    void *opaque_workspace)
+{
+    delete static_cast<P2VolumeAverageGradientWorkspace *>(opaque_workspace);
+}
+
 } // namespace fullmag::fem::frequency_domain
 
 #else
@@ -7678,5 +7933,42 @@ extern "C" int fullmag_fem_compute_p2_tet4_edge_dofs(
     }
     return -1;
 }
+
+extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_create_v1(
+    const fullmag_fem_mesh_desc *,
+    void **out_workspace,
+    std::uint64_t *out_phi_dof_count,
+    std::uint64_t *out_element_count,
+    char *error_buffer,
+    std::size_t error_buffer_len)
+{
+    if (out_workspace != nullptr) *out_workspace = nullptr;
+    if (out_phi_dof_count != nullptr) *out_phi_dof_count = 0u;
+    if (out_element_count != nullptr) *out_element_count = 0u;
+    if (error_buffer != nullptr && error_buffer_len > 0u) {
+        std::strncpy(error_buffer, "MFEM stack unavailable for P2 volume-average gradient", error_buffer_len - 1u);
+        error_buffer[error_buffer_len - 1u] = '\0';
+    }
+    return -1;
+}
+
+extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
+    void *,
+    const double *,
+    const double *,
+    std::uint64_t,
+    double *,
+    std::uint64_t,
+    char *error_buffer,
+    std::size_t error_buffer_len)
+{
+    if (error_buffer != nullptr && error_buffer_len > 0u) {
+        std::strncpy(error_buffer, "MFEM stack unavailable for P2 volume-average gradient", error_buffer_len - 1u);
+        error_buffer[error_buffer_len - 1u] = '\0';
+    }
+    return -1;
+}
+
+extern "C" void fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(void *) {}
 
 #endif

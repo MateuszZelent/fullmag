@@ -621,6 +621,37 @@
       ]
     },
     {
+      "id": "eq-open-airbox-nodal-ms-static-recovery",
+      "symbols": [
+        "Ms",
+        "potential",
+        "gradient",
+        "static_demag_p1"
+      ],
+      "sources": [
+        "source-finite-layer-nodal-ms-static",
+        "source-finite-layer-nodal-ms-modal",
+        "source-finite-layer-nodal-ms-modal-assembly",
+        "source-finite-layer-nodal-ms-regression",
+        "source-finite-layer-nodal-ms-cuda-csr",
+        "source-finite-layer-nodal-ms-cuda-maps",
+        "source-finite-layer-nodal-ms-cuda-regression"
+      ]
+    },
+    {
+      "id": "eq-open-airbox-p2-element-field-export",
+      "symbols": [
+        "potential",
+        "gradient",
+        "demag_field"
+      ],
+      "sources": [
+        "source-finite-layer-p2-native-gradient",
+        "source-finite-layer-p2-prism-regression",
+        "source-finite-layer-p2-artifact-manifest"
+      ]
+    },
+    {
       "id": "eq-open-airbox-stationary-torque-gate",
       "symbols": [
         "magnetization",
@@ -1692,8 +1723,8 @@
     {
       "id": "source-k0-eps-hard-error",
       "path": "backends/fem/cpu/frequency_domain/poisson_airbox_schur_matshell.cpp",
-      "symbol": "solve_poisson_airbox_modal_eigen_cpu_schur",
-      "responsibility": "Quarantine the heap-owned borrowed solver graph after a hard EPS error, preserve the original code and stop further K0 reuse."
+      "symbol": "fail_production_schur",
+      "responsibility": "Preserve the terminal status, original failure message and stop reason when a hard EPS error aborts the production Schur solve."
     },
     {
       "id": "source-gamma-query-trial",
@@ -2038,8 +2069,8 @@
     {
       "id": "source-cpu-schur-augmented-shift",
       "path": "backends/fem/cpu/frequency_domain/poisson_airbox_schur_matshell.cpp",
-      "symbol": "solve_poisson_airbox_modal_eigen_cpu_schur",
-      "responsibility": "Select the augmented exact shift preconditioner for K0 STSINVERT and fall back to the magnetic-only preconditioner.",
+      "symbol": "configure_production_refinement_ksp",
+      "responsibility": "Select the augmented exact shift preconditioner for refinement and use the shifted magnetic-only preconditioner on the legacy path.",
       "evidence_status": "source_visible; docker_dev_headless_runtime_measured; qualification_NOT_VERIFIED"
     },
     {
@@ -2258,6 +2289,83 @@
       "symbol": "FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2",
       "responsibility": "Append-only FFI interaction flags selecting V_phi order (P2 vs P1) in FullmagFemModalInteractionsExtensionV1.",
       "evidence_status": "source_visible / unvalidated"
+    },
+    {
+      "id": "source-finite-layer-nodal-ms-static",
+      "path": "backends/fem/cpu/mfem/interactions/demag_poisson_recovery.cpp",
+      "symbol": "recover_demag_poisson_field_impl",
+      "responsibility": "Uses the interpolated nodal Ms numerator and matching nodal lumped-Ms denominator in cached and direct static Poisson field recovery while keeping the visual gradient unweighted.",
+      "evidence_status": "source_visible; regression prepared, not compiled"
+    },
+    {
+      "id": "source-finite-layer-nodal-ms-modal",
+      "path": "backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp",
+      "symbol": "recompute_shared_domain_static_demag_p1",
+      "responsibility": "Reuses quadrature-interpolated nodal Ms in the static field numerator and node-lumped Ms mass in its denominator.",
+      "evidence_status": "source_visible; regression prepared, not compiled"
+    },
+    {
+      "id": "source-finite-layer-nodal-ms-modal-assembly",
+      "path": "backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp",
+      "symbol": "assemble_poisson_airbox_shared_domain_payload",
+      "responsibility": "Assembles the modal source with quadrature-interpolated nodal Ms and B_qq with nodal lumped Ms mass.",
+      "evidence_status": "source_visible; regression prepared, not compiled"
+    },
+    {
+      "id": "source-finite-layer-nodal-ms-regression",
+      "path": "backends/fem/tests/demag_poisson_contract.cpp",
+      "symbol": "nodal_ms_recovery_matches_lumped_modal_dual_mass",
+      "responsibility": "Compares cached and quadrature production recovery to an independent nodal-Ms quadrature oracle and verifies that the visualization gradient stays unweighted.",
+      "evidence_status": "prepared, not compiled"
+    },
+    {
+      "id": "source-finite-layer-nodal-ms-modal-regression",
+      "path": "backends/fem/tests/frequency_domain/poisson_airbox_shared_domain_test.cpp",
+      "symbol": "main",
+      "responsibility": "Checks P2 A_phiq against independent interpolated-Ms quadrature and B_qq against the nodal lumped dual mass.",
+      "evidence_status": "prepared, not compiled"
+    },
+    {
+      "id": "source-finite-layer-nodal-ms-cuda-csr",
+      "path": "backends/fem/gpu/cuda/demag_poisson/mixed_operator_assembly_csr.cpp",
+      "symbol": "assemble_mixed_demag_operators_with_csr",
+      "responsibility": "Uses quadrature-interpolated nodal Ms in the physical recovery numerator and nodal Ms in the lumped dual-mass denominator.",
+      "evidence_status": "source_visible; regression prepared, not compiled"
+    },
+    {
+      "id": "source-finite-layer-nodal-ms-cuda-maps",
+      "path": "backends/fem/gpu/cuda/demag_poisson/mixed_operator_assembly_maps.cpp",
+      "symbol": "assemble_mixed_demag_operators_with_row_maps",
+      "responsibility": "Applies the same nodal-Ms numerator and lumped dual-mass denominator when assembling through CUDA row maps.",
+      "evidence_status": "source_visible; regression prepared, not compiled"
+    },
+    {
+      "id": "source-finite-layer-nodal-ms-cuda-regression",
+      "path": "backends/fem/tests/demag_poisson_contract.cpp",
+      "symbol": "mixed_p1_gpu_rhs_and_magnetic_recovery_match_cpu_mfem",
+      "responsibility": "Checks a nodal-Ms prism recovery moment against its analytic value and compares CSR CUDA recovery with CPU quadrature recovery.",
+      "evidence_status": "prepared, not compiled"
+    },
+    {
+      "id": "source-finite-layer-p2-native-gradient",
+      "path": "native/include/fullmag_fem.h",
+      "symbol": "fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1",
+      "responsibility": "Declares the native evaluator implemented in poisson_airbox_shared_domain.cpp for full MFEM H1(P2) element gradients and volume averages, including prism/hex face and cell DOFs.",
+      "evidence_status": "source_visible; regression prepared, not compiled"
+    },
+    {
+      "id": "source-finite-layer-p2-prism-regression",
+      "path": "backends/fem/tests/frequency_domain/poisson_airbox_shared_domain_test.cpp",
+      "symbol": "main",
+      "responsibility": "Sets a prism quadrilateral-face-interior P2 DOF and compares the native C ABI output with a complete MFEM H1(P2) quadrature oracle.",
+      "evidence_status": "prepared, not compiled"
+    },
+    {
+      "id": "source-finite-layer-p2-artifact-manifest",
+      "path": "crates/fullmag-runner/src/fem/eigen_physical_potential.rs",
+      "symbol": "physical_potential_artifacts_with_p2",
+      "responsibility": "Keeps the vertex trace distinct from full H1(P2) coefficients and writes element-associated physical fields with an explicit coefficient reference, basis order and quadrature metadata.",
+      "evidence_status": "source visible; Rust tests prepared, not run"
     }
   ],
   "public_api": {

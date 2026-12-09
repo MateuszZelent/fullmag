@@ -5777,6 +5777,31 @@ FULLMAG_FEM_API int fullmag_fem_compute_p2_tet4_edge_dofs(
     char *error_buffer,
     size_t error_buffer_len);
 
+/*
+ * Reusable MFEM H1(P2) element-average gradient evaluator for physical
+ * potential sidecars.  The workspace preserves the complete FE basis on each
+ * admitted non-pyramid 3D element (including prism/hex face and cell DOFs).
+ * Output is element-major [x.re,x.im,y.re,y.im,z.re,z.im] in A/m.
+ */
+FULLMAG_FEM_API int fullmag_fem_p2_volume_average_gradient_workspace_create_v1(
+    const fullmag_fem_mesh_desc *mesh,
+    void **out_workspace,
+    uint64_t *out_phi_dof_count,
+    uint64_t *out_element_count,
+    char *error_buffer,
+    size_t error_buffer_len);
+FULLMAG_FEM_API int fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
+    void *workspace,
+    const double *phi_re,
+    const double *phi_im,
+    uint64_t phi_dof_count,
+    double *out_element_field_re_im,
+    uint64_t out_element_field_re_im_count,
+    char *error_buffer,
+    size_t error_buffer_len);
+FULLMAG_FEM_API void fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(
+    void *workspace);
+
 #if defined(__cplusplus)
 static_assert(sizeof(fullmag_fem_region_piezo_v1) == 208,
               "fullmag_fem_region_piezo_v1 size mismatch");

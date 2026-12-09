@@ -4006,6 +4006,27 @@ extern "C" {
         error_buffer: *mut std::ffi::c_char,
         error_buffer_len: usize,
     ) -> i32;
+    pub fn fullmag_fem_p2_volume_average_gradient_workspace_create_v1(
+        mesh: *const fullmag_fem_mesh_desc,
+        out_workspace: *mut *mut std::ffi::c_void,
+        out_phi_dof_count: *mut u64,
+        out_element_count: *mut u64,
+        error_buffer: *mut std::ffi::c_char,
+        error_buffer_len: usize,
+    ) -> i32;
+    pub fn fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
+        workspace: *mut std::ffi::c_void,
+        phi_re: *const f64,
+        phi_im: *const f64,
+        phi_dof_count: u64,
+        out_element_field_re_im: *mut f64,
+        out_element_field_re_im_count: u64,
+        error_buffer: *mut std::ffi::c_char,
+        error_buffer_len: usize,
+    ) -> i32;
+    pub fn fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(
+        workspace: *mut std::ffi::c_void,
+    );
     pub fn fullmag_fem_driven_response_solve(
         request: *const FullmagFemDrivenResponseRequest,
     ) -> FullmagFemFrequencyDomainResult;

@@ -1566,8 +1566,20 @@ managed manifest, not these links alone.
 
 | Equation/claim | Lane | Repository path + stable symbol | Responsibility | Tests | Evidence status | Immutable link |
 |---|---|---|---|---|---|---|
-| source-gpu-window-discovery | FEM GPU | `backends/fem/gpu/frequency_domain/modal_petsc_slepc.cpp` + `solve_gpu_frequency_window` | Forward independent interior modes for global selection. | three-mode discovery with two-mode publication | native regression pending | source checkpoint pending |
+| source-gpu-window-discovery | FEM GPU | `backends/fem/gpu/frequency_domain/modal_petsc_slepc.cpp` + `solve_gpu_frequency_window_locked` | Retain certified interior modes from shifted GPU solves for global cluster selection. | three-mode discovery with two-mode publication | native regression pending | source checkpoint pending |
 | source-gpu-window-discovery-regression | FEM GPU | `backends/fem/tests/frequency_domain/gpu_k0_modal_petsc_slepc_test.cpp` + `main` | Execute the frequency-window discovery regression. | FrequencyWindowPublishesSelectedSearchWithoutCount | native execution pending | source checkpoint pending |
+| source-scene-pbc-script | Python authoring | `packages/fullmag-py/src/fullmag/runtime/script_builder/render.py` + `render_scene_document_as_script` | Recreate editable public scripts without losing the independently authored PBC policy. | interpreted round-trip regression | source-visible; runtime pending | source checkpoint pending |
+| source-finite-layer-nodal-ms-static | FEM CPU | `backends/fem/cpu/mfem/interactions/demag_poisson_recovery.cpp` + `recover_demag_poisson_field_impl` | Apply quadrature-interpolated nodal Ms in the field numerator and nodal lumped Ms in the denominator; keep visual H unweighted. | nodal_ms_recovery_matches_lumped_modal_dual_mass | prepared, not compiled | source checkpoint pending |
+| source-finite-layer-nodal-ms-modal | FEM CPU | `backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp` + `recompute_shared_domain_static_demag_p1` | Use interpolated nodal Ms in static recovery numerator and nodal dual mass in its denominator. | finite-airbox static reassembly path | prepared, not compiled | source checkpoint pending |
+| source-finite-layer-nodal-ms-modal-assembly | FEM CPU | `backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp` + `assemble_poisson_airbox_shared_domain_payload` | Assemble modal nodal-Ms source and B_qq consistently with the lumped dual mass. | independent P2 A_phiq and B_qq oracle | prepared, not compiled | source checkpoint pending |
+| source-finite-layer-nodal-ms-regression | FEM CPU | `backends/fem/tests/demag_poisson_contract.cpp` + `nodal_ms_recovery_matches_lumped_modal_dual_mass` | Compare cached and direct static recovery with an independent quadrature oracle; visualization gradient stays unweighted. | nodal_ms_recovery_matches_lumped_modal_dual_mass | prepared, not compiled | source checkpoint pending |
+| source-finite-layer-nodal-ms-modal-regression | FEM CPU | `backends/fem/tests/frequency_domain/poisson_airbox_shared_domain_test.cpp` + `main` | Check P2 A_phiq against interpolated-Ms quadrature and B_qq against the nodal lumped dual mass. | finite_airbox_p2 nodal-Ms oracle | prepared, not compiled | source checkpoint pending |
+| source-finite-layer-nodal-ms-cuda-csr | FEM GPU | `backends/fem/gpu/cuda/demag_poisson/mixed_operator_assembly_csr.cpp` + `assemble_mixed_demag_operators_with_csr` | Use interpolated nodal Ms in the physical recovery numerator and nodal Ms in the lumped dual-mass denominator. | CUDA CSR recovery fixture | prepared, not compiled | source checkpoint pending |
+| source-finite-layer-nodal-ms-cuda-maps | FEM GPU | `backends/fem/gpu/cuda/demag_poisson/mixed_operator_assembly_maps.cpp` + `assemble_mixed_demag_operators_with_row_maps` | Apply the same nodal-Ms moments through CUDA row-map assembly. | CUDA row-map path source review | prepared, not compiled | source checkpoint pending |
+| source-finite-layer-nodal-ms-cuda-regression | FEM GPU | `backends/fem/tests/demag_poisson_contract.cpp` + `mixed_p1_gpu_rhs_and_magnetic_recovery_match_cpu_mfem` | Compare CSR recovery to CPU quadrature and check the analytic nodal-Ms prism moment. | mixed_p1_gpu_rhs_and_magnetic_recovery_match_cpu_mfem | prepared, not compiled | source checkpoint pending |
+| source-finite-layer-p2-native-gradient | FEM CPU | `native/include/fullmag_fem.h` + `fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1` | Declare the full MFEM H1(P2) gradient evaluator for tet/prism/hex elements, including face and cell DOFs. | p2_volume_average_gradient_workspace_uses_prism_face_dofs | prepared, not compiled | source checkpoint pending |
+| source-finite-layer-p2-prism-regression | FEM CPU | `backends/fem/tests/frequency_domain/poisson_airbox_shared_domain_test.cpp` + `main` | Invoke the prism quadrilateral-face regression against a complete MFEM H1(P2) quadrature oracle. | p2_volume_average_gradient_workspace_uses_prism_face_dofs | prepared, not compiled | source checkpoint pending |
+| source-finite-layer-p2-artifact-manifest | FEM CPU | `crates/fullmag-runner/src/fem/eigen_physical_potential.rs` + `physical_potential_artifacts_with_p2` | Keep vertex trace distinct from full H1(P2) coefficients and save element-associated physical fields with explicit basis metadata. | Rust artifact regressions | prepared, not run | source checkpoint pending |
 | source-nearest-ksp-shared-consumer | FEM CPU | `scripts/de_shifted_ksp_trial.py` + `_validate_shifted_solve_diagnostics` | Shared strict true-residual configuration/count/criterion validation for nearest and window; no synthetic window or recursive residual substitution. | interpreted regression | source/fixtures only; managed nearest NOT VERIFIED | current task checkpoint required |
 | source-nearest-ksp-selection-consumer | FEM CPU | `scripts/de_shifted_ksp_trial.py` + `validate_shifted_ksp_trial` | Single nonzero indexed Floquet nearest metadata, target, restart and EPS-dimensions binding; selected-only result, no spectrum completeness. | interpreted regression | source/fixtures only; managed nearest NOT VERIFIED | current task checkpoint required |
 | source-nearest-ksp-driver-admission | FEM CPU | `scripts/run_de_100nm_pilot.py` + `_validate_shifted_ksp_trial_request` | Admit explicit native single-nonzero DE/BV nearest trial; reject dense/Gamma/grouped selection. | interpreted regression | source/fixtures only; managed nearest NOT VERIFIED | current task checkpoint required |
@@ -1584,7 +1596,7 @@ managed manifest, not these links alone.
 | source-de-air-resolved-metadata | FEM CPU diagnostic input | `scripts/run_de_100nm_pilot.py` + `validate_air_growth_rate_metadata` | Require matched requested, declared and effective mesh growth; reject ignored controls and nonfinite/bool/missing metadata. | focused interpreted input/metadata regressions | source under review; runtime pending | task source commit will bind input; native capsule remains57182911c6e8e721b8ee9705aa7f70491c70fe94 |
 | source-de-air-input-growth | FEM CPU diagnostic input | `examples/fem_de_smoke_numeric.py` + `AIR_GROWTH_RATE` | Read validated diagnostic growth setting with historical default1.3; author existing universe mesh intent and declare runtime provenance. | focused interpreted input/metadata regressions | source under review; runtime pending | task source commit will bind input; native capsule remains57182911c6e8e721b8ee9705aa7f70491c70fe94 |
 | source-k0-request-vector | FEM CPU | `backends/fem/src/frequency_domain/modal_eigen_solver.cpp` + `modal_request_k_vector_json_field` | Publish declared request-derived wavevector provenance on the direct K0 result and diagnostics path without inventing an undeclared zero vector. | prepared native actual-entry regression; strict consumer cases | source WIP; managed runtime NOT VERIFIED | current source; checkpoint pending |
-| source-k0-eps-hard-error | FEM CPU | `backends/fem/cpu/frequency_domain/poisson_airbox_schur_matshell.cpp` + `solve_poisson_airbox_modal_eigen_cpu_schur` | Quarantine the heap-owned borrowed solver graph after a hard EPS error, preserve the original code and stop further K0 reuse. | source lifetime review; isolated failure-path gate pending | source WIP; managed runtime NOT VERIFIED | current source; checkpoint pending |
+| source-k0-eps-hard-error | FEM CPU | `backends/fem/cpu/frequency_domain/poisson_airbox_schur_matshell.cpp` + `fail_production_schur` | Preserve terminal status, failure message and stop reason when a hard EPS error aborts the production Schur solve. | source lifetime review; isolated failure-path gate pending | source WIP; managed runtime NOT VERIFIED | current source; checkpoint pending |
 | source-gamma-query-trial | FEM CPU | `scripts/de_gamma_krylov_trial.py` + `validate_gamma_krylov_trial` | Verify actual per-Gamma and per-pass EPS/ST configuration against requested tuning, independently of physical residual qualification. | scoped source regression; interpreted query cases | source WIP; managed runtime NOT VERIFIED | current source; checkpoint pending |
 | source-k0-linear-progress | FEM CPU | `backends/fem/cpu/frequency_domain/poisson_airbox_schur_matshell.cpp` + `production_modal_ksp_convergence_test` | Emit actual KSP norm and explicit Poisson/ST role, independently of physical modal residual. | prepared native/consumer regression | source WIP; managed runtime NOT VERIFIED | current source; immutable checkpoint pending |
 | source-modal-progress-json | FEM CPU | `backends/fem/cpu/frequency_domain/poisson_airbox_modal_eigen.hpp` + `poisson_airbox_modal_emit_progress` | Publish nullable physical residual and distinct tagged linear-solver diagnostics without invalid nonfinite JSON. | prepared native/consumer regression | source WIP; managed runtime NOT VERIFIED | current source; immutable checkpoint pending |
@@ -2573,7 +2585,7 @@ a residuum deskryptora jest certyfikowane.
 | source-augmented-shift-solver | backends/fem/cpu/frequency_domain/modal_augmented_shift_solver.hpp + create_augmented_shift_solver | Składanie i faktoryzacja $K_{\hat\tau}$, akcja bloku $q$; runtime zmierzony w Docker DEV (headless) |
 | source-gpu-augmented-pencil | backends/fem/gpu/frequency_domain/modal_augmented_pencil.hpp + assemble_open_airbox_augmented_pencil | Bind the native reciprocal Robin blocks to one scaled Hermitian complex CSR. source_visible; native_build_NOT_VERIFIED |
 | source-gpu-augmented-pencil-test | backends/fem/tests/frequency_domain/gpu_augmented_modal_pencil_contract.cpp + verify_gpu_augmented_modal_pencil | Check the shifted signs and scales entry-wise and reject invalid Robin inputs. source_visible; native_build_NOT_VERIFIED |
-| source-cpu-schur-augmented-shift | backends/fem/cpu/frequency_domain/poisson_airbox_schur_matshell.cpp + solve_poisson_airbox_modal_eigen_cpu_schur | Wybór preconditionera shift-invert i ścieżka zapasowa |
+| source-cpu-schur-augmented-shift | backends/fem/cpu/frequency_domain/poisson_airbox_schur_matshell.cpp + configure_production_refinement_ksp | Wybór preconditionera shift-invert i ścieżka zapasowa |
 
 ## Wymiar bazy Krylova dla pojedynczego przesunięcia
 
@@ -3032,7 +3044,7 @@ certyfikaty zbieżne.
 (finite-layer-p1-p2-equilibrium-and-operator)=
 ## Skończona warstwa otwarta: rozdzielone przestrzenie $V_m$ (P1) i $V_\phi$ (P2) oraz kontrola stacjonarności
 
-Status: źródło C++/Rust zaktualizowane; wykonanie w Docker DEV, testy C++/Rust i kwalifikacja GPU/zbieżności **NOT VERIFIED** do czasu uruchomienia buildu w kontenerze.
+Status: źródło C++/Rust zaktualizowane; testy regresji nodalnego $M_s$ i pryzmatu P2 są przygotowane, ale niekompilowane. Wykonanie w Docker DEV, testy C++/Rust i kwalifikacja GPU/zbieżności **NOT VERIFIED** do czasu uruchomienia buildu w kontenerze. Korekta nodalnego $M_s$ obejmuje producent statycznego pola, modalne składanie CPU oraz dwie ścieżki składania CUDA; ten opis źródeł nie zastępuje walidacji runtime.
 
 ### Problem fizyczny i niespójność P1/P2
 
@@ -3061,6 +3073,32 @@ A_{q\phi} = \mu_0 C_{\phi q}^{\mathsf T} = -\mu_0 A_{\phi q}^{\mathsf T},
 \qquad
 L = A_{qq} - A_{q\phi} P^{-1} A_{\phi q} = A_{qq} + \mu_0 C_{\phi q}^{\mathsf T} P^{-1} C_{\phi q}.
 ```
+
+### Nodalny $M_s$: ta sama interpolacja w źródle modalnym i polu statycznym
+
+Dla nodalnego pola P1 $M_{s,h}=\sum_j N_j M_{s,j}$ dynamiczny blok źródłowy używa wartości kwadraturowej $M_{s,h}(x_q)$, a pole statyczne jest rzutowane na tę samą magnetyczną przestrzeń P1 w masie skupionej. Przy węźle magnetycznym $i$ stosuje się
+
+```{math}
+:label: eq-open-airbox-nodal-ms-static-recovery
+\mathbf H_{d,0,i}^{\mathrm{lump}} =
+-\frac{\displaystyle\int_{\Omega_m} N_i M_{s,h}\,\nabla\phi_0^{V_\phi}\,\mathrm dV}
+{\displaystyle M_{s,i}\int_{\Omega_m}N_i\,\mathrm dV}.
+```
+
+Różne współczynniki w liczniku i mianowniku wynikają z pochodnej dyskretnej energii względem węzłowego momentu przy lumped dual mass. Licznik musi zachować interpolację materiału w punktach kwadratury; mianownik jest węzłowym metrycznym momentem $M_{s,i}\int N_i$. Ten sam podział występuje w modalnym $A_{\phi q}$ (interpolowane $M_{s,h}$) i skupionej masie gyrotropowej $B_{qq}$ (węzłowe $M_{s,i}\int N_i$). Mieszanie obu wielkości albo skrócenie nodalnego $M_s$ z licznika i mianownika nie jest równoważne operatorowi LLG. Jednorodne $M_s$ oraz elementowe DG0 zachowują swoje oddzielne realizacje. Zmiana nodalnego $M_s$ po przygotowaniu operatora jest wykrywana przez klucz zależności Poissona i wymaga ponownego przygotowania przed zastosowaniem operatora.
+
+Zakres tej poprawki obejmuje nodalne $M_s$ z masą skupioną, w tym przygotowanie operatorów przez CUDA CSR i CUDA row maps. DG0 przy `use_consistent_mass` pozostaje odrębnym, dotychczasowym modelem: nie jest zamieniany na nodalne pole zastępcze, a zgodność jego odzyskiwania statycznego z pochodną energii dla spójnej masy nie jest tu wykazana.
+
+### Eksport pola P2 na całej dopuszczonej topologii
+
+Fizyczne pole modalne P2 powstaje z pełnej natywnej przestrzeni MFEM $H^1(P2)$ przez elementową średnią objętościową $-\nabla\phi_h$. Ewaluator przestrzeni zachowuje wszystkie węzłowe, krawędziowe oraz dostępne stopnie swobody ścian prostokątnych i wnętrza komórki; dotyczy to pryzmatów i heksaedrów obok tetraedrów. Ręczne odtwarzanie tylko sześciu krawędzi tetraedru nie reprezentuje ogólnego P2. `demag_element_full.bin` ma asocjację `source_mesh_elements` i zapisuje po trzy zespolone składowe na komórkę.
+
+```{math}
+:label: eq-open-airbox-p2-element-field-export
+\overline{\mathbf H}_{d,K}^{P2} = -\frac{1}{|K|}\int_K \nabla\phi_h^{H^1(P2)}\,\mathrm dV.
+```
+
+`potential_full.bin` pozostaje śladem wartości potencjału na wierzchołkach: dla P2 ma projekcję `h1_p2_vertex_nodal_trace`, nie zawiera wszystkich współczynników ani nie pozwala odtworzyć wkładu DOF ściennych. Pełne współczynniki modalne są przechowywane w payloadzie `eigen/modes/mode_NNNN.json` w polach `phi_real` i `phi_imag`, w jawnej kolejności natywnych true DOF MFEM H1(P2). Manifest fizycznego pola wskazuje tę bazę i referencję. Przy odczycie z innego profilu storage konsument musi użyć pełnego wektora H1(P2) albo zachowanego `demag_element_full.bin`; nie może rekonstruować pola P2 z samego wierzchołkowego śladu P1.
 
 ### Spójne pole statyczne, bramka stacjonarności i test różnicy centralnej
 
