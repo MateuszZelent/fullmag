@@ -1142,6 +1142,13 @@ blokadą buildu i w prywatnym targetcie weryfikacji. Polecenie oraz hashe źród
 są zapisane w receipcie; test używa wyłączonych danych debug i incremental.
 Wynik potwierdza wykonanie testów źródeł kanału live. Publikacja nowego pakietu i sprawdzenie
 aktualizacji pól/statusu w przeglądarce wymagają osobnych dowodów runtime.
+Zakres `fdm-cuda-single-layer` uruchamia w stałym backendzie dwie regresje
+na GPU. Sprawdza kształt FFT, zgodność pola i energii z referencją CPU oraz
+pamięć podglądu i pełne snapshoty pola. Wymaga zdrowego backendu, czystego
+commita i zgodnego pakietu. Polecenie
+`just docker-dev-control-checks <source> fdm-cuda-single-layer`
+zapisuje tożsamość pakietu, urządzenia i wyniki w wolumenie grupy.
+
 Zakres `fem-live-control-contracts` sprawdza przekazanie żądania Stop przez
 obserwatora do wykonawcy FEM na granicy zaakceptowanego kroku. Obejmuje sygnał
 ustawiony przed callbackiem lub przez sam callback, publikację kroku przed Stop

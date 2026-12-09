@@ -7,6 +7,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import docker_volume_checks as checks
 
 
+class FdmCudaPackageBindingTests(unittest.TestCase):
+    def test_requires_matching_link_and_runtime_libraries(self):
+        from unittest.mock import patch
+        import docker_authoring_contract_checks as authoring
+
+        names = ('lib/libfullmag_fdm.so', 'lib/libfullmag_fdm.so.0')
+        expected = 'a' * 64
+        receipt = {'artifacts': [{'path': name, 'sha256': expected} for name in names]}
+        package = {'commit': 'b' * 40, 'snapshot': 'c' * 64, 'worktree_state': 'clean'}
+        with patch.object(authoring.codegen, '_backend_documents', return_value=(receipt, {}, 'd'*64, '')), \
+                patch.object(authoring.codegen, '_validate_backend', return_value=(package, '', '')), \
+                patch.object(authoring.codegen, '_probe_source', return_value=({}, '')), \
+                patch.object(authoring.codegen, '_source_matches', return_value=True), \
+                patch.object(authoring, 'git', return_value=package['commit']), \
+                patch.object(authoring, 'docker_capture') as capture:
+            for runtime_hash in (expected, 'f' * 64):
+                capture.return_value.stdout = ''.join(
+                    f'{digest}  /opt/fullmag/package/{name}\n'
+                    for name, digest in zip(names, (expected, runtime_hash))
+                ).encode()
+                if runtime_hash == expected:
+                    self.assertEqual(authoring._fdm_cuda_build('backend', Path('src'))['fdm_library_sha256'], expected)
+                else:
+                    with self.assertRaisesRegex(authoring.BuildControlError, 'SONAME'):
+                        authoring._fdm_cuda_build('backend', Path('src'))
+
+
 def valid_result():
     return {
         'exit_code': 0, 'source_inputs_stable': True,
@@ -673,7 +700,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                          ['--source-root', '/selected', '--scope', 'frontend-field-map'])
 
     def test_dispatches_closed_material_and_authoring_scopes(self):
-        for scope in ('authoring-contracts', 'material-library-contracts',
+        for scope in ('fdm-cuda-single-layer', 'authoring-contracts', 'material-library-contracts',
                       'material-library-python-contracts', 'frontend-materials', 'frontend-materials-full'):
             with self.subTest(scope=scope):
                 recipe = ('python "/ignored/scripts/docker_volume_checks.py" '

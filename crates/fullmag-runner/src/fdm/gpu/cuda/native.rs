@@ -8794,9 +8794,18 @@ mod tests {
         );
     }
 
+    fn single_layer_cuda_available() -> bool {
+        let available = is_cuda_available();
+        assert!(
+            available || std::env::var("FULLMAG_REQUIRE_CUDA_TESTS").as_deref() != Ok("1"),
+            "single-layer FDM device qualification requires the native CUDA backend"
+        );
+        available
+    }
+
     #[test]
     fn native_fdm_without_async_preview_pool_preserves_field_snapshots_when_cuda_is_available() {
-        if !is_cuda_available() {
+        if !single_layer_cuda_available() {
             eprintln!("skipping native CUDA preview-pool residency test: CUDA is unavailable");
             return;
         }
@@ -8809,12 +8818,15 @@ mod tests {
         )
         .expect("CUDA setup without the async preview pool");
         let setup_bytes = |backend: &NativeFdmBackend| {
-            let workspace = backend
+            let receipt = backend
                 .execution_receipt("gpu", fullmag_ir::ExecutionMode::Strict)
-                .unwrap()
-                .gpu_workspace
                 .unwrap();
+            let workspace = receipt.gpu_workspace.unwrap();
             assert!(workspace.accounting_valid && workspace.setup_complete);
+            eprintln!(
+                "{} setup_device_allocation_bytes={}",
+                receipt.device, workspace.setup_device_allocation_bytes
+            );
             workspace.setup_device_allocation_bytes
         };
         assert_eq!(
@@ -8851,7 +8863,7 @@ mod tests {
 
     #[test]
     fn native_fdm_periodic_truncated_demag_matches_cpu_reference_when_cuda_is_available() {
-        if !is_cuda_available() {
+        if !single_layer_cuda_available() {
             eprintln!(
                 "skipping native CUDA FDM periodic demag parity test: CUDA backend is not available on this host"
             );
