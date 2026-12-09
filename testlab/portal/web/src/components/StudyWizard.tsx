@@ -5,7 +5,9 @@ import {
   Box,
   CheckCircle2,
   Code2,
+  Columns2,
   Cpu,
+  FileCode2,
   FlaskConical,
   Layers,
   Lock,
@@ -32,7 +34,12 @@ import type {
 } from "@testlab/contracts";
 import { testlabApi } from "../api/client";
 import { buildTargetRevisionPayload, type TargetRevisionSelection } from "../model/v2Helpers";
-import { createDefaultStudyVariants, getWizardSteps } from "../model/v3Helpers";
+import {
+  createDefaultStudyVariants,
+  getWizardSteps,
+  resolveComparePairSelection,
+  resolveWizardSourceSwitch,
+} from "../model/v3Helpers";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
 
 export interface StudyWizardProps {
@@ -68,6 +75,53 @@ Run(1e-9)
 expect("energy_ratio_R", dE0/dE1, 0, 1e-6)
 `;
 
+const PRESET_ANISENERGY_PY = `"""Uniaxial Anisotropy Energy Conservation (canonical Fullmag Python DSL).
+
+Matches MuMax3 anisenergy.mx3 (32 x 32 x 1, 4 nm cells):
+- Stage 1: m = (1, 0, 0.1), alpha = 1.0, run 1 ns
+- Stage 2: reset m = (1, 0, 0.1), alpha = 0.0, run 1 ns
+"""
+
+import fullmag as fm
+
+DT = 20.0e-15
+
+study = fm.study("anisenergy_study")
+study.engine("fdm")
+study.device("gpu", precision="double")
+study.mode("strict")
+
+study.universe(
+    mode="manual",
+    size=(128.0e-9, 128.0e-9, 4.0e-9),
+    center=(0.0, 0.0, 0.0),
+    padding=(0.0, 0.0, 0.0),
+)
+study.cell(4.0e-9, 4.0e-9, 4.0e-9)
+
+film = study.geometry(fm.Box(128.0e-9, 128.0e-9, 4.0e-9), name="film")
+film.Ms = 800.0e3
+film.Aex = 13.0e-12
+film.Ku1 = 500.0e3
+film.anisU = (0.0, 0.0, 1.0)
+film.alpha = 1.0
+film.m = fm.init.UniformMagnetization((1.0, 0.0, 0.1))
+
+study.exchange()
+study.disable_demag()
+study.solver(integrator="rk4", fix_dt=DT)
+
+study.save("E_total", every=20.0e-12)
+study.save("E_ani", every=20.0e-12)
+study.save("m", every=20.0e-12)
+
+study.stages.add_run(1.0e-9, stage_id="stage_1_damped")
+
+film.m = fm.init.UniformMagnetization((1.0, 0.0, 0.1))
+film.alpha = 0.0
+study.stages.add_run(1.0e-9, stage_id="stage_2_undamped")
+`;
+
 const PRESET_REGIONAL_EXCHANGE_PY = `"""Regional Exchange Spatial Convergence (FDM & FEM vs Exact Analytical Decay).
 
 Matches \`scripts/benchmarks/regional_fdm_fem_convergence.py\`:
@@ -75,14 +129,13 @@ Matches \`scripts/benchmarks/regional_fdm_fem_convergence.py\`:
 - Left half  (x < L/2):  Ms1 = 800 kA/m,  A1 = 13 pJ/m
 - Right half (x >= L/2): Ms2 = 1600 kA/m, A2 = 26 pJ/m (equal diffusivity D)
 - Pure-damping analytical decay: a(t) = 0.2 * exp(-D * k^2 * t), k = 2*pi/L
-- Spatial convergence sweep: NX in {8, 16, 32}
+- Analytical observables evaluation lives in companion \`observables.py\`.
 """
 
-from math import atan2, cos, exp, pi, sin, sqrt
+from math import cos, pi, sin
 
 import fullmag as fm
 
-MU0 = 4.0e-7 * pi
 L = 64.0e-9
 W = 4.0e-9
 NX = 16
@@ -97,7 +150,6 @@ STEPS = 100
 T_END = DT * STEPS
 K = 2.0 * pi / L
 A0 = 0.2
-D = ALPHA * GAMMA / (1.0 + ALPHA * ALPHA) * 2.0 * A1 / (MU0 * MS1)
 
 study = fm.study("regional_exchange_spatial_convergence")
 study.engine("fdm")
@@ -122,11 +174,11 @@ rod.m = fm.init.SampledMagnetization(
 )
 
 right_half = rod.add_region(
+    "right_half",
     fm.Box(L / 2.0, W, W).translate((L / 4.0, 0.0, 0.0)),
-    name="right_half",
 )
-right_half.Ms = MS2
-right_half.Aex = A2
+right_half.material.Ms = MS2
+right_half.material.Aex = A2
 
 study.exchange()
 study.disable_demag()
@@ -135,31 +187,58 @@ study.save("E_ex", every=DT)
 study.save("m", every=DT)
 
 study.stages.add_run(T_END, stage_id="exchange_decay")
+`;
+
+const PRESET_REGIONAL_EXCHANGE_OBSERVABLES_PY = `"""Analytical observables evaluator for Regional Exchange Spatial Convergence."""
+
+from math import atan2, cos, exp, pi, sin, sqrt
+
+MU0 = 4.0e-7 * pi
 
 
-def exact_amplitude(t_s: float) -> float:
-    return A0 * exp(-D * K * K * t_s)
+def _read_float(ctx: dict | None, name: str, default: float) -> float:
+    if isinstance(ctx, dict) and name in ctx:
+        try:
+            return float(ctx[name])
+        except (TypeError, ValueError):
+            pass
+    return default
 
 
-def exact_energy(t_s: float) -> float:
-    a = exact_amplitude(t_s)
-    return W * W * L / 4.0 * (A1 + A2) * a * a * K * K
+def compute_observables(results: list[dict], script_globals: dict | None = None) -> dict:
+    length = _read_float(script_globals, "L", 64.0e-9)
+    width = _read_float(script_globals, "W", 4.0e-9)
+    ms1 = _read_float(script_globals, "MS1", 800.0e3)
+    a1 = _read_float(script_globals, "A1", 13.0e-12)
+    ms2 = _read_float(script_globals, "MS2", 1_600.0e3)
+    a2 = _read_float(script_globals, "A2", 26.0e-12)
+    alpha = _read_float(script_globals, "ALPHA", 0.5)
+    gamma = _read_float(script_globals, "GAMMA", 2.211e5)
+    a0 = _read_float(script_globals, "A0", 0.2)
+    k = 2.0 * pi / length
+    diffusivity = alpha * gamma / (1.0 + alpha * alpha) * 2.0 * a1 / (MU0 * ms1)
 
+    def exact_amp(t_s: float) -> float:
+        return a0 * exp(-diffusivity * k * k * t_s)
 
-def compute_observables(results: list[dict]) -> dict:
-    """Evaluate energy_relative, field_relative_l2, and amplitude_relative against exact decay."""
+    def exact_en(t_s: float) -> float:
+        amp = exact_amp(t_s)
+        return width * width * length / 4.0 * (a1 + a2) * amp * amp * k * k
+
     res = results[-1]["result"]
     steps = results[-1]["steps"]
     times = [float(st.time) for st in steps]
     energies = [float(st.e_ex) for st in steps]
     t_final = times[-1]
-    e_exact = exact_energy(t_final)
-    a_exact = exact_amplitude(t_final)
+    e_exact = exact_en(t_final)
+    a_exact = exact_amp(t_final)
     energy_relative = abs(energies[-1] - e_exact) / abs(e_exact)
 
     m_raw = list(getattr(res, "final_magnetization", ()) or ())
+    nx = int(round(_read_float(script_globals, "NX", float(max(len(m_raw), 16)))))
+    dx = length / max(nx, 1)
     n_pts = max(len(m_raw), 1)
-    sample_dx = L / n_pts
+    sample_dx = length / n_pts
     xs = [(i + 0.5) * sample_dx for i in range(n_pts)]
     m_vecs = [(float(v[0]), float(v[1]), float(v[2])) for v in m_raw]
 
@@ -168,15 +247,15 @@ def compute_observables(results: list[dict]) -> dict:
     norm_error = 0.0
     if len(m_vecs) >= 2:
         norm_error = max(abs(sqrt(v[0] ** 2 + v[1] ** 2 + v[2] ** 2) - 1.0) for v in m_vecs)
-        num = sum(cos(K * x) * atan2(m[1], m[0]) for x, m in zip(xs, m_vecs))
-        den = sum(cos(K * x) ** 2 for x in xs)
+        num = sum(cos(k * x) * atan2(m[1], m[0]) for x, m in zip(xs, m_vecs))
+        den = sum(cos(k * x) ** 2 for x in xs)
         amp_final = num / max(den, 1.0e-30)
         amplitude_relative = abs(amp_final - a_exact) / abs(a_exact)
 
-        a_vals = [A1 if x < L / 2.0 else A2 for x in xs]
-        ms_vals = [MS1 if x < L / 2.0 else MS2 for x in xs]
+        a_vals = [a1 if x < length / 2.0 else a2 for x in xs]
+        ms_vals = [ms1 if x < length / 2.0 else ms2 for x in xs]
         faces = [2.0 * a_vals[i] * a_vals[i + 1] / (a_vals[i] + a_vals[i + 1]) for i in range(len(xs) - 1)]
-        pref_exact = 2.0 * A1 / (MU0 * MS1)
+        pref_exact = 2.0 * a1 / (MU0 * ms1)
         err_num, err_den = 0.0, 0.0
         for i, (x, m) in enumerate(zip(xs, m_vecs)):
             acc = [0.0, 0.0, 0.0]
@@ -188,10 +267,10 @@ def compute_observables(results: list[dict]) -> dict:
                     acc[c] += faces[i] * (m_vecs[i + 1][c] - m[c])
             scale = 2.0 / (sample_dx * sample_dx * MU0 * ms_vals[i])
             hs = (scale * acc[0], scale * acc[1], scale * acc[2])
-            ck, sk = cos(K * x), sin(K * x)
+            ck, sk = cos(k * x), sin(k * x)
             th = a_exact * ck
             ct, st_v = cos(th), sin(th)
-            c1, c2 = -a_exact * K * K * ck, -a_exact * a_exact * K * K * sk * sk
+            c1, c2 = -a_exact * k * k * ck, -a_exact * a_exact * k * k * sk * sk
             he = (pref_exact * (-c1 * st_v + c2 * ct), pref_exact * (c1 * ct + c2 * st_v), 0.0)
             err_num += sum((hs[c] - he[c]) ** 2 for c in range(3))
             err_den += sum(he[c] ** 2 for c in range(3))
@@ -202,8 +281,8 @@ def compute_observables(results: list[dict]) -> dict:
             "energy_relative": energy_relative,
             "field_relative_l2": field_relative_l2,
             "amplitude_relative": amplitude_relative,
-            "nx": NX,
-            "dx_nm": DX * 1.0e9,
+            "nx": nx,
+            "dx_nm": dx * 1.0e9,
             "e_ex_final": energies[-1],
             "e_ex_exact_final": e_exact,
             "norm_error": norm_error,
@@ -214,7 +293,7 @@ def compute_observables(results: list[dict]) -> dict:
             "x": times,
             "channels": {
                 "e_ex": {"unit": "J", "values": energies},
-                "e_ex_exact": {"unit": "J", "values": [exact_energy(t) for t in times]},
+                "e_ex_exact": {"unit": "J", "values": [exact_en(t) for t in times]},
             },
         },
     }
@@ -272,6 +351,8 @@ export function StudyWizard(props: StudyWizardProps) {
   const [studyFamily, setStudyFamily] = useState("anisotropy_energy");
   const [mx3Source, setMx3Source] = useState(PRESET_ANISENERGY_MX3);
   const [studyPy, setStudyPy] = useState("");
+  const [observablesPy, setObservablesPy] = useState("");
+  const [showStep1CompareMx3, setShowStep1CompareMx3] = useState(false);
   const [includeMumax3Oracle, setIncludeMumax3Oracle] = useState(true);
   const [mumax3IncludeSweep, setMumax3IncludeSweep] = useState(false);
   const [mumax3ForceRerun, setMumax3ForceRerun] = useState(false);
@@ -300,6 +381,9 @@ export function StudyWizard(props: StudyWizardProps) {
     growth_rate: 1.35,
   });
   const [activeScriptVariantId, setActiveScriptVariantId] = useState<string>("fdm-cpu-fp64");
+  const [wizardScriptViewMode, setWizardScriptViewMode] = useState<"single" | "compare">("single");
+  const [wizardCompareLeft, setWizardCompareLeft] = useState<string>("");
+  const [wizardCompareRight, setWizardCompareRight] = useState<string>("");
   const [renderedPlan, setRenderedPlan] = useState<RenderVariantsResponse | null>(null);
   const [renderingPlan, setRenderingPlan] = useState(false);
   const planReqSeqRef = useRef(0);
@@ -427,27 +511,29 @@ export function StudyWizard(props: StudyWizardProps) {
   }, [currentStep.id, refreshVariantPlan]);
 
   const handleSelectSourceKind = (kind: StudySourceKind) => {
-    setSourceKind(kind);
+    const next = resolveWizardSourceSwitch({
+      nextKind: kind,
+      currentMx3Source: mx3Source,
+      currentStudyPy: studyPy,
+      defaultPythonStarter: PRESET_ANISENERGY_PY,
+      defaultMx3Starter: PRESET_ANISENERGY_MX3,
+    });
+    setSourceKind(next.sourceKind);
+    setMx3Source(next.mx3Source);
+    setStudyPy(next.studyPy);
+    setIncludeMumax3Oracle(next.includeMumax3Oracle);
     setStepIdx(0);
     setRenderedPlan(null);
     setTranslateError(null);
-    if (kind === "fullmag_python") {
-      setIncludeMumax3Oracle(false);
-      if (!studyPy.trim() || translation !== null) {
-        setStudyPy(PRESET_REGIONAL_EXCHANGE_PY);
-      }
-      setTranslation(null);
-    } else {
-      if (studyPy === PRESET_REGIONAL_EXCHANGE_PY) {
-        setStudyPy("");
-      }
-      setTranslation(null);
+    if (next.sourceKind === "mx3") {
+      setShowStep1CompareMx3(false);
     }
   };
 
   const applyPreset = (preset: "anisenergy" | "regional_exchange") => {
     setRenderedPlan(null);
     setTranslateError(null);
+    setShowStep1CompareMx3(false);
     if (preset === "anisenergy") {
       setSourceKind("mx3");
       setScenarioId("mx3-anisenergy-study");
@@ -458,6 +544,7 @@ export function StudyWizard(props: StudyWizardProps) {
       setStudyFamily("anisotropy_energy");
       setMx3Source(PRESET_ANISENERGY_MX3);
       setStudyPy("");
+      setObservablesPy("");
       setIncludeMumax3Oracle(true);
       setSweepPreset("dt_fs");
       setExpectedMetricKey("energy_ratio_R");
@@ -475,6 +562,7 @@ export function StudyWizard(props: StudyWizardProps) {
       );
       setStudyFamily("exchange_convergence");
       setStudyPy(PRESET_REGIONAL_EXCHANGE_PY);
+      setObservablesPy(PRESET_REGIONAL_EXCHANGE_OBSERVABLES_PY);
       setIncludeMumax3Oracle(false);
       setSweepPreset("nx_spatial");
       setExpectedMetricKey("energy_relative");
@@ -569,8 +657,11 @@ export function StudyWizard(props: StudyWizardProps) {
       setRenderedPlan(plan);
 
       const packageFiles: Record<string, string> = {};
-      if (sourceKind === "mx3") {
+      if (sourceKind === "mx3" && mx3Source.trim()) {
         packageFiles["reference.mx3"] = mx3Source;
+      }
+      if (observablesPy.trim()) {
+        packageFiles["observables.py"] = observablesPy;
       }
       for (const job of plan.jobs) {
         if (!job.blocked && job.script_filename && job.script_filename !== "scenario.py") {
@@ -666,6 +757,51 @@ export function StudyWizard(props: StudyWizardProps) {
       setSubmitting(false);
     }
   };
+
+  const wizardCompareSources = useMemo(() => {
+    const items: Array<{
+      readonly key: string;
+      readonly label: string;
+      readonly kind: "mx3" | "base_py" | "variant";
+      readonly variant: StudyVariantConfigRecord | null;
+    }> = [];
+    if (sourceKind === "mx3" && mx3Source.trim().length > 0) {
+      items.push({
+        key: "__mumax3_oracle__",
+        label: includeMumax3Oracle ? "MuMax3 Oracle (.mx3)" : "Oryginał MuMax3 (.mx3)",
+        kind: "mx3",
+        variant: null,
+      });
+    }
+    for (const v of variants) {
+      if (v.enabled) {
+        items.push({
+          key: v.variant_id,
+          label: v.label,
+          kind: "variant",
+          variant: v,
+        });
+      }
+    }
+    if (studyPy.trim().length > 0) {
+      items.push({
+        key: "__base_study__",
+        label: "Bazowy Fullmag (scenario.py)",
+        kind: "base_py",
+        variant: null,
+      });
+    }
+    return items;
+  }, [sourceKind, mx3Source, includeMumax3Oracle, studyPy, variants]);
+
+  const wizardComparePair = resolveComparePairSelection(
+    wizardCompareSources,
+    wizardCompareLeft,
+    wizardCompareRight,
+    sourceKind === "mx3" && mx3Source.trim().length > 0
+      ? "__mumax3_oracle__"
+      : (variants.find((v) => v.enabled)?.variant_id ?? "__base_study__"),
+  );
 
   const activeVariantObj =
     variants.find((v) => v.variant_id === activeScriptVariantId) ??
@@ -906,34 +1042,122 @@ export function StudyWizard(props: StudyWizardProps) {
             </div>
 
             <div className="tl-field" style={{ marginTop: 12 }}>
-              <label className="tl-label" htmlFor="wiz-code-source">
-                {sourceKind === "mx3"
-                  ? "Edytor skryptu MuMax3 (reference.mx3)"
-                  : "Edytor skryptu Python Fullmag (scenario.py)"}
-              </label>
-              <FullmagCodeEditor
-                id="wiz-code-source"
-                language={sourceKind === "mx3" ? "mx3" : "python"}
-                fileLabel={sourceKind === "mx3" ? "reference.mx3" : "scenario.py"}
-                ariaLabel={
-                  sourceKind === "mx3"
-                    ? "Edytor skryptu MuMax3 (reference.mx3)"
-                    : "Edytor skryptu Python Fullmag (scenario.py)"
-                }
-                minHeight={290}
-                maxHeight={500}
-                value={sourceKind === "mx3" ? mx3Source : studyPy}
-                onChange={(nextVal) => {
-                  if (sourceKind === "mx3") {
-                    setMx3Source(nextVal);
-                    setTranslation(null);
-                    setStudyPy("");
-                  } else {
-                    setStudyPy(nextVal);
-                  }
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  flexWrap: "wrap",
+                  gap: 8,
+                  marginBottom: 6,
                 }}
-                testId="wizard-source-editor"
-              />
+              >
+                <label className="tl-label" htmlFor="wiz-code-source" style={{ margin: 0 }}>
+                  {sourceKind === "mx3"
+                    ? "Edytor skryptu MuMax3 (reference.mx3)"
+                    : showStep1CompareMx3 && mx3Source.trim().length > 0
+                      ? "Porównanie obok siebie: MuMax3 (reference.mx3) ↔ Python Fullmag (scenario.py)"
+                      : "Edytor skryptu Python Fullmag (scenario.py)"}
+                </label>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  {observablesPy.trim().length > 0 ? (
+                    <span className="tl-pill tl-pill--mono" title="Analityczna ewaluacja obserwabli jest rozdzielona do osobnego pliku observables.py">
+                      + observables.py (ewaluacja)
+                    </span>
+                  ) : null}
+                  {sourceKind === "fullmag_python" && mx3Source.trim().length > 0 ? (
+                    <>
+                      <button
+                        type="button"
+                        className="fm-button fm-button--secondary"
+                        style={{ fontSize: 11.5, minHeight: 26, paddingInline: 9 }}
+                        onClick={() => setShowStep1CompareMx3((prev) => !prev)}
+                        data-testid="wizard-step1-compare-mx3-btn"
+                      >
+                        <Columns2 size={12} aria-hidden="true" />
+                        <span>
+                          {showStep1CompareMx3
+                            ? "Ukryj podgląd .mx3"
+                            : "Porównaj z .mx3 obok siebie"}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="fm-button fm-button--ghost"
+                        style={{ fontSize: 11.5, minHeight: 26, paddingInline: 9 }}
+                        onClick={() => handleSelectSourceKind("mx3")}
+                        data-testid="wizard-return-mx3-btn"
+                      >
+                        <Wand2 size={12} aria-hidden="true" />
+                        <span>Wróć do trybu MuMax3 (.mx3)</span>
+                      </button>
+                    </>
+                  ) : null}
+                </div>
+              </div>
+
+              {sourceKind === "fullmag_python" && showStep1CompareMx3 && mx3Source.trim().length > 0 ? (
+                <div className="tl-split-editor" data-testid="wizard-step1-split-editor">
+                  <div className="tl-field">
+                    <span className="tl-label">
+                      Zachowany skrypt MuMax3 (<code>reference.mx3</code>)
+                    </span>
+                    <FullmagCodeEditor
+                      id="wiz-step1-mx3-compare"
+                      language="mx3"
+                      fileLabel="reference.mx3"
+                      ariaLabel="Zachowany skrypt MuMax3 (reference.mx3)"
+                      minHeight={290}
+                      maxHeight={500}
+                      value={mx3Source}
+                      onChange={(nextVal) => {
+                        setMx3Source(nextVal);
+                        setTranslation(null);
+                      }}
+                      testId="wizard-step1-mx3-editor"
+                    />
+                  </div>
+                  <div className="tl-field">
+                    <span className="tl-label">
+                      Skrypt Python Fullmag (<code>scenario.py</code>)
+                    </span>
+                    <FullmagCodeEditor
+                      id="wiz-code-source"
+                      language="python"
+                      fileLabel="scenario.py"
+                      ariaLabel="Edytor skryptu Python Fullmag (scenario.py)"
+                      minHeight={290}
+                      maxHeight={500}
+                      value={studyPy}
+                      onChange={setStudyPy}
+                      testId="wizard-source-editor"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <FullmagCodeEditor
+                  id="wiz-code-source"
+                  language={sourceKind === "mx3" ? "mx3" : "python"}
+                  fileLabel={sourceKind === "mx3" ? "reference.mx3" : "scenario.py"}
+                  ariaLabel={
+                    sourceKind === "mx3"
+                      ? "Edytor skryptu MuMax3 (reference.mx3)"
+                      : "Edytor skryptu Python Fullmag (scenario.py)"
+                  }
+                  minHeight={290}
+                  maxHeight={500}
+                  value={sourceKind === "mx3" ? mx3Source : studyPy}
+                  onChange={(nextVal) => {
+                    if (sourceKind === "mx3") {
+                      setMx3Source(nextVal);
+                      setTranslation(null);
+                    } else {
+                      setStudyPy(nextVal);
+                    }
+                  }}
+                  testId="wizard-source-editor"
+                />
+              )}
             </div>
 
             <fieldset className="tl-fieldset" style={{ marginTop: 12 }}>
@@ -1262,69 +1486,210 @@ export function StudyWizard(props: StudyWizardProps) {
               </fieldset>
             ) : null}
 
-            {/* Per-variant auto-generated & user-editable script editor */}
+            {/* Per-variant auto-generated & user-editable script editor + side-by-side compare */}
             <fieldset className="tl-fieldset" style={{ marginTop: 12 }}>
               <legend className="tl-fieldset__legend">
-                Podgląd i edycja wygenerowanych skryptów wariantów (FDM / FEM)
+                Podgląd, porównanie i edycja wygenerowanych skryptów (FDM / FEM / MuMax3)
               </legend>
-              <div className="tl-variant-script-tabs" role="tablist" aria-label="Skrypty wariantów">
-                {variants
-                  .filter((v) => v.enabled)
-                  .map((v) => (
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 8,
+                  marginBottom: 8,
+                }}
+              >
+                {wizardCompareSources.length >= 2 ? (
+                  <div className="tl-segmented" role="group" aria-label="Tryb podglądu skryptów kreatora">
                     <button
-                      key={v.variant_id}
                       type="button"
-                      role="tab"
-                      aria-selected={activeVariantObj.variant_id === v.variant_id}
-                      className="tl-center-tab"
-                      onClick={() => setActiveScriptVariantId(v.variant_id)}
+                      className="tl-segmented__btn"
+                      aria-pressed={wizardScriptViewMode === "single"}
+                      onClick={() => setWizardScriptViewMode("single")}
+                      data-testid="wizard-variants-single-btn"
                     >
-                      <Cpu size={12} aria-hidden="true" />
-                      <span>{v.label}</span>
-                      {v.override_script ? (
-                        <span className="tl-pill tl-pill--warn" style={{ fontSize: 10 }}>
-                          Override
-                        </span>
-                      ) : null}
+                      <FileCode2 size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} aria-hidden="true" />
+                      Pojedynczy skrypt
                     </button>
-                  ))}
+                    <button
+                      type="button"
+                      className="tl-segmented__btn"
+                      aria-pressed={wizardScriptViewMode === "compare"}
+                      onClick={() => setWizardScriptViewMode("compare")}
+                      data-testid="wizard-variants-compare-btn"
+                    >
+                      <Columns2 size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} aria-hidden="true" />
+                      Porównaj obok siebie
+                    </button>
+                  </div>
+                ) : (
+                  <span />
+                )}
               </div>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", margin: "8px 0 6px" }}>
-                <span style={{ fontSize: 11.5, color: "var(--fm-text-secondary)" }}>
-                  Plik: <code>{activeRenderedJob?.script_filename ?? `variants/${activeVariantObj.variant_id}.py`}</code> · Tryb:{" "}
-                  <strong>
-                    {activeVariantObj.override_script
-                      ? "User Override (edytowany ręcznie)"
-                      : "Auto-generowany (live)"}
-                  </strong>
-                </span>
-                {activeVariantObj.override_script ? (
-                  <button
-                    type="button"
-                    className="fm-button fm-button--ghost"
-                    style={{ fontSize: 11, paddingInline: 8, minHeight: 24 }}
-                    onClick={() => setVariantOverrideScript(activeVariantObj.variant_id, null)}
-                  >
-                    <RotateCcw size={11} aria-hidden="true" />
-                    <span>Przywróć auto-generowany</span>
-                  </button>
-                ) : null}
-              </div>
-              <FullmagCodeEditor
-                language="python"
-                fileLabel={activeRenderedJob?.script_filename ?? `variants/${activeVariantObj.variant_id}.py`}
-                statusBadge={activeVariantObj.override_script ? "User Override" : null}
-                ariaLabel={`Skrypt wariantu ${activeVariantObj.label}`}
-                minHeight={300}
-                maxHeight={520}
-                value={
-                  activeVariantObj.override_script ??
-                  activeRenderedJob?.effective_script ??
-                  studyPy
-                }
-                onChange={(nextVal) => setVariantOverrideScript(activeVariantObj.variant_id, nextVal)}
-                testId="wizard-variant-script-editor"
-              />
+
+              {wizardScriptViewMode === "compare" && wizardCompareSources.length >= 2 ? (
+                <div className="tl-split-editor" data-testid="wizard-variants-split-editor">
+                  {(
+                    [
+                      {
+                        side: "left" as const,
+                        selectedKey: wizardComparePair.leftKey,
+                        onSelect: setWizardCompareLeft,
+                        selectTestId: "wizard-compare-left-select",
+                        editorTestId: "wizard-compare-left-editor",
+                        paneLabel: "Lewy skrypt",
+                      },
+                      {
+                        side: "right" as const,
+                        selectedKey: wizardComparePair.rightKey,
+                        onSelect: setWizardCompareRight,
+                        selectTestId: "wizard-compare-right-select",
+                        editorTestId: "wizard-compare-right-editor",
+                        paneLabel: "Prawy skrypt",
+                      },
+                    ] as const
+                  ).map((pane) => {
+                    const entry =
+                      wizardCompareSources.find((src) => src.key === pane.selectedKey) ??
+                      wizardCompareSources[0] ??
+                      null;
+                    const job =
+                      entry?.kind === "mx3"
+                        ? renderedPlan?.jobs.find((j) => j.spec.engine === "mumax3")
+                        : entry?.variant
+                          ? renderedPlan?.jobs.find((j) => j.variant_id === entry.variant!.variant_id)
+                          : null;
+                    return (
+                      <div key={pane.side} className="tl-field">
+                        <div className="tl-split-pane-header">
+                          <select
+                            className="tl-select tl-input--mono"
+                            aria-label={`Wybierz ${pane.paneLabel.toLowerCase()} do porównania`}
+                            value={entry?.key ?? ""}
+                            onChange={(e) => pane.onSelect(e.target.value)}
+                            data-testid={pane.selectTestId}
+                          >
+                            {wizardCompareSources.map((src) => (
+                              <option key={src.key} value={src.key}>
+                                {src.label}
+                              </option>
+                            ))}
+                          </select>
+                          {entry?.variant?.override_script ? (
+                            <button
+                              type="button"
+                              className="fm-button fm-button--ghost"
+                              style={{ fontSize: 11, paddingInline: 8, minHeight: 24, flex: "none", whiteSpace: "nowrap" }}
+                              onClick={() => setVariantOverrideScript(entry.variant!.variant_id, null)}
+                            >
+                              <RotateCcw size={11} aria-hidden="true" />
+                              <span>Przywróć auto</span>
+                            </button>
+                          ) : null}
+                        </div>
+                        {entry?.kind === "mx3" ? (
+                          <FullmagCodeEditor
+                            language="mx3"
+                            fileLabel={job?.script_filename ?? "reference.mx3"}
+                            readOnly
+                            ariaLabel={`${pane.paneLabel}: ${entry.label}`}
+                            minHeight={300}
+                            maxHeight={520}
+                            value={job?.effective_script ?? mx3Source}
+                            testId={pane.editorTestId}
+                          />
+                        ) : entry?.kind === "base_py" ? (
+                          <FullmagCodeEditor
+                            language="python"
+                            fileLabel="scenario.py"
+                            readOnly
+                            ariaLabel={`${pane.paneLabel}: ${entry.label}`}
+                            minHeight={300}
+                            maxHeight={520}
+                            value={studyPy}
+                            testId={pane.editorTestId}
+                          />
+                        ) : entry?.variant ? (
+                          <FullmagCodeEditor
+                            language="python"
+                            fileLabel={job?.script_filename ?? `variants/${entry.variant.variant_id}.py`}
+                            statusBadge={entry.variant.override_script ? "User Override" : null}
+                            ariaLabel={`${pane.paneLabel}: ${entry.label}`}
+                            minHeight={300}
+                            maxHeight={520}
+                            value={entry.variant.override_script ?? job?.effective_script ?? studyPy}
+                            onChange={(nextVal) => setVariantOverrideScript(entry.variant!.variant_id, nextVal)}
+                            testId={pane.editorTestId}
+                          />
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <>
+                  <div className="tl-variant-script-tabs" role="tablist" aria-label="Skrypty wariantów">
+                    {variants
+                      .filter((v) => v.enabled)
+                      .map((v) => (
+                        <button
+                          key={v.variant_id}
+                          type="button"
+                          role="tab"
+                          aria-selected={activeVariantObj.variant_id === v.variant_id}
+                          className="tl-center-tab"
+                          onClick={() => setActiveScriptVariantId(v.variant_id)}
+                        >
+                          <Cpu size={12} aria-hidden="true" />
+                          <span>{v.label}</span>
+                          {v.override_script ? (
+                            <span className="tl-pill tl-pill--warn" style={{ fontSize: 10 }}>
+                              Override
+                            </span>
+                          ) : null}
+                        </button>
+                      ))}
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", margin: "8px 0 6px" }}>
+                    <span style={{ fontSize: 11.5, color: "var(--fm-text-secondary)" }}>
+                      Plik: <code>{activeRenderedJob?.script_filename ?? `variants/${activeVariantObj.variant_id}.py`}</code> · Tryb:{" "}
+                      <strong>
+                        {activeVariantObj.override_script
+                          ? "User Override (edytowany ręcznie)"
+                          : "Auto-generowany (live)"}
+                      </strong>
+                    </span>
+                    {activeVariantObj.override_script ? (
+                      <button
+                        type="button"
+                        className="fm-button fm-button--ghost"
+                        style={{ fontSize: 11, paddingInline: 8, minHeight: 24 }}
+                        onClick={() => setVariantOverrideScript(activeVariantObj.variant_id, null)}
+                      >
+                        <RotateCcw size={11} aria-hidden="true" />
+                        <span>Przywróć auto-generowany</span>
+                      </button>
+                    ) : null}
+                  </div>
+                  <FullmagCodeEditor
+                    language="python"
+                    fileLabel={activeRenderedJob?.script_filename ?? `variants/${activeVariantObj.variant_id}.py`}
+                    statusBadge={activeVariantObj.override_script ? "User Override" : null}
+                    ariaLabel={`Skrypt wariantu ${activeVariantObj.label}`}
+                    minHeight={300}
+                    maxHeight={520}
+                    value={
+                      activeVariantObj.override_script ??
+                      activeRenderedJob?.effective_script ??
+                      studyPy
+                    }
+                    onChange={(nextVal) => setVariantOverrideScript(activeVariantObj.variant_id, nextVal)}
+                    testId="wizard-variant-script-editor"
+                  />
+                </>
+              )}
             </fieldset>
           </div>
         ) : null}

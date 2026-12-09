@@ -9,12 +9,14 @@ solver provenance, and experiment fidelity checks.
 from __future__ import annotations
 
 import datetime as _dt
+import inspect
 import json
 import math
 import os
 import re
+import runpy
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 FDM_CUDA_FP32_PRECISION_POLICY_ID = (
     "fullmag.fdm.cuda.precision.single_storage_fp64_reduction.v1"
@@ -333,6 +335,78 @@ def _infer_device_from_problem(problem: Any, result: Any, spec: dict[str, Any]) 
     return str(spec.get("device") or "cpu").strip().lower()
 
 
+def _load_companion_observables_hook(script_file: Path | None) -> Callable[..., Any] | None:
+    """Discover an optional companion ``observables.py`` defining ``compute_observables``.
+
+    Searches the executed script's directory first and then ``TESTLAB_PACKAGE_DIR`` (so
+    generated variant scripts under ``variants/<variant_id>.py`` inherit the package-root
+    ``observables.py``). Refuses symlinks or paths escaping their root directory.
+    """
+    candidate_dirs: list[Path] = []
+    if script_file is not None:
+        candidate_dirs.append(script_file.parent)
+    pkg_dir_env = os.environ.get("TESTLAB_PACKAGE_DIR", "").strip()
+    if pkg_dir_env:
+        try:
+            candidate_dirs.append(Path(pkg_dir_env).resolve())
+        except OSError:
+            pass
+
+    seen_dirs: set[Path] = set()
+    for root_dir in candidate_dirs:
+        try:
+            resolved_root = root_dir.resolve()
+        except OSError:
+            continue
+        if resolved_root in seen_dirs:
+            continue
+        seen_dirs.add(resolved_root)
+
+        obs_path = resolved_root / "observables.py"
+        if not obs_path.exists() or obs_path.is_symlink() or not obs_path.is_file():
+            continue
+        try:
+            resolved_obs = obs_path.resolve()
+        except OSError:
+            continue
+        if resolved_obs.parent != resolved_root:
+            continue
+
+        obs_globals = runpy.run_path(str(resolved_obs), run_name="fullmagvalid_observables")
+        hook = obs_globals.get("compute_observables")
+        if callable(hook):
+            return hook
+    return None
+
+
+def _invoke_observables_hook(
+    hook: Callable[..., Any],
+    stage_results: list[dict[str, Any]],
+    script_globals: dict[str, Any],
+) -> Any:
+    """Invoke ``compute_observables`` with backward-compatible 1-arg or 2-arg signature."""
+    try:
+        sig = inspect.signature(hook)
+    except (TypeError, ValueError):
+        return hook(stage_results)
+
+    params = list(sig.parameters.values())
+    positional = [
+        p
+        for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    if len(positional) >= 2 or has_varargs:
+        return hook(stage_results, script_globals)
+    kw_only_names = {p.name for p in params if p.kind == inspect.Parameter.KEYWORD_ONLY}
+    if "script_globals" in kw_only_names:
+        return hook(stage_results, script_globals=script_globals)
+    if "context" in kw_only_names:
+        return hook(stage_results, context=script_globals)
+    return hook(stage_results)
+
+
 def execute_captured_study(
     *,
     fm_module: Any,
@@ -341,6 +415,7 @@ def execute_captured_study(
     script_globals: dict[str, Any],
     out_dir: str | Path,
     spec: dict[str, Any] | None = None,
+    script_path: str | Path | None = None,
 ) -> Path:
     """Execute a pure declarative `study = fm.study(...)` script and persist canonical results.
 
@@ -561,11 +636,14 @@ def execute_captured_study(
         "channels": channels,
     }
 
-    # Optional clean post-processing hook in pure canonical scripts:
-    # def compute_observables(results): -> dict of observables (or {"observables": ..., "series": ..., "fidelity_checks": ...})
+    # Optional clean post-processing hook in scenario.py or companion observables.py:
+    # def compute_observables(results[, script_globals]): -> dict of observables (or {"observables": ..., "series": ..., "fidelity_checks": ...})
     hook = script_globals.get("compute_observables")
+    if not callable(hook):
+        resolved_script = Path(script_path).resolve() if script_path is not None else None
+        hook = _load_companion_observables_hook(resolved_script)
     if callable(hook):
-        hook_out = hook(stage_results)
+        hook_out = _invoke_observables_hook(hook, stage_results, script_globals)
         if isinstance(hook_out, dict):
             if "observables" in hook_out and isinstance(hook_out["observables"], dict):
                 observables.update(hook_out["observables"])
@@ -610,8 +688,6 @@ def execute_captured_study(
 
 def run_script_under_supervisor(script_path: str | Path, out_dir: str | Path) -> None:
     """Run any user/catalog Python script cleanly, auto-executing pure `fm.study(...)` scripts."""
-    import runpy
-
     script_file = Path(script_path).resolve()
     target_dir = Path(out_dir).resolve()
 
@@ -662,6 +738,7 @@ def run_script_under_supervisor(script_path: str | Path, out_dir: str | Path) ->
                     workspace_problem=workspace_problem,
                     script_globals=script_globals,
                     out_dir=target_dir,
+                    script_path=script_file,
                 )
     finally:
         if capture_started and world_module is not None and hasattr(world_module, "finish_script_capture"):

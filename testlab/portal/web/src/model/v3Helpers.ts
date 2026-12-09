@@ -719,3 +719,84 @@ export function sampleTrajectoryAtX(
   const fraction = (x - xs[lo - 1]!) / (xs[lo]! - xs[lo - 1]!);
   return leftY + fraction * (rightY - leftY);
 }
+
+export interface WizardSourceSwitchInput {
+  readonly nextKind: StudySourceKind;
+  readonly currentMx3Source: string;
+  readonly currentStudyPy: string;
+  readonly defaultPythonStarter: string;
+  readonly defaultMx3Starter: string;
+}
+
+export interface WizardSourceSwitchResult {
+  readonly sourceKind: StudySourceKind;
+  readonly mx3Source: string;
+  readonly studyPy: string;
+  readonly includeMumax3Oracle: boolean;
+  readonly preservedExistingPython: boolean;
+}
+
+/**
+ * Non-destructive transition when switching between MuMax3 (.mx3) and Fullmag Python
+ * in StudyWizard Step 1. Preserves both the user's .mx3 script and any already-translated
+ * or edited Fullmag Python script so switching modes never silently clobbers user work
+ * or replaces the physical problem with a different benchmark.
+ */
+export function resolveWizardSourceSwitch(
+  input: WizardSourceSwitchInput,
+): WizardSourceSwitchResult {
+  if (input.nextKind === "fullmag_python") {
+    const hasStudyPy = input.currentStudyPy.trim().length > 0;
+    return {
+      sourceKind: "fullmag_python",
+      mx3Source: input.currentMx3Source,
+      studyPy: hasStudyPy ? input.currentStudyPy : input.defaultPythonStarter,
+      includeMumax3Oracle: false,
+      preservedExistingPython: hasStudyPy,
+    };
+  }
+  return {
+    sourceKind: "mx3",
+    mx3Source:
+      input.currentMx3Source.trim().length > 0
+        ? input.currentMx3Source
+        : input.defaultMx3Starter,
+    studyPy: input.currentStudyPy,
+    includeMumax3Oracle: true,
+    preservedExistingPython: false,
+  };
+}
+
+export interface ScriptCompareOption {
+  readonly key: string;
+  readonly label: string;
+}
+
+/**
+ * Resolves a valid pair of left/right script keys for side-by-side comparison editors,
+ * preferring `preferredLeftKey` (e.g. `reference.mx3`) on the left and a distinct script
+ * on the right whenever at least two scripts are available.
+ */
+export function resolveComparePairSelection(
+  items: readonly ScriptCompareOption[],
+  requestedLeft: string,
+  requestedRight: string,
+  preferredLeftKey?: string | null,
+): { readonly leftKey: string; readonly rightKey: string } {
+  if (items.length === 0) {
+    return { leftKey: "", rightKey: "" };
+  }
+  const hasKey = (key: string) => items.some((item) => item.key === key);
+  const leftKey = hasKey(requestedLeft)
+    ? requestedLeft
+    : preferredLeftKey && hasKey(preferredLeftKey)
+      ? preferredLeftKey
+      : items[0]!.key;
+
+  let rightKey = hasKey(requestedRight) ? requestedRight : "";
+  if (!rightKey || (items.length > 1 && rightKey === leftKey)) {
+    const other = items.find((item) => item.key !== leftKey);
+    rightKey = other ? other.key : leftKey;
+  }
+  return { leftKey, rightKey };
+}

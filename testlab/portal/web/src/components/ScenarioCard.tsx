@@ -187,6 +187,11 @@ export function ScenarioCard(props: ScenarioCardProps) {
       : props.activeSubTab;
 
   const isActiveVersion = scenario.active_version_id === version.version_id;
+  const hasMx3InStudy =
+    version.source_kind === "mx3" ||
+    (version.package_files ?? []).includes("reference.mx3") ||
+    (liveScriptDraft?.versionId === version.version_id &&
+      Boolean(liveScriptDraft.mx3Source && liveScriptDraft.mx3Source.trim().length > 0));
   const hasExecutablePackage = (version.package_files ?? []).includes(version.entrypoint);
   const canRollback =
     scenario.active_version_id !== null &&
@@ -228,9 +233,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
             <div className="tl-study-compact-header__top">
               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, minWidth: 0 }}>
                 <span className="tl-pill tl-pill--solver tl-pill--mono">
-                  {version.source_kind === "mx3" || (version.package_files ?? []).includes("reference.mx3")
-                    ? "MuMax3 (.mx3)"
-                    : "Python Fullmag"}
+                  {hasMx3InStudy ? "MuMax3 (.mx3)" : "Python Fullmag"}
                 </span>
                 <select
                   className="tl-select tl-input--mono"
@@ -565,7 +568,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
               data-testid="scenario-subtab-definition"
             >
               <FileCode2 size={13} aria-hidden="true" />
-              <span>1. Skrypt i translacja</span>
+              <span>{hasMx3InStudy ? "1. Skrypt i translacja" : "1. Skrypt badania"}</span>
             </button>
             <button
               type="button"
@@ -764,6 +767,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
           scenario={scenario}
           version={version}
           recentRuns={props.recentRuns ?? []}
+          liveDraft={isPhysical ? liveScriptDraft : null}
           onDraftScriptsChange={isPhysical ? setLiveScriptDraft : undefined}
           onProceedToVariants={isPhysical ? () => props.onSelectSubTab("variants") : undefined}
           onVersionCreated={(updated, newVersionId) => {

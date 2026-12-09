@@ -139,8 +139,9 @@ test("analyzeMx3Source detects mid-stage m reset and alpha mutation and emits FE
   assert.match(femScript, /study\.universe\.mesh\(/);
   assert.match(femScript, /maximum_element_size=5e-9/);
   assert.match(femScript, /growth_rate=1\.25/);
-  assert.match(femScript, /film\.mesh\.thin_film\(/);
+  assert.match(femScript, /film\.mesh\.configure\(/);
   assert.match(femScript, /study\.build_domain_mesh\(\)/);
+  assert.doesNotMatch(femScript, /study\.fem_demag_solver\(/, "disable_demag study must not emit fem_demag_solver");
   assert.doesNotMatch(femScript, /VARIANT_DEFAULT_SPEC|fullmagvalid_harness/);
 
   const fkScript = generateVariantScript(translated.study_py, {
@@ -152,10 +153,63 @@ test("analyzeMx3Source detects mid-stage m reset and alpha mutation and emits FE
   });
   assert.match(fkScript, /study\.engine\("fem"\)/);
   assert.match(fkScript, /study\.device\("cpu", precision="double"\)/);
-  assert.match(fkScript, /film\.mesh\.thin_film\(/);
+  assert.match(fkScript, /film\.mesh\.configure\(/);
   assert.match(fkScript, /study\.build_domain_mesh\(\)/);
   assert.doesNotMatch(fkScript, /study\.universe\.mesh\(/);
   assert.doesNotMatch(fkScript, /study\.universe\(/);
+
+  // Stage-ordered B_ext + demag enabled + symbolic Box variables regression check
+  const sp4Mx3 = [
+    "SetGridsize(128, 32, 1)",
+    "SetCellsize(3.90625e-9, 3.90625e-9, 3e-9)",
+    "Msat = 800e3",
+    "Aex = 13e-12",
+    "alpha = 0.02",
+    "EnableDemag = true",
+    "m = uniform(1, 0.25, 0.1)",
+    "Relax()",
+    "B_ext = vector(-0.0246, 0.0043, 0)",
+    "Run(1e-9)",
+  ].join("\n");
+  const sp4Translated = analyzeMx3Source(sp4Mx3);
+  const relaxIdx = sp4Translated.study_py.indexOf("study.stages.add_relax(");
+  const bExtIdx = sp4Translated.study_py.indexOf("study.b_ext(-0.0246, 0.0043, 0)");
+  const runIdx = sp4Translated.study_py.indexOf("study.stages.add_run(");
+  assert.ok(relaxIdx > 0 && bExtIdx > relaxIdx && runIdx > bExtIdx, "B_ext set after Relax() must appear between Relax and Run");
+  const sp4Fem = generateVariantScript(sp4Translated.study_py, {
+    engine: "fullmag",
+    discretization: "fem",
+    device: "gpu",
+    precision: "double",
+    fem_demag: "poisson_robin",
+    fem_airbox: { padding_factor: 3, boundary: "poisson_robin", hmax_nm: 8, hmin_nm: 2, growth_rate: 1.35 },
+  });
+  assert.match(sp4Fem, /study\.demag\(realization="poisson_robin"\)/);
+  assert.match(sp4Fem, /study\.fem_demag_solver\(/);
+
+  const symbolicPy = [
+    "import fullmag as fm",
+    "LX, LY, LZ = 100e-9, 50e-9, 5e-9",
+    'study = fm.study("sym_box")',
+    'study.engine("fdm")',
+    'study.device("gpu", precision="double")',
+    'study.mode("strict")',
+    'film = study.geometry(fm.Box(LX, LY, LZ), name="film")',
+    "film.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))",
+    "study.exchange()",
+    "study.demag()",
+    'study.stages.add_run(1e-9, stage_id="s1")',
+  ].join("\n");
+  const symFem = generateVariantScript(symbolicPy, {
+    engine: "fullmag",
+    discretization: "fem",
+    device: "gpu",
+    precision: "double",
+    fem_demag: "poisson_robin",
+    fem_airbox: { padding_factor: 4, boundary: "poisson_robin", hmax_nm: 6, hmin_nm: 2, growth_rate: 1.3 },
+  });
+  assert.match(symFem, /size=\(4\.0 \* \(LX\), 4\.0 \* \(LY\), 4\.0 \* \(LZ\)\)/);
+  assert.doesNotMatch(symFem, /3\.0 \* L/);
 
   const plan = renderVariantPlan({
     study_py: translated.study_py,

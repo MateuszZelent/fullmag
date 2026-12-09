@@ -887,7 +887,8 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   let anisUVal: [number, number, number] = [0, 0, 1];
   let dindVal = 0.0;
   let dbulkVal = 0.0;
-  let bExtVal: [number, number, number] | null = null;
+  let initialBExt: [number, number, number] | null = null;
+  let currentBExt: [number, number, number] | null = null;
   let enableDemag = true;
   let initialAlpha = 0.02;
   let fixDtVal: number | null = null;
@@ -901,6 +902,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     readonly durationS: number | null;
     readonly alpha: number;
     readonly resetM: [number, number, number] | null;
+    readonly bExt: [number, number, number] | null;
     readonly line: number;
   }
 
@@ -1015,7 +1017,12 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       } else if (lhs === "B_ext") {
         const parsedVec = parseMx3Vector3(rhs);
         if (parsedVec !== null) {
-          bExtVal = parsedVec;
+          currentBExt = parsedVec;
+          if (!seenStage) {
+            initialBExt = parsedVec;
+          }
+        } else {
+          recordUnsupportedExpr(lineNo, "B_ext", "unsupported_vector_expression", rhs, "(0, 0, 0)");
         }
       } else if (lhs === "anisU") {
         const parsedVec = parseMx3Vector3(rhs);
@@ -1098,6 +1105,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
         durationS,
         alpha: currentAlpha,
         resetM: pendingMReset,
+        bExt: currentBExt,
         line: lineNo,
       });
       pendingMReset = null;
@@ -1111,6 +1119,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
         durationS: null,
         alpha: currentAlpha,
         resetM: pendingMReset,
+        bExt: currentBExt,
         line: lineNo,
       });
       pendingMReset = null;
@@ -1124,6 +1133,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
         durationS: null,
         alpha: currentAlpha,
         resetM: pendingMReset,
+        bExt: currentBExt,
         line: lineNo,
       });
       pendingMReset = null;
@@ -1152,7 +1162,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   const effectiveStages: readonly StagePlan[] =
     stages.length > 0
       ? stages
-      : [{ kind: "run", durationS: 1e-9, alpha: initialAlpha, resetM: null, line: 1 }];
+      : [{ kind: "run", durationS: 1e-9, alpha: initialAlpha, resetM: null, bExt: initialBExt, line: 1 }];
 
   const fmtVec3 = (v: readonly [number, number, number]): string =>
     `(${formatPythonFloat(v[0])}, ${formatPythonFloat(v[1])}, ${formatPythonFloat(v[2])})`;
@@ -1198,9 +1208,22 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   outLines.push(`film.m = fm.init.UniformMagnetization(${fmtVec3(initialMVec)})`);
   outLines.push("");
 
-  if (bExtVal !== null && (bExtVal[0] !== 0 || bExtVal[1] !== 0 || bExtVal[2] !== 0)) {
+  const vec3Equal = (
+    a: readonly [number, number, number] | null,
+    b: readonly [number, number, number] | null,
+  ): boolean => {
+    const va = a ?? [0, 0, 0];
+    const vb = b ?? [0, 0, 0];
+    return (
+      Math.abs(va[0] - vb[0]) <= 1e-18 &&
+      Math.abs(va[1] - vb[1]) <= 1e-18 &&
+      Math.abs(va[2] - vb[2]) <= 1e-18
+    );
+  };
+
+  if (initialBExt !== null && (initialBExt[0] !== 0 || initialBExt[1] !== 0 || initialBExt[2] !== 0)) {
     outLines.push(
-      `study.b_ext(${formatScaledNumber(bExtVal[0])}, ${formatScaledNumber(bExtVal[1])}, ${formatScaledNumber(bExtVal[2])})`,
+      `study.b_ext(${formatScaledNumber(initialBExt[0])}, ${formatScaledNumber(initialBExt[1])}, ${formatScaledNumber(initialBExt[2])})`,
     );
   }
   outLines.push("study.exchange()");
@@ -1225,13 +1248,15 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   outLines.push(`study.save("m", every=${formatScaledNumber(saveEvery)})`);
 
   let prevAlpha = effectiveStages[0]!.alpha;
+  let prevBExt: [number, number, number] | null = initialBExt;
   for (let idx = 0; idx < effectiveStages.length; idx += 1) {
     const st = effectiveStages[idx]!;
     const stageNum = idx + 1;
     outLines.push("");
     const hasReset = st.resetM !== null;
     const hasAlphaChange = idx > 0 && Math.abs(st.alpha - prevAlpha) > 1e-15;
-    if (hasReset || hasAlphaChange) {
+    const hasBExtChange = idx > 0 && !vec3Equal(st.bExt, prevBExt);
+    if (hasReset || hasAlphaChange || hasBExtChange) {
       outLines.push(
         `# Stage ${stageNum} (.mx3 line ${formatPythonInt(st.line)}) — FIDELITY FIX: explicit state/parameter update`,
       );
@@ -1244,7 +1269,14 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     if (hasAlphaChange) {
       outLines.push(`film.alpha = ${formatPythonFloat(st.alpha)}`);
     }
+    if (hasBExtChange) {
+      const nextB = st.bExt ?? [0, 0, 0];
+      outLines.push(
+        `study.b_ext(${formatScaledNumber(nextB[0])}, ${formatScaledNumber(nextB[1])}, ${formatScaledNumber(nextB[2])})`,
+      );
+    }
     prevAlpha = st.alpha;
+    prevBExt = st.bExt;
 
     if (st.kind === "run") {
       outLines.push(
@@ -1365,30 +1397,35 @@ function replaceOrInsertCall(
   return `${source.trimEnd()}\n${replacement}\n`;
 }
 
-function extractBoxDimensionsFromStudy(source: string): [number, number, number] | null {
+function extractBoxSizeExprsFromStudy(source: string): [string, string, string] | null {
   const boxMatch = source.match(/fm\.Box\s*\(([^)]+)\)/);
   if (boxMatch?.[1]) {
     const inner = boxMatch[1].replace(/size\s*=\s*\(([^)]+)\)/, "$1");
     const parts = splitTopLevelArgs(inner);
     if (parts && parts.length >= 3) {
-      const lx = parseSimpleNumberExpr(parts[0]!);
-      const ly = parseSimpleNumberExpr(parts[1]!);
-      const lz = parseSimpleNumberExpr(parts[2]!);
-      if (lx !== null && ly !== null && lz !== null && lx > 0 && ly > 0 && lz > 0) {
-        return [lx, ly, lz];
+      const exprs = parts.slice(0, 3).map((p) => p.replace(/^[A-Za-z_]\w*\s*=\s*/, "").trim());
+      if (exprs.every((e) => e.length > 0 && !/[\r\n;#]/.test(e))) {
+        return [exprs[0]!, exprs[1]!, exprs[2]!];
       }
     }
   }
   const uniMatch = source.match(/size\s*=\s*\(\s*([^,()]+)\s*,\s*([^,()]+)\s*,\s*([^,()]+)\s*\)/);
   if (uniMatch) {
-    const lx = parseSimpleNumberExpr(uniMatch[1]!);
-    const ly = parseSimpleNumberExpr(uniMatch[2]!);
-    const lz = parseSimpleNumberExpr(uniMatch[3]!);
-    if (lx !== null && ly !== null && lz !== null && lx > 0 && ly > 0 && lz > 0) {
-      return [lx, ly, lz];
+    const exprs = [uniMatch[1]!.trim(), uniMatch[2]!.trim(), uniMatch[3]!.trim()];
+    if (exprs.every((e) => e.length > 0 && !/[\r\n;#]/.test(e))) {
+      return [exprs[0]!, exprs[1]!, exprs[2]!];
     }
   }
   return null;
+}
+
+function formatSweepPointTag(paramName: string, ptLabel: string): string {
+  const cleanParam = paramName.trim();
+  const cleanLabel = ptLabel.trim();
+  if (cleanLabel.toLowerCase().startsWith(`${cleanParam.toLowerCase()}=`)) {
+    return cleanLabel;
+  }
+  return `${cleanParam}=${cleanLabel}`;
 }
 
 function updateStudySolverCall(
@@ -1453,7 +1490,17 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
       ? (spec.fem_airbox ?? DEFAULT_AIRBOX)
       : null;
 
-  const boxDims = extractBoxDimensionsFromStudy(baseStudyPy);
+  const boxSizeExprs = extractBoxSizeExprsFromStudy(baseStudyPy);
+  const boxDims: [number, number, number] | null = (() => {
+    if (!boxSizeExprs) return null;
+    const lx = parseSimpleNumberExpr(boxSizeExprs[0]);
+    const ly = parseSimpleNumberExpr(boxSizeExprs[1]);
+    const lz = parseSimpleNumberExpr(boxSizeExprs[2]);
+    if (lx !== null && ly !== null && lz !== null && lx > 0 && ly > 0 && lz > 0) {
+      return [lx, ly, lz];
+    }
+    return null;
+  })();
   let code = baseStudyPy.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trimEnd();
 
   // Strip any previous auto-generated variant banner comments to stay idempotent.
@@ -1525,16 +1572,21 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
   if (isFem) {
     // FEM does not use study.cell(...)
     code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.cell\\(`));
+    code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\(`));
 
     const hmaxM = safePositiveNumber(airbox?.hmax_nm ?? DEFAULT_AIRBOX.hmax_nm, DEFAULT_AIRBOX.hmax_nm) * 1.0e-9;
-    const hminM = safePositiveNumber(airbox?.hmin_nm ?? DEFAULT_AIRBOX.hmin_nm ?? 2.0, 2.0) * 1.0e-9;
+    const rawHminM = safePositiveNumber(airbox?.hmin_nm ?? DEFAULT_AIRBOX.hmin_nm ?? 2.0, 2.0) * 1.0e-9;
+    const hminM = Math.min(rawHminM, hmaxM);
     const growth = safePositiveNumber(airbox?.growth_rate ?? DEFAULT_AIRBOX.growth_rate, DEFAULT_AIRBOX.growth_rate);
     const pad = safePositiveNumber(airbox?.padding_factor ?? DEFAULT_AIRBOX.padding_factor, DEFAULT_AIRBOX.padding_factor);
 
     if (airbox) {
+      const padLiteral = formatPythonFloat(pad);
       const uniSizeExpr = boxDims
         ? `(${formatScaledNumber(boxDims[0] * pad)}, ${formatScaledNumber(boxDims[1] * pad)}, ${formatScaledNumber(Math.max(boxDims[2] * pad, Math.min(boxDims[0], boxDims[1])))})`
-        : `(3.0 * L, 3.0 * W, 3.0 * W)`;
+        : boxSizeExprs
+          ? `(${padLiteral} * (${boxSizeExprs[0]}), ${padLiteral} * (${boxSizeExprs[1]}), ${padLiteral} * (${boxSizeExprs[2]}))`
+          : `(3.0e-7, 3.0e-7, 3.0e-7)`;
       const universeBlock = [
         `${studyVar}.universe(`,
         '    mode="manual",',
@@ -1572,19 +1624,18 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
       code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\(`));
     }
 
+    // Use universal body.mesh.configure(...) so thin films, narrow rods, and arbitrary 3D bodies
+    // all mesh cleanly without hitting thin_film perimeter edge_thickness constraints.
     const bodyMeshBlock = [
-      `${bodyVar}.mesh.thin_film(`,
+      `${bodyVar}.mesh.configure(`,
       `    minimum_element_size=${formatScaledNumber(hminM)},`,
       `    maximum_element_size=${formatScaledNumber(hmaxM)},`,
-      `    interface_maximum_element_size=${formatScaledNumber(hminM)},`,
-      "    layers=1,",
       "    order=1,",
-      '    topology="tetrahedral",',
       ")",
     ].join("\n");
     code = replaceOrInsertCall(
       code,
-      new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\(`),
+      new RegExp(`^\\s*${bodyVar}\\.mesh\\.configure\\(`),
       bodyMeshBlock,
       new RegExp(`^\\s*${bodyVar}\\.m\\s*=`),
       "after",
@@ -1608,14 +1659,8 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
           "after",
         );
       }
-    } else if (airbox) {
-      code = replaceOrInsertCall(
-        code,
-        new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\(`),
-        `${studyVar}.fem_demag_solver(solver="CG", preconditioner="AMG", rtol=1.0e-12, max_iterations=1000)`,
-        new RegExp(`^\\s*${studyVar}\\.disable_demag\\(`),
-        "after",
-      );
+    } else {
+      code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\(`));
     }
 
     code = updateStudySolverCall(code, studyVar, spec.integrator, sweepDtS);
@@ -1630,6 +1675,7 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
     // FDM structured grid: strip FEM-only mesh/airbox/solver directives cleanly.
     code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\(`));
     code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\(`));
+    code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.configure\\(`));
     code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\(`));
     code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.build_domain_mesh\\(`));
 
@@ -1738,7 +1784,7 @@ export function renderVariantPlan(
         engine: "mumax3",
         variant_id: "mumax3-oracle",
         label: hasSweep && req.mumax3_include_sweep
-          ? `MuMax3 Oracle (${req.sweep_param_name}=${pt.label})`
+          ? `MuMax3 Oracle (${formatSweepPointTag(req.sweep_param_name!, pt.label)})`
           : "MuMax3 Oracle (CUDA FP32)",
         discretization: "fdm",
         device: "gpu",
@@ -1783,7 +1829,7 @@ export function renderVariantPlan(
         ...variant.spec,
         variant_id: variant.variant_id,
         label: sweepActive
-          ? `${variant.label} (${req.sweep_param_name}=${pt.label})`
+          ? `${variant.label} (${formatSweepPointTag(req.sweep_param_name!, pt.label)})`
           : variant.label,
         sweep_param_name: sweepActive ? req.sweep_param_name ?? null : null,
         sweep_param_value: sweepActive ? pt.label : null,
