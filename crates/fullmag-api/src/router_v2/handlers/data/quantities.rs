@@ -254,15 +254,35 @@ fn annotate_runtime_quantity_state(
 
 /// Whether field materialization must wait for an accepted run to start.
 ///
-/// Only a prepared state (no run, or a run awaiting its first Compute) lacks
-/// an evaluator in the Docker runtime. While the run computes, the UI demand
-/// reaches the worker and the next heavy payload captures the field; after
-/// it ends, the terminal bundle carries the full active catalog.
-fn accepted_fields_require_terminal_run(snapshot: &SessionStateResponse) -> bool {
-    accepted_fields_await_run(
+/// Only a prepared state (no run, or a run awaiting its first Compute before
+/// any stage has completed) lacks an evaluator in the Docker runtime. While
+/// the run computes, the UI demand reaches the worker and the next heavy
+/// payload captures the field; once a stage has completed or the run ends,
+/// accepted fields remain requestable even across inter-stage handoffs.
+pub(crate) fn accepted_fields_require_terminal_run(snapshot: &SessionStateResponse) -> bool {
+    let has_completed_stage = snapshot.stage_execution.as_ref().is_some_and(|exec| {
+        !exec.completed_stage_indexes.is_empty()
+            || exec
+                .stage_statuses
+                .iter()
+                .any(|status| *status == crate::types::StageLifecycleState::Completed)
+    });
+    accepted_fields_await_run_with_stages(
         crate::live_accepted_execution::docker_api_only_runtime(),
         snapshot.run.as_ref().map(|run| run.status.as_str()),
+        has_completed_stage,
     )
+}
+
+fn accepted_fields_await_run_with_stages(
+    docker_runtime: bool,
+    run_status: Option<&str>,
+    has_completed_stage: bool,
+) -> bool {
+    if has_completed_stage {
+        return false;
+    }
+    accepted_fields_await_run(docker_runtime, run_status)
 }
 
 /// Pure decision behind `accepted_fields_require_terminal_run`.
@@ -1007,6 +1027,37 @@ mod tests {
             assert!(super::accepted_fields_await_run(true, status), "{status:?}");
         }
         assert!(!super::accepted_fields_await_run(false, None));
+    }
+
+    #[test]
+    fn multistage_handoff_after_completed_stage_does_not_revert_fields_to_after_run() {
+        // Before Stage 1 completes, waiting_for_compute still awaits a live run.
+        assert!(super::accepted_fields_await_run_with_stages(
+            true,
+            Some("waiting_for_compute"),
+            false,
+        ));
+        // Once Stage 1 (e.g. Relax) has completed, inter-stage waiting_for_compute
+        // must keep accepted fields requestable rather than flipping back to (after Run).
+        assert!(!super::accepted_fields_await_run_with_stages(
+            true,
+            Some("waiting_for_compute"),
+            true,
+        ));
+        let mut snapshot = snapshot_with_field_provider("H_demag");
+        snapshot.stage_execution = Some(crate::types::StageExecutionState {
+            total_stages: 2,
+            completed_stage_indexes: vec![0],
+            stages: Vec::new(),
+            stage_statuses: vec![
+                crate::types::StageLifecycleState::Completed,
+                crate::types::StageLifecycleState::Pending,
+            ],
+            active_stage_index: None,
+            active_stage_kind: None,
+            runtime_state: crate::types::RuntimeLifecycleState::WaitingForCompute,
+        });
+        assert!(!super::accepted_fields_require_terminal_run(&snapshot));
     }
 
     #[test]

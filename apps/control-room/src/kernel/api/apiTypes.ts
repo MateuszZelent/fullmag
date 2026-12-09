@@ -1165,6 +1165,12 @@ export type ProjectFromScriptRequest =
   components["schemas"]["ProjectFromScriptRequest"];
 export type ProjectFromScriptResource =
   components["schemas"]["ProjectFromScriptResource"];
+export type ProjectFromScriptLimitConsent =
+  components["schemas"]["ProjectFromScriptLimitConsent"];
+export type ProjectFromScriptLimitConsentAction =
+  components["schemas"]["ProjectFromScriptLimitConsentAction"];
+export type ProjectFromScriptLimitGateResource =
+  components["schemas"]["ProjectFromScriptLimitGateResource"];
 export type ProjectScriptImportResource =
   components["schemas"]["ProjectScriptImportResource"];
 export type ScriptFidelityResource =
@@ -1656,3 +1662,9 @@ export type SceneMaterialResource = components["schemas"]["SceneMaterialResource
 
 export type SavedPlanarQuery = components["schemas"]["SavedPlanarQuery"];
 export type SavedPlanarResource = components["schemas"]["SavedPlanarResource"];
+
+export type WorkspaceLimitsResource = components["schemas"]["WorkspaceLimitsResource"];
+export type WorkspaceLimitsPatch = components["schemas"]["WorkspaceLimitsPatch"];
+export type WorkspaceLimitChange = components["schemas"]["WorkspaceLimitChange"];
+export type LimitApprovalResource = components["schemas"]["LimitApprovalResource"];
+export type LimitDecisionRequest = components["schemas"]["LimitDecisionRequest"];

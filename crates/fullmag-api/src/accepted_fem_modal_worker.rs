@@ -47,7 +47,7 @@ pub(crate) struct PreparedModalExecution {
     resolved_device: String,
     pub(crate) estimated_generation_bytes: u64,
     pub(crate) storage_bytes: u64,
-    pub(crate) required_free_storage_bytes: u64,
+    pub(crate) estimated_saved_mode_fields: u64,
 }
 
 impl PreparedModalExecution {
@@ -208,10 +208,7 @@ pub(crate) fn prepare(
         storage_profile,
         legacy_export,
     );
-    let required_free_storage_bytes = modal_preflight_required_storage_bytes(
-        estimated_generation_bytes,
-        estimated_generation_bytes,
-    );
+    let estimated_saved_mode_fields = (mode_count as u64).saturating_mul(samples.len() as u64);
     Ok(PreparedModalExecution {
         problem,
         plan,
@@ -226,7 +223,7 @@ pub(crate) fn prepare(
         resolved_device: runtime.resolved_device.clone(),
         estimated_generation_bytes,
         storage_bytes,
-        required_free_storage_bytes,
+        estimated_saved_mode_fields,
     })
 }
 
@@ -364,12 +361,14 @@ pub(crate) fn estimate_modal_generation_bytes(
     BASE_GENERATION_OVERHEAD_BYTES.saturating_add(total_mode_entries.saturating_mul(per_mode_bytes))
 }
 
-pub(crate) fn modal_preflight_headroom_bytes(estimated_generation_bytes: u64) -> u64 {
+#[cfg(test)]
+fn modal_preflight_headroom_bytes(estimated_generation_bytes: u64) -> u64 {
     const MIN_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
     MIN_HEADROOM_BYTES.max(estimated_generation_bytes / 20)
 }
 
-pub(crate) fn modal_preflight_required_storage_bytes(
+#[cfg(test)]
+fn modal_preflight_required_storage_bytes(
     estimated_generation_bytes: u64,
     estimated_unique_cas_bytes: u64,
 ) -> u64 {
@@ -442,7 +441,8 @@ pub(crate) fn aggregate_storage_demands_per_fs(
         .collect())
 }
 
-pub(crate) fn preflight_storage_requirements(
+#[cfg(test)]
+fn preflight_storage_requirements(
     estimated_bytes: u64,
     headroom_bytes: u64,
     demands: &[(&Path, u64)],
@@ -471,7 +471,8 @@ pub(crate) fn preflight_storage_requirements(
     Ok(())
 }
 
-pub(crate) fn preflight_storage_capacity(
+#[cfg(test)]
+fn preflight_storage_capacity(
     estimated_bytes: u64,
     required_free_storage_bytes: u64,
     target_path: &Path,

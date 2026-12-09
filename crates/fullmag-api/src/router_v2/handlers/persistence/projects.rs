@@ -53,7 +53,7 @@ use crate::schemas::projects::{
 };
 use crate::types::AppState;
 
-const AUTHORING_SOURCE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const AUTHORING_SOURCE_MAX_BYTES: u64 = crate::resource_limits::DISK_SCRIPT_IMPORT_MAX_BYTES;
 
 #[path = "execution_profile_submission.rs"]
 mod execution_profile_submission;

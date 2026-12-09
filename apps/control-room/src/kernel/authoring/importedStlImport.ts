@@ -4,7 +4,13 @@ import type {
   JsonObject,
   RequestOptions,
   SessionAssetImportResponse,
+  WorkspaceLimitsPatch,
+  WorkspaceLimitsResource,
 } from "../api/apiTypes";
+import {
+  submitWithImportLimitConsent,
+  type ScriptImportLimitConfirmation,
+} from "../persistence/ImportLimitConsent";
 import { bytesToBase64 } from "../persistence/ProjectDocumentController";
 
 export const STL_IMPORT_MAX_BYTES = STL_UPLOAD_MAX_BYTES;
@@ -83,12 +89,19 @@ export function validateStlImport(
   return null;
 }
 
+interface StlImportLimitReview {
+  readonly confirm: ScriptImportLimitConfirmation;
+  readonly updateLimits: (patch: WorkspaceLimitsPatch) => Promise<WorkspaceLimitsResource>;
+  readonly assertCurrent: () => void;
+}
+
 export async function importStlSourceGeometry(
   api: ImportedStlSourceApi,
   file: StlFileInput,
   units: StlLengthUnit,
   scale: number,
   options?: RequestOptions,
+  review?: StlImportLimitReview,
 ): Promise<ImportedStlGeometry> {
   const invalid = validateStlImport(file.name, file.size, units, scale);
   if (invalid) throw new Error(invalid);
@@ -103,7 +116,13 @@ export async function importStlSourceGeometry(
     file_name: file.name,
     target_realization: "geometry",
   };
-  const response = record(await api.persistence.assets.import(request, options));
+  const response = record(await submitWithImportLimitConsent({
+    request,
+    submit: (payload) => api.persistence.assets.import(payload, options),
+    withConsent: (payload, limitConsent) => ({ ...payload, limit_consent: limitConsent }),
+    scopeLabel: "STL surface import",
+    ...review,
+  }));
   const assetId = nonempty(response?.asset_id);
   const storedPath = nonempty(response?.stored_path);
   const digest = nonempty(response?.content_sha256)?.toLowerCase() ?? null;

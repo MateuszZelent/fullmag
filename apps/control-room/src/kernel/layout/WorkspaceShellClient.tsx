@@ -17,6 +17,7 @@ import { Button } from "@/shared/ui/Button";
 
 import { createCommandContext } from "../commands/commandContext";
 import { useKernel } from "../KernelContext";
+import { StlImportLimitDialogHost } from "./StlImportLimitDialogHost";
 import { WorkspaceRenderProfiler } from "../performance/reactRenderProfiler";
 import { useProjectDocumentSnapshot } from "../persistence/ProjectDocumentStatus";
 import { useRealtimeConnection } from "../realtime/useRealtimeConnection";
@@ -384,6 +385,7 @@ function UnifiedWorkspaceShell({
         {mode === "live-session" ? (
           <LiveSimulationStartupOverlayHost>
             <DeleteObjectImpactDialogHost />
+            <StlImportLimitDialogHost />
             <ScriptAuthoringSessionBridge />
             <CommandFeedbackPresenter />
           </LiveSimulationStartupOverlayHost>
