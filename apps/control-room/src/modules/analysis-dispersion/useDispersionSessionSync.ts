@@ -288,6 +288,7 @@ export function useDispersionSessionSync(): void {
     activeCatalogRunRecoveredGenId,
     activeCatalogRunRecoveryStatus,
     activeSessionScopeKey,
+    activeSource,
     activeSourceFolderPath,
     activeSourceId,
     activeSourceKind,
