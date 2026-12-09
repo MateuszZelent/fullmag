@@ -21,6 +21,7 @@ import type {
 export interface AnalysisRunCatalogState {
   readonly runs: readonly AnalysisRunCatalogItem[];
   readonly activeSessionRunId: string | null;
+  readonly activeSessionId: string | null;
   readonly loading: boolean;
   readonly loaded: boolean;
   readonly error: string | null;
@@ -33,6 +34,7 @@ export interface AnalysisRunCatalogState {
 const INITIAL_STATE: AnalysisRunCatalogState = {
   runs: [],
   activeSessionRunId: null,
+  activeSessionId: null,
   loading: false,
   loaded: false,
   error: null,
@@ -143,15 +145,50 @@ export function isRunResultsAvailable(
   );
 }
 
+export function normalizeConcreteSessionId(
+  sessionId?: string | null,
+): string | null {
+  const trimmed = sessionId?.trim() ?? "";
+  if (!trimmed || trimmed === "current") return null;
+  return trimmed;
+}
+
+export function isRunOwnedBySession(
+  run: Pick<AnalysisRunCatalogItem, "session_id" | "is_active_session_run">,
+  activeSessionId?: string | null,
+): boolean {
+  const target = normalizeConcreteSessionId(activeSessionId);
+  if (!target) return true;
+  if (run.session_id?.trim()) {
+    return run.session_id.trim() === target;
+  }
+  return Boolean(run.is_active_session_run);
+}
+
+export function filterRunsForSession(
+  runs: readonly AnalysisRunCatalogItem[],
+  activeSessionId?: string | null,
+): readonly AnalysisRunCatalogItem[] {
+  const target = normalizeConcreteSessionId(activeSessionId);
+  if (!target) return runs;
+  return runs.filter((run) => isRunOwnedBySession(run, target));
+}
+
 export function findDefaultRunForModule(
   runs: readonly AnalysisRunCatalogItem[],
   moduleId: AnalyzeModuleId,
+  activeSessionId?: string | null,
 ): AnalysisRunCatalogItem | null {
+  const targetSessionId = normalizeConcreteSessionId(activeSessionId);
+  const candidates = targetSessionId
+    ? filterRunsForSession(runs, targetSessionId)
+    : runs;
   return (
-    runs.find((r) => isRunCompatibleWithModule(r, moduleId) && isRunResultsAvailable(r)) ??
-    runs.find((r) => isRunCompatibleWithModule(r, moduleId)) ??
-    runs.find((r) => r.lifecycle === "failed") ??
-    runs[0] ??
+    candidates.find((r) => r.is_active_session_run && isRunCompatibleWithModule(r, moduleId) && isRunResultsAvailable(r)) ??
+    candidates.find((r) => isRunCompatibleWithModule(r, moduleId) && isRunResultsAvailable(r)) ??
+    candidates.find((r) => isRunCompatibleWithModule(r, moduleId)) ??
+    candidates.find((r) => r.lifecycle === "failed") ??
+    candidates[0] ??
     null
   );
 }
@@ -208,6 +245,8 @@ export function catalogItemToAnalysisSource(
     id: `saved-run:${run.run_id}`,
     runId: run.run_id,
     ...(run.project_id ? { projectId: run.project_id } : {}),
+    ...(run.session_id ? { sessionId: run.session_id } : {}),
+    ...(run.session_name ? { sessionName: run.session_name } : {}),
     ...(apiBaseUrl ? { apiBaseUrl } : {}),
     label: displayLabel,
     ...(discretization ? { discretization } : {}),
@@ -236,7 +275,9 @@ export class AnalysisRunCatalogStore {
   private state: AnalysisRunCatalogState = INITIAL_STATE;
   private readonly listeners = new Set<Listener>();
   private inFlightRefresh: Promise<readonly AnalysisRunCatalogItem[]> | null = null;
-  private inFlightBaseUrl: string | null = null;
+  private inFlightScopeKey: string | null = null;
+  private refreshSeq = 0;
+  private activeRefreshController: AbortController | null = null;
 
   get(): AnalysisRunCatalogState {
     return this.state;
@@ -257,8 +298,11 @@ export class AnalysisRunCatalogStore {
   }
 
   reset(): void {
+    this.refreshSeq += 1;
+    this.activeRefreshController?.abort();
+    this.activeRefreshController = null;
     this.inFlightRefresh = null;
-    this.inFlightBaseUrl = null;
+    this.inFlightScopeKey = null;
     this.state = INITIAL_STATE;
     for (const listener of this.listeners) {
       listener();
@@ -268,10 +312,17 @@ export class AnalysisRunCatalogStore {
   setRunsForTesting(
     runs: readonly AnalysisRunCatalogItem[],
     activeSessionRunId: string | null = null,
+    activeSessionId: string | null = null,
   ): void {
+    this.refreshSeq += 1;
+    this.activeRefreshController?.abort();
+    this.activeRefreshController = null;
+    this.inFlightRefresh = null;
+    this.inFlightScopeKey = null;
     this.commit({
       runs,
       activeSessionRunId,
+      activeSessionId,
       loading: false,
       loaded: true,
       error: null,
@@ -286,28 +337,70 @@ export class AnalysisRunCatalogStore {
       signal?: AbortSignal;
       contextStore?: AnalysisContextStore;
       moduleId?: AnalyzeModuleId;
+      sessionId?: string | null;
     },
   ): Promise<readonly AnalysisRunCatalogItem[]> {
     if (!api || typeof api.getBaseUrl !== "function") {
       return this.state.runs;
     }
     const baseUrl = api.getBaseUrl();
+    const activeSessionId = normalizeConcreteSessionId(
+      options?.sessionId !== undefined
+        ? options.sessionId
+        : (api.getActiveSessionId?.() ?? null),
+    );
+    const scopeKey = `${baseUrl}::${activeSessionId ?? ""}`;
     if (
       !options?.force &&
       this.inFlightRefresh &&
-      this.inFlightBaseUrl === baseUrl
+      this.inFlightScopeKey === scopeKey
     ) {
       return this.inFlightRefresh;
     }
 
+    const requestId = ++this.refreshSeq;
+    this.activeRefreshController?.abort();
+    const controller = new AbortController();
+    this.activeRefreshController = controller;
+    const callerSignal = options?.signal;
+    const onCallerAbort = () => controller.abort();
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        controller.abort();
+      } else {
+        callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+    }
+
+    const isCurrentRequest = (): boolean => {
+      if (this.refreshSeq !== requestId || controller.signal.aborted) {
+        return false;
+      }
+      if (typeof api.getActiveSessionId === "function") {
+        const liveSessionId = normalizeConcreteSessionId(api.getActiveSessionId());
+        if (liveSessionId !== activeSessionId) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    // Keep `activeSessionId` reflecting the last COMMITTED catalog payload so
+    // session-switch effects do not observe a premature scope change and abort
+    // their own in-flight refresh.
     this.commit({
       loading: true,
       error: null,
-      ...(this.state.baseUrl !== baseUrl ? { baseUrl } : {}),
     });
 
-    const promise = listAnalysisRuns({ api }, { signal: options?.signal })
+    const promise = listAnalysisRuns(
+      { api },
+      { signal: controller.signal, sessionId: activeSessionId },
+    )
       .then((response) => {
+        if (!isCurrentRequest()) {
+          return this.state.runs;
+        }
         const sorted = [...(response.runs ?? [])].sort((a, b) => {
           const ta = a.accepted_at ? Date.parse(a.accepted_at) : 0;
           const tb = b.accepted_at ? Date.parse(b.accepted_at) : 0;
@@ -317,17 +410,25 @@ export class AnalysisRunCatalogStore {
         this.commit({
           runs: sorted,
           activeSessionRunId: response.active_session_run_id ?? null,
+          activeSessionId,
           loading: false,
           loaded: true,
           error: null,
           baseUrl,
           revision: this.state.revision + 1,
         });
-        if (options?.contextStore && !options.contextStore.get().activeSource) {
+        if (
+          isCurrentRequest() &&
+          options?.contextStore &&
+          !options.contextStore.get().activeSource
+        ) {
           const moduleId = options.moduleId ?? "analysis.runs";
-          const candidate = findDefaultRunForModule(sorted, moduleId);
+          const candidate = findDefaultRunForModule(sorted, moduleId, activeSessionId);
           if (candidate) {
-            const labels = buildModuleRunDisplayLabels(sorted, moduleId);
+            const scopedForLabels = activeSessionId
+              ? filterRunsForSession(sorted, activeSessionId)
+              : sorted;
+            const labels = buildModuleRunDisplayLabels(scopedForLabels, moduleId);
             options.contextStore.setActiveSource(
               catalogItemToAnalysisSource(
                 candidate,
@@ -340,7 +441,10 @@ export class AnalysisRunCatalogStore {
         return sorted;
       })
       .catch((err: unknown) => {
-        if (options?.signal?.aborted) {
+        if (this.refreshSeq !== requestId) {
+          return this.state.runs;
+        }
+        if (controller.signal.aborted || !isCurrentRequest()) {
           this.commit({ loading: false });
           return this.state.runs;
         }
@@ -354,14 +458,20 @@ export class AnalysisRunCatalogStore {
         return this.state.runs;
       })
       .finally(() => {
+        if (callerSignal) {
+          callerSignal.removeEventListener("abort", onCallerAbort);
+        }
+        if (this.activeRefreshController === controller) {
+          this.activeRefreshController = null;
+        }
         if (this.inFlightRefresh === promise) {
           this.inFlightRefresh = null;
-          this.inFlightBaseUrl = null;
+          this.inFlightScopeKey = null;
         }
       });
 
     this.inFlightRefresh = promise;
-    this.inFlightBaseUrl = baseUrl;
+    this.inFlightScopeKey = scopeKey;
     return promise;
   }
 
@@ -405,9 +515,19 @@ export class AnalysisRunCatalogStore {
         // Switch away if the active source was the deleted run.
         const currentRunId = extractRunIdFromAnalysisSource(current.activeSource);
         if (currentRunId === runId) {
-          const labels = buildModuleRunDisplayLabels(remaining, moduleId);
-          const nextCandidate = findDefaultRunForModule(remaining, moduleId);
+          const sessionScope = normalizeConcreteSessionId(
+            this.state.activeSessionId ?? api.getActiveSessionId?.() ?? null,
+          );
+          const nextCandidate = findDefaultRunForModule(
+            remaining,
+            moduleId,
+            sessionScope,
+          );
           if (nextCandidate) {
+            const labelPool = sessionScope
+              ? filterRunsForSession(remaining, sessionScope)
+              : remaining;
+            const labels = buildModuleRunDisplayLabels(labelPool, moduleId);
             contextStore.setActiveSource(
               catalogItemToAnalysisSource(
                 nextCandidate,

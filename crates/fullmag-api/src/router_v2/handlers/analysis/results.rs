@@ -1269,6 +1269,19 @@ async fn load_result_indices_for_run_with_project(
         .filter(|pid| !pid.is_empty())
         .and_then(|pid| resolve_explicit_project_saved_run_dir(state, requested_run_id, pid));
 
+    let live_session_dir = if !targets_active
+        && explicit_project_dir.is_none()
+        && project_id.map(str::trim).is_none_or(str::is_empty)
+    {
+        crate::router_v2::handlers::analysis::sessionless_data::find_live_session_artifact_dir(
+            state,
+            requested_run_id,
+        )
+        .await
+    } else {
+        None
+    };
+
     let mut collection = if targets_active {
         load_result_indices(state).await?
     } else if let Some(saved_dir) = explicit_project_dir {
@@ -1287,7 +1300,9 @@ async fn load_result_indices_for_run_with_project(
             active_dir,
             requested_run_id,
             project_id,
-        ) {
+        )
+        .or_else(|| live_session_dir.clone())
+        {
             if let Ok(local_loaded) =
                 load_result_indices_from_saved_dir(&saved_dir, requested_run_id)
             {
@@ -1310,7 +1325,9 @@ async fn load_result_indices_for_run_with_project(
             active_dir,
             requested_run_id,
             project_id,
-        ) {
+        )
+        .or(live_session_dir)
+        {
             let mut loaded = load_result_indices_from_saved_dir(&saved_dir, requested_run_id)?;
             bridge_session_store_solution_sets_into_collection(
                 state,

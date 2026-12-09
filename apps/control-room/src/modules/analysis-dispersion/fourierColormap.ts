@@ -5,7 +5,11 @@ import type {
   AnalysisContextStore,
   AnalysisSource,
 } from "@/kernel/analysis";
-import { analysisRunCatalogStore, extractRunIdFromAnalysisSource } from "@/kernel/analysis";
+import {
+  analysisRunCatalogStore,
+  extractRunIdFromAnalysisSource,
+  filterRunsForSession,
+} from "@/kernel/analysis";
 import type { FourierColormapId, SelectedFourierMode } from "./dispersionStore";
 
 export interface FourierColormapSpec {
@@ -133,10 +137,13 @@ export function buildCanonicalEigenModeFieldRef(
   activeSource: AnalysisSource | null,
 ): ActiveResultFieldRef {
   const catalog = analysisRunCatalogStore.get();
+  const sessionRuns = catalog.activeSessionId
+    ? filterRunsForSession(catalog.runs, catalog.activeSessionId)
+    : catalog.runs;
   const runId =
     extractRunIdFromAnalysisSource(activeSource) ??
     catalog.activeSessionRunId ??
-    catalog.runs[0]?.run_id ??
+    sessionRuns[0]?.run_id ??
     "current";
   const folderPath = activeSource?.kind === "saved-run" ? activeSource.folderPath : undefined;
   const projectId = activeSource?.kind === "saved-run" ? activeSource.projectId : undefined;
@@ -147,7 +154,11 @@ export function buildCanonicalEigenModeFieldRef(
       ? activeSource.discretization
       : "fem";
   const padded = String(Math.max(0, Math.round(mode.modeIndex))).padStart(4, "0");
-  const quantityId = `analysis:eigen:sample-0000:mode-${padded}`;
+  const availability = getSavedModeAvailabilityForActiveRun(activeSource);
+  const modeFieldSaved = availability.isModeSaved(mode.modeIndex);
+  const quantityId = modeFieldSaved
+    ? `analysis:eigen:sample-0000:mode-${padded}`
+    : undefined;
   const modeId = `mode-${mode.modeIndex}`;
   const displayNumber = mode.modeIndex + 1;
 
@@ -160,7 +171,7 @@ export function buildCanonicalEigenModeFieldRef(
     runId,
     ...(folderPath ? { folderPath } : {}),
     ...(projectId ? { projectId } : {}),
-    quantityId,
+    ...(quantityId ? { quantityId } : {}),
     modeIndex: mode.modeIndex,
     modeId,
     frequencyHz: mode.frequencyGHz * 1e9,
@@ -211,11 +222,96 @@ export function jumpToFourierModeVisualization(
   return ref;
 }
 
-export function getSavedModeCountForActiveRun(activeSource: AnalysisSource | null): number | null {
+export interface SavedModeAvailability {
+  readonly savedModeCount: number | null;
+  readonly savedModeIndices: readonly number[] | null;
+  readonly isModeSaved: (modeIndex: number) => boolean;
+  readonly summaryLabel: string | null;
+}
+
+export function formatSavedModeRangeSummary(
+  savedModeCount: number | null,
+  savedModeIndices: readonly number[] | null,
+): string | null {
+  if (savedModeIndices !== null) {
+    if (savedModeIndices.length === 0) return "none";
+    const sorted = [...new Set(savedModeIndices)].sort((a, b) => a - b);
+    const isContiguousFromZero =
+      sorted[0] === 0 && sorted[sorted.length - 1] === sorted.length - 1;
+    if (isContiguousFromZero) {
+      return sorted.length === 1 ? "#1" : `#1–#${sorted.length}`;
+    }
+    const preview = sorted.slice(0, 6).map((idx) => `#${idx + 1}`).join(", ");
+    return sorted.length > 6 ? `${preview}, …` : preview;
+  }
+  if (savedModeCount !== null) {
+    if (savedModeCount <= 0) return "none";
+    return savedModeCount === 1 ? "#1" : `#1–#${savedModeCount}`;
+  }
+  return null;
+}
+
+export function getSavedModeAvailabilityForActiveRun(
+  activeSource: AnalysisSource | null,
+): SavedModeAvailability {
+  // Never infer 3D field readiness from the global SessionStore catalog when the
+  // user explicitly opened an external host folder, standalone file, or batch —
+  // those sources can reuse a `run_id` with a completely different saved-mode set.
+  if (
+    activeSource &&
+    (activeSource.kind === "folder-batch" ||
+      activeSource.kind === "standalone-file" ||
+      (activeSource.kind === "saved-run" &&
+        Boolean(activeSource.folderPath?.trim())))
+  ) {
+    return {
+      savedModeCount: null,
+      savedModeIndices: null,
+      isModeSaved: () => true,
+      summaryLabel: null,
+    };
+  }
   const catalog = analysisRunCatalogStore.get();
   const runId =
     extractRunIdFromAnalysisSource(activeSource) ?? catalog.activeSessionRunId ?? null;
-  if (!runId) return null;
-  const match = catalog.runs.find((r) => r.run_id === runId);
-  return match?.saved_mode_count ?? null;
+  const requestedProjectId =
+    activeSource?.kind === "saved-run" && activeSource.projectId?.trim()
+      ? activeSource.projectId.trim()
+      : null;
+  const match = runId
+    ? catalog.runs.find((r) => {
+        if (r.run_id !== runId) return false;
+        // A project-local saved run must only inherit availability from a catalog
+        // record that belongs to the exact same project (prevents global CAS
+        // metadata from falsely disabling saved modes in a project-local copy).
+        if (requestedProjectId !== null) {
+          return (r.project_id?.trim() ?? null) === requestedProjectId;
+        }
+        return true;
+      })
+    : undefined;
+  const savedModeCount = match?.saved_mode_count ?? null;
+  const savedModeIndices = Array.isArray(match?.saved_mode_indices)
+    ? match.saved_mode_indices
+    : null;
+  const savedIndexSet = savedModeIndices ? new Set(savedModeIndices) : null;
+  const isModeSaved = (modeIndex: number): boolean => {
+    if (savedIndexSet !== null) {
+      return savedIndexSet.has(modeIndex);
+    }
+    if (savedModeCount !== null) {
+      return modeIndex >= 0 && modeIndex < savedModeCount;
+    }
+    return true;
+  };
+  return {
+    savedModeCount,
+    savedModeIndices,
+    isModeSaved,
+    summaryLabel: formatSavedModeRangeSummary(savedModeCount, savedModeIndices),
+  };
+}
+
+export function getSavedModeCountForActiveRun(activeSource: AnalysisSource | null): number | null {
+  return getSavedModeAvailabilityForActiveRun(activeSource).savedModeCount;
 }

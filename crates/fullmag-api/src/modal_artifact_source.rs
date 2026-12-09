@@ -348,14 +348,36 @@ impl ModalArtifactSource {
 
 fn collect_local_dir_relative_paths(root: &Path, normalized_prefix: &str) -> Vec<String> {
     let mut results = BTreeSet::new();
+    let Ok(canonical_root) = fs::canonicalize(root) else {
+        return Vec::new();
+    };
     let start_rel = normalized_prefix.trim_end_matches('/');
     let start_path = if start_rel.is_empty() {
-        root.to_path_buf()
+        canonical_root.clone()
     } else {
-        match checked_path(root, start_rel) {
-            Ok(path) => path,
-            Err(_) => return Vec::new(),
+        if start_rel.contains('\\') || start_rel.contains(':') || start_rel.contains('\0') {
+            return Vec::new();
         }
+        let mut candidate = canonical_root.clone();
+        for part in start_rel.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return Vec::new();
+            }
+            candidate.push(part);
+            let Ok(meta) = fs::symlink_metadata(&candidate) else {
+                return Vec::new();
+            };
+            if meta.file_type().is_symlink() {
+                return Vec::new();
+            }
+        }
+        let Ok(canonical_start) = fs::canonicalize(&candidate) else {
+            return Vec::new();
+        };
+        if !canonical_start.starts_with(&canonical_root) {
+            return Vec::new();
+        }
+        canonical_start
     };
     if !start_path.is_dir() {
         return Vec::new();
@@ -376,7 +398,7 @@ fn collect_local_dir_relative_paths(root: &Path, normalized_prefix: &str) -> Vec
             if ft.is_dir() {
                 stack.push(path);
             } else if ft.is_file() {
-                if let Ok(rel) = path.strip_prefix(root) {
+                if let Ok(rel) = path.strip_prefix(&canonical_root) {
                     let rel_str = rel.to_string_lossy().replace('\\', "/");
                     if rel_str.starts_with(normalized_prefix) {
                         results.insert(rel_str);

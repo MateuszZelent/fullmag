@@ -36,7 +36,7 @@ function ModeMiniCanvas({ mode }: { readonly mode: EigenModeEntry }): JSX.Elemen
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas || typeof canvas.getContext !== "function") return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 

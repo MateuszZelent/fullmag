@@ -6817,9 +6817,21 @@ fn eigen_mode_data_plane_metadata_from_mode_artifact_in_source(
         &relative_path,
         crate::router_v2::handlers::analysis::results::MAX_RESULT_ARTIFACT_BYTES,
     )? else {
-        return Err(ApiError::internal(format!(
-            "eigen mode field payload is present but metadata '{}' is missing",
-            relative_path
+        let zarr_chunk_path = format!(
+            "eigen/mode_fields.zarr/sample_{sample_index:04}/mode_{mode_index:04}/vector_xyz_complex/0.0.0"
+        );
+        let legacy_payload_path = format!(
+            "eigen/mode_fields/sample_{sample_index:04}/mode_{mode_index:04}/vector.bin"
+        );
+        if source.contains_member(&zarr_chunk_path) || source.contains_member(&legacy_payload_path)
+        {
+            return Err(ApiError::internal(format!(
+                "eigen mode field payload is present but metadata '{}' is missing",
+                relative_path
+            )));
+        }
+        return Err(ApiError::not_found(format!(
+            "mode_field_not_saved: eigen mode sample_{sample_index:04}/mode_{mode_index:04} is spectrum-only (3D spatial field was not saved for this mode)"
         )));
     };
     parse_eigen_mode_data_plane_metadata_from_json(mode, sample_index, mode_index, &relative_path, |path| {
@@ -13395,6 +13407,54 @@ mod tests {
             err.message.contains("exceeds byte limit"),
             "oversized metadata.json must fail byte ceiling check before reading CAS: {}",
             err.message
+        );
+    }
+
+    #[test]
+    fn eigen_mode_metadata_returns_404_for_spectrum_only_mode_and_500_for_orphaned_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("eigen")).unwrap();
+        let source = crate::modal_artifact_source::ModalArtifactSource::from_local_root(
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+
+        // 1. Spectrum-only mode (no metadata JSON and no Zarr/binary field payload) -> 404 Not Found.
+        let err_404 =
+            super::eigen_mode_data_plane_metadata_from_mode_artifact_in_source(&source, 0, 4)
+                .err()
+                .expect("spectrum-only mode must return 404, not 500");
+        assert_eq!(err_404.status, axum::http::StatusCode::NOT_FOUND);
+        assert!(
+            err_404.message.contains("mode_field_not_saved"),
+            "expected mode_field_not_saved message, got: {}",
+            err_404.message
+        );
+
+        // 2. Orphaned Zarr payload present without its metadata JSON -> 500 Internal Server Error.
+        let zarr_chunk_dir = dir
+            .path()
+            .join("eigen/mode_fields.zarr/sample_0000/mode_0005/vector_xyz_complex");
+        std::fs::create_dir_all(&zarr_chunk_dir).unwrap();
+        std::fs::write(zarr_chunk_dir.join("0.0.0"), vec![0u8; 48]).unwrap();
+        let source_with_orphan = crate::modal_artifact_source::ModalArtifactSource::from_local_root(
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let err_500 = super::eigen_mode_data_plane_metadata_from_mode_artifact_in_source(
+            &source_with_orphan,
+            0,
+            5,
+        )
+        .err()
+        .expect("orphaned payload without metadata must remain 500 integrity error");
+        assert_eq!(err_500.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            err_500
+                .message
+                .contains("eigen mode field payload is present but metadata"),
+            "unexpected error message: {}",
+            err_500.message
         );
     }
 }

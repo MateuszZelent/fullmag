@@ -20,6 +20,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/analysis/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /v2/analysis/runs` — list all durable runs in the SessionStore (newest
+         *     first) with their capabilities, lifecycle, mode/k-point counts, active
+         *     session binding, session/problem names, and safe-deletion eligibility.
+         */
+        get: operations["analysis_get_analysis_runs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/analysis/runs/{run_id}/recover-modal-publication": {
         parameters: {
             query?: never;
@@ -11229,6 +11250,50 @@ export interface components {
             qualification: string;
             reason_code?: string | null;
             resource: string;
+        };
+        AnalysisRunCapabilities: {
+            has_eigenmodes: boolean;
+            has_fourier_spectrum: boolean;
+            has_hysteresis: boolean;
+            has_response: boolean;
+            has_tables: boolean;
+        };
+        AnalysisRunCatalogItem: {
+            accepted_at?: string | null;
+            backend?: string | null;
+            can_delete: boolean;
+            capabilities: components["schemas"]["AnalysisRunCapabilities"];
+            delete_blocked_reason?: string | null;
+            device?: string | null;
+            failure_reason?: string | null;
+            is_active_session_run: boolean;
+            k_point_count?: number | null;
+            label: string;
+            lifecycle: string;
+            mode_count?: number | null;
+            parameter_summary?: string | null;
+            precision?: string | null;
+            project_id?: string | null;
+            recovered_generation_id?: string | null;
+            recovery_status?: string | null;
+            run_id: string;
+            saved_mode_count?: number | null;
+            saved_mode_indices?: number[] | null;
+            session_id?: string | null;
+            session_name?: string | null;
+            stage_kinds?: string[];
+            tasks: components["schemas"]["AnalysisRunTaskSummary"][];
+        };
+        AnalysisRunCatalogResponse: {
+            active_session_run_id?: string | null;
+            runs: components["schemas"]["AnalysisRunCatalogItem"][];
+            schema_version: string;
+            total_runs: number;
+        };
+        AnalysisRunTaskSummary: {
+            artifact_count: number;
+            lifecycle: string;
+            task_id: string;
         };
         AnalyticReferenceModelCollectionResource: {
             models: components["schemas"]["AnalyticReferenceModelResource"][];
@@ -25772,6 +25837,44 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    analysis_get_analysis_runs: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Optional live session ID of the requesting Control Room tab.
+                 *     When provided, `active_session_run_id` and `is_active_session_run`
+                 *     resolve against that session rather than the default live slot.
+                 */
+                session_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Catalog of all calculation runs available for Analyze modules */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnalysisRunCatalogResponse"];
+                };
             };
             /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
             401: {

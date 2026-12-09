@@ -47,7 +47,7 @@ import {
   type SelectedFourierMode,
 } from "../dispersionStore";
 import {
-  getSavedModeCountForActiveRun,
+  getSavedModeAvailabilityForActiveRun,
   jumpToFourierModeVisualization,
   sampleFourierLut,
 } from "../fourierColormap";
@@ -784,10 +784,18 @@ export function FourierDispersionSpectrumCard({
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }, [effectiveComponent, grid.modePeaks]);
 
-  const savedModeCount = getSavedModeCountForActiveRun(activeSource);
+  const savedModeAvailability = getSavedModeAvailabilityForActiveRun(activeSource);
+  const savedModeCount = savedModeAvailability.savedModeCount;
   const selectedModeLikelySaved =
+    selectedMode !== null && savedModeAvailability.isModeSaved(selectedMode.modeIndex);
+  const spectrumOnlyDisabled =
     selectedMode !== null &&
-    (savedModeCount === null || selectedMode.modeIndex < savedModeCount);
+    (savedModeCount !== null || savedModeAvailability.savedModeIndices !== null) &&
+    !selectedModeLikelySaved;
+  const spectrumOnlyReason =
+    savedModeAvailability.summaryLabel === "none"
+      ? "No 3D spatial fields were saved for this run (spectrum-only)."
+      : `3D spatial field was not saved for Mode #${selectedMode ? selectedMode.modeIndex + 1 : "?"} (saved: ${savedModeAvailability.summaryLabel ?? "none"}).`;
 
   return (
     <section
@@ -1017,9 +1025,11 @@ export function FourierDispersionSpectrumCard({
             <span style={{ color: "var(--fm-text-secondary)" }}>
               k = {formatScientificNumber(selectedMode.kCoordRadPerUm, 2, "rad/μm")}
             </span>
-            {savedModeCount !== null && !selectedModeLikelySaved ? (
+            {spectrumOnlyDisabled ? (
               <Badge variant="warning">
-                Spectrum only (3D saved: #1–#{savedModeCount})
+                {savedModeAvailability.summaryLabel === "none"
+                  ? "Spectrum only (no 3D fields saved)"
+                  : `Spectrum only (3D saved: ${savedModeAvailability.summaryLabel})`}
               </Badge>
             ) : (
               <Badge variant="success">3D Field Ready</Badge>
@@ -1035,33 +1045,48 @@ export function FourierDispersionSpectrumCard({
             }}
           >
             <Button
+              disabled={spectrumOnlyDisabled}
               onClick={() =>
                 jumpToFourierModeVisualization(selectedMode, "split-2d", analysisContext)
               }
               size="sm"
-              title="Open selected mode in 2D split beside dispersion"
+              title={
+                spectrumOnlyDisabled
+                  ? spectrumOnlyReason
+                  : "Open selected mode in 2D split beside dispersion"
+              }
               variant="primary"
             >
               <Layers aria-hidden="true" size={12} />
               <span>+2D</span>
             </Button>
             <Button
+              disabled={spectrumOnlyDisabled}
               onClick={() =>
                 jumpToFourierModeVisualization(selectedMode, "split-3d", analysisContext)
               }
               size="sm"
-              title="Open selected mode in 3D split beside dispersion"
+              title={
+                spectrumOnlyDisabled
+                  ? spectrumOnlyReason
+                  : "Open selected mode in 3D split beside dispersion"
+              }
               variant="secondary"
             >
               <Box aria-hidden="true" size={12} />
               <span>+3D</span>
             </Button>
             <Button
+              disabled={spectrumOnlyDisabled}
               onClick={() =>
                 jumpToFourierModeVisualization(selectedMode, "pin-b", analysisContext)
               }
               size="sm"
-              title="Pin as Mode B for side-by-side A/B comparison"
+              title={
+                spectrumOnlyDisabled
+                  ? spectrumOnlyReason
+                  : "Pin as Mode B for side-by-side A/B comparison"
+              }
               variant="secondary"
             >
               <Columns2 aria-hidden="true" size={12} />

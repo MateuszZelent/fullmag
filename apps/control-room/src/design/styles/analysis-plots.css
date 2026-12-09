@@ -2226,6 +2226,12 @@
   font-size: var(--fm-font-size-xs);
 }
 
+.fm-runs-shelf__empty--stacked {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--fm-space-1-5);
+}
+
 .fm-runs-shelf__list {
   display: flex;
   flex-direction: column;
@@ -2303,6 +2309,19 @@
   align-items: center;
   gap: 4px;
   flex: 0 0 auto;
+}
+
+.fm-runs-shelf__session-tag {
+  font-size: var(--fm-font-size-2xs);
+  font-weight: var(--fm-font-weight-medium);
+  color: var(--fm-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-runs-shelf__session-tag--other {
+  color: var(--fm-warning-text, var(--fm-warning));
 }
 
 .fm-runs-shelf__summary {

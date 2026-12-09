@@ -4,7 +4,12 @@ import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 
 import { dispersionAnalysisPlugin } from "./dispersionAnalysisPlugin";
+import {
+  buildCanonicalEigenModeFieldRef,
+  getSavedModeAvailabilityForActiveRun,
+} from "./fourierColormap";
 import { dispersionModuleStore } from "./dispersionStore";
+import { useDispersionSessionSync } from "./useDispersionSessionSync";
 
 import {
   analysisRunCatalogStore,
@@ -1261,6 +1266,214 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
       } else {
         (globalThis.window as Record<string, unknown>).HTMLInputElement = prevHtmlInput;
       }
+      dom.restore();
+    }
+  });
+
+  it("reports truthful 3D field availability from saved_mode_indices and omits quantityId for spectrum-only modes", () => {
+    analysisRunCatalogStore.setRunsForTesting(
+      [
+        {
+          run_id: "run-2holes-1saved",
+          session_id: "S-2holes",
+          session_name: "cofeb_2300x700_2holes_h16",
+          label: "Run 9efb2bf3",
+          lifecycle: "succeeded",
+          is_active_session_run: true,
+          can_delete: true,
+          mode_count: 160,
+          saved_mode_count: 1,
+          saved_mode_indices: [0],
+          capabilities: {
+            has_fourier_spectrum: true,
+            has_eigenmodes: true,
+            has_response: false,
+            has_hysteresis: false,
+            has_tables: true,
+          },
+          tasks: [],
+        },
+      ],
+      "run-2holes-1saved",
+      "S-2holes",
+    );
+
+    try {
+      const source = {
+        kind: "saved-run" as const,
+        id: "saved-run:run-2holes-1saved",
+        runId: "run-2holes-1saved",
+        sessionId: "S-2holes",
+        label: "Dispersion #1",
+        discretization: "fem" as const,
+      };
+      const availability = getSavedModeAvailabilityForActiveRun(source);
+      expect(availability.savedModeCount).toBe(1);
+      expect(availability.savedModeIndices).toEqual([0]);
+      expect(availability.summaryLabel).toBe("#1");
+      expect(availability.isModeSaved(0)).toBe(true);
+      expect(availability.isModeSaved(4)).toBe(false);
+
+      const savedRef = buildCanonicalEigenModeFieldRef(
+        {
+          modeIndex: 0,
+          frequencyGHz: 0.4,
+          kCoordRadPerUm: 0,
+          peakIntensity: 1,
+        },
+        source,
+      );
+      expect(savedRef.quantityId).toBe("analysis:eigen:sample-0000:mode-0000");
+
+      const unsavedRef = buildCanonicalEigenModeFieldRef(
+        {
+          modeIndex: 4,
+          frequencyGHz: 0.72,
+          kCoordRadPerUm: 1.2,
+          peakIntensity: 0.5,
+        },
+        source,
+      );
+      expect(unsavedRef.quantityId).toBeUndefined();
+
+      // Explicit host folder or different project_id with a colliding run_id MUST NOT
+      // inherit global catalog saved_mode_indices restrictions.
+      const folderSource = {
+        kind: "saved-run" as const,
+        id: "saved-run:folder-copy",
+        runId: "run-2holes-1saved",
+        folderPath: "/tmp/local-copy-with-all-modes",
+        label: "Folder copy",
+        discretization: "fem" as const,
+      };
+      expect(getSavedModeAvailabilityForActiveRun(folderSource).isModeSaved(4)).toBe(true);
+      expect(getSavedModeAvailabilityForActiveRun(folderSource).savedModeCount).toBeNull();
+
+      const otherProjectSource = {
+        kind: "saved-run" as const,
+        id: "saved-run:project-copy",
+        runId: "run-2holes-1saved",
+        projectId: "project-local-override",
+        label: "Project local copy",
+        discretization: "fem" as const,
+      };
+      expect(getSavedModeAvailabilityForActiveRun(otherProjectSource).isModeSaved(4)).toBe(true);
+      expect(getSavedModeAvailabilityForActiveRun(otherProjectSource).savedModeCount).toBeNull();
+    } finally {
+      analysisRunCatalogStore.reset();
+    }
+  });
+
+  it("ignores delayed /model/scene material response from Session A after switching to saved run B", async () => {
+    const dom = installSimulationPreparationTestDom();
+    dispersionModuleStore.reset();
+    analysisRunCatalogStore.reset();
+
+    let resolveSceneA!: (res: Response) => void;
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:13009",
+      sessionId: "S-A",
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/model/scene")) {
+          return new Promise<Response>((resolve) => {
+            resolveSceneA = resolve;
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            schema_version: "eigen_fourier_spectrum.v1",
+            status: "ready",
+            payload: {
+              schema_version: "eigen_fourier_spectrum.v1",
+              k_vectors_rad_per_m: [[0, 0, 0]],
+              modes: [{ mode_index: 0, frequency_hz: 5.0e9, intensity: [1.0] }],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const store = createAnalysisContextStore();
+    const derived = createDerivedDatasetRegistry();
+    const initialMs = dispersionModuleStore.get().material.Ms;
+
+    const host = dom.document.createElement("div");
+    dom.document.body.appendChild(host);
+    const root = createRoot(host);
+    function DispersionSyncProbe() {
+      useDispersionSessionSync();
+      return null;
+    }
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider
+            value={
+              {
+                api,
+                analysisContext: store,
+                derivedDatasets: derived,
+                commands: {
+                  execute: vi.fn(),
+                  subscribe: () => () => undefined,
+                  getSessionScopeKey: () => null,
+                },
+                session: { activeSessionId: "S-A" },
+                project: null,
+              } as unknown as KernelApi
+            }
+          >
+            <DispersionSyncProbe />
+          </KernelContext.Provider>,
+        );
+      });
+      // Let Fourier spectrum resolve while /model/scene is STILL pending.
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(typeof resolveSceneA).toBe("function");
+
+      // Switch to saved run B before Session A's /model/scene arrives.
+      await act(async () => {
+        store.setActiveSource({
+          kind: "saved-run",
+          id: "saved-run:run-B",
+          runId: "run-B",
+          label: "Saved Run B",
+          discretization: "fem",
+        });
+      });
+
+      // Now delayed Session A /model/scene resolves with a totally different Ms (1.6 MA/m).
+      await act(async () => {
+        resolveSceneA(
+          new Response(
+            JSON.stringify({
+              scene_document: {
+                materials: [{ id: "cofeb", name: "CoFeB", properties: { Ms: 1.6e6 } }],
+                objects: [{ id: "film", name: "Film", geometry: { kind: "box", size: [1e-6, 1e-6, 16e-9] } }],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      expect(dispersionModuleStore.get().material.Ms).toBe(initialMs);
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      dispersionModuleStore.reset();
+      analysisRunCatalogStore.reset();
       dom.restore();
     }
   });

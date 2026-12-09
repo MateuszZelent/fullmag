@@ -72,7 +72,7 @@ import {
 import {
   buildFourierColormapGradient,
   FOURIER_COLORMAP_SPECS,
-  getSavedModeCountForActiveRun,
+  getSavedModeAvailabilityForActiveRun,
   jumpToFourierModeVisualization,
 } from "../fourierColormap";
 import { derivedDatasetRegistry } from "@/kernel/analysis";
@@ -133,7 +133,17 @@ function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
     return opts;
   }, [payload?.components]);
 
-  const savedModeCount = getSavedModeCountForActiveRun(activeSource);
+  useAnalysisRunCatalogSelector((s) => s.revision);
+  const savedModeAvailability = getSavedModeAvailabilityForActiveRun(activeSource);
+  const selectedModeSpectrumOnly =
+    selectedMode !== null &&
+    (savedModeAvailability.savedModeCount !== null ||
+      savedModeAvailability.savedModeIndices !== null) &&
+    !savedModeAvailability.isModeSaved(selectedMode.modeIndex);
+  const spectrumOnlyReason =
+    savedModeAvailability.summaryLabel === "none"
+      ? "No 3D spatial vector fields were saved for this run (spectrum-only)."
+      : `3D spatial vector fields saved for modes ${savedModeAvailability.summaryLabel}. Higher/other modes have full spectral I(k, f) data.`;
   const colormapLabel =
     FOURIER_COLORMAP_SPECS.find((c) => c.id === colormap)?.label ?? colormap;
   const hasCustomAxes =
@@ -486,37 +496,43 @@ function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
           <div style={{ color: "var(--fm-text-secondary)", fontVariantNumeric: "tabular-nums" }}>
             Peak k = {formatScientificNumber(selectedMode.kCoordRadPerUm, 2, "rad/μm")}
           </div>
-          {savedModeCount !== null && selectedMode.modeIndex >= savedModeCount ? (
+          {selectedModeSpectrumOnly ? (
             <div style={{ color: "var(--fm-warning-text)", fontSize: "var(--fm-font-size-2xs)" }}>
-              3D spatial vector fields saved for modes #1–#{savedModeCount}. Higher modes have full spectral I(k, f) data.
+              {spectrumOnlyReason}
             </div>
           ) : null}
           <div style={RESPONSIVE_TWO_COL_GRID}>
             <Button
+              disabled={selectedModeSpectrumOnly}
               onClick={() =>
                 jumpToFourierModeVisualization(selectedMode, "split-2d", analysisContext)
               }
               size="sm"
+              title={selectedModeSpectrumOnly ? spectrumOnlyReason : undefined}
               variant="primary"
             >
               <Layers aria-hidden="true" size={12} />
               <span>View +2D</span>
             </Button>
             <Button
+              disabled={selectedModeSpectrumOnly}
               onClick={() =>
                 jumpToFourierModeVisualization(selectedMode, "split-3d", analysisContext)
               }
               size="sm"
+              title={selectedModeSpectrumOnly ? spectrumOnlyReason : undefined}
               variant="secondary"
             >
               <Box aria-hidden="true" size={12} />
               <span>View +3D</span>
             </Button>
             <Button
+              disabled={selectedModeSpectrumOnly}
               onClick={() =>
                 jumpToFourierModeVisualization(selectedMode, "pin-b", analysisContext)
               }
               size="sm"
+              title={selectedModeSpectrumOnly ? spectrumOnlyReason : undefined}
               variant="secondary"
             >
               <Columns2 aria-hidden="true" size={12} />
