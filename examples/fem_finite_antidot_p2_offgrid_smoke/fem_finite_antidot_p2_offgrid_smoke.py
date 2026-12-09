@@ -78,8 +78,7 @@ study.demag(realization="poisson_robin")
 study.fem_demag_solver(
     solver="CG",
     preconditioner="AMG",
-    rtol=1e-8,
-    atol=1e-16,
+    rtol=1e-12,
     max_iterations=1000,
 )
 study.solver(fix_dt=1e-11, g=2.115)
@@ -111,10 +110,10 @@ study.runtime_metadata(
 
 study.stages.add_relax(
     stage_id="relax",
-    algorithm="nonlinear_cg",
-    max_steps=5000,
-    tolA=1.0,
-)
+    algorithm="projected_gradient_bb",
+    max_steps=25000,
+    tolT=1.0e-6,
+).tableautosave(every_steps=100, quantities=["step", "max_torque_T", "E_total"])
 study.stages.add_eigenmodes(
     stage_id="finite_sample_resonances_k0_fourier_projection",
     count=3,
