@@ -507,8 +507,10 @@ Part 2, Step 3.3a: FEM **`Run 2`** stage (`6.0 ns`, `dt = 0.2 ps`) with continuo
    - **`Relax 1`** converges in just **`29` Projected Gradient BB steps** (`56.57 s` standalone wall
      time) to `max_torque = 6.949e-7 T` (`0.553 A/m`), yielding $\langle m_x \rangle = 0.995092$,
      $\max|m_y| = 0.562$, $E_{\mathrm{ex}} = 7.1317 \times 10^{-19}\ \mathrm{J}$,
-     $E_{\mathrm{demag}} = 3.0745 \times 10^{-17}\ \mathrm{J}$ (**`26.6%` lower than FDM's
-     staircased demag energy!**), $E_{\mathrm{Z}} = -1.3928 \times 10^{-15}\ \mathrm{J}$, and
+     $E_{\mathrm{demag}} = 3.0745 \times 10^{-17}\ \mathrm{J}$ (**`26.6%` lower than the
+     baseline `10 nm`, `(8, 8, 0)`-image FDM run**—combining FDM rim staircasing, finite
+     periodic-image truncation, and periodic FEM $P_1$ scalar-potential discretization; see the
+     exact decomposition in Section 5.3), $E_{\mathrm{Z}} = -1.3928 \times 10^{-15}\ \mathrm{J}$, and
      $E_{\mathrm{tot}} = -1.3613 \times 10^{-15}\ \mathrm{J}$.
    - **`Run 2`** completes `30,323` RK4 steps (**`513.38 s`** total two-stage wall time) and streams
      `481` float64 frames (`179.4 MB` / `171.0 MiB`, shape `[481, 46368]`) into `py_mc_fmr_fem.h5`.
@@ -743,12 +745,29 @@ effective internal-field potential:
 | Zeeman energy $E_{\mathrm{Z}}$ ($\mathrm{J}$) | — | `-1.3893e-15` | `-1.3928e-15` | `-1.3928e-15` | `-0.25%` |
 | Total energy $E_{\mathrm{tot}}$ ($\mathrm{J}$) | — | `-1.3461e-15` | `-1.3613e-15` | `-1.3613e-15` | `-1.13%` (GPU vs. CPU FEM agree to 7 digits) |
 
-Eliminating the `10 nm` Cartesian staircase around the `400 nm` circular hole removes artificial
-right-angle magnetic surface charges at the rim, cutting static demagnetization energy by
-**`26.6%`** and lowering peak rim canting $\max|m_y|$ from `0.672` to `0.562`. Crucially, FEM GPU
-(`Workflow B`) and FEM CPU (`Workflow C`) converge to the **exact same relaxed equilibrium to 7
-significant digits**, guaranteeing an apples-to-apples solver comparison between FEM Time-Domain
-and FEM $k = 0$ Eigensolve.
+Crucially, FEM GPU (`Workflow B`) and FEM CPU (`Workflow C`) converge to the **exact same relaxed
+equilibrium to 7 significant digits**, guaranteeing an apples-to-apples solver comparison between
+FEM Time-Domain and FEM $k = 0$ Eigensolve. The `-26.6%` baseline $E_{\mathrm{demag}}$ difference
+and `-43.2%` baseline $E_{\mathrm{ex}}$ difference between FDM (`10 nm`, `images = (8, 8, 0)`) and
+coarse FEM (`h_edge = 30 nm`) do **not** come from a single artifact—the mesh and periodic-image
+convergence audit in Section 5.3 decomposes them quantitatively into four distinct contributions:
+
+1. **FDM Cartesian staircasing (`10 → 2.5 nm`):** removing pixel corners around the `400 nm` hole
+   lowers FDM $E_{\mathrm{demag}}$ by `~10.7%` and raises rim exchange $E_{\mathrm{ex}}$ slightly
+   from `1.256e-18` to `1.341e-18 J`.
+2. **FDM periodic-image truncation (`(8, 8, 0) → (32, 32, 0)`):** increasing the Newell lattice sum
+   from $17\times 17$ to $65\times 65$ images removes another `~6.0%` (`~7.5%` extrapolated to
+   $\infty$) of finite-image truncation excess (`3.893e-17 → 3.659e-17 J` at `5 nm`, reaching
+   `3.511e-17 J` at `2.5 nm`).
+3. **Coarse FEM rim triangulation (`h_edge = 30 → 6 nm`):** the `-43.2%` baseline FEM
+   $E_{\mathrm{ex}}$ deficit occurs because `h_edge = 30 nm` (`5.3 l_ex`) under-resolves the sharp
+   rim canting; refining to `h_edge = 10 → 6 nm` (or `2` thickness layers) raises FEM
+   $E_{\mathrm{ex}}$ monotonically from `7.45e-19 → 1.059e-18 → 1.160e-18 J` (`1.365e-18 J` for
+   `2L`, `h_edge = 10 nm`), converging to fine FDM (`1.341e-18 J`).
+4. **Periodic FEM $P_1$ scalar potential (`potential_order = 1`):** once both meshes and FDM
+   periodic images are refined, a residual `~7–9%` thin-film $E_{\mathrm{demag}}$ offset remains
+   (`3.18e-17 J` in periodic $P_1$ FEM vs. `~3.4–3.5e-17 J` in converged FDM), accounting for the
+   remaining `~225 MHz` (`~2.1%`) offset on the high-field horizontal-channel mode (`M4`).
 
 ### 5.2 Three-way FMR frequency and shift comparison
 
@@ -771,25 +790,81 @@ Three major scientific and numerical lessons emerge immediately from this table:
    `m21 = 8.818 GHz`) agree within **`-28.5 MHz` (`-0.32%`)** and **`-9.3 MHz` (`-0.11%`)**!
    Likewise, on the edge–neck hybrid (`m05`, `-0.52%`) and upper bulk shoulder (`m27`, `-0.19%`),
    FEM Time-Domain and FEM $k = 0$ Eigensolve agree to better than $42\ \mathrm{MHz}$.
-2. **Staircasing impact on curved antidot rims (`+678.8 MHz` / `+22.26%`):** On the tightly
-   localized hole-edge mode (`M1`, $98\text{–}99.9\%$ confined within $\sim 25\ \mathrm{nm}$ of the
-   $x = \pm 200\ \mathrm{nm}$ rim), Cartesian pixel steps deepen the local demagnetizing well and
-   redshift FDM (`3.050 GHz`) by `679 MHz` below conformal FEM-TD (`3.729 GHz`). Similarly, the
-   `-318 MHz` (`-3.05%`) offset on the horizontal-channel mode (`M4`) combines smooth-rim stray
-   fields with FDM `truncated_images (8×8)` vs. FEM exact `periodic_airbox_k0` periodic summation.
-3. **Consistent $P_1$ mass matrix vs. mass-lumped FEM-TD (Strang–Fix dispersion on sub-element
-   wells):** Why does FEM $k = 0$ Eigensolve place the ultra-localized edge doublet (`M1`,
-   $V_{\mathrm{eff}}/V = 0.0076$, spatial width $\sim 25\ \mathrm{nm} \approx 1\text{–}2$ mesh
-   elements along the rim) at `5.263 / 5.272 GHz` while FEM-TD on the exact same mesh finds
-   `3.729 GHz` (a factor of $\approx 1.41 \approx \sqrt{2}$)? In linear $P_1$ finite elements,
+2. **Staircasing and periodic-image impact on curved antidot rims (`+678.8 MHz` / `+22.26%`):** On
+   the tightly localized hole-edge mode (`M1`, $98\text{–}99.9\%$ confined within $\sim 25\ \mathrm{nm}$
+   of the $x = \pm 200\ \mathrm{nm}$ rim), `10 nm` Cartesian pixel steps deepen the local
+   demagnetizing well and redshift baseline FDM (`3.050 GHz`) well below conformal FEM-TD
+   (`3.729 GHz`). Refining FDM to `5 nm` and `2.5 nm` raises `M1` monotonically (`3.050 → 3.541 → 3.961 GHz`),
+   while refining FEM-TD from `h_edge = 30 nm` to `10 nm` raises `M1` to `4.257 GHz` and shifts `M4`
+   from `10.059` to `10.250 GHz`, leaving only the `~225 MHz` (`~2.1%`) periodic $P_1$ potential
+   offset relative to converged FDM (`10.475 GHz`).
+3. **Consistent $P_1$ mass matrix vs. mass-lumped FEM-TD (Strang–Fix dispersion + static-exchange
+   consistency on sub-element wells):** Why does baseline FEM $k = 0$ Eigensolve place the
+   ultra-localized edge doublet (`M1`, $V_{\mathrm{eff}}/V = 0.0076$, spatial width
+   $\sim 25\ \mathrm{nm} \approx 1$ coarse element along the rim) at `5.263 / 5.272 GHz` while
+   FEM-TD on the exact same coarse mesh finds `3.729 GHz`? In linear $P_1$ finite elements,
    explicit time-domain integration uses a **row-sum mass-lumped** nodal matrix (which softens
    short-wavelength modes at $k h \sim 1$), whereas the linearized eigensolver uses the **consistent
    $P_1$ mass matrix** (which stiffens $k h \sim 1$ modes by the classical Strang–Fix factor up to
-   $\sqrt{2}$). Whenever a mode spans many elements—as every extended bulk mode (`M2–M3b`) does—both
-   mass formulations converge to **`< 0.5%`** (`9–42 MHz`). Resolving localized rim modes identically
-   in both FEM solvers simply requires refining the hole rim to $h_{\mathrm{rim}} \lesssim l_{\mathrm{ex}} \approx 5\ \mathrm{nm}$.
+   $\sqrt{2}$). A smaller secondary contribution (`~76–82 MHz` at `h_edge = 30 nm`, `~43 MHz` at
+   `h_edge = 10 nm`) arises from static-exchange mass consistency and is eliminated directly by
+   FullMag's exact discrete static-exchange restoring term (`CONSISTENT_STATIC_EXCHANGE`, R-2).
+   Whenever a mode spans many elements—as every extended bulk mode (`M2–M3b`) does—both mass
+   formulations already agree to **`< 0.5%`** (`9–42 MHz`), and refining the hole rim to
+   $h_{\mathrm{edge}} \lesssim 6\text{–}10\ \mathrm{nm}$ collapses the `M1` gap rapidly (Section 5.3).
 
-### 5.3 Discretization, DOF, and wall-clock performance comparison
+### 5.3 Mesh, periodic-image, and operator convergence audit
+
+To confirm that the large baseline `M1` spread (`3.050` vs. `3.729` vs. `5.272 GHz`) is purely a
+**coarse-mesh / periodic-image discretization effect**—and **not** a solver bug—the table below
+summarizes a systematic convergence sweep on the exact same Permalloy antidot geometry across cell
+size, periodic image count, hole-rim triangulation, airbox height, through-thickness layers, and
+the R-2 consistent static-exchange operator (`RTX 4080 SUPER` + `SLEPc/MUMPS`, `f64`):
+
+| Run configuration | $h_{\mathrm{rim}} / l_{\mathrm{ex}}$ | $E_{\mathrm{ex}}$ ($\mathrm{J}$) | $E_{\mathrm{demag}}$ ($\mathrm{J}$) | $\langle m_x \rangle$ | M1 edge ($\mathrm{GHz}$) | M2 hybrid ($\mathrm{GHz}$) | M3 bulk ($\mathrm{GHz}$) | M4 H-ch ($\mathrm{GHz}$) | M7 $\pm Y$ ($\mathrm{GHz}$) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| FDM `10 nm`, `1L`, `img=(8,8)` *(baseline)* | `1.76` | `1.256e-18` | `4.191e-17` | `0.993920` | `3.050` | `8.427` | `8.885` | `10.424` | `13.296` |
+| FDM `5 nm`, `1L`, `img=(8,8)` | `0.88` | `1.278e-18` | `3.893e-17` | `0.993604` | `3.531` | `8.484` | — | `10.493` | `13.294` |
+| FDM `5 nm`, `1L`, `img=(32,32)` | `0.88` | `1.275e-18` | `3.659e-17` | `0.993628` | `3.541` | `8.308` (coh) | `8.856 / 8.933` | `10.459` | `13.364` |
+| FDM `2.5 nm`, `1L`, `img=(32,32)` (`400×400×1`) | `0.44` | `1.341e-18` | `3.511e-17` | `0.993444` | **`3.961`** | — | **`8.833 / 8.893`** | **`10.475`** | **`13.372`** |
+| FEM-TD `h_edge = 30 nm`, `1L`, `Z = 600 nm` | `5.27` | `7.447e-19` | `3.051e-17` | `0.995075` | `3.871` | `7.937` | `8.826` | `10.059` | *(unresolved)* |
+| FEM-TD `h_edge = 10 nm`, `1L`, `Z = 600 nm` | `1.76` | `1.059e-18` | `3.167e-17` | `0.994273` | **`4.257`** | `7.943` | **`8.826`** | **`10.250`** | **`13.370`** |
+| FEM Eigen `h_edge = 30 nm`, `1L`, `Z = 600 nm` *(R-2)* | `5.27` | `7.447e-19` | `3.051e-17` | `0.995075` | `5.331 / 5.360` | `7.943 / 7.953` | `8.855` | — | — |
+| FEM Eigen `h_edge = 10 nm`, `1L`, `Z = 600 nm` *(R-2)* | `1.76` | `1.059e-18` | `3.167e-17` | `0.994273` | **`4.663 / 4.695`** | `8.344 / 8.355` (`8.484`) | **`8.846–8.909`** | — | — |
+| FEM Eigen `h_edge = 6 nm`, `1L`, `Z = 600 nm` *(pre-R-2)* | `1.05` | `1.160e-18` | `3.183e-17` | `0.994071` | **`4.509 / 4.526`** | **`8.457 / 8.485`** | **`8.862 / 8.910`** | — | — |
+
+Key convergence and invariance findings from this audit:
+
+- **Monotonic three-way convergence to the same physical spectrum:** As the rim mesh and periodic
+  images are refined, FDM climbs monotonically toward `M1` (`3.050 → 3.541 → 3.961 GHz`), FEM-TD
+  climbs from `3.871 → 4.257 GHz` (while eliminating the coarse-mesh spurious rim band in
+  `5.5–7.5 GHz`, which drops from `-13.06 dB` inc / `-25.57 dB` coh down to `-17.75 dB` inc /
+  `-35.26 dB` coh), and FEM $k = 0$ Eigensolve descends from `5.414 / 5.436` → `4.663 / 4.695` →
+  `4.509 / 4.526 GHz`—bracketing the continuum hole-edge frequency around **`4.25–4.35 GHz`**!
+  Meanwhile, `M2` converges to **`8.484–8.485 GHz`** (1 MHz agreement), `M3` stays locked at
+  **`8.83–8.91 GHz`**, and the high-frequency $\pm Y$ constriction mode `M7` resolves cleanly in
+  rim-refined FEM-TD at **`13.370 GHz`**, matching `2.5 nm` FDM (**`13.372 GHz`**) to **`2 MHz`
+  (`0.015%`)**!
+- **Consistent static exchange (R-2) A/B verification:** Enabling exact discrete static-exchange
+  consistency (`FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE`) shifts the curved
+  hole-edge doublet `M1` downward toward FEM-TD by **`-82.2 / -76.4 MHz` (`-1.5%`)** at
+  `h_edge = 30 nm` (`5.414 / 5.436 → 5.331 / 5.360 GHz`) and **`-43.2 / -43.7 MHz` (`-0.92%`)** at
+  `h_edge = 10 nm` (`4.706 / 4.738 → 4.663 / 4.695 GHz`), while shifting bulk `M3` by `< 4 MHz`
+  (`0.04%`) and maintaining coupled residuals $\varepsilon_{\mathrm{full}} \le 3.36 \times 10^{-15}$
+  (`h_edge = 10 nm`). Static-demag handoff consistency between Relax and Eigensolve satisfies
+  `max_abs_parallel_shift <= 6.3e-8 A/m` across all meshes.
+- **Airbox height and thickness-layer invariance:** Expanding the periodic airbox height from
+  `Z = 600 nm` to `1600 nm` shifts all modes by `< 5 MHz` (`M1: 5.414/5.436 → 5.409/5.438 GHz`,
+  `M2: 7.958/7.966 → 7.964/7.965 GHz`), confirming `Z = 600 nm` is already converged. Doubling
+  through-thickness resolution from `1` to `2` layers shifts FDM (`5 nm`) by only `+27 MHz` on `M1`
+  (`3.531 → 3.558 GHz`) and `-29 MHz` on `M4` (`10.493 → 10.464 GHz`).
+- **Recommended production benchmark settings:** For quantitative cross-solver FMR benchmarking of
+  curved antidot magnonic crystals, use **FDM $\Delta x = \Delta y \le 5\ \mathrm{nm}$ ($\le 2.5\ \mathrm{nm}$
+  for localized rim modes) with `images >= (32, 32, 0)`** and **FEM `edge_maximum_element_size <= 8–10 nm`
+  ($\le 6\ \mathrm{nm}$ for sub-$5\%$ rim-mode parity between lumped FEM-TD and consistent-mass FEM
+  Eigensolve)**.
+
+### 5.4 Discretization, DOF, and wall-clock performance comparison
 
 | Solver workflow | Hardware & precision | Spatial discretization | Active DOFs | Relax wall time | Main solve wall time | Total study wall time | Spectral postprocessing |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -797,7 +872,7 @@ Three major scientific and numerical lessons emerge immediately from this table:
 | **Part 2: FEM Time-Domain** | `RTX 4080 SUPER` · `f64` (`fem_native_gpu`) | `15,456` local / `13,952` periodic nodes, `81,580` tets (`2,160` mag nodes) | `46,368` field / `6,480` mag | `56.57 s` (`29` BB steps) | `~456.8 s` (`30,323` RK4 steps) | **`513.38 s`** | `0.46 s` (`cuda_cufft_full`) |
 | **Part 3: FEM $k = 0$ Eigensolve** | Multi-core CPU · `f64` (`SLEPc/MUMPS`) | **Identical 1-layer FEM mesh** (`15,456` local / `13,952` periodic nodes) | `4,044` $q$ + `13,952` $\phi$ = **`17,996`** | **`18.64 s`** (`28` BB steps) | **`97.99 s`** (`28` modes, `~1e-15` res) | **`233.29 s`** | Native (`0 s`, exact modes) |
 
-### 5.4 Practical guidance: choosing the right solver
+### 5.5 Practical guidance: choosing the right solver
 
 - **Choose FDM Time-Domain GPU (Part 1)** for rapid broadband parameter sweeps ($0\text{–}40\ \mathrm{GHz}$
   in a single run), nonlinear high-amplitude dynamics, and rectilinear geometries where $O(N \log N)$

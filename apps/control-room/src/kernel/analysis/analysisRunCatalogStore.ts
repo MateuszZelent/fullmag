@@ -123,6 +123,57 @@ export function buildModuleRunDisplayLabels(
   return labels;
 }
 
+export function isRunRecovered(
+  run: Pick<AnalysisRunCatalogItem, "recovery_status"> | null | undefined,
+): boolean {
+  return run?.recovery_status === "recovered";
+}
+
+/**
+ * Returns true when verified modal/analysis outputs are published or recovered.
+ */
+export function isRunResultsAvailable(
+  run: Pick<AnalysisRunCatalogItem, "lifecycle" | "recovery_status"> | null | undefined,
+): boolean {
+  if (!run) return false;
+  return (
+    run.recovery_status === "recovered" ||
+    run.lifecycle === "succeeded" ||
+    run.lifecycle === "completed"
+  );
+}
+
+export function findDefaultRunForModule(
+  runs: readonly AnalysisRunCatalogItem[],
+  moduleId: AnalyzeModuleId,
+): AnalysisRunCatalogItem | null {
+  return (
+    runs.find((r) => isRunCompatibleWithModule(r, moduleId) && isRunResultsAvailable(r)) ??
+    runs.find((r) => isRunCompatibleWithModule(r, moduleId)) ??
+    runs.find((r) => r.lifecycle === "failed") ??
+    runs[0] ??
+    null
+  );
+}
+
+export function findCatalogRunForSource(
+  runs: readonly AnalysisRunCatalogItem[],
+  activeSource: AnalysisSource | null,
+): AnalysisRunCatalogItem | null {
+  const sourceRunId = extractRunIdFromAnalysisSource(activeSource);
+  if (sourceRunId && sourceRunId !== "current" && sourceRunId !== "run:current") {
+    const direct = runs.find((r) => r.run_id === sourceRunId);
+    if (direct) return direct;
+  }
+  if (activeSource?.kind === "active-study") {
+    return runs.find((r) => r.is_active_session_run) ?? null;
+  }
+  if (!activeSource) {
+    return runs.find((r) => r.is_active_session_run) ?? null;
+  }
+  return null;
+}
+
 export function catalogItemToAnalysisSource(
   run: AnalysisRunCatalogItem,
   displayLabel: string,
@@ -133,12 +184,12 @@ export function catalogItemToAnalysisSource(
 
   if (run.is_active_session_run) {
     const status: ActiveStudyAnalysisSource["status"] =
-      run.lifecycle === "running" || run.lifecycle === "preparing" || run.lifecycle === "stopping"
-        ? "running"
-        : run.lifecycle === "failed" || run.lifecycle === "cancelled" || run.lifecycle === "interrupted"
-          ? "failed"
-          : run.lifecycle === "succeeded"
-            ? "completed"
+      run.recovery_status === "recovered" || run.lifecycle === "succeeded"
+        ? "completed"
+        : run.lifecycle === "running" || run.lifecycle === "preparing" || run.lifecycle === "stopping"
+          ? "running"
+          : run.lifecycle === "failed" || run.lifecycle === "cancelled" || run.lifecycle === "interrupted"
+            ? "failed"
             : "partial";
     const source: ActiveStudyAnalysisSource = {
       kind: "active-study",
@@ -230,7 +281,12 @@ export class AnalysisRunCatalogStore {
 
   async refresh(
     api: ControlRoomApiTargetLike,
-    options?: { force?: boolean; signal?: AbortSignal },
+    options?: {
+      force?: boolean;
+      signal?: AbortSignal;
+      contextStore?: AnalysisContextStore;
+      moduleId?: AnalyzeModuleId;
+    },
   ): Promise<readonly AnalysisRunCatalogItem[]> {
     if (!api || typeof api.getBaseUrl !== "function") {
       return this.state.runs;
@@ -267,6 +323,20 @@ export class AnalysisRunCatalogStore {
           baseUrl,
           revision: this.state.revision + 1,
         });
+        if (options?.contextStore && !options.contextStore.get().activeSource) {
+          const moduleId = options.moduleId ?? "analysis.runs";
+          const candidate = findDefaultRunForModule(sorted, moduleId);
+          if (candidate) {
+            const labels = buildModuleRunDisplayLabels(sorted, moduleId);
+            options.contextStore.setActiveSource(
+              catalogItemToAnalysisSource(
+                candidate,
+                labels.get(candidate.run_id) ?? candidate.label,
+                baseUrl,
+              ),
+            );
+          }
+        }
         return sorted;
       })
       .catch((err: unknown) => {
@@ -336,10 +406,7 @@ export class AnalysisRunCatalogStore {
         const currentRunId = extractRunIdFromAnalysisSource(current.activeSource);
         if (currentRunId === runId) {
           const labels = buildModuleRunDisplayLabels(remaining, moduleId);
-          const nextCandidate =
-            remaining.find((r) => isRunCompatibleWithModule(r, moduleId)) ??
-            remaining[0] ??
-            null;
+          const nextCandidate = findDefaultRunForModule(remaining, moduleId);
           if (nextCandidate) {
             contextStore.setActiveSource(
               catalogItemToAnalysisSource(

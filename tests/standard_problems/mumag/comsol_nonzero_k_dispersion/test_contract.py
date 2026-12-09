@@ -323,6 +323,8 @@ def test_demag_controls_use_the_finite_dirichlet_airbox_and_floquet_path(case: s
     assert mesh["transition_distance"] == INTERFACE_TRANSITION_DISTANCE_M
     assert mesh["edge_hmax"] == INTERFACE_HMAX_M
     assert mesh["edge_thickness"] == INTERFACE_THICKNESS_M
+    mode_output = next(o for o in eigen["sampling"]["outputs"] if o["kind"] == "eigen_mode")
+    assert mode_output.get("profile") == "qualification"
 
     universe = eigen_ir["problem_meta"]["runtime_metadata"]["study_universe"]
     assert universe["size"] == list(UNIVERSE_SIZE_M)

@@ -35,5 +35,9 @@ mod accepted_profile_admission;
 mod accepted_worker_execution_receipt;
 #[path = "../worker_startup_gate.rs"]
 mod worker_startup_gate;
+#[path = "../modal_cas_source.rs"]
+mod modal_cas_source;
+#[path = "../export_modal_zarr.rs"]
+pub mod export_modal_zarr;
 #[path = "../accepted_worker_main.rs"]
 mod entry;

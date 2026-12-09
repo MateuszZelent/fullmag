@@ -2,12 +2,14 @@
 
 import { useCallback, useRef, useSyncExternalStore } from "react";
 
+import type { ModalWindowCompletenessInfo } from "@/modules/inspector/public";
 import {
   DEFAULT_PERMALLOY_PARAMS,
   type MagnonicsMaterialParams,
 } from "@/shared/domain/analysis/magnonicsPhysics";
 import type { ControlRoomApiTargetLike } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import {
+  buildModeVectorCacheKey,
   DEFAULT_BULK_MODE_MAX_BYTES,
   DEFAULT_BULK_MODE_MAX_MODES,
   type BulkModeLoadProgress,
@@ -20,6 +22,7 @@ import type {
 
 export interface NativeEigenModesLoadState {
   readonly sourceId: string | null;
+  readonly publicationKey?: string | null;
   readonly status: "idle" | "loading" | "ready" | "error";
   readonly modes: readonly EigenModeEntry[];
   readonly error: string | null;
@@ -27,6 +30,7 @@ export interface NativeEigenModesLoadState {
 
 export const INITIAL_NATIVE_EIGEN_MODES_STATE: NativeEigenModesLoadState = Object.freeze({
   sourceId: null,
+  publicationKey: null,
   status: "idle",
   modes: [],
   error: null,
@@ -36,6 +40,16 @@ export interface OwnedBulkModeLoadProgress extends BulkModeLoadProgress {
   readonly ownerScopeKey: string | null;
   readonly transferId: number;
 }
+
+export interface EigensolveWindowDiagnosticsState {
+  readonly sourceKey: string | null;
+  readonly completeness: ModalWindowCompletenessInfo | null;
+}
+
+export const INITIAL_WINDOW_DIAGNOSTICS_STATE: EigensolveWindowDiagnosticsState = Object.freeze({
+  sourceKey: null,
+  completeness: null,
+});
 
 export interface EigensolveModuleState {
   readonly sortBy: EigenModeSortKey;
@@ -50,6 +64,7 @@ export interface EigensolveModuleState {
   readonly maxBytesCap: number;
   readonly bulkLoadProgress: OwnedBulkModeLoadProgress | null;
   readonly nativeModes: NativeEigenModesLoadState;
+  readonly windowDiagnostics: EigensolveWindowDiagnosticsState;
 }
 
 export const DEFAULT_EIGENSOLVE_MODULE_STATE: EigensolveModuleState = {
@@ -64,6 +79,7 @@ export const DEFAULT_EIGENSOLVE_MODULE_STATE: EigensolveModuleState = {
   maxBytesCap: DEFAULT_BULK_MODE_MAX_BYTES,
   bulkLoadProgress: null,
   nativeModes: INITIAL_NATIVE_EIGEN_MODES_STATE,
+  windowDiagnostics: INITIAL_WINDOW_DIAGNOSTICS_STATE,
 };
 
 type Listener = () => void;
@@ -303,6 +319,43 @@ export function resolveEigensolveSelectionForOwner(
     selectedModeId: state.selectedModeId,
     comparePairIds: state.comparePairIds,
   };
+}
+
+/**
+ * Resolves the canonical Eigensolve cache/selection key including optional dataset & stage focus,
+ * guarding `api.getBaseUrl` safely when test/smoke mocks omit it.
+ */
+export function resolveEigensolveSourceKeys(input: {
+  readonly activeSourceId: string | null;
+  readonly api?: Pick<ControlRoomApiTargetLike, "getBaseUrl"> | null;
+  readonly activeSessionId: string | null;
+  readonly activeSessionScopeKey: string | null;
+  readonly focusDatasetId?: string | null;
+  readonly focusStageId?: string | null;
+  readonly catalogRevision?: number;
+}): {
+  readonly apiBaseUrl: string | null;
+  readonly baseSourceKey: string | null;
+  readonly pinnedSourceId: string | null;
+  readonly diagSourceKey: string;
+} {
+  const apiBaseUrl =
+    input.api && typeof input.api.getBaseUrl === "function"
+      ? input.api.getBaseUrl()
+      : null;
+  const baseSourceKey = input.activeSourceId
+    ? buildModeVectorCacheKey(input.activeSourceId, {
+        apiBaseUrl,
+        sessionId: input.activeSessionId,
+        sessionScopeKey: input.activeSessionScopeKey,
+      })
+    : null;
+  const pinnedSourceId =
+    baseSourceKey && (input.focusDatasetId || input.focusStageId)
+      ? `${baseSourceKey}::ds=${input.focusDatasetId ?? ""}::st=${input.focusStageId ?? ""}`
+      : baseSourceKey;
+  const diagSourceKey = `${baseSourceKey ?? "__current_session__"}::r${input.catalogRevision ?? 0}`;
+  return { apiBaseUrl, baseSourceKey, pinnedSourceId, diagSourceKey };
 }
 
 export function useEigensolveApiScope(api?: ControlRoomApiTargetLike | null): {

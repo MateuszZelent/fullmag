@@ -1,4 +1,5 @@
 export * from "./auth.js";
+export * from "./catalog-loader.js";
 export * from "./config.js";
 export * from "./github-issues.js";
 export * from "./github-sync.js";

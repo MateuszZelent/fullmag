@@ -41,6 +41,7 @@ pub(crate) mod eigen_operator;
 pub(crate) mod eigen_output;
 mod eigen_path;
 pub(crate) mod eigen_physical_potential;
+pub use eigen_physical_potential::reconstruct_element_demag_field_from_full_potential;
 #[cfg(test)]
 pub(crate) use eigen_path::{
     execute_fem_eigen_path, execute_fem_eigen_path_with_producer_identity,

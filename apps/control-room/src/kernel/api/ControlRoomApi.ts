@@ -28,6 +28,7 @@ import {
   ANALYSIS_FREQUENCY_DOMAIN_MANIFEST_V1_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_BRANCHES_V2_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_DIAGNOSTICS_V2_PATH,
+  ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SOLVER_DIAGNOSTICS_V1_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_DISPERSION_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_FIELD_SWEEP_PATH,
   ANALYSIS_FREQUENCY_DOMAIN_EIGEN_MODE_PATH,
@@ -2403,6 +2404,11 @@ export class ControlRoomApi {
           ANALYSIS_FREQUENCY_DOMAIN_EIGEN_DIAGNOSTICS_V2_PATH,
           options,
         ),
+      eigenSolverDiagnosticsV1: (options?: RequestOptions) =>
+        this.requestJson<FrequencyDomainJsonArtifactResource>(
+          ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SOLVER_DIAGNOSTICS_V1_PATH,
+          options,
+        ),
       eigenDispersion: (options?: RequestOptions) =>
         this.requestJson<FrequencyDomainTextArtifactResource>(
           ANALYSIS_FREQUENCY_DOMAIN_EIGEN_DISPERSION_PATH,
@@ -2444,6 +2450,8 @@ export class ControlRoomApi {
         this.analysis.eigen.eigenBranchesV2(options),
       eigenDiagnosticsV2: (options?: RequestOptions) =>
         this.analysis.eigen.eigenDiagnosticsV2(options),
+      eigenSolverDiagnosticsV1: (options?: RequestOptions) =>
+        this.analysis.eigen.eigenSolverDiagnosticsV1(options),
       eigenDispersion: (options?: RequestOptions) =>
         this.analysis.eigen.eigenDispersion(options),
       eigenMode: (

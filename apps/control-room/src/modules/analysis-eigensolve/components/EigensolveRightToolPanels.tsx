@@ -19,7 +19,7 @@ import { Button } from "@/shared/ui/Button";
 import { NumericDraftInput } from "@/shared/ui/NumericDraftInput";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { Switch } from "@/shared/ui/Switch";
-import { buildModeVectorCacheKey, eigensolveBulkModeLoader } from "../bulkModeLoader";
+import { eigensolveBulkModeLoader } from "../bulkModeLoader";
 import {
   formatEigenNumber,
   generateEigensolvePythonSnippet,
@@ -29,6 +29,7 @@ import {
 import {
   eigensolveModuleStore,
   resolveEigensolveSelectionForOwner,
+  resolveEigensolveSourceKeys,
   useEigensolveApiScope,
   useEigensolveSelector,
 } from "../eigensolveStore";
@@ -101,14 +102,17 @@ function OverlapCompareToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const kernel = useContext(KernelContext);
   const kernelApi = kernel?.api;
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
+  const focusDatasetId = useAnalysisContextSelector((s) => s.focus?.datasetId ?? null);
+  const focusStageId = useAnalysisContextSelector((s) => s.focus?.stageId ?? null);
   const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
-  const scopedSourceKey = activeSource
-    ? buildModeVectorCacheKey(activeSource.id, {
-        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
-        sessionId: activeSessionId,
-        sessionScopeKey: activeSessionScopeKey,
-      })
-    : null;
+  const { pinnedSourceId: scopedSourceKey } = resolveEigensolveSourceKeys({
+    activeSourceId: activeSource?.id ?? null,
+    api: kernelApi,
+    activeSessionId,
+    activeSessionScopeKey,
+    focusDatasetId,
+    focusStageId,
+  });
   const maxModesCap = useEigensolveSelector((s) => s.maxModesCap);
   const maxBytesCap = useEigensolveSelector((s) => s.maxBytesCap);
   const selectionOwnerKey = useEigensolveSelector((s) => s.selectionOwnerKey);
@@ -294,13 +298,16 @@ function EigensolveExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element
 
   useEffect(() => derivedRegistry.subscribe(() => setRegistryRev((n) => n + 1)), [derivedRegistry]);
 
-  const scopedSourceKey = activeSource
-    ? buildModeVectorCacheKey(activeSource.id, {
-        apiBaseUrl: kernelApi?.getBaseUrl() ?? null,
-        sessionId: activeSessionId,
-        sessionScopeKey: activeSessionScopeKey,
-      })
-    : null;
+  const focusDatasetId = useAnalysisContextSelector((s) => s.focus?.datasetId ?? null);
+  const focusStageId = useAnalysisContextSelector((s) => s.focus?.stageId ?? null);
+  const { pinnedSourceId: scopedSourceKey } = resolveEigensolveSourceKeys({
+    activeSourceId: activeSource?.id ?? null,
+    api: kernelApi,
+    activeSessionId,
+    activeSessionScopeKey,
+    focusDatasetId,
+    focusStageId,
+  });
   const { selectedModeId } = resolveEigensolveSelectionForOwner(
     {
       selectionOwnerKey,

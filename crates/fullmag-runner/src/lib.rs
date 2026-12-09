@@ -177,6 +177,8 @@ pub fn validate_accepted_fdm_multilayer_execution_lane(
 
 #[allow(dead_code)]
 pub(crate) mod fem;
+pub use fem::reconstruct_element_demag_field_from_full_potential;
+pub use fullmag_engine::fem::MeshTopology;
 #[path = "fem_reference.rs"]
 mod fem_baseline;
 mod fem_eigen;
@@ -5273,6 +5275,12 @@ fn fem_eigen_progress_update(
     }
     if let Some(window_elapsed_seconds) = progress.window_elapsed_seconds {
         progress_scalars.insert("window_elapsed_seconds".to_string(), window_elapsed_seconds);
+    }
+    if let Some(current_sample) = progress.current_sample {
+        progress_scalars.insert("current_sample".to_string(), f64::from(current_sample));
+    }
+    if let Some(total_samples) = progress.total_samples {
+        progress_scalars.insert("total_samples".to_string(), f64::from(total_samples));
     }
     if let Some(parallel) = progress.parallel_execution.as_ref() {
         progress_scalars.insert("parallel_telemetry_available".to_string(), 1.0);

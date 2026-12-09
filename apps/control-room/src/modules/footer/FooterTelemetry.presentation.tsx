@@ -103,6 +103,7 @@ export function buildFooterTelemetryModel(
       eigensolveStage,
       frequencyDomainProgress,
       runtimePhase?.nowMs ?? null,
+      status.run?.resolved_device ?? null,
     );
   }
 
@@ -690,56 +691,145 @@ function buildEigensolveTelemetry(
   stage: FooterEigensolveStage,
   frequencyDomainProgress: FooterFrequencyDomainProgress | null,
   nowMs: number | null,
+  resolvedDevice: string | null = null,
 ) {
   const { record } = stage;
   const state = record.status;
   const label = state.charAt(0).toUpperCase() + state.slice(1);
   const reason = record.state_transition_reason ?? record.reason ?? null;
   const start = record.started_at_unix_ms;
-  const end = state === "running" ? nowMs : record.completed_at_unix_ms;
+  const end =
+    state === "running"
+      ? (nowMs ?? record.last_progress_unix_ms)
+      : record.completed_at_unix_ms;
   const elapsed =
     validStageTimestamp(start) && validStageTimestamp(end) && end >= start
       ? formatDuration((end - start) / 1_000)
-      : "Not reported";
-  const stageTitle = isEigenmodesStageKind(stage.kind)
-    ? "Eigenmodes"
-    : "Frequency response";
+      : "—";
+  const isEigenmodes = isEigenmodesStageKind(stage.kind);
+  const stageTitle = isEigenmodes ? "Eigenmodes" : "Frequency response";
+  const phaseLabel =
+    frequencyDomainProgress?.phaseLabel ??
+    (state === "completed"
+      ? (record.progress_label ?? `${stageTitle} complete`)
+      : state === "failed"
+        ? `${stageTitle} failed`
+        : state === "cancelled"
+          ? `${stageTitle} cancelled`
+          : state === "pending"
+            ? `Awaiting ${stageTitle.toLowerCase()} execution`
+            : isEigenmodes
+              ? "Starting modal solver"
+              : "Running frequency sweep");
   const progressValue =
     state === "completed"
       ? (record.progress_label ??
-        (frequencyDomainProgress && frequencyDomainProgress.percentLabel !== "running"
+        (frequencyDomainProgress &&
+        frequencyDomainProgress.percentLabel !== "running" &&
+        frequencyDomainProgress.percentLabel !== "Starting…"
           ? frequencyDomainProgress.percentLabel
           : "100%"))
-      : (frequencyDomainProgress?.percentLabel ??
-        (typeof record.progress_percent === "number" &&
-        Number.isFinite(record.progress_percent)
+      : frequencyDomainProgress?.percent !== null &&
+          frequencyDomainProgress?.percent !== undefined
+        ? `${frequencyDomainProgress.percent.toString()}%`
+        : typeof record.progress_percent === "number" &&
+            Number.isFinite(record.progress_percent)
           ? `${Math.round(record.progress_percent)}%`
-          : label));
+          : state === "running"
+            ? phaseLabel
+            : label;
+  const fallbackModalSolver = formatModalDeviceFallback(resolvedDevice);
   const solverValue =
     frequencyDomainProgress?.solverLabel ??
-    frequencyDomainProgress?.solveLabel ??
-    (state !== "completed" ? record.progress_label : null) ??
-    "Modal eigensolver";
+    (isEigenmodes
+      ? fallbackModalSolver
+      : (frequencyDomainProgress?.solveLabel ??
+        (state !== "completed" ? record.progress_label : null) ??
+        "Driven frequency-response solver"));
   const stageMetricResidual =
     typeof record.metric_value === "number" && Number.isFinite(record.metric_value)
-      ? record.metric_value.toExponential(2)
+      ? record.metric_name === "ksp_residual_norm"
+        ? `KSP ${record.metric_value.toExponential(2)}`
+        : record.metric_value.toExponential(2)
       : null;
   const residualValue =
     frequencyDomainProgress?.residualLabel ??
     stageMetricResidual ??
+    (!isEigenmodes
+      ? (frequencyDomainProgress?.pointLabel ??
+        frequencyDomainProgress?.frequencyLabel)
+      : null) ??
+    (state === "completed" && record.converged
+      ? "Certified"
+      : state === "running"
+        ? "Pending residual"
+        : "—");
+  const iterationValue =
+    frequencyDomainProgress?.solveLabel ??
+    frequencyDomainProgress?.subwindowLabel ??
     frequencyDomainProgress?.pointLabel ??
-    frequencyDomainProgress?.frequencyLabel ??
-    (state === "completed" && record.converged ? "Certified" : "Not reported");
+    (frequencyDomainProgress?.percent !== null &&
+    frequencyDomainProgress?.percent !== undefined
+      ? `${frequencyDomainProgress.percent.toString()}%`
+      : state === "running"
+        ? "Initializing"
+        : label);
+  const modesValue =
+    frequencyDomainProgress?.modesLabel ??
+    (state === "completed" && record.progress_label
+      ? record.progress_label
+      : state === "running"
+        ? "Pending modes"
+        : "—");
+  const workloadValue =
+    frequencyDomainProgress?.problemSizeLabel ??
+    [
+      frequencyDomainProgress?.pointLabel,
+      frequencyDomainProgress?.subwindowLabel &&
+      frequencyDomainProgress.subwindowLabel !== frequencyDomainProgress.pointLabel
+        ? frequencyDomainProgress.subwindowLabel
+        : null,
+    ]
+      .filter((part): part is string => Boolean(part))
+      .join(" · ") ??
+    "";
+  const isPublishingPhase =
+    phaseLabel.toLowerCase().includes("publishing") ||
+    phaseLabel.toLowerCase().includes("writing");
   const publication =
     state === "failed"
       ? "Not completed"
       : state === "cancelled"
         ? "Cancelled"
         : state === "completed"
-          ? "Modes published"
+          ? isEigenmodes
+            ? "Modes published"
+            : "Spectrum published"
           : state === "pending"
             ? "Awaiting execution"
-            : "Solving modes";
+            : isPublishingPhase
+              ? "Publishing artifacts"
+              : isEigenmodes
+                ? "Solving modes"
+                : "Sweeping frequencies";
+  const conciseNote = reason
+    ? String(reason)
+    : isEigenmodes
+      ? ([
+          frequencyDomainProgress?.pointLabel,
+          frequencyDomainProgress?.subwindowLabel &&
+          frequencyDomainProgress.subwindowLabel !==
+            frequencyDomainProgress.pointLabel
+            ? frequencyDomainProgress.subwindowLabel
+            : null,
+          frequencyDomainProgress?.problemSizeLabel,
+        ]
+          .filter((part): part is string => Boolean(part))
+          .join(" · ") ||
+          (state === "completed"
+            ? "Published modal spectrum and eigenmode spatial profiles"
+            : "Live accepted FEM modal solver telemetry"))
+      : `${stageTitle} solver lifecycle`;
   const metric = (
     id: string,
     title: string,
@@ -772,28 +862,62 @@ function buildEigensolveTelemetry(
         frequencyDomainProgress?.detail ?? record.progress_detail ?? stageTitle,
       ),
       metric(
+        "eigensolve-phase",
+        "Phase",
+        phaseLabel,
+        frequencyDomainProgress?.detail ??
+          record.progress_detail ??
+          `${stageTitle} solver phase`,
+      ),
+      metric(
+        "eigensolve-modes",
+        isEigenmodes ? "Modes" : "Sweep",
+        isEigenmodes
+          ? modesValue
+          : (frequencyDomainProgress?.pointLabel ??
+            frequencyDomainProgress?.rangeLabel ??
+            stageTitle),
+        isEigenmodes
+          ? "Computed vs. requested eigenmodes for the active solve"
+          : "Current frequency-sweep position and range",
+      ),
+      metric(
+        "eigensolve-workload",
+        isEigenmodes ? "Problem size" : "Frequency",
+        isEigenmodes
+          ? workloadValue || stageTitle
+          : (frequencyDomainProgress?.frequencyLabel ??
+            frequencyDomainProgress?.rangeLabel ??
+            "—"),
+        isEigenmodes
+          ? "Active magnetic nodes, linearized degrees of freedom, and sweep scope"
+          : "Active excitation frequency and configured band",
+      ),
+      metric(
         "eigensolve-progress",
-        "Progress",
-        progressValue,
+        isEigenmodes ? "Iteration / step" : "Progress",
+        isEigenmodes ? iterationValue : progressValue,
         frequencyDomainProgress?.detail ?? "Modal/frequency sweep completion",
       ),
       metric(
         "eigensolve-solver",
         "Solver",
         solverValue,
-        "Active linear/modal solver backend",
+        "Active linear/modal solver backend and execution device",
       ),
       metric(
         "eigensolve-residual",
-        "Residual / point",
+        isEigenmodes ? "Residual" : "Residual / point",
         residualValue,
-        "Latest reported solver residual or frequency point",
+        isEigenmodes
+          ? "Latest reported eigenpair residual or inner KSP residual norm"
+          : "Latest reported solver residual or frequency point",
       ),
       metric(
         "eigensolve-elapsed",
         "Stage elapsed",
         elapsed,
-        "Wall-clock duration from the published eigensolve stage timestamps",
+        "Wall-clock duration since the eigensolve stage started",
       ),
       metric(
         "eigensolve-results",
@@ -804,7 +928,7 @@ function buildEigensolveTelemetry(
     ],
     onlineDetail: "Session state",
     onlineTitle: state === "running" ? "Online / Active" : `Online / ${stageTitle}`,
-    statusDetail: reason ? String(reason) : `${stageTitle} solver lifecycle`,
+    statusDetail: conciseNote,
     statusState: state,
     statusTitle: `System Status: ${stageTitle} — ${label}`,
   };
@@ -814,15 +938,19 @@ export type FooterFrequencyDomainProgress = {
   detail: string;
   frequencyLabel: string | null;
   modeLabel: string | null;
+  modesLabel?: string | null;
   percent: number | null;
   percentLabel: string;
+  phaseLabel?: string | null;
   pointLabel: string | null;
+  problemSizeLabel?: string | null;
   rangeLabel: string | null;
   residualLabel: string | null;
   solutionLabel: string | null;
   solveLabel: string | null;
   solverLabel: string | null;
   state: string;
+  subwindowLabel?: string | null;
   title: string;
 };
 
@@ -865,6 +993,12 @@ function buildFrequencyDomainProgress({
   const parsedStageProgress = parseFrequencyResponseStageDetail(
     activeStage?.progress_detail,
   );
+  const parsedEigenProgress = stageIsEigenmodes
+    ? parseEigenmodesStageDetail(
+        activeStage?.progress_detail,
+        activeStage?.progress_label,
+      )
+    : null;
   const stagePercent =
     typeof activeStage?.progress_percent === "number" &&
     Number.isFinite(activeStage.progress_percent)
@@ -882,13 +1016,16 @@ function buildFrequencyDomainProgress({
     : (stagePercent ?? jsonOverallPercent ?? completedOnlyPercent);
   const activeDetail =
     activeStage?.progress_detail ?? activeStage?.progress_label ?? null;
-  const pointLabel =
-    parsedStageProgress.pointLabel ??
-    (typeof completed === "number" && typeof total === "number" && total > 0
-      ? `point ${Math.min(completed + 1, total)}/${total}`
-      : stageIsFrequencyResponse
-        ? "waiting for first point"
-        : null);
+  const pointLabel = stageIsEigenmodes
+    ? (parsedEigenProgress?.kSampleLabel ??
+      parsedEigenProgress?.subwindowLabel ??
+      null)
+    : (parsedStageProgress.pointLabel ??
+      (typeof completed === "number" && typeof total === "number" && total > 0
+        ? `point ${Math.min(completed + 1, total)}/${total}`
+        : stageIsFrequencyResponse
+          ? "waiting for first point"
+          : null));
   const rangeLabel =
     parsedStageProgress.rangeLabel ??
     frequencyProgressRangeLabel(activeResponseProgress) ??
@@ -904,22 +1041,27 @@ function buildFrequencyDomainProgress({
       : stageIsFrequencyResponse
         ? "pending"
         : null;
-  const solverLabel =
-    parsedStageProgress.solverLabel ??
-    frequencyProgressJsonSolverLabel(activeResponseProgress?.progress_json);
-  const solveLabel =
-    parsedStageProgress.solveLabel ??
-    frequencyProgressJsonSolveLabel(activeResponseProgress?.progress_json);
+  const solverLabel = stageIsEigenmodes
+    ? (parsedEigenProgress?.solverLabel ?? null)
+    : (parsedStageProgress.solverLabel ??
+      frequencyProgressJsonSolverLabel(activeResponseProgress?.progress_json));
+  const solveLabel = stageIsEigenmodes
+    ? (parsedEigenProgress?.iterationLabel ?? null)
+    : (parsedStageProgress.solveLabel ??
+      frequencyProgressJsonSolveLabel(activeResponseProgress?.progress_json));
   const stageMetricResidual =
     stageIsEigenmodes &&
     typeof activeStage?.metric_value === "number" &&
     Number.isFinite(activeStage.metric_value)
-      ? activeStage.metric_value.toExponential(2)
+      ? activeStage.metric_name === "ksp_residual_norm"
+        ? `KSP ${activeStage.metric_value.toExponential(2)}`
+        : activeStage.metric_value.toExponential(2)
       : null;
-  const residualLabel =
-    parsedStageProgress.residualLabel ??
-    frequencyProgressJsonResidualLabel(activeResponseProgress?.progress_json) ??
-    stageMetricResidual;
+  const residualLabel = stageIsEigenmodes
+    ? (parsedEigenProgress?.residualLabel ?? stageMetricResidual)
+    : (parsedStageProgress.residualLabel ??
+      frequencyProgressJsonResidualLabel(activeResponseProgress?.progress_json) ??
+      stageMetricResidual);
   const modeLabel =
     parsedStageProgress.modeLabel ??
     frequencyProgressDemagModeLabel(activeResponseProgress) ??
@@ -934,17 +1076,21 @@ function buildFrequencyDomainProgress({
   const pointDetail =
     parsedStageProgress.rawPointDetail ??
     (pointLabel && pointLabel !== "waiting for first point" ? pointLabel : null);
-  const solutionLabel = frequencyProgressSolutionLabel(pointLabel);
-  const detailParts = [
-    normalizedActiveDetail,
-    modeLabel,
-    solutionLabel ?? pointDetail ?? waitingDetail,
-    frequencyLabel && frequencyLabel !== "pending" ? frequencyLabel : null,
-    solveLabel,
-    solverLabel,
-    residualLabel,
-    rangeLabel ? `range ${rangeLabel}` : null,
-  ].filter((part): part is string => Boolean(part));
+  const solutionLabel = stageIsEigenmodes
+    ? null
+    : frequencyProgressSolutionLabel(pointLabel);
+  const detailParts = stageIsEigenmodes
+    ? [normalizedActiveDetail].filter((part): part is string => Boolean(part))
+    : [
+        normalizedActiveDetail,
+        modeLabel,
+        solutionLabel ?? pointDetail ?? waitingDetail,
+        frequencyLabel && frequencyLabel !== "pending" ? frequencyLabel : null,
+        solveLabel,
+        solverLabel,
+        residualLabel,
+        rangeLabel ? `range ${rangeLabel}` : null,
+      ].filter((part): part is string => Boolean(part));
 
   const resolvedState =
     activeResponseProgress?.state ?? activeStage?.status ?? "running";
@@ -963,24 +1109,32 @@ function buildFrequencyDomainProgress({
           ? "Cancelled"
           : resolvedState === "pending"
             ? "Pending"
-            : "running";
+            : stageIsEigenmodes
+              ? "Starting…"
+              : "running";
 
   return {
-    detail: detailParts.join(" · ") || (resolvedState === "completed" ? "Completed" : "stage progress pending"),
+    detail:
+      detailParts.join(" · ") ||
+      (resolvedState === "completed" ? "Completed" : "stage progress pending"),
     frequencyLabel,
     modeLabel,
+    modesLabel: parsedEigenProgress?.modesLabel ?? null,
     percent: effectivePercent,
     percentLabel:
       effectivePercent === null
         ? fallbackStateLabel
         : `${effectivePercent.toString()}%`,
+    phaseLabel: parsedEigenProgress?.phaseLabel ?? activeStage?.progress_label ?? null,
     pointLabel,
+    problemSizeLabel: parsedEigenProgress?.problemSizeLabel ?? null,
     rangeLabel,
     residualLabel,
     solutionLabel,
     solveLabel,
     solverLabel,
     state: resolvedState,
+    subwindowLabel: parsedEigenProgress?.subwindowLabel ?? null,
     title: stageIsEigenmodes
       ? "Eigenmodes"
       : modeLabel
@@ -1050,6 +1204,175 @@ function frequencyRangeLabelFromValues(
   }
   if (minHz === maxHz) return formatFrequencyGHz(minHz);
   return `${(minHz / 1.0e9).toFixed(3)}-${formatFrequencyGHz(maxHz)}`;
+}
+
+function formatModalDeviceFallback(device: string | null | undefined): string {
+  const normalized = device?.trim().toLowerCase();
+  if (normalized === "gpu") return "FEM modal solver (GPU)";
+  if (normalized === "cpu") return "FEM modal solver (CPU)";
+  return "FEM modal eigensolver";
+}
+
+function formatModalSolverLabel(
+  solverRaw: string | null,
+  device: string | null,
+): string | null {
+  const normalizedDevice = device?.trim().toLowerCase() ?? null;
+  const deviceTag =
+    normalizedDevice === "gpu"
+      ? "GPU"
+      : normalizedDevice === "cpu"
+        ? "CPU"
+        : null;
+  if (!solverRaw) {
+    return deviceTag ? `FEM modal solver (${deviceTag})` : null;
+  }
+  const lower = solverRaw.toLowerCase();
+  const inferredDevice =
+    deviceTag ??
+    (lower.includes("gpu") || lower.includes("cuda")
+      ? "GPU"
+      : lower.includes("cpu")
+        ? "CPU"
+        : null);
+  const suffix = inferredDevice ? ` (${inferredDevice})` : "";
+  if (lower.includes("shift_invert")) {
+    return `SLEPc shift-invert${suffix}`;
+  }
+  if (lower.includes("contour")) {
+    return `SLEPc contour${suffix}`;
+  }
+  if (lower.includes("lobpcg")) {
+    return `Sparse LOBPCG${suffix}`;
+  }
+  if (lower.includes("dense")) {
+    return `Dense eigensolver${suffix}`;
+  }
+  if (lower === "unknown") {
+    return inferredDevice ? `FEM modal solver (${inferredDevice})` : null;
+  }
+  const readable = solverRaw.replaceAll("_", " ").trim();
+  return readable ? `${readable}${suffix}` : null;
+}
+
+function parseEigenmodesStageDetail(
+  detail: string | null | undefined,
+  progressLabel: string | null | undefined,
+): {
+  iterationLabel: string | null;
+  kSampleLabel: string | null;
+  modesLabel: string | null;
+  phaseLabel: string | null;
+  problemSizeLabel: string | null;
+  residualLabel: string | null;
+  solverLabel: string | null;
+  subwindowLabel: string | null;
+} {
+  const fields = new Map<string, string>();
+  let phaseText: string | null = null;
+  if (detail) {
+    for (const rawPart of detail.split(";")) {
+      const part = rawPart.trim();
+      if (!part) continue;
+      const eq = part.indexOf("=");
+      if (eq < 0) {
+        if (!phaseText) phaseText = part;
+        continue;
+      }
+      const key = part.slice(0, eq).trim().toLowerCase();
+      const value = part.slice(eq + 1).trim();
+      if (key && value) {
+        fields.set(key, value);
+      }
+    }
+  }
+
+  const completedModesMatch = detail?.match(/^(\d+)\s+certified\s+modes/i);
+  const completedResidualMatch = detail?.match(/max\s+residual\s+([0-9.+-eE]+)/i);
+
+  const device = fields.get("device") ?? null;
+  const solverRaw = fields.get("solver") ?? null;
+  const kSampleRaw = fields.get("k_sample") ?? null;
+  const totalSamplesRaw = fields.get("total_samples") ?? null;
+  const subwindowRaw = fields.get("subwindow") ?? null;
+  const requestedModes = parseNonNegativeInteger(fields.get("requested_modes"));
+  const computedModes = parseNonNegativeInteger(fields.get("computed_modes"));
+  const candidateModes = parseNonNegativeInteger(fields.get("candidate_modes"));
+  const activeNodes = parseNonNegativeInteger(fields.get("active_nodes"));
+  const effectiveDof = parseNonNegativeInteger(fields.get("effective_dof"));
+  const iterationRaw = fields.get("iteration") ?? null;
+  const linearIterRaw = fields.get("linear_iteration") ?? null;
+  const linearKspRaw = fields.get("linear_ksp_type") ?? null;
+  const residualRaw = fields.get("residual") ?? null;
+  const kspNormRaw = fields.get("ksp_norm") ?? null;
+
+  let modesLabel: string | null = null;
+  if (completedModesMatch) {
+    modesLabel = `${INTEGER_FORMAT.format(Number(completedModesMatch[1]))} certified`;
+  } else if (requestedModes !== null && requestedModes > 0) {
+    if (computedModes !== null) {
+      const base = `${INTEGER_FORMAT.format(computedModes)} / ${INTEGER_FORMAT.format(requestedModes)}`;
+      modesLabel =
+        candidateModes !== null && candidateModes > computedModes
+          ? `${base} (${INTEGER_FORMAT.format(candidateModes)} cand.)`
+          : base;
+    } else {
+      modesLabel = `${INTEGER_FORMAT.format(requestedModes)} requested`;
+    }
+  } else if (computedModes !== null && computedModes > 0) {
+    modesLabel = `${INTEGER_FORMAT.format(computedModes)} found`;
+  }
+
+  const kSampleLabel = kSampleRaw
+    ? `k ${kSampleRaw}`
+    : totalSamplesRaw && Number(totalSamplesRaw) > 1
+      ? `${totalSamplesRaw} k-points`
+      : null;
+  const subwindowLabel = subwindowRaw ? `window ${subwindowRaw}` : null;
+
+  let iterationLabel: string | null = null;
+  if (linearIterRaw) {
+    const kspName = linearKspRaw ? linearKspRaw.toUpperCase() : "KSP";
+    iterationLabel = `${kspName} ${linearIterRaw}`;
+  } else if (iterationRaw) {
+    iterationLabel = `iter ${iterationRaw}`;
+  }
+
+  let residualLabel: string | null = null;
+  if (residualRaw) {
+    residualLabel = residualRaw;
+  } else if (kspNormRaw) {
+    residualLabel = `KSP ${kspNormRaw}`;
+  } else if (completedResidualMatch) {
+    residualLabel = `max ${completedResidualMatch[1]}`;
+  }
+
+  const sizeParts: string[] = [];
+  if (activeNodes !== null && activeNodes > 0) {
+    sizeParts.push(`${INTEGER_FORMAT.format(activeNodes)} nodes`);
+  }
+  if (effectiveDof !== null && effectiveDof > 0) {
+    sizeParts.push(`${INTEGER_FORMAT.format(effectiveDof)} DOF`);
+  }
+
+  const phaseLabel = progressLabel?.trim() || phaseText || null;
+
+  return {
+    iterationLabel,
+    kSampleLabel,
+    modesLabel,
+    phaseLabel,
+    problemSizeLabel: sizeParts.length > 0 ? sizeParts.join(" · ") : null,
+    residualLabel,
+    solverLabel: formatModalSolverLabel(solverRaw, device),
+    subwindowLabel,
+  };
+}
+
+function parseNonNegativeInteger(value: string | undefined): number | null {
+  if (!value) return null;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
 function parseFrequencyResponseStageDetail(

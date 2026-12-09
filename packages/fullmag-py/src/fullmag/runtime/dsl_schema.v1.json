@@ -24807,6 +24807,32 @@
           "problem_ir": "`eigen_mode.all_modes`",
           "required": false,
           "validation": "Boolean; mutually exclusive with explicit `indices`/`branches`"
+        },
+        {
+          "annotation": "ModalStorageProfile",
+          "choices": [
+            "visualization",
+            "scientific",
+            "qualification"
+          ],
+          "control": "select",
+          "default": "scientific",
+          "default_repr": "'scientific'",
+          "kind": "positional_or_keyword",
+          "meaning": "Profile parameter for SaveMode (ModalStorageProfile).",
+          "name": "profile",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": false,
+          "default_repr": "False",
+          "kind": "positional_or_keyword",
+          "meaning": "Legacy export parameter for SaveMode (bool).",
+          "name": "legacy_export",
+          "required": false
         }
       ],
       "summary": "Construct a Fullmag SaveMode model object.",
@@ -37127,6 +37153,32 @@
           "required": false
         },
         {
+          "annotation": "ModalStorageProfile",
+          "choices": [
+            "visualization",
+            "scientific",
+            "qualification"
+          ],
+          "control": "select",
+          "default": "scientific",
+          "default_repr": "'scientific'",
+          "kind": "keyword_only",
+          "meaning": "{\"visualization\", \"scientific\", \"qualification\"}, optional Modal artifact storage profile for ``\"mode\"`` output (default ``\"scientific\"``).",
+          "name": "profile",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": false,
+          "default_repr": "False",
+          "kind": "keyword_only",
+          "meaning": "bool, optional Emit legacy per-mode JSON and ``vector.bin`` compatibility files when ``True`` for ``\"mode\"`` output (default ``False``).",
+          "name": "legacy_export",
+          "required": false
+        },
+        {
           "annotation": "str",
           "control": "text",
           "default": "dispersion",
@@ -46714,6 +46766,32 @@
           "required": false
         },
         {
+          "annotation": "ModalStorageProfile",
+          "choices": [
+            "visualization",
+            "scientific",
+            "qualification"
+          ],
+          "control": "select",
+          "default": "scientific",
+          "default_repr": "'scientific'",
+          "kind": "keyword_only",
+          "meaning": "Profile parameter for study.save (ModalStorageProfile).",
+          "name": "profile",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": false,
+          "default_repr": "False",
+          "kind": "keyword_only",
+          "meaning": "Legacy export parameter for study.save (bool).",
+          "name": "legacy_export",
+          "required": false
+        },
+        {
           "annotation": "str",
           "control": "text",
           "default": "dispersion",
@@ -51041,6 +51119,20 @@
         "iterative"
       ]
     },
+    "SUPPORTED_MODAL_STORAGE_PROFILES": {
+      "description": "Promoted choices from fullmag/model/outputs.py:521",
+      "id": "SUPPORTED_MODAL_STORAGE_PROFILES",
+      "labels": {
+        "qualification": "Qualification",
+        "scientific": "Scientific",
+        "visualization": "Visualization"
+      },
+      "values": [
+        "visualization",
+        "scientific",
+        "qualification"
+      ]
+    },
     "SUPPORTED_RELAXATION_ALGORITHMS": {
       "description": "Promoted choices from fullmag/model/study.py:37",
       "id": "SUPPORTED_RELAXATION_ALGORITHMS",
@@ -51689,6 +51781,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "611a48f809f77436be7307ae7d1ef8a86c81d57238156ed4dd0ac73376065f62",
+  "schema_sha256": "74d2d4ca0ad67309351d9fdf2489da619f35bc1e2f41084c72304d984c0cce17",
   "schema_version": "dsl_schema.v1"
 }

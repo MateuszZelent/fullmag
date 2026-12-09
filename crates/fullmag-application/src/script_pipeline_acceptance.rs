@@ -1260,6 +1260,8 @@ mod tests {
                     indices,
                     branches,
                     sample_selector: None,
+                    profile: fullmag_ir::ModalStorageProfileIR::Scientific,
+                    legacy_export: false,
                 } if field == "mode" && indices.is_empty() && branches.is_empty()
             )),
             "pure Gamma periodic_airbox_k0 should include default all_modes=true mode-field export: {:?}",
