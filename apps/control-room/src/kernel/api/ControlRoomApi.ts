@@ -321,6 +321,8 @@ import {
   SIMULATION_PREPARATION_PATH,
   SIMULATION_RUN_CURRENT_PATH,
   SIMULATION_RUN_PATH,
+  SIMULATION_STAGE_RECOVERY_PATH,
+  SIMULATION_STAGE_RECOVERY_RETRY_PATH,
   SIMULATION_SOLVER_ENERGIES_CURRENT_PATH,
   SIMULATION_SOLVER_ENERGIES_HISTORY_PATH,
   SIMULATION_SOLVER_STATUS_PATH,
@@ -698,6 +700,9 @@ import type {
   SolverProfileResource,
   SimulationPreparationResource,
   SolverStatusResource,
+  StageRecoveryResource,
+  StageRecoveryRetryRequest,
+  StageRecoveryRetryResource,
   StageExecutionResource,
   StudyResultSeriesIdentity,
   StudyResultScalarWindow,
@@ -4910,6 +4915,22 @@ export class ControlRoomApi {
         SIMULATION_PREPARATION_PATH,
         options,
       ),
+    stageRecovery: {
+      current: (options?: RequestOptions) =>
+        this.requestJson<StageRecoveryResource>(
+          SIMULATION_STAGE_RECOVERY_PATH,
+          options,
+        ),
+      retry: (
+        request: StageRecoveryRetryRequest,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<StageRecoveryRetryResource, StageRecoveryRetryRequest>(
+          SIMULATION_STAGE_RECOVERY_RETRY_PATH,
+          request,
+          options,
+        ),
+    },
     materializePreparation: (
       request: LivePreparationMaterializationRequest,
       options?: RequestOptions,

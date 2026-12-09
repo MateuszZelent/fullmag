@@ -1140,6 +1140,14 @@ export const SIMULATION_RUN_CURRENT_PATH = openApiV2Path(
   "/v2/sessions/current/simulation/runs/current",
 );
 
+export const SIMULATION_STAGE_RECOVERY_PATH = openApiV2Path(
+  "/v2/sessions/current/simulation/stage-recovery",
+);
+
+export const SIMULATION_STAGE_RECOVERY_RETRY_PATH = openApiV2Path(
+  "/v2/sessions/current/simulation/stage-recovery/retry",
+);
+
 export const SIMULATION_RUN_PATH = openApiV2Path(
   "/v2/sessions/current/simulation/runs/{run_id}",
 );

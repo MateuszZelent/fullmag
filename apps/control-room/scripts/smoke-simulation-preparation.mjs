@@ -831,7 +831,7 @@ if (failureDialogOnly) {
     );
     await assertFailureDialogFocus(failureDialog, "summary click");
     await assertExpandedFailureDialogGeometry(failureDialog);
-    await failureDialog.getByRole("button", { name: "Close" }).waitFor();
+    await failureDialog.getByRole("button", { name: "Leave paused" }).waitFor();
     await failureDialog.screenshot({ path: failureExpandedScreenshot });
     await failureDialog
       .getByRole("button", { name: "Copy full diagnostic report" })
@@ -1160,7 +1160,7 @@ try {
   );
   await assertFailureDialogFocus(failureDialog, "summary click");
   await assertExpandedFailureDialogGeometry(failureDialog);
-  await failureDialog.getByRole("button", { name: "Close" }).waitFor();
+  await failureDialog.getByRole("button", { name: "Leave paused" }).waitFor();
   await failureDialog.screenshot({ path: failureExpandedScreenshot });
   await failureDialog
     .getByRole("button", { name: "Copy full diagnostic report" })
@@ -1170,7 +1170,7 @@ try {
     .getByText("Diagnostic report copied to clipboard.", { exact: true })
     .waitFor();
   await assertFailureDialogFocus(failureDialog, "copy click");
-  await failureDialog.getByRole("button", { name: "Close" }).click();
+  await failureDialog.getByRole("button", { name: "Leave paused" }).click();
   await failureDialog.waitFor({ state: "detached" });
   await page.waitForTimeout(250);
   assert(
@@ -1179,7 +1179,7 @@ try {
   );
   await page.getByRole("button", { name: "View error details" }).click();
   await page.getByRole("dialog").waitFor();
-  await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Leave paused" }).click();
   await page.getByRole("dialog").waitFor({ state: "detached" });
   const openDiagnostics = page
     .locator(".fm-simulation-startup__actions")

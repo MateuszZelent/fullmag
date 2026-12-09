@@ -37,6 +37,11 @@
   text-align: left;
 }
 
+.fm-stage-recovery-notice {
+  right: auto;
+  left: var(--fm-space-4);
+}
+
 .fm-simulation-startup__restore-status {
   font-variant-numeric: tabular-nums;
   color: var(--fm-accent);
