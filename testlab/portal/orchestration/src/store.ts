@@ -554,7 +554,7 @@ function validatePublishedCandidateFiles(
 function isRealGpuUuid(uuid: string | null | undefined): uuid is string {
   if (typeof uuid !== "string") return false;
   const trimmed = uuid.trim();
-  return trimmed.length > 0 && !trimmed.startsWith("node:");
+  return /^(?:GPU-|MIG-)[^\s,]+$/i.test(trimmed);
 }
 
 function normalizeGpuDevices(raw: unknown): GpuDeviceDescriptor[] {
@@ -4126,9 +4126,11 @@ export class TestLabStore {
           .prepare(
             `UPDATE lab_runs
                 SET status = 'running',
-                    allocated_node_id = COALESCE(?, allocated_node_id),
-                    allocated_gpu_uuid = COALESCE(?, allocated_gpu_uuid),
-                    allocated_gpu_model = COALESCE(?, allocated_gpu_model),
+                    allocated_node_id = ?,
+                    allocated_gpu_uuid = ?,
+                    allocated_gpu_model = ?,
+                    confirmed_gpu_uuid = NULL,
+                    confirmed_gpu_model = NULL,
                     updated_at = ?
               WHERE lab_run_id = ?`,
           )
@@ -5899,48 +5901,30 @@ export class TestLabStore {
         typeof attempt.allocated_gpu_uuid === "string" && attempt.allocated_gpu_uuid.trim().length > 0
           ? attempt.allocated_gpu_uuid.trim()
           : null;
-      const allocatedGpuModel =
-        typeof attempt.allocated_gpu_model === "string" && attempt.allocated_gpu_model.trim().length > 0
-          ? attempt.allocated_gpu_model.trim()
-          : null;
-      const runtimeConfirmedGpuUuid =
-        (typeof req.confirmed_gpu_uuid === "string" && req.confirmed_gpu_uuid.trim().length > 0
-          ? req.confirmed_gpu_uuid.trim()
-          : null) ??
-        (typeof req.resolved_solver_spec?.gpu_uuid === "string" &&
-        req.resolved_solver_spec.gpu_uuid.trim().length > 0
-          ? req.resolved_solver_spec.gpu_uuid.trim()
-          : null) ??
-        (persistedTelemetry?.gpu_device_id && !persistedTelemetry.gpu_device_id.includes(",")
-          ? persistedTelemetry.gpu_device_id.trim()
-          : null);
-      const runtimeConfirmedGpuModel =
-        (typeof req.confirmed_gpu_model === "string" && req.confirmed_gpu_model.trim().length > 0
-          ? req.confirmed_gpu_model.trim()
-          : null) ??
-        (typeof req.resolved_solver_spec?.gpu_model === "string" &&
-        req.resolved_solver_spec.gpu_model.trim().length > 0
-          ? req.resolved_solver_spec.gpu_model.trim()
-          : null) ??
-        (typeof req.resolved_solver_spec?.gpu_name === "string" &&
-        req.resolved_solver_spec.gpu_name.trim().length > 0 &&
-        !req.resolved_solver_spec.gpu_name.trim().startsWith("GPU-")
-          ? req.resolved_solver_spec.gpu_name.trim()
-          : null) ??
-        persistedTelemetry?.gpu_devices?.[0]?.model ??
-        allocatedGpuModel;
-      const hasGpuUuidMismatch =
-        isRealGpuUuid(allocatedGpuUuid) &&
-        isRealGpuUuid(runtimeConfirmedGpuUuid) &&
-        allocatedGpuUuid !== runtimeConfirmedGpuUuid;
-      const effectiveGpuUuid = runtimeConfirmedGpuUuid ?? allocatedGpuUuid;
-      const effectiveGpuModel = runtimeConfirmedGpuModel ?? allocatedGpuModel;
+      const observedUuids = [req.confirmed_gpu_uuid, req.resolved_solver_spec?.gpu_uuid]
+        .filter(isRealGpuUuid)
+        .map((uuid) => uuid.trim());
+      const reportedIds = new Set(observedUuids.map((uuid) => uuid.toLowerCase()));
+      const confirmedGpuUuid = reportedIds.size === 1 ? observedUuids[0]! : null;
+      const hasGpuUuidMismatch = reportedIds.size > 1 || (
+        isRealGpuUuid(allocatedGpuUuid) && confirmedGpuUuid !== null &&
+        allocatedGpuUuid.toLowerCase() !== confirmedGpuUuid.toLowerCase()
+      );
+      const confirmedGpuModel = [
+        req.confirmed_gpu_model, req.resolved_solver_spec?.gpu_model, req.resolved_solver_spec?.gpu_name,
+      ].find((name) => typeof name === "string" && name.trim() && !/^(?:GPU-|MIG-)/i.test(name.trim()))?.trim() ?? null;
+      if (evidenceTier === "runtime_solver" && req.status === "completed" &&
+          isRealGpuUuid(allocatedGpuUuid) && !confirmedGpuUuid && !hasGpuUuidMismatch) {
+        missingProvenanceFields.push("confirmed_gpu_uuid");
+        evidenceReasons.push("GPU_UUID_UNVERIFIED");
+        provenanceCompleteness = "incomplete_snapshot";
+      }
 
       let finalVerdict: Verdict;
       let evaluationReasons: string[] = [...portalIncompleteReasons, ...evidenceReasons];
       if (hasGpuUuidMismatch) {
         evaluationReasons.push(
-          `GPU_UUID_MISMATCH:allocated=${allocatedGpuUuid}:confirmed=${runtimeConfirmedGpuUuid}`,
+          `GPU_UUID_MISMATCH:allocated=${allocatedGpuUuid}:confirmed=${observedUuids.join(",")}`,
         );
       }
       if (hasCommitMismatch) {
@@ -6111,8 +6095,8 @@ export class TestLabStore {
         telemetry_summary: persistedTelemetry,
         artifacts: uploadedArtifacts,
         host_node_id: allocatedNodeId,
-        gpu_model: effectiveGpuModel,
-        gpu_uuid: effectiveGpuUuid,
+        gpu_model: confirmedGpuModel,
+        gpu_uuid: confirmedGpuUuid,
         executed_commit_sha: effectiveExecutedSha,
         certified_at: now,
       };
@@ -6177,8 +6161,8 @@ export class TestLabStore {
                   resolved_lane = COALESCE(?, resolved_lane),
                   resolved_solver_spec_json = COALESCE(?, resolved_solver_spec_json),
                   allocated_node_id = COALESCE(?, allocated_node_id),
-                  confirmed_gpu_uuid = COALESCE(?, confirmed_gpu_uuid),
-                  confirmed_gpu_model = COALESCE(?, confirmed_gpu_model),
+                  confirmed_gpu_uuid = ?,
+                  confirmed_gpu_model = ?,
                   execution_status = ?,
                   fidelity_status = ?,
                   fidelity_checks_json = ?,
@@ -6211,8 +6195,8 @@ export class TestLabStore {
           resolvedLane,
           resolvedSolverSpecJson,
           allocatedNodeId,
-          effectiveGpuUuid,
-          effectiveGpuModel,
+          confirmedGpuUuid,
+          confirmedGpuModel,
           threePart.executionStatus,
           threePart.fidelityStatus,
           fidelityChecksJson,
@@ -6270,8 +6254,8 @@ export class TestLabStore {
                   resolved_lane = COALESCE(?, resolved_lane),
                   resolved_solver_spec_json = COALESCE(?, resolved_solver_spec_json),
                   allocated_node_id = COALESCE(?, allocated_node_id),
-                  confirmed_gpu_uuid = COALESCE(?, confirmed_gpu_uuid),
-                  confirmed_gpu_model = COALESCE(?, confirmed_gpu_model),
+                  confirmed_gpu_uuid = ?,
+                  confirmed_gpu_model = ?,
                   execution_status = ?,
                   fidelity_status = ?,
                   fidelity_checks_json = ?,
@@ -6298,8 +6282,8 @@ export class TestLabStore {
           resolvedLane,
           resolvedSolverSpecJson,
           allocatedNodeId,
-          effectiveGpuUuid,
-          effectiveGpuModel,
+          confirmedGpuUuid,
+          confirmedGpuModel,
           threePart.executionStatus,
           threePart.fidelityStatus,
           fidelityChecksJson,
@@ -6338,14 +6322,10 @@ export class TestLabStore {
           totalDurationMs,
         vramPeakBytes: persistedTelemetry?.vram_peak_bytes ?? null,
         ramPeakBytes: persistedTelemetry?.ram_peak_bytes ?? null,
-        gpuLabel:
-          effectiveGpuModel ??
-          req.resolved_solver_spec?.gpu_name ??
-          persistedTelemetry?.gpu_device_id ??
-          null,
+        gpuLabel: confirmedGpuModel,
         nodeId: allocatedNodeId,
-        gpuUuid: effectiveGpuUuid,
-        gpuModel: effectiveGpuModel,
+        gpuUuid: confirmedGpuUuid,
+        gpuModel: confirmedGpuModel,
         evidence: persistedEvidence,
         uploadedArtifacts,
         now,
@@ -9969,18 +9949,8 @@ export class TestLabStore {
             : row.machine_id !== null && row.machine_id !== undefined
               ? String(row.machine_id)
               : null,
-      gpu_model:
-        row.confirmed_gpu_model !== null && row.confirmed_gpu_model !== undefined
-          ? String(row.confirmed_gpu_model)
-          : row.allocated_gpu_model !== null && row.allocated_gpu_model !== undefined
-            ? String(row.allocated_gpu_model)
-            : null,
-      gpu_uuid:
-        row.confirmed_gpu_uuid !== null && row.confirmed_gpu_uuid !== undefined
-          ? String(row.confirmed_gpu_uuid)
-          : row.allocated_gpu_uuid !== null && row.allocated_gpu_uuid !== undefined
-            ? String(row.allocated_gpu_uuid)
-            : null,
+      gpu_model: typeof row.confirmed_gpu_model === "string" ? row.confirmed_gpu_model : null,
+      gpu_uuid: typeof row.confirmed_gpu_uuid === "string" ? row.confirmed_gpu_uuid : null,
       duration_ms: durationMs,
       assertions_total: assertionsTotal,
       assertions_failed: assertionsFailed,
@@ -11911,24 +11881,8 @@ export class TestLabStore {
           run.requested_node_id ??
           node.host_node_id ??
           null,
-        gpu_model:
-          latestAttempt?.confirmed_gpu_model ??
-          latestAttempt?.allocated_gpu_model ??
-          run.confirmed_gpu_model ??
-          run.allocated_gpu_model ??
-          run.resolved_solver_spec?.gpu_model ??
-          run.resolved_solver_spec?.gpu_name ??
-          node.gpu_model ??
-          null,
-        gpu_uuid:
-          latestAttempt?.confirmed_gpu_uuid ??
-          latestAttempt?.allocated_gpu_uuid ??
-          run.confirmed_gpu_uuid ??
-          run.allocated_gpu_uuid ??
-          run.resolved_solver_spec?.gpu_uuid ??
-          latestAttempt?.telemetry?.gpu_device_id ??
-          node.gpu_uuid ??
-          null,
+        gpu_model: latestAttempt?.confirmed_gpu_model ?? run.confirmed_gpu_model ?? null,
+        gpu_uuid: latestAttempt?.confirmed_gpu_uuid ?? run.confirmed_gpu_uuid ?? null,
         commit_sha:
           run.executed_commit_sha ??
           run.target_commit ??
@@ -12712,25 +12666,8 @@ export class TestLabStore {
         run.machine_id ??
         run.requested_node_id ??
         null;
-      const channelGpuModel =
-        attempt?.confirmed_gpu_model ??
-        attempt?.allocated_gpu_model ??
-        run.confirmed_gpu_model ??
-        run.allocated_gpu_model ??
-        run.resolved_solver_spec?.gpu_model ??
-        (run.resolved_solver_spec?.gpu_name && !run.resolved_solver_spec.gpu_name.startsWith("GPU-")
-          ? run.resolved_solver_spec.gpu_name
-          : null) ??
-        attempt?.telemetry?.gpu_devices?.[0]?.model ??
-        null;
-      const channelGpuUuid =
-        attempt?.confirmed_gpu_uuid ??
-        attempt?.allocated_gpu_uuid ??
-        run.confirmed_gpu_uuid ??
-        run.allocated_gpu_uuid ??
-        run.resolved_solver_spec?.gpu_uuid ??
-        attempt?.telemetry?.gpu_device_id ??
-        null;
+      const channelGpuModel = attempt?.confirmed_gpu_model ?? run.confirmed_gpu_model ?? null;
+      const channelGpuUuid = attempt?.confirmed_gpu_uuid ?? run.confirmed_gpu_uuid ?? null;
 
       if (baselineSeries && baselineChannel && runSeries && runChan) {
         const aligned = alignAndCompareSeries(
@@ -13043,13 +12980,12 @@ export class TestLabStore {
         `SELECT m.*,
                 r.requested_solver_spec_json AS run_requested_solver_spec_json,
                 r.resolved_solver_spec_json AS run_resolved_solver_spec_json,
-                r.allocated_node_id AS run_allocated_node_id,
-                r.allocated_gpu_uuid AS run_allocated_gpu_uuid,
-                r.allocated_gpu_model AS run_allocated_gpu_model,
-                r.confirmed_gpu_uuid AS run_confirmed_gpu_uuid,
-                r.confirmed_gpu_model AS run_confirmed_gpu_model
+                a.allocated_node_id AS attempt_node_id,
+                a.confirmed_gpu_uuid AS attempt_confirmed_gpu_uuid,
+                a.confirmed_gpu_model AS attempt_confirmed_gpu_model
            FROM attempt_numeric_metrics m
            LEFT JOIN lab_runs r ON r.lab_run_id = m.lab_run_id
+           LEFT JOIN run_attempts a ON a.attempt_id = m.attempt_id
           WHERE m.scenario_id = ?
           ORDER BY COALESCE(m.commit_date, m.created_at) ASC, m.created_at ASC`,
       )
@@ -13065,20 +13001,20 @@ export class TestLabStore {
 
     const resolveRowGpuUuid = (r: Record<string, unknown>): string | null => {
       const candidate =
-        r.gpu_uuid ?? r.run_confirmed_gpu_uuid ?? r.run_allocated_gpu_uuid ?? null;
+        r.gpu_uuid ?? r.attempt_confirmed_gpu_uuid ?? null;
       return typeof candidate === "string" && candidate.trim().length > 0
         ? candidate.trim()
         : null;
     };
     const resolveRowGpuModel = (r: Record<string, unknown>): string | null => {
       const candidate =
-        r.gpu_model ?? r.run_confirmed_gpu_model ?? r.run_allocated_gpu_model ?? r.gpu_label ?? null;
+        r.gpu_model ?? r.attempt_confirmed_gpu_model ?? null;
       return typeof candidate === "string" && candidate.trim().length > 0
         ? candidate.trim()
         : null;
     };
     const resolveRowHostNode = (r: Record<string, unknown>): string | null => {
-      const candidate = r.node_id ?? r.run_allocated_node_id ?? null;
+      const candidate = r.node_id ?? r.attempt_node_id ?? null;
       return typeof candidate === "string" && candidate.trim().length > 0
         ? candidate.trim()
         : null;

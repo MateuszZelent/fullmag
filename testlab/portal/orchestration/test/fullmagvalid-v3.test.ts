@@ -2015,6 +2015,21 @@ test("PR #713 multi-GPU per-UUID scheduling acceptance: 2-GPU concurrency across
         r.includes("GPU_UUID_MISMATCH"),
       ),
     );
+
+    const next = store.claimNextAttempt({
+      worker_id: "w-container-gpu1-only", worker_type: "runner-solver",
+      node_id: "node-dual-4090", gpu_devices: [gpu1],
+    });
+    assert.ok(next);
+    const contradictory = store.completeAttempt(next.attempt_id, {
+      worker_id: "w-container-gpu1-only", lease_token: next.lease_token,
+      lease_generation: next.lease_generation, status: "completed", solver_completed: true,
+      solver_exit_code: 0, target_confirmed_stopped: true, confirmed_gpu_uuid: gpu1.uuid,
+      resolved_solver_spec: { engine: "fullmag", discretization: "fem", device: "gpu",
+        precision: "double", gpu_uuid: gpu0.uuid },
+    });
+    assert.equal(contradictory.verdict, "infra_error");
+    assert.equal(contradictory.confirmed_gpu_uuid, null);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

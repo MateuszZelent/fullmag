@@ -13,7 +13,6 @@ import json
 import math
 import os
 import re
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -392,140 +391,120 @@ def _read_json_dict(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _native_storage_identity(root: Path, metadata: dict[str, Any]) -> tuple[str | None, bool]:
+    """Return the lease's run ID and whether its metadata belongs to the same output."""
+    problem_meta = metadata.get("problem_meta", {})
+    runtime = problem_meta.get("runtime_metadata", {}) if isinstance(problem_meta, dict) else None
+    if not isinstance(runtime, dict):
+        raise RuntimeError(f"Invalid native runtime metadata in {root}")
+    embedded = runtime.get("resolved_output_storage")
+    receipt_path = root / "output-storage.json"
+    if not receipt_path.exists():
+        # Older native outputs predate both storage pointers; their solver fields remain useful.
+        return None, embedded is None
+    receipt = _read_json_dict(receipt_path) or {}
+    resolved = receipt.get("resolved")
+    if (
+        receipt.get("schema") != "fullmag.output_storage.resolved.v1"
+        or receipt.get("state") != "succeeded"
+        or not isinstance(resolved, dict)
+    ):
+        raise RuntimeError(f"Invalid native output storage receipt in {root}")
+    run_id = resolved.get("run_id")
+    if (not isinstance(run_id, str) or not run_id.strip() or run_id.startswith("exec_")
+            or resolved.get("output_dir") != str(root)):
+        raise RuntimeError(f"Native run ID or output directory mismatch in {root}")
+    if embedded is None:
+        return run_id, False
+    if (not isinstance(embedded, dict) or embedded.get("run_id") != run_id
+            or embedded.get("output_dir") != str(root)):
+        raise RuntimeError(f"Native metadata disagrees with the output storage receipt in {root}")
+    return run_id, True
+
+
+# Old native metadata has the executed engine but no final execution_resolution.
+_LEGACY_ENGINE_LANES = {
+    ("fdm", "cpu"): {"cpu_reference", "fdm_cpu_reference", "fdm_cpu_native_hpc", "cpu_reference_multilayer"},
+    ("fdm", "gpu"): {"cuda_fdm", "fdm_cuda", "cuda_fdm_charge_only", "fdm_gpu_native", "cuda_assisted_multilayer",
+                     "cuda_native_multilayer_convolution", "cuda_native_multilayer_single_grid", "cuda_native_multilayer_demag_v2"},
+    ("fem", "cpu"): {"fem_cpu_native", "native_fem_cpu", "fem_cpu_baseline_internal", "fem_eigen_cpu_baseline",
+                     "native_fem.frequency_domain.production_cpu", "runner.frequency_response_test", "runner.dense_block_real_validation"},
+    ("fem", "gpu"): {"fem_native_gpu", "fem_eigen_native_gpu", "native_fem.frequency_domain.production_gpu"},
+}
+
+
 def _read_native_stage_provenance(result: Any, stage_dir: Path | None = None) -> dict[str, Any]:
-    """Extract executed provenance and native run_id from Fullmag's runtime outputs.
+    """Use the final native metadata from the one directory selected by Simulation.run."""
+    observed = dict.fromkeys(("backend", "device", "precision", "mode", "execution_engine", "integrator",
+                              "fem_demag", "gpu_uuid", "gpu_model", "run_id", "fallback_reason"))
+    observed["fallback_occurred"] = False
+    selected = getattr(result, "output_dir", None) if result is not None else stage_dir
+    if not isinstance(selected, (str, Path)) or not str(selected).strip():
+        return observed
+    root = Path(selected).resolve()
+    metadata = _read_json_dict(root / "metadata.json") or {}
+    run_id, metadata_bound = _native_storage_identity(root, metadata)
+    observed["run_id"] = run_id
+    if metadata.get("status") not in (None, "completed"):
+        raise RuntimeError(f"Native execution did not complete in {root}")
+    native = metadata.get("execution_provenance")
+    if metadata.get("status") is None or not metadata_bound or not isinstance(native, dict):
+        return observed
+    engine = _enum_lower(native.get("execution_engine"))
+    precision = _enum_lower(native.get("precision"))
+    if not engine or not precision:
+        return observed
+    resolution = native.get("execution_resolution")
+    engine_lane = next((lane for lane, engines in _LEGACY_ENGINE_LANES.items() if engine in engines), None)
+    if resolution is None:
+        if engine_lane is None:
+            raise RuntimeError(f"Unknown native execution engine {engine!r} in {root}")
+        backend, device = engine_lane
+        mode = None
+        fallback = native.get("resolved_fallback") or {}
+        if not isinstance(fallback, dict):
+            raise RuntimeError(f"Invalid native fallback record in {root}")
+        fallback_occurred = fallback.get("occurred") is True
+        fallback_reason = fallback.get("reason")
+    else:
+        actual = resolution.get("resolved_execution") if isinstance(resolution, dict) else None
+        if not isinstance(actual, dict) or not isinstance(resolution.get("fallback_occurred"), bool):
+            return observed
+        backend, device = actual.get("backend"), actual.get("device")
+        if not backend or not device or not actual.get("precision"):
+            return observed
+        if (not engine or backend not in {"fdm", "fem"} or device not in {"cpu", "gpu"}
+                or (engine_lane and engine_lane != (backend, device)) or actual.get("precision") != precision):
+            raise RuntimeError(f"Native execution resolution disagrees with engine or precision in {root}")
+        mode = actual.get("mode")
+        fallback_occurred = resolution["fallback_occurred"]
+        fallback_reason = resolution.get("fallback_reason")
+    if precision not in {"single", "double"}:
+        raise RuntimeError(f"Invalid native execution precision in {root}")
 
-    Reads `<output_dir>/metadata.json` and `<output_dir>/output-storage.json` written by
-    `fullmag-runner` / `fullmag-py-core`, plus any direct execution fields on `result`.
-    Never copies requested spec fields into resolved execution provenance.
-    """
-    prov: dict[str, Any] = {
-        "device": None,
-        "backend": None,
-        "precision": None,
-        "mode": None,
-        "execution_engine": None,
-        "integrator": None,
-        "gpu_uuid": None,
-        "gpu_model": None,
-        "fallback_occurred": False,
-        "fallback_reason": None,
-        "run_id": None,
-        "from_execution": False,
+    selection = native.get("gpu_selection") or {}
+    if not isinstance(selection, dict):
+        raise RuntimeError(f"Invalid native GPU selection in {root}")
+    gpu_uuid = selection.get("resolved_gpu_uuid") if device == "gpu" else None
+    gpu_model = (selection.get("resolved_gpu_name") or native.get("device_name")) if device == "gpu" else None
+    if gpu_uuid is not None and (
+        not isinstance(gpu_uuid, str) or not gpu_uuid.strip() or gpu_uuid.startswith(("node:", "-"))
+    ):
+        raise RuntimeError(f"Invalid resolved GPU UUID in {root}")
+    if gpu_model is not None and (not isinstance(gpu_model, str) or not gpu_model.strip()):
+        raise RuntimeError(f"Invalid resolved GPU model in {root}")
+    demag = metadata.get("demag_runtime") or {}
+    fem_demag = None
+    if backend == "fem" and isinstance(demag, dict):
+        if demag.get("model") == "fredkin_koehler":
+            fem_demag = "fredkin_koehler"
+        elif demag.get("model") == "airbox" and demag.get("boundary_variant") in ("robin", "dirichlet"):
+            fem_demag = "poisson_" + demag["boundary_variant"]
+    return {
+        "backend": backend, "device": device, "precision": precision, "mode": mode, "execution_engine": engine,
+        "integrator": native.get("resolved_integrator"), "fem_demag": fem_demag, "gpu_uuid": gpu_uuid,
+        "gpu_model": gpu_model, "run_id": run_id, "fallback_occurred": fallback_occurred, "fallback_reason": fallback_reason,
     }
-
-    candidate_dirs: list[Path] = []
-    res_out = getattr(result, "output_dir", None)
-    if isinstance(res_out, (str, Path)) and str(res_out).strip():
-        candidate_dirs.append(Path(res_out))
-    if stage_dir is not None and stage_dir not in candidate_dirs:
-        candidate_dirs.append(stage_dir)
-
-    for out_root in candidate_dirs:
-        storage_doc = _read_json_dict(out_root / "output-storage.json")
-        if storage_doc is not None and prov["run_id"] is None:
-            resolved_block = storage_doc.get("resolved")
-            if isinstance(resolved_block, dict):
-                rid = str(resolved_block.get("run_id") or "").strip()
-                if rid and not rid.startswith("exec_"):
-                    prov["run_id"] = rid
-
-        meta_doc = _read_json_dict(out_root / "metadata.json")
-        if meta_doc is not None:
-            if prov["run_id"] is None:
-                meta_rid = str(meta_doc.get("run_id") or "").strip()
-                if meta_rid and not meta_rid.startswith("exec_"):
-                    prov["run_id"] = meta_rid
-            ep = meta_doc.get("execution_provenance")
-            if isinstance(ep, dict):
-                er = ep.get("execution_resolution")
-                if isinstance(er, dict):
-                    if er.get("fallback_occurred") is True:
-                        prov["fallback_occurred"] = True
-                        prov["fallback_reason"] = er.get("fallback_reason")
-                    rex = er.get("resolved_execution")
-                    if isinstance(rex, dict):
-                        dev = _normalize_device_token(str(rex.get("device") or ""))
-                        bck = _normalize_backend_token(str(rex.get("backend") or ""))
-                        prec = str(rex.get("precision") or "").strip().lower()
-                        mode = str(rex.get("mode") or "").strip().lower()
-                        if dev:
-                            prov["device"] = dev
-                            prov["from_execution"] = True
-                        if bck:
-                            prov["backend"] = bck
-                            prov["from_execution"] = True
-                        if prec in ("single", "double"):
-                            prov["precision"] = prec
-                            prov["from_execution"] = True
-                        if mode:
-                            prov["mode"] = mode
-                ex = ep.get("execution")
-                if isinstance(ex, dict):
-                    eng = str(ex.get("execution_engine") or "").strip()
-                    if eng:
-                        prov["execution_engine"] = eng
-                        prov["from_execution"] = True
-                        if prov["device"] is None:
-                            prov["device"] = _normalize_device_token(eng)
-                        if prov["backend"] is None:
-                            prov["backend"] = _normalize_backend_token(eng)
-                    ex_prec = str(ex.get("precision") or "").strip().lower()
-                    if prov["precision"] is None and ex_prec in ("single", "double"):
-                        prov["precision"] = ex_prec
-                    ex_int = str(ex.get("resolved_integrator") or "").strip().lower()
-                    if ex_int:
-                        prov["integrator"] = ex_int
-                    ex_gpu_uuid = str(ex.get("gpu_uuid") or "").strip()
-                    if ex_gpu_uuid:
-                        prov["gpu_uuid"] = ex_gpu_uuid
-                    ex_gpu_model = str(ex.get("gpu_model") or ex.get("gpu_name") or "").strip()
-                    if ex_gpu_model:
-                        prov["gpu_model"] = ex_gpu_model
-                hw = ep.get("hardware")
-                if isinstance(hw, dict):
-                    hw_uuid = str(hw.get("gpu_uuid") or "").strip()
-                    if prov["gpu_uuid"] is None and hw_uuid:
-                        prov["gpu_uuid"] = hw_uuid
-                    hw_model = str(hw.get("gpu_model") or hw.get("gpu_name") or "").strip()
-                    if prov["gpu_model"] is None and hw_model:
-                        prov["gpu_model"] = hw_model
-
-    if result is not None:
-        if prov["run_id"] is None:
-            for attr in ("run_id", "target_execution_id", "execution_id"):
-                val = getattr(result, attr, None)
-                if isinstance(val, str) and val.strip() and not val.strip().startswith("exec_"):
-                    prov["run_id"] = val.strip()
-                    break
-        if prov["execution_engine"] is None:
-            eng = _enum_lower(getattr(result, "execution_engine", None))
-            if eng:
-                prov["execution_engine"] = eng
-                prov["from_execution"] = True
-        if prov["device"] is None:
-            for attr in ("resolved_device", "device", "execution_engine"):
-                dev = _normalize_device_token(_enum_lower(getattr(result, attr, None)))
-                if dev:
-                    prov["device"] = dev
-                    prov["from_execution"] = True
-                    break
-        if prov["backend"] is None:
-            for attr in ("resolved_backend", "backend", "execution_engine"):
-                bck = _normalize_backend_token(_enum_lower(getattr(result, attr, None)))
-                if bck:
-                    prov["backend"] = bck
-                    break
-        if prov["precision"] is None:
-            prec = _enum_lower(getattr(result, "precision", None))
-            if prec in ("single", "double"):
-                prov["precision"] = prec
-        if prov["mode"] is None:
-            mode = _enum_lower(getattr(result, "mode", None))
-            if mode:
-                prov["mode"] = mode
-
-    return prov
 
 
 def _resolve_stage_until_seconds(problem: Any, default_until: float | None) -> float | None:
@@ -575,28 +554,6 @@ def _extract_problem_b_ext(problem: Any) -> tuple[float, float, float]:
                 except (TypeError, ValueError):
                     pass
     return (0.0, 0.0, 0.0)
-
-
-def _extract_problem_integrator(problem: Any) -> str | None:
-    study_obj = getattr(problem, "study", None)
-    dynamics = getattr(study_obj, "dynamics", None) if study_obj is not None else None
-    integ = _enum_lower(getattr(dynamics, "integrator", None)) if dynamics is not None else ""
-    return integ or None
-
-
-def _extract_problem_fem_demag(problem: Any) -> str | None:
-    rm = getattr(problem, "runtime_metadata", None)
-    if isinstance(rm, dict):
-        val = str(rm.get("authored_demag_realization") or "").strip().lower()
-        if val:
-            return val
-    energies = getattr(problem, "energy", ()) or ()
-    for term in energies:
-        if type(term).__name__ == "Demag":
-            real = _enum_lower(getattr(term, "realization", None))
-            if real:
-                return real
-    return None
 
 
 def _narrow_auto_runtime_if_explicit(
@@ -713,9 +670,9 @@ def execute_captured_study(
     m_norm_vals: list[float | None] = []
     t_offset_s = 0.0
     prev_final_m: Any = None
-    last_problem: Any = None
     last_native_prov: dict[str, Any] = {}
-    native_run_ids: list[str] = []
+    allocated_gpu = os.environ.get("TESTLAB_ALLOCATED_GPU_UUID", "").strip()
+    physical_gpu_required = bool(allocated_gpu) and not allocated_gpu.startswith(("node:", "-"))
 
     for idx, (stage_id, raw_problem, raw_until_s, has_explicit_m_reset) in enumerate(runnable_stages, start=1):
         problem = _narrow_auto_runtime_if_explicit(raw_problem, req_device, req_disc)
@@ -774,7 +731,7 @@ def execute_captured_study(
 
         status_str = _enum_lower(getattr(res, "status", None))
         steps = list(getattr(res, "steps", ()) or ())
-        if status_str in ("not-executable", "planned") or not steps:
+        if status_str != "completed" or not steps:
             notes = "; ".join(str(n) for n in getattr(res, "notes", ()) or ())
             raise RuntimeError(
                 f"Fullmag native solver runtime unavailable for stage '{stage_id}' "
@@ -815,8 +772,12 @@ def execute_captured_study(
                 f"requested={expected_disc!r}, resolved={resolved_disc!r}."
             )
 
-        if native_prov["run_id"]:
-            native_run_ids.append(str(native_prov["run_id"]))
+        if physical_gpu_required and resolved_dev == "gpu" and native_prov["gpu_uuid"] is not None:
+            if native_prov["gpu_uuid"].casefold() != allocated_gpu.casefold():
+                raise RuntimeError(
+                    f"Runtime GPU UUID mismatch in stage '{stage_id}': "
+                    f"allocated={allocated_gpu!r}, confirmed={native_prov['gpu_uuid']!r}."
+                )
 
         stage_results.append(
             {
@@ -829,7 +790,6 @@ def execute_captured_study(
             }
         )
         prev_final_m = getattr(res, "final_magnetization", None)
-        last_problem = problem
         last_native_prov = native_prov
 
         for st in steps:
@@ -966,62 +926,26 @@ def execute_captured_study(
     # The final stage describes the lane in the summary, but it does not attest previous stages.
     execution_fields = ("backend", "device", "precision")
     provenance_complete = all(
-        all(stage["provenance"].get(field) is not None for field in execution_fields)
-        for stage in stage_results
+        all(record.get(field) is not None for field in execution_fields)
+        and (not physical_gpu_required or record["device"] != "gpu" or record["gpu_uuid"] is not None)
+        for record in (stage["provenance"] for stage in stage_results)
     )
     disc_resolved = last_native_prov.get("backend")
     dev_resolved = last_native_prov.get("device")
     prec_resolved = last_native_prov.get("precision")
     mode_resolved = last_native_prov.get("mode")
-    integrator_resolved = last_native_prov.get("integrator") or _extract_problem_integrator(last_problem)
-    fem_demag_resolved = _extract_problem_fem_demag(last_problem) if disc_resolved == "fem" else None
+    integrator_resolved = last_native_prov.get("integrator")
+    fem_demag_resolved = last_native_prov.get("fem_demag")
     host_node_id = (
         os.environ.get("TESTLAB_ALLOCATED_NODE_ID", "").strip()
         or os.environ.get("FULLMAGVALID_NODE_ID", "").strip()
         or None
     )
 
-    confirmed_gpu_uuid: str | None = None
-    confirmed_gpu_model: str | None = None
-    if provenance_complete and dev_resolved == "gpu":
-        confirmed_gpu_uuid = str(last_native_prov.get("gpu_uuid") or "").strip() or None
-        confirmed_gpu_model = str(last_native_prov.get("gpu_model") or "").strip() or None
-        if not confirmed_gpu_uuid or not confirmed_gpu_model:
-            cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
-            query_cmd = [
-                "nvidia-smi",
-                "--query-gpu=uuid,name",
-                "--format=csv,noheader",
-            ]
-            if cuda_visible and "," not in cuda_visible and not cuda_visible.startswith("-"):
-                query_cmd.insert(1, f"--id={cuda_visible}")
-            try:
-                proc = subprocess.run(
-                    query_cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=3,
-                    check=False,
-                )
-                if proc.returncode == 0:
-                    for raw_line in proc.stdout.splitlines():
-                        parts = [p.strip() for p in raw_line.split(",")]
-                        if len(parts) >= 2 and parts[0]:
-                            confirmed_gpu_uuid = confirmed_gpu_uuid or parts[0]
-                            confirmed_gpu_model = confirmed_gpu_model or ", ".join(parts[1:]).strip() or None
-                            break
-            except Exception:
-                pass
-        allocated_uuid = os.environ.get("TESTLAB_ALLOCATED_GPU_UUID", "").strip()
-        if (
-            allocated_uuid
-            and not allocated_uuid.startswith("node:")
-            and confirmed_gpu_uuid
-            and confirmed_gpu_uuid != allocated_uuid
-        ):
-            raise RuntimeError(
-                f"Runtime GPU UUID mismatch: allocated={allocated_uuid!r}, confirmed={confirmed_gpu_uuid!r}."
-            )
+    gpu_uuids = {stage["provenance"]["gpu_uuid"] for stage in stage_results}
+    gpu_models = {stage["provenance"]["gpu_model"] for stage in stage_results}
+    confirmed_gpu_uuid = gpu_uuids.pop() if len(gpu_uuids) == 1 else None
+    confirmed_gpu_model = gpu_models.pop() if len(gpu_models) == 1 else None
 
     resolved_spec: dict[str, Any] | None = None
     if provenance_complete and disc_resolved and dev_resolved and prec_resolved:
@@ -1042,8 +966,6 @@ def execute_captured_study(
             ),
         }
 
-    native_run_id = native_run_ids[-1] if native_run_ids else None
-
     return save_study_results(
         out_dir=target_dir,
         spec=eff_spec,
@@ -1051,7 +973,7 @@ def execute_captured_study(
         series=series,
         fidelity_checks=fidelity_checks,
         resolved_spec=resolved_spec,
-        target_execution_id=native_run_id,
+        target_execution_id=last_native_prov["run_id"],
     )
 
 

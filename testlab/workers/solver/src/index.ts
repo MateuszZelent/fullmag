@@ -966,27 +966,11 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       };
     }
 
-    const telemetryGpu = !isExplicitCpuRun
-      ? (collectedTelemetry.summary.gpu_devices?.[0] ?? null)
-      : null;
-    if (!confirmedGpuUuid && telemetryGpu?.device_id?.trim()) {
-      confirmedGpuUuid = telemetryGpu.device_id.trim();
-    } else if (
-      !confirmedGpuUuid &&
-      !isExplicitCpuRun &&
-      collectedTelemetry.summary.gpu_device_id &&
-      !collectedTelemetry.summary.gpu_device_id.includes(",")
-    ) {
-      confirmedGpuUuid = collectedTelemetry.summary.gpu_device_id.trim();
-    }
-    if (!confirmedGpuModel && telemetryGpu?.model?.trim()) {
-      confirmedGpuModel = telemetryGpu.model.trim();
-    }
     if (resolvedSolverSpec) {
       resolvedSolverSpec = {
         ...resolvedSolverSpec,
         ...(resolvedHostNodeId ? { host_node_id: resolvedHostNodeId } : {}),
-        ...(confirmedGpuUuid ? { gpu_uuid: confirmedGpuUuid } : {}),
+        ...(confirmedGpuUuid && !resolvedSolverSpec.gpu_uuid ? { gpu_uuid: confirmedGpuUuid } : {}),
         ...(confirmedGpuModel ? { gpu_model: confirmedGpuModel, gpu_name: confirmedGpuModel } : {}),
       };
     }

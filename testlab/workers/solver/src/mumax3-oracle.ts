@@ -608,20 +608,13 @@ export class Mumax3OracleAdapter {
       "utf8",
     );
 
-    const stdoutGpuMatch = `${stdoutText}\n${stderrText}`.match(
-      /CUDA\s+\d+:\s+([^(\r\n]+?)(?:\s*\(|\r?$)/m,
+    // MuMax3 prints this banner after creating the CUDA context. With a one-device
+    // grant the reported context is bound to the allocated UUID on either launch path.
+    const gpuBanner = `${stdoutText}\n${stderrText}`.match(
+      /^\/\/\s*(?:GPU info:\s*|Using CUDA 0:\s*)([^(\r\n]+?)(?:\s*\(|\r?$)/m,
     );
-    const stdoutGpuModel = stdoutGpuMatch?.[1]?.trim() || null;
-    const telemetryGpu = collectedTelemetry.summary.gpu_devices?.[0] ?? null;
-    const confirmedGpuUuid =
-      telemetryGpu?.device_id?.trim() ||
-      (collectedTelemetry.summary.gpu_device_id &&
-      !collectedTelemetry.summary.gpu_device_id.includes(",")
-        ? collectedTelemetry.summary.gpu_device_id.trim()
-        : null) ||
-      null;
-    const confirmedGpuModel =
-      telemetryGpu?.model?.trim() || stdoutGpuModel || null;
+    const confirmedGpuModel = gpuBanner?.[1]?.trim() || null;
+    const confirmedGpuUuid = confirmedGpuModel && exitCode === 0 ? realGpuUuid : null;
 
     const resolvedSpec: ResolvedSolverSpec = {
       engine: "mumax3",

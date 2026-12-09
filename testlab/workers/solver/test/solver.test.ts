@@ -313,8 +313,9 @@ print("solver completed:", os.environ["TESTLAB_TARGET_EXECUTION_ID"])
       assert.equal(multiResult.telemetry_summary?.gpu_devices?.length, 1);
       assert.equal(multiResult.telemetry_summary?.gpu_device_id, "GPU-AAA");
       assert.equal(multiResult.telemetry_summary?.vram_peak_bytes, 1024 * 1024 * 1024);
-      assert.equal(multiResult.gpu_uuid, "GPU-AAA");
-      assert.equal(multiResult.gpu_model, "NVIDIA GeForce RTX 4090");
+      // The neutral Python fixture produces no native device metadata.
+      assert.equal(multiResult.gpu_uuid, null);
+      assert.equal(multiResult.gpu_model, null);
     } finally {
       await portal.stop();
     }
@@ -669,17 +670,18 @@ class _Sim:
         )
         if out_p is not None:
             out_p.mkdir(parents=True, exist_ok=True)
+            resolved = {"run_id": "py-native-123456-1", "output_dir": str(out_p.resolve()), "data_format": "zarr"}
             (out_p / "output-storage.json").write_text(json.dumps({
                 "schema": "fullmag.output_storage.resolved.v1",
                 "state": "succeeded",
-                "resolved": {"run_id": "py-native-123456-1"},
+                "resolved": resolved,
             }), encoding="utf-8")
             (out_p / "metadata.json").write_text(json.dumps({
+                "status": "completed",
+                "problem_meta": {"runtime_metadata": {"resolved_output_storage": resolved}},
                 "execution_provenance": {
-                    "execution": {
-                        "execution_engine": "cuda_fdm" if dev_actual == "gpu" else "cpu_reference",
-                        "precision": self.prob.runtime.execution_precision,
-                    },
+                    "execution_engine": "cuda_fdm" if dev_actual == "gpu" else "cpu_reference",
+                    "precision": self.prob.runtime.execution_precision,
                     "execution_resolution": {
                         "fallback_occurred": False,
                         "resolved_execution": {
@@ -1143,7 +1145,7 @@ cat > "$HOST_OUT/study_oracle.out/table.txt" <<'EOF'
 0\t1.0\t0.0\t0.1\t-1.0e-18
 1e-9\t0.0\t0.0\t0.99\t-2.0e-18
 EOF
-echo "//Using CUDA 0: NVIDIA GeForce RTX 4090 (24564MB)"
+echo "//GPU info: NVIDIA GeForce RTX 4090(24564MB), CUDA Driver 13.1, cc=8.9, using cc=89 PTX"
 exit 0
 `,
         "utf8",

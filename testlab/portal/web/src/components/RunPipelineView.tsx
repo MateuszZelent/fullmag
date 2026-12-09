@@ -192,6 +192,10 @@ export function RunPipelineView(props: RunPipelineViewProps) {
   }, [props.run]);
 
   const attempt = liveRun.attempts[liveRun.attempts.length - 1] ?? null;
+  const gpu = attempt ?? liveRun;
+  const telemetryGpu = attempt?.telemetry?.gpu_devices?.find(
+    (device) => device.device_id === attempt?.telemetry?.gpu_device_id,
+  );
   const attemptId = attempt?.attempt_id ?? null;
   const isActive =
     liveRun.status === "queued" || liveRun.status === "running" || liveRun.status === "reconciling";
@@ -667,31 +671,11 @@ export function RunPipelineView(props: RunPipelineViewProps) {
               Host: <code>{attempt?.allocated_node_id ?? liveRun.allocated_node_id ?? liveRun.machine_id}</code>
             </span>
           ) : null}
-          {(attempt?.confirmed_gpu_uuid ?? attempt?.allocated_gpu_uuid ?? liveRun.confirmed_gpu_uuid ?? liveRun.allocated_gpu_uuid) ? (
-            <span
-              title={
-                attempt?.confirmed_gpu_uuid ??
-                attempt?.allocated_gpu_uuid ??
-                liveRun.confirmed_gpu_uuid ??
-                liveRun.allocated_gpu_uuid ??
-                undefined
-              }
-            >
-              GPU:{" "}
-              <code>
-                {attempt?.confirmed_gpu_model ??
-                  attempt?.allocated_gpu_model ??
-                  liveRun.confirmed_gpu_model ??
-                  liveRun.allocated_gpu_model ??
-                  "CUDA"}{" "}
-                (
-                {attempt?.confirmed_gpu_uuid ??
-                  attempt?.allocated_gpu_uuid ??
-                  liveRun.confirmed_gpu_uuid ??
-                  liveRun.allocated_gpu_uuid}
-                )
-              </code>
-            </span>
+          {gpu.confirmed_gpu_uuid || gpu.confirmed_gpu_model ? (
+            <span>GPU potwierdzone przez solver <code>{[gpu.confirmed_gpu_model, gpu.confirmed_gpu_uuid].filter(Boolean).join(" · ")}</code></span>
+          ) : null}
+          {gpu.allocated_gpu_uuid && gpu.allocated_gpu_uuid !== gpu.confirmed_gpu_uuid ? (
+            <span>Przydział GPU <code>{[gpu.allocated_gpu_model, gpu.allocated_gpu_uuid].filter(Boolean).join(" · ")}</code></span>
           ) : null}
         </div>
 
@@ -992,7 +976,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                 <span className="tl-pill">RAM szczyt: {formatBytes(attempt.telemetry.ram_peak_bytes)}</span>
                 {attempt.telemetry.gpu_device_id ? (
                   <span className="tl-pill">
-                    GPU ({attempt.confirmed_gpu_model ?? attempt.allocated_gpu_model ?? attempt.telemetry.gpu_devices?.[0]?.model ?? "CUDA"} ·{" "}
+                    Pomiar GPU ({telemetryGpu?.model ?? "CUDA"} ·{" "}
                     {attempt.telemetry.gpu_device_id}): śr. {attempt.telemetry.gpu_avg_util_pct ?? "—"}% · VRAM:{" "}
                     {formatBytes(attempt.telemetry.vram_peak_bytes)}
                   </span>

@@ -38,6 +38,7 @@ RUN npm run build -w @testlab/contracts \
     && npm run build -w @testlab/worker-solver
 
 FROM builder AS test
+RUN python3 -B -m unittest discover -s workers/solver/python -p test_fullmagvalid_harness.py
 RUN npm run test:solver
 
 FROM node:24-slim AS runtime
