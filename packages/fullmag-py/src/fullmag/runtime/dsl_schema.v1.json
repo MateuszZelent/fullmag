@@ -10949,7 +10949,7 @@
           "default": 0.0,
           "default_repr": "0.0",
           "kind": "positional_or_keyword",
-          "meaning": "rotatable antiferromagnet anisotropy constant",
+          "meaning": "uniaxial areal energy coefficient along the pinning direction",
           "name": "K_rot",
           "problem_ir": "K_rot",
           "required": false,
@@ -29246,7 +29246,7 @@
           "name": "torkance_dl_a1",
           "problem_ir": "torkance_dl_a1",
           "required": false,
-          "unit": "A/(V m^2)",
+          "unit": "J m^-2 V^-1",
           "validation": "finite float"
         },
         {
@@ -29259,7 +29259,7 @@
           "name": "torkance_dl_a2",
           "problem_ir": "torkance_dl_a2",
           "required": false,
-          "unit": "A/(V^2 m^2)",
+          "unit": "J m^-2 V^-2",
           "validation": "finite float"
         },
         {
@@ -29272,7 +29272,7 @@
           "name": "torkance_fl_b0",
           "problem_ir": "torkance_fl_b0",
           "required": false,
-          "unit": "A/m^2",
+          "unit": "J/m^2",
           "validation": "finite float"
         },
         {
@@ -29285,7 +29285,7 @@
           "name": "torkance_fl_b1",
           "problem_ir": "torkance_fl_b1",
           "required": false,
-          "unit": "A/(V m^2)",
+          "unit": "J m^-2 V^-1",
           "validation": "finite float"
         },
         {
@@ -29298,7 +29298,7 @@
           "name": "torkance_fl_b2",
           "problem_ir": "torkance_fl_b2",
           "required": false,
-          "unit": "A/(V^2 m^2)",
+          "unit": "J m^-2 V^-2",
           "validation": "finite float"
         },
         {
@@ -51781,6 +51781,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "74d2d4ca0ad67309351d9fdf2489da619f35bc1e2f41084c72304d984c0cce17",
+  "schema_sha256": "48c8b71e3977f5b0d6cef3188d42f01ca080372747dbbc2042f253ffd8b45695",
   "schema_version": "dsl_schema.v1"
 }

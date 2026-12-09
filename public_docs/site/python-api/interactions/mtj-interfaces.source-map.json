@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/python-api/interactions/mtj-interfaces.md",
-    "reviewed_revision": "dcf914c366f231750616d9140c1118d06aec3545"
+    "reviewed_revision": "ba7168104e292d17d91440e9896fcb6349f6f4d9"
   },
   "backend_matrix": [
     {
@@ -33,49 +33,78 @@
     {
       "id": "eq-mtj-exchange-bias",
       "symbols": [
+        "sym_w_eb",
         "sym_j_eb",
-        "sym_k_rot"
+        "sym_k_rot",
+        "sym_m",
+        "sym_pin"
       ],
       "sources": [
         "src_exchange_bias",
-        "src_ir_exchange_bias"
+        "src_ir_exchange_bias",
+        "src_face_terms"
       ]
     },
     {
       "id": "eq-mtj-ipma-vcma",
       "symbols": [
+        "sym_w_pma",
         "sym_k_s",
         "sym_xi_vcma",
-        "sym_v_b"
+        "sym_v_b",
+        "sym_thick",
+        "sym_m",
+        "sym_normal",
+        "sym_phi_r",
+        "sym_phi_f"
       ],
       "sources": [
         "src_interfacial_anisotropy",
-        "src_ir_interfacial_anisotropy"
+        "src_ir_interfacial_anisotropy",
+        "src_face_terms",
+        "src_eb_test"
       ]
     },
     {
       "id": "eq-mtj-bdr-conductance",
       "symbols": [
+        "sym_s",
+        "sym_theta",
+        "sym_mf",
+        "sym_mr",
         "sym_ra_p",
         "sym_tmr0",
+        "sym_g0",
+        "sym_gs",
+        "sym_g",
+        "sym_c1",
+        "sym_c2",
+        "sym_v_b",
         "sym_v_half",
-        "sym_v_b"
+        "sym_q",
+        "sym_jn"
       ],
       "sources": [
         "src_tunnel_barrier",
-        "src_ir_tunnel_barrier"
+        "src_ir_tunnel_barrier",
+        "src_chord",
+        "src_chord_test"
       ]
     },
     {
       "id": "eq-mtj-external-circuit",
       "symbols": [
-        "sym_z0",
+        "sym_itot",
+        "sym_imtj",
+        "sym_gsh",
+        "sym_vj",
         "sym_c_pad",
-        "sym_v_b"
+        "sym_t"
       ],
       "sources": [
         "src_external_circuit",
-        "src_engine_circuit_dae"
+        "src_engine_circuit_dae",
+        "src_junction"
       ]
     }
   ],
@@ -89,7 +118,7 @@
     {
       "id": "sym_k_rot",
       "latex": "$K_{\\mathrm{rot}}$",
-      "meaning": "Rotatable antiferromagnet anisotropy areal energy density",
+      "meaning": "Uniaxial areal energy coefficient along the fixed pinning direction",
       "si_unit": "$\\mathrm{J/m^2}$"
     },
     {
@@ -129,16 +158,154 @@
       "si_unit": "$\\mathrm{V}$"
     },
     {
-      "id": "sym_z0",
-      "latex": "$Z_0$",
-      "meaning": "RF transmission-line reference impedance",
-      "si_unit": "$\\Omega$"
-    },
-    {
       "id": "sym_c_pad",
       "latex": "$C_{\\mathrm{pad}}$",
       "meaning": "Parasitic bond-pad shunt capacitance",
       "si_unit": "$\\mathrm{F}$"
+    },
+    {
+      "id": "sym_w_eb",
+      "latex": "$w_{\\mathrm{eb}}$",
+      "meaning": "Exchange-bias surface energy density",
+      "si_unit": "$\\mathrm{J/m^2}$"
+    },
+    {
+      "id": "sym_w_pma",
+      "latex": "$w_{\\mathrm{PMA}}$",
+      "meaning": "Anisotropy surface energy density at fixed voltage",
+      "si_unit": "$\\mathrm{J/m^2}$"
+    },
+    {
+      "id": "sym_m",
+      "latex": "$\\mathbf m$",
+      "meaning": "Unit magnetization on the selected face",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_mf",
+      "latex": "$\\mathbf m_{\\mathrm{free}}$",
+      "meaning": "Unit magnetization on the free side",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_mr",
+      "latex": "$\\mathbf m_{\\mathrm{ref}}$",
+      "meaning": "Unit magnetization on the reference side",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_pin",
+      "latex": "$\\hat{\\mathbf u}$",
+      "meaning": "Unit pinning direction",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_normal",
+      "latex": "$\\hat{\\mathbf n}$",
+      "meaning": "Unit easy axis for surface anisotropy",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_thick",
+      "latex": "$t_{\\mathrm{ox}}$",
+      "meaning": "Electrical barrier thickness",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "sym_phi_r",
+      "latex": "$\\phi_{\\mathrm{ref}}$",
+      "meaning": "Reference-side local potential",
+      "si_unit": "$\\mathrm V$"
+    },
+    {
+      "id": "sym_phi_f",
+      "latex": "$\\phi_{\\mathrm{free}}$",
+      "meaning": "Free-side local potential",
+      "si_unit": "$\\mathrm V$"
+    },
+    {
+      "id": "sym_theta",
+      "latex": "$\\theta$",
+      "meaning": "Angle between the two interface magnetizations",
+      "si_unit": "$\\mathrm{rad}$"
+    },
+    {
+      "id": "sym_s",
+      "latex": "$s$",
+      "meaning": "Parallel or antiparallel state index",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_g0",
+      "latex": "$g_{s,0}$",
+      "meaning": "Zero-bias areal conductance in state s",
+      "si_unit": "$\\mathrm{S/m^2}$"
+    },
+    {
+      "id": "sym_gs",
+      "latex": "$g_s$",
+      "meaning": "Bias-dependent areal conductance in state s",
+      "si_unit": "$\\mathrm{S/m^2}$"
+    },
+    {
+      "id": "sym_g",
+      "latex": "$g$",
+      "meaning": "Local chord conductance per unit interface area",
+      "si_unit": "$\\mathrm{S/m^2}$"
+    },
+    {
+      "id": "sym_c1",
+      "latex": "$c_{1,s}$",
+      "meaning": "Linear chord-conductance coefficient",
+      "si_unit": "$\\mathrm{V}^{-1}$"
+    },
+    {
+      "id": "sym_c2",
+      "latex": "$c_{2,s}$",
+      "meaning": "Quadratic chord-conductance coefficient",
+      "si_unit": "$\\mathrm{V}^{-2}$"
+    },
+    {
+      "id": "sym_q",
+      "latex": "$q$",
+      "meaning": "Magnetoconductance roll-off factor",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_jn",
+      "latex": "$J_n$",
+      "meaning": "Conventional current density from reference to free layer",
+      "si_unit": "$\\mathrm{A/m^2}$"
+    },
+    {
+      "id": "sym_itot",
+      "latex": "$I_{\\mathrm{tot}}$",
+      "meaning": "Total current into the junction branches",
+      "si_unit": "$\\mathrm A$"
+    },
+    {
+      "id": "sym_imtj",
+      "latex": "$I_{\\mathrm{MTJ}}$",
+      "meaning": "Current through the MTJ",
+      "si_unit": "$\\mathrm A$"
+    },
+    {
+      "id": "sym_gsh",
+      "latex": "$G_{\\mathrm{sh}}$",
+      "meaning": "Reciprocal shunt resistance, zero for an open shunt",
+      "si_unit": "$\\mathrm S$"
+    },
+    {
+      "id": "sym_vj",
+      "latex": "$V_{\\mathrm j}$",
+      "meaning": "Voltage at the junction terminals",
+      "si_unit": "$\\mathrm V$"
+    },
+    {
+      "id": "sym_t",
+      "latex": "$t$",
+      "meaning": "Time",
+      "si_unit": "$\\mathrm s$"
     }
   ],
   "sources": [
@@ -225,6 +392,36 @@
       "path": "crates/fullmag-engine/src/circuit/mod.rs",
       "symbol": "ExternalCircuitDae",
       "responsibility": "stage-coupled index-1 DAE solver for MTJ external circuit dynamics"
+    },
+    {
+      "id": "src_face_terms",
+      "path": "crates/fullmag-engine/src/multilayer_mtj.rs",
+      "symbol": "visit_multilayer_mtj_face_energies",
+      "responsibility": "static exchange bias and voltage-dependent surface anisotropy"
+    },
+    {
+      "id": "src_chord",
+      "path": "crates/fullmag-engine/src/multilayer_mtj_transport.rs",
+      "symbol": "conductance_and_diff",
+      "responsibility": "parallel and antiparallel BDR chord laws, roll-off and tangent"
+    },
+    {
+      "id": "src_junction",
+      "path": "crates/fullmag-engine/src/circuit/mod.rs",
+      "symbol": "eval_system",
+      "responsibility": "terminal current balance and topology-specific circuit equations"
+    },
+    {
+      "id": "src_eb_test",
+      "path": "crates/fullmag-engine/src/multilayer_mtj.rs",
+      "symbol": "mtj_multilayer_vcma_energy_gradient_and_zero_ks_modulation",
+      "responsibility": "regression for signed voltage response in the anisotropy energy gradient"
+    },
+    {
+      "id": "src_chord_test",
+      "path": "crates/fullmag-engine/tests/mtj_m12_transport_circuit.rs",
+      "symbol": "bdr_chord_conductance_matches_integral_of_g_diff_and_guards_monotonicity",
+      "responsibility": "integral consistency of the chord conductance and guard against nonmonotone response"
     }
   ],
   "public_api": {
@@ -266,8 +463,8 @@
         "default": "0.0",
         "si_unit": "$\\mathrm{J/m^2}$",
         "validation": "finite float `>= 0.0`",
-        "meaning": "rotatable antiferromagnet anisotropy constant",
-        "backend_support": "FEM/FDM CPU/GPU: IR & AF-state torque/pinning",
+        "meaning": "uniaxial areal energy coefficient along the pinning direction",
+        "backend_support": "FP64 static uniaxial pinning on FDM/FEM CPU/GPU",
         "problem_ir": "K_rot"
       },
       {
@@ -554,7 +751,7 @@
         "python": "TunnelBarrierInterface.torkance_dl_a1",
         "type": "float",
         "default": "0.0",
-        "si_unit": "$\\mathrm{A/(V\\,m^2)}$",
+        "si_unit": "$\\mathrm{J\\,m^{-2}\\,V^{-1}}$",
         "validation": "finite float",
         "meaning": "linear-in-$V_b$ damping-like torkance coefficient (scaled to $\\tau_{\\mathrm{DL}}$)",
         "backend_support": "FEM/FDM CPU/GPU: IR & voltage-driven STT",
@@ -564,7 +761,7 @@
         "python": "TunnelBarrierInterface.torkance_dl_a2",
         "type": "float",
         "default": "0.0",
-        "si_unit": "$\\mathrm{A/(V^2\\,m^2)}$",
+        "si_unit": "$\\mathrm{J\\,m^{-2}\\,V^{-2}}$",
         "validation": "finite float",
         "meaning": "quadratic-in-$V_b$ damping-like torkance coefficient",
         "backend_support": "FEM/FDM CPU/GPU: IR & voltage-driven STT",
@@ -574,7 +771,7 @@
         "python": "TunnelBarrierInterface.torkance_fl_b0",
         "type": "float",
         "default": "0.0",
-        "si_unit": "$\\mathrm{A/m^2}$",
+        "si_unit": "$\\mathrm{J\\,m^{-2}}$",
         "validation": "finite float",
         "meaning": "zero-bias equilibrium interlayer-coupling / field-like offset",
         "backend_support": "FEM/FDM CPU/GPU: IR & field-like tunnel torque",
@@ -584,7 +781,7 @@
         "python": "TunnelBarrierInterface.torkance_fl_b1",
         "type": "float",
         "default": "0.0",
-        "si_unit": "$\\mathrm{A/(V\\,m^2)}$",
+        "si_unit": "$\\mathrm{J\\,m^{-2}\\,V^{-1}}$",
         "validation": "finite float",
         "meaning": "linear-in-$V_b$ field-like torkance coefficient",
         "backend_support": "FEM/FDM CPU/GPU: IR & field-like tunnel torque",
@@ -594,7 +791,7 @@
         "python": "TunnelBarrierInterface.torkance_fl_b2",
         "type": "float",
         "default": "0.0",
-        "si_unit": "$\\mathrm{A/(V^2\\,m^2)}$",
+        "si_unit": "$\\mathrm{J\\,m^{-2}\\,V^{-2}}$",
         "validation": "finite float",
         "meaning": "quadratic-in-$V_b$ field-like torkance coefficient (spin-diode rectifier term)",
         "backend_support": "FEM/FDM CPU/GPU: IR & field-like tunnel torque",
@@ -647,7 +844,7 @@
         "si_unit": "$1$",
         "validation": "`\"broken_h1_robin\"` or `\"volumetric_effective_sigma\"`",
         "meaning": "barrier potential discretization (`broken_h1_robin` discontinuous jump vs volumetric spacer)",
-        "backend_support": "FEM: supports `broken_h1_robin` & volumetric; FDM: effective interface conductance",
+        "backend_support": "FEM CPU/GPU for both formulations with a matching mesh; FDM CPU/GPU for broken_h1_robin",
         "problem_ir": "barrier_formulation"
       },
       {
