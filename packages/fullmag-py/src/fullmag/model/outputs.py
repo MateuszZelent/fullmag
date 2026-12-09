@@ -305,6 +305,9 @@ class FourierProjection:
     k_max_rad_per_m: float | None = None
     count: int | None = None
     k_vectors_rad_per_m: tuple[tuple[float, float, float], ...] = ()
+    components: tuple[str, ...] = ("x", "y", "z")
+    weighting: str = "fem_volume"
+    include_complex_amplitudes: bool = False
     origin_rad_per_m: tuple[float, float, float] | None = None
     e1: tuple[float, float, float] | None = None
     e2: tuple[float, float, float] | None = None
@@ -314,9 +317,6 @@ class FourierProjection:
     k2_min_rad_per_m: float | None = None
     k2_max_rad_per_m: float | None = None
     n2: int | None = None
-    components: tuple[str, ...] = ("x", "y", "z")
-    weighting: str = "fem_volume"
-    include_complex_amplitudes: bool = False
     observable: str | None = None
     normalization: str | None = None
     window: str | None = None
