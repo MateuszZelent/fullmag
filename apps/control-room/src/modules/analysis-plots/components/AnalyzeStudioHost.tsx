@@ -220,6 +220,11 @@ export function AnalyzeStudioHost({
     (loadState.status === "ready" ? loadState.plugin.label : null) ??
     formatAnalyzeModuleFallbackLabel(activeModuleId);
 
+  const SyncController =
+    loadState.status === "ready" && loadState.moduleId === activeModuleId
+      ? loadState.plugin.SyncController ?? null
+      : null;
+
   const spatialCapabilities =
     (loadState.status === "ready" ? loadState.plugin.spatialCapabilities : null) ??
     manifest?.spatialCapabilities ??
@@ -354,17 +359,30 @@ export function AnalyzeStudioHost({
       ref={studioRootRef}
       style={ANALYZE_SURFACE_STYLE}
     >
+      {SyncController ? (
+        <div data-analyze-sync-controller={activeModuleId} hidden>
+          <PluginErrorBoundary
+            key={`analyze-sync-controller:${activeModuleId}`}
+            moduleId={activeModuleId}
+            moduleLabel={moduleLabel}
+            onError={onPluginError}
+          >
+            <SyncController />
+          </PluginErrorBoundary>
+        </div>
+      ) : null}
       <div className="fm-analyze-studio__stage">
         {layoutPlan.kind === "charts-solo" ? (
           renderMasterWorkspace()
         ) : layoutPlan.kind === "spatial-solo" ? (
           renderSpatialDetail(layoutPlan.spatialMode)
         ) : (
+          // Keep the group mounted when ResizeObserver changes orientation so its
+          // plugin workspaces and WebGL canvas do not get torn down and recreated.
           <ResizablePanelGroup
             autoSaveId={`fullmag-analyze-studio:master-detail:v2:${splitDirection}:${layoutPlan.spatialMode}`}
             className="fm-analyze-studio__split-group"
             direction={splitDirection}
-            key={splitDirection}
             panelCount={2}
           >
             <ResizablePanel

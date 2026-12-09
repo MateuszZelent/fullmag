@@ -48,6 +48,24 @@ export function normalizePlanarColorRange(range: {
   return null;
 }
 
+/** Resolves a render-only envelope while leaving the selected policy separate for the legend. */
+export function resolvePlanarRenderRangePolicy(
+  requested: { readonly mode: string; readonly min?: number | null; readonly max?: number | null },
+  rangeOverride?: { readonly min: number; readonly max: number } | null,
+): PlanarDisplayRange | null {
+  const normalized = normalizePlanarColorRange(requested);
+  if (requested.mode === "manual") return normalized;
+  if (
+    rangeOverride &&
+    Number.isFinite(rangeOverride.min) &&
+    Number.isFinite(rangeOverride.max) &&
+    rangeOverride.max > rangeOverride.min
+  ) {
+    return { mode: "manual", min: rangeOverride.min, max: rangeOverride.max };
+  }
+  return normalized;
+}
+
 export interface FieldMapRenderModelInput {
   bounds: readonly [number, number, number, number];
   canonicalUnit: string;

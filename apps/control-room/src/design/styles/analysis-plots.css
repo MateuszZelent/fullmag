@@ -1832,7 +1832,8 @@
 .fm-spatial-viewer__body {
   display: flex;
   flex-direction: column;
-  flex: 1 1 auto;
+  /* The stage is bounded by the remaining pane height; overflow stays here. */
+  flex: 1 1 0%;
   gap: var(--fm-space-2);
   min-inline-size: 0;
   min-block-size: 0;
@@ -1848,7 +1849,7 @@
   display: flex;
   align-items: stretch;
   justify-content: center;
-  flex: 1 1 auto;
+  flex: 1 1 0%;
   min-inline-size: 0;
   min-block-size: 220px;
   border: 1px solid var(--fm-border-default);

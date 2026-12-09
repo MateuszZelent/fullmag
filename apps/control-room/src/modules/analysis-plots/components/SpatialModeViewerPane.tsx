@@ -121,6 +121,7 @@ import {
   renderSpatialMode2DToCanvas,
   resolveDominantVectorComponent,
   resolveSpatialFieldDataFromPayload,
+  resolveSpatialModeViewerRangeProps,
   resolveSpatialThemeColors,
   rotateModeVectorPhase,
   spatialFieldFromDecodedComplex,
@@ -868,44 +869,28 @@ export function SpatialModeViewerPane({
   // Lock a phase-invariant symmetric envelope [-M, +M] in Phasor mode (and [-pi, +pi] in Phase mode)
   // when rangeMode is not manual so standing waves breathe smoothly through zero instead of rescaling
   // every animation frame.
-  const viewerRangeProps = useMemo<{
-    readonly rangeMode: "auto" | "symmetric" | "manual";
-    readonly rangeMin: number | null;
-    readonly rangeMax: number | null;
-  }>(() => {
-    if (spatialViz.rangeMode === "manual") {
-      return {
-        rangeMode: "manual",
-        rangeMin: spatialViz.rangeMin,
-        rangeMax: spatialViz.rangeMax,
-      };
-    }
-    if (effectiveRepresentation === "phase") {
-      return { rangeMode: "manual", rangeMin: -Math.PI, rangeMax: Math.PI };
-    }
-    if (effectiveRepresentation === "phasor") {
-      const envelope =
-        mode === "3d"
-          ? (geometry3DBundle?.phasorEnvelopeMax ?? 0)
-          : (planar2DInputs?.phasorEnvelopeMax ?? 0);
-      if (Number.isFinite(envelope) && envelope > 1e-30) {
-        return { rangeMode: "manual", rangeMin: -envelope, rangeMax: envelope };
-      }
-    }
-    return {
-      rangeMode: spatialViz.rangeMode,
-      rangeMin: spatialViz.rangeMin,
-      rangeMax: spatialViz.rangeMax,
-    };
-  }, [
-    effectiveRepresentation,
-    geometry3DBundle?.phasorEnvelopeMax,
-    mode,
-    planar2DInputs?.phasorEnvelopeMax,
-    spatialViz.rangeMax,
-    spatialViz.rangeMin,
-    spatialViz.rangeMode,
-  ]);
+  const viewerRangeProps = useMemo(
+    () =>
+      resolveSpatialModeViewerRangeProps({
+        representation: effectiveRepresentation,
+        selectedMode: spatialViz.rangeMode,
+        selectedMin: spatialViz.rangeMin,
+        selectedMax: spatialViz.rangeMax,
+        phasorEnvelopeMax:
+          mode === "3d"
+            ? (geometry3DBundle?.phasorEnvelopeMax ?? null)
+            : (planar2DInputs?.phasorEnvelopeMax ?? null),
+      }),
+    [
+      effectiveRepresentation,
+      geometry3DBundle?.phasorEnvelopeMax,
+      mode,
+      planar2DInputs?.phasorEnvelopeMax,
+      spatialViz.rangeMax,
+      spatialViz.rangeMin,
+      spatialViz.rangeMode,
+    ],
+  );
 
   const [chordZeroCrossings, setChordZeroCrossings] = useState<number>(0);
 
@@ -2251,6 +2236,7 @@ export function SpatialModeViewerPane({
                 rangeMax={viewerRangeProps.rangeMax}
                 rangeMin={viewerRangeProps.rangeMin}
                 rangeMode={viewerRangeProps.rangeMode}
+                rangeOverride={viewerRangeProps.rangeOverride}
                 rasterOpacity={spatialViz.rasterOpacity}
                 resolution={planar2DInputs.resolution}
                 sampleIdentity={planar2DInputs.sampleIdentity}
@@ -2443,6 +2429,7 @@ export function SpatialModeViewerPane({
                   rangeMax={viewerRangeProps.rangeMax}
                   rangeMin={viewerRangeProps.rangeMin}
                   rangeMode={viewerRangeProps.rangeMode}
+                  rangeOverride={viewerRangeProps.rangeOverride}
                   rasterOpacity={spatialViz.rasterOpacity}
                   renderMode={spatialViz.renderMode3D}
                   showArrows={showArrows}

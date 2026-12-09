@@ -124,6 +124,8 @@ export interface StandaloneFieldViewport3DProps {
   readonly rangeMode: "auto" | "symmetric" | "manual";
   readonly rangeMin?: number | null;
   readonly rangeMax?: number | null;
+  /** Resolved render envelope; rangeMode remains the selected policy shown in the legend. */
+  readonly rangeOverride?: { readonly min: number; readonly max: number } | null;
   readonly rasterOpacity: number;
   /** When true, vertex/voxel opacity scales linearly with local mode amplitude (0 => transparent). */
   readonly amplitudeAlpha?: boolean;
@@ -163,11 +165,12 @@ interface ComputedRange {
   readonly max: number;
 }
 
-function resolveFieldRange(
+export function resolveStandaloneFieldRange(
   values: Float32Array,
   rangeMode: "auto" | "symmetric" | "manual",
   rangeMin: number | null,
   rangeMax: number | null,
+  rangeOverride: { readonly min: number; readonly max: number } | null = null,
 ): ComputedRange {
   if (
     rangeMode === "manual" &&
@@ -178,6 +181,15 @@ function resolveFieldRange(
     rangeMax > rangeMin
   ) {
     return { min: rangeMin, max: rangeMax };
+  }
+  if (
+    rangeMode !== "manual" &&
+    rangeOverride &&
+    Number.isFinite(rangeOverride.min) &&
+    Number.isFinite(rangeOverride.max) &&
+    rangeOverride.max > rangeOverride.min
+  ) {
+    return { min: rangeOverride.min, max: rangeOverride.max };
   }
   let min = Number.POSITIVE_INFINITY;
   let max = Number.NEGATIVE_INFINITY;
@@ -1284,6 +1296,7 @@ export function StandaloneFieldViewport3D({
   rangeMode,
   rangeMin = null,
   rangeMax = null,
+  rangeOverride = null,
   rasterOpacity,
   amplitudeAlpha = false,
   showColor,
@@ -1405,8 +1418,15 @@ export function StandaloneFieldViewport3D({
     [geometry],
   );
   const range = useMemo(
-    () => resolveFieldRange(geometry.scalarValues, rangeMode, rangeMin, rangeMax),
-    [geometry.scalarValues, rangeMax, rangeMin, rangeMode],
+    () =>
+      resolveStandaloneFieldRange(
+        geometry.scalarValues,
+        rangeMode,
+        rangeMin,
+        rangeMax,
+        rangeOverride,
+      ),
+    [geometry.scalarValues, rangeMax, rangeMin, rangeMode, rangeOverride],
   );
   const useDirectionColor =
     Boolean(geometry.vectorValues) &&

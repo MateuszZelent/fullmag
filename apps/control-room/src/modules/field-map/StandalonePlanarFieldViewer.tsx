@@ -12,8 +12,8 @@ import {
 } from "./components/PlanarColorLegend";
 import {
   buildFieldMapRenderModel,
-  normalizePlanarColorRange,
   projectPlanarVectors,
+  resolvePlanarRenderRangePolicy,
   type PlanarFrame,
 } from "./model/fieldMapRenderModel";
 import { PlanarSurface } from "./renderer/PlanarSurface";
@@ -43,6 +43,8 @@ export interface StandalonePlanarFieldViewerProps {
   readonly rangeMode: PlanarColorRangeMode;
   readonly rangeMin?: number | null;
   readonly rangeMax?: number | null;
+  /** Resolved render envelope; rangeMode remains the selected policy shown in the legend. */
+  readonly rangeOverride?: { readonly min: number; readonly max: number } | null;
   readonly rasterOpacity: number;
   readonly showColor: boolean;
   readonly showArrows: boolean;
@@ -119,6 +121,7 @@ export function StandalonePlanarFieldViewer({
   rangeMode,
   rangeMin = null,
   rangeMax = null,
+  rangeOverride = null,
   rasterOpacity,
   showColor,
   showArrows,
@@ -200,11 +203,14 @@ export function StandalonePlanarFieldViewer({
 
   const model = useMemo(() => {
     const normalizedRange =
-      normalizePlanarColorRange({
-        mode: rangeMode,
-        min: rangeMin,
-        max: rangeMax,
-      }) ?? { mode: "auto" as const };
+      resolvePlanarRenderRangePolicy(
+        {
+          mode: rangeMode,
+          min: rangeMin,
+          max: rangeMax,
+        },
+        rangeOverride,
+      ) ?? { mode: "auto" as const };
     const hasVectors = Boolean(projectedVectors && worldVectors);
     return buildFieldMapRenderModel({
       bounds,
@@ -251,6 +257,7 @@ export function StandalonePlanarFieldViewer({
     rangeMax,
     rangeMin,
     rangeMode,
+    rangeOverride,
     rasterOpacity,
     resolution,
     sampleIdentity,

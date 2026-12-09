@@ -81,6 +81,32 @@ function makeFakeManifest(
 }
 
 describe("AnalyzeStudioHost, AnalyzeTopBarControls & AnalyzeStateNotice contracts", () => {
+  it("keeps the active plugin mounted across split orientation changes and mounts its sync controller outside the split", () => {
+    const hostSrc = readFileSync(
+      path.join(process.cwd(), "src/modules/analysis-plots/components/AnalyzeStudioHost.tsx"),
+      "utf8",
+    );
+    const syncControllerIndex = hostSrc.indexOf("<SyncController />");
+    const splitGroupIndex = hostSrc.indexOf("<ResizablePanelGroup");
+
+    expect(hostSrc).not.toContain("key={splitDirection}");
+    expect(syncControllerIndex).toBeGreaterThan(-1);
+    expect(splitGroupIndex).toBeGreaterThan(syncControllerIndex);
+    expect(hostSrc).toContain("key={`analyze-sync-controller:${activeModuleId}`}");
+    expect(hostSrc).toContain('data-analyze-sync-controller={activeModuleId} hidden');
+  });
+
+  it("keeps the Analyze geometry viewport inside a bounded stage and scroll region", () => {
+    const css = readFileSync(
+      path.join(process.cwd(), "src/design/styles/analysis-plots.css"),
+      "utf8",
+    );
+
+    expect(css).toMatch(/\.fm-analyze-studio__stage\s*\{[^}]*min-block-size:\s*0[^}]*overflow:\s*clip/s);
+    expect(css).toMatch(/\.fm-spatial-viewer__body\s*\{[^}]*min-block-size:\s*0[^}]*overflow-y:\s*auto/s);
+    expect(css).toMatch(/\.fm-spatial-viewer__stage\s*\{[^}]*flex:\s*1\s+1\s+0%[^}]*min-block-size:\s*220px[^}]*overflow:\s*clip/s);
+  });
+
   it("keeps AnalyzeStudioHost and AnalysisPlotsView 100% physics-free with zero static imports from sibling analysis-* modules", () => {
     const filesToAudit = [
       "src/modules/analysis-plots/components/AnalyzeStudioHost.tsx",

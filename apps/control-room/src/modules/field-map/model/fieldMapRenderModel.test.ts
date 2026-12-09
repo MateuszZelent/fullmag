@@ -4,6 +4,7 @@ import {
   buildFieldMapRenderModel,
   buildPlanarSamplePoints,
   normalizePlanarColorRange,
+  resolvePlanarRenderRangePolicy,
   resolvePlanarDisplayUnit,
   resolveFieldMapAuxiliaryDiagnostics,
   resolvePlanarDisplayRange,
@@ -12,6 +13,24 @@ import {
 } from "./fieldMapRenderModel";
 
 describe("field-map render model", () => {
+  it("applies a resolved phase/phasor range without changing the selected legend policy", () => {
+    expect(
+      resolvePlanarRenderRangePolicy({ mode: "auto" }, { min: -Math.PI, max: Math.PI }),
+    ).toEqual({ mode: "manual", min: -Math.PI, max: Math.PI });
+    expect(
+      resolvePlanarRenderRangePolicy({ mode: "symmetric" }, { min: -4, max: 4 }),
+    ).toEqual({ mode: "manual", min: -4, max: 4 });
+    expect(
+      resolvePlanarRenderRangePolicy(
+        { mode: "manual", min: -2, max: 3 },
+        { min: -8, max: 8 },
+      ),
+    ).toEqual({ mode: "manual", min: -2, max: 3 });
+    expect(
+      resolvePlanarRenderRangePolicy({ mode: "auto" }, { min: 2, max: 1 }),
+    ).toEqual({ mode: "auto" });
+  });
+
   it("builds a bounded set of occupied evaluation-bin centers without inventing solver nodes", () => {
     const points = buildPlanarSamplePoints(
       [2, 6, -4, 4],

@@ -49,6 +49,66 @@ import { scalarColorSrgb } from "@/shared/visualization/scalarColorPalette";
 export type SpatialModeViewerMode = "2d" | "3d" | "compare-ab";
 export type SpatialClipAxis = "x" | "y" | "z";
 
+export interface SpatialModeViewerRangeProps {
+  readonly rangeMode: "auto" | "symmetric" | "manual";
+  readonly rangeMin: number | null;
+  readonly rangeMax: number | null;
+  readonly rangeOverride: { readonly min: number; readonly max: number } | null;
+}
+
+/**
+ * Keep the user's Auto/Sym/Man choice independent from representation-specific
+ * render envelopes. The override stabilizes phase/phasor colors while the
+ * legend continues to show the selected policy and its resolved numeric range.
+ */
+export function resolveSpatialModeViewerRangeProps(input: {
+  readonly representation: ModeScalarRepresentation;
+  readonly selectedMode: "auto" | "symmetric" | "manual";
+  readonly selectedMin: number | null;
+  readonly selectedMax: number | null;
+  readonly phasorEnvelopeMax?: number | null;
+}): SpatialModeViewerRangeProps {
+  const { representation, selectedMode, selectedMin, selectedMax, phasorEnvelopeMax } = input;
+  if (selectedMode === "manual") {
+    return {
+      rangeMode: selectedMode,
+      rangeMin: selectedMin,
+      rangeMax: selectedMax,
+      rangeOverride: null,
+    };
+  }
+
+  if (representation === "phase") {
+    return {
+      rangeMode: selectedMode,
+      rangeMin: null,
+      rangeMax: null,
+      rangeOverride: { min: -Math.PI, max: Math.PI },
+    };
+  }
+
+  if (
+    representation === "phasor" &&
+    Number.isFinite(phasorEnvelopeMax ?? Number.NaN) &&
+    (phasorEnvelopeMax ?? 0) > 1e-30
+  ) {
+    const envelope = phasorEnvelopeMax ?? 0;
+    return {
+      rangeMode: selectedMode,
+      rangeMin: null,
+      rangeMax: null,
+      rangeOverride: { min: -envelope, max: envelope },
+    };
+  }
+
+  return {
+    rangeMode: selectedMode,
+    rangeMin: null,
+    rangeMax: null,
+    rangeOverride: null,
+  };
+}
+
 export interface SpatialRegularGridFieldData {
   readonly kind: "fdm-grid";
   readonly nx: number;

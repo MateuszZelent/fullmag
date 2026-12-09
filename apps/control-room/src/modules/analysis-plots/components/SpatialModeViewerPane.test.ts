@@ -25,6 +25,7 @@ import {
   renderSpatialMode3DToCanvas,
   resolveDominantVectorComponent,
   resolveSpatialFieldDataFromPayload,
+  resolveSpatialModeViewerRangeProps,
   sampleModeColorRgb,
   rotateModeVectorPhase,
   spatialFieldFromDecodedComplex,
@@ -46,6 +47,66 @@ it("rotates the complex eigenmode to the Fourier phase reference without mutatin
   expect(aligned.reZ[1]).toBeCloseTo(4);
   expect(aligned.imZ[1]).toBeCloseTo(-3);
   expect(input.imX[0]).toBe(2);
+});
+
+it("keeps Auto/Sym/Man selection separate from phase and phasor render envelopes", () => {
+  expect(
+    resolveSpatialModeViewerRangeProps({
+      representation: "phasor",
+      selectedMode: "auto",
+      selectedMin: null,
+      selectedMax: null,
+      phasorEnvelopeMax: 3.5,
+    }),
+  ).toEqual({
+    rangeMode: "auto",
+    rangeMin: null,
+    rangeMax: null,
+    rangeOverride: { min: -3.5, max: 3.5 },
+  });
+
+  expect(
+    resolveSpatialModeViewerRangeProps({
+      representation: "phasor",
+      selectedMode: "symmetric",
+      selectedMin: null,
+      selectedMax: null,
+      phasorEnvelopeMax: 3.5,
+    }),
+  ).toMatchObject({ rangeMode: "symmetric", rangeOverride: { min: -3.5, max: 3.5 } });
+
+  expect(
+    resolveSpatialModeViewerRangeProps({
+      representation: "phasor",
+      selectedMode: "manual",
+      selectedMin: -2,
+      selectedMax: 4,
+      phasorEnvelopeMax: 3.5,
+    }),
+  ).toEqual({
+    rangeMode: "manual",
+    rangeMin: -2,
+    rangeMax: 4,
+    rangeOverride: null,
+  });
+
+  expect(
+    resolveSpatialModeViewerRangeProps({
+      representation: "phase",
+      selectedMode: "auto",
+      selectedMin: null,
+      selectedMax: null,
+    }),
+  ).toMatchObject({ rangeMode: "auto", rangeOverride: { min: -Math.PI, max: Math.PI } });
+
+  expect(
+    resolveSpatialModeViewerRangeProps({
+      representation: "amplitude",
+      selectedMode: "symmetric",
+      selectedMin: null,
+      selectedMax: null,
+    }),
+  ).toEqual({ rangeMode: "symmetric", rangeMin: null, rangeMax: null, rangeOverride: null });
 });
 
 function createMockCanvas2D(): {
@@ -216,6 +277,8 @@ describe("SpatialModeViewerPane pure Canvas2D model & contracts (Review Focus #4
     expect(paneSrc).toContain('from "@/modules/viewport-3d/public"');
     expect(paneSrc).toContain("<StandalonePlanarFieldViewer");
     expect(paneSrc).toContain("<StandaloneFieldViewport3D");
+    expect(paneSrc.match(/rangeOverride=\{viewerRangeProps\.rangeOverride\}/g)).toHaveLength(2);
+    expect(paneSrc).toContain("selectedMode: spatialViz.rangeMode");
   });
 
   it("Review Focus #4: analyticOnlyNotice state clears activeResultFieldRef with exact non-blocking message", () => {

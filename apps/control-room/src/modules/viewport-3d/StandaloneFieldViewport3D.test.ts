@@ -12,6 +12,7 @@ import {
 } from "three";
 
 import {
+  resolveStandaloneFieldRange,
   resolveStandaloneArrowCapacity,
   syncStandaloneVectorArrowInstances,
   type StandaloneVectorArrowSample,
@@ -23,6 +24,20 @@ const standaloneViewportSource = readFileSync(
 ).replace(/\r\n/g, "\n");
 
 describe("StandaloneFieldViewport3D instanced vector arrows", () => {
+  it("keeps the selected range policy separate from an applied phase/phasor envelope", () => {
+    const values = Float32Array.of(-1, 4);
+    expect(
+      resolveStandaloneFieldRange(values, "auto", null, null, { min: -3, max: 3 }),
+    ).toEqual({ min: -3, max: 3 });
+    expect(
+      resolveStandaloneFieldRange(values, "symmetric", null, null, { min: -3, max: 3 }),
+    ).toEqual({ min: -3, max: 3 });
+    expect(
+      resolveStandaloneFieldRange(values, "manual", -2, 2, { min: -3, max: 3 }),
+    ).toEqual({ min: -2, max: 2 });
+    expect(resolveStandaloneFieldRange(values, "auto", null, null)).toEqual({ min: -1, max: 4 });
+  });
+
   it("keeps instanced arrow capacity stable across phasor animation count fluctuations", () => {
     const budget = 1200;
     const baseline = resolveStandaloneArrowCapacity(1200, budget);

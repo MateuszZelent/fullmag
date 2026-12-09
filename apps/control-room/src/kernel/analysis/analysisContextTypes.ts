@@ -412,6 +412,8 @@ export interface AnalyzeModulePlugin {
   readonly LeftPanel: ComponentType<AnalyzeModulePanelProps>;
   readonly CenterWorkspace: ComponentType<AnalyzeModuleWorkspaceProps>;
   readonly RightToolPanels: readonly AnalyzeRightToolPanelDescriptor[];
+  /** Side-effect-only synchronization that must remain mounted across Analyze layout changes. */
+  readonly SyncController?: ComponentType;
   readonly spatialCapabilities: AnalyzeSpatialCapabilities;
   readonly commands: readonly CommandContribution[];
 }
