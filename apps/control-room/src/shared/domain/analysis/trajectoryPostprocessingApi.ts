@@ -15,6 +15,7 @@ import {
   ANALYSIS_SESSIONLESS_RUNS_BASE_PATH,
   ANALYSIS_SESSIONLESS_TRAJECTORIES_BASE_PATH,
   ANALYSIS_SIDECAR_PERSISTENCE_PATH,
+  RUN_EIGEN_FOURIER_SPECTRUM_V2_PATH,
   WORKSPACE_BROWSE_PATH,
 } from "@/kernel/api/apiPaths";
 import {
@@ -1142,7 +1143,7 @@ function buildRunScopedFourierSpectrumPath(runId: string): string {
 }
 
 function buildRunScopedFourierSpectrumV2Path(runId: string): string {
-  return `${ANALYSIS_SESSIONLESS_PATHS.runsBase}/${encodeURIComponent(runId)}/frequency-domain/eigen/fourier-spectrum.v2`;
+  return RUN_EIGEN_FOURIER_SPECTRUM_V2_PATH.replace("{run_id}", encodeURIComponent(runId));
 }
 
 function buildRunScopedEigenSpectrumV2Path(runId: string): string {
