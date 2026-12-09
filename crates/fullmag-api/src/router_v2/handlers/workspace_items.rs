@@ -50,7 +50,7 @@ use crate::schemas::workspace_items::{
 const DEFAULT_LIMIT: usize = 200;
 const MAX_LIMIT: usize = 1000;
 const DEFAULT_HISTORY_LIMIT: usize = 100;
-const MAX_HISTORY_LIMIT: usize = 500;
+pub(crate) const MAX_HISTORY_LIMIT: usize = 500;
 const DETAIL_EVENTS: usize = 30;
 const MAX_ROOTS: usize = 64;
 /// `kv` key the desktop host keeps its project roots under.

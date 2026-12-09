@@ -19,16 +19,18 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const BOUNDED_PYTHON_HELPER_TIMEOUT: Duration = Duration::from_secs(30);
+const BOUNDED_PYTHON_HELPER_TIMEOUT: Duration =
+    Duration::from_secs(crate::resource_limits::PYTHON_HELPER_TIMEOUT_SECONDS);
 // Source capture hashes the complete bounded runtime closure before and after
 // export and separately revalidates every file; it is not a single DSL render.
-const BOUNDED_SOURCE_CAPTURE_TIMEOUT: Duration = Duration::from_secs(90);
+const BOUNDED_SOURCE_CAPTURE_TIMEOUT: Duration =
+    Duration::from_secs(crate::resource_limits::SOURCE_CAPTURE_TIMEOUT_SECONDS);
 /// Code of a bounded helper that hit its deadline and was killed and reaped.
 pub(crate) const PYTHON_HELPER_TIMEOUT_CODE: &str = "python_helper_timeout";
 /// Code of a cancellable progress helper killed in response to user cancellation.
 pub(crate) const PYTHON_HELPER_CANCELLED_CODE: &str = "python_helper_cancelled";
 const BOUNDED_PYTHON_HELPER_POLL_INTERVAL: Duration = Duration::from_millis(20);
-const BOUNDED_PYTHON_HELPER_LOG_LIMIT: u64 = 1024 * 1024;
+pub(crate) const BOUNDED_PYTHON_HELPER_LOG_LIMIT: u64 = 1024 * 1024;
 // A direct applied-script run config realizes the solver's geometry assets
 // and serializes the shared-domain mesh with the stage inputs. Keep its file
 // output and runtime bounded independently of ordinary authoring helpers.
@@ -2827,7 +2829,7 @@ fn get_current_live_script_source_inner(
             } else {
                 None
             };
-            const MAX_DISK_SOURCE_READ_BYTES: u64 = 8 * 1024 * 1024;
+            const MAX_DISK_SOURCE_READ_BYTES: u64 = crate::resource_limits::DISK_SCRIPT_IMPORT_MAX_BYTES;
             let disk_path = script_path.clone();
             let disk_sha_at_apply = applied.disk_sha256_at_apply.clone();
             let (disk_sha256, disk_normalized_sha256, disk_drift, disk_source) =

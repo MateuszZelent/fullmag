@@ -282,6 +282,7 @@ fn accepted_frequency_response_snapshot() -> super::AcceptedStudySnapshot {
         catalog,
         lowered,
         authored_stage_ids: Default::default(),
+        captured_source_bytes: None,
     }
 }
 

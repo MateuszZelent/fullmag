@@ -18,7 +18,13 @@ use fullmag_plan::{StudyExecutionPlan, StudyProblemCatalog};
 /// One run's Study is typically all a process needs; keep one spare entry.
 const CAPACITY: usize = 2;
 
-pub(crate) type ValidatedAcceptedStudy = (StudyPlan, StudyProblemCatalog, StudyExecutionPlan, BTreeMap<String, String>);
+pub(crate) type ValidatedAcceptedStudy = (
+    StudyPlan,
+    StudyProblemCatalog,
+    StudyExecutionPlan,
+    BTreeMap<String, String>,
+    Option<u64>,
+);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AcceptedStudyKey {

@@ -2,6 +2,7 @@
 
 import { useState, useSyncExternalStore } from "react";
 
+import { WorkspaceLimitsSettings } from "@/kernel/layout/WorkspaceLimitsSettings";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 
@@ -24,9 +25,10 @@ const COMPUTE_SETTINGS_OPTIONS = [
   { label: "Overview", value: "overview" },
   { label: "Resources", value: "resources" },
   { label: "Profiles", value: "profiles" },
+  { label: "Limits", value: "limits" },
 ] as const satisfies readonly { label: string; value: ComputeSettingsView }[];
 
-type ComputeSettingsView = "overview" | "resources" | "profiles";
+type ComputeSettingsView = "overview" | "resources" | "profiles" | "limits";
 
 interface SettingsSectionProps {
   readonly recent: RecentIndexController;
@@ -86,12 +88,12 @@ export function SettingsSection({
         </div>
         <SegmentedControl
           aria-label="Compute settings sections"
-          columns={3}
+          columns={4}
           onValueChange={setComputeView}
           options={COMPUTE_SETTINGS_OPTIONS}
           value={computeView}
         />
-        <div hidden={computeView === "profiles"}>
+        <div hidden={computeView !== "overview" && computeView !== "resources"}>
           <ComputeEnvironmentSettings
             compute={compute}
             nodeInventory={nodeInventory}
@@ -111,6 +113,7 @@ export function SettingsSection({
             executionAvailability={executionAvailability}
           />
         </div>
+        {computeView === "limits" ? <WorkspaceLimitsSettings /> : null}
       </section>
 
       <section aria-labelledby="fm-start-set-appearance" className="fm-start-section">

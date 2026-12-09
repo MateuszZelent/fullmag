@@ -4884,6 +4884,53 @@ fn recover_accepted_completion_for_publication(
     })
 }
 
+fn captured_source_bytes_for_first_task(
+    accepted: &fullmag_runtime_control::AcceptedStudySnapshot,
+    step_id: &str,
+) -> Option<u64> {
+    let bytes = accepted.captured_source_bytes?;
+    let first = accepted.lowered.steps.iter().find(|step| {
+        matches!(step.status, fullmag_plan::StudyStepLoweringStatus::Planned)
+    })?;
+    (first.step_id == step_id).then_some(bytes)
+}
+
+fn check_source_capture_limit(
+    store: &SessionStore,
+    accepted: &fullmag_runtime_control::AcceptedStudySnapshot,
+    step: &AcceptedWorkerStep,
+    interrupt: &AtomicBool,
+) -> Result<bool> {
+    let Some(bytes) = captured_source_bytes_for_first_task(accepted, &step.step_id) else {
+        return Ok(true);
+    };
+    let Some(session_id) = accepted.run.specification.parameters
+        .pointer("/live_workspace/session_id")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Ok(true);
+    };
+    match existing_private_attempt_output_dir(store, &step.claim) {
+        Ok(_) => return Ok(true),
+        Err(error) if is_not_found_error(&error) => (),
+        Err(error) => return Err(error).context("inspect attempt for source package preflight"),
+    }
+
+    crate::resource_limit_approval::wait_for_worker_limit_approval(
+        store,
+        &step.claim,
+        session_id,
+        Some(interrupt),
+        |policy| {
+            Ok(policy.maximum_warning(
+                crate::resource_limits::LimitId::SourceCaptureBytes,
+                bytes,
+                None,
+            ).into_iter().collect())
+        },
+    )
+}
+
 fn apply_accepted_start_effect(
     store: &SessionStore,
     accepted: &fullmag_runtime_control::AcceptedStudySnapshot,
@@ -4924,6 +4971,13 @@ fn apply_accepted_start_effect(
 
     let control = WorkerControlLoop::start(store.root(), claim.clone())?;
     accepted_worker_test_delay_after_started(&control.interrupt_requested)?;
+    // The modal worker combines this with its disk, RAM and VRAM preflight.
+    if !matches!(&accepted_step.execution_plan.backend_plan, fullmag_ir::BackendPlanIR::FemEigen(_))
+        && !check_source_capture_limit(store, accepted, &accepted_step, &control.interrupt_requested)?
+    {
+        let control_result = finish_worker_control(store, claim, control)?;
+        return publish_worker_stopped(store, claim, control_result);
+    }
 
     let execution = execute_accepted_worker_start_from_snapshot(
         store,

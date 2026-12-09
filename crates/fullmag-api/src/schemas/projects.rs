@@ -606,7 +606,7 @@ pub(crate) struct ProjectDocumentResource {
 }
 
 /// Largest script text accepted by `POST /v2/persistence/projects/from-script`.
-pub(crate) const SCRIPT_IMPORT_MAX_BYTES: usize = 1024 * 1024;
+pub(crate) const SCRIPT_IMPORT_MAX_BYTES: usize = crate::resource_limits::SCRIPT_TEXT_IMPORT_MAX_BYTES as usize;
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub(crate) struct ProjectFromScriptSource {
@@ -621,6 +621,26 @@ pub(crate) struct ProjectFromScriptSource {
 pub(crate) struct ProjectFromScriptConsent {
     /// Must be `true`: the operation executes the script in the Python helper.
     pub executed_by_user: bool,
+}
+
+/// One-time decision for an exact, preflighted script import. The server
+/// re-captures the inputs and checks the current workspace policy before it
+/// consumes this approval.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProjectFromScriptLimitConsent {
+    pub approval_id: String,
+    /// The policy revision observed after the user's explicit decision. For
+    /// `raise_and_continue`, this is the revision returned by the limits PATCH.
+    pub expected_policy_revision: u64,
+    pub action: ProjectFromScriptLimitConsentAction,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ProjectFromScriptLimitConsentAction {
+    ContinueOnce,
+    RaiseAndContinue,
 }
 
 /// Turns a Python script into a project. The operation EXECUTES the script in
@@ -639,6 +659,23 @@ pub(crate) struct ProjectFromScriptRequest {
     /// `mx3:model.mx3`, `script_file`); recorded in `script.json`.
     pub origin: Option<String>,
     pub consent: Option<ProjectFromScriptConsent>,
+    /// Request-specific consent returned by an over-budget preflight. It is
+    /// bound to the exact script and captured dependency bytes.
+    pub limit_consent: Option<ProjectFromScriptLimitConsent>,
+}
+
+/// A preflight result returned with HTTP 409. `approval_id` is present when
+/// this exact request has an available one-time decision.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub(crate) struct ProjectFromScriptLimitGateResource {
+    pub code: String,
+    pub message: String,
+    #[schema(required = true, nullable = true)]
+    pub approval_id: Option<String>,
+    pub policy_revision: u64,
+    /// SHA-256 identity of the operation and its exact captured content.
+    pub content_sha256: String,
+    pub warnings: Vec<crate::resource_limits::LimitWarning>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]

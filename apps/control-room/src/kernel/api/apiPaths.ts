@@ -1369,6 +1369,9 @@ export const WORKSPACE_ITEM_FRAMES_PATH = openApiV2Path(
   "/v2/workspace/items/{id}/frames",
 );
 export const WORKSPACE_SETTING_PATH = openApiV2Path("/v2/workspace/settings/{key}");
+export const WORKSPACE_LIMITS_PATH = openApiV2Path("/v2/workspace/limits");
+export const SESSION_LIMIT_APPROVALS_PATH = openApiV2Path("/v2/sessions/current/workspace/limit-approvals");
+export const SESSION_LIMIT_APPROVAL_PATH = openApiV2Path("/v2/sessions/current/workspace/limit-approvals/{id}");
 export const WORKSPACE_ROOTS_PATH = openApiV2Path("/v2/workspace/roots");
 export const WORKSPACE_SCAN_PATH = openApiV2Path("/v2/workspace/scan");
 

@@ -21960,6 +21960,16 @@
           "file_name": {
             "type": "string"
           },
+          "limit_consent": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProjectFromScriptLimitConsent"
+              }
+            ]
+          },
           "target_realization": {
             "type": "string"
           }
@@ -23272,6 +23282,225 @@
         "required": [
           "id",
           "surface_selector"
+        ],
+        "type": "object"
+      },
+      "LimitApprovalPhase": {
+        "enum": [
+          "preflight",
+          "publication"
+        ],
+        "type": "string"
+      },
+      "LimitApprovalResource": {
+        "additionalProperties": false,
+        "description": "The public, lease-free view of one approval gate.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "phase": {
+            "$ref": "#/components/schemas/LimitApprovalPhase"
+          },
+          "policy_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "result_preserved": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "$ref": "#/components/schemas/LimitApprovalStatus"
+          },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/LimitWarning"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "phase",
+          "status",
+          "warnings",
+          "policy_revision",
+          "result_preserved"
+        ],
+        "type": "object"
+      },
+      "LimitApprovalStatus": {
+        "enum": [
+          "awaiting_limit_confirmation",
+          "warning",
+          "approved",
+          "cancelled"
+        ],
+        "type": "string"
+      },
+      "LimitCategory": {
+        "enum": [
+          "storage_artifacts",
+          "gpu_memory",
+          "solvers_modal",
+          "import_workspace",
+          "timeouts"
+        ],
+        "type": "string"
+      },
+      "LimitDecisionAction": {
+        "enum": [
+          "continue_once",
+          "raise_and_continue",
+          "cancel"
+        ],
+        "type": "string"
+      },
+      "LimitDecisionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/LimitDecisionAction"
+          },
+          "expected_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "action"
+        ],
+        "type": "object"
+      },
+      "LimitEnforcement": {
+        "enum": [
+          "warn_and_ask",
+          "hard_block",
+          "allow_with_warning"
+        ],
+        "type": "string"
+      },
+      "LimitId": {
+        "enum": [
+          "modal_artifact_bytes",
+          "disk_free_reserve_bytes",
+          "modal_gpu_reservation_bytes",
+          "cudss_peak_vram_bytes",
+          "modal_host_ram_bytes",
+          "saved_modal_fields",
+          "script_import_bytes",
+          "stl_import_bytes",
+          "source_capture_bytes",
+          "operation_elapsed_seconds",
+          "physical_disk_capacity",
+          "physical_gpu_capacity",
+          "physical_ram_capacity",
+          "host_lease_capacity",
+          "modal_bundle_v1_bytes",
+          "modal_manifest_metadata_bytes",
+          "modal_manifest_members",
+          "script_text_parser_bytes",
+          "script_disk_parser_bytes",
+          "stl_parser_bytes",
+          "stl_parser_triangles",
+          "source_capture_parser_bytes",
+          "source_capture_metadata_bytes",
+          "step_profile_receipt_bytes",
+          "local_json_request_bytes",
+          "project_archive_input_bytes",
+          "workspace_archive_bytes",
+          "workspace_archive_files",
+          "output_history_metadata_bytes",
+          "output_history_page_samples",
+          "output_history_pages",
+          "workspace_history_page_entries",
+          "recovery_log_bytes",
+          "python_helper_log_bytes",
+          "python_helper_deadline",
+          "source_capture_deadline",
+          "scene_preparation_wait_deadline"
+        ],
+        "type": "string"
+      },
+      "LimitScope": {
+        "enum": [
+          "workspace",
+          "session",
+          "run_override"
+        ],
+        "type": "string"
+      },
+      "LimitUnit": {
+        "enum": [
+          "bytes",
+          "count",
+          "seconds"
+        ],
+        "type": "string"
+      },
+      "LimitWarning": {
+        "properties": {
+          "available_value": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "enforcement_mode": {
+            "$ref": "#/components/schemas/LimitEnforcement"
+          },
+          "label": {
+            "type": "string"
+          },
+          "limit_id": {
+            "$ref": "#/components/schemas/LimitId"
+          },
+          "required_value": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "setting_value": {
+            "description": "Recommended persisted value, when one setting can satisfy the warning.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "threshold_value": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unit": {
+            "$ref": "#/components/schemas/LimitUnit"
+          }
+        },
+        "required": [
+          "limit_id",
+          "label",
+          "unit",
+          "enforcement_mode",
+          "required_value",
+          "threshold_value",
+          "available_value",
+          "setting_value"
         ],
         "type": "object"
       },
@@ -37467,6 +37696,78 @@
         ],
         "type": "object"
       },
+      "ProjectFromScriptLimitConsent": {
+        "additionalProperties": false,
+        "description": "One-time decision for an exact, preflighted script import. The server\nre-captures the inputs and checks the current workspace policy before it\nconsumes this approval.",
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ProjectFromScriptLimitConsentAction"
+          },
+          "approval_id": {
+            "type": "string"
+          },
+          "expected_policy_revision": {
+            "description": "The policy revision observed after the user's explicit decision. For\n`raise_and_continue`, this is the revision returned by the limits PATCH.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "approval_id",
+          "expected_policy_revision",
+          "action"
+        ],
+        "type": "object"
+      },
+      "ProjectFromScriptLimitConsentAction": {
+        "enum": [
+          "continue_once",
+          "raise_and_continue"
+        ],
+        "type": "string"
+      },
+      "ProjectFromScriptLimitGateResource": {
+        "description": "A preflight result returned with HTTP 409. `approval_id` is present when\nthis exact request has an available one-time decision.",
+        "properties": {
+          "approval_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "code": {
+            "type": "string"
+          },
+          "content_sha256": {
+            "description": "SHA-256 identity of the operation and its exact captured content.",
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "policy_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/LimitWarning"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "approval_id",
+          "policy_revision",
+          "content_sha256",
+          "warnings"
+        ],
+        "type": "object"
+      },
       "ProjectFromScriptRequest": {
         "description": "Turns a Python script into a project. The operation EXECUTES the script in\nthe Python helper (same trust model as a script run), so the request must\ncarry explicit consent.",
         "properties": {
@@ -37477,6 +37778,17 @@
               },
               {
                 "$ref": "#/components/schemas/ProjectFromScriptConsent"
+              }
+            ]
+          },
+          "limit_consent": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProjectFromScriptLimitConsent",
+                "description": "Request-specific consent returned by an over-budget preflight. It is\nbound to the exact script and captured dependency bytes."
               }
             ]
           },
@@ -59044,6 +59356,218 @@
         ],
         "type": "object"
       },
+      "WorkspaceLimit": {
+        "properties": {
+          "allowed_enforcement_modes": {
+            "items": {
+              "$ref": "#/components/schemas/LimitEnforcement"
+            },
+            "type": "array"
+          },
+          "allows_unlimited": {
+            "type": "boolean"
+          },
+          "category": {
+            "$ref": "#/components/schemas/LimitCategory"
+          },
+          "current_value": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "default_enforcement_mode": {
+            "$ref": "#/components/schemas/LimitEnforcement"
+          },
+          "default_value": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "editable": {
+            "type": "boolean"
+          },
+          "enforcement_mode": {
+            "$ref": "#/components/schemas/LimitEnforcement"
+          },
+          "id": {
+            "$ref": "#/components/schemas/LimitId"
+          },
+          "label": {
+            "type": "string"
+          },
+          "max_value": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_value": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "requires_restart": {
+            "type": "boolean"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/LimitScope"
+          },
+          "unit": {
+            "$ref": "#/components/schemas/LimitUnit"
+          }
+        },
+        "required": [
+          "id",
+          "category",
+          "label",
+          "description",
+          "unit",
+          "default_value",
+          "current_value",
+          "min_value",
+          "max_value",
+          "default_enforcement_mode",
+          "enforcement_mode",
+          "allowed_enforcement_modes",
+          "requires_restart",
+          "scope",
+          "editable",
+          "allows_unlimited"
+        ],
+        "type": "object"
+      },
+      "WorkspaceLimitChange": {
+        "oneOf": [
+          {
+            "properties": {
+              "enforcement_mode": {
+                "$ref": "#/components/schemas/LimitEnforcement"
+              },
+              "id": {
+                "$ref": "#/components/schemas/LimitId"
+              },
+              "kind": {
+                "enum": [
+                  "set"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "format": "int64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "value",
+              "enforcement_mode",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "id": {
+                "$ref": "#/components/schemas/LimitId"
+              },
+              "kind": {
+                "enum": [
+                  "reset"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "reset_all"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkspaceLimitsPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "changes": {
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceLimitChange"
+            },
+            "type": "array"
+          },
+          "expected_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "changes"
+        ],
+        "type": "object"
+      },
+      "WorkspaceLimitsResource": {
+        "properties": {
+          "limits": {
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceLimit"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "storage_free_bytes": {
+            "description": "Free bytes on the filesystem of the accepted session store.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "revision",
+          "limits",
+          "storage_free_bytes"
+        ],
+        "type": "object"
+      },
       "WorkspaceOpenState": {
         "enum": [
           "ready",
@@ -59745,6 +60269,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectFromScriptLimitGateResource"
+                }
+              }
+            },
+            "description": "Import limit requires a one-time decision, or a hard import budget blocks this request"
           },
           "413": {
             "description": "Script text exceeds 1 MiB"
@@ -91604,6 +92138,16 @@
           },
           "404": {
             "description": "No active workspace"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectFromScriptLimitGateResource"
+                }
+              }
+            },
+            "description": "STL budget confirmation required or the import scope changed"
           }
         },
         "tags": [
@@ -94330,6 +94874,125 @@
         ]
       }
     },
+    "/v2/sessions/current/workspace/limit-approvals": {
+      "get": {
+        "operationId": "workspace_get_sessions_current_workspace_limit_approvals",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/LimitApprovalResource"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Limit notices for the current accepted run"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active workspace"
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
+    "/v2/sessions/current/workspace/limit-approvals/{id}": {
+      "post": {
+        "operationId": "workspace_post_sessions_current_workspace_limit_approvals_id",
+        "parameters": [
+          {
+            "description": "Exact current-run approval identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LimitDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LimitApprovalResource"
+                }
+              }
+            },
+            "description": "Limit decision persisted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No current accepted run or approval"
+          },
+          "409": {
+            "description": "Approval or policy revision changed, or approval is no longer actionable"
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
     "/v2/sessions/current/workspace/ribbon": {
       "get": {
         "operationId": "workspace_get_sessions_current_workspace_ribbon",
@@ -94739,6 +95402,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectFromScriptLimitGateResource"
+                }
+              }
+            },
+            "description": "Import limit requires a one-time decision, or a hard import budget blocks this request"
           },
           "413": {
             "description": "Script or preview scene exceeds its size bound"
@@ -124153,6 +124826,16 @@
           },
           "404": {
             "description": "No active workspace"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectFromScriptLimitGateResource"
+                }
+              }
+            },
+            "description": "STL budget confirmation required or the import scope changed"
           }
         },
         "tags": [
@@ -127302,6 +127985,143 @@
         ]
       }
     },
+    "/v2/sessions/{session_id}/workspace/limit-approvals": {
+      "get": {
+        "operationId": "workspace_get_sessions_session_id_workspace_limit_approvals",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/LimitApprovalResource"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Limit notices for the current accepted run"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active workspace"
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/workspace/limit-approvals/{id}": {
+      "post": {
+        "operationId": "workspace_post_sessions_session_id_workspace_limit_approvals_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exact current-run approval identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LimitDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LimitApprovalResource"
+                }
+              }
+            },
+            "description": "Limit decision persisted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No current accepted run or approval"
+          },
+          "409": {
+            "description": "Approval or policy revision changed, or approval is no longer actionable"
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
     "/v2/sessions/{session_id}/workspace/ribbon": {
       "get": {
         "operationId": "workspace_get_sessions_session_id_workspace_ribbon",
@@ -128478,6 +129298,98 @@
         },
         "tags": [
           "workspace_items"
+        ]
+      }
+    },
+    "/v2/workspace/limits": {
+      "get": {
+        "operationId": "workspace_get_workspace_limits",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceLimitsResource"
+                }
+              }
+            },
+            "description": "Workspace resource limits and filesystem capacity"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      },
+      "patch": {
+        "operationId": "workspace_patch_workspace_limits",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceLimitsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceLimitsResource"
+                }
+              }
+            },
+            "description": "Workspace policy saved with its current revision"
+          },
+          "400": {
+            "description": "Invalid policy change"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Policy revision changed or workspace database is read-only"
+          }
+        },
+        "tags": [
+          "workspace"
         ]
       }
     },
