@@ -1085,7 +1085,7 @@ const MIGRATIONS: readonly Migration[] = [
     id: "011_multi_gpu_per_uuid_scheduling",
     sql: `
       -- Replace coarse (environment_id, resource_kind) exclusivity with:
-      -- 1. Cross-environment node + GPU UUID exclusivity for GPU-backed solver reservations
+      -- 1. Physical GPU UUID exclusivity across environments and container hostnames
       -- 2. Environment + resource_kind exclusivity for non-GPU resources (browser_session, CPU solver_compute)
       DROP INDEX IF EXISTS idx_reservations_exclusive_active;
 
@@ -1094,7 +1094,7 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE resource_reservations ADD COLUMN gpu_model TEXT;
 
       CREATE UNIQUE INDEX IF NOT EXISTS idx_reservations_exclusive_gpu_active
-        ON resource_reservations(node_id, gpu_uuid)
+        ON resource_reservations(gpu_uuid COLLATE NOCASE)
         WHERE status IN ('active', 'held_reconciling') AND gpu_uuid IS NOT NULL;
 
       CREATE UNIQUE INDEX IF NOT EXISTS idx_reservations_exclusive_env_active

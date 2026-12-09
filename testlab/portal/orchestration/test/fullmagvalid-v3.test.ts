@@ -1463,6 +1463,65 @@ test("PR #713 regressions: NX geometry parity (MuMax3 vs Fullmag), FEM mesh geom
   assert.ok(relaxIdx > 0 && bExtIdx > relaxIdx && runIdx > bExtIdx, translatedSp4.study_py);
 });
 
+test("GPU leases follow physical UUIDs across worker names and serialize unpinned workers", () => {
+  const { dir, store } = createTempStore();
+  try {
+    const scenario = store.createScenarioDraft({
+      scenario_id: "physical-card-lease",
+      title: "Physical GPU leases",
+      goal: "Keep one owner for each physical GPU",
+      mode: "solver_headless",
+      target: "fullmag-solver",
+      profile: "fullmag-solver-gpu",
+      evidence_tier: "legacy_compat",
+      entrypoint_source: "# study\\n",
+      steps: [{ step_id: "s1", action: "Run" }],
+      assertions: [
+        { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+        { assertion_id: "a2", step_id: "s1", kind: "numeric.close",
+          actual: { artifact: "observables.json", field: "mz" }, reference: { field: "mz" },
+          expected_value: 1, atol: 0.01, rtol: 0, unit: "1" },
+      ],
+    });
+    const descriptor = (uuid: string) => ({ uuid, model: "NVIDIA GPU", index: 0 });
+    const card = "GPU-aaaa-1111";
+    store.upsertRunnerNode({
+      node_id: "container-1", hostname: "container-1",
+      gpu_available: true, gpu_devices: [descriptor(card)],
+    });
+    for (let i = 0; i < 4; i++) {
+      store.enqueueRun({
+        scenario_id: scenario.scenario_id,
+        environment_id: "env-fullmag-solver-gpu",
+        requested_profile: "fullmag-solver-gpu",
+        requested_solver_spec: { engine: "fullmag", discretization: "fdm", device: "gpu", precision: "double" },
+        force_rerun: true,
+      });
+    }
+    const claim = (worker: string, node: string, uuid?: string) =>
+      store.claimNextAttempt({
+        worker_id: worker, node_id: node, worker_type: "runner-solver",
+        environment_ids: ["env-fullmag-solver-gpu"], supported_modes: ["solver_headless"],
+        capabilities: ["gpu"], ...(uuid ? { gpu_devices: [descriptor(uuid)] } : {}),
+      });
+    const legacy = claim("old", "container-1");
+    assert.ok(legacy);
+    assert.match(legacy.allocated_gpu!.uuid, /^node:/);
+    assert.equal(claim("modern", "container-2", card), null);
+    store.completeAttempt(legacy.attempt_id, {
+      worker_id: "old", lease_token: legacy.lease_token, lease_generation: legacy.lease_generation,
+      status: "completed", solver_exit_code: 0, solver_completed: true, target_confirmed_stopped: true,
+    });
+    assert.equal(claim("modern", "container-2", card)?.allocated_gpu?.uuid, card);
+    assert.equal(claim("alias", "container-3", card.toUpperCase()), null);
+    assert.equal(claim("old", "container-1"), null);
+    assert.equal(claim("other", "container-1", "GPU-bbbb-2222")?.allocated_gpu?.uuid, "GPU-bbbb-2222");
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("PR #713 multi-GPU per-UUID scheduling acceptance: 2-GPU concurrency across FDM/FEM/MuMax3, 1-GPU cross-env serialization, hidden-GPU exclusion, mismatch fail-closed, and GPU-filtered checkout trends", () => {
   const { dir, store } = createTempStore();
   try {

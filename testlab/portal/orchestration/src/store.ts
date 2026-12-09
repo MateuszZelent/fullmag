@@ -565,8 +565,8 @@ function normalizeGpuDevices(raw: unknown): GpuDeviceDescriptor[] {
     if (!item || typeof item !== "object") continue;
     const obj = item as Record<string, unknown>;
     const uuid = typeof obj.uuid === "string" ? obj.uuid.trim() : "";
-    if (!uuid || seen.has(uuid)) continue;
-    seen.add(uuid);
+    if (!isRealGpuUuid(uuid) || seen.has(uuid.toLowerCase())) continue;
+    seen.add(uuid.toLowerCase());
     const model =
       typeof obj.model === "string" && obj.model.trim().length > 0
         ? obj.model.trim()
@@ -3976,7 +3976,7 @@ export class TestLabStore {
           }
 
           if (resourceKind === "solver_compute" && attemptRequiresGpu) {
-            // Shared cross-environment per-(node_id, gpu_uuid) pool across Fullmag FDM/FEM and MuMax3.
+            // Container hostnames can differ even when workers see the same physical GPU.
             // If worker explicitly reported visible GPUs, ONLY those cards are eligible for this worker
             // (cards invisible inside a container are strictly excluded).
             const workerVisibleGpus: GpuDeviceDescriptor[] =
@@ -3993,19 +3993,13 @@ export class TestLabStore {
                       vram_total_mb: d.vram_total_mb ?? nodeMeta?.vram_total_mb ?? null,
                     };
                   })
-                : nodeDiscoveredGpus.length > 0
-                  ? nodeDiscoveredGpus
-                  : [
-                      {
-                        uuid: `node:${resolvedNodeId}:gpu-0`,
-                        model:
-                          nodeRow?.gpu_label ??
-                          environment.hardware_profile.gpu_label ??
-                          "CUDA GPU",
-                        index: 0,
-                        vram_total_mb: null,
-                      },
-                    ];
+                : [{
+                    // A legacy worker cannot pin or identify a card. Reserve GPU execution exclusively.
+                    uuid: `node:${resolvedNodeId}:gpu-0`,
+                    model: nodeRow?.gpu_label ?? environment.hardware_profile.gpu_label ?? "CUDA GPU",
+                    index: null,
+                    vram_total_mb: null,
+                  }];
 
             if (workerVisibleGpus.length === 0) {
               blockedResource = `gpu (brak widocznych kart GPU u wykonawcy ${workerId} na węźle ${resolvedNodeId})`;
@@ -4035,25 +4029,25 @@ export class TestLabStore {
               .prepare(
                 `SELECT gpu_uuid, attempt_id, status
                    FROM resource_reservations
-                  WHERE node_id = ?
-                    AND gpu_uuid IS NOT NULL
+                  WHERE resource_kind = 'solver_compute' AND gpu_uuid IS NOT NULL
                     AND status IN ('active', 'held_reconciling')`,
               )
-              .all(resolvedNodeId) as Array<{
-              gpu_uuid: string;
-              attempt_id: string;
-              status: string;
-            }>;
-            const busyByUuid = new Map(busyGpuRows.map((r) => [r.gpu_uuid, r]));
-            const freeGpu = workerVisibleGpus.find((g) => !busyByUuid.has(g.uuid)) ?? null;
+              .all() as Array<{ gpu_uuid: string; attempt_id: string; status: string }>;
+            const exclusiveHolder = busyGpuRows.find(
+              (row) => explicitWorkerGpus === null || !isRealGpuUuid(row.gpu_uuid),
+            );
+            if (exclusiveHolder) {
+              blockedResource = `GPU (rezerwacja bez potwierdzonego przypisania karty: ${exclusiveHolder.attempt_id}, stan ${exclusiveHolder.status})`;
+              break;
+            }
+            const holders = new Map(busyGpuRows.map((row) => [row.gpu_uuid.toLowerCase(), row]));
+            const freeGpu = workerVisibleGpus.find((gpu) => !holders.has(gpu.uuid.toLowerCase()));
             if (!freeGpu) {
-              const holders = workerVisibleGpus
-                .map((g) => {
-                  const holder = busyByUuid.get(g.uuid);
-                  return holder ? `${g.uuid}→${holder.attempt_id} (${holder.status})` : g.uuid;
-                })
-                .join(", ");
-              blockedResource = `GPU na węźle ${resolvedNodeId} (wszystkie ${workerVisibleGpus.length} karty zajęte: ${holders})`;
+              const occupied = workerVisibleGpus.map(({ uuid }) => {
+                const holder = holders.get(uuid.toLowerCase())!;
+                return `${uuid}→${holder.attempt_id} (${holder.status})`;
+              });
+              blockedResource = `GPU na węźle ${resolvedNodeId} (wszystkie karty zajęte: ${occupied.join(", ")})`;
               break;
             }
 
