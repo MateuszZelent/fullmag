@@ -100,7 +100,7 @@ pub struct AnalysisRunCatalogItem {
     pub saved_mode_indices: Option<Vec<usize>>,
     /// Backed raw magnetization indices for each sample. An empty map records spectrum-only output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub saved_mode_indices_by_sample: Option<BTreeMap<u32, Vec<u32>>>,
+    pub saved_mode_indices_by_sample: Option<BTreeMap<String, Vec<u32>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub k_point_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -188,7 +188,7 @@ struct ModalSourceSummary {
     mode_count: Option<usize>,
     saved_mode_count: Option<usize>,
     saved_mode_indices: Option<Vec<usize>>,
-    saved_mode_indices_by_sample: Option<BTreeMap<u32, Vec<u32>>>,
+    saved_mode_indices_by_sample: Option<BTreeMap<String, Vec<u32>>>,
     k_point_count: Option<usize>,
 }
 
@@ -316,10 +316,10 @@ fn inspect_modal_source_summary(source: &ModalArtifactSource) -> ModalSourceSumm
         || !source.list_member_paths_under("eigen/mode_fields/").is_empty()
         || !source.list_member_paths_under("eigen/mode_fields.zarr/").is_empty();
     let saved_mode_indices_by_sample = observed.then(|| {
-        let mut pairs = BTreeMap::<u32, Vec<u32>>::new();
+        let mut pairs = BTreeMap::<String, Vec<u32>>::new();
         for (sample, mode) in metadata.iter().filter_map(|path| mode_metadata_coordinates(path)) {
             if crate::router_v2::handlers::data::fields::has_stored_eigen_magnetization(source, sample, mode) {
-                pairs.entry(sample).or_default().push(mode);
+                pairs.entry(sample.to_string()).or_default().push(mode);
             }
         }
         for indices in pairs.values_mut() {
@@ -2086,7 +2086,7 @@ mod tests {
         assert!(item.capabilities.has_fourier_spectrum);
         assert_eq!(item.mode_count, Some(2));
         assert_eq!(item.saved_mode_count, Some(1));
-        assert_eq!(item.saved_mode_indices_by_sample, Some(BTreeMap::from([(0, vec![0])])));
+        assert_eq!(item.saved_mode_indices_by_sample, Some(BTreeMap::from([("0".into(), vec![0])])));
         assert_eq!(item.k_point_count, Some(2));
 
         // 2. Run-scoped Fourier spectrum, datasets, and FMVP v5 / FMMT v2 endpoints serve from CAS.
@@ -2767,7 +2767,11 @@ mod tests {
         let complete_summary = inspect_analysis_dir_summary(dir3.path());
         assert_eq!(complete_summary.saved_mode_count, Some(3));
         assert_eq!(complete_summary.saved_mode_indices, Some(vec![0, 3]));
-        assert_eq!(complete_summary.saved_mode_indices_by_sample, Some(BTreeMap::from([(0, vec![0]), (2, vec![0, 3])])));
+        assert_eq!(complete_summary.saved_mode_indices_by_sample,
+            Some(BTreeMap::from([("0".into(), vec![0]), ("2".into(), vec![0, 3])])));
+        let document = crate::openapi_v2::openapi_json();
+        let properties = &document["components"]["schemas"]["AnalysisRunCatalogItem"]["properties"];
+        assert_eq!(properties["saved_mode_indices_by_sample"]["propertyNames"]["type"], "string");
     }
 
     #[test]

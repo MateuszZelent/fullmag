@@ -2713,6 +2713,24 @@
               "null"
             ]
           },
+          "saved_mode_indices_by_sample": {
+            "additionalProperties": {
+              "items": {
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "description": "Backed raw magnetization indices for each sample. An empty map records spectrum-only output.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "session_id": {
             "type": [
               "string",

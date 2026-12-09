@@ -11279,6 +11279,10 @@ export interface components {
             run_id: string;
             saved_mode_count?: number | null;
             saved_mode_indices?: number[] | null;
+            /** @description Backed raw magnetization indices for each sample. An empty map records spectrum-only output. */
+            saved_mode_indices_by_sample?: {
+                [key: string]: number[];
+            } | null;
             session_id?: string | null;
             session_name?: string | null;
             stage_kinds?: string[];
