@@ -1,5 +1,5 @@
 import type { AnalysisSource } from "./analysisContextTypes";
-import { analysisRunCatalogStore, extractRunIdFromAnalysisSource } from "./analysisRunCatalogStore";
+import { analysisRunCatalogStore, findCatalogRunForSource } from "./analysisRunCatalogStore";
 
 export interface SavedModeAvailability {
   readonly savedModeCount: number | null;
@@ -33,42 +33,8 @@ export function formatSavedModeRangeSummary(
 export function getSavedModeAvailabilityForActiveRun(
   activeSource: AnalysisSource | null,
 ): SavedModeAvailability {
-  // Never infer 3D field readiness from the global SessionStore catalog when the
-  // user explicitly opened an external host folder, standalone file, or batch —
-  // those sources can reuse a `run_id` with a completely different saved-mode set.
-  if (
-    activeSource &&
-    (activeSource.kind === "folder-batch" ||
-      activeSource.kind === "standalone-file" ||
-      (activeSource.kind === "saved-run" &&
-        Boolean(activeSource.folderPath?.trim())))
-  ) {
-    return {
-      savedModeCount: null,
-      savedModeIndices: null,
-      isModeSaved: () => null,
-      summaryLabel: null,
-    };
-  }
   const catalog = analysisRunCatalogStore.get();
-  const runId =
-    extractRunIdFromAnalysisSource(activeSource) ?? catalog.activeSessionRunId ?? null;
-  const requestedProjectId =
-    activeSource?.kind === "saved-run" && activeSource.projectId?.trim()
-      ? activeSource.projectId.trim()
-      : null;
-  const match = runId
-    ? catalog.runs.find((r) => {
-        if (r.run_id !== runId) return false;
-        // A project-local saved run must only inherit availability from a catalog
-        // record that belongs to the exact same project (prevents global CAS
-        // metadata from falsely disabling saved modes in a project-local copy).
-        if (requestedProjectId !== null) {
-          return (r.project_id?.trim() ?? null) === requestedProjectId;
-        }
-        return true;
-      })
-    : undefined;
+  const match = findCatalogRunForSource(catalog.runs, activeSource, catalog);
   const savedModeCount = match?.saved_mode_count ?? null;
   const bySample = match?.saved_mode_indices_by_sample;
   const aggregate = match?.saved_mode_indices ?? null;

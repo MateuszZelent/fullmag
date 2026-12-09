@@ -133,7 +133,6 @@ function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
     return opts;
   }, [payload?.components]);
 
-  useAnalysisRunCatalogSelector((s) => s.revision);
   const savedModeAvailability = getSavedModeAvailabilityForActiveRun(activeSource);
   const selectedModeSpectrumOnly =
     selectedMode !== null && savedModeAvailability.isModeSaved(selectedMode.modeIndex) === false;
@@ -600,7 +599,7 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const [syncingStudy, setSyncingStudy] = useState(false);
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
-    findCatalogRunForSource(s.runs, activeSource),
+    findCatalogRunForSource(s.runs, activeSource, s),
   );
   const nativeFourierSpectrum = useDispersionSelector((s) => s.nativeFourierSpectrum);
   const modalCatalogRun = isModalCatalogRun(activeCatalogRun) ? activeCatalogRun : null;

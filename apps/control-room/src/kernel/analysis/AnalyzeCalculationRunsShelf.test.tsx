@@ -9,6 +9,7 @@ import {
   AnalyzeCalculationRunsShelf,
   buildModuleRunDisplayLabels,
   catalogItemToAnalysisSource,
+  findCatalogRunForSource,
   findDefaultRunForModule,
   isExplicitNonLiveSourceForBackend,
   isRunResultsAvailable,
@@ -122,6 +123,28 @@ afterEach(() => {
 });
 
 describe("AnalyzeCalculationRunsShelf", () => {
+  it("binds catalog evidence and pins to the source with the same project and session", () => {
+    const a = { ...MOCK_RUNS[0]!, is_active_session_run: false };
+    const b = { ...a, project_id: "proj-2", session_id: "sess-2" };
+    const sourceA = catalogItemToAnalysisSource(a, "A");
+    const sourceB = catalogItemToAnalysisSource(b, "B");
+    if (sourceB.kind !== "saved-run") throw new Error("expected saved catalog source");
+    expect(sourceA.id).not.toBe(sourceB.id);
+    expect(findCatalogRunForSource([a, b], sourceB)).toBe(b);
+    expect(findCatalogRunForSource([a], sourceB)).toBeNull();
+    expect(findCatalogRunForSource([a, b], { ...sourceB, projectId: undefined })).toBe(b);
+    expect(findCatalogRunForSource([a, b], { ...sourceB, projectId: undefined, sessionId: undefined })).toBeNull();
+    expect(findCatalogRunForSource([a, b], { ...sourceB, folderPath: "/external/run" })).toBeNull();
+
+    const liveB = { ...b, is_active_session_run: true };
+    const active = catalogItemToAnalysisSource(liveB, "Live B");
+    if (active.kind !== "active-study") throw new Error("expected active catalog source");
+    const alias = { ...active, runId: "current" };
+    expect(findCatalogRunForSource([{ ...a, is_active_session_run: true }, liveB], alias)).toBe(liveB);
+    expect(findCatalogRunForSource([liveB], alias, { activeSessionId: "other", activeSessionRunId: b.run_id })).toBeNull();
+    expect(findCatalogRunForSource([liveB], { ...active, runId: "missing" })).toBeNull();
+  });
+
   it("numbers compatible runs chronologically (#1 oldest, #2 newer) and switches active source on click", () => {
     const labels = buildModuleRunDisplayLabels(MOCK_RUNS, "analysis.dispersion");
     expect(labels.get("run-live-older")).toBe("Dispersion #1");

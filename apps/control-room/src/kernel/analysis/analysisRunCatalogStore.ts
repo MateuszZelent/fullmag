@@ -196,19 +196,30 @@ export function findDefaultRunForModule(
 export function findCatalogRunForSource(
   runs: readonly AnalysisRunCatalogItem[],
   activeSource: AnalysisSource | null,
+  catalog?: Pick<AnalysisRunCatalogState, "activeSessionId" | "activeSessionRunId">,
 ): AnalysisRunCatalogItem | null {
-  const sourceRunId = extractRunIdFromAnalysisSource(activeSource);
-  if (sourceRunId && sourceRunId !== "current" && sourceRunId !== "run:current") {
-    const direct = runs.find((r) => r.run_id === sourceRunId);
-    if (direct) return direct;
-  }
-  if (activeSource?.kind === "active-study") {
-    return runs.find((r) => r.is_active_session_run) ?? null;
-  }
-  if (!activeSource) {
-    return runs.find((r) => r.is_active_session_run) ?? null;
-  }
-  return null;
+  if (activeSource && activeSource.kind !== "active-study" && activeSource.kind !== "saved-run") return null;
+  if (activeSource?.kind === "saved-run" && activeSource.folderPath?.trim()) return null;
+
+  const projectId = activeSource?.kind === "saved-run" ? activeSource.projectId?.trim() : null;
+  const catalogSession = normalizeConcreteSessionId(catalog?.activeSessionId);
+  const sessionId = normalizeConcreteSessionId(activeSource?.sessionId)
+    ?? (activeSource?.kind === "saved-run" ? null : catalogSession);
+  const sourceRun = activeSource?.runId;
+  const current = !sourceRun || sourceRun === "current" || sourceRun === "run:current";
+  if (current && sessionId && catalogSession && sessionId !== catalogSession) return null;
+  const runId = current ? catalog?.activeSessionRunId : sourceRun;
+  const matches = runs.filter((run) => {
+    if (runId ? run.run_id !== runId : !run.is_active_session_run) return false;
+    if (projectId && run.project_id?.trim() !== projectId) return false;
+    if (!sessionId) return true;
+    const owner = normalizeConcreteSessionId(run.session_id);
+    if (owner) return owner === sessionId;
+    // Older intents can lack a session id. Only the queried session's active
+    // entry or a confirmed project can bind those records to a concrete source.
+    return Boolean(projectId || (sessionId === catalogSession && run.is_active_session_run));
+  });
+  return matches.length === 1 ? matches[0]! : null;
 }
 
 export function catalogItemToAnalysisSource(
@@ -240,9 +251,15 @@ export function catalogItemToAnalysisSource(
     return source;
   }
 
+  const savedId = [
+    "saved-run",
+    ...(run.project_id ? [`project=${encodeURIComponent(run.project_id)}`] : []),
+    ...(run.session_id ? [`session=${encodeURIComponent(run.session_id)}`] : []),
+    encodeURIComponent(run.run_id),
+  ].join(":");
   const saved: SavedRunAnalysisSource = {
     kind: "saved-run",
-    id: `saved-run:${run.run_id}`,
+    id: savedId,
     runId: run.run_id,
     ...(run.project_id ? { projectId: run.project_id } : {}),
     ...(run.session_id ? { sessionId: run.session_id } : {}),

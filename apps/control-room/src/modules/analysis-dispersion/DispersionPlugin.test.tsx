@@ -1308,6 +1308,7 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
         label: "Dispersion #1",
         discretization: "fem" as const,
       };
+      expect(getSavedModeAvailabilityForActiveRun({ ...source, sessionId: "other-session" }).isModeSaved(0)).toBeNull();
       const availability = getSavedModeAvailabilityForActiveRun(source);
       expect(availability.savedModeCount).toBe(2);
       expect(availability.savedModeIndices).toEqual([0]);

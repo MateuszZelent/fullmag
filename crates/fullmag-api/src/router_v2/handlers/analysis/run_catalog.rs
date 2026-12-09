@@ -713,6 +713,7 @@ pub async fn list_analysis_runs(
 
     let store_root = state.submit_store_root.clone();
     let active_run_clone = active_session_run_id.clone();
+    let selected_session = active_live_session_id.clone();
     let active_session_name_for_task = active_session_name.clone();
 
     let mut runs = tokio::task::spawn_blocking(move || -> Result<Vec<AnalysisRunCatalogItem>, ApiError> {
@@ -841,7 +842,8 @@ pub async fn list_analysis_runs(
                 capabilities.has_tables = true;
             }
 
-            let is_active_session_run = active_run_clone.as_deref() == Some(run_id.as_str());
+            let is_active_session_run = active_run_clone.as_deref() == Some(run_id.as_str())
+                && !matches!((&session_id, &selected_session), (Some(owner), Some(selected)) if owner != selected);
             let mut session_name = live_session_name.or(spec_session_name).or_else(|| {
                 if is_active_session_run {
                     active_session_name_for_task.clone()
@@ -2634,6 +2636,10 @@ mod tests {
                 "session-2holes".to_string(),
                 make_session_ctx("session-2holes", "cofeb_2300x700_2holes_h16", "run-live-2holes"),
             );
+            sessions.insert(
+                "session-copy".to_string(),
+                make_session_ctx("session-copy", "external-copy", "run-live-2holes"),
+            );
         }
         let app = build_v2_router().with_state(state);
 
@@ -2678,6 +2684,18 @@ mod tests {
             run_1h.session_name.as_deref(),
             Some("cofeb_2300x700_1hole_h16")
         );
+
+        let copy = app
+            .oneshot(Request::builder()
+                .uri("/v2/analysis/runs?session_id=session-copy")
+                .body(Body::empty()).unwrap())
+            .await.unwrap();
+        assert_eq!(copy.status(), StatusCode::OK);
+        let copy: AnalysisRunCatalogResponse =
+            serde_json::from_slice(&to_bytes(copy.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        assert_eq!(copy.active_session_run_id.as_deref(), Some("run-live-2holes"));
+        let original = copy.runs.iter().find(|r| r.session_id.as_deref() == Some("session-2holes")).unwrap();
+        assert!(!original.is_active_session_run);
     }
 
     #[test]

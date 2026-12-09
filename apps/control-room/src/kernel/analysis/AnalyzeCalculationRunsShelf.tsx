@@ -29,7 +29,7 @@ import {
   analysisRunCatalogStore,
   buildModuleRunDisplayLabels,
   catalogItemToAnalysisSource,
-  extractRunIdFromAnalysisSource,
+  findCatalogRunForSource,
   filterRunsForSession,
   formatBytesCompact,
   isRunCompatibleWithModule,
@@ -314,21 +314,18 @@ export function AnalyzeCalculationRunsShelf({
     return compatibleRuns;
   }, [compatibleRuns, moduleId, sessionPoolRuns, showAllRuns]);
 
-  const activeRunId = useMemo(() => {
-    const extracted = extractRunIdFromAnalysisSource(activeSource);
-    if (extracted) return extracted;
-    const activeItem = sessionPoolRuns.find((r) => r.is_active_session_run);
-    return activeItem?.run_id ?? null;
-  }, [activeSource, sessionPoolRuns]);
-
-  const pinnedRunIds = useMemo(() => {
-    const ids = new Set<string>();
+  const selectedRun = useAnalysisRunCatalogSelector(
+    (s) => findCatalogRunForSource(s.runs, activeSource, s),
+    catalogStore,
+  );
+  const pinnedSourcesByRun = useMemo(() => {
+    const matches = new Map<AnalysisRunCatalogItem, string>();
     for (const pinned of pinnedCompareSources) {
-      const id = extractRunIdFromAnalysisSource(pinned);
-      if (id) ids.add(id);
+      const match = findCatalogRunForSource(runs, pinned);
+      if (match) matches.set(match, pinned.id);
     }
-    return ids;
-  }, [pinnedCompareSources]);
+    return matches;
+  }, [pinnedCompareSources, runs]);
 
   const handleRefresh = useCallback(() => {
     if (!api) return;
@@ -351,11 +348,9 @@ export function AnalyzeCalculationRunsShelf({
 
   const handleTogglePin = useCallback(
     (run: AnalysisRunCatalogItem) => {
-      const existing = pinnedCompareSources.find(
-        (pinned) => extractRunIdFromAnalysisSource(pinned) === run.run_id,
-      );
+      const existing = pinnedSourcesByRun.get(run);
       if (existing) {
-        contextStore.unpinCompareSource(existing.id);
+        contextStore.unpinCompareSource(existing);
         return;
       }
       const displayLabel = labelsByRunId.get(run.run_id) ?? run.label;
@@ -364,7 +359,7 @@ export function AnalyzeCalculationRunsShelf({
       const source = catalogItemToAnalysisSource(run, displayLabel, baseUrl);
       contextStore.pinCompareSource(source);
     },
-    [api, contextStore, labelsByRunId, pinnedCompareSources],
+    [api, contextStore, labelsByRunId, pinnedSourcesByRun],
   );
 
   const handleConfirmDelete = useCallback(async () => {
@@ -487,8 +482,8 @@ export function AnalyzeCalculationRunsShelf({
         <ul className="fm-runs-shelf__list" role="list">
           {visibleRuns.map((run) => {
             const displayLabel = labelsByRunId.get(run.run_id) ?? run.label;
-            const isSelected = activeRunId === run.run_id;
-            const isPinned = pinnedRunIds.has(run.run_id);
+            const isSelected = selectedRun === run;
+            const isPinned = pinnedSourcesByRun.has(run);
             const isDeleting = deletingRunId === run.run_id;
             const timeStr = formatShortTimestamp(run.accepted_at);
             const shortId = run.run_id.replace(/^run-live-/, "").slice(0, 8);

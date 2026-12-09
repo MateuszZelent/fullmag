@@ -49,7 +49,7 @@ export function useEigensolveSessionSync(
   const focusStageId = useAnalysisContextSelector((s) => s.focus?.stageId ?? null);
   const catalogRevision = useAnalysisRunCatalogSelector((s) => s.revision);
   const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
-    findCatalogRunForSource(s.runs, activeSource),
+    findCatalogRunForSource(s.runs, activeSource, s),
   );
   const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
 

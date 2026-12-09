@@ -47,7 +47,7 @@ export function useDispersionSessionSync(): void {
     activeSource?.kind === "saved-run" ? activeSource.projectId : undefined;
   const catalogRevision = useAnalysisRunCatalogSelector((s) => s.revision);
   const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
-    findCatalogRunForSource(s.runs, activeSource),
+    findCatalogRunForSource(s.runs, activeSource, s),
   );
   const activeCatalogRunLifecycle = activeCatalogRun?.lifecycle ?? "";
   const activeCatalogRunRecoveryStatus = activeCatalogRun?.recovery_status ?? "";

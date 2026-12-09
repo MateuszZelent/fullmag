@@ -126,7 +126,7 @@ function DispersionCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
   );
 
   const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
-    findCatalogRunForSource(s.runs, activeSource),
+    findCatalogRunForSource(s.runs, activeSource, s),
   );
   const catalogRevision = useAnalysisRunCatalogSelector((s) => s.revision);
   const windowDiagnostics = useDispersionSelector((s) => s.windowDiagnostics);
