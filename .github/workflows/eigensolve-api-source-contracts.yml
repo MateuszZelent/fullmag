@@ -20,6 +20,8 @@ jobs:
         run: git rev-parse HEAD
       - name: Run complete FMS and typed session document contracts
         run: cargo test --locked -p fullmag-session --lib --no-fail-fast
+      - name: Verify durable ledger writer release before native Drained
+        run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-runtime-service entry::tests::terminal_pool_fence_requires_durable_host_inventory_release -- --exact
       - name: Verify the terminal Relax handoff and released worker failure proof
         run: |
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api accepted_relax_equilibrium::tests::only_a_completed_unconverged_budget_stop_is_a_terminal_handoff_error -- --exact
