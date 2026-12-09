@@ -12,7 +12,12 @@ import { remoteBackends } from "@/kernel/remote/remoteBackends";
 import { useInstanceDiscovery } from "@/kernel/resources/instanceDiscoveryResources";
 import { useProjectDocumentSnapshot } from "@/kernel/persistence/ProjectDocumentStatus";
 import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
+import type { ProjectFromScriptLimitGateResource } from "@/kernel/api/apiTypes";
 import { SESSIONS_PATH } from "@/kernel/api/apiPaths";
+import type { ScriptImportLimitDecision } from "@/kernel/persistence/ImportLimitConsent";
+import {
+  submitWithImportLimitConsent,
+} from "@/kernel/persistence/ImportLimitConsent";
 import { sessionPreviewSelection } from "@/kernel/layout/sessionPreviewSelection";
 import { createAndActivateScriptProject } from "@/kernel/persistence/ScriptProjectActivation";
 import { useSessionCollection } from "@/kernel/resources/useSessionCollection";
@@ -56,6 +61,7 @@ import { ComputeEnvironmentWidget } from "./rail/ComputeEnvironmentWidget";
 import { StartRail } from "./rail/StartRail";
 import { useStartPreferences } from "./model/useStartPreferences";
 import { StartStatusBar } from "./ui/StartStatusBar";
+import { ScriptImportLimitDialog } from "@/shared/domain/limits/ScriptImportLimitDialog";
 import { AboutSection } from "./sections/AboutSection";
 import { AnalyzeSection } from "./sections/AnalyzeSection";
 import { DocsSection } from "./sections/DocsSection";
@@ -122,6 +128,28 @@ export function StartScreen({ kernel }: ModuleProps) {
   // then enables the picker.
   const desktop = useSyncExternalStore(subscribeNever, workspaceHostAvailable, () => false);
   const [scriptFlowNotice, setScriptFlowNotice] = useState<string | null>(null);
+  const [scriptImportLimitChallenge, setScriptImportLimitChallenge] =
+    useState<ProjectFromScriptLimitGateResource | null>(null);
+  const [scriptImportLimitScopeLabel, setScriptImportLimitScopeLabel] = useState("script import");
+  const pendingScriptImportDecision = useRef<((decision: ScriptImportLimitDecision) => void) | null>(null);
+  const confirmScriptImportLimits = (challenge: ProjectFromScriptLimitGateResource, scopeLabel = "script import") =>
+    new Promise<ScriptImportLimitDecision>((resolve) => {
+      pendingScriptImportDecision.current?.("cancel");
+      pendingScriptImportDecision.current = resolve;
+      setScriptImportLimitScopeLabel(scopeLabel);
+      setScriptImportLimitChallenge(challenge);
+    });
+  const resolveScriptImportLimitDecision = (decision: ScriptImportLimitDecision) => {
+    const resolve = pendingScriptImportDecision.current;
+    if (!resolve) return;
+    pendingScriptImportDecision.current = null;
+    setScriptImportLimitChallenge(null);
+    resolve(decision);
+  };
+  useEffect(() => () => {
+    pendingScriptImportDecision.current?.("cancel");
+    pendingScriptImportDecision.current = null;
+  }, []);
   const computeProbe = useComputeProbe();
   const { compute } = computeProbe;
   const executionAvailability = useExecutionAvailability({
@@ -385,7 +413,11 @@ export function StartScreen({ kernel }: ModuleProps) {
   const projectCreator: ProjectCreator | null = projectDocument
     ? async (script) => {
         try {
-          const response = await createAndActivateScriptProject(kernel, buildFromScriptRequest(script));
+          const response = await createAndActivateScriptProject(
+            kernel,
+            buildFromScriptRequest(script),
+            confirmScriptImportLimits,
+          );
           homeView.close();
           return {
             kind: "created",
@@ -402,7 +434,18 @@ export function StartScreen({ kernel }: ModuleProps) {
     try {
       const api = kernel.api;
       const scope = api.resourceCacheScope;
-      const preview = await api.sessions.previews.fromScript(buildFromScriptRequest(script));
+      const request = buildFromScriptRequest(script);
+      const preview = await submitWithImportLimitConsent({
+        request,
+        submit: (submittedRequest) => api.sessions.previews.fromScript(submittedRequest),
+        withConsent: (baseRequest, limit_consent) => ({ ...baseRequest, limit_consent }),
+        updateLimits: (patch) => api.workspace.updateLimits(patch),
+        confirm: confirmScriptImportLimits,
+        scopeLabel: "script preview",
+        assertCurrent: () => {
+          if (api.resourceCacheScope !== scope) throw new Error("The API connection changed.");
+        },
+      });
       if (api.resourceCacheScope !== scope) throw new Error("The API connection changed.");
       kernel.resources.invalidate(SESSIONS_PATH, `opened:${preview.session_id}`);
       sessionPreviewSelection.select(preview.session_id);
@@ -788,6 +831,15 @@ export function StartScreen({ kernel }: ModuleProps) {
       ) : null}
       <StartStatusBar compute={compute} index={recent.state} preferences={preferences}
         sessionLabel={sessionIdentity ? `Simulation open: ${sessionName ?? "Untitled simulation"}` : "No active session"} />
+      <ScriptImportLimitDialog
+        challenge={scriptImportLimitChallenge}
+        scopeLabel={scriptImportLimitScopeLabel}
+        onDecision={resolveScriptImportLimitDecision}
+        onOpenChange={(open) => {
+          if (!open) resolveScriptImportLimitDecision("cancel");
+        }}
+        open={scriptImportLimitChallenge !== null}
+      />
       </div>
     </Sheet>
   );

@@ -89,6 +89,7 @@ import {
   STL_LENGTH_UNITS,
   type StlLengthUnit,
 } from "./importedStlImport";
+import { stlImportLimitPrompt } from "./stlImportLimitPrompt";
 import { deleteObjectDialogStore } from "./deleteObjectDialogStore";
 import { awaitMeshBuildConfirmation, type MeshBuildConfirmCommandId } from "./meshBuildConfirmation";
 import { studyComputeDraftBlockedReason } from "./studyComputeDraftGuard";
@@ -2496,18 +2497,31 @@ export const GEOMETRY_LIFECYCLE_COMMANDS: CommandContribution[] = [
       preparation.before ??= scene;
       preparation.baseRevision = baseRevision;
 
+      const api = context.api;
+      const scopeKey = context.sessionScopeKey;
+      let importCancelled = false;
       let imported: Awaited<ReturnType<typeof importStlSourceGeometry>>;
       try {
         imported = await importStlSourceGeometry(
-          context.api,
+          api,
           file as Parameters<typeof importStlSourceGeometry>[1],
           units as StlLengthUnit,
           scale,
           sessionRequestOptions(context),
+          {
+            confirm: async (challenge) => {
+              const decision = await stlImportLimitPrompt(api).request(challenge, scopeKey);
+              importCancelled = decision === "cancel";
+              return decision;
+            },
+            updateLimits: (patch) => api.workspace.updateLimits(patch),
+            assertCurrent: () => assertCurrentSessionScope(context),
+          },
         );
       } catch (error) {
         const obsoleteAfterUpload = obsoleteSessionResult(context);
         if (obsoleteAfterUpload) return obsoleteAfterUpload;
+        if (importCancelled) return { status: "cancelled" };
         return {
           message: error instanceof Error ? error.message : "Could not import the STL source asset.",
           status: "failed",

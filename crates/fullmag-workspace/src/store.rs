@@ -737,6 +737,32 @@ impl Workspace {
         })
     }
 
+    /// Conditionally update two related settings in the same write transaction.
+    /// A missing replacement preserves the previous value for that key.
+    pub fn update_kv_pair<T>(
+        &self,
+        first_key: &str,
+        second_key: &str,
+        update: impl FnOnce(Option<Value>, Option<Value>) -> Result<(Option<Value>, Option<Value>, T)>,
+    ) -> Result<T> {
+        if first_key == second_key {
+            return Err(WorkspaceError::Invalid("settings keys must be distinct".into()));
+        }
+        self.with_write_txn(|transaction| {
+            let (first, second, result) = update(self.get_kv(first_key)?, self.get_kv(second_key)?)?;
+            for (key, replacement) in [(first_key, first), (second_key, second)] {
+                if let Some(value) = replacement {
+                    transaction.execute(
+                        "INSERT INTO kv (key, value) VALUES (?1, ?2) \
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![key, serde_json::to_string(&value)?],
+                    )?;
+                }
+            }
+            Ok(result)
+        })
+    }
+
     /// The folders the scanner looks through (`kv` key
     /// [`WORKSPACE_ROOTS_KEY`]); empty when none were configured.
     pub fn roots(&self) -> Result<Vec<WorkspaceRoot>> {

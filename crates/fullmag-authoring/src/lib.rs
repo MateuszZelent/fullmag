@@ -40,7 +40,7 @@ pub use execution_input::{
 };
 pub use geometry::*;
 pub use geometry_features::*;
-pub use imported_surface::{parse_stl_surface, ImportedTriangleSurface, MAX_STL_FILE_BYTES};
+pub use imported_surface::{parse_stl_surface, ImportedTriangleSurface, MAX_STL_FILE_BYTES, MAX_STL_TRIANGLES};
 pub use material_requirements::*;
 pub use material_source::*;
 pub use mtj::*;

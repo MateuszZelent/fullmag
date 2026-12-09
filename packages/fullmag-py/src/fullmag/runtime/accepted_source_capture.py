@@ -180,8 +180,10 @@ def inventory(script: Path, fullmag: Path, captured_code: dict[str, bytes] | Non
             identities = executor.map(identify, (item[0] for item in batch))
             for (actual, key, role), (size, digest, code) in zip(batch, identities):
                 totals[role] += size
-                if totals["source"] > SOURCE_LIMIT or totals["runtime"] > RUNTIME_LIMIT:
-                    raise RuntimeError("source_capture_aggregate_budget")
+                if totals["source"] > SOURCE_LIMIT:
+                    raise RuntimeError("source_capture_aggregate_budget:source")
+                if totals["runtime"] > RUNTIME_LIMIT:
+                    raise RuntimeError("source_capture_aggregate_budget:runtime")
                 if code is not None:
                     captured_code[str(actual)] = code
                 records.append({"relative_path": key, "asset_id": "script-file-" + hashlib.sha256(key.encode()).hexdigest(),

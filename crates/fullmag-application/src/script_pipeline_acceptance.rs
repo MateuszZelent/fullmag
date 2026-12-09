@@ -638,7 +638,7 @@ fn safe_relative(value:&str)->bool {
     !value.is_empty() && value.len()<=1024 && value.is_ascii() && !value.contains('\\') && !value.contains(':') && value.split('/').all(|part| !part.is_empty() && part!="." && part!=".." && !part.chars().any(char::is_control))
 }
 fn digest(value:&str)->bool { value.len()==64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
-fn validate_capture_shape(capture:&Value)->Result<()> {
+fn validate_capture_shape(capture:&Value)->Result<u64> {
     strict_keys(capture,&["schema_version","entry_relative_path","runtime","records","observed_reads","inventory_sha256"])?;
     if capture["schema_version"]!="fullmag.script-source-capture.v1" { bail!("unsupported script capture schema"); }
     let entry=capture["entry_relative_path"].as_str().context("capture entry missing")?;
@@ -674,7 +674,7 @@ fn validate_capture_shape(capture:&Value)->Result<()> {
     if !found_entry || !interpreter || fullmag.is_empty() || source_total>8*1024*1024 || runtime_total>128*1024*1024 || runtime["runtime_bytes"]!=runtime_total || runtime["source_bytes"].as_u64().is_none_or(|preflight|preflight<source_total || preflight>8*1024*1024) || fullmag_ir::canonical_ir_json_sha256(&json!(fullmag))?!=runtime["fullmag_source_tree_sha256"] { bail!("capture entry/runtime identity or aggregate budget"); }
     let reads=capture["observed_reads"].as_array().context("capture reads missing")?;
     if reads.iter().any(|path|!path.as_str().is_some_and(|path|paths.contains(&path.to_ascii_lowercase()))) { bail!("observed read missing from capture"); }
-    Ok(())
+    Ok(source_total)
 }
 
 /// Immutable source ties real compiled IDs to exact captured catalog bytes.
@@ -928,8 +928,9 @@ pub fn validate_accepted_script_pipeline_source(study:&StudyPlan,catalog:&StudyP
     Ok(source)
 }
 
-pub fn validate_script_source_assets(specification:&RunSpecification,source:&Value,mut read:impl FnMut(&str,u64)->Result<Vec<u8>>)->Result<()> {
-    validate_capture_shape(&source["capture"])?;
+/// Verify pinned capture inputs and return the exact bytes retained with role `source`.
+pub fn validate_script_source_assets(specification:&RunSpecification,source:&Value,mut read:impl FnMut(&str,u64)->Result<Vec<u8>>)->Result<u64> {
+    let source_bytes = validate_capture_shape(&source["capture"])?;
     for file in source["capture"]["records"].as_array().context("capture files missing")? {
         let id=file["asset_id"].as_str().context("asset ID missing")?;let sha=file["sha256"].as_str().context("asset digest missing")?;
         let reference=specification.immutable_assets.iter().find(|asset| asset.asset_id==id).context("capture file missing from immutable RunSpec assets")?;
@@ -937,7 +938,7 @@ pub fn validate_script_source_assets(specification:&RunSpecification,source:&Val
         let bytes=read(sha,file["byte_count"].as_u64().context("capture byte count missing")?.max(1))?;
         if bytes.len() as u64!=file["byte_count"].as_u64().context("capture byte count missing")? || crate::study_artifact_content_sha256(&bytes)!=sha { bail!("captured asset bytes changed or missing"); }
     }
-    Ok(())
+    Ok(source_bytes)
 }
 
 #[cfg(test)]

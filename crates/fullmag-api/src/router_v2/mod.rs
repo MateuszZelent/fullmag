@@ -1327,6 +1327,19 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
                 .put(handlers::workspace_items::put_setting),
         )
         .route(
+            "/v2/workspace/limits",
+            get(handlers::workspace_limits::get_workspace_limits)
+                .patch(handlers::workspace_limits::patch_workspace_limits),
+        )
+        .route(
+            "/v2/sessions/current/workspace/limit-approvals",
+            get(handlers::workspace_limit_approvals::get_limit_approvals),
+        )
+        .route(
+            "/v2/sessions/current/workspace/limit-approvals/:id",
+            post(handlers::workspace_limit_approvals::post_limit_decision),
+        )
+        .route(
             "/v2/workspace/roots",
             get(handlers::workspace_items::get_roots).put(handlers::workspace_items::put_roots),
         )

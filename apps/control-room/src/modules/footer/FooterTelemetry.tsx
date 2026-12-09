@@ -224,6 +224,7 @@ export function FooterTelemetry({
       performanceStatus: performance.status,
       performanceRefreshFailed: Boolean(performance.error || performance.refreshError),
       currentRunStatus: currentRunForStatus?.status,
+      acceptedScalarWindow: scalarWindow.data,
       scalarHistory: historyWindow.data,
       runtimeIntegrator,
       nowMs: stageNowMs,
