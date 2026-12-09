@@ -71,6 +71,8 @@ class ChangedPathTests(unittest.TestCase):
 class GatePlanTests(unittest.TestCase):
     def test_extended_bootstrap_is_limited_to_workflow_wiring_changes(self):
         for path in (
+            ".github/workflows/ci-required.yml",
+            "scripts/ci/ci_required.py",
             ".github/workflows/bootstrap.yml",
             ".github/workflows/fem-positive-mass-contract.yml",
             ".github/workflows/eigensolve-native-receipt-contracts.yml",

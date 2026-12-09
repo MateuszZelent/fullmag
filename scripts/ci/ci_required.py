@@ -262,7 +262,9 @@ def validate_results(
             )
 
 
-BOOTSTRAP_QUALIFICATION_WORKFLOWS = frozenset({
+BOOTSTRAP_QUALIFICATION_PATHS = frozenset({
+    ".github/workflows/ci-required.yml",
+    "scripts/ci/ci_required.py",
     ".github/workflows/bootstrap.yml",
     ".github/workflows/fem-positive-mass-contract.yml",
     ".github/workflows/eigensolve-native-receipt-contracts.yml",
@@ -274,7 +276,7 @@ BOOTSTRAP_QUALIFICATION_WORKFLOWS = frozenset({
 
 def bootstrap_qualification_required(paths: Iterable[str]) -> bool:
     """Verify the extended profiles when their workflow wiring changes."""
-    return not BOOTSTRAP_QUALIFICATION_WORKFLOWS.isdisjoint(paths)
+    return not BOOTSTRAP_QUALIFICATION_PATHS.isdisjoint(paths)
 
 
 def _write_plan_outputs(plan: Mapping[str, bool], *, bootstrap_qualification: bool) -> None:
