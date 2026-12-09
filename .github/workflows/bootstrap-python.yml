@@ -166,6 +166,12 @@ jobs:
       - name: Run Python API tests
         run: python -m unittest discover -s packages/fullmag-py/tests -p 'test_api.py' -v
 
+      - name: Run MTJ v1 scope, qualification verifier, and Python authoring parity
+        run: |
+          python -B scripts/validate_mtj_v1_scope.py
+          python -B -m unittest scripts.test_verify_mtj_qualification scripts.test_mtj_authoring_parameter_parity -v
+          python -B scripts/verify_mtj_authoring_parameter_parity.py --skip-rust --skip-ui --output "$RUNNER_TEMP/mtj-authoring-parity-python.json"
+
       - name: Run regional material and thermal authoring regressions
         run: |
           python -m unittest discover -s packages/fullmag-py/tests -p 'test_regional_*.py' -v

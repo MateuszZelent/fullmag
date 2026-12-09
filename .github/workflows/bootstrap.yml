@@ -259,6 +259,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends python3-numpy python3-scipy python3-h5py
           python3 -c "import numpy, scipy, h5py; print(numpy.__version__, scipy.__version__, h5py.__version__)"
 
+      - name: Verify MTJ authoring parameter parity and UI smoke fixture
+        run: |
+          node --test apps/control-room/scripts/smoke-mtj-authoring-ui-cdp.node-test.mjs
+          python3 -B scripts/verify_mtj_authoring_parameter_parity.py --skip-rust --output "$RUNNER_TEMP/mtj-authoring-parity-ui.json"
+
       - name: Resource-first migration gates
         run: ./scripts/ci-resource-first-gates.sh --strict
 
@@ -389,6 +394,12 @@ jobs:
             sleep 1
           done
           test "$inspector_ready" = 1
+          PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="$(node -p "require('./apps/control-room/node_modules/playwright').chromium.executablePath()")" \
+            CONTROL_ROOM_MTJ_FIXTURE_LANE=fem \
+            pnpm --dir apps/control-room run smoke:mtj-authoring-ui
+          PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="$(node -p "require('./apps/control-room/node_modules/playwright').chromium.executablePath()")" \
+            CONTROL_ROOM_MTJ_FIXTURE_LANE=fdm \
+            pnpm --dir apps/control-room run smoke:mtj-authoring-ui
           pnpm --dir apps/control-room run smoke:inspector
           CONTROL_ROOM_INSPECTOR_MATERIAL_AUDIT=1 \
             CONTROL_ROOM_INSPECTOR_REPORT_DIR="$CONTROL_ROOM_INSPECTOR_REPORT_DIR/material-regions" \

@@ -11,7 +11,7 @@ import {
   mtjRecordLabel,
 } from "@/shared/domain/physics/mtjRecognition";
 import { buildPhysicsGraphTree } from "@/modules/explorer/builders/physicsGraphTree";
-import { selectionFromExplorerNode } from "@/modules/explorer/explorerSelection";
+import { selectionForPhysicsGraphModule, selectionFromExplorerNode } from "@/modules/explorer/explorerSelection";
 
 import {
   buildExchangeBias,
@@ -188,6 +188,26 @@ describe("MTJ authoring inspector model parity and accessibility", () => {
     expect(voronoi.gb_exchange_scale).toBe(0.25);
   });
 
+  it("serializes new MTJ resources with the solver schema and constitutive formula for each model", () => {
+    expect(buildTunnelBarrier(tunnelBarrierDraft(null))).toMatchObject({
+      schema_version: "mtj_tunnel_barrier.v1",
+      formula_version: "tunnel_barrier_bdr_torkance.fullmag.v1",
+    });
+    expect(buildInterfacialAnisotropy(interfacialAnisotropyDraft(null))).toMatchObject({
+      schema_version: "mtj_interfacial_anisotropy.v1",
+      formula_version: "interfacial_pma_vcma.fullmag.v1",
+    });
+    expect(buildExternalCircuit(externalCircuitDraft(null)).schema_version).toBe("mtj_external_circuit.v1");
+    const bias = exchangeBiasDraft(null);
+    expect(buildExchangeBias(bias)).toMatchObject({
+      schema_version: "mtj_exchange_bias.v1",
+      formula_version: "exchange_bias_unidirectional.fullmag.v1",
+    });
+    for (const afModel of ["mauri_domain_wall", "granular_thermal_af"] as const) {
+      expect(buildExchangeBias({ ...bias, afModel }).formula_version).toBe("exchange_bias_rotatable_af.fullmag.v1");
+    }
+  });
+
   it("locks UnsupportedAuthoringRecord as read-only and never claims validated capability", () => {
     const unsupported = { kind: "unsupported", raw: { future_field: 42 } };
     expect(isUnsupportedMtjRecord(unsupported)).toBe(true);
@@ -252,27 +272,28 @@ describe("MTJ authoring inspector model parity and accessibility", () => {
   });
 
   it("places MTJ modules in Explorer physicsGraphTree and maps click selection to Inspector routes", () => {
+    const graph = {
+      schema_version: "physics_graph.v1",
+      edges: [],
+      modules: [
+        {
+          id: "tb_1",
+          kind: "tunnel_barrier",
+          activation: "active",
+          capability: "semantic_only",
+          applies_to: [{ kind: "cross_object", object_ids: ["pinned", "free"] }],
+        },
+        {
+          id: "eb_1",
+          kind: "exchange_bias",
+          activation: "blocked",
+          capability: "unsupported",
+          applies_to: [{ kind: "object", object_id: "pinned" }],
+        },
+      ],
+    };
     const nodes = buildPhysicsGraphTree({
-      graph: {
-        schema_version: "physics_graph.v1",
-        edges: [],
-        modules: [
-          {
-            id: "tb_1",
-            kind: "tunnel_barrier",
-            activation: "active",
-            capability: "semantic_only",
-            applies_to: [{ kind: "cross_object", object_ids: ["pinned", "free"] }],
-          },
-          {
-            id: "eb_1",
-            kind: "exchange_bias",
-            activation: "blocked",
-            capability: "unsupported",
-            applies_to: [{ kind: "object", object_id: "pinned" }],
-          },
-        ],
-      },
+      graph,
       objects: [{ id: "pinned", label: "Pinned" }],
     });
 
@@ -286,5 +307,9 @@ describe("MTJ authoring inspector model parity and accessibility", () => {
     const ebNode = nodes.flatMap((n) => n.children ?? []).find((c) => c.physicsModuleId === "eb_1");
     expect(ebNode?.status).toBe("validation-blocked");
     expect(selectionFromExplorerNode(ebNode!).kind).toBe("physics.exchange-bias");
+    expect(selectionForPhysicsGraphModule(graph, "tunnel_barrier", "tb_1")).toEqual(tbSelection);
+    expect(selectionForPhysicsGraphModule(graph, "exchange_bias", "eb_1")).toEqual(selectionFromExplorerNode(ebNode!));
+    expect(selectionForPhysicsGraphModule(graph, "exchange_bias", "tb_1")).toBeNull();
+    expect(selectionForPhysicsGraphModule(graph, "tunnel_barrier", "pending")).toBeNull();
   });
 });

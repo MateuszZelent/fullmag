@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -73,6 +76,52 @@ class MtjAuthoringParameterParityManifestTests(unittest.TestCase):
             self.assertTrue(case.get("request"))
             self.assertTrue(case.get("error_class"))
             self.assertIs(case.get("fallback_forbidden"), True)
+
+    def test_allow_ci_cargo_requires_github_actions_environment(self) -> None:
+        from scripts import verify_mtj_authoring_parameter_parity as parity
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            report_path = Path(tmpdir) / "report.json"
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaisesRegex(ValueError, "Refusing to invoke host cargo"):
+                    parity.run_gate(
+                        report_path,
+                        skip_rust=False,
+                        skip_ui=True,
+                        allow_ci_cargo=True,
+                    )
+
+            with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=True):
+                with patch.object(
+                    parity,
+                    "_run",
+                    side_effect=lambda label, command, **kwargs: {
+                        "label": label,
+                        "status": "pass",
+                        "exit_code": 0,
+                        "command": " ".join(command),
+                        "output_tail": "",
+                    },
+                ) as run_mock:
+                    report = parity.run_gate(
+                        report_path,
+                        skip_rust=False,
+                        skip_ui=True,
+                        allow_ci_cargo=True,
+                    )
+                self.assertEqual(report["status"], "pass")
+                rust_cmds = [
+                    call.args[1]
+                    for call in run_mock.call_args_list
+                    if call.args[0] == "rust"
+                ]
+                self.assertEqual(
+                    rust_cmds,
+                    [
+                        ["cargo", "test", "--locked", "--lib", "-p", "fullmag-authoring", "mtj"],
+                        ["cargo", "test", "--locked", "--lib", "-p", "fullmag-api", "mtj_authoring"],
+                    ],
+                )
 
 
 if __name__ == "__main__":
