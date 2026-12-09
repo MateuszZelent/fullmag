@@ -924,7 +924,7 @@ fn reap_finished(
                                 "task_id": &finished.lease.task_id,
                                 "resource_id": &finished.lease.resource_id,
                                 "preparation_attempt_id": &finished.lease.preparation_attempt_id,
-                                "detail": "typed session store writer contention before the durable launch barrier; retaining the existing lease and retrying its full preflight",
+                                "detail": pending.reason(),
                             })
                         );
                         let lease = finished.lease;
