@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
 
 import {
   analyzeMx3Source,
@@ -1817,6 +1818,21 @@ test("PR #713 multi-GPU per-UUID scheduling acceptance: 2-GPU concurrency across
     // Both second Fullmag worker claim AND MuMax3 worker claim on the SAME 1-GPU host must be blocked!
     assert.equal(soloClaimFm(), null);
     assert.equal(soloClaimMx(), null);
+
+    // Migration 011 adds these nullable columns without backfilling pre-existing rows.
+    const legacy = new DatabaseSync(path.join(dir, "testlab.sqlite"));
+    try {
+      legacy.prepare(
+        "UPDATE resource_reservations SET node_id = NULL, gpu_uuid = NULL, gpu_model = NULL WHERE attempt_id = ?",
+      ).run(s1.attempt_id);
+      assert.equal(soloClaimMx(), null, "an active legacy reservation must block a GPU claim across environments");
+      const setStatus = legacy.prepare("UPDATE resource_reservations SET status = ? WHERE attempt_id = ?");
+      setStatus.run("held_reconciling", s1.attempt_id);
+      assert.equal(soloClaimMx(), null, "an unreconciled legacy reservation must still block the claim");
+      setStatus.run("active", s1.attempt_id);
+    } finally {
+      legacy.close();
+    }
 
     // Release s1 -> MuMax3 can now run on GPU-solo-0001, blocking Fullmag FEM until MuMax3 completes.
     store.completeAttempt(s1.attempt_id, {

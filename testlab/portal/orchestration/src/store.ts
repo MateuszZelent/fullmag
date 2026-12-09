@@ -4012,6 +4012,25 @@ export class TestLabStore {
               break;
             }
 
+            // Migration 011 cannot identify the host/card of a pre-existing claim.
+            // Wait for that ownership to be reconciled, even across environments.
+            // Post-migration CPU reservations carry a node_id and do not enter this guard.
+            const legacySolverHolder = this.db
+              .prepare(
+                `SELECT attempt_id, status
+                   FROM resource_reservations
+                  WHERE resource_kind = 'solver_compute'
+                    AND node_id IS NULL AND gpu_uuid IS NULL
+                    AND status IN ('active', 'held_reconciling')
+                  ORDER BY acquired_at, reservation_id
+                  LIMIT 1`,
+              )
+              .get() as { attempt_id: string; status: string } | undefined;
+            if (legacySolverHolder) {
+              blockedResource = `GPU (rezerwacja solvera sprzed migracji bez przypisanego węzła i GPU: ${legacySolverHolder.attempt_id}, stan ${legacySolverHolder.status})`;
+              break;
+            }
+
             const busyGpuRows = this.db
               .prepare(
                 `SELECT gpu_uuid, attempt_id, status
