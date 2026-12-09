@@ -5,7 +5,14 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from fullmag.meshing._mesh_features import Feature, discover_features, measure_features
+from fullmag.meshing._mesh_features import (
+    Feature,
+    _Surface,
+    _curvature_limited_size,
+    _surface_curvature_radii,
+    discover_features,
+    measure_features,
+)
 
 
 def make_grid_mesh(
@@ -216,3 +223,21 @@ def test_probe_budget_is_global_bounded_and_deterministic():
     assert len(first) <= 5
     assert first == second
     assert {feature.marker for feature in first} == {1, 2}
+
+
+def test_smooth_facet_curvature_tightens_size_with_bounded_sagitta_estimate():
+    bend = np.tan(0.2)
+    first_triangle = np.asarray(((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)))
+    second_triangle = np.asarray(((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, bend)))
+    first = _Surface((0, 1, 2), 1, first_triangle, np.asarray((0.0, 0.0, 1.0)))
+    second_normal = np.asarray((0.0, -bend, 1.0))
+    second_normal /= np.linalg.norm(second_normal)
+    second = _Surface((0, 1, 3), 1, second_triangle, second_normal)
+
+    radii = _surface_curvature_radii([first, second], span=10.0)
+    limited = _curvature_limited_size(base_size=1.0, radius=float(radii[0]), span=10.0)
+
+    assert 0.0 < radii[0] < 10.0
+    assert np.isclose(radii[0], radii[1])
+    assert 0.0 < limited < 1.0
+    assert _curvature_limited_size(1.0, float("inf"), 10.0) == 1.0

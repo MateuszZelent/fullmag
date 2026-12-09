@@ -32,20 +32,24 @@ class Feature:
             raise ValueError("feature endpoints must be three-dimensional")
         if not np.all(np.isfinite((*start, *end))):
             raise ValueError("feature endpoints must be finite")
-        if type(self.marker) is not int or self.marker < 0:
+        if isinstance(self.marker, (bool, np.bool_)) or not isinstance(self.marker, (int, np.integer)):
+            raise ValueError("feature marker must be a non-negative integer")
+        marker = int(self.marker)
+        if marker < 0:
             raise ValueError("feature marker must be a non-negative integer")
         if not np.isfinite(self.target_element_size_m) or self.target_element_size_m <= 0.0:
             raise ValueError("feature target element size must be finite and positive")
-        if self.kind not in {"air_gap", "ferromagnet"}:
+        if not isinstance(self.kind, str) or self.kind not in {"air_gap", "ferromagnet"}:
             raise ValueError("feature kind must be 'air_gap' or 'ferromagnet'")
-        if self.kind == "air_gap" and self.marker != 0:
+        if self.kind == "air_gap" and marker != 0:
             raise ValueError("air-gap features must use marker 0")
-        if self.kind == "ferromagnet" and self.marker == 0:
+        if self.kind == "ferromagnet" and marker == 0:
             raise ValueError("ferromagnetic features must use a positive marker")
         if np.linalg.norm(np.asarray(end) - np.asarray(start)) <= 0.0:
             raise ValueError("feature endpoints must not coincide")
         object.__setattr__(self, "start_m", start)
         object.__setattr__(self, "end_m", end)
+        object.__setattr__(self, "marker", marker)
         object.__setattr__(self, "target_element_size_m", float(self.target_element_size_m))
 
 
@@ -396,6 +400,54 @@ def _probe_epsilon(point: np.ndarray, triangle: np.ndarray, global_scale: float)
     return max(edge_scale * 1e-9, coordinate_scale * np.finfo(float).eps * 64.0)
 
 
+def _surface_curvature_radii(surfaces: Sequence[_Surface], span: float) -> np.ndarray:
+    """Estimate bounded radii from smooth neighboring triangle normals.
+
+    Edges with a large normal jump are treated as geometric creases rather than
+    smooth curvature. The radius estimate is clipped by the local edge scale
+    and body span so a coarse or noisy faceting cannot create an unbounded
+    refinement request.
+    """
+    radii = np.full(len(surfaces), np.inf, dtype=np.float64)
+    if len(surfaces) < 2 or span <= 0.0:
+        return radii
+    edges: dict[tuple[int, int], list[int]] = {}
+    centers = np.asarray([surface.triangle.mean(axis=0) for surface in surfaces])
+    for surface_index, surface in enumerate(surfaces):
+        a, b, c = surface.nodes
+        for edge in ((min(a, b), max(a, b)), (min(b, c), max(b, c)), (min(c, a), max(c, a))):
+            edges.setdefault(edge, []).append(surface_index)
+    maximum_smooth_angle = np.deg2rad(45.0)
+    for edge, adjacent in edges.items():
+        if len(adjacent) != 2:
+            continue
+        first, second = adjacent
+        dot = float(np.clip(np.dot(surfaces[first].normal, surfaces[second].normal), -1.0, 1.0))
+        angle = float(np.arccos(dot))
+        if angle <= 1e-5 or angle > maximum_smooth_angle:
+            continue
+        center_distance = float(np.linalg.norm(centers[first] - centers[second]))
+        if center_distance <= np.finfo(float).tiny:
+            continue
+        first_vertices = dict(zip(surfaces[first].nodes, surfaces[first].triangle, strict=True))
+        edge_length = float(np.linalg.norm(first_vertices[edge[0]] - first_vertices[edge[1]]))
+        radius = min(span, max(center_distance / angle, edge_length / np.pi))
+        radii[first] = min(radii[first], radius)
+        radii[second] = min(radii[second], radius)
+    return radii
+
+
+def _curvature_limited_size(base_size: float, radius: float, span: float) -> float:
+    """Apply a conservative chord limit at 5% of the local target sagitta."""
+    if not np.isfinite(radius) or radius <= 0.0 or base_size <= 0.0 or span <= 0.0:
+        return base_size
+    sagitta = min(0.05 * base_size, 1e-3 * span)
+    if sagitta <= 0.0 or sagitta >= radius:
+        return base_size
+    chord = 2.0 * np.sqrt(max(0.0, 2.0 * radius * sagitta - sagitta * sagitta))
+    return min(base_size, float(chord))
+
+
 def discover_features(
     mesh: "MeshData",
     *,
@@ -413,10 +465,17 @@ def discover_features(
     """
     if not isinstance(air, bool):
         raise TypeError("air must be a bool")
-    if not isinstance(bodies, set) or any(type(marker) is not int or marker <= 0 for marker in bodies):
+    if not isinstance(bodies, set) or any(
+        isinstance(marker, (bool, np.bool_))
+        or not isinstance(marker, (int, np.integer))
+        or int(marker) <= 0
+        for marker in bodies
+    ):
         raise ValueError("bodies must be a set of positive material markers")
-    if type(max_probes) is not int or max_probes <= 0:
+    bodies = {int(marker) for marker in bodies}
+    if isinstance(max_probes, (bool, np.bool_)) or not isinstance(max_probes, (int, np.integer)) or max_probes <= 0:
         raise ValueError("max_probes must be a positive integer")
+    max_probes = int(max_probes)
     if not bodies:
         return []
     nodes, cells, markers = _tet4_data(mesh)
@@ -475,15 +534,30 @@ def discover_features(
             hit_ids, hit_distances = _ray_triangle_hits(
                 origin, normal, body_span, candidate_ids, triangles
             )
-            entering = [
-                index for index, distance in zip(hit_ids, hit_distances, strict=True)
+            entering_positions = [
+                position for position, (index, distance) in enumerate(
+                    zip(hit_ids, hit_distances, strict=True)
+                )
                 if index != source_id
                 and distance > 2.0 * epsilon
                 and float(np.dot(normals[index], normal)) < -1e-9
             ]
-            if not entering:
+            if not entering_positions:
                 continue
-            target_id = entering[0]
+            first_distance = float(hit_distances[entering_positions[0]])
+            tie_tolerance = max(4.0 * epsilon, body_span * 1e-12)
+            coincident = [
+                position for position in entering_positions
+                if float(hit_distances[position]) <= first_distance + tie_tolerance
+            ]
+            target_position = min(
+                coincident,
+                key=lambda position: (
+                    float(np.dot(normals[hit_ids[position]], normal)),
+                    int(hit_ids[position]),
+                ),
+            )
+            target_id = int(hit_ids[target_position])
             opposing = float(np.dot(normals[target_id], normal))
             # A nearly grazing side wall is not an opposing normal clearance.
             if opposing > -0.15:
@@ -492,7 +566,7 @@ def discover_features(
             if pair in seen_pairs:
                 continue
             seen_pairs.add(pair)
-            endpoint = origin + normal * float(hit_distances[np.flatnonzero(hit_ids == target_id)[0]])
+            endpoint = origin + normal * float(hit_distances[target_position])
             distance = float(np.linalg.norm(endpoint - point))
             if distance <= epsilon:
                 continue
@@ -524,6 +598,7 @@ def discover_features(
         marker_lower = nodes[body_nodes].min(axis=0)
         marker_upper = nodes[body_nodes].max(axis=0)
         marker_span = float(np.linalg.norm(marker_upper - marker_lower))
+        curvature_radii = _surface_curvature_radii(surfaces, marker_span)
         ids = np.arange(len(surfaces), dtype=np.int64)
         selected = _sample_surface_ids(
             ids, triangles, normals, budget, (marker_lower, marker_upper)
@@ -541,28 +616,48 @@ def discover_features(
             hit_ids, hit_distances = _ray_triangle_hits(
                 origin, inward, marker_span, candidate_ids, triangles
             )
-            exits = [
-                index for index, distance in zip(hit_ids, hit_distances, strict=True)
+            exit_positions = [
+                position for position, (index, distance) in enumerate(
+                    zip(hit_ids, hit_distances, strict=True)
+                )
                 if index != source_id
                 and distance > 2.0 * epsilon
                 and float(np.dot(normals[index], inward)) > 1e-9
             ]
-            if not exits:
+            if not exit_positions:
                 continue
-            target_id = exits[0]
+            first_distance = float(hit_distances[exit_positions[0]])
+            tie_tolerance = max(4.0 * epsilon, marker_span * 1e-12)
+            coincident = [
+                position for position in exit_positions
+                if float(hit_distances[position]) <= first_distance + tie_tolerance
+            ]
+            target_position = max(
+                coincident,
+                key=lambda position: (
+                    float(np.dot(normals[hit_ids[position]], inward)),
+                    -int(hit_ids[position]),
+                ),
+            )
+            target_id = int(hit_ids[target_position])
             pair = (min(int(source_id), int(target_id)), max(int(source_id), int(target_id)))
             if pair in seen_pairs:
                 continue
             seen_pairs.add(pair)
-            endpoint = origin + inward * float(hit_distances[np.flatnonzero(hit_ids == target_id)[0]])
+            endpoint = origin + inward * float(hit_distances[target_position])
             distance = float(np.linalg.norm(endpoint - point))
             if distance <= epsilon:
                 continue
+            thickness_target = distance / 3.0
+            curvature_target = min(
+                _curvature_limited_size(thickness_target, float(curvature_radii[source_id]), marker_span),
+                _curvature_limited_size(thickness_target, float(curvature_radii[target_id]), marker_span),
+            )
             marker_features.append((pair, Feature(
                 start_m=tuple(float(value) for value in point),
                 end_m=tuple(float(value) for value in endpoint),
                 marker=int(marker),
-                target_element_size_m=distance / 3.0,
+                target_element_size_m=curvature_target,
                 kind="ferromagnet",
             )))
         marker_features.sort(key=lambda record: record[0])
@@ -704,8 +799,8 @@ def measure_features(
             ]
         else:
             coverage = 0.0
-            max_chord = 0.0
-            normalized = 0.0
+            max_chord = None
+            normalized = None
             distinct = 0
             coverage_deficit_m = length
             internal_gap_m = 0.0
@@ -720,6 +815,7 @@ def measure_features(
             coverage_deficit_m <= coverage_allowance_m + numerical_coverage_tolerance_m
             and internal_gap_m <= numerical_coverage_tolerance_m
             and distinct >= required_cells
+            and normalized is not None
             and normalized <= 1.0 + 1e-8
         )
         reports.append({
@@ -738,11 +834,15 @@ def measure_features(
             "coverage_allowance_m": float(coverage_allowance_m),
             "internal_gap_m": float(internal_gap_m),
             "maximum_chord_m": max_chord,
-            "maximum_normalized_chord": float(normalized),
+            "maximum_normalized_chord": float(normalized) if normalized is not None else None,
             "cell_lengths_m": chord_rows,
             "pass": bool(passed),
         })
-    normalized_values = [float(report["maximum_normalized_chord"]) for report in reports]
+    normalized_values = [
+        float(report["maximum_normalized_chord"])
+        for report in reports
+        if report["maximum_normalized_chord"] is not None
+    ]
     coverages = [float(report["coverage_fraction"]) for report in reports]
     counts = [int(report["distinct_tetrahedra"]) for report in reports]
     passed_count = sum(bool(report["pass"]) for report in reports)
@@ -751,7 +851,7 @@ def measure_features(
         "passed_features": passed_count,
         "failed_features": len(reports) - passed_count,
         "pass": passed_count == len(reports),
-        "maximum_normalized_chord": max(normalized_values, default=0.0),
+        "maximum_normalized_chord": max(normalized_values, default=None),
         "minimum_coverage_fraction": min(coverages, default=0.0),
         "minimum_distinct_tetrahedra": min(counts, default=0),
         "features": reports,
