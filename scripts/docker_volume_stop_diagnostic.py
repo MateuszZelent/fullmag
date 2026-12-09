@@ -1902,8 +1902,21 @@ def _publish_helper_reconciliation(
     proof_raw: bytes,
     terminal_raw: bytes,
     proof_name: str = "read-timeout-reconciliation-proof.json",
+    retired_cache_plan=None,
 ) -> None:
-    if proof_name not in {"read-timeout-reconciliation-proof.json", "startup-stop-reconciliation-proof.json"}:
+    cache_guard = ""
+    cache_check = ""
+    if proof_name == "retired-cache-timeout-proof.json" and isinstance(retired_cache_plan, dict):
+        from docker_volume_retired_cache_timeout import publication_guard
+        token = retired_cache_plan.get("attempt")
+        if (not isinstance(token, str) or not ATTEMPT_RE.fullmatch(token)
+                or root != "development/attempts/" + token or helper_id != retired_cache_plan.get("helper_container_id")
+                or receipt_sha256 != retired_cache_plan.get("receipt_sha256")):
+            _fail("Cache confirmation must use its original development helper and receipt")
+        cache_guard = publication_guard(control, root, retired_cache_plan)
+        cache_check = "verify_retired_cache; "
+    elif (retired_cache_plan is not None or proof_name not in
+          {"read-timeout-reconciliation-proof.json", "startup-stop-reconciliation-proof.json"}):
         _fail("Unsupported reconciliation proof name")
     active_path = shlex.quote(control.path("active"))
     receipt_path = shlex.quote(control.path(root + "/receipt.json"))
@@ -1938,7 +1951,7 @@ def _publish_helper_reconciliation(
     script = (
         "set -euo pipefail; umask 027; "
         f"test ! -L {directory}; test -d {directory}; test \"$(readlink -f {directory})\" = {directory}; "
-        + assert_original_pins()
+        + cache_guard + cache_check + assert_original_pins()
         + f"test ! -e {terminal_path}; test ! -L {terminal_path}; "
         + publish(proof_path, proof_raw)
         + assert_original_pins()
@@ -1946,7 +1959,7 @@ def _publish_helper_reconciliation(
         + f"test \"$(sha256sum {proof_path} | cut -d' ' -f1)\" = {shlex.quote(_sha256(proof_raw))}; "
         + f"test ! -e {preflight_path}; test ! -L {preflight_path}; "
         + f"test ! -e {diagnostic_terminal_path}; test ! -L {diagnostic_terminal_path}; "
-        + publish(terminal_path, terminal_raw)
+        + cache_check + publish(terminal_path, terminal_raw)
         + f"sync {directory}; sync /control; printf 'RECONCILED\\n'"
     )
     script = control._namespace_guard(script)

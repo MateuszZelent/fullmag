@@ -96,6 +96,7 @@ def run_gate(
     *,
     skip_rust: bool = False,
     skip_ui: bool = False,
+    allow_ci_cargo: bool = False,
     container_backend: str | None = None,
     container_frontend: str | None = None,
 ) -> dict[str, object]:
@@ -117,6 +118,11 @@ def run_gate(
             rust_cmds = [
                 (["docker", "exec", "-w", "/opt/fullmag/source", "-e", "CARGO_TARGET_DIR=/workspace/.fullmag-build/cargo-targets/direct", container_backend, "cargo", "test", "--locked", "--lib", "-p", "fullmag-authoring", "mtj"], REPO_ROOT, None),
                 (["docker", "exec", "-w", "/opt/fullmag/source", "-e", "CARGO_TARGET_DIR=/workspace/.fullmag-build/cargo-targets/direct", container_backend, "cargo", "test", "--locked", "--lib", "-p", "fullmag-api", "mtj_authoring"], REPO_ROOT, None),
+            ]
+        elif allow_ci_cargo and os.environ.get("GITHUB_ACTIONS") == "true":
+            rust_cmds = [
+                (["cargo", "test", "--locked", "--lib", "-p", "fullmag-authoring", "mtj"], REPO_ROOT, None),
+                (["cargo", "test", "--locked", "--lib", "-p", "fullmag-api", "mtj_authoring"], REPO_ROOT, None),
             ]
         else:
             raise ValueError("Refusing to invoke host cargo; pass --container-backend <name> or --skip-rust")
@@ -206,6 +212,7 @@ def main() -> int:
     )
     parser.add_argument("--skip-rust", action="store_true")
     parser.add_argument("--skip-ui", action="store_true")
+    parser.add_argument("--allow-ci-cargo", action="store_true")
     parser.add_argument("--container-backend", default=None)
     parser.add_argument("--container-frontend", default=None)
     args = parser.parse_args()
@@ -215,6 +222,7 @@ def main() -> int:
             output_path,
             skip_rust=args.skip_rust,
             skip_ui=args.skip_ui,
+            allow_ci_cargo=args.allow_ci_cargo,
             container_backend=args.container_backend,
             container_frontend=args.container_frontend,
         )

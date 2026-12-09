@@ -2110,7 +2110,7 @@ def _build_environment(
     return environment
 
 
-def _hash_package(root: Path) -> list[dict[str, Any]]:
+def _hash_package(root: Path, *, require_postprocess: bool = True) -> list[dict[str, Any]]:
     if root.is_symlink() or not root.is_dir():
         _fail("built package root is not a regular directory")
     for relative in REQUIRED_PACKAGE_PATHS:
@@ -2123,13 +2123,14 @@ def _hash_package(root: Path) -> list[dict[str, Any]]:
     if marker != "cuda-fem-gpu":
         _fail(f"canonical build did not produce strict CUDA/FEM GPU mode: {marker!r}")
     libraries = []
-    for pattern in ("lib/libfullmag_fdm.so*", "lib/libfullmag_fem.so*"):
+    for prefix in PACKAGE_LIBRARY_PREFIXES:
+        pattern = f"lib/{prefix}*"
         matches = sorted(root.glob(pattern))
-        if not matches or any(path.is_symlink() or not path.is_file() for path in matches):
+        if prefix == "libfullmag_postprocess.so":
+            if require_postprocess and (root / "lib" / prefix) not in matches:
+                _fail(f"built package is missing required output: lib/{prefix}")
+        elif not matches:
             _fail(f"built package is missing native library family: {pattern}")
-        libraries.extend(matches)
-    for pattern in ("lib/libfullmag_postprocess.so*",):
-        matches = sorted(root.glob(pattern))
         if any(path.is_symlink() or not path.is_file() for path in matches):
             _fail(f"built package contains invalid native library family: {pattern}")
         libraries.extend(matches)
@@ -2204,7 +2205,9 @@ def _validated_package(
     lanes = receipt.get("execution_lanes")
     if not isinstance(lanes, dict) or set(lanes) != set(LANES):
         _fail(f"{name} receipt does not attest all four execution lanes")
-    records = _hash_package(root)
+    # Receipts from before native postprocessing may legitimately omit the library.
+    # Compare their exact inventory so they can be rotated into rollback on upgrade.
+    records = _hash_package(root, require_postprocess=False)
     if receipt.get("artifacts") != records:
         _fail(f"{name} artifacts differ from its build receipt")
     return receipt, receipt_bytes, _package_children(
@@ -4058,7 +4061,7 @@ def _known_failed_candidate_path(relative: str) -> bool:
         return False
     return bool(
         re.fullmatch(
-            r"libfullmag_(?:fdm|fem)\.so(?:\.[A-Za-z0-9._-]+)?",
+            r"libfullmag_(?:fdm|fem|postprocess)\.so(?:\.[A-Za-z0-9._-]+)?",
             relative[4:],
         )
     )

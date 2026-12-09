@@ -4465,37 +4465,25 @@ fn interlayer_exchange_unsupported_blocks_runtime_plan_with_public_kind() {
 }
 
 #[test]
-fn fdm_magnetoelastic_term_is_rejected_until_fdm_lane_exists() {
-    let mut ir = ProblemIR::bootstrap_example();
-    ir.energy_terms = vec![fullmag_ir::EnergyTermIR::Magnetoelastic {
-        magnet: "strip".to_string(),
-        body: "solid".to_string(),
-        law: "cubic".to_string(),
-    }];
-    ir.elastic_materials = vec![fullmag_ir::ElasticMaterialIR {
-        name: "elastic".to_string(),
-        c11: 2.0e11,
-        c12: 1.2e11,
-        c44: 8.0e10,
-        density: 8700.0,
-        mechanical_damping: None,
-    }];
-    ir.elastic_bodies = vec![fullmag_ir::ElasticBodyIR {
-        name: "solid".to_string(),
-        geometry: "strip".to_string(),
-        elastic_material: "elastic".to_string(),
-    }];
-    ir.magnetostriction_laws = vec![fullmag_ir::MagnetostrictionLawIR::Cubic {
-        name: "cubic".to_string(),
-        b1: 1.0e6,
-        b2: -2.0e6,
-    }];
-    ir.mechanical_loads = vec![fullmag_ir::MechanicalLoadIR::PrescribedStrain {
-        strain: [1.0e-4, 0.0, 0.0, 0.0, 0.0, 0.0],
-    }];
+fn fdm_legacy_magnetoelastic_lowers_prescribed_strain_and_cubic_coupling() {
+    let mut problem = fem_shared_domain_ir_for_magnetoelastic();
+    problem.backend_policy.requested_backend = BackendTarget::Fdm;
+    // The common strip is 6 nm thick; use a commensurate FDM grid.
+    let hints = problem.backend_policy.discretization_hints.as_mut().unwrap();
+    hints.fdm.as_mut().unwrap().cell[2] = 2e-9;
 
-    let err = plan(&ir).expect_err("FDM Magnetoelastic should be rejected");
-    assert!(err.reasons.iter().any(|r| r.contains("semantic-only")));
+    problem.study.sampling_mut().outputs.clear();
+    let plan = plan(&problem).expect("FDM supports legacy prescribed strain");
+    let BackendPlanIR::Fdm(fdm) = plan.backend_plan else {
+        panic!("expected a single-domain FDM plan");
+    };
+    assert_eq!(fdm.mel_b1, Some(1.1e6));
+    assert_eq!(fdm.mel_b2, Some(-2.2e6));
+    assert_eq!(
+        fdm.mel_uniform_strain,
+        Some([1.0e-4, 2.0e-4, 0.0, 3.0e-5, 0.0, 0.0])
+    );
+    assert!(fdm.elastodynamics.is_none());
 }
 
 #[test]
@@ -21803,14 +21791,36 @@ fn cuda_centered_embedding_is_exact_and_rejects_resampling_or_displacement() {
 }
 
 #[test]
-fn cuda_centered_embedding_restricts_execution_without_changing_identity_support() {
-    let plan = centered_cuda_embedding_fixture();
-    let mut single = plan.clone(); single.precision = fullmag_ir::ExecutionPrecision::Single;
-    let mut rk4 = plan.clone(); rk4.integrator = fullmag_ir::IntegratorChoice::Rk4;
-    let mut variable = plan.clone(); variable.fixed_timestep = None;
-    for unsupported in [single, rk4, variable] {
-        assert!(fdm_multilayer_cuda_aligned_embedding_error(&unsupported).is_some());
+fn cuda_centered_embedding_admits_fixed_step_rk_and_rejects_unsupported_controls() {
+    use fullmag_ir::{ExecutionPrecision, IntegratorChoice};
+
+    let mut plan = centered_cuda_embedding_fixture();
+    for precision in [ExecutionPrecision::Single, ExecutionPrecision::Double] {
+        plan.precision = precision;
+        for integrator in [
+            IntegratorChoice::Heun,
+            IntegratorChoice::Rk4,
+            IntegratorChoice::Rk23,
+        ] {
+            plan.integrator = integrator;
+            assert_eq!(
+                fdm_multilayer_cuda_aligned_embedding_error(&plan),
+                None,
+                "fixed-step {precision:?} {integrator:?}"
+            );
+        }
     }
+
+    for integrator in [IntegratorChoice::Rk45, IntegratorChoice::Abm3] {
+        plan.integrator = integrator;
+        assert!(
+            fdm_multilayer_cuda_aligned_embedding_error(&plan).is_some(),
+            "unexpected admission of {integrator:?}"
+        );
+    }
+    plan.integrator = IntegratorChoice::Heun;
+    plan.fixed_timestep = None;
+    assert!(fdm_multilayer_cuda_aligned_embedding_error(&plan).is_some());
 }
 mod material_audit_fdm;
 mod material_audit_fem;

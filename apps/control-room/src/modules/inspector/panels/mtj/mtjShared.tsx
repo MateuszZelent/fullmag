@@ -5,6 +5,7 @@ import {
   useEffect,
   useId,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -25,6 +26,7 @@ import type {
 import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import type { ResourceKey } from "@/kernel/resources/resourceTypes";
 import { useValidateMtjCandidate } from "@/kernel/resources/mtjAuthoringResources";
+import { usePhysicsGraphResource } from "@/kernel/resources/physicsGraphResources";
 import {
   sessionRequestScopeKey,
   type SessionResourceIdentity,
@@ -35,6 +37,7 @@ import {
 } from "@/kernel/resources/useSessionStatus";
 import { useKernel } from "@/kernel/KernelContext";
 import type { Selection } from "@/kernel/selection/selectionTypes";
+import { selectionForPhysicsGraphModule } from "@/modules/explorer/public";
 import {
   getMtjAuthoringCapability,
   type EvaluatedMtjCapability,
@@ -447,7 +450,7 @@ export function SurfaceSelectorEditor({
   );
 }
 
-export function MtjPanelHost<TDraft extends object, TRecord>({
+export function MtjPanelHost<TDraft extends { id: string; exists: boolean }, TRecord>({
   family,
   specId,
   selection,
@@ -644,11 +647,41 @@ export function MtjPanelHost<TDraft extends object, TRecord>({
     [selection, specId, selectedId],
   );
 
+  const kernel = useKernel();
+  const sessionScopeKey = sessionRequestScopeKey(useSessionResourceIdentity());
+  const draftNodeId = selection.ref && "draft" in selection.ref && selection.ref.draft
+    ? selection.nodeId : null;
+  const pendingCreate = useRef<{ id: string; origin: string; scope: string } | null>(null);
+  const controllerOptions = useMemo(() => ({
+    onApplied: (draft: TDraft) => {
+      if (!draft.exists && draftNodeId && sessionScopeKey) {
+        pendingCreate.current = { id: draft.id.trim(), origin: draftNodeId, scope: sessionScopeKey };
+      }
+    },
+  }), [draftNodeId, sessionScopeKey]);
   const controller = useInspectorSpecController(
     enhancedSpec,
     effectiveSelection,
     baseline,
+    undefined,
+    controllerOptions,
   );
+  const graph = usePhysicsGraphResource({ enabled: draftNodeId !== null });
+  // The dirty guard must observe the acknowledged draft before the new row is selected.
+  useEffect(() => {
+    const created = pendingCreate.current;
+    if (!created) return;
+    if (created.origin !== draftNodeId || created.scope !== sessionScopeKey) {
+      pendingCreate.current = null;
+      return;
+    }
+    if (controller.dirty || controller.applying || !graph.data) return;
+    const next = selectionForPhysicsGraphModule(graph.data, family, created.id);
+    if (next) {
+      pendingCreate.current = null;
+      kernel.selection.set(next, "inspector");
+    }
+  }, [controller.applying, controller.dirty, draftNodeId, family, graph.data, kernel.selection, sessionScopeKey]);
 
   useEffect(() => {
     onDraftChange?.(controller.draft);

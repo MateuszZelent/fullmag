@@ -20,6 +20,24 @@ describe("session resource identity", () => {
     expect(confirmedSessionResourceIdentity(identity, collection([{ current: false, session_id: "session-a" }]))).toBeNull();
     expect(confirmedSessionResourceIdentity(identity, collection([{ current: true, session_id: "session-a" }]))).toBe(identity);
   });
+  it("keeps the header session scope stable when only runtime status advances", () => {
+    const session = {
+      session_id: "session-a",
+      session_epoch: "epoch-1",
+      request_scope_epoch: "api:1",
+    };
+    const status = (revision: number) => ({
+      session: { ...session },
+      resources: { command_completion_revision: revision, field_revision: revision },
+    }) as unknown as import("../api/apiTypes").LiveStatusResource;
+    const before = sessionResourceIdentityFromStatus(status(1));
+    const after = sessionResourceIdentityFromStatus(status(2));
+    expect(before).not.toBeNull();
+    expect(before).not.toBe(after);
+    expect(sessionResourceIdentitiesEqual(before, after)).toBe(true);
+    expect(sessionRequestScopeKey(before)).toBe(sessionRequestScopeKey(after));
+  });
+
   it("makes identical resource paths distinct across session epochs", () => {
     const first = { sessionId: "session-1", sessionEpoch: "epoch-1", requestScopeEpoch: "api:1" };
     const second = { sessionId: "session-1", sessionEpoch: "epoch-2", requestScopeEpoch: "api:2" };

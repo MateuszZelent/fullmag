@@ -35,6 +35,7 @@ HELPER_COPY_NAME = "docker_host_ledger.sh"
 MAX_HELPER_BYTES = 256 * 1024
 MAX_COMPOSE_BYTES = 256 * 1024
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024
+DAEMON_INFO_TIMEOUT = 120
 _PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
 _IMAGE_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _WINDOWS_ABS_RE = re.compile(r"^[A-Za-z]:[\\/].*")
@@ -431,7 +432,9 @@ def _unknown(error: BaseException) -> bool:
 def _daemon_info(
     docker_callable: Callable[..., Any], *, include_capacity: bool = False
 ) -> dict[str, Any]:
-    stdout, stderr, combined = _invoke(docker_callable, "info", "--format", "{{json .}}", timeout=30)
+    stdout, stderr, combined = _invoke(
+        docker_callable, "info", "--format", "{{json .}}", timeout=DAEMON_INFO_TIMEOUT
+    )
     text = stdout.strip() or combined.strip()
     try:
         document = json.loads(text)

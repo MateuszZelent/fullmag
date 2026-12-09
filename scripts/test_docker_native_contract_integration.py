@@ -181,6 +181,7 @@ class NativeContractIntegrationTests(unittest.TestCase):
                 library_root = install_root / "lib"
                 library_root.mkdir(parents=True, exist_ok=True)
                 (library_root / "libfullmag_fdm.so.1").write_bytes(b"FDM package library fixture")
+                (library_root / "libfullmag_postprocess.so").write_bytes(b"postprocess package library fixture")
                 (library_root / "libfullmag_fem.so.0").write_bytes(b"FEM package library fixture")
                 (library_root / "libfullmag_fem.so").symlink_to("libfullmag_fem.so.0")
                 log_path.write_bytes(make_log_bytes)

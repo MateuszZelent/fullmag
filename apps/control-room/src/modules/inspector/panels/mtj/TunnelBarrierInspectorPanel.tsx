@@ -117,21 +117,6 @@ export function TunnelBarrierInspectorPanel({ selection }: InspectorPanelProps) 
         : draft.id.trim();
       if (!knownSelected && committedId) {
         setLocalId(committedId);
-        kernel.selection.set(
-          {
-            kind: "physics.tunnel-barrier",
-            label: committedId,
-            nodeId: `model:physics:tunnel-barriers:${committedId}`,
-            objectId: null,
-            ref: {
-              kind: "physics.tunnel-barrier",
-              nodeId: `model:physics:tunnel-barriers:${committedId}`,
-              tunnelBarrierId: committedId,
-              type: "tunnel-barrier",
-            },
-          },
-          "inspector",
-        );
       }
     },
     [kernel, knownSelected, session],

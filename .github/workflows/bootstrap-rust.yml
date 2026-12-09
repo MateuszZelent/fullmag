@@ -73,6 +73,12 @@ jobs:
       - name: Run the Docker API-exit drain contracts
         run: python -B -m unittest discover -s scripts -p 'test_docker_volume_api_exit_stop.py'
 
+      - name: Verify unadmitted API and scheduler stops
+        run: |
+          python -B -m unittest discover -s scripts -p 'test_docker_volume_empty_api_abort.py'
+          python -B -m unittest discover -s scripts -p 'test_docker_volume_scheduler_timeout*.py'
+          python -B -m unittest discover -s scripts -p 'test_docker_volume_retired_cache_timeout*.py'
+
       - name: Run execution-intent roundtrip contracts
         env:
           RUST_MIN_STACK: 8388608
@@ -125,6 +131,9 @@ jobs:
           cargo test --locked -p fullmag-plan --lib spin_transport::tests
           cargo test --locked -p fullmag-runner --lib fdm::cpu::spin_transport::tests
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-native --lib native_fem::steady_transport::tests::gpu_rk_source_requires_explicit_one_way_cpu_transport -- --exact
+
+      - name: Run MTJ authoring parameter parity (Manifest + Python + Rust)
+        run: python3 -B scripts/verify_mtj_authoring_parameter_parity.py --allow-ci-cargo --skip-ui --output "$RUNNER_TEMP/mtj-authoring-parity-rust.json"
 
       - name: Verify buffered stage tables and asynchronous field output
         shell: bash

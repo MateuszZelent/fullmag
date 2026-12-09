@@ -69,6 +69,24 @@ class ChangedPathTests(unittest.TestCase):
 
 
 class GatePlanTests(unittest.TestCase):
+    def test_extended_bootstrap_is_limited_to_workflow_wiring_changes(self):
+        for path in (
+            ".github/workflows/ci-required.yml",
+            "scripts/ci/ci_required.py",
+            ".github/workflows/bootstrap.yml",
+            ".github/workflows/fem-positive-mass-contract.yml",
+            ".github/workflows/eigensolve-native-receipt-contracts.yml",
+            ".github/workflows/eigensolve-api-source-contracts.yml",
+            ".github/workflows/eigensolve-authoring-policy-contracts.yml",
+            ".github/workflows/eigensolve-spectrum-scope-contracts.yml",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(ci_required.bootstrap_qualification_required([path]))
+        for path in (".github/workflows/documentation.yml", "backends/fem/solver.cpp", "public_docs/site/index.md"):
+            with self.subTest(path=path):
+                self.assertFalse(ci_required.bootstrap_qualification_required([path]))
+        self.assertFalse(ci_required.bootstrap_qualification_required([]))
+
     def test_empty_diff_selects_the_full_stack(self):
         rules = {"docs": ["public_docs/site/**"]}
         self.assertEqual(

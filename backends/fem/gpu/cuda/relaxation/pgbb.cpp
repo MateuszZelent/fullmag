@@ -12,6 +12,7 @@
 #include "gpu/cuda/relaxation/bb_exchange_mass.hpp"
 
 #include "context.hpp"
+#include "gpu/cuda/interactions/mtj/interlayer_exchange_kernels.hpp"
 #include "gpu/cuda/mechanics/mechanical_state.hpp"
 
 #include <cstring>
@@ -30,7 +31,6 @@
 #include "cpu/mfem/relaxation/relaxation_math.hpp"
 #include "gpu/cuda/relaxation/direct_energy_increment.hpp"
 #include "gpu/cuda/relaxation/pgbb_kernels.hpp"
-#include "gpu/cuda/interactions/mtj/interlayer_exchange_kernels.hpp"
 #include "gpu/cuda/reductions/reduction_kernels.hpp"
 #include "src/relaxation_numerics.hpp"
 

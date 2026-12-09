@@ -1,5 +1,5 @@
 import { Atom, Layers, SlidersHorizontal } from "lucide-react";
-import { act } from "react";
+import { act, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -118,6 +118,33 @@ afterEach(() => {
 });
 
 describe("useInspectorSpecController", () => {
+  it("keeps the clean draft stable after switching between records in the same panel", () => {
+    const env = installSimulationPreparationTestDom();
+    restoreDom = env.restore;
+    const container = env.document.createElement("div");
+    env.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const spec = createMaterialSpec(async () => true);
+    const baseline = { ms: 8e5, alpha: 0.008, showVectors: true };
+    const nextSelection = { ...SELECTION_A, nodeId: "model:objects:second:material" };
+    const onDraftChange = vi.fn();
+
+    function Harness({ selection }: { selection: Selection }) {
+      const { draft } = useInspectorSpecController(spec, selection, baseline);
+      useEffect(() => {
+        onDraftChange(draft);
+      }, [draft]);
+      return null;
+    }
+
+    act(() => root.render(<Harness selection={SELECTION_A} />));
+    act(() => root.render(<Harness selection={nextSelection} />));
+    expect(onDraftChange).toHaveBeenCalledTimes(2);
+    act(() => root.render(<Harness selection={nextSelection} />));
+    expect(onDraftChange).toHaveBeenCalledTimes(2);
+    act(() => root.unmount());
+  });
+
   it("clears parse errors only for fields explicitly replaced by a draft patch", () => {
     const env = installSimulationPreparationTestDom();
     restoreDom = env.restore;

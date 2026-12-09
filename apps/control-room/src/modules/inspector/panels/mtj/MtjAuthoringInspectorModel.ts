@@ -119,7 +119,6 @@ export interface ExchangeBiasDraft {
   afGrainSizeM: string;
   afSeed: string;
   schemaVersion: string;
-  formulaVersion: string;
 }
 
 export interface InterfacialAnisotropyDraft {
@@ -359,7 +358,7 @@ export function tunnelBarrierDraft(
     torkanceFlB1: numString(value?.torkance_fl_b1, "0"),
     torkanceFlB2: numString(value?.torkance_fl_b2, "0"),
     schemaVersion: value?.schema_version ?? "mtj_tunnel_barrier.v1",
-    formulaVersion: value?.formula_version ?? "bdr_slonczewski.v1",
+    formulaVersion: value?.formula_version ?? "tunnel_barrier_bdr_torkance.fullmag.v1",
   };
 }
 
@@ -405,7 +404,7 @@ export function buildTunnelBarrier(draft: TunnelBarrierDraft): KnownSceneTunnelB
     torkance_fl_b1: parseRequiredNumber(draft.torkanceFlB1, "torkanceFlB1"),
     torkance_fl_b2: parseRequiredNumber(draft.torkanceFlB2, "torkanceFlB2"),
     schema_version: draft.schemaVersion.trim() || "mtj_tunnel_barrier.v1",
-    formula_version: draft.formulaVersion.trim() || "bdr_slonczewski.v1",
+    formula_version: draft.formulaVersion.trim() || "tunnel_barrier_bdr_torkance.fullmag.v1",
   };
 }
 
@@ -476,8 +475,7 @@ export function exchangeBiasDraft(
     afAnisotropyJpm3: numString(value?.af_anisotropy_Jpm3, ""),
     afGrainSizeM: numString(value?.af_grain_size_m, ""),
     afSeed: value?.af_seed !== undefined && value?.af_seed !== null ? String(value.af_seed) : "",
-    schemaVersion: value?.schema_version ?? "exchange_bias.v1",
-    formulaVersion: value?.formula_version ?? "exchange_bias.fullmag.v1",
+    schemaVersion: value?.schema_version ?? "mtj_exchange_bias.v1",
   };
 }
 
@@ -508,8 +506,10 @@ export function buildExchangeBias(draft: ExchangeBiasDraft): KnownSceneExchangeB
     af_anisotropy_Jpm3: parseOptionalPositiveNumber(draft.afAnisotropyJpm3, "afAnisotropyJpm3"),
     af_grain_size_m: parseOptionalPositiveNumber(draft.afGrainSizeM, "afGrainSizeM"),
     af_seed,
-    schema_version: draft.schemaVersion.trim() || "exchange_bias.v1",
-    formula_version: draft.formulaVersion.trim() || "exchange_bias.fullmag.v1",
+    schema_version: draft.schemaVersion.trim() || "mtj_exchange_bias.v1",
+    formula_version: draft.afModel === "static_unidirectional"
+      ? "exchange_bias_unidirectional.fullmag.v1"
+      : "exchange_bias_rotatable_af.fullmag.v1",
   };
 }
 
@@ -567,8 +567,8 @@ export function interfacialAnisotropyDraft(
       typeof norm?.[1] === "number" ? norm[1] : 0,
       typeof norm?.[2] === "number" ? norm[2] : 1,
     ],
-    schemaVersion: value?.schema_version ?? "interfacial_anisotropy.v1",
-    formulaVersion: value?.formula_version ?? "ipma_vcma.fullmag.v1",
+    schemaVersion: value?.schema_version ?? "mtj_interfacial_anisotropy.v1",
+    formulaVersion: value?.formula_version ?? "interfacial_pma_vcma.fullmag.v1",
   };
 }
 
@@ -591,8 +591,8 @@ export function buildInterfacialAnisotropy(
     barrier_thickness: parseOptionalPositiveNumber(draft.barrierThickness, "barrierThickness"),
     tunnel_barrier_id: draft.tunnelBarrierId.trim() || null,
     normal,
-    schema_version: draft.schemaVersion.trim() || "interfacial_anisotropy.v1",
-    formula_version: draft.formulaVersion.trim() || "ipma_vcma.fullmag.v1",
+    schema_version: draft.schemaVersion.trim() || "mtj_interfacial_anisotropy.v1",
+    formula_version: draft.formulaVersion.trim() || "interfacial_pma_vcma.fullmag.v1",
   };
 }
 
@@ -655,7 +655,7 @@ export function externalCircuitDraft(
     rfPhaseRad: numString(value?.rf_phase_rad, "0"),
     fieldLineDriveJson: value?.field_line_drive ? JSON.stringify(value.field_line_drive, null, 2) : "",
     dcEnvelopeJson: value?.dc_envelope ? JSON.stringify(value.dc_envelope, null, 2) : "",
-    schemaVersion: value?.schema_version ?? "external_circuit.v1",
+    schemaVersion: value?.schema_version ?? "mtj_external_circuit.v1",
   };
 }
 
@@ -702,7 +702,7 @@ export function buildExternalCircuit(draft: ExternalCircuitDraft): KnownSceneExt
     rf_phase_rad: parseRequiredNumber(draft.rfPhaseRad, "rfPhaseRad"),
     field_line_drive,
     dc_envelope,
-    schema_version: draft.schemaVersion.trim() || "external_circuit.v1",
+    schema_version: draft.schemaVersion.trim() || "mtj_external_circuit.v1",
   };
 }
 

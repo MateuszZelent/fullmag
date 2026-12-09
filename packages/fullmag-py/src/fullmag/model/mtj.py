@@ -7,7 +7,7 @@ and ``docs/physics/1020`` and freezes JSON payloads matching
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Any, Mapping, Sequence
 
@@ -229,10 +229,10 @@ class ExchangeBiasInterface:
     af_seed: int | None = None
     id: str | None = None
     enabled: bool = True
-    _selector_ir: SurfaceSelector = None  # type: ignore[assignment]
-    _target_object_id: str = ""
-    _resolved_id: str = ""
-    _unit_direction: tuple[float, float, float] = (0.0, 1.0, 0.0)
+    _selector_ir: SurfaceSelector = field(init=False, repr=False, compare=False)
+    _target_object_id: str = field(init=False, repr=False, compare=False)
+    _resolved_id: str = field(init=False, repr=False, compare=False)
+    _unit_direction: tuple[float, float, float] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         target_id = resolve_mtj_object_id(self.target, "target")
@@ -318,10 +318,10 @@ class InterfacialAnisotropy:
     tunnel_barrier_id: str | None = None
     id: str | None = None
     enabled: bool = True
-    _selector_ir: SurfaceSelector = None  # type: ignore[assignment]
-    _target_object_id: str = ""
-    _resolved_id: str = ""
-    _unit_normal: tuple[float, float, float] = (0.0, 0.0, 1.0)
+    _selector_ir: SurfaceSelector = field(init=False, repr=False, compare=False)
+    _target_object_id: str = field(init=False, repr=False, compare=False)
+    _resolved_id: str = field(init=False, repr=False, compare=False)
+    _unit_normal: tuple[float, float, float] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         target_id = resolve_mtj_object_id(self.target, "target")
@@ -409,8 +409,8 @@ class TunnelBarrierInterface:
     surface_selector: SurfaceSelector | str | None = None
     id: str | None = None
     enabled: bool = True
-    _selector_ir: SurfaceSelector = None  # type: ignore[assignment]
-    _resolved_id: str = ""
+    _selector_ir: SurfaceSelector = field(init=False, repr=False, compare=False)
+    _resolved_id: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         selector_obj = coerce_pair_surface_selector(

@@ -1,0 +1,1123 @@
+{
+  "document": {
+    "path": "public_docs/site/python-api/interactions/mtj-interfaces.md",
+    "reviewed_revision": "ba7168104e292d17d91440e9896fcb6349f6f4d9"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "documented",
+      "reason": "authoring, IR, broken_h1_robin / volumetric_effective_sigma barrier, and ExternalCircuitDae documented"
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "documented",
+      "reason": "authoring and IR documented; runtime gated by planner capability policy"
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "documented",
+      "reason": "authoring, IR, multilayer face-pair interface, and ExternalCircuitDae documented"
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "documented",
+      "reason": "authoring and IR documented; runtime gated by planner capability policy"
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-mtj-exchange-bias",
+      "symbols": [
+        "sym_w_eb",
+        "sym_j_eb",
+        "sym_k_rot",
+        "sym_m",
+        "sym_pin"
+      ],
+      "sources": [
+        "src_exchange_bias",
+        "src_ir_exchange_bias",
+        "src_face_terms"
+      ]
+    },
+    {
+      "id": "eq-mtj-ipma-vcma",
+      "symbols": [
+        "sym_w_pma",
+        "sym_k_s",
+        "sym_xi_vcma",
+        "sym_v_b",
+        "sym_thick",
+        "sym_m",
+        "sym_normal",
+        "sym_phi_r",
+        "sym_phi_f"
+      ],
+      "sources": [
+        "src_interfacial_anisotropy",
+        "src_ir_interfacial_anisotropy",
+        "src_face_terms",
+        "src_eb_test"
+      ]
+    },
+    {
+      "id": "eq-mtj-bdr-conductance",
+      "symbols": [
+        "sym_s",
+        "sym_theta",
+        "sym_mf",
+        "sym_mr",
+        "sym_ra_p",
+        "sym_tmr0",
+        "sym_g0",
+        "sym_gs",
+        "sym_g",
+        "sym_c1",
+        "sym_c2",
+        "sym_v_b",
+        "sym_v_half",
+        "sym_q",
+        "sym_jn"
+      ],
+      "sources": [
+        "src_tunnel_barrier",
+        "src_ir_tunnel_barrier",
+        "src_chord",
+        "src_chord_test"
+      ]
+    },
+    {
+      "id": "eq-mtj-external-circuit",
+      "symbols": [
+        "sym_itot",
+        "sym_imtj",
+        "sym_gsh",
+        "sym_vj",
+        "sym_c_pad",
+        "sym_t"
+      ],
+      "sources": [
+        "src_external_circuit",
+        "src_engine_circuit_dae",
+        "src_junction"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "sym_j_eb",
+      "latex": "$J_{\\mathrm{eb}}$",
+      "meaning": "Unidirectional exchange-bias areal coupling constant",
+      "si_unit": "$\\mathrm{J/m^2}$"
+    },
+    {
+      "id": "sym_k_rot",
+      "latex": "$K_{\\mathrm{rot}}$",
+      "meaning": "Uniaxial areal energy coefficient along the fixed pinning direction",
+      "si_unit": "$\\mathrm{J/m^2}$"
+    },
+    {
+      "id": "sym_k_s",
+      "latex": "$K_s$",
+      "meaning": "Interfacial perpendicular magnetic anisotropy energy density",
+      "si_unit": "$\\mathrm{J/m^2}$"
+    },
+    {
+      "id": "sym_xi_vcma",
+      "latex": "$\\xi_{\\mathrm{VCMA}}$",
+      "meaning": "Linear voltage-controlled magnetic anisotropy coefficient",
+      "si_unit": "$\\mathrm{J\\,V^{-1}\\,m^{-1}}$"
+    },
+    {
+      "id": "sym_ra_p",
+      "latex": "$R A_{\\mathrm{P}}$",
+      "meaning": "Parallel-state tunnel barrier resistance-area product",
+      "si_unit": "$\\Omega\\,\\mathrm{m}^2$"
+    },
+    {
+      "id": "sym_tmr0",
+      "latex": "$\\mathrm{TMR}_0$",
+      "meaning": "Zero-bias tunnel magnetoresistance ratio",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_v_half",
+      "latex": "$V_{1/2}$",
+      "meaning": "Half-maximum TMR bias roll-off voltage",
+      "si_unit": "$\\mathrm{V}$"
+    },
+    {
+      "id": "sym_v_b",
+      "latex": "$V_b$",
+      "meaning": "Instantaneous local bias voltage across the tunnel barrier",
+      "si_unit": "$\\mathrm{V}$"
+    },
+    {
+      "id": "sym_c_pad",
+      "latex": "$C_{\\mathrm{pad}}$",
+      "meaning": "Parasitic bond-pad shunt capacitance",
+      "si_unit": "$\\mathrm{F}$"
+    },
+    {
+      "id": "sym_w_eb",
+      "latex": "$w_{\\mathrm{eb}}$",
+      "meaning": "Exchange-bias surface energy density",
+      "si_unit": "$\\mathrm{J/m^2}$"
+    },
+    {
+      "id": "sym_w_pma",
+      "latex": "$w_{\\mathrm{PMA}}$",
+      "meaning": "Anisotropy surface energy density at fixed voltage",
+      "si_unit": "$\\mathrm{J/m^2}$"
+    },
+    {
+      "id": "sym_m",
+      "latex": "$\\mathbf m$",
+      "meaning": "Unit magnetization on the selected face",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_mf",
+      "latex": "$\\mathbf m_{\\mathrm{free}}$",
+      "meaning": "Unit magnetization on the free side",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_mr",
+      "latex": "$\\mathbf m_{\\mathrm{ref}}$",
+      "meaning": "Unit magnetization on the reference side",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_pin",
+      "latex": "$\\hat{\\mathbf u}$",
+      "meaning": "Unit pinning direction",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_normal",
+      "latex": "$\\hat{\\mathbf n}$",
+      "meaning": "Unit easy axis for surface anisotropy",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_thick",
+      "latex": "$t_{\\mathrm{ox}}$",
+      "meaning": "Electrical barrier thickness",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "sym_phi_r",
+      "latex": "$\\phi_{\\mathrm{ref}}$",
+      "meaning": "Reference-side local potential",
+      "si_unit": "$\\mathrm V$"
+    },
+    {
+      "id": "sym_phi_f",
+      "latex": "$\\phi_{\\mathrm{free}}$",
+      "meaning": "Free-side local potential",
+      "si_unit": "$\\mathrm V$"
+    },
+    {
+      "id": "sym_theta",
+      "latex": "$\\theta$",
+      "meaning": "Angle between the two interface magnetizations",
+      "si_unit": "$\\mathrm{rad}$"
+    },
+    {
+      "id": "sym_s",
+      "latex": "$s$",
+      "meaning": "Parallel or antiparallel state index",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_g0",
+      "latex": "$g_{s,0}$",
+      "meaning": "Zero-bias areal conductance in state s",
+      "si_unit": "$\\mathrm{S/m^2}$"
+    },
+    {
+      "id": "sym_gs",
+      "latex": "$g_s$",
+      "meaning": "Bias-dependent areal conductance in state s",
+      "si_unit": "$\\mathrm{S/m^2}$"
+    },
+    {
+      "id": "sym_g",
+      "latex": "$g$",
+      "meaning": "Local chord conductance per unit interface area",
+      "si_unit": "$\\mathrm{S/m^2}$"
+    },
+    {
+      "id": "sym_c1",
+      "latex": "$c_{1,s}$",
+      "meaning": "Linear chord-conductance coefficient",
+      "si_unit": "$\\mathrm{V}^{-1}$"
+    },
+    {
+      "id": "sym_c2",
+      "latex": "$c_{2,s}$",
+      "meaning": "Quadratic chord-conductance coefficient",
+      "si_unit": "$\\mathrm{V}^{-2}$"
+    },
+    {
+      "id": "sym_q",
+      "latex": "$q$",
+      "meaning": "Magnetoconductance roll-off factor",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_jn",
+      "latex": "$J_n$",
+      "meaning": "Conventional current density from reference to free layer",
+      "si_unit": "$\\mathrm{A/m^2}$"
+    },
+    {
+      "id": "sym_itot",
+      "latex": "$I_{\\mathrm{tot}}$",
+      "meaning": "Total current into the junction branches",
+      "si_unit": "$\\mathrm A$"
+    },
+    {
+      "id": "sym_imtj",
+      "latex": "$I_{\\mathrm{MTJ}}$",
+      "meaning": "Current through the MTJ",
+      "si_unit": "$\\mathrm A$"
+    },
+    {
+      "id": "sym_gsh",
+      "latex": "$G_{\\mathrm{sh}}$",
+      "meaning": "Reciprocal shunt resistance, zero for an open shunt",
+      "si_unit": "$\\mathrm S$"
+    },
+    {
+      "id": "sym_vj",
+      "latex": "$V_{\\mathrm j}$",
+      "meaning": "Voltage at the junction terminals",
+      "si_unit": "$\\mathrm V$"
+    },
+    {
+      "id": "sym_t",
+      "latex": "$t$",
+      "meaning": "Time",
+      "si_unit": "$\\mathrm s$"
+    }
+  ],
+  "sources": [
+    {
+      "id": "src_surface_selector",
+      "path": "packages/fullmag-py/src/fullmag/model/mtj.py",
+      "symbol": "class SurfaceSelector",
+      "responsibility": "generalized interface surface selector (box_face, axial_cap, interface_marker, multilayer_face_pair)"
+    },
+    {
+      "id": "src_exchange_bias",
+      "path": "packages/fullmag-py/src/fullmag/model/mtj.py",
+      "symbol": "class ExchangeBiasInterface",
+      "responsibility": "interfacial exchange-bias pinning contract and mtj_exchange_bias.v1 IR lowering"
+    },
+    {
+      "id": "src_interfacial_anisotropy",
+      "path": "packages/fullmag-py/src/fullmag/model/mtj.py",
+      "symbol": "class InterfacialAnisotropy",
+      "responsibility": "interfacial PMA and linear VCMA authoring model and mtj_interfacial_anisotropy.v1 IR lowering"
+    },
+    {
+      "id": "src_tunnel_barrier",
+      "path": "packages/fullmag-py/src/fullmag/model/mtj.py",
+      "symbol": "class TunnelBarrierInterface",
+      "responsibility": "tunnel barrier conductance, BDR bias roll-off, torkance, breakdown policy, and IR lowering"
+    },
+    {
+      "id": "src_external_circuit",
+      "path": "packages/fullmag-py/src/fullmag/model/circuit.py",
+      "symbol": "class ExternalCircuit",
+      "responsibility": "lumped external circuit, bias-tee, RF port, and series-rectenna model and IR lowering"
+    },
+    {
+      "id": "src_ir_exchange_bias",
+      "path": "crates/fullmag-ir/src/mtj.rs",
+      "symbol": "ExchangeBiasInterfaceIR",
+      "responsibility": "Rust ProblemIR schema and validation for ExchangeBiasInterface"
+    },
+    {
+      "id": "src_ir_interfacial_anisotropy",
+      "path": "crates/fullmag-ir/src/mtj.rs",
+      "symbol": "InterfacialAnisotropyIR",
+      "responsibility": "Rust ProblemIR schema and validation for InterfacialAnisotropy"
+    },
+    {
+      "id": "src_ir_tunnel_barrier",
+      "path": "crates/fullmag-ir/src/mtj.rs",
+      "symbol": "TunnelBarrierInterfaceIR",
+      "responsibility": "Rust ProblemIR schema and validation for TunnelBarrierInterface"
+    },
+    {
+      "id": "src_ir_external_circuit",
+      "path": "crates/fullmag-ir/src/mtj.rs",
+      "symbol": "ExternalCircuitIR",
+      "responsibility": "Rust ProblemIR schema and validation for ExternalCircuit"
+    },
+    {
+      "id": "src_api_exchange_bias",
+      "path": "crates/fullmag-api/src/schemas/mtj.rs",
+      "symbol": "ExchangeBiasMutationRequest",
+      "responsibility": "REST v2 scene mutation schema for exchange-bias interfaces"
+    },
+    {
+      "id": "src_api_interfacial_anisotropy",
+      "path": "crates/fullmag-api/src/schemas/mtj.rs",
+      "symbol": "InterfacialAnisotropyMutationRequest",
+      "responsibility": "REST v2 scene mutation schema for interfacial PMA/VCMA"
+    },
+    {
+      "id": "src_api_tunnel_barrier",
+      "path": "crates/fullmag-api/src/schemas/mtj.rs",
+      "symbol": "TunnelBarrierMutationRequest",
+      "responsibility": "REST v2 scene mutation schema for tunnel barrier interfaces"
+    },
+    {
+      "id": "src_api_external_circuit",
+      "path": "crates/fullmag-api/src/schemas/mtj.rs",
+      "symbol": "ExternalCircuitMutationRequest",
+      "responsibility": "REST v2 scene mutation schema for external circuits"
+    },
+    {
+      "id": "src_engine_circuit_dae",
+      "path": "crates/fullmag-engine/src/circuit/mod.rs",
+      "symbol": "ExternalCircuitDae",
+      "responsibility": "stage-coupled index-1 DAE solver for MTJ external circuit dynamics"
+    },
+    {
+      "id": "src_face_terms",
+      "path": "crates/fullmag-engine/src/multilayer_mtj.rs",
+      "symbol": "visit_multilayer_mtj_face_energies",
+      "responsibility": "static exchange bias and voltage-dependent surface anisotropy"
+    },
+    {
+      "id": "src_chord",
+      "path": "crates/fullmag-engine/src/multilayer_mtj_transport.rs",
+      "symbol": "conductance_and_diff",
+      "responsibility": "parallel and antiparallel BDR chord laws, roll-off and tangent"
+    },
+    {
+      "id": "src_junction",
+      "path": "crates/fullmag-engine/src/circuit/mod.rs",
+      "symbol": "eval_system",
+      "responsibility": "terminal current balance and topology-specific circuit equations"
+    },
+    {
+      "id": "src_eb_test",
+      "path": "crates/fullmag-engine/src/multilayer_mtj.rs",
+      "symbol": "mtj_multilayer_vcma_energy_gradient_and_zero_ks_modulation",
+      "responsibility": "regression for signed voltage response in the anisotropy energy gradient"
+    },
+    {
+      "id": "src_chord_test",
+      "path": "crates/fullmag-engine/tests/mtj_m12_transport_circuit.rs",
+      "symbol": "bdr_chord_conductance_matches_integral_of_g_diff_and_guards_monotonicity",
+      "responsibility": "integral consistency of the chord conductance and guard against nonmonotone response"
+    }
+  ],
+  "public_api": {
+    "owner": "fm.ExchangeBiasInterface / fm.InterfacialAnisotropy / fm.TunnelBarrierInterface / fm.ExternalCircuit",
+    "parameters": [
+      {
+        "python": "ExchangeBiasInterface.target",
+        "type": "object",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "geometry/magnet handle with `object_id`/`_name`/`name`, or non-empty string",
+        "meaning": "pinned magnetic body",
+        "backend_support": "FEM/FDM CPU/GPU: IR; planner resolves pinned surface",
+        "problem_ir": "surface_selector"
+      },
+      {
+        "python": "ExchangeBiasInterface.J_eb",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{J/m^2}$",
+        "validation": "finite float `>= 0.0`",
+        "meaning": "unidirectional exchange-bias areal coupling constant",
+        "backend_support": "FEM/FDM CPU/GPU: IR & Robin/interface term",
+        "problem_ir": "J_eb"
+      },
+      {
+        "python": "ExchangeBiasInterface.direction",
+        "type": "Sequence[float]",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "3 finite components with norm `> 1e-12`; normalized to unit vector",
+        "meaning": "pinned unidirectional exchange-bias axis",
+        "backend_support": "FEM/FDM CPU/GPU: IR & normalized unit vector",
+        "problem_ir": "direction"
+      },
+      {
+        "python": "ExchangeBiasInterface.K_rot",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{J/m^2}$",
+        "validation": "finite float `>= 0.0`",
+        "meaning": "uniaxial areal energy coefficient along the pinning direction",
+        "backend_support": "FP64 static uniaxial pinning on FDM/FEM CPU/GPU",
+        "problem_ir": "K_rot"
+      },
+      {
+        "python": "ExchangeBiasInterface.surface_selector",
+        "type": "SurfaceSelector | str",
+        "default": "\"bottom\"",
+        "si_unit": "$1$",
+        "validation": "`SurfaceSelector`, box face, `axial_cap:<top|bottom>`, or `marker:<name>`",
+        "meaning": "pinned interface face selector",
+        "backend_support": "FEM/FDM CPU/GPU: resolves surface facet/cell set",
+        "problem_ir": "surface_selector"
+      },
+      {
+        "python": "ExchangeBiasInterface.af_model",
+        "type": "str",
+        "default": "\"static_unidirectional\"",
+        "si_unit": "$1$",
+        "validation": "`\"static_unidirectional\"`, `\"mauri_domain_wall\"`, or `\"granular_thermal_af\"`",
+        "meaning": "antiferromagnetic pinning constitutive model",
+        "backend_support": "FEM/FDM CPU/GPU: IR; dynamic AF requires rotatable model",
+        "problem_ir": "af_model"
+      },
+      {
+        "python": "ExchangeBiasInterface.af_thickness_m",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "finite float `> 0.0` when provided",
+        "meaning": "antiferromagnetic pinning layer thickness",
+        "backend_support": "FEM/FDM CPU/GPU: IR & Mauri/thermal AF models",
+        "problem_ir": "af_thickness_m"
+      },
+      {
+        "python": "ExchangeBiasInterface.af_anisotropy_Jpm3",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{J/m^3}$",
+        "validation": "finite float `>= 0.0` when provided",
+        "meaning": "antiferromagnetic uniaxial anisotropy constant",
+        "backend_support": "FEM/FDM CPU/GPU: IR & rotatable AF models",
+        "problem_ir": "af_anisotropy_Jpm3"
+      },
+      {
+        "python": "ExchangeBiasInterface.af_grain_size_m",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "finite float `> 0.0` when provided",
+        "meaning": "antiferromagnetic grain diameter for thermal AF",
+        "backend_support": "FEM/FDM CPU/GPU: IR & `granular_thermal_af`",
+        "problem_ir": "af_grain_size_m"
+      },
+      {
+        "python": "ExchangeBiasInterface.af_seed",
+        "type": "int | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "non-negative integer (`int` and not `bool`) when provided",
+        "meaning": "deterministic PRNG seed for granular AF grains",
+        "backend_support": "FEM/FDM CPU/GPU: IR & `granular_thermal_af`",
+        "problem_ir": "af_seed"
+      },
+      {
+        "python": "ExchangeBiasInterface.id",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "non-empty string when provided; defaults to `eb:<target_id>`",
+        "meaning": "stable exchange-bias module identifier",
+        "backend_support": "FEM/FDM CPU/GPU: IR & scene resource ID",
+        "problem_ir": "id"
+      },
+      {
+        "python": "ExchangeBiasInterface.enabled",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "$1$",
+        "validation": "boolean (`bool`)",
+        "meaning": "interface activation flag",
+        "backend_support": "FEM/FDM CPU/GPU: IR & runtime enable switch",
+        "problem_ir": "enabled"
+      },
+      {
+        "python": "InterfacialAnisotropy.target",
+        "type": "object",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "geometry/magnet handle with `object_id`/`_name`/`name`, or non-empty string",
+        "meaning": "magnetic body owning the interface",
+        "backend_support": "FEM/FDM CPU/GPU: IR; planner resolves surface",
+        "problem_ir": "surface_selector"
+      },
+      {
+        "python": "InterfacialAnisotropy.K_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{J/m^2}$",
+        "validation": "finite float (positive prefers out-of-plane `normal`)",
+        "meaning": "interfacial perpendicular magnetic anisotropy energy density",
+        "backend_support": "FEM/FDM CPU/GPU: IR & interfacial surface anisotropy",
+        "problem_ir": "K_s"
+      },
+      {
+        "python": "InterfacialAnisotropy.normal",
+        "type": "Sequence[float]",
+        "default": "(0.0, 0.0, 1.0)",
+        "si_unit": "$1$",
+        "validation": "3 finite components with norm `> 1e-12`; normalized to unit vector",
+        "meaning": "interface easy-axis normal vector",
+        "backend_support": "FEM/FDM CPU/GPU: IR & unit vector normalization",
+        "problem_ir": "normal"
+      },
+      {
+        "python": "InterfacialAnisotropy.surface_selector",
+        "type": "SurfaceSelector | str",
+        "default": "\"bottom\"",
+        "si_unit": "$1$",
+        "validation": "`SurfaceSelector`, box face, `axial_cap:<top|bottom>`, or `marker:<name>`",
+        "meaning": "interface surface selector on `target`",
+        "backend_support": "FEM/FDM CPU/GPU: resolves interface facets/cells",
+        "problem_ir": "surface_selector"
+      },
+      {
+        "python": "InterfacialAnisotropy.vcma_xi",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{J\\,V^{-1}\\,m^{-1}}$",
+        "validation": "finite float; non-zero requires positive `barrier_thickness`",
+        "meaning": "linear VCMA coefficient modulating surface anisotropy under electric field",
+        "backend_support": "FEM/FDM CPU/GPU: IR & bias-coupled VCMA torque",
+        "problem_ir": "vcma_xi"
+      },
+      {
+        "python": "InterfacialAnisotropy.barrier_thickness",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "finite float `> 0.0`; required whenever `vcma_xi != 0.0`",
+        "meaning": "dielectric barrier thickness $t_{\\mathrm{ox}}$ entering $E = V_b / t_{\\mathrm{ox}}$",
+        "backend_support": "FEM/FDM CPU/GPU: IR & VCMA field conversion",
+        "problem_ir": "barrier_thickness"
+      },
+      {
+        "python": "InterfacialAnisotropy.tunnel_barrier_id",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "non-empty string when provided; required in dynamic barrier IR when `vcma_xi != 0.0`",
+        "meaning": "coupled `TunnelBarrierInterface` ID supplying instantaneous $V_b$",
+        "backend_support": "FEM/FDM CPU/GPU: binds barrier voltage unless prescribed voltage",
+        "problem_ir": "tunnel_barrier_id"
+      },
+      {
+        "python": "InterfacialAnisotropy.id",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "non-empty string when provided; defaults to `ipma:<target_id>`",
+        "meaning": "stable interfacial anisotropy module identifier",
+        "backend_support": "FEM/FDM CPU/GPU: IR & scene resource ID",
+        "problem_ir": "id"
+      },
+      {
+        "python": "InterfacialAnisotropy.enabled",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "$1$",
+        "validation": "boolean (`bool`)",
+        "meaning": "interfacial PMA/VCMA activation flag",
+        "backend_support": "FEM/FDM CPU/GPU: IR & runtime enable switch",
+        "problem_ir": "enabled"
+      },
+      {
+        "python": "TunnelBarrierInterface.reference_side",
+        "type": "object",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "geometry/magnet handle or non-empty object name",
+        "meaning": "reference/polarizer magnetic layer adjacent to barrier",
+        "backend_support": "FEM/FDM CPU/GPU: resolves reference-side contact",
+        "problem_ir": "surface_selector"
+      },
+      {
+        "python": "TunnelBarrierInterface.free_side",
+        "type": "object",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "geometry/magnet handle or non-empty object name",
+        "meaning": "free magnetic layer adjacent to barrier",
+        "backend_support": "FEM/FDM CPU/GPU: resolves free-side contact",
+        "problem_ir": "surface_selector"
+      },
+      {
+        "python": "TunnelBarrierInterface.ra_p",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\Omega\\,\\mathrm{m}^2$",
+        "validation": "finite `> 0.0`; must pair with `tmr_0` and is mutually exclusive with `(g_p, g_ap)`",
+        "meaning": "parallel-state resistance-area product $RA_{\\mathrm{P}} = 1/G_{\\mathrm{P}}$",
+        "backend_support": "FEM/FDM CPU/GPU: IR & conductance derivation",
+        "problem_ir": "ra_p"
+      },
+      {
+        "python": "TunnelBarrierInterface.tmr_0",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "finite `>= 0.0`; must pair with `ra_p` and is mutually exclusive with `(g_p, g_ap)`",
+        "meaning": "zero-bias tunnel magnetoresistance ratio $(G_{\\mathrm{P}}-G_{\\mathrm{AP}})/G_{\\mathrm{AP}}$",
+        "backend_support": "FEM/FDM CPU/GPU: IR & conductance/TMR roll-off",
+        "problem_ir": "tmr_0"
+      },
+      {
+        "python": "TunnelBarrierInterface.g_p",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{S/m^2}$",
+        "validation": "finite `> 0.0`; must pair with `g_ap` and is mutually exclusive with `(ra_p, tmr_0)`",
+        "meaning": "parallel-state areal tunnel conductance $G_{\\mathrm{P}}$",
+        "backend_support": "FEM/FDM CPU/GPU: IR & transport conductance",
+        "problem_ir": "g_p"
+      },
+      {
+        "python": "TunnelBarrierInterface.g_ap",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{S/m^2}$",
+        "validation": "finite `> 0.0` and `<= g_p`; pairs with `g_p`",
+        "meaning": "antiparallel-state areal tunnel conductance $G_{\\mathrm{AP}}$",
+        "backend_support": "FEM/FDM CPU/GPU: IR & transport conductance",
+        "problem_ir": "g_ap"
+      },
+      {
+        "python": "TunnelBarrierInterface.v_half",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{V}$",
+        "validation": "finite float `> 0.0` when provided",
+        "meaning": "bias voltage at which effective TMR halves",
+        "backend_support": "FEM/FDM CPU/GPU: IR & bias-dependent TMR roll-off",
+        "problem_ir": "v_half"
+      },
+      {
+        "python": "TunnelBarrierInterface.bdr_c1_p",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{V}^{-1}$",
+        "validation": "finite float",
+        "meaning": "linear BDR barrier-asymmetry conductance coefficient in P state",
+        "backend_support": "FEM/FDM CPU/GPU: IR & nonlinear I(V) curve",
+        "problem_ir": "bdr_c1_p"
+      },
+      {
+        "python": "TunnelBarrierInterface.bdr_c2_p",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{V}^{-2}$",
+        "validation": "finite float `>= 0.0`",
+        "meaning": "quadratic BDR conductance nonlinearity in P state",
+        "backend_support": "FEM/FDM CPU/GPU: IR & nonlinear I(V) curve",
+        "problem_ir": "bdr_c2_p"
+      },
+      {
+        "python": "TunnelBarrierInterface.bdr_c1_ap",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{V}^{-1}$",
+        "validation": "finite float",
+        "meaning": "linear BDR barrier-asymmetry conductance coefficient in AP state",
+        "backend_support": "FEM/FDM CPU/GPU: IR & nonlinear I(V) curve",
+        "problem_ir": "bdr_c1_ap"
+      },
+      {
+        "python": "TunnelBarrierInterface.bdr_c2_ap",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{V}^{-2}$",
+        "validation": "finite float `>= 0.0`",
+        "meaning": "quadratic BDR conductance nonlinearity in AP state",
+        "backend_support": "FEM/FDM CPU/GPU: IR & nonlinear I(V) curve",
+        "problem_ir": "bdr_c2_ap"
+      },
+      {
+        "python": "TunnelBarrierInterface.torkance_dl_a1",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{J\\,m^{-2}\\,V^{-1}}$",
+        "validation": "finite float",
+        "meaning": "linear-in-$V_b$ damping-like torkance coefficient (scaled to $\\tau_{\\mathrm{DL}}$)",
+        "backend_support": "FEM/FDM CPU/GPU: IR & voltage-driven STT",
+        "problem_ir": "torkance_dl_a1"
+      },
+      {
+        "python": "TunnelBarrierInterface.torkance_dl_a2",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{J\\,m^{-2}\\,V^{-2}}$",
+        "validation": "finite float",
+        "meaning": "quadratic-in-$V_b$ damping-like torkance coefficient",
+        "backend_support": "FEM/FDM CPU/GPU: IR & voltage-driven STT",
+        "problem_ir": "torkance_dl_a2"
+      },
+      {
+        "python": "TunnelBarrierInterface.torkance_fl_b0",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{J\\,m^{-2}}$",
+        "validation": "finite float",
+        "meaning": "zero-bias equilibrium interlayer-coupling / field-like offset",
+        "backend_support": "FEM/FDM CPU/GPU: IR & field-like tunnel torque",
+        "problem_ir": "torkance_fl_b0"
+      },
+      {
+        "python": "TunnelBarrierInterface.torkance_fl_b1",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{J\\,m^{-2}\\,V^{-1}}$",
+        "validation": "finite float",
+        "meaning": "linear-in-$V_b$ field-like torkance coefficient",
+        "backend_support": "FEM/FDM CPU/GPU: IR & field-like tunnel torque",
+        "problem_ir": "torkance_fl_b1"
+      },
+      {
+        "python": "TunnelBarrierInterface.torkance_fl_b2",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{J\\,m^{-2}\\,V^{-2}}$",
+        "validation": "finite float",
+        "meaning": "quadratic-in-$V_b$ field-like torkance coefficient (spin-diode rectifier term)",
+        "backend_support": "FEM/FDM CPU/GPU: IR & field-like tunnel torque",
+        "problem_ir": "torkance_fl_b2"
+      },
+      {
+        "python": "TunnelBarrierInterface.v_breakdown",
+        "type": "float",
+        "default": "1.5",
+        "si_unit": "$\\mathrm{V}$",
+        "validation": "finite float `> 0.0`",
+        "meaning": "dielectric barrier breakdown voltage threshold",
+        "backend_support": "FEM/FDM CPU/GPU: IR & stage breakdown guard",
+        "problem_ir": "v_breakdown"
+      },
+      {
+        "python": "TunnelBarrierInterface.breakdown_policy",
+        "type": "str",
+        "default": "\"abort_stage\"",
+        "si_unit": "$1$",
+        "validation": "`\"abort_stage\"` or `\"warn_and_record\"`",
+        "meaning": "runtime action when $|V_b| >= V_{\\mathrm{breakdown}}$",
+        "backend_support": "FEM/FDM CPU/GPU: fail-closed abort or diagnostic record",
+        "problem_ir": "breakdown_policy"
+      },
+      {
+        "python": "TunnelBarrierInterface.refresh_mode",
+        "type": "str",
+        "default": "\"per_rk_stage\"",
+        "si_unit": "$1$",
+        "validation": "`\"per_rk_stage\"`, `\"unit_bias_linear_scaling\"`, or `\"magnetization_threshold\"`",
+        "meaning": "electrostatic/transport operator refresh cadence during time stepping",
+        "backend_support": "FEM/FDM CPU/GPU: IR & transport coupling refresh",
+        "problem_ir": "refresh_mode"
+      },
+      {
+        "python": "TunnelBarrierInterface.refresh_epsilon_m",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "finite float `> 0.0` when provided",
+        "meaning": "magnetization change threshold triggering barrier transport re-solve",
+        "backend_support": "FEM/FDM CPU/GPU: used when `refresh_mode=\"magnetization_threshold\"`",
+        "problem_ir": "refresh_epsilon_m"
+      },
+      {
+        "python": "TunnelBarrierInterface.barrier_formulation",
+        "type": "str",
+        "default": "\"broken_h1_robin\"",
+        "si_unit": "$1$",
+        "validation": "`\"broken_h1_robin\"` or `\"volumetric_effective_sigma\"`",
+        "meaning": "barrier potential discretization (`broken_h1_robin` discontinuous jump vs volumetric spacer)",
+        "backend_support": "FEM CPU/GPU for both formulations with a matching mesh; FDM CPU/GPU for broken_h1_robin",
+        "problem_ir": "barrier_formulation"
+      },
+      {
+        "python": "TunnelBarrierInterface.barrier_thickness_m",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "finite float `> 0.0`; required for `\"volumetric_effective_sigma\"`",
+        "meaning": "physical tunnel barrier oxide thickness",
+        "backend_support": "FEM/FDM CPU/GPU: required for volumetric sigma",
+        "problem_ir": "barrier_thickness_m"
+      },
+      {
+        "python": "TunnelBarrierInterface.reaction_on_reference",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "$1$",
+        "validation": "boolean (`bool`)",
+        "meaning": "apply equal-and-opposite spin-transfer reaction torque onto `reference_side`",
+        "backend_support": "FEM/FDM CPU/GPU: IR & bidirectional STT flag",
+        "problem_ir": "reaction_on_reference"
+      },
+      {
+        "python": "TunnelBarrierInterface.surface_selector",
+        "type": "SurfaceSelector | str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "`SurfaceSelector`, `'auto'`, `'marker:<name>'`, or `None` (`multilayer_face_pair` axis `z`)",
+        "meaning": "explicit interface pairing across `reference_side` and `free_side`",
+        "backend_support": "FEM/FDM CPU/GPU: resolves opposing contact facets/cells",
+        "problem_ir": "surface_selector"
+      },
+      {
+        "python": "TunnelBarrierInterface.id",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "non-empty string when provided; defaults to `mgo:<ref>-><free>`",
+        "meaning": "stable tunnel barrier module identifier referenced by circuits and VCMA",
+        "backend_support": "FEM/FDM CPU/GPU: IR & scene resource ID",
+        "problem_ir": "id"
+      },
+      {
+        "python": "TunnelBarrierInterface.enabled",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "$1$",
+        "validation": "boolean (`bool`)",
+        "meaning": "tunnel barrier activation flag",
+        "backend_support": "FEM/FDM CPU/GPU: IR & runtime enable switch",
+        "problem_ir": "enabled"
+      },
+      {
+        "python": "ExternalCircuit.topology",
+        "type": "str",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "`\"four_terminal\"`, `\"two_terminal_with_field_line\"`, or `\"series_rectenna\"`",
+        "meaning": "external circuit network topology coupled to the MTJ",
+        "backend_support": "FEM/FDM CPU/GPU: IR & coupled circuit DAE",
+        "problem_ir": "topology"
+      },
+      {
+        "python": "ExternalCircuit.tunnel_barrier_id",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "non-empty string; must match `tunnel_barrier.id` if both provided",
+        "meaning": "target `TunnelBarrierInterface` identifier",
+        "backend_support": "FEM/FDM CPU/GPU: binds circuit node current to barrier",
+        "problem_ir": "tunnel_barrier_id"
+      },
+      {
+        "python": "ExternalCircuit.tunnel_barrier",
+        "type": "object | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "`TunnelBarrierInterface` handle with non-empty `id`",
+        "meaning": "convenience object reference resolving `tunnel_barrier_id` at init",
+        "backend_support": "Python authoring helper lowering to `tunnel_barrier_id`",
+        "problem_ir": "tunnel_barrier_id"
+      },
+      {
+        "python": "ExternalCircuit.top_terminal_id",
+        "type": "str",
+        "default": "\"top\"",
+        "si_unit": "$1$",
+        "validation": "non-empty terminal identifier",
+        "meaning": "top electrode terminal label in KCL network",
+        "backend_support": "FEM/FDM CPU/GPU: IR & terminal charge conservation",
+        "problem_ir": "top_terminal_id"
+      },
+      {
+        "python": "ExternalCircuit.bottom_terminal_id",
+        "type": "str",
+        "default": "\"bottom\"",
+        "si_unit": "$1$",
+        "validation": "non-empty terminal identifier",
+        "meaning": "bottom reference electrode terminal label",
+        "backend_support": "FEM/FDM CPU/GPU: IR & terminal ground reference",
+        "problem_ir": "bottom_terminal_id"
+      },
+      {
+        "python": "ExternalCircuit.z0",
+        "type": "float",
+        "default": "50.0",
+        "si_unit": "$\\Omega$",
+        "validation": "finite float `> 0.0`",
+        "meaning": "RF source/measurement transmission-line characteristic impedance",
+        "backend_support": "FEM/FDM CPU/GPU: IR & RF reflection/matching port",
+        "problem_ir": "z0"
+      },
+      {
+        "python": "ExternalCircuit.r_series",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\Omega$",
+        "validation": "finite float `>= 0.0`",
+        "meaning": "lumped series lead/contact resistance",
+        "backend_support": "FEM/FDM CPU/GPU: IR & circuit DAE voltage drop",
+        "problem_ir": "r_series"
+      },
+      {
+        "python": "ExternalCircuit.r_shunt",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\Omega$",
+        "validation": "finite float `> 0.0` when provided",
+        "meaning": "optional parallel shunt leakage/termination resistance",
+        "backend_support": "FEM/FDM CPU/GPU: IR & circuit DAE shunt branch",
+        "problem_ir": "r_shunt"
+      },
+      {
+        "python": "ExternalCircuit.c_pad",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{F}$",
+        "validation": "finite float `>= 0.0`",
+        "meaning": "parasitic bond-pad capacitance shunting the MTJ node",
+        "backend_support": "FEM/FDM CPU/GPU: IR & capacitive DAE state",
+        "problem_ir": "c_pad"
+      },
+      {
+        "python": "ExternalCircuit.l_field_line",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{H}$",
+        "validation": "finite `>= 0.0`; must be `0.0` unless `topology == \"series_rectenna\"`",
+        "meaning": "series rectenna / RF field-line inductance",
+        "backend_support": "FEM/FDM CPU/GPU: IR & `series_rectenna` DAE state",
+        "problem_ir": "l_field_line"
+      },
+      {
+        "python": "ExternalCircuit.bias_tee_c",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{F}$",
+        "validation": "finite `> 0.0`; must be set iff `bias_tee_l` is set",
+        "meaning": "bias-tee DC-blocking RF branch capacitance",
+        "backend_support": "FEM/FDM CPU/GPU: IR & bias-tee AC-coupling state",
+        "problem_ir": "bias_tee_c"
+      },
+      {
+        "python": "ExternalCircuit.bias_tee_l",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{H}$",
+        "validation": "finite `> 0.0`; must be set iff `bias_tee_c` is set",
+        "meaning": "bias-tee RF-choke DC branch inductance",
+        "backend_support": "FEM/FDM CPU/GPU: IR & bias-tee inductive state",
+        "problem_ir": "bias_tee_l"
+      },
+      {
+        "python": "ExternalCircuit.r_load",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\Omega$",
+        "validation": "finite float `> 0.0` when provided",
+        "meaning": "DC load / spin-diode detection resistance",
+        "backend_support": "FEM/FDM CPU/GPU: IR & DC rectification readout",
+        "problem_ir": "r_load"
+      },
+      {
+        "python": "ExternalCircuit.dc_bias_current",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{A}$",
+        "validation": "finite float; non-zero value is mutually exclusive with `dc_bias_voltage`",
+        "meaning": "applied DC bias current source",
+        "backend_support": "FEM/FDM CPU/GPU: IR & current-biased circuit/STT",
+        "problem_ir": "dc_bias_current"
+      },
+      {
+        "python": "ExternalCircuit.dc_bias_voltage",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{V}$",
+        "validation": "finite float; mutually exclusive with non-zero `dc_bias_current`",
+        "meaning": "applied DC voltage source",
+        "backend_support": "FEM/FDM CPU/GPU: IR & voltage-biased circuit/VCMA",
+        "problem_ir": "dc_bias_voltage"
+      },
+      {
+        "python": "ExternalCircuit.dc_envelope",
+        "type": "object | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "`TimeEnvelope` with `.to_ir()`, `Mapping`, `drive_id` `str`, or `None`",
+        "meaning": "optional time-varying envelope multiplying DC bias",
+        "backend_support": "FEM/FDM CPU/GPU: IR & dynamic waveform modulation",
+        "problem_ir": "dc_envelope"
+      },
+      {
+        "python": "ExternalCircuit.rf_power_dbm",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{dBm}$",
+        "validation": "finite float in `[-120.0, 30.0]`; requires `rf_frequency_hz > 0.0`",
+        "meaning": "incident RF available power $P_{\\mathrm{RF}}$",
+        "backend_support": "FEM/FDM CPU/GPU: IR & RF spin-diode/injection drive",
+        "problem_ir": "rf_power_dbm"
+      },
+      {
+        "python": "ExternalCircuit.rf_frequency_hz",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{Hz}$",
+        "validation": "finite float `>= 0.0` (`> 0.0` when `rf_power_dbm` is set)",
+        "meaning": "RF carrier excitation frequency",
+        "backend_support": "FEM/FDM CPU/GPU: IR & harmonic RF drive",
+        "problem_ir": "rf_frequency_hz"
+      },
+      {
+        "python": "ExternalCircuit.rf_phase_rad",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{rad}$",
+        "validation": "finite float",
+        "meaning": "initial RF excitation carrier phase offset",
+        "backend_support": "FEM/FDM CPU/GPU: IR & RF carrier phase",
+        "problem_ir": "rf_phase_rad"
+      },
+      {
+        "python": "ExternalCircuit.field_line_drive",
+        "type": "object | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "forbidden for `\"four_terminal\"`, required for `\"series_rectenna\"` without independent envelope",
+        "meaning": "coupled RF Oersted field-line excitation descriptor",
+        "backend_support": "FEM/FDM CPU/GPU: IR & rectenna/two-terminal Oersted drive",
+        "problem_ir": "field_line_drive"
+      },
+      {
+        "python": "ExternalCircuit.id",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "non-empty string when provided; defaults to `circuit:<topology>`",
+        "meaning": "stable external circuit module identifier",
+        "backend_support": "FEM/FDM CPU/GPU: IR & scene resource ID",
+        "problem_ir": "id"
+      },
+      {
+        "python": "ExternalCircuit.enabled",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "$1$",
+        "validation": "boolean (`bool`)",
+        "meaning": "external circuit activation flag",
+        "backend_support": "FEM/FDM CPU/GPU: IR & runtime enable switch",
+        "problem_ir": "enabled"
+      }
+    ],
+    "returns": "typed MTJ interface / external circuit record lowered via to_ir() and study.add(...)"
+  }
+}
