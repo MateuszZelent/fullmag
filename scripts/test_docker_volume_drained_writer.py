@@ -122,6 +122,22 @@ class DrainedWriterEvidence(unittest.TestCase):
         with self.assertRaisesRegex(BuildControlError, "archived bytes differ"):
             recovery.verify_archive(control, token, proof)
 
+    def test_writer_pin_cannot_mix_with_scheduler_and_held_study_retirements(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import docker_volume_dev as dev
+
+        common = dict(fresh_state=True, drained_writer_stop_sha256="b" * 64)
+        conflicts = [{"scheduler_timeout_stop": "a" * 32, "scheduler_timeout_stop_sha256": "c" * 64},
+                     {"held_fem_study_plan_sha256": "d" * 64},
+                     {"prepared_quarantine_sha256": "e" * 64}]
+        for conflict in conflicts:
+            args = SimpleNamespace(**common, **conflict)
+            with self.subTest(conflict=conflict), patch.object(dev, "require_host") as host:
+                with self.assertRaisesRegex(BuildControlError, "post-drain writer stop"):
+                    dev.retire_stopped(args)
+                host.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
