@@ -11,7 +11,7 @@ import {
   mtjRecordLabel,
 } from "@/shared/domain/physics/mtjRecognition";
 import { buildPhysicsGraphTree } from "@/modules/explorer/builders/physicsGraphTree";
-import { selectionFromExplorerNode } from "@/modules/explorer/explorerSelection";
+import { selectionForPhysicsGraphModule, selectionFromExplorerNode } from "@/modules/explorer/explorerSelection";
 
 import {
   buildExchangeBias,
@@ -272,27 +272,28 @@ describe("MTJ authoring inspector model parity and accessibility", () => {
   });
 
   it("places MTJ modules in Explorer physicsGraphTree and maps click selection to Inspector routes", () => {
+    const graph = {
+      schema_version: "physics_graph.v1",
+      edges: [],
+      modules: [
+        {
+          id: "tb_1",
+          kind: "tunnel_barrier",
+          activation: "active",
+          capability: "semantic_only",
+          applies_to: [{ kind: "cross_object", object_ids: ["pinned", "free"] }],
+        },
+        {
+          id: "eb_1",
+          kind: "exchange_bias",
+          activation: "blocked",
+          capability: "unsupported",
+          applies_to: [{ kind: "object", object_id: "pinned" }],
+        },
+      ],
+    };
     const nodes = buildPhysicsGraphTree({
-      graph: {
-        schema_version: "physics_graph.v1",
-        edges: [],
-        modules: [
-          {
-            id: "tb_1",
-            kind: "tunnel_barrier",
-            activation: "active",
-            capability: "semantic_only",
-            applies_to: [{ kind: "cross_object", object_ids: ["pinned", "free"] }],
-          },
-          {
-            id: "eb_1",
-            kind: "exchange_bias",
-            activation: "blocked",
-            capability: "unsupported",
-            applies_to: [{ kind: "object", object_id: "pinned" }],
-          },
-        ],
-      },
+      graph,
       objects: [{ id: "pinned", label: "Pinned" }],
     });
 
@@ -306,5 +307,9 @@ describe("MTJ authoring inspector model parity and accessibility", () => {
     const ebNode = nodes.flatMap((n) => n.children ?? []).find((c) => c.physicsModuleId === "eb_1");
     expect(ebNode?.status).toBe("validation-blocked");
     expect(selectionFromExplorerNode(ebNode!).kind).toBe("physics.exchange-bias");
+    expect(selectionForPhysicsGraphModule(graph, "tunnel_barrier", "tb_1")).toEqual(tbSelection);
+    expect(selectionForPhysicsGraphModule(graph, "exchange_bias", "eb_1")).toEqual(selectionFromExplorerNode(ebNode!));
+    expect(selectionForPhysicsGraphModule(graph, "exchange_bias", "tb_1")).toBeNull();
+    expect(selectionForPhysicsGraphModule(graph, "tunnel_barrier", "pending")).toBeNull();
   });
 });

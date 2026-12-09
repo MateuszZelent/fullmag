@@ -1627,7 +1627,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
           && r.body.resource.formula_version === "tunnel_barrier_bdr_torkance.fullmag.v1"),
         "POST the new tunnel barrier with its solver formula version",
       );
-      await waitForText(".fm-inspector", "added-tb");
+      await waitForEvaluate(`() => {
+        ${FIND_INSPECTOR_CONTROL_FN}
+        const id = findInspectorControl("Tunnel barrier ID");
+        const row = document.querySelector('[data-node-id="model:physics:cross-object:module:added-tb"]');
+        return id?.value === "added-tb" && id.disabled && row?.getAttribute("aria-selected") === "true";
+      }`, "saved barrier selected in the Explorer with an immutable Inspector ID");
 
       // Verify HTTP 409 conflict surfacing on stale replace.
       await clickExplorerRow('[data-node-id="model:physics:cross-object:module:known-tunnel"]');
