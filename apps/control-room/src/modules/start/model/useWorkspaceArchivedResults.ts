@@ -65,15 +65,16 @@ export function useWorkspaceArchivedResults(
     resourceKey: WORKSPACE_ARCHIVED_RESULTS_RESOURCE_KEY,
     retryPolicy: null,
   });
+  const { refetch } = resource;
   const previousHomeVisibility = useRef({ enabled, homeViewOpen });
   useEffect(() => {
     const previous = previousHomeVisibility.current;
     if (enabled && (!previous.enabled || (homeViewOpen && !previous.homeViewOpen))) {
-      resource.refetch();
+      refetch();
     }
     previousHomeVisibility.current = { enabled, homeViewOpen };
-  }, [enabled, homeViewOpen, resource.refetch]);
-  useWorkspaceFocusRefetch(resource.refetch, enabled);
+  }, [enabled, homeViewOpen, refetch]);
+  useWorkspaceFocusRefetch(refetch, enabled);
 
   const state = useMemo<WorkspaceArchivedResultsState>(() => {
     if (resource.data) return { kind: "ready", entries: resource.data.entries };
