@@ -258,6 +258,7 @@ def save_study_results(
     fidelity_checks: list[dict[str, Any]] | None = None,
     resolved_spec: dict[str, Any] | None = None,
     target_execution_id: str | None = None,
+    build_identity: dict[str, Any] | None = None,
     unsupported_reason: str | None = None,
 ) -> Path:
     """Persist observables.json, optional series.json, and fullmag_execution.json.
@@ -299,6 +300,7 @@ def save_study_results(
 
     exec_payload: dict[str, Any] = {
         "target_execution_id": effective_exec_id,
+        "build_identity": build_identity,
         **(
             {"run_id": resolved_exec_id}
             if resolved_exec_id and not resolved_exec_id.startswith("exec_")
@@ -433,10 +435,28 @@ _LEGACY_ENGINE_LANES = {
 }
 
 
+def _native_build_identity(metadata: dict[str, Any]) -> dict[str, str | None] | None:
+    raw = metadata.get("build_identity")
+    if not isinstance(raw, dict):
+        return None
+    commit = raw.get("git_commit")
+    built = raw.get("built_at_utc")
+    if not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{7,40}", commit):
+        return None
+    if not isinstance(built, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", built):
+        return None
+    snapshot = raw.get("source_snapshot_sha256")
+    worktree = raw.get("worktree_state")
+    return {"git_commit": commit, "built_at_utc": built,
+            "source_snapshot_sha256": snapshot if isinstance(snapshot, str) and re.fullmatch(r"[a-f0-9]{64}", snapshot) else None,
+            "worktree_state": worktree if worktree in ("clean", "dirty", "unknown") else None}
+
+
 def _read_native_stage_provenance(result: Any, stage_dir: Path | None = None) -> dict[str, Any]:
     """Use the final native metadata from the one directory selected by Simulation.run."""
     observed = dict.fromkeys(("backend", "device", "precision", "mode", "execution_engine", "integrator",
                               "fem_demag", "gpu_uuid", "gpu_model", "run_id", "fallback_reason"))
+    observed["build_identity"] = None
     observed["fallback_occurred"] = False
     selected = getattr(result, "output_dir", None) if result is not None else stage_dir
     if not isinstance(selected, (str, Path)) or not str(selected).strip():
@@ -504,6 +524,7 @@ def _read_native_stage_provenance(result: Any, stage_dir: Path | None = None) ->
         "backend": backend, "device": device, "precision": precision, "mode": mode, "execution_engine": engine,
         "integrator": native.get("resolved_integrator"), "fem_demag": fem_demag, "gpu_uuid": gpu_uuid,
         "gpu_model": gpu_model, "run_id": run_id, "fallback_occurred": fallback_occurred, "fallback_reason": fallback_reason,
+        "build_identity": _native_build_identity(metadata),
     }
 
 
@@ -924,6 +945,11 @@ def execute_captured_study(
                 observables.update(hook_out)
 
     # The final stage describes the lane in the summary, but it does not attest previous stages.
+    stage_builds = [stage["provenance"]["build_identity"] for stage in stage_results]
+    observed_builds = [build for build in stage_builds if build is not None]
+    if observed_builds and any(build != observed_builds[0] for build in observed_builds):
+        raise RuntimeError("The study stages used different native builds")
+    build_identity = observed_builds[0] if observed_builds and len(observed_builds) == len(stage_builds) else None
     execution_fields = ("backend", "device", "precision")
     provenance_complete = all(
         all(record.get(field) is not None for field in execution_fields)
@@ -974,6 +1000,7 @@ def execute_captured_study(
         fidelity_checks=fidelity_checks,
         resolved_spec=resolved_spec,
         target_execution_id=last_native_prov["run_id"],
+        build_identity=build_identity,
     )
 
 

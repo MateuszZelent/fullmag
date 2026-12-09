@@ -14,6 +14,47 @@ import { parseNvidiaSmiGpuList } from "@testlab/worker-common";
 
 import { createSolverRunnerLoop, ProcessSolverTargetAdapter } from "../dist/index.js";
 
+it("attributes a runtime solver's binary to its executed stages even when a different checkout is ready", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "testlab-solver-identity-"));
+  const nativeBuild = {
+    git_commit: "a".repeat(40), source_snapshot_sha256: "1".repeat(64),
+    worktree_state: "clean", built_at_utc: "2026-12-09T12:00:00Z",
+  };
+  const provisionedBuild = { ...nativeBuild, git_commit: "b".repeat(40) };
+  const adapter = new ProcessSolverTargetAdapter({ gpuProbe: async () => ({ sample: null, unavailableReason: "TEST_NO_GPU_DEVICE" }) });
+  try {
+    for (const [tier, recorded, expected] of [
+      ["runtime_solver", nativeBuild, nativeBuild], ["runtime_solver", null, null],
+      ["runtime_api", null, provisionedBuild],
+    ] as const) {
+      const out = mkdtempSync(path.join(root, "attempt-"));
+      const receipt = { run_id: "native-run", resolved_lane: "fdm_cpu", build_identity: recorded };
+      writeFileSync(path.join(root, "scenario.py"),
+        "from pathlib import Path\nPath('fullmag_execution.json').write_text(" + JSON.stringify(JSON.stringify(receipt)) + ")\n");
+      const noop = async () => {};
+      const result = await adapter.executeAttempt({
+        workDir: out, packageDir: root, outputDir: out, signal: new AbortController().signal,
+        assignment: {
+          attempt_id: "attempt", scenario_id: "scenario", version_id: "v1", requested_profile: "solver-cpu",
+          environment: { capabilities: [] }, evidence_tier: tier, target_checkout: "selected-checkout",
+        },
+        provisionFullmagCheckout: async () => ({
+          checkoutId: "selected-checkout", commitSha: provisionedBuild.git_commit, targetUrl: "http://backend",
+        }),
+        fetchFullmagBuildIdentity: async () => provisionedBuild,
+        isCancelled: () => false, isTimedOut: () => false,
+        updateStage: noop, appendLog: noop, flushLogs: noop, emitEvent: noop,
+        setTargetExecutionId: noop, uploadFile: noop, uploadArtifact: noop,
+      } as Parameters<ProcessSolverTargetAdapter["executeAttempt"]>[0]);
+      assert.equal(result.status, "completed");
+      assert.equal(result.executedCommitSha, provisionedBuild.git_commit);
+      assert.deepEqual(result.buildIdentity, expected);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 async function startPortal(workerToken: string, workerId = "runner-solver-test-1") {
   const dir = mkdtempSync(path.join(os.tmpdir(), "testlab-solver-e2e-"));
   const store = new TestLabStore({

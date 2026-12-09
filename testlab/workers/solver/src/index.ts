@@ -144,6 +144,22 @@ function walkRelativeFiles(rootDir: string, currentDir = rootDir, rootReal?: str
   return files.sort();
 }
 
+function readNativeBuildIdentity(value: unknown): BuildIdentitySnapshot | null {
+  if (!value || typeof value !== "object") return null;
+  const { git_commit, built_at_utc, source_snapshot_sha256, worktree_state } = value as Record<string, unknown>;
+  if (typeof git_commit !== "string" || !/^[a-f0-9]{7,40}$/.test(git_commit) ||
+      typeof built_at_utc !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(built_at_utc)) {
+    return null;
+  }
+  return {
+    git_commit, built_at_utc,
+    source_snapshot_sha256: typeof source_snapshot_sha256 === "string" && /^[a-f0-9]{64}$/.test(source_snapshot_sha256)
+      ? source_snapshot_sha256 : null,
+    worktree_state: worktree_state === "clean" || worktree_state === "dirty" || worktree_state === "unknown"
+      ? worktree_state : null,
+  };
+}
+
 function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void {
   if (!pid) return;
   try {
@@ -496,7 +512,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         attachedNetwork = provisioned.attachedNetwork;
         attachedContainer = provisioned.attachedContainer;
         provisionedSoftwareLabel = `${provisioned.checkoutId}@${provisioned.commitSha.slice(0, 8)}`;
-        if (provisionedBackendApiUrl) {
+        if (provisionedBackendApiUrl && assignment.evidence_tier !== "runtime_solver") {
           provisionedBuildIdentity = await ctx.fetchFullmagBuildIdentity(provisionedBackendApiUrl);
         }
         await ctx.updateStage("checkout_build", "completed", {
@@ -762,6 +778,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     // BEFORE finalizing telemetry.jsonl so telemetry rows and summary bind to the native solver run_id.
     let effectiveTargetExecutionId: string | null = targetExecutionId;
     let resolvedLane: ExecutionLane | null = null;
+    let nativeBuildIdentity: BuildIdentitySnapshot | null = null;
     let resolvedSolverSpec: ResolvedSolverSpec | null = null;
     let fidelityStatus: FidelityStatusKind | null = null;
     let fidelityChecks: FidelityCheckRecord[] = [];
@@ -793,6 +810,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
           resolved_backend?: string;
           resolved_device?: string;
           resolved_solver_spec?: ResolvedSolverSpec;
+          build_identity?: unknown;
           host_node_id?: string | null;
           confirmed_gpu_uuid?: string | null;
           confirmed_gpu_model?: string | null;
@@ -800,6 +818,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
           fidelity_checks?: FidelityCheckRecord[];
           unsupported_reason?: string | null;
         };
+        nativeBuildIdentity = readNativeBuildIdentity(parsedExec.build_identity);
         const realId = parsedExec.run_id?.trim() || parsedExec.target_execution_id?.trim() || null;
         if (realId) {
           effectiveTargetExecutionId = realId;
@@ -979,6 +998,11 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       effectiveTargetExecutionId = null;
     }
 
+    const nativeSolver = assignment.evidence_tier === "runtime_solver";
+    const buildIdentity = nativeSolver ? nativeBuildIdentity : provisionedBuildIdentity;
+    const targetSoftwareVersion = nativeSolver
+      ? (nativeBuildIdentity?.git_commit ? `Fullmag@${nativeBuildIdentity.git_commit.slice(0, 12)}` : undefined)
+      : provisionedSoftwareLabel ?? this.cachedSoftwareVersion ?? undefined;
     return {
       status: ok ? "completed" : "failed",
       verifyArtifacts: true,
@@ -986,11 +1010,11 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       solverExitCode: exitCode,
       targetConfirmedStopped: true,
       resolvedProfile: assignment.requested_profile,
-      targetSoftwareVersion: provisionedSoftwareLabel ?? this.cachedSoftwareVersion ?? undefined,
-      // Report checkout Git SHA separately from binary buildIdentity.git_commit so Hub can detect BINARY_COMMIT_MISMATCH.
-      executedCommitSha: provisionedCommitSha ?? provisionedBuildIdentity?.git_commit ?? null,
+      targetSoftwareVersion,
+      // The provisioned checkout and the binary that produced the simulation are independent witnesses.
+      executedCommitSha: provisionedCommitSha ?? buildIdentity?.git_commit ?? null,
       executedCommitDate: provisionedCommitDate,
-      buildIdentity: provisionedBuildIdentity,
+      buildIdentity,
       resolvedLane,
       resolvedSolverSpec,
       fidelityStatus,

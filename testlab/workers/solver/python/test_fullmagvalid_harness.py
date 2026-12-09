@@ -75,6 +75,27 @@ class NativeStageEvidenceTests(unittest.TestCase):
         self.assertEqual(result["resolved_solver_spec"]["integrator"], "heun")
         self.assertEqual(result["run_id"], "py-10-1")
 
+    def test_binary_identity_requires_matching_native_metadata_in_every_stage(self):
+        identity = {"git_commit": "a" * 40, "built_at_utc": "2026-12-09T12:00:00Z",
+                    "worktree_state": "clean", "source_snapshot_sha256": "1" * 64}
+
+        def with_identity(value):
+            def records(out):
+                metadata, receipt = native_records(out)
+                metadata["build_identity"] = value
+                return metadata, receipt
+            return records
+
+        first = with_identity(identity)
+        result = self.execute_gpu_stages(first, first)
+        self.assertEqual(result["build_identity"], identity)
+        missing = self.execute_gpu_stages(native_records, first)
+        self.assertIsNone(missing["build_identity"])
+        unknown = self.execute_gpu_stages(with_identity({**identity, "git_commit": "unknown"}))
+        self.assertIsNone(unknown["build_identity"])
+        with self.assertRaisesRegex(RuntimeError, "different native builds"):
+            self.execute_gpu_stages(first, with_identity({**identity, "git_commit": "b" * 40}))
+
     def test_wrong_device_on_an_earlier_stage_cannot_be_hidden_by_the_final_stage(self):
         with self.assertRaises(RuntimeError):
             self.execute_gpu_stages(native_records, lambda out: native_records(out, gpu=GPU_A), allocated=GPU_A)
