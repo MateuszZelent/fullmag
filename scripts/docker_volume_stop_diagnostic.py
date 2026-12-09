@@ -2099,11 +2099,25 @@ def _reconcile_read_timeout_attempt(
 
 
 def stop_diagnostic(args: argparse.Namespace) -> dict[str, object]:
+    held_study = bool(getattr(args, "held_fem_study", False))
+    apply = bool(getattr(args, "apply", False))
+    if apply and not held_study:
+        _fail("Explicit diagnostic apply requires --held-fem-study")
+    if held_study:
+        digest = getattr(args, "expected_plan_sha256", None)
+        preview = bool(getattr(args, "preview", False))
+        if (preview == apply or not getattr(args, "pending_activation", None) or getattr(args, "startup_recovery", False)
+                or getattr(args, "catalog_failure", False) or getattr(args, "resume_attempt", None)
+                or getattr(args, "iteration_attempt", None) or getattr(args, "failed_iteration_attempt", None)
+                or getattr(args, "reconcile_read_attempt", None)
+                or (preview and digest is not None)
+                or (not preview and (not isinstance(digest, str) or SHA256_RE.fullmatch(digest) is None))):
+            _fail("Held FEM study requires its original pending activation and either preview or the reviewed plan digest")
     if getattr(args, "startup_recovery", False):
         return _stop_startup_recovery_diagnostic(args)
     if getattr(args, "reconcile_startup_stop_attempt", None) is not None:
         _fail("Startup stop reconciliation requires --startup-recovery")
-    if getattr(args, "expected_plan_sha256", None) is not None:
+    if getattr(args, "expected_plan_sha256", None) is not None and not held_study:
         _fail("A preview plan digest requires --startup-recovery")
     from docker_dev import _compose_identity, _select_source
     from docker_volume_unclaimed_cancellation import _control_raw, _json_object
@@ -2141,7 +2155,7 @@ def stop_diagnostic(args: argparse.Namespace) -> dict[str, object]:
     if getattr(args, "catalog_failure", False) and getattr(args, "pending_activation", None) is None:
         _fail("Catalog-failure drain requires one exact pending activation")
     if (preview and getattr(args, "pending_activation", None) is not None
-            and not getattr(args, "catalog_failure", False)):
+            and not getattr(args, "catalog_failure", False) and not held_study):
         _fail("Diagnostic preview cannot abort a pending activation")
     require_host()
     selected, layout = _select_source(Path(args.repo_root).resolve(strict=True), args.source_root)

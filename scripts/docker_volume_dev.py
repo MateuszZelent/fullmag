@@ -8361,6 +8361,8 @@ def _retained_operation(
     resume_recreation_id=None, refresh_frontend_service=False, retire_only=False,
 ):
     """Resume one exact retained start; a frontend-only recovery never restarts the backend."""
+    from docker_volume_held_fem_study import validate_archive_options
+    validate_archive_options(args, retire_only=retire_only)
     from docker_volume_fenced_idle_stop import options as fenced_idle_options
     fenced_idle_pins = fenced_idle_options(args, stop_only=restart_idle_service and stop_after_drain)
     capture_terminal = getattr(args, "capture_terminal_observation", False)
@@ -8496,15 +8498,18 @@ def _retained_operation(
     require_fresh_recreation(control, args, previous, recreate_services=recreate_services)
     from docker_volume_preparation_abort import require_fresh_archive
     preparation_abort = require_fresh_archive(control, args, previous, document, recreate_services=recreate_services)
+    from docker_volume_held_fem_study import archive_pin as held_study_pin, verify_stopped_study
+    held_archive = held_study_pin(preparation_abort, getattr(args, "held_fem_study_plan_sha256", None),
+                                  retire_only=retire_only)
     from docker_volume_linux_supervision_stop import require_prepared_fresh_archive
     prepared_fresh_archive = require_prepared_fresh_archive(
         control, args, previous, document, recreate_services=recreate_services,
         allow_running_frontend=True)
-    if archive_timeout:
+    if archive_timeout or held_archive:
         # This archive never starts a replacement or executes a native contract.
         # The selected checkout will validate its own contract on a later start.
         from docker_volume_scheduler_timeout_stop import archive_contracts
-        if prepared_fresh_archive is not None or preparation_abort is not None:
+        if prepared_fresh_archive is not None or (archive_timeout and preparation_abort is not None):
             raise BuildControlError("Scheduler timeout archive cannot consume a preparation")
         retained_contracts = archive_contracts(previous, document)
     else:
@@ -8652,7 +8657,9 @@ def _retained_operation(
     if abandoned_diagnostic is not None:
         validate_context(control, abandoned_diagnostic, actual, selected)
     retirement_drain_raw = None
-    if retire_only and not archive_timeout:
+    if held_archive:
+        held_archive_proof = verify_stopped_study(control, preparation_abort, previous, actual)
+    elif retire_only and not archive_timeout:
         _require_retirement_stopped_pair(actual)
         from docker_volume_stop_unadmitted import _read_terminal_process_receipt
         retirement_drain_raw, _ = _read_terminal_process_receipt(actual["backend"], control)
@@ -9421,6 +9428,8 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
             }
         if archive_timeout:
             recreate_inputs["scheduler_timeout_stop"] = {"attempt": bootstrap_pin[0], "sha256": bootstrap_pin[1]}
+        if held_archive:
+            recreate_inputs["held_fem_study_archive"] = held_archive_proof
         if abandoned_diagnostic is not None:
             recreate_inputs["abandoned_diagnostic"] = dict(abandoned_diagnostic.metadata)
         if helper_source_binding is not None:
@@ -9776,7 +9785,14 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                 if leased_post_build != post_build_generation:
                     raise BuildControlError("Post-build continuation differs under recreate lease")
                 actual["backend"] = leased_backend
-            if retire_only and not archive_timeout:
+            if held_archive:
+                from docker_volume_empty_api_abort import _assert_consumers
+                _assert_consumers(control, operation, ids, "recreate-services")
+                again = require_fresh_archive(control, args, previous, document, recreate_services=True)
+                if again != preparation_abort or verify_stopped_study(control, again, previous, actual) != held_archive_proof:
+                    raise BuildControlError("Held FEM study archive authority changed under its recreation lease")
+                operation["receipt"].update(retire_only=True, held_fem_study_archive=held_archive_proof)
+            elif retire_only and not archive_timeout:
                 _require_retirement_stopped_pair(actual)
                 from docker_volume_stop_unadmitted import _read_terminal_process_receipt
                 leased_drain_raw, _ = _read_terminal_process_receipt(actual["backend"], control)
@@ -9868,6 +9884,10 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                 if validate_empty_bootstrap(control, args, selected, stopped_actual, bootstrap_pin) != empty_bootstrap_archive:
                     raise BuildControlError("Scheduler timeout evidence changed before archiving the stopped pair")
                 _assert_consumers(control, operation, ids, "recreate-services")
+            if held_archive:
+                if verify_stopped_study(control, preparation_abort, previous, stopped_actual) != held_archive_proof:
+                    raise BuildControlError("Held FEM study changed after managed frontend stop")
+                _assert_consumers(control, operation, ids, "recreate-services")
             docker_capture("rm", *ids.values())
             if helper_ids:
                 docker_capture("rm", *helper_ids)
@@ -9880,6 +9900,11 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                     source_root=str(selected),
                     removed_containers=list(ids.values()),
                 )
+                if held_archive:
+                    archive = operation["receipt"]["runtime_control_archive"]
+                    if verify_stopped_study(control, preparation_abort, previous, stopped_actual,
+                                            archive=archive) != held_archive_proof:
+                        raise BuildControlError("Archived FEM study differs from its original reservation and owner")
                 from docker_volume_linux_supervision_stop import pin_prepared_fresh_archive
                 pin_prepared_fresh_archive(control, operation, prepared_fresh_archive)
             operation["daemon_pending"] = False

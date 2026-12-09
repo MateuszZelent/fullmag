@@ -2812,12 +2812,14 @@ def _parser() -> argparse.ArgumentParser:
     stop_diagnostic.add_argument("--source-root", type=Path, required=True)
     stop_diagnostic.add_argument("--port", type=int, required=True)
     stop_diagnostic.add_argument("--preview", action="store_true")
+    stop_diagnostic.add_argument("--apply", action="store_true",
+                                 help="apply the pinned held FEM study plan under its original lease")
     stop_diagnostic.add_argument("--reconcile-startup-stop-attempt",
                                  help="observe and complete one retained startup-recovery stop without sending a signal")
     stop_diagnostic.add_argument("--startup-recovery", action="store_true",
                                  help="stop only the fenced API of an initial failed container-recovery startup")
     stop_diagnostic.add_argument("--expected-plan-sha256",
-                                 help="apply the exact successful --startup-recovery --preview plan")
+                                 help="apply the exact successful startup-recovery or held FEM study preview plan")
     stop_diagnostic.add_argument(
         "--resume-attempt",
         help="exact successful retained resume attempt that pins the current backend start time",
@@ -2837,6 +2839,10 @@ def _parser() -> argparse.ArgumentParser:
     stop_diagnostic.add_argument(
         "--catalog-failure", action="store_true",
         help="drain a Ready runtime after an exact unreleased startup catalog failure; requires --pending-activation and fresh-state archival",
+    )
+    stop_diagnostic.add_argument(
+        "--held-fem-study", action="store_true",
+        help="archive a blocked relax/eigenmodes study after an owner-bound sample expired before preparation launch",
     )
     stop_held = subparsers.add_parser(
         "stop-held-retirement-volume",
@@ -2991,6 +2997,7 @@ def _parser() -> argparse.ArgumentParser:
     recreate_volume.add_argument("--terminal-observation-proof-sha256", help="SHA-256 of the exact terminal observation proof")
     recreate_volume.add_argument("--scheduler-timeout-stop", help="Fresh archive only: exact pre-Ready scheduler stop attempt")
     recreate_volume.add_argument("--scheduler-timeout-stop-sha256", help="SHA-256 of that exact raw stop terminal receipt")
+    recreate_volume.add_argument("--held-fem-study-plan-sha256", help="original accepted FEM study stop plan for fresh retirement")
     recreate_volume.add_argument("--empty-api-abort-stop", help="Fresh-state only: exact successful ownerless API-abort stop attempt")
     recreate_volume.add_argument("--empty-api-abort-stop-sha256", help="SHA-256 of that exact raw stop terminal receipt")
     recreate_volume.add_argument("--native-terminal-stop", help="Fresh-state only: exact native-terminal stop attempt")
@@ -3407,7 +3414,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise _fail("retire-only requires fresh-state and cannot combine recovery or continuation")
                 from docker_volume_dev import retire_stopped
                 retirement = retire_stopped(args)
-                if args.scheduler_timeout_stop:
+                if args.scheduler_timeout_stop or args.held_fem_study_plan_sha256:
                     print(json.dumps(retirement, ensure_ascii=False, sort_keys=True))
             elif args.resume_recreation is not None:
                 from docker_volume_dev import resume_recreation
