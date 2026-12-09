@@ -45,7 +45,7 @@ import {
   type DerivedDatasetRegistry,
 } from "@/kernel/analysis";
 import type { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
-import { resolveSpatialModeFieldRequestIdentity } from "./spatialModeFieldIdentity";
+import { resolveSpatialModeFieldRequestIdentity, spatialModeFieldFetchKey } from "./spatialModeFieldIdentity";
 import { StandalonePlanarFieldViewer } from "@/modules/field-map/public";
 import {
   captureStandaloneViewport3DCanvas,
@@ -288,20 +288,7 @@ function useResolvedSpatialField(
       return `study-result:${savedStudyStageResultPayloadLeaseId(ref.studyStageResult)}`;
     }
     if (!ref.runId || !fieldRequest?.quantityId) return "";
-    return [
-      ref.id,
-      ref.runId,
-      ref.generationId ?? "",
-      ref.projectId ?? "",
-      fieldRequest.stageId ?? "",
-      fieldRequest.quantityId,
-      ref.folderPath ?? "",
-      fieldRequest.snapshotId ?? "",
-      ref.fieldId ?? "",
-      ref.fieldQuantityId ?? "",
-      ref.fieldRevision ?? "",
-      ref.fieldResourceKey ?? "",
-    ].join("|");
+    return spatialModeFieldFetchKey(ref, fieldRequest);
   }, [api, cachedSync, fieldRequest, ref]);
 
   useEffect(() => {
@@ -489,7 +476,7 @@ function useResolvedSpatialField(
       active = false;
       controller.abort();
     };
-  }, [activeLiveRunId, api, datasetRegistry, fetchKey, ref]);
+  }, [activeLiveRunId, api, datasetRegistry, fetchKey, fieldRequest, ref]);
 
   const rawData = cachedSync ?? (fetchKey && fetched.key === fetchKey ? fetched.data : null);
   const phase = ref?.phaseAlignmentRad ?? 0;

@@ -13,6 +13,17 @@ export interface SpatialModeFieldRequestIdentity {
   readonly isComplex: boolean;
 }
 
+export function spatialModeFieldFetchKey(
+  ref: ActiveResultFieldRef,
+  request: SpatialModeFieldRequestIdentity,
+): string {
+  return JSON.stringify([
+    ref.id, ref.runId, ref.generationId, ref.projectId, ref.folderPath,
+    ref.fieldId, ref.fieldQuantityId, ref.fieldRevision, ref.fieldResourceKey,
+    request,
+  ]);
+}
+
 function isAnalysisField(value: string | null | undefined): boolean {
   return Boolean(
     value &&

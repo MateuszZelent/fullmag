@@ -1,9 +1,23 @@
 import { describe, expect, it } from "vitest";
 
 import { fieldVectorResourceKey } from "@/kernel/api/fieldQueryIdentity";
-import { resolveSpatialModeFieldRequestIdentity } from "./spatialModeFieldIdentity";
+import { resolveSpatialModeFieldRequestIdentity, spatialModeFieldFetchKey } from "./spatialModeFieldIdentity";
 
 describe("resolveSpatialModeFieldRequestIdentity", () => {
+  it("uses a separate fetch key for each resolved field component and folder", () => {
+    const ref = {
+      id: "mode|copy", sourceId: "run", sourceKind: "eigen-mode" as const,
+      discretization: "fem" as const, label: "Mode", runId: "run",
+      quantityId: "analysis:eigen:sample-0000:mode-0004",
+    };
+    const request = resolveSpatialModeFieldRequestIdentity(ref);
+    const key = spatialModeFieldFetchKey(ref, request);
+    expect(spatialModeFieldFetchKey(ref, { ...request, component: "x" })).not.toBe(key);
+    expect(spatialModeFieldFetchKey(ref, { ...request, scopeKind: "object", scopeId: "left" })).not.toBe(key);
+    expect(spatialModeFieldFetchKey({ ...ref, folderPath: "copy|folder" }, request)).not.toBe(key);
+    expect(spatialModeFieldFetchKey(ref, resolveSpatialModeFieldRequestIdentity(ref))).toBe(key);
+  });
+
   it("keeps canonical quantity, stage, and snapshot for complex eigenmode fetches", () => {
     const ref = {
       id: "eigen-mode:mode-4",
