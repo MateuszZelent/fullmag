@@ -18,6 +18,9 @@ import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { applyGpuVisibility, parseNvidiaSmiGpuList } from "../../workers/common/src/gpu-visibility.mjs";
+
+export { parseNvidiaSmiGpuList };
 
 const PORTAL_URL = (
   process.env.FULLMAGVALID_HUB_URL ||
@@ -67,7 +70,7 @@ function resolveMainRepo(candidate) {
   return abs;
 }
 
-function listDockerContainers() {
+function listDockerContainers(requireInventory = false) {
   try {
     const raw = execFileSync(
       "docker",
@@ -98,72 +101,10 @@ function listDockerContainers() {
       });
     }
     return out;
-  } catch {
+  } catch (error) {
+    if (requireInventory) throw error;
     return [];
   }
-}
-
-export function parseNvidiaSmiGpuList(csvOutput, visibilityFilter = null) {
-  const parsed = [];
-  const seenUuids = new Set();
-  for (const rawLine of String(csvOutput || "").split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const parts = line.split(",").map((p) => p.trim());
-    if (parts.length < 3) continue;
-    const indexNum = Number.parseInt(parts[0], 10);
-    const uuid = parts[1];
-    if (!uuid || seenUuids.has(uuid)) continue;
-    const hasMemoryField = parts.length >= 4;
-    const vramNum = hasMemoryField ? Number(parts[parts.length - 1]) : Number.NaN;
-    const model =
-      (hasMemoryField ? parts.slice(2, -1) : parts.slice(2)).join(", ").trim() || "NVIDIA GPU";
-    seenUuids.add(uuid);
-    parsed.push({
-      uuid,
-      model,
-      index: Number.isInteger(indexNum) && indexNum >= 0 ? indexNum : null,
-      vram_total_mb: Number.isFinite(vramNum) && vramNum > 0 ? Math.round(vramNum) : null,
-    });
-  }
-
-  if (visibilityFilter === undefined || visibilityFilter === null) {
-    return parsed;
-  }
-  const trimmedFilter = String(visibilityFilter).trim();
-  const lower = trimmedFilter.toLowerCase();
-  if (
-    trimmedFilter.length === 0 ||
-    lower === "none" ||
-    lower === "void" ||
-    lower === "nodevfiles" ||
-    trimmedFilter === "-1"
-  ) {
-    return [];
-  }
-  if (lower === "all") {
-    return parsed;
-  }
-
-  const tokens = trimmedFilter
-    .split(",")
-    .map((t) => t.trim())
-    .filter((t) => t.length > 0);
-  const matched = [];
-  const matchedUuids = new Set();
-  for (const token of tokens) {
-    const found = parsed.find(
-      (gpu) =>
-        gpu.uuid === token ||
-        (gpu.index !== null && String(gpu.index) === token) ||
-        (token.length >= 8 && gpu.uuid.startsWith(token)),
-    );
-    if (found && !matchedUuids.has(found.uuid)) {
-      matchedUuids.add(found.uuid);
-      matched.push(found);
-    }
-  }
-  return matched;
 }
 
 export function formatGpuDevicesLabel(devices) {
@@ -178,132 +119,67 @@ export function formatGpuDevicesLabel(devices) {
     .join(" + ");
 }
 
-function readContainerEnvFilter(containerName) {
-  try {
-    const raw = execFileSync(
-      "docker",
-      ["inspect", "--format", "{{json .Config.Env}}", containerName],
-      { encoding: "utf8", timeout: 4000, stdio: ["ignore", "pipe", "ignore"] },
-    ).trim();
-    const envArr = JSON.parse(raw);
-    if (!Array.isArray(envArr)) return { hasFilter: false, filter: null };
-    const envMap = new Map();
-    for (const entry of envArr) {
-      if (typeof entry !== "string") continue;
-      const eq = entry.indexOf("=");
-      if (eq > 0) envMap.set(entry.slice(0, eq), entry.slice(eq + 1));
-    }
-    if (envMap.has("CUDA_VISIBLE_DEVICES")) {
-      return { hasFilter: true, filter: envMap.get("CUDA_VISIBLE_DEVICES") };
-    }
-    if (envMap.has("NVIDIA_VISIBLE_DEVICES")) {
-      return { hasFilter: true, filter: envMap.get("NVIDIA_VISIBLE_DEVICES") };
-    }
-    return { hasFilter: false, filter: null };
-  } catch {
-    return { hasFilter: false, filter: null };
-  }
+const gpuQuery = ["--query-gpu=index,uuid,name,memory.total", "--format=csv,noheader,nounits"];
+const gpuProbeOptions = { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] };
+
+function hostGpuInventory() {
+  return parseNvidiaSmiGpuList(execFileSync("nvidia-smi", gpuQuery, gpuProbeOptions));
 }
 
-function detectHostGpus() {
-  const queryArgs = [
-    "--query-gpu=index,uuid,name,memory.total",
-    "--format=csv,noheader,nounits",
-  ];
+function inspectGpuContainer(containerName) {
+  const raw = execFileSync("docker", ["inspect", "--type", "container", containerName], gpuProbeOptions);
+  return JSON.parse(raw)[0];
+}
 
-  // When the solver worker runs inside Docker, probe the container's own GPU view first
-  // so host cards not exposed to that container are excluded from its schedulable pool.
-  const containers = listDockerContainers();
-  const solverContainer = containers.find(
-    (c) => c.name === RUNNER_SOLVER_CONTAINER && c.running,
-  );
-  if (solverContainer) {
-    const { hasFilter, filter } = readContainerEnvFilter(RUNNER_SOLVER_CONTAINER);
-    if (hasFilter) {
-      const trimmed = String(filter ?? "").trim().toLowerCase();
-      if (trimmed === "" || trimmed === "none" || trimmed === "void" || trimmed === "nodevfiles" || trimmed === "-1") {
-        return { gpu_available: false, gpu_label: null, gpu_devices: [] };
-      }
-    }
-    try {
-      const containerOut = execFileSync(
-        "docker",
-        ["exec", RUNNER_SOLVER_CONTAINER, "nvidia-smi", ...queryArgs],
-        {
-          encoding: "utf8",
-          timeout: 5000,
-          stdio: ["ignore", "pipe", "ignore"],
-        },
-      );
-      const devices = parseNvidiaSmiGpuList(containerOut, hasFilter ? filter : null);
-      return {
-        gpu_available: devices.length > 0,
-        gpu_label: formatGpuDevicesLabel(devices),
-        gpu_devices: devices,
-      };
-    } catch {
-      // Container does not have GPU access or nvidia-smi; check if DeviceRequests exposes any GPU.
-      try {
-        const reqRaw = execFileSync(
-          "docker",
-          ["inspect", "--format", "{{json .HostConfig.DeviceRequests}}", RUNNER_SOLVER_CONTAINER],
-          { encoding: "utf8", timeout: 4000, stdio: ["ignore", "pipe", "ignore"] },
-        ).trim();
-        const deviceReqs = JSON.parse(reqRaw);
-        const gpuReqs = Array.isArray(deviceReqs)
-          ? deviceReqs.filter(
-              (r) =>
-                r &&
-                (r.Driver === "nvidia" ||
-                  (Array.isArray(r.Capabilities) &&
-                    r.Capabilities.some((cap) => Array.isArray(cap) && cap.includes("gpu")))),
-            )
-          : [];
-        if (gpuReqs.length === 0) {
-          return { gpu_available: false, gpu_label: null, gpu_devices: [] };
-        }
-        const hostOut = execFileSync("nvidia-smi", queryArgs, {
-          encoding: "utf8",
-          timeout: 4000,
-          stdio: ["ignore", "pipe", "ignore"],
-        });
-        const explicitIds = gpuReqs.flatMap((r) => (Array.isArray(r.DeviceIDs) ? r.DeviceIDs : []));
-        const effectiveFilter =
-          explicitIds.length > 0 ? explicitIds.join(",") : hasFilter ? filter : null;
-        const devices = parseNvidiaSmiGpuList(hostOut, effectiveFilter);
-        return {
-          gpu_available: devices.length > 0,
-          gpu_label: formatGpuDevicesLabel(devices),
-          gpu_devices: devices,
-        };
-      } catch {
-        return { gpu_available: false, gpu_label: null, gpu_devices: [] };
-      }
-    }
+function solverGpuInventory(containerName) {
+  const container = inspectGpuContainer(containerName);
+  if (!container?.State?.Running || !/^[a-f0-9]{64}$/.test(container.Id) ||
+      !container.Config || !Array.isArray(container.Config.Env ?? []) || !container.HostConfig) return [];
+  const env = Object.create(null);
+  for (const entry of container.Config.Env ?? []) {
+    const eq = entry.indexOf("=");
+    if (eq > 0) env[entry.slice(0, eq)] = entry.slice(eq + 1);
   }
+  const requests = (container.HostConfig.DeviceRequests ?? []).filter((request) => {
+    if (request?.Driver) return request.Driver === "nvidia";
+    return request?.Capabilities?.some((group) => Array.isArray(group) && group.includes("gpu"));
+  });
+  // Overlapping driver requests have no single, portable UUID mapping in a host-only probe.
+  if (requests.length > 1) return [];
+  const [request] = requests;
+  const ids = request?.DeviceIDs ?? [];
+  const count = request?.Count ?? 0;
+  if (!Array.isArray(ids) || !ids.every((id) => typeof id === "string" && id.length > 0) ||
+      !Number.isInteger(count) || count < -1 || (ids.length && count !== 0)) return [];
 
+  let live;
   try {
-    const hostFilter =
-      process.env.CUDA_VISIBLE_DEVICES !== undefined
-        ? process.env.CUDA_VISIBLE_DEVICES
-        : process.env.NVIDIA_VISIBLE_DEVICES !== undefined
-          ? process.env.NVIDIA_VISIBLE_DEVICES
-          : null;
-    const out = execFileSync("nvidia-smi", queryArgs, {
-      encoding: "utf8",
-      timeout: 4000,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const devices = parseNvidiaSmiGpuList(out, hostFilter);
-    return {
-      gpu_available: devices.length > 0,
-      gpu_label: formatGpuDevicesLabel(devices),
-      gpu_devices: devices,
-    };
+    live = parseNvidiaSmiGpuList(execFileSync("docker", ["exec", container.Id, "nvidia-smi", ...gpuQuery], gpuProbeOptions));
   } catch {
-    // No NVIDIA GPU available on host
+    // Positive counts name no particular UUID. Only explicit IDs or an unlimited grant support host fallback.
+    if (!ids.length && count !== -1) return [];
+    const host = hostGpuInventory();
+    const current = inspectGpuContainer(containerName);
+    if (current?.Id !== container.Id || !current.State?.Running) return [];
+    return applyGpuVisibility(host, env, host, ids);
   }
-  return { gpu_available: false, gpu_label: null, gpu_devices: [] };
+  if (request && !ids.length && count !== -1 && live.length > count) return [];
+  const selectors = [...ids, ...(env.NVIDIA_VISIBLE_DEVICES ?? "").split(",")].map((s) => s.trim());
+  // Host-facing ordinals can differ from container ordinals even for a single physical card.
+  // Exact live UUIDs need no second probe. Other selectors must be resolved on the host.
+  const needsHost = selectors.some((s) => s && !["all", "none", "void"].includes(s) && !live.some((gpu) => gpu.uuid === s));
+  return applyGpuVisibility(live, env, needsHost ? hostGpuInventory() : live, ids);
+}
+
+export function detectHostGpus() {
+  let devices = [];
+  try {
+    const solver = listDockerContainers(true).find((container) => container.name === RUNNER_SOLVER_CONTAINER && container.running);
+    devices = solver ? solverGpuInventory(solver.name) : applyGpuVisibility(hostGpuInventory(), process.env);
+  } catch {
+    // An uninspectable solver or failed inventory provides no schedulable UUIDs.
+  }
+  return { gpu_available: devices.length > 0, gpu_label: formatGpuDevicesLabel(devices), gpu_devices: devices };
 }
 
 function inspectCheckoutGitState(wtPath, headSha) {

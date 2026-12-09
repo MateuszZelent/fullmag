@@ -11,84 +11,16 @@ import type {
   TelemetrySampleRow,
 } from "@testlab/contracts";
 
+import { applyGpuVisibility, parseNvidiaSmiGpuList } from "./gpu-visibility.mjs";
+
+export { parseNvidiaSmiGpuList };
+
 const execFileAsync = promisify(execFile);
 
 export function isRealGpuUuid(uuid: string | null | undefined): boolean {
   if (typeof uuid !== "string") return false;
   const trimmed = uuid.trim();
   return trimmed.length > 0 && !trimmed.startsWith("node:") && !trimmed.startsWith("-");
-}
-
-/**
- * Parses `nvidia-smi --query-gpu=index,uuid,name,memory.total --format=csv,noheader,nounits`
- * output while preserving identical GPU models as distinct resources keyed by UUID,
- * and applying an optional `CUDA_VISIBLE_DEVICES` / `NVIDIA_VISIBLE_DEVICES` visibility filter.
- */
-export function parseNvidiaSmiGpuList(
-  csvOutput: string,
-  visibilityFilter?: string | null,
-): GpuDeviceDescriptor[] {
-  const parsed: GpuDeviceDescriptor[] = [];
-  const seenUuids = new Set<string>();
-  for (const rawLine of csvOutput.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const parts = line.split(",").map((p) => p.trim());
-    if (parts.length < 3) continue;
-    const indexNum = Number.parseInt(parts[0]!, 10);
-    const uuid = parts[1]!;
-    if (!uuid || seenUuids.has(uuid)) continue;
-    const hasMemoryField = parts.length >= 4;
-    const vramNum = hasMemoryField ? Number(parts[parts.length - 1]) : Number.NaN;
-    const model = (hasMemoryField ? parts.slice(2, -1) : parts.slice(2)).join(", ").trim() || "NVIDIA GPU";
-    seenUuids.add(uuid);
-    parsed.push({
-      uuid,
-      model,
-      index: Number.isInteger(indexNum) && indexNum >= 0 ? indexNum : null,
-      vram_total_mb: Number.isFinite(vramNum) && vramNum > 0 ? Math.round(vramNum) : null,
-    });
-  }
-
-  if (visibilityFilter === undefined || visibilityFilter === null) {
-    return parsed;
-  }
-  const trimmedFilter = visibilityFilter.trim();
-  const lower = trimmedFilter.toLowerCase();
-  if (
-    trimmedFilter.length === 0 ||
-    lower === "none" ||
-    lower === "void" ||
-    lower === "nodevfiles" ||
-    trimmedFilter === "-1"
-  ) {
-    return [];
-  }
-  if (lower === "all") {
-    return parsed;
-  }
-
-  const tokens = trimmedFilter
-    .split(",")
-    .map((t) => t.trim())
-    .filter((t) => t.length > 0);
-  if (tokens.length === 0) return [];
-
-  const matched: GpuDeviceDescriptor[] = [];
-  const matchedUuids = new Set<string>();
-  for (const token of tokens) {
-    const found = parsed.find(
-      (gpu) =>
-        gpu.uuid === token ||
-        (gpu.index !== null && gpu.index !== undefined && String(gpu.index) === token) ||
-        (token.length >= 8 && gpu.uuid.startsWith(token)),
-    );
-    if (found && !matchedUuids.has(found.uuid)) {
-      matchedUuids.add(found.uuid);
-      matched.push(found);
-    }
-  }
-  return matched;
 }
 
 /**
@@ -126,29 +58,10 @@ export async function detectVisibleNvidiaGpus(
               : null;
           out.push({ uuid, model, index: idx, vram_total_mb: vram });
         }
-        return out;
+        return applyGpuVisibility(out, env);
       }
     } catch {
       // Ignore malformed override JSON and fall through to live probe.
-    }
-  }
-
-  const visibilityFilter =
-    env.CUDA_VISIBLE_DEVICES !== undefined
-      ? env.CUDA_VISIBLE_DEVICES
-      : env.NVIDIA_VISIBLE_DEVICES !== undefined
-        ? env.NVIDIA_VISIBLE_DEVICES
-        : null;
-  if (visibilityFilter !== null) {
-    const lower = visibilityFilter.trim().toLowerCase();
-    if (
-      visibilityFilter.trim().length === 0 ||
-      lower === "none" ||
-      lower === "void" ||
-      lower === "nodevfiles" ||
-      visibilityFilter.trim() === "-1"
-    ) {
-      return [];
     }
   }
 
@@ -158,7 +71,7 @@ export async function detectVisibleNvidiaGpus(
       ["--query-gpu=index,uuid,name,memory.total", "--format=csv,noheader,nounits"],
       { timeout: 3000 },
     );
-    return parseNvidiaSmiGpuList(stdout, visibilityFilter);
+    return applyGpuVisibility(parseNvidiaSmiGpuList(stdout), env);
   } catch {
     return [];
   }
