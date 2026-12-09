@@ -33,10 +33,8 @@ import {
   useEigensolveApiScope,
   useEigensolveSelector,
 } from "../eigensolveStore";
-import { useEigensolveSessionSync } from "../useEigensolveSessionSync";
 
 function ModeStiffnessToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
-  useEigensolveSessionSync({ syncMaterial: true });
   const stiffnessUnit = useEigensolveSelector((s) => s.stiffnessUnit);
   const allowClientStiffnessEstimate = useEigensolveSelector((s) => s.allowClientStiffnessEstimate);
   const material = useEigensolveSelector((s) => s.material);

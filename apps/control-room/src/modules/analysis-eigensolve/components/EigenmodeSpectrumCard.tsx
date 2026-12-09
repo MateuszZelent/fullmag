@@ -23,6 +23,7 @@ import {
   type BoundedModeLruLoader,
 } from "../bulkModeLoader";
 import {
+  buildEigenDispersionChartData,
   buildBulkLoadRequestsFromModes,
   buildModalLorentzianEnvelope,
   formatEigenNumber,
@@ -263,19 +264,14 @@ export function EigenmodeSpectrumCard({
     [analysisContext, effectiveOwnerScopeKey, onSelectMode],
   );
 
-  const dispersionIndexMap = useMemo(() => {
-    const byBranch = new Map<number, EigenModeEntry[]>();
-    for (const m of modes) {
-      const list = byBranch.get(m.modeIndex) ?? [];
-      list.push(m);
-      byBranch.set(m.modeIndex, list);
-    }
-    return Array.from(byBranch.entries())
-      .sort((a, b) => a[0] - b[0])
-      .map(([, list]) =>
-        list.sort((a, b) => (a.sampleIndex ?? 0) - (b.sampleIndex ?? 0)),
-      );
-  }, [modes]);
+  const dispersionChartData = useMemo(
+    () => buildEigenDispersionChartData(modes, spectrumContext.kPoints),
+    [modes, spectrumContext.kPoints],
+  );
+  const dispersionIndexMap = useMemo(
+    () => dispersionChartData.branches.map((branch) => branch.points.map((point) => point.mode)),
+    [dispersionChartData],
+  );
 
   const optionBuilder = useCallback(
     (palette: ResolvedChartThemePalette): EChartsOption => {
@@ -385,10 +381,10 @@ export function EigenmodeSpectrumCard({
       if (effectiveView === "dispersion") {
         const kPoints = spectrumContext.kPoints;
         const xLabels = kPoints.map((pt) => pt.label);
-        const series = dispersionIndexMap.map((branchModes, bIdx) => {
+        const series = dispersionChartData.branches.map((branch, bIdx) => {
           const color = palette.series[bIdx % palette.series.length] ?? palette.accent;
           return {
-            name: `Branch ${bIdx + 1}`,
+            name: `Branch ${branch.branchId}`,
             type: "line" as const,
             symbol: "circle",
             symbolSize: (value: unknown) => {
@@ -397,8 +393,8 @@ export function EigenmodeSpectrumCard({
             },
             lineStyle: { width: 1.5, color },
             itemStyle: { color },
-            data: branchModes.map((m) => ({
-              value: [m.sampleIndex ?? 0, m.frequencyGHz],
+            data: branch.points.map(({ x, mode: m }) => ({
+              value: [x, m.frequencyGHz],
               modeId: m.id,
               modeLabel: m.label,
             })),
@@ -423,14 +419,18 @@ export function EigenmodeSpectrumCard({
                 (m.kVectorRadPerM
                   ? `[${m.kVectorRadPerM.map((v) => (v * 1e-6).toFixed(2)).join(", ")}] rad/μm`
                   : "—");
-              return `<strong>${m.label}</strong><br/>f = ${formatEigenNumber(m.frequencyGHz, 3, "GHz")}<br/>k = ${kTxt}`;
+              const pathText =
+                dispersionChartData.usesPhysicalPath && m.pathS != null && Number.isFinite(m.pathS)
+                  ? `<br/>s = ${(m.pathS * 1e-6).toFixed(3)} rad/μm`
+                  : "";
+              return `<strong>${m.label}</strong><br/>f = ${formatEigenNumber(m.frequencyGHz, 3, "GHz")}<br/>k = ${kTxt}${pathText}`;
             },
           },
           grid: { left: 54, right: 18, top: 20, bottom: 38 },
           xAxis: {
-            type: "category",
-            data: xLabels,
-            name: "Wavevector k",
+            type: dispersionChartData.usesPhysicalPath ? "value" : "category",
+            ...(!dispersionChartData.usesPhysicalPath ? { data: xLabels } : {}),
+            name: dispersionChartData.usesPhysicalPath ? "Path s (rad/μm)" : "Wavevector k",
             nameLocation: "middle",
             nameGap: 24,
             nameTextStyle: { color: palette.textMuted, fontFamily: palette.fontFamily, fontSize: 11 },
@@ -818,7 +818,7 @@ export function EigenmodeSpectrumCard({
       };
     },
     [
-      dispersionIndexMap,
+      dispersionChartData,
       effectiveView,
       fourierOrderedModes,
       freqOrderedModes,

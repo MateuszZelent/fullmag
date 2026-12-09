@@ -69,6 +69,7 @@ export function useEigensolveSessionSync(
     });
   const activeRunPublicationKey = activeCatalogRun
     ? [
+        ...(activeSource?.kind === "active-study" ? [`catalog=${catalogRevision}`] : []),
         activeCatalogRun.lifecycle ?? "",
         activeCatalogRun.recovery_status ?? "",
         activeCatalogRun.recovered_generation_id ?? "",
@@ -82,6 +83,10 @@ export function useEigensolveSessionSync(
     pinnedSourceId && activeRunPublicationKey
       ? `${pinnedSourceId}::pub=${activeRunPublicationKey}`
       : pinnedSourceId;
+
+  useEffect(() => {
+    eigensolveModuleStore.bindSelectionOwner(pinnedSourceId);
+  }, [pinnedSourceId]);
 
   // Sync scene physics parameters (Ms, H0, alpha, D_int, Aex, d_nm) into the
   // right-hand Mode & Stiffness panel instead of keeping Permalloy defaults.
@@ -152,15 +157,7 @@ export function useEigensolveSessionSync(
     let alive = true;
     inFlightModesSourceKey = modesFetchKey;
 
-    eigensolveModuleStore.patchState({
-      nativeModes: {
-        sourceId: pinnedSourceId,
-        publicationKey: activeRunPublicationKey,
-        status: "loading",
-        modes: [],
-        error: null,
-      },
-    });
+    eigensolveModuleStore.startNativeModesLoad(pinnedSourceId, activeRunPublicationKey);
 
     void loadNativeEigenModesForSource(
       activeSource,
@@ -177,6 +174,11 @@ export function useEigensolveSessionSync(
     )
       .then((loaded) => {
         if (!alive || controller.signal.aborted) return;
+        if (loaded.modes.length === 0 && activeCatalogRun?.capabilities.has_eigenmodes) {
+          throw new Error(
+            "The run catalog declares eigenmodes, but no complete eigenmode dataset is currently published.",
+          );
+        }
         eigensolveModuleStore.patchState({
           nativeModes: {
             sourceId: pinnedSourceId,
@@ -223,15 +225,11 @@ export function useEigensolveSessionSync(
         if (!alive || controller.signal.aborted) return;
         const message =
           err instanceof Error ? err.message : "Failed to load eigenmode spectrum manifest.";
-        eigensolveModuleStore.patchState({
-          nativeModes: {
-            sourceId: pinnedSourceId,
-            publicationKey: activeRunPublicationKey,
-            status: "error",
-            modes: [],
-            error: message,
-          },
-        });
+        eigensolveModuleStore.failNativeModesLoad(
+          pinnedSourceId,
+          activeRunPublicationKey,
+          message,
+        );
       })
       .finally(() => {
         if (inFlightModesSourceKey === modesFetchKey) {

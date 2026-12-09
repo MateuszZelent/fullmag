@@ -45,6 +45,7 @@ import {
   type DerivedDatasetRegistry,
 } from "@/kernel/analysis";
 import type { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
+import { resolveSpatialModeFieldRequestIdentity } from "./spatialModeFieldIdentity";
 import { StandalonePlanarFieldViewer } from "@/modules/field-map/public";
 import {
   captureStandaloneViewport3DCanvas,
@@ -276,14 +277,32 @@ function useResolvedSpatialField(
     return resolveSpatialFieldDataFromPayload(null, ref);
   }, [datasetRegistry, explicitData, ref]);
 
+  const fieldRequest = useMemo(
+    () => (ref ? resolveSpatialModeFieldRequestIdentity(ref) : null),
+    [ref],
+  );
+
   const fetchKey = useMemo(() => {
     if (!ref || cachedSync) return "";
     if (ref.studyStageResult && hasStudyResultProjectsApi(api)) {
       return `study-result:${savedStudyStageResultPayloadLeaseId(ref.studyStageResult)}`;
     }
-    if (!ref.runId || !ref.quantityId) return "";
-    return `${ref.id}|${ref.runId}|${ref.generationId ?? ""}|${ref.projectId ?? ""}|${ref.stageId ?? ""}|${ref.quantityId}|${ref.folderPath ?? ""}|${ref.snapshotId ?? ""}`;
-  }, [api, cachedSync, ref]);
+    if (!ref.runId || !fieldRequest?.quantityId) return "";
+    return [
+      ref.id,
+      ref.runId,
+      ref.generationId ?? "",
+      ref.projectId ?? "",
+      fieldRequest.stageId ?? "",
+      fieldRequest.quantityId,
+      ref.folderPath ?? "",
+      fieldRequest.snapshotId ?? "",
+      ref.fieldId ?? "",
+      ref.fieldQuantityId ?? "",
+      ref.fieldRevision ?? "",
+      ref.fieldResourceKey ?? "",
+    ].join("|");
+  }, [api, cachedSync, fieldRequest, ref]);
 
   useEffect(() => {
     if (!fetchKey || !ref) return;
@@ -310,11 +329,8 @@ function useResolvedSpatialField(
           });
           return;
         }
-        if (!ref.runId || !ref.quantityId) return;
-        const isAnalysisComplexField =
-          ref.sourceKind === "eigen-mode" ||
-          ref.quantityId.startsWith("analysis:eigen:") ||
-          ref.quantityId.startsWith("analysis:frequency-response:");
+        if (!ref.runId || !fieldRequest?.quantityId) return;
+        const isAnalysisComplexField = fieldRequest.isComplex;
         const liveSessionScopeKey = api?.getSessionScopeKey?.() ?? null;
         const isTargetActiveLiveRun =
           ref.runId === "current" ||
@@ -331,11 +347,15 @@ function useResolvedSpatialField(
         let decoded = null;
         if (useLiveSessionApi && api) {
           const liveVec = await api.data.fields.vector(
-            ref.quantityId,
+            fieldRequest.quantityId,
             {
-              component: "full",
-              scope_kind: "full",
-              view: "complex",
+              component: fieldRequest.component ?? "full",
+              scope_kind: fieldRequest.scopeKind,
+              ...(fieldRequest.scopeId ? { scope_id: fieldRequest.scopeId } : {}),
+              ...(fieldRequest.snapshotId ? { snapshot_id: fieldRequest.snapshotId } : {}),
+              ...(fieldRequest.stageId ? { stage_id: fieldRequest.stageId } : {}),
+              ...(fieldRequest.phaseRad != null ? { phase_rad: fieldRequest.phaseRad } : {}),
+              ...(fieldRequest.view ? { view: fieldRequest.view } : {}),
             },
             {
               sessionScopeKey: liveSessionScopeKey ?? undefined,
@@ -347,13 +367,16 @@ function useResolvedSpatialField(
           const fieldResp = await fetchRunScopedVectorField(
             {
               runId: ref.runId,
-              quantityId: ref.quantityId,
-              ...(isAnalysisComplexField ? { view: "complex" } : {}),
+              quantityId: fieldRequest.quantityId,
+              ...(fieldRequest.view ? { view: fieldRequest.view } : {}),
               folderPath: ref.folderPath,
               projectId: ref.projectId,
-              stageId: ref.stageId,
-              snapshotId: isAnalysisComplexField ? undefined : ref.snapshotId,
-              component: ref.component,
+              stageId: fieldRequest.stageId,
+              snapshotId: fieldRequest.snapshotId,
+              component: fieldRequest.component,
+              scopeKind: fieldRequest.scopeKind,
+              scopeId: fieldRequest.scopeId,
+              phaseRad: fieldRequest.phaseRad,
               ...(ref.generationId ? { artifactGenerationId: ref.generationId } : {}),
               decode: true,
             },
@@ -382,11 +405,13 @@ function useResolvedSpatialField(
               const meshResp = await fetchRunScopedMesh(
                 {
                   runId: ref.runId,
-                  quantityId: ref.quantityId,
+                  quantityId: fieldRequest.quantityId,
                   folderPath: ref.folderPath,
                   projectId: ref.projectId,
-                  stageId: ref.stageId,
-                  snapshotId: isAnalysisComplexField ? undefined : ref.snapshotId,
+                  stageId: fieldRequest.stageId,
+                  snapshotId: fieldRequest.snapshotId,
+                  scopeKind: fieldRequest.scopeKind,
+                  scopeId: fieldRequest.scopeId,
                   ...(ref.generationId ? { artifactGenerationId: ref.generationId } : {}),
                   decode: true,
                 },

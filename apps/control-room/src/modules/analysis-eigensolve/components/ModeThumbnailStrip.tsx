@@ -1,6 +1,6 @@
 "use client";
 
-import { useContext, useEffect, useRef, type JSX } from "react";
+import { useContext, useEffect, useRef, useState, type JSX } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import { analysisContextStore } from "@/kernel/analysis";
@@ -8,7 +8,12 @@ import { resolveScientificChartPalette } from "@/shared/charts/ScientificEChart"
 import { useThemeRevision } from "@/shared/charts/useThemeRevision";
 import { formatModeWavevectorBadge } from "@/shared/domain/analysis/eigenWavevector";
 import { Badge } from "@/shared/ui/Badge";
+import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
+import {
+  getEigenmodeListFocusIndex,
+  getEigenmodePageWindow,
+} from "../eigensolveModeListNavigation";
 import {
   buildModeThumbnailPixels,
   formatEigenNumber,
@@ -117,6 +122,29 @@ export function ModeThumbnailStrip({
   const detectedMultiK =
     isMultiK ||
     new Set(modes.map((m) => m.sampleId ?? `sample-${m.sampleIndex ?? 0}`)).size > 1;
+  const [requestedPage, setRequestedPage] = useState(0);
+  const [rovingModeId, setRovingModeId] = useState<string | null>(null);
+  const [pendingFocusModeId, setPendingFocusModeId] = useState<string | null>(null);
+  const modeButtonRefs = useRef(new Map<string, HTMLButtonElement>());
+  const lastPagedSelectionId = useRef<string | null>(null);
+  const pageWindow = getEigenmodePageWindow(modes.length, requestedPage, 40);
+  const pageModes = modes.slice(pageWindow.start, pageWindow.end);
+  const rovingFocusModeId = pageModes.some((mode) => mode.id === rovingModeId)
+    ? rovingModeId
+    : pageModes.find((mode) => mode.id === selectedModeId)?.id ?? pageModes[0]?.id ?? null;
+
+  useEffect(() => {
+    if (lastPagedSelectionId.current === selectedModeId) return;
+    lastPagedSelectionId.current = selectedModeId;
+    const selectedIndex = modes.findIndex((mode) => mode.id === selectedModeId);
+    if (selectedIndex >= 0) setRequestedPage(Math.floor(selectedIndex / 40));
+  }, [modes, selectedModeId]);
+
+  useEffect(() => {
+    if (!pendingFocusModeId) return;
+    modeButtonRefs.current.get(pendingFocusModeId)?.focus();
+    setPendingFocusModeId(null);
+  }, [pageWindow.pageIndex, pendingFocusModeId]);
 
   return (
     <section
@@ -144,7 +172,7 @@ export function ModeThumbnailStrip({
       </header>
 
       <div
-        role="listbox"
+        role="group"
         aria-label="Eigenmodes"
         style={{
           display: "flex",
@@ -161,7 +189,7 @@ export function ModeThumbnailStrip({
             No eigenmode spectrum loaded yet. Open an eigensolve stage or saved FEM/FDM eigenmode run to inspect mode thumbnails.
           </div>
         ) : (
-          modes.map((mode) => {
+          pageModes.map((mode, pageIndex) => {
             const isSelected = mode.id === selectedModeId;
             const kCompact = formatModeWavevectorBadge({
               kVectorRadPerM: mode.kVectorRadPerM,
@@ -174,9 +202,34 @@ export function ModeThumbnailStrip({
               <button
                 key={mode.id}
                 type="button"
-                role="option"
-                aria-selected={isSelected}
+                ref={(element) => {
+                  if (element) modeButtonRefs.current.set(mode.id, element);
+                  else modeButtonRefs.current.delete(mode.id);
+                }}
+                tabIndex={mode.id === rovingFocusModeId ? 0 : -1}
+                aria-pressed={isSelected}
+                aria-label={`${mode.label}, ${formatEigenNumber(mode.frequencyGHz, 2, "GHz")}`}
+                onKeyDown={(event) => {
+                  const nextIndex = getEigenmodeListFocusIndex(
+                    pageWindow.start + pageIndex,
+                    modes.length,
+                    event.key,
+                  );
+                  if (nextIndex === null) return;
+                  event.preventDefault();
+                  const nextMode = modes[nextIndex];
+                  if (!nextMode) return;
+                  setRovingModeId(nextMode.id);
+                  const nextPage = Math.floor(nextIndex / 40);
+                  if (nextPage === pageWindow.pageIndex) {
+                    modeButtonRefs.current.get(nextMode.id)?.focus();
+                  } else {
+                    setPendingFocusModeId(nextMode.id);
+                    setRequestedPage(nextPage);
+                  }
+                }}
                 onClick={() => {
+                  setRovingModeId(mode.id);
                   eigensolveModuleStore.setSelectedModeForOwner(ownerScopeKey, mode.id);
                   selectEigenModeIntoContext(mode, analysisContext);
                 }}
@@ -244,6 +297,34 @@ export function ModeThumbnailStrip({
           })
         )}
       </div>
+      {pageWindow.pageCount > 1 ? (
+        <div
+          aria-label="Thumbnail pages"
+          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+        >
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label="Previous thumbnail page"
+            disabled={pageWindow.pageIndex === 0}
+            onClick={() => setRequestedPage(pageWindow.pageIndex - 1)}
+          >
+            Previous
+          </Button>
+          <span role="status" style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)" }}>
+            Modes {pageWindow.start + 1}–{pageWindow.end} of {modes.length}
+          </span>
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label="Next thumbnail page"
+            disabled={pageWindow.pageIndex >= pageWindow.pageCount - 1}
+            onClick={() => setRequestedPage(pageWindow.pageIndex + 1)}
+          >
+            Next
+          </Button>
+        </div>
+      ) : null}
     </section>
   );
 }

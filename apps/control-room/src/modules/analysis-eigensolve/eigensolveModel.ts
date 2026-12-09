@@ -23,6 +23,7 @@ import type {
   AnalysisResultItemPageResource,
   FrequencyDomainJsonArtifactResource,
 } from "@/kernel/api/apiTypes";
+import { parseCanonicalFieldVectorResourceKey } from "@/kernel/api/fieldQueryIdentity";
 import { minMaxFinite } from "@/shared/charts/ScientificEChart";
 import {
   extractFourierModePeaksFromPayload,
@@ -55,6 +56,7 @@ import {
   fetchRunScopedDatasetManifest,
   fetchRunScopedDatasets,
   fetchRunScopedFourierSpectrumV1,
+  fetchRunScopedFourierSpectrumV2,
   type ControlRoomApiTargetLike,
   type RunScopedDatasetsQuery,
   type TrajectoryPostprocessingClient,
@@ -104,6 +106,7 @@ export interface EigenSpectrumKPoint {
   readonly label: string;
   readonly kVector: readonly [number, number, number] | null;
   readonly pathS: number;
+  readonly hasPhysicalPathS: boolean;
 }
 
 export interface EigenSpectrumContext {
@@ -117,7 +120,7 @@ export interface EigenSpectrumContext {
   readonly freqRangeGHz: readonly [number, number] | null;
   readonly hasComponentParticipation: boolean;
   readonly hasEta: boolean;
-  /** True when `k = 0` modes carry spatial Fourier projection peak wavevectors (`fourier_spectrum.v1`). */
+  /** True when `k = 0` modes carry spatial Fourier projection peak wavevectors. */
   readonly hasFourierProjection: boolean;
   readonly fourierAxisLabel: WavevectorAxisLabel | null;
   readonly fourierKRangeRadPerUm: readonly [number, number] | null;
@@ -175,6 +178,12 @@ export interface EigenModeEntry {
   readonly componentParticipation?: EigenModeComponentParticipation | null;
   /** Optional solver relative residual ||A x - lambda B x|| / ||x||. */
   readonly residualRelativeL2?: number | null;
+  /** API route identity for the mode vector, usually the analysis field id. */
+  readonly fieldId?: string;
+  /** Physical quantity represented by the result field (e.g. `m`). */
+  readonly fieldQuantityId?: string;
+  readonly fieldRevision?: string;
+  readonly fieldResourceKey?: string;
   readonly quantityId?: string;
   readonly snapshotId?: string;
   readonly discretization: "fdm" | "fem" | "trajectory";
@@ -407,7 +416,13 @@ export function resolveEigenSpectrumContext(
         label,
         kVector: kVec,
         pathS: mode.pathS ?? (kVec ? Math.hypot(kVec[0], kVec[1], kVec[2]) : kMap.size),
+        hasPhysicalPathS: mode.pathS != null && Number.isFinite(mode.pathS),
       });
+    } else if (mode.pathS != null && Number.isFinite(mode.pathS)) {
+      const current = kMap.get(kKey)!;
+      if (!current.hasPhysicalPathS) {
+        kMap.set(kKey, { ...current, pathS: mode.pathS, hasPhysicalPathS: true });
+      }
     }
   }
 
@@ -563,6 +578,66 @@ export function resolveEigenSpectrumContext(
   };
 }
 
+export interface EigenDispersionChartPoint {
+  readonly x: number;
+  readonly mode: EigenModeEntry;
+}
+
+export interface EigenDispersionChartBranch {
+  readonly branchId: string;
+  readonly points: readonly EigenDispersionChartPoint[];
+}
+
+export interface EigenDispersionChartData {
+  readonly usesPhysicalPath: boolean;
+  readonly branches: readonly EigenDispersionChartBranch[];
+}
+
+/** Group modes by solver branch identity and retain physical path coordinates when published. */
+export function buildEigenDispersionChartData(
+  modes: readonly EigenModeEntry[],
+  kPoints: readonly EigenSpectrumKPoint[],
+): EigenDispersionChartData {
+  const samplePositionByIndex = new Map<number, number>();
+  const physicalPathByIndex = new Map<number, number>();
+  kPoints.forEach((point, position) => {
+    samplePositionByIndex.set(point.sampleIndex, position);
+    if (point.hasPhysicalPathS && Number.isFinite(point.pathS)) {
+      physicalPathByIndex.set(point.sampleIndex, point.pathS / 1e6);
+    }
+  });
+  const usesPhysicalPath =
+    kPoints.length > 1 &&
+    kPoints.every((point) => point.hasPhysicalPathS && Number.isFinite(point.pathS)) &&
+    modes.every((mode) =>
+      physicalPathByIndex.has(mode.sampleIndex ?? 0) ||
+      (mode.pathS != null && Number.isFinite(mode.pathS)),
+    );
+  const byBranch = new Map<string, EigenDispersionChartPoint[]>();
+  for (const mode of modes) {
+    const branchId = mode.branchId?.trim() || `mode-index:${mode.modeIndex}`;
+    const sampleIndex = mode.sampleIndex ?? 0;
+    const x = usesPhysicalPath
+      ? mode.pathS != null && Number.isFinite(mode.pathS)
+        ? mode.pathS / 1e6
+        : (physicalPathByIndex.get(sampleIndex) ?? Number.NaN)
+      : (samplePositionByIndex.get(sampleIndex) ?? sampleIndex);
+    if (!Number.isFinite(x)) continue;
+    const points = byBranch.get(branchId) ?? [];
+    points.push({ x, mode });
+    byBranch.set(branchId, points);
+  }
+  const branches = Array.from(byBranch.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([branchId, points]) => ({
+      branchId,
+      points: points.sort(
+        (a, b) => a.x - b.x || (a.mode.sampleIndex ?? 0) - (b.mode.sampleIndex ?? 0),
+      ),
+    }));
+  return { usesPhysicalPath, branches };
+}
+
 /**
  * Sorts eigenmodes deterministically by `f | eta_nu | V_eff/V | alpha_eff`.
  */
@@ -657,6 +732,16 @@ export function buildModeFieldRef(
     ...(mode.folderPath ? { folderPath: mode.folderPath } : {}),
     ...(mode.stageId ? { stageId: mode.stageId } : {}),
     ...(mode.hasSpatialVector && mode.quantityId ? { quantityId: mode.quantityId } : {}),
+    ...(mode.hasSpatialVector && mode.fieldId ? { fieldId: mode.fieldId } : {}),
+    ...(mode.hasSpatialVector && mode.fieldQuantityId
+      ? { fieldQuantityId: mode.fieldQuantityId }
+      : {}),
+    ...(mode.hasSpatialVector && mode.fieldRevision
+      ? { fieldRevision: mode.fieldRevision }
+      : {}),
+    ...(mode.hasSpatialVector && mode.fieldResourceKey
+      ? { fieldResourceKey: mode.fieldResourceKey }
+      : {}),
     ...(mode.hasSpatialVector && mode.snapshotId ? { snapshotId: mode.snapshotId } : {}),
     ...(mode.sampleIndex != null ? { sampleIndex: mode.sampleIndex } : {}),
     modeIndex: mode.modeIndex,
@@ -1059,13 +1144,42 @@ function parseSingleNativeModeRecord(
     typeof fieldRef?.field_id === "string" && fieldRef.field_id.length > 0
       ? fieldRef.field_id
       : null;
+  const fieldId =
+    typeof raw.fieldId === "string" && raw.fieldId.length > 0
+      ? raw.fieldId
+      : typeof raw.field_id === "string" && raw.field_id.length > 0
+        ? raw.field_id
+        : fieldRefFieldId ?? rawModeFieldId ?? undefined;
+  const fieldQuantityId =
+    typeof raw.fieldQuantityId === "string" && raw.fieldQuantityId.length > 0
+      ? raw.fieldQuantityId
+      : typeof fieldRef?.quantity_id === "string" && fieldRef.quantity_id.length > 0
+        ? fieldRef.quantity_id
+        : undefined;
+  const fieldRevision =
+    typeof raw.fieldRevision === "string" && raw.fieldRevision.length > 0
+      ? raw.fieldRevision
+      : typeof fieldRef?.field_revision === "string" && fieldRef.field_revision.length > 0
+        ? fieldRef.field_revision
+        : undefined;
+  const fieldResourceKey =
+    typeof raw.fieldResourceKey === "string" && raw.fieldResourceKey.length > 0
+      ? raw.fieldResourceKey
+      : typeof raw.mode_field_resource_key === "string" && raw.mode_field_resource_key.length > 0
+        ? raw.mode_field_resource_key
+        : typeof fieldRef?.resource_key === "string" && fieldRef.resource_key.length > 0
+          ? fieldRef.resource_key
+          : undefined;
+  const fieldResourceQuery = fieldResourceKey
+    ? parseCanonicalFieldVectorResourceKey(fieldResourceKey)
+    : null;
   const isAnalysisModeFieldId = (value: string | null): value is string =>
     Boolean(
       value &&
         (value.startsWith("analysis:eigen:") || value.startsWith("analysis:frequency-response:")),
     );
-  const directAnalysisFieldId = isAnalysisModeFieldId(rawModeFieldId)
-    ? rawModeFieldId
+  const directAnalysisFieldId = isAnalysisModeFieldId(fieldId ?? rawModeFieldId)
+    ? (fieldId ?? rawModeFieldId)
     : isAnalysisModeFieldId(fieldRefFieldId)
       ? fieldRefFieldId
       : null;
@@ -1076,20 +1190,23 @@ function parseSingleNativeModeRecord(
   const quantityId =
     typeof raw.quantityId === "string" && raw.quantityId.length > 0
       ? raw.quantityId
-      : directAnalysisFieldId
+      : fieldResourceQuery?.quantityId
+        ? fieldResourceQuery.quantityId
+        : directAnalysisFieldId
         ? directAnalysisFieldId
         : rawModeFieldId
           ? rawModeFieldId
-          : typeof fieldRef?.quantity_id === "string" && fieldRef.quantity_id.length > 0
-            ? fieldRef.quantity_id
+          : fieldQuantityId
+            ? fieldQuantityId
             : undefined;
 
   const snapshotId =
     typeof raw.snapshotId === "string" && raw.snapshotId.length > 0
       ? raw.snapshotId
-      : directAnalysisFieldId
-        ? undefined
-        : fieldRefFieldId ?? undefined;
+      : typeof raw.snapshot_id === "string" && raw.snapshot_id.length > 0
+        ? raw.snapshot_id
+        : fieldResourceQuery?.snapshotId ??
+          (directAnalysisFieldId ? undefined : fieldRefFieldId ?? undefined);
 
   const meshRef =
     fieldRef?.mesh_ref && typeof fieldRef.mesh_ref === "object"
@@ -1106,12 +1223,17 @@ function parseSingleNativeModeRecord(
             ? meshRef.mesh_id
             : null;
 
+  const fieldRefStatus =
+    typeof fieldRef?.status === "string" ? fieldRef.status.trim().toLowerCase() : null;
   const hasSpatialVector =
     typeof raw.hasSpatialVector === "boolean"
       ? raw.hasSpatialVector
       : typeof raw.mode_field_available === "boolean"
         ? raw.mode_field_available
-        : Boolean(raw.inlineVector || directAnalysisFieldId || fieldRef || rawModeFieldId || raw.quantityId);
+        : Boolean(
+            raw.inlineVector ||
+              (fieldRefStatus === "ready" && (fieldId || fieldResourceKey)),
+          );
 
   const serverStiffness =
     raw.serverStiffness && typeof raw.serverStiffness === "object"
@@ -1131,7 +1253,10 @@ function parseSingleNativeModeRecord(
 
   const runId = typeof raw.runId === "string" ? raw.runId : ctx.runId;
   const folderPath = typeof raw.folderPath === "string" ? raw.folderPath : ctx.folderPath;
-  const stageId = typeof raw.stageId === "string" ? raw.stageId : ctx.stageId;
+  const stageId =
+    typeof raw.stageId === "string"
+      ? raw.stageId
+      : fieldResourceQuery?.stageId ?? ctx.stageId;
   const discretization =
     raw.discretization === "fdm" || raw.discretization === "fem" || raw.discretization === "trajectory"
       ? raw.discretization
@@ -1178,6 +1303,10 @@ function parseSingleNativeModeRecord(
     ...(dominantPolarization !== null ? { dominantPolarization } : {}),
     ...(componentParticipation !== null ? { componentParticipation } : {}),
     ...(residualRelativeL2 !== null ? { residualRelativeL2 } : {}),
+    ...(fieldId ? { fieldId } : {}),
+    ...(fieldQuantityId ? { fieldQuantityId } : {}),
+    ...(fieldRevision ? { fieldRevision } : {}),
+    ...(fieldResourceKey ? { fieldResourceKey } : {}),
     ...(quantityId ? { quantityId } : {}),
     ...(snapshotId ? { snapshotId } : {}),
     discretization,
@@ -1284,6 +1413,9 @@ export interface NativeEigenModeLoaderDeps {
     signal?: AbortSignal,
   ) => Promise<FrequencyDomainJsonArtifactResource | null>;
   readonly fetchFourierSpectrumV1?: (
+    signal?: AbortSignal,
+  ) => Promise<{ readonly status?: string; readonly payload?: unknown } | null>;
+  readonly fetchFourierSpectrumV2?: (
     signal?: AbortSignal,
   ) => Promise<{ readonly status?: string; readonly payload?: unknown } | null>;
 }
@@ -1405,6 +1537,9 @@ export async function loadNativeEigenModesForSource(
         readonly eigenFourierSpectrumV1?: (
           options?: { sessionScopeKey?: string; signal?: AbortSignal },
         ) => Promise<FrequencyDomainJsonArtifactResource>;
+        readonly eigenFourierSpectrumV2?: (
+          options?: { sessionScopeKey?: string; signal?: AbortSignal },
+        ) => Promise<FrequencyDomainJsonArtifactResource>;
       };
       readonly results?: {
         readonly datasets?: (
@@ -1426,6 +1561,7 @@ export async function loadNativeEigenModesForSource(
   const liveItemsFn = maybeLiveApi?.analysis?.results?.items;
   const liveSpectrumV3Fn = maybeLiveApi?.analysis?.eigen?.eigenSpectrumV3;
   const liveFourierSpectrumV1Fn = maybeLiveApi?.analysis?.frequencyDomain?.eigenFourierSpectrumV1;
+  const liveFourierSpectrumV2Fn = maybeLiveApi?.analysis?.frequencyDomain?.eigenFourierSpectrumV2;
   const useLiveApi =
     source.kind === "active-study" &&
     !folderPath &&
@@ -1474,19 +1610,46 @@ export async function loadNativeEigenModesForSource(
   const preferredDsId = deps.preferredDatasetId?.trim() || null;
   const preferredStageId = deps.preferredStageId?.trim() || null;
   const eigenDataset =
-    (preferredDsId ? eigenDatasets.find((ds) => ds.dataset_id === preferredDsId) : undefined) ??
-    (preferredStageId ? eigenDatasets.find((ds) => ds.stage_id === preferredStageId) : undefined) ??
-    eigenDatasets[0];
+    (preferredDsId && preferredStageId
+      ? eigenDatasets.find(
+          (ds) => ds.dataset_id === preferredDsId && ds.stage_id === preferredStageId,
+        )
+      : undefined) ??
+    (preferredDsId && !preferredStageId
+      ? eigenDatasets.find((ds) => ds.dataset_id === preferredDsId)
+      : undefined) ??
+    (!preferredDsId && preferredStageId
+      ? eigenDatasets.find((ds) => ds.stage_id === preferredStageId)
+      : undefined) ??
+    (!preferredDsId && !preferredStageId ? eigenDatasets[0] : undefined);
 
   if (!eigenDataset) {
+    if (eigenDatasets.length > 0 && (preferredDsId || preferredStageId)) {
+      throw new Error(
+        `No eigenmode dataset matches focus ${[
+          preferredDsId ? `dataset ${preferredDsId}` : null,
+          preferredStageId ? `stage ${preferredStageId}` : null,
+        ]
+          .filter(Boolean)
+          .join(" / ")}.`,
+      );
+    }
     return { datasetId: null, modes: [] };
   }
 
-  const MAX_PAGES = 20;
+  const MAX_PAGES = 1_000;
   const allItems: AnalysisResultItemPageResource["items"] = [];
   let cursor: string | undefined;
   let lastPage: AnalysisResultItemPageResource | null = null;
   const seenCursors = new Set<string>();
+  const seenItemIds = new Set<string>();
+  const advertisedItemCount =
+    typeof eigenDataset.item_count === "number" && Number.isFinite(eigenDataset.item_count)
+      ? Math.max(0, Math.floor(eigenDataset.item_count))
+      : null;
+  let totalItemCount: number | null = advertisedItemCount;
+  let datasetRevision: string | null = null;
+  let paginationComplete = false;
 
   for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex += 1) {
     const page = await loadItems(
@@ -1496,18 +1659,61 @@ export async function loadNativeEigenModesForSource(
       signal,
     );
     lastPage = page;
+    const pageRevision =
+      typeof page?.dataset_revision === "string" && page.dataset_revision.length > 0
+        ? page.dataset_revision
+        : null;
+    if (pageIndex === 0) {
+      datasetRevision = pageRevision;
+    } else if (datasetRevision !== pageRevision) {
+      throw new Error(`Eigenmode dataset ${eigenDataset.dataset_id} changed during pagination.`);
+    }
+    if (
+      pageRevision &&
+      typeof eigenDataset.dataset_revision === "string" &&
+      pageRevision !== eigenDataset.dataset_revision
+    ) {
+      throw new Error(`Eigenmode dataset ${eigenDataset.dataset_id} changed after catalog publication.`);
+    }
+    if (typeof page?.total_count === "number" && Number.isFinite(page.total_count)) {
+      totalItemCount = Math.max(totalItemCount ?? 0, Math.floor(page.total_count));
+    }
+    let pageNewItemCount = 0;
     if (Array.isArray(page?.items) && page.items.length > 0) {
-      allItems.push(...page.items);
+      for (const item of page.items) {
+        const itemId = typeof item?.item_id === "string" ? item.item_id : null;
+        if (itemId && seenItemIds.has(itemId)) continue;
+        if (itemId) seenItemIds.add(itemId);
+        allItems.push(item);
+        pageNewItemCount += 1;
+      }
     }
     const nextCursor =
       typeof page?.next_cursor === "string" && page.next_cursor.trim().length > 0
         ? page.next_cursor.trim()
         : null;
-    if (!nextCursor || seenCursors.has(nextCursor) || !Array.isArray(page?.items) || page.items.length === 0) {
+    if (!nextCursor) {
+      paginationComplete = true;
       break;
+    }
+    if (seenCursors.has(nextCursor)) {
+      throw new Error(`Eigenmode dataset ${eigenDataset.dataset_id} returned a repeated page cursor.`);
+    }
+    if (!Array.isArray(page?.items) || pageNewItemCount === 0) {
+      throw new Error(`Eigenmode dataset ${eigenDataset.dataset_id} returned a page with no new items.`);
     }
     seenCursors.add(nextCursor);
     cursor = nextCursor;
+  }
+  if (!paginationComplete) {
+    throw new Error(
+      `Eigenmode dataset ${eigenDataset.dataset_id} exceeded the ${MAX_PAGES}-page safety limit; data is incomplete.`,
+    );
+  }
+  if (totalItemCount !== null && allItems.length < totalItemCount) {
+    throw new Error(
+      `Eigenmode dataset ${eigenDataset.dataset_id} returned ${allItems.length} of ${totalItemCount} items; data is incomplete.`,
+    );
   }
 
   const loadManifest =
@@ -1527,59 +1733,60 @@ export async function loadNativeEigenModesForSource(
     (source.kind === "active-study" && typeof liveSpectrumV3Fn === "function"
       ? (sig?: AbortSignal) => liveSpectrumV3Fn({ sessionScopeKey, signal: sig })
       : null);
-  const loadFourierSpectrumV1 =
-    deps.fetchFourierSpectrumV1 ??
-    (deps.fetchDatasets
-      ? null
-      : async (
-          sig?: AbortSignal,
-        ): Promise<{ readonly status?: string; readonly payload?: unknown } | null> => {
-          const isSavedScoped =
-            source.kind === "saved-run" &&
-            runId !== "current" &&
-            runId !== "run:current";
-          if (isSavedScoped) {
-            return fetchRunScopedFourierSpectrumV1(
-              runId,
-              query,
-              deps.client ?? { sessionless: true, ...deps.clientOptions },
-              { signal: sig },
-            );
-          }
-          if (typeof liveFourierSpectrumV1Fn === "function") {
-            try {
-              const liveRes = await liveFourierSpectrumV1Fn({
-                sessionScopeKey,
-                signal: sig,
-              });
-              if (liveRes?.status === "ready" && liveRes.payload) {
-                return liveRes;
-              }
-            } catch {
-              // Fall through to run-scoped lookup when live route returns 404.
-            }
-          }
-          if (runId !== "current" && runId !== "run:current") {
-            return fetchRunScopedFourierSpectrumV1(
-              runId,
-              query,
-              deps.client ?? { sessionless: true, ...deps.clientOptions },
-              { signal: sig },
-            );
-          }
-          return null;
-        });
+  const isSavedScoped =
+    source.kind === "saved-run" && runId !== "current" && runId !== "run:current";
+  const fetchDefaultFourierSpectrum = async (
+    version: "v1" | "v2",
+    sig?: AbortSignal,
+  ): Promise<{ readonly status?: string; readonly payload?: unknown } | null> => {
+    const liveFn = version === "v2" ? liveFourierSpectrumV2Fn : liveFourierSpectrumV1Fn;
+    const fetchRunScoped =
+      version === "v2" ? fetchRunScopedFourierSpectrumV2 : fetchRunScopedFourierSpectrumV1;
+    if (!isSavedScoped && typeof liveFn === "function") {
+      try {
+        const liveRes = await liveFn({ sessionScopeKey, signal: sig });
+        if (liveRes?.status === "ready" && liveRes.payload) return liveRes;
+      } catch {
+        // Continue to the run-scoped route when the active-session route is unavailable.
+      }
+    }
+    if (!deps.fetchDatasets && runId !== "current" && runId !== "run:current") {
+      return fetchRunScoped(
+        runId,
+        query,
+        deps.client ?? { sessionless: true, ...deps.clientOptions },
+        { signal: sig },
+      );
+    }
+    return null;
+  };
+  const loadFourierSpectrum = async (
+    sig?: AbortSignal,
+  ): Promise<{ readonly status?: string; readonly payload?: unknown } | null> => {
+    const v2 = deps.fetchFourierSpectrumV2
+      ? await deps.fetchFourierSpectrumV2(sig).catch(() => null)
+      : deps.fetchDatasets
+        ? null
+        : await fetchDefaultFourierSpectrum("v2", sig).catch(() => null);
+    if (v2?.status === "ready" && v2.payload) return v2;
+    const v1 = deps.fetchFourierSpectrumV1
+      ? await deps.fetchFourierSpectrumV1(sig).catch(() => null)
+      : deps.fetchDatasets
+        ? null
+        : await fetchDefaultFourierSpectrum("v1", sig).catch(() => null);
+    return v1?.status === "ready" && v1.payload ? v1 : null;
+  };
 
-  const [manifest, spectrumV3, fourierSpectrumV1] = await Promise.all([
+  const [manifest, spectrumV3, fourierSpectrum] = await Promise.all([
     loadManifest
       ? loadManifest(runId, eigenDataset.dataset_id, query, signal).catch(() => null)
       : Promise.resolve(null),
     loadSpectrumV3 ? loadSpectrumV3(signal).catch(() => null) : Promise.resolve(null),
-    loadFourierSpectrumV1 ? loadFourierSpectrumV1(signal).catch(() => null) : Promise.resolve(null),
+    loadFourierSpectrum(signal),
   ]);
   const fourierPeaks =
-    fourierSpectrumV1?.status === "ready" && fourierSpectrumV1.payload
-      ? extractFourierModePeaksFromPayload(fourierSpectrumV1.payload)
+    fourierSpectrum?.status === "ready" && fourierSpectrum.payload
+      ? extractFourierModePeaksFromPayload(fourierSpectrum.payload)
       : null;
 
   const combinedPage = lastPage ? { ...lastPage, items: allItems } : { items: allItems };
@@ -1649,7 +1856,15 @@ export function buildEigenModeVectorCacheScope(input: {
   readonly activeSource?: AnalysisSource | null;
   readonly mode?: Pick<
     EigenModeEntry,
-    "runId" | "folderPath" | "stageId" | "quantityId" | "snapshotId"
+    | "runId"
+    | "folderPath"
+    | "stageId"
+    | "quantityId"
+    | "fieldId"
+    | "fieldQuantityId"
+    | "fieldRevision"
+    | "fieldResourceKey"
+    | "snapshotId"
   > | null;
 }): ModeVectorCacheScope {
   const apiBaseUrl = input.cacheScope?.apiBaseUrl ?? input.api?.getBaseUrl?.() ?? null;
@@ -1687,6 +1902,12 @@ export function buildEigenModeVectorCacheScope(input: {
   const projectId = input.cacheScope?.projectId ?? sourceProjectId ?? null;
   const stageId = input.mode?.stageId ?? input.cacheScope?.stageId ?? null;
   const quantityId = input.mode?.quantityId ?? input.cacheScope?.quantityId ?? null;
+  const fieldId = input.mode?.fieldId ?? input.cacheScope?.fieldId ?? null;
+  const fieldQuantityId =
+    input.mode?.fieldQuantityId ?? input.cacheScope?.fieldQuantityId ?? null;
+  const fieldRevision = input.mode?.fieldRevision ?? input.cacheScope?.fieldRevision ?? null;
+  const fieldResourceKey =
+    input.mode?.fieldResourceKey ?? input.cacheScope?.fieldResourceKey ?? null;
   const snapshotId = input.mode?.snapshotId ?? input.cacheScope?.snapshotId ?? null;
 
   return {
@@ -1699,6 +1920,10 @@ export function buildEigenModeVectorCacheScope(input: {
     ...(projectId ? { projectId } : {}),
     ...(stageId ? { stageId } : {}),
     ...(quantityId ? { quantityId } : {}),
+    ...(fieldId ? { fieldId } : {}),
+    ...(fieldQuantityId ? { fieldQuantityId } : {}),
+    ...(fieldRevision ? { fieldRevision } : {}),
+    ...(fieldResourceKey ? { fieldResourceKey } : {}),
     ...(snapshotId ? { snapshotId } : {}),
   };
 }
@@ -1923,6 +2148,10 @@ export function buildBulkLoadRequestsFromModes(
         ...(modeScope.projectId ? { projectId: modeScope.projectId } : {}),
         ...(modeScope.stageId ? { stageId: modeScope.stageId } : {}),
         ...(modeScope.quantityId ? { quantityId: modeScope.quantityId } : {}),
+        ...(modeScope.fieldId ? { fieldId: modeScope.fieldId } : {}),
+        ...(modeScope.fieldQuantityId ? { fieldQuantityId: modeScope.fieldQuantityId } : {}),
+        ...(modeScope.fieldRevision ? { fieldRevision: modeScope.fieldRevision } : {}),
+        ...(modeScope.fieldResourceKey ? { fieldResourceKey: modeScope.fieldResourceKey } : {}),
         ...(modeScope.snapshotId ? { snapshotId: modeScope.snapshotId } : {}),
         ...(m.inlineVector ? { inlineVector: m.inlineVector } : {}),
       };

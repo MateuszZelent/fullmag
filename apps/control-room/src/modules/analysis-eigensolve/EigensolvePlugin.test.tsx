@@ -33,7 +33,10 @@ import type { ComplexModeVector } from "@/shared/domain/analysis/modeDiagnostics
 import { EigenmodeSpectrumCard } from "./components/EigenmodeSpectrumCard";
 import { ModeThumbnailStrip } from "./components/ModeThumbnailStrip";
 import { OverlapMatrixCard } from "./components/OverlapMatrixCard";
-import { eigensolveAnalysisPlugin } from "./eigensolveAnalysisPlugin";
+import {
+  EigensolveSyncController,
+  eigensolveAnalysisPlugin,
+} from "./eigensolveAnalysisPlugin";
 import { INITIAL_NATIVE_EIGEN_MODES_STATE } from "./eigensolveStore";
 import {
   buildModeVectorCacheKey,
@@ -473,8 +476,8 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
     expect(manifestModes[0]!.imaginaryFrequencyGHz).toBeCloseTo(0.098, 6);
     expect(manifestModes[0]!.alphaEff).toBeCloseTo(0.01, 5);
 
-    // Run-scoped eigenmode field_ref routes on quantityId = field_id ("analysis:eigen:...")
-    // and never passes snapshotId (which is reserved for hysteresis snapshots).
+    // Run-scoped eigenmode field_ref routes on its field id while preserving an explicit
+    // canonical snapshot whenever the published field reference supplies one.
     const eigenItemModes = parseNativeEigenModesPayload(
       {
         items: [
@@ -602,6 +605,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
       await act(async () => {
         root.render(
           <KernelContext.Provider value={{ api: remoteApi } as unknown as KernelApi}>
+            <EigensolveSyncController />
             <CenterWorkspace
               moduleId="analysis.eigensolve"
               splitMode="split-2d"
@@ -1708,6 +1712,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
               } as unknown as KernelApi
             }
           >
+            <EigensolveSyncController />
             <CenterWorkspace
               store={store}
               datasetRegistry={derived}
@@ -1929,6 +1934,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
             }
           >
             <LeftPanel store={store} datasetRegistry={derived} isActive={true} />
+            <EigensolveSyncController />
             <CenterWorkspace store={store} datasetRegistry={derived} isActive={true} />
           </KernelContext.Provider>,
         );
@@ -1964,6 +1970,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
             }
           >
             <LeftPanel store={store} datasetRegistry={derived} isActive={true} />
+            <EigensolveSyncController />
             <CenterWorkspace store={store} datasetRegistry={derived} isActive={true} />
           </KernelContext.Provider>,
         );
@@ -2113,6 +2120,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
               } as unknown as KernelApi
             }
           >
+            <EigensolveSyncController />
             <CenterWorkspace store={store} datasetRegistry={derived} isActive={true} />
           </KernelContext.Provider>,
         );

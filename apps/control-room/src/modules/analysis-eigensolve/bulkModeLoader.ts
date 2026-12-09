@@ -12,6 +12,7 @@
 import { analysisRunCatalogStore } from "@/kernel/analysis";
 import { normalizeControlRoomApiBase } from "@/kernel/api/apiRuntimeTarget";
 import { asDecodedComplexFieldVector } from "@/kernel/api/codecs/fieldVectorCodec";
+import { parseCanonicalFieldVectorResourceKey } from "@/kernel/api/fieldQueryIdentity";
 import {
   complexModeVectorFromInterleaved,
   type ComplexModeVector,
@@ -34,6 +35,10 @@ export interface ModeVectorCacheScope {
   readonly projectId?: string | null;
   readonly stageId?: string | null;
   readonly quantityId?: string | null;
+  readonly fieldId?: string | null;
+  readonly fieldQuantityId?: string | null;
+  readonly fieldRevision?: string | null;
+  readonly fieldResourceKey?: string | null;
   readonly snapshotId?: string | null;
 }
 
@@ -50,6 +55,10 @@ export interface BulkModeLoadRequest {
   readonly projectId?: string;
   readonly stageId?: string;
   readonly quantityId?: string;
+  readonly fieldId?: string;
+  readonly fieldQuantityId?: string;
+  readonly fieldRevision?: string;
+  readonly fieldResourceKey?: string;
   readonly snapshotId?: string;
   /** Optional inline pre-decoded vector (e.g. derived dataset or synthetic fixture). */
   readonly inlineVector?: ComplexModeVector;
@@ -162,6 +171,10 @@ export function buildModeVectorCacheKey(
     ["project", normalizeCacheScopeSegment(scope.projectId)],
     ["stage", normalizeCacheScopeSegment(scope.stageId)],
     ["qty", normalizeCacheScopeSegment(scope.quantityId)],
+    ["field", normalizeCacheScopeSegment(scope.fieldId)],
+    ["fieldqty", normalizeCacheScopeSegment(scope.fieldQuantityId)],
+    ["fieldrev", normalizeCacheScopeSegment(scope.fieldRevision)],
+    ["fieldref", normalizeCacheScopeSegment(scope.fieldResourceKey)],
     ["snap", normalizeCacheScopeSegment(scope.snapshotId)],
   ];
   const activeParts = parts.filter(
@@ -205,14 +218,34 @@ async function defaultRunScopedVectorFetcher(
   if (request.inlineVector) {
     return request.inlineVector;
   }
-  if (!request.runId || !request.quantityId) {
+  const resourceQuery = request.fieldResourceKey
+    ? parseCanonicalFieldVectorResourceKey(request.fieldResourceKey)
+    : null;
+  const isAnalysisField = (value: string | null | undefined): boolean =>
+    Boolean(
+      value &&
+        (value.startsWith("analysis:eigen:") ||
+          value.startsWith("analysis:frequency-response:")),
+    );
+  const quantityId =
+    resourceQuery?.quantityId ??
+    (isAnalysisField(request.fieldId)
+      ? request.fieldId
+      : request.fieldQuantityId ?? request.quantityId ?? request.fieldId);
+  if (!request.runId || !quantityId) {
     throw new Error(
       `Cannot stream spatial vector for mode "${request.modeId}" without runId and quantityId.`,
     );
   }
   const isAnalysisComplexField =
-    request.quantityId.startsWith("analysis:eigen:") ||
-    request.quantityId.startsWith("analysis:frequency-response:");
+    isAnalysisField(quantityId) || isAnalysisField(request.fieldId);
+  const snapshotId = resourceQuery?.snapshotId ?? request.snapshotId;
+  const stageId = resourceQuery?.stageId ?? request.stageId;
+  const component = resourceQuery?.component ?? "full";
+  const scopeKind = resourceQuery?.scopeKind ?? "full";
+  const scopeId = resourceQuery?.scopeId;
+  const phaseRad = resourceQuery?.phaseRad;
+  const view = isAnalysisComplexField ? "complex" : resourceQuery?.view;
   const sessionScopeKey =
     clientOptions?.sessionScopeKey ?? clientOptions?.api?.getSessionScopeKey?.() ?? null;
   interface LiveFieldVectorApiLike {
@@ -220,7 +253,15 @@ async function defaultRunScopedVectorFetcher(
       readonly fields?: {
         readonly vector?: (
           quantityId: string,
-          query: { component?: string; scope_kind?: string; view?: string },
+          query: {
+            component?: string;
+            scope_kind?: string;
+            scope_id?: string;
+            snapshot_id?: string;
+            stage_id?: string;
+            phase_rad?: number;
+            view?: string;
+          },
           options?: { sessionScopeKey?: string; signal?: AbortSignal },
         ) => Promise<{ readonly status: string; readonly data?: Parameters<typeof asDecodedComplexFieldVector>[0] | null }>;
       };
@@ -242,11 +283,15 @@ async function defaultRunScopedVectorFetcher(
     isTargetActiveLiveRun;
   if (useLiveSessionApi && liveVectorFn) {
     const liveRes = await liveVectorFn(
-      request.quantityId,
+      quantityId,
       {
-        component: "full",
-        scope_kind: "full",
-        view: "complex",
+        component,
+        scope_kind: scopeKind,
+        ...(scopeId ? { scope_id: scopeId } : {}),
+        ...(snapshotId ? { snapshot_id: snapshotId } : {}),
+        ...(stageId ? { stage_id: stageId } : {}),
+        ...(phaseRad != null ? { phase_rad: phaseRad } : {}),
+        ...(view ? { view } : {}),
       },
       {
         sessionScopeKey: sessionScopeKey ?? undefined,
@@ -265,12 +310,16 @@ async function defaultRunScopedVectorFetcher(
   const response = await fetchRunScopedVectorField(
     {
       runId: request.runId,
-      quantityId: request.quantityId,
-      ...(isAnalysisComplexField ? { view: "complex" } : {}),
+      quantityId,
       ...(request.folderPath ? { folderPath: request.folderPath } : {}),
       ...(request.projectId ? { projectId: request.projectId } : {}),
-      ...(request.stageId ? { stageId: request.stageId } : {}),
-      ...(!isAnalysisComplexField && request.snapshotId ? { snapshotId: request.snapshotId } : {}),
+      ...(stageId ? { stageId } : {}),
+      ...(snapshotId ? { snapshotId } : {}),
+      ...(component ? { component } : {}),
+      ...(view ? { view } : {}),
+      ...(phaseRad != null ? { phaseRad } : {}),
+      ...(scopeKind ? { scopeKind } : {}),
+      ...(scopeId ? { scopeId } : {}),
       decode: true,
     },
     clientOptions,
@@ -449,6 +498,10 @@ export class BoundedModeLruLoader {
         ...(req.projectId !== undefined ? { projectId: req.projectId } : {}),
         ...(req.stageId !== undefined ? { stageId: req.stageId } : {}),
         ...(req.quantityId !== undefined ? { quantityId: req.quantityId } : {}),
+        ...(req.fieldId !== undefined ? { fieldId: req.fieldId } : {}),
+        ...(req.fieldQuantityId !== undefined ? { fieldQuantityId: req.fieldQuantityId } : {}),
+        ...(req.fieldRevision !== undefined ? { fieldRevision: req.fieldRevision } : {}),
+        ...(req.fieldResourceKey !== undefined ? { fieldResourceKey: req.fieldResourceKey } : {}),
         ...(req.snapshotId !== undefined ? { snapshotId: req.snapshotId } : {}),
       };
       const cacheKey =

@@ -167,6 +167,8 @@ export interface ActiveResultFieldRef {
   readonly datasetRevision?: string;
   readonly quantityId?: string;
   readonly fieldId?: string;
+  readonly fieldQuantityId?: string;
+  readonly fieldResourceKey?: string;
   readonly fieldRevision?: string;
   readonly meshIdentity?: string | null;
   readonly sampleIndex?: number;

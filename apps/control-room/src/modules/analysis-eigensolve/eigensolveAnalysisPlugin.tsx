@@ -8,6 +8,7 @@ import { KernelContext } from "@/kernel/KernelContext";
 import {
   findCatalogRunForSource,
   useAnalysisContextSelector,
+  useAnalysisRunCatalogSync,
   useAnalysisRunCatalogSelector,
   useDerivedDatasetRegistry,
   type AnalyzeModulePlugin,
@@ -30,6 +31,12 @@ import {
   useEigensolveSelector,
 } from "./eigensolveStore";
 import { useEigensolveSessionSync } from "./useEigensolveSessionSync";
+
+export function EigensolveSyncController(): null {
+  useAnalysisRunCatalogSync("analysis.eigensolve");
+  useEigensolveSessionSync({ syncMaterial: true });
+  return null;
+}
 
 function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
   const kernel = useContext(KernelContext);
@@ -71,12 +78,6 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     windowDiagnostics.sourceKey === expectedDiagSourceKey
       ? windowDiagnostics.completeness
       : null;
-  useEffect(() => {
-    eigensolveModuleStore.bindSelectionOwner(scopedSourceKey);
-  }, [scopedSourceKey]);
-
-  useEigensolveSessionSync();
-
   const sortBy = useEigensolveSelector((s) => s.sortBy);
   const kSampleFilter = useEigensolveSelector((s) => s.kSampleFilter);
   const selectionOwnerKey = useEigensolveSelector((s) => s.selectionOwnerKey);
@@ -255,6 +256,7 @@ export const eigensolveAnalysisPlugin: AnalyzeModulePlugin = {
   acceptsSources: ["active-study", "saved-run"],
   acceptsDatasetKinds: ["eigen_spectrum"],
   supportsBatchFolder: false,
+  SyncController: EigensolveSyncController,
   LeftPanel: EigensolveLeftPanel,
   CenterWorkspace: EigensolveCenterWorkspace,
   RightToolPanels: EIGENSOLVE_RIGHT_TOOL_PANELS,
