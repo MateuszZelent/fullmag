@@ -50,7 +50,7 @@ export function LimitApprovalNotice() {
   useEffect(() => {
     const leftActiveRun = active && !solverActive && lastActiveRun.current === resourceKey;
     lastActiveRun.current = solverActive ? resourceKey : null;
-    // A worker can publish a final notice between the last poll and stopping.
+    // Check once more when the worker settles so the final notice is visible.
     if (leftActiveRun) refresh();
     if (!solverActive) return;
     const timer = window.setInterval(() => {
