@@ -14079,6 +14079,27 @@ fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
     assert_eq!(resolution.resolved_device, fullmag_ir::ExecutionDevice::Cpu);
     assert!(!resolution.fallback_used);
 
+    for (label, k_vector) in [
+        ("transverse to the selected x seam", [0.0, 1.0e7, 0.0]),
+        ("reciprocal-lattice phase", [std::f64::consts::TAU, 0.0, 0.0]),
+    ] {
+        let mut zero_phase_cpu_ir = ir.clone();
+        if let fullmag_ir::StudyIR::Eigenmodes { k_sampling, .. } =
+            &mut zero_phase_cpu_ir.study
+        {
+            *k_sampling = Some(fullmag_ir::KSamplingIR::Single { k_vector });
+        }
+        let err = match plan(&zero_phase_cpu_ir) {
+            Ok(_) => panic!("CPU Floquet route accepted {label}"),
+            Err(err) => err,
+        };
+        assert!(err.reasons.iter().any(|reason| {
+            reason.contains(
+                "fem_eigen.floquet_airbox_dynamic_demag_cpu_requires_nontrivial_seam_phase"
+            )
+        }));
+    }
+
     let mut uniform_ku1_ir = ir.clone();
     uniform_ku1_ir.materials[0].ms_field = None;
     uniform_ku1_ir.materials[0].uniaxial_anisotropy = Some(161_950.0);

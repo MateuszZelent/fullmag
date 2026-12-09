@@ -65,18 +65,24 @@ results.
 FEM static and time-domain paths support only the limited k=0 static-reduction
 slice where the active native operator enforces `periodic_node_pairs`. Requests
 outside that slice, including unsupported GPU periodic demag reductions, must
-reject. FEM eigen supports periodic and Floquet phase reduction for exchange,
+reject. For `periodic_airbox_k0`, the public PBC contract accepts any one or two
+periodic axes, provided at least one axis remains open; this includes a single
+periodic axis and does not privilege the x/y pair. Fully periodic 3D demag
+remains unsupported. The axis-count rule is a topology constraint, not proof
+that a particular solver/runtime lane is qualified. FEM eigen supports periodic and Floquet phase reduction for exchange,
 anisotropy, external field, and DMI terms. The reference/MVP modal path supports
 scalar tangent reduction only for identity-frame pairs, and supports
 nonzero-k `Full2x2` tangent blocks by reducing each complex stiffness and mass
 contribution with the selected Bloch phase and the local tangent-frame
 transport matrix `T_node^T T_root`. This implements the reference/MVP CPU
-`phase*(T_dst^T T_src)` modal transport for `Full2x2`. The current source also
-contains a CPU shared-domain Floquet/airbox demagnetization assembly boundary,
-but that bridge is not yet a managed or physics-qualified selected-spectrum
-lane. It must remain explicitly labelled source-visible and cannot be promoted
-to a production Floquet eigensolver or GPU capability without runtime,
-residual, and convergence evidence.
+`phase*(T_dst^T T_src)` modal transport for `Full2x2`. Source also contains
+CPU Schur and GPU cuDSS shared-domain Floquet/airbox demagnetization modal
+paths. Their planner and runner admission require at least one selected seam
+with nontrivial wrapped phase `-k dot delta_r`; a nonzero vector transverse to
+all selected translations or a reciprocal-lattice vector with zero seam phase
+is rejected on both devices. These paths remain source-visible and are not
+managed-runtime or physics-qualified selected-spectrum lanes. Promotion still
+requires runtime, residual, and convergence evidence.
 
 FEM driven frequency response is narrower still: the native production CPU lane
 supports gamma/free response and k=0 static-periodic magnetic response without
@@ -115,7 +121,8 @@ delta_phi_dst = delta_phi_src * exp(-i k dot delta_r)
 ```
 
 It is not equivalent to `periodic_airbox_k0`, which is restricted to
-zero-phase `k=0` constraints. A nonzero-k Floquet frequency-response request
+zero-phase `k=0` constraints. Its static periodic airbox topology can have one
+or two periodic axes, with the remaining axes open. A nonzero-k Floquet frequency-response request
 with demag enabled but without `floquet_airbox` must be rejected as an
 incomplete physical model request. A request that does use `floquet_airbox`
 must still be rejected until the real demag-k coupled operator exists; the
@@ -315,7 +322,7 @@ proves matching frames; otherwise the full transport matrix is required.
 (python-api)=
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
-| `study.pbc(x, y, z)` | `tuple[bool, bool, bool]` | `(False, False, False)` | $1$ | boolean axes and matching pair metadata | periodic cell topology | FEM/FDM authoring; execution lane gated | `study.periodic_boundary_conditions.axes` |
+| `study.pbc(x, y, z)` | `tuple[bool, bool, bool]` | `(False, False, False)` | $1$ | boolean axes and matching pair metadata; `periodic_airbox_k0` requires one or two periodic axes and at least one open axis | periodic cell topology | FEM/FDM authoring; execution lane gated | `study.periodic_boundary_conditions.axes` |
 
 ```python
 # %%
@@ -358,10 +365,12 @@ translation residuals, static-field and demag seam checks, and
 `f(k)=f(-k)` before a nonreciprocal interaction is enabled.
 
 (limitations)=
-The current snapshot exposes the CPU shared-domain `floquet_airbox` boundary
-as source-visible but unqualified. GPU periodic demagnetization and full
-nonzero-k coupled response remain gated. A numerical Gamma classification is a
-routing policy and does not certify an open-boundary physical limit.
+The current snapshot exposes CPU Schur and GPU cuDSS shared-domain
+`floquet_airbox` modal paths as source-visible but unqualified. Their matching
+seam-phase admission is a plan/runtime guard, not a qualification result. GPU
+periodic demagnetization and full nonzero-k coupled response remain gated. A
+numerical Gamma classification is a routing policy and does not certify an
+open-boundary physical limit.
 
 (scientific-bibliography)=
 Kalinikos and Slavin, *Theory of dipole-exchange spin wave spectrum for
@@ -370,9 +379,12 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 (source-code-index)=
 | Path | Symbol | Responsibility |
 |---|---|---|
+| `packages/fullmag-py/src/fullmag/model/problem.py` | `class FdmPbc` | Validate that `periodic_airbox_k0` uses one or two periodic axes and leaves an open axis. |
 | `packages/fullmag-py/src/fullmag/model/study.py` | `class PeriodicBC` | Validate explicit periodic pair identities. |
 | `packages/fullmag-py/src/fullmag/model/study.py` | `class FloquetBC` | Preserve the Floquet phase convention and pair identities. |
 | `crates/fullmag-ir/src/eigen_contract.rs` | `PhaseConventionIR` | Serialize the canonical phase convention. |
+| `crates/fullmag-plan/src/fem.rs` | `eigen_policy_floquet_phase_is_nontrivial` | Require a nonzero wrapped phase on a selected seam for CPU and GPU dynamic-demag admission. |
+| `crates/fullmag-runner/src/fem/eigen_capability.rs` | `native_floquet_sampling_has_nontrivial_phase` | Apply the same phase-based sampling predicate to CPU and GPU runner capability selection. |
 | `crates/fullmag-runner/src/eigen/path.rs` | `expand_k_sampling` | Expand open and closed k paths deterministically. |
 | `crates/fullmag-runner/src/fem/eigen_constants.rs` | `GAMMA_K_TOLERANCE_RAD_PER_M` | Define the numerical Gamma routing threshold. |
 | `backends/fem/cpu/mfem/interactions/dmi_workspace.cpp` | `accumulate_dmi_periodic_residual_and_mass` | Sum DMI residual and lumped mass per static periodic class on FEM CPU. |

@@ -8336,6 +8336,17 @@ fn plan_fem_eigen_with_mechanics_proxy(
         });
     }
 
+    if floquet_airbox_dynamic_demag_cpu_path
+        && !eigen_policy_floquet_phase_is_nontrivial(&fem_plan)
+    {
+        return Err(PlanError {
+            reasons: vec![
+                "fem_eigen.floquet_airbox_dynamic_demag_cpu_requires_nontrivial_seam_phase; fallback=none"
+                    .to_string(),
+            ],
+        });
+    }
+
     if floquet_airbox_dynamic_demag_gpu_path
         && !eigen_policy_floquet_phase_is_nontrivial(&fem_plan)
     {

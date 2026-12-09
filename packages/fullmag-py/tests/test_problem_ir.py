@@ -92,9 +92,31 @@ def test_eigenmodes_periodic_airbox_k0_rejects_invalid_public_contract(kwargs, m
         fm.Eigenmodes(**base)
 
 
-@pytest.mark.parametrize("axes", [(True, False, False), (True, True, True)])
-def test_periodic_airbox_k0_requires_xy_periodic_open_z(axes) -> None:
-    with pytest.raises(ValueError, match="x/y periodic axes and open z"):
+@pytest.mark.parametrize(
+    "axes",
+    [
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+        (True, True, False),
+        (True, False, True),
+        (False, True, True),
+    ],
+)
+def test_periodic_airbox_k0_accepts_one_or_two_periodic_axes(axes) -> None:
+    pbc = fm.FdmPbc(axes=axes, demag="periodic_airbox_k0")
+    assert pbc.to_ir() == {
+        "axes": ["periodic" if enabled else "open" for enabled in axes],
+        "demag": "periodic_airbox_k0",
+    }
+
+
+@pytest.mark.parametrize("axes", [(False, False, False), (True, True, True)])
+def test_periodic_airbox_k0_rejects_zero_or_three_periodic_axes(axes) -> None:
+    with pytest.raises(
+        ValueError,
+        match="one or two periodic axes and at least one open axis",
+    ):
         fm.FdmPbc(axes=axes, demag="periodic_airbox_k0")
 
 

@@ -167,6 +167,12 @@
   ],
   "sources": [
     {
+      "id": "source-python-pbc-k0",
+      "path": "packages/fullmag-py/src/fullmag/model/problem.py",
+      "symbol": "class FdmPbc",
+      "responsibility": "Validate the one-or-two-periodic-axis topology accepted by periodic_airbox_k0."
+    },
+    {
       "id": "source-python-periodic",
       "path": "packages/fullmag-py/src/fullmag/model/study.py",
       "symbol": "class PeriodicBC",
@@ -195,6 +201,18 @@
       "path": "crates/fullmag-runner/src/fem/eigen_constants.rs",
       "symbol": "GAMMA_K_TOLERANCE_RAD_PER_M",
       "responsibility": "Define the numerical Gamma routing threshold."
+    },
+    {
+      "id": "source-plan-floquet-seam-phase",
+      "path": "crates/fullmag-plan/src/fem.rs",
+      "symbol": "eigen_policy_floquet_phase_is_nontrivial",
+      "responsibility": "Require a nontrivial wrapped phase on a selected periodic seam for CPU and GPU Floquet dynamic-demag admission."
+    },
+    {
+      "id": "source-runner-floquet-seam-phase",
+      "path": "crates/fullmag-runner/src/fem/eigen_capability.rs",
+      "symbol": "native_floquet_sampling_has_nontrivial_phase",
+      "responsibility": "Apply the same translation-aware sampling gate to CPU and GPU runner routes."
     },
     {
       "id": "source-dmi-class-cpu",
@@ -228,7 +246,7 @@
         "type": "tuple[bool, bool, bool]",
         "default": "(False, False, False)",
         "si_unit": "$1$",
-        "validation": "boolean axes and matching pair metadata",
+        "validation": "boolean axes and matching pair metadata; `periodic_airbox_k0` requires one or two periodic axes and at least one open axis",
         "meaning": "periodic cell topology",
         "backend_support": "FEM/FDM authoring; execution lane gated",
         "problem_ir": "study.periodic_boundary_conditions.axes"

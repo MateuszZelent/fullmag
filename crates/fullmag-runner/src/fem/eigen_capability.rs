@@ -1,4 +1,3 @@
-use super::eigen_constants::GAMMA_K_TOLERANCE_RAD_PER_M;
 use super::eigen_constants::SHARED_DOMAIN_K0_RUNTIME_UNAVAILABLE_REASON;
 use super::eigen_policy::{
     k_sampling_is_single_k0, native_cpu_modal_window_has_bloch_floquet_payload_path,
@@ -121,31 +120,11 @@ pub(crate) fn native_cpu_modal_window_has_floquet_dynamic_demag_path(
             .is_some_and(|realization| realization.is_poisson())
         || !native_shared_domain_mesh_metadata_valid(plan)
         || !native_floquet_pair_sets_match(plan, true)
+        || !native_floquet_sampling_has_nontrivial_phase(plan)
     {
         return false;
     }
-
-    match plan.k_sampling.as_ref() {
-        Some(fullmag_ir::KSamplingIR::Single { k_vector }) => {
-            k_vector.iter().all(|value| value.is_finite())
-                && k_vector
-                    .iter()
-                    .any(|value| value.abs() > GAMMA_K_TOLERANCE_RAD_PER_M)
-        }
-        Some(fullmag_ir::KSamplingIR::Path { points, .. }) => {
-            !points.is_empty()
-                && points
-                    .iter()
-                    .all(|point| point.k_vector.iter().all(|value| value.is_finite()))
-                && points.iter().any(|point| {
-                    point
-                        .k_vector
-                        .iter()
-                        .any(|value| value.abs() > GAMMA_K_TOLERANCE_RAD_PER_M)
-                })
-        }
-        None => false,
-    }
+    true
 }
 
 /// Explicit-GPU Floquet admission for the cuDSS modal path (O-2, C-2, R-10):
@@ -173,28 +152,11 @@ pub(crate) fn native_gpu_modal_window_has_floquet_dynamic_demag_path(
         || !native_floquet_pair_sets_match(plan, true)
         || !native_gpu_floquet_material_is_valid(plan)
         || plan.count == 0
+        || !native_floquet_sampling_has_nontrivial_phase(plan)
     {
         return false;
     }
-    match plan.k_sampling.as_ref() {
-        Some(fullmag_ir::KSamplingIR::Single { k_vector }) => {
-            k_vector.iter().all(|value| value.is_finite())
-                && k_vector
-                    .iter()
-                    .any(|value| value.abs() > GAMMA_K_TOLERANCE_RAD_PER_M)
-                && native_gpu_floquet_has_nontrivial_phase(plan, *k_vector)
-        }
-        Some(fullmag_ir::KSamplingIR::Path { points, .. }) => {
-            !points.is_empty()
-                && points
-                    .iter()
-                    .all(|point| point.k_vector.iter().all(|value| value.is_finite()))
-                && points
-                    .iter()
-                    .any(|point| native_gpu_floquet_has_nontrivial_phase(plan, point.k_vector))
-        }
-        None => false,
-    }
+    true
 }
 
 fn native_gpu_floquet_material_is_valid(plan: &FemEigenPlanIR) -> bool {
@@ -233,7 +195,26 @@ fn native_gpu_floquet_material_is_valid(plan: &FemEigenPlanIR) -> bool {
         .all(|values| values.iter().all(|value| value.is_finite()))
 }
 
-fn native_gpu_floquet_has_nontrivial_phase(
+fn native_floquet_sampling_has_nontrivial_phase(plan: &FemEigenPlanIR) -> bool {
+    match plan.k_sampling.as_ref() {
+        Some(fullmag_ir::KSamplingIR::Single { k_vector }) => {
+            k_vector.iter().all(|value| value.is_finite())
+                && native_floquet_has_nontrivial_phase(plan, *k_vector)
+        }
+        Some(fullmag_ir::KSamplingIR::Path { points, .. }) => {
+            !points.is_empty()
+                && points
+                    .iter()
+                    .all(|point| point.k_vector.iter().all(|value| value.is_finite()))
+                && points
+                    .iter()
+                    .any(|point| native_floquet_has_nontrivial_phase(plan, point.k_vector))
+        }
+        None => false,
+    }
+}
+
+fn native_floquet_has_nontrivial_phase(
     plan: &FemEigenPlanIR,
     k_vector: [f64; 3],
 ) -> bool {
