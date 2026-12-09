@@ -514,6 +514,11 @@ grupy. Oryginalny RunIntent, zablokowany katalog, dzierżawa, ledger i przyczyna
 awarii pozostają w archiwum. Następne wywołanie `run-script` wymaga jawnego
 startu nowej generacji.
 
+Dla dużej siatki `run-script --activation-timeout-seconds <sekundy>` wydłuża
+oczekiwanie na pojedynczą odpowiedź aktywacji. Domyślna wartość wynosi 2100 s,
+a górna granica 10800 s. Przekroczony czas nadal wymaga ustalenia wyniku
+pierwotnego żądania. Opcja `--timeout-seconds` steruje obserwacją uruchomionego zadania.
+
 Jeżeli prywatny request odzyskania przyjętego runu został już opublikowany,
 launcher ponownie sprawdza jego niezmienne archiwum procesu i właściciela,
 pierwotną aktywację, reconciliation, stop journal oraz nadal oczekujący run.

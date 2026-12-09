@@ -398,6 +398,7 @@ def run_script(
     port: int | None = None,
     request_id: str | None = None,
     timeout_seconds: float | None = None,
+    activation_timeout_seconds: int | None = None,
     attempt: str | None = None,
     config_sha256: str | None = None,
     headless: bool = False,
@@ -539,6 +540,7 @@ def run_script(
             script=Path(script),
             request_id=request_id,
             headless=headless,
+            activation_timeout_seconds=activation_timeout_seconds,
             solver_profile=solver_profile,
             cuda_trace=cuda_trace,
         ))

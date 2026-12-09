@@ -587,6 +587,9 @@ class DockerStartupScriptTests(unittest.TestCase):
         self.assertEqual(result, response)
         self.assertEqual(observed["timeout"], startup.STARTUP_ACTIVATION_TIMEOUT_SECONDS)
         self.assertEqual(startup.STARTUP_ACTIVATION_TIMEOUT_SECONDS, 2100.0)
+        with mock.patch.object(startup.urllib.request, "build_opener", return_value=Opener()):
+            self.assertEqual(startup.activate(authorization, timeout=7200), response)
+        self.assertEqual(observed["timeout"], 7200)
 
     def test_activation_rejects_unbounded_timeout(self) -> None:
         authorization = {
@@ -598,8 +601,8 @@ class DockerStartupScriptTests(unittest.TestCase):
             "container_script_path": "/opt/fullmag/source/models/scene.py",
             "container_source_root": "/opt/fullmag/source",
         }
-        with self.assertRaisesRegex(startup.StartupScriptError, "between 0 and 2100"):
-            startup.activate(authorization, timeout=2101)
+        with self.assertRaisesRegex(startup.StartupScriptError, "between 0 and 10800"):
+            startup.activate(authorization, timeout=10801)
 
     def test_activation_response_rejects_legacy_cli_claim(self) -> None:
         authorization = {

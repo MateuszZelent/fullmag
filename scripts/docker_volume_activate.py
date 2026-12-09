@@ -351,6 +351,15 @@ def _activation_contract(startup_helper) -> tuple[float, str]:
     return float(timeout) + 60, marker
 
 
+def _activation_wait(startup_helper, requested):
+    if requested is None:
+        return None
+    maximum = getattr(startup_helper, "ACTIVATE_TIMEOUT_MAX_SECONDS", None)
+    if type(requested) is not int or type(maximum) is not int or not 1 <= requested <= maximum <= 10800:
+        raise BuildControlError("Selected startup helper cannot accept the requested HTTP wait")
+    return requested
+
+
 def _require_solver_profile_support(startup_helper):
     """Require a pinned helper that can bind the opt-in before admission."""
     prepare = getattr(startup_helper, "prepare", None)
@@ -758,6 +767,7 @@ def _run_fixed_activation(
     helper_sha256: str,
     activation_timeout_seconds: float,
     activation_receipt_path: str | None = None,
+    http_wait_seconds: int | None = None,
     activation_receipt_key: str | None = None,
     retirement_operation_id: str | None = None,
     retirement_inputs_sha256: str | None = None,
@@ -828,6 +838,10 @@ def _run_fixed_activation(
             "FULLMAG_STARTUP_RECEIPT_KEY=" + activation_receipt_key,
             "FULLMAG_STARTUP_API=http://127.0.0.1:8081",
         ]
+        if http_wait_seconds is not None:
+            if activation_timeout_seconds != http_wait_seconds + 60:
+                raise BuildControlError("Docker caller and startup helper HTTP wait budgets differ")
+            environment_values.append("FULLMAG_STARTUP_HTTP_WAIT_SECONDS=" + str(http_wait_seconds))
     if retirement_operation_id is not None:
         if not ATTEMPT_RE.fullmatch(retirement_operation_id):
             raise BuildControlError("Activation retirement operation id is invalid")
@@ -1919,6 +1933,7 @@ def activate(args: argparse.Namespace) -> dict[str, object]:
     profile_digest = _require_solver_profile_support(startup_helper) if solver_profile else None
     trace_digest = _require_cuda_trace_support(startup_helper) if cuda_trace else None
     activation_timeout_seconds, _original_activation_receipt_path = _activation_contract(startup_helper)
+    http_wait = _activation_wait(startup_helper, getattr(args, "activation_timeout_seconds", None))
     retained_retirement = _retained_retirement_context(
         control,
         development_attempt=args.attempt,
@@ -1997,6 +2012,8 @@ def activate(args: argparse.Namespace) -> dict[str, object]:
         solver_profile_sha256=solver_profile_digest,
         cuda_trace_sha256=cuda_trace_digest,
     )
+    if http_wait is not None:
+        inputs["activation_http_wait_seconds"] = str(http_wait)
     with control.operation("activation", inputs) as operation:
         operation["receipt"].update(inputs, state="preparing")
         provenance_relative = operation["root"] + "/startup-provenance.json"
@@ -2056,7 +2073,8 @@ def activate(args: argparse.Namespace) -> dict[str, object]:
                 provenance_path=CONTROL_ROOT + "/" + provenance_relative,
                 provenance_sha256=provenance_sha256,
                 helper_sha256=helper_hashes["docker_startup_script.py"],
-                activation_timeout_seconds=activation_timeout_seconds,
+                activation_timeout_seconds=activation_timeout_seconds if http_wait is None else http_wait + 60,
+                http_wait_seconds=http_wait,
                 activation_receipt_path=activation_receipt_path,
                 activation_receipt_key=activation_receipt_key,
             )

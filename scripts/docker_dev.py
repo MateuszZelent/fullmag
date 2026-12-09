@@ -2677,6 +2677,8 @@ def _parser() -> argparse.ArgumentParser:
     run_script_parser.add_argument("--source-root", type=Path)
     run_script_parser.add_argument("--port", type=int)
     run_script_parser.add_argument("--request-id")
+    run_script_parser.add_argument("--activation-timeout-seconds", type=int,
+                                   help="wait for the original startup POST for at most 10800 seconds")
     run_script_parser.add_argument(
         "--solver-profile", action="store_true",
         help="enable the bounded accepted FEM solver profile for this run",
@@ -3453,6 +3455,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.repo_root, args.script, source_root=args.source_root,
                 port=args.port, request_id=args.request_id,
                 timeout_seconds=getattr(args, "timeout_seconds", None),
+                activation_timeout_seconds=getattr(args, "activation_timeout_seconds", None),
                 attempt=getattr(args, "attempt", None),
                 config_sha256=getattr(args, "config_sha256", None),
                 headless=bool(getattr(args, "headless", False)),
