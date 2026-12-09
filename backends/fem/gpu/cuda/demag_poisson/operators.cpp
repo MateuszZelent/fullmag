@@ -42,6 +42,8 @@ constexpr std::string_view kMixedP1ResolvedDemagQuadraturePolicy =
     "mixed_p1_state_resolved_potential_demag_operator.v3:int_rules_2p";
 constexpr std::string_view kPeriodicP1DemagQuadraturePolicy =
     "periodic_p1_node_class_demag_operator.v1:int_rules_3";
+constexpr std::string_view kPeriodicP2DemagQuadraturePolicy =
+    "periodic_p2_dof_class_demag_operator.v1:int_rules_2p";
 constexpr std::string_view kTieP1DemagQuadraturePolicy =
     "tie_p1_node_class_demag_operator.v1:int_rules_2p";
 
@@ -306,11 +308,13 @@ bool reduce_sparse_matrix_by_periodic_classes(
     const char *label,
     std::string &error)
 {
-    const uint64_t full_rows = ctx.mesh.n_nodes;
+    const uint64_t full_rows = !ctx.poisson_demag.periodic_potential_reduced_dof.empty()
+        ? static_cast<uint64_t>(ctx.poisson_demag.periodic_potential_reduced_dof.size())
+        : static_cast<uint64_t>(ctx.mesh.n_nodes);
     const uint64_t reduced_rows = periodic_scalar_row_count(ctx);
     if (matrix.Height() != static_cast<int>(full_rows) ||
         matrix.Width() != static_cast<int>(full_rows)) {
-        error = std::string(label) + " full matrix shape does not match mesh nodes";
+        error = std::string(label) + " full matrix shape does not match periodic potential DOFs";
         return false;
     }
     if (reduced_rows == 0 || reduced_rows > std::numeric_limits<uint32_t>::max()) {
@@ -318,13 +322,16 @@ bool reduce_sparse_matrix_by_periodic_classes(
         return false;
     }
 
-    std::vector<std::vector<std::pair<uint32_t, double>>> rows(
-        static_cast<size_t>(reduced_rows));
+    std::vector<std::map<uint32_t, double>> rows(static_cast<size_t>(reduced_rows));
     mfem::Array<int> cols;
     mfem::Vector vals;
     for (uint64_t row = 0; row < full_rows; ++row) {
         const uint32_t reduced_row =
             periodic_scalar_column(ctx, static_cast<uint32_t>(row));
+        if (reduced_row >= reduced_rows) {
+            error = std::string(label) + " periodic reduced row index is invalid";
+            return false;
+        }
         matrix.GetRow(static_cast<int>(row), cols, vals);
         for (int k = 0; k < cols.Size(); ++k) {
             if (cols[k] < 0 || static_cast<uint64_t>(cols[k]) >= full_rows) {
@@ -333,7 +340,11 @@ bool reduce_sparse_matrix_by_periodic_classes(
             }
             const uint32_t col = static_cast<uint32_t>(cols[k]);
             const uint32_t reduced_col = periodic_scalar_column(ctx, col);
-            rows[static_cast<size_t>(reduced_row)].push_back({reduced_col, vals[k]});
+            if (reduced_col >= reduced_rows) {
+                error = std::string(label) + " periodic reduced column index is invalid";
+                return false;
+            }
+            rows[static_cast<size_t>(reduced_row)][reduced_col] += vals[k];
         }
     }
 
@@ -349,8 +360,16 @@ bool reduce_sparse_matrix_by_periodic_classes(
         op.row_offsets[static_cast<size_t>(row) + 1u] = static_cast<uint32_t>(nnz);
     }
     op.nnz = nnz;
+    op.col_indices.clear();
+    op.values.clear();
     op.col_indices.reserve(static_cast<size_t>(nnz));
     op.values.reserve(static_cast<size_t>(nnz));
+    for (uint64_t row = 0; row < reduced_rows; ++row) {
+        for (const auto &[col, val] : rows[static_cast<size_t>(row)]) {
+            op.col_indices.push_back(col);
+            op.values.push_back(val);
+        }
+    }
     return true;
 }
 
@@ -619,6 +638,8 @@ bool build_mixed_demag_operator_fingerprint(
     fnv1a_integral_vector(hash, ctx.mesh.periodic_reduced_node);
     fnv1a_integral_vector(hash, ctx.mesh.periodic_representative_nodes);
     fnv1a_u64(hash, ctx.mesh.periodic_reduced_node_count);
+    fnv1a_integral_vector(hash, ctx.poisson_demag.periodic_potential_reduced_dof);
+    fnv1a_u64(hash, ctx.poisson_demag.periodic_potential_reduced_dof_count);
     fnv1a_integral_vector(hash, ctx.mesh.scalar_potential_tie_pairs);
     fnv1a_integral_vector(hash, ctx.mesh.scalar_potential_tie_reduced_node);
     fnv1a_integral_vector(hash, ctx.mesh.scalar_potential_tie_representative_nodes);
@@ -799,10 +820,6 @@ bool build_mixed_demag_operators_impl(
         return false;
     }
     if (periodic_node_class_reduction) {
-        if (potential_rows != state_rows) {
-            error = "strict FEM GPU periodic demag only supports P1 node-class potential reduction";
-            return false;
-        }
         if (ctx.mesh.periodic_reduced_node.size() != static_cast<size_t>(state_rows) ||
             ctx.mesh.periodic_reduced_node_count == 0u) {
             error = "strict FEM GPU periodic demag requires a valid P1 periodic reduced-node map";
@@ -811,6 +828,19 @@ bool build_mixed_demag_operators_impl(
         for (const uint32_t reduced_node : ctx.mesh.periodic_reduced_node) {
             if (reduced_node >= ctx.mesh.periodic_reduced_node_count) {
                 error = "strict FEM GPU periodic demag has an out-of-range P1 reduced-node index";
+                return false;
+            }
+        }
+        if (ctx.poisson_demag.periodic_potential_reduced_dof.size() !=
+                static_cast<size_t>(potential_rows) ||
+            ctx.poisson_demag.periodic_potential_reduced_dof_count == 0u) {
+            error = "strict FEM GPU periodic demag requires a valid periodic potential DOF class map";
+            return false;
+        }
+        for (const uint32_t reduced_dof : ctx.poisson_demag.periodic_potential_reduced_dof) {
+            if (static_cast<uint64_t>(reduced_dof) >=
+                ctx.poisson_demag.periodic_potential_reduced_dof_count) {
+                error = "strict FEM GPU periodic demag has an out-of-range periodic potential DOF index";
                 return false;
             }
         }
@@ -944,14 +974,16 @@ bool build_mixed_demag_operators_impl(
             return false;
         }
     }
-    if (tie_node_class_reduction) {
+    if (periodic_node_class_reduction || tie_node_class_reduction) {
         std::sort(workspace.ess_tdofs.begin(), workspace.ess_tdofs.end());
         workspace.ess_tdofs.erase(
             std::unique(workspace.ess_tdofs.begin(), workspace.ess_tdofs.end()),
             workspace.ess_tdofs.end());
     }
     const std::string_view quadrature_policy = periodic_node_class_reduction
-        ? kPeriodicP1DemagQuadraturePolicy
+        ? (expected_potential_order >= 2
+               ? kPeriodicP2DemagQuadraturePolicy
+               : kPeriodicP1DemagQuadraturePolicy)
         : (tie_node_class_reduction ? kTieP1DemagQuadraturePolicy
                                     : kMixedP1ResolvedDemagQuadraturePolicy);
     if (!build_mixed_demag_operator_fingerprint(

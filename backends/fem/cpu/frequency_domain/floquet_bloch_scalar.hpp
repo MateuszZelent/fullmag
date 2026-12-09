@@ -78,6 +78,9 @@ struct FloquetBlochScalarReducedOperatorResult {
 
 struct FloquetBlochScalarTangentSourceRequest {
     mfem::FiniteElementSpace *scalar_space = nullptr;
+    // Optional independent scalar-potential FE space V_phi (e.g. H1 P2).
+    // When null, defaults to scalar_space (P1).
+    mfem::FiniteElementSpace *potential_space = nullptr;
     const TangentFrameNode *tangent_frames = nullptr;
     std::uint64_t tangent_frame_count = 0;
     double saturation_magnetization_a_per_m = 0.0;

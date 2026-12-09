@@ -453,11 +453,10 @@ pub(super) fn physical_potential_artifacts_for_profile(
     }
 }
 
-/// Emit profile-specific physical artifacts for native open-k0 H1(P2).
-/// `reduced` is the source-node trace (the first node-associated true DOFs),
-/// while `p2_coefficients` is the complete MFEM true-DOF vector. The identity
-/// scalar map is required because the current H1(P2) export contract does not
-/// provide a periodic P2 constraint map.
+/// Emit profile-specific physical artifacts for native open-k0 or periodic/Floquet H1(P2).
+/// `reduced` is the reduced vertex-class trace (length `scalar_class_count`),
+/// while `p2_coefficients` is the complete lifted MFEM true-DOF vector on the
+/// source mesh (length `> topology.n_nodes`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn physical_potential_artifacts_for_profile_with_p2(
     topology: &MeshTopology,
@@ -478,43 +477,58 @@ pub(super) fn physical_potential_artifacts_for_profile_with_p2(
     }
     if classes.len() != topology.n_nodes
         || phases.len() != topology.n_nodes
-        || scalar_class_count != topology.n_nodes
+        || scalar_class_count == 0
+        || reduced.len() != scalar_class_count
         || p2_coefficients.len() <= topology.n_nodes
-        || &p2_coefficients[..topology.n_nodes] != reduced
-        || !is_identity_scalar_map(topology, reduced, scalar_class_count, classes, phases)
     {
         return Err(RunError {
-            message: "P2 physical potential export requires an identity open-airbox node map and a full H1(P2) coefficient vector".into(),
+            message: "P2 physical potential export requires a valid scalar class map and a full H1(P2) coefficient vector".into(),
         });
+    }
+    let is_identity_open =
+        is_identity_scalar_map(topology, reduced, scalar_class_count, classes, phases);
+    let full_nodal = expand_potential(reduced, scalar_class_count, classes, phases)?;
+    for (p2_v, nodal_v) in p2_coefficients[..topology.n_nodes].iter().zip(&full_nodal) {
+        let scale = 1.0_f64.max(nodal_v.norm());
+        if (*p2_v - *nodal_v).norm() > 1.0e-11 * scale {
+            return Err(RunError {
+                message: "P2 physical potential vertex trace does not match expanded nodal potential"
+                    .into(),
+            });
+        }
     }
     let p2_bytes = complex_bytes_checked(p2_coefficients)?;
     let p2_sha256 = format!("sha256:{:x}", Sha256::digest(&p2_bytes));
-    let zarr_reference = open_k0_phi_zarr_ref
-        .map(|(path, sha)| {
-            if path.trim().is_empty() || sha != p2_sha256 {
-                return Err(RunError {
-                    message: format!(
-                        "open-k0 H1(P2) phi Zarr reference '{path}' does not match full coefficient bytes"
-                    ),
-                });
-            }
-            Ok(serde_json::json!({
-                "path": path,
-                "sha256": sha,
-                "storage_format": "zarr_chunk",
-                "array": "phi_reduced_complex",
-                "dtype": "float64",
-                "byte_order": "little",
-                "layout": "dof_major_real_imag",
-                "basis": "native_mfem_h1_p2",
-                "dof_layout": "native_mfem_h1_p2_true_dof_order",
-                "association": "native_mfem_h1_p2_true_dofs",
-                "count": p2_coefficients.len(),
-                "byte_length": p2_bytes.len(),
-                "unit": "A",
-            }))
-        })
-        .transpose()?;
+    let zarr_reference = if is_identity_open {
+        open_k0_phi_zarr_ref
+            .map(|(path, sha)| {
+                if path.trim().is_empty() || sha != p2_sha256 {
+                    return Err(RunError {
+                        message: format!(
+                            "open-k0 H1(P2) phi Zarr reference '{path}' does not match full coefficient bytes"
+                        ),
+                    });
+                }
+                Ok(serde_json::json!({
+                    "path": path,
+                    "sha256": sha,
+                    "storage_format": "zarr_chunk",
+                    "array": "phi_reduced_complex",
+                    "dtype": "float64",
+                    "byte_order": "little",
+                    "layout": "dof_major_real_imag",
+                    "basis": "native_mfem_h1_p2",
+                    "dof_layout": "native_mfem_h1_p2_true_dof_order",
+                    "association": "native_mfem_h1_p2_true_dofs",
+                    "count": p2_coefficients.len(),
+                    "byte_length": p2_bytes.len(),
+                    "unit": "A",
+                }))
+            })
+            .transpose()?
+    } else {
+        None
+    };
 
     let source_mesh_topology_sha256 =
         required_source_identity(provenance, "source_mesh_topology_sha256")?;
@@ -532,7 +546,7 @@ pub(super) fn physical_potential_artifacts_for_profile_with_p2(
             let flattened_fields = flatten_p2_element_fields(fields, topology.n_elements)?;
             let phi_path = format!("{prefix}/potential_full.bin");
             let h_path = format!("{prefix}/demag_element_full.bin");
-            let phi_bytes = complex_bytes_checked(reduced)?;
+            let phi_bytes = complex_bytes_checked(&full_nodal)?;
             let h_bytes = complex_bytes(flattened_fields);
             let coefficient_reference = zarr_reference.clone().unwrap_or_else(|| {
                 serde_json::json!({
@@ -597,34 +611,20 @@ pub(super) fn physical_potential_artifacts_for_profile_with_p2(
             ])
         }
         ModalStorageProfileIR::Scientific => {
-            let (path, sha256) = open_k0_phi_zarr_ref.ok_or_else(|| RunError {
-                message: "Scientific H1(P2) export requires the full coefficient Zarr reference".into(),
-            })?;
-            if path.trim().is_empty() || sha256 != p2_sha256 {
-                return Err(RunError {
-                    message: format!(
-                        "open-k0 H1(P2) phi Zarr reference '{path}' does not match full coefficient bytes"
-                    ),
-                });
-            }
-            let potential = zarr_reference.expect("the reference was validated above");
-            let manifest = serde_json::json!({
-                "schema_version": "fem_modal_physical_potential.v2",
-                "sample_index": sample_index,
-                "mode_index": mode_index,
-                "representation": "full_physical_phasor",
-                "phasor_convention": "exp(+i*omega*t)",
-                "reconstruction": "phi(x) = sum_i phi_i * N_i^MFEM_H1_P2(x)",
-                "normalization": "same_complex_scale_as_published_magnetization_mode",
-                "scalar_class_count": scalar_class_count,
-                "node_count": topology.n_nodes,
-                "element_count": topology.n_elements,
-                "source_mesh_topology_sha256": source_mesh_topology_sha256,
-                "operator_input_signature_sha256": operator_input_signature_sha256,
-                "phase_constraint_sha256": phase_constraint_sha256,
-                "provenance": provenance,
-                "potential_summary": potential_summary_json(p2_coefficients),
-                "potential": {
+            let mut artifacts = Vec::new();
+            let potential_obj = if is_identity_open {
+                let (path, sha256) = open_k0_phi_zarr_ref.ok_or_else(|| RunError {
+                    message: "Scientific H1(P2) export requires the full coefficient Zarr reference".into(),
+                })?;
+                if path.trim().is_empty() || sha256 != p2_sha256 {
+                    return Err(RunError {
+                        message: format!(
+                            "open-k0 H1(P2) phi Zarr reference '{path}' does not match full coefficient bytes"
+                        ),
+                    });
+                }
+                let _ = zarr_reference.expect("the reference was validated above");
+                serde_json::json!({
                     "path": path,
                     "sha256": sha256,
                     "byte_length": p2_bytes.len(),
@@ -641,7 +641,49 @@ pub(super) fn physical_potential_artifacts_for_profile_with_p2(
                     "vertex_trace_count": topology.n_nodes,
                     "vertex_trace_layout": "source_mesh_node_order",
                     "unit": "A",
-                },
+                })
+            } else {
+                let p2_path = format!("{prefix}/potential_p2_full.bin");
+                artifacts.push(AuxiliaryArtifact {
+                    relative_path: p2_path.clone(),
+                    bytes: p2_bytes.clone(),
+                });
+                serde_json::json!({
+                    "path": p2_path,
+                    "sha256": p2_sha256,
+                    "byte_length": p2_bytes.len(),
+                    "storage_format": "raw_binary",
+                    "representation_identity": "expanded_full_p2_potential",
+                    "dtype": "float64",
+                    "byte_order": "little",
+                    "layout": "dof_major_real_imag",
+                    "association": "native_mfem_h1_p2_true_dofs",
+                    "basis": "native_mfem_h1_p2",
+                    "dof_layout": "native_mfem_h1_p2_true_dof_order",
+                    "source_order": 2,
+                    "count": p2_coefficients.len(),
+                    "vertex_trace_count": topology.n_nodes,
+                    "vertex_trace_layout": "source_mesh_node_order",
+                    "unit": "A",
+                })
+            };
+            let manifest = serde_json::json!({
+                "schema_version": "fem_modal_physical_potential.v2",
+                "sample_index": sample_index,
+                "mode_index": mode_index,
+                "representation": "full_physical_phasor",
+                "phasor_convention": "exp(+i*omega*t)",
+                "reconstruction": "phi(x) = sum_i phi_i * N_i^MFEM_H1_P2(x)",
+                "normalization": "same_complex_scale_as_published_magnetization_mode",
+                "scalar_class_count": scalar_class_count,
+                "node_count": topology.n_nodes,
+                "element_count": topology.n_elements,
+                "source_mesh_topology_sha256": source_mesh_topology_sha256,
+                "operator_input_signature_sha256": operator_input_signature_sha256,
+                "phase_constraint_sha256": phase_constraint_sha256,
+                "provenance": provenance,
+                "potential_summary": potential_summary_json(p2_coefficients),
+                "potential": potential_obj,
                 "demag_field": {
                     "storage": "on_demand_mfem_h1_p2_volume_average_gradient",
                     "reconstruction": "-MFEM_volume_average(grad(phi_h1_p2))",
@@ -651,10 +693,11 @@ pub(super) fn physical_potential_artifacts_for_profile_with_p2(
                     "unit": "A/m",
                 },
             });
-            Ok(vec![json_artifact(
+            artifacts.push(json_artifact(
                 format!("{prefix}/physical_potential.v2.json"),
                 &manifest,
-            )?])
+            )?);
+            Ok(artifacts)
         }
     }
 }

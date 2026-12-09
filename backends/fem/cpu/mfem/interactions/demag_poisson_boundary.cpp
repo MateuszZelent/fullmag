@@ -94,17 +94,20 @@ int film_neumann_gauge_pin_tdof(
     mfem::Array<int> marker(open_boundary_marker);
     mfem::Array<int> open_tdofs;
     potential_fes.GetEssentialTrueDofs(marker, open_tdofs);
+    const auto &dof_map = !ctx.poisson_demag.periodic_potential_reduced_dof.empty()
+        ? ctx.poisson_demag.periodic_potential_reduced_dof
+        : ctx.mesh.periodic_reduced_node;
+    const uint64_t reduced_dof_count = !ctx.poisson_demag.periodic_potential_reduced_dof.empty()
+        ? ctx.poisson_demag.periodic_potential_reduced_dof_count
+        : ctx.mesh.periodic_reduced_node_count;
     const bool reduced_classes =
-        ctx.mesh.periodic_reduced_node_count > 0 &&
-        ctx.mesh.periodic_reduced_node.size() == static_cast<size_t>(ctx.mesh.n_nodes);
+        reduced_dof_count > 0 &&
+        dof_map.size() == static_cast<size_t>(potential_fes.GetTrueVSize());
     if (!reduced_classes) {
         return open_tdofs.Size() > 0 ? open_tdofs[0] : -1;
     }
-    if (potential_fes.GetTrueVSize() != static_cast<int>(ctx.mesh.n_nodes)) {
-        return -1;
-    }
-    std::vector<uint32_t> class_size(ctx.mesh.periodic_reduced_node_count, 0u);
-    for (const uint32_t reduced : ctx.mesh.periodic_reduced_node) {
+    std::vector<uint32_t> class_size(static_cast<size_t>(reduced_dof_count), 0u);
+    for (const uint32_t reduced : dof_map) {
         if (reduced >= class_size.size()) {
             return -1;
         }
@@ -112,8 +115,8 @@ int film_neumann_gauge_pin_tdof(
     }
     for (int i = 0; i < open_tdofs.Size(); ++i) {
         const int tdof = open_tdofs[i];
-        if (tdof >= 0 && tdof < static_cast<int>(ctx.mesh.n_nodes) &&
-            class_size[ctx.mesh.periodic_reduced_node[static_cast<size_t>(tdof)]] == 1u) {
+        if (tdof >= 0 && static_cast<size_t>(tdof) < dof_map.size() &&
+            class_size[dof_map[static_cast<size_t>(tdof)]] == 1u) {
             return tdof;
         }
     }

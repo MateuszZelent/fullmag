@@ -1,4 +1,5 @@
 #include "cpu/frequency_domain/floquet_airbox_operator.hpp"
+#include "cpu/mfem/interactions/periodic_potential_classes.hpp"
 
 #if FULLMAG_HAS_MFEM_STACK
 
@@ -131,6 +132,9 @@ void copy_block_error(FloquetAirboxSharedDomainBlockResult *result, const char *
 
 bool collect_dirichlet_dofs(
     const FloquetAirboxSharedDomainBlockRequest &request,
+    mfem::FiniteElementSpace &phi_space,
+    const std::uint32_t *phi_reduced_dof,
+    std::uint64_t phi_reduced_dof_count,
     std::vector<int> &out_dofs,
     std::string &error)
 {
@@ -138,13 +142,13 @@ bool collect_dirichlet_dofs(
     if (request.boundary_kind != FloquetAirboxBoundaryKind::dirichlet) {
         return true;
     }
-    if (request.scalar_space == nullptr || request.scalar_space->GetMesh() == nullptr ||
-        request.robin_boundary_marker == nullptr) {
-        error = "Floquet Dirichlet elimination requires a scalar space and boundary marker";
+    if (phi_space.GetMesh() == nullptr || request.robin_boundary_marker == nullptr ||
+        phi_reduced_dof == nullptr || phi_reduced_dof_count == 0u) {
+        error = "Floquet Dirichlet elimination requires a potential space, boundary marker, and class map";
         return false;
     }
     const int maximum_boundary_attribute =
-        request.scalar_space->GetMesh()->bdr_attributes.Max();
+        phi_space.GetMesh()->bdr_attributes.Max();
     if (maximum_boundary_attribute <= 0 ||
         request.robin_boundary_marker->Size() < maximum_boundary_attribute) {
         error = "Floquet Dirichlet elimination boundary marker has invalid size";
@@ -152,42 +156,42 @@ bool collect_dirichlet_dofs(
     }
 
     mfem::Array<int> essential_true_dofs;
-    request.scalar_space->GetEssentialTrueDofs(
+    phi_space.GetEssentialTrueDofs(
         *request.robin_boundary_marker,
         essential_true_dofs);
-    const std::uint64_t node_count =
-        static_cast<std::uint64_t>(request.scalar_space->GetVSize());
+    const std::uint64_t phi_dof_count =
+        static_cast<std::uint64_t>(phi_space.GetVSize());
     if (essential_true_dofs.Size() == 0) {
         error = "Floquet Dirichlet boundary marker selects no scalar true dofs";
         return false;
     }
 
     std::vector<std::uint8_t> essential_classes(
-        static_cast<std::size_t>(request.scalar_reduced_node_count), 0u);
+        static_cast<std::size_t>(phi_reduced_dof_count), 0u);
     for (int index = 0; index < essential_true_dofs.Size(); ++index) {
         const int dof = essential_true_dofs[index];
-        if (dof < 0 || static_cast<std::uint64_t>(dof) >= node_count) {
+        if (dof < 0 || static_cast<std::uint64_t>(dof) >= phi_dof_count) {
             error = "Floquet Dirichlet elimination returned an out-of-range true dof";
             return false;
         }
         const std::uint32_t reduced =
-            request.scalar_reduced_node[static_cast<std::size_t>(dof)];
-        if (reduced >= request.scalar_reduced_node_count) {
+            phi_reduced_dof[static_cast<std::size_t>(dof)];
+        if (reduced >= phi_reduced_dof_count) {
             error = "Floquet Dirichlet elimination found an invalid scalar class";
             return false;
         }
         essential_classes[static_cast<std::size_t>(reduced)] = 1u;
     }
 
-    for (std::uint64_t node = 0u; node < node_count; ++node) {
+    for (std::uint64_t dof = 0u; dof < phi_dof_count; ++dof) {
         const std::uint32_t reduced =
-            request.scalar_reduced_node[static_cast<std::size_t>(node)];
-        if (reduced >= request.scalar_reduced_node_count) {
+            phi_reduced_dof[static_cast<std::size_t>(dof)];
+        if (reduced >= phi_reduced_dof_count) {
             error = "Floquet Dirichlet elimination found an invalid scalar class";
             return false;
         }
         if (essential_classes[static_cast<std::size_t>(reduced)] != 0u) {
-            out_dofs.push_back(static_cast<int>(node));
+            out_dofs.push_back(static_cast<int>(dof));
         }
     }
     if (out_dofs.empty()) {
@@ -199,12 +203,16 @@ bool collect_dirichlet_dofs(
 
 bool eliminate_dirichlet_dofs(
     const FloquetAirboxSharedDomainBlockRequest &request,
+    mfem::FiniteElementSpace &phi_space,
+    const std::uint32_t *phi_reduced_dof,
+    std::uint64_t phi_reduced_dof_count,
     mfem::ComplexSparseMatrix &scalar_operator,
     mfem::ComplexSparseMatrix &tangent_source,
     std::string &error)
 {
     std::vector<int> essential_dofs;
-    if (!collect_dirichlet_dofs(request, essential_dofs, error)) {
+    if (!collect_dirichlet_dofs(
+            request, phi_space, phi_reduced_dof, phi_reduced_dof_count, essential_dofs, error)) {
         return false;
     }
     if (request.boundary_kind != FloquetAirboxBoundaryKind::dirichlet) {
@@ -778,8 +786,59 @@ FrequencyDomainStatus assemble_floquet_airbox_shared_domain_blocks(
             return FrequencyDomainStatus::validation_error;
         }
 
+        mfem::FiniteElementSpace &phi_space =
+            request.potential_space != nullptr ? *request.potential_space : *request.scalar_space;
+        if (phi_space.GetMesh() != request.scalar_space->GetMesh()) {
+            copy_block_error(out_result, "Floquet potential space must share the exact MFEM mesh as scalar_space");
+            return FrequencyDomainStatus::validation_error;
+        }
+        const int phi_order = phi_space.GetFE(0)->GetOrder();
+        if (phi_order != 1 && phi_order != 2) {
+            copy_block_error(out_result, "Floquet potential space supports only H1 order 1 or 2");
+            return FrequencyDomainStatus::validation_error;
+        }
+
+        std::vector<std::uint32_t> phi_reduced_dof;
+        std::vector<std::array<double, 3>> phi_translations;
+        std::uint64_t phi_reduced_dof_count = request.scalar_reduced_node_count;
+        std::vector<FloquetBlochScalarConstraintEntry> phi_entries;
+        if (phi_order > 1) {
+            std::vector<std::array<double, 3>> vertex_translations(
+                static_cast<std::size_t>(node_count), {0.0, 0.0, 0.0});
+            for (const auto &entry : scalar_entries) {
+                vertex_translations[static_cast<std::size_t>(entry.full_dof)] = entry.translation_m;
+            }
+            if (!fullmag::fem::build_periodic_potential_dof_classes(
+                    *request.scalar_space->GetMesh(),
+                    phi_space,
+                    request.scalar_reduced_node,
+                    request.scalar_reduced_node_count,
+                    vertex_translations,
+                    phi_reduced_dof,
+                    phi_translations,
+                    phi_reduced_dof_count,
+                    error)) {
+                copy_block_error(out_result, error.c_str());
+                return FrequencyDomainStatus::validation_error;
+            }
+            const std::uint64_t full_phi_count = static_cast<std::uint64_t>(phi_space.GetVSize());
+            phi_entries.resize(static_cast<std::size_t>(full_phi_count));
+            for (std::uint64_t dof = 0u; dof < full_phi_count; ++dof) {
+                phi_entries[static_cast<std::size_t>(dof)] = FloquetBlochScalarConstraintEntry{
+                    dof,
+                    static_cast<std::uint64_t>(phi_reduced_dof[static_cast<std::size_t>(dof)]),
+                    phi_translations[static_cast<std::size_t>(dof)]};
+            }
+        } else {
+            phi_entries = scalar_entries;
+            phi_reduced_dof.assign(
+                request.scalar_reduced_node,
+                request.scalar_reduced_node + static_cast<std::size_t>(node_count));
+            phi_reduced_dof_count = request.scalar_reduced_node_count;
+        }
+
         FloquetBlochScalarAssemblyRequest scalar_request{};
-        scalar_request.scalar_space = request.scalar_space;
+        scalar_request.scalar_space = &phi_space;
         scalar_request.k_rad_per_m = request.k_rad_per_m;
         const bool constant_robin_bc =
             request.boundary_kind == FloquetAirboxBoundaryKind::robin ||
@@ -798,7 +857,7 @@ FrequencyDomainStatus assemble_floquet_airbox_shared_domain_blocks(
             return status;
         }
         if (request.boundary_kind == FloquetAirboxBoundaryKind::robin_local) {
-            mfem::Mesh *mesh = request.scalar_space->GetMesh();
+            mfem::Mesh *mesh = phi_space.GetMesh();
             std::array<double, 3> origin = request.robin_origin_xyz;
             if (!request.has_robin_origin) {
                 double vol_sum = 0.0;
@@ -832,7 +891,7 @@ FrequencyDomainStatus assemble_floquet_airbox_shared_domain_blocks(
             const double local_scale = request.robin_local_scale > 0.0
                 ? request.robin_local_scale : 2.0;
             mfem::SparseMatrix local_robin_mat(
-                request.scalar_space->GetVSize(), request.scalar_space->GetVSize());
+                phi_space.GetVSize(), phi_space.GetVSize());
             mfem::Array<int> bdofs;
             mfem::Vector shape;
             mfem::Vector x_pt(3);
@@ -851,9 +910,9 @@ FrequencyDomainStatus assemble_floquet_airbox_shared_domain_blocks(
                     continue;
                 }
                 mesh->GetElementCenter(adj_elem, elem_center);
-                const mfem::FiniteElement *bfe = request.scalar_space->GetBE(be);
+                const mfem::FiniteElement *bfe = phi_space.GetBE(be);
                 mfem::ElementTransformation *btr = mesh->GetBdrElementTransformation(be);
-                request.scalar_space->GetBdrElementDofs(be, bdofs);
+                phi_space.GetBdrElementDofs(be, bdofs);
                 shape.SetSize(bdofs.Size());
                 const mfem::IntegrationRule &ir = mfem::IntRules.Get(
                     bfe->GetGeomType(), std::max(4, 2 * bfe->GetOrder() + 2));
@@ -915,10 +974,10 @@ FrequencyDomainStatus assemble_floquet_airbox_shared_domain_blocks(
         }
 
         FloquetBlochScalarConstraintRequest scalar_constraint_request{};
-        scalar_constraint_request.scalar_space = request.scalar_space;
-        scalar_constraint_request.entries = scalar_entries.data();
-        scalar_constraint_request.entry_count = scalar_entries.size();
-        scalar_constraint_request.reduced_dof_count = request.scalar_reduced_node_count;
+        scalar_constraint_request.scalar_space = &phi_space;
+        scalar_constraint_request.entries = phi_entries.data();
+        scalar_constraint_request.entry_count = phi_entries.size();
+        scalar_constraint_request.reduced_dof_count = phi_reduced_dof_count;
         scalar_constraint_request.k_rad_per_m = request.k_rad_per_m;
         FloquetBlochScalarConstraintResult scalar_constraint_result{};
         status = assemble_floquet_bloch_scalar_constraint(
@@ -931,6 +990,7 @@ FrequencyDomainStatus assemble_floquet_airbox_shared_domain_blocks(
 
         FloquetBlochScalarTangentSourceRequest source_request{};
         source_request.scalar_space = request.scalar_space;
+        source_request.potential_space = &phi_space;
         source_request.tangent_frames = request.tangent_frames;
         source_request.tangent_frame_count = request.tangent_frame_count;
         source_request.saturation_magnetization_a_per_m =
@@ -953,6 +1013,9 @@ FrequencyDomainStatus assemble_floquet_airbox_shared_domain_blocks(
 
         if (!eliminate_dirichlet_dofs(
                 request,
+                phi_space,
+                phi_reduced_dof.data(),
+                phi_reduced_dof_count,
                 *scalar_result.operator_matrix,
                 *source_result.source_matrix,
                 error)) {

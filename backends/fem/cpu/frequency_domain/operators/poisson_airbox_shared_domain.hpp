@@ -154,6 +154,11 @@ struct PoissonAirboxSharedDomainAssemblyRequest {
 
     const std::uint32_t *scalar_reduced_node = nullptr;
     std::uint64_t scalar_reduced_node_count = 0;
+    // Optional explicit periodic class map for independent potential_space
+    // (e.g. H1 P2 with periodic vertex/edge/face DOF classes). When null on a
+    // P2 space, non-periodic identity classes are assumed.
+    const std::uint32_t *potential_reduced_dof = nullptr;
+    std::uint64_t potential_reduced_dof_count = 0;
     const std::uint32_t *magnetic_reduced_node = nullptr;
     std::uint64_t magnetic_reduced_node_count = 0;
     bool equivalence_classes_complete = false;
