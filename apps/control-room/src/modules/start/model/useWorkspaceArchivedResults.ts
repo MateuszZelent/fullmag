@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 
 import { useKernel } from "@/kernel/KernelContext";
 import type { WorkspaceArchivedResultList } from "@/kernel/api/apiTypes";
@@ -45,8 +45,11 @@ export function useWorkspaceArchivedResults(
   homeViewOpen = false,
 ): WorkspaceArchivedResultsController {
   const { api, resources } = useKernel();
-  const latestApiScope = useRef(api.resourceCacheScope);
-  latestApiScope.current = api.resourceCacheScope;
+  const apiScope = api.resourceCacheScope;
+  const latestApiScope = useRef(apiScope);
+  useLayoutEffect(() => {
+    latestApiScope.current = apiScope;
+  }, [apiScope]);
   const restoringIds = useRef(new Set<string>());
 
   const load = useCallback(

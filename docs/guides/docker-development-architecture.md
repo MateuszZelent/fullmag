@@ -597,6 +597,8 @@ indeksu. Otwarcie pozycji pobiera jej archiwum i sprawdza jego SHA-256 oraz
 manifest ukończonego wyniku. Dopiero wtedy powstaje katalog w
 `storage/user-data/<compose-project>/archive-restores`, z którego Fullmag
 otwiera wynik. Ponowne otwarcie korzysta ze zweryfikowanej kopii lokalnej.
+Archiwizator wyników pomija `archive-restores` w danych grupy, ponieważ kopie
+z tego katalogu mają już archiwum na udziale.
 
 Po rozłączeniu udziału indeks nadal jest dostępny. Otwarcie wyniku bez kopii
 lokalnej można ponowić po odzyskaniu montowania. `just worktree-close` kończy
