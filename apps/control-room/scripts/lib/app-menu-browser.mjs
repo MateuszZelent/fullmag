@@ -34,3 +34,28 @@ export async function openAppMenu(page, name, { timeout = 30_000 } = {}) {
   await submenu.waitFor({ state: "visible", timeout });
   await submenu.click();
 }
+
+/** Opens the same accessible theme submenu in the full and compact headers. */
+export async function openColorThemeMenu(page, { timeout = 30_000 } = {}) {
+  await openAppMenu(page, "View", { timeout });
+  await page.getByRole("menuitem", { name: "Color Theme", exact: true })
+    .click({ timeout });
+}
+
+/** Change and verify the preference through the actual application menu. */
+export async function switchThemeThroughUi(page, preference, timeout = 30_000) {
+  const name = { dark: "Dark", light: "Light", system: "System" }[preference];
+  if (!name) throw new Error(`Unsupported theme preference: ${preference}`);
+  const root = page.locator("html");
+  if (await root.getAttribute("data-theme-preference") !== preference) {
+    await openColorThemeMenu(page, { timeout });
+    await page.getByRole("menuitemcheckbox", { name, exact: true }).click({ timeout });
+  }
+  await page.waitForFunction(
+    (theme) => document.documentElement.dataset.themePreference === theme &&
+      document.documentElement.dataset.theme === (theme === "system"
+        ? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : theme),
+    preference,
+    { timeout },
+  );
+}

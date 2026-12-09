@@ -262,11 +262,29 @@ def validate_results(
             )
 
 
-def _write_plan_outputs(plan: Mapping[str, bool]) -> None:
+BOOTSTRAP_QUALIFICATION_PATHS = frozenset({
+    ".github/workflows/ci-required.yml",
+    "scripts/ci/ci_required.py",
+    ".github/workflows/bootstrap.yml",
+    ".github/workflows/fem-positive-mass-contract.yml",
+    ".github/workflows/eigensolve-native-receipt-contracts.yml",
+    ".github/workflows/eigensolve-api-source-contracts.yml",
+    ".github/workflows/eigensolve-authoring-policy-contracts.yml",
+    ".github/workflows/eigensolve-spectrum-scope-contracts.yml",
+})
+
+
+def bootstrap_qualification_required(paths: Iterable[str]) -> bool:
+    """Verify the extended profiles when their workflow wiring changes."""
+    return not BOOTSTRAP_QUALIFICATION_PATHS.isdisjoint(paths)
+
+
+def _write_plan_outputs(plan: Mapping[str, bool], *, bootstrap_qualification: bool) -> None:
     output = os.environ.get("GITHUB_OUTPUT")
     if not output:
         raise GateSelectionError("GITHUB_OUTPUT is required to publish the gate plan")
     lines = [f"gates={json.dumps(plan, sort_keys=True, separators=(',', ':'))}"]
+    lines.append(f"bootstrap_qualification={str(bootstrap_qualification).lower()}")
     lines.extend(f"{gate}={'true' if enabled else 'false'}" for gate, enabled in plan.items())
     with open(output, "a", encoding="utf-8", newline="\n") as handle:
         handle.write("\n".join(lines) + "\n")
@@ -306,7 +324,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             rules = load_rules()
             paths = changed_paths(args.repo_root, args.base, args.head)
             plan = select_gates(paths, rules, args.event_name)
-            _write_plan_outputs(plan)
+            _write_plan_outputs(plan, bootstrap_qualification=bootstrap_qualification_required(paths))
             print(f"Selected CI gates for {len(paths)} changed paths: {plan}")
         else:
             if args.expected_gates_json:

@@ -2,16 +2,22 @@ name: bootstrap
 
 on:
   workflow_call:
+    inputs:
+      qualification:
+        description: Run the extended bootstrap qualification profiles alongside the automatic jobs.
+        type: boolean
+        default: false
   push:
     branches: [master, main]
   workflow_dispatch:
     inputs:
       contract_scope:
-        description: Select bootstrap, browser, Rust, bias-field artifacts, retention, or native modal contracts.
+        description: Select full qualification, the automatic bootstrap suite, or an individual contract profile.
         type: choice
         required: true
         default: bootstrap
         options:
+          - full
           - bootstrap
           - rust
           - bias-field-artifacts
@@ -32,7 +38,7 @@ concurrency:
 
 jobs:
   native-modal-cabi-contract:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'native-modal' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') || inputs.contract_scope == 'native-modal' }}
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
@@ -71,11 +77,11 @@ jobs:
           if-no-files-found: error
 
   rust-contracts:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'rust' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') || inputs.contract_scope == 'rust' }}
     uses: ./.github/workflows/bootstrap-rust.yml
 
   bias-field-artifact-contracts:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'bias-field-artifacts' }}
+    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'bias-field-artifacts')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -104,7 +110,7 @@ jobs:
           cargo test -p fullmag-plan fem_eigen_raw_mode_indices_remain_valid_without_path_sampling --lib
 
   checkpoint-windows-contracts:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.contract_scope == 'bootstrap' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') }}
     timeout-minutes: 45
     runs-on: windows-latest
     steps:
@@ -139,7 +145,7 @@ jobs:
         run: cargo test -p fullmag-api --bin fullmag-api session_output_target_tests --no-fail-fast
 
   generated-api-determinism:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.contract_scope == 'bootstrap' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') }}
     timeout-minutes: 25
     runs-on: ubuntu-latest
     steps:
@@ -180,7 +186,7 @@ jobs:
           if-no-files-found: error
 
   api-hygiene-rg13:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.contract_scope == 'bootstrap' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') }}
     timeout-minutes: 10
     runs-on: ubuntu-22.04
     steps:
@@ -209,7 +215,7 @@ jobs:
           PATH=/usr/bin:/bin "$node_bin" apps/control-room/scripts/check-api-hygiene.mjs
 
   control-room-contracts:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'browser' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') || inputs.contract_scope == 'browser' }}
     timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
@@ -283,7 +289,7 @@ jobs:
         run: pnpm --dir apps/control-room build
 
   browser-fixture-smoke:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'browser' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') || inputs.contract_scope == 'browser' }}
     # Keep Chromium dependencies on Ubuntu 24.04 across runner image migrations.
     timeout-minutes: 35
     runs-on: ubuntu-24.04
@@ -432,7 +438,7 @@ jobs:
           if-no-files-found: error
 
   inspector-actions-browser-smoke:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'browser' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') || inputs.contract_scope == 'browser' }}
     # Keep Chromium dependencies on Ubuntu 24.04 across runner image migrations.
     timeout-minutes: 20
     runs-on: ubuntu-24.04
@@ -513,7 +519,7 @@ jobs:
           if-no-files-found: error
 
   fdm-relaxation-qualification:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.contract_scope == 'bootstrap' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') }}
     timeout-minutes: 25
     runs-on: ubuntu-latest
     steps:
@@ -536,11 +542,11 @@ jobs:
         run: timeout --foreground 180s cargo test -p fullmag-runner --test physics_validation fdm_relaxation::uniform_field_alignment -- --ignored --nocapture
 
   python-contracts:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.contract_scope == 'bootstrap' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') }}
     uses: ./.github/workflows/bootstrap-python.yml
 
   python-live-client-contracts:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.contract_scope == 'bootstrap' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') }}
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
@@ -570,7 +576,7 @@ jobs:
 
 
   windows-volatile-storage-contracts:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.contract_scope == 'bootstrap' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.contract_scope == 'bootstrap' || inputs.contract_scope == 'full') }}
     timeout-minutes: 15
     runs-on: windows-latest
     steps:
@@ -589,13 +595,13 @@ jobs:
         run: python scripts/test_windows_volatile_build_storage.py -v
 
   fem-positive-mass-contract:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'positive-mass' }}
+    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'positive-mass')) }}
     permissions:
       contents: read
     uses: ./.github/workflows/fem-positive-mass-contract.yml
 
   fem-floquet-source-moments-contract:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'floquet-source-moments' }}
+    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'floquet-source-moments')) }}
     permissions:
       contents: read
     uses: ./.github/workflows/fem-positive-mass-contract.yml
@@ -603,14 +609,14 @@ jobs:
       contract_profile: floquet-source-moments
 
   fem-floquet-modal-slepc-contract:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'floquet-modal-slepc' }}
+    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'floquet-modal-slepc')) }}
     permissions:
       contents: read
     uses: ./.github/workflows/fem-positive-mass-contract.yml
     with:
       contract_profile: floquet-modal-slepc
   fem-generic-modal-slepc-contract:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'generic-modal-slepc' }}
+    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'generic-modal-slepc')) }}
     permissions:
       contents: read
     uses: ./.github/workflows/fem-positive-mass-contract.yml
@@ -618,7 +624,7 @@ jobs:
       contract_profile: generic-modal-slepc
 
   fem-modal-phase-slepc-contract:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'modal-phase-slepc' }}
+    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'modal-phase-slepc')) }}
     permissions:
       contents: read
     uses: ./.github/workflows/fem-positive-mass-contract.yml
@@ -626,7 +632,7 @@ jobs:
       contract_profile: modal-phase-slepc
 
   fem-floquet-count-slepc-contract:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'floquet-count-slepc' }}
+    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'floquet-count-slepc')) }}
     permissions:
       contents: read
     uses: ./.github/workflows/fem-positive-mass-contract.yml
@@ -634,7 +640,7 @@ jobs:
       contract_profile: floquet-count-slepc
 
   runner-retention-contracts:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'retention' }}
+    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'retention')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -698,11 +704,23 @@ jobs:
         run: python -B scripts/test_local_runner_docker_logs.py -v
 
   native-receipt-contracts:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'native-receipt' }}
+    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'native-receipt')) }}
     uses: ./.github/workflows/eigensolve-native-receipt-contracts.yml
 
+  eigensolve-api-source-contracts:
+    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'full') }}
+    uses: ./.github/workflows/eigensolve-api-source-contracts.yml
+
+  eigensolve-authoring-policy-contracts:
+    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'full') }}
+    uses: ./.github/workflows/eigensolve-authoring-policy-contracts.yml
+
+  eigensolve-spectrum-scope-contracts:
+    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'full') }}
+    uses: ./.github/workflows/eigensolve-spectrum-scope-contracts.yml
+
   automatic-results:
-    if: ${{ always() && github.event_name != 'workflow_dispatch' }}
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.contract_scope == 'full') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs:
@@ -720,6 +738,30 @@ jobs:
       - windows-volatile-storage-contracts
     steps:
       - name: Require successful execution of every automatic bootstrap job
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
+
+  qualification-results:
+    if: ${{ always() && (inputs.qualification || (github.event_name == 'workflow_dispatch' && inputs.contract_scope == 'full')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs:
+      - bias-field-artifact-contracts
+      - fem-positive-mass-contract
+      - fem-floquet-source-moments-contract
+      - fem-floquet-modal-slepc-contract
+      - fem-generic-modal-slepc-contract
+      - fem-modal-phase-slepc-contract
+      - fem-floquet-count-slepc-contract
+      - runner-retention-contracts
+      - native-receipt-contracts
+      - eigensolve-api-source-contracts
+      - eigensolve-authoring-policy-contracts
+      - eigensolve-spectrum-scope-contracts
+    steps:
+      - name: Require successful execution of every extended bootstrap profile
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |

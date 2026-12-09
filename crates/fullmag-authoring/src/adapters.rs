@@ -4599,10 +4599,13 @@ mod tests {
             overrides["antenna_spectrum_requests"][0]["id"],
             "spectrum_1"
         );
-        assert_eq!(
-            round_trip.geometries[0].physics_stack,
-            builder.geometries[0].physics_stack
-        );
+        // The scene adapter emits canonical physics defaults even when the
+        // script omitted optional coefficients and axes.
+        let mut canonical_stack = builder.geometries[0].physics_stack.clone();
+        canonical_stack[2].params.as_mut().unwrap()["interface_normal"] =
+            serde_json::json!([0.0, 0.0, 1.0]);
+        canonical_stack[3].params.as_mut().unwrap()["ku2"] = serde_json::json!(0.0);
+        assert_eq!(round_trip.geometries[0].physics_stack, canonical_stack);
         assert_eq!(
             scene.objects[0].regions[0].name,
             builder.geometries[0].object_regions[0].name

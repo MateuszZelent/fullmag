@@ -681,13 +681,24 @@ function checkRibbonModuleSessionStatusSelector() {
 
 function checkHeaderSessionStatusSelector() {
   const source = readFileSync(appMenuBarPath, "utf8");
-  requireTokens(source, "AppMenuBar header session selector", [
-    "useSessionResourceIdentity",
+  const label = "AppMenuBar header session selector";
+  requireTokens(source, label, [
+    "const sessionIdentity = useSessionResourceIdentity()",
+    "sessionRequestScopeKey(sessionIdentity)",
   ]);
-  forbidTokens(source, "AppMenuBar header session selector", [
-    "import { useSessionStatus }",
-    "const sessionStatus = useSessionStatus()",
-    "useSessionStatusSelector(",
+  forbidTokens(source, label, ["useSessionStatus(", "useSessionStatusSelector("]);
+
+  const identityHook = blockBetween(
+    readFileSync(useSessionStatusPath, "utf8"),
+    "export function useSessionResourceIdentity()",
+    "export interface SessionBootstrapStatus",
+  );
+  requirePatterns(identityHook, "header session identity subscription", [[
+    /useSessionStatusSelector\(\s*\(status\) => sessionResourceIdentityFromStatus\(status\.data\),\s*\{ enabled: sessions\.state === "ready", isEqual: sessionResourceIdentitiesEqual \}/,
+    "a ready-session, identity-only status selector with identity equality",
+  ]]);
+  requireTokens(identityHook, "header session identity subscription", [
+    "return useConfirmedSessionIdentity(identity, sessions.resource.data)",
   ]);
 }
 
