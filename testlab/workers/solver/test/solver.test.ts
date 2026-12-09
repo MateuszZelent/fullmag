@@ -659,6 +659,7 @@ class _RuntimeSelectionStub:
 
 class _Sim:
     executed_device_override = None
+    missing_execution_stages = set()
     def __init__(self, prob):
         self.prob = prob
     def run(self, until=None, output_dir=None):
@@ -690,10 +691,14 @@ class _Sim:
                     },
                 }
             }), encoding="utf-8")
+        missing = out_p is not None and out_p.name in _Sim.missing_execution_stages
+        if missing:
+            (out_p / "metadata.json").write_text("{}", encoding="utf-8")
+        precision = None if missing else "double"
         alpha = self.prob.magnets[0].material.alpha
         if alpha > 0.5:
-            return _Res([_Step(0.0, -1.0, 0.99, 0.0, 0.1), _Step(until or 1e-9, -2.0, 0.0, 0.0, 1.0)], output_dir=str(out_p) if out_p else None)
-        return _Res([_Step(0.0, -1.0, 0.99, 0.0, 0.1), _Step(until or 1e-9, -1.0 - 1e-8, 0.99, 0.0, 0.1)], output_dir=str(out_p) if out_p else None)
+            return _Res([_Step(0.0, -1.0, 0.99, 0.0, 0.1), _Step(until or 1e-9, -2.0, 0.0, 0.0, 1.0)], precision=precision, output_dir=str(out_p) if out_p else None)
+        return _Res([_Step(0.0, -1.0, 0.99, 0.0, 0.1), _Step(until or 1e-9, -1.0 - 1e-8, 0.99, 0.0, 0.1)], precision=precision, output_dir=str(out_p) if out_p else None)
 
 class _Study:
     def __init__(self):
@@ -724,12 +729,6 @@ world_mod.capture_declared_stages = lambda: list(captured)
 world_mod.finish_script_capture = lambda: []
 sys.modules["fullmag"] = fm_mod
 sys.modules["fullmag.world"] = world_mod
-
-from fullmagvalid_harness import _infer_device_from_problem
-
-# Regression A: _infer_device_from_problem MUST return 'cpu' (NEVER 'gpu') for CPU RuntimeSelection even when spec asks for GPU!
-cpu_prob = types.SimpleNamespace(runtime=_RuntimeSelectionStub("fdm", "cpu", 0))
-assert _infer_device_from_problem(cpu_prob, None, {"device": "gpu"}) == "cpu"
 
 with tempfile.TemporaryDirectory() as td:
     script_file = Path(td) / "scenario.py"
@@ -794,6 +793,32 @@ with tempfile.TemporaryDirectory() as td:
     finally:
         _Sim.executed_device_override = None
     assert failed_silent_fallback, "Expected RuntimeError when metadata.json proves CPU fallback for GPU request"
+
+    # A run ID and successful steps identify a run, not its execution configuration.
+    _Sim.missing_execution_stages = {"stage_1"}
+    try:
+        out_missing = Path(td) / "out_missing"
+        run_script_under_supervisor(gpu_script, out_missing)
+        exe_missing = json.loads((out_missing / "fullmag_execution.json").read_text(encoding="utf-8"))
+        assert exe_missing["run_id"] == "py-native-123456-1", exe_missing
+        assert exe_missing["resolved_solver_spec"] is None, exe_missing
+        assert exe_missing["provenance_verified"] is False, exe_missing
+
+        # A later stage with complete native metadata cannot attest the first stage.
+        gpu_two_stages = Path(td) / "gpu_two_stages.py"
+        gpu_two_stages.write_text(
+            gpu_script.read_text(encoding="utf-8")
+            + "study.stages.add_run(1e-9, stage_id='stage_2')\\n",
+            encoding="utf-8",
+        )
+        out_partial = Path(td) / "out_partial"
+        run_script_under_supervisor(gpu_two_stages, out_partial)
+        exe_partial = json.loads((out_partial / "fullmag_execution.json").read_text(encoding="utf-8"))
+        assert exe_partial["run_id"] == "py-native-123456-1", exe_partial
+        assert exe_partial["resolved_solver_spec"] is None, exe_partial
+        assert exe_partial["provenance_verified"] is False, exe_partial
+    finally:
+        _Sim.missing_execution_stages = set()
 
     # Regression E: Direct run without FULLMAGVALID_SOLVER_SPEC_JSON (device='auto', no variant selection) succeeds cleanly!
     os.environ.pop("FULLMAGVALID_SOLVER_SPEC_JSON", None)

@@ -528,64 +528,6 @@ def _read_native_stage_provenance(result: Any, stage_dir: Path | None = None) ->
     return prov
 
 
-def _infer_discretization_from_problem(
-    problem: Any,
-    spec: dict[str, Any] | None = None,
-    result: Any = None,
-    stage_dir: Path | None = None,
-) -> str | None:
-    """Resolve discretization (fdm/fem) from execution artifacts or Problem model — NEVER from requested spec."""
-    _ = spec  # Never copy requested spec into resolved provenance.
-    if result is not None or stage_dir is not None:
-        prov = _read_native_stage_provenance(result, stage_dir)
-        if prov["backend"] is not None:
-            return str(prov["backend"])
-    rt = getattr(problem, "runtime", None)
-    if rt is not None:
-        for attr in ("backend_target", "backend", "engine"):
-            bck = _normalize_backend_token(_enum_lower(getattr(rt, attr, None)))
-            if bck is not None:
-                return bck
-    disc = getattr(problem, "discretization", None)
-    if disc is not None:
-        if getattr(disc, "fem", None) is not None and getattr(disc, "fdm", None) is None:
-            return "fem"
-        if getattr(disc, "fdm", None) is not None:
-            return "fdm"
-    return None
-
-
-def _infer_device_from_problem(
-    problem: Any,
-    result: Any = None,
-    spec: dict[str, Any] | None = None,
-    stage_dir: Path | None = None,
-) -> str | None:
-    """Resolve executed device (cpu/gpu) from execution artifacts or Problem runtime — NEVER from requested spec."""
-    _ = spec  # Never copy requested spec into resolved provenance.
-    if result is not None or stage_dir is not None:
-        prov = _read_native_stage_provenance(result, stage_dir)
-        if prov["device"] is not None:
-            return str(prov["device"])
-    rt = getattr(problem, "runtime", None)
-    if rt is not None:
-        # Check real RuntimeSelection.device_target first (note: rt.device is a callable method!).
-        for attr in ("device_target", "device"):
-            raw_val = getattr(rt, attr, None)
-            if raw_val is None or callable(raw_val):
-                continue
-            token = _enum_lower(raw_val)
-            if token == "auto":
-                return None
-            dev = _normalize_device_token(token)
-            if dev is not None:
-                return dev
-        gpu_count = getattr(rt, "gpu_count", None)
-        if isinstance(gpu_count, int) and gpu_count > 0:
-            return "gpu"
-    return None
-
-
 def _resolve_stage_until_seconds(problem: Any, default_until: float | None) -> float | None:
     if default_until is not None:
         return float(default_until)
@@ -771,9 +713,7 @@ def execute_captured_study(
     m_norm_vals: list[float | None] = []
     t_offset_s = 0.0
     prev_final_m: Any = None
-    last_result: Any = None
     last_problem: Any = None
-    last_stage_dir: Path | None = None
     last_native_prov: dict[str, Any] = {}
     native_run_ids: list[str] = []
 
@@ -849,38 +789,31 @@ def execute_captured_study(
                 f"{native_prov.get('fallback_reason') or 'fallback_occurred=True'}."
             )
 
-        resolved_disc = _infer_discretization_from_problem(problem, result=res, stage_dir=stage_out_dir)
-        resolved_dev = _infer_device_from_problem(problem, result=res, stage_dir=stage_out_dir)
-        resolved_prec = native_prov["precision"] or (
-            authored_prec if authored_prec in ("single", "double") else None
-        )
+        resolved_disc = native_prov["backend"]
+        resolved_dev = native_prov["device"]
+        resolved_prec = native_prov["precision"]
 
-        # Fail closed on precision mismatch or missing precision provenance when requested.
+        # A contradiction is fatal; missing evidence preserves outputs but cannot attest execution.
         expected_prec = req_precision or (authored_prec if authored_prec in ("single", "double") else "")
-        if expected_prec:
-            if not resolved_prec or resolved_prec != expected_prec:
-                raise RuntimeError(
-                    f"Precision fallback/mismatch detected in stage '{stage_id}': "
-                    f"requested={expected_prec!r}, resolved={resolved_prec!r}."
-                )
+        if expected_prec and resolved_prec is not None and resolved_prec != expected_prec:
+            raise RuntimeError(
+                f"Precision fallback/mismatch detected in stage '{stage_id}': "
+                f"requested={expected_prec!r}, resolved={resolved_prec!r}."
+            )
 
-        # Fail closed on device mismatch or missing device provenance when requested or strictly authored.
         expected_dev = req_device or (authored_dev or "")
-        if expected_dev:
-            if not resolved_dev or resolved_dev != expected_dev:
-                raise RuntimeError(
-                    f"Device fallback/mismatch detected in stage '{stage_id}': "
-                    f"requested={expected_dev!r}, resolved={resolved_dev!r}."
-                )
+        if expected_dev and resolved_dev is not None and resolved_dev != expected_dev:
+            raise RuntimeError(
+                f"Device fallback/mismatch detected in stage '{stage_id}': "
+                f"requested={expected_dev!r}, resolved={resolved_dev!r}."
+            )
 
-        # Fail closed on discretization mismatch when explicitly requested or authored.
         expected_disc = req_disc or (authored_disc or "")
-        if expected_disc:
-            if not resolved_disc or resolved_disc != expected_disc:
-                raise RuntimeError(
-                    f"Backend discretization mismatch detected in stage '{stage_id}': "
-                    f"requested={expected_disc!r}, resolved={resolved_disc!r}."
-                )
+        if expected_disc and resolved_disc is not None and resolved_disc != expected_disc:
+            raise RuntimeError(
+                f"Backend discretization mismatch detected in stage '{stage_id}': "
+                f"requested={expected_disc!r}, resolved={resolved_disc!r}."
+            )
 
         if native_prov["run_id"]:
             native_run_ids.append(str(native_prov["run_id"]))
@@ -896,9 +829,7 @@ def execute_captured_study(
             }
         )
         prev_final_m = getattr(res, "final_magnetization", None)
-        last_result = res
         last_problem = problem
-        last_stage_dir = stage_out_dir
         last_native_prov = native_prov
 
         for st in steps:
@@ -1032,14 +963,16 @@ def execute_captured_study(
             else:
                 observables.update(hook_out)
 
-    disc_resolved = _infer_discretization_from_problem(last_problem, result=last_result, stage_dir=last_stage_dir)
-    dev_resolved = _infer_device_from_problem(last_problem, result=last_result, stage_dir=last_stage_dir)
-    prec_resolved = last_native_prov.get("precision") or _enum_lower(
-        getattr(getattr(last_problem, "runtime", None), "execution_precision", None)
-    ) or None
-    mode_resolved = last_native_prov.get("mode") or _enum_lower(
-        getattr(getattr(last_problem, "runtime", None), "execution_mode", None)
-    ) or None
+    # The final stage describes the lane in the summary, but it does not attest previous stages.
+    execution_fields = ("backend", "device", "precision")
+    provenance_complete = all(
+        all(stage["provenance"].get(field) is not None for field in execution_fields)
+        for stage in stage_results
+    )
+    disc_resolved = last_native_prov.get("backend")
+    dev_resolved = last_native_prov.get("device")
+    prec_resolved = last_native_prov.get("precision")
+    mode_resolved = last_native_prov.get("mode")
     integrator_resolved = last_native_prov.get("integrator") or _extract_problem_integrator(last_problem)
     fem_demag_resolved = _extract_problem_fem_demag(last_problem) if disc_resolved == "fem" else None
     host_node_id = (
@@ -1050,7 +983,7 @@ def execute_captured_study(
 
     confirmed_gpu_uuid: str | None = None
     confirmed_gpu_model: str | None = None
-    if dev_resolved == "gpu":
+    if provenance_complete and dev_resolved == "gpu":
         confirmed_gpu_uuid = str(last_native_prov.get("gpu_uuid") or "").strip() or None
         confirmed_gpu_model = str(last_native_prov.get("gpu_model") or "").strip() or None
         if not confirmed_gpu_uuid or not confirmed_gpu_model:
@@ -1091,13 +1024,13 @@ def execute_captured_study(
             )
 
     resolved_spec: dict[str, Any] | None = None
-    if disc_resolved and dev_resolved and prec_resolved:
+    if provenance_complete and disc_resolved and dev_resolved and prec_resolved:
         resolved_spec = {
             "engine": "fullmag",
             "discretization": disc_resolved,
             "device": dev_resolved,
             "precision": prec_resolved,
-            "execution_mode": mode_resolved or "strict",
+            **({"execution_mode": mode_resolved} if mode_resolved else {}),
             **({"integrator": integrator_resolved} if integrator_resolved else {}),
             **({"fem_demag": fem_demag_resolved} if fem_demag_resolved else {}),
             **({"host_node_id": host_node_id} if host_node_id else {}),
