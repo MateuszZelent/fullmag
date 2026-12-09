@@ -25,6 +25,10 @@ test("MTJ smoke fixture server enforces session bootstrap, CRUD, clone-only vali
     assert.ok(statusJson.session.session_epoch);
     assert.ok(statusJson.session.request_scope_epoch);
     assert.equal(statusJson.lifecycle.connectivity, "connected");
+    assert.equal(statusJson.run, null);
+    const execution = await fetch(`${fixture.baseUrl}/v2/sessions/mtj-smoke/simulation/stages/execution`);
+    assert.equal(execution.status, 204);
+
     assert.ok(statusJson.capabilities.mtj_authoring.interlayer_exchange);
     assert.ok(statusJson.capabilities.mtj_authoring.voronoi_granular);
     assert.ok(statusJson.capabilities.mtj_authoring.mtj_sweeps);

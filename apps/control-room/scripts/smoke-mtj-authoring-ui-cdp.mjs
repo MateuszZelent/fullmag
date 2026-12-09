@@ -1061,7 +1061,7 @@ export async function startMtjFixtureServer(options = {}) {
       return;
     }
     if (path === "/v2/sessions/current/simulation/stages/execution") {
-      writeJson(response, { active_stage_index: null, completed_stage_indexes: [0], revision: 1, runtime_state: "idle", stages: [{ artifact_refs: ["fixture://m"], id: "fixture-stage", result: { quantity: "m" }, status: "completed" }], total_stages: 1 });
+      writeEmpty(response, 204);
       return;
     }
     if (/^\/v2\/sessions\/current\/simulation\/objects\/[^/]+\/metrics$/.test(path)) {
