@@ -5884,10 +5884,10 @@ async fn complete_bound_command(
                 record.command.kind.as_str(), "solve" | "run" | "relax" | "resume"
             );
             // A durable cancellation confirms that the run-bound Stop action
-            // succeeded, including a Study cancelled before its first solve.
+            // succeeded. A run that failed first also retires its exact Stop as failed.
             let stops_this_run = targets_this_run
                 && record.command.kind == "stop"
-                && status == "cancelled";
+                && matches!(status, "cancelled" | "failed");
             if (!bound_execution && !bound_stop && !releases_this_run && !stops_this_run)
                 || matches!(
                     record.status,
@@ -5905,7 +5905,7 @@ async fn complete_bound_command(
                 _ => crate::types::CommandLifecycleState::Completed,
             };
             record.completed_at_unix_ms = Some(completed_at);
-            record.completion_status = Some(if stops_this_run {
+            record.completion_status = Some(if stops_this_run && status == "cancelled" {
                 crate::types::CommandCompletionState::Completed
             } else {
                 completion
@@ -8705,6 +8705,41 @@ mod tests {
         let error = load_durable_projection(store.root(), &context, Some(&cursor), &mut None)
             .unwrap_err();
         assert_eq!(error.code.as_deref(), Some("accepted_projection_artifact_catalog_disappeared"));
+    }
+
+    #[tokio::test]
+    async fn failed_run_fails_only_its_bound_stop_command() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let mut snapshot = state.current_live_state.read().await.as_ref().unwrap().clone();
+        let run_id = snapshot.session.run_id.clone();
+        let session_id = snapshot.session.session_id.clone();
+        snapshot.run = Some(serde_json::from_value(json!({
+            "run_id": run_id,
+            "session_id": session_id,
+            "status": "failed",
+            "total_steps": 0,
+            "artifact_dir": ""
+        })).unwrap());
+        state.current_command_ledger.lock().await.extend([
+            serde_json::from_value(json!({
+                "command":{"seq":1,"command_id":"stop-current","kind":"stop","created_at_unix_ms":1,
+                    "target":{"kind":"run","run_id":run_id}},
+                "status":"accepted"
+            })).unwrap(),
+            serde_json::from_value(json!({
+                "command":{"seq":2,"command_id":"stop-other","kind":"stop","created_at_unix_ms":1,
+                    "target":{"kind":"run","run_id":"another-run"}},
+                "status":"accepted"
+            })).unwrap(),
+        ]);
+
+        complete_bound_command(&state, &snapshot, None, &[], "failed").await.unwrap();
+
+        let ledger = state.current_command_ledger.lock().await;
+        assert_eq!(ledger[0].status, crate::types::CommandLifecycleState::Failed);
+        assert_eq!(ledger[0].completion_status, Some(crate::types::CommandCompletionState::Failed));
+        assert!(ledger[0].completed_at_unix_ms.is_some_and(|timestamp| timestamp > 0));
+        assert_eq!(ledger[1].status, crate::types::CommandLifecycleState::Accepted);
     }
 
     #[tokio::test]

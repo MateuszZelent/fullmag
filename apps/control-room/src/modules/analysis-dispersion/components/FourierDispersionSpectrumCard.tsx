@@ -650,11 +650,23 @@ export function FourierDispersionSpectrumCard({
   }, [payload.kVectorsRadPerM]);
 
   const queryAtK = useFourierModeQuery(api, activeSource, payload, effectiveComponent);
-  const [queryNotice, setQueryNotice] = useState("");
+  const queryContext = useMemo(
+    () => ({ payload, source: activeSource, component: effectiveComponent }),
+    [payload, activeSource, effectiveComponent],
+  );
+  const [queryNotice, setQueryNotice] = useState<{
+    context: typeof queryContext;
+    message: string;
+  } | null>(null);
+  const showQueryNotice = useCallback(
+    (message: string) => setQueryNotice({ context: queryContext, message }),
+    [queryContext],
+  );
+  const visibleQueryNotice =
+    queryNotice?.context === queryContext ? queryNotice.message : "";
   type QueryResult = NonNullable<Awaited<ReturnType<NonNullable<typeof queryAtK>>>>;
   const [queried, setQueried] = useState<{ result: QueryResult; source: typeof activeSource;
     spectrum: typeof payload; component: string } | null>(null);
-  useEffect(() => setQueryNotice(""), [payload, activeSource, effectiveComponent]);
   const pickRevision = useRef(0);
   const selectRankedMode = (mode: SelectedFourierMode) => {
     const revision = ++pickRevision.current;
@@ -669,19 +681,19 @@ export function FourierDispersionSpectrumCard({
     const frequencyHz = mode.frequencyGHz * 1e9;
     // Allow roundoff from Hz -> GHz -> Hz when selecting a legacy spectrum row.
     const delta = Math.max(1e-6, frequencyHz * Number.EPSILON * 4);
-    setQueryNotice("");
+    setQueryNotice(null);
     void queryAtK(mode.kVectorRadPerM, frequencyHz - delta, frequencyHz + delta)
       .then((result) => {
         if (!result || revision !== pickRevision.current) return;
         const candidate = result.candidates.find((item) => item.mode_index === mode.modeIndex);
         if (!candidate) {
-          setQueryNotice("The selected mode is absent from the queried spectrum.");
+          showQueryNotice("The selected mode is absent from the queried spectrum.");
           return;
         }
         commit({ ...mode, fieldAvailable: candidate.field_available, phaseAlignmentRad: candidate.phase_alignment_rad,
           runId: result.run_id ?? mode.runId, generationId: result.generation_id ?? mode.generationId });
       }).catch(() => {
-        if (revision === pickRevision.current) setQueryNotice("Could not retrieve the selected mode.");
+        if (revision === pickRevision.current) showQueryNotice("Could not retrieve the selected mode.");
       });
   };
   const findNearestModeAt = useCallback(
@@ -806,13 +818,13 @@ export function FourierDispersionSpectrumCard({
         const delta = hit.k * 1e6 - originProjection;
         const requested = [origin[0] + delta * axis[0], origin[1] + delta * axis[1], origin[2] + delta * axis[2]] as const;
         const halfWidth = Math.max(broadeningGHz, Math.abs(hit.f - nearest.frequencyGHz) + 1e-9);
-        setQueryNotice("");
+        setQueryNotice(null);
         void queryAtK(requested, (hit.f - halfWidth) * 1e9, (hit.f + halfWidth) * 1e9)
           .then((result) => {
             if (!result || revision !== pickRevision.current) return;
             const candidate = result.candidates[0];
             if (!candidate) {
-              setQueryNotice("No mode in the selected frequency window.");
+              showQueryNotice("No mode in the selected frequency window.");
               return;
             }
             const [kx, ky, kz] = result.resolved_k_rad_per_m;
@@ -831,7 +843,7 @@ export function FourierDispersionSpectrumCard({
             });
           })
           .catch(() => {
-            if (revision === pickRevision.current) setQueryNotice("Could not retrieve modes at the selected wavevector.");
+            if (revision === pickRevision.current) showQueryNotice("Could not retrieve modes at the selected wavevector.");
           });
 
       }
@@ -842,6 +854,7 @@ export function FourierDispersionSpectrumCard({
       queryAtK, payload, activeSource, effectiveComponent, projectionAxis, broadeningGHz,
       findNearestModeAt,
       mapPointerToPhysical,
+      showQueryNotice,
       viewFMax,
       viewFMin,
       viewKMax,
@@ -912,7 +925,7 @@ export function FourierDispersionSpectrumCard({
       data-testid="fourier-dispersion-spectrum-card"
       style={{ display: "flex", flexDirection: "column", minInlineSize: 0 }}
     >
-      {queryNotice && <span role="status">{queryNotice}</span>}
+      {visibleQueryNotice && <span role="status">{visibleQueryNotice}</span>}
       <header
         className="fm-analysis-plots__header"
         style={{ flexWrap: "wrap", gap: "var(--fm-space-2)" }}
