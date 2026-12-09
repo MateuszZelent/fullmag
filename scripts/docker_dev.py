@@ -2993,6 +2993,8 @@ def _parser() -> argparse.ArgumentParser:
     recreate_volume.add_argument("--terminal-observation-proof-sha256", help="SHA-256 of the exact terminal observation proof")
     recreate_volume.add_argument("--scheduler-timeout-stop", help="Fresh archive only: exact pre-Ready scheduler stop attempt")
     recreate_volume.add_argument("--scheduler-timeout-stop-sha256", help="SHA-256 of that exact raw stop terminal receipt")
+    recreate_volume.add_argument("--pending-namespace-read",
+        help="full ID of the original never-started control namespace reader for the pinned fresh retirement")
     recreate_volume.add_argument("--empty-api-abort-stop", help="Fresh-state only: exact successful ownerless API-abort stop attempt")
     recreate_volume.add_argument("--empty-api-abort-stop-sha256", help="SHA-256 of that exact raw stop terminal receipt")
     recreate_volume.add_argument("--native-terminal-stop", help="Fresh-state only: exact native-terminal stop attempt")

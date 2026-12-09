@@ -390,7 +390,7 @@ def toolchain_configuration(repo, identity, *, direct_dev=False, cuda_target=Non
 
 
 class BuildControl:
-    def __init__(self, identity, helper_image):
+    def __init__(self, identity, helper_image, *, pending_namespace_read=None):
         self.identity = dict(identity)
         self.project = identity["project_name"]
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", self.project):
@@ -415,7 +415,10 @@ class BuildControl:
         self.namespace_registry_sha256 = None
         self._active_operation = None
         from docker_control_namespace import resolve_namespace
-        resolve_namespace(self)
+        if pending_namespace_read is None:
+            resolve_namespace(self)
+        else:
+            resolve_namespace(self, pending_reader=pending_namespace_read)
 
     def subpath(self, relative=""):
         if relative:
