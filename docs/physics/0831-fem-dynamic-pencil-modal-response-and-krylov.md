@@ -132,19 +132,32 @@ algebraic realization of this complex contract, not another convention.
 
 ### RF implementation boundary (R2 source review)
 
-The torque expression for `b` above is the required physical contract, not
-a claim that every existing driven adapter implements it. The inspected
+When Python authors `excitation_field_t` in tesla,
+`packages/fullmag-py/src/fullmag/model/study.py` + `FrequencyResponse.__post_init__`
+converts it once to the canonical IR `field_au_per_m` using
+$\mathbf h_\omega=\mathbf B_{\mathrm{rf}}/\mu_0$. The regression
+`packages/fullmag-py/tests/test_eigen_fourier_and_contracts.py` +
+`test_spatial_rf_profile_and_frequency_response_ir_roundtrip` checks that
+conversion and the spatial-profile round trip. The Runner then assembles
+$b_i=V_iT_i^{\mathsf T}[-\gamma_0(\mathbf m_{0,i}\times\mathbf h_\omega)]$;
 `crates/fullmag-runner/src/frequency_response.rs` +
-`build_native_production_cpu_payload` constructs the direct tangent projection
-of the authored RF field in A/m.
+`assemble_llg_tangent_rf_rhs` owns the weak-form source, while
+`build_native_production_cpu_payload` emits its strong-row counterpart. The
+regression `production_rf_payload_matches_macrospin_gyromagnetic_susceptibility`
+checks that payload's polarization and sign against the macrospin relation.
+The CPU driven adapter copies this assembled RHS;
 `backends/fem/cpu/frequency_domain/production_cpu_driven_response.cpp` +
-`solve_production_cpu_driven_response` copies the supplied drive into its RHS.
-These operations alone do not establish the gyromagnetic cross-product and
-row-mass conversion required by the stated dynamic pencil. The shared-domain
-modal assembly request also carries no RF RHS. Consequently RF sign, SI
-conversion and direct-response parity remain open P7 gates. Correcting the
-unit table does not qualify the current RF implementation or change runtime
-capability.
+`solve_production_cpu_driven_response` does not independently reconstruct it.
+
+`localized_rf_matches_linear_time_response` now compares the complex
+phase-sensitive modal response with a direct real-valued LLG time integration
+for a cell-centred finite-volume Neumann strip, using both circular branches,
+physical cell-volume normalization, and the same discrete exchange spectrum.
+This verifies the reference modal helper and RF RHS together. It does not
+execute the production FEM CPU/GPU driven solve, certify row-mass behavior in
+those backends, or establish managed runtime parity. Those production/runtime
+gates remain **NOT VERIFIED**; the earlier open sign and $\mu_0$ conversion
+gates are closed at the source/payload level only.
 
 (symbols-and-si-units)=
 ### 2.2 Typed symbols and SI units
@@ -6233,7 +6246,7 @@ kwalifikacji dynamic demag, DE/BV lub A1.
 (localized-rf-and-finite-fourier-projection)=
 ### Lokalny profil RF i ilościowa projekcja Fouriera dla skończonej warstwy
 
-Status: kontrakt źródłowy i implementacja Python/IR/Runner/API/UI; pełna kwalifikacja runtime Docker DEV i porównanie z przebiegiem czasowym **NOT VERIFIED** do czasu wykonania buildu w kontenerze.
+Status: kontrakt źródłowy i implementacja Python/IR/Runner/API/UI; regresja odniesienia porównująca zespoloną odpowiedź modalną z bezpośrednim liniowym przebiegiem czasowym jest dostępna w `localized_rf_matches_linear_time_response`; pełna kwalifikacja produkcyjnego runtime Docker DEV pozostaje **NOT VERIFIED** do czasu wykonania buildu i solvera w kontenerze.
 
 Dla przestrzennego wymuszenia RF z obwiednią $g(\mathbf r-\mathbf r_s)$, kierunkiem polaryzacji $\hat{\mathbf p}_{\mathrm{src}}$, wektorem nośnym $\mathbf k_{\mathrm{src}}$ i fazą $\theta$:
 
@@ -6290,6 +6303,9 @@ Dla zdegenerowanego klastra o bazie $V=[v_1,\dots,v_r]$, macierzy Grama w metryc
 | Source ID | Path + symbol | Odpowiedzialność i dowód |
 | --- | --- | --- |
 | source-finite-fourier-v2-projector | crates/fullmag-runner/src/fem/eigen_output.rs + evaluate_exact_fourier_k_query | Projekcja Fouriera v2 z normowaniem $1/W_R$, zachowaniem znaku $\mathbf k$ i niezmienniczą wagą klastra $aG^{-1}a^{\mathsf H}$ |
+| source-localized-rf-python-si-conversion | packages/fullmag-py/src/fullmag/model/study.py + FrequencyResponse.__post_init__ | Konwersja `excitation_field_t` z T do `field_au_per_m` w A/m; test `test_spatial_rf_profile_and_frequency_response_ir_roundtrip` |
 | source-localized-rf-source-field | crates/fullmag-runner/src/frequency_response.rs + evaluate_localized_rf_source_field | Ewaluacja przestrzennego pola RF $\mathbf h_\omega(\mathbf r)$ z obwiednią Gaussa i nośną $\mathbf k_{\mathrm{src}}$ |
 | source-localized-rf-tangent-rhs | crates/fullmag-runner/src/frequency_response.rs + assemble_llg_tangent_rf_rhs | Kanoniczne składanie prawego członu LLG $b_i = V_i T_i^{\mathsf T}[-\gamma_0(\mathbf m_{0,i}\times\mathbf h_\omega)]$ |
 | source-localized-rf-modal-response | crates/fullmag-runner/src/frequency_response.rs + evaluate_modal_expansion_driven_response | Rozwinięcie modalne odpowiedzi wymuszonej i wzorzec analityczny makrospinu |
+| source-localized-rf-payload-sign-regression | crates/fullmag-runner/src/frequency_response.rs + production_rf_payload_matches_macrospin_gyromagnetic_susceptibility | Test źródłowy polaryzacji i znaku pola w payloadzie RF wobec relacji makrospinowej |
+| source-localized-rf-strip-time-regression | crates/fullmag-runner/src/frequency_response.rs + localized_rf_matches_linear_time_response | Porównanie zespolonej odpowiedzi modalnej z RK4 dla bezpośredniego liniowego LLG w pełnym dyskretnym widmie skończonego paska |

@@ -8559,147 +8559,235 @@ mod localized_rf_audit_tests {
             "macrospin h_0 vs h_0/2 linearity check failed: lin_err={lin_err}"
         );
 
-        // Part B: 400 nm exchange strip (Audit §9) with localized Gaussian RF spot at
-        // center (x = L/2) vs off-center (x = L/4): exact selection rule + modal/time parity!
+        // Part B: a finite-volume Neumann strip. Compare the complex harmonic
+        // response from the modal resolvent with a direct real-valued LLG time
+        // integration in the same resolved DCT-II subspace.
         let lx = 400.0e-9_f64;
         let a_ex = 13.0e-12_f64;
         let ms = 800.0e3_f64;
         let b_bias = 0.1_f64;
-        let gamma_ghz_t = 28.0_f64;
         let n_cells = 64_usize;
-        let dx = lx / (n_cells as f64);
+        let n_modes = n_cells;
+        let dx = lx / n_cells as f64;
+        let width_m = 50.0e-9_f64;
+        let thickness_m = 2.0e-9_f64;
+        let area_m2 = width_m * thickness_m;
+        let cell_volume_m3 = dx * area_m2;
         let positions: Vec<[f64; 3]> = (0..n_cells)
             .map(|i| [(i as f64 + 0.5) * dx, 0.0, 0.0])
             .collect();
-        let volumes = vec![dx; n_cells];
+        let volumes = vec![cell_volume_m3; n_cells];
         let m0 = vec![[0.0, 0.0, 1.0]; n_cells];
         let gamma0 = gamma_abs * fullmag_ir::MU_0_T_M_PER_A;
+        let center_x = 0.37 * lx;
+        let alpha_strip = 0.05;
+        let excitation = fullmag_ir::FrequencyExcitationIR {
+            field_au_per_m: fullmag_ir::field_tesla_to_a_per_m([1.0e-5, 0.0, 0.0]),
+            phase_rad: 0.41,
+            spatial_profile: Some(fullmag_ir::SpatialRfProfileIR::GaussianSpot {
+                center_m: [center_x, 0.0, 0.0],
+                sigma_m: 30.0e-9,
+                k_src_rad_per_m: [4.0e6, 0.0, 0.0],
+                region_id: None,
+            }),
+        };
+        let h_omega = evaluate_localized_rf_source_field(&positions, &excitation);
+        let b_rhs = assemble_llg_tangent_rf_rhs(&m0, &h_omega, &volumes, gamma0).unwrap();
+        let probe = n_cells * 3 / 8;
+        assert!(
+            h_omega[probe][0].im.abs() > 0.0,
+            "source phase must be retained"
+        );
+        assert!(
+            b_rhs[2 * probe].norm() < 1.0e-28,
+            "x RHS must vanish for an x-polarized field and m0=+z"
+        );
+        let expected_y_rhs = h_omega[probe][0] * (-gamma0 * volumes[probe]);
+        assert!(
+            (b_rhs[2 * probe + 1] - expected_y_rhs).norm() < 1.0e-12 * expected_y_rhs.norm(),
+            "m0 x h sign must give b_y = -gamma0*V*h_x"
+        );
 
-        // Analytic standing-wave eigenmodes q_n(x) = sqrt(2/L) cos(n pi x / L) (sqrt(1/L) for n=0)
-        // with exact frequencies 2.800000, 2.856133, 3.024534, 3.305200 GHz.
-        let mut exact_freqs_ghz = Vec::new();
-        let mut mode_shapes: Vec<Vec<f64>> = Vec::new();
-        for n in 0..4_usize {
-            let kn = (n as f64) * std::f64::consts::PI / lx;
-            let fn_ghz = gamma_ghz_t * (b_bias + (2.0 * a_ex / ms) * kn * kn);
-            exact_freqs_ghz.push(fn_ghz);
-            let norm_factor = if n == 0 {
+        // Cell-centred cosine modes diagonalize the Neumann second difference:
+        // -Delta_n = 4/dx^2 sin^2(n*pi/(2*N)). The mode metric uses the
+        // physical cell volume, so the right vectors below are volume-normalized.
+        let mut mode_shapes = Vec::with_capacity(n_cells);
+        let mut omega_modes = Vec::with_capacity(n_cells);
+        let mut drive_modes = Vec::with_capacity(n_cells);
+        for n in 0..n_cells {
+            let kn = n as f64 * std::f64::consts::PI / lx;
+            let norm = if n == 0 {
                 (1.0 / lx).sqrt()
             } else {
                 (2.0 / lx).sqrt()
             };
-            let shape: Vec<f64> = positions
-                .iter()
-                .map(|p| norm_factor * (kn * p[0]).cos())
-                .collect();
+            let shape: Vec<f64> = positions.iter().map(|p| norm * (kn * p[0]).cos()).collect();
+            let discrete_k2 = 4.0 / (dx * dx)
+                * (n as f64 * std::f64::consts::PI / (2.0 * n_cells as f64))
+                    .sin()
+                    .powi(2);
+            let stiffness_t = b_bias + (2.0 * a_ex / ms) * discrete_k2;
+            let omega_n = gamma_abs * stiffness_t;
+            let mut modal_drive = [Complex64::new(0.0, 0.0); 2];
+            for i in 0..n_cells {
+                modal_drive[0] += shape[i] * dx * (b_rhs[2 * i] / volumes[i]);
+                modal_drive[1] += shape[i] * dx * (b_rhs[2 * i + 1] / volumes[i]);
+            }
             mode_shapes.push(shape);
+            omega_modes.push(omega_n);
+            drive_modes.push(modal_drive);
         }
-        assert!((exact_freqs_ghz[0] - 2.800000).abs() < 1e-5);
-        assert!((exact_freqs_ghz[1] - 2.856133).abs() < 1e-5);
-        assert!((exact_freqs_ghz[2] - 3.024534).abs() < 1e-5);
-        assert!((exact_freqs_ghz[3] - 3.305200).abs() < 1e-5);
 
-        let eval_spot_couplings = |center_x: f64| -> Vec<f64> {
-            let exc = fullmag_ir::FrequencyExcitationIR {
+        // Keep the independent spatial selection-rule check: a centred real
+        // Gaussian with no carrier cannot excite odd Neumann modes, while
+        // translating it off centre gives n=1 a finite overlap.
+        let spot_mode_couplings = |spot_center_x: f64| -> Vec<f64> {
+            let spot = fullmag_ir::FrequencyExcitationIR {
                 field_au_per_m: fullmag_ir::field_tesla_to_a_per_m([1.0e-5, 0.0, 0.0]),
                 phase_rad: 0.0,
                 spatial_profile: Some(fullmag_ir::SpatialRfProfileIR::GaussianSpot {
-                    center_m: [center_x, 0.0, 0.0],
+                    center_m: [spot_center_x, 0.0, 0.0],
                     sigma_m: 30.0e-9,
                     k_src_rad_per_m: [0.0, 0.0, 0.0],
                     region_id: None,
                 }),
             };
-            let h_omega = evaluate_localized_rf_source_field(&positions, &exc);
-            let rhs = assemble_llg_tangent_rf_rhs(&m0, &h_omega, &volumes, gamma0).unwrap();
+            let field = evaluate_localized_rf_source_field(&positions, &spot);
+            let rhs = assemble_llg_tangent_rf_rhs(&m0, &field, &volumes, gamma0).unwrap();
             mode_shapes
                 .iter()
+                .take(4)
                 .map(|shape| {
                     let mut overlap = Complex64::new(0.0, 0.0);
                     for i in 0..n_cells {
-                        // Project RHS onto normalized mode shape (using y-tangent component)
                         overlap += shape[i] * rhs[2 * i + 1];
                     }
                     overlap.norm()
                 })
                 .collect()
         };
+        let centered = spot_mode_couplings(0.5 * lx);
+        let offset = spot_mode_couplings(0.25 * lx);
+        assert!(centered[0] > 0.0 && centered[2] > 0.0);
+        assert!(centered[1] < 1.0e-12 * centered[0] && centered[3] < 1.0e-12 * centered[0]);
+        assert!(offset[1] > 0.3 * offset[0]);
 
-        let center_couplings = eval_spot_couplings(0.5 * lx);
-        let offset_couplings = eval_spot_couplings(0.25 * lx);
-        // Selection rule (Audit §9): symmetric spot around L_x/2 has zero coupling to odd modes n=1,3
-        assert!(center_couplings[0] > 0.0 && center_couplings[2] > 0.0);
-        assert!(
-            center_couplings[1] < 1.0e-12 * center_couplings[0],
-            "symmetric center spot must not couple to odd mode n=1: {}",
-            center_couplings[1]
-        );
-        assert!(
-            center_couplings[3] < 1.0e-12 * center_couplings[0],
-            "symmetric center spot must not couple to odd mode n=3: {}",
-            center_couplings[3]
-        );
-        // Off-center spot excites odd mode n=1 strongly with clear weight shift
-        assert!(offset_couplings[1] > 0.3 * offset_couplings[0]);
+        let mut eigenvalues = Vec::with_capacity(2 * n_modes);
+        let mut right_modes = Vec::with_capacity(2 * n_modes);
+        let mut left_modes = Vec::with_capacity(2 * n_modes);
+        for n in 0..n_modes {
+            let omega_n = omega_modes[n];
+            for branch_sign in [1.0_f64, -1.0_f64] {
+                // For J=[[0,-1],[1,0]], the +i branch is (1,-i), not (1,+i).
+                // B_alpha = V*(I-alpha*J), hence u^H B_alpha v = 1 when
+                // u=v/conj(1-i*alpha*branch_sign).
+                let right_scale = 1.0 / (2.0 * area_m2).sqrt();
+                let mut right = vec![Complex64::new(0.0, 0.0); 2 * n_cells];
+                for i in 0..n_cells {
+                    let value = mode_shapes[n][i] * right_scale;
+                    right[2 * i] = Complex64::new(value, 0.0);
+                    right[2 * i + 1] = Complex64::new(0.0, -branch_sign * value);
+                }
+                let beta = Complex64::new(1.0, -alpha_strip * branch_sign);
+                let left: Vec<Complex64> = right.iter().map(|value| *value / beta.conj()).collect();
+                eigenvalues.push(Complex64::new(
+                    -alpha_strip * omega_n / (1.0 + alpha_strip * alpha_strip),
+                    branch_sign * omega_n / (1.0 + alpha_strip * alpha_strip),
+                ));
+                right_modes.push(right);
+                left_modes.push(left);
+            }
+        }
 
-        // Modal expansion driven response at f = f_1 must peak for off-center spot and vanish for center spot
-        let alpha_strip = 0.01;
-        let omega1 = 2.0 * std::f64::consts::PI * exact_freqs_ghz[1] * 1.0e9;
-        let eigenvalues: Vec<Complex64> = exact_freqs_ghz
-            .iter()
-            .map(|&fg| {
-                let w = 2.0 * std::f64::consts::PI * fg * 1.0e9;
-                Complex64::new(-alpha_strip * w, w)
+        let omega_drive = omega_modes[1];
+        let q_modal = evaluate_modal_expansion_driven_response(
+            omega_drive,
+            &eigenvalues,
+            &right_modes,
+            &left_modes,
+            &b_rhs,
+        )
+        .unwrap();
+
+        // Integrate B_alpha*qdot = L*q + b(t) directly in real tangent
+        // coordinates, where L=omega_n*J and b=-gamma0*J*h. Sampling a
+        // whole number of drive periods makes 2*<q(t)exp(-i*omega*t)> the
+        // phase-sensitive complex phasor of the real time trace.
+        let samples_per_cycle = 1024_usize;
+        let warmup_cycles = 64_usize;
+        let measure_cycles = 24_usize;
+        let period = std::f64::consts::TAU / omega_drive;
+        let dt = period / samples_per_cycle as f64;
+        let warmup_steps = warmup_cycles * samples_per_cycle;
+        let total_steps = (warmup_cycles + measure_cycles) * samples_per_cycle;
+        let carriers: Vec<[Complex64; 3]> = (0..total_steps)
+            .map(|step| {
+                let t = step as f64 * dt;
+                [
+                    Complex64::from_polar(1.0, omega_drive * t),
+                    Complex64::from_polar(1.0, omega_drive * (t + 0.5 * dt)),
+                    Complex64::from_polar(1.0, omega_drive * (t + dt)),
+                ]
             })
             .collect();
-        let build_mode_vecs = || -> Vec<Vec<Complex64>> {
-            mode_shapes
-                .iter()
-                .map(|shape| {
-                    let mut v = Vec::with_capacity(2 * n_cells);
-                    for &s in shape {
-                        // Circular polarization (1, i) / sqrt(2) normalized by dx
-                        let scale = s * (0.5 * dx).sqrt();
-                        v.push(Complex64::new(scale, 0.0));
-                        v.push(Complex64::new(0.0, scale));
-                    }
-                    v
-                })
-                .collect()
-        };
-        let r_modes = build_mode_vecs();
-        let l_modes = build_mode_vecs();
-
-        let resp_at_f1 = |center_x: f64| -> f64 {
-            let exc = fullmag_ir::FrequencyExcitationIR {
-                field_au_per_m: fullmag_ir::field_tesla_to_a_per_m([1.0e-5, 0.0, 0.0]),
-                phase_rad: 0.0,
-                spatial_profile: Some(fullmag_ir::SpatialRfProfileIR::GaussianSpot {
-                    center_m: [center_x, 0.0, 0.0],
-                    sigma_m: 30.0e-9,
-                    k_src_rad_per_m: [0.0, 0.0, 0.0],
-                    region_id: None,
-                }),
+        let mut q_time_modes = vec![[Complex64::new(0.0, 0.0); 2]; n_modes];
+        for n in 0..n_modes {
+            let omega_n = omega_modes[n];
+            let drive = drive_modes[n];
+            let llg_rhs = |state: [f64; 2], carrier: Complex64| -> [f64; 2] {
+                let force_x = (drive[0] * carrier).re;
+                let force_y = (drive[1] * carrier).re;
+                let lx = -omega_n * state[1] + force_x;
+                let ly = omega_n * state[0] + force_y;
+                [
+                    (lx - alpha_strip * ly) / (1.0 + alpha_strip * alpha_strip),
+                    (alpha_strip * lx + ly) / (1.0 + alpha_strip * alpha_strip),
+                ]
             };
-            let h_omega = evaluate_localized_rf_source_field(&positions, &exc);
-            let rhs = assemble_llg_tangent_rf_rhs(&m0, &h_omega, &volumes, gamma0).unwrap();
-            let q = evaluate_modal_expansion_driven_response(
-                omega1,
-                &eigenvalues,
-                &r_modes,
-                &l_modes,
-                &rhs,
-            )
-            .unwrap();
-            // Project onto n=1 mode
-            let mut amp1 = Complex64::new(0.0, 0.0);
-            for k in 0..q.len() {
-                amp1 += l_modes[1][k].conj() * q[k];
+            let mut state = [0.0_f64, 0.0_f64];
+            let mut demod = [Complex64::new(0.0, 0.0); 2];
+            for step in 0..total_steps {
+                let [carrier, carrier_half, carrier_next] = carriers[step];
+                if step >= warmup_steps {
+                    demod[0] += state[0] * carrier.conj();
+                    demod[1] += state[1] * carrier.conj();
+                }
+                let k1 = llg_rhs(state, carrier);
+                let q2 = [state[0] + 0.5 * dt * k1[0], state[1] + 0.5 * dt * k1[1]];
+                let k2 = llg_rhs(q2, carrier_half);
+                let q3 = [state[0] + 0.5 * dt * k2[0], state[1] + 0.5 * dt * k2[1]];
+                let k3 = llg_rhs(q3, carrier_half);
+                let q4 = [state[0] + dt * k3[0], state[1] + dt * k3[1]];
+                let k4 = llg_rhs(q4, carrier_next);
+                for axis in 0..2 {
+                    state[axis] +=
+                        (dt / 6.0) * (k1[axis] + 2.0 * k2[axis] + 2.0 * k3[axis] + k4[axis]);
+                }
             }
-            amp1.norm()
-        };
-        let amp_center = resp_at_f1(0.5 * lx);
-        let amp_offset = resp_at_f1(0.25 * lx);
-        assert!(amp_offset > 0.0 && amp_center < 1.0e-12 * amp_offset);
+            let scale = 2.0 / (measure_cycles * samples_per_cycle) as f64;
+            q_time_modes[n] = [demod[0] * scale, demod[1] * scale];
+        }
+
+        let mut error_power = 0.0;
+        let mut response_power = 0.0;
+        for i in 0..n_cells {
+            let mut q_time_x = Complex64::new(0.0, 0.0);
+            let mut q_time_y = Complex64::new(0.0, 0.0);
+            for n in 0..n_modes {
+                q_time_x += mode_shapes[n][i] * q_time_modes[n][0];
+                q_time_y += mode_shapes[n][i] * q_time_modes[n][1];
+            }
+            for (computed, integrated) in
+                [(q_modal[2 * i], q_time_x), (q_modal[2 * i + 1], q_time_y)]
+            {
+                error_power += (computed - integrated).norm_sqr();
+                response_power += integrated.norm_sqr();
+            }
+        }
+        let rel_err = (error_power / response_power).sqrt();
+        assert!(
+            rel_err < 1.0e-2,
+            "localized strip response must match linear-time LLG in complex amplitude and phase: rel_err={rel_err}"
+        );
     }
 }
