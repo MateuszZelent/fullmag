@@ -10,6 +10,10 @@ import {
   type ResolvedChartThemePalette,
   type ScientificEChartPointSelectParams,
 } from "@/shared/charts/ScientificEChart";
+import {
+  formatModeWavevectorBadge,
+  formatSignedWavevectorScalar,
+} from "@/shared/domain/analysis/eigenWavevector";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
@@ -39,7 +43,7 @@ export interface EigenmodeSpectrumCardProps {
   readonly onSelectMode?: (mode: EigenModeEntry) => void;
 }
 
-type SpectrumChartView = "spectrum" | "components" | "ladder" | "dispersion";
+type SpectrumChartView = "spectrum" | "components" | "ladder" | "dispersion" | "fourier_k";
 
 function formatSci(val: number | null | undefined): string {
   if (val == null || !Number.isFinite(val)) return "—";
@@ -110,6 +114,7 @@ export function EigenmodeSpectrumCard({
   }, [effectiveOwnerScopeKey]);
 
   const isDispersion = spectrumContext.kind === "dispersion";
+  const hasFourierK = !isDispersion && spectrumContext.hasFourierProjection;
   const hasEta = spectrumContext.hasEta;
   const hasComp = spectrumContext.hasComponentParticipation;
   const hasSpatialVectors = useMemo(
@@ -124,11 +129,13 @@ export function EigenmodeSpectrumCard({
       if (userView === "spectrum" || userView === "dispersion") return userView;
       return "dispersion";
     }
+    if (userView === "fourier_k" && hasFourierK) return "fourier_k";
     if (userView === "ladder") return "ladder";
     if (userView === "components" && hasComp) return "components";
     if (userView === "spectrum") return "spectrum";
+    if (hasFourierK) return "fourier_k";
     return hasEta ? "spectrum" : hasComp ? "components" : "spectrum";
-  }, [hasComp, hasEta, isDispersion, userView]);
+  }, [hasComp, hasEta, hasFourierK, isDispersion, userView]);
 
   const viewOptions = useMemo<{ label: string; value: SpectrumChartView }[]>(() => {
     if (isDispersion) {
@@ -137,24 +144,31 @@ export function EigenmodeSpectrumCard({
         { label: "Spectrum", value: "spectrum" },
       ];
     }
+    const base: { label: string; value: SpectrumChartView }[] = [];
+    if (hasFourierK) {
+      base.push({ label: "FT f(k*)", value: "fourier_k" });
+    }
     if (hasEta && hasComp) {
-      return [
+      base.push(
         { label: "FMR η", value: "spectrum" },
         { label: "Components", value: "components" },
         { label: "Ladder", value: "ladder" },
-      ];
+      );
+      return base;
     }
     if (hasComp) {
-      return [
+      base.push(
         { label: "Spectrum", value: "components" },
         { label: "Ladder", value: "ladder" },
-      ];
+      );
+      return base;
     }
-    return [
+    base.push(
       { label: "Spectrum", value: "spectrum" },
       { label: "Ladder", value: "ladder" },
-    ];
-  }, [hasComp, hasEta, isDispersion]);
+    );
+    return base;
+  }, [hasComp, hasEta, hasFourierK, isDispersion]);
 
   const freqOrderedModes = useMemo(
     () =>
@@ -162,6 +176,14 @@ export function EigenmodeSpectrumCard({
         (a, b) => a.frequencyGHz - b.frequencyGHz || a.modeIndex - b.modeIndex,
       ),
     [modes],
+  );
+
+  const fourierOrderedModes = useMemo(
+    () =>
+      freqOrderedModes.filter(
+        (m) => m.fourierPeak != null && Number.isFinite(m.fourierPeak.peakKRadPerUm),
+      ),
+    [freqOrderedModes],
   );
 
   const lorentzian = useMemo(
@@ -266,6 +288,100 @@ export function EigenmodeSpectrumCard({
         };
       }
 
+      if (effectiveView === "fourier_k" && fourierOrderedModes.length > 0) {
+        const axisLabel = spectrumContext.fourierAxisLabel ?? "k_x";
+        let minK = Number.POSITIVE_INFINITY;
+        let maxK = Number.NEGATIVE_INFINITY;
+        for (const m of fourierOrderedModes) {
+          const pk = m.fourierPeak!.peakKRadPerUm;
+          if (pk < minK) minK = pk;
+          if (pk > maxK) maxK = pk;
+        }
+        const kSpan = Math.max(2, maxK - minK);
+        const kPad = Math.max(1, kSpan * 0.08);
+        return {
+          animation: false,
+          backgroundColor: "transparent",
+          tooltip: {
+            trigger: "item",
+            backgroundColor: palette.tooltipBackground,
+            borderColor: palette.borderControl,
+            borderWidth: 1,
+            textStyle: { color: palette.textPrimary, fontFamily: palette.fontFamily, fontSize: 11 },
+            formatter: (raw: unknown) => {
+              const p = raw as { dataIndex?: number };
+              const m =
+                typeof p?.dataIndex === "number" ? fourierOrderedModes[p.dataIndex] : undefined;
+              if (!m || !m.fourierPeak) return "";
+              const pk = m.fourierPeak;
+              const lines = [
+                `<strong>${m.label}</strong>`,
+                `f = ${formatEigenNumber(m.frequencyGHz, 3, "GHz")}`,
+                `FT ${pk.axisLabel}* = ${formatSignedWavevectorScalar(pk.peakKRadPerUm, 2)} rad/μm (k = 0 mode)`,
+              ];
+              if (pk.isStandingMirrorPair && pk.secondaryPeakKRadPerUm != null) {
+                lines.push(
+                  `Mirror peak: ${formatSignedWavevectorScalar(pk.secondaryPeakKRadPerUm, 2)} rad/μm (standing pair)`,
+                );
+              }
+              if (Number.isFinite(m.eta)) {
+                lines.push(`FMR η<sub>ν</sub> = ${formatEigenNumber(m.eta, 3)}`);
+              }
+              return lines.join("<br/>");
+            },
+          },
+          grid: { left: 54, right: 18, top: 20, bottom: 38 },
+          xAxis: {
+            type: "value",
+            min: Math.floor(minK - kPad),
+            max: Math.ceil(maxK + kPad),
+            name: `FT peak ${axisLabel}* (rad/μm)`,
+            nameLocation: "middle",
+            nameGap: 24,
+            nameTextStyle: { color: palette.textMuted, fontFamily: palette.symbolFontFamily, fontStyle: "italic" },
+            axisLabel: { color: palette.textMuted, fontFamily: palette.fontFamily, fontSize: 11 },
+            axisLine: { lineStyle: { color: palette.borderControl } },
+            splitLine: { show: true, lineStyle: { color: palette.borderSubtle, type: "dashed" } },
+          },
+          yAxis: {
+            type: "value",
+            scale: true,
+            name: "f (GHz)",
+            nameLocation: "middle",
+            nameGap: 36,
+            nameTextStyle: { color: palette.textMuted, fontFamily: palette.symbolFontFamily, fontStyle: "italic" },
+            axisLabel: { color: palette.textMuted, fontFamily: palette.fontFamily, fontSize: 11 },
+            splitLine: { show: true, lineStyle: { color: palette.borderSubtle, type: "dashed" } },
+          },
+          series: [
+            {
+              name: "FT mode peaks",
+              type: "scatter",
+              z: 6,
+              markLine: {
+                silent: true,
+                symbol: "none",
+                lineStyle: { color: palette.borderControl, type: "dashed", width: 1 },
+                label: { show: false },
+                data: [{ xAxis: 0 }],
+              },
+              data: fourierOrderedModes.map((m) => {
+                const isSel = m.id === selectedId;
+                return {
+                  value: [m.fourierPeak!.peakKRadPerUm, m.frequencyGHz],
+                  symbolSize: isSel ? 12 : 7,
+                  itemStyle: {
+                    color: isSel ? palette.danger : palette.accent,
+                    borderColor: palette.panelBackground,
+                    borderWidth: isSel ? 2 : 1,
+                  },
+                };
+              }),
+            },
+          ],
+        };
+      }
+
       if (effectiveView === "dispersion") {
         const kPoints = spectrumContext.kPoints;
         const xLabels = kPoints.map((pt) => pt.label);
@@ -352,6 +468,15 @@ export function EigenmodeSpectrumCard({
                 `<strong>${m.label}</strong>`,
                 `f = ${formatEigenNumber(m.frequencyGHz, 3, "GHz")}`,
               ];
+              const kTxt = formatModeWavevectorBadge({
+                kVectorRadPerM: m.kVectorRadPerM,
+                sampleLabel: m.sampleLabel,
+                fourierPeak: m.fourierPeak,
+                isMultiK: isDispersion,
+                compact: false,
+                includeK0Context: true,
+              });
+              if (kTxt) lines.push(`k: ${kTxt}`);
               if (Number.isFinite(m.eta)) lines.push(`FMR η = ${formatEigenNumber(m.eta, 3)}`);
               if (m.componentParticipation) {
                 lines.push(
@@ -454,8 +579,19 @@ export function EigenmodeSpectrumCard({
               const m = typeof p?.dataIndex === "number" ? freqOrderedModes[p.dataIndex] : undefined;
               if (!m) return "";
               const cp = m.componentParticipation;
+              const kTxt =
+                formatModeWavevectorBadge({
+                  kVectorRadPerM: m.kVectorRadPerM,
+                  sampleLabel: m.sampleLabel,
+                  fourierPeak: m.fourierPeak,
+                  isMultiK: isDispersion,
+                  compact: false,
+                  includeK0Context: false,
+                }) ??
+                m.sampleLabel ??
+                "k = 0";
               const lines = [
-                `<strong>${m.label}</strong> (${m.sampleLabel ?? "k = 0"})`,
+                `<strong>${m.label}</strong> (${kTxt})`,
                 `f = ${formatEigenNumber(m.frequencyGHz, 3, "GHz")}`,
               ];
               if (cp) {
@@ -619,8 +755,19 @@ export function EigenmodeSpectrumCard({
             if (p?.seriesName === "Lorentzian χ″(f)") return "";
             const m = typeof p?.dataIndex === "number" ? freqOrderedModes[p.dataIndex] : undefined;
             if (!m) return "";
+            const kTxt =
+              formatModeWavevectorBadge({
+                kVectorRadPerM: m.kVectorRadPerM,
+                sampleLabel: m.sampleLabel,
+                fourierPeak: m.fourierPeak,
+                isMultiK: isDispersion,
+                compact: false,
+                includeK0Context: false,
+              }) ??
+              m.sampleLabel ??
+              "k = 0";
             const lines = [
-              `<strong>${m.label}</strong> (${m.sampleLabel ?? "k = 0"})`,
+              `<strong>${m.label}</strong> (${kTxt})`,
               `f = ${formatEigenNumber(m.frequencyGHz, 3, "GHz")}`,
             ];
             if (Number.isFinite(m.eta)) {
@@ -673,12 +820,15 @@ export function EigenmodeSpectrumCard({
     [
       dispersionIndexMap,
       effectiveView,
+      fourierOrderedModes,
       freqOrderedModes,
       hasComp,
       hasEta,
+      isDispersion,
       lorentzian,
       modes,
       selectedMode,
+      spectrumContext.fourierAxisLabel,
       spectrumContext.kPoints,
     ],
   );
@@ -691,12 +841,16 @@ export function EigenmodeSpectrumCard({
         selectMode(mode);
         return;
       }
+      if (effectiveView === "fourier_k") {
+        selectMode(fourierOrderedModes[params.dataIndex]);
+        return;
+      }
       if (effectiveView === "spectrum" && lorentzian && params.seriesIndex === 0) {
         return;
       }
       selectMode(freqOrderedModes[params.dataIndex]);
     },
-    [dispersionIndexMap, effectiveView, freqOrderedModes, lorentzian, selectMode],
+    [dispersionIndexMap, effectiveView, fourierOrderedModes, freqOrderedModes, lorentzian, selectMode],
   );
 
   return (
@@ -754,47 +908,61 @@ export function EigenmodeSpectrumCard({
           optionBuilder={optionBuilder}
         />
 
-        {selectedMode ? (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              flexWrap: "wrap",
-              gap: "var(--fm-space-2)",
-              marginTop: "var(--fm-space-2)",
-              paddingTop: "var(--fm-space-2)",
-              borderTop: "1px solid var(--fm-border-subtle)",
-              fontSize: "var(--fm-font-size-xs)",
-              color: "var(--fm-text-secondary)",
-              fontVariantNumeric: "tabular-nums",
-            }}
-          >
-            <span>
-              Selected: <strong style={{ color: "var(--fm-text-primary)" }}>{selectedMode.label}</strong> ·{" "}
-              {formatEigenNumber(selectedMode.frequencyGHz, 3, "GHz")}
-              {selectedMode.sampleLabel ? ` · ${selectedMode.sampleLabel}` : ""}
-              {Number.isFinite(selectedMode.eta)
-                ? ` · η = ${formatEigenNumber(selectedMode.eta, 3)}`
-                : ""}
-              {selectedMode.componentParticipation
-                ? ` · |δmy|² ${(selectedMode.componentParticipation.y * 100).toFixed(0)}% / |δmz|² ${(selectedMode.componentParticipation.z * 100).toFixed(0)}% / |δmx|² ${(selectedMode.componentParticipation.x * 100).toFixed(0)}%`
-                : ""}
-              {selectedMode.residualRelativeL2 != null
-                ? ` · res ${formatSci(selectedMode.residualRelativeL2)}`
-                : ""}
-            </span>
-            {!hasEta && !isDispersion && hasSpatialVectors ? (
-              <span style={{ color: "var(--fm-text-muted)" }}>
-                Click any mode to inspect 3D/2D field · Compute FMR η for uniform-RF absorption envelope
+        {selectedMode ? (() => {
+          const selectedKText = formatModeWavevectorBadge({
+            kVectorRadPerM: selectedMode.kVectorRadPerM,
+            sampleLabel: selectedMode.sampleLabel,
+            fourierPeak: selectedMode.fourierPeak,
+            isMultiK: isDispersion,
+            compact: false,
+            includeK0Context: true,
+          });
+          return (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: "var(--fm-space-2)",
+                marginTop: "var(--fm-space-2)",
+                paddingTop: "var(--fm-space-2)",
+                borderTop: "1px solid var(--fm-border-subtle)",
+                fontSize: "var(--fm-font-size-xs)",
+                color: "var(--fm-text-secondary)",
+                fontVariantNumeric: "tabular-nums",
+              }}
+            >
+              <span>
+                Selected: <strong style={{ color: "var(--fm-text-primary)" }}>{selectedMode.label}</strong> ·{" "}
+                {formatEigenNumber(selectedMode.frequencyGHz, 3, "GHz")}
+                {selectedKText
+                  ? ` · ${selectedKText}`
+                  : selectedMode.sampleLabel
+                    ? ` · ${selectedMode.sampleLabel}`
+                    : ""}
+                {Number.isFinite(selectedMode.eta)
+                  ? ` · η = ${formatEigenNumber(selectedMode.eta, 3)}`
+                  : ""}
+                {selectedMode.componentParticipation
+                  ? ` · |δmy|² ${(selectedMode.componentParticipation.y * 100).toFixed(0)}% / |δmz|² ${(selectedMode.componentParticipation.z * 100).toFixed(0)}% / |δmx|² ${(selectedMode.componentParticipation.x * 100).toFixed(0)}%`
+                  : ""}
+                {selectedMode.residualRelativeL2 != null
+                  ? ` · res ${formatSci(selectedMode.residualRelativeL2)}`
+                  : ""}
               </span>
-            ) : (
-              <span style={{ color: "var(--fm-text-muted)" }}>
-                Click any spectral line to inspect its 3D/2D eigenmode
-              </span>
-            )}
-          </div>
-        ) : null}
+              {!hasEta && !isDispersion && hasSpatialVectors ? (
+                <span style={{ color: "var(--fm-text-muted)" }}>
+                  Click any mode to inspect 3D/2D field · Compute FMR η for uniform-RF absorption envelope
+                </span>
+              ) : (
+                <span style={{ color: "var(--fm-text-muted)" }}>
+                  Click any spectral line to inspect its 3D/2D eigenmode
+                </span>
+              )}
+            </div>
+          );
+        })() : null}
       </div>
     </section>
   );

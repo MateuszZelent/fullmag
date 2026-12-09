@@ -7496,6 +7496,24 @@ fn native_nonzero_floquet_diagnostics_bind_floquet_boundary_without_k0_claim() {
 fn floquet_dynamic_demag_provider_requires_exact_requested_pair_set() {
     let base = bounded_floquet_dynamic_demag_execution_plan();
     assert!(native_cpu_modal_window_has_floquet_dynamic_demag_path(&base));
+    let gpu_base = bounded_floquet_gpu_execution_plan();
+    assert!(native_gpu_modal_window_has_floquet_dynamic_demag_path(&gpu_base));
+    for k_vector in [
+        [0.0, 0.0, 1.0e7],
+        [std::f64::consts::TAU, 0.0, 0.0],
+    ] {
+        let mut cpu_zero_phase = base.clone();
+        cpu_zero_phase.k_sampling = Some(KSamplingIR::Single { k_vector });
+        assert!(!native_cpu_modal_window_has_floquet_dynamic_demag_path(
+            &cpu_zero_phase
+        ));
+
+        let mut gpu_zero_phase = gpu_base.clone();
+        gpu_zero_phase.k_sampling = Some(KSamplingIR::Single { k_vector });
+        assert!(!native_gpu_modal_window_has_floquet_dynamic_demag_path(
+            &gpu_zero_phase
+        ));
+    }
     // R-10: Empty selector means implicit-all (harmonized with planner & GPU);
     // duplicates, proper subsets, and unknown pair IDs remain rejected.
     let mut implicit_all = base.clone();

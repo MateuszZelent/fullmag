@@ -4935,10 +4935,11 @@ fn apply_accepted_start_effect(
     );
     let execution = match execution {
         Ok(execution) => execution,
-        Err(error) if error.chain().any(|cause| matches!(
-            cause.downcast_ref::<fullmag_runner::ClosedLoopExecutionError>(),
-            Some(fullmag_runner::ClosedLoopExecutionError::NativeCallFailed { .. })
-        )) => {
+        Err(error) if error.is::<crate::accepted_relax_equilibrium::RelaxHandoffBudgetExhausted>()
+            || error.chain().any(|cause| matches!(
+                cause.downcast_ref::<fullmag_runner::ClosedLoopExecutionError>(),
+                Some(fullmag_runner::ClosedLoopExecutionError::NativeCallFailed { .. })
+            )) => {
             return publish_native_call_failure(store, claim, control, error);
         }
         Err(error) => return Err(error).context("execute accepted worker Start"),

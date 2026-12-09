@@ -2758,6 +2758,9 @@ pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DAMPING_PERTURBATIVE_FIRST_ORDER: 
 pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE: u32 = 1 << 3;
 pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE: u32 = 1 << 4;
 pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN: u32 = 1 << 5;
+pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2: u32 = 1 << 6;
+pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P1: u32 = 1 << 7;
+pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_LUMPED_NODAL_LLG: u32 = 1 << 8;
 pub const FULLMAG_FEM_MODAL_CERTIFICATE_BINDING_UNSPECIFIED: u32 = 0;
 pub const FULLMAG_FEM_MODAL_CERTIFICATE_BINDING_ACCEPTED: u32 = 1;
 pub const FULLMAG_FEM_MODAL_CERTIFICATE_BINDING_UNVERIFIABLE: u32 = 2;
@@ -3995,6 +3998,35 @@ extern "C" {
         result: *mut FullmagFemFrequencyDomainResultV20,
     );
     pub fn fullmag_fem_modal_eigen_gpu_runtime_finalize() -> i32;
+    pub fn fullmag_fem_compute_p2_tet4_edge_dofs(
+        mesh: *const fullmag_fem_mesh_desc,
+        out_edge_dofs: *mut u32,
+        out_edge_dof_count: u64,
+        out_phi_dof_count: *mut u64,
+        error_buffer: *mut std::ffi::c_char,
+        error_buffer_len: usize,
+    ) -> i32;
+    pub fn fullmag_fem_p2_volume_average_gradient_workspace_create_v1(
+        mesh: *const fullmag_fem_mesh_desc,
+        out_workspace: *mut *mut std::ffi::c_void,
+        out_phi_dof_count: *mut u64,
+        out_element_count: *mut u64,
+        error_buffer: *mut std::ffi::c_char,
+        error_buffer_len: usize,
+    ) -> i32;
+    pub fn fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
+        workspace: *mut std::ffi::c_void,
+        phi_re: *const f64,
+        phi_im: *const f64,
+        phi_dof_count: u64,
+        out_element_field_re_im: *mut f64,
+        out_element_field_re_im_count: u64,
+        error_buffer: *mut std::ffi::c_char,
+        error_buffer_len: usize,
+    ) -> i32;
+    pub fn fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(
+        workspace: *mut std::ffi::c_void,
+    );
     pub fn fullmag_fem_driven_response_solve(
         request: *const FullmagFemDrivenResponseRequest,
     ) -> FullmagFemFrequencyDomainResult;

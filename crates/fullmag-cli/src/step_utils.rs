@@ -2902,6 +2902,7 @@ mod tests {
             excitation: fullmag_ir::FrequencyExcitationIR {
                 field_au_per_m: [1.0, 0.0, 0.0],
                 phase_rad: 0.0,
+                spatial_profile: None,
             },
             frequencies_hz: fullmag_ir::FrequencySweepIR {
                 values_hz: vec![1.0e9],
@@ -4008,6 +4009,7 @@ mod tests {
             excitation: fullmag_ir::FrequencyExcitationIR {
                 field_au_per_m: [0.0, 0.0, 1.0],
                 phase_rad: 0.0,
+                spatial_profile: None,
             },
             frequencies_hz: fullmag_ir::FrequencySweepIR {
                 values_hz: vec![1.0e9, 2.0e9],
@@ -4130,6 +4132,7 @@ mod tests {
             excitation: fullmag_ir::FrequencyExcitationIR {
                 field_au_per_m: [0.0, 0.0, 1.0],
                 phase_rad: 0.0,
+                spatial_profile: None,
             },
             frequencies_hz: fullmag_ir::FrequencySweepIR {
                 values_hz: vec![2.0e9, 2.5e9],

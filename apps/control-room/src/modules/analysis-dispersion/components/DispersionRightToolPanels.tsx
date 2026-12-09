@@ -72,7 +72,6 @@ import {
 import {
   buildFourierColormapGradient,
   FOURIER_COLORMAP_SPECS,
-  getSavedModeCountForActiveRun,
   jumpToFourierModeVisualization,
 } from "../fourierColormap";
 import { derivedDatasetRegistry } from "@/kernel/analysis";
@@ -99,9 +98,7 @@ const FREQ_BIN_OPTIONS: readonly { label: string; value: "200" | "400" | "600" |
  */
 function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const analysisContext = useAnalysisContextStore();
-  const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
-  useAnalysisRunCatalogSelector((s) => s.revision);
 
   const payload = useDispersionSelector((s) => s.nativeFourierSpectrum);
   const scale = useDispersionSelector((s) => s.fourierScale);
@@ -133,7 +130,6 @@ function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
     return opts;
   }, [payload?.components]);
 
-  const savedModeCount = getSavedModeCountForActiveRun(activeSource);
   const colormapLabel =
     FOURIER_COLORMAP_SPECS.find((c) => c.id === colormap)?.label ?? colormap;
   const hasCustomAxes =
@@ -486,13 +482,14 @@ function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
           <div style={{ color: "var(--fm-text-secondary)", fontVariantNumeric: "tabular-nums" }}>
             Peak k = {formatScientificNumber(selectedMode.kCoordRadPerUm, 2, "rad/μm")}
           </div>
-          {savedModeCount !== null && selectedMode.modeIndex >= savedModeCount ? (
+          {selectedMode.fieldAvailable === false ? (
             <div style={{ color: "var(--fm-warning-text)", fontSize: "var(--fm-font-size-2xs)" }}>
-              3D spatial vector fields saved for modes #1–#{savedModeCount}. Higher modes have full spectral I(k, f) data.
+              Only the spectrum was saved for this mode.
             </div>
           ) : null}
           <div style={RESPONSIVE_TWO_COL_GRID}>
             <Button
+              disabled={selectedMode.fieldAvailable === false}
               onClick={() =>
                 jumpToFourierModeVisualization(selectedMode, "split-2d", analysisContext)
               }
@@ -503,6 +500,7 @@ function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
               <span>View +2D</span>
             </Button>
             <Button
+              disabled={selectedMode.fieldAvailable === false}
               onClick={() =>
                 jumpToFourierModeVisualization(selectedMode, "split-3d", analysisContext)
               }
@@ -513,6 +511,7 @@ function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
               <span>View +3D</span>
             </Button>
             <Button
+              disabled={selectedMode.fieldAvailable === false}
               onClick={() =>
                 jumpToFourierModeVisualization(selectedMode, "pin-b", analysisContext)
               }

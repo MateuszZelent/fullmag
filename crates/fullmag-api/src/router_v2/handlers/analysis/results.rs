@@ -1445,10 +1445,11 @@ pub(crate) fn dir_has_direct_result_artifacts(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    const MARKERS: [&str; 13] = [
+    const MARKERS: [&str; 14] = [
         "eigen/field_sweep.v1.json",
         "eigen/spectrum.v3.json",
         "eigen/spectrum.v2.json",
+        "eigen/fourier_spectrum.v2.json",
         "eigen/fourier_spectrum.v1.json",
         "response/magnetic_response_sweep.v3.json",
         "response/magnetic_response_sweep.v2.json",

@@ -177,6 +177,13 @@ pub fn validate_accepted_fdm_multilayer_execution_lane(
 
 #[allow(dead_code)]
 pub(crate) mod fem;
+pub use fem::{
+    evaluate_exact_fourier_k_query, evaluate_exact_fourier_k_query_with_projection,
+    fourier_projection_nodes_path, FourierKClusterSummary, FourierKQueryModeInput, FourierKQueryProjection,
+    FourierKQueryResult, FourierKRankedCandidate, FOURIER_PROJECTION_NODE_RECORD_BYTES,
+    FOURIER_PROJECTION_NODES_ENCODING, FOURIER_PROJECTION_NODES_PATH,
+    FOURIER_PROJECTION_NODES_SCHEMA,
+};
 pub use fem::reconstruct_element_demag_field_from_full_potential;
 pub use fullmag_engine::fem::MeshTopology;
 #[path = "fem_reference.rs"]
@@ -9753,6 +9760,7 @@ mod tests {
             excitation: fullmag_ir::FrequencyExcitationIR {
                 field_au_per_m: [0.0, 0.0, 1.0],
                 phase_rad: 0.0,
+                spatial_profile: None,
             },
             frequencies_hz: fullmag_ir::FrequencySweepIR {
                 values_hz: frequencies_hz,
@@ -14261,6 +14269,7 @@ mod tests {
             excitation: fullmag_ir::FrequencyExcitationIR {
                 field_au_per_m: [0.0, 0.0, 1.0],
                 phase_rad: 0.0,
+                spatial_profile: None,
             },
             frequencies_hz: fullmag_ir::FrequencySweepIR {
                 values_hz: vec![1.0e9, 2.0e9],

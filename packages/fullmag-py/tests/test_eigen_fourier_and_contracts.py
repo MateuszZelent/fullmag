@@ -61,6 +61,32 @@ def _base_cofeb_problem(
 # ---------------------------------------------------------------------------
 
 
+def test_positional_fourier_projection_preserves_components_and_amplitudes() -> None:
+    projection = fm.FourierProjection(
+        "line", (1.0, 0.0, 0.0), 0.0, 1.0, 2, (), ("z",), "fem_volume", True,
+    )
+    assert projection.to_ir() == fm.FourierProjection.line(
+        k_min=0.0, k_max=1.0, count=2, components=("z",), include_complex_amplitudes=True,
+    ).to_ir()
+
+
+def test_positional_frequency_response_preserves_operator_and_equilibrium() -> None:
+    response = fm.FrequencyResponse(
+        (fm.SaveResponse("m_complex"),), (2.4e9,), (1.0, 0.0, 0.0), 0.25,
+        "linearized_llg", "relax",
+    )
+    assert response.to_ir()["equilibrium"] == {"kind": "relaxed_initial_state"}
+    assert response.to_ir()["operator"]["kind"] == "linearized_llg"
+
+
+def test_positional_frequency_response_stage_preserves_output_and_demag() -> None:
+    from fullmag.world import FrequencyResponseStageSpec
+
+    stage = FrequencyResponseStageSpec((2.4e9,), (1.0, 0.0, 0.0), 0.25, "m_complex", False)
+    assert stage.observable == "m_complex"
+    assert stage.include_demag is False
+
+
 def test_fourier_projection_line_and_explicit_ir_roundtrip() -> None:
     line = fm.FourierProjection.line(
         direction=(1.0, 0.0, 0.0),
@@ -101,6 +127,86 @@ def test_fourier_projection_line_and_explicit_ir_roundtrip() -> None:
         "include_complex_amplitudes": True,
     }
     assert FourierProjection.from_ir(explicit.to_ir()) == explicit
+
+
+def test_fourier_projection_plane_v2_fields_and_script_export_roundtrip() -> None:
+    plane = fm.FourierProjection.plane(
+        e1=(1.0, 0.0, 0.0),
+        e2=(0.0, 1.0, 0.0),
+        k1_min=-20.0e6,
+        k1_max=20.0e6,
+        n1=11,
+        k2_min=-10.0e6,
+        k2_max=10.0e6,
+        n2=5,
+        origin=(1.0e6, 0.0, 0.0),
+        components=("z",),
+        include_complex_amplitudes=True,
+        observable="delta_m",
+        normalization="v2_volume_weighted_mean",
+        window="hann",
+        region_id="cofeb_film",
+        phase_origin_m=(0.0, 0.0, 0.0),
+    )
+    ir = plane.to_ir()
+    assert ir["k_grid"] == {
+        "kind": "plane",
+        "origin_rad_per_m": [1.0e6, 0.0, 0.0],
+        "e1": [1.0, 0.0, 0.0],
+        "e2": [0.0, 1.0, 0.0],
+        "k1_min_rad_per_m": -20.0e6,
+        "k1_max_rad_per_m": 20.0e6,
+        "n1": 11,
+        "k2_min_rad_per_m": -10.0e6,
+        "k2_max_rad_per_m": 10.0e6,
+        "n2": 5,
+    }
+    assert ir["observable"] == "delta_m"
+    assert ir["normalization"] == "v2_volume_weighted_mean"
+    assert ir["window"] == "hann"
+    assert ir["region_id"] == "cofeb_film"
+    assert ir["phase_origin_m"] == [0.0, 0.0, 0.0]
+    assert FourierProjection.from_ir(ir) == plane
+
+    # Single-point explicit projection & script export
+    single = fm.FourierProjection.explicit(
+        [(9.5e6, 0.0, 0.0)],
+        components=("z",),
+        normalization="v2_volume_weighted_mean",
+    )
+    assert FourierProjection.from_ir(single.to_ir()) == single
+    rendered = _render_output_statements(
+        [SaveSpectrum(fourier_projection=plane)], {}, surface="study"
+    )
+    joined = "\n".join(rendered)
+    assert "fm.FourierProjection.plane(" in joined
+    assert "normalization=" in joined and "v2_volume_weighted_mean" in joined
+    assert "window=" in joined and "hann" in joined
+    assert "region_id=" in joined and "cofeb_film" in joined
+
+
+def test_fourier_projection_plane_and_v2_reject_invalid_inputs() -> None:
+    with pytest.raises(ValueError, match="linearly independent"):
+        FourierProjection.plane(
+            e1=(1.0, 0.0, 0.0),
+            e2=(3.0, 0.0, 0.0),
+            k1_min=-1e6,
+            k1_max=1e6,
+            n1=3,
+            k2_min=-1e6,
+            k2_max=1e6,
+            n2=3,
+        )
+    with pytest.raises(ValueError, match="observable"):
+        FourierProjection.explicit([(0.0, 0.0, 0.0)], observable="bad")
+    with pytest.raises(ValueError, match="normalization"):
+        FourierProjection.explicit([(0.0, 0.0, 0.0)], normalization="bad")
+    with pytest.raises(ValueError, match="window"):
+        FourierProjection.explicit([(0.0, 0.0, 0.0)], window="hamming")
+    with pytest.raises(ValueError, match="region_id"):
+        FourierProjection.explicit([(0.0, 0.0, 0.0)], region_id="   ")
+    with pytest.raises(ValueError, match="phase_origin_m"):
+        FourierProjection.explicit([(0.0, 0.0, 0.0)], phase_origin_m=(math.inf, 0.0, 0.0))
 
 
 def test_fourier_projection_rejects_invalid_inputs() -> None:
@@ -489,3 +595,294 @@ def test_r3_air_box_policy_robin_beta_mode_and_study_demag_wiring() -> None:
             study.demag(model="airbox", variant="dirichlet", robin_beta_mode="local_dipole")
     finally:
         fm.reset()
+
+
+# ---------------------------------------------------------------------------
+# Stage 5/6: Localized RF SpatialRfProfile & macrospin / exchange-strip oracles
+# ---------------------------------------------------------------------------
+
+
+def test_spatial_rf_profile_and_frequency_response_ir_roundtrip() -> None:
+    spot = fm.SpatialRfProfile.gaussian_spot(
+        center_m=(200e-9, 0.0, 0.0),
+        sigma_m=30e-9,
+        k_src_rad_per_m=(12.5e6, 0.0, 0.0),
+        region_id="cofeb_film",
+    )
+    assert spot.to_ir() == {
+        "kind": "gaussian_spot",
+        "center_m": [200e-9, 0.0, 0.0],
+        "sigma_m": 30e-9,
+        "k_src_rad_per_m": [12.5e6, 0.0, 0.0],
+        "region_id": "cofeb_film",
+    }
+    assert fm.SpatialRfProfile.from_ir(spot.to_ir()) == spot
+    assert fm.SpatialRfProfile.uniform().to_ir() == {"kind": "uniform"}
+
+    mu0 = 4.0e-7 * math.pi
+    fr = fm.FrequencyResponse(
+        outputs=(fm.SaveResponse("m_complex"),),
+        frequencies_hz=(2.8e9, 2.856133e9),
+        excitation_field_t=(1.0e-5, 0.0, 0.0),
+        excitation_phase_rad=0.25,
+        excitation_spatial_profile=spot,
+        damping_policy="include",
+    )
+    ir = fr.to_ir()
+    exc = ir["excitation"]
+    assert isinstance(exc, dict)
+    assert exc["field_au_per_m"][0] == pytest.approx(1.0e-5 / mu0, rel=1e-12)
+    assert exc["phase_rad"] == pytest.approx(0.25)
+    assert exc["spatial_profile"] == spot.to_ir()
+
+    # Validation rejects non-positive/bool sigma_m, non-finite center/k_src, empty region_id
+    with pytest.raises(ValueError, match="sigma_m"):
+        fm.SpatialRfProfile.gaussian_spot(center_m=(0.0, 0.0, 0.0), sigma_m=0.0)
+    with pytest.raises(ValueError, match="sigma_m"):
+        fm.SpatialRfProfile.gaussian_spot(center_m=(0.0, 0.0, 0.0), sigma_m=-10e-9)
+    with pytest.raises(ValueError, match="sigma_m"):
+        fm.SpatialRfProfile.gaussian_spot(center_m=(0.0, 0.0, 0.0), sigma_m=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="center_m"):
+        fm.SpatialRfProfile.gaussian_spot(center_m=(math.nan, 0.0, 0.0), sigma_m=10e-9)
+    with pytest.raises(ValueError, match="region_id"):
+        fm.SpatialRfProfile.gaussian_spot(
+            center_m=(0.0, 0.0, 0.0), sigma_m=10e-9, region_id="   "
+        )
+
+
+def test_study_stages_add_frequency_response_localized_rf_and_script_export() -> None:
+    fm.reset()
+    try:
+        study = fm.study("localized_rf_stage")
+        study.engine("fem")
+        study.device("cpu", precision="double")
+        film = study.geometry(fm.Box(size=(400e-9, 50e-9, 2e-9), name="strip"), name="strip")
+        film.Ms = 800e3
+        film.Aex = 13e-12
+        film.alpha = 0.01
+        film.m = fm.init.UniformMagnetization((0.0, 0.0, 1.0))
+        study.b_ext(0.0, 0.0, 0.1)
+        spot = fm.SpatialRfProfile.gaussian_spot(
+            center_m=(200e-9, 0.0, 0.0),
+            sigma_m=25e-9,
+        )
+        study.stages.add_frequency_response(
+            frequencies_hz=[2.80e9, 2.856133e9, 3.024534e9],
+            excitation_field_t=(1e-5, 0.0, 0.0),
+            excitation_spatial_profile=spot,
+            include_demag=False,
+            damping_policy="include",
+        )
+        prob = study.to_problem()
+        ir = prob.to_ir(include_geometry_assets=False)
+        assert ir["study"]["excitation"]["spatial_profile"] == spot.to_ir()
+
+        from pathlib import Path
+
+        from fullmag.runtime.loader import LoadedProblem, LoadedStage
+        from fullmag.runtime.script_builder import render_loaded_problem_as_script
+
+        loaded = LoadedProblem(
+            problem=prob,
+            source_path=Path("localized_rf_stage.py"),
+            script_source="",
+            entrypoint_kind="flat_frequency_response",
+            stages=(
+                LoadedStage(
+                    stage_id="frequency-response-1",
+                    problem=prob,
+                    entrypoint_kind="flat_frequency_response",
+                    default_until_seconds=None,
+                ),
+            ),
+        )
+        rendered = render_loaded_problem_as_script(loaded)
+        assert "fm.SpatialRfProfile.gaussian_spot(" in rendered
+        assert "sigma_m=" in rendered
+    finally:
+        fm.reset()
+
+
+def test_audit_oracles_macrospin_rf_and_400nm_exchange_strip_selection_rule() -> None:
+    """Host-executable numerical check of Audit §9 analytical oracles."""
+    gamma_abs = 2.0 * math.pi * 28.0e9
+    b0 = 0.10
+    alpha = 0.05
+    omega = 2.0 * math.pi * 2.95e9
+    b_rf = 1.0e-5
+    # Macrospin analytical formula: psi = -i |gamma| b0 / [(1 - i alpha) i omega - i |gamma| B0]
+    psi_analytic = (-1j * gamma_abs * b_rf) / ((1.0 - 1j * alpha) * 1j * omega - 1j * gamma_abs * b0)
+    # Verify damped pole lambda = (-alpha + i) |gamma| B0 / (1 + alpha^2) matches denominator root
+    lam = (-alpha + 1j) * gamma_abs * b0 / (1.0 + alpha * alpha)
+    assert abs((1.0 - 1j * alpha) * lam - 1j * gamma_abs * b0) < 1e-12 * gamma_abs * b0
+    assert abs(psi_analytic) > 0.0
+
+    # 400 nm exchange strip exact frequencies & center-spot odd-mode selection rule
+    lx = 400e-9
+    a_ex = 13e-12
+    ms = 800e3
+    expected_ghz = [2.800000, 2.856133, 3.024534, 3.305200]
+    n_cells = 128
+    dx = lx / n_cells
+    xs = [(i + 0.5) * dx for i in range(n_cells)]
+    sigma = 30e-9
+    g_center = [math.exp(-0.5 * ((x - 0.5 * lx) / sigma) ** 2) for x in xs]
+    g_offset = [math.exp(-0.5 * ((x - 0.25 * lx) / sigma) ** 2) for x in xs]
+    for n, f_exp in enumerate(expected_ghz):
+        kn = n * math.pi / lx
+        fn = 28.0 * (b0 + (2.0 * a_ex / ms) * kn * kn)
+        assert fn == pytest.approx(f_exp, abs=1e-6)
+        c_center = abs(sum(math.cos(kn * x) * g * dx for x, g in zip(xs, g_center)))
+        c_offset = abs(sum(math.cos(kn * x) * g * dx for x, g in zip(xs, g_offset)))
+        if n % 2 == 1:
+            assert c_center < 1e-12 * sum(g_center) * dx
+            assert c_offset > 1e-3 * sum(g_offset) * dx
+        else:
+            assert c_center > 1e-3 * sum(g_center) * dx
+
+
+# ---------------------------------------------------------------------------
+# Stage 6/6: CoFeB qualification script & artifact/convergence verifiers
+# ---------------------------------------------------------------------------
+
+
+def test_cofeb_finite_layer_qualification_script_loads_for_sweep_variants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    script_path = (
+        repo_root
+        / "examples"
+        / "cofeb_finite_layer_qualification"
+        / "cofeb_finite_layer_qualification.py"
+    )
+    assert script_path.is_file()
+
+    for spot, rf_scale in (("interior", "1.0"), ("edge", "0.5")):
+        monkeypatch.setenv("COFEB_MESH_H_NM", "14")
+        monkeypatch.setenv("COFEB_Z_LAYERS", "1")
+        monkeypatch.setenv("COFEB_DEVICE", "cpu")
+        monkeypatch.setenv("COFEB_SPOT_POSITION", spot)
+        monkeypatch.setenv("COFEB_RF_SCALE", rf_scale)
+        fm.reset()
+        try:
+            spec = importlib.util.spec_from_file_location("cofeb_qual_mod", script_path)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            prob = mod.study.to_problem()
+            ir = prob.to_ir(include_geometry_assets=False)
+            assert ir["air_box_policy"] == {"robin_beta_mode": "local_dipole"}
+        finally:
+            fm.reset()
+
+
+def test_stage6_convergence_and_p2_fourier_v2_verifiers(tmp_path) -> None:
+    import json
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+
+    import verify_fem_frequency_domain_eigen_artifacts as eig_ver
+    import verify_fem_open_airbox_k0_convergence as conv_ver
+
+    # 1) Convergence gate pass & fail boundaries (Audit §9 Gate 7)
+    ok_gate = conv_ver.evaluate_finite_layer_convergence_gate(
+        coarse_freqs_hz=[0.960e9, 1.500e9],
+        fine_freqs_hz=[0.965e9, 1.510e9],
+        mac_values=[0.99, 0.96],
+        potential_order_fine=2,
+        max_torque_a_per_m=1e-7,
+        torque_tol_a_per_m=1e-6,
+    )
+    assert ok_gate["passed"] is True
+    bad_gate = conv_ver.evaluate_finite_layer_convergence_gate(
+        coarse_freqs_hz=[0.960e9],
+        fine_freqs_hz=[0.985e9],
+        mac_values=[0.80],
+        potential_order_fine=1,
+        max_torque_a_per_m=1e-4,
+        torque_tol_a_per_m=1e-6,
+    )
+    assert bad_gate["passed"] is False
+    assert len(bad_gate["failures"]) == 4
+
+    # 2) Artifact verifier P2 + Fourier v1/v2 checks
+    diag_dir = tmp_path / "eigen" / "diagnostics"
+    diag_dir.mkdir(parents=True)
+    (diag_dir / "solver.v1.json").write_text(
+        json.dumps(
+            {
+                "magnetization_order": 1,
+                "potential_order": 2,
+                "q_dof_count": 39032,
+                "phi_dof_count": 318637,
+                "static_demag_p1_max_transverse_torque_a_per_m": 2.5e-7,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "eigen" / "fourier_spectrum.v1.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "eigen_fourier_spectrum.v1",
+                "weighting": "fem_volume",
+                "components": ["z"],
+                "k_vectors_rad_per_m": [[0.0, 0.0, 0.0]],
+                "modes": [{
+                    "mode_index": 0,
+                    "frequency_hz": 0.96e9,
+                    "frequency_imag_hz": 0.0,
+                    "intensity_total": [1.0],
+                    "intensity_by_component": {"z": [1.0]},
+                }],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "eigen" / "fourier_spectrum.v2.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "eigen_fourier_spectrum.v2",
+                "phase_convention": "exp_minus_i_k_dot_r_minus_r0",
+                "observable": "delta_m",
+                "observable_unit": "1",
+                "normalization": "v2_volume_weighted_mean",
+                "weighting": "fem_volume",
+                "window": "uniform",
+                "region_id": None,
+                "phase_origin_m": [0.0, 0.0, 0.0],
+                "total_weight_m3": 2.737e-21,
+                "k_grid": {
+                    "kind": "explicit",
+                    "k_vectors_rad_per_m": [[0.0, 0.0, 0.0]],
+                },
+                "components": ["z"],
+                "k_vectors_rad_per_m": [[0.0, 0.0, 0.0]],
+                "modes": [
+                    {
+                        "mode_index": 0,
+                        "mode_id": "mode-0000",
+                        "frequency_hz": 0.96e9,
+                        "frequency_imag_hz": 0.0,
+                        "intensity_total": [1.0],
+                        "intensity_by_component": {"z": [1.0]},
+                        "amplitudes_real_by_component": {"z": [1.0]},
+                        "amplitudes_imag_by_component": {"z": [0.0]},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    summary = eig_ver.validate_finite_layer_p2_and_fourier_v2(tmp_path)
+    assert summary["potential_order"] == 2
+    assert summary["phi_dof_count"] == 318637
+    assert summary["fourier_v2_mode_count"] == 1

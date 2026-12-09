@@ -36,17 +36,23 @@ import {
   handleDispersionPointPick,
   isSkfRangeZoomed,
   panSkfViewRange,
+  pickNearestFourierMode,
   scientificSurfaceRgb,
   zoomSkfViewRange,
   type Dispersion1DHeatmapData,
+  type FourierDispersionSpectrumGrid,
+  type NativeEigenFourierSpectrumPayload,
   type ResolvedDispersionBundle,
   type SkfAnalyticCurvePoint,
   type SkfHeatmapViewRange,
 } from "../dispersionModel";
 import { dispersionModuleStore, useDispersionSelector } from "../dispersionStore";
+import { syncFourierModeFieldSelection } from "../fourierColormap";
 
 export interface Dispersion1DCutCardProps {
   readonly bundle: ResolvedDispersionBundle;
+  readonly nativeFourierGrid?: FourierDispersionSpectrumGrid | null;
+  readonly nativeFourierSpectrum?: NativeEigenFourierSpectrumPayload | null;
   readonly analyticBadgeLabel?: string | null;
 }
 
@@ -956,6 +962,8 @@ function SkfIntensityHeatmapCanvas({
 export function Dispersion1DCutCard({
   bundle,
   analyticBadgeLabel,
+  nativeFourierGrid = null,
+  nativeFourierSpectrum = null,
 }: Dispersion1DCutCardProps): JSX.Element {
   const analysisContext = useAnalysisContextStore();
   const pathKind = useDispersionSelector((s) => s.pathKind);
@@ -1349,21 +1357,49 @@ export function Dispersion1DCutCard({
     ],
   );
 
+  const pickSimulatedOrAnalyticKf = useCallback(
+    (kVal: number, fVal: number) => {
+      const angRad = ((activeSkfHeatmap?.axisAngleDeg ?? 0) * Math.PI) / 180;
+      const kz = kVal * Math.cos(angRad);
+      const ky = kVal * Math.sin(angRad);
+
+      if (nativeFourierGrid && nativeFourierSpectrum) {
+        const nearestMode = pickNearestFourierMode(nativeFourierGrid, kVal, fVal, {
+          payload: nativeFourierSpectrum,
+          viewKMin: viewRange.kMin,
+          viewKMax: viewRange.kMax,
+          viewFMin: viewRange.fMin,
+          viewFMax: viewRange.fMax,
+        });
+        if (nearestMode) {
+          dispersionModuleStore.setSelectedFourierMode(nearestMode);
+          syncFourierModeFieldSelection(nearestMode, analysisContext);
+          return;
+        }
+      }
+
+      const picked = handleDispersionPointPick(kz, ky, bundle, analysisContext);
+      dispersionModuleStore.setSelectedPoint({ ...picked.selectedPoint, freqGHz: fVal });
+      analysisContext.patchFocus({ frequencyHz: fVal * 1e9 });
+    },
+    [
+      activeSkfHeatmap?.axisAngleDeg,
+      analysisContext,
+      bundle,
+      nativeFourierGrid,
+      nativeFourierSpectrum,
+      viewRange.fMax,
+      viewRange.fMin,
+      viewRange.kMax,
+      viewRange.kMin,
+    ],
+  );
+
   const handlePointSelect = useCallback(
     (params: ScientificEChartPointSelectParams) => {
       if (params.seriesIndex >= scatterSeriesStartIndex || syncedCutOverlay) {
         if (Array.isArray(params.value) && typeof params.value[0] === "number" && typeof params.value[1] === "number") {
-          const kVal = params.value[0];
-          const fVal = params.value[1];
-          const angRad = ((activeSkfHeatmap?.axisAngleDeg ?? 0) * Math.PI) / 180;
-          const picked = handleDispersionPointPick(
-            kVal * Math.cos(angRad),
-            kVal * Math.sin(angRad),
-            bundle,
-            analysisContext,
-          );
-          dispersionModuleStore.setSelectedPoint({ ...picked.selectedPoint, freqGHz: fVal });
-          analysisContext.patchFocus({ frequencyHz: fVal * 1e9 });
+          pickSimulatedOrAnalyticKf(params.value[0], params.value[1]);
         }
         return;
       }
@@ -1374,7 +1410,7 @@ export function Dispersion1DCutCard({
       const picked = handleDispersionPointPick(kz, ky, bundle, analysisContext);
       dispersionModuleStore.setSelectedPoint(picked.selectedPoint);
     },
-    [activeSkfHeatmap?.axisAngleDeg, analysisContext, bundle, path, scatterSeriesStartIndex, syncedCutOverlay],
+    [analysisContext, bundle, path, pickSimulatedOrAnalyticKf, scatterSeriesStartIndex, syncedCutOverlay],
   );
 
   let maxVg = 0;
@@ -1650,20 +1686,7 @@ export function Dispersion1DCutCard({
               fullRange={fullRange}
               dragMode={dragMode}
               onViewRangeChange={setViewRange}
-              onPickKf={(kRadPerUm, freqGHz) => {
-                const angRad = ((activeSkfHeatmap.axisAngleDeg ?? 0) * Math.PI) / 180;
-                const picked = handleDispersionPointPick(
-                  kRadPerUm * Math.cos(angRad),
-                  kRadPerUm * Math.sin(angRad),
-                  bundle,
-                  analysisContext,
-                );
-                dispersionModuleStore.setSelectedPoint({
-                  ...picked.selectedPoint,
-                  freqGHz,
-                });
-                analysisContext.patchFocus({ frequencyHz: freqGHz * 1e9 });
-              }}
+              onPickKf={pickSimulatedOrAnalyticKf}
             />
 
             {/* Compact Sim Ridge SNR Filter bar directly above the 1D Cut comparison plot */}

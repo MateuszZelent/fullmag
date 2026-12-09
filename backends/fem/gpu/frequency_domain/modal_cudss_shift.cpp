@@ -264,6 +264,7 @@ struct CudssModalShift::Impl {
             return "cudss_peak_memory_estimate_unavailable";
         }
 
+        const auto stable = estimates[0] > 0 ? static_cast<std::uint64_t>(estimates[0]) : 0u;
         const auto peak = static_cast<std::uint64_t>(estimates[1]);
         if (!include_live_free_memory) {
             if (device_budget_cap_bytes.has_value() && peak > *device_budget_cap_bytes) {
@@ -271,6 +272,27 @@ struct CudssModalShift::Impl {
                              "fullmag: modal cuDSS refactorization rejected before launch: "
                              "estimated_peak_device_bytes=%llu device_budget_bytes=%zu\n",
                              static_cast<unsigned long long>(peak), *device_budget_cap_bytes);
+                return "cudss_peak_memory_budget_exceeded";
+            }
+            // Audit M6: Verify live free VRAM covers incremental peak scratch above
+            // the already-allocated steady-state factor during refactorization.
+            std::size_t free_bytes = 0;
+            std::size_t total_bytes = 0;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess ||
+                total_bytes == 0 || free_bytes > total_bytes) {
+                return "cudss_device_memory_budget_unavailable";
+            }
+            constexpr std::size_t minimum_reserve_bytes = 512u * 1024u * 1024u;
+            const std::size_t reserve = std::max(minimum_reserve_bytes, total_bytes / 20u);
+            const std::size_t available = free_bytes > reserve ? free_bytes - reserve : 0;
+            const std::uint64_t incremental_peak = peak > stable ? (peak - stable) : 0u;
+            if (incremental_peak > available) {
+                std::fprintf(stderr,
+                             "fullmag: modal cuDSS refactorization rejected before launch: "
+                             "estimated_incremental_peak_bytes=%llu device_available_bytes=%zu "
+                             "device_free_bytes=%zu device_reserve_bytes=%zu\n",
+                             static_cast<unsigned long long>(incremental_peak), available,
+                             free_bytes, reserve);
                 return "cudss_peak_memory_budget_exceeded";
             }
             return nullptr;
@@ -545,10 +567,9 @@ struct CudssModalShift::Impl {
             block_elements = static_cast<std::size_t>(dim) * static_cast<std::size_t>(block_columns);
         }
 
-        if (device_budget_cap_bytes.has_value()) {
-            if (const char *failure = check_device_memory_budget(device_budget_cap_bytes, false)) {
-                return failure;
-            }
+        // Audit M6: Always verify memory budget (cap + live incremental free VRAM) before refactorization
+        if (const char *failure = check_device_memory_budget(device_budget_cap_bytes, false)) {
+            return failure;
         }
         return factorize_and_maybe_warm_solve(prepare_for_solve);
     }

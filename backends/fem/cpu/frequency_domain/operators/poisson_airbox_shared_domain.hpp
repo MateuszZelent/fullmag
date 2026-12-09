@@ -119,6 +119,9 @@ struct FloquetDescriptorPeriodicPair {
  */
 struct PoissonAirboxSharedDomainAssemblyRequest {
     mfem::FiniteElementSpace *scalar_space = nullptr;
+    // Optional independent scalar-potential FE space V_phi (e.g. H1 P2 on
+    // non-pyramid open-airbox meshes). When null, defaults to scalar_space (P1).
+    mfem::FiniteElementSpace *potential_space = nullptr;
     const TangentFrameNode *tangent_frames = nullptr;
     std::uint64_t tangent_frame_count = 0;
 
@@ -181,6 +184,8 @@ struct PoissonAirboxSharedDomainAssemblyResult {
     std::uint64_t phi_dof_count = 0;
     std::uint64_t full_q_dof_count = 0;
     std::uint64_t full_phi_dof_count = 0;
+    std::uint32_t magnetization_order = 1u;
+    std::uint32_t potential_order = 1u;
 
     PoissonAirboxSharedDomainCsrMatrix a_qq{};
     PoissonAirboxSharedDomainCsrMatrix a_qphi{};
@@ -222,6 +227,8 @@ struct PoissonAirboxSharedDomainAssemblyResult {
     char operator_digest[65]{};
     char damping_mode[32]{};
     double static_demag_p1_max_transverse_torque_a_per_m = 0.0;
+    std::uint64_t static_demag_max_transverse_torque_node = 0u;
+    std::array<double, 3> static_demag_max_transverse_torque_xyz{};
     bool static_demag_p1_computed = false;
     bool static_demag_p1_cache_hit = false;
     // Human-readable provenance emitted from the same magnetic-element

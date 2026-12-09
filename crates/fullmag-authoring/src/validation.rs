@@ -308,14 +308,10 @@ fn validate_scene_document_with_mode(
             ));
         }
         if pbc.demag == fullmag_ir::FdmDemagPeriodicityIR::PeriodicAirboxK0
-            && pbc.axes != [
-                fullmag_ir::AxisBoundary::Periodic,
-                fullmag_ir::AxisBoundary::Periodic,
-                fullmag_ir::AxisBoundary::Open,
-            ]
+            && (!pbc.has_any_periodic() || !pbc.axes.contains(&fullmag_ir::AxisBoundary::Open))
         {
             return Err(SceneDocumentValidationError::new(
-                "study.pbc.demag='periodic_airbox_k0' requires x/y periodic axes and open z",
+                "study.pbc.demag='periodic_airbox_k0' requires one or two periodic axes and at least one open axis",
             ));
         }
     }
@@ -4366,6 +4362,28 @@ fn validate_study_pipeline_nodes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finite_cross_section_periodic_airbox_scene_accepts_each_rank_one_or_two_axis_set() {
+        use fullmag_ir::AxisBoundary::{Open, Periodic};
+        let mut scene = SceneDocument::default();
+        scene.study.requested_backend = "fem".into();
+        for mask in 0u8..8 {
+            let axes = std::array::from_fn(|i| if mask & (1 << i) == 0 { Open } else { Periodic });
+            scene.study.pbc = Some(Some(fullmag_ir::FdmPeriodicityIR {
+                axes,
+                demag: fullmag_ir::FdmDemagPeriodicityIR::PeriodicAirboxK0,
+                image_counts: None,
+            }));
+            let result = validate_scene_document_for_authoring(&scene);
+            if mask == 0 || mask == 7 {
+                let error = result.expect_err("an airbox requires both periodic and open axes");
+                assert!(error.message.contains("one or two periodic axes"));
+            } else {
+                result.unwrap_or_else(|error| panic!("periodic mask {mask}: {error}"));
+            }
+        }
+    }
 
     #[test]
     fn fdm_grid_shape_counts_must_be_positive() {

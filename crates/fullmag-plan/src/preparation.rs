@@ -3356,6 +3356,7 @@ mod tests {
                     excitation: fullmag_ir::FrequencyExcitationIR {
                         field_au_per_m: [1.0, 0.0, 0.0],
                         phase_rad: 0.0,
+                        spatial_profile: None,
                     },
                     acoustic_drives: Vec::new(),
                     frequencies_hz: fullmag_ir::FrequencySweepIR {

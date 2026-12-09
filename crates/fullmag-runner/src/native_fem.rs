@@ -781,6 +781,225 @@ impl PackedNativeMesh {
     }
 }
 
+/// Audit H2: Resolve exact MFEM H1(P2) edge midpoint DOF indices for every tet4
+/// element in canonical local-edge order [(0,1),(0,2),(0,3),(1,2),(1,3),(2,3)].
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+#[allow(dead_code)]
+pub(crate) fn compute_p2_tet4_edge_dofs(
+    mesh: &fullmag_ir::MeshIR,
+) -> Result<(Vec<[u32; 6]>, usize), crate::types::RunError> {
+    let mut packed = PackedNativeMesh::new(mesh);
+    packed.normalize_v3_one_owner_material_interfaces(mesh);
+    let desc = packed.descriptor(mesh);
+    let n_elements = mesh.cells.types.len();
+    let mut raw_dofs = vec![0_u32; n_elements * 6];
+    let mut phi_dof_count: u64 = 0;
+    let mut err_buf = [0 as std::ffi::c_char; 512];
+    let rc = unsafe {
+        ffi::fullmag_fem_compute_p2_tet4_edge_dofs(
+            &desc,
+            raw_dofs.as_mut_ptr(),
+            raw_dofs.len() as u64,
+            &mut phi_dof_count,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+        )
+    };
+    if rc != 0 {
+        let msg = unsafe { std::ffi::CStr::from_ptr(err_buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        return Err(crate::types::RunError {
+            message: format!("failed to resolve MFEM P2 tet4 edge DOFs: {msg}"),
+        });
+    }
+    let edges = raw_dofs
+        .chunks_exact(6)
+        .map(|chunk| [chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5]])
+        .collect::<Vec<_>>();
+    Ok((edges, phi_dof_count as usize))
+}
+
+#[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
+#[allow(dead_code)]
+pub(crate) fn compute_p2_tet4_edge_dofs(
+    _mesh: &fullmag_ir::MeshIR,
+) -> Result<(Vec<[u32; 6]>, usize), crate::types::RunError> {
+    Err(crate::types::RunError {
+        message: "P2 tet4 edge DOF map requires native MFEM backend support".to_string(),
+    })
+}
+
+/// Reuse native MFEM's full H1(P2) basis to recover volume-averaged element
+/// fields without assuming Tet4-only edge connectivity.
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) struct P2VolumeAverageGradientWorkspace {
+    handle: *mut std::ffi::c_void,
+    phi_dof_count: usize,
+    element_count: usize,
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+impl P2VolumeAverageGradientWorkspace {
+    pub(crate) fn new(mesh: &fullmag_ir::MeshIR) -> Result<Self, crate::types::RunError> {
+        let mut packed = PackedNativeMesh::new(mesh);
+        packed.normalize_v3_one_owner_material_interfaces(mesh);
+        let desc = packed.descriptor(mesh);
+        let mut handle = std::ptr::null_mut();
+        let mut phi_dof_count = 0u64;
+        let mut element_count = 0u64;
+        let mut err_buf = [0 as std::ffi::c_char; 512];
+        let rc = unsafe {
+            ffi::fullmag_fem_p2_volume_average_gradient_workspace_create_v1(
+                &desc,
+                &mut handle,
+                &mut phi_dof_count,
+                &mut element_count,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 || handle.is_null() || phi_dof_count == 0 || element_count == 0 {
+            if !handle.is_null() {
+                unsafe {
+                    ffi::fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(handle);
+                }
+            }
+            let msg = unsafe { std::ffi::CStr::from_ptr(err_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(crate::types::RunError {
+                message: format!("failed to create MFEM P2 field-recovery workspace: {msg}"),
+            });
+        }
+        let phi_dof_count = match usize::try_from(phi_dof_count) {
+            Ok(value) => value,
+            Err(_) => {
+                unsafe {
+                    ffi::fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(handle);
+                }
+                return Err(crate::types::RunError {
+                    message: "MFEM P2 true-DOF count exceeds the runner address space".to_string(),
+                });
+            }
+        };
+        let element_count = match usize::try_from(element_count) {
+            Ok(value) => value,
+            Err(_) => {
+                unsafe {
+                    ffi::fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(handle);
+                }
+                return Err(crate::types::RunError {
+                    message: "MFEM source element count exceeds the runner address space".to_string(),
+                });
+            }
+        };
+        Ok(Self {
+            handle,
+            phi_dof_count,
+            element_count,
+        })
+    }
+
+    pub(crate) fn phi_dof_count(&self) -> usize {
+        self.phi_dof_count
+    }
+
+    pub(crate) fn element_count(&self) -> usize {
+        self.element_count
+    }
+
+    pub(crate) fn evaluate(
+        &mut self,
+        phi_re: &[f64],
+        phi_im: &[f64],
+    ) -> Result<Vec<[f64; 6]>, crate::types::RunError> {
+        if phi_re.len() != self.phi_dof_count || phi_im.len() != self.phi_dof_count {
+            return Err(crate::types::RunError {
+                message: format!(
+                    "P2 field-recovery coefficient lengths {} and {} do not match {} true DOFs",
+                    phi_re.len(),
+                    phi_im.len(),
+                    self.phi_dof_count,
+                ),
+            });
+        }
+        let output_count = self.element_count.checked_mul(6).ok_or_else(|| {
+            crate::types::RunError {
+                message: "P2 element-field output size overflows the runner address space".to_string(),
+            }
+        })?;
+        let mut output = vec![0.0; output_count];
+        let mut err_buf = [0 as std::ffi::c_char; 512];
+        let rc = unsafe {
+            ffi::fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
+                self.handle,
+                phi_re.as_ptr(),
+                phi_im.as_ptr(),
+                self.phi_dof_count as u64,
+                output.as_mut_ptr(),
+                output.len() as u64,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            let msg = unsafe { std::ffi::CStr::from_ptr(err_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(crate::types::RunError {
+                message: format!("MFEM P2 element-field recovery failed: {msg}"),
+            });
+        }
+        Ok(output
+            .chunks_exact(6)
+            .map(|values| [values[0], values[1], values[2], values[3], values[4], values[5]])
+            .collect())
+    }
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+impl Drop for P2VolumeAverageGradientWorkspace {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                ffi::fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
+pub(crate) struct P2VolumeAverageGradientWorkspace;
+
+#[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
+impl P2VolumeAverageGradientWorkspace {
+    pub(crate) fn new(_mesh: &fullmag_ir::MeshIR) -> Result<Self, crate::types::RunError> {
+        Err(crate::types::RunError {
+            message: "P2 element-field recovery requires native MFEM backend support".to_string(),
+        })
+    }
+
+    pub(crate) fn phi_dof_count(&self) -> usize {
+        0
+    }
+
+    pub(crate) fn element_count(&self) -> usize {
+        0
+    }
+
+    pub(crate) fn evaluate(
+        &mut self,
+        _phi_re: &[f64],
+        _phi_im: &[f64],
+    ) -> Result<Vec<[f64; 6]>, crate::types::RunError> {
+        Err(crate::types::RunError {
+            message: "P2 element-field recovery requires native MFEM backend support".to_string(),
+        })
+    }
+}
+
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 struct PackedNativeMixedBodyCertificate {
     body_markers: Vec<u32>,
@@ -4931,6 +5150,7 @@ impl NativeFemBackend {
                         Some("legacy") => 1,
                         Some("dipole") | None => 2,
                         Some("user") => 3,
+                        Some("local_dipole") => 4,
                         _ => 2,
                     },
                     _ => 0,

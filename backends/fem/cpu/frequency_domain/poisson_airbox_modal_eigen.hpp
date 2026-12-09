@@ -133,6 +133,8 @@ struct PoissonAirboxEigenBlockProblem {
     std::uint32_t progress_total_subwindows = 0;
     double progress_subwindow_elapsed_seconds = 0.0;
     double progress_window_elapsed_seconds = 0.0;
+    std::uint32_t magnetization_order = 1u;
+    std::uint32_t potential_order = 1u;
 };
 
 enum class PoissonAirboxModalLinearSolverRole : std::uint8_t {

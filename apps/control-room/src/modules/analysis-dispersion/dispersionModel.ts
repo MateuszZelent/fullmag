@@ -17,7 +17,12 @@ import {
   type DerivedDatasetRegistry,
 } from "@/kernel/analysis";
 import type { ControlRoomApiTargetLike } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+import {
+  classifyWavevectorAxis,
+  type WavevectorAxisLabel,
+} from "@/shared/domain/analysis/eigenWavevector";
 import { minMaxFinite } from "@/shared/charts/ScientificEChart";
+import type { SelectedFourierMode } from "./dispersionStore";
 import {
   buildDispersionGrid2D,
   computeNonReciprocityShift,
@@ -242,7 +247,8 @@ export interface ResolvedDispersionBundle {
     | "ANALYTIC MODEL"
     | "SIMULATED 2D"
     | "ANALYTIC MODEL + 1D SIM"
-    | "SIMULATED FEM + KS";
+    | "SIMULATED FEM + KS"
+    | "SIMULATED BLOCH + KS";
   readonly provenanceSummary: string;
   readonly activeDerivedDataset: DerivedDataset | null;
   readonly availableDerivedDatasets: readonly DerivedDataset[];
@@ -1373,6 +1379,9 @@ export interface ResolveDispersionBundleInput {
   readonly nativeFourierHeatmap?: Dispersion1DHeatmapData | null;
   readonly nativeFourierPoints?: readonly Dispersion1DSimulatedPoint[];
   readonly nativeFourierModeCount?: number | null;
+  readonly nativeBlochPoints?: readonly Dispersion1DSimulatedPoint[];
+  readonly nativeBlochModeCount?: number | null;
+  readonly nativeBlochKPointCount?: number | null;
   readonly api?: ControlRoomApiTargetLike | null;
   readonly sessionScopeKey?: string | null;
   readonly ownerKey?: string | null;
@@ -1543,7 +1552,9 @@ export function resolveDispersionBundle(
       ? parsed.points1D
       : input.nativeFourierPoints
         ? [...input.nativeFourierPoints]
-        : [];
+        : input.nativeBlochPoints
+          ? [...input.nativeBlochPoints]
+          : [];
   const effectiveHeatmap1D = parsed.heatmap1D ?? input.nativeFourierHeatmap ?? null;
   const simulatedFourierModeCount =
     typeof input.nativeFourierModeCount === "number" && input.nativeFourierModeCount > 0
@@ -1551,22 +1562,39 @@ export function resolveDispersionBundle(
       : 0;
   const hasSimulatedFourierSpectrum =
     !hasSimulated2DGrid && simulatedFourierModeCount > 0 && effectiveHeatmap1D !== null;
+  const simulatedBlochModeCount =
+    typeof input.nativeBlochModeCount === "number" && input.nativeBlochModeCount > 0
+      ? input.nativeBlochModeCount
+      : 0;
+  const simulatedBlochKPointCount =
+    typeof input.nativeBlochKPointCount === "number" && input.nativeBlochKPointCount > 0
+      ? input.nativeBlochKPointCount
+      : 0;
+  const hasSimulatedBlochDispersion =
+    !hasSimulated2DGrid &&
+    !hasSimulatedFourierSpectrum &&
+    simulatedBlochModeCount > 0 &&
+    effectivePoints1D.length > 0;
 
   const provenanceBadge = hasSimulated2DGrid
     ? "SIMULATED 2D"
     : hasSimulatedFourierSpectrum
       ? "SIMULATED FEM + KS"
-      : effectivePoints1D.length > 0
-        ? "ANALYTIC MODEL + 1D SIM"
-        : "ANALYTIC MODEL";
+      : hasSimulatedBlochDispersion
+        ? "SIMULATED BLOCH + KS"
+        : effectivePoints1D.length > 0
+          ? "ANALYTIC MODEL + 1D SIM"
+          : "ANALYTIC MODEL";
 
   const provenanceSummary = hasSimulated2DGrid
     ? `2D simulated dispersion grid (${activeDerivedDataset?.label ?? "derived"})`
     : hasSimulatedFourierSpectrum
       ? `Simulated FEM Fourier spectrum (${simulatedFourierModeCount} modes) with ${modelMeta.name} analytic overlay`
-      : effectivePoints1D.length > 0
-        ? `${modelMeta.name} analytic surface with ${effectivePoints1D.length} simulated dispersion modes`
-        : `${modelMeta.name} analytic dispersion model`;
+      : hasSimulatedBlochDispersion
+        ? `Simulated FEM Bloch dispersion (${simulatedBlochModeCount} modes · ${simulatedBlochKPointCount || "multi"} k-pts) with ${modelMeta.name} analytic overlay`
+        : effectivePoints1D.length > 0
+          ? `${modelMeta.name} analytic surface with ${effectivePoints1D.length} simulated dispersion modes`
+          : `${modelMeta.name} analytic dispersion model`;
 
   return {
     uiRegime: input.uiRegime,
@@ -2534,18 +2562,63 @@ export function generateDispersionPythonSnippet(
 
 export interface NativeEigenFourierSpectrumMode {
   readonly modeIndex: number;
+  readonly modeId?: string;
   readonly frequencyGHz: number;
-  readonly frequencyImagGHz: number | null;
+  readonly frequencyImagGHz?: number | null;
   readonly intensityTotal: readonly number[];
   readonly intensityByComponent: Readonly<Record<string, readonly number[]>>;
+  readonly amplitudesRealByComponent?: Readonly<Record<string, readonly number[]>>;
+  readonly amplitudesImagByComponent?: Readonly<Record<string, readonly number[]>>;
+  readonly fieldAvailable?: boolean;
 }
 
 export interface NativeEigenFourierSpectrumPayload {
-  readonly schemaVersion: string;
+  readonly schemaVersion?: string;
   readonly weighting: string;
+  readonly normalization?: string;
+  readonly observable?: string;
+  readonly window?: string;
+  readonly runId?: string;
+  readonly generationId?: string;
   readonly components: readonly string[];
   readonly kVectorsRadPerM: readonly (readonly [number, number, number])[];
   readonly modes: readonly NativeEigenFourierSpectrumMode[];
+}
+
+export interface RankedFourierKModeCandidate {
+  readonly modeIndex: number;
+  readonly modeId: string;
+  readonly frequencyGHz: number;
+  readonly frequencyImagGHz: number | null;
+  readonly weight: number;
+  readonly phaseAlignmentRad: number;
+  readonly clusterId: number;
+  readonly clusterSize: number;
+  readonly clusterSubspaceWeight: number;
+  readonly fieldAvailable?: boolean;
+}
+
+export interface RankedFourierKCluster {
+  readonly clusterId: number;
+  readonly modeIndices: readonly number[];
+  readonly modeIds: readonly string[];
+  readonly centerFrequencyGHz: number;
+  readonly subspaceWeight: number;
+}
+
+export interface FourierKRankingResult {
+  readonly requestedKRadPerM: readonly [number, number, number];
+  readonly resolvedKRadPerM: readonly [number, number, number];
+  readonly resolvedKIndex: number;
+  readonly kDistanceRadPerM: number;
+  readonly samplingMode: "exact_grid_sample" | "nearest_grid_sample";
+  readonly normalization: string;
+  readonly schemaVersion: string;
+  readonly runId?: string;
+  readonly generationId?: string;
+  readonly component: string;
+  readonly candidates: readonly RankedFourierKModeCandidate[];
+  readonly clusters: readonly RankedFourierKCluster[];
 }
 
 export interface FourierDispersionModePeak {
@@ -2554,6 +2627,10 @@ export interface FourierDispersionModePeak {
   readonly kCoordRadPerUm: number;
   readonly peakIntensity: number;
   readonly totalPower: number;
+  /** Symmetric twin peak `-k` (rad/μm) when `I(-k) >= 0.35 * I(k)` and `|k| > 0.25`; otherwise `null`. */
+  readonly mirrorKCoordRadPerUm: number | null;
+  /** Spectral intensity ratio `I(-k_peak) / I(k_peak)` in `[0, 1]`. */
+  readonly mirrorIntensityRatio: number;
 }
 
 export interface FourierDispersionSpectrumGrid {
@@ -2579,13 +2656,22 @@ export interface FourierDispersionSpectrumGrid {
 
 export function parseNativeFourierSpectrumPayload(
   raw: unknown,
+  context?: {
+    readonly runId?: string;
+    readonly generationId?: string;
+  },
 ): NativeEigenFourierSpectrumPayload | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
-  if (obj.schema_version !== "eigen_fourier_spectrum.v1") return null;
+  const schemaVersion =
+    obj.schema_version === "eigen_fourier_spectrum.v1" ||
+    obj.schema_version === "eigen_fourier_spectrum.v2"
+      ? obj.schema_version
+      : null;
+  if (!schemaVersion) return null;
   const rawK = obj.k_vectors_rad_per_m;
   const rawModes = obj.modes;
-  if (!Array.isArray(rawK) || rawK.length < 2 || !Array.isArray(rawModes) || rawModes.length === 0) {
+  if (!Array.isArray(rawK) || rawK.length < 1 || !Array.isArray(rawModes) || rawModes.length === 0) {
     return null;
   }
 
@@ -2604,6 +2690,27 @@ export function parseNativeFourierSpectrumPayload(
     ? obj.components.filter((c): c is string => typeof c === "string")
     : [];
 
+  const parseComponentRecord = (
+    rawMap: unknown,
+    nonNegativeOnly: boolean,
+  ): Record<string, readonly number[]> | undefined => {
+    if (!rawMap || typeof rawMap !== "object") return undefined;
+    const out: Record<string, readonly number[]> = {};
+    let count = 0;
+    for (const [key, arr] of Object.entries(rawMap as Record<string, unknown>)) {
+      if (Array.isArray(arr) && arr.length === kVectors.length) {
+        const parsedArr: number[] = new Array(kVectors.length);
+        for (let j = 0; j < kVectors.length; j++) {
+          const v = Number(arr[j]);
+          parsedArr[j] = Number.isFinite(v) && (!nonNegativeOnly || v > 0) ? v : 0;
+        }
+        out[key] = parsedArr;
+        count++;
+      }
+    }
+    return count > 0 ? out : undefined;
+  };
+
   const modes: NativeEigenFourierSpectrumMode[] = [];
   for (let i = 0; i < rawModes.length; i++) {
     const item = rawModes[i];
@@ -2619,33 +2726,53 @@ export function parseNativeFourierSpectrumPayload(
       const v = Number(total[j]);
       intensityTotal[j] = Number.isFinite(v) && v > 0 ? v : 0;
     }
-    const byComp: Record<string, readonly number[]> = {};
-    if (rec.intensity_by_component && typeof rec.intensity_by_component === "object") {
-      for (const [key, arr] of Object.entries(rec.intensity_by_component as Record<string, unknown>)) {
-        if (Array.isArray(arr) && arr.length === kVectors.length) {
-          const parsedArr: number[] = new Array(kVectors.length);
-          for (let j = 0; j < kVectors.length; j++) {
-            const v = Number(arr[j]);
-            parsedArr[j] = Number.isFinite(v) && v > 0 ? v : 0;
-          }
-          byComp[key] = parsedArr;
-        }
-      }
-    }
+    const byComp = parseComponentRecord(rec.intensity_by_component, true) ?? {};
+    const ampsRe = parseComponentRecord(rec.amplitudes_real_by_component, false);
+    const ampsIm = parseComponentRecord(rec.amplitudes_imag_by_component, false);
     const imagHz = rec.frequency_imag_hz != null ? Number(rec.frequency_imag_hz) : Number.NaN;
+    const modeIndex = Number.isFinite(Number(rec.mode_index)) ? Number(rec.mode_index) : i;
+    const modeId =
+      typeof rec.mode_id === "string" && rec.mode_id.trim().length > 0
+        ? rec.mode_id
+        : `mode-${String(Math.max(0, Math.round(modeIndex))).padStart(4, "0")}`;
     modes.push({
-      modeIndex: Number.isFinite(Number(rec.mode_index)) ? Number(rec.mode_index) : i,
+      modeIndex,
+      modeId,
       frequencyGHz: freqHz * 1e-9,
       frequencyImagGHz: Number.isFinite(imagHz) ? imagHz * 1e-9 : null,
       intensityTotal,
       intensityByComponent: byComp,
+      ...(ampsRe ? { amplitudesRealByComponent: ampsRe } : {}),
+      ...(ampsIm ? { amplitudesImagByComponent: ampsIm } : {}),
+      ...(typeof rec.field_available === "boolean"
+        ? { fieldAvailable: rec.field_available }
+        : {}),
     });
   }
 
   if (modes.length === 0) return null;
+  const normalization =
+    typeof obj.normalization === "string"
+      ? obj.normalization
+      : schemaVersion === "eigen_fourier_spectrum.v2"
+        ? "v2_volume_weighted_mean"
+        : "v1_fem_volume";
+  const resolvedRunId =
+    typeof obj.run_id === "string" && obj.run_id.trim().length > 0
+      ? obj.run_id
+      : context?.runId;
+  const resolvedGenerationId =
+    typeof obj.generation_id === "string" && obj.generation_id.trim().length > 0
+      ? obj.generation_id
+      : context?.generationId;
   return {
-    schemaVersion: "eigen_fourier_spectrum.v1",
+    schemaVersion,
     weighting: typeof obj.weighting === "string" ? obj.weighting : "fem_volume",
+    normalization,
+    ...(typeof obj.observable === "string" ? { observable: obj.observable } : {}),
+    ...(typeof obj.window === "string" ? { window: obj.window } : {}),
+    ...(resolvedRunId ? { runId: resolvedRunId } : {}),
+    ...(resolvedGenerationId ? { generationId: resolvedGenerationId } : {}),
     components,
     kVectorsRadPerM: kVectors,
     modes,
@@ -2740,12 +2867,43 @@ export function buildFourierDispersionHeatmap(
       }
     }
     const peakK = kAxisRadPerUm[bestIdx] ?? 0;
+    // Audit H7: Match true opposite-sign wavevector partner ||k_j + k_best|| <= tol
+    // rather than assuming symmetric reversed-index ordering (nK - 1 - bestIdx).
+    const bestVec = payload.kVectorsRadPerM[bestIdx]!;
+    const bestVecNorm = Math.hypot(bestVec[0], bestVec[1], bestVec[2]);
+    const oppositeTol = Math.max(1e-6 * bestVecNorm, 1e-3);
+    let mirrorIdx = -1;
+    let bestOppDist = oppositeTol;
+    if (bestVecNorm > 1e-3) {
+      for (let ik = 0; ik < nK; ik++) {
+        if (ik === bestIdx) continue;
+        const cand = payload.kVectorsRadPerM[ik]!;
+        const dist = Math.hypot(
+          cand[0] + bestVec[0],
+          cand[1] + bestVec[1],
+          cand[2] + bestVec[2],
+        );
+        if (dist <= bestOppDist) {
+          bestOppDist = dist;
+          mirrorIdx = ik;
+        }
+      }
+    }
+    const mirrorVal = mirrorIdx >= 0 && mirrorIdx < nK ? (weights[mirrorIdx] ?? 0) : 0;
+    const mirrorIntensityRatio =
+      bestVal > 0 && mirrorIdx >= 0 ? Math.min(1, Math.max(0, mirrorVal / bestVal)) : 0;
+    const mirrorKCoordRadPerUm =
+      Math.abs(peakK) > 0.25 && mirrorIdx >= 0 && mirrorIntensityRatio >= 0.35
+        ? (kAxisRadPerUm[mirrorIdx] ?? -peakK)
+        : null;
     modePeaks.push({
       modeIndex: mode.modeIndex,
       frequencyGHz: f0,
       kCoordRadPerUm: peakK,
       peakIntensity: Math.max(0, bestVal),
       totalPower,
+      mirrorKCoordRadPerUm,
+      mirrorIntensityRatio,
     });
     if (bestVal > 0) {
       simulated1DPoints.push({
@@ -2755,20 +2913,14 @@ export function buildFourierDispersionHeatmap(
         freqGHz: f0,
         intensity: bestVal,
       });
-      if (Math.abs(peakK) > 0.25) {
-        // Also record symmetric peak if opposite sign has >= 60% of peak power (standing wave)
-        const mirrorIdx = nK - 1 - bestIdx;
-        const mirrorVal = weights[mirrorIdx] ?? 0;
-        if (mirrorVal >= 0.6 * bestVal && mirrorIdx !== bestIdx) {
-          const mirrorK = kAxisRadPerUm[mirrorIdx] ?? -peakK;
-          simulated1DPoints.push({
-            kCoordRadPerUm: mirrorK,
-            kzRadPerUm: 0,
-            kyRadPerUm: mirrorK,
-            freqGHz: f0,
-            intensity: mirrorVal,
-          });
-        }
+      if (mirrorKCoordRadPerUm !== null && mirrorIntensityRatio >= 0.6) {
+        simulated1DPoints.push({
+          kCoordRadPerUm: mirrorKCoordRadPerUm,
+          kzRadPerUm: 0,
+          kyRadPerUm: mirrorKCoordRadPerUm,
+          freqGHz: f0,
+          intensity: mirrorVal,
+        });
       }
     }
 
@@ -2842,5 +2994,280 @@ export function buildFourierDispersionHeatmap(
       label: `FEM Fourier (${payload.modes.length} modes)`,
     },
     simulated1DPoints,
+  };
+}
+
+/**
+ * Resolves the nearest physical eigenmode peak in `(k, f)` for a FEM Fourier
+ * dispersion heatmap. Only mirrors a mode peak to `-k` when the actual Fourier
+ * spectrum has significant symmetric twin weight (`mirrorKCoordRadPerUm !== null`),
+ * preventing asymmetric / nonreciprocal `+k` vs `-k` modes from falsely collapsing
+ * onto one another, while tagging symmetric `k=0` standing-wave twin peaks.
+ */
+export function pickNearestFourierMode(
+  grid: FourierDispersionSpectrumGrid,
+  kRadPerUm: number,
+  freqGHz: number,
+  options: {
+    readonly payload?: NativeEigenFourierSpectrumPayload | null;
+    readonly viewKMin?: number;
+    readonly viewKMax?: number;
+    readonly viewFMin?: number;
+    readonly viewFMax?: number;
+    readonly axisLabel?: WavevectorAxisLabel;
+    readonly axisUnit?: readonly [number, number, number];
+  } = {},
+): SelectedFourierMode | null {
+  const kMin = options.viewKMin ?? grid.kMinRadPerUm;
+  const kMax = options.viewKMax ?? grid.kMaxRadPerUm;
+  const fMin = options.viewFMin ?? grid.fMinGHz;
+  const fMax = options.viewFMax ?? grid.fMaxGHz;
+  const kSpan = Math.max(1e-6, kMax - kMin);
+  const fSpan = Math.max(1e-6, fMax - fMin);
+
+  let axisLabel: WavevectorAxisLabel = options.axisLabel ?? "k_x";
+  let axisUnit: readonly [number, number, number] = options.axisUnit ?? [1, 0, 0];
+  if (!options.axisLabel || !options.axisUnit) {
+    const kVecs = options.payload?.kVectorsRadPerM;
+    if (kVecs && kVecs.length >= 2) {
+      const first = kVecs[0]!;
+      const last = kVecs[kVecs.length - 1]!;
+      const classified = classifyWavevectorAxis(
+        last[0] - first[0],
+        last[1] - first[1],
+        last[2] - first[2],
+      );
+      axisLabel = options.axisLabel ?? classified.axisLabel;
+      axisUnit = options.axisUnit ?? classified.axisUnit;
+    }
+  }
+  const [ux, uy, uz] = axisUnit;
+
+  let best: { mode: SelectedFourierMode; distSq: number } | null = null;
+  for (let i = 0; i < grid.modePeaks.length; i++) {
+    const pk = grid.modePeaks[i]!;
+    if (pk.peakIntensity <= 0) continue;
+    const df = (pk.frequencyGHz - freqGHz) / fSpan;
+
+    // Candidate 1: primary global Fourier peak of this eigenmode
+    const dkPrimary = (pk.kCoordRadPerUm - kRadPerUm) / kSpan;
+    let dk = dkPrimary;
+    let pickedK = pk.kCoordRadPerUm;
+    let partnerK = pk.mirrorKCoordRadPerUm;
+
+    // Candidate 2: symmetric twin peak ONLY when the mode actually carries
+    // significant standing-wave power on the opposite side of k = 0.
+    if (pk.mirrorKCoordRadPerUm !== null) {
+      const dkMirror = (pk.mirrorKCoordRadPerUm - kRadPerUm) / kSpan;
+      if (Math.abs(dkMirror) < Math.abs(dkPrimary)) {
+        dk = dkMirror;
+        pickedK = pk.mirrorKCoordRadPerUm;
+        partnerK = pk.kCoordRadPerUm;
+      }
+    }
+
+    const distSq = dk * dk + df * df;
+    if (!best || distSq < best.distSq) {
+      const sourceMode = options.payload?.modes.find((m) => m.modeIndex === pk.modeIndex);
+      best = {
+        distSq,
+        mode: {
+          modeIndex: pk.modeIndex,
+          modeId:
+            sourceMode?.modeId ??
+            `mode-${String(Math.max(0, Math.round(pk.modeIndex))).padStart(4, "0")}`,
+          frequencyGHz: pk.frequencyGHz,
+          kCoordRadPerUm: pickedK,
+          peakIntensity: pk.peakIntensity,
+          ...(options.payload?.runId ? { runId: options.payload.runId } : {}),
+          ...(options.payload?.generationId
+            ? { generationId: options.payload.generationId }
+            : {}),
+          ...(typeof sourceMode?.fieldAvailable === "boolean"
+            ? { fieldAvailable: sourceMode.fieldAvailable }
+            : {}),
+          axisLabel,
+          kVectorRadPerM: [
+            pickedK * 1e6 * ux,
+            pickedK * 1e6 * uy,
+            pickedK * 1e6 * uz,
+          ],
+          mirrorKCoordRadPerUm: partnerK,
+          isSymmetricStandingWave: pk.mirrorKCoordRadPerUm !== null,
+        },
+      };
+    }
+  }
+  return best ? best.mode : null;
+}
+
+/**
+ * Ranks all eigenmode candidates and near-degenerate clusters at a requested
+ * 3D wavevector `k_*` (rad/m), explicitly distinguishing exact grid hits from
+ * nearest-grid-sample lookups and preserving signed `+k` vs `-k`, stable mode
+ * IDs, missing-field flags, and run/generation identity (Audit §5.2–§5.3, §8).
+ */
+export function rankFourierModesAtK(
+  payload: NativeEigenFourierSpectrumPayload,
+  targetKRadPerM: readonly [number, number, number],
+  options: {
+    readonly component?: string;
+    readonly fMinGHz?: number | null;
+    readonly fMaxGHz?: number | null;
+    readonly clusterTolGHz?: number;
+  } = {},
+): FourierKRankingResult | null {
+  const kVecs = payload.kVectorsRadPerM;
+  if (kVecs.length === 0 || payload.modes.length === 0) return null;
+
+  let bestIdx = 0;
+  let bestDistSq = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < kVecs.length; i++) {
+    const k = kVecs[i]!;
+    const dx = k[0] - targetKRadPerM[0];
+    const dy = k[1] - targetKRadPerM[1];
+    const dz = k[2] - targetKRadPerM[2];
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 < bestDistSq) {
+      bestDistSq = d2;
+      bestIdx = i;
+    }
+  }
+  const resolvedK = kVecs[bestIdx]!;
+  const kDistance = Math.sqrt(bestDistSq);
+  const kScale = Math.max(
+    1,
+    Math.hypot(targetKRadPerM[0], targetKRadPerM[1], targetKRadPerM[2]),
+  );
+  const samplingMode: "exact_grid_sample" | "nearest_grid_sample" =
+    kDistance <= 1e-6 * kScale ? "exact_grid_sample" : "nearest_grid_sample";
+
+  const comp = options.component && options.component !== "total" ? options.component : "total";
+  const clusterTolGHz = Math.max(0, options.clusterTolGHz ?? 0.005);
+
+  const filtered: {
+    readonly modeIndex: number;
+    readonly modeId: string;
+    readonly frequencyGHz: number;
+    readonly frequencyImagGHz: number | null;
+    readonly weight: number;
+    readonly phaseAlignmentRad: number;
+    readonly fieldAvailable?: boolean;
+  }[] = [];
+
+  for (let i = 0; i < payload.modes.length; i++) {
+    const m = payload.modes[i]!;
+    if (options.fMinGHz != null && m.frequencyGHz < options.fMinGHz) continue;
+    if (options.fMaxGHz != null && m.frequencyGHz > options.fMaxGHz) continue;
+    const series =
+      comp !== "total" && m.intensityByComponent[comp]
+        ? m.intensityByComponent[comp]!
+        : m.intensityTotal;
+    const weight = Math.max(0, series[bestIdx] ?? 0);
+    let phaseAlignmentRad = 0;
+    let largestAmplitude = 1e-15;
+    for (const axis of comp === "total" ? ["x", "y", "z"] : [comp]) {
+      const re = m.amplitudesRealByComponent?.[axis]?.[bestIdx];
+      const im = m.amplitudesImagByComponent?.[axis]?.[bestIdx];
+      if (re === undefined || im === undefined) continue;
+      const amplitude = Math.hypot(re, im);
+      if (amplitude > largestAmplitude) {
+        largestAmplitude = amplitude;
+        phaseAlignmentRad = -Math.atan2(im, re);
+      }
+    }
+    const fieldAvailable =
+      m.fieldAvailable;
+    filtered.push({
+      modeIndex: m.modeIndex,
+      modeId:
+        m.modeId ??
+        `mode-${String(Math.max(0, Math.round(m.modeIndex))).padStart(4, "0")}`,
+      frequencyGHz: m.frequencyGHz,
+      frequencyImagGHz: m.frequencyImagGHz ?? null,
+      weight,
+      phaseAlignmentRad,
+      fieldAvailable,
+    });
+  }
+
+  // Group near-degenerate modes by frequency within clusterTolGHz
+  const freqSorted = filtered.map((_, idx) => idx).sort((a, b) => {
+    const fa = filtered[a]!.frequencyGHz;
+    const fb = filtered[b]!.frequencyGHz;
+    return fa !== fb ? fa - fb : filtered[a]!.modeIndex - filtered[b]!.modeIndex;
+  });
+  const groups: number[][] = [];
+  for (const idx of freqSorted) {
+    const last = groups[groups.length - 1];
+    if (last && Math.abs(filtered[idx]!.frequencyGHz - filtered[last[0]!]!.frequencyGHz) <= clusterTolGHz) {
+      last.push(idx);
+    } else {
+      groups.push([idx]);
+    }
+  }
+
+  const clusterInfo = new Map<number, { clusterId: number; size: number; subspaceWeight: number }>();
+  const clusters: RankedFourierKCluster[] = groups.map((group, clusterId) => {
+    let fSum = 0;
+    let wSum = 0;
+    const modeIndices: number[] = [];
+    const modeIds: string[] = [];
+    for (const idx of group) {
+      const m = filtered[idx]!;
+      fSum += m.frequencyGHz;
+      wSum += m.weight;
+      modeIndices.push(m.modeIndex);
+      modeIds.push(m.modeId);
+    }
+    for (const idx of group) {
+      clusterInfo.set(idx, { clusterId, size: group.length, subspaceWeight: wSum });
+    }
+    return {
+      clusterId,
+      modeIndices,
+      modeIds,
+      centerFrequencyGHz: fSum / group.length,
+      subspaceWeight: wSum,
+    };
+  });
+
+  const candidates: RankedFourierKModeCandidate[] = filtered
+    .map((m, idx) => {
+      const ci = clusterInfo.get(idx)!;
+      return {
+        modeIndex: m.modeIndex,
+        modeId: m.modeId,
+        frequencyGHz: m.frequencyGHz,
+        frequencyImagGHz: m.frequencyImagGHz,
+        weight: m.weight,
+        phaseAlignmentRad: m.phaseAlignmentRad,
+        clusterId: ci.clusterId,
+        clusterSize: ci.size,
+        clusterSubspaceWeight: ci.subspaceWeight,
+        fieldAvailable: m.fieldAvailable,
+      };
+    })
+    .sort((a, b) =>
+      b.weight !== a.weight
+        ? b.weight - a.weight
+        : a.frequencyGHz !== b.frequencyGHz
+          ? a.frequencyGHz - b.frequencyGHz
+          : a.modeIndex - b.modeIndex,
+    );
+
+  return {
+    requestedKRadPerM: targetKRadPerM,
+    resolvedKRadPerM: resolvedK,
+    resolvedKIndex: bestIdx,
+    kDistanceRadPerM: kDistance,
+    samplingMode,
+    normalization: payload.normalization ?? payload.weighting,
+    schemaVersion: payload.schemaVersion ?? "eigen_fourier_spectrum.v1",
+    ...(payload.runId ? { runId: payload.runId } : {}),
+    ...(payload.generationId ? { generationId: payload.generationId } : {}),
+    component: comp,
+    candidates,
+    clusters,
   };
 }

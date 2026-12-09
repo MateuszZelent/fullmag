@@ -8,9 +8,13 @@ import {
   useAnalysisRunCatalogSelector,
 } from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
+import { loadNativeBlochDispersionForSource } from "@/shared/domain/analysis/blochDispersionLoader";
 import { fetchModalWindowCompletenessForSource } from "@/modules/inspector/public";
 import { extractScenePhysicsMaterialPatch } from "@/shared/domain/analysis/sceneMaterialSync";
-import { fetchRunScopedFourierSpectrumV1 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+import {
+  fetchRunScopedFourierSpectrumV1,
+  fetchRunScopedFourierSpectrumV2,
+} from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import {
   extractDispersionMaterialFromScene,
   parseNativeFourierSpectrumPayload,
@@ -23,7 +27,7 @@ import {
 
 let activeSyncedSpectrumKey: string | null = null;
 let activeSyncedMaterialKey: string | null = null;
-let inFlightSourceKey: string | null = null;
+let inFlightSource: { key: string; controller: AbortController } | null = null;
 
 /**
  * Keeps `dispersionModuleStore` synchronized with the active session's native
@@ -41,6 +45,11 @@ export function useDispersionSessionSync(): void {
     activeSource && (activeSource.kind === "saved-run" || activeSource.kind === "active-study")
       ? activeSource.runId
       : null;
+  const catalogSessionRun = useAnalysisRunCatalogSelector((s) => s.activeSessionRunId);
+  const requestedRun = activeSourceKind === "active-study" &&
+    (activeSourceRunId === "current" || activeSourceRunId === "run:current")
+    ? catalogSessionRun
+    : activeSourceRunId;
   const activeSourceFolderPath =
     activeSource?.kind === "saved-run" ? activeSource.folderPath : undefined;
   const activeSourceProjectId =
@@ -68,28 +77,31 @@ export function useDispersionSessionSync(): void {
     if (!kernelApi) {
       activeSyncedSpectrumKey = null;
       activeSyncedMaterialKey = null;
-      inFlightSourceKey = null;
+      inFlightSource = null;
       dispersionModuleStore.setNativeFourierSpectrum(null);
+      dispersionModuleStore.setNativeBlochDispersion(null);
       return;
     }
 
     const apiBaseUrl =
       typeof kernelApi.getBaseUrl === "function" ? kernelApi.getBaseUrl() : "";
     const recoveryStateKey = `${activeCatalogRunLifecycle}:${activeCatalogRunRecoveryStatus}:${activeCatalogRunRecoveredGenId}`;
-    const sourceKey = `${apiBaseUrl}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}::${activeSourceRunId ?? ""}::${recoveryStateKey}`;
+    const sourceKey = `${apiBaseUrl}::${activeSessionScopeKey ?? ""}::${activeSourceId ?? "__current_session__"}::${activeSourceRunId ?? ""}::${requestedRun ?? ""}::${activeSourceFolderPath ?? ""}::${activeSourceProjectId ?? ""}::${recoveryStateKey}`;
     const currentSpectrum = dispersionModuleStore.get().nativeFourierSpectrum;
+    const currentBloch = dispersionModuleStore.get().nativeBlochDispersion;
     if (
-      (activeSyncedSpectrumKey === sourceKey && currentSpectrum !== null) ||
-      inFlightSourceKey === sourceKey
+      (activeSyncedSpectrumKey === sourceKey && (currentSpectrum !== null || currentBloch !== null)) ||
+      inFlightSource?.key === sourceKey
     ) {
       return;
     }
 
     const controller = new AbortController();
     let alive = true;
-    inFlightSourceKey = sourceKey;
-    if (activeSyncedSpectrumKey !== sourceKey && currentSpectrum !== null) {
+    inFlightSource = { key: sourceKey, controller };
+    if (activeSyncedSpectrumKey !== sourceKey) {
       dispersionModuleStore.setNativeFourierSpectrum(null);
+      dispersionModuleStore.setNativeBlochDispersion(null);
     }
 
     const syncSceneMaterial = () => {
@@ -140,11 +152,36 @@ export function useDispersionSessionSync(): void {
     syncSceneMaterial();
 
     const loadFourierSpectrum = async () => {
+      if (activeSourceKind && activeSourceKind !== "saved-run" && activeSourceKind !== "active-study") return null;
       const useRunScoped =
         activeSourceKind === "saved-run" &&
         activeSourceRunId &&
         activeSourceRunId !== "current" &&
         activeSourceRunId !== "run:current";
+      const fetchRunV2ThenV1 = async (
+        runId: string,
+        query: { folder_path?: string; project_id?: string } | undefined,
+      ) => {
+        try {
+          const v2 = await fetchRunScopedFourierSpectrumV2(
+            runId,
+            query,
+            { api: kernelApi, sessionless: true },
+            { signal: controller.signal },
+          );
+          if (v2?.status === "ready" && v2.payload) {
+            return v2;
+          }
+        } catch {
+          // Legacy runs may only publish v1; fall back cleanly.
+        }
+        return fetchRunScopedFourierSpectrumV1(
+          runId,
+          query,
+          { api: kernelApi, sessionless: true },
+          { signal: controller.signal },
+        );
+      };
       if (useRunScoped) {
         const query =
           activeSourceFolderPath || activeSourceProjectId
@@ -153,12 +190,19 @@ export function useDispersionSessionSync(): void {
                 ...(activeSourceProjectId ? { project_id: activeSourceProjectId } : {}),
               }
             : undefined;
-        return fetchRunScopedFourierSpectrumV1(
-          activeSourceRunId,
-          query,
-          { api: kernelApi, sessionless: true },
-          { signal: controller.signal },
-        );
+        return fetchRunV2ThenV1(activeSourceRunId, query);
+      }
+      if (typeof kernelApi.analysis?.frequencyDomain?.eigenFourierSpectrumV2 === "function") {
+        try {
+          const liveV2 = await kernelApi.analysis.frequencyDomain.eigenFourierSpectrumV2({
+            signal: controller.signal,
+          });
+          if (liveV2?.status === "ready" && liveV2.payload) {
+            return liveV2;
+          }
+        } catch {
+          // Fall through to live v1 or run-scoped v2/v1.
+        }
       }
       if (typeof kernelApi.analysis?.frequencyDomain?.eigenFourierSpectrumV1 === "function") {
         try {
@@ -173,41 +217,77 @@ export function useDispersionSessionSync(): void {
         }
       }
       if (activeSourceRunId && activeSourceRunId !== "current" && activeSourceRunId !== "run:current") {
-        return fetchRunScopedFourierSpectrumV1(
-          activeSourceRunId,
-          undefined,
-          { api: kernelApi, sessionless: true },
-          { signal: controller.signal },
-        );
+        return fetchRunV2ThenV1(activeSourceRunId, undefined);
       }
       return null;
     };
 
+    const loadBlochDispersion = async () => {
+      if (!activeSource || (activeSource.kind !== "saved-run" && activeSource.kind !== "active-study")) {
+        return null;
+      }
+      return loadNativeBlochDispersionForSource(
+        activeSource,
+        {
+          clientOptions: {
+            api: kernelApi,
+            ...(activeSessionScopeKey ? { sessionScopeKey: activeSessionScopeKey } : {}),
+            sessionless: true,
+          },
+        },
+        controller.signal,
+      );
+    };
+
     void loadFourierSpectrum()
-      .then((resource) => {
+      .then(async (resource) => {
+        if (!alive || controller.signal.aborted) return;
+        const resourceMeta = resource as
+          | { readonly generation_id?: string | null; readonly run_id?: string | null }
+          | null
+          | undefined;
+        const parsedFourier =
+          resource?.status === "ready" && (!requestedRun || !resourceMeta?.run_id || requestedRun === resourceMeta.run_id)
+            ? parseNativeFourierSpectrumPayload(resource.payload, {
+                ...(activeSourceRunId ? { runId: activeSourceRunId } : {}),
+                ...(typeof resourceMeta?.run_id === "string" && resourceMeta.run_id
+                  ? { runId: resourceMeta.run_id }
+                  : {}),
+                ...(typeof resourceMeta?.generation_id === "string" && resourceMeta.generation_id
+                  ? { generationId: resourceMeta.generation_id }
+                  : {}),
+              })
+            : null;
+        dispersionModuleStore.setNativeFourierSpectrum(parsedFourier);
+        if (parsedFourier) {
+          activeSyncedSpectrumKey = sourceKey;
+          dispersionModuleStore.setNativeBlochDispersion(null);
+          return;
+        }
+        const parsedBloch = await loadBlochDispersion().catch(() => null);
         if (!alive || controller.signal.aborted) return;
         activeSyncedSpectrumKey = sourceKey;
-        const parsed =
-          resource?.status === "ready"
-            ? parseNativeFourierSpectrumPayload(resource.payload)
-            : null;
-        dispersionModuleStore.setNativeFourierSpectrum(parsed);
+        dispersionModuleStore.setNativeBlochDispersion(parsedBloch);
       })
-      .catch(() => {
+      .catch(async () => {
         if (!alive || controller.signal.aborted) return;
         dispersionModuleStore.setNativeFourierSpectrum(null);
+        const parsedBloch = await loadBlochDispersion().catch(() => null);
+        if (!alive || controller.signal.aborted) return;
+        activeSyncedSpectrumKey = sourceKey;
+        dispersionModuleStore.setNativeBlochDispersion(parsedBloch);
       })
       .finally(() => {
-        if (inFlightSourceKey === sourceKey) {
-          inFlightSourceKey = null;
+        if (inFlightSource?.controller === controller) {
+          inFlightSource = null;
         }
       });
 
     return () => {
       alive = false;
       controller.abort();
-      if (inFlightSourceKey === sourceKey) {
-        inFlightSourceKey = null;
+      if (inFlightSource?.controller === controller) {
+        inFlightSource = null;
       }
     };
   }, [
@@ -215,11 +295,13 @@ export function useDispersionSessionSync(): void {
     activeCatalogRunRecoveredGenId,
     activeCatalogRunRecoveryStatus,
     activeSessionScopeKey,
+    activeSource,
     activeSourceFolderPath,
     activeSourceId,
     activeSourceKind,
     activeSourceProjectId,
     activeSourceRunId,
+    requestedRun,
     kernelApi,
   ]);
 

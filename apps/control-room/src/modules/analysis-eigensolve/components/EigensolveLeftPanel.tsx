@@ -10,6 +10,9 @@ import {
   useDerivedDatasetRegistry,
   type AnalyzeModulePanelProps,
 } from "@/kernel/analysis";
+import {
+  formatModeWavevectorBadge,
+} from "@/shared/domain/analysis/eigenWavevector";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
@@ -31,10 +34,19 @@ import { useEigensolveSessionSync } from "../useEigensolveSessionSync";
 
 const SORT_OPTIONS: readonly { label: string; accessibleLabel: string; value: EigenModeSortKey }[] = [
   { label: "f", accessibleLabel: "Sort by frequency f", value: "frequency" },
+  { label: "k", accessibleLabel: "Sort by wavevector k", value: "wavevector" },
   { label: "η", accessibleLabel: "Sort by RF coupling efficiency eta", value: "eta" },
   { label: "Vₑ", accessibleLabel: "Sort by effective mode volume ratio V_eff/V", value: "veff" },
   { label: "αₑ", accessibleLabel: "Sort by effective damping alpha_eff", value: "alpha_eff" },
 ];
+
+const SORT_STATUS_LABELS: Readonly<Record<EigenModeSortKey, string>> = {
+  frequency: "frequency, low to high",
+  wavevector: "wavevector k, low to high",
+  eta: "RF coupling efficiency, high to low",
+  veff: "effective mode volume, low to high",
+  alpha_eff: "effective damping, low to high",
+};
 
 export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   useEigensolveSessionSync();
@@ -44,6 +56,7 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
   const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
+  const activeResultFieldRef = useAnalysisContextSelector((s) => s.activeResultFieldRef);
   const focusDatasetId = useAnalysisContextSelector((s) => s.focus?.datasetId ?? null);
   const focusStageId = useAnalysisContextSelector((s) => s.focus?.stageId ?? null);
   const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
@@ -59,6 +72,7 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
   }, [derivedRegistry]);
 
   const sortBy = useEigensolveSelector((s) => s.sortBy);
+  const kSampleFilter = useEigensolveSelector((s) => s.kSampleFilter);
   const selectionOwnerKey = useEigensolveSelector((s) => s.selectionOwnerKey);
   const rawSelectedModeId = useEigensolveSelector((s) => s.selectedModeId);
   const rawComparePairIds = useEigensolveSelector((s) => s.comparePairIds);
@@ -89,6 +103,13 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
   const nativeError =
     scopedSourceKey && nativeModes.sourceId === scopedSourceKey ? nativeModes.error : null;
 
+  const fallbackActiveRef =
+    activeResultFieldRef &&
+    activeResultFieldRef.sourceKind === "eigen-mode" &&
+    (!activeSource || activeResultFieldRef.sourceId === activeSource.id)
+      ? activeResultFieldRef
+      : null;
+
   const bundle = resolveEigensolveBundle({
     activeSource,
     activeDerivedDatasetId,
@@ -98,12 +119,32 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
     selectedModeId,
     allowClientStiffnessEstimate,
     material,
+    fallbackActiveRef,
     api: kernelApi,
     ...(activeSessionScopeKey ? { cacheScope: { sessionScopeKey: activeSessionScopeKey } } : {}),
     ...(scopedNativeModes && scopedNativeModes.length > 0
       ? { explicitModes: scopedNativeModes }
       : {}),
   });
+
+  const isMultiK = bundle.spectrumContext.kind === "dispersion";
+  const kPoints = bundle.spectrumContext.kPoints;
+  const activeKSampleFilter =
+    isMultiK && kSampleFilter && kPoints.some((pt) => pt.sampleId === kSampleFilter)
+      ? kSampleFilter
+      : null;
+  const visibleModes = activeKSampleFilter
+    ? bundle.sortedModes.filter(
+        (m) => (m.sampleId ?? `sample-${m.sampleIndex ?? 0}`) === activeKSampleFilter,
+      )
+    : bundle.sortedModes;
+  const activeKPointLabel = activeKSampleFilter
+    ? kPoints.find((pt) => pt.sampleId === activeKSampleFilter)?.label ?? null
+    : null;
+  const sortAnnouncement =
+    visibleModes.length > 0
+      ? `Sorted by ${SORT_STATUS_LABELS[sortBy]}${activeKPointLabel ? `, filtered to ${activeKPointLabel}` : ""}, ${visibleModes.length} modes`
+      : "";
 
   return (
     <div
@@ -125,7 +166,11 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
           <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Eigenmode Spectrum</strong>
-          <Badge variant="secondary">{bundle.sortedModes.length}</Badge>
+          <Badge variant="secondary">
+            {activeKSampleFilter
+              ? `${visibleModes.length}/${bundle.sortedModes.length}`
+              : bundle.sortedModes.length}
+          </Badge>
         </div>
         {bundle.sortedModes.length > 0 && (
           <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
@@ -155,8 +200,63 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
         onValueChange={(next) => eigensolveModuleStore.patchState({ sortBy: next })}
       />
 
+      {isMultiK && kPoints.length > 1 ? (
+        <label
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 4,
+            fontSize: "var(--fm-font-size-xs)",
+            color: "var(--fm-text-muted)",
+          }}
+        >
+          <span>Wavevector k filter</span>
+          <select
+            aria-label="Filter eigenmodes by wavevector k"
+            value={activeKSampleFilter ?? ""}
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              eigensolveModuleStore.patchState({ kSampleFilter: nextVal || null });
+            }}
+            style={{
+              width: "100%",
+              minBlockSize: 28,
+              padding: "2px 8px",
+              borderRadius: "var(--fm-radius-sm)",
+              border: "1px solid var(--fm-border-default)",
+              background: "var(--fm-bg-field, var(--fm-bg-surface))",
+              color: "var(--fm-text-primary)",
+              fontSize: "var(--fm-font-size-xs)",
+              fontVariantNumeric: "tabular-nums",
+            }}
+          >
+            <option value="">All k-points ({kPoints.length})</option>
+            {kPoints.map((pt) => (
+              <option key={pt.sampleId} value={pt.sampleId}>
+                {pt.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      ) : null}
+
+      <p
+        role="status"
+        style={{
+          position: "absolute",
+          width: 1,
+          height: 1,
+          overflow: "hidden",
+          clipPath: "inset(50%)",
+          whiteSpace: "nowrap",
+          margin: 0,
+        }}
+      >
+        {sortAnnouncement}
+      </p>
+
       <div style={{ display: "flex", flexDirection: "column", gap: 4, fontVariantNumeric: "tabular-nums" }}>
-        {bundle.sortedModes.length === 0 ? (
+        {visibleModes.length === 0 ? (
           <p
             style={{
               margin: 0,
@@ -168,22 +268,44 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
               ? "Loading eigenmode spectrum…"
               : nativeStatus === "error" && nativeError
                 ? `Failed to load eigenmodes: ${nativeError}`
-                : "No eigenmode dataset loaded for the current source."}
+                : activeKSampleFilter
+                  ? "No modes at the selected wavevector k."
+                  : "No eigenmode dataset loaded for the current source."}
           </p>
         ) : (
-          bundle.sortedModes.map((mode) => {
+          visibleModes.map((mode) => {
             const active = bundle.selectedMode?.id === mode.id;
+            const kCompact = bundle.spectrumContext.hasWavevectorData
+              ? formatModeWavevectorBadge({
+                  kVectorRadPerM: mode.kVectorRadPerM,
+                  sampleLabel: mode.sampleLabel,
+                  fourierPeak: mode.fourierPeak,
+                  isMultiK,
+                  compact: true,
+                })
+              : null;
+            const kFull = bundle.spectrumContext.hasWavevectorData
+              ? formatModeWavevectorBadge({
+                  kVectorRadPerM: mode.kVectorRadPerM,
+                  sampleLabel: mode.sampleLabel,
+                  fourierPeak: mode.fourierPeak,
+                  isMultiK,
+                  compact: false,
+                  includeK0Context: true,
+                })
+              : null;
             return (
               <Button
                 key={mode.id}
                 size="sm"
                 variant={active ? "primary" : "ghost"}
                 aria-pressed={active}
+                title={kFull ? `${mode.label} · ${formatEigenNumber(mode.frequencyGHz, 3, "GHz")} · ${kFull}` : undefined}
                 onClick={() => {
                   eigensolveModuleStore.setSelectedModeForOwner(scopedSourceKey, mode.id);
                   selectEigenModeIntoContext(mode, analysisContext);
                 }}
-                style={{ justifyContent: "space-between", width: "100%", fontSize: "var(--fm-font-size-xs)" }}
+                style={{ justifyContent: "space-between", width: "100%", fontSize: "var(--fm-font-size-xs)", gap: 6 }}
               >
                 <span
                   style={{
@@ -201,7 +323,29 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
                     <Badge variant="accent">3D</Badge>
                   ) : null}
                 </span>
-                <span>{formatEigenNumber(mode.frequencyGHz, 2, "GHz")}</span>
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    flexShrink: 0,
+                  }}
+                >
+                  {kCompact ? (
+                    <span
+                      data-slot="mode-k-tag"
+                      style={{
+                        fontSize: 10,
+                        color: active ? "inherit" : "var(--fm-text-muted)",
+                        opacity: active ? 0.9 : 1,
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {kCompact}
+                    </span>
+                  ) : null}
+                  <span>{formatEigenNumber(mode.frequencyGHz, 2, "GHz")}</span>
+                </span>
               </Button>
             );
           })
