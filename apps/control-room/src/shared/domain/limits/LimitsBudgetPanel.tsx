@@ -302,25 +302,18 @@ export function LimitsBudgetPanel({
 
   return (
     <section className="flex min-w-0 flex-col gap-5 text-[var(--fm-text-primary)]">
-      <header className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
-          <h2 className="m-0 text-lg font-semibold tracking-tight">Limits &amp; budgets</h2>
-          <p className="mb-0 mt-1 max-w-3xl text-sm text-[var(--fm-text-secondary)]">
-            Set workspace thresholds for storage, memory, imports and operation time. The measured capacity below is refreshed separately.
-          </p>
-        </div>
-        <Button
-          disabled={!hasEditableOverrides || resetAllPending || pendingKeys.size > 0}
-          disabledReason={!hasEditableOverrides ? "All editable limits are already at their defaults." : undefined}
-          onClick={resetAll}
-          size="sm"
-          type="button"
-          variant="secondary"
-        >
-          <RotateCcw aria-hidden="true" size={14} />
-          Reset all
-        </Button>
-      </header>
+      <Button
+        className="self-start"
+        disabled={!hasEditableOverrides || resetAllPending || pendingKeys.size > 0}
+        disabledReason={!hasEditableOverrides ? "All editable limits are already at their defaults." : undefined}
+        onClick={resetAll}
+        size="sm"
+        type="button"
+        variant="secondary"
+      >
+        <RotateCcw aria-hidden="true" size={14} />
+        Reset all
+      </Button>
 
       <section
         aria-label="Current capacity"

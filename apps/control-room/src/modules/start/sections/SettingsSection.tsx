@@ -113,7 +113,12 @@ export function SettingsSection({
             executionAvailability={executionAvailability}
           />
         </div>
-        {computeView === "limits" ? <WorkspaceLimitsSettings /> : null}
+        {computeView === "limits" ? (
+          <div className="flex min-w-0 flex-col gap-3">
+            <h3 className="m-0 text-lg font-semibold tracking-tight">Limits &amp; budgets</h3>
+            <WorkspaceLimitsSettings />
+          </div>
+        ) : null}
       </section>
 
       <section aria-labelledby="fm-start-set-appearance" className="fm-start-section">
