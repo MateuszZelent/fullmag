@@ -216,10 +216,16 @@ async fn publish_compute_node_sample(
             let cpu_pinning_blocked = !policy.allowed_cpu_ids.is_empty()
                 && (!snapshot.cpu.topology.is_available()
                     || !snapshot.cpu.os_constraints.allowed_logical_cpu_ids.is_available());
+            let boot_clock =
+                fullmag_session::compute_node_snapshot::current_boot_clock_sample();
             Ok(Some(PublishedComputeNodeSample {
                 owner: inventory_owner,
                 refresh_failure: compute_node_refresh_failure(
-                    snapshot.sample.freshness_at(chrono::Utc::now()),
+                    snapshot.freshness_at_with_boot_clock(
+                        chrono::Utc::now(),
+                        boot_clock.as_ref().map(|(boot_id, _)| boot_id.as_str()),
+                        boot_clock.as_ref().map(|(_, ns)| *ns),
+                    ),
                     &snapshot.gpus,
                     !policy.gpu_vram_bytes_by_uuid.is_empty(),
                     cpu_pinning_blocked,
