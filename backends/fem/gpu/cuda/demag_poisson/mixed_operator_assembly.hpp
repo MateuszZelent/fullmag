@@ -46,17 +46,24 @@ inline double scalar_ms_value(const Context &ctx, uint32_t node)
 
 inline uint64_t periodic_scalar_row_count(const Context &ctx)
 {
+    if (!ctx.poisson_demag.periodic_potential_reduced_dof.empty() &&
+        ctx.poisson_demag.periodic_potential_reduced_dof_count > 0u) {
+        return ctx.poisson_demag.periodic_potential_reduced_dof_count;
+    }
     return ctx.mesh.periodic_reduced_node.empty()
         ? ctx.mesh.n_nodes
         : ctx.mesh.periodic_reduced_node_count;
 }
 
-inline uint32_t periodic_scalar_column(const Context &ctx, uint32_t node)
+inline uint32_t periodic_scalar_column(const Context &ctx, uint32_t dof)
 {
-    if (ctx.mesh.periodic_reduced_node.empty()) {
-        return node;
+    if (!ctx.poisson_demag.periodic_potential_reduced_dof.empty()) {
+        return ctx.poisson_demag.periodic_potential_reduced_dof[static_cast<size_t>(dof)];
     }
-    return ctx.mesh.periodic_reduced_node[static_cast<size_t>(node)];
+    if (ctx.mesh.periodic_reduced_node.empty()) {
+        return dof;
+    }
+    return ctx.mesh.periodic_reduced_node[static_cast<size_t>(dof)];
 }
 
 inline uint64_t tie_scalar_row_count(const Context &ctx)

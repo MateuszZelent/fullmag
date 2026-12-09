@@ -13,6 +13,7 @@
 #include "core/cubic_anisotropy_derivatives.hpp"
 #include "core/fem_mesh.hpp"
 #include "core/petsc_slepc_runtime.hpp"
+#include "cpu/mfem/interactions/periodic_potential_classes.hpp"
 #include "cpu/mfem/runtime/mfem_mesh_builder.hpp"
 #include "core/fem_marker_map.hpp"
 #include "frequency_domain/canonical_digest.hpp"
@@ -2048,7 +2049,9 @@ bool recompute_shared_domain_static_demag_p1(
     std::string &error,
     const double *dg0_ms_per_element = nullptr,
     std::uint64_t dg0_ms_element_count = 0u,
-    mfem::FiniteElementSpace *potential_space = nullptr)
+    mfem::FiniteElementSpace *potential_space = nullptr,
+    const std::uint32_t *potential_reduced_dof = nullptr,
+    std::uint64_t potential_reduced_dof_count = 0u)
 {
     mfem::Mesh *mesh = scalar_space.GetMesh();
     const int node_count = scalar_space.GetVSize();
@@ -2069,19 +2072,30 @@ bool recompute_shared_domain_static_demag_p1(
         error = "consistent static demag requires one mesh, m0 and scalar classes";
         return false;
     }
-    if (is_mixed_p2 && scalar_reduced_node_count != static_cast<std::uint64_t>(node_count)) {
-        error = "consistent static demag P2 potential requires open non-periodic scalar classes";
+    const bool use_explicit_p2_map =
+        is_mixed_p2 && potential_reduced_dof != nullptr && potential_reduced_dof_count > 0u;
+    if (is_mixed_p2 && !use_explicit_p2_map &&
+        scalar_reduced_node_count != static_cast<std::uint64_t>(node_count)) {
+        error = "consistent static demag P2 potential requires periodic P2 DOF classes or open non-periodic scalar classes";
+        return false;
+    }
+    if (use_explicit_p2_map &&
+        potential_reduced_dof_count > static_cast<std::uint64_t>(phi_dof_count)) {
+        error = "consistent static demag P2 potential reduced DOF count exceeds full P2 DOFs";
         return false;
     }
     const int reduced_count = is_mixed_p2
-        ? phi_dof_count
+        ? (use_explicit_p2_map ? static_cast<int>(potential_reduced_dof_count) : phi_dof_count)
         : static_cast<int>(scalar_reduced_node_count);
     const auto node_of = [](int dof) { return dof >= 0 ? dof : -1 - dof; };
     const auto dof_sign_of = [](int dof) { return dof >= 0 ? 1.0 : -1.0; };
     const auto phi_reduced_of = [&](int phi_dof) -> int {
-        return is_mixed_p2
-            ? phi_dof
-            : static_cast<int>(scalar_reduced_node[static_cast<std::size_t>(phi_dof)]);
+        if (is_mixed_p2) {
+            return use_explicit_p2_map
+                ? static_cast<int>(potential_reduced_dof[static_cast<std::size_t>(phi_dof)])
+                : phi_dof;
+        }
+        return static_cast<int>(scalar_reduced_node[static_cast<std::size_t>(phi_dof)]);
     };
     const auto ms_at = [&](int node) {
         return saturation_magnetization.empty()
@@ -5356,12 +5370,11 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
         const bool is_mixed_p2 = phi_order > 1;
         const std::uint64_t full_phi_count =
             static_cast<std::uint64_t>(phi_space.GetVSize());
+        const bool has_explicit_phi_map =
+            is_mixed_p2 &&
+            request.potential_reduced_dof != nullptr &&
+            request.potential_reduced_dof_count > 0u;
         if (is_mixed_p2) {
-            if (request.magnetic_phase_constraint != nullptr) {
-                copy_error(out_result->error_message,
-                           "shared-domain P2 potential space is unsupported for nonzero-k Floquet phase reduction");
-                return out_result->status;
-            }
             mfem::Mesh *check_mesh = request.scalar_space->GetMesh();
             for (int elem = 0; elem < check_mesh->GetNE(); ++elem) {
                 if (check_mesh->GetElementBaseGeometry(elem) == mfem::Geometry::PYRAMID) {
@@ -5370,32 +5383,49 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                     return out_result->status;
                 }
             }
-            if (request.scalar_reduced_node_count != node_count ||
-                request.scalar_reduced_node == nullptr) {
-                copy_error(out_result->error_message,
-                           "shared-domain P2 potential space requires open non-periodic scalar classes");
-                return out_result->status;
-            }
-            for (std::uint64_t idx = 0u; idx < node_count; ++idx) {
-                if (request.scalar_reduced_node[idx] != static_cast<std::uint32_t>(idx)) {
-                    copy_error(out_result->error_message,
-                               "shared-domain P2 potential space requires identity scalar equivalence classes");
+            if (has_explicit_phi_map) {
+                std::string phi_class_error;
+                if (!validate_classes(
+                        request.potential_reduced_dof,
+                        full_phi_count,
+                        request.potential_reduced_dof_count,
+                        false,
+                        "potential_p2",
+                        phi_class_error)) {
+                    copy_error(out_result->error_message, phi_class_error.c_str());
                     return out_result->status;
+                }
+            } else if (request.magnetic_phase_constraint == nullptr ||
+                       !request.skip_k0_blocks_for_floquet) {
+                if (request.scalar_reduced_node_count != node_count ||
+                    request.scalar_reduced_node == nullptr) {
+                    copy_error(out_result->error_message,
+                               "shared-domain P2 potential space requires periodic P2 DOF classes or open non-periodic scalar classes");
+                    return out_result->status;
+                }
+                for (std::uint64_t idx = 0u; idx < node_count; ++idx) {
+                    if (request.scalar_reduced_node[idx] != static_cast<std::uint32_t>(idx)) {
+                        copy_error(out_result->error_message,
+                                   "shared-domain P2 potential space requires explicit P2 classes for non-identity scalar classes");
+                        return out_result->status;
+                    }
                 }
             }
         }
-        const std::uint64_t reduced_phi_count =
-            is_mixed_p2 ? full_phi_count : request.scalar_reduced_node_count;
+        const std::uint64_t reduced_phi_count = is_mixed_p2
+            ? (has_explicit_phi_map ? request.potential_reduced_dof_count : full_phi_count)
+            : request.scalar_reduced_node_count;
         std::vector<std::uint32_t> identity_phi_reduced;
-        if (is_mixed_p2) {
+        if (is_mixed_p2 && !has_explicit_phi_map) {
             identity_phi_reduced.resize(static_cast<std::size_t>(full_phi_count));
             for (std::uint64_t idx = 0u; idx < full_phi_count; ++idx) {
                 identity_phi_reduced[static_cast<std::size_t>(idx)] =
                     static_cast<std::uint32_t>(idx);
             }
         }
-        const std::uint32_t *phi_reduced_map =
-            is_mixed_p2 ? identity_phi_reduced.data() : request.scalar_reduced_node;
+        const std::uint32_t *phi_reduced_map = is_mixed_p2
+            ? (has_explicit_phi_map ? request.potential_reduced_dof : identity_phi_reduced.data())
+            : request.scalar_reduced_node;
         if (!request.equivalence_classes_complete) {
             copy_error(out_result->error_message,
                        "shared-domain assembly requires complete scalar and magnetic equivalence classes");
@@ -6590,14 +6620,6 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
         std::unique_ptr<mfem::FiniteElementSpace> potential_space;
         int resolved_potential_order = 1;
         if (request_p2_potential) {
-            if (floquet_k_rad_per_m != nullptr ||
-                payload.magnetic_pair_count != 0u ||
-                payload.airbox_pair_count != 0u ||
-                payload.scalar_reduced_node_count != node_count) {
-                copy_error(out_result->error_message,
-                           "shared-domain P2 potential requires open non-periodic k=0 geometry");
-                return out_result->status;
-            }
             for (int elem = 0; elem < mesh->GetNE(); ++elem) {
                 if (mesh->GetElementBaseGeometry(elem) == mfem::Geometry::PYRAMID) {
                     copy_error(out_result->error_message,
@@ -6612,6 +6634,43 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
         }
         mfem::FiniteElementSpace *effective_potential_space =
             potential_space != nullptr ? potential_space.get() : &scalar_space;
+        std::vector<std::uint32_t> periodic_p2_reduced_dof;
+        std::uint64_t periodic_p2_reduced_dof_count = 0u;
+        if (resolved_potential_order > 1 &&
+            (payload.magnetic_pair_count != 0u ||
+             payload.airbox_pair_count != 0u ||
+             payload.scalar_reduced_node_count != node_count)) {
+            std::vector<std::array<double, 3>> vertex_translations;
+            const std::uint32_t *pair_ptr =
+                (payload.mesh != nullptr && payload.mesh->periodic_node_pairs != nullptr &&
+                 payload.mesh->periodic_node_pairs_len > 0u)
+                    ? payload.mesh->periodic_node_pairs
+                    : nullptr;
+            const std::uint64_t pair_len =
+                pair_ptr != nullptr ? payload.mesh->periodic_node_pairs_len : 0u;
+            std::vector<std::array<double, 3>> p2_dof_translations;
+            if (!fullmag::fem::build_periodic_vertex_translations_from_mesh(
+                    *mesh,
+                    payload.scalar_reduced_node,
+                    payload.scalar_reduced_node_count,
+                    pair_ptr,
+                    pair_len,
+                    vertex_translations,
+                    error) ||
+                !fullmag::fem::build_periodic_potential_dof_classes(
+                    *mesh,
+                    *effective_potential_space,
+                    payload.scalar_reduced_node,
+                    payload.scalar_reduced_node_count,
+                    vertex_translations,
+                    periodic_p2_reduced_dof,
+                    p2_dof_translations,
+                    periodic_p2_reduced_dof_count,
+                    error)) {
+                copy_error(out_result->error_message, error.c_str());
+                return out_result->status;
+            }
+        }
         std::vector<std::uint8_t> magnetic_node_mask(static_cast<std::size_t>(node_count), 0u);
         for (std::uint32_t element = 0; element < source.n_elements; ++element) {
             if (magnetic_element_mask[element] == 0u) {
@@ -7073,7 +7132,9 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                         error,
                         request.dg0_ms_per_element_a_per_m,
                         request.dg0_element_count,
-                        effective_potential_space)) {
+                        effective_potential_space,
+                        periodic_p2_reduced_dof.empty() ? nullptr : periodic_p2_reduced_dof.data(),
+                        periodic_p2_reduced_dof_count)) {
                     copy_error(out_result->error_message, error.c_str());
                     return out_result->status;
                 }
@@ -7243,6 +7304,9 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
         }
         request.scalar_reduced_node = payload.scalar_reduced_node;
         request.scalar_reduced_node_count = payload.scalar_reduced_node_count;
+        request.potential_reduced_dof =
+            periodic_p2_reduced_dof.empty() ? nullptr : periodic_p2_reduced_dof.data();
+        request.potential_reduced_dof_count = periodic_p2_reduced_dof_count;
         request.magnetic_reduced_node = payload.magnetic_reduced_node;
         request.magnetic_reduced_node_count = payload.magnetic_reduced_node_count;
         request.equivalence_classes_complete = true;
@@ -7281,6 +7345,7 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
 
         FloquetAirboxSharedDomainBlockRequest floquet_blocks_request{};
         floquet_blocks_request.scalar_space = &scalar_space;
+        floquet_blocks_request.potential_space = effective_potential_space;
         floquet_blocks_request.tangent_frames = tangent_frames.data();
         floquet_blocks_request.tangent_frame_count = tangent_frames.size();
         floquet_blocks_request.magnetic_element_mask = magnetic_element_mask.data();
@@ -7526,6 +7591,10 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
         }
         out_result->floquet_k_rad_per_m = *floquet_k_rad_per_m;
         out_result->floquet_full_field_blocks = std::move(floquet_blocks);
+        out_result->phi_dof_count = out_result->floquet_p.row_count;
+        out_result->full_phi_dof_count =
+            static_cast<std::uint64_t>(effective_potential_space->GetVSize());
+        out_result->potential_order = static_cast<std::uint32_t>(resolved_potential_order);
         out_result->static_demag_p1_max_transverse_torque_a_per_m =
             static_demag_p1_max_transverse_torque;
         out_result->static_demag_p1_computed = static_demag_p1_computed;
@@ -7537,6 +7606,11 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
             CanonicalDigestBuilder floquet_digest(
                 "poisson_airbox_shared_domain.floquet_assembly.v2");
             floquet_digest.add_string("base_operator_digest", out_result->operator_digest);
+            if (resolved_potential_order > 1) {
+                floquet_digest.add_u64(
+                    "potential_order",
+                    static_cast<std::uint64_t>(resolved_potential_order));
+            }
             floquet_digest.add_double("k_x", out_result->floquet_k_rad_per_m[0]);
             floquet_digest.add_double("k_y", out_result->floquet_k_rad_per_m[1]);
             floquet_digest.add_double("k_z", out_result->floquet_k_rad_per_m[2]);
@@ -7913,6 +7987,95 @@ extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
     return -1;
 }
 
+extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_periodic_dof_map_v1(
+    void *opaque_workspace,
+    const std::uint32_t *vertex_reduced_class,
+    std::uint64_t vertex_class_count,
+    const std::uint32_t *periodic_node_pairs,
+    std::uint64_t periodic_node_pairs_len,
+    std::uint32_t *out_dof_reduced_class,
+    std::uint32_t *out_dof_phase_vertex_pair,
+    std::uint64_t out_dof_count,
+    std::uint64_t *out_reduced_phi_dof_count,
+    char *error_buffer,
+    std::size_t error_buffer_len)
+{
+    write_p2_gradient_workspace_error(error_buffer, error_buffer_len, "");
+    if (opaque_workspace == nullptr || vertex_reduced_class == nullptr ||
+        vertex_class_count == 0u || out_dof_reduced_class == nullptr ||
+        out_dof_phase_vertex_pair == nullptr || out_reduced_phi_dof_count == nullptr) {
+        write_p2_gradient_workspace_error(
+            error_buffer, error_buffer_len,
+            "P2 periodic DOF map requires non-null workspace and output buffers");
+        return -1;
+    }
+    auto &workspace = *static_cast<P2VolumeAverageGradientWorkspace *>(opaque_workspace);
+    if (workspace.mesh == nullptr || workspace.space == nullptr ||
+        out_dof_count != workspace.phi_dof_count) {
+        write_p2_gradient_workspace_error(
+            error_buffer, error_buffer_len,
+            "P2 periodic DOF map output buffer length does not match workspace DOF count");
+        return -1;
+    }
+    try {
+        std::string error;
+        std::vector<std::array<double, 3>> vertex_translations;
+        if (!fullmag::fem::build_periodic_vertex_translations_from_mesh(
+                *workspace.mesh,
+                vertex_reduced_class,
+                vertex_class_count,
+                periodic_node_pairs,
+                periodic_node_pairs_len,
+                vertex_translations,
+                error)) {
+            write_p2_gradient_workspace_error(error_buffer, error_buffer_len, error.c_str());
+            return -1;
+        }
+        std::vector<std::uint32_t> dof_reduced_class;
+        std::vector<std::array<double, 3>> dof_translations;
+        std::vector<std::array<std::uint32_t, 2>> dof_phase_vertex_pairs;
+        std::uint64_t reduced_phi_count = 0u;
+        if (!fullmag::fem::build_periodic_potential_dof_classes(
+                *workspace.mesh,
+                *workspace.space,
+                vertex_reduced_class,
+                vertex_class_count,
+                vertex_translations,
+                dof_reduced_class,
+                dof_translations,
+                reduced_phi_count,
+                error,
+                &dof_phase_vertex_pairs)) {
+            write_p2_gradient_workspace_error(error_buffer, error_buffer_len, error.c_str());
+            return -1;
+        }
+        if (dof_reduced_class.size() != static_cast<std::size_t>(workspace.phi_dof_count) ||
+            dof_phase_vertex_pairs.size() != static_cast<std::size_t>(workspace.phi_dof_count)) {
+            write_p2_gradient_workspace_error(
+                error_buffer, error_buffer_len,
+                "P2 periodic DOF class map length mismatch");
+            return -1;
+        }
+        for (std::uint64_t d = 0u; d < workspace.phi_dof_count; ++d) {
+            out_dof_reduced_class[static_cast<std::size_t>(d)] =
+                dof_reduced_class[static_cast<std::size_t>(d)];
+            out_dof_phase_vertex_pair[2u * static_cast<std::size_t>(d)] =
+                dof_phase_vertex_pairs[static_cast<std::size_t>(d)][0];
+            out_dof_phase_vertex_pair[2u * static_cast<std::size_t>(d) + 1u] =
+                dof_phase_vertex_pairs[static_cast<std::size_t>(d)][1];
+        }
+        *out_reduced_phi_dof_count = reduced_phi_count;
+        return 0;
+    } catch (const std::exception &exception) {
+        write_p2_gradient_workspace_error(error_buffer, error_buffer_len, exception.what());
+    } catch (...) {
+        write_p2_gradient_workspace_error(
+            error_buffer, error_buffer_len,
+            "P2 periodic DOF map failed with unknown exception");
+    }
+    return -1;
+}
+
 extern "C" void fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(
     void *opaque_workspace)
 {
@@ -7968,6 +8131,27 @@ extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
 {
     if (error_buffer != nullptr && error_buffer_len > 0u) {
         std::strncpy(error_buffer, "MFEM stack unavailable for P2 volume-average gradient", error_buffer_len - 1u);
+        error_buffer[error_buffer_len - 1u] = '\0';
+    }
+    return -1;
+}
+
+extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_periodic_dof_map_v1(
+    void *,
+    const std::uint32_t *,
+    std::uint64_t,
+    const std::uint32_t *,
+    std::uint64_t,
+    std::uint32_t *,
+    std::uint32_t *,
+    std::uint64_t,
+    std::uint64_t *out_reduced_phi_dof_count,
+    char *error_buffer,
+    std::size_t error_buffer_len)
+{
+    if (out_reduced_phi_dof_count != nullptr) *out_reduced_phi_dof_count = 0u;
+    if (error_buffer != nullptr && error_buffer_len > 0u) {
+        std::strncpy(error_buffer, "MFEM stack unavailable for P2 periodic DOF map", error_buffer_len - 1u);
         error_buffer[error_buffer_len - 1u] = '\0';
     }
     return -1;

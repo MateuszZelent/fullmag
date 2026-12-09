@@ -4024,6 +4024,19 @@ extern "C" {
         error_buffer: *mut std::ffi::c_char,
         error_buffer_len: usize,
     ) -> i32;
+    pub fn fullmag_fem_p2_volume_average_gradient_workspace_periodic_dof_map_v1(
+        workspace: *mut std::ffi::c_void,
+        vertex_reduced_class: *const u32,
+        vertex_class_count: u64,
+        periodic_node_pairs: *const u32,
+        periodic_node_pairs_len: u64,
+        out_dof_reduced_class: *mut u32,
+        out_dof_phase_vertex_pair: *mut u32,
+        out_dof_count: u64,
+        out_reduced_phi_dof_count: *mut u64,
+        error_buffer: *mut std::ffi::c_char,
+        error_buffer_len: usize,
+    ) -> i32;
     pub fn fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(
         workspace: *mut std::ffi::c_void,
     );

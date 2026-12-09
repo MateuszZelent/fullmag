@@ -80,6 +80,9 @@ enum class FloquetAirboxBoundaryKind : std::uint32_t {
  */
 struct FloquetAirboxSharedDomainBlockRequest {
     mfem::FiniteElementSpace *scalar_space = nullptr;
+    // Optional independent scalar-potential FE space V_phi (e.g. H1 P2 on
+    // non-pyramid periodic meshes). When null, defaults to scalar_space (P1).
+    mfem::FiniteElementSpace *potential_space = nullptr;
     const TangentFrameNode *tangent_frames = nullptr;
     std::uint64_t tangent_frame_count = 0;
     const std::uint8_t *magnetic_element_mask = nullptr;

@@ -2012,9 +2012,11 @@ struct FloquetContourSharedDomainFixture {
     std::string bias_field_sample_signature{};
     double reference_frequency_hz = 0.0;
     std::vector<double> static_reduced_poisson_matrix{};
+    std::uint64_t static_reduced_phi_dof_count = 0u;
     std::vector<std::uint32_t> static_scalar_class_representatives{};
     std::vector<std::uint32_t> static_scalar_raw_ids_by_canonical{};
     std::vector<std::uint32_t> static_scalar_raw_node_classes{};
+    FullmagFemModalInteractionsExtensionV1 p2_interactions_ext{};
     int static_scalar_order = 0;
     double static_robin_beta = 0.0;
 
@@ -2975,20 +2977,24 @@ void initialize_native_count_fixture(FloquetContourSharedDomainFixture &fixture)
     check(initialized, "native static Poisson owner initializes for the count mesh");
     fixture.static_scalar_order = context.poisson_demag.potential_order;
     fixture.static_robin_beta = context.poisson_demag.robin_effective_beta;
-    check(context.poisson_demag.potential_order == 1 &&
+    check(context.poisson_demag.potential_order == 2 &&
               context.poisson_demag.periodic_reduced_ready &&
               std::abs(context.poisson_demag.robin_effective_beta - 1.0) <= 1.0e-14,
-          "static Poisson uses P1 periodic reduction and the shared Robin beta without a gauge pin");
+          "static Poisson uses P2 periodic reduction on all-tet meshes and the shared Robin beta without a gauge pin");
 
     auto *full_robin_matrix =
         static_cast<mfem::SparseMatrix *>(context.poisson_demag.poisson_bc_op);
     auto *diffusion_form =
         static_cast<mfem::BilinearForm *>(context.poisson_demag.poisson_bilinear);
+    auto *potential_fes =
+        static_cast<mfem::FiniteElementSpace *>(context.poisson_demag.potential_fes);
     check(full_robin_matrix != nullptr && diffusion_form != nullptr &&
+              potential_fes != nullptr &&
               node_count == 10u &&
-              full_robin_matrix->Height() == static_cast<int>(node_count) &&
-              full_robin_matrix->Width() == static_cast<int>(node_count),
-          "native Robin fixture retains the full ten-node Poisson operator");
+              full_robin_matrix->Height() == potential_fes->GetTrueVSize() &&
+              full_robin_matrix->Width() == potential_fes->GetTrueVSize() &&
+              full_robin_matrix->Height() > static_cast<int>(node_count),
+          "native Robin fixture retains the full P2 Poisson operator");
     const auto matrix_entry = [](const mfem::SparseMatrix &matrix, int row, int column) {
         mfem::Array<int> columns;
         mfem::Vector values;
@@ -3012,13 +3018,19 @@ void initialize_native_count_fixture(FloquetContourSharedDomainFixture &fixture)
         matrix_entry(diffusion_matrix, air_node_index, magnetic_node_index_2);
     const double diffusion_2_9 =
         matrix_entry(diffusion_matrix, magnetic_node_index_2, air_node_index);
-    check(diffusion_9_1 == 0.0 && diffusion_1_9 == 0.0 &&
-              diffusion_9_2 == 0.0 && diffusion_2_9 == 0.0,
+    if (!(std::abs(diffusion_9_1) <= 1.0e-14 && std::abs(diffusion_1_9) <= 1.0e-14 &&
+          std::abs(diffusion_9_2) <= 1.0e-14 && std::abs(diffusion_2_9) <= 1.0e-14)) {
+        std::fprintf(stderr, "DEBUG P2 diffusion: 9_1=%.17g 1_9=%.17g 9_2=%.17g 2_9=%.17g\n",
+                     diffusion_9_1, diffusion_1_9, diffusion_9_2, diffusion_2_9);
+    }
+    check(std::abs(diffusion_9_1) <= 1.0e-14 && std::abs(diffusion_1_9) <= 1.0e-14 &&
+              std::abs(diffusion_9_2) <= 1.0e-14 && std::abs(diffusion_2_9) <= 1.0e-14,
           "zero-based air node 9 has no volume-diffusion coupling to magnetic nodes 1 or 2");
 
+    // On a P2 triangle of area A, int_T phi_i phi_j dS = -A/180 for distinct vertices i != j.
     const double expected_robin_coupling =
-        context.poisson_demag.robin_effective_beta *
-        (1.0 + std::sqrt(3.0)) / 24.0;
+        -context.poisson_demag.robin_effective_beta *
+        (1.0 + std::sqrt(3.0)) / 360.0;
     const double robin_entry_tolerance =
         1.0e-12 * std::max(1.0, std::abs(expected_robin_coupling));
     const double robin_9_1 =
@@ -3030,8 +3042,7 @@ void initialize_native_count_fixture(FloquetContourSharedDomainFixture &fixture)
     const double robin_2_9 =
         matrix_entry(*full_robin_matrix, magnetic_node_index_2, air_node_index);
     const auto matches_robin_integral = [&](double value) {
-        return value > 0.0 &&
-            std::abs(value - expected_robin_coupling) <= robin_entry_tolerance;
+        return std::abs(value - expected_robin_coupling) <= robin_entry_tolerance;
     };
     check(matches_robin_integral(robin_9_1) &&
               matches_robin_integral(robin_1_9) &&
@@ -3039,18 +3050,22 @@ void initialize_native_count_fixture(FloquetContourSharedDomainFixture &fixture)
               matches_robin_integral(robin_2_9) &&
               std::abs(robin_9_1 - robin_1_9) <= robin_entry_tolerance &&
               std::abs(robin_9_2 - robin_2_9) <= robin_entry_tolerance,
-          "full-node Robin operator retains symmetric fill-in at air index 9 and magnetic indices 1 and 2");
+          "full P2 Robin operator retains exact symmetric vertex-vertex fill-in at air index 9 and magnetic indices 1 and 2");
 
     const std::size_t scalar_class_count =
         context.mesh.periodic_reduced_node_count;
+    const std::size_t reduced_phi_count =
+        static_cast<std::size_t>(context.poisson_demag.periodic_potential_reduced_dof_count);
+    fixture.static_reduced_phi_dof_count = reduced_phi_count;
     auto *static_poisson_matrix =
         static_cast<mfem::SparseMatrix *>(context.poisson_demag.periodic_matrix);
     check(static_poisson_matrix != nullptr &&
-              static_poisson_matrix->Height() == static_cast<int>(scalar_class_count) &&
-              static_poisson_matrix->Width() == static_cast<int>(scalar_class_count),
-          "static Poisson owner exposes the actual periodic-reduced Robin operator");
+              reduced_phi_count > scalar_class_count &&
+              static_poisson_matrix->Height() == static_cast<int>(reduced_phi_count) &&
+              static_poisson_matrix->Width() == static_cast<int>(reduced_phi_count),
+          "static Poisson owner exposes the actual periodic-reduced P2 Robin operator");
     std::vector<double> static_poisson_raw(
-        scalar_class_count * scalar_class_count, 0.0);
+        reduced_phi_count * reduced_phi_count, 0.0);
     mfem::Array<int> row_columns;
     mfem::Vector row_values;
     for (int row = 0; row < static_poisson_matrix->Height(); ++row) {
@@ -3061,17 +3076,20 @@ void initialize_native_count_fixture(FloquetContourSharedDomainFixture &fixture)
                 row_values[entry];
         }
     }
+    const auto static_raw_index = [&](std::size_t canonical_idx) -> std::size_t {
+        return canonical_idx < scalar_class_count
+            ? static_cast<std::size_t>(static_partition.raw_class_ids_by_canonical[canonical_idx])
+            : canonical_idx;
+    };
     fixture.static_reduced_poisson_matrix.assign(
-        scalar_class_count * scalar_class_count, 0.0);
-    for (std::size_t row = 0u; row < scalar_class_count; ++row) {
-        const std::uint32_t raw_row =
-            static_partition.raw_class_ids_by_canonical[row];
-        for (std::size_t column = 0u; column < scalar_class_count; ++column) {
-            const std::uint32_t raw_column =
-                static_partition.raw_class_ids_by_canonical[column];
+        reduced_phi_count * reduced_phi_count, 0.0);
+    for (std::size_t row = 0u; row < reduced_phi_count; ++row) {
+        const std::size_t raw_row = static_raw_index(row);
+        for (std::size_t column = 0u; column < reduced_phi_count; ++column) {
+            const std::size_t raw_column = static_raw_index(column);
             fixture.static_reduced_poisson_matrix[
-                row * scalar_class_count + column] = static_poisson_raw[
-                    static_cast<std::size_t>(raw_row) * scalar_class_count + raw_column];
+                row * reduced_phi_count + column] = static_poisson_raw[
+                    raw_row * reduced_phi_count + raw_column];
         }
     }
 
@@ -3140,25 +3158,24 @@ void initialize_native_count_fixture(FloquetContourSharedDomainFixture &fixture)
     };
     check(solved && static_h_demag.size() == 3u * node_count,
           "native static Poisson owner returns the full-node field");
-    // All four exterior vertices of the magnetic tetrahedron belong to one
-    // scalar class. Every test potential thus has the same constant trace on
-    // its boundary, and uniform M has zero reduced source by the divergence
-    // theorem. Interior subdivision cannot change this identity.
+    // Under H1(P2), the six non-parallel exterior edges of the single magnetic
+    // tetrahedron carry independent quadratic edge bubbles that are non-constant
+    // on the faces, so uniform M resolves genuine nonzero demag energy/field.
     constexpr double field_zero_tolerance = 1.0e-12 * saturation_a_per_m;
     constexpr double energy_zero_tolerance =
         1.0e-12 * mu0_t_m_a * saturation_a_per_m * saturation_a_per_m;
-    check(max_abs_field(static_h_demag) <= field_zero_tolerance &&
+    check(max_abs_field(static_h_demag) > field_zero_tolerance &&
               std::isfinite(static_demag_energy_j) &&
-              std::abs(static_demag_energy_j) <= energy_zero_tolerance,
-          "uniform magnetization in the periodic count fixture has zero static field and energy");
+              static_demag_energy_j > energy_zero_tolerance,
+          "uniform magnetization in the P2 count fixture resolves nonzero static field and positive energy");
     auto *potential_grid =
         static_cast<mfem::GridFunction *>(context.poisson_demag.gf_potential);
     check(potential_grid != nullptr,
           "native static Poisson owner retains the solved phi0 grid function");
     mfem::Vector potential_true_dofs;
     potential_grid->GetTrueDofs(potential_true_dofs);
-    check(potential_true_dofs.Size() == static_cast<int>(node_count),
-          "native static periodic P1 phi0 lifts to the shared global-node order");
+    check(potential_true_dofs.Size() > static_cast<int>(node_count),
+          "native static periodic P2 phi0 retains full P2 DOFs beyond global vertex count");
 
     std::copy(static_h_demag.begin(), static_h_demag.end(), fixture.h_demag.begin());
     for (std::size_t node = 0u; node < node_count; ++node) {
@@ -3186,9 +3203,8 @@ void initialize_native_count_fixture(FloquetContourSharedDomainFixture &fixture)
               "native static phi0 contains only finite nodal values");
         max_abs_phi0 = std::max(max_abs_phi0, std::abs(fixture.phi0[node]));
     }
-    // The fixture uses a one-metre reference tetrahedron.
-    check(max_abs_phi0 <= field_zero_tolerance,
-          "uniform magnetization has zero static potential in the ungauged Robin solve");
+    check(max_abs_phi0 > field_zero_tolerance,
+          "uniform magnetization resolves nonzero P2 vertex trace potential in the ungauged Robin solve");
 
     // Positive control on the same operator: reverse one interior unit spin.
     // The source is then nonzero. Record only the preceding uniform
@@ -3465,6 +3481,14 @@ void initialize_native_count_fixture(FloquetContourSharedDomainFixture &fixture)
     fixture.payload.acceptance_threshold = acceptance_threshold;
     fixture.payload.acceptance_certificate_sha256 =
         fixture.acceptance_certificate_digest.c_str();
+    fixture.p2_interactions_ext = FullmagFemModalInteractionsExtensionV1{};
+    fixture.p2_interactions_ext.abi_version =
+        FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_ABI_VERSION;
+    fixture.p2_interactions_ext.struct_size =
+        static_cast<std::uint32_t>(sizeof(FullmagFemModalInteractionsExtensionV1));
+    fixture.p2_interactions_ext.flags =
+        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2;
+    fixture.payload.interactions_extension = &fixture.p2_interactions_ext;
 }
 
 void verify_native_count_fixture_composed_operator(
@@ -3502,84 +3526,62 @@ void verify_native_count_fixture_composed_operator(
         canonical_fixture_partition(fixture.scalar_classes);
     const std::size_t scalar_class_count =
         fixture.static_scalar_class_representatives.size();
-    check(payload_partition.class_representatives ==
-              fixture.static_scalar_class_representatives &&
-              assembled.p.row_count == scalar_class_count &&
-              assembled.p.column_count == scalar_class_count &&
+    const std::size_t reduced_phi_count =
+        static_cast<std::size_t>(fixture.static_reduced_phi_dof_count);
+    check(assembled.potential_order == 2u &&
+              payload_partition.class_representatives ==
+                  fixture.static_scalar_class_representatives &&
+              reduced_phi_count > scalar_class_count &&
+              assembled.p.row_count == reduced_phi_count &&
+              assembled.p.column_count == reduced_phi_count &&
               fixture.static_reduced_poisson_matrix.size() ==
-                  scalar_class_count * scalar_class_count,
-          "static and shared-domain Poisson owners use the same canonical scalar partition");
+                  reduced_phi_count * reduced_phi_count,
+          "static and shared-domain Poisson owners use the same canonical P2 periodic scalar partition");
     const std::vector<double> shared_p = dense_real_csr(assembled.p);
-    check(shared_p.size() == scalar_class_count * scalar_class_count,
-          "shared-domain Poisson block is valid CSR on the reduced scalar classes");
+    check(shared_p.size() == reduced_phi_count * reduced_phi_count,
+          "shared-domain Poisson block is valid CSR on the reduced P2 scalar classes");
+    const auto payload_raw_index = [&](std::size_t canonical_idx) -> std::size_t {
+        return canonical_idx < scalar_class_count
+            ? static_cast<std::size_t>(payload_partition.raw_class_ids_by_canonical[canonical_idx])
+            : canonical_idx;
+    };
     double poisson_scale = 0.0;
     double poisson_error = 0.0;
-    for (std::size_t row = 0u; row < scalar_class_count; ++row) {
-        const std::uint32_t raw_row = payload_partition.raw_class_ids_by_canonical[row];
-        for (std::size_t column = 0u; column < scalar_class_count; ++column) {
-            const std::uint32_t raw_column =
-                payload_partition.raw_class_ids_by_canonical[column];
+    for (std::size_t row = 0u; row < reduced_phi_count; ++row) {
+        const std::size_t raw_row = payload_raw_index(row);
+        for (std::size_t column = 0u; column < reduced_phi_count; ++column) {
+            const std::size_t raw_column = payload_raw_index(column);
             const double actual = shared_p[
-                static_cast<std::size_t>(raw_row) * scalar_class_count + raw_column];
+                raw_row * reduced_phi_count + raw_column];
             const double expected =
-                fixture.static_reduced_poisson_matrix[row * scalar_class_count + column];
+                fixture.static_reduced_poisson_matrix[row * reduced_phi_count + column];
             poisson_scale = std::max(poisson_scale, std::abs(expected));
             poisson_error = std::max(poisson_error, std::abs(actual - expected));
         }
     }
     if (!(poisson_scale > 0.0 && poisson_error <= 1.0e-10 * poisson_scale)) {
         std::fprintf(stderr,
-                     "count Poisson mismatch: classes=%zu scale=%.17g max_error=%.17g "
+                     "count Poisson mismatch: reduced_phi=%zu scale=%.17g max_error=%.17g "
                      "static_scalar_order=%d static_beta=%.17g marker=1 "
                      "dynamic_boundary=%s dynamic_gauge=%s\n",
-                     scalar_class_count, poisson_scale, poisson_error,
+                     reduced_phi_count, poisson_scale, poisson_error,
                      fixture.static_scalar_order, fixture.static_robin_beta,
                      assembled.boundary_kind, assembled.gauge_policy);
-        const auto print_class_map = [](const char *label,
-                                        const std::vector<std::uint32_t> &values) {
-            std::fprintf(stderr, "%s:", label);
-            for (std::uint32_t value : values) {
-                std::fprintf(stderr, " %u", static_cast<unsigned>(value));
-            }
-            std::fprintf(stderr, "\n");
-        };
-        print_class_map("static canonical_to_raw", fixture.static_scalar_raw_ids_by_canonical);
-        print_class_map("shared canonical_to_raw", payload_partition.raw_class_ids_by_canonical);
-        print_class_map("static representatives", fixture.static_scalar_class_representatives);
-        print_class_map("shared representatives", payload_partition.class_representatives);
-        print_class_map("static raw_node_classes", fixture.static_scalar_raw_node_classes);
-        print_class_map("shared raw_node_classes", fixture.scalar_classes);
-        for (std::size_t row = 0u; row < scalar_class_count; ++row) {
-            const std::uint32_t raw_row = payload_partition.raw_class_ids_by_canonical[row];
-            for (std::size_t column = 0u; column < scalar_class_count; ++column) {
-                const std::uint32_t raw_column = payload_partition.raw_class_ids_by_canonical[column];
-                const double actual = shared_p[
-                    static_cast<std::size_t>(raw_row) * scalar_class_count + raw_column];
-                const double expected = fixture.static_reduced_poisson_matrix[
-                    row * scalar_class_count + column];
-                std::fprintf(stderr,
-                             "count P[%zu,%zu] shared_raw=[%u,%u] static=%.17g "
-                             "shared=%.17g error=%.17g\n",
-                             row, column, static_cast<unsigned>(raw_row),
-                             static_cast<unsigned>(raw_column), expected, actual,
-                             actual - expected);
-            }
-        }
     }
     check(poisson_scale > 0.0 && poisson_error <= 1.0e-10 * poisson_scale,
-          "native static and dynamic k0 Poisson owners assemble the same Robin weak form and gauge");
+          "native static and dynamic k0 Poisson owners assemble the same P2 Robin weak form and gauge");
     double poisson_minimum = 0.0;
     double poisson_eigen_scale = 0.0;
     double poisson_asymmetry = 0.0;
     check(symmetric_min_eigenvalue(
               shared_p,
-              scalar_class_count,
+              reduced_phi_count,
               poisson_minimum,
               poisson_eigen_scale,
               poisson_asymmetry) &&
               poisson_asymmetry <= 1.0e-10 * poisson_eigen_scale &&
               poisson_minimum > 0.0,
-          "positive Robin boundary removes the periodic Poisson constant nullspace without a pin");
+          "positive Robin boundary removes the periodic P2 Poisson constant nullspace without a pin");
 
     const auto &positive_mass = assembled.floquet_positive_tangent_mass;
     const std::size_t q_dimension = static_cast<std::size_t>(positive_mass.row_count);

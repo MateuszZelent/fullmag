@@ -2364,6 +2364,8 @@ FrequencyDomainContractResult solve_gpu_floquet_shared_domain(
     PoissonAirboxEigenBlockProblem problem;
     problem.q_dof_count = phase_operator.q_complex_dof_count;
     problem.phi_dof_count = phase_operator.phi_dof_count;
+    problem.magnetization_order = assembly.magnetization_order > 0u ? assembly.magnetization_order : 1u;
+    problem.potential_order = assembly.potential_order > 0u ? assembly.potential_order : 1u;
     problem.target_kind = is_window ? "frequency_window" : "nearest_frequency";
     problem.target_frequency_hz = is_window
         ? 0.5 * (request.frequency_min_hz + request.frequency_max_hz)

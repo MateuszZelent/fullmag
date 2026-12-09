@@ -956,6 +956,116 @@ impl P2VolumeAverageGradientWorkspace {
             .map(|values| [values[0], values[1], values[2], values[3], values[4], values[5]])
             .collect())
     }
+
+    pub(crate) fn periodic_dof_map(
+        &self,
+        mesh: &fullmag_ir::MeshIR,
+        vertex_reduced_class: &[u32],
+        vertex_class_count: usize,
+    ) -> Result<P2PeriodicDofMap, crate::types::RunError> {
+        if vertex_reduced_class.len() != mesh.nodes.len() || vertex_class_count == 0 {
+            return Err(crate::types::RunError {
+                message: "periodic P2 DOF map requires vertex classes matching source mesh nodes"
+                    .to_string(),
+            });
+        }
+        let mut flat_pairs = Vec::with_capacity(mesh.periodic_node_pairs.len() * 2);
+        for pair in &mesh.periodic_node_pairs {
+            flat_pairs.push(pair.node_a);
+            flat_pairs.push(pair.node_b);
+        }
+        let mut dof_reduced_class = vec![0u32; self.phi_dof_count];
+        let mut raw_phase_pairs = vec![0u32; self.phi_dof_count * 2];
+        let mut reduced_phi_dof_count = 0u64;
+        let mut err_buf = [0 as std::ffi::c_char; 512];
+        let rc = unsafe {
+            ffi::fullmag_fem_p2_volume_average_gradient_workspace_periodic_dof_map_v1(
+                self.handle,
+                vertex_reduced_class.as_ptr(),
+                vertex_class_count as u64,
+                if flat_pairs.is_empty() {
+                    std::ptr::null()
+                } else {
+                    flat_pairs.as_ptr()
+                },
+                flat_pairs.len() as u64,
+                dof_reduced_class.as_mut_ptr(),
+                raw_phase_pairs.as_mut_ptr(),
+                self.phi_dof_count as u64,
+                &mut reduced_phi_dof_count,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            let msg = unsafe { std::ffi::CStr::from_ptr(err_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(crate::types::RunError {
+                message: format!("MFEM P2 periodic DOF map failed: {msg}"),
+            });
+        }
+        let dof_phase_vertex_pair = raw_phase_pairs
+            .chunks_exact(2)
+            .map(|chunk| [chunk[0], chunk[1]])
+            .collect::<Vec<_>>();
+        Ok(P2PeriodicDofMap {
+            dof_reduced_class,
+            dof_phase_vertex_pair,
+            full_phi_dof_count: self.phi_dof_count,
+            reduced_phi_dof_count: reduced_phi_dof_count as usize,
+        })
+    }
+}
+
+pub(crate) struct P2PeriodicDofMap {
+    pub dof_reduced_class: Vec<u32>,
+    pub dof_phase_vertex_pair: Vec<[u32; 2]>,
+    pub full_phi_dof_count: usize,
+    pub reduced_phi_dof_count: usize,
+}
+
+impl P2PeriodicDofMap {
+    pub(crate) fn lift_reduced(
+        &self,
+        phi_reduced: &[num_complex::Complex64],
+        phases: &[num_complex::Complex64],
+    ) -> Result<Vec<num_complex::Complex64>, crate::types::RunError> {
+        if phi_reduced.len() != self.reduced_phi_dof_count {
+            return Err(crate::types::RunError {
+                message: format!(
+                    "native periodic P2 phi payload length {} does not match periodic H1(P2) reduced DOF count {}",
+                    phi_reduced.len(),
+                    self.reduced_phi_dof_count
+                ),
+            });
+        }
+        let mut lifted = Vec::with_capacity(self.full_phi_dof_count);
+        for (&cls, &[v, rep_v]) in self
+            .dof_reduced_class
+            .iter()
+            .zip(&self.dof_phase_vertex_pair)
+        {
+            let val = *phi_reduced.get(cls as usize).ok_or_else(|| crate::types::RunError {
+                message: "periodic P2 potential references an out-of-range reduced DOF class"
+                    .to_string(),
+            })?;
+            let phase_v = *phases.get(v as usize).ok_or_else(|| crate::types::RunError {
+                message: "periodic P2 potential phase vertex index is out of range".to_string(),
+            })?;
+            let phase = if rep_v == u32::MAX {
+                phase_v
+            } else {
+                let phase_rep = *phases.get(rep_v as usize).ok_or_else(|| crate::types::RunError {
+                    message: "periodic P2 potential phase representative vertex index is out of range"
+                        .to_string(),
+                })?;
+                phase_v * phase_rep.conj()
+            };
+            lifted.push(phase * val);
+        }
+        Ok(lifted)
+    }
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -996,6 +1106,17 @@ impl P2VolumeAverageGradientWorkspace {
     ) -> Result<Vec<[f64; 6]>, crate::types::RunError> {
         Err(crate::types::RunError {
             message: "P2 element-field recovery requires native MFEM backend support".to_string(),
+        })
+    }
+
+    pub(crate) fn periodic_dof_map(
+        &self,
+        _mesh: &fullmag_ir::MeshIR,
+        _vertex_reduced_class: &[u32],
+        _vertex_class_count: usize,
+    ) -> Result<P2PeriodicDofMap, crate::types::RunError> {
+        Err(crate::types::RunError {
+            message: "P2 periodic DOF map requires native MFEM backend support".to_string(),
         })
     }
 }

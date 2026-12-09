@@ -5763,7 +5763,8 @@ int main()
                                           "conflicting_potential_order_flags") != nullptr,
                           "finite_airbox_p2: conflicting P1/P2 flags must fail closed");
                 }
-                // Requesting P2 potential on a periodic payload must fail closed.
+                // Requesting P2 potential on a periodic payload must succeed with
+                // reduced periodic P2 DOFs, symmetric P, and reciprocal A_qphi = -mu0 * A_phiq^T.
                 {
                     FullmagFemModalInteractionsExtensionV1 periodic_p2 = make_ext_v1();
                     periodic_p2.flags = FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2;
@@ -5772,11 +5773,34 @@ int main()
                     periodic_payload.interactions_extension = &periodic_p2;
                     fd::PoissonAirboxSharedDomainAssemblyResult periodic_res{};
                     check(fd::assemble_poisson_airbox_shared_domain_payload(
-                              periodic_payload, &periodic_res) ==
-                              fd::FrequencyDomainStatus::validation_error &&
-                              std::strstr(periodic_res.error_message,
-                                          "open non-periodic") != nullptr,
-                          "finite_airbox_p2: P2 potential must fail closed on periodic payloads");
+                              periodic_payload, &periodic_res) == fd::FrequencyDomainStatus::ok,
+                          periodic_res.error_message);
+                    check(periodic_res.potential_order == 2u &&
+                              periodic_res.magnetization_order == 1u &&
+                              periodic_res.phi_dof_count > periodic_payload.scalar_reduced_node_count &&
+                              periodic_res.full_phi_dof_count >= periodic_res.phi_dof_count &&
+                              periodic_res.p.row_count == periodic_res.phi_dof_count &&
+                              periodic_res.p.column_count == periodic_res.phi_dof_count &&
+                              periodic_res.a_phiq.row_count == periodic_res.phi_dof_count &&
+                              periodic_res.a_qphi.column_count == periodic_res.phi_dof_count,
+                          "finite_airbox_p2: periodic P2 potential must assemble reduced periodic P2 blocks");
+                    const auto [per_sym_err, per_sym_scale] = real_symmetry_error(periodic_res.p);
+                    check(per_sym_scale > 0.0 && per_sym_err <= 1.0e-12 * per_sym_scale,
+                          "finite_airbox_p2: periodic P2 Poisson block P must be strictly symmetric");
+                    double per_recip_err = 0.0;
+                    double per_recip_scale = 0.0;
+                    for (std::uint64_t r = 0u; r < periodic_res.a_phiq.row_count; ++r) {
+                        for (std::uint32_t e = periodic_res.a_phiq.row_offsets[r];
+                             e < periodic_res.a_phiq.row_offsets[r + 1u]; ++e) {
+                            const std::uint64_t c = periodic_res.a_phiq.column_indices[e];
+                            const double expected = -fullmag::fem::kMu0 * periodic_res.a_phiq.values[e];
+                            const double actual = matrix_value(periodic_res.a_qphi, c, r);
+                            per_recip_err = std::max(per_recip_err, std::abs(actual - expected));
+                            per_recip_scale = std::max(per_recip_scale, std::abs(expected));
+                        }
+                    }
+                    check(per_recip_scale > 0.0 && per_recip_err <= 1.0e-14 * per_recip_scale,
+                          "finite_airbox_p2: periodic P2 A_qphi must equal -mu0 * A_phiq^T");
                 }
                 // Open non-periodic payload with P2 potential + stationary torque enforcement:
                 // mismatched static demag must fail closed with potential_order == 2 and worst node reported.
