@@ -54162,6 +54162,154 @@
         ],
         "type": "string"
       },
+      "StageRecoveryNotice": {
+        "properties": {
+          "can_retry": {
+            "type": "boolean"
+          },
+          "catalog_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failure_id": {
+            "type": "string"
+          },
+          "last_completed_stage_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_completed_stage_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "phase": {
+            "$ref": "#/components/schemas/StageRecoveryPhase"
+          },
+          "retry_unavailable_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stage_id": {
+            "type": "string"
+          },
+          "stage_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "failure_id",
+          "phase",
+          "stage_id",
+          "message",
+          "catalog_revision",
+          "can_retry"
+        ],
+        "type": "object"
+      },
+      "StageRecoveryPhase": {
+        "enum": [
+          "preparation",
+          "execution"
+        ],
+        "type": "string"
+      },
+      "StageRecoveryResource": {
+        "properties": {
+          "notice": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StageRecoveryNotice",
+                "description": "A failed attempt remains visible until an operator decision or a new run."
+              }
+            ]
+          },
+          "request_scope_epoch": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_epoch": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "session_epoch",
+          "request_scope_epoch"
+        ],
+        "type": "object"
+      },
+      "StageRecoveryRetryDisposition": {
+        "enum": [
+          "accepted",
+          "replayed"
+        ],
+        "type": "string"
+      },
+      "StageRecoveryRetryRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_catalog_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failure_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "failure_id",
+          "expected_catalog_revision"
+        ],
+        "type": "object"
+      },
+      "StageRecoveryRetryResource": {
+        "properties": {
+          "disposition": {
+            "$ref": "#/components/schemas/StageRecoveryRetryDisposition"
+          },
+          "failure_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "failure_id",
+          "disposition"
+        ],
+        "type": "object"
+      },
       "StageStopReason": {
         "enum": [
           "torque",
@@ -93534,6 +93682,184 @@
         ]
       }
     },
+    "/v2/sessions/current/simulation/stage-recovery": {
+      "get": {
+        "operationId": "simulation_get_sessions_current_simulation_stage_recovery",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StageRecoveryResource"
+                }
+              }
+            },
+            "description": "Current accepted Study failure and available action"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "No current live workspace"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Current workspace changed"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Recovery evidence is temporarily unavailable"
+          }
+        },
+        "tags": [
+          "simulation"
+        ]
+      }
+    },
+    "/v2/sessions/current/simulation/stage-recovery/retry": {
+      "post": {
+        "operationId": "simulation_post_sessions_current_simulation_stage_recovery_retry",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StageRecoveryRetryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StageRecoveryRetryResource"
+                }
+              }
+            },
+            "description": "Replayed the previously accepted retry"
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StageRecoveryRetryResource"
+                }
+              }
+            },
+            "description": "Persisted operator authorization for the exact failed stage"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid retry request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "No current live workspace"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Failure identity, input, or catalog changed, or retry is unavailable"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Recovery evidence is temporarily unavailable"
+          }
+        },
+        "tags": [
+          "simulation"
+        ]
+      }
+    },
     "/v2/sessions/current/simulation/stages/execution": {
       "get": {
         "operationId": "simulation_get_sessions_current_simulation_stages_execution",
@@ -126471,6 +126797,202 @@
           },
           "404": {
             "description": "No active workspace"
+          }
+        },
+        "tags": [
+          "simulation"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/simulation/stage-recovery": {
+      "get": {
+        "operationId": "simulation_get_sessions_session_id_simulation_stage_recovery",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StageRecoveryResource"
+                }
+              }
+            },
+            "description": "Current accepted Study failure and available action"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "No current live workspace"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Current workspace changed"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Recovery evidence is temporarily unavailable"
+          }
+        },
+        "tags": [
+          "simulation"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/simulation/stage-recovery/retry": {
+      "post": {
+        "operationId": "simulation_post_sessions_session_id_simulation_stage_recovery_retry",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StageRecoveryRetryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StageRecoveryRetryResource"
+                }
+              }
+            },
+            "description": "Replayed the previously accepted retry"
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StageRecoveryRetryResource"
+                }
+              }
+            },
+            "description": "Persisted operator authorization for the exact failed stage"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid retry request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "No current live workspace"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Failure identity, input, or catalog changed, or retry is unavailable"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Recovery evidence is temporarily unavailable"
           }
         },
         "tags": [

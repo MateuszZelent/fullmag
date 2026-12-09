@@ -1743,6 +1743,8 @@ const ACCEPTED_LIVE_PREPARATION_POLL_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(250);
 const ACCEPTED_LIVE_RUNTIME_FAILURE_POLL_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(1);
+const ACCEPTED_PREPARATION_RETRY_POLL_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(1);
 
 /// Receipt, execution binding and read model produced as one preparation
 /// transaction.  The model is intentionally separate from solver execution.
@@ -1867,6 +1869,967 @@ pub(crate) async fn publish_accepted_frontier_preparation(
     command_kind: &str,
     mesh_command_id: Option<&str>,
 ) -> Result<PublishedLiveScenePreparation, ApiError> {
+    publish_accepted_preparation_target(state, context, command_kind, mesh_command_id, None).await
+}
+
+/// Publish preparation after an explicit durable retry, constrained to its
+/// exact accepted run and Study step.
+pub(crate) async fn publish_accepted_preparation_for_retry(
+    state: &Arc<AppState>,
+    context: &CurrentLiveRequestContext,
+    step_id: &str,
+    decision: &fullmag_session::FmsPreparationRetryDecision,
+) -> Result<(), ApiError> {
+    let run_id = decision.run_id.as_str();
+    let task_id = decision.task_id.as_str();
+    let decision_id = decision.decision_id.as_str();
+    let failed_preparation_attempt_id = decision.failed_preparation_attempt_id.as_str();
+    let retry_sequence = decision.retry_sequence;
+    let derived_task_id =
+        fullmag_session::task_id_for_study_step(run_id, step_id).map_err(|error| {
+            ApiError::bad_request(format!("accepted retry step is invalid: {error}"))
+        })?;
+    if derived_task_id != task_id {
+        return Err(ApiError::conflict_with_code(
+            "accepted_preparation_retry_task_mismatch",
+            "preparation retry task does not match the requested accepted Study step",
+        ));
+    }
+    let Some(store_root) = state.submit_store_root.clone() else {
+        return Err(ApiError::with_status_and_code(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "accepted_preparation_store_unavailable",
+            "preparation retry requires the configured durable run store",
+        ));
+    };
+    let mut pending_published = false;
+    loop {
+        {
+            let current = state.current_live_state.read().await;
+            let snapshot = current
+                .as_ref()
+                .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+            crate::ensure_current_live_request_context(
+                snapshot,
+                context,
+                state
+                    .current_live_session_epoch
+                    .load(std::sync::atomic::Ordering::Acquire),
+            )?;
+            if snapshot.run.as_ref().map(|run| run.run_id.as_str()) != Some(run_id) {
+                return Err(ApiError::conflict_with_code(
+                    "accepted_preparation_retry_run_mismatch",
+                    "preparation retry belongs to another current run",
+                ));
+            }
+            ensure_preparation_run_is_active(snapshot)?;
+        }
+
+        let store_root_for_worker = store_root.clone();
+        let step_id_for_worker = step_id.to_owned();
+        let decision_for_worker = (*decision).clone();
+        let ready = tokio::task::spawn_blocking(move || {
+            retry_preparation_publication_ready(
+                &store_root_for_worker,
+                &step_id_for_worker,
+                &decision_for_worker,
+            )
+        })
+        .await
+        .map_err(|error| {
+            ApiError::internal(format!("preparation retry evidence task failed: {error}"))
+        })?;
+        let ready = match ready {
+            Ok(ready) => ready,
+            Err(error) if is_pending_preparation_publication(&error) => {
+                tokio::time::sleep(ACCEPTED_PREPARATION_RETRY_POLL_INTERVAL).await;
+                continue;
+            }
+            Err(error)
+                if error.code.as_deref() == Some("accepted_preparation_retry_task_advanced") =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if !pending_published {
+            pending_published = publish_preparation_retry_pending(
+                state,
+                context,
+                run_id,
+                step_id,
+                task_id,
+                failed_preparation_attempt_id,
+                decision_id,
+                retry_sequence,
+            )
+            .await?;
+            if !pending_published {
+                return Ok(());
+            }
+        }
+        if ready {
+            match publish_accepted_task_preparation_with_mode(
+                state,
+                context,
+                run_id,
+                step_id,
+                "stage_recovery_retry",
+                AcceptedPreparationPublicationMode::Active,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(_) => {
+                    finish_preparation_retry_publication(state, context, run_id, decision_id).await;
+                    return Ok(());
+                }
+                Err(error) if is_pending_preparation_publication(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        // Only a native exit or invalid proof settles this attempt. Slow native
+        // preparation and transient store contention leave the decision pending.
+        tokio::time::sleep(ACCEPTED_PREPARATION_RETRY_POLL_INTERVAL).await;
+    }
+}
+
+fn is_pending_preparation_publication(error: &ApiError) -> bool {
+    matches!(
+        error.code.as_deref(),
+        Some("accepted_preparation_pending" | "accepted_preparation_current_state_changed")
+    )
+}
+
+fn retry_preparation_publication_ready(
+    store_root: &std::path::Path,
+    step_id: &str,
+    expected: &fullmag_session::FmsPreparationRetryDecision,
+) -> Result<bool, ApiError> {
+    let run_id = expected.run_id.as_str();
+    let task_id = expected.task_id.as_str();
+    let decision_id = expected.decision_id.as_str();
+    let retry_sequence = expected.retry_sequence;
+    let store = fullmag_session::SessionStore::open_existing(store_root).map_err(|error| {
+        accepted_preparation_store_read_error(
+            "accepted preparation store open failed",
+            step_id,
+            error,
+            "accepted_preparation_store_unavailable",
+        )
+    })?;
+    let _read = store.read_transaction().map_err(|error| {
+        accepted_preparation_store_read_error(
+            "accepted preparation retry read fence failed",
+            step_id,
+            error,
+            "accepted_preparation_retry_proof_invalid",
+        )
+    })?;
+    let decision = store
+        .read_preparation_retry_decision(run_id, decision_id)
+        .map_err(|error| {
+            accepted_preparation_store_read_error(
+                "durable preparation retry decision read failed",
+                step_id,
+                error,
+                "accepted_preparation_retry_proof_invalid",
+            )
+        })?
+        .ok_or_else(|| {
+            ApiError::conflict_with_code(
+                "accepted_preparation_retry_proof_missing",
+                "durable preparation retry decision is missing",
+            )
+        })?;
+    if !decision.same_immutable_payload(expected) {
+        return Err(ApiError::conflict_with_code(
+            "accepted_preparation_retry_proof_invalid",
+            "durable preparation retry decision does not match the exact task and attempt",
+        ));
+    }
+    let catalog = store
+        .read_run_catalog(run_id)
+        .map_err(|error| {
+            accepted_preparation_store_read_error(
+                "accepted run catalog read failed",
+                step_id,
+                error,
+                "accepted_preparation_retry_catalog_invalid",
+            )
+        })?
+        .ok_or_else(|| {
+            ApiError::conflict_with_code(
+                "accepted_preparation_retry_catalog_missing",
+                "accepted run catalog is missing during retry publication",
+            )
+        })?;
+    let task = catalog
+        .tasks
+        .iter()
+        .find(|task| task.task_id == task_id)
+        .ok_or_else(|| {
+            ApiError::conflict_with_code(
+                "accepted_preparation_retry_task_missing",
+                "accepted retry task is missing from its current catalog",
+            )
+        })?;
+    let unclaimed_for_preparation = match (&task.lifecycle, &task.readiness) {
+        (
+            fullmag_session::FmsTaskLifecycle::Accepted,
+            fullmag_session::FmsTaskReadiness::Blocked { reason },
+        ) => reason == fullmag_session::FMS_TASK_AWAITING_PREPARATION_REASON,
+        (fullmag_session::FmsTaskLifecycle::Queued, fullmag_session::FmsTaskReadiness::Ready) => {
+            true
+        }
+        _ => false,
+    } && task.attempt_id.is_none()
+        && task.ownership_epoch.is_none()
+        && task.resource_id.is_none();
+    if !unclaimed_for_preparation {
+        return Err(ApiError::conflict_with_code(
+            "accepted_preparation_retry_task_advanced",
+            "accepted retry task is no longer an unclaimed preparation frontier",
+        ));
+    }
+    let task_receipt = store
+        .read_task_preparation_receipt(run_id, task_id)
+        .map_err(|error| {
+            accepted_preparation_store_read_error(
+                "accepted task preparation receipt read failed",
+                step_id,
+                error,
+                "accepted_preparation_retry_receipt_invalid",
+            )
+        })?;
+    let attempt_prefix = format!("prep-attempt-r{retry_sequence}-");
+    let launches = store
+        .list_preparation_process_launches(run_id)
+        .map_err(|error| {
+            accepted_preparation_store_read_error(
+                "preparation process launches cannot be read",
+                step_id,
+                error,
+                "accepted_preparation_retry_proof_invalid",
+            )
+        })?
+        .into_iter()
+        .filter(|launch| {
+            launch.task_id == task_id && launch.preparation_attempt_id.starts_with(&attempt_prefix)
+        })
+        .collect::<Vec<_>>();
+    if launches.len() > 1 {
+        return Err(ApiError::conflict_with_code(
+            "accepted_preparation_retry_proof_invalid",
+            "more than one preparation process launch matches the authorized retry sequence",
+        ));
+    }
+    let Some(launch) = launches.first() else {
+        if task_receipt.is_some() {
+            return Err(ApiError::conflict_with_code(
+                "accepted_preparation_retry_attempt_mismatch",
+                "task preparation receipt has no process launch for the authorized retry sequence",
+            ));
+        }
+        return Ok(false);
+    };
+    launch.validate().map_err(|error| {
+        ApiError::conflict_with_code(
+            "accepted_preparation_retry_proof_invalid",
+            format!("authorized retry launch is invalid: {error:#}"),
+        )
+    })?;
+    if launch.run_id != run_id {
+        return Err(ApiError::conflict_with_code(
+            "accepted_preparation_retry_attempt_mismatch",
+            "authorized retry launch belongs to another run",
+        ));
+    }
+    let exits = store
+        .list_preparation_process_exit_receipts(run_id)
+        .map_err(|error| {
+            accepted_preparation_store_read_error(
+                "preparation process exits cannot be read",
+                step_id,
+                error,
+                "accepted_preparation_retry_proof_invalid",
+            )
+        })?
+        .into_iter()
+        .filter(|exit| {
+            exit.task_id == task_id && exit.preparation_attempt_id == launch.preparation_attempt_id
+        })
+        .collect::<Vec<_>>();
+    if exits.len() > 1 {
+        return Err(ApiError::conflict_with_code(
+            "accepted_preparation_retry_proof_invalid",
+            "authorized retry attempt has duplicate process exit receipts",
+        ));
+    }
+    let Some(exit) = exits.first() else {
+        return Ok(false);
+    };
+    exit.validate().map_err(|error| {
+        ApiError::conflict_with_code(
+            "accepted_preparation_retry_proof_invalid",
+            format!("authorized retry exit receipt is invalid: {error:#}"),
+        )
+    })?;
+    if exit.run_id != run_id
+        || exit.task_id != task_id
+        || exit.preparation_attempt_id != launch.preparation_attempt_id
+        || exit.resource_id != launch.resource_id
+        || exit.lease_token != launch.lease_token
+        || launch.lease_heartbeat_sequence > exit.lease_heartbeat_sequence
+    {
+        return Err(ApiError::conflict_with_code(
+            "accepted_preparation_retry_proof_invalid",
+            "authorized retry launch and process exit identities differ",
+        ));
+    }
+    let lease = store
+        .read_preparation_resource_lease(run_id, &exit.resource_id, &exit.lease_token)
+        .map_err(|error| {
+            accepted_preparation_store_read_error(
+                "authorized retry lease cannot be read",
+                step_id,
+                error,
+                "accepted_preparation_retry_proof_invalid",
+            )
+        })?
+        .ok_or_else(|| {
+            ApiError::conflict_with_code(
+                "accepted_preparation_retry_proof_invalid",
+                "authorized retry exit has no durable preparation lease",
+            )
+        })?;
+    lease.validate().map_err(|error| {
+        ApiError::conflict_with_code(
+            "accepted_preparation_retry_proof_invalid",
+            format!("authorized retry lease is invalid: {error:#}"),
+        )
+    })?;
+    if lease.run_id != run_id
+        || lease.task_id != task_id
+        || lease.preparation_attempt_id != launch.preparation_attempt_id
+        || lease.resource_id != exit.resource_id
+        || lease.lease_token != exit.lease_token
+    {
+        return Err(ApiError::conflict_with_code(
+            "accepted_preparation_retry_proof_invalid",
+            "authorized retry lease identity differs from its process proof",
+        ));
+    }
+    if lease.state == fullmag_session::FmsResourceLeaseState::Active {
+        exit.validate_for_lease(&lease).map_err(|error| {
+            ApiError::conflict_with_code(
+                "accepted_preparation_retry_proof_invalid",
+                format!("authorized retry exit differs from its active lease: {error:#}"),
+            )
+        })?;
+        return Ok(false);
+    }
+    if lease.state != fullmag_session::FmsResourceLeaseState::Released
+        || lease.heartbeat_sequence != exit.lease_heartbeat_sequence
+    {
+        return Err(ApiError::conflict_with_code(
+            "accepted_preparation_retry_proof_invalid",
+            "authorized retry exit does not match its finalized preparation lease",
+        ));
+    }
+    if !exit.status_success {
+        let reason = exit
+            .failure_reason
+            .as_deref()
+            .unwrap_or("native preparation retry failed")
+            .replace(&exit.lease_token, "[redacted lease token]");
+        return Err(ApiError::unprocessable_with_code(
+            "accepted_preparation_process_failed",
+            format!("{reason} (preparation exit receipt: {})", exit.receipt_id),
+        ));
+    }
+    let Some(task_receipt) = task_receipt else {
+        return Ok(false);
+    };
+    if task_receipt.run_id != run_id
+        || task_receipt.task_id != task_id
+        || task_receipt.step_id != step_id
+    {
+        return Err(ApiError::conflict_with_code(
+            "accepted_preparation_retry_receipt_invalid",
+            "accepted task preparation receipt differs from the authorized run and step",
+        ));
+    }
+    Ok(true)
+}
+
+/// Publish the accepted, exact preparation retry as the current pending stage
+/// before its native process proof is observed. This lets the live UI
+/// acknowledge the durable operator decision while preserving the held Solve
+/// gate and existing authored outputs.
+async fn publish_preparation_retry_pending(
+    state: &Arc<AppState>,
+    context: &CurrentLiveRequestContext,
+    run_id: &str,
+    step_id: &str,
+    task_id: &str,
+    failed_attempt_id: &str,
+    decision_id: &str,
+    retry_sequence: u32,
+) -> Result<bool, ApiError> {
+    let _transition = state.current_live_session_transition.lock().await;
+    let session_epoch = state
+        .current_live_session_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let mut current = state.current_live_state.write().await;
+    let snapshot = current
+        .as_mut()
+        .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+    crate::ensure_current_live_request_context(snapshot, context, session_epoch)?;
+    if snapshot.run.as_ref().map(|run| run.run_id.as_str()) != Some(run_id) {
+        return Err(ApiError::conflict_with_code(
+            "accepted_preparation_retry_run_mismatch",
+            "preparation retry belongs to another current run",
+        ));
+    }
+    ensure_preparation_run_is_active(snapshot)?;
+    if !preparation_retry_snapshot_matches(snapshot, run_id) {
+        return Err(ApiError::conflict_with_code(
+            "accepted_preparation_retry_stage_changed",
+            "preparation retry no longer matches the current accepted stage",
+        ));
+    }
+    let current_retry = preparation_retry_metadata(snapshot, run_id, task_id);
+    if current_retry.is_some_and(|retry| {
+        retry.get("decision_id").and_then(Value::as_str) == Some(decision_id)
+            || preparation_retry_sequence_covers(retry, retry_sequence)
+    }) {
+        return Ok(false);
+    }
+
+    let message = format!(
+        "Retry {retry_sequence} for accepted Study step `{step_id}` is authorized; waiting for its exact native preparation attempt."
+    );
+    apply_retry_pending_preparation_snapshot(snapshot, &message);
+    let mut metadata = snapshot
+        .metadata
+        .take()
+        .map(crate::shared_json::SharedJson::into_value)
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !metadata.is_object() {
+        metadata = serde_json::json!({"previous_metadata": metadata});
+    }
+    let metadata_object = metadata
+        .as_object_mut()
+        .expect("stage recovery metadata must be an object");
+    metadata_object.remove("stage_recovery_preparation_error");
+    metadata_object.insert(
+        "stage_recovery_preparation_retry".to_string(),
+        serde_json::json!({
+            "status": "running",
+            "run_id": run_id,
+            "step_id": step_id,
+            "task_id": task_id,
+            "failed_preparation_attempt_id": failed_attempt_id,
+            "decision_id": decision_id,
+            "retry_sequence": retry_sequence,
+        }),
+    );
+    snapshot.metadata = Some(metadata.into());
+    snapshot.state_version = snapshot.state_version.saturating_add(1);
+    let realtime_snapshot = snapshot.clone();
+    drop(current);
+    let display_revision = state.current_display_selection.read().await.revision;
+    let realtime =
+        crate::current_live_realtime_state_from_snapshot(state, &realtime_snapshot, display_revision)
+            .await;
+    if let Err(publication_error) =
+        crate::publish_current_live_realtime_batch_changed(state, &realtime, false, 0).await
+    {
+        tracing::warn!(
+            error = %publication_error,
+            run_id,
+            step_id,
+            "failed to publish accepted preparation retry pending state"
+        );
+    }
+    Ok(true)
+}
+
+/// Publish a scoped error after a native failure or invalid evidence for the
+/// authorized attempt.
+pub(crate) async fn publish_preparation_retry_failure(
+    state: &Arc<AppState>,
+    context: &CurrentLiveRequestContext,
+    run_id: &str,
+    step_id: &str,
+    task_id: &str,
+    failed_attempt_id: &str,
+    decision_id: &str,
+    retry_sequence: u32,
+    error: &ApiError,
+) {
+    if matches!(
+        error.code.as_deref(),
+        Some(
+            "accepted_preparation_retry_task_advanced"
+                | "accepted_preparation_current_state_changed"
+                | "accepted_preparation_run_stopped"
+        )
+    ) {
+        return;
+    }
+    let _transition = state.current_live_session_transition.lock().await;
+    let session_epoch = state
+        .current_live_session_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let mut current = state.current_live_state.write().await;
+    let Some(snapshot) = current.as_mut() else {
+        return;
+    };
+    if crate::ensure_current_live_request_context(snapshot, context, session_epoch).is_err()
+        || !preparation_retry_snapshot_matches(snapshot, run_id)
+    {
+        return;
+    }
+    if preparation_retry_metadata(snapshot, run_id, task_id).is_some_and(|retry| {
+        if retry.get("decision_id").and_then(Value::as_str) == Some(decision_id) {
+            retry.get("status").and_then(Value::as_str) != Some("running")
+        } else {
+            preparation_retry_sequence_covers(retry, retry_sequence)
+        }
+    }) {
+        return;
+    }
+    let bounded_message = format!(
+        "Preparation retry for accepted Study step `{step_id}` could not be published: {}",
+        error.message
+    )
+    .chars()
+    .take(1024)
+    .collect::<String>();
+    apply_retry_failure_preparation_snapshot(
+        snapshot,
+        error
+            .code
+            .as_deref()
+            .unwrap_or("accepted_preparation_retry_failed"),
+        &bounded_message,
+    );
+    let mut metadata = snapshot
+        .metadata
+        .take()
+        .map(crate::shared_json::SharedJson::into_value)
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !metadata.is_object() {
+        metadata = serde_json::json!({"previous_metadata": metadata});
+    }
+    let metadata_object = metadata
+        .as_object_mut()
+        .expect("stage recovery metadata must be an object");
+    metadata_object.insert(
+        "stage_recovery_preparation_error".to_string(),
+        serde_json::json!({
+            "run_id": run_id,
+            "step_id": step_id,
+            "task_id": task_id,
+            "failed_preparation_attempt_id": failed_attempt_id,
+            "decision_id": decision_id,
+            "retry_sequence": retry_sequence,
+            "code": error.code.as_deref().unwrap_or("accepted_preparation_retry_failed"),
+            "message": bounded_message.clone(),
+        }),
+    );
+    metadata_object.insert(
+        "stage_recovery_preparation_retry".to_string(),
+        serde_json::json!({
+            "status": "failed",
+            "run_id": run_id,
+            "step_id": step_id,
+            "task_id": task_id,
+            "failed_preparation_attempt_id": failed_attempt_id,
+            "decision_id": decision_id,
+            "retry_sequence": retry_sequence,
+            "code": error.code.as_deref().unwrap_or("accepted_preparation_retry_failed"),
+            "message": bounded_message,
+        }),
+    );
+    snapshot.metadata = Some(metadata.into());
+    snapshot.state_version = snapshot.state_version.saturating_add(1);
+    let realtime_snapshot = snapshot.clone();
+    drop(current);
+    let display_revision = state.current_display_selection.read().await.revision;
+    let realtime =
+        crate::current_live_realtime_state_from_snapshot(state, &realtime_snapshot, display_revision)
+            .await;
+    if let Err(publication_error) =
+        crate::publish_current_live_realtime_batch_changed(state, &realtime, false, 0).await
+    {
+        tracing::warn!(
+            error = %publication_error,
+            run_id,
+            step_id,
+            "failed to publish accepted preparation retry failure"
+        );
+    }
+}
+
+/// Settle the decision after its immutable preparation receipt is published.
+async fn finish_preparation_retry_publication(
+    state: &Arc<AppState>,
+    context: &CurrentLiveRequestContext,
+    run_id: &str,
+    decision_id: &str,
+) {
+    let _transition = state.current_live_session_transition.lock().await;
+    let session_epoch = state
+        .current_live_session_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let mut current = state.current_live_state.write().await;
+    let Some(snapshot) = current.as_mut() else {
+        return;
+    };
+    if crate::ensure_current_live_request_context(snapshot, context, session_epoch).is_err()
+        || snapshot.run.as_ref().map(|run| run.run_id.as_str()) != Some(run_id)
+    {
+        return;
+    }
+    let Some(metadata) = snapshot.metadata.as_mut() else {
+        return;
+    };
+    let metadata = metadata.as_object_mut();
+    let Some(metadata) = metadata else {
+        return;
+    };
+    let Some(retry) = metadata
+        .get_mut("stage_recovery_preparation_retry")
+        .and_then(Value::as_object_mut)
+        .filter(|retry| {
+            retry.get("decision_id").and_then(Value::as_str) == Some(decision_id)
+                && retry.get("status").and_then(Value::as_str) == Some("running")
+        })
+    else {
+        return;
+    };
+    retry.insert("status".into(), serde_json::json!("completed"));
+    metadata.remove("stage_recovery_preparation_error");
+    clear_native_preparation_hold(metadata, run_id);
+    snapshot.state_version = snapshot.state_version.saturating_add(1);
+    let realtime_snapshot = snapshot.clone();
+    drop(current);
+    let display_revision = state.current_display_selection.read().await.revision;
+    let realtime =
+        crate::current_live_realtime_state_from_snapshot(state, &realtime_snapshot, display_revision)
+            .await;
+    if let Err(publication_error) =
+        crate::publish_current_live_realtime_batch_changed(state, &realtime, false, 0).await
+    {
+        tracing::warn!(
+            error = %publication_error,
+            run_id,
+            "failed to publish accepted preparation retry recovery"
+        );
+    }
+}
+
+// Compute checks these original startup/submit holds. Clear a native process
+// failure only after the current run's authorized preparation is published.
+fn clear_native_preparation_hold(metadata: &mut serde_json::Map<String, Value>, run_id: &str) {
+    for key in ["docker_startup", "accepted_preparation"] {
+        let Some(record) = metadata.get_mut(key).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if record.get("run_id").and_then(Value::as_str) != Some(run_id)
+            || record.get("preparation_status").and_then(Value::as_str) != Some("failed")
+            || record.get("preparation_error_code").and_then(Value::as_str)
+                != Some("accepted_preparation_process_failed")
+        {
+            continue;
+        }
+        record.insert("preparation_status".into(), serde_json::json!("ready"));
+        record.remove("preparation_error_code");
+        record.remove("preparation_error");
+    }
+}
+
+fn preparation_retry_metadata<'a>(
+    snapshot: &'a SessionStateResponse,
+    run_id: &str,
+    task_id: &str,
+) -> Option<&'a Value> {
+    snapshot
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.pointer("/stage_recovery_preparation_retry"))
+        .filter(|retry| {
+            retry.get("run_id").and_then(Value::as_str) == Some(run_id)
+                && retry.get("task_id").and_then(Value::as_str) == Some(task_id)
+        })
+}
+
+fn preparation_retry_sequence_covers(retry: &Value, retry_sequence: u32) -> bool {
+    retry.get("retry_sequence").and_then(Value::as_u64)
+        .is_some_and(|sequence| sequence >= u64::from(retry_sequence))
+}
+
+fn preparation_retry_snapshot_matches(snapshot: &SessionStateResponse, run_id: &str) -> bool {
+    if snapshot.run.as_ref().map(|run| run.run_id.as_str()) != Some(run_id) {
+        return false;
+    }
+    let Some(workspace) = snapshot.mesh_workspace.as_ref() else {
+        return true;
+    };
+    let bound_run = workspace.get("accepted_run_id").and_then(Value::as_str);
+    // The visible mesh may still be bound to the previously completed Study
+    // step while this next accepted frontier is being prepared. The durable
+    // retry decision and process proof bind the target step/attempt; this
+    // live snapshot fence must reject a replaced run without rejecting that
+    // legitimate prior-step projection.
+    bound_run.map_or(true, |bound| bound == run_id)
+}
+
+fn apply_retry_failure_preparation_snapshot(
+    snapshot: &mut SessionStateResponse,
+    error_code: &str,
+    error_message: &str,
+) {
+    let timestamp_unix_ms =
+        u64::try_from(crate::session::unix_time_millis_now()).unwrap_or(u64::MAX);
+    let error_code = error_code.chars().take(128).collect::<String>();
+    let summary = error_message.chars().take(1024).collect::<String>();
+    let revision = snapshot
+        .simulation_preparation_revision
+        .max(
+            snapshot
+                .simulation_preparation
+                .as_ref()
+                .map(|preparation| preparation.revision)
+                .unwrap_or_default(),
+        )
+        .saturating_add(1)
+        .max(1);
+    let mut preparation = snapshot.simulation_preparation.take().unwrap_or_else(|| {
+        let started_at = timestamp_unix_ms;
+        let stages = CANONICAL_PREPARATION_STAGE_IDS
+            .iter()
+            .map(|id| SimulationPreparationStageSnapshot {
+                id: (*id).into(),
+                label: id.replace('_', " "),
+                detail: String::new(),
+                status: "pending".into(),
+                started_at_unix_ms: None,
+                completed_at_unix_ms: None,
+                duration_ms: None,
+                clock_adjustment: None,
+                progress_percent: None,
+                progress_label: None,
+            })
+            .collect();
+        SimulationPreparationSnapshot {
+            preparation_id: format!(
+                "accepted-preparation-retry-{}",
+                fullmag_session::hex_sha256(snapshot.session.session_id.as_bytes())
+            ),
+            revision,
+            status: "running".into(),
+            active_stage_id: Some("domain_preparation".into()),
+            started_at_unix_ms: started_at,
+            completed_at_unix_ms: None,
+            stages,
+            log_tail: Vec::new(),
+            failure: None,
+        }
+    });
+    if preparation.stages.len() != CANONICAL_PREPARATION_STAGE_IDS.len()
+        || !preparation
+            .stages
+            .iter()
+            .map(|stage| stage.id.as_str())
+            .eq(CANONICAL_PREPARATION_STAGE_IDS)
+    {
+        preparation.stages = CANONICAL_PREPARATION_STAGE_IDS
+            .iter()
+            .map(|id| SimulationPreparationStageSnapshot {
+                id: (*id).into(),
+                label: id.replace('_', " "),
+                detail: String::new(),
+                status: "pending".into(),
+                started_at_unix_ms: None,
+                completed_at_unix_ms: None,
+                duration_ms: None,
+                clock_adjustment: None,
+                progress_percent: None,
+                progress_label: None,
+            })
+            .collect();
+    }
+    let failed_stage_id = preparation
+        .active_stage_id
+        .as_deref()
+        .filter(|id| CANONICAL_PREPARATION_STAGE_IDS.contains(id))
+        .unwrap_or("domain_preparation")
+        .to_owned();
+    for stage in &mut preparation.stages {
+        if stage.id == failed_stage_id {
+            stage.status = "failed".into();
+            stage.detail = summary.clone();
+            stage.started_at_unix_ms.get_or_insert(timestamp_unix_ms);
+            stage.completed_at_unix_ms = Some(timestamp_unix_ms);
+            stage.duration_ms = stage
+                .started_at_unix_ms
+                .and_then(|start| timestamp_unix_ms.checked_sub(start));
+            stage.progress_percent = None;
+            stage.progress_label = None;
+        }
+    }
+    preparation.status = "failed".into();
+    preparation.active_stage_id = None;
+    preparation.completed_at_unix_ms = Some(timestamp_unix_ms);
+    preparation.revision = revision;
+    preparation.failure = Some(crate::types::SimulationPreparationFailureSnapshot {
+        error_code,
+        summary: summary.clone(),
+        detail: None,
+        stage_id: failed_stage_id.clone(),
+        diagnostics_correlation_id: None,
+    });
+    preparation
+        .log_tail
+        .push(SimulationPreparationLogEntrySnapshot {
+            timestamp_unix_ms,
+            level: "error".into(),
+            stage_id: failed_stage_id,
+            message: summary,
+        });
+    if preparation.log_tail.len() > 128 {
+        preparation
+            .log_tail
+            .drain(..preparation.log_tail.len() - 128);
+    }
+    snapshot.simulation_preparation_revision = revision;
+    snapshot.simulation_preparation = Some(preparation);
+}
+
+fn apply_retry_pending_preparation_snapshot(snapshot: &mut SessionStateResponse, message: &str) {
+    let timestamp_unix_ms =
+        u64::try_from(crate::session::unix_time_millis_now()).unwrap_or(u64::MAX);
+    let message = message.chars().take(1024).collect::<String>();
+    let revision = snapshot
+        .simulation_preparation_revision
+        .max(
+            snapshot
+                .simulation_preparation
+                .as_ref()
+                .map(|preparation| preparation.revision)
+                .unwrap_or_default(),
+        )
+        .saturating_add(1)
+        .max(1);
+    let mut preparation = snapshot.simulation_preparation.take().unwrap_or_else(|| {
+        let stages = CANONICAL_PREPARATION_STAGE_IDS
+            .iter()
+            .map(|id| SimulationPreparationStageSnapshot {
+                id: (*id).into(),
+                label: id.replace('_', " "),
+                detail: String::new(),
+                status: "pending".into(),
+                started_at_unix_ms: None,
+                completed_at_unix_ms: None,
+                duration_ms: None,
+                clock_adjustment: None,
+                progress_percent: None,
+                progress_label: None,
+            })
+            .collect();
+        SimulationPreparationSnapshot {
+            preparation_id: format!(
+                "accepted-preparation-retry-{}",
+                fullmag_session::hex_sha256(snapshot.session.session_id.as_bytes())
+            ),
+            revision,
+            status: "running".into(),
+            active_stage_id: Some("domain_preparation".into()),
+            started_at_unix_ms: timestamp_unix_ms,
+            completed_at_unix_ms: None,
+            stages,
+            log_tail: Vec::new(),
+            failure: None,
+        }
+    });
+    if preparation.stages.len() != CANONICAL_PREPARATION_STAGE_IDS.len()
+        || !preparation
+            .stages
+            .iter()
+            .map(|stage| stage.id.as_str())
+            .eq(CANONICAL_PREPARATION_STAGE_IDS)
+    {
+        preparation.stages = CANONICAL_PREPARATION_STAGE_IDS
+            .iter()
+            .map(|id| SimulationPreparationStageSnapshot {
+                id: (*id).into(),
+                label: id.replace('_', " "),
+                detail: String::new(),
+                status: "pending".into(),
+                started_at_unix_ms: None,
+                completed_at_unix_ms: None,
+                duration_ms: None,
+                clock_adjustment: None,
+                progress_percent: None,
+                progress_label: None,
+            })
+            .collect();
+    }
+    let active_stage_id = preparation
+        .failure
+        .as_ref()
+        .map(|failure| failure.stage_id.as_str())
+        .filter(|id| CANONICAL_PREPARATION_STAGE_IDS.contains(id))
+        .or(preparation.active_stage_id.as_deref())
+        .filter(|id| CANONICAL_PREPARATION_STAGE_IDS.contains(id))
+        .unwrap_or("domain_preparation")
+        .to_owned();
+    for stage in &mut preparation.stages {
+        if stage.id == active_stage_id {
+            stage.status = "active".into();
+            stage.detail = message.clone();
+            stage.started_at_unix_ms = Some(timestamp_unix_ms);
+            stage.completed_at_unix_ms = None;
+            stage.duration_ms = None;
+            stage.progress_percent = None;
+            stage.progress_label = None;
+        }
+    }
+    preparation.status = "running".into();
+    preparation.active_stage_id = Some(active_stage_id.clone());
+    preparation.started_at_unix_ms = timestamp_unix_ms;
+    preparation.completed_at_unix_ms = None;
+    preparation.revision = revision;
+    preparation.failure = None;
+    preparation
+        .log_tail
+        .push(SimulationPreparationLogEntrySnapshot {
+            timestamp_unix_ms,
+            level: "info".into(),
+            stage_id: active_stage_id,
+            message,
+        });
+    if preparation.log_tail.len() > 128 {
+        preparation
+            .log_tail
+            .drain(..preparation.log_tail.len() - 128);
+    }
+    snapshot.simulation_preparation_revision = revision;
+    snapshot.simulation_preparation = Some(preparation);
+}
+
+async fn publish_accepted_preparation_target(
+    state: &Arc<AppState>,
+    context: &CurrentLiveRequestContext,
+    command_kind: &str,
+    mesh_command_id: Option<&str>,
+    required_target: Option<(String, String)>,
+) -> Result<PublishedLiveScenePreparation, ApiError> {
     let run_id = {
         let current = state.current_live_state.read().await;
         let snapshot = current
@@ -1890,6 +2853,14 @@ pub(crate) async fn publish_accepted_frontier_preparation(
                 )
             })?
     };
+    if let Some((required_run_id, _)) = &required_target {
+        if required_run_id != &run_id {
+            return Err(ApiError::conflict_with_code(
+                "accepted_preparation_retry_run_mismatch",
+                "preparation retry publication belongs to another current run",
+            ));
+        }
+    }
     let Some(store_root) = state.submit_store_root.clone() else {
         return Err(ApiError::with_status_and_code(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -1899,6 +2870,7 @@ pub(crate) async fn publish_accepted_frontier_preparation(
     };
     let run_id_for_worker = run_id.clone();
     let command_kind_for_worker = command_kind.to_owned();
+    let required_step_id = required_target.map(|(_, step_id)| step_id);
     let (run_id, step_id) = tokio::task::spawn_blocking(move || {
         let store = fullmag_session::SessionStore::open_existing(&store_root).map_err(|error| {
             ApiError::with_status_and_code(
@@ -2022,7 +2994,10 @@ pub(crate) async fn publish_accepted_frontier_preparation(
                 .steps
                 .iter()
                 .filter(|step| {
-                    matches!(step.status, fullmag_plan::StudyStepLoweringStatus::Planned)
+                    required_step_id
+                        .as_deref()
+                        .map_or(true, |required| step.step_id == required)
+                        && matches!(step.status, fullmag_plan::StudyStepLoweringStatus::Planned)
                 })
             {
                 if fullmag_runtime_control::accepted_run_step_is_preparation_frontier_from_snapshot(
@@ -2052,7 +3027,10 @@ pub(crate) async fn publish_accepted_frontier_preparation(
                         ))
                     })?;
                 for step in accepted.lowered.steps.iter().filter(|step| {
-                    matches!(step.status, fullmag_plan::StudyStepLoweringStatus::Planned)
+                    required_step_id
+                        .as_deref()
+                        .map_or(true, |required| step.step_id == required)
+                        && matches!(step.status, fullmag_plan::StudyStepLoweringStatus::Planned)
                 }) {
                     let task_id = fullmag_session::task_id_for_study_step(
                         typed_run_id.as_str(),
@@ -4192,6 +5170,72 @@ mod tests {
             "api",
             "compute"
         ));
+    }
+
+    #[tokio::test]
+    async fn stage_recovery_replay_cannot_reopen_completed_preparation() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let mut current = state.current_live_state.write().await;
+            let snapshot = current.as_mut().unwrap();
+            snapshot.run = Some(crate::types::RunManifest {
+                run_id: snapshot.session.run_id.clone(),
+                session_id: snapshot.session.session_id.clone(),
+                status: "awaiting_command".into(),
+                total_steps: 1,
+                final_time: None,
+                final_e_ex: None,
+                final_e_demag: None,
+                final_e_ext: None,
+                final_e_ani: None,
+                final_e_dmi: None,
+                final_e_rotated_dmi: None,
+                final_e_total: None,
+                artifact_dir: ".".into(),
+            });
+        }
+        let context = crate::capture_current_live_request_context(&state).await.unwrap();
+        let publish = || publish_preparation_retry_pending(
+            &state, &context, "test-run", "step-a", "task-a", "attempt-a", "decision-a", 1,
+        );
+        assert!(publish().await.unwrap());
+        assert!(!publish().await.unwrap());
+        finish_preparation_retry_publication(&state, &context, "test-run", "decision-a").await;
+        let version = state.current_live_state.read().await.as_ref().unwrap().state_version;
+        assert!(!publish().await.unwrap());
+        {
+            let current = state.current_live_state.read().await;
+            let snapshot = current.as_ref().unwrap();
+            assert_eq!(snapshot.state_version, version);
+            assert_eq!(
+                preparation_retry_metadata(snapshot, "test-run", "task-a").unwrap()["status"],
+                "completed"
+            );
+        }
+        assert!(publish_preparation_retry_pending(
+            &state, &context, "test-run", "step-b", "task-b", "attempt-b", "decision-b", 1,
+        ).await.unwrap());
+    }
+
+    #[test]
+    fn stage_recovery_clears_only_the_exact_native_preparation_blocker() {
+        let mut metadata = serde_json::json!({
+            "docker_startup": {"run_id": "selected-run", "preparation_status": "failed",
+                "preparation_error_code": "accepted_preparation_process_failed",
+                "preparation_error": "native helper failed", "request_id": "original-request"},
+            "accepted_preparation": {"run_id": "other-run", "preparation_status": "failed",
+                "preparation_error_code": "accepted_preparation_process_failed"},
+        });
+        clear_native_preparation_hold(metadata.as_object_mut().unwrap(), "selected-run");
+        assert_eq!(metadata["docker_startup"]["preparation_status"], "ready");
+        assert!(metadata["docker_startup"].get("preparation_error").is_none());
+        assert_eq!(metadata["docker_startup"]["request_id"], "original-request");
+        assert_eq!(metadata["accepted_preparation"]["preparation_status"], "failed");
+
+        metadata["docker_startup"]["preparation_status"] = serde_json::json!("failed");
+        metadata["docker_startup"]["preparation_error_code"] = serde_json::json!("accepted_preparation_receipt_invalid");
+        clear_native_preparation_hold(metadata.as_object_mut().unwrap(), "selected-run");
+        assert_eq!(metadata["docker_startup"]["preparation_status"], "failed");
     }
 
     #[test]

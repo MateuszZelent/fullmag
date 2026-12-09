@@ -6382,8 +6382,25 @@ impl SessionStore {
         &self,
         decision: &FmsRetryDecision,
     ) -> Result<Option<FmsResourceLease>> {
-        decision.validate()?;
         let _writer_lease = self.write_transaction()?;
+        self.read_active_resource_lease_for_retry_decision_fenced(decision)
+    }
+
+    /// Check the exact failed-attempt lease under an existing shared fence.
+    pub fn read_active_resource_lease_for_retry_decision_readonly(
+        &self,
+        decision: &FmsRetryDecision,
+        transaction: &ReadTransaction,
+    ) -> Result<Option<FmsResourceLease>> {
+        transaction.require_root(&self.root)?;
+        self.read_active_resource_lease_for_retry_decision_fenced(decision)
+    }
+
+    fn read_active_resource_lease_for_retry_decision_fenced(
+        &self,
+        decision: &FmsRetryDecision,
+    ) -> Result<Option<FmsResourceLease>> {
+        decision.validate()?;
         let catalog = self
             .read_run_catalog(&decision.run_id)?
             .context("retry lease recovery requires a durable run catalog")?;

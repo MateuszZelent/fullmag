@@ -889,6 +889,14 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             get(handlers::simulation::get_stage_execution),
         )
         .route(
+            "/v2/sessions/current/simulation/stage-recovery",
+            get(handlers::simulation::stage_recovery::get_stage_recovery),
+        )
+        .route(
+            "/v2/sessions/current/simulation/stage-recovery/retry",
+            post(handlers::simulation::stage_recovery::retry_failed_stage),
+        )
+        .route(
             "/v2/sessions/current/simulation/stages/:stage_id/hysteresis/plan",
             get(handlers::simulation::get_hysteresis_plan),
         )
