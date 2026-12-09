@@ -962,6 +962,28 @@ ten sam checkout i pierwotną próbę development na każdym etapie.
    dostępem do GPU, katalogiem wyjścia i wymaganym kontraktem natywnym.
    Pierwszy nowy skrypt można zlecić po potwierdzeniu `Ready`.
 
+#### Przerwana publikacja cache przy kolejnym starcie
+
+Jeśli po potwierdzonej archiwizacji następny start zakończy się błędem
+`write_bytes (timeout=90s)` podczas publikacji `backend-cache.json` lub
+rejestru cache, sprawdź zapis tej próby poleceniem
+`confirm-retired-cache-timeout --preview`. Wskaż ten sam `--source-root`,
+nowy `--attempt`, SHA-256 jego surowego `receipt.json` przez
+`--receipt-sha256` i SHA-256 wcześniejszego surowego
+`runtime-control-archive-terminal.json` przez `--archive-sha256`.
+Czytnik wiąże opublikowany opis cache, poprzedni rejestr, archiwalną parę
+kontenerów i pustą sieć. Potwierdza, że tworzenie usług jeszcze się nie
+rozpoczęło, a pierwotny pomocnik nadal trzyma blokadę grupy. Jeśli Docker
+zgłasza aktywne wywołanie w pomocniku, sprawdź to wywołanie. Po zakończeniu
+okresowego healthchecka można ponowić preview z tymi samymi identyfikatorami.
+
+Wariant `--apply --expected-plan-sha256 <sha>` zapisuje dowód oraz
+terminal `failed-confirmed` dla tej próby. Przed zapisem ponownie porównuje
+pliki, katalogi i tożsamość pomocnika. Pierwotny pomocnik zwalnia własną
+blokadę. Historyczne wskaźniki i bajty rejestru cache pozostają dostępne do
+odczytu. Po utracie odpowiedzi ponowienie tego samego polecenia sprawdza
+utrwalony wynik. Kolejny start wykonaj zwykłą receptą wybranego checkoutu.
+
 ### Zachowane wyniki przed archiwizacją aktywacji
 
 Kwalifikacja pojedynczego ukończonego runu rozpoznaje dwa istniejące układy:

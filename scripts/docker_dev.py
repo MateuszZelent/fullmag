@@ -2791,6 +2791,18 @@ def _parser() -> argparse.ArgumentParser:
             stop_mode.add_argument("--confirm-stopped", metavar="STOP_ATTEMPT",
                                    help="confirm a stopped pair under its original lease without sending a signal")
         stop_empty.add_argument("--expected-plan-sha256")
+    cache_retry = subparsers.add_parser(
+        "confirm-retired-cache-timeout",
+        help="confirm a pre-Compose cache write timeout following a verified scheduler retirement",
+    )
+    cache_retry.add_argument("--source-root", required=True, type=Path)
+    cache_retry.add_argument("--attempt", required=True)
+    cache_retry.add_argument("--receipt-sha256", required=True)
+    cache_retry.add_argument("--archive-sha256", required=True)
+    cache_mode = cache_retry.add_mutually_exclusive_group(required=True)
+    cache_mode.add_argument("--preview", action="store_true")
+    cache_mode.add_argument("--apply", action="store_true")
+    cache_retry.add_argument("--expected-plan-sha256")
     stop_diagnostic = subparsers.add_parser(
         "stop-diagnostic-volume",
         help="stop one pinned backend that retains only its failed-owner diagnostic API",
@@ -3273,6 +3285,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             from docker_volume_empty_api_abort import stop
             result = stop(args)
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        elif args.action == "confirm-retired-cache-timeout":
+            from docker_volume_retired_cache_timeout import reconcile
+            print(json.dumps(reconcile(args), ensure_ascii=False, sort_keys=True))
         elif args.action == "stop-diagnostic-volume":
             from docker_volume_stop_diagnostic import stop_diagnostic
             result = stop_diagnostic(args)

@@ -1220,3 +1220,10 @@ schedulera, pustego store, zwolnionych zasobów i kontrolowanych montowań
 prywatnego ledgera. Nowy start otrzymuje osobny stan. Zapis `failed`
 historycznego ownera, przyczyna i pokwitowanie `shutdown_unknown` pozostają
 w archiwum. [Procedura operatora](../guides/docker-development-architecture.md#przekroczenie-limitu-startu-schedulera-przed-pierwszym-ready).
+
+Jeżeli kolejna próba po tej archiwizacji utrwaliła opis cache i utraciła
+potwierdzenie przed utworzeniem usług, jej pierwotny pomocnik może zapisać
+terminal `failed-confirmed`. Wymaga to zgodnych bajtów rejestru cache,
+archiwum poprzedniej generacji i pokwitowania próby oraz ustalenia, że grupa
+nie ma uruchomionych usług. Zapis korzysta z tej samej blokady co publikacja
+cache. Nowy start jest oddzielną operacją. [Procedura potwierdzenia zapisu cache](../guides/docker-development-architecture.md#przerwana-publikacja-cache-przy-kolejnym-starcie).
