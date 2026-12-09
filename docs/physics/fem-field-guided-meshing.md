@@ -1,89 +1,313 @@
 # Automatic FEM airbox and magnetic mesh sizing
 
-Status: implementation contract. Runtime qualification is recorded per case and device.
+(fem-auto-problem-statement)=
+## Problem statement
 
-## Model and scope
+Prepare an isolated FEM domain by testing the effect of its outer boundary and
+resolving narrow gaps, curved interfaces, and selected magnetic bodies. The
+input is the initial magnetization, material parameters, CAD, and mesh policy
+of one study revision. Preparation produces the mesh and a report tied to that
+revision. The [measured qualification](../guides/fem-airbox-auto-qualification.md)
+records separate evidence for both FEM devices.
 
-In an isolated system with prescribed magnetization and uniform permeability $\mu_0$, the open-space scalar potential is
+(fem-auto-governing-equations)=
+## Governing equations
 
-$$
-\phi_\infty(\mathbf x)=\frac{1}{4\pi}
-\left[\int_{\Omega_m}\frac{-\nabla\cdot\mathbf M}{|\mathbf x-\mathbf y|}\,\mathrm dV+
-\sum_f \int_f \frac{(\mathbf M^{-}-\mathbf M^{+})\cdot\mathbf n_f}{|\mathbf x-\mathbf y|}\,\mathrm dS\right],
-\qquad \mathbf H_\infty=-\nabla\phi_\infty .
-$$
+For prescribed magnetization in uniform permeability, the open-space
+reference combines volume divergence and the jump of normal magnetization at
+each oriented facet. An exterior facet has zero magnetization on its air side.
 
-$\phi$ has units $\mathrm A$. $\mathbf M=M_s\mathbf m$ and $\mathbf H$ have units $\mathrm{A\,m^{-1}}$. The unit normal $\mathbf n_f$ points from the minus side to the plus side. A piecewise P1 magnetic source has a constant cell divergence and a face charge linear on triangular facets. Magnetization on an exterior face has zero trace on its air side.
+```{math}
+:label: eq-fem-auto-open-field
+\phi_\infty(\mathbf x)=\frac{1}{4\pi}\left[
+\int_{\Omega_m}\frac{-\nabla\cdot\mathbf M(\mathbf y)}{|\mathbf x-\mathbf y|}\,\mathrm dV+
+\sum_f\int_f\frac{(\mathbf M^{-}-\mathbf M^{+})\cdot\mathbf n_f}{|\mathbf x-\mathbf y|}\,\mathrm dS
+\right],\qquad \mathbf H_\infty=-\nabla\phi_\infty,\qquad \mathbf M=M_s\mathbf m .
+```
 
-For a rectangular domain $B$ and frozen sources, $u=\phi_B-\phi_\infty$ is harmonic. Homogeneous Dirichlet gives $u=-\phi_\infty$ at the boundary. Homogeneous dipolar Robin gives $\partial_n u+\beta u=\mathbf H_\infty\cdot\mathbf n-\beta\phi_\infty$, with $\beta=2/R_\star$ in $\mathrm{m^{-1}}$ for the isolated native convention. $R_\star$, in $\mathrm m$, is half the largest domain extent. The cutoff error is $-\nabla u$ in $\mathrm{A\,m^{-1}}$. Use identical fixed probes in source bodies, significant gaps and requested observation regions. Account for the resolution of the auxiliary harmonic solution. [Native boundary convention](../../backends/fem/cpu/mfem/interactions/demag_poisson_boundary.cpp)
+For the same sources in a rectangular domain, the difference between the
+bounded and open potentials is harmonic. The cutoff field is $-\nabla u$.
+The supported constant dipole Robin coefficient uses half the largest box
+extent as its reference radius. The auxiliary correction measures the cutoff
+field at common probes inside the magnets and gaps.
 
-Estimate the local resolution of the potential with
-$\eta_{H,K}=\big(|K|^{-1}\int_K\|\mathbf H+\nabla I_{p,K}\phi\|^2\,\mathrm dV\big)^{1/2}$ in $\mathrm{A\,m^{-1}}$. Interpolation order $p$ matches the intended solver stage. Native isolated tetrahedral Poisson uses P2. This indicator estimates representability of the field at prescribed magnetization. Full solve comparison establishes the error of the discrete solution. For initial calibration, the local scale is $S_H=a_H+r_H\,\mathrm{RMS}(\|\mathbf H\|)$, with $a_H=1000\ \mathrm{A\,m^{-1}}$ and $r_H=0.02$. Allocate an explicit share of this scale to source, boundary and interpolation errors. [Native order selection](../../backends/fem/cpu/mfem/interactions/demag_poisson_lifecycle.cpp)
+```{math}
+:label: eq-fem-auto-cutoff
+u=\phi_B-\phi_\infty,\qquad \nabla^2 u=0\quad\text{in } B,\qquad
+\begin{cases}
+u=-\phi_\infty & \text{on } \partial B\text{ for Dirichlet},\\
+\partial_n u+\beta u=\mathbf H_\infty\cdot\mathbf n-\beta\phi_\infty
+& \text{on } \partial B\text{ for Robin},
+\end{cases}\qquad \beta=\frac{2}{R_\star}.
+```
 
-## Geometric and magnetic limits
+The local sizing indicator uses four equally weighted interior points of a
+Tet4 cell. Subtracting a cell-local constant before differentiating the
+interpolant limits cancellation and leaves its gradient invariant. The
+boundary budget uses 30% and the interpolation budget uses 50% of the
+corresponding absolute-plus-relative tolerance. These are preparation criteria.
 
-Normal clearance $w$ and thickness $t$ have units $\mathrm m$. Air gaps require at least four cells across $w$ and a maximum cell chord $w/4$ on a measured normal. A selected magnetic region requires at least three cells across $t$ and maximum chord $t/3$. Detect opposed patches from the same body as well as distinct bodies, using the material along the joining segment to classify it. A curved patch with curvature radius $R$ and sagitta error $\delta$ in $\mathrm m$ has tangent chord limit $2\sqrt{2R\delta-\delta^2}$. These limits apply at zero magnetization. Linear surface facets are validated separately from exact CAD geometry.
+```{math}
+:label: eq-fem-auto-interpolation
+\eta_{H,K}=\sqrt{\frac{1}{4}\sum_{q=1}^4
+\left\|\mathbf H_\infty(\mathbf x_q)+\nabla I_{2,K}\phi_\infty(\mathbf x_q)\right\|^2},\qquad
+S_H=a_H+r_H\,\mathrm{RMS}_{q}\big(\|\mathbf H_\infty(\mathbf x_q)\|\big).
+```
 
-For magnetic bodies use local exchange length $\ell_\mathrm{ex}=\sqrt{2A_\mathrm{ex}/(\mu_0 M_s^2)}$ and, for positive uniaxial anisotropy, $\Delta=\sqrt{A_\mathrm{ex}/K_\mathrm{eff}}$ as initial scales in $\mathrm m$. $A_\mathrm{ex}$ is in $\mathrm{J\,m^{-1}}$ and $K_\mathrm{eff}$ in $\mathrm{J\,m^{-3}}$. Check texture interpolation and the exchange energy $\int_K A_\mathrm{ex}|\nabla\mathbf m|^2\,\mathrm dV$ against independently sampled texture. Material-interface limits apply to the shared triangulation. Apply the smallest active local upper bound and respect user floors. Propagate small sizes outward with a gradual transition and measure the final mesh. [Mesh acceptance](0105-fem-meshing-production-acceptance.md) · [Local geometry controls](0107-airbox-feature-refinement.md)
+The independent geometric limits use four cells across an air clearance and
+three across magnetic thickness. At a circular section of radius $R$ the
+sagitta allowance leads to a tangential chord bound. The curvature detector
+uses triangle adjacency, and measured normal chords come from intersections
+of the final tetrahedra with the probe line.
 
-## API, canonical intent and preparation
+```{math}
+:label: eq-fem-auto-geometry
+h_\perp\le\frac{w}{4}\quad\text{in the gap},\qquad
+h_\perp\le\frac{t}{3}\quad\text{in a selected body},\qquad
+h_\parallel\le 2\sqrt{2R\delta-\delta^2}\quad(0<\delta<R).
+```
 
-- `study.airbox.auto(enabled: bool, *, field_atol=None, field_rtol=None, max_dofs=None)` requests automatic extent and air sizing when enabled. Field tolerance and relative tolerance must be finite, with `field_atol > 0` in $\mathrm{A\,m^{-1}}$ and `field_rtol >= 0` dimensionless. `max_dofs` is a positive integer when provided. An explicit `size` and `center` fix the domain. `padding` by itself bounds the candidate from below.
-- `body.mesh.auto(enabled: bool)` requests local optimization for a selected magnetic body and its shared interface. The object ID identifies the selection. `False` clears that option and retains the manually requested mesh settings.
-- Both settings default to disabled. The v0.3 Python adapter carries the intent in `runtime_metadata.mesh_workflow.automatic`. The v0.4 mesh-policy contract carries automatic intent in `mesh_semantics.requested_policy.automatic` and retains legacy v1 manual policies. The completed preparation reports the tested extent, error estimates, constraints, element counts and chosen settings, together with the actual mesh.
-- Python script and SceneDocument materialization use preparation once material and texture are available. Geometry-only Build Mesh follows ADR 0074. Preparation rejects unsupported routes and conflicts with exact, frozen or imported mesh constraints with a diagnostic.
-- FDM CPU and GPU cannot execute this feature. FEM CPU and GPU use the same host preparation for isolated conforming Tet4 meshes. Native FEM still executes with the requested device and its normal physics operators. Paired periodic boundaries, modes with a different operator, induced magnetization and imported/source-locked meshes need separate qualification.
+Local material scales can reduce the requested cell size before sampling the
+texture. Direction error compares normalized P1 and prescribed magnetization.
+Exchange energy uses the gradient of the P1 field and a finite-difference
+reference at interior points of the same cell. The starting scales apply for
+positive material parameters in the displayed expressions.
 
-## Preparation evidence
+```{math}
+:label: eq-fem-auto-material
+\ell_\mathrm{ex}=\sqrt{\frac{2A_\mathrm{ex}}{\mu_0 M_s^2}},\qquad
+\Delta=\sqrt{\frac{A_\mathrm{ex}}{K_{u1}}},\qquad
+E_{\mathrm{ex},K}=\int_K A_\mathrm{ex}|\nabla\mathbf m|^2\,\mathrm dV.
+```
 
-The first automatic realization uses OCC-generated shared Tet4 domains. The
-pilot supplies oriented interface facets and a frozen P1 magnetization source.
-For uniform magnetization the evaluator removes canceling interior faces before
-sampling the open potential. The auxiliary boundary calculation tests two
-finite-volume resolutions with the native boundary coefficient. The preparation
-samples both gap and material regions, with finite limits on source work and
-auxiliary unknowns. It tests increasing clearances from the CAD envelope and
-selects the first box that meets the reported cutoff budget. The field indicator
-tracks fixed probe locations from the pilot to the nearest air cells in each
-candidate. The report retains individual boundary errors and interpolation errors.
+(fem-auto-symbols-and-si-units)=
+## Symbols and SI units
 
-The CAD stage traces normals from a triangulated pilot interface and measures
-new normal traces on the realized interface. The curvature restriction inside a
-magnet comes from a bounded angle between adjacent facets. The reported normal
-span is a mesh measurement. A continuous CAD deviation certificate is a
-qualification step. Shared facets receive the strictest incident owner field.
-A requested imported or frozen discretization requires its own preparation
-path. An unpinned material can receive smaller cells at a shared interface
-when air sizing applies, while its manual limits and material owner are retained.
-
-The preparation uses at most three realized candidates for a selected box. Each
-candidate records geometry checks, potential DOF before essential constraints,
-and the estimated field error. The result carries `tolerance_unmet` when the
-test samples exceed a target. If a later candidate exceeds an explicit potential
-DOF cap, preparation retains the best earlier budget-compliant candidate. If the
-first candidate exceeds the cap, preparation stops. The physical result remains bound
-to the authored texture, geometry, material, boundary model and algorithm
-version when restored from the mesh cache. The existing shared-domain report
-resource exposes the evidence under `automatic_mesh` and the mesh resource
-retains its snapshot revision.
-
-A workflow with a new magnetization in a later stage requires corresponding
-field coverage. Phase and modal qualification use their own reference cases.
-Interpret the current indicator for the recorded prescribed initial state.
-
-## Acceptance cases
-
-| Case | Fixed inputs | Measures |
+| Symbol | Meaning | SI unit |
 |---|---|---|
-| Bilayer | Two $200\times100\times4$ nm rectangular films, 4 nm gap, $M_s=800$ kA/m, parallel and antiparallel normal magnetization | Vector field in each magnet and gap, including near the edge. For both boundary types evaluate at least two extents and refine the reference. |
+| $\phi_\infty$ | open-space magnetostatic potential | $\mathrm A$ |
+| $\phi_B$ | bounded-domain magnetostatic potential | $\mathrm A$ |
+| $\mathbf H_\infty$ | open-space magnetic field | $\mathrm{A\,m^{-1}}$ |
+| $\mathbf M$ | magnetization density | $\mathrm{A\,m^{-1}}$ |
+| $\mathbf M^{-},\mathbf M^{+}$ | magnetization traces on the two sides of a facet | $\mathrm{A\,m^{-1}}$ |
+| $\mathbf m$ | unit magnetization direction | $1$ |
+| $M_s$ | saturation magnetization | $\mathrm{A\,m^{-1}}$ |
+| $\mathbf x,\mathbf y,\mathbf x_q$ | target, source and quadrature position | $\mathrm m$ |
+| $\Omega_m$ | magnetic source volume | $\mathrm{m^3}$ |
+| $f$ | oriented source facet indexed in the sum | $\mathrm{m^2}$ |
+| $\mathrm dV$ | volume measure | $\mathrm{m^3}$ |
+| $\mathrm dS$ | surface measure | $\mathrm{m^2}$ |
+| $\mathbf n_f,\mathbf n$ | unit normal from minus to plus, and outward box normal | $1$ |
+| $\nabla,\partial_n$ | gradient and outward normal derivative | $\mathrm{m^{-1}}$ |
+| $\nabla^2$ | Laplacian | $\mathrm{m^{-2}}$ |
+| $u$ | harmonic potential correction | $\mathrm A$ |
+| $B$ | bounded rectangular domain | $\mathrm{m^3}$ |
+| $\partial B$ | boundary of the rectangular domain | $\mathrm{m^2}$ |
+| $\beta$ | Robin coefficient | $\mathrm{m^{-1}}$ |
+| $R_\star$ | half the largest domain extent | $\mathrm m$ |
+| $K$ | realized tetrahedral cell | $\mathrm{m^3}$ |
+| $q$ | one of four equally weighted quadrature indices | $1$ |
+| $I_{2,K}$ | quadratic nodal interpolation operator on a Tet4 geometry | $1$ |
+| $\eta_{H,K}$ | local RMS field interpolation error | $\mathrm{A\,m^{-1}}$ |
+| $S_H$ | absolute-plus-relative field scaling | $\mathrm{A\,m^{-1}}$ |
+| $a_H$ | absolute field tolerance | $\mathrm{A\,m^{-1}}$ |
+| $r_H$ | relative field tolerance | $1$ |
+| $h_\perp,h_\parallel$ | normal and tangential element chords | $\mathrm m$ |
+| $w,t,R,\delta$ | air clearance, magnetic thickness, curvature radius and sagitta allowance | $\mathrm m$ |
+| $\ell_\mathrm{ex}$ | exchange length | $\mathrm m$ |
+| $\Delta$ | uniaxial wall length scale | $\mathrm m$ |
+| $A_\mathrm{ex}$ | exchange stiffness | $\mathrm{J\,m^{-1}}$ |
+| $\mu_0$ | vacuum permeability | $\mathrm{N\,A^{-2}}$ |
+| $K_{u1}$ | first uniaxial anisotropy constant | $\mathrm{J\,m^{-3}}$ |
+| $E_{\mathrm{ex},K}$ | cell exchange energy | $\mathrm J$ |
+
+(fem-auto-assumptions-and-validity)=
+## Assumptions and validity
+
+| Solver | Device | Validity and evidence |
+|---|---|---|
+| FDM | CPU | Unsupported. The Cartesian discretization has no shared Poisson airbox mesh. |
+| FDM | GPU | Unsupported for the same discretization. |
+| FEM | CPU | Generated conforming OCC Tet4 meshes and isolated Poisson Dirichlet or constant dipole Robin. Measured execution and geometry are recorded for two Robin fixtures. |
+| FEM | GPU | The same preparation pass on the host. Native GPU execution and CPU–GPU field comparison are recorded for those Robin fixtures. |
+
+The magnetostatic model uses uniform permeability and a prescribed P1
+magnetization source. Its divergence is constant inside each tetrahedron and
+its surface charge is linear over each triangular face. Gap, thickness, and
+curvature constraints also apply when the source has zero magnetization.
+
+(fem-auto-python-api)=
+## Python API
+
+The example prepares a bilayer and registers one relaxation step. The
+qualification scripts also register field monitors and carry explicit solver
+tolerances. [CPU and GPU qualification scripts](../../examples/airbox_auto_qualification)
+
+```python
+# %% Configure an isolated FEM study
+import fullmag as fm
+
+nm = 1e-9
+study = fm.study("fem_automatic_bilayer")
+study.engine("fem")
+study.device("cpu", precision="double")
+study.mode("strict")
+study.universe(mode="auto")
+
+# %% Create two magnetic bodies with a 4 nm gap
+for body_id, z, direction in (("lower", -4, 1), ("upper", 4, -1)):
+    shape = fm.Box((24 * nm, 12 * nm, 4 * nm)).translate((0, 0, z * nm))
+    body = study.geometry(shape, name=body_id, object_id=body_id)
+    body.Ms = 800e3
+    body.Aex = 13e-12
+    body.alpha = 1.0
+    body.m = fm.texture.uniform(direction, 0, 0)
+    body.mesh(hmax=4 * nm, algorithm_3d=10, optimize="Netgen")
+    body.mesh.auto(True)
+
+# %% Register physics and the ordered solve stage
+study.exchange()
+study.demag(realization="poisson_robin")
+study.airbox.auto(True, field_atol=3000.0, field_rtol=0.04, max_dofs=480000)
+study.stages.add_relax(stage_id="relax", algorithm="projected_gradient_bb", max_steps=1)
+study.save("H_demag", every=1e-15)
+study.wait_for_solve(True)
+```
+
+The two settings start disabled. `False` removes the corresponding request.
+For the airbox, explicit `size` and `center` fix the domain. `padding` alone
+sets a lower bound for candidate clearance.
+
+| Parameter | Type | Default | SI unit | Validation | Meaning | Support | ProblemIR suffix |
+|---|---|---|---|---|---|---|---|
+| `study.airbox.auto.enabled` | bool | required | $1$ | Boolean from the active study context | Enable airbox extent and air sizing | FEM CPU/GPU | `automatic.airbox presence` |
+| `study.airbox.auto.field_atol` | float or None | None (1000 A/m at Prepare) | $\mathrm{A\,m^{-1}}$ | Finite, strictly positive, enabled request | Set the absolute field tolerance | FEM CPU/GPU | `automatic.airbox.field_atol` |
+| `study.airbox.auto.field_rtol` | float or None | None (0.02 at Prepare) | $1$ | Finite, nonnegative, enabled request | Set the relative field tolerance | FEM CPU/GPU | `automatic.airbox.field_rtol` |
+| `study.airbox.auto.max_dofs` | int or None | None (no authored cap) | $1$ | Positive safe integer up to 2**53 - 1, enabled request | Limit potential DOF | FEM CPU/GPU | `automatic.airbox.max_dofs` |
+| `body.mesh.auto.enabled` | bool | required | $1$ | Boolean on a magnetic body in the active study context | Select the body for local sizing | FEM CPU/GPU | `automatic.body_object_ids` |
+
+(fem-auto-problem-ir)=
+## ProblemIR
+
+The serialized v0.3 `runtime_metadata.mesh_workflow.automatic` value for the
+example is as follows.
+
+```json
+{
+  "airbox": {
+    "field_atol": 3000.0,
+    "field_rtol": 0.04,
+    "max_dofs": 480000
+  },
+  "body_object_ids": [
+    "lower",
+    "upper"
+  ]
+}
+```
+
+The v0.4 mesh-policy representation uses the typed
+`mesh_semantics.requested_policy.automatic` field and the same option and
+object ID representation. An `airbox` member, including `{}`, enables that
+request. `body_object_ids` is sorted and deduplicated in the Python adapter.
+Manual v1 policies retain their existing representation. Computed dimensions,
+local checks and cost belong to the shared-domain build report.
+
+(fem-auto-round-trip-and-failure-semantics)=
+## Round trip and failure semantics
+
+Requested intent survives script and SceneDocument export and reload.
+Resolved execution records the bounds, mesh report and native device. An edit
+to the source geometry, material, texture, boundary model or options changes
+the preparation input identity. The build report carries the same revision as the
+published mesh.
+
+Validation errors cover options with `False`, incompatible mesh size floors,
+an infeasible initial DOF cap and unsupported combinations. Preparation fails
+for a fixed box without positive clearance. An exceeded target on a
+budget-compliant mesh returns status `tolerance_unmet` with its diagnostics.
+
+(fem-auto-discrete-realization)=
+## Discrete realization
+
+Both devices use OCC Tet4 preparation on the host. The pilot supplies oriented
+facets and the initial P1 magnetization. The reference evaluator cancels
+interior faces with equal traces. Two finite-volume resolutions estimate the
+harmonic cutoff correction. The preparation tests increasing clearances and
+selects the first box meeting the reported cutoff budget.
+
+The final mesh receives separate local limits for air and magnetic owners.
+Shared facets receive the strictest incident field. The geometric checks trace
+new normals after meshing so that the measurements follow the actual interfaces.
+Field checks map fixed pilot anchors to nearby air cells. Up to three realized
+candidates are considered. If a later candidate exceeds a supplied DOF cap,
+preparation retains the best earlier budget-compliant candidate. The native FEM
+solver then uses its resolved CPU or GPU realization and a P2 Poisson potential.
+
+(fem-auto-implementation-mapping)=
+## Implementation mapping
+
+`MagnetostaticReference` evaluates the open-space potential and field.
+`choose_airbox` computes and compares cutoff estimates. `discover_features`
+and `measure_features` keep the geometric checks independent of field size.
+The interpolation and exchange indicators request local size reductions.
+`realize_automatic_mesh` combines those requests with authored floors, mesh
+grading and the candidate budget. The existing shared-domain report returns
+the evidence under `automatic_mesh`. Geometry-only Build Mesh uses its own
+authoring path. [Mesh policy](../adr/0027-canonical-fem-mesh-policy-and-quality-evidence.md) · [Geometry-only Mesh Build](../adr/0074-geometry-only-mesh-build.md)
+
+(fem-auto-validation)=
+## Validation
+
+Source tests compare analytic open-space fields and boundary behavior, verify
+the P2 indicator on affine fields, measure true chords through Tet4 cells and
+check canonical authoring round trips. The managed fixtures verify one native
+step for each device and geometry. Reported field probes use a continuous
+nodal P1 projection and need a matched observable close to interfaces.
+[Measured geometry, field and device results](../guides/fem-airbox-auto-qualification.md)
+
+| Planned case | Inputs | Measures |
+|---|---|---|
+| Bilayer | Films of $200\times100\times4$ nm, 4 nm gap, $M_s=800$ kA/m, parallel and antiparallel normal magnetization | Vector field in each magnet and gap, including near the edge. For both boundary types evaluate at least two extents and refine the reference. |
 | Curved stack | Coaxial annuli of radii 40–44 nm, 44–48 nm (air) and 48–52 nm, length 8 nm | Normal cuts at 29°, 73° and 137°, positive Tet4 volumes, shared facets, field and energy. |
-| Irregular magnetic body | One $240\times160\times20$ nm body with a 36 nm wide open slot and a separate circular notch of radius 30 nm | Find paired walls inside the same body. Measure maximum air chord on five normals and deviation from the curved CAD surface. |
-| Magnetic texture | Bloch wall with $A_\mathrm{ex}=15$ pJ/m, $M_s=521$ kA/m, $K=161.95$ kJ/m³ | Direction within 0.5° and each energy within 1% in the analytic 1D check. In 3D compare with independently refined reference. |
+| Irregular magnetic body | One $240\times160\times20$ nm body with a 36 nm wide open slot and a separate circular notch of radius 30 nm | Paired walls inside the same body, maximum air chord on five normals and deviation from the curved CAD surface. |
+| Magnetic texture | Bloch wall with $A_\mathrm{ex}=15$ pJ/m, $M_s=521$ kA/m, $K_{u1}=161.95$ kJ/m³ | Direction within 0.5° and each energy within 1% in the analytic 1D check. In 3D compare with independently refined reference. |
 
-A runtime qualification records the reference and candidate meshes, resolved solver and device, actual device execution, field and energy discrepancies, time and peak memory. Qualification applies to the measured geometries and profiles.
+Compare errors and cost with independently refined reference meshes under
+fixed boundary, material and probe settings. Record peak memory, preparation
+and solve time, resolved solver and device, and deviations in field and energy.
 
-## References
+(fem-auto-limitations)=
+## Limitations
 
-- [ADR 0027, mesh policy and quality evidence](../adr/0027-canonical-fem-mesh-policy-and-quality-evidence.md)
-- [ADR 0074, geometry-only Mesh Build](../adr/0074-geometry-only-mesh-build.md)
-- [Analytical magnetostatic fields of triangular and tetrahedral sources](https://arxiv.org/abs/2004.11700)
+The indicators describe a sampled initial state. Later changes of magnetic
+texture, induced magnetization, periodic boundaries, alternative demag
+operators and imported or frozen meshes require their own preparation and
+qualification. The measured normal span describes the realized tetrahedra.
+Continuous CAD deviation certification and a strict bound on actual growth
+across every element face require separate evidence. The growth parameter
+controls the spatial size ramp and its default is 1.30.
+
+(fem-auto-scientific-bibliography)=
+## Scientific bibliography
+
+- Nielsen, K. K., Insinga, A. R., and Bjørk, R. The stray- and demagnetizing field from a homogeneously magnetized tetrahedron. *IEEE Magnetics Letters* 10, 2110205 (2019). [DOI](https://doi.org/10.1109/LMAG.2019.2956895)
+- [FEM mesh acceptance](0105-fem-meshing-production-acceptance.md) and [geometric feature fields](0107-airbox-feature-refinement.md) give the project conventions for the geometry and quality reports.
+
+(fem-auto-source-code-index)=
+## Source-code index
+
+| Repository path | Symbol | Responsibility | Evidence |
+|---|---|---|---|
+| `packages/fullmag-py/src/fullmag/world.py` | `class StudyAirboxHandle` | Airbox sizing authoring intent. | Source check |
+| `packages/fullmag-py/src/fullmag/world.py` | `class GeometryMeshHandle` | Magnetic body sizing authoring intent. | Source check |
+| `crates/fullmag-ir/src/mesh_policy.rs` | `FemAutomaticMeshIR` | Typed automatic intent and stable ordering. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_magnetostatic_reference.py` | `class MagnetostaticReference` | Potential and vector field of the prescribed magnetic source. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_airbox_extent.py` | `choose_airbox` | Boundary conditions and finite-volume fit. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_mesh_features.py` | `discover_features` | Probe surfaces, clearance and curvature. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_mesh_features.py` | `measure_features` | Material-aware tetrahedron intersections and coverage. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_field_mesh_size.py` | `field_error_on_tetrahedra` | Vector error of quadratic potential interpolation. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_field_mesh_size.py` | `texture_error_on_tetrahedra` | Magnetic texture and exchange indicators. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `realize_automatic_mesh` | Local controls, candidate selection and evidence. | Source check |
+| `crates/fullmag-api/src/router_v2/handlers/meshing/mesh.rs` | `get_mesh_shared_domain_report` | Publish automatic sizing evidence with the mesh revision. | Source check |
+| `packages/fullmag-py/tests/test_fem_automatic_mesh_authoring.py` | `test_managed_scene_preserves_automatic_mesh_intent` | Check the managed SceneDocument round trip. | Source check |

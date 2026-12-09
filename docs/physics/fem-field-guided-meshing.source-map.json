@@ -28,15 +28,21 @@
   ],
   "symbols": [
     {
-      "id": "potential",
-      "latex": "\\phi",
-      "meaning": "magnetostatic potential",
+      "id": "potential-open",
+      "latex": "\\phi_\\infty",
+      "meaning": "open-space magnetostatic potential",
+      "si_unit": "\\mathrm A"
+    },
+    {
+      "id": "potential-box",
+      "latex": "\\phi_B",
+      "meaning": "bounded-domain magnetostatic potential",
       "si_unit": "\\mathrm A"
     },
     {
       "id": "field",
-      "latex": "\\mathbf H",
-      "meaning": "magnetic field",
+      "latex": "\\mathbf H_\\infty",
+      "meaning": "open-space magnetic field",
       "si_unit": "\\mathrm{A\\,m^{-1}}"
     },
     {
@@ -46,10 +52,88 @@
       "si_unit": "\\mathrm{A\\,m^{-1}}"
     },
     {
-      "id": "normal",
-      "latex": "\\mathbf n",
-      "meaning": "outward unit normal",
+      "id": "magnetization-traces",
+      "latex": "\\mathbf M^{-},\\mathbf M^{+}",
+      "meaning": "magnetization traces on the two sides of a facet",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "direction",
+      "latex": "\\mathbf m",
+      "meaning": "unit magnetization direction",
       "si_unit": "1"
+    },
+    {
+      "id": "ms",
+      "latex": "M_s",
+      "meaning": "saturation magnetization",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "point",
+      "latex": "\\mathbf x,\\mathbf y,\\mathbf x_q",
+      "meaning": "target, source and quadrature position",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "volume",
+      "latex": "\\Omega_m",
+      "meaning": "magnetic source volume",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "facet",
+      "latex": "f",
+      "meaning": "oriented source facet indexed in the sum",
+      "si_unit": "\\mathrm{m^2}"
+    },
+    {
+      "id": "volume-measure",
+      "latex": "\\mathrm dV",
+      "meaning": "volume measure",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "surface-measure",
+      "latex": "\\mathrm dS",
+      "meaning": "surface measure",
+      "si_unit": "\\mathrm{m^2}"
+    },
+    {
+      "id": "normals",
+      "latex": "\\mathbf n_f,\\mathbf n",
+      "meaning": "unit normal from minus to plus, and outward box normal",
+      "si_unit": "1"
+    },
+    {
+      "id": "gradient",
+      "latex": "\\nabla,\\partial_n",
+      "meaning": "gradient and outward normal derivative",
+      "si_unit": "\\mathrm{m^{-1}}"
+    },
+    {
+      "id": "laplacian",
+      "latex": "\\nabla^2",
+      "meaning": "Laplacian",
+      "si_unit": "\\mathrm{m^{-2}}"
+    },
+    {
+      "id": "correction",
+      "latex": "u",
+      "meaning": "harmonic potential correction",
+      "si_unit": "\\mathrm A"
+    },
+    {
+      "id": "box",
+      "latex": "B",
+      "meaning": "bounded rectangular domain",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "box-boundary",
+      "latex": "\\partial B",
+      "meaning": "boundary of the rectangular domain",
+      "si_unit": "\\mathrm{m^2}"
     },
     {
       "id": "beta",
@@ -58,10 +142,28 @@
       "si_unit": "\\mathrm{m^{-1}}"
     },
     {
-      "id": "length",
-      "latex": "h",
-      "meaning": "local target element size",
+      "id": "reference-radius",
+      "latex": "R_\\star",
+      "meaning": "half the largest domain extent",
       "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "cell",
+      "latex": "K",
+      "meaning": "realized tetrahedral cell",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "quadrature",
+      "latex": "q",
+      "meaning": "one of four equally weighted quadrature indices",
+      "si_unit": "1"
+    },
+    {
+      "id": "interpolant",
+      "latex": "I_{2,K}",
+      "meaning": "quadratic nodal interpolation operator on a Tet4 geometry",
+      "si_unit": "1"
     },
     {
       "id": "interpolation-error",
@@ -70,9 +172,69 @@
       "si_unit": "\\mathrm{A\\,m^{-1}}"
     },
     {
+      "id": "field-scale",
+      "latex": "S_H",
+      "meaning": "absolute-plus-relative field scaling",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "absolute-tolerance",
+      "latex": "a_H",
+      "meaning": "absolute field tolerance",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "relative-tolerance",
+      "latex": "r_H",
+      "meaning": "relative field tolerance",
+      "si_unit": "1"
+    },
+    {
+      "id": "chords",
+      "latex": "h_\\perp,h_\\parallel",
+      "meaning": "normal and tangential element chords",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "geometric-lengths",
+      "latex": "w,t,R,\\delta",
+      "meaning": "air clearance, magnetic thickness, curvature radius and sagitta allowance",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "exchange-length",
+      "latex": "\\ell_\\mathrm{ex}",
+      "meaning": "exchange length",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "wall-length",
+      "latex": "\\Delta",
+      "meaning": "uniaxial wall length scale",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "exchange-stiffness",
+      "latex": "A_\\mathrm{ex}",
+      "meaning": "exchange stiffness",
+      "si_unit": "\\mathrm{J\\,m^{-1}}"
+    },
+    {
+      "id": "permeability",
+      "latex": "\\mu_0",
+      "meaning": "vacuum permeability",
+      "si_unit": "\\mathrm{N\\,A^{-2}}"
+    },
+    {
+      "id": "anisotropy",
+      "latex": "K_{u1}",
+      "meaning": "first uniaxial anisotropy constant",
+      "si_unit": "\\mathrm{J\\,m^{-3}}"
+    },
+    {
       "id": "exchange-energy",
-      "latex": "E_\\mathrm{ex}",
-      "meaning": "exchange energy",
+      "latex": "E_{\\mathrm{ex},K}",
+      "meaning": "cell exchange energy",
       "si_unit": "\\mathrm J"
     }
   ],
@@ -80,14 +242,14 @@
     {
       "id": "dsl-air",
       "path": "packages/fullmag-py/src/fullmag/world.py",
-      "symbol": "StudyAirboxHandle.auto",
+      "symbol": "class StudyAirboxHandle",
       "responsibility": "Airbox sizing authoring intent.",
       "evidence_status": "source-check"
     },
     {
       "id": "dsl-body",
       "path": "packages/fullmag-py/src/fullmag/world.py",
-      "symbol": "GeometryMeshHandle.auto",
+      "symbol": "class GeometryMeshHandle",
       "responsibility": "Magnetic body sizing authoring intent.",
       "evidence_status": "source-check"
     },
@@ -101,7 +263,7 @@
     {
       "id": "open-field",
       "path": "packages/fullmag-py/src/fullmag/meshing/_magnetostatic_reference.py",
-      "symbol": "MagnetostaticReference.sample",
+      "symbol": "class MagnetostaticReference",
       "responsibility": "Potential and vector field of the prescribed magnetic source.",
       "evidence_status": "source-check"
     },
@@ -153,6 +315,160 @@
       "symbol": "get_mesh_shared_domain_report",
       "responsibility": "Publish automatic sizing evidence with the mesh revision.",
       "evidence_status": "source-check"
+    },
+    {
+      "id": "round-trip-test",
+      "path": "packages/fullmag-py/tests/test_fem_automatic_mesh_authoring.py",
+      "symbol": "test_managed_scene_preserves_automatic_mesh_intent",
+      "responsibility": "Check the managed SceneDocument round trip.",
+      "evidence_status": "source-check"
     }
-  ]
+  ],
+  "equations": [
+    {
+      "id": "eq-fem-auto-open-field",
+      "symbols": [
+        "potential-open",
+        "field",
+        "magnetization",
+        "magnetization-traces",
+        "direction",
+        "ms",
+        "point",
+        "volume",
+        "facet",
+        "volume-measure",
+        "surface-measure",
+        "normals",
+        "gradient"
+      ],
+      "sources": [
+        "open-field"
+      ]
+    },
+    {
+      "id": "eq-fem-auto-cutoff",
+      "symbols": [
+        "potential-open",
+        "potential-box",
+        "field",
+        "correction",
+        "laplacian",
+        "gradient",
+        "normals",
+        "box",
+        "box-boundary",
+        "beta",
+        "reference-radius"
+      ],
+      "sources": [
+        "extent"
+      ]
+    },
+    {
+      "id": "eq-fem-auto-interpolation",
+      "symbols": [
+        "field",
+        "potential-open",
+        "point",
+        "quadrature",
+        "cell",
+        "interpolant",
+        "interpolation-error",
+        "field-scale",
+        "absolute-tolerance",
+        "relative-tolerance",
+        "gradient"
+      ],
+      "sources": [
+        "field-check",
+        "preparation"
+      ]
+    },
+    {
+      "id": "eq-fem-auto-geometry",
+      "symbols": [
+        "chords",
+        "geometric-lengths"
+      ],
+      "sources": [
+        "geometry",
+        "normal-check"
+      ]
+    },
+    {
+      "id": "eq-fem-auto-material",
+      "symbols": [
+        "exchange-length",
+        "wall-length",
+        "exchange-stiffness",
+        "permeability",
+        "ms",
+        "anisotropy",
+        "exchange-energy",
+        "cell",
+        "gradient",
+        "direction",
+        "volume-measure"
+      ],
+      "sources": [
+        "texture-check",
+        "preparation"
+      ]
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "study.airbox.auto.enabled",
+        "type": "bool",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Boolean from the active study context",
+        "meaning": "Enable airbox extent and air sizing",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "automatic.airbox presence"
+      },
+      {
+        "python": "study.airbox.auto.field_atol",
+        "type": "float or None",
+        "default": "None (1000 A/m at Prepare)",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "Finite, strictly positive, enabled request",
+        "meaning": "Set the absolute field tolerance",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "automatic.airbox.field_atol"
+      },
+      {
+        "python": "study.airbox.auto.field_rtol",
+        "type": "float or None",
+        "default": "None (0.02 at Prepare)",
+        "si_unit": "1",
+        "validation": "Finite, nonnegative, enabled request",
+        "meaning": "Set the relative field tolerance",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "automatic.airbox.field_rtol"
+      },
+      {
+        "python": "study.airbox.auto.max_dofs",
+        "type": "int or None",
+        "default": "None (no authored cap)",
+        "si_unit": "1",
+        "validation": "Positive safe integer up to 2**53 - 1, enabled request",
+        "meaning": "Limit potential DOF",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "automatic.airbox.max_dofs"
+      },
+      {
+        "python": "body.mesh.auto.enabled",
+        "type": "bool",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Boolean on a magnetic body in the active study context",
+        "meaning": "Select the body for local sizing",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "automatic.body_object_ids"
+      }
+    ]
+  }
 }
