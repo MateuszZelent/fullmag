@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sessionStatus, normalizePath, fulfillJson }) {
   const runId = "inspector-run";
   const failureId = "stage-retry-eigen-fixture";
-  const message = "Eigensolve could not allocate its shifted factorization workspace.";
+  const message = "Eigensolve could not finish the requested frequency interval.";
   const scope = {
     session_id: sessionStatus.session.session_id,
     session_epoch: sessionStatus.session.session_epoch,
@@ -79,8 +79,7 @@ export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sess
         total_stages: 2,
       });
     }
-    if (recordingActions && (path.includes("/diagnostics/") ||
-      (path.endsWith("/simulation/commands") && request.method() === "POST"))) {
+    if (recordingActions && path.endsWith("/simulation/commands") && request.method() === "POST") {
       unintendedActions.push(`${request.method()} ${path}`);
     }
     return route.fallback();
@@ -118,6 +117,14 @@ export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sess
   await viewport.waitFor({ state: "attached", timeout: 30_000 });
   await viewport.evaluate((element) => { element.dataset.stageRecoveryCanary = "original"; });
   const dialog = page.getByRole("alertdialog", { name: "Simulation stage failed" });
+  const activeDiagnosticsTab = page
+    .locator('[aria-selected="true"], [aria-pressed="true"], [aria-current="page"]')
+    .filter({ hasText: /^\s*Diagnostics\s*$/ });
+  const preparationDiagnosticsDock = page.locator(".fm-simulation-startup__diagnostics-dock");
+  const assertWorkspaceView = async () => {
+    assert.equal(await activeDiagnosticsTab.count(), 0);
+    assert.equal(await preparationDiagnosticsDock.isVisible(), false);
+  };
   await dialog.getByText(message, { exact: true }).waitFor();
   await dialog.getByText(/relax-equilibrium/).waitFor();
   recordingActions = true;
@@ -128,11 +135,13 @@ export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sess
   await dialog.waitFor({ state: "hidden" });
   assert.equal(exactRetryRequests, 0);
   assert.equal(await viewport.getAttribute("data-stage-recovery-canary"), "original");
+  await assertWorkspaceView();
 
   await page.getByRole("button", { name: "Review failure", exact: true }).click();
   await dialog.getByRole("button", { name: "Change settings" }).click();
   const settings = page.getByRole("dialog", { name: "Limits & Budgets" });
   await settings.waitFor();
+  await assertWorkspaceView();
   assert.equal(await dialog.isVisible(), false);
   await settings.getByRole("spinbutton").fill("3");
   await settings.getByRole("button", { name: "Save changes" }).click();
@@ -142,7 +151,8 @@ export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sess
   await dialog.getByText(message, { exact: true }).waitFor();
 
   const noticeCleared = page.waitForResponse((response) =>
-    response.url().endsWith(recoveryPath) && response.request().method() === "GET",
+    normalizePath(new URL(response.url()).pathname) === recoveryPath &&
+    response.request().method() === "GET",
   );
   await dialog.getByRole("button", { name: "Retry failed stage" }).click();
   await dialog.getByText(/waiting for the backend/i).waitFor();
@@ -153,6 +163,7 @@ export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sess
   await dialog.waitFor({ state: "hidden", timeout: 15_000 });
   assert.equal(exactRetryRequests, 1);
   assert.equal(await viewport.getAttribute("data-stage-recovery-canary"), "original");
+  await assertWorkspaceView();
   assert.deepEqual(unintendedActions, []);
   assert.deepEqual(pageErrors, []);
   console.log(JSON.stringify({ result: "stage-recovery-browser-passed", exactRetryRequests, policyRevision }));

@@ -58,6 +58,10 @@ import {
 } from "./appMenuModel";
 import { CommunicationPolicyDialog } from "./CommunicationPolicyDialog";
 import { WorkspaceLimitsSettings } from "./WorkspaceLimitsSettings";
+import {
+  subscribeStageRecoverySettingsRequest,
+  type StageRecoverySettingsRequest,
+} from "./stageRecoveryDialogRequest";
 import { LimitApprovalNotice } from "./LimitApprovalNotice";
 import { DataPreviewDialog } from "./DataPreviewDialog";
 import { MaterialLibraryDialog } from "./MaterialLibraryDialog";
@@ -703,6 +707,11 @@ function SessionAppMenuBar() {
     dispatchDialogState({ open, type: "communication" });
   const setLimitsOpen = (open: boolean) =>
     dispatchDialogState({ open, type: "limits" });
+  const recoverySettingsRequest = useRef<StageRecoverySettingsRequest | null>(null);
+  useEffect(() => subscribeStageRecoverySettingsRequest((request) => {
+    recoverySettingsRequest.current = request;
+    dispatchDialogState({ open: true, type: "limits" });
+  }), []);
   const setRegistryOpen = (open: boolean) =>
     dispatchDialogState({ open, type: "registry" });
   const setThreadManagerOpen = (open: boolean) =>
@@ -863,7 +872,16 @@ function SessionAppMenuBar() {
       />
 
       <Dialog open={dialogState.limitsOpen} onOpenChange={setLimitsOpen}>
-        <DialogContent className="fm-communication-policy">
+        <DialogContent
+          className="fm-communication-policy"
+          onCloseAutoFocus={(event) => {
+            const request = recoverySettingsRequest.current;
+            if (!request) return;
+            recoverySettingsRequest.current = null;
+            event.preventDefault();
+            request.onClosed();
+          }}
+        >
           <DialogHeader>
             <DialogTitle>Limits &amp; Budgets</DialogTitle>
             <DialogDescription>Workspace resource policy and current capacity.</DialogDescription>
