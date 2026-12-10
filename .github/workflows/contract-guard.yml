@@ -39,7 +39,7 @@ jobs:
           --cmd "node --test --test-reporter=tap scripts/clean-control-room-next.test.mjs"
       - name: Upload FullMagValid CI report artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fullmagvalid-report-storage-guards-${{ matrix.os }}
           path: fullmagvalid-reports/contract-guard-storage.json
@@ -73,7 +73,7 @@ jobs:
 
       - name: Upload FullMagValid canonicalization CI report artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fullmagvalid-report-canonicalization-guards
           path: fullmagvalid-reports/contract-guard-canonical.json
