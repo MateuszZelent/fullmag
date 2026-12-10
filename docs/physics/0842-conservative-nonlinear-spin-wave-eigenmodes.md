@@ -170,7 +170,7 @@ Wykonywalny przykład autorski [fem_conservative_larmor_orbit.py](../../examples
 | `validation_samples` | int lub None | 2M+1 | $1$ | Co najmniej $2M+1$ dla $M$ faz projekcji | Liczba faz niezależnej kontroli LLG | Natywne FEM CPU | `study.validation_samples` |
 | `output_phase_count` | int | 64 | $1$ | Co najmniej $2K+1$ | Liczba zapisywanych faz cyklu | Natywne FEM CPU | `study.output_phase_count` |
 | `llg_residual_rtol` | float | 1e-8 | $1$ | W przedziale $(0,1)$ | Próg względnego pełnego residuum | Natywne FEM CPU | `study.llg_residual_rtol` |
-| `waveguide` | `WaveguideOrbit` lub None | None | Współrzędne w m, wektor falowy w rad/m, docelowe działanie w J·s/m | Przekrój P1 i prawoskrętny układ, wektor falowy równoległy do osi, magnetyzacja referencyjna zgodna z siatką | Orbita fali biegnącej `tw_bloch_s2` przy ustalonym $k$ | Natywne FEM CPU | `study.waveguide` |
+| `waveguide` | `WaveguideOrbit lub None` | None | Współrzędne w m, wektor falowy w rad/m, docelowe działanie w J·s/m | Przekrój P1 i prawoskrętny układ, wektor falowy równoległy do osi, magnetyzacja referencyjna zgodna z siatką | Orbita fali biegnącej przy ustalonym $k$ | Natywne FEM CPU | `study.waveguide` |
 
 Przykład [fem_conservative_exchange_waveguide_orbit.py](../../examples/fem_conservative_exchange_waveguide_orbit.py) opisuje falę wymienną o skończonym kącie $\theta$ i podpisanym $k$. Dla jednorodnej precesji w przekroju oczekiwana częstość to $\omega=\gamma_0[H_0+2A_{\rm ex}k^2\cos\theta/(\mu_0M_s)]$. Jednostkę $\mathrm{J\,s/m}$ i wartość $\mathcal I_\perp$ ustala wewnętrzny parametr `waveguide.action_target_j_s_per_m`. Zarr zawiera fazę w radianach i geometrię w `waveguide_section.json`. Wariant [fem_conservative_exchange_waveguide_sweep.py](../../examples/fem_conservative_exchange_waveguide_sweep.py) zadaje trzy punkty o dwóch znakach $k$ i dwóch kątach. Każdy punkt korzysta z własnej referencji przekroju i tworzy osobny zapis fazowy.
 
@@ -222,3 +222,6 @@ Wykorzystany korektor gęsty jest przeznaczony dla małych układów. Pojedynczy
 | `native/include/fullmag_fem_nonlinear_orbit.h` | `fullmag_fem_backend_solve_conservative_orbit_v1` | Przekazanie warunków startowych i wyników orbity przez C ABI. |
 | `crates/fullmag-ir/src/study.rs` | `NonlinearOrbitParametersIR` | Typy, jednostki i kontrola parametrów etapu. |
 | `packages/fullmag-py/src/fullmag/world.py` | `add_nonlinear_dispersion` | Autorski etap zachowawczej orbity. |
+| `backends/fem/cpu/frequency_domain/nonlinear/waveguide_orbit_field.cpp` | `WaveguideOrbitField::evaluate_batch` | Pole dla pełnej fazowej magnetyzacji P1 ze sztucznym warunkiem Dirichleta na odległej granicy powietrza. |
+| `native/include/fullmag_fem_waveguide_orbit.h` | `fullmag_fem_solve_waveguide_orbit_v1` | Wektor falowy, przekrój, próbki fazowe i certyfikat w jednostkach przekrojowych. |
+| `backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp` | `correct_conservative_orbit_palc` | Predyktor i korektor pseudołukowy z zachowaniem certyfikatu pełnego LLG. |

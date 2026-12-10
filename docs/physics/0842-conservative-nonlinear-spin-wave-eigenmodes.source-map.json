@@ -470,9 +470,9 @@
         "python": "waveguide",
         "type": "WaveguideOrbit lub None",
         "default": "None",
-        "si_unit": "Składowe w m, rad/m i J·s/m",
-        "validation": "Zweryfikowana siatka przekroju P1, prawoskrętny układ, wektor falowy osiowy",
-        "meaning": "Przekrój fali biegnącej, wektor falowy i docelowe działanie na jednostkę długości",
+        "si_unit": "Współrzędne w m, wektor falowy w rad/m, docelowe działanie w J·s/m",
+        "validation": "Przekrój P1 i prawoskrętny układ, wektor falowy równoległy do osi, magnetyzacja referencyjna zgodna z siatką",
+        "meaning": "Orbita fali biegnącej przy ustalonym $k$",
         "backend_support": "Natywne FEM CPU",
         "problem_ir": "study.waveguide"
       }
