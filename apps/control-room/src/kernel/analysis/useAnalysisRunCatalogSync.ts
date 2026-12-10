@@ -29,6 +29,11 @@ export function useAnalysisRunCatalogSync(
     let refreshController: AbortController | null = null;
     let queued = false;
 
+    const sessionIdentity = () => JSON.stringify([
+      api.getActiveSessionId?.() ?? null, api.getSessionScopeKey?.() ?? null,
+    ]);
+    let observedScope = sessionIdentity();
+
     const refresh = () => {
       if (!active) return;
       if (refreshController) {
@@ -41,20 +46,33 @@ export function useAnalysisRunCatalogSync(
       void catalogStore.refresh(api, { signal: controller.signal, contextStore, moduleId })
         .catch(() => undefined)
         .finally(() => {
+          if (refreshController !== controller) return;
           refreshController = null;
           if (queued) refresh();
         });
     };
+    const refreshScope = () => {
+      const current = sessionIdentity();
+      if (current === observedScope) return;
+      observedScope = current;
+      refreshController?.abort();
+      refreshController = null;
+      refresh();
+    };
 
-    const stopScope = api.subscribeSessionScope?.(refresh);
+    const stopSession = api.subscribeActiveSessionId?.(refreshScope);
+    const stopScope = api.subscribeSessionScope?.(refreshScope);
     const stopRuns = resources?.subscribe?.(ANALYSIS_SESSIONLESS_RUNS_BASE_PATH, refresh);
     const stopStatus = resources?.subscribe?.(SESSION_STATUS_RESOURCE_KEY, refresh);
     const stopStages = resources?.subscribe?.(SIMULATION_STAGES_EXECUTION_PATH, refresh);
-    if (!catalogStore.get().loaded) refresh();
+    const activeSessionId = api.getActiveSessionId?.();
+    const catalog = catalogStore.get();
+    if (!catalog.loaded || (activeSessionId && activeSessionId !== catalog.activeSessionId)) refresh();
 
     return () => {
       active = false;
       refreshController?.abort();
+      stopSession?.();
       stopScope?.();
       stopRuns?.();
       stopStatus?.();

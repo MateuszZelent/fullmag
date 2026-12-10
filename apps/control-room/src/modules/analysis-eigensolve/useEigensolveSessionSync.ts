@@ -151,11 +151,8 @@ export function useEigensolveSessionSync(
     syncMaterial,
   ]);
 
-  // Load native eigen_spectrum manifest/items whenever a saved-run or active-study is active,
-  // even when the user opens directly into 2D or 3D without mounting Charts.
-  // Request lifecycle is owned by `eigensolveModuleStore.beginNativeModesFetch` so React
-  // Strict Mode double-effects or sibling panel unmounts never abort a shared load into a
-  // stuck `"loading"` state.
+  // The Analyze controller owns the request across all dock layouts. Cleanup
+  // aborts only its own request and leaves a new source free to load.
   useEffect(() => {
     if (!activeSource || (activeSource.kind !== "saved-run" && activeSource.kind !== "active-study")) {
       eigensolveModuleStore.clearNativeModes();
@@ -265,6 +262,10 @@ export function useEigensolveSessionSync(
           error: message,
         });
       });
+    return () => {
+      controller.abort();
+      eigensolveModuleStore.discardNativeModesFetch(requestId);
+    };
   }, [
     activeRunHasEigenmodes,
     activeRunPublicationKey,

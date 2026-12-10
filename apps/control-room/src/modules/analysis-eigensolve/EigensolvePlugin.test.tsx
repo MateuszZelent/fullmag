@@ -2441,6 +2441,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
                 } as unknown as KernelApi
               }
             >
+              <EigensolveSyncController />
               <LeftPanel store={store} datasetRegistry={derived} isActive={true} />
               <CenterWorkspace store={store} datasetRegistry={derived} isActive={true} />
             </KernelContext.Provider>
@@ -2535,6 +2536,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
               } as unknown as KernelApi
             }
           >
+            <EigensolveSyncController />
             <CenterWorkspace store={store} datasetRegistry={derived} isActive={true} />
           </KernelContext.Provider>,
         );
