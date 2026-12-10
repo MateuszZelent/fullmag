@@ -2225,12 +2225,14 @@ test("FEM automesh keeps legacy saved airboxes manual", () => {
   assert.notEqual(canonicalSolverSpecHash(legacy), canonicalSolverSpecHash(explicitAuto));
 });
 
-test("FEM automesh default honors a requested Dirichlet boundary", () => {
-  const source = generateVariantScript(automaticMeshFixture(), {
-    ...automaticMeshFemSpec, fem_demag: "poisson_dirichlet",
-  });
-  assert.match(source, /study\.airbox\.auto\(True\)/);
-  assert.match(source, /study\.demag\(realization="poisson_dirichlet"\)/);
+test("FEM automesh defaults resolve automatic demag to Robin and preserve explicit Dirichlet", () => {
+  const base = automaticMeshFixture();
+  const automatic = generateVariantScript(base, { ...automaticMeshFemSpec, fem_demag: "auto" });
+  const dirichlet = generateVariantScript(base, { ...automaticMeshFemSpec, fem_demag: "poisson_dirichlet" });
+  assert.match(automatic, /study\.airbox\.auto\(True\)/);
+  assert.match(automatic, /study\.demag\(realization="poisson_robin"\)/);
+  assert.match(dirichlet, /study\.airbox\.auto\(True\)/);
+  assert.match(dirichlet, /study\.demag\(realization="poisson_dirichlet"\)/);
 });
 
 test("FEM automesh does not assume a dynamic periodic axis is open", () => {

@@ -2371,7 +2371,7 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
     isFem && demagStrategy !== "fredkin_koehler"
       ? spec.fem_airbox ?? ({
           ...DEFAULT_AIRBOX,
-          boundary: demagStrategy ?? DEFAULT_AIRBOX.boundary,
+          boundary: demagStrategy === "poisson_dirichlet" ? "poisson_dirichlet" : DEFAULT_AIRBOX.boundary,
           mode: spec.fem_airbox === null ? "manual" : "auto",
         } satisfies FemAirboxConfig)
       : null;
