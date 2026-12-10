@@ -11,8 +11,8 @@ use fullmag_session::compute_node_snapshot::{
 };
 use fullmag_session::host_resource_ledger::HostResourceLedger;
 use fullmag_session::host_resource_ledger::{
-    ComputeNodeSampleNotCurrent, HostReservationRequest, HostResourceLedgerSnapshot,
-    HostResourceReservationState, TransientGpuInventoryUnavailable,
+    ComputeNodeSampleExpired, ComputeNodeSampleNotCurrent, HostReservationRequest,
+    HostResourceLedgerSnapshot, HostResourceReservationState, TransientGpuInventoryUnavailable,
 };
 use fullmag_session::runtime_service::RuntimeServiceConfig;
 use fullmag_session::{
@@ -26,6 +26,8 @@ use crate::host_allocation::HostTaskPlacement;
 pub enum ComputeNodeAdmissionFailure {
     /// A sample with matching runtime, inventory-owner and boot identities aged out.
     SampleNotCurrent(String),
+    /// The matching sampler reported a failed probe, without an age-only observation.
+    ProbeFailed(String),
     /// The sample is missing or its identity or validity could not be confirmed.
     Unavailable(String),
 }
@@ -33,7 +35,9 @@ pub enum ComputeNodeAdmissionFailure {
 impl std::fmt::Display for ComputeNodeAdmissionFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::SampleNotCurrent(reason) | Self::Unavailable(reason) => f.write_str(reason),
+            Self::SampleNotCurrent(reason) | Self::ProbeFailed(reason) | Self::Unavailable(reason) => {
+                f.write_str(reason)
+            }
         }
     }
 }
@@ -425,6 +429,9 @@ mod recovery_tests {
             fixture.context.compute_snapshot_admission_failure().unwrap(),
             Some(ComputeNodeAdmissionFailure::Unavailable(reason)) if reason.contains("boot differs")
         ));
+        let error = fixture.context.required_current_compute_node_snapshot().unwrap_err();
+        assert!(error.is::<ComputeNodeSampleNotCurrent>());
+        assert!(!error.is::<ComputeNodeSampleExpired>());
     }
 
     #[test]
@@ -455,8 +462,9 @@ mod recovery_tests {
         let ComputeNodeAdmissionFailure::SampleNotCurrent(reason) = reason else {
             panic!("an aged sample with matching identities must be classified as stale");
         };
-        assert!(fixture.context.required_current_compute_node_snapshot()
-            .unwrap_err().is::<ComputeNodeSampleNotCurrent>());
+        let error = fixture.context.required_current_compute_node_snapshot().unwrap_err();
+        assert!(error.is::<ComputeNodeSampleNotCurrent>());
+        assert!(error.is::<ComputeNodeSampleExpired>());
         assert!(reason.contains("freshness is Stale"));
         assert!(reason.contains("collected_at="));
         assert!(reason.contains("observed_at="));
@@ -1183,6 +1191,11 @@ impl HostRuntimeAdmission {
     ) -> Result<fullmag_session::compute_node_snapshot::ComputeNodeSnapshot> {
         match self.current_compute_snapshot_or_failure()? {
             Ok(snapshot) => Ok(snapshot),
+            Err(reason @ ComputeNodeAdmissionFailure::SampleNotCurrent(_)) => {
+                Err(anyhow::Error::new(ComputeNodeSampleNotCurrent)
+                    .context(ComputeNodeSampleExpired)
+                    .context(reason))
+            }
             Err(reason) => Err(anyhow::Error::new(ComputeNodeSampleNotCurrent).context(reason)),
         }
     }
@@ -1255,10 +1268,10 @@ impl HostRuntimeAdmission {
             now.to_rfc3339()
         );
         let failure = match freshness {
-            SampleFreshness::Stale
-            | SampleFreshness::Unavailable(
-                fullmag_session::compute_node_snapshot::UnavailableReason::ProbeFailed,
-            ) => ComputeNodeAdmissionFailure::SampleNotCurrent(reason),
+            SampleFreshness::Stale => ComputeNodeAdmissionFailure::SampleNotCurrent(reason),
+            SampleFreshness::Unavailable(UnavailableReason::ProbeFailed) => {
+                ComputeNodeAdmissionFailure::ProbeFailed(reason)
+            }
             _ => ComputeNodeAdmissionFailure::Unavailable(reason),
         };
         Ok(Err(failure))

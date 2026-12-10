@@ -497,6 +497,41 @@ Bezpośredni CLI `recreate-volume` obsługuje również powtarzane
 konfiguracji; brak opcji zachowuje listę poprzedniej próby. Obowiązują te same
 kontrole dokładnych ścieżek, regularności i spójnego capture co przy `up`.
 
+Po przekroczeniu 30 s przez próbkę tego samego właściciela nadzorca przygotowania
+FEM zachowuje dzierżawę i ponawia pełny preflight przed publikacją pierwszego
+zamiaru uruchomienia procesu. Bramka przyznania zasobów nadal wymaga aktualnej
+próbki. Rezerwacja i kontrola jednokrotnego startu należą do ledgera.
+
+Starsza generacja może zachować przyjęte zadania `relax` i `eigenmodes` oraz
+oczekującą dzierżawę drugiego zadania po takim błędzie. Dla tej generacji wykonaj
+`stop-diagnostic-volume --held-fem-study --pending-activation <activation> --preview`
+z oryginalnymi `--attempt`, `--config-sha256`, `--source-root` i `--port`.
+Sprawdź identyfikatory kontenerów, przyjętego runu i dzierżawy w planie.
+Jeżeli wcześniejszy podgląd pozostawił jednorazowy kontener w stanie `Created`
+podczas odczytu `group-ledger.json`, podaj jego pełny ID przez `--held-read-helper`.
+Plan identyfikuje dokładną komendę odczytu i pierwotny mount grupy. Wykonanie
+usuwa ten nieuruchomiony kontener i ponownie sprawdza dowody przed zatrzymaniem
+backendu. Wszystkie wolumeny pozostają przypisane grupie.
+Do wykonania przekaż te same argumenty z `--apply --expected-plan-sha256 <plan_sha256>`
+w miejscu `--preview`. Po potwierdzeniu stopu użyj `recreate-volume --fresh-state
+--retire-only --held-fem-study-plan-sha256 <plan_sha256>` z tymi samymi pinami
+grupy. Oryginalny RunIntent, zablokowany katalog, dzierżawa, ledger i przyczyna
+awarii pozostają w archiwum. Następne wywołanie `run-script` wymaga jawnego
+startu nowej generacji.
+
+Jeżeli początkowy odczyt `namespaces/current.json` podczas takiej archiwizacji
+pozostawił kontener w stanie `Created`, przekaż jego pełny ID przez
+`--pending-namespace-read` przy powtórzeniu tej samej przypiętej archiwizacji.
+Launcher weryfikuje tożsamość grupy, obraz, komendę, środowisko i montowanie.
+Po ponownej inspekcji pozwala pierwotnemu kontenerowi dokończyć sam odczyt.
+Wynik zasila standardową walidację namespace, a receipt archiwizacji zapisuje
+identyfikator czytelnika i potwierdzony kod wyjścia.
+
+Dla dużej siatki `run-script --activation-timeout-seconds <sekundy>` wydłuża
+oczekiwanie na pojedynczą odpowiedź aktywacji. Domyślna wartość wynosi 2100 s,
+a górna granica 10800 s. Przekroczony czas nadal wymaga ustalenia wyniku
+pierwotnego żądania. Opcja `--timeout-seconds` steruje obserwacją uruchomionego zadania.
+
 Jeżeli prywatny request odzyskania przyjętego runu został już opublikowany,
 launcher ponownie sprawdza jego niezmienne archiwum procesu i właściciela,
 pierwotną aktywację, reconciliation, stop journal oraz nadal oczekujący run.

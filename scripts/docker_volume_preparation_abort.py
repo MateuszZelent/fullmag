@@ -28,6 +28,10 @@ def _fail(message):
     raise BuildControlError(message)
 
 
+def _walk_error(error):
+    raise error
+
+
 def _catalog_ledger_control_sha256(value):
     state = value.get("runtime_state")
     if (not isinstance(state, dict) or set(state) != {"schema_version", "readiness_sha256", "snapshot_sha256"}
@@ -45,12 +49,14 @@ def _catalog_ledger_control_sha256(value):
                                      ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
-def _store_probe(backend_id, activation, *, catalog_failure=False):
+def _store_probe(backend_id, activation, *, catalog_failure=False, held_fem_study=False):
     # Only the exact current unreleased startup run is eligible. Historical
     # runs remain untouched; an archive-only exception permits one exact
     # pending preparation lease, without cancelling or releasing it.
+    from docker_volume_held_fem_study import inspect_held_study
     script = ("ACTIVATION = " + repr(activation) + "\nCATALOG_FAILURE = " + repr(catalog_failure)
-              + "\n" + inspect.getsource(_catalog_ledger_control_sha256)
+              + "\nHELD_FEM_STUDY = " + repr(held_fem_study) + "\n" + inspect.getsource(inspect_held_study)
+              + "\n" + inspect.getsource(_walk_error) + "\n" + inspect.getsource(_catalog_ledger_control_sha256)
               + r'''import fcntl,hashlib,json,os,pathlib,stat,time
 root=pathlib.Path('/state/runs/docker-all/session-store')
 def raw(path,maximum=16*1024*1024):
@@ -114,7 +120,7 @@ def lock_for_probe(descriptor):
             fcntl.flock(descriptor,fcntl.LOCK_EX|fcntl.LOCK_NB)
             return
         except BlockingIOError:
-            if not CATALOG_FAILURE or time.monotonic()>=deadline: raise
+            if not (CATALOG_FAILURE or HELD_FEM_STUDY) or time.monotonic()>=deadline: raise
             time.sleep(0.02)
 ledger=pathlib.Path('/host-ledger/ledger')
 lf=os.open(ledger/'WRITER.lock',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
@@ -129,7 +135,7 @@ fd=os.open(root/'WRITER.lock',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
 try:
     if not stat.S_ISREG(os.fstat(fd).st_mode): raise RuntimeError('store writer lock is not regular')
     lock_for_probe(fd)
-    found=[]; pins={}; active_preparation=[]; matched_project_id=None
+    found=[]; pins={}; active_preparation=[]; matched_project_id=None; study_proof=None
     runs=list((root/'runs').iterdir())
     if len(runs)>256: raise RuntimeError('store exceeds bounded abort scope')
     for run in runs:
@@ -139,7 +145,7 @@ try:
             if lease_root.is_symlink(): raise RuntimeError('linked lease directory')
             if lease_root.exists():
                 if not lease_root.is_dir(): raise RuntimeError('lease root is not a directory')
-                for parent,dirs,files in os.walk(lease_root,followlinks=False):
+                for parent,dirs,files in os.walk(lease_root,followlinks=False,onerror=_walk_error):
                     if any((pathlib.Path(parent)/d).is_symlink() for d in dirs): raise RuntimeError('linked lease parent')
                     for name in files:
                         p=pathlib.Path(parent)/name
@@ -171,7 +177,7 @@ try:
             raise RuntimeError('activation is not an exact unreleased, unprepared manual run')
         if CATALOG_FAILURE:
             if catalog is not None: raise RuntimeError('catalog-failure archive requires an absent RunCatalog')
-        else:
+        elif not HELD_FEM_STUDY:
             tasks=catalog.get('tasks',[])
             if (catalog.get('schema_version')!='run_catalog.v1' or catalog.get('run_id')!=run.name
             or type(catalog.get('revision')) is not int or catalog['revision']<=0
@@ -187,8 +193,21 @@ try:
             pins[str(p.relative_to(root))]=hashlib.sha256(raw(p)).hexdigest()
     if len(found)!=1: raise RuntimeError('activation has no unique held RunIntent')
     run_id=found[0]; run=root/'runs'/run_id
-    task=None if CATALOG_FAILURE else obj(run/'run_catalog.json')['tasks'][0]
+    task=None if CATALOG_FAILURE or HELD_FEM_STUDY else obj(run/'run_catalog.json')['tasks'][0]
     target_lease=[entry for entry in active_preparation if entry[0]==run_id]
+    if HELD_FEM_STUDY:
+        if len(runs)!=1 or len(target_lease)!=1 or len(active_rows)!=1 or len(rows)!=1:
+            raise RuntimeError('held FEM study requires exactly its original run, lease and reservation')
+        intent=obj(run/'run_intent.json'); catalog=obj(run/'run_catalog.json')
+        study_proof=inspect_held_study(root,intent,catalog,target_lease[0][2].get('task_id'))
+        workspace=intent['specification']['parameters']['live_workspace']
+        expected_session='docker-startup-'+hashlib.sha256((ACTIVATION['request_id']+'\0'+ACTIVATION['source_sha256']).encode()).hexdigest()
+        if (workspace.get('command_id')!=ACTIVATION['request_id'] or workspace.get('request_idempotency_key')!=ACTIVATION['request_id']
+                or workspace.get('startup_source_sha256')!=ACTIVATION['source_sha256'] or workspace.get('session_id')!=expected_session
+                or not valid_id(study_proof['project_id']) or not positive_int(workspace.get('session_epoch'))):
+            raise RuntimeError('frozen run does not belong to the requested startup session and project')
+        study_proof.update(api_instance_id=workspace.get('api_instance_id'),session_id=expected_session,session_epoch=workspace['session_epoch'])
+        task=next(row for row in catalog['tasks'] if row['task_id']==study_proof['eigenmodes_task'])
     if CATALOG_FAILURE:
         if active_rows or active_preparation or {p.name for p in run.iterdir()}!={'run_intent.json'}:
             raise RuntimeError('catalog-failure run acquired admission, release, task or lease state')
@@ -204,6 +223,9 @@ try:
             raise RuntimeError('archive-only proof requires one exact active preparation reservation and lease')
         mode='held_preparation'
         _,lease_relative,lease,lease_sha=target_lease[0]
+        if HELD_FEM_STUDY and (lease.get('heartbeat_sequence')!=0
+                or lease.get('resource_id')!='docker-all.preparation.cpu'):
+            raise RuntimeError('held FEM study lease is advanced or uses another preparation resource')
         allowed_lease_keys={'schema_version','resource_id','budget','run_id','task_id','preparation_attempt_id','lease_token','state','acquired_at','heartbeat_at','heartbeat_sequence','released_at','host_launch_binding'}
         required_lease_keys={'schema_version','resource_id','budget','run_id','task_id','preparation_attempt_id','lease_token','state','acquired_at','heartbeat_at','heartbeat_sequence','host_launch_binding'}
         if (not required_lease_keys.issubset(lease) or not set(lease).issubset(allowed_lease_keys)
@@ -265,7 +287,7 @@ try:
         directories=['preparation_resource_leases','preparation_resource_leases/'+resource]
         files=['run_catalog.json','run_intent.json','preparation_resource_leases/'+resource+'/'+token+'.json']
         observed_dirs=[]; observed_files=[]
-        for parent,dirs,leaf_files in os.walk(run,followlinks=False):
+        for parent,dirs,leaf_files in os.walk(run,followlinks=False,onerror=_walk_error):
             parent_path=pathlib.Path(parent)
             for child in dirs:
                 entry=parent_path/child
@@ -286,6 +308,9 @@ try:
         if pins.get(lease_relative)!=lease_sha:
             raise RuntimeError('active preparation lease pin changed during proof')
     proof={'run_id':run_id,'mode':mode,'run_inventory':run_inventory,'store_pins':pins,'ledger_sha256':hashlib.sha256(data).hexdigest(),'run_ids':sorted(p.name for p in runs)}
+    if HELD_FEM_STUDY:
+        proof.update(study=study_proof,lease_task=task['task_id'],preparation_attempt=attempt,
+                     lease_token=token,resource_id=resource,store_id=store_id)
     if CATALOG_FAILURE:
         proof.update(project_id=matched_project_id,ledger_control_sha256=_catalog_ledger_control_sha256(value))
     print(json.dumps(proof,sort_keys=True))
@@ -293,13 +318,14 @@ finally:
     os.close(fd)
     os.close(lf)
 ''')
-    return json.loads(docker_capture("exec", backend_id, "python3", "-B", "-c", script, timeout=30).stdout)
+    return json.loads(docker_capture("exec", backend_id, "python3", "-B", "-c", script,
+                                     timeout=120 if held_fem_study else 30).stdout)
 
 
 def _run_inventory(run):
     directories = []
     files = []
-    for parent, dirs, leaf_files in os.walk(run, followlinks=False):
+    for parent, dirs, leaf_files in os.walk(run, followlinks=False, onerror=_walk_error):
         parent_path = Path(parent)
         for name in dirs:
             path = parent_path / name
@@ -353,6 +379,14 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
     )
     attempt = args.pending_activation
     catalog_failure = bool(getattr(args, "catalog_failure", False))
+    held_study = bool(getattr(args, "held_fem_study", False))
+    reviewed_sha = getattr(args, "expected_plan_sha256", None)
+    if held_study:
+        from docker_volume_held_fem_study import (
+            confirm_helper_release, failure_log_pin, held_plan, pending_reader_pin, plan_digest,
+            verify_frozen_store, verify_stopped_study,
+        )
+        from docker_volume_fresh_runtime import _retained_group_ledger_binding
     if catalog_failure:
         from docker_volume_catalog_failure import probe_catalog_failure, verify_catalog_failure_drain
     evidence_keys = (("runtime_config_sha256", "process_receipt_sha256", "ready_owner_identity",
@@ -369,14 +403,25 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
     root = "activation/attempts/" + attempt
     abort_root = root + "/preparation-abort"
     saved_preflight = control.read(abort_root + "/preflight.json", optional=True)
-    if catalog_failure and getattr(args, "preview", False) and saved_preflight is not None:
-        _fail("Catalog-failure stop already has an intent; preview cannot resume it")
+    if (catalog_failure or held_study) and getattr(args, "preview", False) and saved_preflight is not None:
+        _fail("Preparation stop already has an intent; preview cannot resume it")
     image, ids, actual = _container_snapshot(
         args, selected, identity, control, previous, document,
         allow_stopped_backend=saved_preflight is not None,
     )
+    if held_study and saved_preflight is not None:
+        completed = control.read(abort_root + "/terminal.json", optional=True)
+        if completed is not None and control.read(root + "/terminal.json", optional=True) is not None:
+            if (completed.get("held_study_plan_sha256") != reviewed_sha
+                    or plan_digest(completed["held_study_plan"]) != reviewed_sha
+                    or completed["activation_attempt"] != attempt
+                    or completed["development_attempt"] != args.attempt or completed["config_sha256"] != args.config_sha256):
+                _fail("Completed held FEM study does not match the reviewed stop")
+            confirm_helper_release(control, completed)
+            verify_stopped_study(control, completed, previous, actual)
+            return completed
     name = "fullmag-control-" + attempt
-    _, helper_id = _validate_helper(control, name, attempt)
+    original_helper, helper_id = _validate_helper(control, name, attempt)
     if _read_raw(control, "active") != (attempt + "\n").encode():
         _fail("Original activation does not own the control lease")
     receipt_raw = _read_raw(control, root + "/receipt.json")
@@ -411,7 +456,42 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
         backend_id=ids["backend"],
     )
     expected_consumers = set(ids.values()) | {helper_id}
+    reader = getattr(args, "held_read_helper", None)
+    def observe_reader():
+        rows = json.loads(docker_capture("inspect", reader, timeout=30).stdout)
+        if len(rows) != 1 or reader in {*ids.values(), helper_id}:
+            _fail("Pending ledger reader is not a distinct, exact container")
+        return pending_reader_pin(control, args.attempt, reader, original_helper, rows[0])
+    reader_proof = None
+    if reader is not None and saved_preflight is None:
+        reader_proof = observe_reader()
+        expected_consumers.add(reader)
+    if held_study:
+        binding = _retained_group_ledger_binding(control, {"receipt": {"inputs": operation_inputs}}, actual)
+        if (not binding["private"] or binding["volume_name"] != control.volume
+                or binding["control_leaf_path"] != "private/ledger/ledger"):
+            _fail("Held FEM study is not bound to this private group ledger")
+        ledger_path = binding["control_leaf_path"] + "/HOST_RESOURCE_LEDGER.json"
+    def held_evidence(before, store):
+        study = store.get("study", {})
+        if (store.get("mode") != "held_preparation" or study.get("api_instance_id") != before["probe"]["api_instance_id"]
+                or store.get("lease_task") != study.get("eigenmodes_task")):
+            _fail("Failed API and held FEM study use different identities")
+        owner = before["failed_owner"]
+        from docker_volume_stop_diagnostic import UUID_RE
+        token = owner.get("owner_token")
+        if not isinstance(token, str) or not UUID_RE.fullmatch(token):
+            _fail("Failed preparation owner has no canonical token")
+        path = "runtime-control/runtime-services/" + token + "/preparation.stderr.log"
+        store["failure"] = failure_log_pin(owner, _read_raw(control, path, maximum=1024 * 1024))
+        ledger_raw = _read_raw(control, ledger_path)
+        if hashlib.sha256(ledger_raw).hexdigest() != store.get("ledger_sha256"):
+            _fail("Guest and private control-volume ledger observations differ")
+        store["ledger_role"] = binding
+        verify_frozen_store(Path(previous["state_root"]), store)
     def recheck():
+        if reader in expected_consumers and observe_reader() != reader_proof:
+            _fail("The reviewed pending ledger reader changed")
         if (_project_container_ids(control.project) != expected_consumers
             or _volume_consumer_ids(control.volume) != expected_consumers):
             _fail("The selected group/control volume has another consumer")
@@ -427,7 +507,9 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
             _fail("Compose incarnation changed")
         before = (probe_catalog_failure(ids["backend"], inputs) if catalog_failure else
                   _probe_evidence(control, previous_root, _probe_backend(ids["backend"])))
-        store = _store_probe(ids["backend"], inputs, catalog_failure=catalog_failure)
+        store = _store_probe(ids["backend"], inputs, catalog_failure=catalog_failure, held_fem_study=held_study)
+        if held_study:
+            held_evidence(before, store)
         if catalog_failure and any(before[k] != store[k] for k in ("run_id", "project_id")):
             _fail("Catalog failure API and locked store identify different runs")
         return before, store
@@ -450,6 +532,29 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
             "catalog_failure": catalog_failure,
             "failed_owner_sha256": before.get("failed_owner_sha256"), "diagnostic_evidence": before,
             "created_at": time.time()}
+        if held_study:
+            plan = held_plan(control=control, inputs=operation_inputs, ids=ids, actual=actual, helper_id=helper_id,
+                             activation=attempt, receipt_raw=final_raw, marker_raw=marker_raw, before=before, store=store)
+            if reader_proof is not None:
+                plan["unstarted_ledger_reader"] = reader_proof
+            digest = plan_digest(plan)
+            if getattr(args, "preview", False):
+                return {"state": "preview-passed", "stop_applied": False, "plan_sha256": digest, "plan": plan}
+            if digest != reviewed_sha:
+                _fail("Held FEM study/lease/owner plan differs from the reviewed digest")
+            if reader_proof is not None:
+                from docker_volume_fresh_runtime import _assert_exact_absence
+                if observe_reader() != reader_proof:
+                    _fail("Pending ledger reader changed immediately before retirement")
+                # This reader never acquired a process. A running container cannot be removed
+                # by this operation. Preserve every volume and the original activation helper.
+                docker_capture("rm", reader, timeout=60)
+                _assert_exact_absence(reader, "unstarted ledger reader")
+                expected_consumers.remove(reader)
+                last, last_store = recheck()
+                if any(last[k] != before[k] for k in evidence_keys) or not same_store(last_store, store):
+                    _fail("Held FEM study changed during pending ledger reader retirement")
+            preflight.update(held_study_plan=plan, held_study_plan_sha256=digest)
         _publish_immutable(control, abort_root + "/preflight.json", canonical(preflight) + b"\n")
         docker_capture("stop", "--time", "60", ids["backend"], timeout=90)
     else:
@@ -463,6 +568,18 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
             or preflight.get("marker_sha256") != hashlib.sha256(marker_raw).hexdigest()):
             _fail("Retained preparation abort preflight differs")
         before, store = preflight["diagnostic_evidence"], preflight["store"]
+        if held_study or "held_study_plan" in preflight:
+            if (not held_study or reviewed_sha != preflight.get("held_study_plan_sha256")
+                    or plan_digest(preflight["held_study_plan"]) != reviewed_sha
+                    or store != preflight["held_study_plan"]["store"]
+                    or expected_consumers != _project_container_ids(control.project)
+                    or expected_consumers != _volume_consumer_ids(control.volume)
+                    or preflight["held_study_plan"]["helper_id"] != helper_id
+                    or any(preflight["held_study_plan"]["services"][key]
+                           != {"id": ids[key], "started_at": actual[key]["State"]["StartedAt"]} for key in ids)):
+                _fail("Retained held FEM study stop or helper identity differs from the reviewed plan")
+            if actual["backend"]["State"]["Running"]:
+                _fail("Held FEM study stop has an unanswered intent and its backend is still running")
         if actual["backend"]["State"]["Running"]:
             again, again_store = recheck()
             if (any(again[k] != before[k] for k in evidence_keys) or not same_store(store, again_store)):
@@ -513,7 +630,7 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
                 _fail("Retained lease directory became linked")
             if not lease_root.exists():
                 continue
-            for parent, dirs, files in os.walk(lease_root, followlinks=False):
+            for parent, dirs, files in os.walk(lease_root, followlinks=False, onerror=_walk_error):
                 if any((Path(parent) / d).is_symlink() for d in dirs):
                     _fail("Retained lease parent became linked")
                 for name in files:
@@ -522,7 +639,12 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
     if post_pins != store["store_pins"]:
         _fail("Retained store or lease inventory changed during preparation abort")
     ledger_pin = "ledger_control_sha256" if catalog_failure else "ledger_sha256"
-    if _stopped_ledger_sha256(ids["backend"], catalog_failure=catalog_failure) != store.get(ledger_pin):
+    if held_study:
+        held_evidence_after = dict(store)
+        held_evidence(before, held_evidence_after)
+        if store != held_evidence_after:
+            _fail("Failed preparation history or ledger role changed during stop")
+    elif _stopped_ledger_sha256(ids["backend"], catalog_failure=catalog_failure) != store.get(ledger_pin):
         _fail("Host reservation ledger changed while stopping the preparation owner")
     if _read_raw(control, root + "/receipt.json") != final_raw:
         _fail("Acknowledged unknown activation receipt changed during stop")
@@ -560,8 +682,15 @@ def abort_pending_preparation(args, control, selected, identity, previous, docum
         "activation_state": outcome, "execution_state": "not-started",
         "restart_policy": "fresh-state-only", "preparation_abort_path": abort_root + "/terminal.json",
         "preparation_abort_sha256": hashlib.sha256(terminal_raw).hexdigest()}
-    _publish_immutable(control, root + "/terminal.json", canonical(helper_terminal) + b"\n")
-    _wait_for_helper_exit(helper_id)
+    try:
+        _publish_immutable(control, root + "/terminal.json", canonical(helper_terminal) + b"\n")
+        _wait_for_helper_exit(helper_id)
+    except BuildControlError:
+        if not held_study:
+            raise
+        # The original PID 1 can observe the terminal and exit during the publishing
+        # exec's final sync. Confirm the full cold handoff before accepting that race.
+        confirm_helper_release(getattr(control, "cold_held_control", control), terminal)
     return terminal
 
 

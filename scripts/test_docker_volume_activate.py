@@ -205,6 +205,26 @@ class DockerVolumeActivationTests(unittest.TestCase):
                     )
                 )
 
+    def test_explicit_http_wait_must_be_supported_by_the_pinned_helper(self):
+        helper = SimpleNamespace(STARTUP_ACTIVATION_TIMEOUT_SECONDS=2100,
+                                 ACTIVATE_TIMEOUT_MAX_SECONDS=10800)
+        self.assertEqual(activate._activation_wait(helper, 7200), 7200)
+        for value in (0, -1, 10801, True, 7200.5):
+            with self.subTest(value=value), self.assertRaises(BuildControlError):
+                activate._activation_wait(helper, value)
+        with self.assertRaises(BuildControlError):
+            activate._activation_wait(SimpleNamespace(), 7200)
+        response = SimpleNamespace(returncode=0, stdout=b'{"state":"activated"}\n', stderr=b"")
+        with patch.object(activate, "docker_capture", return_value=response) as docker:
+            activate._run_fixed_activation(
+                "backend", script_path="/source/study.py", provenance_path="/control/provenance.json",
+                provenance_sha256="a" * 64, helper_sha256="b" * 64, activation_timeout_seconds=7260,
+                activation_receipt_path="/control/activation.json", activation_receipt_key="c" * 64,
+                http_wait_seconds=7200,
+            )
+        self.assertIn("FULLMAG_STARTUP_HTTP_WAIT_SECONDS=7200", docker.call_args.args)
+        self.assertEqual(docker.call_args.kwargs["timeout"], 7260)
+
     def test_managed_receipt_contract_is_keyed_to_request_and_pinned_to_control(self) -> None:
         def path_for_key(key):
             return Path(

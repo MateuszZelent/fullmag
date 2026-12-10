@@ -33,6 +33,16 @@ impl std::fmt::Display for ComputeNodeSampleNotCurrent {
 
 impl std::error::Error for ComputeNodeSampleNotCurrent {}
 
+/// A valid observation from the active inventory owner aged past its admission window.
+#[derive(Debug)]
+pub struct ComputeNodeSampleExpired;
+
+impl std::fmt::Display for ComputeNodeSampleExpired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the matching compute-node sample expired")
+    }
+}
+
 /// A durable Stop fenced the same still-unused worker launch permit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerLaunchFencedByStop;
@@ -3106,7 +3116,7 @@ impl HostResourceLedger {
         &self,
     ) -> Result<HostInventoryOwnerDescriptor> {
         let _host_writer = self.writer.acquire()?;
-        self.read_document_locked()?;
+        // The snapshot reader verifies the ledger and its referenced CAS object under this writer.
         let snapshot = self
             .read_compute_node_snapshot_locked()?
             .ok_or_else(|| anyhow::Error::new(ComputeNodeSampleNotCurrent)
@@ -3120,10 +3130,11 @@ impl HostResourceLedger {
                 .host_owner_epoch
                 .context("compute-node sample is missing its host owner epoch")?,
         };
-        self.validate_compute_node_owner_locked(
-            Some(&descriptor.host_owner_id),
-            Some(descriptor.host_owner_epoch),
-            true,
+        self.validate_active_compute_node_owner_locked(
+            &descriptor.host_owner_id, descriptor.host_owner_epoch,
+        )?;
+        self.validate_published_owner_sample_locked(
+            &snapshot, &descriptor.host_owner_id, descriptor.host_owner_epoch,
         )?;
         Ok(descriptor)
     }
@@ -3139,6 +3150,17 @@ impl HostResourceLedger {
             (None, None) if !required => return Ok(()),
             _ => bail!("host admission requires a pinned compute-node owner ID and epoch"),
         };
+        self.validate_active_compute_node_owner_locked(owner_id, owner_epoch)?;
+        let snapshot = self
+            .read_compute_node_snapshot_locked()?
+            .ok_or_else(|| anyhow::Error::new(ComputeNodeSampleNotCurrent)
+                .context("host admission requires a published compute-node sample; compute-node snapshot is missing"))?;
+        self.validate_published_owner_sample_locked(&snapshot, owner_id, owner_epoch)
+    }
+
+    fn validate_active_compute_node_owner_locked(
+        &self, owner_id: &str, owner_epoch: u64,
+    ) -> Result<()> {
         let ledger_owner_id = self.owner_id();
         if owner_epoch == 0 || owner_id != ledger_owner_id.as_str() {
             bail!("host request is pinned to an invalid compute-node owner");
@@ -3150,11 +3172,13 @@ impl HostResourceLedger {
         if active.host_owner_id.as_str() != owner_id || active.host_owner_epoch != owner_epoch {
             bail!("host request is fenced by a different compute-node inventory owner");
         }
-        let snapshot = self
-            .read_compute_node_snapshot_locked()?
-            .ok_or_else(|| anyhow::Error::new(ComputeNodeSampleNotCurrent)
-                .context("host admission requires a published compute-node sample; compute-node snapshot is missing"))?;
-        self.validate_v2_snapshot_locked(&snapshot)?;
+        Ok(())
+    }
+
+    fn validate_published_owner_sample_locked(
+        &self, snapshot: &ComputeNodeSnapshot, owner_id: &str, owner_epoch: u64,
+    ) -> Result<()> {
+        self.validate_v2_snapshot_locked(snapshot)?;
         let evaluated_at = chrono::Utc::now();
         let boot_clock = crate::compute_node_snapshot::current_boot_clock_sample();
         let current_boot_id = boot_clock.as_ref().map(|(boot_id, _)| boot_id.as_str());
@@ -3171,19 +3195,20 @@ impl HostResourceLedger {
             current_boot_id,
             current_boot_monotonic_ns,
         );
-        if !schema_matches
-            || !node_matches
-            || !runtime_owner_matches
-            || !policy_epoch_matches
-            || !host_owner_matches
-            || !host_owner_epoch_matches
+        let owner_matches = schema_matches && node_matches && runtime_owner_matches
+            && policy_epoch_matches && host_owner_matches && host_owner_epoch_matches;
+        if !owner_matches
             || !snapshot.is_current_at_with_boot_clock(
                 evaluated_at.clone(),
                 current_boot_id,
                 current_boot_monotonic_ns,
             )?
         {
-            return Err(anyhow::Error::new(ComputeNodeSampleNotCurrent).context(format!(
+            let mut reason = anyhow::Error::new(ComputeNodeSampleNotCurrent);
+            if owner_matches && evaluated_freshness == crate::compute_node_snapshot::SampleFreshness::Stale {
+                reason = reason.context(ComputeNodeSampleExpired);
+            }
+            return Err(reason.context(format!(
                 "compute-node sample is not current for admission: collected_at={}, evaluated_at={}, freshness={:?}, sample_boot_monotonic_ns={:?}, evaluated_boot_monotonic_ns={:?}, schema_matches={}, node_matches={}, runtime_owner_matches={}, policy_epoch_matches={}, host_owner_matches={}, host_owner_epoch_matches={}",
                 snapshot.sample.collected_at.to_rfc3339(),
                 evaluated_at.to_rfc3339(),
@@ -8757,6 +8782,7 @@ mod tests {
         ledger.publish_compute_node_snapshot_with_owner(&owner, &sample).unwrap();
         let error = ledger.current_compute_node_owner_for_admission().unwrap_err();
         assert!(error.chain().any(|cause| cause.is::<ComputeNodeSampleNotCurrent>()));
+        assert!(error.is::<ComputeNodeSampleExpired>());
         let detail = format!("{error:#}");
         for expected in ["collected_at=", "evaluated_at=", "freshness=Stale", "schema_matches=true", "node_matches=true", "runtime_owner_matches=true", "policy_epoch_matches=true", "host_owner_matches=true", "host_owner_epoch_matches=true"] {
             assert!(detail.contains(expected), "missing {expected}: {detail}");
@@ -8841,6 +8867,7 @@ mod tests {
         ).unwrap_err();
         assert!(error.chain().any(|cause| cause.is::<ComputeNodeSampleNotCurrent>()));
         assert!(format!("{error:#}").contains("host_owner_epoch_matches=false"));
+        assert!(!error.is::<ComputeNodeSampleExpired>());
     }
 
     #[test]

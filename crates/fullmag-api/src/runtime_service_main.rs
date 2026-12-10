@@ -329,7 +329,8 @@ impl HostAdmissionDeferral {
                 let started_at = self.unavailable_since.get_or_insert(now);
                 now.duration_since(*started_at) < HOST_ADMISSION_DEFERRAL_BUDGET
             }
-            Some(ComputeNodeAdmissionFailure::SampleNotCurrent(reason)) => {
+            Some(ComputeNodeAdmissionFailure::SampleNotCurrent(reason)
+                | ComputeNodeAdmissionFailure::ProbeFailed(reason)) => {
                 if !self.waiting_for_sample {
                     eprintln!("compute-node admission waiting for a fresh sample: {reason}");
                 }

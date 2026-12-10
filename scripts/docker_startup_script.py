@@ -56,6 +56,7 @@ MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_ACTIVATION_RECEIPT_BYTES = 2 * MAX_RESPONSE_BYTES
 MAX_RETIREMENT_MANIFEST_BYTES = 512 * 1024
 STARTUP_ACTIVATION_TIMEOUT_SECONDS = 2100.0
+ACTIVATE_TIMEOUT_MAX_SECONDS = 10800
 MAX_STARTUP_REJECTION_MESSAGE_CHARS = 2048
 STARTUP_REJECTION_TRUNCATION_MARKER = "\n...[message middle truncated]...\n"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -2099,10 +2100,10 @@ def activate(
 ) -> dict[str, Any]:
     """Activate through the one canonical current-session API endpoint."""
 
-    if not 0 < timeout <= STARTUP_ACTIVATION_TIMEOUT_SECONDS:
+    if not 0 < timeout <= ACTIVATE_TIMEOUT_MAX_SECONDS:
         raise StartupScriptError(
             "startup activation timeout must be between 0 and "
-            f"{STARTUP_ACTIVATION_TIMEOUT_SECONDS:g} seconds"
+            f"{ACTIVATE_TIMEOUT_MAX_SECONDS:g} seconds"
         )
     pinned_base = _pinned_local_api_base(api_base, "startup activation")
     payload_bytes = json.dumps(
@@ -2351,6 +2352,10 @@ def run_from_environment() -> dict[str, Any] | None:
             or not isinstance(values["provenance_sha256"], str)
             or not SHA256_RE.fullmatch(values["provenance_sha256"])):
         raise StartupScriptError("startup activation environment is incomplete")
+    supplied_wait = os.environ.get("FULLMAG_STARTUP_HTTP_WAIT_SECONDS")
+    if supplied_wait is not None and (not re.fullmatch(r"[1-9][0-9]{0,4}", supplied_wait)
+                                      or int(supplied_wait) > ACTIVATE_TIMEOUT_MAX_SECONDS):
+        raise StartupScriptError("startup HTTP wait is outside the supported bound")
     authorization, provenance_sha256 = _load_provenance_with_digest(values["provenance"])
     if provenance_sha256 != values["provenance_sha256"]:
         raise StartupScriptError("mounted startup provenance differs from host-attested bytes")
@@ -2385,7 +2390,8 @@ def run_from_environment() -> dict[str, Any] | None:
             )
         return _replay_or_reject_existing_receipt(raced, authorization, provenance_sha256)
     try:
-        response = activate(authorization, api_base=values["api"])
+        wait_options = {"timeout": int(supplied_wait)} if supplied_wait is not None else {}
+        response = activate(authorization, api_base=values["api"], **wait_options)
     except _StartupActivationTransportUnknown as error:
         # Only the transport/server-outcome class is non-terminal here.  The
         # marker must still be byte-for-byte unchanged; malformed provenance,
