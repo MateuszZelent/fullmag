@@ -14,6 +14,7 @@ const artifactRoot = resolve(
     `.fullmag/reports/live-charts-analysis-acceptance/live-charts-${safeTimestamp()}`,
 );
 const useFixture = process.env.CONTROL_ROOM_LIVE_CHARTS_FIXTURE !== "0";
+const studioOnly = process.argv.includes("--studio");
 
 const EXACT_VALUES = Object.freeze({
   mx: 0.97982,
@@ -49,7 +50,7 @@ async function main() {
   });
   const page = await context.newPage();
   const evidence = createEvidence();
-  const fixture = createFixtureState();
+  const fixture = createFixtureState({ includeTimeColumn: studioOnly });
 
   try {
     await installBrowserInstrumentation(page, "dark");
@@ -59,6 +60,16 @@ async function main() {
     await page.locator("main").first().waitFor({ state: "visible", timeout: timeoutMs });
     await openLiveCharts(page);
     await waitForReadyLiveChart(page);
+    if (studioOnly) {
+      await verifyStudioWorkspace(page);
+      await verifyNoVisibleErrorNotifications(page);
+      if (evidence.consoleErrors.length > 0) {
+        throw new Error(`Live Charts Studio logged errors: ${JSON.stringify(evidence.consoleErrors)}`);
+      }
+      await page.screenshot({ path: resolve(artifactRoot, "live-charts-studio.png") });
+      console.log(`Live Charts Studio browser proof: ${artifactRoot}`);
+      return;
+    }
     await verifyLiveChartsInspector(page);
     await verifyNoVisibleErrorNotifications(page);
 
@@ -905,6 +916,44 @@ async function selectLiveChartOption(page, label, option) {
 async function waitForLiveChartSelectValue(page, label, value) {
   await page.waitForFunction(({ expectedLabel, expectedValue }) => Array.from(document.querySelectorAll('[role="combobox"]'))
     .some((node) => node.getAttribute("aria-label") === expectedLabel && (node.textContent ?? "").includes(expectedValue)), { expectedLabel: label, expectedValue: value }, { timeout: timeoutMs });
+}
+
+async function verifyStudioWorkspace(page) {
+  await verifyOneVisibleCanvas(page);
+  await verifyExactScientificValues(page);
+  const chart = page.locator(".fm-live-charts");
+  const chartCanvas = await chart.locator(".fm-analysis-chart-surface canvas").elementHandle();
+  if (!chartCanvas) throw new Error("Live Charts Studio has no drawing surface.");
+
+  const leftPanel = page.getByRole("complementary", { name: "Live Charts data explorer", exact: true });
+  if (!await leftPanel.isVisible()) {
+    await page.getByRole("button", { name: "Data Explorer", exact: true }).click();
+  }
+  await leftPanel.waitFor({ state: "visible", timeout: timeoutMs });
+  const search = leftPanel.getByRole("searchbox", { name: "Search data channels" });
+  await search.fill("no-fixture-channel-matches-this");
+  await leftPanel.getByText("No matching channels", { exact: true }).waitFor({ timeout: timeoutMs });
+  await verifyExactScientificValues(page);
+  await search.clear();
+
+  const xAxes = chart.getByRole("group", { name: "Horizontal axis", exact: true });
+  for (const [label, mode] of [["Time axis", "t"], ["Step axis", "step"]]) {
+    await xAxes.getByRole("button", { name: label, exact: true }).press("Enter");
+    await xAxes.locator(`[data-x-mode="${mode}"][aria-pressed="true"]`).waitFor({ timeout: timeoutMs });
+  }
+  await chart.getByRole("button", { name: "Toggle synchronized A/B delta cursors", exact: true }).press("Enter");
+  const measure = page.getByRole("complementary", { name: "Measure and probe", exact: true });
+  if (!await measure.isVisible()) {
+    await page.getByRole("button", { name: "Measure Δ A/B", exact: true }).click();
+  }
+  await measure.waitFor({ state: "visible", timeout: timeoutMs });
+  const sendWindow = measure.getByRole("button", { name: /send .*fft/i });
+  if (!await sendWindow.isDisabled()) throw new Error("FFT accepted solver steps as seconds.");
+  if (!await chartCanvas.evaluate((canvas) => canvas.isConnected && canvas.width > 0 && canvas.height > 0)) {
+    throw new Error("Studio interactions replaced the canvas or lost its drawing buffer.");
+  }
+  await chartCanvas.dispose();
+  await verifyOneVisibleCanvas(page);
 }
 
 async function verifyLiveChartsInspector(page) {
