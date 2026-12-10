@@ -712,4 +712,91 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("exposes GET /api/studies/:id/oracle-reference and rejects campaigns disabling MuMax3 Oracle on parity.close studies", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "testlab-api-oracle-ref-"));
+    const store = new TestLabStore({
+      dbPath: path.join(dir, "testlab.sqlite"),
+      artifactsDir: path.join(dir, "artifacts"),
+    });
+    const server = createPortalServer({ store });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const createRes = await fetch(`${baseUrl}/api/scenarios`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "api-oracle-ref-study",
+          title: "API Oracle Reference Study",
+          goal: "Verify oracle-reference endpoint and campaign oracle guard.",
+          mode: "solver_headless",
+          target: "fullmag-solver",
+          profile: "fullmag-solver-cpu",
+          source_kind: "mx3",
+          study_family: "relaxation",
+          evidence_tier: "legacy_compat",
+          entrypoint_source: "print('fullmag')\n",
+          package_files: {
+            "reference.mx3": "SetGridsize(8, 8, 1)\nSetCellsize(4e-9, 4e-9, 4e-9)\nRelax()\n",
+          },
+          steps: [{ step_id: "s1", action: "Run study" }],
+          assertions: [
+            { assertion_id: "solver_ok", step_id: "s1", kind: "solver.completed" },
+            {
+              assertion_id: "mx_oracle",
+              step_id: "s1",
+              kind: "parity.close",
+              actual: { artifact: "observables.json", field: "mx_final" },
+              baseline: { source: "oracle_mumax3", field: "mx_final" },
+              atol: 1e-3,
+              rtol: 0,
+              unit: "1",
+            },
+          ],
+        }),
+      });
+      assert.equal(createRes.status, 201);
+
+      const refRes = await fetch(`${baseUrl}/api/studies/api-oracle-ref-study/oracle-reference`);
+      assert.equal(refRes.status, 200);
+      const refBody = (await refRes.json()) as {
+        found: boolean;
+        script_sha256: string | null;
+        observables: Record<string, number>;
+        observable_artifact: { path: string; sha256: string } | null;
+      };
+      assert.equal(refBody.found, false);
+      assert.ok(refBody.script_sha256 && refBody.script_sha256.length === 64);
+      assert.deepEqual(refBody.observables, {});
+      assert.equal(refBody.observable_artifact, null);
+
+      // Disabling MuMax3 Oracle on a parity.close (oracle_mumax3) scenario must return 400
+      const blockedCampRes = await fetch(`${baseUrl}/api/studies/api-oracle-ref-study/campaigns`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "No Oracle Allowed",
+          include_mumax3_oracle: false,
+          variants: [
+            {
+              variant_id: "fdm-cpu-fp64",
+              label: "FDM CPU FP64",
+              enabled: true,
+              spec: { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double" },
+            },
+          ],
+        }),
+      });
+      assert.equal(blockedCampRes.status, 400);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

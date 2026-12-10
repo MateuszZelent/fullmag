@@ -178,9 +178,59 @@
                 "properties": {
                   "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
                   "field": { "type": "string", "minLength": 1 },
-                  "source": { "type": "string", "maxLength": 240 }
+                  "source": { "type": "string", "maxLength": 240 },
+                  "oracle_run_id": { "type": "string", "minLength": 1, "maxLength": 120 },
+                  "oracle_artifact_path": { "type": "string", "minLength": 1, "maxLength": 260 },
+                  "oracle_artifact_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
                 }
               },
+              "expected_value": { "type": ["number", "null"] },
+              "norm": { "type": "string", "enum": ["abs", "rel", "l2", "linf"] },
+              "source_line": { "type": ["integer", "null"], "minimum": 1 },
+              "unit": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "atol": { "type": "number", "minimum": 0 },
+              "rtol": { "type": "number", "minimum": 0 },
+              "description": { "type": "string", "maxLength": 500 }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "assertion_id",
+              "step_id",
+              "kind",
+              "actual",
+              "baseline",
+              "unit",
+              "atol",
+              "rtol"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "assertion_id": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$" },
+              "step_id": { "type": "string", "minLength": 1 },
+              "kind": { "const": "parity.close" },
+              "actual": {
+                "type": "object",
+                "required": ["artifact", "field"],
+                "additionalProperties": false,
+                "properties": {
+                  "artifact": { "type": "string", "minLength": 1 },
+                  "field": { "type": "string", "minLength": 1 }
+                }
+              },
+              "baseline": {
+                "type": "object",
+                "required": ["source", "field"],
+                "additionalProperties": false,
+                "properties": {
+                  "source": { "type": "string", "enum": ["oracle_mumax3", "baseline_variant", "analytical"] },
+                  "variant_id": { "type": ["string", "null"], "maxLength": 120 },
+                  "field": { "type": "string", "minLength": 1 }
+                }
+              },
+              "norm": { "type": "string", "enum": ["abs", "rel", "l2", "linf"] },
+              "source_line": { "type": ["integer", "null"], "minimum": 1 },
               "unit": { "type": "string", "minLength": 1, "maxLength": 64 },
               "atol": { "type": "number", "minimum": 0 },
               "rtol": { "type": "number", "minimum": 0 },

@@ -1,11 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { buildNumericAssertionsFromMx3Expects } from "../src/model/v3Helpers.ts";
 import {
+  appendWizardOraclePreset,
+  buildAssertionsFromWizardCriteria,
+  buildNumericAssertionsFromMx3Expects,
+  wizardCriterionIssue,
+} from "../src/model/v3Helpers.ts";
+import {
+  appendOraclePresetRows,
+  applyOracleCalibrationSelection,
   buildAssertionsFromEditable,
+  defaultSelectedCalibrationFields,
   definitionAssertionsForVersion,
   retainedDefinitionRows,
+  switchEditableRowKind,
   toEditableRows,
 } from "../src/model/studyDefinitionDraft.ts";
 
@@ -53,4 +62,122 @@ test("replacing auto-imported criteria preserves manual collisions and unrelated
     line: 12, expected_value: -1, tolerance: 0, unit: "1",
   }], "s1", keep.map(row => row.assertion_id));
   assert.equal(replaced[0]?.assertion_id, "mx_final_l12");
+});
+
+test("supports switching criteria between numeric.close and MuMax3 parity.close, DMI-aware presets with 1e-24 energy floor, and calibration freeze provenance", () => {
+  const baseRows = toEditableRows([solver]);
+  const withAvg = appendOraclePresetRows(baseRows, "m_average", "s1", "Relax()");
+  assert.equal(withAvg.length, 4);
+  const builtAvg = buildAssertionsFromEditable(withAvg);
+  assert.equal(builtAvg[1]?.kind, "parity.close");
+  if (builtAvg[1]?.kind === "parity.close") {
+    assert.equal(builtAvg[1].baseline.source, "oracle_mumax3");
+    assert.equal(builtAvg[1].actual.field, "mx_final");
+    assert.equal(builtAvg[1].atol, 1e-3);
+  }
+
+  // Energies preset respects DMI guard (e_exch_final when Dind present) and uses atol = 1e-24 J
+  const withDmiEnergies = appendOraclePresetRows(withAvg, "energies", "s1", "Dind = 3e-3\nRelax()");
+  const energyFields = withDmiEnergies.slice(4).map((r) => r.field);
+  assert.deepEqual(energyFields, ["e_total_final", "e_exch_final", "e_demag_final"]);
+  assert.equal(withDmiEnergies[4]?.atol, "1e-24");
+  assert.equal(withDmiEnergies[4]?.rtol, "0.01");
+
+  // Default calibration selection excludes zero-valued energies and includes mx/my/mz + non-zero energies
+  const selected = defaultSelectedCalibrationFields(
+    {
+      mx_final: 0.99,
+      my_final: 0.01,
+      mz_final: 0.0,
+      e_total_final: -1.2e-17,
+      e_demag_final: 0.0,
+    },
+    "Relax()",
+  );
+  assert.deepEqual(selected, ["mx_final", "my_final", "mz_final", "e_total_final"]);
+
+  // Calibration freeze preserves custom user rows & custom tolerances while recording OVF provenance (never reference.sha256!)
+  const customRow = toEditableRows([{
+    assertion_id: "energy_ratio_R",
+    step_id: "s1",
+    kind: "numeric.close",
+    actual: { artifact: "observables.json", field: "energy_ratio_R" },
+    reference: { field: "energy_ratio_R" },
+    expected_value: 0,
+    atol: 1e-6,
+    rtol: 0,
+    unit: "1",
+  }])[0]!;
+  const mxCustomTol = { ...withAvg[1]!, atol: "0.005" };
+  const oracleRef = {
+    scenario_id: "test",
+    version_id: "v1",
+    script_sha256: "a".repeat(64),
+    found: true,
+    lab_run_id: "run_mx_99",
+    attempt_id: "att_mx_99",
+    status: "completed",
+    verdict: "passed",
+    oracle_version: "mumax 3.10",
+    gpu_model: "RTX 4090",
+    created_at: "2026-12-10T18:00:00Z",
+    observables: { mx_final: 0.9912, e_total_final: -1.2e-17 },
+    observable_artifact: { path: "observables.json", sha256: "c".repeat(64) },
+    ovf_summary: {
+      file: "final_m.ovf",
+      sha256: "b".repeat(64),
+      format: "Binary 4",
+      valuedim: 3,
+      grid_nodes: [8, 8, 1] as const,
+      cell_size_m: [4e-9, 4e-9, 4e-9] as const,
+      total_cells: 64,
+      active_cells: 64,
+      active_fraction: 1,
+      ovf_masked_geometry: false,
+      ovf_mx_final: 0.9912,
+      ovf_my_final: 0,
+      ovf_mz_final: 0,
+      ovf_m_norm_final: 0.9912,
+      ovf_grid_mx_final: 0.9912,
+      ovf_grid_my_final: 0,
+      ovf_grid_mz_final: 0,
+      ovf_m_rms_x: 0.9912,
+      ovf_m_rms_y: 0,
+      ovf_m_rms_z: 0,
+      ovf_m_norm_max_err: 0,
+    },
+    inflight_run: null,
+  };
+  const frozenRows = applyOracleCalibrationSelection([toEditableRows([solver])[0]!, customRow, mxCustomTol], {
+    stepId: "s1",
+    mode: "freeze",
+    selectedFields: ["mx_final", "e_total_final"],
+    oracleRef,
+  });
+  const frozenAssertions = buildAssertionsFromEditable(frozenRows);
+  assert.equal(frozenAssertions.length, 4);
+  assert.equal(frozenAssertions[1]?.assertion_id, "energy_ratio_R");
+  const frozenMx = frozenAssertions[2];
+  assert.equal(frozenMx?.kind, "numeric.close");
+  if (frozenMx?.kind === "numeric.close") {
+    assert.equal(frozenMx.expected_value, 0.9912);
+    assert.equal(frozenMx.atol, 0.005); // preserved existing tolerance!
+    assert.equal(frozenMx.reference.sha256, undefined);
+    assert.equal(frozenMx.reference.source, "mumax3_oracle");
+    assert.equal(frozenMx.reference.oracle_run_id, "run_mx_99");
+    assert.equal(frozenMx.reference.oracle_artifact_path, "observables.json");
+    assert.equal(frozenMx.reference.oracle_artifact_sha256, "c".repeat(64));
+  }
+
+  // Switching row kind numeric.close -> parity.close works cleanly
+  const switched = switchEditableRowKind(frozenRows[2]!, "parity.close");
+  const switchedBuilt = buildAssertionsFromEditable([switched])[0];
+  assert.equal(switchedBuilt?.kind, "parity.close");
+
+  // Wizard oracle preset + mixed assertions builder
+  const wizRows = appendWizardOraclePreset([], "m_average", "Relax()");
+  assert.equal(wizRows.length, 3);
+  assert.equal(wizardCriterionIssue(wizRows[0]!), null);
+  const wizBuilt = buildAssertionsFromWizardCriteria(wizRows, "s1", ["solver_ok"]);
+  assert.equal(wizBuilt[0]?.kind, "parity.close");
 });

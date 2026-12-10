@@ -1,5 +1,7 @@
 import type {
   AssertionKind,
+  NumericCloseAssertion,
+  ParityCloseAssertion,
   EnvironmentRecord,
   ScenarioAssertion,
   ScenarioDraftInput,
@@ -27,6 +29,7 @@ export interface DraftAssertionFormRow {
   referenceField: string;
   referenceSource: string;
   referenceSha256: string;
+  originalComparison?: NumericCloseAssertion | ParityCloseAssertion;
   unit: string;
   atol: string;
   rtol: string;
@@ -67,7 +70,7 @@ export function createDefaultAssertionRow(
     actualArtifact: "result_summary.json",
     actualField: "scalar_value",
     referenceField: "scalar_value",
-    referenceSource: "neutral-reference-v1",
+    referenceSource: kind === "parity.close" ? "oracle_mumax3" : "neutral-reference-v1",
     referenceSha256: "",
     unit: "1",
     atol: "1e-6",
@@ -192,6 +195,7 @@ export function formStateFromVersion(version: ScenarioVersionRecord, author: str
       // Preserve absence of optional expected_profile instead of injecting version.profile.
       base.expectedProfile = a.expected_profile ?? "";
     } else if (a.kind === "numeric.close") {
+      base.originalComparison = a;
       base.actualArtifact = a.actual.artifact;
       base.actualField = a.actual.field;
       base.referenceField = a.reference.field;
@@ -201,6 +205,7 @@ export function formStateFromVersion(version: ScenarioVersionRecord, author: str
       base.atol = String(a.atol);
       base.rtol = String(a.rtol);
     } else if (a.kind === "parity.close") {
+      base.originalComparison = a;
       base.actualArtifact = a.actual.artifact;
       base.actualField = a.actual.field;
       base.referenceField = a.baseline.field;
@@ -238,6 +243,11 @@ export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftI
           ? { role: row.locatorValue.trim(), name: row.locatorName.trim() }
           : { role: row.locatorValue.trim() };
 
+    const original = row.originalComparison?.kind === row.kind ? row.originalComparison : undefined;
+    const comparisonMetadata = {
+      ...(original?.norm ? { norm: original.norm } : {}),
+      ...(original?.source_line != null ? { source_line: original.source_line } : {}),
+    };
     switch (row.kind) {
       case "ui.visible":
         return {
@@ -282,8 +292,15 @@ export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftI
           ...(row.expectedProfile.trim() ? { expected_profile: row.expectedProfile.trim() } : {}),
           ...desc,
         };
-      case "numeric.close":
+      case "numeric.close": {
+        const numeric = original?.kind === "numeric.close" ? original : undefined;
+        const pinned = numeric && numeric.reference.field === row.referenceField.trim() &&
+          (numeric.reference.source ?? "") === row.referenceSource.trim() &&
+          (numeric.reference.sha256 ?? "") === row.referenceSha256.trim()
+          ? numeric.reference : undefined;
         return {
+          ...comparisonMetadata,
+          ...(numeric?.expected_value !== undefined ? { expected_value: numeric.expected_value } : {}),
           assertion_id: row.assertion_id.trim(),
           step_id: row.step_id.trim(),
           kind: "numeric.close",
@@ -292,6 +309,9 @@ export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftI
             field: row.actualField.trim(),
           },
           reference: {
+            ...(pinned?.oracle_run_id ? { oracle_run_id: pinned.oracle_run_id } : {}),
+            ...(pinned?.oracle_artifact_path ? { oracle_artifact_path: pinned.oracle_artifact_path } : {}),
+            ...(pinned?.oracle_artifact_sha256 ? { oracle_artifact_sha256: pinned.oracle_artifact_sha256 } : {}),
             ...(row.referenceSha256.trim() ? { sha256: row.referenceSha256.trim() } : {}),
             field: row.referenceField.trim(),
             ...(row.referenceSource.trim() ? { source: row.referenceSource.trim() } : {}),
@@ -301,8 +321,21 @@ export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftI
           rtol: Number(row.rtol),
           ...desc,
         };
-      case "parity.close":
+      }
+      case "parity.close": {
+        const previous = original?.kind === "parity.close" ? original.baseline : undefined;
+        const selector = row.referenceSource.trim();
+        const field = row.referenceField.trim() || row.actualField.trim();
+        const sameSelector = previous && selector === (previous.variant_id ?? previous.source);
+        const baseline: ParityCloseAssertion["baseline"] = sameSelector
+          ? { ...previous, field }
+          : selector === "analytical" || selector === "oracle_mumax3" || selector === "baseline_variant"
+            ? { source: selector, field }
+            : selector
+              ? { source: "baseline_variant", variant_id: selector, field }
+              : { source: "oracle_mumax3", field };
         return {
+          ...comparisonMetadata,
           assertion_id: row.assertion_id.trim(),
           step_id: row.step_id.trim(),
           kind: "parity.close",
@@ -310,21 +343,13 @@ export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftI
             artifact: row.actualArtifact.trim(),
             field: row.actualField.trim(),
           },
-          baseline: {
-            source:
-              row.referenceSource.trim() === "analytical"
-                ? "analytical"
-                : row.referenceSource.trim() === "baseline_variant"
-                  ? "baseline_variant"
-                  : "oracle_mumax3",
-            ...(row.referenceSource.trim() ? { variant_id: row.referenceSource.trim() } : {}),
-            field: row.referenceField.trim() || row.actualField.trim(),
-          },
+          baseline,
           unit: row.unit.trim(),
           atol: Number(row.atol),
           rtol: Number(row.rtol),
           ...desc,
         };
+      }
     }
   });
 
