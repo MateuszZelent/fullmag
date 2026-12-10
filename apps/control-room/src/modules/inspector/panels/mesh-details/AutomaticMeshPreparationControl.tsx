@@ -14,7 +14,9 @@ import {
   MESH_UNIVERSE_POLICY_RESOURCE_KEY,
   SCENE_RESOURCE_KEY,
   publishCommittedSceneResource,
+  useMeshSharedDomainReportResource,
 } from "@/kernel/resources/geometryLifecycleResources";
+import { Button } from "@/shared/ui/Button";
 import { Switch } from "@/shared/ui/Switch";
 import {
   automaticAlgorithmSummary,
@@ -22,9 +24,12 @@ import {
   automaticRefinementSummary,
   buildAutomaticMeshToggleMergePatch,
   extentFromBounds,
+  currentUniverseExtent,
+  resolveFreshAutomaticMeshSettings,
   type FreshAutomaticMeshSettings,
+  type UniverseExtent,
 } from "./automaticMeshPreparationSettings";
-import { useFreshAutomaticMeshSettings } from "./useFreshAutomaticMeshSettings";
+import { AirboxSizingDialog } from "./AirboxSizingDialog";
 import { asRecord, formatLengthSmart } from "../airbox/airboxSpecShared";
 
 export function ResolvedAutomaticMeshSettings({
@@ -32,7 +37,7 @@ export function ResolvedAutomaticMeshSettings({
 }: {
   prepared: FreshAutomaticMeshSettings | null;
 }) {
-  if (!prepared) return <p role="status">Values will appear after FEM preparation.</p>;
+  if (!prepared) return null;
   const extent = extentFromBounds(prepared.automaticMesh.bounds_m);
   if (!extent) return <p role="alert">The preparation report has invalid box dimensions.</p>;
   const lengths = extent.size.map(formatLengthSmart).join(" × ");
@@ -60,17 +65,19 @@ export function AutomaticMeshPreparationControl({
   sessionScopeKey,
   bodyId,
   disabled = false,
+  onUseDimensions,
 }: {
   scene: SceneResource | null | undefined;
   sessionScopeKey: string | undefined;
   bodyId?: string;
   disabled?: boolean;
+  onUseDimensions?: (extent: UniverseExtent) => boolean;
 }) {
   const kernel = useKernel();
   const id = useId();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const prepared = useFreshAutomaticMeshSettings(scene);
+  const report = useMeshSharedDomainReportResource({ enabled: !bodyId });
   const intent = asRecord(scene?.study?.automatic_mesh);
   const airbox = asRecord(intent?.airbox);
   const rawIds = intent?.body_object_ids;
@@ -78,12 +85,14 @@ export function AutomaticMeshPreparationControl({
     ? rawIds.filter((value): value is string => typeof value === "string")
     : [];
   const checked = bodyId ? bodyIds.includes(bodyId) : airbox !== null;
-  const label = bodyId ? "Automatic body sizing" : "Automatic airbox sizing";
-  const revision = scene?.scene_revision ?? scene?.revision;
+  const revision = scene?.scene_revision ?? scene?.revision ?? null;
+  const prepared = resolveFreshAutomaticMeshSettings(report.data, revision);
+  const previous = asRecord(asRecord(report.data?.report)?.automatic_mesh);
+  const locked = busy || disabled || revision === null || !sessionScopeKey;
 
-  async function update(enabled: boolean) {
-    if (!scene || !sessionScopeKey || typeof revision !== "number" || busy || disabled) return;
-    if (enabled === checked) return;
+  async function update(enabled: boolean, approvedExtent?: UniverseExtent): Promise<boolean> {
+    if (!scene || !sessionScopeKey || typeof revision !== "number" || busy || disabled) return false;
+    if (enabled === checked && !approvedExtent) return false;
     setBusy(true);
     setError(null);
     const context = captureAuthoringMutationFence(createCommandContext("inspector", kernel, {
@@ -93,6 +102,7 @@ export function AutomaticMeshPreparationControl({
     }));
     try {
       const patch = buildAutomaticMeshToggleMergePatch({
+        approvedExtent,
         bodyId,
         enabled,
         scene,
@@ -100,7 +110,7 @@ export function AutomaticMeshPreparationControl({
       });
       const response = await runAuthoringMutationWithHistory(
         context,
-        enabled ? "Enable automatic FEM mesh preparation" : "Use prepared FEM mesh settings manually",
+        enabled ? "Apply automatic FEM mesh preparation" : "Use manual FEM mesh settings",
         () => kernel.api.model.commitTransaction({
           kind: "merge_patch",
           base_revision: revision,
@@ -109,7 +119,7 @@ export function AutomaticMeshPreparationControl({
         undefined,
         { expectedSceneRevision: revision },
       );
-      if (!context.isCurrentSessionScope?.()) return;
+      if (!context.isCurrentSessionScope?.()) return false;
       if (response.committed_scene) {
         publishCommittedSceneResource(
           kernel.resources, response.committed_scene, response.scene_revision,
@@ -120,11 +130,13 @@ export function AutomaticMeshPreparationControl({
       kernel.resources.invalidate(SCENE_RESOURCE_KEY, `automatic-mesh:${response.scene_revision}`);
       kernel.resources.invalidate(MESH_UNIVERSE_POLICY_RESOURCE_KEY, `automatic-mesh:${response.scene_revision}`);
       kernel.resources.invalidate(MESH_SHARED_DOMAIN_REPORT_RESOURCE_KEY, `scene:${response.scene_revision}`);
+      return true;
     } catch (failure) {
       if (context.isCurrentSessionScope?.()) {
         setError(failure instanceof Error ? failure.message : String(failure));
         kernel.resources.invalidate(SCENE_RESOURCE_KEY, `automatic-mesh:${revision}`);
       }
+      return false;
     } finally {
       setBusy(false);
     }
@@ -132,22 +144,42 @@ export function AutomaticMeshPreparationControl({
 
   return (
     <div className="space-y-2">
-      <div className="flex items-center justify-between gap-2">
-        <label htmlFor={id}>{label}</label>
-        <Switch
-          checked={checked}
-          disabled={busy || disabled || typeof revision !== "number" || !sessionScopeKey}
-          id={id}
-          onCheckedChange={(enabled) => void update(enabled)}
-        />
-      </div>
-      {!checked && !bodyId && (
-        <p>FEM can select the box, grading and local refinements. Only padding and minimum size stay fixed.</p>
+      {bodyId ? (
+        <div className="flex items-center justify-between gap-2">
+          <label htmlFor={id}>Automatic body sizing</label>
+          <Switch
+            checked={checked}
+            disabled={locked}
+            id={id}
+            onCheckedChange={(enabled) => void update(enabled)}
+          />
+        </div>
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>{checked ? "Automatic airbox sizing" : "Manual mesh sizing"}</span>
+            {checked && (
+              <Button type="button" variant="ghost" size="sm" disabled={locked} onClick={() => void update(false)}>
+                Edit manually
+              </Button>
+            )}
+          </div>
+          <AirboxSizingDialog
+            key={JSON.stringify([sessionScopeKey, revision])}
+            mode="mesh"
+            sessionScopeKey={sessionScopeKey}
+            revision={revision}
+            current={currentUniverseExtent(scene, prepared)}
+            previous={extentFromBounds(previous?.bounds_m)}
+            disabled={disabled}
+            saving={busy}
+            error={error}
+            onApply={extent => update(true, extent)}
+            onUseDimensions={checked ? undefined : onUseDimensions}
+          />
+          {checked && <ResolvedAutomaticMeshSettings prepared={prepared} />}
+        </>
       )}
-      {checked && !bodyId && automaticMeshTargetsMet(prepared) && (
-        <p>Turn off to edit the prepared values.</p>
-      )}
-      {checked && !bodyId && <ResolvedAutomaticMeshSettings prepared={prepared} />}
       {error && <p role="alert">{error}</p>}
     </div>
   );

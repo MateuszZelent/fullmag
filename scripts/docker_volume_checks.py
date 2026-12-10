@@ -409,6 +409,7 @@ AIRBOX_FILES = (
     'src/modules/inspector/inspectors/universe/airboxMeshParamsDraft.ts',
     'src/modules/inspector/inspectors/universe/airboxMeshSizingSections.tsx',
     'src/modules/inspector/panels/mesh-details/AutomaticMeshPreparationControl.tsx',
+    'src/modules/inspector/panels/mesh-details/AirboxSizingDialog.tsx',
     'src/modules/inspector/panels/mesh-details/automaticMeshPreparationSettings.ts',
     'src/modules/inspector/panels/mesh-details/useFreshAutomaticMeshSettings.ts',
     'src/modules/inspector/panels/mesh-details/ObjectMeshSpecPanel.tsx',

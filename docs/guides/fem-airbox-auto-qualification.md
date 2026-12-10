@@ -32,23 +32,29 @@ porównania z niezależnie zagęszczonym wzorcem.
 
 ## Dwa tryby w Inspectorze
 
-W węźle **Airbox** wybierz **Estimate airbox size**, aby przeliczyć granice
-na podstawie zapisanej sceny. Po udanym oszacowaniu **Use dimensions** wpisuje
-rozmiar i środek do szkicu **Manual Box**. Dostosuj wartości i wybierz **Apply**.
-Ta operacja zachowuje parametry siatki powietrza i ustawienia obiektów. Zmiana sceny unieważnia poprzedni wynik. Gdy żaden z badanych
-rozmiarów nie spełni tolerancji, Inspector sygnalizuje to przy przycisku.
+W węźle **Airbox** wybierz **Estimate airbox size**, aby przeliczyć same
+granice na podstawie zapisanej sceny. **Use dimensions** wpisuje rozmiar
+i środek do szkicu **Manual Box**. Dostosuj wartości i wybierz **Apply**.
+Ta operacja zachowuje parametry siatki powietrza i ustawienia obiektów.
 
-**Automatic airbox sizing** włącza dobór wymiarów, gradacji i zagęszczeń
-przy przygotowaniu FEM. Zastępuje ręczne wymiary oraz przypięte parametry
-rozmiaru maksymalnego, gradacji, krzywizny i wąskich obszarów. Zachowuje
-minimalny margines i dolny limit rozmiaru elementu. Po wyłączeniu automatu
-możesz edytować wymiary i parametry z ostatniej udanej próby bieżącej rewizji.
-Włącz
-**Automatic body sizing** dla każdej warstwy, której wnętrze ma również
-podlegać optymalizacji. Po przygotowaniu sprawdź wartości w **Airbox → Mesh
-→ Parameters** oraz w **Mesh** odpowiedniego obiektu. Dolny limit rozmiaru
-elementu jest ograniczeniem użytkownika. Najmniejsza wartość lokalna opisuje
-pola zagęszczeń z wybranej próby.
+**Preview automatic mesh** dodatkowo pokazuje proponowany rozmiar elementów
+w dalszym powietrzu, lokalne zagęszczenia, współczynniki gradacji do sprawdzenia
+i wyniki próbkowania pola. Włącz wcześniej **Automatic body sizing** dla każdej
+warstwy, której wnętrze ma również podlegać optymalizacji.
+
+Porównaj w oknie wymiary i środek **Universe** dla osi X, Y i Z oraz sprawdź,
+jaki procent dopuszczalnego błędu wykorzystuje proponowana granica. Jeśli
+granice się zmieniają lub bieżące wymiary są nieznane, potwierdź propozycję
+przed jej użyciem. **Previous mesh** oznacza wymiary ze starszej siatki.
+**Cancel** odrzuca propozycję. Zmiana rewizji sceny unieważnia podgląd.
+Po przekroczeniu tolerancji okno blokuje zastosowanie wyniku.
+
+**Apply automatic sizing** zapisuje zaakceptowane granice oraz włącza
+automatyczny dobór siatki wewnątrz nich. Przygotowanie FEM dobiera gradację
+i sprawdza lokalną rozdzielczość przy zachowaniu minimalnego marginesu
+i dolnego limitu rozmiaru elementu. Odczytaj wynik w **Airbox → Mesh →
+Parameters** oraz w **Mesh** odpowiedniego obiektu. **Edit manually**
+umożliwia ręczną edycję parametrów z ostatniej udanej próby bieżącej rewizji.
 
 ## Kwalifikacja doboru gradacji z 10 grudnia 2026
 

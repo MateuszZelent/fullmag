@@ -897,11 +897,7 @@ describe("Wave 5 Slice 3 — Airbox & Boundary Faces 100% Feature-Parity Suite",
 
     expect(harness.container.textContent).toContain("Load Effective Defaults");
     expect(harness.container.textContent).toContain("Backend-effective Values");
-    const automatic = [...harness.container.querySelectorAll('[role="switch"]')].find((control) => {
-      const id = control.getAttribute("id");
-      return id && harness.container.querySelector(`label[for="${id}"]`)?.textContent === "Automatic airbox sizing";
-    });
-    expect(automatic?.getAttribute("aria-checked")).toBe("false");
+    expect(harness.container.textContent).toContain("Preview automatic mesh");
     assertCleanInspectorDom(harness.container);
 
     // When backend effective_config reports zero padding [0, 0, 0] in FEM mode,

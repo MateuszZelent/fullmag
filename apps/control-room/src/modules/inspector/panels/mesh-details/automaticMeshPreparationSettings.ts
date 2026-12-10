@@ -242,7 +242,12 @@ function resolvedAirboxPolicyPatch(settings: unknown): JsonRecord {
   return patch;
 }
 
-export function extentFromBounds(value: unknown): { center: number[]; size: number[] } | null {
+export interface UniverseExtent {
+  center: number[];
+  size: number[];
+}
+
+export function extentFromBounds(value: unknown): UniverseExtent | null {
   if (!Array.isArray(value) || value.length !== 2) return null;
   const [low, high] = value;
   if (
@@ -250,8 +255,8 @@ export function extentFromBounds(value: unknown): { center: number[]; size: numb
     ![...low, ...high].every((coordinate) => typeof coordinate === "number" && Number.isFinite(coordinate))
   ) return null;
   const size = high.map((coordinate, axis) => coordinate - low[axis]);
-  if (size.some((component) => component <= 0)) return null;
-  const center = high.map((coordinate, axis) => (coordinate + low[axis]) / 2);
+  if (size.some((component) => !Number.isFinite(component) || component <= 0)) return null;
+  const center = low.map((coordinate, axis) => coordinate + size[axis] / 2);
   return { center, size };
 }
 
@@ -273,12 +278,39 @@ function universeMeshBase(scene: JsonRecord, study: JsonRecord): JsonRecord {
   return { ...(universe ?? studyUniverseMesh ?? {}) };
 }
 
+export function currentUniverseExtent(
+  scene: unknown,
+  prepared: FreshAutomaticMeshSettings | null,
+): UniverseExtent | null {
+  const record = asRecord(scene);
+  const config = asRecord(record?.universe) ?? asRecord(asRecord(record?.study)?.universe_mesh);
+  const size = config?.size;
+  const center = config?.center ?? [0, 0, 0];
+  if (Array.isArray(size) && size.length === 3 && size.every(value => Number.isFinite(value) && value > 0)
+    && Array.isArray(center) && center.length === 3 && center.every(Number.isFinite)) {
+    return { size, center };
+  }
+  return extentFromBounds(prepared?.automaticMesh.bounds_m);
+}
+
+export function sameUniverseExtent(current: UniverseExtent | null, proposed: UniverseExtent): boolean {
+  if (!current) return false;
+  // Ignore only floating-point roundoff in the conversion from bounds to centre and size.
+  return proposed.size.every((size, axis) => {
+    const tolerance = 32 * Number.EPSILON * Math.max(size, Math.abs(proposed.center[axis]));
+    return Math.abs(size - current.size[axis]) <= tolerance &&
+      Math.abs(proposed.center[axis] - current.center[axis]) <= tolerance;
+  });
+}
+
 export function buildAutomaticMeshToggleMergePatch({
+  approvedExtent,
   bodyId,
   enabled,
   scene,
   prepared,
 }: {
+  approvedExtent?: UniverseExtent;
   bodyId?: string;
   enabled: boolean;
   scene: unknown;
@@ -293,11 +325,16 @@ export function buildAutomaticMeshToggleMergePatch({
 
   const config = universeMeshBase(sceneRecord, study);
   if (enabled) {
+    if (!approvedExtent || approvedExtent.size.length !== 3 || approvedExtent.center.length !== 3 ||
+        approvedExtent.size.some(value => !Number.isFinite(value) || value <= 0) ||
+        !approvedExtent.center.every(Number.isFinite)) {
+      throw new Error("Review and approve the Universe dimensions before applying automatic sizing.");
+    }
     const mirrorPatch: JsonRecord = {
       ...config,
-      mode: "auto",
-      size: null,
-      center: null,
+      mode: "manual",
+      size: approvedExtent.size,
+      center: approvedExtent.center,
       airbox_hmax: null,
       maximum_element_size: null,
       hmax: null,

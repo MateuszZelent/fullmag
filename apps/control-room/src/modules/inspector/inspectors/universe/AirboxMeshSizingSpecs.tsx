@@ -107,8 +107,6 @@ export function AirboxMeshParametersInspectorSpecPanel({
     if (!automaticSizingActive) return baseline;
     return {
       ...baseline,
-      extentMode: "auto",
-      hasManualCenter: false,
       ...automaticAirboxDraftPatch(preparedAutomaticMesh?.settings),
     };
   }, [automaticSizingActive, baseline, preparedAutomaticMesh]);
@@ -551,7 +549,13 @@ export function AirboxMeshParametersInspectorSpecPanel({
           rows: [{
             type: "custom" as const,
             wide: true,
-            render: () => <AutomaticMeshPreparationControl scene={scene.data} sessionScopeKey={sessionScopeKey} />,
+            render: (context: InspectorActionContext<AirboxMeshParamsDraft>) => (
+              <AutomaticMeshPreparationControl
+                disabled={JSON.stringify(context.draft) !== JSON.stringify(context.baseline)}
+                scene={scene.data}
+                sessionScopeKey={sessionScopeKey}
+              />
+            ),
           }],
         }] : []),
         ...buildAirboxMeshSizingSections({

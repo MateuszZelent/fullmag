@@ -190,17 +190,25 @@ describe("automatic mesh preparation report", () => {
 });
 
 describe("automatic mesh toggle scene patch", () => {
-  it("releases manual extent, hmax, growth, grading, curvature, and narrow pins while keeping floors", () => {
+  it("requires approved bounds before enabling automatic airbox sizing", () => {
+    expect(() => buildAutomaticMeshToggleMergePatch({
+      scene: manualScene, enabled: true, prepared: null,
+    })).toThrow(/Universe/);
+  });
+
+  it("pins the approved Universe while releasing mesh overrides and keeping floors", () => {
+    const approvedExtent = { size: [36e-9, 24e-9, 24e-9], center: [1e-9, 0, 0] };
     const patch = buildAutomaticMeshToggleMergePatch({
+      approvedExtent,
       bodyId: undefined,
       enabled: true,
       scene: manualScene,
       prepared: null,
     });
     expect(patch.universe).toMatchObject({
-      mode: "auto",
-      size: null,
-      center: null,
+      mode: "manual",
+      size: approvedExtent.size,
+      center: approvedExtent.center,
       airbox_hmax: null,
       maximum_element_size: null,
       airbox_growth_rate: null,
@@ -306,6 +314,7 @@ describe("automatic mesh toggle scene patch", () => {
     const patch = buildAutomaticMeshToggleMergePatch({
       bodyId: undefined,
       enabled: true,
+      approvedExtent: { size: [36e-9, 24e-9, 24e-9], center: [0, 0, 0] },
       scene,
       prepared: null,
     });
