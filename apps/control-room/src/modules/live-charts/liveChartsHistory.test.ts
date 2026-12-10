@@ -292,6 +292,30 @@ describe("Live Charts archived scalar history", () => {
     expect(table?.seriesRevision).toContain("final-state-b1");
   });
 
+  it("keeps live spin-torque samples when the solver archive omits that series", () => {
+    const window: StudyResultScalarWindow = {
+      series: currentIdentity,
+      artifact_id: "scalar-index-b1",
+      content_sha256: "b".repeat(64),
+      coverage: "solver_series",
+      total_rows: 2,
+      columns: ["step", "time", "mx"],
+      rows: [[1, 1e-12, 0.1], [2, 2e-12, 0.2]],
+    };
+    expect(archivedScalarWindowToChartTable({
+      columns: [
+        { column_id: "step", label: "Step", unit: "1" },
+        { column_id: "t", label: "Time", unit: "s" },
+        { column_id: "mx", label: "Mx", unit: "1" },
+        { column_id: "max_torque_sot", label: "Peak SOT magnitude", unit: "1/s" },
+      ],
+      limit: 2,
+      result: result(),
+      start: 0,
+      window,
+    })).toBeNull();
+  });
+
   it("rejects archived rows pinned to a stale attempt or a non-final page", () => {
     const final = result();
     const stale = {

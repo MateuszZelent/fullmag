@@ -1287,6 +1287,8 @@ pub(crate) struct ScalarRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e_rotated_dmi: Option<f64>,
     pub e_total: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_spin_torque: Option<fullmag_runner::DirectSpinTorqueSample>,
     pub max_dm_dt: f64,
     pub max_h_eff: f64,
     pub max_h_demag: f64,
@@ -1325,6 +1327,7 @@ impl ScalarRow {
             e_dmi: stats.e_dmi,
             e_rotated_dmi: Some(stats.e_rotated_dmi),
             e_total: stats.e_total,
+            direct_spin_torque: stats.direct_spin_torque,
             max_dm_dt: stats.max_dm_dt,
             max_h_eff: stats.max_h_eff,
             max_h_demag: stats.max_h_demag,

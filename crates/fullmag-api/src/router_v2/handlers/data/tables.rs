@@ -250,7 +250,7 @@ pub async fn get_table_rows_binary(
     )?;
     let (all_rows, series) = current_table_rows(snapshot, request_context.run_id.as_deref())?;
     let mut window =
-        build_table_rows_resource(table_id, all_rows, &query, table_columns(Some(snapshot)))?;
+        build_table_rows_window(table_id, all_rows, &query, table_columns(Some(snapshot)), true)?;
     window.series = series;
     let payload = encode_table_rows_binary(&window);
     let mut headers = axum::http::HeaderMap::new();
@@ -329,6 +329,20 @@ fn default_table_columns(
         .collect()
 }
 
+const DIRECT_SPIN_COLUMNS: &[&str] = &[
+    "max_torque_stt",
+    "max_torque_sot",
+    "prescribed_sot_current_density",
+];
+
+pub(crate) fn observed_direct_spin_columns(rows: &[ScalarRow]) -> Vec<&'static str> {
+    DIRECT_SPIN_COLUMNS.iter().copied().filter(|column| {
+        rows.iter().rev().any(|row| {
+            row.is_physical_observation() && table_column_value(row, column).is_some()
+        })
+    }).collect()
+}
+
 fn table_columns(snapshot: Option<&crate::types::SessionStateResponse>) -> Vec<String> {
     let configured = snapshot
         .and_then(|state| state.metadata.as_ref())
@@ -365,6 +379,13 @@ fn table_columns(snapshot: Option<&crate::types::SessionStateResponse>) -> Vec<S
             }
         }
     }
+    if let Some(snapshot) = snapshot {
+        for column in observed_direct_spin_columns(&snapshot.scalar_rows) {
+            if !columns.iter().any(|existing| existing == column) {
+                columns.push(column.to_owned());
+            }
+        }
+    }
     columns
 }
 
@@ -374,9 +395,27 @@ fn build_table_rows_resource(
     query: &TableRowsQuery,
     available_columns: Vec<String>,
 ) -> Result<TableRowsResource, ApiError> {
-    let column_ids = resolve_table_columns(query.columns.as_deref(), &available_columns)?;
+    build_table_rows_window(table_id, all_rows, query, available_columns, false)
+}
+
+fn build_table_rows_window(
+    table_id: String,
+    all_rows: &[ScalarRow],
+    query: &TableRowsQuery,
+    available_columns: Vec<String>,
+    binary: bool,
+) -> Result<TableRowsResource, ApiError> {
+    let mut column_ids = resolve_table_columns(query.columns.as_deref(), &available_columns)?;
+    if !binary && query.columns.is_none() {
+        // Keep the existing default JSON query dense. The caller can opt in
+        // to the sampled spin columns explicitly.
+        column_ids.retain(|column| !DIRECT_SPIN_COLUMNS.contains(&column.as_str()));
+    }
     let total_rows = all_rows.len() as u64;
-    let selection = select_table_rows(all_rows, query);
+    let required = column_ids.iter().filter(|column| {
+        !binary && DIRECT_SPIN_COLUMNS.contains(&column.as_str())
+    }).map(String::as_str).collect::<Vec<_>>();
+    let selection = select_table_rows_with_required_columns(all_rows, query, &required);
     let decimation_mode = query.decimation.as_deref().unwrap_or("none");
     let decimated_indices = decimated_row_indices(
         &selection.indices,
@@ -404,7 +443,9 @@ fn build_table_rows_resource(
             let row = &all_rows[*index];
             column_ids
                 .iter()
-                .map(|column| table_column_value(row, column).unwrap_or(0.0))
+                .map(|column| table_column_value(row, column).unwrap_or_else(|| {
+                    if DIRECT_SPIN_COLUMNS.contains(&column.as_str()) { f64::NAN } else { 0.0 }
+                }))
                 .collect()
         })
         .collect();
@@ -494,7 +535,19 @@ fn table_row_passes_query_filters(
     true
 }
 
+#[cfg(test)]
 fn select_table_rows(all_rows: &[ScalarRow], query: &TableRowsQuery) -> TableRowSelection {
+    select_table_rows_with_required_columns(all_rows, query, &[])
+}
+
+fn select_table_rows_with_required_columns(
+    all_rows: &[ScalarRow],
+    query: &TableRowsQuery,
+    required: &[&str],
+) -> TableRowSelection {
+    let missing_required_sample = |row: &ScalarRow| {
+        required.iter().any(|column| table_column_value(row, column).is_none())
+    };
     let total_rows = all_rows.len() as u64;
     let limit = query
         .limit
@@ -510,7 +563,7 @@ fn select_table_rows(all_rows: &[ScalarRow], query: &TableRowsQuery) -> TableRow
             if query.cursor.is_some_and(|after_cursor| cursor <= after_cursor) {
                 continue;
             }
-            if is_unqualified_table_row(row) ||
+            if is_unqualified_table_row(row) || missing_required_sample(row) ||
                 !table_row_passes_query_filters(index, row, query) {
                 continue;
             }
@@ -549,11 +602,11 @@ fn select_table_rows(all_rows: &[ScalarRow], query: &TableRowsQuery) -> TableRow
             let source_cursor = index as u64 + 1;
             if query.cursor.is_none() {
                 if query.to_row.is_some_and(|to_row| source_cursor > to_row) ||
-                    !is_unqualified_table_row(row) ||
+                    (!is_unqualified_table_row(row) && !missing_required_sample(row)) ||
                     !table_row_passes_query_filters(index, row, query) {
                     break;
                 }
-            } else if !is_unqualified_table_row(row) &&
+            } else if !is_unqualified_table_row(row) && !missing_required_sample(row) &&
                 table_row_passes_query_filters(index, row, query) {
                 // Do not advance past the next row this query could return,
                 // even if the visible-row limit has already been reached.
@@ -1078,6 +1131,18 @@ pub(crate) fn table_column_meta(column: &str) -> Option<TableColumnMeta> {
             Some("max"),
             "float",
         ),
+        "max_torque_stt" => (
+            "max_torque_stt", "Peak STT magnitude", "1/s", "rate",
+            Some("magnitude"), Some("max"), "float",
+        ),
+        "max_torque_sot" => (
+            "max_torque_sot", "Peak SOT magnitude", "1/s", "rate",
+            Some("magnitude"), Some("max"), "float",
+        ),
+        "prescribed_sot_current_density" => (
+            "prescribed_sot_current_density", "Prescribed SOT current density",
+            "A/m^2", "current_density", None, None, "float",
+        ),
         "max_torque" | "max_torque_Apm" => (
             "max_torque_Apm",
             "max torque",
@@ -1146,6 +1211,9 @@ fn table_column_value(row: &ScalarRow, column: &str) -> Option<f64> {
         "max_dm_dt" | "max_rhs_norm_per_s" => row.max_dm_dt,
         "max_h_eff" => row.max_h_eff,
         "max_h_demag" => row.max_h_demag,
+        "max_torque_stt" => row.direct_spin_torque?.max_stt_per_s?,
+        "max_torque_sot" => row.direct_spin_torque?.max_sot_per_s?,
+        "prescribed_sot_current_density" => row.direct_spin_torque?.prescribed_sot_current_density_am2?,
         "max_torque" | "max_torque_Apm" => row.max_torque_Apm,
         "max_torque_T" => row.max_torque_T,
         _ => return None,
@@ -1229,6 +1297,36 @@ mod modal_history_tests {
             "max_dm_dt": 0.0, "max_h_eff": 0.0, "max_h_demag": 0.0
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn direct_torque_columns_keep_real_zeros_and_leave_unsampled_steps_empty() {
+        let mut measured = table_row(2, 0.2, 2.0);
+        measured.direct_spin_torque = Some(fullmag_runner::DirectSpinTorqueSample {
+            max_stt_per_s: None,
+            max_sot_per_s: Some(0.0),
+            prescribed_sot_current_density_am2: Some(-2.6e10),
+        });
+        let rows = [table_row(1, 0.1, 1.0), measured, table_row(3, 0.3, 3.0)];
+        let columns = ["step", "t", "e_total", "max_torque_sot", "prescribed_sot_current_density"];
+        let query = TableRowsQuery {
+            columns: Some(columns.join(",")),
+            ..Default::default()
+        };
+        let available = || columns.map(str::to_owned).to_vec();
+
+        let binary = build_table_rows_window("default".into(), &rows, &query, available(), true)
+            .expect("sparse binary samples");
+        assert!(binary.rows[0][3].is_nan());
+        assert_eq!(binary.rows[1], vec![2.0, 0.2, 2.0, 0.0, -2.6e10]);
+        assert!(binary.rows[2][4].is_nan());
+        assert_eq!(binary.columns[3].unit, "1/s");
+        assert_eq!(binary.columns[4].unit, "A/m^2");
+
+        let json = build_table_rows_resource("default".into(), &rows, &query, available())
+            .expect("complete JSON samples");
+        assert_eq!(json.rows, vec![vec![2.0, 0.2, 2.0, 0.0, -2.6e10]]);
+        assert_eq!(json.cursor_end, 3);
     }
 
     #[test]
