@@ -25,6 +25,8 @@ Dla każdej pary potwierdzono w metadanych zrealizowane silniki
 bajtową topologii FMMT. Wspólna próba DEV to
 `0a8769ca4ed2433ea8f71bbcc976b339`, a SHA-256 konfiguracji to
 `b3eb6988ca5c8d3fd04ce13cfc464bf852af3c0e1fe06fdb8157e31e3c39d34f`.
+We wszystkich trzech rekordach GPU pola `solver_gpu_name` i `solver_gpu_ordinal`
+mają wartość `null`.
 
 | Geometria | Airbox [nm] | Tet4 | DOF P2 | Sondy geometrii | Błąd pola / limit | Sondy pola | Maks. różnica CPU–GPU [A/m] |
 |---|---|---:|---:|---:|---:|---:|---:|
