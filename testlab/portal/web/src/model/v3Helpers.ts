@@ -4,6 +4,8 @@ import type {
   ComparisonCampaignRecord,
   ExecutionStatusKind,
   FidelityStatusKind,
+  Mx3ExpectExpression,
+  NumericCloseAssertion,
   PhysicsVerdictKind,
   ScenarioRecord,
   SolverEngineKind,
@@ -799,4 +801,138 @@ export function resolveComparePairSelection(
     rightKey = other ? other.key : leftKey;
   }
   return { leftKey, rightKey };
+}
+
+export interface WizardCriterionDraft {
+  readonly id: string;
+  readonly metricKey: string;
+  readonly expectedValue: string;
+  readonly atol: string;
+  readonly rtol: string;
+  readonly unit: string;
+  readonly sourceLine?: number | null;
+  readonly sourceLabel?: string | null;
+  readonly description?: string | null;
+}
+
+function allocateUniqueId(base: string, used: Set<string>, line?: number | null, idx?: number): string {
+  const cleanBase = base.replace(/[^a-zA-Z0-9_.-]+/g, "_").replace(/^_+|_+$/g, "") || "metric";
+  if (!used.has(cleanBase)) {
+    used.add(cleanBase);
+    return cleanBase;
+  }
+  if (line !== null && line !== undefined && Number.isFinite(line)) {
+    const withLine = `${cleanBase}_l${Math.round(line)}`;
+    if (!used.has(withLine)) {
+      used.add(withLine);
+      return withLine;
+    }
+  }
+  let suffix = (idx ?? used.size) + 1;
+  while (used.has(`${cleanBase}_${suffix}`)) {
+    suffix += 1;
+  }
+  const unique = `${cleanBase}_${suffix}`;
+  used.add(unique);
+  return unique;
+}
+
+export function mx3ComparisonIssue(ex: Mx3ExpectExpression): string | null {
+  if (ex.comparison_issue) return ex.comparison_issue;
+  if (!ex.observable_key?.trim()) return "Brak odpowiadającej obserwabli Fullmaga.";
+  if (!Number.isFinite(ex.expected_value)) return "Nie określono liczbowej wartości oczekiwanej.";
+  if (ex.tolerance == null || !Number.isFinite(ex.tolerance) || ex.tolerance < 0) {
+    return "Nie określono nieujemnej tolerancji liczbowej.";
+  }
+  if (!ex.unit?.trim()) return "Brak jednostki obserwabli.";
+  return null;
+}
+
+export function mx3ExpectsToWizardCriteria(
+  expects: readonly Mx3ExpectExpression[],
+): WizardCriterionDraft[] {
+  const used = new Set<string>();
+  return expects.flatMap((ex, index) => {
+    if (mx3ComparisonIssue(ex)) return [];
+    const key = ex.observable_key!.trim();
+    const call = ex.kind === "vector_component" ? "expectv" : "expect";
+    return [{
+      id: allocateUniqueId(key, used, ex.line, index),
+      metricKey: key,
+      expectedValue: String(ex.expected_value),
+      atol: String(ex.tolerance),
+      rtol: "0",
+      unit: ex.unit!.trim(),
+      sourceLine: ex.line,
+      sourceLabel: ex.label,
+      description: `Wykryto z reference.mx3:${ex.line} ${call}("${ex.label}", ${ex.actual_expr})`,
+    }];
+  });
+}
+
+export function replaceWizardMx3Criteria(
+  rows: readonly WizardCriterionDraft[],
+  expects: readonly Mx3ExpectExpression[],
+): WizardCriterionDraft[] {
+  return [...rows.filter(row => row.sourceLine == null), ...mx3ExpectsToWizardCriteria(expects)];
+}
+
+export function wizardCriterionIssue(row: WizardCriterionDraft): string | null {
+  if (!row.metricKey.trim()) return "Podaj nazwę obserwabli.";
+  if (!row.expectedValue.trim() || !Number.isFinite(Number(row.expectedValue))) {
+    return "Podaj skończoną wartość oczekiwaną.";
+  }
+  for (const [label, value] of [["atol", row.atol], ["rtol", row.rtol]] as const) {
+    if (!value.trim() || !Number.isFinite(Number(value)) || Number(value) < 0) {
+      return `Podaj nieujemną, skończoną tolerancję ${label}.`;
+    }
+  }
+  if (!row.unit.trim()) return "Podaj jednostkę (1 dla wielkości bezwymiarowej).";
+  return null;
+}
+
+export function buildNumericAssertionsFromWizardCriteria(
+  criteria: readonly WizardCriterionDraft[],
+  stepId: string,
+  reservedIds: readonly string[] = [],
+): NumericCloseAssertion[] {
+  const used = new Set(reservedIds);
+  return criteria.map((row, i) => {
+    const issue = wizardCriterionIssue(row);
+    if (issue) throw new Error(`Kryterium ${i + 1} (${row.id}): ${issue}`);
+    const field = row.metricKey.trim();
+    return {
+      assertion_id: allocateUniqueId(row.id.trim() || field, used, row.sourceLine, i),
+      step_id: stepId,
+      kind: "numeric.close",
+      actual: { artifact: "observables.json", field },
+      reference: { field },
+      expected_value: Number(row.expectedValue),
+      atol: Number(row.atol),
+      rtol: Number(row.rtol),
+      unit: row.unit.trim(),
+      ...(row.sourceLine != null ? { source_line: row.sourceLine } : {}),
+      description: row.description?.trim() || `Oczekiwana wartość ${field} = ${row.expectedValue}`,
+    };
+  });
+}
+
+export function buildNumericAssertionsFromMx3Expects(
+  expects: readonly Mx3ExpectExpression[],
+  stepId: string,
+  reservedIds: readonly string[] = [],
+): NumericCloseAssertion[] {
+  return buildNumericAssertionsFromWizardCriteria(mx3ExpectsToWizardCriteria(expects), stepId, reservedIds);
+}
+
+/** Invalidated by source edits, version changes and unmounts, including A → B → A switches. */
+export function createMx3TranslationScope() {
+  let revision = 0;
+  return {
+    begin() {
+      const current = ++revision;
+      return () => revision === current;
+    },
+    invalidate() { revision += 1; },
+  };
 }

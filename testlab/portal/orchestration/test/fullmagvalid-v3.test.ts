@@ -2089,3 +2089,107 @@ test("PR #713 multi-GPU per-UUID scheduling acceptance: 2-GPU concurrency across
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("analyzeMx3Source extracts scalar expect(), vector expectv(), resolves scalar/vector variables, and maps canonical Fullmag observables", () => {
+  // 1. Multi-stage rk4.mx3 style with expectv(), block comments, and FixDt=0 adaptive reset
+  const rk4Mx3 = `/*
+  Test rk4 solver with fixed and adaptive timestep
+  expect("commented_out", m.average()[0], 999, 1e-9)
+*/
+setgridsize(128, 32, 1)
+setcellsize(500e-9/128, 125e-9/32, 3e-9)
+Msat = 800e3
+Aex = 13e-12
+m = uniform(1, .1, 0)
+alpha = 3
+run(1e-9)
+FixDt = 1e-14
+alpha = 0.02
+B_ext = vector(-24.6E-3, 4.3E-3, 0)
+run(0.1e-9)
+expectv("m", m.average(), vector(0.59293, 0.63278, -0.08152), 1e-3)
+FixDt = 0
+run(0.4e-9)
+expectv("m", m.average(), vector(-0.8740, -0.2713, 0.01795), 1e-3)
+`;
+  const rk4Res = analyzeMx3Source(rk4Mx3);
+  assert.deepEqual(rk4Res.detected_grid, [128, 32, 1]);
+  assert.equal(rk4Res.stages_detected, 3);
+  // Commented-out expect inside /* ... */ MUST NOT be extracted!
+  assert.equal(rk4Res.extracted_expects.length, 6);
+  assert.deepEqual(
+    rk4Res.extracted_expects.map((e) => ({
+      label: e.label,
+      kind: e.kind,
+      component: e.component,
+      observable_key: e.observable_key,
+      expected_value: e.expected_value,
+      tolerance: e.tolerance,
+      unit: e.unit,
+    })),
+    [
+      { label: "m[0]", kind: "vector_component", component: "x", observable_key: "mx_final", expected_value: 0.59293, tolerance: 1e-3, unit: "1" },
+      { label: "m[1]", kind: "vector_component", component: "y", observable_key: "my_final", expected_value: 0.63278, tolerance: 1e-3, unit: "1" },
+      { label: "m[2]", kind: "vector_component", component: "z", observable_key: "mz_final", expected_value: -0.08152, tolerance: 1e-3, unit: "1" },
+      { label: "m[0]", kind: "vector_component", component: "x", observable_key: "mx_final", expected_value: -0.874, tolerance: 1e-3, unit: "1" },
+      { label: "m[1]", kind: "vector_component", component: "y", observable_key: "my_final", expected_value: -0.2713, tolerance: 1e-3, unit: "1" },
+      { label: "m[2]", kind: "vector_component", component: "z", observable_key: "mz_final", expected_value: 0.01795, tolerance: 1e-3, unit: "1" },
+    ],
+  );
+  // FixDt=0 must NOT emit an unsupported_numeric_expression diagnostic
+  assert.ok(!rk4Res.diagnostics.some((d) => d.symbol === "FixDt"));
+
+  // 2. Variable/constant resolution (TOL, N, c, d, mu0, m1 alias, case-insensitive MuMax3 keywords)
+  const varsMx3 = `
+N := 64
+c := 1.15e-9 * 2
+d := 1.15e-9
+setgridsize(2 * N, N, 1)
+setcellsize(c, c, d)
+enabledemag = false
+AnisU = vector(1, 1, 0)
+Ku1 = 1e5
+M = uniform(0.3, 0.7, 0.1)
+TOL := 1e-5
+wantM := vector(-0.081425920, -0.003434650, -0.015030215)
+run(10e-12)
+m1 := m.average()
+expect("mx", m1[0], -0.081425920, TOL)
+expect("my", m.Comp(1).Average(), -0.003434650, TOL)
+expect("mz", m.average()[2], -0.015030215, 2 * TOL)
+expect("E_total", E_total.Get(), -1.25e-18, 1e-22)
+expect("E_demag_direct", E_demag.Get(), 0, 1e-22)
+expect("edens_ratio", volume*avg_demag / E_demag.Get(), 1, 1e-3)
+expectv("m", m.average(), wantM, TOL)
+`;
+  const varsRes = analyzeMx3Source(varsMx3);
+  assert.deepEqual(varsRes.detected_grid, [128, 64, 1]);
+  assert.ok(varsRes.detected_cell_m);
+  assert.ok(Math.abs(varsRes.detected_cell_m![0] - 2.3e-9) < 1e-20);
+  assert.ok(Math.abs(varsRes.detected_cell_m![2] - 1.15e-9) < 1e-20);
+  assert.match(varsRes.study_py, /study\.disable_demag\(\)/);
+  assert.match(varsRes.study_py, /film\.anisU = \(1\.0, 1\.0, 0\.0\)/);
+  assert.match(varsRes.study_py, /UniformMagnetization\(\(0\.3, 0\.7, 0\.1\)\)/);
+  assert.equal(varsRes.extracted_expects.length, 9);
+
+  const byLabel = (lbl: string) => varsRes.extracted_expects.find((e) => e.label === lbl)!;
+  assert.equal(byLabel("mx").observable_key, "mx_final");
+  assert.equal(byLabel("mx").tolerance, 1e-5);
+  assert.equal(byLabel("my").observable_key, "my_final");
+  assert.equal(byLabel("my").tolerance, 1e-5);
+  assert.equal(byLabel("mz").observable_key, "mz_final");
+  assert.equal(byLabel("mz").tolerance, 2e-5);
+  assert.equal(byLabel("E_total").observable_key, "e_total_final");
+  assert.equal(byLabel("E_total").unit, "J");
+  assert.equal(byLabel("E_demag_direct").observable_key, "e_demag_final");
+  assert.equal(byLabel("E_demag_direct").unit, "J");
+  // Ratio expression MUST NOT be mis-mapped to e_demag_final or unit "J"!
+  assert.equal(byLabel("edens_ratio").observable_key, "edens_ratio");
+  assert.equal(byLabel("edens_ratio").unit, "1");
+  assert.equal(byLabel("edens_ratio").expected_value, 1);
+  // Vector variable `wantM` resolved cleanly in expectv()
+  assert.equal(byLabel("m[0]").expected_value, -0.08142592);
+  assert.equal(byLabel("m[1]").expected_value, -0.00343465);
+  assert.equal(byLabel("m[2]").expected_value, -0.015030215);
+  assert.equal(byLabel("m[2]").tolerance, 1e-5);
+});

@@ -41,16 +41,14 @@ import {
   type TargetRevisionSelection,
 } from "../model/v2Helpers";
 import { isPhysicalSolverStudy } from "../model/v3Helpers";
+import type { StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
 import { CheckoutHistoryTab } from "./CheckoutHistoryTab";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ConvergenceChartsView } from "./ConvergenceChartsView";
 import { FreshnessBadge } from "./FreshnessBadge";
 import { ScenarioHistoryTab } from "./ScenarioHistoryTab";
 import { StudyDefinitionTab } from "./StudyDefinitionTab";
-import {
-  StudyVariantsCampaignTab,
-  type StudyLiveScriptDraft,
-} from "./StudyVariantsCampaignTab";
+import { StudyVariantsCampaignTab } from "./StudyVariantsCampaignTab";
 import { SweepDagGraph } from "./SweepDagGraph";
 import { TargetRevisionBar } from "./TargetRevisionBar";
 
@@ -764,6 +762,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
         />
       ) : effectiveSubTab === "definition" ? (
         <StudyDefinitionTab
+          key={version.version_id}
           scenario={scenario}
           version={version}
           recentRuns={props.recentRuns ?? []}

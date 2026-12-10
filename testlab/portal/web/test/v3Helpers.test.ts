@@ -4,6 +4,8 @@ import { describe, it } from "node:test";
 import type { CampaignDagEdgeRecord, CampaignDagNodeRecord, ScenarioRecord } from "@testlab/contracts";
 
 import {
+  buildNumericAssertionsFromMx3Expects,
+  buildNumericAssertionsFromWizardCriteria,
   computeDagLayout,
   createDefaultStudyVariants,
   formatBytes,
@@ -12,6 +14,7 @@ import {
   getWizardSteps,
   groupScenariosByFamily,
   mergeStudyVariantsWithDefaults,
+  mx3ExpectsToWizardCriteria,
   parseCustomSweepPoints,
   resolveComparePairSelection,
   resolveWizardSourceSwitch,
@@ -307,5 +310,90 @@ describe("wizard source switching and side-by-side script comparison helpers", (
       leftKey: "reference.mx3",
       rightKey: "reference.mx3",
     });
+  });
+
+  it("maps multiple MuMax3 expect()/expectv() entries into unique canonical assertions and wizard criteria", () => {
+    const expects = [
+      {
+        line: 24,
+        label: "m[0]",
+        actual_expr: "m.average()[0]",
+        expected_value: 0.59293,
+        tolerance: 1e-3,
+        kind: "vector_component" as const,
+        component: "x" as const,
+        observable_key: "mx_final",
+        unit: "1",
+      },
+      {
+        line: 24,
+        label: "m[1]",
+        actual_expr: "m.average()[1]",
+        expected_value: 0.63278,
+        tolerance: 1e-3,
+        kind: "vector_component" as const,
+        component: "y" as const,
+        observable_key: "my_final",
+        unit: "1",
+      },
+      {
+        line: 28,
+        label: "m[0]",
+        actual_expr: "m.average()[0]",
+        expected_value: 0.59293,
+        tolerance: 1e-3,
+        kind: "vector_component" as const,
+        component: "x" as const,
+        observable_key: "mx_final",
+        unit: "1",
+      },
+      {
+        line: 30,
+        label: "E_total",
+        actual_expr: "E_total.Get()",
+        expected_value: -1.25e-18,
+        tolerance: 1e-22,
+        kind: "scalar" as const,
+        component: null,
+        observable_key: "e_total_final",
+        unit: "J",
+      },
+    ];
+
+    const assertions = buildNumericAssertionsFromMx3Expects(expects, "run_study");
+    assert.equal(assertions.length, 4);
+    assert.deepEqual(
+      assertions.map((a) => ({
+        id: a.assertion_id,
+        field: a.actual.field,
+        expected: a.expected_value,
+        atol: a.atol,
+        unit: a.unit,
+        line: a.source_line,
+      })),
+      [
+        { id: "mx_final", field: "mx_final", expected: 0.59293, atol: 1e-3, unit: "1", line: 24 },
+        { id: "my_final", field: "my_final", expected: 0.63278, atol: 1e-3, unit: "1", line: 24 },
+        { id: "mx_final_l28", field: "mx_final", expected: 0.59293, atol: 1e-3, unit: "1", line: 28 },
+        { id: "e_total_final", field: "e_total_final", expected: -1.25e-18, atol: 1e-22, unit: "J", line: 30 },
+      ],
+    );
+
+    const wizardRows = mx3ExpectsToWizardCriteria(expects);
+    assert.equal(wizardRows.length, 4);
+    assert.equal(wizardRows[2]!.id, "mx_final_l28");
+    assert.equal(wizardRows[3]!.unit, "J");
+
+    const roundTripped = buildNumericAssertionsFromWizardCriteria(wizardRows, "run_study");
+    assert.equal(roundTripped.length, 4);
+    assert.deepEqual(
+      roundTripped.map((r) => [r.assertion_id, r.actual.field, r.expected_value, r.atol, r.unit]),
+      [
+        ["mx_final", "mx_final", 0.59293, 1e-3, "1"],
+        ["my_final", "my_final", 0.63278, 1e-3, "1"],
+        ["mx_final_l28", "mx_final", 0.59293, 1e-3, "1"],
+        ["e_total_final", "e_total_final", -1.25e-18, 1e-22, "J"],
+      ],
+    );
   });
 });

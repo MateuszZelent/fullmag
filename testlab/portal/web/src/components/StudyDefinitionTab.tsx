@@ -22,15 +22,27 @@ import type {
   LabRunRecord,
   Mx3TranslateResponse,
   NumericCloseAssertion,
-  ScenarioAssertion,
   ScenarioDetailRecord,
   ScenarioVersionRecord,
 } from "@testlab/contracts";
 import { testlabApi } from "../api/client";
 import { inferEditorLanguageFromFilename } from "../editor/cmLanguages";
-import { formatScientific, resolveComparePairSelection } from "../model/v3Helpers";
+import {
+  buildNumericAssertionsFromMx3Expects,
+  createMx3TranslationScope,
+  mx3ComparisonIssue,
+  formatScientific,
+  resolveComparePairSelection,
+} from "../model/v3Helpers";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
-import type { StudyLiveScriptDraft } from "./StudyVariantsCampaignTab";
+import {
+  buildAssertionsFromEditable,
+  retainedDefinitionRows,
+  toEditableRows,
+  type EditableAssertionRow,
+  type StudyLiveScriptDraft,
+} from "../model/studyDefinitionDraft";
+import { Mx3ExpectReview } from "./Mx3ExpectReview";
 
 const DEFAULT_ATTACHED_MX3_TEMPLATE = `// Wklej skrypt MuMax3 (.mx3), aby porównać go z Fullmagiem lub kliknąć „Parsuj .mx3 → Fullmag”
 SetGridsize(32, 32, 1)
@@ -49,128 +61,8 @@ export interface StudyDefinitionTabProps {
   readonly recentRuns: readonly LabRunRecord[];
   readonly liveDraft?: StudyLiveScriptDraft | null;
   readonly onVersionCreated: (updated: ScenarioDetailRecord, newVersionId: string) => void;
-  readonly onDraftScriptsChange?: (draft: StudyLiveScriptDraft) => void;
+  readonly onDraftScriptsChange?: (draft: StudyLiveScriptDraft | null) => void;
   readonly onProceedToVariants?: () => void;
-}
-
-interface EditableAssertionRow {
-  readonly assertion_id: string;
-  readonly step_id: string;
-  readonly kind: ScenarioAssertion["kind"];
-  readonly artifact: string;
-  readonly field: string;
-  readonly referenceField: string;
-  readonly referenceSha256: string;
-  readonly expectedValue: string;
-  readonly atol: string;
-  readonly rtol: string;
-  readonly unit: string;
-  readonly sourceLine: string;
-  readonly description: string;
-  readonly raw: ScenarioAssertion;
-}
-
-function toEditableRows(assertions: readonly ScenarioAssertion[]): EditableAssertionRow[] {
-  return assertions.map((a) => {
-    if (a.kind === "numeric.close") {
-      return {
-        assertion_id: a.assertion_id,
-        step_id: a.step_id,
-        kind: a.kind,
-        artifact: a.actual.artifact,
-        field: a.actual.field,
-        referenceField: a.reference.field,
-        referenceSha256: a.reference.sha256 ?? "",
-        expectedValue:
-          a.expected_value !== null && a.expected_value !== undefined
-            ? String(a.expected_value)
-            : "",
-        atol: String(a.atol),
-        rtol: String(a.rtol),
-        unit: a.unit,
-        sourceLine: a.source_line ? String(a.source_line) : "",
-        description: a.description ?? "",
-        raw: a,
-      };
-    }
-    if (a.kind === "parity.close") {
-      return {
-        assertion_id: a.assertion_id,
-        step_id: a.step_id,
-        kind: a.kind,
-        artifact: a.actual.artifact,
-        field: a.actual.field,
-        referenceField: a.baseline.field,
-        referenceSha256: "",
-        expectedValue: "",
-        atol: String(a.atol),
-        rtol: String(a.rtol),
-        unit: a.unit,
-        sourceLine: a.source_line ? String(a.source_line) : "",
-        description: a.description ?? "",
-        raw: a,
-      };
-    }
-    return {
-      assertion_id: a.assertion_id,
-      step_id: a.step_id,
-      kind: a.kind,
-      artifact: "",
-      field: "",
-      referenceField: "",
-      referenceSha256: "",
-      expectedValue: "",
-      atol: "0",
-      rtol: "0",
-      unit: "1",
-      sourceLine: "",
-      description: a.description ?? "",
-      raw: a,
-    };
-  });
-}
-
-function buildAssertionsFromEditable(rows: readonly EditableAssertionRow[]): ScenarioAssertion[] {
-  return rows.map((row) => {
-    if (row.kind === "numeric.close") {
-      const expNum = row.expectedValue.trim() !== "" ? Number(row.expectedValue) : null;
-      const srcLine = row.sourceLine.trim() !== "" ? Number(row.sourceLine) : null;
-      const out: NumericCloseAssertion = {
-        assertion_id: row.assertion_id.trim() || "metric_check",
-        step_id: row.step_id.trim() || "s1",
-        kind: "numeric.close",
-        actual: {
-          artifact: row.artifact.trim() || "observables.json",
-          field: row.field.trim() || "value",
-        },
-        reference: {
-          ...(row.referenceSha256.trim() ? { sha256: row.referenceSha256.trim() } : {}),
-          field: row.referenceField.trim() || row.field.trim() || "value",
-        },
-        ...(expNum !== null && Number.isFinite(expNum) ? { expected_value: expNum } : {}),
-        ...(srcLine !== null && Number.isFinite(srcLine) ? { source_line: srcLine } : {}),
-        atol: Number(row.atol) || 0,
-        rtol: Number(row.rtol) || 0,
-        unit: row.unit.trim() || "1",
-        ...(row.description.trim() ? { description: row.description.trim() } : {}),
-      };
-      return out;
-    }
-    if (row.kind === "parity.close" && row.raw.kind === "parity.close") {
-      return {
-        ...row.raw,
-        assertion_id: row.assertion_id.trim() || row.raw.assertion_id,
-        actual: {
-          artifact: row.artifact.trim() || row.raw.actual.artifact,
-          field: row.field.trim() || row.raw.actual.field,
-        },
-        atol: Number(row.atol) || 0,
-        rtol: Number(row.rtol) || 0,
-        unit: row.unit.trim() || row.raw.unit,
-      };
-    }
-    return row.raw;
-  });
 }
 
 export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
@@ -212,10 +104,14 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const [leftCompareFile, setLeftCompareFile] = useState<string>("");
   const [rightCompareFile, setRightCompareFile] = useState<string>("");
   const [translating, setTranslating] = useState(false);
+  const [translationScope] = useState(createMx3TranslationScope);
   const [liveTranslation, setLiveTranslation] = useState<Mx3TranslateResponse | null>(null);
   const [previousEntrypointBeforeTranslate, setPreviousEntrypointBeforeTranslate] = useState<{
     readonly content: string;
     readonly wasDirty: boolean;
+    readonly assertionRows: readonly EditableAssertionRow[];
+    readonly assertionsWereDirty: boolean;
+    readonly translation: Mx3TranslateResponse | null;
   } | null>(null);
 
   const onDraftScriptsChangeRef = useRef(props.onDraftScriptsChange);
@@ -279,18 +175,22 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         ? liveDraftRef.current
         : null;
 
-    loadedFilesRef.current = new Set();
+    const pendingFiles: Record<string, string> = { ...draftForVersion?.extraFiles };
+    if (draftForVersion?.studyPy != null) pendingFiles[version.entrypoint] = draftForVersion.studyPy;
+    if (draftForVersion?.mx3Source != null) pendingFiles["reference.mx3"] = draftForVersion.mx3Source;
+    loadedFilesRef.current = new Set(Object.keys(pendingFiles).map(p => `${version.version_id}::${p}`));
     setFilesState({ versionId: "", files: [] });
     setActiveFile("");
-    setFileContents({});
-    setDirtyFiles({});
+    setFileContents(pendingFiles);
+    setDirtyFiles({ ...draftForVersion?.dirtyFiles });
     setLoadingFile(false);
-    setAssertionRows(toEditableRows(version.manifest.assertions));
-    setAssertionsDirty(false);
+    setAssertionRows(draftForVersion ? [...draftForVersion.assertionRows] : toEditableRows(version.manifest.assertions));
+    setAssertionsDirty(draftForVersion?.assertionsDirty ?? false);
+    setTranslating(false);
     setDryResult(null);
     setStatusMessage(null);
     setErrorMessage(null);
-    setLiveTranslation(null);
+    setLiveTranslation(draftForVersion?.translation ?? null);
     setPreviousEntrypointBeforeTranslate(null);
     setLeftCompareFile("");
     setRightCompareFile("");
@@ -327,7 +227,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               list.includes("reference.mx3") ? "reference.mx3" : null,
               list.includes(version.entrypoint) ? version.entrypoint : null,
               list.includes("observables.py") ? "observables.py" : null,
-            ].filter((p): p is string => Boolean(p)),
+            ].filter((p): p is string => p !== null && pendingFiles[p] === undefined),
           ),
         );
         const nextMap: Record<string, string> = {};
@@ -351,33 +251,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           }
         }
         if (!cancelled) {
-          const nextDirty: Record<string, boolean> = {};
-          if (draftForVersion) {
-            if (draftForVersion.mx3Source !== null) {
-              nextMap["reference.mx3"] = draftForVersion.mx3Source;
-              loadedFilesRef.current.add(`${version.version_id}::reference.mx3`);
-            }
-            if (draftForVersion.studyPy !== null) {
-              nextMap[version.entrypoint] = draftForVersion.studyPy;
-              loadedFilesRef.current.add(`${version.version_id}::${version.entrypoint}`);
-            }
-            if (draftForVersion.extraFiles) {
-              for (const [relPath, content] of Object.entries(draftForVersion.extraFiles)) {
-                nextMap[relPath] = content;
-                loadedFilesRef.current.add(`${version.version_id}::${relPath}`);
-              }
-            }
-            if (draftForVersion.dirtyFiles) {
-              Object.assign(nextDirty, draftForVersion.dirtyFiles);
-            } else if (draftForVersion.dirty) {
-              if (draftForVersion.studyPy !== null) nextDirty[version.entrypoint] = true;
-              if (draftForVersion.mx3Source !== null) nextDirty["reference.mx3"] = true;
-            }
-          }
-          setFileContents((prev) => ({ ...prev, ...nextMap }));
-          if (Object.keys(nextDirty).length > 0) {
-            setDirtyFiles(nextDirty);
-          }
+          setFileContents(prev => ({ ...nextMap, ...prev }));
         }
       })
       .catch((err) => {
@@ -388,12 +262,13 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
 
     return () => {
       cancelled = true;
+      translationScope.invalidate();
     };
-  }, [scenario.scenario_id, version.version_id, version.entrypoint, version.manifest.assertions, version.source_kind, version.package_files, reloadTick]);
+  }, [scenario.scenario_id, version.version_id, reloadTick, translationScope]);
 
   // Propagate live edited/translated scripts (including attached reference.mx3 & observables.py) to ScenarioCard / Tab 2
   useEffect(() => {
-    if (filesState.versionId !== version.version_id) return;
+    if (filesState.versionId !== version.version_id && !assertionsDirty) return;
     const py = fileContents[version.entrypoint];
     const mx3 = fileContents["reference.mx3"];
     const extraFiles: Record<string, string> = {};
@@ -402,8 +277,8 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         extraFiles[relPath] = content;
       }
     }
-    const dirty = Object.values(dirtyFiles).some(Boolean);
-    if (py !== undefined || mx3 !== undefined || Object.keys(extraFiles).length > 0) {
+    const dirty = assertionsDirty || Object.values(dirtyFiles).some(Boolean);
+    if (py !== undefined || mx3 !== undefined || Object.keys(extraFiles).length > 0 || assertionsDirty) {
       onDraftScriptsChangeRef.current?.({
         versionId: version.version_id,
         mx3Source: mx3 ?? null,
@@ -411,9 +286,12 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         extraFiles,
         dirty,
         dirtyFiles: { ...dirtyFiles },
+        assertionRows,
+        assertionsDirty,
+        translation: liveTranslation,
       });
     }
-  }, [fileContents, dirtyFiles, filesState.versionId, version.version_id, version.entrypoint]);
+  }, [fileContents, dirtyFiles, filesState.versionId, version.version_id, version.entrypoint, assertionRows, assertionsDirty, liveTranslation]);
 
   // Lazy-load any file selected in single-file tab view or side-by-side compare panes
   useEffect(() => {
@@ -449,7 +327,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
             loadedFilesRef.current.add(`${version.version_id}::${relPath}`);
             patch[relPath] = content;
           }
-          setFileContents((prev) => ({ ...prev, ...patch }));
+          setFileContents((prev) => ({ ...patch, ...prev }));
         }
       })
       .catch((err) => {
@@ -475,8 +353,25 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     });
   }, [props.recentRuns, scenario.scenario_id]);
 
+  const stepId = version.manifest.steps[0]?.step_id ?? "run_study";
+  const invalidateTranslation = () => {
+    translationScope.invalidate();
+    setTranslating(false);
+    setPreviousEntrypointBeforeTranslate(null);
+  };
+  const discardSourceCriteria = () => {
+    const kept = retainedDefinitionRows(assertionRows, stepId);
+    if (kept.length !== assertionRows.length) {
+      setAssertionRows(kept);
+      setAssertionsDirty(true);
+    }
+    setLiveTranslation(null);
+  };
+
   const handleEditFile = (relPath: string, nextText: string) => {
-    if (!relPath || relPath === "scenario.yaml") return;
+    if (!relPath || relPath === "scenario.yaml" || fileContents[relPath] === nextText) return;
+    if (relPath === "reference.mx3" || relPath === version.entrypoint) invalidateTranslation();
+    if (relPath === "reference.mx3") discardSourceCriteria();
     setFileContents((prev) => ({ ...prev, [relPath]: nextText }));
     setDirtyFiles((prev) => ({ ...prev, [relPath]: true }));
   };
@@ -502,6 +397,8 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
 
   const handleDetachDraftMx3 = () => {
     if (!isDraftAttachedMx3) return;
+    invalidateTranslation();
+    discardSourceCriteria();
     setFileContents((prev) => {
       const next = { ...prev };
       delete next["reference.mx3"];
@@ -512,12 +409,21 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       delete next["reference.mx3"];
       return next;
     });
-    setLiveTranslation(null);
     setLeftCompareFile("");
     setRightCompareFile("");
     setActiveFile((prev) => (prev === "reference.mx3" ? version.entrypoint : prev));
     setEditorLayout("files");
     setStatusMessage(null);
+  };
+
+  const mergeExtractedExpectsIntoRows = (expects: Mx3TranslateResponse["extracted_expects"]): number => {
+    const independent = retainedDefinitionRows(assertionRows, stepId);
+    const imported = buildNumericAssertionsFromMx3Expects(expects, stepId, independent.map(row => row.assertion_id));
+    if (independent.length !== assertionRows.length || imported.length > 0) {
+      setAssertionRows([...independent, ...toEditableRows(imported)]);
+      setAssertionsDirty(true);
+    }
+    return imported.length;
   };
 
   const handleTranslateMx3 = async () => {
@@ -526,38 +432,49 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       setErrorMessage("Brak kodu MuMax3 w pliku reference.mx3 do przetłumaczenia.");
       return;
     }
+    const current = translationScope.begin();
     setTranslating(true);
     setErrorMessage(null);
     setStatusMessage(null);
     try {
       const result = await testlabApi.translateMx3(fileContents["reference.mx3"] ?? "");
+      if (!current()) return;
       const priorPy = fileContents[version.entrypoint];
       if (priorPy !== undefined) {
         setPreviousEntrypointBeforeTranslate({
           content: priorPy,
           wasDirty: Boolean(dirtyFiles[version.entrypoint]),
+          assertionRows: [...assertionRows],
+          assertionsWereDirty: assertionsDirty,
+          translation: liveTranslation,
         });
       }
       setLiveTranslation(result);
       setFileContents((prev) => ({ ...prev, [version.entrypoint]: result.study_py }));
       setDirtyFiles((prev) => ({ ...prev, [version.entrypoint]: true }));
+      const autoAppliedCount = mergeExtractedExpectsIntoRows(result.extracted_expects);
       setLeftCompareFile("reference.mx3");
       setRightCompareFile(version.entrypoint);
       setEditorLayout("split");
       setStatusMessage(
         `Przetłumaczono reference.mx3 → ${version.entrypoint} (etapów: ${result.stages_detected}${
           result.detected_grid ? `, siatka ${result.detected_grid.join("×")}` : ""
+        }${
+          autoAppliedCount > 0
+            ? `, automatycznie załadowano ${autoAppliedCount} kryteriów z expect()/expectv()`
+            : ""
         }). Oba skrypty pozostają widoczne obok siebie; możesz też przywrócić poprzedni ${version.entrypoint} lub przejść do zakładki „2. Warianty FDM/FEM i start”.`,
       );
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
+      if (current()) setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
-      setTranslating(false);
+      if (current()) setTranslating(false);
     }
   };
 
   const handleUndoTranslation = () => {
     if (previousEntrypointBeforeTranslate === null) return;
+    invalidateTranslation();
     setFileContents((prev) => ({
       ...prev,
       [version.entrypoint]: previousEntrypointBeforeTranslate.content,
@@ -570,41 +487,26 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       delete next[version.entrypoint];
       return next;
     });
+    setAssertionRows([...previousEntrypointBeforeTranslate.assertionRows]);
+    setAssertionsDirty(previousEntrypointBeforeTranslate.assertionsWereDirty);
+    setLiveTranslation(previousEntrypointBeforeTranslate.translation);
     setPreviousEntrypointBeforeTranslate(null);
-    setLiveTranslation(null);
-    setStatusMessage(`Przywrócono poprzednią zawartość ${version.entrypoint} (reference.mx3 pozostaje bez zmian).`);
+    setStatusMessage(
+      `Przywrócono poprzednią zawartość ${version.entrypoint} oraz tabelę kryteriów (reference.mx3 pozostaje bez zmian).`,
+    );
   };
 
   const handleApplyExtractedExpects = () => {
     if (!liveTranslation || liveTranslation.extracted_expects.length === 0) return;
-    const stepId = version.manifest.steps[0]?.step_id ?? "run_study";
-    const newAssertions: NumericCloseAssertion[] = liveTranslation.extracted_expects.map((ex, i) => {
-      const cleanKey = ex.label.replace(/[^a-zA-Z0-9_]/g, "_").replace(/^_+/, "") || `expect_${i + 1}`;
-      return {
-        assertion_id: cleanKey,
-        step_id: stepId,
-        kind: "numeric.close",
-        actual: { artifact: "observables.json", field: cleanKey },
-        reference: { field: cleanKey },
-        expected_value: ex.expected_value ?? 0,
-        atol: ex.tolerance ?? 1e-6,
-        rtol: 0,
-        unit: "1",
-        source_line: ex.line,
-        description: `Wykryto z reference.mx3:${ex.line} expect("${ex.label}", ${ex.actual_expr})`,
-      };
-    });
-    setAssertionRows((prev) => {
-      const nonMatching = prev.filter(
-        (r) => !newAssertions.some((na) => na.assertion_id === r.assertion_id),
-      );
-      return [...nonMatching, ...toEditableRows(newAssertions)];
-    });
-    setAssertionsDirty(true);
-    setStatusMessage(`Zaktualizowano tabelę kryteriów na podstawie ${newAssertions.length} wywołań expect() z reference.mx3.`);
+    invalidateTranslation();
+    const count = mergeExtractedExpectsIntoRows(liveTranslation.extracted_expects);
+    setStatusMessage(
+      `Zaktualizowano tabelę kryteriów na podstawie ${count} wykrytych wywołań expect()/expectv() z reference.mx3.`,
+    );
   };
 
   const handleUpdateAssertion = (idx: number, patch: Partial<EditableAssertionRow>) => {
+    invalidateTranslation();
     setAssertionRows((prev) =>
       prev.map((r, i) => {
         if (i !== idx) return r;
@@ -619,6 +521,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   };
 
   const handleAddNumericAssertion = () => {
+    invalidateTranslation();
     const stepId = version.manifest.steps[0]?.step_id ?? "s1";
     const id = `metric_${assertionRows.length + 1}`;
     const nextRaw: NumericCloseAssertion = {
@@ -627,16 +530,17 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       kind: "numeric.close",
       actual: { artifact: "observables.json", field: "mz_final" },
       reference: { field: "mz_final" },
-      expected_value: 0,
-      atol: 1e-4,
-      rtol: 1e-4,
+      atol: 0,
+      rtol: 0,
       unit: "1",
     };
-    setAssertionRows((prev) => [...prev, ...toEditableRows([nextRaw])]);
+    const [row] = toEditableRows([nextRaw]);
+    setAssertionRows((prev) => [...prev, { ...row!, atol: "" }]);
     setAssertionsDirty(true);
   };
 
   const handleRemoveAssertion = (idx: number) => {
+    invalidateTranslation();
     setAssertionRows((prev) => prev.filter((_, i) => i !== idx));
     setAssertionsDirty(true);
   };
@@ -678,7 +582,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         }
       }
       const entrySource = fullFiles[version.entrypoint] ?? undefined;
-      const builtAssertions = buildAssertionsFromEditable(assertionRows);
+      const builtAssertions = assertionsDirty ? buildAssertionsFromEditable(assertionRows) : version.manifest.assertions;
 
       const res = await testlabApi.createScenarioVersion(scenario.scenario_id, {
         title: version.manifest.title,
@@ -716,6 +620,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     }
   };
 
+  const comparableCount = liveTranslation?.extracted_expects.filter(ex => !mx3ComparisonIssue(ex)).length ?? 0;
   const hasAnyUnsaved = assertionsDirty || Object.values(dirtyFiles).some(Boolean);
   const scenarioRuns = props.recentRuns.filter((r) => r.scenario_id === scenario.scenario_id);
 
@@ -803,6 +708,8 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 className="fm-button fm-button--ghost"
                 style={{ fontSize: 12 }}
                 onClick={() => {
+                  invalidateTranslation();
+                  onDraftScriptsChangeRef.current?.(null);
                   skipDraftHydrateOnReloadRef.current = true;
                   setReloadTick((n) => n + 1);
                 }}
@@ -868,6 +775,11 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                     ? `Uwagi wierności: ${liveTranslation.diagnostics.length}`
                     : "Czysta translacja 1:1"}
                 </span>
+                {liveTranslation.extracted_expects.length > 0 ? (
+                  <span className="tl-pill" data-testid="def-extracted-expects-pill">
+                    Wykryte: {liveTranslation.extracted_expects.length} · porównywalne: {comparableCount}
+                  </span>
+                ) : null}
               </div>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                 {previousEntrypointBeforeTranslate !== null ? (
@@ -879,21 +791,25 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                     data-testid="def-undo-translation-btn"
                   >
                     <RotateCcw size={11} aria-hidden="true" />
-                    <span>Przywróć poprzedni {version.entrypoint}</span>
+                    <span>Cofnij translację skryptu i kryteriów</span>
                   </button>
                 ) : null}
-                {liveTranslation.extracted_expects.length > 0 ? (
+                {comparableCount > 0 ? (
                   <button
                     type="button"
                     className="fm-button fm-button--secondary"
                     style={{ fontSize: 11, minHeight: 24, paddingInline: 8 }}
                     onClick={handleApplyExtractedExpects}
+                    data-testid="def-reapply-expects-btn"
                   >
-                    Zastosuj wykryte expect() ({liveTranslation.extracted_expects.length})
+                    Ponownie zastosuj porównywalne kryteria ({comparableCount})
                   </button>
                 ) : null}
               </div>
             </div>
+            {liveTranslation.extracted_expects.length > 0 ? (
+              <Mx3ExpectReview expects={liveTranslation.extracted_expects} />
+            ) : null}
             {liveTranslation.diagnostics.length > 0 ? (
               <ul className="tl-fidelity-list">
                 {liveTranslation.diagnostics.map((d, i) => (

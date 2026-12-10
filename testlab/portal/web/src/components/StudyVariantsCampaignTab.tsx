@@ -35,16 +35,8 @@ import {
   parseCustomSweepPoints,
   resolveComparePairSelection,
 } from "../model/v3Helpers";
+import { definitionAssertionsForVersion, type StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
-
-export interface StudyLiveScriptDraft {
-  readonly versionId: string;
-  readonly mx3Source: string | null;
-  readonly studyPy: string | null;
-  readonly extraFiles?: Readonly<Record<string, string>>;
-  readonly dirty: boolean;
-  readonly dirtyFiles?: Readonly<Record<string, boolean>>;
-}
 
 export interface StudyVariantsCampaignTabProps {
   readonly scenario: ScenarioDetailRecord;
@@ -462,6 +454,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
   };
 
   const persistAsNewVersion = async (plan: RenderVariantsResponse): Promise<ScenarioDetailRecord> => {
+    const assertions = definitionAssertionsForVersion(version.version_id, version.manifest.assertions, props.liveDraft);
     const packageFiles: Record<string, string> = {};
 
     // Preserve companion non-variant package files (e.g. observables.py, fixtures)
@@ -520,7 +513,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
       timeout_s: version.timeout_s,
       inputs: version.manifest.inputs,
       steps: version.manifest.steps,
-      assertions: version.manifest.assertions,
+      assertions,
       entrypoint_source: effectiveStudyPy || undefined,
       package_files: packageFiles,
       source_kind:
@@ -529,7 +522,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
           : (version.source_kind ?? "fullmag_python"),
       study_family: version.study_family ?? null,
       default_variants: variants,
-      fidelity_diagnostics: version.fidelity_diagnostics,
+      fidelity_diagnostics: (hasLiveDraftForVersion ? props.liveDraft?.translation?.diagnostics : null) ?? version.fidelity_diagnostics,
       test_level: version.test_level,
       purposes: version.purposes,
       product_area: hasEnabledAirboxFem ? "fem" : version.product_area,
@@ -662,7 +655,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
               <AlertTriangle size={15} style={{ flex: "none", marginTop: 2 }} aria-hidden="true" />
               <span style={{ lineHeight: 1.45 }}>
                 <strong>Używasz niezapisanych zmian z zakładki „1. Skrypt i translacja”.</strong>{" "}
-                Uruchomienie kampanii automatycznie zapisze je jako <code>v{scenario.latest_version_number + 1}</code>, aby workery wykonały dokładny, przetłumaczony kod.
+                Uruchomienie kampanii automatycznie zapisze je jako <code>v{scenario.latest_version_number + 1}</code>, razem z edytowanymi kryteriami.
               </span>
             </div>
             <button
