@@ -450,7 +450,7 @@ function attachPageEvidence(page, evidence) {
   });
 }
 
-async function installLiveChartsFixtureRoutes(page, fixture, evidence) {
+export async function installLiveChartsFixtureRoutes(page, fixture, evidence) {
   const columns = fixtureColumns(fixture.includeTimeColumn);
   const sessionCors = {
     "access-control-allow-origin": "*",
@@ -528,6 +528,15 @@ async function installLiveChartsFixtureRoutes(page, fixture, evidence) {
     if (url.pathname === "/v2/sessions/current/data/scalars") {
       await route.fulfill({
         body: JSON.stringify(liveChartsScalarWindowFixture(url.searchParams)),
+        contentType: "application/json",
+        headers: cors,
+        status: 200,
+      });
+      return;
+    }
+    if (url.pathname === "/v2/sessions/current/simulation/solver/energies/history") {
+      await route.fulfill({
+        body: JSON.stringify({ returned_rows: 0, revision: fixture.revision, rows: [], total_rows: 0 }),
         contentType: "application/json",
         headers: cors,
         status: 200,
@@ -779,7 +788,7 @@ function liveChartsDomainMetaFixture() {
     dimension: 3,
     discretization: "fdm",
     domain_id: "live-charts-domain",
-    generation_id: 1,
+    generation_id: "1",
     grid: {
       origin: [-1, -1, -0.25],
       shape: [2, 2, 1],

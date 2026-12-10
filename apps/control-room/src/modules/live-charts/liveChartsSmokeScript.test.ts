@@ -8,6 +8,7 @@ import {
 } from "@/kernel/resources/sessionResourceIdentity";
 
 import {
+  installLiveChartsFixtureRoutes,
   liveChartsSessionCollectionFixture,
   liveChartsStatusFixture,
   normalizeSessionFixtureUrl,
@@ -47,6 +48,35 @@ describe("Live Charts browser smoke contract", () => {
     expect(normalizeSessionFixtureUrl(namedRequest)?.href).toBe(currentRequest);
     expect(normalizeSessionFixtureUrl(currentRequest)?.href).toBe(currentRequest);
     expect(normalizeSessionFixtureUrl(namedRequest.replace(expectedSession.session_id, `${expectedSession.session_id}-other`))).toBeNull();
+  });
+
+  it("serves the named domain metadata and an empty solver energy history", async () => {
+    type FixtureResponse = { body: string; status: number };
+    type FixtureRoute = {
+      request: () => { method: () => string; url: () => string };
+      fulfill: (response: FixtureResponse) => unknown;
+    };
+    const routes = new Map<string, (route: FixtureRoute) => Promise<void>>();
+    const page = { route: async (matcher: string, handler: (route: FixtureRoute) => Promise<void>) => routes.set(matcher, handler) };
+    await installLiveChartsFixtureRoutes(page, { includeTimeColumn: true, revision: 1, rowCount: 256 }, { failedRowsResponses: [] });
+
+    const scenario = liveChartsSessionCollectionFixture().sessions[0]!.session_id;
+    const prefix = `/v2/sessions/${scenario}/`;
+    const namedRoute = routes.get(`**${prefix}**`);
+    expect(namedRoute).toBeDefined();
+    const fetchResource = async (resource: string) => {
+      const responses: FixtureResponse[] = [];
+      await namedRoute!({
+        request: () => ({ method: () => "GET", url: () => `http://localhost:8081${prefix}${resource}` }),
+        fulfill: (response) => responses.push(response),
+      });
+      expect(responses[0]?.status).toBe(200);
+      return JSON.parse(responses[0]!.body);
+    };
+    expect(await fetchResource("data/domain/meta")).toMatchObject({ discretization: "fdm", generation_id: "1" });
+    expect(await fetchResource("simulation/solver/energies/history?limit=800")).toEqual({
+      returned_rows: 0, revision: 1, rows: [], total_rows: 0,
+    });
   });
 
   it("uses exact dimensionless fixture values and all eight visibility states", () => {
