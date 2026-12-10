@@ -347,6 +347,7 @@ describe("FullMagValid v2: Graduated Evidence Tiers, Regression Summary & CI Ing
       const claim2 = store.claimNextAttempt({
         worker_id: "w-gpu",
         worker_type: "runner-solver",
+        gpu_devices: [{ uuid: "GPU-UNIT-0", model: "NVIDIA GPU", index: 0 }],
         capabilities: ["gpu", "nvidia-telemetry"],
         environment_ids: ["env-fullmag-solver-gpu"],
       })!;
@@ -397,6 +398,13 @@ describe("FullMagValid v2: Graduated Evidence Tiers, Regression Summary & CI Ing
       });
       assert.equal(done2.verdict, "incomplete");
       assert.ok(done2.attempts[0]?.result?.verification_reasons.includes("UNVERIFIED_EXECUTION_ID"));
+      assert.equal(done2.allocated_gpu_uuid, "GPU-UNIT-0");
+      assert.equal(done2.confirmed_gpu_uuid, null);
+      assert.equal(done2.attempts[0]?.result?.gpu_uuid, null);
+      assert.ok(done2.attempts[0]?.result?.verification_reasons.includes("GPU_UUID_UNVERIFIED"));
+      const trends = store.getStudyCheckoutTrends({ scenarioId: "fullmag-sp4-gpu", gpuUuid: "GPU-UNIT-0" });
+      assert.deepEqual(trends.available_gpus, []);
+      assert.deepEqual(trends.series, []);
     });
   });
 

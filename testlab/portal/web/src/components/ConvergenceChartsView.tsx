@@ -828,6 +828,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                     <thead>
                       <tr>
                         <th scope="col">Realizacja</th>
+                        <th scope="col">Host / GPU / SHA</th>
                         <th scope="col">Max |Δ| (L∞)</th>
                         <th scope="col">L₂ / RMS</th>
                         <th scope="col">Budżet tol.</th>
@@ -841,6 +842,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                       {comparison.channels.map((ch, idx) => {
                         const fid = fidelityStatusLabel(ch.fidelity_status);
                         const phys = physicsVerdictLabel(ch.physics_verdict);
+                        const gpuSummary = ch.gpu_model || ch.gpu_uuid;
                         return (
                           <tr key={ch.run_id}>
                             <td>
@@ -858,6 +860,43 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                                   Baseline
                                 </span>
                               ) : null}
+                            </td>
+                            <td style={{ fontSize: 11, lineHeight: 1.45 }}>
+                              <div style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center" }}>
+                                <span className="tl-pill tl-pill--mono" title="Host wykonawczy">
+                                  {ch.host_node_id ?? "—"}
+                                </span>
+                                {ch.commit_sha ? (
+                                  <span
+                                    className="tl-pill tl-pill--mono"
+                                    title={`SHA checkoutu: ${ch.commit_sha}`}
+                                  >
+                                    {ch.commit_sha.slice(0, 8)}
+                                  </span>
+                                ) : (
+                                  <span className="tl-mono" style={{ color: "var(--fm-text-muted)" }}>
+                                    SHA: —
+                                  </span>
+                                )}
+                              </div>
+                              {gpuSummary ? (
+                                <div style={{ marginTop: 2 }}>
+                                  <span>{ch.gpu_model ?? "CUDA GPU"}</span>
+                                  {ch.gpu_uuid ? (
+                                    <div
+                                      className="tl-mono"
+                                      style={{ fontSize: 10, color: "var(--fm-text-muted)" }}
+                                      title={ch.gpu_uuid}
+                                    >
+                                      {ch.gpu_uuid}
+                                    </div>
+                                  ) : null}
+                                </div>
+                              ) : (
+                                <div className="tl-mono" style={{ fontSize: 10, color: "var(--fm-text-muted)", marginTop: 2 }}>
+                                  CPU
+                                </div>
+                              )}
                             </td>
                             <td className="tl-mono">{formatScientific(ch.max_abs_error, 3)}</td>
                             <td className="tl-mono">

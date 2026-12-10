@@ -26,6 +26,7 @@ COPY workers/ui/package.json ./workers/ui/
 RUN npm ci --no-audit --no-fund
 
 COPY contracts ./contracts
+COPY adapters/fullmag-provisioner ./adapters/fullmag-provisioner
 COPY portal ./portal
 COPY workers ./workers
 
@@ -37,6 +38,8 @@ RUN npm run build -w @testlab/contracts \
     && npm run build -w @testlab/worker-solver
 
 FROM builder AS test
+COPY deploy/remote-runner/start-provisioner.mjs ./deploy/remote-runner/start-provisioner.mjs
+RUN python3 -B -m unittest discover -s workers/solver/python -p test_fullmagvalid_harness.py
 RUN npm run test:solver
 
 FROM node:24-slim AS runtime

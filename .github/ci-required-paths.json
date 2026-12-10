@@ -1,4 +1,8 @@
 {
+  "testlab": [
+    ".github/workflows/testlab-contracts.yml",
+    "testlab/**"
+  ],
   "abl_live_browser": [
     ".github/workflows/abl-live-browser.yml",
     "apps/control-room/tests/abl-browser/**",

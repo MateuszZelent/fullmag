@@ -6,21 +6,87 @@ import { promisify } from "node:util";
 
 import type {
   AttemptTelemetrySummary,
+  GpuDeviceDescriptor,
   GpuDeviceTelemetrySummary,
   TelemetrySampleRow,
 } from "@testlab/contracts";
 
+import { applyGpuVisibility, parseNvidiaSmiGpuList } from "./gpu-visibility.mjs";
+
+export { parseNvidiaSmiGpuList };
+
 const execFileAsync = promisify(execFile);
+
+export function isRealGpuUuid(uuid: string | null | undefined): boolean {
+  if (typeof uuid !== "string") return false;
+  const trimmed = uuid.trim();
+  return trimmed.length > 0 && !trimmed.startsWith("node:") && !trimmed.startsWith("-");
+}
+
+/**
+ * Discovers all NVIDIA GPUs visible to the current worker runtime, respecting
+ * container device isolation (`CUDA_VISIBLE_DEVICES` / `NVIDIA_VISIBLE_DEVICES`)
+ * and keeping identical GPU models separate by UUID.
+ */
+export async function detectVisibleNvidiaGpus(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<GpuDeviceDescriptor[]> {
+  const explicitJson = env.FULLMAGVALID_VISIBLE_GPUS_JSON?.trim();
+  if (explicitJson) {
+    try {
+      const raw = JSON.parse(explicitJson) as unknown;
+      if (Array.isArray(raw)) {
+        const out: GpuDeviceDescriptor[] = [];
+        const seen = new Set<string>();
+        for (const item of raw) {
+          if (!item || typeof item !== "object") continue;
+          const rec = item as Record<string, unknown>;
+          const uuid = typeof rec.uuid === "string" ? rec.uuid.trim() : "";
+          if (!uuid || seen.has(uuid)) continue;
+          seen.add(uuid);
+          const model =
+            typeof rec.model === "string" && rec.model.trim().length > 0
+              ? rec.model.trim()
+              : "NVIDIA GPU";
+          const idx =
+            typeof rec.index === "number" && Number.isInteger(rec.index) && rec.index >= 0
+              ? rec.index
+              : null;
+          const vram =
+            typeof rec.vram_total_mb === "number" && Number.isFinite(rec.vram_total_mb) && rec.vram_total_mb > 0
+              ? Math.round(rec.vram_total_mb)
+              : null;
+          out.push({ uuid, model, index: idx, vram_total_mb: vram });
+        }
+        return applyGpuVisibility(out, env);
+      }
+    } catch {
+      // Ignore malformed override JSON and fall through to live probe.
+    }
+  }
+
+  try {
+    const { stdout } = await execFileAsync(
+      "nvidia-smi",
+      ["--query-gpu=index,uuid,name,memory.total", "--format=csv,noheader,nounits"],
+      { timeout: 3000 },
+    );
+    return applyGpuVisibility(parseNvidiaSmiGpuList(stdout), env);
+  } catch {
+    return [];
+  }
+}
 
 export interface GpuSample {
   readonly deviceId: string;
+  readonly model?: string | null;
   readonly driverVersion: string;
   readonly gpuUtilPct: number;
   readonly vramUsedBytes: number;
   readonly exclusive: boolean;
 }
 
-export type GpuProbeFn = () => Promise<{
+export type GpuProbeFn = (targetGpuUuid?: string | null) => Promise<{
   sample?: GpuSample | null;
   samples?: readonly GpuSample[];
   unavailableReason?: string;
@@ -31,6 +97,7 @@ export interface TelemetryCollectorOptions {
   readonly targetExecutionId: string;
   readonly requestedProfile: string;
   readonly resolvedProfile: string | null;
+  readonly targetGpuUuid?: string | null;
   readonly samplePeriodMs?: number;
   readonly gpuProbe?: GpuProbeFn;
 }
@@ -135,7 +202,7 @@ function sampleProcTree(rootPid: number): ProcSnapshot {
   return { cpuTicks, rssBytes, hwmBytes, aliveCount };
 }
 
-export async function defaultNvidiaGpuProbe(): Promise<{
+export async function defaultNvidiaGpuProbe(targetGpuUuid?: string | null): Promise<{
   sample?: GpuSample | null;
   samples?: readonly GpuSample[];
   unavailableReason?: string;
@@ -143,39 +210,53 @@ export async function defaultNvidiaGpuProbe(): Promise<{
   if (process.env.TESTLAB_DISABLE_GPU_PROBE === "1") {
     return { sample: null, samples: [], unavailableReason: "GPU_PROBE_DISABLED" };
   }
+  const pinnedUuid = isRealGpuUuid(targetGpuUuid) ? targetGpuUuid!.trim() : null;
   try {
-    const { stdout } = await execFileAsync(
-      "nvidia-smi",
-      [
-        "--query-gpu=uuid,driver_version,utilization.gpu,memory.used",
-        "--format=csv,noheader,nounits",
-      ],
-      { timeout: 3000 },
-    );
+    const args = [
+      "--query-gpu=uuid,name,driver_version,utilization.gpu,memory.used",
+      "--format=csv,noheader,nounits",
+    ];
+    if (pinnedUuid) {
+      args.unshift(`--id=${pinnedUuid}`);
+    }
+    const { stdout } = await execFileAsync("nvidia-smi", args, { timeout: 3000 });
     const lines = stdout
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter((l) => l.length > 0);
     if (lines.length === 0) {
-      return { sample: null, samples: [], unavailableReason: "NO_NVIDIA_GPU_DETECTED" };
+      return {
+        sample: null,
+        samples: [],
+        unavailableReason: pinnedUuid ? "ALLOCATED_GPU_NOT_FOUND" : "NO_NVIDIA_GPU_DETECTED",
+      };
     }
     const samples: GpuSample[] = [];
     for (const line of lines) {
       const parts = line.split(",").map((p) => p.trim());
-      if (parts.length < 4) continue;
-      const utilPct = Number(parts[2]);
-      const vramMiB = Number(parts[3]);
+      if (parts.length < 5) continue;
+      const uuid = parts[0]!;
+      const driverVersion = parts[parts.length - 3]!;
+      const utilPct = Number(parts[parts.length - 2]);
+      const vramMiB = Number(parts[parts.length - 1]);
+      const model = parts.slice(1, -3).join(", ").trim() || null;
       if (!Number.isFinite(utilPct) || !Number.isFinite(vramMiB)) continue;
+      if (pinnedUuid && uuid !== pinnedUuid) continue;
       samples.push({
-        deviceId: parts[0]!,
-        driverVersion: parts[1]!,
+        deviceId: uuid,
+        model,
+        driverVersion,
         gpuUtilPct: utilPct,
         vramUsedBytes: Math.round(vramMiB * 1024 * 1024),
         exclusive: process.env.TESTLAB_GPU_SHARED !== "1",
       });
     }
     if (samples.length === 0) {
-      return { sample: null, samples: [], unavailableReason: "MALFORMED_NVIDIA_SMI_OUTPUT" };
+      return {
+        sample: null,
+        samples: [],
+        unavailableReason: pinnedUuid ? "ALLOCATED_GPU_NOT_FOUND" : "MALFORMED_NVIDIA_SMI_OUTPUT",
+      };
     }
     return {
       sample: samples[0]!,
@@ -200,6 +281,7 @@ export class ProcessTelemetryCollector {
   private readonly options: TelemetryCollectorOptions;
   private readonly samplePeriodMs: number;
   private readonly gpuProbe: GpuProbeFn;
+  private readonly targetGpuUuid: string | null;
   private readonly requiresGpu: boolean;
   private readonly rows: TelemetrySampleRow[] = [];
 
@@ -217,7 +299,7 @@ export class ProcessTelemetryCollector {
   private gpuDriverVersion: string | null = null;
   private readonly gpuDeviceStats = new Map<
     string,
-    { driverVersion: string; utilSamples: number[]; peakVramBytes: number }
+    { model: string | null; driverVersion: string; utilSamples: number[]; peakVramBytes: number }
   >();
   private lastGpuUnavailableReason: string | null = null;
   private sampling = false;
@@ -226,6 +308,9 @@ export class ProcessTelemetryCollector {
     this.options = options;
     this.samplePeriodMs = Math.max(50, options.samplePeriodMs ?? 200);
     this.gpuProbe = options.gpuProbe ?? defaultNvidiaGpuProbe;
+    this.targetGpuUuid = isRealGpuUuid(options.targetGpuUuid)
+      ? options.targetGpuUuid!.trim()
+      : null;
     this.requiresGpu = profileRequiresGpu(options.requestedProfile);
   }
 
@@ -307,13 +392,18 @@ export class ProcessTelemetryCollector {
       }
 
       if (this.requiresGpu) {
-        const gpuRes = await this.gpuProbe();
-        const gpuSamples: readonly GpuSample[] =
+        const gpuRes = await this.gpuProbe(this.targetGpuUuid);
+        const rawGpuSamples: readonly GpuSample[] =
           gpuRes.samples && gpuRes.samples.length > 0
             ? gpuRes.samples
             : gpuRes.sample
               ? [gpuRes.sample]
               : [];
+        // When an attempt is pinned to a specific GPU UUID, attribute telemetry ONLY to that GPU
+        // and never sum VRAM or utilization from neighboring GPUs running concurrent tests.
+        const gpuSamples: readonly GpuSample[] = this.targetGpuUuid
+          ? rawGpuSamples.filter((g) => g.deviceId.trim() === this.targetGpuUuid)
+          : rawGpuSamples;
         if (gpuSamples.length > 0) {
           let totalVramAtTick = 0;
           let maxUtilAtTick = 0;
@@ -322,10 +412,14 @@ export class ProcessTelemetryCollector {
               this.gpuDriverVersion = g.driverVersion;
             }
             const stat = this.gpuDeviceStats.get(g.deviceId) ?? {
+              model: g.model ?? null,
               driverVersion: g.driverVersion,
               utilSamples: [],
               peakVramBytes: 0,
             };
+            if (!stat.model && g.model) {
+              stat.model = g.model;
+            }
             stat.utilSamples.push(g.gpuUtilPct);
             if (g.vramUsedBytes > stat.peakVramBytes) {
               stat.peakVramBytes = g.vramUsedBytes;
@@ -364,7 +458,9 @@ export class ProcessTelemetryCollector {
             this.peakVramBytes = totalVramAtTick;
           }
         } else {
-          this.lastGpuUnavailableReason = gpuRes.unavailableReason ?? "GPU_TELEMETRY_UNAVAILABLE";
+          this.lastGpuUnavailableReason =
+            gpuRes.unavailableReason ??
+            (this.targetGpuUuid ? "ALLOCATED_GPU_NOT_FOUND" : "GPU_TELEMETRY_UNAVAILABLE");
           this.rows.push({
             attempt_id: this.options.attemptId,
             target_execution_id: this.options.targetExecutionId,
@@ -373,6 +469,7 @@ export class ProcessTelemetryCollector {
             scope: "device",
             value: null,
             unit: "%",
+            ...(this.targetGpuUuid ? { device_id: this.targetGpuUuid } : {}),
             unavailable_reason: this.lastGpuUnavailableReason,
           });
           this.rows.push({
@@ -383,6 +480,7 @@ export class ProcessTelemetryCollector {
             scope: "device",
             value: null,
             unit: "bytes",
+            ...(this.targetGpuUuid ? { device_id: this.targetGpuUuid } : {}),
             unavailable_reason: this.lastGpuUnavailableReason,
           });
         }
@@ -396,6 +494,7 @@ export class ProcessTelemetryCollector {
     solverDurationMs: number,
     fallbackResourceUsage?: { cpuTimeS: number; ramPeakBytes: number } | null,
     outputJsonlPath?: string,
+    overrideTargetExecutionId?: string | null,
   ): Promise<CollectedTelemetry> {
     if (this.timer) {
       clearInterval(this.timer);
@@ -477,7 +576,19 @@ export class ProcessTelemetryCollector {
       if (this.peakVramBytes === null) missingRequired.push("vram_peak_bytes");
     }
 
-    const jsonlContent = `${this.rows.map((r) => JSON.stringify(r)).join("\n")}\n`;
+    const effectiveTargetExecutionId =
+      typeof overrideTargetExecutionId === "string" && overrideTargetExecutionId.trim().length > 0
+        ? overrideTargetExecutionId.trim()
+        : this.options.targetExecutionId;
+    const finalizedRows: TelemetrySampleRow[] =
+      effectiveTargetExecutionId === this.options.targetExecutionId
+        ? this.rows
+        : this.rows.map((row) => ({
+            ...row,
+            target_execution_id: effectiveTargetExecutionId,
+          }));
+
+    const jsonlContent = `${finalizedRows.map((r) => JSON.stringify(r)).join("\n")}\n`;
     const jsonlSha256 = createHash("sha256").update(jsonlContent, "utf8").digest("hex");
 
     if (outputJsonlPath) {
@@ -487,6 +598,7 @@ export class ProcessTelemetryCollector {
     const gpuDevices: GpuDeviceTelemetrySummary[] = Array.from(this.gpuDeviceStats.entries()).map(
       ([deviceId, stat]) => ({
         device_id: deviceId,
+        model: stat.model,
         driver_version: stat.driverVersion,
         gpu_avg_util_pct:
           stat.utilSamples.length > 0
@@ -504,9 +616,9 @@ export class ProcessTelemetryCollector {
     return {
       jsonlContent,
       jsonlSha256,
-      rows: this.rows,
+      rows: finalizedRows,
       summary: {
-        target_execution_id: this.options.targetExecutionId,
+        target_execution_id: effectiveTargetExecutionId,
         requested_profile: this.options.requestedProfile,
         resolved_profile: this.options.resolvedProfile,
         telemetry_profile_version: this.requiresGpu ? "telemetry/v1-gpu" : "telemetry/v1-cpu",

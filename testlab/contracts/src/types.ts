@@ -450,6 +450,10 @@ export interface CertifiedAttemptResult {
   readonly assertions: readonly AttemptEvidenceRecord[];
   readonly telemetry_summary: AttemptTelemetrySummary | null;
   readonly artifacts: readonly AttemptArtifactRecord[];
+  readonly host_node_id?: string | null;
+  readonly gpu_model?: string | null;
+  readonly gpu_uuid?: string | null;
+  readonly executed_commit_sha?: string | null;
   readonly certified_at: string;
 }
 
@@ -465,8 +469,22 @@ export interface TelemetrySampleRow {
   readonly unavailable_reason?: string;
 }
 
+export interface GpuDeviceDescriptor {
+  readonly uuid: string;
+  readonly model: string;
+  readonly index?: number | null;
+  readonly vram_total_mb?: number | null;
+}
+
+export interface AllocatedGpuRecord {
+  readonly node_id: string;
+  readonly uuid: string;
+  readonly model: string | null;
+}
+
 export interface GpuDeviceTelemetrySummary {
   readonly device_id: string;
+  readonly model?: string | null;
   readonly driver_version: string | null;
   readonly gpu_avg_util_pct: number | null;
   readonly gpu_peak_util_pct: number | null;
@@ -518,6 +536,9 @@ export interface ResourceReservationRecord {
   readonly attempt_id: string;
   readonly environment_id: string;
   readonly resource_kind: ResourceKind;
+  readonly node_id?: string | null;
+  readonly gpu_uuid?: string | null;
+  readonly gpu_model?: string | null;
   readonly lease_generation: number;
   readonly holder_worker_id: string;
   readonly status: "active" | "released" | "held_reconciling";
@@ -598,6 +619,11 @@ export interface RunAttemptRecord {
   readonly requested_target_kind?: TargetRefKind | null;
   readonly requested_ref?: string | null;
   readonly requested_node_id?: string | null;
+  readonly allocated_node_id?: string | null;
+  readonly allocated_gpu_uuid?: string | null;
+  readonly allocated_gpu_model?: string | null;
+  readonly confirmed_gpu_uuid?: string | null;
+  readonly confirmed_gpu_model?: string | null;
   readonly requested_lane?: ExecutionLane | null;
   readonly executed_commit_date?: string | null;
   readonly executed_worktree_state?: "clean" | "dirty" | "unknown" | null;
@@ -675,6 +701,11 @@ export interface LabRunRecord {
   readonly requested_target_kind?: TargetRefKind | null;
   readonly requested_ref?: string | null;
   readonly requested_node_id?: string | null;
+  readonly allocated_node_id?: string | null;
+  readonly allocated_gpu_uuid?: string | null;
+  readonly allocated_gpu_model?: string | null;
+  readonly confirmed_gpu_uuid?: string | null;
+  readonly confirmed_gpu_model?: string | null;
   readonly requested_lane?: ExecutionLane | null;
   readonly executed_commit_date?: string | null;
   readonly executed_worktree_state?: "clean" | "dirty" | "unknown" | null;
@@ -742,6 +773,7 @@ export interface WorkerRegistrationRecord {
   readonly supported_modes: readonly ScenarioMode[];
   readonly capabilities: readonly string[];
   readonly environment_ids: readonly string[];
+  readonly gpu_devices?: readonly GpuDeviceDescriptor[];
   readonly status: "online" | "busy" | "offline";
   readonly last_heartbeat_at: string;
   readonly created_at: string;
@@ -754,6 +786,7 @@ export interface WorkerRegisterInput {
   readonly supported_modes?: readonly ScenarioMode[];
   readonly capabilities?: readonly string[];
   readonly environment_ids?: readonly string[];
+  readonly gpu_devices?: readonly GpuDeviceDescriptor[];
 }
 
 export interface WorkerClaimRequest {
@@ -763,6 +796,7 @@ export interface WorkerClaimRequest {
   readonly supported_modes?: readonly ScenarioMode[];
   readonly capabilities?: readonly string[];
   readonly environment_ids?: readonly string[];
+  readonly gpu_devices?: readonly GpuDeviceDescriptor[];
   readonly lease_ttl_s?: number;
 }
 
@@ -794,6 +828,8 @@ export interface WorkerClaimAssignment {
   readonly package_sha256: string;
   readonly layout: ScenarioTestLayout;
   readonly required_resources: readonly ResourceKind[];
+  readonly allocated_node_id?: string | null;
+  readonly allocated_gpu?: AllocatedGpuRecord | null;
   readonly lease_token: string;
   readonly lease_generation: number;
   readonly lease_expires_at: string;
@@ -898,6 +934,9 @@ export interface WorkerCompleteAttemptRequest {
   readonly build_identity?: BuildIdentitySnapshot | null;
   readonly resolved_lane?: ExecutionLane | null;
   readonly resolved_solver_spec?: ResolvedSolverSpec | null;
+  readonly execution_node_id?: string | null;
+  readonly confirmed_gpu_uuid?: string | null;
+  readonly confirmed_gpu_model?: string | null;
   readonly fidelity_status?: FidelityStatusKind | null;
   readonly fidelity_checks?: readonly FidelityCheckRecord[];
   readonly unsupported_reason?: string | null;
@@ -1230,6 +1269,7 @@ export interface RunnerNodeRecord {
   readonly capabilities: readonly string[];
   readonly gpu_available: boolean;
   readonly gpu_label: string | null;
+  readonly gpu_devices?: readonly GpuDeviceDescriptor[];
   readonly status: "online" | "offline";
   readonly last_heartbeat_at: string;
   readonly created_at: string;
@@ -1385,6 +1425,9 @@ export interface ScenarioHistoryItem {
   readonly external_pr_number: number | null;
   readonly requested_by: string;
   readonly machine_id: string | null;
+  readonly host_node_id?: string | null;
+  readonly gpu_model?: string | null;
+  readonly gpu_uuid?: string | null;
   readonly duration_ms: number | null;
   readonly assertions_total: number;
   readonly assertions_failed: number;
@@ -1502,6 +1545,9 @@ export interface CiIngestRunRequest {
   readonly profile?: string | null;
   readonly resolved_lane?: ExecutionLane | null;
   readonly resolved_solver_spec?: ResolvedSolverSpec | null;
+  readonly execution_node_id?: string | null;
+  readonly confirmed_gpu_uuid?: string | null;
+  readonly confirmed_gpu_model?: string | null;
   readonly fidelity_status?: FidelityStatusKind | null;
   readonly fidelity_checks?: readonly FidelityCheckRecord[];
   readonly unsupported_reason?: string | null;
@@ -1702,6 +1748,9 @@ export interface ResolvedSolverSpec {
   readonly relaxation?: RelaxationAlgorithmChoice | null;
   readonly oracle_version?: string | null;
   readonly gpu_name?: string | null;
+  readonly gpu_model?: string | null;
+  readonly gpu_uuid?: string | null;
+  readonly host_node_id?: string | null;
   readonly cuda_version?: string | null;
   readonly script_sha256?: string | null;
 }
@@ -1826,6 +1875,10 @@ export interface CampaignDagNodeRecord {
   readonly verdict: Verdict | null;
   readonly progress_pct: number;
   readonly worker_id: string | null;
+  readonly host_node_id?: string | null;
+  readonly gpu_model?: string | null;
+  readonly gpu_uuid?: string | null;
+  readonly commit_sha?: string | null;
   readonly duration_ms: number | null;
   readonly vram_peak_bytes: number | null;
   readonly ram_peak_bytes: number | null;
@@ -1933,6 +1986,9 @@ export interface AttemptNumericMetricRecord {
   readonly vram_peak_bytes: number | null;
   readonly ram_peak_bytes: number | null;
   readonly gpu_label: string | null;
+  readonly node_id?: string | null;
+  readonly gpu_model?: string | null;
+  readonly gpu_uuid?: string | null;
   readonly created_at: string;
 }
 
@@ -1946,6 +2002,10 @@ export interface AlignedSeriesChannel {
   readonly is_baseline: boolean;
   /** Times for these trajectory and residual samples. Omitted by legacy responses. */
   readonly x_values?: readonly number[];
+  readonly commit_sha?: string | null;
+  readonly host_node_id?: string | null;
+  readonly gpu_model?: string | null;
+  readonly gpu_uuid?: string | null;
   readonly y_values: readonly number[];
   readonly delta_values: readonly number[];
   readonly max_abs_error: number;
@@ -2039,6 +2099,7 @@ export interface CheckoutTrendPoint {
   readonly median_vram_bytes: number | null;
   readonly criteria_versions: readonly string[];
   readonly gpu_labels: readonly string[];
+  readonly gpu_uuids?: readonly string[];
   readonly runs: readonly {
     readonly lab_run_id: string;
     readonly version_id: string;
@@ -2046,6 +2107,10 @@ export interface CheckoutTrendPoint {
     readonly abs_error: number | null;
     readonly verdict: Verdict | null;
     readonly duration_ms: number | null;
+    readonly vram_peak_bytes?: number | null;
+    readonly host_node_id?: string | null;
+    readonly gpu_model?: string | null;
+    readonly gpu_uuid?: string | null;
     readonly created_at: string;
   }[];
 }
@@ -2055,6 +2120,12 @@ export interface StudyCheckoutTrendsResponse {
   readonly metric_key: string;
   readonly unit: string;
   readonly available_metrics: readonly string[];
+  readonly available_gpus?: readonly {
+    readonly gpu_uuid: string;
+    readonly gpu_model: string | null;
+    readonly host_node_id: string | null;
+  }[];
+  readonly selected_gpu_uuid?: string | null;
   readonly threshold: number | null;
   readonly series: readonly {
     readonly series_key: string;
