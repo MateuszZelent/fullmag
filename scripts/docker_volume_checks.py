@@ -379,6 +379,7 @@ FIELD_MAP_SOURCE_SCOPE = 'frontend-field-map-source'
 
 
 AIRBOX_TESTS = (
+    'src/modules/viewport-3d/layers/BoundsLayers.test.tsx',
     'src/kernel/api/ControlRoomApi.test.ts',
     'src/kernel/visualization/visualizationDisplayResolution.test.ts',
     'src/modules/inspector/panels/ObjectVisualizationPanel.accessibility.test.tsx',
@@ -392,6 +393,8 @@ AIRBOX_TESTS = (
     'src/modules/viewport-3d/viewport3dMultilayerDomainAdapter.test.ts',
 )
 AIRBOX_FILES = (
+    'src/kernel/visualization/visualizationDisplayResolution.ts',
+    'src/modules/viewport-3d/layers/BoundsLayers.model.ts',
     'src/modules/inspector/panels/ObjectVisualizationPanel.tsx',
     'src/modules/inspector/panels/ObjectVisualizationTargetSection.tsx',
     'src/kernel/api/ControlRoomApi.ts',

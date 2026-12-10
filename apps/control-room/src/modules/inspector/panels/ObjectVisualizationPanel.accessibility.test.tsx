@@ -210,7 +210,7 @@ describe("ObjectVisualizationPanel accessibility controls", () => {
     expect(html).toContain('tabindex="-1"');
   });
 
-  it("lets a visible retained airbox switch between Wireframe and Off while its topology is stale", () => {
+  it("lets a visible retained airbox switch between Wireframe, Points and Off while its topology is stale", () => {
     const render = (visible: boolean, pending: boolean) => renderToStaticMarkup(
       <VisualizationRenderModeSection
         settings={{ ...DEFAULT_AIRBOX_VISUALIZATION, visible }}
@@ -225,7 +225,7 @@ describe("ObjectVisualizationPanel accessibility controls", () => {
     const preview = render(true, false);
     expect(preview).toContain('aria-label="Wireframe"');
     expect(preview).toContain('aria-label="Off"');
-    expect(preview).not.toContain('aria-label="Points"');
+    expect(preview).toContain('aria-label="Points"');
     expect(preview).not.toContain("disabled=");
     expect(render(false, false)).toContain("disabled=");
     expect(render(true, true)).toContain("disabled=");

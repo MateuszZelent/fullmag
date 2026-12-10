@@ -180,6 +180,7 @@ export function VisualizationDisplayPassesSection({
   authoredMagnetizationAvailable = false,
   displaySettings,
   passControlsDisabled,
+  boundsControlsDisabled = passControlsDisabled,
   patch,
   isFieldPending,
   renderWarning,
@@ -192,6 +193,7 @@ export function VisualizationDisplayPassesSection({
   authoredMagnetizationAvailable?: boolean;
   displaySettings: VisualizationTargetSettings;
   passControlsDisabled: boolean;
+  boundsControlsDisabled?: boolean;
   patch: PatchVisualizationTarget;
   isFieldPending: IsVisualizationFieldPending;
   renderWarning: string | null;
@@ -227,7 +229,7 @@ export function VisualizationDisplayPassesSection({
           ...(capabilities.showBoundsControl
             ? [{
                 ariaLabel: "Toggle target bounds",
-                disabled: passControlsDisabled || isFieldPending("boundsVisible"),
+                disabled: boundsControlsDisabled || isFieldPending("boundsVisible"),
                 icon: <SquareDashed size={13} strokeWidth={1.75} aria-hidden="true" />,
                 id: "bounds",
                 label: "Bounds",
@@ -262,7 +264,7 @@ export function VisualizationDisplayPassesSection({
 
       {capabilities.showBoundsControl && settings.boundsVisible ? (
         <NumberField
-          disabled={isFieldPending("boundsOpacityPercent") || passControlsDisabled}
+          disabled={isFieldPending("boundsOpacityPercent") || boundsControlsDisabled}
           label="Bounds opacity"
           max={100}
           min={0}
@@ -326,21 +328,15 @@ export function VisualizationRenderModeSection({
   // A field-colored surface waits for a quantity before it can draw. Keep its
   // selected mode editable while the user chooses that quantity.
   const currentMode = resolveVisualizationDisplayMode(passControlsDisabled ? displaySettings : settings);
-  // A retained FEM mesh can show its edges even when field passes are stale.
   const preview = staleAirboxPreview && target.kind === "airbox";
   const renderModeOptions = RENDER_MODE_VALUES.filter(
-    (option) =>
-      option === "off" ||
-      ((!preview || option === "wireframe") && capabilities.primaryRenderModes.includes(option)),
+    (option) => option === "off" || capabilities.primaryRenderModes.includes(option),
   );
   const unsupportedCurrentMode =
     currentMode !== "off" &&
     !capabilities.primaryRenderModes.includes(currentMode);
   const applyRenderMode = (value: VisualizationDisplayMode) => {
-    const change = renderModeDisplayPatch(value);
-    // A requested vector layer also falls back to edges on stale topology.
-    if (preview && value === "off") change.vectorsVisible = false;
-    void patch(change);
+    void patch(renderModeDisplayPatch(value));
   };
 
   return (

@@ -840,10 +840,16 @@ function useObjectVisualizationPanelState(
         targetKind: resolvedTarget.kind,
       })
     : null;
+  const staleAirboxPreview = !artifactInspection && lane === "fem" &&
+    resolvedTarget?.kind === "airbox" &&
+    topologyFreshness === "stale" &&
+    manifest.status === "ready" &&
+    airboxFieldCarrierIdentity !== null;
   const renderResolution = settings && effectiveSettings
     ? resolveVisualizationRenderResolution({
         effectiveSettings,
         settings,
+        staleAirboxPreview,
         topologyFreshness,
       })
     : null;
@@ -1130,14 +1136,7 @@ function useObjectVisualizationPanelState(
 
   const displaySettings =
     renderResolution?.finalSettings ?? effectiveSettings ?? panelSettings;
-  const staleAirboxPreview = lane === "fem" &&
-    resolvedTarget?.kind === "airbox" &&
-    topologyFreshness === "stale" &&
-    manifest.status === "ready" &&
-    airboxFieldCarrierIdentity !== null;
-  const renderWarning = staleAirboxPreview
-    ? "Wireframe previews the previous airbox mesh. Rebuild the shared-domain mesh to display the current scene."
-    : renderResolution?.degradedReasons[0]?.message ?? null;
+  const renderWarning = renderResolution?.degradedReasons[0]?.message ?? null;
   const fdmNotice = fdmTarget
     ? fdmVisualizationResourceNotice({
         domain: fdmDomain.data,
@@ -1932,6 +1931,7 @@ function ObjectVisualizationPanelView({
               artifactInspection={panel.artifactInspection}
               authoredMagnetizationAvailable={authoredMagnetizationAvailable}
               displaySettings={displaySettings}
+              boundsControlsDisabled={panel.staleAirboxPreview ? !settings.visible : passControlsDisabled}
               passControlsDisabled={passControlsDisabled}
               patch={patch}
               isFieldPending={isFieldPending}

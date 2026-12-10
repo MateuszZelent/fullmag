@@ -1,5 +1,6 @@
 import type { Viewport3DBounds, Viewport3DFieldRenderModel, Viewport3DTopologyPartRenderModel } from "../viewport3dRenderModel";
 import type { VisualizationTargetSettings } from "@/kernel/visualization/ObjectVisualizationController";
+import { resolveRetainedAirboxVisualizationSettings } from "@/kernel/visualization/visualizationDisplayResolution";
 import { type Viewport3DMeshPart } from "../viewport3dDomainAdapter";
 import type { ColorRepresentation } from "three";
 import { percentToUnit, shaderUsesVertexColors, surfaceMaterialColorFromSettings, surfaceScalarColorModeFromSettings } from "./viewport3DLayerSettings";
@@ -97,6 +98,9 @@ export function resolveAirboxTopologyVisualizationSettings(
   const runtimeSettings = resolveAirboxRuntimeVisualizationSettings(settings);
   if (isViewport3DTopologyCurrent(topologyFreshness)) {
     return runtimeSettings;
+  }
+  if (topologyFreshness === "stale") {
+    return resolveRetainedAirboxVisualizationSettings(runtimeSettings);
   }
 
   return {
