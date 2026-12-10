@@ -708,11 +708,22 @@ pub async fn estimate_mesh_airbox(
         )
     })?;
     let scene = scene.clone();
+    let workspace_root = state.current_workspace_root.clone();
+    let asset_root = crate::imported_geometry_sources::script_asset_root(
+        &snapshot.session.script_path,
+        &workspace_root,
+    );
     drop(snapshot);
     let repo_root = state.repo_root.clone();
     let output = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        crate::script::estimate_airbox_for_scene(&repo_root, &scene)
+        let scene = crate::imported_geometry_sources::snapshot_pinned_stl_sources(
+            &repo_root,
+            &workspace_root,
+            Some(&asset_root),
+            &scene,
+        )?;
+        crate::script::estimate_airbox_for_scene(&repo_root, &asset_root, &scene)
     })
     .await
     .map_err(|error| ApiError::internal(format!("airbox estimate task failed: {error}")))??;

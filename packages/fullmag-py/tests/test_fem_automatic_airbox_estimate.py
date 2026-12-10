@@ -164,9 +164,18 @@ def test_helper_estimate_airbox_writes_only_json_and_uses_code_three_for_rejecti
     scene_path = tmp_path / "scene.json"
     scene_path.write_text(json.dumps({"study": {}}), encoding="utf-8")
     expected = {"bounds_m": [[0.0] * 3, [1.0] * 3], "converged": True, "maximum_ratio": None}
-    monkeypatch.setattr(airbox_estimate, "estimate_airbox_from_scene", lambda scene, **kwargs: expected)
+    asset_root = tmp_path / "script-directory"
+    asset_root.mkdir()
 
-    assert helper.main(["estimate-airbox", "--scene-json", str(scene_path)]) == 0
+    def estimate(scene, *, source_root):
+        assert source_root == asset_root
+        return expected
+
+    monkeypatch.setattr(airbox_estimate, "estimate_airbox_from_scene", estimate)
+    assert helper.main([
+        "estimate-airbox", "--scene-json", str(scene_path),
+        "--asset-source-root", str(asset_root),
+    ]) == 0
     captured = capsys.readouterr()
     assert captured.out == json.dumps(expected) + "\n"
 

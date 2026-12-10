@@ -336,6 +336,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Estimate replacement airbox dimensions from a SceneDocument without solving the study.",
     )
     estimate_airbox.add_argument("--scene-json", required=True, help="Path to SceneDocument JSON.")
+    estimate_airbox.add_argument(
+        "--asset-source-root", type=Path, help="Directory for scene paths relative to the source script."
+    )
 
     read_state = subparsers.add_parser(
         "read-magnetization-state",
@@ -480,7 +483,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             scene_document = _read_bounded_scene_document(args.scene_json)
             result = estimate_airbox_from_scene(
                 scene_document,
-                source_root=Path(args.scene_json).resolve().parent,
+                source_root=args.asset_source_root or Path(args.scene_json).resolve().parent,
             )
         except Exception as error:
             message = str(error).strip() or type(error).__name__

@@ -5252,6 +5252,7 @@ pub(crate) fn run_python_helper_bounded(
 /// Run the read-only pilot from a server-owned scene, never from editor source.
 pub(crate) fn estimate_airbox_for_scene(
     repo_root: &Path,
+    asset_root: &Path,
     scene: &SceneDocument,
 ) -> Result<Output, ApiError> {
     let directory = tempfile::Builder::new()
@@ -5271,6 +5272,8 @@ pub(crate) fn estimate_airbox_for_scene(
             "estimate-airbox".into(),
             "--scene-json".into(),
             scene_path.display().to_string(),
+            "--asset-source-root".into(),
+            asset_root.display().to_string(),
         ],
         PythonHelperOutputPolicy::BoundedAirboxEstimate {
             workspace_root: directory.path(),
