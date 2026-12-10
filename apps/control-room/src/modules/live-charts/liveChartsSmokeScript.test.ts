@@ -1,6 +1,18 @@
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
+import type { LiveStatusResource, SessionListResource } from "@/kernel/api/apiTypes";
+import {
+  confirmedSessionResourceIdentity,
+  sessionResourceIdentityFromStatus,
+} from "@/kernel/resources/sessionResourceIdentity";
+
+import {
+  liveChartsSessionCollectionFixture,
+  liveChartsStatusFixture,
+  normalizeSessionFixtureUrl,
+} from "../../../scripts/smoke-live-charts.mjs";
+
 const packageJsonUrl = new URL("../../../package.json", import.meta.url);
 const smokeScriptUrl = new URL(
   "../../../scripts/smoke-live-charts.mjs",
@@ -19,6 +31,22 @@ describe("Live Charts browser smoke contract", () => {
     expect(packageJson.scripts?.["smoke:analysis-quick-chart"]).toBe(
       "node scripts/smoke-analysis-quick-chart.mjs",
     );
+  });
+
+  it("confirms the fixture identity and routes the owned session for every table request", () => {
+    const status = liveChartsStatusFixture() as unknown as LiveStatusResource;
+    const collection = liveChartsSessionCollectionFixture() as SessionListResource;
+    const expectedSession = collection.sessions[0]!;
+    const identity = sessionResourceIdentityFromStatus(status);
+    expect(identity?.sessionId).toBe(expectedSession.session_id);
+    expect(confirmedSessionResourceIdentity(identity, collection, expectedSession.session_id)).toEqual(identity);
+    expect(expectedSession.status).toBe("active");
+
+    const namedRequest = `http://localhost:8081/v2/sessions/${expectedSession.session_id}/data/tables/default/rows.bin?columns=step%2Cmx`;
+    const currentRequest = namedRequest.replace(`/${expectedSession.session_id}/`, "/current/");
+    expect(normalizeSessionFixtureUrl(namedRequest)?.href).toBe(currentRequest);
+    expect(normalizeSessionFixtureUrl(currentRequest)?.href).toBe(currentRequest);
+    expect(normalizeSessionFixtureUrl(namedRequest.replace(expectedSession.session_id, `${expectedSession.session_id}-other`))).toBeNull();
   });
 
   it("uses exact dimensionless fixture values and all eight visibility states", () => {

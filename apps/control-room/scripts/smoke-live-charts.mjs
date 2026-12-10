@@ -1,5 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const workspaceUrl = process.env.CONTROL_ROOM_URL ?? "http://localhost:3100/workspace";
 const apiBase = (
@@ -32,6 +33,11 @@ const LIVE_CHARTS_OWNED_RESOURCE_PATTERNS = Object.freeze([
   /^\/v2\/sessions\/current\/data\/scalars(?:\?|$)/,
   /^\/v2\/sessions\/current\/simulation\/solver\/energies\//,
 ]);
+const FIXTURE_SESSION_ID = "live-charts-fixture";
+const FIXTURE_SESSION_EPOCH = "00000000-0000-4000-8000-000000000021";
+const FIXTURE_REQUEST_SCOPE_EPOCH = "00000000-0000-4000-8000-000000000022";
+const CURRENT_SESSION_PREFIX = "/v2/sessions/current/";
+const FIXTURE_SESSION_PREFIX = `/v2/sessions/${encodeURIComponent(FIXTURE_SESSION_ID)}/`;
 const TABLE_ROWS_RESOURCE = "/v2/sessions/current/data/tables/default/rows";
 const IRRELEVANT_RESOURCE = "/v2/sessions/current/diagnostics/gpu";
 
@@ -110,6 +116,11 @@ async function main() {
     } catch (screenshotError) {
       console.error(`Live Charts failure screenshot unavailable: ${screenshotError instanceof Error ? screenshotError.message : String(screenshotError)}`);
     }
+    console.error(`Live Charts browser diagnostics: ${JSON.stringify({
+      failedResponses: evidence.failedResponses.slice(-20),
+      requests: evidence.requests.slice(-20),
+      consoleErrors: evidence.consoleErrors.slice(-20),
+    })}`);
     throw error;
   } finally {
     await context.close();
@@ -131,7 +142,7 @@ function createFixtureState({ includeTimeColumn = false } = {}) {
 }
 
 async function installBrowserInstrumentation(page, preferredTheme) {
-  await page.addInitScript(({ baseUrl, preferredTheme: theme }) => {
+  await page.addInitScript(({ baseUrl, fixturePaths, preferredTheme: theme, requestScopeEpoch, sessionId }) => {
     localStorage.setItem("fullmag.control-room.theme", theme);
     window.__FULLMAG_CONFIG__ = {
       ...(window.__FULLMAG_CONFIG__ ?? {}),
@@ -290,13 +301,15 @@ async function installBrowserInstrumentation(page, preferredTheme) {
     };
 
     const NativeWebSocket = window.WebSocket;
+    let eventSequence = 0;
     class FixtureWebSocket extends EventTarget {
       static CONNECTING = 0;
       static OPEN = 1;
       static CLOSING = 2;
       static CLOSED = 3;
       constructor(url, protocols) {
-        if (NativeWebSocket && String(url).includes("/_next/webpack-hmr")) {
+        const path = new URL(String(url), window.location.href).pathname;
+        if (NativeWebSocket && !fixturePaths.includes(path)) {
           return new NativeWebSocket(url, protocols);
         }
         super();
@@ -310,6 +323,13 @@ async function installBrowserInstrumentation(page, preferredTheme) {
         queueMicrotask(() => {
           this.readyState = FixtureWebSocket.OPEN;
           this.dispatchEvent(new Event("open"));
+          this.emit({
+            contract_version: "1.0.0",
+            payload: { request_scope_epoch: requestScopeEpoch },
+            seq: eventSequence,
+            session_id: sessionId,
+            type: "hello",
+          });
         });
       }
       close() {
@@ -319,7 +339,9 @@ async function installBrowserInstrumentation(page, preferredTheme) {
       }
       send() {}
       emit(payload) {
-        this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(payload) }));
+        if (this.readyState === FixtureWebSocket.OPEN) {
+          this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(payload) }));
+        }
       }
     }
     window.WebSocket = FixtureWebSocket;
@@ -379,6 +401,7 @@ async function installBrowserInstrumentation(page, preferredTheme) {
       downloads,
       emitResourceRevision(resourceKey, revision) {
         const event = {
+          contract_version: "1.0.0",
           payload: {
             changes: [{
               recommended_fetch: resourceKey,
@@ -387,14 +410,21 @@ async function installBrowserInstrumentation(page, preferredTheme) {
               revision,
             }],
           },
-          seq: revision,
+          seq: ++eventSequence,
+          session_id: sessionId,
           type: "resource.batch_changed",
         };
         for (const socket of sockets) socket.emit(event);
       },
       sockets: () => sockets.length,
     };
-  }, { baseUrl: apiBase, preferredTheme });
+  }, {
+    baseUrl: apiBase,
+    fixturePaths: [CURRENT_SESSION_PREFIX, FIXTURE_SESSION_PREFIX].map((prefix) => `${prefix}events/ws`),
+    preferredTheme,
+    requestScopeEpoch: FIXTURE_REQUEST_SCOPE_EPOCH,
+    sessionId: FIXTURE_SESSION_ID,
+  });
 }
 
 function attachPageEvidence(page, evidence) {
@@ -433,28 +463,33 @@ async function installLiveChartsFixtureRoutes(page, fixture, evidence) {
       return;
     }
     await route.fulfill({
-      body: JSON.stringify({
-        schema_version: "1.0.0",
-        sessions: [{
-          current: true,
-          name: "live-charts-fixture",
-          session_id: "live-charts-fixture",
-          status: "ready",
-        }],
-      }),
+      body: JSON.stringify(liveChartsSessionCollectionFixture()),
       contentType: "application/json",
       headers: sessionCors,
       status: 200,
     });
   });
-  await page.route("**/v2/sessions/current/**", async (route) => {
+  const handleSessionFixtureRoute = async (route) => {
     const request = route.request();
-    const url = new URL(request.url());
+    const url = normalizeSessionFixtureUrl(request.url());
+    if (!url) return route.fallback();
     const cors = {
       "access-control-allow-origin": "*",
       "access-control-expose-headers": "x-api-contract-version",
       "x-api-contract-version": "1.0.0",
     };
+    if (request.method() === "OPTIONS") {
+      await route.fulfill({
+        body: "",
+        headers: {
+          ...cors,
+          "access-control-allow-headers": request.headers()["access-control-request-headers"] ?? "content-type",
+          "access-control-allow-methods": "GET, OPTIONS",
+        },
+        status: 204,
+      });
+      return;
+    }
     if (request.method() !== "GET") {
       await route.fulfill({ body: "", headers: cors, status: 204 });
       return;
@@ -569,7 +604,9 @@ async function installLiveChartsFixtureRoutes(page, fixture, evidence) {
       return;
     }
     await route.fulfill({ body: "", headers: cors, status: 204 });
-  });
+  };
+  await page.route(`**${CURRENT_SESSION_PREFIX}**`, handleSessionFixtureRoute);
+  await page.route(`**${FIXTURE_SESSION_PREFIX}**`, handleSessionFixtureRoute);
 }
 
 function fixtureColumns(includeTimeColumn) {
@@ -586,7 +623,19 @@ function isLiveChartsOwnedPath(pathname) {
   return LIVE_CHARTS_OWNED_RESOURCE_PATTERNS.some((pattern) => pattern.test(pathname));
 }
 
-function liveChartsStatusFixture() {
+export function liveChartsSessionCollectionFixture() {
+  return {
+    schema_version: "2.0.0",
+    sessions: [{
+      current: true,
+      name: FIXTURE_SESSION_ID,
+      session_id: FIXTURE_SESSION_ID,
+      status: "active",
+    }],
+  };
+}
+
+export function liveChartsStatusFixture() {
   return {
     api_contract_version: "1.0.0",
     capabilities: {
@@ -620,6 +669,12 @@ function liveChartsStatusFixture() {
     },
     domain: { cell_count: 4, discretization: "fdm", generation_id: 1 },
     energies: {},
+    lifecycle: {
+      commandability: "allowed",
+      connectivity: "connected",
+      session_resource: "active",
+      solver: "idle",
+    },
     metrics: { steps_per_second: null, total_steps: 0, uptime_seconds: 0 },
     resources: {
       artifact_revision: 0,
@@ -645,9 +700,11 @@ function liveChartsStatusFixture() {
     run: null,
     runtime_bundle_version: "live-charts-fixture",
     session: {
-      created_at: "0",
-      name: "live-charts-fixture",
-      session_id: "live-charts-fixture",
+      created_at: "2026-10-08T00:00:00.000Z",
+      name: FIXTURE_SESSION_ID,
+      request_scope_epoch: FIXTURE_REQUEST_SCOPE_EPOCH,
+      session_epoch: FIXTURE_SESSION_EPOCH,
+      session_id: FIXTURE_SESSION_ID,
       workspace_root: "/tmp/fullmag-live-charts-fixture",
     },
     solver: { state: "idle" },
@@ -1691,13 +1748,21 @@ function viewportTab(page, label) {
   return page.locator("[data-slot-id='viewport-main']").getByRole("tab", { name: label, exact: true });
 }
 
-function currentSessionPath(url) {
+export function normalizeSessionFixtureUrl(url) {
   try {
     const parsed = new URL(url);
-    return parsed.pathname.startsWith("/v2/sessions/current/") ? `${parsed.pathname}${parsed.search}` : null;
+    if (parsed.pathname.startsWith(FIXTURE_SESSION_PREFIX)) {
+      parsed.pathname = `${CURRENT_SESSION_PREFIX}${parsed.pathname.slice(FIXTURE_SESSION_PREFIX.length)}`;
+    }
+    return parsed.pathname.startsWith(CURRENT_SESSION_PREFIX) ? parsed : null;
   } catch {
     return null;
   }
+}
+
+function currentSessionPath(url) {
+  const parsed = normalizeSessionFixtureUrl(url);
+  return parsed ? `${parsed.pathname}${parsed.search}` : null;
 }
 
 function popCount(value) {
@@ -1731,7 +1796,9 @@ function safeTimestamp() {
   return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
-main().catch((error) => {
-  console.error(`Live Charts smoke failed: ${error.stack ?? error.message}`);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    console.error(`Live Charts smoke failed: ${error.stack ?? error.message}`);
+    process.exitCode = 1;
+  });
+}
