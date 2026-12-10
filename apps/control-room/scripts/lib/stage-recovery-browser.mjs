@@ -4,7 +4,9 @@ import { resolve } from "node:path";
 export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sessionStatus, normalizePath, fulfillJson }) {
   const runId = "inspector-run";
   const failureId = "stage-retry-eigen-fixture";
-  const message = "Eigensolve could not finish the requested frequency interval.";
+  const stageId = "script-execution-" + "a".repeat(64);
+  const rawMessage = "cudss_peak_memory_budget_exceeded";
+  const message = "cuDSS needs more GPU memory than the current budget allows. Check free VRAM and the GPU memory limit before retrying.";
   const scope = {
     session_id: sessionStatus.session.session_id,
     session_epoch: sessionStatus.session.session_epoch,
@@ -33,9 +35,9 @@ export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sess
             failure_id: failureId,
             last_completed_stage_id: "relax-equilibrium",
             last_completed_stage_kind: "relax",
-            message,
+            message: rawMessage,
             phase: "execution",
-            stage_id: "eigen-dispersion",
+            stage_id: stageId,
             stage_kind: "eigenmodes",
           },
         }),
@@ -74,7 +76,7 @@ export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sess
         stage_statuses: ["completed", state],
         stages: [
           { artifact_refs: ["relax-handoff"], index: 0, kind: "relax", stage_id: "relax-equilibrium", status: "completed" },
-          { index: 1, kind: "eigenmodes", stage_id: "eigen-dispersion", status: state },
+          { index: 1, kind: "eigenmodes", stage_id: stageId, status: state },
         ],
         total_stages: 2,
       });
@@ -126,11 +128,22 @@ export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sess
     assert.equal(await preparationDiagnosticsDock.isVisible(), false);
   };
   await dialog.getByText(message, { exact: true }).waitFor();
-  await dialog.getByText(/relax-equilibrium/).waitFor();
+  await dialog.getByText("Relax · relax-equilibrium", { exact: true }).waitFor();
   recordingActions = true;
   const leavePaused = dialog.getByRole("button", { name: "Leave paused" });
   assert.equal(await leavePaused.evaluate((element) => element === document.activeElement), true);
   await dialog.screenshot({ path: resolve(outputDir, "stage-recovery-failure.png") });
+  const details = dialog.locator("details");
+  const summary = details.locator("summary");
+  await dialog.getByText("Eigensolve", { exact: true }).waitFor();
+  assert.equal(await details.getByText(rawMessage, { exact: true }).isVisible(), false);
+  await summary.press("Enter");
+  await Promise.all([rawMessage, stageId, runId].map((value) =>
+    details.getByText(value, { exact: true }).waitFor(),
+  ));
+  assert.equal(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth), true);
+  await summary.press("Space");
+  await details.getByText(rawMessage, { exact: true }).waitFor({ state: "hidden" });
   await leavePaused.click();
   await dialog.waitFor({ state: "hidden" });
   assert.equal(exactRetryRequests, 0);
