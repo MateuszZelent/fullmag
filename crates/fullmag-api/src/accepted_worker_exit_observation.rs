@@ -1632,7 +1632,8 @@ mod tests {
         )
         .unwrap();
         for invalid in [
-            "not-a-ledger-identity".to_owned(),
+            "different-store".to_owned(),
+            "sha256:too-short".to_owned(),
             "a".repeat(64),
             format!("sha256:{}", "A".repeat(64)),
             format!("sha256:{}", "a".repeat(63)),

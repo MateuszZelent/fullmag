@@ -2905,8 +2905,7 @@ impl FmsWorkerTreeDrainProof {
         if self.schema_version != FMS_WORKER_TREE_DRAIN_PROOF_SCHEMA {
             bail!("unsupported worker tree-drain proof schema `{}`", self.schema_version);
         }
-        crate::host_resource_ledger::validate_store_identity(&self.store_id)
-            .context("invalid worker tree-drain proof store_id")?;
+        validate_prefixed_sha256(&self.store_id, "worker tree-drain proof store_id")?;
         for (value, field) in [
             (self.run_id.as_str(), "run_id"),
             (self.task_id.as_str(), "task_id"),
