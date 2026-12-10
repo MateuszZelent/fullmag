@@ -1,3 +1,8 @@
+import type {
+  LiveChartsLeftTab,
+  LiveChartsRightTool,
+} from "@/modules/live-charts/public";
+
 import { ANALYZE_SPATIAL_INSPECTOR_TOOL_ID } from "../analysis/analysisContextStore";
 import type {
   AnalysisDatasetKind,
@@ -9,7 +14,7 @@ import type {
 import type { AnalyzeLeftDrawerView } from "./analyzeShellState";
 import type { WorkspaceSessionMode } from "./workspaceSessionMode";
 
-export type RailItemTone = "default" | "mauve";
+export type RailItemTone = "default" | "mauve" | "study";
 
 export interface SideRailExplorerTabDescriptor {
   readonly id: string;
@@ -29,8 +34,9 @@ export interface LeftRailZoneItemModel {
   readonly disabledReason: string | null;
   readonly errorCount?: number;
   readonly tone: RailItemTone;
-  readonly kind: "explorer" | "analyze-module";
+  readonly kind: "explorer" | "analyze-module" | "live-charts-left";
   readonly moduleId?: AnalyzeModuleId;
+  readonly liveChartsTab?: LiveChartsLeftTab;
 }
 
 export interface LeftRailZonesModel {
@@ -42,6 +48,9 @@ export interface LeftRailZonesModel {
 
 export interface BuildLeftRailZonesInput {
   readonly isAnalyze: boolean;
+  readonly isLiveCharts?: boolean;
+  readonly liveChartsLeftDrawerMode?: "live-charts" | "explorer";
+  readonly activeLiveChartsLeftTab?: LiveChartsLeftTab;
   readonly sessionMode: WorkspaceSessionMode;
   readonly explorerTabs: readonly SideRailExplorerTabDescriptor[];
   readonly activeExplorerTab: string;
@@ -53,6 +62,26 @@ export interface BuildLeftRailZonesInput {
   >[];
   readonly sessionErrorCount: number;
 }
+
+const LIVE_CHARTS_LEFT_TOOLS: readonly {
+  readonly id: string;
+  readonly tab: LiveChartsLeftTab;
+  readonly label: string;
+}[] = [
+  { id: "live-charts-left:explorer", tab: "explorer", label: "Data Explorer" },
+  { id: "live-charts-left:windows", tab: "windows", label: "Windows & Layout" },
+  { id: "live-charts-left:entries", tab: "entries", label: "Entry Log" },
+];
+
+const LIVE_CHARTS_RIGHT_TOOLS: readonly {
+  readonly id: string;
+  readonly tool: LiveChartsRightTool;
+  readonly label: string;
+}[] = [
+  { id: "live-charts-right:inspector", tool: "inspector", label: "Chart Inspector" },
+  { id: "live-charts-right:measure", tool: "measure", label: "Measure Δ A/B" },
+  { id: "live-charts-right:export", tool: "export", label: "Export & Provenance" },
+];
 
 const LIVE_ZONE2_EXPLORER_TAB_IDS = new Set([
   "resources",
@@ -74,6 +103,7 @@ const MODEL_DISABLED_REASON =
  * Pure 3-zone Left Rail builder (Call D + Spec §4.4):
  * - Zone 1: `Model` (always present; `aria-disabled` in empty-session/standalone-folder)
  * - Zone 2: Live tabs preserve `Resources | Live charts | Helper`;
+ *           Live Charts swaps to Study-hue `Data Explorer | Windows & Layout | Entry Log`;
  *           Analyze swaps to Mauve `ANALYZE_MODULE_REGISTRY` core + enabled optional modules + `+` popover
  * - Zone 3: `Jobs | Diagnostics | Errors` (always present)
  */
@@ -84,7 +114,14 @@ export function buildLeftRailZones(
     input.explorerTabs.map((tab) => [tab.id, tab] as const),
   );
 
-  const explorerActive = !input.isAnalyze || input.leftDrawerView === "explorer";
+  const isLiveCharts = Boolean(input.isLiveCharts) && !input.isAnalyze;
+  const liveChartsDrawerMode = input.liveChartsLeftDrawerMode ?? "live-charts";
+  const activeLiveChartsLeftTab = input.activeLiveChartsLeftTab ?? "explorer";
+  const explorerActive = input.isAnalyze
+    ? input.leftDrawerView === "explorer"
+    : isLiveCharts
+      ? liveChartsDrawerMode === "explorer"
+      : true;
   const modelDisabled =
     input.sessionMode === "empty-session" ||
     input.sessionMode === "standalone-folder";
@@ -118,17 +155,30 @@ export function buildLeftRailZones(
         kind: "analyze-module",
         moduleId: manifest.id,
       }))
-    : input.explorerTabs
-        .filter((tab) => LIVE_ZONE2_EXPLORER_TAB_IDS.has(tab.id))
-        .map((tab) => ({
-          id: tab.id,
-          label: tab.label,
-          active: explorerActive && input.activeExplorerTab === tab.id,
+    : isLiveCharts
+      ? LIVE_CHARTS_LEFT_TOOLS.map((tool) => ({
+          id: tool.id,
+          label: tool.label,
+          active:
+            liveChartsDrawerMode === "live-charts" &&
+            activeLiveChartsLeftTab === tool.tab,
           disabled: false,
           disabledReason: null,
-          tone: "default",
-          kind: "explorer",
-        }));
+          tone: "study",
+          kind: "live-charts-left",
+          liveChartsTab: tool.tab,
+        }))
+      : input.explorerTabs
+          .filter((tab) => LIVE_ZONE2_EXPLORER_TAB_IDS.has(tab.id))
+          .map((tab) => ({
+            id: tab.id,
+            label: tab.label,
+            active: explorerActive && input.activeExplorerTab === tab.id,
+            disabled: false,
+            disabledReason: null,
+            tone: "default",
+            kind: "explorer",
+          }));
 
   const zone3: LeftRailZoneItemModel[] = input.explorerTabs
     .filter((tab) => GLOBAL_ZONE3_EXPLORER_TAB_IDS.has(tab.id))
@@ -162,8 +212,14 @@ export interface RightRailZoneItemModel {
   readonly disabledReason: string | null;
   readonly dirtyCount?: number;
   readonly tone: RailItemTone;
-  readonly kind: "selection" | "selection-subtab" | "live-tool" | "analyze-tool";
+  readonly kind:
+    | "selection"
+    | "selection-subtab"
+    | "live-tool"
+    | "analyze-tool"
+    | "live-charts-right";
   readonly toolId?: string;
+  readonly liveChartsTool?: LiveChartsRightTool;
 }
 
 export interface RightRailZonesModel {
@@ -173,6 +229,9 @@ export interface RightRailZonesModel {
 
 export interface BuildRightRailZonesInput {
   readonly isAnalyze: boolean;
+  readonly isLiveCharts?: boolean;
+  readonly liveChartsRightToolActive?: boolean;
+  readonly activeLiveChartsRightTool?: LiveChartsRightTool;
   readonly sessionMode: WorkspaceSessionMode;
   readonly inspectorContext: "selection" | "view" | "export";
   readonly rightAnalyzeToolActive: boolean;
@@ -194,13 +253,19 @@ export interface BuildRightRailZonesInput {
  * Pure 2-zone Right Rail builder (Call D + Spec §4.4):
  * - Zone 1: `Selection` (always present with dirty dot) + dynamic object `tab:*` sub-tabs
  * - Zone 2: Live tabs preserve `3D View | Export`;
+ *           Live Charts swaps to Study-hue `Chart Inspector | Measure Δ A/B | Export & Provenance`;
  *           Analyze swaps to Mauve icons from active plugin's `RightToolPanels[]`
  */
 export function buildRightRailZones(
   input: BuildRightRailZonesInput,
 ): RightRailZonesModel {
+  const isLiveCharts = Boolean(input.isLiveCharts) && !input.isAnalyze;
+  const liveChartsRightToolActive = input.liveChartsRightToolActive ?? true;
+  const activeLiveChartsRightTool =
+    input.activeLiveChartsRightTool ?? "inspector";
   const selectionActive =
     !(input.isAnalyze && input.rightAnalyzeToolActive) &&
+    !(isLiveCharts && liveChartsRightToolActive) &&
     input.inspectorContext === "selection";
 
   const zone1: RightRailZoneItemModel[] = [
@@ -265,6 +330,19 @@ export function buildRightRailZones(
       tone: "mauve",
       kind: "analyze-tool",
       toolId: panel.id,
+    }));
+  } else if (isLiveCharts) {
+    zone2 = LIVE_CHARTS_RIGHT_TOOLS.map((tool) => ({
+      id: tool.id,
+      label: tool.label,
+      active:
+        liveChartsRightToolActive && activeLiveChartsRightTool === tool.tool,
+      disabled: false,
+      disabledReason: null,
+      tone: "study",
+      kind: "live-charts-right",
+      toolId: tool.tool,
+      liveChartsTool: tool.tool,
     }));
   } else {
     const liveToolsDisabled = input.sessionMode !== "live-session";

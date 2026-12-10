@@ -1,4 +1,8 @@
 export {
+  LiveChartsDataExplorer,
+  type LiveChartsDataExplorerProps,
+} from "./components/LiveChartsDataExplorer";
+export {
   LiveChartSignalBrowser,
   type LiveChartSignalBrowserProps,
 } from "./components/LiveChartSignalBrowser";
