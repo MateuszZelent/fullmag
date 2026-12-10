@@ -1328,11 +1328,12 @@ mod tests {
 
         #[test]
         fn fixed_fem_stage_restores_its_accepted_timestep_and_step_limited_relaxation_clock() {
+            let engine = FemEngine::CpuNative;
             for (max_steps, horizon) in [(None, 3.0e-15), (Some(2), f64::INFINITY)] {
-                let plan = plan(FemEngine::CpuNative, max_steps);
+                let plan = plan(engine, max_steps);
                 let dir = tempfile::tempdir().unwrap();
                 let checkpoint = StepRecovery::for_test(dir.path());
-                let baseline = run(FemEngine::CpuNative, &plan, horizon, checkpoint.clone());
+                let baseline = run(engine, &plan, horizon, checkpoint.clone());
                 let accepted = receipt(&baseline);
                 assert_eq!(accepted.snapshot_step, 2);
                 if max_steps.is_some() {
@@ -1341,7 +1342,7 @@ mod tests {
                     assert_eq!(accepted.snapshot_time_s, horizon);
                     assert_eq!(accepted.snapshot_solver_dt_s, horizon - DT);
                 }
-                let resumed = run(FemEngine::CpuNative, &plan, horizon, checkpoint.resume_for_test());
+                let resumed = run(engine, &plan, horizon, checkpoint.resume_for_test());
                 assert_eq!(receipt(&resumed), accepted);
                 assert_eq!(resumed.result.final_magnetization, baseline.result.final_magnetization);
                 assert_eq!(resumed.result.completion, baseline.result.completion);
