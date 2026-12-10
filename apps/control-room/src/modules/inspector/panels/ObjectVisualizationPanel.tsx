@@ -1130,7 +1130,14 @@ function useObjectVisualizationPanelState(
 
   const displaySettings =
     renderResolution?.finalSettings ?? effectiveSettings ?? panelSettings;
-  const renderWarning = renderResolution?.degradedReasons[0]?.message ?? null;
+  const staleAirboxPreview = lane === "fem" &&
+    resolvedTarget?.kind === "airbox" &&
+    topologyFreshness === "stale" &&
+    manifest.status === "ready" &&
+    airboxFieldCarrierIdentity !== null;
+  const renderWarning = staleAirboxPreview
+    ? "Wireframe previews the previous airbox mesh. Rebuild the shared-domain mesh to display the current scene."
+    : renderResolution?.degradedReasons[0]?.message ?? null;
   const fdmNotice = fdmTarget
     ? fdmVisualizationResourceNotice({
         domain: fdmDomain.data,
@@ -1378,6 +1385,7 @@ function useObjectVisualizationPanelState(
     retryRejectedMutation,
     renderResolution,
     renderWarning,
+    staleAirboxPreview,
     regionCarrier,
     resetChildRegionTargets,
     resetTarget,
@@ -1934,6 +1942,7 @@ function ObjectVisualizationPanelView({
               presentationRole={panel.presentationRole}
                 />
                 <VisualizationRenderModeSection
+              staleAirboxPreview={panel.staleAirboxPreview}
               artifactInspection={panel.artifactInspection}
               settings={settings}
               displaySettings={displaySettings}
