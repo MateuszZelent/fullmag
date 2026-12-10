@@ -465,6 +465,49 @@ class CancelledActivationProofTests(unittest.TestCase):
             self.assertNotIn(forbidden, generated)
         ast.parse(module._scope_discovery_script())
 
+    def test_awaiting_command_requires_the_cancelled_run_and_explicit_zero_progress(self) -> None:
+        # Execute the generated read-model guard against both API projections.
+        tree = ast.parse(module._failed_preparation_probe_script())
+        guard, = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If) and any(
+                isinstance(value, ast.Constant)
+                and value.value == "retained current run is not the exact pre-Compute cancelled read model"
+                for statement in node.body if isinstance(statement, ast.Expr)
+                for value in ast.walk(statement)
+            )
+        ]
+        rejected = compile(ast.Expression(guard.test), "<failed-preparation-read-model>", "eval")
+        retained = {
+            "run_id": RUN_ID, "session_id": "session-1", "started_at": "123",
+            "status": "cancelled", "total_steps": 1,
+        }
+        progress = {"run_id": RUN_ID, "started_at": "123", "solver_steps": 0, "solver_time": 0.0}
+
+        def refuses(state="awaiting_command", *, run=retained, live=progress):
+            return eval(rejected, {
+                "retained_run": run, "run_id": RUN_ID, "session_id": "session-1",
+                "current_session": {"created_at": "123"}, "tasks": [TASK_ID],
+                "current_status": {"solver": {"state": state}, "run": live},
+            })
+
+        self.assertFalse(refuses())
+        self.assertFalse(refuses("idle", live={}))
+        self.assertTrue(refuses("running"))
+        for change in (
+            {"status": "stopping"}, {"status": "completed"}, {"total_steps": 2},
+            {"run_id": "other"}, {"final_energy": 0}, {"solver_time_seconds": 0},
+        ):
+            with self.subTest(retained=change):
+                self.assertTrue(refuses(run={**retained, **change}))
+        for live in (
+            {}, None, dict(progress, solver_steps=1), dict(progress, solver_steps=False),
+            dict(progress, solver_time=1e-15), dict(progress, solver_time=False),
+            dict(progress, run_id="other"), dict(progress, started_at="124"),
+        ):
+            with self.subTest(progress=live):
+                self.assertTrue(refuses(live=live))
+
     def test_failed_exit_and_released_exact_lease_are_required(self) -> None:
         accepted = module._validate_failed_preparation_probe(
             _probe(), request_id=REQUEST, source_sha256=SOURCE_SHA,

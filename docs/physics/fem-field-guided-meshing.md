@@ -444,7 +444,7 @@ produced matching node coordinates, Tet4 connectivity and material markers
 for the two device requests. That mesh used axis-aligned sizing boxes for
 the normal probes and had 286,834 tetrahedra, 387,178 P2 potential DOF and
 130 passing geometry probes. The CPU attempt ended before its first accepted
-native step. [Perforated-strip preparation report](https://github.com/MateuszZelent/fullmag/pull/732)
+native step. [Perforated-strip preparation report](../guides/fem-airbox-auto-qualification.md)
 
 Qualification with the normal-aligned cylinders requires fresh preparation
 reports for both device requests, including the realized topology, geometry

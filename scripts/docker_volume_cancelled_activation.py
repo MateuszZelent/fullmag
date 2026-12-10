@@ -427,6 +427,26 @@ def _failed_preparation_probe_script() -> str:
         '            if (type(retained_run.get("total_steps")) is not int or retained_run.get("total_steps")!=len(tasks)\n'
         '                    or retained_run.get("run_id")!=run_id',
     )
+    # The API returns to awaiting_command after Stop, even for a cancelled
+    # external preparer. Only the joined live progress and terminal run can
+    # distinguish this state from a different study waiting for Compute.
+    solver_check = 'current_status.get("solver",{}).get("state") not in {"breaking","stopped","cancelled","idle"}'
+    if source.count(solver_check) != 1:
+        raise _fail("existing cancellation probe solver-state guard changed")
+    source = source.replace(solver_check, '''(
+                        current_status.get("solver",{}).get("state") not in {"breaking","stopped","cancelled","idle"}
+                        and not (
+                            current_status.get("solver",{}).get("state")=="awaiting_command"
+                            and retained_run.get("status")=="cancelled"
+                            and isinstance(current_status.get("run"),dict)
+                            and current_status["run"].get("run_id")==run_id
+                            and current_status["run"].get("started_at")==current_session["created_at"]
+                            and type(current_status["run"].get("solver_steps")) is int
+                            and current_status["run"]["solver_steps"]==0
+                            and type(current_status["run"].get("solver_time")) in (int,float)
+                            and current_status["run"]["solver_time"]==0
+                        )
+                    )''')
     step_output = (
         '    if retained_current_run_sha256 is not None: probe["retained_current_run_sha256"]=retained_current_run_sha256'
     )

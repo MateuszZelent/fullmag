@@ -291,6 +291,14 @@ manualnego startu. Odrzuci claim/admission/worker, lease solvera lub hosta,
 rezerwację, niepustą kolejkę, zewnętrzny launch/exit/lease preparera i receipt
 retry. Nie uruchamia Solve ani ponownego startu.
 
+Po błędzie zewnętrznego preparera zaakceptowane polecenie Stop może zwrócić
+status runu `cancelled` i jednocześnie stan solvera `awaiting_command`.
+Dla `failed-external` taki stan wymaga zgodnego identyfikatora runu i czasu
+rozpoczęcia w obu widokach API, jawnych zer w `run.solver_steps` oraz
+`run.solver_time` i potwierdzenia anulowania w trwałym katalogu. Pole
+`total_steps` opisuje planowaną liczbę zadań. Weryfikacja nadal obejmuje
+receipt błędu, zwolniony lease, brak aktywnych rezerwacji i pustą kolejkę.
+
 Jeżeli działająca grupa pochodzi z pomyślnego `resume-volume`, podaj
 `--runtime-phase resume` oraz jego UUID w zachowanym dla zgodności argumencie
 `--iteration-attempt`. Domyślna faza to `iteration`. Plan i journal przypinają
