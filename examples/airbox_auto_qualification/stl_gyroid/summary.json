@@ -1,0 +1,1088 @@
+{
+  "gyroid-35.refined-raw": {
+    "nodes": 92265,
+    "tets": 581069,
+    "potential_p2": 766789,
+    "faces_over_two_owners": 0,
+    "status": "measured_diagnostic_only",
+    "interface": 63816,
+    "mean_ratio_below_01": 24520,
+    "groups": {
+      "probes/wall/all": {
+        "n": 379,
+        "passed": 300,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.5088555666733755,
+        "median_ratio": 0.7483125758415571,
+        "max_ratio": 5.513775959980555
+      },
+      "probes/wall/candidate": {
+        "n": 345,
+        "passed": 295,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.5254241765672965,
+        "median_ratio": 0.7226094610146906,
+        "max_ratio": 5.513775959980555
+      },
+      "probes/channel/all": {
+        "n": 107,
+        "passed": 105,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.5696892173189592,
+        "median_ratio": 0.4010892817967214,
+        "max_ratio": 4.000000000000018
+      },
+      "probes/channel/candidate": {
+        "n": 105,
+        "passed": 105,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.5817071676138301,
+        "median_ratio": 0.4003906787994995,
+        "max_ratio": 0.7641032726250568
+      },
+      "probes/wall/core": {
+        "n": 177,
+        "passed": 159,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.5299971154509495,
+        "median_ratio": 0.7083077823812586,
+        "max_ratio": 2.744520760544753
+      },
+      "probes/channel/core": {
+        "n": 60,
+        "passed": 60,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.5345166311179324,
+        "median_ratio": 0.40029176636287656,
+        "max_ratio": 0.7615162619863042
+      },
+      "validation/wall/all": {
+        "n": 503,
+        "passed": 305,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.6340795646024638,
+        "median_ratio": 0.8505227259966941,
+        "max_ratio": 12.84403575257699
+      },
+      "validation/wall/candidate": {
+        "n": 471,
+        "passed": 299,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.6447080803235948,
+        "median_ratio": 0.832861688748959,
+        "max_ratio": 12.84403575257699
+      },
+      "validation/channel/all": {
+        "n": 148,
+        "passed": 146,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.5350247688972931,
+        "median_ratio": 0.4047832091845335,
+        "max_ratio": 4.000000000000021
+      },
+      "validation/channel/candidate": {
+        "n": 146,
+        "passed": 146,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.5356221199631983,
+        "median_ratio": 0.4036279381576766,
+        "max_ratio": 0.7134051829510876
+      },
+      "validation/channel/core": {
+        "n": 95,
+        "passed": 95,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.5058971312662481,
+        "median_ratio": 0.3905680703690879,
+        "max_ratio": 0.6975150821855508
+      },
+      "validation/wall/core": {
+        "n": 246,
+        "passed": 179,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.6384446013397095,
+        "median_ratio": 0.7645448437937648,
+        "max_ratio": 12.84403575257699
+      }
+    }
+  },
+  "gyroid-35.refined": {
+    "nodes": 92265,
+    "tets": 559449,
+    "potential_p2": 745167,
+    "faces_over_two_owners": 4,
+    "repeated_tets": 2,
+    "status": "rejected_nonmanifold"
+  },
+  "gyroid-35.volume-raw": {
+    "nodes": 37084,
+    "tets": 210678,
+    "potential_p2": 285323,
+    "faces_over_two_owners": 0,
+    "status": "measured_diagnostic_only",
+    "interface": 63816,
+    "mean_ratio_below_01": 36121,
+    "groups": {
+      "probes/wall/all": {
+        "n": 379,
+        "passed": 91,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.929380160207011,
+        "median_ratio": 1.3262255055871384,
+        "max_ratio": 18.405330359570698
+      },
+      "probes/wall/candidate": {
+        "n": 345,
+        "passed": 83,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.9688196876291767,
+        "median_ratio": 1.310396828629771,
+        "max_ratio": 18.405330359570698
+      },
+      "probes/channel/all": {
+        "n": 107,
+        "passed": 101,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.5246946657591685,
+        "median_ratio": 0.6610721226065652,
+        "max_ratio": 4.000000000000018
+      },
+      "probes/channel/candidate": {
+        "n": 105,
+        "passed": 101,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.532125015420972,
+        "median_ratio": 0.6561597055719901,
+        "max_ratio": 1.4873701416028666
+      },
+      "probes/wall/core": {
+        "n": 177,
+        "passed": 42,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.9771933763393585,
+        "median_ratio": 1.3106933531164184,
+        "max_ratio": 18.405330359570698
+      },
+      "probes/channel/core": {
+        "n": 60,
+        "passed": 58,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.4604850511332366,
+        "median_ratio": 0.6212644046356199,
+        "max_ratio": 1.1934608338195072
+      },
+      "validation/wall/all": {
+        "n": 503,
+        "passed": 142,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.9362042231161533,
+        "median_ratio": 1.2564814405124027,
+        "max_ratio": 14.380985721712229
+      },
+      "validation/wall/candidate": {
+        "n": 471,
+        "passed": 138,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.9566992123936982,
+        "median_ratio": 1.2405778775915286,
+        "max_ratio": 14.380985721712229
+      },
+      "validation/channel/all": {
+        "n": 148,
+        "passed": 135,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.50473448913475,
+        "median_ratio": 0.6523322044118169,
+        "max_ratio": 4.000000000000021
+      },
+      "validation/channel/candidate": {
+        "n": 146,
+        "passed": 135,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.512650684559891,
+        "median_ratio": 0.6479032856643023,
+        "max_ratio": 1.3876886220362457
+      },
+      "validation/channel/core": {
+        "n": 95,
+        "passed": 89,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.505508856884341,
+        "median_ratio": 0.6448675804456205,
+        "max_ratio": 1.212503950869264
+      },
+      "validation/wall/core": {
+        "n": 246,
+        "passed": 85,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.9709501045576716,
+        "median_ratio": 1.1710129840544572,
+        "max_ratio": 10.33527619872527
+      }
+    }
+  },
+  "gyroid-35.volume": {
+    "nodes": 37084,
+    "tets": 197004,
+    "potential_p2": 271649,
+    "faces_over_two_owners": 0,
+    "status": "measured_diagnostic_only",
+    "interface": 63816,
+    "mean_ratio_below_01": 31528,
+    "groups": {
+      "probes/wall/all": {
+        "n": 379,
+        "passed": 99,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.9283894204526587,
+        "median_ratio": 1.2742177259788208,
+        "max_ratio": 14.41998510013456
+      },
+      "probes/wall/candidate": {
+        "n": 345,
+        "passed": 91,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.9749527550293243,
+        "median_ratio": 1.2720629534659447,
+        "max_ratio": 14.41998510013456
+      },
+      "probes/channel/all": {
+        "n": 107,
+        "passed": 100,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.3657899273774867,
+        "median_ratio": 0.6206901432490952,
+        "max_ratio": 4.000000000000018
+      },
+      "probes/channel/candidate": {
+        "n": 105,
+        "passed": 100,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.369296819330424,
+        "median_ratio": 0.616726916266744,
+        "max_ratio": 1.4873701416028666
+      },
+      "probes/wall/core": {
+        "n": 177,
+        "passed": 44,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.9774927581882658,
+        "median_ratio": 1.3066356567323123,
+        "max_ratio": 14.41998510013456
+      },
+      "probes/channel/core": {
+        "n": 60,
+        "passed": 57,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.244684201707803,
+        "median_ratio": 0.5856768006843831,
+        "max_ratio": 1.1934608338195072
+      },
+      "validation/wall/all": {
+        "n": 503,
+        "passed": 145,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.9505782872511049,
+        "median_ratio": 1.2857598492548847,
+        "max_ratio": 14.380985721712229
+      },
+      "validation/wall/candidate": {
+        "n": 471,
+        "passed": 140,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.9663380089234765,
+        "median_ratio": 1.2669842563120803,
+        "max_ratio": 14.380985721712229
+      },
+      "validation/channel/all": {
+        "n": 148,
+        "passed": 138,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.453122879820993,
+        "median_ratio": 0.6401029325703742,
+        "max_ratio": 4.000000000000021
+      },
+      "validation/channel/candidate": {
+        "n": 146,
+        "passed": 138,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.460864343042143,
+        "median_ratio": 0.6384000443424734,
+        "max_ratio": 1.2380915833569048
+      },
+      "validation/channel/core": {
+        "n": 95,
+        "passed": 90,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.3912876710261295,
+        "median_ratio": 0.6055761128939237,
+        "max_ratio": 1.2380915833569048
+      },
+      "validation/wall/core": {
+        "n": 246,
+        "passed": 88,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.9760590576995363,
+        "median_ratio": 1.1789667395095522,
+        "max_ratio": 12.055619628146765
+      }
+    }
+  },
+  "gyroid-47.expanded-raw-selected": {
+    "nodes": 190677,
+    "tets": 1206845,
+    "potential_p2": 1589821,
+    "faces_over_two_owners": 0,
+    "status": "measured_diagnostic_only",
+    "interface": 110328,
+    "mean_ratio_below_01": 21647,
+    "groups": {
+      "probes/wall/all": {
+        "n": 381,
+        "passed": 330,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.43037602049413687,
+        "median_ratio": 0.5905165156551498,
+        "max_ratio": 2.4546662598378624
+      },
+      "probes/wall/candidate": {
+        "n": 362,
+        "passed": 325,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.44112337859407863,
+        "median_ratio": 0.5815512697097399,
+        "max_ratio": 2.4546662598378624
+      },
+      "probes/channel/all": {
+        "n": 129,
+        "passed": 129,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.451349446677931,
+        "median_ratio": 0.3730720899573965,
+        "max_ratio": 0.64447159786551
+      },
+      "probes/channel/candidate": {
+        "n": 129,
+        "passed": 129,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.451349446677931,
+        "median_ratio": 0.3730720899573965,
+        "max_ratio": 0.64447159786551
+      },
+      "probes/wall/core": {
+        "n": 179,
+        "passed": 167,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.458327601028026,
+        "median_ratio": 0.5527708895370748,
+        "max_ratio": 1.8798807491260254
+      },
+      "probes/channel/core": {
+        "n": 73,
+        "passed": 73,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.4772834236132235,
+        "median_ratio": 0.3757267260497206,
+        "max_ratio": 0.6051365575312252
+      },
+      "validation/wall/all": {
+        "n": 502,
+        "passed": 406,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.4646911170577168,
+        "median_ratio": 0.5952152680222231,
+        "max_ratio": 5.504510421222828
+      },
+      "validation/wall/candidate": {
+        "n": 495,
+        "passed": 405,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.4691052886025753,
+        "median_ratio": 0.5868324702184287,
+        "max_ratio": 5.504510421222828
+      },
+      "validation/channel/all": {
+        "n": 149,
+        "passed": 149,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.427374724821004,
+        "median_ratio": 0.372991593351077,
+        "max_ratio": 0.7252204883351673
+      },
+      "validation/channel/candidate": {
+        "n": 149,
+        "passed": 149,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.427374724821004,
+        "median_ratio": 0.372991593351077,
+        "max_ratio": 0.7252204883351673
+      },
+      "validation/channel/core": {
+        "n": 93,
+        "passed": 93,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.3610019169421834,
+        "median_ratio": 0.36271025889659464,
+        "max_ratio": 0.7252204883351673
+      },
+      "validation/wall/core": {
+        "n": 251,
+        "passed": 212,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.49795558169415777,
+        "median_ratio": 0.5568107540558147,
+        "max_ratio": 5.504510421222828
+      }
+    }
+  },
+  "gyroid-47.expanded-raw": {
+    "nodes": 187330,
+    "tets": 1186075,
+    "potential_p2": 1562097,
+    "faces_over_two_owners": 0,
+    "status": "measured_diagnostic_only",
+    "interface": 110328,
+    "mean_ratio_below_01": 21614,
+    "groups": {
+      "probes/wall/all": {
+        "n": 381,
+        "passed": 325,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.4319521108978696,
+        "median_ratio": 0.5891563896535978,
+        "max_ratio": 2.4546662598381537
+      },
+      "probes/wall/candidate": {
+        "n": 362,
+        "passed": 321,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.4393784625372902,
+        "median_ratio": 0.5806842394387243,
+        "max_ratio": 2.4546662598381537
+      },
+      "probes/channel/all": {
+        "n": 129,
+        "passed": 129,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.4718939448880608,
+        "median_ratio": 0.3643076124543358,
+        "max_ratio": 0.6631954385250052
+      },
+      "probes/channel/candidate": {
+        "n": 129,
+        "passed": 129,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.4718939448880608,
+        "median_ratio": 0.3643076124543358,
+        "max_ratio": 0.6631954385250052
+      },
+      "probes/wall/core": {
+        "n": 179,
+        "passed": 164,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.4460944732222957,
+        "median_ratio": 0.5437822844517903,
+        "max_ratio": 1.5991453166694785
+      },
+      "probes/channel/core": {
+        "n": 73,
+        "passed": 73,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.4636877882816384,
+        "median_ratio": 0.37773747636182975,
+        "max_ratio": 0.5893251726221489
+      },
+      "validation/wall/all": {
+        "n": 502,
+        "passed": 411,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.47512286501311823,
+        "median_ratio": 0.5970248396919497,
+        "max_ratio": 6.188249428966648
+      },
+      "validation/wall/candidate": {
+        "n": 495,
+        "passed": 410,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.4776654149410946,
+        "median_ratio": 0.5862078284383906,
+        "max_ratio": 6.188249428966648
+      },
+      "validation/channel/all": {
+        "n": 149,
+        "passed": 149,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.45149096530277,
+        "median_ratio": 0.3746190360871698,
+        "max_ratio": 0.814938662145943
+      },
+      "validation/channel/candidate": {
+        "n": 149,
+        "passed": 149,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.45149096530277,
+        "median_ratio": 0.3746190360871698,
+        "max_ratio": 0.814938662145943
+      },
+      "validation/channel/core": {
+        "n": 93,
+        "passed": 93,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.4064579869092666,
+        "median_ratio": 0.3664461410947904,
+        "max_ratio": 0.6447462456693647
+      },
+      "validation/wall/core": {
+        "n": 251,
+        "passed": 215,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.49853780442684487,
+        "median_ratio": 0.5617045688145561,
+        "max_ratio": 6.188249428966648
+      }
+    }
+  },
+  "gyroid-47.refined-raw-selected": {
+    "nodes": 116319,
+    "tets": 718039,
+    "potential_p2": 952299,
+    "faces_over_two_owners": 0,
+    "status": "measured_diagnostic_only",
+    "interface": 110328,
+    "mean_ratio_below_01": 23846,
+    "groups": {
+      "probes/wall/all": {
+        "n": 381,
+        "passed": 320,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.49922793780784425,
+        "median_ratio": 0.6896943435160682,
+        "max_ratio": 2.9725630825673743
+      },
+      "probes/wall/candidate": {
+        "n": 362,
+        "passed": 316,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.5102505522135586,
+        "median_ratio": 0.674539412928767,
+        "max_ratio": 2.9725630825673743
+      },
+      "probes/channel/all": {
+        "n": 129,
+        "passed": 129,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.5998772980967444,
+        "median_ratio": 0.4005050792640401,
+        "max_ratio": 0.8372938727177477
+      },
+      "probes/channel/candidate": {
+        "n": 129,
+        "passed": 129,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.5998772980967444,
+        "median_ratio": 0.4005050792640401,
+        "max_ratio": 0.8372938727177477
+      },
+      "probes/wall/core": {
+        "n": 179,
+        "passed": 168,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.5227340692394933,
+        "median_ratio": 0.6500731384369295,
+        "max_ratio": 1.3702435575802956
+      },
+      "probes/channel/core": {
+        "n": 73,
+        "passed": 73,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.5998772980967444,
+        "median_ratio": 0.4145710486119866,
+        "max_ratio": 0.8372938727177477
+      },
+      "validation/wall/all": {
+        "n": 502,
+        "passed": 338,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.627234270855949,
+        "median_ratio": 0.7890650670510393,
+        "max_ratio": 11.903455417276353
+      },
+      "validation/wall/candidate": {
+        "n": 495,
+        "passed": 337,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.6304299336420525,
+        "median_ratio": 0.7872282454533226,
+        "max_ratio": 11.903455417276353
+      },
+      "validation/channel/all": {
+        "n": 149,
+        "passed": 149,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.5197182644682845,
+        "median_ratio": 0.39988601394191337,
+        "max_ratio": 0.760986388738607
+      },
+      "validation/channel/candidate": {
+        "n": 149,
+        "passed": 149,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.5197182644682845,
+        "median_ratio": 0.39988601394191337,
+        "max_ratio": 0.760986388738607
+      },
+      "validation/channel/core": {
+        "n": 93,
+        "passed": 93,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.544047707225726,
+        "median_ratio": 0.4131149882209613,
+        "max_ratio": 0.760986388738607
+      },
+      "validation/wall/core": {
+        "n": 251,
+        "passed": 181,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.6453229967654824,
+        "median_ratio": 0.7337108937432383,
+        "max_ratio": 11.903455417276353
+      }
+    }
+  },
+  "gyroid-47.refined-raw": {
+    "nodes": 113246,
+    "tets": 700249,
+    "potential_p2": 927959,
+    "faces_over_two_owners": 0,
+    "status": "measured_diagnostic_only",
+    "interface": 110328,
+    "mean_ratio_below_01": 23785,
+    "groups": {
+      "probes/wall/all": {
+        "n": 381,
+        "passed": 319,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.5186392976029621,
+        "median_ratio": 0.7101153868058151,
+        "max_ratio": 2.972563082567258
+      },
+      "probes/wall/candidate": {
+        "n": 362,
+        "passed": 316,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.5248842328247135,
+        "median_ratio": 0.6978185881184715,
+        "max_ratio": 2.972563082567258
+      },
+      "probes/channel/all": {
+        "n": 129,
+        "passed": 129,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.493726152803393,
+        "median_ratio": 0.3871974384114171,
+        "max_ratio": 0.7625591287983083
+      },
+      "probes/channel/candidate": {
+        "n": 129,
+        "passed": 129,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.493726152803393,
+        "median_ratio": 0.3871974384114171,
+        "max_ratio": 0.7625591287983083
+      },
+      "probes/wall/core": {
+        "n": 179,
+        "passed": 166,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.5448390748726429,
+        "median_ratio": 0.6881434954822057,
+        "max_ratio": 1.3702435575803193
+      },
+      "probes/channel/core": {
+        "n": 73,
+        "passed": 73,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.4881141030145926,
+        "median_ratio": 0.38942476042701457,
+        "max_ratio": 0.6503118721790323
+      },
+      "validation/wall/all": {
+        "n": 502,
+        "passed": 338,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.6431227968202883,
+        "median_ratio": 0.8011171229859813,
+        "max_ratio": 14.114244070862282
+      },
+      "validation/wall/candidate": {
+        "n": 495,
+        "passed": 337,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.6469861025767188,
+        "median_ratio": 0.7948882208237344,
+        "max_ratio": 14.114244070862282
+      },
+      "validation/channel/all": {
+        "n": 149,
+        "passed": 149,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.5266112132784664,
+        "median_ratio": 0.40660699752746376,
+        "max_ratio": 0.7445520876178371
+      },
+      "validation/channel/candidate": {
+        "n": 149,
+        "passed": 149,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.5266112132784664,
+        "median_ratio": 0.40660699752746376,
+        "max_ratio": 0.7445520876178371
+      },
+      "validation/channel/core": {
+        "n": 93,
+        "passed": 93,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.5122267161705842,
+        "median_ratio": 0.4014654622806591,
+        "max_ratio": 0.7445520876178371
+      },
+      "validation/wall/core": {
+        "n": 251,
+        "passed": 178,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.6725922599357234,
+        "median_ratio": 0.7471261402945959,
+        "max_ratio": 14.114244070862282
+      }
+    }
+  },
+  "gyroid-47.refined": {
+    "nodes": 113246,
+    "tets": 671760,
+    "potential_p2": 899470,
+    "faces_over_two_owners": 0,
+    "status": "measured_diagnostic_only",
+    "interface": 110328,
+    "mean_ratio_below_01": 17133,
+    "groups": {
+      "probes/wall/all": {
+        "n": 381,
+        "passed": 324,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.5150100278943922,
+        "median_ratio": 0.7110493808154549,
+        "max_ratio": 2.972563082567258
+      },
+      "probes/wall/candidate": {
+        "n": 362,
+        "passed": 321,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.5255219252777641,
+        "median_ratio": 0.694801358799161,
+        "max_ratio": 2.972563082567258
+      },
+      "probes/channel/all": {
+        "n": 129,
+        "passed": 129,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.5091975285429202,
+        "median_ratio": 0.38942476042701457,
+        "max_ratio": 0.7625591287983083
+      },
+      "probes/channel/candidate": {
+        "n": 129,
+        "passed": 129,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.5091975285429202,
+        "median_ratio": 0.38942476042701457,
+        "max_ratio": 0.7625591287983083
+      },
+      "probes/wall/core": {
+        "n": 179,
+        "passed": 170,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.545129848395834,
+        "median_ratio": 0.6849894986625077,
+        "max_ratio": 1.3702435575803193
+      },
+      "probes/channel/core": {
+        "n": 73,
+        "passed": 73,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.4881141030145926,
+        "median_ratio": 0.3905467724391203,
+        "max_ratio": 0.6503118721790323
+      },
+      "validation/wall/all": {
+        "n": 502,
+        "passed": 337,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.6200720373930394,
+        "median_ratio": 0.7975402373439822,
+        "max_ratio": 12.444283071998862
+      },
+      "validation/wall/candidate": {
+        "n": 495,
+        "passed": 336,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.6264397010415613,
+        "median_ratio": 0.796139133140027,
+        "max_ratio": 12.444283071998862
+      },
+      "validation/channel/all": {
+        "n": 149,
+        "passed": 149,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.5237810968190864,
+        "median_ratio": 0.40660699752746376,
+        "max_ratio": 0.7445520876178371
+      },
+      "validation/channel/candidate": {
+        "n": 149,
+        "passed": 149,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.5237810968190864,
+        "median_ratio": 0.40660699752746376,
+        "max_ratio": 0.7445520876178371
+      },
+      "validation/channel/core": {
+        "n": 93,
+        "passed": 93,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 1.503438474638834,
+        "median_ratio": 0.4014925291755207,
+        "max_ratio": 0.7445520876178371
+      },
+      "validation/wall/core": {
+        "n": 251,
+        "passed": 178,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.6462839538551743,
+        "median_ratio": 0.749670865321329,
+        "max_ratio": 12.444283071998862
+      }
+    }
+  },
+  "gyroid-47.volume-raw-selected": {
+    "nodes": 65829,
+    "tets": 361689,
+    "potential_p2": 494969,
+    "faces_over_two_owners": 0,
+    "status": "measured_diagnostic_only",
+    "interface": 110328,
+    "mean_ratio_below_01": 38374,
+    "groups": {
+      "probes/wall/all": {
+        "n": 381,
+        "passed": 161,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.8302174468373866,
+        "median_ratio": 1.0625783723548181,
+        "max_ratio": 24.692139271420686
+      },
+      "probes/wall/candidate": {
+        "n": 362,
+        "passed": 158,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.8518781641977715,
+        "median_ratio": 1.0567061930466652,
+        "max_ratio": 24.692139271420686
+      },
+      "probes/channel/all": {
+        "n": 129,
+        "passed": 122,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.3613039950487402,
+        "median_ratio": 0.6240081670348968,
+        "max_ratio": 1.4981704688123776
+      },
+      "probes/channel/candidate": {
+        "n": 129,
+        "passed": 122,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.3613039950487402,
+        "median_ratio": 0.6240081670348968,
+        "max_ratio": 1.4981704688123776
+      },
+      "probes/wall/core": {
+        "n": 179,
+        "passed": 75,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.9182358381731572,
+        "median_ratio": 1.0860866903092359,
+        "max_ratio": 6.524379807285409
+      },
+      "probes/channel/core": {
+        "n": 73,
+        "passed": 70,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.272264122514917,
+        "median_ratio": 0.5931673027502663,
+        "max_ratio": 1.1338624875127565
+      },
+      "validation/wall/all": {
+        "n": 502,
+        "passed": 203,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.8704398569103491,
+        "median_ratio": 1.1427761376167216,
+        "max_ratio": 23.898050925554344
+      },
+      "validation/wall/candidate": {
+        "n": 495,
+        "passed": 202,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.8743402668639367,
+        "median_ratio": 1.1320294550916847,
+        "max_ratio": 23.898050925554344
+      },
+      "validation/channel/all": {
+        "n": 149,
+        "passed": 144,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.4593651031568333,
+        "median_ratio": 0.6258262387316541,
+        "max_ratio": 1.5930695515287037
+      },
+      "validation/channel/candidate": {
+        "n": 149,
+        "passed": 144,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.4593651031568333,
+        "median_ratio": 0.6258262387316541,
+        "max_ratio": 1.5930695515287037
+      },
+      "validation/channel/core": {
+        "n": 93,
+        "passed": 91,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.3715635285454773,
+        "median_ratio": 0.5987431690875415,
+        "max_ratio": 1.334926542347759
+      },
+      "validation/wall/core": {
+        "n": 251,
+        "passed": 109,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.9164586921112805,
+        "median_ratio": 1.0935848831684307,
+        "max_ratio": 23.898050925554344
+      }
+    }
+  },
+  "gyroid-47.volume-raw": {
+    "nodes": 63123,
+    "tets": 348366,
+    "potential_p2": 475089,
+    "faces_over_two_owners": 0,
+    "status": "measured_diagnostic_only",
+    "interface": 110328,
+    "mean_ratio_below_01": 38416,
+    "groups": {
+      "probes/wall/all": {
+        "n": 381,
+        "passed": 155,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.850670581984991,
+        "median_ratio": 1.0992594226228183,
+        "max_ratio": 17.440497764171578
+      },
+      "probes/wall/candidate": {
+        "n": 362,
+        "passed": 152,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.8769813415820131,
+        "median_ratio": 1.097225531480304,
+        "max_ratio": 17.440497764171578
+      },
+      "probes/channel/all": {
+        "n": 129,
+        "passed": 121,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.627148009774552,
+        "median_ratio": 0.6510792095859997,
+        "max_ratio": 1.288699294063399
+      },
+      "probes/channel/candidate": {
+        "n": 129,
+        "passed": 121,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.627148009774552,
+        "median_ratio": 0.6510792095859997,
+        "max_ratio": 1.288699294063399
+      },
+      "probes/wall/core": {
+        "n": 179,
+        "passed": 77,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.9210764064541013,
+        "median_ratio": 1.0611397948502637,
+        "max_ratio": 5.1998920235115
+      },
+      "probes/channel/core": {
+        "n": 73,
+        "passed": 70,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.3236168093010754,
+        "median_ratio": 0.6079583097429595,
+        "max_ratio": 1.133862487512757
+      },
+      "validation/wall/all": {
+        "n": 502,
+        "passed": 201,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.8630973625666778,
+        "median_ratio": 1.1387775032281175,
+        "max_ratio": 14.38147018459194
+      },
+      "validation/wall/candidate": {
+        "n": 495,
+        "passed": 200,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.8660863332453781,
+        "median_ratio": 1.133549841730953,
+        "max_ratio": 14.38147018459194
+      },
+      "validation/channel/all": {
+        "n": 149,
+        "passed": 138,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.483186263326363,
+        "median_ratio": 0.6435376636474989,
+        "max_ratio": 1.3349265423477572
+      },
+      "validation/channel/candidate": {
+        "n": 149,
+        "passed": 138,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.483186263326363,
+        "median_ratio": 0.6435376636474989,
+        "max_ratio": 1.3349265423477572
+      },
+      "validation/channel/core": {
+        "n": 93,
+        "passed": 88,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 2.333304942777759,
+        "median_ratio": 0.6217505937554137,
+        "max_ratio": 1.3349265423477572
+      },
+      "validation/wall/core": {
+        "n": 251,
+        "passed": 112,
+        "min_coverage": 1.0,
+        "median_max_chord_nm": 0.9136116652498514,
+        "median_ratio": 1.0641907759089002,
+        "max_ratio": 14.38147018459194
+      }
+    }
+  },
+  "gyroid-47.volume": {
+    "nodes": 63123,
+    "tets": 327333,
+    "potential_p2": 454056,
+    "faces_over_two_owners": 1,
+    "repeated_tets": 1,
+    "status": "rejected_nonmanifold"
+  }
+}

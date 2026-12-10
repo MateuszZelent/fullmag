@@ -1,0 +1,19 @@
+{
+  "sha256": "6c0d4258eb0cdc2515b746dde097424cff7156ddc3de8fb56edbede7c86fe981",
+  "triangles": 23856,
+  "vertices": 11908,
+  "euler": -20,
+  "components": [
+    {
+      "component": 0,
+      "triangles": 23856,
+      "depth": 0,
+      "euler": -20,
+      "genus": 11,
+      "signed_volume_m3": 1.57558430563261e-23
+    }
+  ],
+  "unit_m": 1.0,
+  "source": "binary STL",
+  "status": "closed_shells_verified"
+}

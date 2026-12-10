@@ -1,0 +1,59 @@
+{
+  "volume-raw-selected": {
+    "P2": 494969,
+    "tets": 361689,
+    "q_below_01": 38374,
+    "wall": {
+      "n": 251,
+      "pass_thickness": 183,
+      "pass_full": 109,
+      "median_max_nm": 0.9164586921112805,
+      "max_ratio": 23.898050925554344
+    },
+    "channel": {
+      "n": 93,
+      "pass_thickness": 91,
+      "pass_full": 91,
+      "median_max_nm": 2.3715635285454773,
+      "max_ratio": 1.334926542347759
+    }
+  },
+  "refined-raw-selected": {
+    "P2": 952299,
+    "tets": 718039,
+    "q_below_01": 23846,
+    "wall": {
+      "n": 251,
+      "pass_thickness": 247,
+      "pass_full": 181,
+      "median_max_nm": 0.6453229967654824,
+      "max_ratio": 11.903455417276353
+    },
+    "channel": {
+      "n": 93,
+      "pass_thickness": 93,
+      "pass_full": 93,
+      "median_max_nm": 1.544047707225726,
+      "max_ratio": 0.760986388738607
+    }
+  },
+  "expanded-raw-selected": {
+    "P2": 1589821,
+    "tets": 1206845,
+    "q_below_01": 21647,
+    "wall": {
+      "n": 251,
+      "pass_thickness": 251,
+      "pass_full": 212,
+      "median_max_nm": 0.49795558169415777,
+      "max_ratio": 5.504510421222828
+    },
+    "channel": {
+      "n": 93,
+      "pass_thickness": 93,
+      "pass_full": 93,
+      "median_max_nm": 1.3610019169421834,
+      "max_ratio": 0.7252204883351673
+    }
+  }
+}

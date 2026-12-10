@@ -1,0 +1,84 @@
+{
+  "revision": "7045999dcbeabe109ec6a33798c04aa569f5d4b0",
+  "expected_message": "automatic mesh preparation requires native OCC magnetic bodies",
+  "cases": [
+    {
+      "triangles": 23856,
+      "stl_sha256": "6c0d4258eb0cdc2515b746dde097424cff7156ddc3de8fb56edbede7c86fe981",
+      "routes": {
+        "preview_size": {
+          "error": "ValueError",
+          "message": "automatic mesh preparation requires native OCC magnetic bodies"
+        },
+        "preview_mesh": {
+          "error": "ValueError",
+          "message": "automatic mesh preparation requires native OCC magnetic bodies"
+        },
+        "air": {
+          "error": "ValueError",
+          "message": "automatic mesh preparation requires native OCC magnetic bodies"
+        },
+        "body": {
+          "error": "ValueError",
+          "message": "automatic mesh preparation requires native OCC magnetic bodies"
+        },
+        "air_and_body": {
+          "error": "ValueError",
+          "message": "automatic mesh preparation requires native OCC magnetic bodies"
+        }
+      }
+    },
+    {
+      "triangles": 63816,
+      "stl_sha256": "fac75f73a20e52d5262dd23400459dd202305ea4a262adf2a04bb52bb5db6383",
+      "routes": {
+        "preview_size": {
+          "error": "ValueError",
+          "message": "automatic mesh preparation requires native OCC magnetic bodies"
+        },
+        "preview_mesh": {
+          "error": "ValueError",
+          "message": "automatic mesh preparation requires native OCC magnetic bodies"
+        },
+        "air": {
+          "error": "ValueError",
+          "message": "automatic mesh preparation requires native OCC magnetic bodies"
+        },
+        "body": {
+          "error": "ValueError",
+          "message": "automatic mesh preparation requires native OCC magnetic bodies"
+        },
+        "air_and_body": {
+          "error": "ValueError",
+          "message": "automatic mesh preparation requires native OCC magnetic bodies"
+        }
+      }
+    },
+    {
+      "triangles": 110328,
+      "stl_sha256": "f1055a7352983899d6248a03c59ff0e76ccc155fdd0c292160d344b599573786",
+      "routes": {
+        "preview_size": {
+          "error": "ValueError",
+          "message": "automatic mesh preparation requires native OCC magnetic bodies"
+        },
+        "preview_mesh": {
+          "error": "ValueError",
+          "message": "automatic mesh preparation requires native OCC magnetic bodies"
+        },
+        "air": {
+          "error": "ValueError",
+          "message": "automatic mesh preparation requires native OCC magnetic bodies"
+        },
+        "body": {
+          "error": "ValueError",
+          "message": "automatic mesh preparation requires native OCC magnetic bodies"
+        },
+        "air_and_body": {
+          "error": "ValueError",
+          "message": "automatic mesh preparation requires native OCC magnetic bodies"
+        }
+      }
+    }
+  ]
+}

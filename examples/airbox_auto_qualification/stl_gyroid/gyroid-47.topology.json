@@ -1,0 +1,35 @@
+{
+  "sha256": "f1055a7352983899d6248a03c59ff0e76ccc155fdd0c292160d344b599573786",
+  "triangles": 110328,
+  "vertices": 55162,
+  "euler": -2,
+  "components": [
+    {
+      "component": 0,
+      "triangles": 96,
+      "depth": 0,
+      "euler": 2,
+      "genus": 0,
+      "signed_volume_m3": 1.1864054759439255e-27
+    },
+    {
+      "component": 1,
+      "triangles": 110136,
+      "depth": 0,
+      "euler": -6,
+      "genus": 4,
+      "signed_volume_m3": 1.642685188868054e-23
+    },
+    {
+      "component": 2,
+      "triangles": 96,
+      "depth": 0,
+      "euler": 2,
+      "genus": 0,
+      "signed_volume_m3": 1.1864054759439255e-27
+    }
+  ],
+  "unit_m": 1.0,
+  "source": "binary STL",
+  "status": "closed_shells_verified"
+}

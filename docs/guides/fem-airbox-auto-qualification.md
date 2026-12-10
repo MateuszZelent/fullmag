@@ -211,3 +211,7 @@ kwalifikacji. Najdłuższy odcinek w rowku miał 0,754 nm, a w otworze 0,846 nm.
 Kwalifikacja obejmuje zadany stan początkowy i jeden krok solvera. Dla oceny
 zbieżności w trakcie relaksacji potrzebne są niezależnie zagęszczane siatki,
 te same obserwable i inne orientacje magnetyzacji.
+
+## Wyniki i prezentacja
+
+Raport zawiera wyniki dla dwóch warstw, zakrzywionych powłok i pasków z otworem. Obejmuje też odnośnik do osobnego eksperymentu dla gyroidu z STL. [Raport i prezentacja](fem-airbox-auto-results.md)

@@ -1,0 +1,392 @@
+{
+  "sha256": "f1055a7352983899d6248a03c59ff0e76ccc155fdd0c292160d344b599573786",
+  "condition": "Robin",
+  "samples": {
+    "wall": 24,
+    "channel": 32,
+    "control_wall": 251,
+    "control_channel": 93
+  },
+  "candidates": {
+    "80": {
+      "solver": {
+        "23": {
+          "converged": true,
+          "iterations": 107,
+          "relative_residual": 6.859085810981472e-11,
+          "max_iterations": 200,
+          "dofs": 12167,
+          "counts": [
+            23,
+            23,
+            23
+          ],
+          "spacing_m": [
+            3.4782608695652176e-09,
+            3.4782608695652176e-09,
+            3.4782608695652176e-09
+          ]
+        },
+        "46": {
+          "converged": true,
+          "iterations": 218,
+          "relative_residual": 8.36833419832191e-11,
+          "max_iterations": 368,
+          "dofs": 97336,
+          "counts": [
+            46,
+            46,
+            46
+          ],
+          "spacing_m": [
+            1.7391304347826088e-09,
+            1.7391304347826088e-09,
+            1.7391304347826088e-09
+          ]
+        }
+      },
+      "roi": {
+        "wall": {
+          "correction_rms_Apm": 1859.790137561398,
+          "discretization_rms_Apm": 3.2464130766551427,
+          "max_Apm": 2222.8161983159102,
+          "estimated_Apm": 1863.0365506380533,
+          "limit_Apm": 5122.851774879901,
+          "ratio": 0.3636717657484302,
+          "delta_from_120_rms_Apm": 1334.9060848822699,
+          "delta_from_120_max_Apm": 1667.0071009207284
+        },
+        "channel": {
+          "correction_rms_Apm": 1820.689628091663,
+          "discretization_rms_Apm": 3.645820316847581,
+          "max_Apm": 1964.1727838724694,
+          "estimated_Apm": 1824.3354484085107,
+          "limit_Apm": 1575.895293504864,
+          "ratio": 1.1576501661802063,
+          "delta_from_120_rms_Apm": 1298.0307034300122,
+          "delta_from_120_max_Apm": 1427.463599431484
+        },
+        "control_wall": {
+          "correction_rms_Apm": 1814.2097741892228,
+          "discretization_rms_Apm": 3.222891728063502,
+          "max_Apm": 1948.6976726063815,
+          "estimated_Apm": 1817.4326659172864,
+          "delta_from_120_rms_Apm": 1292.1530266129041,
+          "delta_from_120_max_Apm": 1415.4889551872734
+        },
+        "control_channel": {
+          "correction_rms_Apm": 1790.6242707653141,
+          "discretization_rms_Apm": 3.5509545728246596,
+          "max_Apm": 1892.4684821032774,
+          "estimated_Apm": 1794.1752253381387,
+          "delta_from_120_rms_Apm": 1270.3699384180968,
+          "delta_from_120_max_Apm": 1362.4916920610558
+        }
+      }
+    },
+    "120": {
+      "solver": {
+        "23": {
+          "converged": true,
+          "iterations": 97,
+          "relative_residual": 7.301725627252506e-11,
+          "max_iterations": 200,
+          "dofs": 12167,
+          "counts": [
+            23,
+            23,
+            23
+          ],
+          "spacing_m": [
+            5.217391304347827e-09,
+            5.217391304347827e-09,
+            5.217391304347827e-09
+          ]
+        },
+        "46": {
+          "converged": true,
+          "iterations": 198,
+          "relative_residual": 8.85386743213571e-11,
+          "max_iterations": 368,
+          "dofs": 97336,
+          "counts": [
+            46,
+            46,
+            46
+          ],
+          "spacing_m": [
+            2.6086956521739135e-09,
+            2.6086956521739135e-09,
+            2.6086956521739135e-09
+          ]
+        }
+      },
+      "roi": {
+        "wall": {
+          "correction_rms_Apm": 526.0014412940842,
+          "discretization_rms_Apm": 1.2620492525440608,
+          "max_Apm": 556.0423978828431,
+          "estimated_Apm": 527.2634905466283,
+          "limit_Apm": 5122.851774879901,
+          "ratio": 0.10292382323690974,
+          "delta_from_120_rms_Apm": 0.0,
+          "delta_from_120_max_Apm": 0.0
+        },
+        "channel": {
+          "correction_rms_Apm": 523.0072824073757,
+          "discretization_rms_Apm": 1.5068354503699288,
+          "max_Apm": 537.4908591050897,
+          "estimated_Apm": 524.5141178577456,
+          "limit_Apm": 1575.895293504864,
+          "ratio": 0.33283563953744794,
+          "delta_from_120_rms_Apm": 0.0,
+          "delta_from_120_max_Apm": 0.0
+        },
+        "control_wall": {
+          "correction_rms_Apm": 522.3046487326463,
+          "discretization_rms_Apm": 1.3819154939212503,
+          "max_Apm": 533.92141933,
+          "estimated_Apm": 523.6865642265676,
+          "delta_from_120_rms_Apm": 0.0,
+          "delta_from_120_max_Apm": 0.0
+        },
+        "control_channel": {
+          "correction_rms_Apm": 520.3229797995198,
+          "discretization_rms_Apm": 1.4858171800498325,
+          "max_Apm": 530.0558661279088,
+          "estimated_Apm": 521.8087969795696,
+          "delta_from_120_rms_Apm": 0.0,
+          "delta_from_120_max_Apm": 0.0
+        }
+      }
+    },
+    "160": {
+      "solver": {
+        "23": {
+          "converged": true,
+          "iterations": 94,
+          "relative_residual": 8.923829394257944e-11,
+          "max_iterations": 200,
+          "dofs": 12167,
+          "counts": [
+            23,
+            23,
+            23
+          ],
+          "spacing_m": [
+            6.956521739130435e-09,
+            6.956521739130435e-09,
+            6.956521739130435e-09
+          ]
+        },
+        "46": {
+          "converged": true,
+          "iterations": 192,
+          "relative_residual": 9.639288026318009e-11,
+          "max_iterations": 368,
+          "dofs": 97336,
+          "counts": [
+            46,
+            46,
+            46
+          ],
+          "spacing_m": [
+            3.4782608695652176e-09,
+            3.4782608695652176e-09,
+            3.4782608695652176e-09
+          ]
+        }
+      },
+      "roi": {
+        "wall": {
+          "correction_rms_Apm": 219.5529142562535,
+          "discretization_rms_Apm": 0.620551031984241,
+          "max_Apm": 224.18861012364195,
+          "estimated_Apm": 220.17346528823774,
+          "limit_Apm": 5122.851774879901,
+          "ratio": 0.042978691354660446,
+          "delta_from_120_rms_Apm": 306.5011108647526,
+          "delta_from_120_max_Apm": 331.88364418985424
+        },
+        "channel": {
+          "correction_rms_Apm": 219.27413746017552,
+          "discretization_rms_Apm": 0.6650502086084824,
+          "max_Apm": 222.5311183812289,
+          "estimated_Apm": 219.939187668784,
+          "limit_Apm": 1575.895293504864,
+          "ratio": 0.13956459453573788,
+          "delta_from_120_rms_Apm": 303.74769229185677,
+          "delta_from_120_max_Apm": 314.9608947469899
+        },
+        "control_wall": {
+          "correction_rms_Apm": 219.06282743887462,
+          "discretization_rms_Apm": 0.6482725013374262,
+          "max_Apm": 221.70019210193624,
+          "estimated_Apm": 219.71109994021205,
+          "delta_from_120_rms_Apm": 303.2536752683111,
+          "delta_from_120_max_Apm": 312.8721854621634
+        },
+        "control_channel": {
+          "correction_rms_Apm": 218.74967084313909,
+          "discretization_rms_Apm": 0.6802581799118274,
+          "max_Apm": 220.77141722302127,
+          "estimated_Apm": 219.4299290230509,
+          "delta_from_120_rms_Apm": 301.5764285481982,
+          "delta_from_120_max_Apm": 309.290366953144
+        }
+      }
+    },
+    "200": {
+      "solver": {
+        "23": {
+          "converged": true,
+          "iterations": 93,
+          "relative_residual": 7.089022005619314e-11,
+          "max_iterations": 200,
+          "dofs": 12167,
+          "counts": [
+            23,
+            23,
+            23
+          ],
+          "spacing_m": [
+            8.695652173913043e-09,
+            8.695652173913043e-09,
+            8.695652173913043e-09
+          ]
+        },
+        "46": {
+          "converged": true,
+          "iterations": 190,
+          "relative_residual": 8.346173014836275e-11,
+          "max_iterations": 368,
+          "dofs": 97336,
+          "counts": [
+            46,
+            46,
+            46
+          ],
+          "spacing_m": [
+            4.347826086956522e-09,
+            4.347826086956522e-09,
+            4.347826086956522e-09
+          ]
+        }
+      },
+      "roi": {
+        "wall": {
+          "correction_rms_Apm": 112.06482635987192,
+          "discretization_rms_Apm": 0.33198960203782496,
+          "max_Apm": 113.13085122533664,
+          "estimated_Apm": 112.39681596190974,
+          "limit_Apm": 5122.851774879901,
+          "ratio": 0.02194028265917273,
+          "delta_from_120_rms_Apm": 413.9749166786492,
+          "delta_from_120_max_Apm": 442.9398961454615
+        },
+        "channel": {
+          "correction_rms_Apm": 112.04937679869029,
+          "discretization_rms_Apm": 0.34705166210544186,
+          "max_Apm": 113.09749279149958,
+          "estimated_Apm": 112.39642846079573,
+          "limit_Apm": 1575.895293504864,
+          "ratio": 0.07132226926753546,
+          "delta_from_120_rms_Apm": 410.9687724901842,
+          "delta_from_120_max_Apm": 424.3948648648288
+        },
+        "control_wall": {
+          "correction_rms_Apm": 111.97369016893938,
+          "discretization_rms_Apm": 0.3542698113901765,
+          "max_Apm": 112.82196506785417,
+          "estimated_Apm": 112.32795998032957,
+          "delta_from_120_rms_Apm": 410.34003145975277,
+          "delta_from_120_max_Apm": 421.4344660157883
+        },
+        "control_channel": {
+          "correction_rms_Apm": 111.8964882876298,
+          "discretization_rms_Apm": 0.3617425350645749,
+          "max_Apm": 112.51941149182454,
+          "estimated_Apm": 112.25823082269437,
+          "delta_from_120_rms_Apm": 408.42889534555394,
+          "delta_from_120_max_Apm": 417.5414785464627
+        }
+      }
+    },
+    "240": {
+      "solver": {
+        "23": {
+          "converged": true,
+          "iterations": 93,
+          "relative_residual": 6.410614347149612e-11,
+          "max_iterations": 200,
+          "dofs": 12167,
+          "counts": [
+            23,
+            23,
+            23
+          ],
+          "spacing_m": [
+            1.0434782608695654e-08,
+            1.0434782608695654e-08,
+            1.0434782608695654e-08
+          ]
+        },
+        "46": {
+          "converged": true,
+          "iterations": 190,
+          "relative_residual": 7.7553140912036e-11,
+          "max_iterations": 368,
+          "dofs": 97336,
+          "counts": [
+            46,
+            46,
+            46
+          ],
+          "spacing_m": [
+            5.217391304347827e-09,
+            5.217391304347827e-09,
+            5.217391304347827e-09
+          ]
+        }
+      },
+      "roi": {
+        "wall": {
+          "correction_rms_Apm": 64.78145790202123,
+          "discretization_rms_Apm": 0.19881346218923482,
+          "max_Apm": 65.17224534195537,
+          "estimated_Apm": 64.98027136421047,
+          "limit_Apm": 5122.851774879901,
+          "ratio": 0.012684394204580288,
+          "delta_from_120_rms_Apm": 461.24559950610495,
+          "delta_from_120_max_Apm": 490.9575401555074
+        },
+        "channel": {
+          "correction_rms_Apm": 64.79307855170497,
+          "discretization_rms_Apm": 0.20867703721862255,
+          "max_Apm": 65.20909723018764,
+          "estimated_Apm": 65.00175558892359,
+          "limit_Apm": 1575.895293504864,
+          "ratio": 0.04124750918213397,
+          "delta_from_120_rms_Apm": 458.2216564365609,
+          "delta_from_120_max_Apm": 472.2831482471353
+        },
+        "control_wall": {
+          "correction_rms_Apm": 64.75955869829214,
+          "discretization_rms_Apm": 0.20869511962299525,
+          "max_Apm": 65.11998209563045,
+          "estimated_Apm": 64.96825381791514,
+          "delta_from_120_rms_Apm": 457.55135375209045,
+          "delta_from_120_max_Apm": 468.98068755947486
+        },
+        "control_channel": {
+          "correction_rms_Apm": 64.73436984855142,
+          "discretization_rms_Apm": 0.2122476206091378,
+          "max_Apm": 64.9751646919755,
+          "estimated_Apm": 64.94661746916056,
+          "delta_from_120_rms_Apm": 455.5902753123767,
+          "delta_from_120_max_Apm": 465.08438181413715
+        }
+      }
+    }
+  }
+}
