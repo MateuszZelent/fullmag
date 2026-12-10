@@ -380,6 +380,8 @@ FIELD_MAP_SOURCE_SCOPE = 'frontend-field-map-source'
 
 AIRBOX_TESTS = (
     'src/kernel/api/ControlRoomApi.test.ts',
+    'src/kernel/visualization/visualizationDisplayResolution.test.ts',
+    'src/modules/inspector/panels/ObjectVisualizationPanel.accessibility.test.tsx',
     'src/modules/inspector/inspectors/universe/AirboxExtentControl.dom.test.tsx',
     'src/modules/inspector/panels/airbox/FdmAirboxAndSlicesSpecs.dom.test.tsx',
     'src/modules/inspector/panels/airbox/airboxMeshInspectorModel.test.ts',
@@ -390,6 +392,8 @@ AIRBOX_TESTS = (
     'src/modules/viewport-3d/viewport3dMultilayerDomainAdapter.test.ts',
 )
 AIRBOX_FILES = (
+    'src/modules/inspector/panels/ObjectVisualizationPanel.tsx',
+    'src/modules/inspector/panels/ObjectVisualizationTargetSection.tsx',
     'src/kernel/api/ControlRoomApi.ts',
     'src/kernel/api/apiPaths.ts',
     'src/kernel/api/apiTypes.ts',

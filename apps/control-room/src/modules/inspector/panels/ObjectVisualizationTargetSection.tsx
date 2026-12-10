@@ -305,6 +305,7 @@ export function VisualizationDisplayPassesSection({
 
 export function VisualizationRenderModeSection({
   artifactInspection = false,
+  staleAirboxPreview = false,
   settings,
   displaySettings,
   passControlsDisabled,
@@ -313,6 +314,7 @@ export function VisualizationRenderModeSection({
   target,
 }: {
   artifactInspection?: boolean;
+  staleAirboxPreview?: boolean;
   settings: VisualizationTargetSettings;
   displaySettings: VisualizationTargetSettings;
   passControlsDisabled: boolean;
@@ -324,16 +326,22 @@ export function VisualizationRenderModeSection({
   // A field-colored surface waits for a quantity before it can draw. Keep its
   // selected mode editable while the user chooses that quantity.
   const currentMode = resolveVisualizationDisplayMode(passControlsDisabled ? displaySettings : settings);
+  // A retained FEM mesh can show its edges even when field passes are stale.
+  const preview = staleAirboxPreview && target.kind === "airbox";
   const renderModeOptions = RENDER_MODE_VALUES.filter(
     (option) =>
       option === "off" ||
-      capabilities.primaryRenderModes.includes(option),
+      ((!preview || option === "wireframe") && capabilities.primaryRenderModes.includes(option)),
   );
   const unsupportedCurrentMode =
     currentMode !== "off" &&
     !capabilities.primaryRenderModes.includes(currentMode);
-  const applyRenderMode = (value: VisualizationDisplayMode) =>
-    void patch(renderModeDisplayPatch(value));
+  const applyRenderMode = (value: VisualizationDisplayMode) => {
+    const change = renderModeDisplayPatch(value);
+    // A requested vector layer also falls back to edges on stale topology.
+    if (preview && value === "off") change.vectorsVisible = false;
+    void patch(change);
+  };
 
   return (
     <div className="grid min-w-0 gap-1.5">
@@ -345,7 +353,7 @@ export function VisualizationRenderModeSection({
       ) : null}
       <VisualizationRenderModeControl
         disabled={
-          passControlsDisabled ||
+          (preview ? !settings.visible : passControlsDisabled) ||
           isFieldPending(
             "renderMode",
             "shaderVisible",

@@ -210,6 +210,27 @@ describe("ObjectVisualizationPanel accessibility controls", () => {
     expect(html).toContain('tabindex="-1"');
   });
 
+  it("lets a visible retained airbox switch between Wireframe and Off while its topology is stale", () => {
+    const render = (visible: boolean, pending: boolean) => renderToStaticMarkup(
+      <VisualizationRenderModeSection
+        settings={{ ...DEFAULT_AIRBOX_VISUALIZATION, visible }}
+        displaySettings={{ ...DEFAULT_AIRBOX_VISUALIZATION, visible }}
+        passControlsDisabled
+        staleAirboxPreview
+        isFieldPending={() => pending}
+        patch={vi.fn()}
+        target={AIRBOX_VISUALIZATION_TARGET}
+      />,
+    );
+    const preview = render(true, false);
+    expect(preview).toContain('aria-label="Wireframe"');
+    expect(preview).toContain('aria-label="Off"');
+    expect(preview).not.toContain('aria-label="Points"');
+    expect(preview).not.toContain("disabled=");
+    expect(render(false, false)).toContain("disabled=");
+    expect(render(true, true)).toContain("disabled=");
+  });
+
   it("keeps Shaded selected while its surface is waiting for a quantity", () => {
     const settings = {
       ...DEFAULT_OBJECT_VISUALIZATION,
