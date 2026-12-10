@@ -2989,6 +2989,7 @@ fn latest_energy_row(snapshot: &SessionStateResponse) -> Option<ScalarRow> {
                     max_torque_Apm: live_state.latest_step.max_torque_Apm,
                     max_torque_T: live_state.latest_step.max_torque_T,
                     per_object_scalars: live_state.latest_step.per_object_scalars.clone(),
+                    direct_spin_torque: None,
                     table_expressions: Vec::new(),
                 })
         })

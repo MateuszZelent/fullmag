@@ -721,6 +721,11 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
                     let preview_targets_global_scalar =
                         display_is_global_scalar(&display_selection);
                     let mut live_stats = current_stats.clone();
+                    if full_catalog_due {
+                        if let Err(error) = backend.sample_direct_spin_torque(plan, &mut live_stats) {
+                            eprintln!("[fullmag-runner] native FEM initial spin torque sample: {}", error.message);
+                        }
+                    }
                     let preview_callback_cpu_started = current_thread_cpu_time_ns();
                     preview_handoff.reset_timings();
                     let preview_start = std::time::Instant::now();
@@ -983,6 +988,11 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
                 .as_ref()
                 .is_some_and(display_is_global_scalar);
             let mut live_stats = stats.clone();
+            if heavy_payload_due {
+                if let Err(error) = backend.sample_direct_spin_torque(plan, &mut live_stats) {
+                    eprintln!("[fullmag-runner] native FEM spin torque sample: {}", error.message);
+                }
+            }
             let preview_callback_cpu_started = current_thread_cpu_time_ns();
             preview_handoff.reset_timings();
             let preview_start = std::time::Instant::now();

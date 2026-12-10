@@ -188,7 +188,12 @@ export function archivedScalarWindowToChartTable({
     return descriptor ? [{ descriptor, sourceIndex }] : [];
   });
   const selectedColumnIds = new Set(selected.map(({ descriptor }) => descriptor.column_id));
-  if (selected.length < 2 || selectedColumnIds.size !== selected.length) {
+  // The archived solver trace may predate these optional live observations.
+  const missingSpinObservable = columns.some(({ column_id }) =>
+    (column_id === "max_torque_stt" || column_id === "max_torque_sot" ||
+      column_id === "prescribed_sot_current_density") && !selectedColumnIds.has(column_id),
+  );
+  if (selected.length < 2 || selectedColumnIds.size !== selected.length || missingSpinObservable) {
     return null;
   }
   if (window.rows.some((row) => row.length !== window.columns.length ||
