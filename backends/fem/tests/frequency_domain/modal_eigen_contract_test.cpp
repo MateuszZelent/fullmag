@@ -8843,6 +8843,25 @@ void verify_row_fault_unavailable_json_consumer()
 }
 
 #if FULLMAG_HAS_MFEM_STACK && FULLMAG_FEM_WITH_SLEPC
+void check_native_hard_ksp_budget_failure(const char *diagnostics)
+{
+    // The monitor runs before GMRES finalizes its reason. Use the cached
+    // post-KSPSolve evidence, even after the outer EPSSolve has unwound.
+    const std::string recovery = json_object_after_key(
+        diagnostics, "\"ksp_certified_recovery\":");
+    const std::string exhausted = std::to_string(static_cast<int>(KSP_DIVERGED_ITS));
+    const std::string failed = std::to_string(static_cast<int>(PETSC_ERR_NOT_CONVERGED));
+    const bool reached_budget =
+        json_member_has_literal(recovery.c_str(), "\"last_inner_reason\":", exhausted.c_str()) &&
+        json_member_has_literal(recovery.c_str(), "\"last_failed_inner_iterations\":", "1") &&
+        json_member_has_literal(recovery.c_str(), "\"last_certified\":", "false") &&
+        json_member_has_literal(recovery.c_str(), "\"primary_error\":", failed.c_str());
+    if (!reached_budget) {
+        std::fprintf(stderr, "Unexpected hard-KSP outcome: %.2048s\n", recovery.c_str());
+    }
+    check(reached_budget, "the inner GMRES solve exhausted its single iteration without a certificate");
+}
+
 FullmagFemModalEigenRequest make_native_hard_ksp_request(
     const FloquetContourSharedDomainFixture &fixture)
 {
@@ -8953,6 +8972,7 @@ void floquet_live_shift_configuration_uses_native_count_fixture()
               contains(failure_probe_json.c_str(),
                        "\"schema_version\":\"shifted_ksp_failure_probe.v1\""),
           "native-count nearest fixture must reach and report the real shifted SLEPc solve failure");
+    check_native_hard_ksp_budget_failure(diagnostics);
     check(contains(ksp_monitor_json.c_str(),
                    "\"schema_version\":\"floquet_shifted_ksp_monitor_progress.v1\"") &&
               contains(live_pclu_monitor_json.c_str(),
@@ -10267,6 +10287,7 @@ void modal_nonzero_k_floquet_shared_domain_nearest_reports_shifted_ksp_diagnosti
         }
         check(opt_out_serializer_contract,
               "private borrowed-Pmat evidence adds no JSON object when diagnostics are opted out");
+        check_native_hard_ksp_budget_failure(hard_ksp_opt_out_result.diagnostics_json);
         fullmag_fem_frequency_domain_result_destroy(&hard_ksp_opt_out_result);
         std::printf("PASS: modal_eigen_hard_ksp_diagnostics_opt_out_probe\n");
         return;
@@ -10295,6 +10316,7 @@ void modal_nonzero_k_floquet_shared_domain_nearest_reports_shifted_ksp_diagnosti
                   "\"callback_count\":",
                   "hard_ksp_failure_probe_callback_count") >= 1.0,
               "hard failure retains the actual registered callback count");
+        check_native_hard_ksp_budget_failure(hard_ksp_nearest_result.diagnostics_json);
         const bool candidate_waits_for_true_probe =
             contains(hard_ksp_nearest_result.diagnostics_json,
                      "\"candidate_operator_diagnostic\":{\"schema_version\":\"floquet_candidate_operator_diagnostic.v1\",\"requested\":true") &&
