@@ -7,132 +7,144 @@ from pathlib import Path
 import numpy as np
 
 
+FINEST_LIMITS = {"energy_relative": 0.03, "field_relative_l2": 0.05, "amplitude_relative": 0.01}
+
+
+def exact_amplitude(t_s: float, parameters: dict) -> float:
+    alpha, gamma, aex, mu0, ms = (
+        parameters[name] for name in ("ALPHA", "GAMMA", "A1", "MU0", "MS1")
+    )
+    diffusivity = alpha * gamma / (1.0 + alpha * alpha) * 2.0 * aex / (mu0 * ms)
+    return parameters["A0"] * exp(-diffusivity * parameters["K"]**2 * t_s)
+
+
+def exact_energy(t_s: float, parameters: dict) -> float:
+    width, length, a1, a2, k = (parameters[name] for name in ("W", "L", "A1", "A2", "K"))
+    a = exact_amplitude(t_s, parameters)
+    return width * width * length / 4.0 * (a1 + a2) * a * a * k * k
+
+
+def _fem_quadrature(mesh, parts, ms_by_cell, a_by_cell, parameters):
+    """Lump each magnetic Tet4's physical volume onto its four P1 nodes."""
+    L, W, MS1, MS2, A1, A2 = (
+        parameters[name] for name in ("L", "W", "MS1", "MS2", "A1", "A2")
+    )
+    nodes = np.asarray(mesh["nodes"], dtype=float)
+    cells = mesh["cells"]
+    count = len(cells["types"])
+    if (nodes.ndim != 2 or nodes.shape[1] != 3 or not np.isfinite(nodes).all()
+            or not count or cells["types"] != ["tet4"] * count
+            or cells["offsets"] != list(range(0, 4 * count + 1, 4))):
+        raise ValueError("Regional FEM measurement requires a finite P1 Tet4 mesh")
+    tets = np.asarray(cells["nodes"])
+    if (tets.shape != (4 * count,) or not np.issubdtype(tets.dtype, np.integer)
+            or tets.min() < 0 or tets.max() >= len(nodes)):
+        raise ValueError("Invalid FEM cell connectivity")
+    tets = tets.reshape(-1, 4)
+    magnetic = np.zeros(count, dtype=bool)
+    for part in parts:
+        if part["role"] != "magnetic_object":
+            continue
+        selector = part["element_selector"]
+        if selector["kind"] == "element_marker_set":
+            markers = mesh["element_markers"]
+            if len(markers) != count or not selector["markers"]:
+                raise ValueError("Invalid magnetic element markers")
+            magnetic |= np.isin(markers, selector["markers"])
+        elif selector["kind"] == "element_range":
+            start, length = selector["start"], selector["count"]
+            if not (0 <= start < count and 0 < length <= count - start):
+                raise ValueError("Invalid magnetic element range")
+            magnetic[start:start + length] = True
+        else:
+            raise ValueError("Unknown selector for magnetic elements")
+    if not magnetic.any():
+        raise ValueError("Missing magnetic FEM cells")
+    active = tets[magnetic]
+    coords = nodes[active]
+    volumes = np.abs(np.linalg.det(coords[:, 1:] - coords[:, :1])) / 6.0
+    if not np.all(np.isfinite(volumes) & (volumes > 0)):
+        raise ValueError("Invalid magnetic tetrahedron volume")
+    x = coords[:, :, 0]
+    if np.any((x.min(axis=1) < -1e-15) & (x.max(axis=1) > 1e-15)):
+        raise ValueError("Magnetic cells cross the sharp material interface")
+    left = x.mean(axis=1) < 0
+    for field, values in ((ms_by_cell, (MS1, MS2)), (a_by_cell, (A1, A2))):
+        coefficients = np.asarray(field)
+        if coefficients.shape != (count,) or not np.allclose(
+            coefficients[magnetic], np.where(left, *values), rtol=1e-12, atol=0
+        ):
+            raise ValueError("Executed FEM coefficients differ from the sharp material halves")
+    for half in (left, ~left):
+        if not isclose(float(volumes[half].sum()), W * W * L / 2, rel_tol=1e-6):
+            raise ValueError("Magnetic half-volume does not match the rod")
+    weights = np.zeros(len(nodes))
+    np.add.at(weights, active.ravel(), np.repeat(volumes / 4.0, 4))
+    return nodes[:, 0] + L / 2.0, weights
+
+
+def _vectors(frame, quantity, step, time_s, layout, metadata):
+    """Read the named native frame with its unit, step, mesh and producing execution."""
+    if (frame["observable"] != quantity or frame["unit"] != {"m": "1", "H_ex": "A/m"}[quantity]
+            or frame["step"] != step or not isclose(frame["time"], time_s, rel_tol=1e-12, abs_tol=1e-25)):
+        raise ValueError(f"{quantity} frame has the wrong quantity, unit, step or time")
+    if any(frame["layout"].get(key) != value for key, value in layout.items()):
+        raise ValueError(f"{quantity} frame layout differs from the executed plan")
+    provenance = frame["provenance"]
+    if (provenance["problem_name"] != metadata["problem_name"]
+            or provenance["execution_engine"] != metadata["execution_provenance"]["execution_engine"]
+            or provenance["build_identity"] != metadata["build_identity"]
+            or provenance.get("source_hash") != metadata.get("source_hash")):
+        raise ValueError(f"{quantity} frame provenance differs from the executed plan")
+    values = np.asarray(frame["values"], dtype=float)
+    if quantity == "H_ex":
+        if frame["component_count"] != 3 or frame["component_order"] != "xyz":
+            raise ValueError("Exchange field is not an xyz vector")
+        if values.ndim == 1 and values.size % 3 == 0:
+            values = values.reshape(-1, 3)
+    if values.ndim != 2 or values.shape[1] != 3 or not np.isfinite(values).all():
+        raise ValueError(f"{quantity} has invalid native vector values")
+    return values
+
+
+def _field_errors(x, weights, m, h, time_s, parameters):
+    K, A1, MU0, MS1 = (parameters[name] for name in ("K", "A1", "MU0", "MS1"))
+    if len(x) != len(weights) or m.shape != (len(x), 3) or h.shape != m.shape:
+        raise ValueError("Magnetization, exchange field and mesh sample counts differ")
+    active = weights > 0
+    x, weights, m, h = x[active], weights[active], m[active], h[active]
+    a = exact_amplitude(time_s, parameters)
+    ck, sk = np.cos(K * x), np.sin(K * x)
+    theta = a * ck
+    em = np.column_stack((np.cos(theta), np.sin(theta), np.zeros_like(theta)))
+    tangent = np.column_stack((-em[:, 1], em[:, 0], np.zeros_like(theta)))
+    h_exact = 2 * A1 / (MU0 * MS1) * (
+        (-a * K**2 * ck)[:, None] * tangent - (a * K * sk)[:, None]**2 * em
+    )
+    fit = np.dot(weights * ck, np.arctan2(m[:, 1], m[:, 0])) / np.dot(weights, ck**2)
+    error = np.sum(weights[:, None] * (h - h_exact)**2)
+    scale = np.sum(weights[:, None] * h_exact**2)
+    return float(fit), float(np.sqrt(error / scale)), float(np.max(abs(np.linalg.norm(m, axis=1) - 1)))
+
+
+def _finest_checks(nx, errors):
+    if nx != 32:
+        return []
+    return [
+        {"check_id": f"finest_{key}", "label": f"NX=32 {key} <= {limit}",
+         "expected": limit, "observed": errors[key], "passed": errors[key] <= limit, "severity": "error"}
+        for key, limit in FINEST_LIMITS.items()
+    ]
+
+
 def compute_observables(results: list[dict], script_globals: dict) -> dict:
     # Read the executed variant's grid and physical parameters, including swept NX.
-    MU0, L, W, NX, DX = (script_globals[name] for name in ("MU0", "L", "W", "NX", "DX"))
+    L, W, NX, DX = (script_globals[name] for name in ("L", "W", "NX", "DX"))
     MS1, A1, MS2, A2 = (script_globals[name] for name in ("MS1", "A1", "MS2", "A2"))
     ALPHA, GAMMA, DT, STEPS, T_END, K, A0 = (
         script_globals[name] for name in ("ALPHA", "GAMMA", "DT", "STEPS", "T_END", "K", "A0")
     )
-    FINEST_LIMITS = {"energy_relative": 0.03, "field_relative_l2": 0.05, "amplitude_relative": 0.01}
-    D = ALPHA * GAMMA / (1.0 + ALPHA * ALPHA) * 2.0 * A1 / (MU0 * MS1)
 
-    def exact_amplitude(t_s: float) -> float:
-        return A0 * exp(-D * K * K * t_s)
-
-
-    def exact_energy(t_s: float) -> float:
-        a = exact_amplitude(t_s)
-        return W * W * L / 4.0 * (A1 + A2) * a * a * K * K
-
-
-    def _fem_quadrature(mesh, parts, ms_by_cell, a_by_cell):
-        """Lump each magnetic Tet4's physical volume onto its four P1 nodes."""
-        nodes = np.asarray(mesh["nodes"], dtype=float)
-        cells = mesh["cells"]
-        count = len(cells["types"])
-        if (nodes.ndim != 2 or nodes.shape[1] != 3 or not np.isfinite(nodes).all()
-                or not count or cells["types"] != ["tet4"] * count
-                or cells["offsets"] != list(range(0, 4 * count + 1, 4))):
-            raise ValueError("Regional FEM measurement requires a finite P1 Tet4 mesh")
-        tets = np.asarray(cells["nodes"])
-        if (tets.shape != (4 * count,) or not np.issubdtype(tets.dtype, np.integer)
-                or tets.min() < 0 or tets.max() >= len(nodes)):
-            raise ValueError("Invalid FEM cell connectivity")
-        tets = tets.reshape(-1, 4)
-        magnetic = np.zeros(count, dtype=bool)
-        for part in parts:
-            if part["role"] != "magnetic_object":
-                continue
-            selector = part["element_selector"]
-            if selector["kind"] == "element_marker_set":
-                markers = mesh["element_markers"]
-                if len(markers) != count or not selector["markers"]:
-                    raise ValueError("Invalid magnetic element markers")
-                magnetic |= np.isin(markers, selector["markers"])
-            elif selector["kind"] == "element_range":
-                start, length = selector["start"], selector["count"]
-                if not (0 <= start < count and 0 < length <= count - start):
-                    raise ValueError("Invalid magnetic element range")
-                magnetic[start:start + length] = True
-            else:
-                raise ValueError("Unknown selector for magnetic elements")
-        if not magnetic.any():
-            raise ValueError("Missing magnetic FEM cells")
-        active = tets[magnetic]
-        coords = nodes[active]
-        volumes = np.abs(np.linalg.det(coords[:, 1:] - coords[:, :1])) / 6.0
-        if not np.all(np.isfinite(volumes) & (volumes > 0)):
-            raise ValueError("Invalid magnetic tetrahedron volume")
-        x = coords[:, :, 0]
-        if np.any((x.min(axis=1) < -1e-15) & (x.max(axis=1) > 1e-15)):
-            raise ValueError("Magnetic cells cross the sharp material interface")
-        left = x.mean(axis=1) < 0
-        for field, values in ((ms_by_cell, (MS1, MS2)), (a_by_cell, (A1, A2))):
-            coefficients = np.asarray(field)
-            if coefficients.shape != (count,) or not np.allclose(
-                coefficients[magnetic], np.where(left, *values), rtol=1e-12, atol=0
-            ):
-                raise ValueError("Executed FEM coefficients differ from the sharp material halves")
-        for half in (left, ~left):
-            if not isclose(float(volumes[half].sum()), W * W * L / 2, rel_tol=1e-6):
-                raise ValueError("Magnetic half-volume does not match the rod")
-        weights = np.zeros(len(nodes))
-        np.add.at(weights, active.ravel(), np.repeat(volumes / 4.0, 4))
-        return nodes[:, 0] + L / 2.0, weights
-
-
-    def _vectors(frame, quantity, step, time_s, layout, metadata):
-        """Read the named native frame with its unit, step, mesh and producing execution."""
-        if (frame["observable"] != quantity or frame["unit"] != {"m": "1", "H_ex": "A/m"}[quantity]
-                or frame["step"] != step or not isclose(frame["time"], time_s, rel_tol=1e-12, abs_tol=1e-25)):
-            raise ValueError(f"{quantity} frame has the wrong quantity, unit, step or time")
-        if any(frame["layout"].get(key) != value for key, value in layout.items()):
-            raise ValueError(f"{quantity} frame layout differs from the executed plan")
-        provenance = frame["provenance"]
-        if (provenance["problem_name"] != metadata["problem_name"]
-                or provenance["execution_engine"] != metadata["execution_provenance"]["execution_engine"]
-                or provenance["build_identity"] != metadata["build_identity"]
-                or provenance.get("source_hash") != metadata.get("source_hash")):
-            raise ValueError(f"{quantity} frame provenance differs from the executed plan")
-        values = np.asarray(frame["values"], dtype=float)
-        if quantity == "H_ex":
-            if frame["component_count"] != 3 or frame["component_order"] != "xyz":
-                raise ValueError("Exchange field is not an xyz vector")
-            if values.ndim == 1 and values.size % 3 == 0:
-                values = values.reshape(-1, 3)
-        if values.ndim != 2 or values.shape[1] != 3 or not np.isfinite(values).all():
-            raise ValueError(f"{quantity} has invalid native vector values")
-        return values
-
-
-    def _field_errors(x, weights, m, h, time_s):
-        if len(x) != len(weights) or m.shape != (len(x), 3) or h.shape != m.shape:
-            raise ValueError("Magnetization, exchange field and mesh sample counts differ")
-        active = weights > 0
-        x, weights, m, h = x[active], weights[active], m[active], h[active]
-        a = exact_amplitude(time_s)
-        ck, sk = np.cos(K * x), np.sin(K * x)
-        theta = a * ck
-        em = np.column_stack((np.cos(theta), np.sin(theta), np.zeros_like(theta)))
-        tangent = np.column_stack((-em[:, 1], em[:, 0], np.zeros_like(theta)))
-        h_exact = 2 * A1 / (MU0 * MS1) * (
-            (-a * K**2 * ck)[:, None] * tangent - (a * K * sk)[:, None]**2 * em
-        )
-        fit = np.dot(weights * ck, np.arctan2(m[:, 1], m[:, 0])) / np.dot(weights, ck**2)
-        error = np.sum(weights[:, None] * (h - h_exact)**2)
-        scale = np.sum(weights[:, None] * h_exact**2)
-        return float(fit), float(np.sqrt(error / scale)), float(np.max(abs(np.linalg.norm(m, axis=1) - 1)))
-
-
-    def _finest_checks(nx, errors):
-        if nx != 32:
-            return []
-        return [
-            {"check_id": f"finest_{key}", "label": f"NX=32 {key} <= {limit}",
-             "expected": limit, "observed": errors[key], "passed": errors[key] <= limit, "severity": "error"}
-            for key, limit in FINEST_LIMITS.items()
-        ]
 
     stage = results[-1]
     result = stage["result"]
@@ -180,7 +192,7 @@ def compute_observables(results: list[dict], script_globals: dict) -> dict:
         node_pairs = {pair["pair_id"] for pair in mesh["periodic_node_pairs"]}
         if boundary_axes != {"y", "z"} or node_pairs != {p["pair_id"] for p in mesh["periodic_boundary_pairs"]}:
             raise ValueError("Executed FEM mesh lacks both transverse periodic constraints")
-        x, weights = _fem_quadrature(mesh, plan["mesh_parts"], plan["ms_element_field"], plan["a_element_field"])
+        x, weights = _fem_quadrature(mesh, plan["mesh_parts"], plan["ms_element_field"], plan["a_element_field"], script_globals)
         if final["layout"]["field_semantics"]["active_node_mask"] != (weights > 0).tolist():
             raise ValueError("Magnetization support differs from the magnetic FEM cells")
     elif backend == "fdm":
@@ -202,9 +214,9 @@ def compute_observables(results: list[dict], script_globals: dict) -> dict:
     expected_initial = np.column_stack((np.cos(theta0), np.sin(theta0), np.zeros_like(theta0)))
     if initial.shape != (len(x), 3) or not np.allclose(initial[active], expected_initial, atol=1e-13, rtol=0):
         raise ValueError("Native initial state does not match the analytic rod on the executed nodes")
-    fitted_amplitude, field_relative_l2, norm_error = _field_errors(x, weights, m, h, T_END)
-    a_exact = exact_amplitude(T_END)
-    e_exact = exact_energy(T_END)
+    fitted_amplitude, field_relative_l2, norm_error = _field_errors(x, weights, m, h, T_END, script_globals)
+    a_exact = exact_amplitude(T_END, script_globals)
+    e_exact = exact_energy(T_END, script_globals)
     errors = {
         "energy_relative": abs(energies[-1] - e_exact) / abs(e_exact),
         "field_relative_l2": field_relative_l2,
@@ -249,7 +261,7 @@ def compute_observables(results: list[dict], script_globals: dict) -> dict:
             "x": times,
             "channels": {
                 "e_ex": {"unit": "J", "values": energies},
-                "e_ex_exact": {"unit": "J", "values": [exact_energy(t) for t in times]},
+                "e_ex_exact": {"unit": "J", "values": [exact_energy(t, script_globals) for t in times]},
             },
         },
         "fidelity_checks": fidelity_checks,
