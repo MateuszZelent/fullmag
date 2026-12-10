@@ -90,6 +90,31 @@ def test_managed_scene_preserves_automatic_mesh_intent(tmp_path):
     assert config["ir"].get("geometry_assets") is None
 
 
+def test_manual_airbox_from_inspector_roundtrips_after_disabling_auto(tmp_path):
+    from fullmag.runtime.script_builder.direct_problem import materialize_loaded_problem
+
+    path = tmp_path / "manual.py"
+    path.write_text(SCRIPT)
+    loaded, _ = load(path)
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+    del scene["study"]["automatic_mesh"]["airbox"]
+    box = {
+        "mode": "manual", "size": [80e-9, 60e-9, 40e-9], "center": [0.0] * 3,
+        "padding": [0.0] * 3,
+        "airbox_hmax": 4.8e-9, "airbox_hmin": 0.4e-9, "airbox_growth_rate": 1.5,
+        "airbox_grading": "geometric", "airbox_curvature_factor": 0.15,
+        "airbox_narrow_region_resolution": 4.0,
+    }
+    scene["study"]["universe_mesh"] = scene["universe"] = box
+    direct = materialize_loaded_problem(scene, source_root=tmp_path, lightweight_assets=True)
+    path.write_text(render_scene_document_as_script(scene))
+    exported, _ = load(path)
+    for problem in (direct.problem, exported.problem):
+        universe = problem.runtime_metadata["study_universe"]
+        assert {key: universe[key] for key in box} == box
+        assert problem.runtime_metadata["mesh_workflow"]["automatic"] == {"body_object_ids": ["layer-a"]}
+
+
 def test_disable_removes_only_the_selected_policy():
     fm.reset()
     study = fm.study("auto_off")

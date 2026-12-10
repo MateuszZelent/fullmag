@@ -253,6 +253,14 @@ assignment, profile search, final tessellation or solver launch. Only a
 converged result for the same session and scene revision can populate the
 editable box dimensions and centre. Applying this draft keeps the mesh policy.
 
+Before Gmsh starts, the interactive estimate screens the initial air box and
+each magnetic bounding box at their requested partition sizes. For side
+lengths $L_i$ and maximum edge target $h$ in metres, the nominal work is
+$\prod_i \max(1, L_i/h)$ per box. A sum above one million stops the estimate
+with a diagnostic. This conservative screen can overestimate sparse CSG
+volumes. It bounds nominal pilot work independently of the final FEM DOF
+budget and the cutoff tolerances.
+
 With full sizing enabled, the preparation report supplies the selected
 parameters and local target ranges for each owner, keyed by stable object ID.
 The smallest local target and the user-imposed lower bound have distinct

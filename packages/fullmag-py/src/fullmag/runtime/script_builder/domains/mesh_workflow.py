@@ -221,10 +221,21 @@ def _render_universe_mesh_kwargs(mesh: Mapping[str, object], *, backend: str) ->
         cell_size = mesh.get("cell_size") or mesh.get("common_cell_size")
         return {"cell_size": tuple(cell_size)} if _is_vector3(cell_size) else {}
     result: dict[str, object] = {}
-    for key in ("maximum_element_size", "minimum_element_size", "growth_rate"):
-        numeric = _finite_number(mesh.get(key))
-        if numeric is not None:
-            result[key] = numeric
+    # The Inspector writes canonical SceneDocument keys. Older builder
+    # drafts can carry only the Python keyword aliases.
+    for keyword, keys in (
+        ("maximum_element_size", ("airbox_hmax", "maximum_element_size", "hmax")),
+        ("minimum_element_size", ("airbox_hmin", "minimum_element_size", "hmin")),
+        ("growth_rate", ("airbox_growth_rate", "growth_rate", "maximum_element_growth_rate")),
+    ):
+        for key in keys:
+            numeric = _finite_number(mesh.get(key))
+            if numeric is not None:
+                result[keyword] = numeric
+                break
+    grading = mesh.get("airbox_grading") or mesh.get("grading")
+    if isinstance(grading, str) and grading.strip():
+        result["grading"] = grading
     result.update(_universe_feature_refinement_kwargs(mesh))
     return result
 

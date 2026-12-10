@@ -89,6 +89,25 @@ def test_pilot_estimate_reuses_the_extent_kernel_and_does_not_size_or_build_fina
     }
 
 
+@pytest.mark.parametrize("fine_region", ["body", "air", "override"])
+def test_estimate_rejects_excessive_pilot_before_calling_gmsh(fine_region):
+    geometry = fm.Box((2e-6, 2e-6, 2e-6), name="cube_geom")
+    workflow = {}
+    if fine_region == "override":
+        workflow["per_geometry"] = [{"geometry": "cube_geom", "maximum_element_size": 1e-11}]
+    with pytest.raises(ValueError, match="airbox estimate pilot budget"):
+        automatic_mesh.estimate_automatic_airbox(
+            [geometry],
+            SimpleNamespace(order=1, mesh=None, hmax=1e-11 if fine_region == "body" else 2e-7),
+            universe={"airbox_hmax": 1e-11} if fine_region == "air" else {},
+            workflow=workflow,
+            source_inputs={"boundary": "robin"},
+            materials={"cube_geom": {}},
+            object_ids={"cube_geom": "cube-id"},
+            build=lambda *args: pytest.fail("Gmsh was called for an excessive estimate"),
+        )
+
+
 def test_scene_entry_uses_safe_materializer_defaults_tolerances_and_ignores_manual_box(monkeypatch, tmp_path):
     original_scene = {
         "study": {

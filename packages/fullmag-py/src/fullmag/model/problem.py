@@ -1286,6 +1286,7 @@ def build_geometry_assets_for_request(
                 materials=body_material_fields or {},
                 object_ids=geometry_object_ids or {},
                 build=build_shared_domain,
+                per_object_recipes=per_object_recipes,
             )
             return {"airbox_estimate": result}
 

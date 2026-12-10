@@ -22,7 +22,7 @@ from ._field_mesh_size import (
 from ._gmsh_occ import AUTOMATIC_AIR_OWNER as AIR_OWNER, is_occ_compatible
 from ._gmsh_types import MeshData
 from ._mesh_features import AIR_GAP_CELLS, MAGNETIC_LAYER_CELLS, discover_features, measure_features
-from ._mesh_targets import SharedDomainBuildReport
+from ._mesh_targets import SharedDomainBuildReport, _resolve_requested_partition_hmaxs
 
 
 ALGORITHM = "fullmag.automatic-fem-mesh.v4"
@@ -32,6 +32,7 @@ DEFAULT_FIELD_ATOL = 1000.0
 DEFAULT_FIELD_RTOL = 0.02
 MAX_GEOMETRY_PROBES = 96
 MAX_FIELD_PROBES = 24
+MAX_ESTIMATE_NOMINAL_CELLS = 1_000_000
 
 
 @dataclass(frozen=True)
@@ -386,7 +387,7 @@ def _select_grading(initial_sizes, *, rates, budget, build, assess):
 
 
 def estimate_automatic_airbox(geometries, hints, *, universe, workflow, source_inputs,
-                              materials, object_ids, build):
+                              materials, object_ids, build, per_object_recipes=None):
     """Stop at the cutoff estimate, before assigning any local mesh sizes."""
     settings = dict(workflow or {})
     air = (settings.get("automatic") or {}).get("airbox") or {}
@@ -394,9 +395,30 @@ def estimate_automatic_airbox(geometries, hints, *, universe, workflow, source_i
     proposal = dict(universe or {})
     proposal.pop("size", None)
     proposal.pop("center", None)
+
+    def bounded_pilot(box, pilot_workflow):
+        # Screen the actual owner overrides before Gmsh can allocate a large
+        # mesh. Thin directions still cost at least one cell across the box.
+        far, targets = _resolve_requested_partition_hmaxs(
+            geometries, hints, airbox_hmax=box["airbox_hmax"],
+            mesh_workflow=pilot_workflow, per_object_recipes=per_object_recipes,
+        )
+        with np.errstate(over="ignore"):
+            work = np.prod(np.maximum(1.0, np.asarray(box["size"]) / far))
+            for geometry in geometries:
+                low, high = geometry_bounds(geometry)
+                size = np.subtract(high, low)
+                work += np.prod(np.maximum(1.0, size / targets[geometry.geometry_name]))
+        if not np.isfinite(work) or work > MAX_ESTIMATE_NOMINAL_CELLS:
+            raise ValueError(
+                "The airbox estimate pilot budget was exceeded. "
+                "Check the body and air maximum element sizes and padding."
+            )
+        return build(box, pilot_workflow)
+
     choice = _prepare_automatic_mesh(
         geometries, hints, universe=proposal, workflow=settings, source_inputs=source_inputs,
-        materials=materials, object_ids=object_ids, build=build, estimate_only=True,
+        materials=materials, object_ids=object_ids, build=bounded_pilot, estimate_only=True,
     )
     chosen = next((entry for entry in choice.report["candidates"] if entry["selected"]), None)
     errors = chosen.get("roi_errors", {}) if chosen else {}
