@@ -16,6 +16,7 @@ import type {
 } from "react-resizable-panels";
 import { GripVertical } from "lucide-react";
 
+import { useLiveChartsUiSelector } from "@/modules/live-charts/public";
 import { Button } from "@/shared/ui/Button";
 import { PanelChrome, PanelFrame } from "@/shared/ui/PanelFrame";
 import {
@@ -43,10 +44,14 @@ import {
   WORKSPACE_LAYOUT_STORAGE_KEY,
   type WorkspaceColumnLayout,
 } from "./layoutModel";
+import { LiveChartsLeftPanelHost } from "./LiveChartsLeftPanelHost";
 import { SlotHost } from "./SlotHost";
 import { useLayoutSelector } from "./useLayout";
 import { ViewportTabHost } from "./ViewportTabHost";
-import { isAnalyzeViewportModule } from "./ViewportTabHost.model";
+import {
+  isAnalyzeViewportModule,
+  isLiveChartsViewportModule,
+} from "./ViewportTabHost.model";
 import { useWorkspaceSessionMode } from "./WorkspaceContentScope";
 import { workspaceSurfaceForViewportModule } from "./workspaceSessionMode";
 import { WorkspaceSideRail } from "./WorkspaceSideRail";
@@ -84,6 +89,7 @@ function sanitizeStoredBottomDockLayout(): void {
 interface SortableWorkspaceColumnProps {
   column: WorkspaceColumnLayout;
   showAnalyzeLeftPanel: boolean;
+  showLiveChartsLeftPanel: boolean;
 }
 
 interface WorkspaceDockState {
@@ -93,9 +99,11 @@ interface WorkspaceDockState {
 
 function WorkspaceColumnContent({
   showAnalyzeLeftPanel,
+  showLiveChartsLeftPanel,
   slotId,
 }: {
   showAnalyzeLeftPanel: boolean;
+  showLiveChartsLeftPanel: boolean;
   slotId: WorkspaceColumnLayout["slotId"];
 }) {
   if (slotId === "viewport-main") {
@@ -103,15 +111,17 @@ function WorkspaceColumnContent({
   }
   if (slotId === "panel-left") {
     // Keep ExplorerModule mounted (hidden + inert) when an Analyze plugin's
-    // LeftPanel is active so Model Builder / Jobs / Diagnostics / Errors preserve
-    // expand/scroll state across Live <-> Analyze transitions.
+    // LeftPanel or the Live Charts Data Explorer is active so Model Builder /
+    // Jobs / Diagnostics / Errors preserve expand/scroll state across transitions.
+    const hideExplorerSlot = showAnalyzeLeftPanel || showLiveChartsLeftPanel;
     return (
       <>
         {showAnalyzeLeftPanel ? <AnalyzeLeftPanelHost /> : null}
+        {showLiveChartsLeftPanel ? <LiveChartsLeftPanelHost /> : null}
         <div
           className="fm-workspace-left-slot-layer"
-          hidden={showAnalyzeLeftPanel}
-          inert={showAnalyzeLeftPanel ? true : undefined}
+          hidden={hideExplorerSlot}
+          inert={hideExplorerSlot ? true : undefined}
         >
           <SlotHost slotId="panel-left" />
         </div>
@@ -135,6 +145,7 @@ function persistWorkspaceLayout(layout: typeof DEFAULT_WORKSPACE_LAYOUT): void {
 function SortableWorkspaceColumn({
   column,
   showAnalyzeLeftPanel,
+  showLiveChartsLeftPanel,
   visible,
   mode,
   changeMode,
@@ -152,8 +163,12 @@ function SortableWorkspaceColumn({
     [column.slotId, changeMode],
   );
   const title =
-    showAnalyzeLeftPanel && column.slotId === "panel-left"
-      ? "Analyze"
+    column.slotId === "panel-left"
+      ? showAnalyzeLeftPanel
+        ? "Analyze"
+        : showLiveChartsLeftPanel
+          ? "Live Charts"
+          : column.label
       : column.label;
   return (
     <SortableItem id={column.slotId}>
@@ -194,6 +209,7 @@ function SortableWorkspaceColumn({
             ) : null}
             <WorkspaceColumnContent
               showAnalyzeLeftPanel={showAnalyzeLeftPanel}
+              showLiveChartsLeftPanel={showLiveChartsLeftPanel}
               slotId={column.slotId}
             />
           </PanelFrame>
@@ -217,8 +233,14 @@ export function WorkspaceDockLayout() {
     (layout) => layout.activeViewportMainModuleId,
   );
   const leftDrawerView = useAnalyzeShellState((s) => s.leftDrawerView);
+  const liveChartsLeftDrawerMode = useLiveChartsUiSelector(
+    (s) => s.leftDrawerMode,
+  );
   const isAnalyze = isAnalyzeViewportModule(activeViewportId);
+  const isLiveCharts = isLiveChartsViewportModule(activeViewportId);
   const showAnalyzeLeftPanel = isAnalyze && leftDrawerView === "analyze-module";
+  const showLiveChartsLeftPanel =
+    isLiveCharts && liveChartsLeftDrawerMode === "live-charts";
   const surfaceTone = workspaceSurfaceForViewportModule(activeViewportId);
 
   const bottomDockExpanded = useBottomDockExpanded();
@@ -537,6 +559,7 @@ export function WorkspaceDockLayout() {
                       <SortableWorkspaceColumn
                         column={column}
                         showAnalyzeLeftPanel={showAnalyzeLeftPanel}
+                        showLiveChartsLeftPanel={showLiveChartsLeftPanel}
                         visible={visible(column.slotId)}
                         mode={panelModes[column.slotId] ?? "docked"}
                         changeMode={changeMode}

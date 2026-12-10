@@ -65,6 +65,7 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       const trBody = (await trRes.json()) as {
         translation: {
           study_py: string;
+          fem_study_py?: string;
           diagnostics: Array<{ symbol: string; line: number }>;
           fidelity_status: string;
         };
@@ -72,8 +73,25 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       assert.equal(trBody.translation.fidelity_status, "warning");
       assert.equal(trBody.translation.diagnostics.length, 2);
       assert.match(trBody.translation.study_py, /FIDELITY FIX/);
+      assert.ok(trBody.translation.fem_study_py, "expected fem_study_py from /api/studies/translate-mx3");
+      assert.match(trBody.translation.fem_study_py!, /study\.engine\("fem"\)/);
+      assert.match(trBody.translation.fem_study_py!, /study\.airbox\.auto\(True\)/);
+      assert.match(trBody.translation.fem_study_py!, /film\.mesh\.auto\(True\)/);
 
-      // 3. Variant plan preview (FDM + FEM Airbox + MuMax3 Oracle)
+      // Preserve saved manual airboxes and allow new variants to opt into automesh.
+      const savedAirbox = {
+        padding_factor: 3,
+        boundary: "poisson_robin",
+        hmax_nm: 6,
+        growth_rate: 1.3,
+      };
+      const femSpec = {
+        engine: "fullmag",
+        discretization: "fem",
+        device: "gpu",
+        precision: "double",
+        fem_demag: "poisson_robin",
+      };
       const renderRes = await fetch(`${baseUrl}/api/studies/render-variants`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -92,19 +110,13 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
               variant_id: "fem-gpu-robin",
               label: "FEM GPU Poisson-Robin",
               enabled: true,
-              spec: {
-                engine: "fullmag",
-                discretization: "fem",
-                device: "gpu",
-                precision: "double",
-                fem_demag: "poisson_robin",
-                fem_airbox: {
-                  padding_factor: 3,
-                  boundary: "poisson_robin",
-                  hmax_nm: 6,
-                  growth_rate: 1.3,
-                },
-              },
+              spec: { ...femSpec, fem_airbox: { ...savedAirbox, mode: "auto" } },
+            },
+            {
+              variant_id: "legacy-fem-airbox",
+              label: "Saved FEM with manual airbox",
+              enabled: true,
+              spec: { ...femSpec, fem_airbox: savedAirbox },
             },
           ],
         }),
@@ -113,11 +125,17 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       const renderBody = (await renderRes.json()) as {
         plan: { total_simulations: number; runnable_simulations: number; jobs: Array<{ effective_script: string }> };
       };
-      assert.equal(renderBody.plan.total_simulations, 3); // 1 MuMax3 + 2 FEM sweep points
-      assert.equal(renderBody.plan.runnable_simulations, 3);
+      assert.equal(renderBody.plan.total_simulations, 5); // 1 MuMax3 + 2 points per FEM variant
+      assert.equal(renderBody.plan.runnable_simulations, 5);
       assert.match(renderBody.plan.jobs[1]!.effective_script, /study\.engine\("fem"\)/);
-      assert.match(renderBody.plan.jobs[1]!.effective_script, /study\.universe\.mesh\(/);
-      assert.match(renderBody.plan.jobs[1]!.effective_script, /study\.build_domain_mesh\(\)/);
+      assert.match(renderBody.plan.jobs[1]!.effective_script, /study\.universe\(mode="auto"\)/);
+      assert.match(renderBody.plan.jobs[1]!.effective_script, /film\.mesh\.auto\(True\)/);
+      assert.match(renderBody.plan.jobs[1]!.effective_script, /study\.airbox\.auto\(True\)/);
+      assert.doesNotMatch(renderBody.plan.jobs[1]!.effective_script, /study\.build_domain_mesh\(/);
+      const legacyScript = renderBody.plan.jobs[3]!.effective_script;
+      assert.match(legacyScript, /study\.universe\.mesh\(/);
+      assert.match(legacyScript, /growth_rate=1\.3/);
+      assert.doesNotMatch(legacyScript, /airbox\.auto|mesh\.auto/);
 
       // 4. Create multi-file study & verify file listing + path traversal defense
       const createRes = await fetch(`${baseUrl}/api/scenarios`, {

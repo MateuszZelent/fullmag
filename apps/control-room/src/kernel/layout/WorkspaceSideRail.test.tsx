@@ -25,6 +25,7 @@ import { ModeCompositionController } from "../visualization/ModeCompositionContr
 import { ObjectVisualizationController } from "../visualization/ObjectVisualizationController";
 import { VisualizationDebugController } from "../visualization/VisualizationDebugController";
 import { VisualizationRegistrySyncController } from "../visualization/VisualizationRegistrySyncController";
+import { liveChartsUiStore } from "@/modules/live-charts/public";
 import { setViewport3DInspectorContext } from "@/modules/viewport-3d/public";
 import { resetExplorerStoreForTests } from "@/modules/explorer/explorerStore";
 import { sessionErrorStore } from "../diagnostics/sessionErrorStore";
@@ -84,6 +85,7 @@ function makeKernel(): KernelApi {
 afterEach(() => {
   setViewport3DInspectorContext("selection");
   resetExplorerStoreForTests();
+  liveChartsUiStore.reset();
   sessionErrorStore.resetForTests();
 });
 
@@ -307,6 +309,159 @@ describe("WorkspaceSideRail (left)", () => {
       expect(errorsButton.getAttribute("aria-label")).toBe(
         "Errors (1 error recorded)",
       );
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("swaps left rail Zone 2 to Study-hue Live Charts tools and coordinates drawer mode with Explorer tabs", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const kernel = makeKernel();
+    kernel.layout.setActiveViewportMainModule("live-charts");
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={kernel}>
+            <WorkspaceSideRail side="left" />
+          </KernelContext.Provider>,
+        );
+      });
+
+      const items = findElements(
+        container,
+        (element) => element.getAttribute("data-rail-item") !== null,
+      ).map((element) => element.getAttribute("data-rail-item"));
+      expect(items).toEqual([
+        "model",
+        "live-charts-left:explorer",
+        "live-charts-left:windows",
+        "live-charts-left:entries",
+        "jobs",
+        "diagnostics",
+        "errors",
+      ]);
+
+      const windowsButton = findElement(
+        container,
+        (element) => element.getAttribute("data-rail-item") === "live-charts-left:windows",
+        "windows rail item",
+      );
+      expect(windowsButton.getAttribute("data-rail-tone")).toBe("study");
+      expect(windowsButton.getAttribute("aria-label")).toBe("Windows & Layout");
+
+      await act(async () => {
+        windowsButton.click();
+      });
+      expect(liveChartsUiStore.getSnapshot().leftDrawerMode).toBe("live-charts");
+      expect(liveChartsUiStore.getSnapshot().leftTab).toBe("windows");
+      expect(windowsButton.getAttribute("data-active")).toBe("true");
+
+      // Clicking Jobs switches drawer mode back to explorer without unmounting Live Charts
+      const jobsButton = findElement(
+        container,
+        (element) => element.getAttribute("data-rail-item") === "jobs",
+        "jobs rail item",
+      );
+      await act(async () => {
+        jobsButton.click();
+      });
+      expect(liveChartsUiStore.getSnapshot().leftDrawerMode).toBe("explorer");
+      expect(jobsButton.getAttribute("data-active")).toBe("true");
+      expect(windowsButton.getAttribute("data-active")).toBe("false");
+
+      // Clicking Entry Log returns drawer mode to live-charts and activates entries tab
+      const entriesButton = findElement(
+        container,
+        (element) => element.getAttribute("data-rail-item") === "live-charts-left:entries",
+        "entries rail item",
+      );
+      await act(async () => {
+        entriesButton.click();
+      });
+      expect(liveChartsUiStore.getSnapshot().leftDrawerMode).toBe("live-charts");
+      expect(liveChartsUiStore.getSnapshot().leftTab).toBe("entries");
+      expect(entriesButton.getAttribute("data-active")).toBe("true");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+});
+
+describe("WorkspaceSideRail (right, Live Charts context)", () => {
+  it("swaps right rail Zone 2 to Chart Inspector, Measure Δ A/B, and Export & Provenance and coordinates with Selection", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const kernel = makeKernel();
+    kernel.layout.setActiveViewportMainModule("live-charts");
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={kernel}>
+            <WorkspaceSideRail side="right" />
+          </KernelContext.Provider>,
+        );
+      });
+
+      const items = findElements(
+        container,
+        (element) => element.getAttribute("data-rail-item") !== null,
+      ).map((element) => element.getAttribute("data-rail-item"));
+      expect(items).toEqual([
+        "selection",
+        "live-charts-right:inspector",
+        "live-charts-right:measure",
+        "live-charts-right:export",
+      ]);
+
+      const measureButton = findElement(
+        container,
+        (element) => element.getAttribute("data-rail-item") === "live-charts-right:measure",
+        "measure rail item",
+      );
+      expect(measureButton.getAttribute("data-rail-tone")).toBe("study");
+      expect(measureButton.getAttribute("aria-label")).toBe("Measure Δ A/B");
+
+      await act(async () => {
+        measureButton.click();
+      });
+      expect(liveChartsUiStore.getSnapshot().rightTool).toBe("measure");
+      expect(liveChartsUiStore.getSnapshot().rightToolActive).toBe(true);
+      expect(measureButton.getAttribute("data-active")).toBe("true");
+
+      // Clicking Selection deactivates right Live Charts tool and restores selection inspector context
+      const selectionButton = findElement(
+        container,
+        (element) => element.getAttribute("data-rail-item") === "selection",
+        "selection rail item",
+      );
+      await act(async () => {
+        selectionButton.click();
+      });
+      expect(liveChartsUiStore.getSnapshot().rightToolActive).toBe(false);
+      expect(selectionButton.getAttribute("data-active")).toBe("true");
+      expect(measureButton.getAttribute("data-active")).toBe("false");
+
+      // Clicking Export & Provenance re-activates right Live Charts tool
+      const exportButton = findElement(
+        container,
+        (element) => element.getAttribute("data-rail-item") === "live-charts-right:export",
+        "export rail item",
+      );
+      await act(async () => {
+        exportButton.click();
+      });
+      expect(liveChartsUiStore.getSnapshot().rightTool).toBe("export");
+      expect(liveChartsUiStore.getSnapshot().rightToolActive).toBe(true);
+      expect(exportButton.getAttribute("data-active")).toBe("true");
     } finally {
       await act(async () => root.unmount());
       dom.restore();

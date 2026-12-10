@@ -4,10 +4,17 @@ import { describe, it } from "node:test";
 import type { CampaignDagEdgeRecord, CampaignDagNodeRecord, ScenarioRecord } from "@testlab/contracts";
 
 import {
+  autoAirboxIssue,
   buildNumericAssertionsFromMx3Expects,
   buildNumericAssertionsFromWizardCriteria,
   computeDagLayout,
   createDefaultStudyVariants,
+  createFemPreviewRequest,
+  DEFAULT_STUDY_AIRBOX,
+  initialStudyAirbox,
+  presentFemPreview,
+  watchFemPreview,
+  type FemPreviewResult,
   formatBytes,
   formatDurationMs,
   formatScientific,
@@ -395,5 +402,142 @@ describe("wizard source switching and side-by-side script comparison helpers", (
         ["e_total_final", "e_total_final", -1.25e-18, 1e-22, "J"],
       ],
     );
+  });
+
+  it("defaults FEM Poisson variants to automatic airbox/mesh sizing (automesh) and preserves explicit manual mode", () => {
+    const defaults = createDefaultStudyVariants();
+    const femGpu = defaults.find((v) => v.variant_id === "fem-gpu-robin")!;
+    const femCpu = defaults.find((v) => v.variant_id === "fem-cpu-robin")!;
+    assert.equal(femGpu.spec.fem_airbox?.mode, "auto");
+    assert.equal(femCpu.spec.fem_airbox?.mode, "auto");
+
+    // An airbox saved before mode existed was authored as a manual mesh.
+    const legacyMerged = mergeStudyVariantsWithDefaults([
+      {
+        variant_id: "fem-gpu-robin",
+        label: "Legacy FEM GPU",
+        enabled: true,
+        spec: {
+          engine: "fullmag",
+          discretization: "fem",
+          device: "gpu",
+          precision: "double",
+          fem_demag: "poisson_robin",
+          fem_airbox: {
+            padding_factor: 3,
+            boundary: "poisson_robin",
+            hmax_nm: 6,
+            growth_rate: 1.3,
+          },
+        },
+      },
+    ]);
+    const restored = legacyMerged.find((v) => v.variant_id === "fem-gpu-robin")!;
+    assert.equal(restored.spec.fem_airbox?.mode, "manual");
+    assert.equal(initialStudyAirbox(legacyMerged).hmax_nm, 6);
+    const custom = { ...restored, variant_id: "custom-dirichlet", spec: {
+      ...restored.spec, device: "cpu" as const, fem_demag: "poisson_dirichlet" as const,
+      fem_airbox: { padding_factor: 5, hmax_nm: 9, boundary: "poisson_dirichlet" as const, growth_rate: 1.4 },
+    } };
+    const customMerged = mergeStudyVariantsWithDefaults([custom]);
+    assert.equal(customMerged.find((v) => v.variant_id === custom.variant_id)?.spec.fem_airbox?.mode, "manual");
+    assert.equal(initialStudyAirbox(customMerged).padding_factor, 5);
+
+    // Explicit `manual` mode is preserved on merge
+    const manualMerged = mergeStudyVariantsWithDefaults([
+      {
+        variant_id: "fem-gpu-robin",
+        label: "Manual FEM GPU",
+        enabled: true,
+        spec: {
+          engine: "fullmag",
+          discretization: "fem",
+          device: "gpu",
+          precision: "double",
+          fem_demag: "poisson_robin",
+          fem_airbox: {
+            mode: "manual",
+            padding_factor: 4,
+            boundary: "poisson_robin",
+            hmax_nm: 6,
+            growth_rate: 1.25,
+          },
+        },
+      },
+    ]);
+    assert.equal(manualMerged.find((v) => v.variant_id === "fem-gpu-robin")?.spec.fem_airbox?.mode, "manual");
+  });
+});
+
+describe("FEM preview input identity", () => {
+  const translation = { study_py: "A", fem_study_py: "cached auto/Robin A" };
+
+  it("accepts fractional field tolerances and every positive safe integer budget", () => {
+    assert.equal(autoAirboxIssue({ ...DEFAULT_STUDY_AIRBOX, field_atol: 0.5, field_rtol: 0, max_dofs: 100001 }), null);
+    for (const options of [{ field_atol: 0 }, { field_rtol: -1 }, { max_dofs: 1.5 }, { max_dofs: 2 ** 53 }]) {
+      const request = createFemPreviewRequest("A", null, { ...DEFAULT_STUDY_AIRBOX, ...options }, translation)!;
+      assert.equal(presentFemPreview(request, null).badge, "podgląd niedostępny");
+    }
+  });
+
+  it("uses the translated script only for the matching source and default FEM options", () => {
+    const auto = createFemPreviewRequest("A", "mx3", DEFAULT_STUDY_AIRBOX, translation)!;
+    assert.equal(presentFemPreview(auto, null).text, translation.fem_study_py);
+    for (const airbox of [
+      { ...DEFAULT_STUDY_AIRBOX, mode: "manual" as const },
+      { ...DEFAULT_STUDY_AIRBOX, boundary: "poisson_dirichlet" as const },
+      { ...DEFAULT_STUDY_AIRBOX, field_rtol: 0 },
+      { ...DEFAULT_STUDY_AIRBOX, max_dofs: 100001 },
+    ]) {
+      const request = createFemPreviewRequest("A", "mx3", airbox, translation)!;
+      assert.equal(request.cachedScript, null);
+      assert.deepEqual(request.payload.variants[0]!.spec.fem_airbox, airbox);
+      assert.equal(request.payload.variants[0]!.spec.fem_demag, airbox.boundary);
+    }
+    assert.equal(createFemPreviewRequest("B", "mx3", DEFAULT_STUDY_AIRBOX, translation)!.cachedScript, null);
+    assert.equal(createFemPreviewRequest(" ", "mx3", DEFAULT_STUDY_AIRBOX, translation), null);
+  });
+
+  it("hides stale output while refreshing and reports failed and blocked previews", async () => {
+    const old = createFemPreviewRequest("A", null, DEFAULT_STUDY_AIRBOX, null)!;
+    const now = createFemPreviewRequest("B", null, DEFAULT_STUDY_AIRBOX, null)!;
+    const previous: FemPreviewResult = { request: old, script: "previous script" };
+    assert.doesNotMatch(presentFemPreview(now, previous).text, /previous script/);
+    assert.doesNotMatch(presentFemPreview(null, previous).text, /previous script/);
+    for (const render of [
+      async () => { throw new Error("render failed"); },
+      async () => ({ jobs: [{ effective_script: "blocked script", blocked: true, block_reason: "blocked by planner" }] }),
+      async () => ({ jobs: [] }),
+    ]) {
+      const result = await new Promise<FemPreviewResult>((publish) => watchFemPreview(now, render, publish));
+      const shown = presentFemPreview(now, result);
+      assert.equal(shown.badge, "podgląd niedostępny");
+      assert.doesNotMatch(shown.text, /previous script|blocked script/);
+      assert.match(shown.text, /render failed|blocked by planner|Brak/);
+    }
+  });
+
+  it("discards a late response when switching to a cached translation or an empty source", async () => {
+    const pending = createFemPreviewRequest("B", "mx3", DEFAULT_STUDY_AIRBOX, null)!;
+    const cached = createFemPreviewRequest("A", "mx3", DEFAULT_STUDY_AIRBOX, translation)!;
+    let started!: () => void;
+    let finish!: () => void;
+    const inFlight = new Promise<void>((resolve) => { started = resolve; });
+    const gate = new Promise<void>((resolve) => { finish = resolve; });
+    const outputs: FemPreviewResult[] = [];
+    const render = async () => {
+      started();
+      await gate;
+      return { jobs: [{ effective_script: "late B", blocked: false, block_reason: null }] };
+    };
+    const cancel = watchFemPreview(pending, render, (result) => outputs.push(result))!;
+    await inFlight;
+    cancel();
+    assert.equal(watchFemPreview(cached, render, (result) => outputs.push(result)), undefined);
+    assert.equal(watchFemPreview(null, render, (result) => outputs.push(result)), undefined);
+    finish();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(outputs, []);
+    assert.equal(presentFemPreview(cached, null).text, translation.fem_study_py);
   });
 });
