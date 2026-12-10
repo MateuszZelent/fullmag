@@ -77,6 +77,25 @@ def test_force_mesh_intent_roundtrips_with_its_existing_budget(tmp_path):
         assert load(path)[1] == expected
 
 
+@pytest.mark.parametrize("forced", [["unknown"], ["layer-a", "layer-a"], "layer-a", [7], None])
+def test_scene_rejects_invalid_forced_body_ids_before_export_or_materialization(tmp_path, forced):
+    from fullmag.runtime.script_builder.direct_problem import materialize_loaded_problem
+
+    path = tmp_path / "force.py"
+    path.write_text(SCRIPT)
+    loaded, _ = load(path)
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+    scene["study"]["automatic_mesh"]["forced_body_object_ids"] = forced
+    loaded.problem.runtime_metadata["mesh_workflow"]["automatic"]["forced_body_object_ids"] = forced
+
+    with pytest.raises(ValueError, match="forced_body_object_ids"):
+        render_loaded_problem_as_script(loaded)
+    with pytest.raises(ValueError, match="forced_body_object_ids"):
+        render_scene_document_as_script(scene)
+    with pytest.raises(ValueError, match="forced_body_object_ids"):
+        materialize_loaded_problem(scene, source_root=tmp_path, lightweight_assets=True)
+
+
 def test_curved_body_sizing_keeps_registration_separate_from_shape_parameters(tmp_path):
     path = tmp_path / "ellipsoid.py"
     path.write_text(SCRIPT.replace("fm.Box((20e-9, 20e-9, 5e-9))", "fm.Ellipsoid(10e-9, 8e-9, 3e-9)"))

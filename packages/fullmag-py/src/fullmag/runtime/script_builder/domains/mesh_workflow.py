@@ -837,19 +837,37 @@ def _render_object_id_mesh_workflow(
     return [line.replace(f"{target}.mesh", target) for line in lines]
 
 
+def _automatic_mesh_body_ids(automatic: Mapping[str, object]) -> tuple[tuple[str, ...], set[str]]:
+    def read_ids(key: str) -> tuple[str, ...]:
+        value = automatic.get(key, ())
+        if not isinstance(value, (list, tuple)) or any(
+            not isinstance(object_id, str) or not object_id.strip() for object_id in value
+        ):
+            raise ValueError(f"automatic_mesh.{key} must be an array of nonempty object IDs")
+        if len(set(value)) != len(value):
+            raise ValueError(f"automatic_mesh.{key} must contain unique object IDs")
+        return tuple(value)
+
+    selected = read_ids("body_object_ids")
+    forced = set(read_ids("forced_body_object_ids"))
+    if not forced.issubset(selected):
+        raise ValueError("automatic_mesh.forced_body_object_ids must be a subset of body_object_ids")
+    return selected, forced
+
+
 def _automatic_mesh_statements(
     automatic: object, meta: StatementMeta,
 ) -> list[CallStmt]:
     if not isinstance(automatic, Mapping):
         return []
+    selected, forced = _automatic_mesh_body_ids(automatic)
     statements = []
     airbox = automatic.get("airbox")
     if isinstance(airbox, Mapping):
         statements.append(CallStmt(
             callee="study.airbox.auto", args=(True,), kwargs=tuple(airbox.items()), meta=meta,
         ))
-    forced = set(automatic.get("forced_body_object_ids", ()))
-    for object_id in automatic.get("body_object_ids", ()):
+    for object_id in selected:
         statements.append(CallStmt(
             callee=f"study.objects.mesh.by_id({_py_repr(object_id)}).auto",
             args=(True,),
