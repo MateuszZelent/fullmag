@@ -216,7 +216,8 @@ export function LiveChartControls({
   const rangeValue = range?.mode ?? "follow";
 
   const effectiveFocusedId = focusedWindowId ?? focusedPaneId;
-  const visibleCount = paneOrder.filter((id) => visiblePaneIds.includes(id)).length;
+  const visiblePaneSet = new Set(visiblePaneIds);
+  const visibleCount = paneOrder.filter((id) => visiblePaneSet.has(id)).length;
   const totalCount = paneOrder.length;
   const splitBadge =
     layoutMode === "split-left"
@@ -693,7 +694,7 @@ export function LiveChartControls({
                   <div className="fm-lc-win-popover__list">
                     {paneOrder.map((id, idx) => {
                       const pane = getPaneUiState(uiState, id);
-                      const isVis = visiblePaneIds.includes(id);
+                      const isVis = visiblePaneSet.has(id);
                       const span = paneSpans[id] ?? 1;
                       const code = paneCodeForWindowId(id, idx);
                       const label = pane.title?.trim() || id;

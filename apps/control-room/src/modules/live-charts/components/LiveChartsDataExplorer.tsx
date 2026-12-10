@@ -397,6 +397,10 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
             getPaneUiState(liveChartsUiStore.getServerSnapshot(), selectedPaneId)),
     [customPanes, panes, selectedPaneId],
   );
+  const activePaneRightSeriesSet = useMemo(
+    () => new Set(activePaneUi.rightSeriesIds),
+    [activePaneUi.rightSeriesIds],
+  );
   const activePaneCode = paneCodeForWindowId(selectedPaneId);
   const activePaneTitle = paneTitleForWindowId(selectedPaneId, activePaneUi);
 
@@ -540,6 +544,24 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
     () => buildEntryColumns(published.recentRows, 0),
     [published.recentRows],
   );
+  const recentRowEntries = useMemo(() => {
+    const counts = new Map<string, number>();
+    return published.recentRows.map((row) => {
+      const baseKey =
+        row.step !== null && Number.isFinite(row.step)
+          ? `step:${row.step}`
+          : row.tSI !== null && Number.isFinite(row.tSI)
+            ? `t:${row.tSI}`
+            : `vals:${Object.entries(row.values)
+                .map(([k, v]) => `${k}=${v}`)
+                .join(",")}`;
+      const seenCount = counts.get(baseKey) ?? 0;
+      counts.set(baseKey, seenCount + 1);
+      const rowKey = seenCount === 0 ? baseKey : `${baseKey}:${seenCount}`;
+      return { row, rowKey };
+    });
+  }, [published.recentRows]);
+  const newestRowKey = recentRowEntries[0]?.rowKey ?? null;
 
   const handleCopyTsv = async () => {
     if (published.recentRows.length === 0) {
@@ -876,36 +898,39 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
                 </tr>
               </thead>
               <tbody>
-                {published.recentRows.map((row, idx) => (
-                  <tr
-                    className={cn(
-                      "fm-lc-explorer__entry-row",
-                      idx === 0 &&
-                        "bg-[color-mix(in_srgb,var(--fm-hue-study)_10%,transparent)] font-semibold",
-                    )}
-                    data-newest={idx === 0 ? "true" : undefined}
-                    key={`${row.step ?? "s"}-${row.tSI ?? "t"}-${idx}`}
-                  >
-                    <td className="border-b border-[var(--fm-border-subtle)] px-1.5 py-1 text-left text-[var(--fm-text-muted)]">
-                      {row.step !== null && Number.isFinite(row.step)
-                        ? formatIntegerCount(row.step)
-                        : "—"}
-                    </td>
-                    <td className="border-b border-[var(--fm-border-subtle)] px-1.5 py-1 text-right text-[var(--fm-text-secondary)] whitespace-nowrap">
-                      {row.tSI !== null && Number.isFinite(row.tSI)
-                        ? formatLiveScientificNumber(row.tSI, "s")
-                        : "—"}
-                    </td>
-                    {tableDisplayColumns.map((colKey) => (
-                      <td
-                        className="border-b border-[var(--fm-border-subtle)] px-1.5 py-1 text-right text-[var(--fm-text-primary)] whitespace-nowrap"
-                        key={colKey}
-                      >
-                        {formatCompactCellNumber(row.values[colKey])}
+                {recentRowEntries.map(({ row, rowKey }) => {
+                  const isNewest = rowKey === newestRowKey;
+                  return (
+                    <tr
+                      className={cn(
+                        "fm-lc-explorer__entry-row",
+                        isNewest &&
+                          "bg-[color-mix(in_srgb,var(--fm-hue-study)_10%,transparent)] font-semibold",
+                      )}
+                      data-newest={isNewest ? "true" : undefined}
+                      key={rowKey}
+                    >
+                      <td className="border-b border-[var(--fm-border-subtle)] px-1.5 py-1 text-left text-[var(--fm-text-muted)]">
+                        {row.step !== null && Number.isFinite(row.step)
+                          ? formatIntegerCount(row.step)
+                          : "—"}
                       </td>
-                    ))}
-                  </tr>
-                ))}
+                      <td className="border-b border-[var(--fm-border-subtle)] px-1.5 py-1 text-right text-[var(--fm-text-secondary)] whitespace-nowrap">
+                        {row.tSI !== null && Number.isFinite(row.tSI)
+                          ? formatLiveScientificNumber(row.tSI, "s")
+                          : "—"}
+                      </td>
+                      {tableDisplayColumns.map((colKey) => (
+                        <td
+                          className="border-b border-[var(--fm-border-subtle)] px-1.5 py-1 text-right text-[var(--fm-text-primary)] whitespace-nowrap"
+                          key={colKey}
+                        >
+                          {formatCompactCellNumber(row.values[colKey])}
+                        </td>
+                      ))}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1124,8 +1149,8 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
                       const onY2 =
                         onActivePane &&
                         activePaneUi.twinY &&
-                        (activePaneUi.rightSeriesIds.includes(item.id) ||
-                          activePaneUi.rightSeriesIds.includes(item.columnKey));
+                        (activePaneRightSeriesSet.has(item.id) ||
+                          activePaneRightSeriesSet.has(item.columnKey));
                       const swatchColor = resolveChartColorVar(item.colorName);
 
                       return (

@@ -437,6 +437,7 @@ export function LiveChartPaneCard({
       const colors: Record<string, ChartColorName> = {};
       const symbols: Record<string, string> = {};
       const emphasized: string[] = [];
+      const rightSeriesSet = new Set(paneUi.rightSeriesIds);
 
       allSeries.forEach((entry) => {
         const key = canonicalLiveChartColumnKey(entry);
@@ -454,8 +455,7 @@ export function LiveChartPaneCard({
         }
         if (effectiveTwinY) {
           const onRight =
-            paneUi.rightSeriesIds.includes(entry.id) ||
-            paneUi.rightSeriesIds.includes(key);
+            rightSeriesSet.has(entry.id) || rightSeriesSet.has(key);
           axisMap[entry.id] = onRight ? 1 : 0;
         } else {
           axisMap[entry.id] = 0;
