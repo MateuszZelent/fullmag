@@ -35,6 +35,9 @@ vi.mock("@/shared/analysis-charts/InteractiveChartSurface", () => ({
   },
 }));
 
+// The synthetic test document has no native range input; move cursors through their actual store.
+vi.mock("@/shared/ui/Slider", () => ({ Slider: () => null }));
+
 vi.mock("./LiveChartMinimapBrush", () => ({
   LiveChartMinimapBrush: () => <div data-testid="live-chart-minimap-mock" />,
 }));
@@ -330,6 +333,16 @@ describe("LiveChartSurface macOS Sequoia snap tiling, 4-zone channel DnD, and gl
       });
       expect(ghost.getAttribute("data-visible")).toBe("true");
 
+      // A drop in an empty area may follow the last dragover over the left edge.
+      // Its own coordinates decide the commit even when no intervening dragover fired.
+      await act(async () => {
+        stage.dispatchEvent(createDragEvent("drop", { clientX: 550, clientY: 375 }));
+      });
+      expect(liveChartsUiStore.getSnapshot().layoutMode).toBe("hero");
+      await act(async () => {
+        convHeader.dispatchEvent(createDragEvent("dragstart"));
+      });
+
       // Drop commits split-left layout with conv as primary and renders inline gridTemplateRows
       const dropEvent = createDragEvent("drop", {
         clientX: 120,
@@ -441,6 +454,18 @@ describe("LiveChartSurface macOS Sequoia snap tiling, 4-zone channel DnD, and gl
         "data:b_ext",
       );
 
+      await act(async () => {
+        liveChartsUiStore.setRightTool("measure");
+        liveChartsUiStore.toggleDeltaEnabled();
+        liveChartsUiStore.selectPane("energy");
+      });
+      const measured = liveChartsUiStore.getPaneMeasurement();
+      expect(measured?.paneId).toBe("energy");
+      expect(measured?.bySeriesId["data:e_total"]?.unit).toBe("J");
+      await act(async () => { liveChartsUiStore.selectPane("mag"); });
+      // The parametric pane has no global time cursors.
+      expect(liveChartsUiStore.getPaneMeasurement()).toBeNull();
+
       // Drop step onto x2 zone of energy -> Twin X2
       await act(async () => {
         liveChartsUiStore.setDraggingChannelId("step");
@@ -495,6 +520,7 @@ describe("LiveChartSurface macOS Sequoia snap tiling, 4-zone channel DnD, and gl
     const root = createRoot(container as unknown as HTMLElement);
     const allSeries = makeOverviewSeries();
     const onChartSelected = vi.fn();
+    const onRangeSelected = vi.fn();
 
     liveChartsUiStore.updatePaneById("mag", () => ({
       xAxisMode: "param",
@@ -529,7 +555,7 @@ describe("LiveChartSurface macOS Sequoia snap tiling, 4-zone channel DnD, and gl
             onChartSelected={onChartSelected}
             onExport={() => undefined}
             onPointSelected={() => undefined}
-            onRangeSelected={() => undefined}
+            onRangeSelected={onRangeSelected}
             onRequestedExportHandled={() => undefined}
             onSeriesChange={() => undefined}
           />,
@@ -543,7 +569,13 @@ describe("LiveChartSurface macOS Sequoia snap tiling, 4-zone channel DnD, and gl
       expect(mzRendered?.points.map((p) => p.x)).toEqual([-0.02, 0, 0.02]);
       expect(mzRendered?.points[0]?.y).toBeCloseTo(0, 6);
       expect(magProps!.xAxisLabel).toContain("b_ext");
-      expect(magProps!.twinXAxis).toMatchObject({ label: "Step", min: 0, max: 2 });
+      // No recorded step channel in this fixture; local row ordinals cannot label the top axis.
+      expect(magProps!.twinXAxis).toBeNull();
+      expect(magProps!.syncGroupId).toBeUndefined();
+      expect(magProps!.initialRange).toBeNull();
+      await act(async () => { magProps!.onRangeSelected?.(-0.02, 0.02); });
+      expect(onRangeSelected).not.toHaveBeenCalled();
+      expect(liveChartsUiStore.getSnapshot().xDomain).toBeNull();
       expect(magProps!.referenceLine).toEqual({ value: 0, label: "Zero switch" });
       expect(magProps!.gridStyle).toBe("full");
       expect(magProps!.seriesStyles).toEqual({
@@ -556,7 +588,7 @@ describe("LiveChartSurface macOS Sequoia snap tiling, 4-zone channel DnD, and gl
         (el) => el.getAttribute("data-pane-id") === "mag",
         "mag pane",
       );
-      expect(magPane.textContent).toContain("Twin X");
+      expect(magPane.textContent).not.toContain("Twin X");
       expect(magPane.textContent).toContain("Δy₀");
 
       // Clicking a legend chip toggles series visibility WITHOUT calling onChartSelected (LC-02)

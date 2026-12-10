@@ -37,10 +37,13 @@ export interface LiveChartSnapCardRect {
   rect: LiveChartSnapRect;
 }
 
-export interface LiveChartSnapTarget {
+export interface LiveChartSnapPlacement {
   kind: LiveChartSnapKind;
-  tone: LiveChartSnapTone;
   targetId?: LiveChartWindowId;
+}
+
+export interface LiveChartSnapTarget extends LiveChartSnapPlacement {
+  tone: LiveChartSnapTone;
   rect: LiveChartSnapRect;
   title: string;
   subtitle: string;
@@ -52,6 +55,12 @@ export interface ComputeLiveChartSnapTargetInput {
   stageRect: LiveChartSnapRect;
   cardRects: readonly LiveChartSnapCardRect[];
   draggingPaneId: LiveChartWindowId;
+  layout?: LiveChartSnapGeometry & { state: LiveChartsUiState };
+}
+
+export interface LiveChartSnapGeometry {
+  stacked: boolean;
+  availableWindows: readonly LiveChartWindowId[];
 }
 
 const BUILTIN_PANE_KEY_SET: ReadonlySet<string> = new Set<LiveChartPaneKey>([
@@ -81,7 +90,64 @@ function isBuiltinPaneKey(id: LiveChartWindowId): id is LiveChartPaneKey {
  * 2. Outer stage edges (top hero / fullscreen, left/right 50% split, bottom wide 2x1)
  * 3. Relative docking over another visible chart card (left/right/top/bottom/swap)
  */
-export function computeLiveChartSnapTarget({
+export function computeLiveChartSnapTarget(input: ComputeLiveChartSnapTargetInput): LiveChartSnapTarget | null {
+  const snap = hitTest(input);
+  const layout = input.layout;
+  if (!snap || !layout) return snap;
+  return canApplyLiveChartSnapPlacement(layout.state, input.draggingPaneId, snap, layout) ? snap : null;
+}
+
+export function canApplyLiveChartSnapPlacement(
+  state: LiveChartsUiState,
+  paneId: LiveChartWindowId,
+  snap: LiveChartSnapPlacement,
+  geometry: LiveChartSnapGeometry | null,
+): boolean {
+  if (!geometry || !geometry.availableWindows.includes(paneId) || !state.paneOrder.includes(paneId)) return false;
+  const available = new Set(geometry.availableWindows);
+  if (snap.kind.startsWith("card-")) {
+    if (!snap.targetId || snap.targetId === paneId || !available.has(snap.targetId) || !state.paneOrder.includes(snap.targetId)) {
+      return false;
+    }
+  }
+  if (snap.kind === "split-left" || snap.kind === "split-right") {
+    return !geometry.stacked && available.size >= 2;
+  }
+  if (snap.kind === "fullscreen" || snap.kind === "hero-top" ||
+      snap.kind === "hero-bottom" || snap.kind === "card-swap") return true;
+
+  // Project the same visible order/spans used by the grid, including its responsive collapse.
+  const next = applyLiveChartSnapToState(state, paneId, snap);
+  const columns = geometry.stacked ? 1 : next.gridCols;
+  const positions = new Map<LiveChartWindowId, { row: number; column: number; width: number }>();
+  let slot = 0;
+  for (const id of next.visiblePaneIds) {
+    if (!available.has(id)) continue;
+    const width = Math.min(next.paneSpans[id] ?? 1, columns);
+    const space = columns - (slot % columns);
+    if (space < width) slot += space;
+    positions.set(id, { row: Math.floor(slot / columns), column: slot % columns, width });
+    slot += width;
+  }
+  const from = positions.get(paneId);
+  if (!from) return false;
+  const corner = CORNER_SLOT_MAP[snap.kind];
+  if (corner !== undefined) {
+    return columns === 2 && positions.size >= 3 && positions.size <= 4
+      && from.row * columns + from.column === corner;
+  }
+  const to = snap.targetId && positions.get(snap.targetId);
+  if (!to) return false;
+  if (snap.kind === "card-left" || snap.kind === "card-right") {
+    const [left, right] = snap.kind === "card-left" ? [from, to] : [to, from];
+    return left.row === right.row && left.column + left.width === right.column;
+  }
+  const [above, below] = snap.kind === "card-top" ? [from, to] : [to, from];
+  const overlap = above.column < below.column + below.width && below.column < above.column + above.width;
+  return above.row + 1 === below.row && overlap;
+}
+
+function hitTest({
   clientX,
   clientY,
   stageRect,
@@ -309,7 +375,7 @@ function ensureVisibleOrder(
 export function applyLiveChartSnapToState(
   state: LiveChartsUiState,
   draggedId: LiveChartWindowId,
-  snap: LiveChartSnapTarget | null,
+  snap: LiveChartSnapPlacement | null,
 ): LiveChartsUiState {
   if (!snap) return state;
   const fromIdx = state.paneOrder.indexOf(draggedId);
@@ -431,13 +497,13 @@ export function applyLiveChartSnapToState(
     nextOrder[fromIdx] = targetId;
     nextOrder[targetIdx] = draggedId;
 
-    const draggedSpan = state.paneSpans[draggedId] ?? 1;
-    const targetSpan = state.paneSpans[targetId] ?? 1;
+    const currentSpan = (id: LiveChartWindowId) =>
+      state.paneSpans[id] ?? (state.layoutMode === "hero" && id === "mag" ? 2 : 1);
+    const draggedSpan = currentSpan(draggedId);
+    const targetSpan = currentSpan(targetId);
     const nextSpans: Record<string, 1 | 2> = { ...state.paneSpans };
-    if (targetSpan === 2) nextSpans[draggedId] = 2;
-    else delete nextSpans[draggedId];
-    if (draggedSpan === 2) nextSpans[targetId] = 2;
-    else delete nextSpans[targetId];
+    nextSpans[draggedId] = targetSpan;
+    nextSpans[targetId] = draggedSpan;
 
     let nextSplitPrimary = state.splitPrimaryPaneId;
     if (state.splitPrimaryPaneId === targetId) nextSplitPrimary = draggedId;

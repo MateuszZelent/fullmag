@@ -39,8 +39,7 @@ export type ChartGridStyle = "subtle" | "full" | "none";
 export interface ChartTwinXAxis {
   label: string;
   unit: string;
-  min?: number;
-  max?: number;
+  samples: readonly { x: number; value: number }[];
 }
 
 export interface ChartReferenceLine {
@@ -797,8 +796,8 @@ export function chartRenderModelToEChartsOption(
     model.singleSeriesAreaFill !== false;
 
   const xDomain = model.xDomain ?? model.xAxis.domain;
-  const xMinBound = resolveDomainBound(xDomain?.min, false);
-  const xMaxBound = resolveDomainBound(xDomain?.max, false);
+  const xMinBound = resolveDomainBound(xDomain?.min, false) ?? (model.twinXAxis ? ranges.xMin ?? undefined : undefined);
+  const xMaxBound = resolveDomainBound(xDomain?.max, false) ?? (model.twinXAxis ? ranges.xMax ?? undefined : undefined);
   const hasTwinX = Boolean(model.twinXAxis);
   const gridStyle: ChartGridStyle = model.gridStyle ?? "subtle";
 
@@ -847,25 +846,33 @@ export function chartRenderModelToEChartsOption(
   let xAxisOption: EChartsOption["xAxis"] = primaryXAxis;
   if (model.twinXAxis) {
     const x2 = model.twinXAxis;
-    const x2Min = resolveDomainBound(x2.min, false);
-    const x2Max = resolveDomainBound(x2.max, false);
-    const x2Extrema: [number, number] | null =
-      x2Min !== undefined && x2Max !== undefined ? [x2Min, x2Max] : null;
-    const x2Scale = createChartDisplayTransform(x2.unit, x2Extrema);
+    const ticks = x2.samples.filter(({ x }) =>
+      (xMinBound === undefined || x >= xMinBound) && (xMaxBound === undefined || x <= xMaxBound));
+    // Keep the label budget bounded and draw each label at an observed primary coordinate.
+    const maxTicks = 12;
+    const sampledTicks = ticks.length <= maxTicks ? ticks : Array.from({ length: maxTicks },
+      (_, i) => ticks[Math.round(i * (ticks.length - 1) / (maxTicks - 1))]!);
+    const tickValues = new Map(sampledTicks.map(({ x, value }) => [x, value]));
+    const x2Scale = createChartDisplayTransform(x2.unit, chartValueExtrema(ticks.map(({ value }) => value)));
+    const formatTick = scaledAxisLabelFormatter(axisScale(x2Scale), 4);
     const secondaryTopXAxis = {
       axisLabel: {
         show: true,
         color: resolvedTokens.accent,
         fontFamily,
         fontSize: 10,
-        formatter: scaledAxisLabelFormatter(axisScale(x2Scale), 4),
+        customValues: [...tickValues.keys()],
+        formatter: (x: number) => {
+          const value = tickValues.get(x);
+          return value === undefined ? "" : formatTick(value);
+        },
         hideOverlap: true,
         margin: 6,
       },
       axisLine: { show: false },
       axisTick: { show: false },
-      ...(x2Min !== undefined ? { min: x2Min } : {}),
-      ...(x2Max !== undefined ? { max: x2Max } : {}),
+      ...(xMinBound !== undefined ? { min: xMinBound } : {}),
+      ...(xMaxBound !== undefined ? { max: xMaxBound } : {}),
       name: chartAxisName(
         parseLabelAndUnit(x2.label, x2.unit).baseLabel,
         x2Scale,
@@ -895,6 +902,7 @@ export function chartRenderModelToEChartsOption(
     dataZoom: [
       {
         id: "fullmag-x-window",
+        ...(hasTwinX ? { xAxisIndex: [0, 1] } : {}),
         filterMode: "none",
         type: "inside",
         zoomOnMouseWheel: "ctrl",

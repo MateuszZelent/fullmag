@@ -151,7 +151,11 @@ export function createLiveChartSelectionHandlers({
           seriesId,
           x: xSI,
           y: ySI,
+          ...(resolved?.xUnit !== undefined ? { xUnit: resolved.xUnit } : {}),
+          ...(resolved?.unit !== undefined ? { unit: resolved.unit } : {}),
         });
+      } else {
+        liveChartsWorkspaceStore.setSelectedPoint(null);
       }
 
       const pointRef: LiveChartPointSelectionRef & Record<string, unknown> = {
@@ -624,35 +628,21 @@ export function useLiveChartsController(
     () => buildSparklinesBySeriesId(browserSourceSeries, 24),
     [browserSourceSeries],
   );
+  const energyHistory = useLegacyEnergyChannel ? energyData.resource.data : null;
   const recentRows = useMemo(
-    () => buildRecentRows(chartTable, browserSourceSeries, effectiveXAxisId, 24),
-    [browserSourceSeries, chartTable, effectiveXAxisId],
+    () => buildRecentRows(chartTable, energyHistory, 24),
+    [chartTable, energyHistory],
   );
-  const resourceTotalRows = tableData.tableResource?.data?.total_rows;
-  const publishedTotalRows: number | null =
-    typeof resourceTotalRows === "number" && Number.isFinite(resourceTotalRows)
-      ? resourceTotalRows
-      : typeof chartTable?.totalRows === "number" && Number.isFinite(chartTable.totalRows)
-        ? chartTable.totalRows
-        : useLegacyEnergyChannel && energyData.resource.data
-          ? energyData.resource.data.rows.length
-          : null;
-  const publishedTableId =
-    tableData.tableResource?.data?.table_id ?? chartTable?.tableId ?? "default";
-  const publishedTableRevision: string | number | null =
-    tableData.tableResource?.data?.revision ??
-    chartTable?.revision ??
-    tableView?.revision ??
-    (useLegacyEnergyChannel
-      ? (energyData.resource.data?.revision ?? energyData.resource.revision)
-      : null) ??
-    null;
-  const publishedDecimation: string | null = useLegacyEnergyChannel
+  const publishedTotalRows = energyHistory?.total_rows ?? chartTable?.totalRows ?? null;
+  const publishedTableId = useLegacyEnergyChannel
+    ? "solver-energies"
+    : chartTable?.tableId ?? "default";
+  const publishedTableRevision = energyHistory?.revision ?? chartTable?.revision ?? null;
+  const publishedDecimation = energyHistory || (chartTable && tableView?.archived)
     ? "none"
-    : chartTable || tableData.tableResource?.data
-      ? "minmax_lttb"
-      : null;
+    : chartTable ? "minmax_lttb" : null;
   const publishedTMaxSI = useMemo<number | null>(() => {
+    if (energyHistory) return energyHistory.rows.at(-1)?.time_seconds ?? null;
     if (chartTable && chartTable.rowCount > 0) {
       const tColIdx = chartTable.columns.findIndex((col) =>
         isLiveChartTimeXAxisId(col.column_id),
@@ -667,7 +657,7 @@ export function useLiveChartsController(
       return xExtent[1];
     }
     return null;
-  }, [chartTable, effectiveXAxisId, xExtent]);
+  }, [chartTable, effectiveXAxisId, energyHistory, xExtent]);
 
   const hasRangeChangeCallback = Boolean(viewActions.onRangeChange);
   const hasSendWindowToFftCallback = Boolean(context?.onSendWindowToFft);
@@ -1314,10 +1304,23 @@ function buildSparklinesBySeriesId(
 
 function buildRecentRows(
   table: ReturnType<typeof useLiveTableData>["table"],
-  seriesList: readonly ChartSeries[],
-  xAxisId: string,
+  energyHistory: ReturnType<typeof useLiveEnergyData>["resource"]["data"],
   maxRows: number,
 ): readonly LiveChartRecentRow[] {
+  if (energyHistory) {
+    return energyHistory.rows.slice(-maxRows).reverse().map((row) => ({
+      step: row.step,
+      tSI: row.time_seconds,
+      values: {
+        e_ex: row.exchange,
+        e_demag: row.demag,
+        e_ext: row.zeeman,
+        e_ani: row.anisotropy,
+        e_dmi: row.dmi,
+        e_total: row.total,
+      },
+    }));
+  }
   if (table && table.rowCount > 0 && table.columnCount > 0) {
     const stepColIdx = table.columns.findIndex((col) => col.column_id === "step");
     const tColIdx = table.columns.findIndex((col) => isLiveChartTimeXAxisId(col.column_id));
@@ -1345,29 +1348,5 @@ function buildRecentRows(
     return rows;
   }
 
-  // Fallback when only series arrays exist (e.g. legacy energy history).
-  const first = seriesList.find((item) => item.points.length > 0);
-  if (!first) return [];
-  const count = first.points.length;
-  const startIdx = Math.max(0, count - maxRows);
-  const isTime = isLiveChartTimeXAxisId(xAxisId);
-  const isStep = xAxisId === "step";
-  const rows: LiveChartRecentRow[] = [];
-  for (let i = count - 1; i >= startIdx; i -= 1) {
-    const xVal = first.points[i]!.x;
-    const values: Record<string, number> = {};
-    for (const s of seriesList) {
-      const pt = s.points[i];
-      if (pt && Number.isFinite(pt.y)) {
-        const key = s.columnId || s.quantity || s.id;
-        values[key] = pt.y;
-      }
-    }
-    rows.push({
-      step: isStep && Number.isFinite(xVal) ? xVal : null,
-      tSI: isTime && Number.isFinite(xVal) ? xVal : null,
-      values,
-    });
-  }
-  return rows;
+  return [];
 }

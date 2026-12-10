@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  useEffect,
   useMemo,
   useState,
   type DragEvent as ReactDragEvent,
@@ -52,6 +53,8 @@ import { LiveChartAxesPopover } from "./LiveChartAxesPopover";
 import {
   applyLiveChartTransforms,
   buildParametricXYSeries,
+  measureLiveChartPane,
+  liveChartTwinXSamples,
 } from "./LiveChartSurface.model";
 
 export interface LiveChartPaneCardProps {
@@ -184,30 +187,16 @@ function parseChannelTransferId(raw: string): string | null {
 function computeSeriesRange(
   series: readonly ChartSeries[],
   isLog: boolean,
+  axis: "x" | "y" = "y",
 ): readonly [number, number] | null {
   let min = Number.POSITIVE_INFINITY;
   let max = Number.NEGATIVE_INFINITY;
   for (const entry of series) {
     for (const pt of entry.points) {
-      if (!Number.isFinite(pt.y)) continue;
-      if (isLog && pt.y <= 0) continue;
-      if (pt.y < min) min = pt.y;
-      if (pt.y > max) max = pt.y;
-    }
-  }
-  return Number.isFinite(min) && Number.isFinite(max) ? [min, max] : null;
-}
-
-function computeRowIndexBounds(
-  series: readonly ChartSeries[],
-): readonly [number, number] | null {
-  let min = Number.POSITIVE_INFINITY;
-  let max = Number.NEGATIVE_INFINITY;
-  for (const entry of series) {
-    for (const pt of entry.points) {
-      if (!Number.isFinite(pt.rowIndex)) continue;
-      if (pt.rowIndex < min) min = pt.rowIndex;
-      if (pt.rowIndex > max) max = pt.rowIndex;
+      const value = pt[axis];
+      if (!Number.isFinite(value) || (isLog && value <= 0)) continue;
+      if (value < min) min = value;
+      if (value > max) max = value;
     }
   }
   return Number.isFinite(min) && Number.isFinite(max) ? [min, max] : null;
@@ -290,9 +279,12 @@ export function LiveChartPaneCard({
   const draggingChannelId = useLiveChartsUiSelector(
     (state) => state.draggingChannelId,
   );
+  const measureOpen = useLiveChartsUiSelector((state) => state.rightTool === "measure" && state.rightToolActive);
   const toolMode = useLiveChartsUiSelector((state) => state.toolMode);
   const xDomain = useLiveChartsUiSelector((state) => state.xDomain);
 
+  const [paramRange, setParamRange] = useState<{ channel: string; range: [number, number] } | null>(null);
+  const [paramFit, setParamFit] = useState(0);
   const [activeDropZone, setActiveDropZone] =
     useState<LiveChartChannelDropZone | null>(null);
 
@@ -345,8 +337,7 @@ export function LiveChartPaneCard({
   const isParametricXY = !isSpecialStudyPane && paneUi.xAxisMode === "param";
   const xParamSeries = useMemo(() => {
     if (!isParametricXY) return undefined;
-    const explicit = findMatchingSeries(catalog, paneUi.xParamSeriesId);
-    if (explicit) return explicit;
+    if (paneUi.xParamSeriesId) return findMatchingSeries(catalog, paneUi.xParamSeriesId);
     return (
       catalog.find((s) => /b_?ext|field|h_?ext/i.test(s.columnId ?? s.id)) ??
       catalog.find((s) => !visibleSeries.some((v) => v.id === s.id)) ??
@@ -356,11 +347,17 @@ export function LiveChartPaneCard({
 
   const displaySeries = useMemo(
     () =>
-      isParametricXY && xParamSeries
+      isParametricXY
         ? buildParametricXYSeries(transformedSeries, xParamSeries)
         : transformedSeries,
     [isParametricXY, transformedSeries, xParamSeries],
   );
+
+  const paneXDomain = isParametricXY
+    ? paramRange && paramRange.channel === xParamSeries?.id ? paramRange.range : null
+    : xDomain;
+  const paneXExtent = useMemo(() => isParametricXY ? computeSeriesRange(displaySeries, false, "x") : xExtent,
+    [displaySeries, isParametricXY, xExtent]);
 
   const effectiveXAxisLabel = useMemo(() => {
     if (isParametricXY && xParamSeries) {
@@ -369,32 +366,41 @@ export function LiveChartPaneCard({
         ? `${sym} [${xParamSeries.unit}]`
         : sym;
     }
-    return xAxisLabel;
+    return isParametricXY ? "X" : xAxisLabel;
   }, [isParametricXY, xAxisLabel, xParamSeries]);
+
+  useEffect(() => {
+    if (!isSelected || !measureOpen || isParametricXY || !deltaCursors?.enabled ||
+        !displaySeries.some((item) => item.points.length)) return;
+    return liveChartsUiStore.publishPaneMeasurement(measureLiveChartPane(
+      resolvedWindowId, xAxisId, displaySeries, deltaCursors.a, deltaCursors.b,
+    ));
+  }, [deltaCursors, displaySeries, isParametricXY, isSelected, measureOpen, resolvedWindowId, xAxisId]);
 
   // 4. Optional top Twin X2 axis (`paneUi.twinX`).
   const twinXAxis = useMemo<ChartTwinXAxis | null>(() => {
     if (isSpecialStudyPane || !paneUi.twinX) return null;
     const mode = paneUi.x2Mode ?? "step";
-    if (mode === "step") {
-      const rowBounds = computeRowIndexBounds(displaySeries);
-      return {
-        label: "Step",
-        unit: "1",
-        ...(rowBounds ? { min: rowBounds[0], max: rowBounds[1] } : {}),
-      };
+    const secondary = findMatchingSeries(catalog, mode);
+    const isStep = mode === "step";
+    const primaryUnit = visibleSeries[0]?.xUnit;
+    let points: readonly { x: number; y: number }[];
+    if (isStep && xAxisId === "step") {
+      const source = isParametricXY ? xParamSeries : visibleSeries[0];
+      points = source?.points.map((point) => ({ x: isParametricXY ? point.y : point.x, y: point.x })) ?? [];
+    } else if (secondary && secondary.xUnit === primaryUnit) {
+      points = isParametricXY ? buildParametricXYSeries([secondary], xParamSeries)[0]!.points : secondary.points;
+    } else {
+      return null;
     }
-    const x2Series = findMatchingSeries(catalog, mode);
-    if (!x2Series) {
-      return { label: mode, unit: "1" };
-    }
-    const bounds = computeSeriesRange([x2Series], false);
+    const samples = liveChartTwinXSamples(isStep ? points.filter((p) => Number.isSafeInteger(p.y)) : points);
+    if (!samples.length) return null;
     return {
-      label: liveChartPhysicsSymbol(x2Series).plain,
-      unit: x2Series.unit || "1",
-      ...(bounds ? { min: bounds[0], max: bounds[1] } : {}),
+      label: isStep ? "Step" : liveChartPhysicsSymbol(secondary!).plain,
+      unit: isStep ? "1" : secondary!.unit,
+      samples,
     };
-  }, [catalog, displaySeries, isSpecialStudyPane, paneUi.twinX, paneUi.x2Mode]);
+  }, [catalog, isParametricXY, isSpecialStudyPane, paneUi.twinX, paneUi.x2Mode, visibleSeries, xAxisId, xParamSeries]);
 
   // 5. Optional horizontal dashed reference/threshold line.
   const referenceLine = useMemo<ChartReferenceLine | null>(() => {
@@ -520,11 +526,13 @@ export function LiveChartPaneCard({
           : "X-Y",
       );
     }
-    if (!isSpecialStudyPane && paneUi.twinX) badges.push("Twin X");
+    if (twinXAxis) badges.push("Twin X");
     if (effectiveTwinY) badges.push("Twin Y");
     if (paneUi.yScale === "log") badges.push("Log₁₀");
     if (paneUi.transforms?.baselineDelta) badges.push("Δy₀");
-    if (paneUi.transforms?.derivative) badges.push("dy/dt");
+    if (paneUi.transforms?.derivative) {
+      badges.push(isParametricXY ? "dy/dx" : xAxisId === "step" ? "dy/dstep" : "dy/dt");
+    }
     if (paneUi.transforms?.normalize) badges.push("Norm");
     if ((paneUi.transforms?.emaWindow ?? 0) > 0) {
       badges.push(`EMA ${paneUi.transforms?.emaWindow}`);
@@ -533,11 +541,11 @@ export function LiveChartPaneCard({
   }, [
     effectiveTwinY,
     isParametricXY,
-    isSpecialStudyPane,
     paneUi.transforms,
-    paneUi.twinX,
+    twinXAxis,
     paneUi.yScale,
     xParamSeries,
+    xAxisId,
   ]);
 
   const handleCardClick = (event: ReactMouseEvent<HTMLElement>) => {
@@ -606,7 +614,9 @@ export function LiveChartPaneCard({
       );
     const channelUnit = matchedSeries?.unit ?? publishedMatch?.unit ?? "";
     const existingUnits = [
-      ...new Set(visibleSeries.map((entry) => entry.unit).filter(Boolean)),
+      ...new Set(visibleSeries
+        .filter((entry) => !effectiveTwinY || zone !== "y1" || seriesAxisMap?.[entry.id] !== 1)
+        .map((entry) => entry.unit).filter(Boolean)),
     ];
 
     liveChartsUiStore.dropChannelOnPane(
@@ -615,6 +625,7 @@ export function LiveChartPaneCard({
       channelUnit,
       existingUnits,
       zone,
+      isCustom ? allSeries.map((entry) => entry.id) : undefined,
     );
 
     if (
@@ -661,10 +672,20 @@ export function LiveChartPaneCard({
     onSeriesChange(next);
   };
 
+  const handleXRangeChange = (min: number, max: number) => {
+    if (isParametricXY) {
+      if (xParamSeries) setParamRange((current) =>
+        current?.channel === xParamSeries.id && current.range[0] === min && current.range[1] === max
+          ? current : { channel: xParamSeries.id, range: [min, max] });
+    } else {
+      liveChartsUiStore.setXDomain([min, max]);
+      onRangeSelected(min, max);
+    }
+  };
+
   const handleAxisRangeChange = (payload: ChartAxisRangeChangePayload) => {
     if (payload.axis === "x") {
-      liveChartsUiStore.setXDomain([payload.min, payload.max]);
-      onRangeSelected(payload.min, payload.max);
+      handleXRangeChange(payload.min, payload.max);
     } else if (payload.axis === "y1") {
       liveChartsUiStore.updatePaneById(resolvedWindowId, () => ({
         y1Auto: false,
@@ -689,7 +710,11 @@ export function LiveChartPaneCard({
         y2Auto: true,
         y2Domain: null,
       }));
+    } else if (isParametricXY) {
+      setParamRange(null);
+      setParamFit((count) => count + 1);
     } else {
+      liveChartsUiStore.setXDomain(null);
       onFit();
     }
   };
@@ -929,12 +954,13 @@ export function LiveChartPaneCard({
             defaultRightKeys={defaultRightKeys}
             paneKey={paneKey}
             paneTitle={title}
-            xAxisId={xAxisId}
-            xExtent={xExtent}
+            xAxisId={isParametricXY ? xParamSeries?.unit || "X" : xAxisId}
+            xDomain={paneXDomain}
+            xExtent={paneXExtent}
             y1CurrentBounds={y1Bounds}
             y2CurrentBounds={y2Bounds}
-            onApplyXRange={onRangeSelected}
-            onResetXRange={onFit}
+            onApplyXRange={handleXRangeChange}
+            onResetXRange={() => handleResetZoom("x")}
           />
 
           {canSpanToggle && !isExpanded ? (
@@ -1007,17 +1033,18 @@ export function LiveChartPaneCard({
           </div>
         ) : (
           <InteractiveChartSurface
+            key={isParametricXY ? `xy:${xParamSeries?.id ?? ""}` : xAxisId}
             allSeries={allSeries}
             dataExportModel={dataExportModel}
             deltaCursors={isParametricXY ? null : deltaCursors}
             emphasizedSeriesIds={emphasizedIds}
             enableBoxZoom={true}
-            fitRequest={fitRequest}
+            fitRequest={isParametricXY ? paramFit : fitRequest}
             gridStyle={paneUi.gridStyle ?? "subtle"}
             hideExportControls={true}
             hideXLabels={hideXLabels}
             highlightedSeriesId={hoveredSeriesId}
-            initialRange={initialRange}
+            initialRange={isParametricXY ? null : initialRange}
             presentation={presentation}
             referenceLine={referenceLine}
             requestedExportRequest={requestedExportRequest}
@@ -1029,11 +1056,11 @@ export function LiveChartPaneCard({
             singleSeriesAreaFill={true}
             stageMarkers={isParametricXY ? undefined : stageMarkers}
             surface={effectiveSurface}
-            syncGroupId={syncGroupId}
+            syncGroupId={isParametricXY ? undefined : syncGroupId}
             twinXAxis={twinXAxis}
             twinY={effectiveTwinY}
             xAxisLabel={effectiveXAxisLabel}
-            xDomain={isParametricXY ? null : toAxisDomain(xDomain)}
+            xDomain={toAxisDomain(paneXDomain)}
             y1Domain={paneUi.y1Auto ? null : toAxisDomain(paneUi.y1Domain)}
             y2Domain={
               !effectiveTwinY || paneUi.y2Auto
@@ -1044,10 +1071,7 @@ export function LiveChartPaneCard({
             onAxisRangeChange={handleAxisRangeChange}
             onCursorChange={handleCursorChange}
             onPointClick={handlePointClick}
-            onRangeSelected={(fromSI, toSI) => {
-              liveChartsUiStore.setXDomain([fromSI, toSI]);
-              onRangeSelected(fromSI, toSI);
-            }}
+            onRangeSelected={handleXRangeChange}
             onRequestedExportFailed={onRequestedExportFailed}
             onRequestedExportHandled={onRequestedExportHandled}
             onResetZoom={handleResetZoom}

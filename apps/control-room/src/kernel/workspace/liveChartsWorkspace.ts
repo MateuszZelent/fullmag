@@ -8,7 +8,9 @@ export interface LiveChartCursorPoint {
   revision: string | number;
   seriesId: string;
   x: number;
+  xUnit?: string;
   y: number;
+  unit?: string;
 }
 
 export interface LiveChartsWorkspaceState {
@@ -78,7 +80,8 @@ function pointsEqual(left: LiveChartCursorPoint | null, right: LiveChartCursorPo
   return left === right || Boolean(
     left && right &&
     left.pointIndex === right.pointIndex && left.revision === right.revision &&
-    left.seriesId === right.seriesId && left.x === right.x && left.y === right.y,
+    left.seriesId === right.seriesId && left.x === right.x && left.y === right.y &&
+    left.xUnit === right.xUnit && left.unit === right.unit,
   );
 }
 
