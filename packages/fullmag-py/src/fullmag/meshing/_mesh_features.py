@@ -15,6 +15,10 @@ if TYPE_CHECKING:
     from ._gmsh_types import MeshData
 
 
+AIR_GAP_CELLS = 4
+MAGNETIC_LAYER_CELLS = 3
+
+
 @dataclass(frozen=True, slots=True)
 class Feature:
     """A measured normal segment that bounds a local element size, in SI units."""
@@ -574,7 +578,7 @@ def discover_features(
                 start_m=tuple(float(value) for value in point),
                 end_m=tuple(float(value) for value in endpoint),
                 marker=0,
-                target_element_size_m=distance / 4.0,
+                target_element_size_m=distance / AIR_GAP_CELLS,
                 kind="air_gap",
             )))
         feature_records.sort(key=lambda record: record[0])
@@ -648,7 +652,7 @@ def discover_features(
             distance = float(np.linalg.norm(endpoint - point))
             if distance <= epsilon:
                 continue
-            thickness_target = distance / 3.0
+            thickness_target = distance / MAGNETIC_LAYER_CELLS
             curvature_target = min(
                 _curvature_limited_size(thickness_target, float(curvature_radii[source_id]), marker_span),
                 _curvature_limited_size(thickness_target, float(curvature_radii[target_id]), marker_span),
@@ -805,7 +809,7 @@ def measure_features(
             coverage_deficit_m = length
             internal_gap_m = 0.0
             chord_rows = []
-        required_cells = 4 if feature.kind == "air_gap" else 3
+        required_cells = AIR_GAP_CELLS if feature.kind == "air_gap" else MAGNETIC_LAYER_CELLS
         coverage_allowance_m = min(requested_geometry_tolerance, 0.02 * length)
         numerical_coverage_tolerance_m = max(
             length * 1e-10,

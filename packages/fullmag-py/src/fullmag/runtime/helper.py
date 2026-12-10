@@ -42,6 +42,7 @@ from fullmag.runtime.script_builder import (
 
 
 MAX_SOURCE_SNAPSHOT_BYTES = 1024 * 1024
+MAX_SCENE_DOCUMENT_BYTES = 8 * 1024 * 1024
 SCRIPT_LOAD_REJECTION_SCHEMA = "fullmag.script-load-rejection.v1"
 MAX_SCRIPT_LOAD_REJECTION_MESSAGE_CHARS = 1024
 
@@ -145,6 +146,18 @@ def _load_script(args: argparse.Namespace, *, lightweight_assets: bool):
         material_catalog=getattr(args, "material_catalog", None),
         material_catalog_unavailable=getattr(args, "material_catalog_unavailable", False),
     )
+
+
+def _read_bounded_scene_document(path_value: str) -> dict[str, object]:
+    path = Path(path_value)
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_SCENE_DOCUMENT_BYTES + 1)
+    if len(raw) > MAX_SCENE_DOCUMENT_BYTES:
+        raise ValueError("SceneDocument exceeds 8 MiB limit")
+    value = json.loads(raw.decode("utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("SceneDocument must be a JSON object")
+    return value
 
 
 def _add_source_snapshot_argument(parser: argparse.ArgumentParser) -> None:
@@ -318,6 +331,12 @@ def build_parser() -> argparse.ArgumentParser:
         help=argparse.SUPPRESS,
     )
 
+    estimate_airbox = subparsers.add_parser(
+        "estimate-airbox",
+        help="Estimate replacement airbox dimensions from a SceneDocument without solving the study.",
+    )
+    estimate_airbox.add_argument("--scene-json", required=True, help="Path to SceneDocument JSON.")
+
     read_state = subparsers.add_parser(
         "read-magnetization-state",
         help="Load a magnetization state file and print canonical JSON values.",
@@ -452,6 +471,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         from fullmag.runtime.script_inspect import inspect_script as _inspect_script
 
         _write_json(_inspect_script(args.script))
+        return 0
+
+    if args.command == "estimate-airbox":
+        from fullmag.runtime.airbox_estimate import estimate_airbox_from_scene
+
+        try:
+            scene_document = _read_bounded_scene_document(args.scene_json)
+            result = estimate_airbox_from_scene(
+                scene_document,
+                source_root=Path(args.scene_json).resolve().parent,
+            )
+        except Exception as error:
+            message = str(error).strip() or type(error).__name__
+            _write_json({"message": message})
+            return 3
+        _write_json(result)
         return 0
 
     if args.command == "ready-antennas":

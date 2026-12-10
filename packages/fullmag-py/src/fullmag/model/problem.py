@@ -1059,6 +1059,7 @@ def build_geometry_assets_for_request(
     _coincident_closures: Mapping[str, object] | None = None,
     _frozen_source_meshes: Mapping[str, dict] | None = None,
     _automatic_mesh_inputs: dict[str, object] | None = None,
+    _airbox_estimate_only: bool = False,
 ) -> dict[str, Any] | None:
     if discretization is None:
         if any(isinstance(entry, Mapping) and entry.get("source") is not None
@@ -1135,7 +1136,8 @@ def build_geometry_assets_for_request(
     if _coincident_closures:
         from fullmag.runtime.transport_identity import tagged_json_digest
         asset_cache_key += tagged_json_digest({name: closure.to_ir() for name, closure in _coincident_closures.items()})
-    if not explicit_object_sources and _realized_object_mesh_sink is None and asset_cache is not None and asset_cache_key in asset_cache:
+    if (not _airbox_estimate_only and not explicit_object_sources and _realized_object_mesh_sink is None
+            and asset_cache is not None and asset_cache_key in asset_cache):
         cached = asset_cache[asset_cache_key]
         return copy.deepcopy(cached) if _copy_cached_assets else cached
 
@@ -1206,7 +1208,7 @@ def build_geometry_assets_for_request(
                         {"geometry_name": geometry_name, "marker": marker}
                     )
 
-    if discretization.fdm is not None:
+    if discretization.fdm is not None and not _airbox_estimate_only:
         from fullmag.model.geometry import (
             CPWAntennaLayout,
             Cylinder,
@@ -1252,6 +1254,40 @@ def build_geometry_assets_for_request(
             realize_fem_domain_mesh_asset_from_components_with_report,
         )
         from fullmag.meshing.gmsh_bridge import MeshData
+
+        authored_regions = list(object_regions or [])
+
+        def build_shared_domain(universe, workflow):
+            return realize_fem_domain_mesh_asset_from_components_with_report(
+                list(geometries),
+                discretization.fem,
+                study_universe=universe,
+                mesh_workflow=workflow,
+                per_object_recipes=dict(per_object_recipes or {}),
+                object_regions=authored_regions,
+                body_material_fields=body_material_fields,
+                geometry_object_ids=geometry_object_ids,
+                auxiliary_geometry_roles=auxiliary_geometry_roles,
+                spacer_kinds_by_pair=spacer_kinds_by_pair,
+                vcma_interface_hints=vcma_interface_hints,
+            )
+
+        if _airbox_estimate_only:
+            from fullmag.meshing._automatic_mesh import estimate_automatic_airbox
+
+            if _automatic_mesh_inputs is None:
+                raise ValueError("airbox estimation requires FEM magnetization and boundary inputs")
+            result = estimate_automatic_airbox(
+                list(geometries),
+                discretization.fem,
+                universe=study_universe,
+                workflow=mesh_workflow,
+                source_inputs=_automatic_mesh_inputs,
+                materials=body_material_fields or {},
+                object_ids=geometry_object_ids or {},
+                build=build_shared_domain,
+            )
+            return {"airbox_estimate": result}
 
         fem_mesh_cache_dir: Path | None = None
         has_shared_domain_mesh_asset = (
@@ -1467,8 +1503,6 @@ def build_geometry_assets_for_request(
                     "object_region_markers": explicit_domain_object_region_markers or [],
                 }
         elif study_universe is not None:
-            authored_regions = list(object_regions or [])
-
             # A generated shared-domain mesh is much more expensive than the
             # surrounding Python model assembly. Reuse a certified native
             # artifact between independent runs, while retaining the full
@@ -1645,21 +1679,6 @@ def build_geometry_assets_for_request(
                     )
 
             if not cached_shared_domain:
-                def build_shared_domain(universe, workflow):
-                    return realize_fem_domain_mesh_asset_from_components_with_report(
-                        list(geometries),
-                        discretization.fem,
-                        study_universe=universe,
-                        mesh_workflow=workflow,
-                        per_object_recipes=dict(per_object_recipes or {}),
-                        object_regions=authored_regions,
-                        body_material_fields=body_material_fields,
-                        geometry_object_ids=geometry_object_ids,
-                        auxiliary_geometry_roles=auxiliary_geometry_roles,
-                        spacer_kinds_by_pair=spacer_kinds_by_pair,
-                        vcma_interface_hints=vcma_interface_hints,
-                    )
-
                 if _automatic_mesh_inputs is None:
                     domain_mesh, region_markers, build_report = build_shared_domain(study_universe, mesh_workflow)
                 else:
@@ -4033,6 +4052,7 @@ class Problem:
           runtime_device_override: str | None = None,
           _copy_cached_geometry_assets: bool = True,
           _accepted_preparation: dict[str, object] | None = None,
+          _airbox_estimate_only: bool = False,
     ) -> dict[str, object]:
         self._validate_explicit_domain_marker_intent()
         from fullmag.runtime.domain_mesh_source import accept_domain_mesh_source
@@ -4317,7 +4337,14 @@ class Problem:
                 _copy_cached_assets=_copy_cached_geometry_assets,
                 _frozen_source_meshes={name: item["document"]["source_mesh"] for name, item in source_preparations.items()},
                 _automatic_mesh_inputs=automatic_inputs,
+                _airbox_estimate_only=_airbox_estimate_only,
             )
+            if _airbox_estimate_only:
+                if not isinstance(geometry_assets, dict) or not isinstance(
+                    geometry_assets.get("airbox_estimate"), dict
+                ):
+                    raise ValueError("airbox estimate did not produce dimension bounds")
+                return geometry_assets["airbox_estimate"]
             if automatic_inputs is not None and geometry_assets is not None:
                 operations = geometry_assets["fem_domain_mesh_asset"]["build_report"]["operation_statuses"]
                 report = next(operation["details"] for operation in operations

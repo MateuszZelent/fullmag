@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from time import monotonic
 
@@ -20,11 +21,11 @@ from ._field_mesh_size import (
 )
 from ._gmsh_occ import AUTOMATIC_AIR_OWNER as AIR_OWNER, is_occ_compatible
 from ._gmsh_types import MeshData
-from ._mesh_features import discover_features, measure_features
+from ._mesh_features import AIR_GAP_CELLS, MAGNETIC_LAYER_CELLS, discover_features, measure_features
 from ._mesh_targets import SharedDomainBuildReport
 
 
-ALGORITHM = "fullmag.automatic-fem-mesh.v3"
+ALGORITHM = "fullmag.automatic-fem-mesh.v4"
 GROWTH_PROFILES = (1.50, 1.30, 1.15)
 MAX_PROFILE_ATTEMPTS = 3
 DEFAULT_FIELD_ATOL = 1000.0
@@ -175,7 +176,8 @@ class _MeshFloorConflict(ValueError):
     """A local size request would violate an authored minimum."""
 
 
-def _local_descriptors(sizes, universe, workflow, far, owner_name_by_id):
+def _size_limits(owners, universe, workflow, owner_name_by_id):
+    """Resolve the same owner constraints for the field builder and its report."""
     options = workflow.get("mesh_options") or {}
     floors = {}
     owner_growth = {}
@@ -192,14 +194,19 @@ def _local_descriptors(sizes, universe, workflow, far, owner_name_by_id):
                 owner_growth[name] = float(rate)
     air_growth = float(universe.get("airbox_growth_rate") or 1.3)
     body_growth = options.get("maximum_element_growth_rate") or options.get("growth_rate") or air_growth
+    limits = {
+        name: (floors.get(name, global_floor), owner_growth.get(name, float(body_growth)))
+        for name in owners
+    }
+    limits[AIR_OWNER] = (universe.get("airbox_hmin"), air_growth)
+    return limits
+
+
+def _local_descriptors(sizes, universe, workflow, far, owner_name_by_id):
+    limits = _size_limits({size.owner for size in sizes}, universe, workflow, owner_name_by_id)
     descriptors = []
     for size in sizes:
-        if size.owner == AIR_OWNER:
-            limit = universe.get("airbox_hmin")
-            growth = air_growth
-        else:
-            limit = floors.get(size.owner, global_floor)
-            growth = owner_growth.get(size.owner, float(body_growth))
+        limit, growth = limits[size.owner]
         if limit is not None and float(limit) > size.target_m:
             raise _MeshFloorConflict(
                 f"automatic mesh floor conflict on {size.owner!r} ({size.reason}): "
@@ -218,6 +225,59 @@ def _local_descriptors(sizes, universe, workflow, far, owner_name_by_id):
             },
         })
     return descriptors
+
+
+def _effective_settings(report, geometries, universe, workflow, object_ids, selected_bodies):
+    """Publish the selected mesh's actual targets without changing the authored policy."""
+    from .asset_pipeline import _study_universe_airbox_options
+
+    air = _study_universe_airbox_options(geometries, universe)
+    by_owner = defaultdict(list)
+    for field in report.size_fields_realized:
+        if field["kind"] == "ComponentRestrictedGradedBox" and field["status"] == "applied":
+            params = field["params"]
+            by_owner[params["GeometryName"]].append(field)
+
+    def local_settings(owner):
+        fields = by_owner[owner]
+        return {
+            "refinement_count": len(fields),
+            "minimum_local_size_m": min((f["params"]["VIn"] for f in fields), default=None),
+            "maximum_transition_distance_m": max((f["params"]["TransitionDistance"] for f in fields), default=None),
+            "refinements_by_source": dict(Counter(f["source"] for f in fields)),
+        }
+
+    limits = _size_limits(selected_bodies, universe, workflow, {v: k for k, v in object_ids.items()})
+    bodies = {}
+    for name in sorted(selected_bodies):
+        floor, growth = limits[name]
+        bodies[object_ids[name]] = {
+            "geometry_name": name,
+            "maximum_element_size": report.effective_per_object_targets[name].hmax,
+            "minimum_element_size": floor,
+            "maximum_element_growth_rate": growth,
+            "layer_cells": MAGNETIC_LAYER_CELLS,
+            **local_settings(name),
+        }
+    optimizer = next((
+        op for op in report.operation_statuses if op.kind == "optimizer" and op.status == "applied"
+    ), None)
+    return {
+        "airbox": {
+            "airbox_hmax": report.effective_airbox_target.hmax,
+            "airbox_hmin": report.effective_airbox_target.hmin,
+            "airbox_growth_rate": air.grading_ratio,
+            "airbox_grading": air.grading_mode,
+            "airbox_curvature_factor": air.curvature_factor,
+            "airbox_narrow_region_resolution": air.narrow_region_resolution,
+            "gap_cells": AIR_GAP_CELLS,
+            **local_settings(AIR_OWNER),
+        },
+        "bodies": bodies,
+        "algorithm_3d": report.algorithm_3d_effective,
+        "optimize": optimizer.actual_method if optimizer else None,
+        "optimize_iterations": optimizer.details["optimize_iters"] if optimizer else None,
+    }
 
 
 def _discover(mesh, air_markers, body_markers):
@@ -325,9 +385,43 @@ def _select_grading(initial_sizes, *, rates, budget, build, assess):
     return best, history
 
 
+def estimate_automatic_airbox(geometries, hints, *, universe, workflow, source_inputs,
+                              materials, object_ids, build):
+    """Stop at the cutoff estimate, before assigning any local mesh sizes."""
+    settings = dict(workflow or {})
+    air = (settings.get("automatic") or {}).get("airbox") or {}
+    settings["automatic"] = {"airbox": air}
+    proposal = dict(universe or {})
+    proposal.pop("size", None)
+    proposal.pop("center", None)
+    choice = _prepare_automatic_mesh(
+        geometries, hints, universe=proposal, workflow=settings, source_inputs=source_inputs,
+        materials=materials, object_ids=object_ids, build=build, estimate_only=True,
+    )
+    chosen = next((entry for entry in choice.report["candidates"] if entry["selected"]), None)
+    errors = chosen.get("roi_errors", {}) if chosen else {}
+    ratios = (
+        error["estimated_rms_Apm"] / error["tolerance_Apm"]
+        for error in errors.values() if error["tolerance_Apm"] > 0
+    )
+    return {
+        "bounds_m": [np.asarray(point, dtype=float).tolist() for point in choice.bounds_m],
+        "converged": bool(choice.report["converged"]),
+        "maximum_ratio": max(ratios, default=None),
+    }
+
+
 def realize_automatic_mesh(geometries, hints, *, universe, workflow, source_inputs,
                            materials, object_ids, build):
     """Run mesh preparation on one authored source snapshot and its constraints."""
+    return _prepare_automatic_mesh(
+        geometries, hints, universe=universe, workflow=workflow, source_inputs=source_inputs,
+        materials=materials, object_ids=object_ids, build=build, estimate_only=False,
+    )
+
+
+def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inputs,
+                            materials, object_ids, build, estimate_only):
     started = monotonic()
     automatic = workflow["automatic"]
     air = automatic.get("airbox")
@@ -335,7 +429,7 @@ def realize_automatic_mesh(geometries, hints, *, universe, workflow, source_inpu
     qualified = source_inputs["boundary"]
     if do_air and qualified not in {"dirichlet", "robin"}:
         raise ValueError("study.airbox.auto requires isolated Dirichlet or dipole Robin Poisson demag")
-    if len(geometries) != len(materials) or not is_occ_compatible(geometries):
+    if not geometries or len(geometries) != len(materials) or not is_occ_compatible(geometries):
         raise ValueError("automatic mesh preparation requires native OCC magnetic bodies")
     if hints.order != 1 or hints.mesh is not None:
         raise ValueError("automatic mesh preparation requires generated first-order tetrahedra")
@@ -373,12 +467,9 @@ def realize_automatic_mesh(geometries, hints, *, universe, workflow, source_inpu
     air_markers = set(marker_by_name.values()) if do_air else set()
     body_markers = {marker_by_name[name] for name in selected_bodies}
     features = _discover(pilot, air_markers, body_markers)
-    sizes = [_size_for_normal(f, AIR_OWNER if f.kind == "air_gap" else name_by_marker[f.marker])
-             for f in features]
     sampled_names = materials if do_air else sorted(selected_bodies)
     samples = list(_samples(pilot, marker_by_name, sampled_names, source_inputs, materials))
-    body_sizes, body_report = _body_sizes(pilot, samples, selected_bodies, float(hints.hmax))
-    sizes.extend(body_sizes)
+    air_sizes = []
 
     reference = None
     extent_report = None
@@ -415,6 +506,8 @@ def realize_automatic_mesh(geometries, hints, *, universe, workflow, source_inpu
             fixed_bounds_m=fixed, boundary=qualified, field_atol=0.3 * resolution_atol,
             field_rtol=0.3 * resolution_rtol,
         )
+        if estimate_only:
+            return choice
         bounds = tuple(np.asarray(point, dtype=float) for point in choice.bounds_m)
         extent_report = choice.report
         pilot_cells = _probe_cells(pilot, pilot.element_markers == 0, near_points=near_points)
@@ -424,7 +517,12 @@ def realize_automatic_mesh(geometries, hints, *, universe, workflow, source_inpu
         air_sizes, _ = _air_field_sizes(
             pilot, reference, field_anchors, resolution_atol, resolution_rtol,
         )
-        sizes.extend(air_sizes)
+
+    sizes = [_size_for_normal(f, AIR_OWNER if f.kind == "air_gap" else name_by_marker[f.marker])
+             for f in features]
+    body_sizes, body_report = _body_sizes(pilot, samples, selected_bodies, float(hints.hmax))
+    sizes.extend(body_sizes)
+    sizes.extend(air_sizes)
 
     final_universe = _universe(base, *bounds, far, automatic_air=do_air)
     authored_options = workflow.get("mesh_options") or {}
@@ -476,6 +574,8 @@ def realize_automatic_mesh(geometries, hints, *, universe, workflow, source_inpu
         sizes, rates=rates, budget=budget, build=build_candidate, assess=assess_candidate,
     )
     selected = history[best.attempt - 1]
+    if selected["growth_rate"] is not None:
+        final_universe["airbox_growth_rate"] = selected["growth_rate"]
     report = {
         "schema_version": ALGORITHM,
         "bounds_m": [point.tolist() for point in bounds],
@@ -491,6 +591,9 @@ def realize_automatic_mesh(geometries, hints, *, universe, workflow, source_inpu
         "pilot_tetrahedra": int(pilot.n_elements),
         "potential_order": 2 if do_air else None,
         "max_potential_dofs": budget,
+        "effective_settings": _effective_settings(
+            best.mesh_report, geometries, final_universe, workflow, object_ids, selected_bodies,
+        ),
         "attempts": history,
         "selected_attempt": best.attempt,
         "seconds": monotonic() - started,

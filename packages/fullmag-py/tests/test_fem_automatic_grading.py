@@ -180,3 +180,56 @@ study.stages.add_relax(stage_id="prepare", algorithm="projected_gradient_bb", ma
     assert not first_box["spacing_adapted_to_budget"]
     assert chosen["potential_dofs"] <= report["max_potential_dofs"] == 20_000
     assert first_box["fine_dofs"] > report["max_potential_dofs"]
+    settings = report["effective_settings"]
+    air = settings["airbox"]
+    assert air["airbox_growth_rate"] == chosen["growth_rate"]
+    assert air["airbox_hmax"] == report["far_element_size_m"] == 4e-9
+    assert air["airbox_hmin"] is None
+    assert air["airbox_grading"] == "geometric"
+    assert air["airbox_curvature_factor"] == 0.15
+    assert air["gap_cells"] == 4
+    assert settings["bodies"] == {}
+    assert settings["algorithm_3d"] == 10
+    assert settings["optimize"] == "Netgen" and settings["optimize_iterations"] == 2
+
+
+def test_local_settings_are_owner_scoped_and_only_count_realized_fields():
+    def field(owner, h, source, status="applied"):
+        return {
+            "kind": "ComponentRestrictedGradedBox", "status": status, "source": source,
+            "params": {"GeometryName": owner, "VIn": h, "TransitionDistance": 10 * h},
+        }
+
+    report = SimpleNamespace(
+        effective_airbox_target=SimpleNamespace(hmax=6e-9, hmin=None),
+        effective_per_object_targets={"film_geom": SimpleNamespace(hmax=3e-9)},
+        algorithm_3d_effective=10,
+        operation_statuses=[],
+        size_fields_realized=[
+            field(auto.AIR_OWNER, 0.8e-9, "air_gap"),
+            field(auto.AIR_OWNER, 0.7e-9, "field"),
+            field("film_geom", 0.9e-9, "ferromagnet"),
+            field("film_geom", 0.4e-9, "texture", "skipped"),
+        ],
+    )
+    universe = {"padding": [1e-9] * 3, "airbox_growth_rate": 1.5, "airbox_hmax": 6e-9}
+    workflow = {"per_geometry": [
+        {"geometry": "stable-id", "minimum_element_size": 0.5e-9, "maximum_element_growth_rate": 1.2},
+    ]}
+    from fullmag import Box
+
+    settings = auto._effective_settings(
+        report, [Box((4e-9, 4e-9, 3e-9))], universe, workflow, {"film_geom": "stable-id"}, {"film_geom"},
+    )
+    air = settings["airbox"]
+    assert air["refinement_count"] == 2
+    assert air["refinements_by_source"] == {"field": 1, "air_gap": 1}
+    assert air["minimum_local_size_m"] == 0.7e-9
+    assert air["maximum_transition_distance_m"] == 8e-9
+    layer = settings["bodies"]["stable-id"]
+    assert layer["geometry_name"] == "film_geom"
+    assert layer["maximum_element_growth_rate"] == 1.2
+    assert layer["minimum_element_size"] == 0.5e-9
+    assert layer["minimum_local_size_m"] == 0.9e-9
+    assert layer["refinements_by_source"] == {"ferromagnet": 1}
+    assert layer["layer_cells"] == 3
