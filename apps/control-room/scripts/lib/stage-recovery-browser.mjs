@@ -143,16 +143,25 @@ export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sess
   await settings.waitFor();
   await assertWorkspaceView();
   assert.equal(await dialog.isVisible(), false);
-  await settings.getByRole("spinbutton").fill("3");
-  await settings.getByRole("button", { name: "Save changes" }).click();
-  await settings.getByText("Saved", { exact: true }).waitFor();
+  const budgetRow = settings.getByRole("article", { name: limit.label });
+  await budgetRow.getByText(/^Current:\s*2 GiB\b/).waitFor();
+  await budgetRow.getByRole("spinbutton").fill("3");
+  const policyUpdated = page.waitForResponse((response) =>
+    normalizePath(new URL(response.url()).pathname) === "/v2/workspace/limits" &&
+    response.request().method() === "PATCH",
+  );
+  await budgetRow.getByRole("button", { name: "Save changes" }).click();
+  assert.equal((await policyUpdated).status(), 200);
+  await budgetRow.getByText(/^Current:\s*3 GiB\b/).waitFor();
   assert.equal(policyRevision, 2);
   await page.keyboard.press("Escape");
   await dialog.getByText(message, { exact: true }).waitFor();
 
-  const noticeCleared = page.waitForResponse((response) =>
+  const noticeCleared = page.waitForResponse(async (response) =>
     normalizePath(new URL(response.url()).pathname) === recoveryPath &&
-    response.request().method() === "GET",
+    response.request().method() === "GET" &&
+    response.ok() &&
+    !(await response.json()).notice,
   );
   await dialog.getByRole("button", { name: "Retry failed stage" }).click();
   await dialog.getByText(/waiting for the backend/i).waitFor();
