@@ -5210,6 +5210,9 @@ enum PythonHelperOutputPolicy<'a> {
     Bounded {
         workspace_root: &'a Path,
     },
+    BoundedAirboxEstimate {
+        workspace_root: &'a Path,
+    },
     BoundedAppliedRunConfig {
         workspace_root: &'a Path,
     },
@@ -5243,6 +5246,43 @@ pub(crate) fn run_python_helper_bounded(
         repo_root,
         args,
         PythonHelperOutputPolicy::Bounded { workspace_root },
+    )
+}
+
+/// Run the read-only pilot from a server-owned scene, never from editor source.
+pub(crate) fn estimate_airbox_for_scene(
+    repo_root: &Path,
+    asset_root: &Path,
+    scene: &SceneDocument,
+    include_mesh_proposal: bool,
+) -> Result<Output, ApiError> {
+    let directory = tempfile::Builder::new()
+        .prefix("fullmag-airbox-")
+        .tempdir()
+        .map_err(|error| ApiError::internal(format!("prepare airbox estimate: {error}")))?;
+    let scene_path = directory.path().join("scene.json");
+    let input = serde_json::to_vec(scene)
+        .map_err(|error| ApiError::internal(format!("encode airbox scene: {error}")))?;
+    fs::write(&scene_path, input)
+        .map_err(|error| ApiError::internal(format!("stage airbox scene: {error}")))?;
+    let mut args = vec![
+        "-m".into(),
+        "fullmag.runtime.helper".into(),
+        "estimate-airbox".into(),
+        "--scene-json".into(),
+        scene_path.display().to_string(),
+        "--asset-source-root".into(),
+        asset_root.display().to_string(),
+    ];
+    if include_mesh_proposal {
+        args.push("--include-mesh-proposal".into());
+    }
+    run_python_helper_with_policy(
+        repo_root,
+        &args,
+        PythonHelperOutputPolicy::BoundedAirboxEstimate {
+            workspace_root: directory.path(),
+        },
     )
 }
 
@@ -5379,6 +5419,7 @@ fn run_python_helper_with_policy_and_extra_pythonpath(
                 ))
             }),
             PythonHelperOutputPolicy::Bounded { workspace_root }
+            | PythonHelperOutputPolicy::BoundedAirboxEstimate { workspace_root }
             | PythonHelperOutputPolicy::BoundedAppliedRunConfig { workspace_root } => {
                 let (maximum, deadline) = bounded_output_budget(policy);
                 match run_bounded_python_helper_with_budget(
@@ -5742,6 +5783,10 @@ struct BoundedHelperLogGuard {
 }
 
 fn bounded_output_budget(policy: PythonHelperOutputPolicy<'_>) -> (u64, Duration) {
+    // The pilot builds a source mesh and solves two harmonic corrections per box.
+    if matches!(policy, PythonHelperOutputPolicy::BoundedAirboxEstimate { .. }) {
+        return (BOUNDED_PYTHON_HELPER_LOG_LIMIT, Duration::from_secs(180));
+    }
     if matches!(
         policy,
         PythonHelperOutputPolicy::BoundedAppliedRunConfig { .. }

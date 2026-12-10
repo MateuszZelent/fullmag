@@ -93,6 +93,7 @@ pub fn scene_document_from_script_builder(builder: &ScriptBuilderState) -> Scene
         interfacial_anisotropies: builder.interfacial_anisotropies.clone(),
         external_circuits: builder.external_circuits.clone(),
         study: SceneStudyState {
+            automatic_mesh: builder.automatic_mesh.clone(),
             shared_domain_mesh_source: builder.shared_domain_mesh_source.clone(),
             interactive_session_requested: builder.interactive_session_requested,
             wait_for_solve: builder.wait_for_solve,
@@ -257,6 +258,7 @@ pub fn scene_document_to_script_builder(
         .collect::<Result<Vec<_>, SceneDocumentValidationError>>()?;
 
     Ok(ScriptBuilderState {
+        automatic_mesh: normalized_scene.study.automatic_mesh.clone(),
         shared_domain_mesh_source: normalized_scene.study.shared_domain_mesh_source.clone(),
         interactive_session_requested: normalized_scene.study.interactive_session_requested,
         wait_for_solve: normalized_scene.study.wait_for_solve,
@@ -3424,6 +3426,7 @@ mod tests {
 
     fn sample_builder() -> ScriptBuilderState {
         ScriptBuilderState {
+            automatic_mesh: None,
             shared_domain_mesh_source: None,
             interactive_session_requested: None,
             wait_for_solve: None,

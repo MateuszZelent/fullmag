@@ -25,7 +25,10 @@ import {
 import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
 import { SESSION_STATUS_RESOURCE_KEY, useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
 import type { InspectorPanelProps } from "../../inspectorTypes";
-import type { InspectorNotice, InspectorSpec } from "../../template";
+import type { InspectorActionContext, InspectorNotice, InspectorSpec } from "../../template";
+import { AutomaticMeshPreparationControl } from "../../panels/mesh-details/AutomaticMeshPreparationControl";
+import { useFreshAutomaticMeshSettings } from "../../panels/mesh-details/useFreshAutomaticMeshSettings";
+import { automaticAirboxDraftPatch, extentFromBounds } from "../../panels/mesh-details/automaticMeshPreparationSettings";
 import { SpecInspectorHost } from "../../panels/mesh-details/SpecInspectorHost";
 import {
   resolveAirboxInspectorAuthoringLane,
@@ -79,6 +82,10 @@ export function AirboxMeshParametersInspectorSpecPanel({
   const geometryDiagnostics = useSafeGeometryDiagnosticsResource({
     enabled: true,
   });
+  const preparedAutomaticMesh = useFreshAutomaticMeshSettings(scene.data, effectiveLane === "fem");
+  const automaticMeshIntent = asRecord(asRecord(scene.data?.study)?.automatic_mesh);
+  const automaticSizingActive = effectiveLane === "fem" && asRecord(automaticMeshIntent?.airbox) !== null;
+  const automaticSizingPending = automaticSizingActive && preparedAutomaticMesh === null;
 
   const [conflictNotice, setConflictNotice] = useState<string | null>(null);
   const [restoredBanner, setRestoredBanner] = useState<string | null>(null);
@@ -95,6 +102,14 @@ export function AirboxMeshParametersInspectorSpecPanel({
       ),
     [policyRes.data?.config, policyRes.data?.effective_config],
   );
+
+  const displayBaseline = useMemo<AirboxMeshParamsDraft>(() => {
+    if (!automaticSizingActive) return baseline;
+    return {
+      ...baseline,
+      ...automaticAirboxDraftPatch(preparedAutomaticMesh?.settings),
+    };
+  }, [automaticSizingActive, baseline, preparedAutomaticMesh]);
 
   const baseConfigText = useMemo(
     () => formatUniverseMeshPolicyConfig(policyRes.data?.config),
@@ -239,8 +254,18 @@ export function AirboxMeshParametersInspectorSpecPanel({
   const applyDraftPolicy = useCallback(
     async (draft: AirboxMeshParamsDraft): Promise<boolean> => {
       setConflictNotice(null);
+      const policyDraft = automaticSizingActive
+        ? {
+            ...draft,
+            hasAirboxHmax: false,
+            hasGrowthRate: false,
+            gradingChoice: "default" as const,
+            hasCurvatureFactor: false,
+            hasNarrowGapResolution: false,
+          }
+        : draft;
       const nextConfig = buildCanonicalPolicyConfigFromParamsDraft(
-        draft,
+        policyDraft,
         asRecord(policyRes.data?.config),
         effectiveLane,
       );
@@ -280,6 +305,7 @@ export function AirboxMeshParametersInspectorSpecPanel({
       }
     },
     [
+      automaticSizingActive,
       baseConfigText,
       baseRevision,
       effectiveLane,
@@ -293,7 +319,15 @@ export function AirboxMeshParametersInspectorSpecPanel({
   );
 
   const effectiveEntries = useMemo(() => {
-    const eff = asRecord(policyRes.data?.effective_config) ?? {};
+    const config = asRecord(policyRes.data?.effective_config) ?? {};
+    const eff = automaticSizingActive && preparedAutomaticMesh
+      ? {
+          ...config,
+          ...asRecord(preparedAutomaticMesh.settings.airbox),
+          ...extentFromBounds(preparedAutomaticMesh.automaticMesh.bounds_m),
+          mode: "auto",
+        }
+      : config;
     const keys =
       effectiveLane === "fdm" ? FDM_EFFECTIVE_POLICY_KEYS : EFFECTIVE_POLICY_KEYS;
     return keys.map((key) => ({
@@ -301,7 +335,7 @@ export function AirboxMeshParametersInspectorSpecPanel({
       key,
       value: formatEffectiveValue(key, eff[key]),
     }));
-  }, [effectiveLane, policyRes.data?.effective_config]);
+  }, [automaticSizingActive, effectiveLane, policyRes.data?.effective_config, preparedAutomaticMesh]);
 
   const spec = useMemo<InspectorSpec<AirboxMeshParamsDraft>>(
     () => ({
@@ -333,29 +367,31 @@ export function AirboxMeshParametersInspectorSpecPanel({
           { id: "params", label: "Parameters" },
         ],
         extraMenuActions: [
-          {
-            icon: Sparkles,
-            id: "load-effective-defaults",
-            label: "Load Effective Defaults",
-            onSelect: (ctx) => loadEffectiveDefaultsIntoDraft(ctx.patchDraft),
-          },
-          {
-            icon: History,
-            id: "inspect-policy-json",
-            label: "Inspect Policy JSON",
-            onSelect: (ctx) => {
-              const cfg = buildCanonicalPolicyConfigFromParamsDraft(
-                ctx.draft,
-                asRecord(policyRes.data?.config),
-                effectiveLane,
-              );
-              ctx.openCodePreview(
-                "Universe & Airbox mesh policy",
-                "json",
-                formatUniverseMeshPolicyConfig(cfg),
-              );
+          ...(!automaticSizingActive ? [
+            {
+              icon: Sparkles,
+              id: "load-effective-defaults",
+              label: "Load Effective Defaults",
+              onSelect: (ctx: InspectorActionContext<AirboxMeshParamsDraft>) => loadEffectiveDefaultsIntoDraft(ctx.patchDraft),
             },
-          },
+            {
+              icon: History,
+              id: "inspect-policy-json",
+              label: "Inspect Policy JSON",
+              onSelect: (ctx: InspectorActionContext<AirboxMeshParamsDraft>) => {
+                const cfg = buildCanonicalPolicyConfigFromParamsDraft(
+                  ctx.draft,
+                  asRecord(policyRes.data?.config),
+                  effectiveLane,
+                );
+                ctx.openCodePreview(
+                  "Universe & Airbox mesh policy",
+                  "json",
+                  formatUniverseMeshPolicyConfig(cfg),
+                );
+              },
+            },
+          ] : []),
           {
             icon: AlertTriangle,
             id: "open-diagnostics",
@@ -403,17 +439,19 @@ export function AirboxMeshParametersInspectorSpecPanel({
           effectiveLane === "fdm"
             ? "FDM structured-grid universe policy"
             : "FEM exterior element sizing & grading",
-        statePill: () =>
-          authoredPresent
+        statePill: () => {
+          if (automaticSizingActive) return { label: "Automatic", tone: "info" };
+          return authoredPresent
             ? { label: "Authored", tone: "ok" }
-            : { label: "Inherited defaults", tone: "info" },
+            : { label: "Inherited defaults", tone: "info" };
+        },
         title: () => "Airbox Mesh Parameters",
       },
       facts: (d) => [
         {
           id: "mode",
           label: "Extent",
-          value: d.extentMode === "manual" ? "Manual box" : "Auto padding",
+          value: automaticSizingActive ? "Automatic sizing" : d.extentMode === "manual" ? "Manual box" : "Auto padding",
         },
         ...(effectiveLane === "fem"
           ? [
@@ -422,7 +460,7 @@ export function AirboxMeshParametersInspectorSpecPanel({
                 label: "h_max,air",
                 value: d.hasAirboxHmax
                   ? formatLengthSmart(d.airboxHmaxM)
-                  : "Default",
+                  : automaticSizingActive ? "Pending" : "Default",
               },
               {
                 id: "hmin",
@@ -434,7 +472,7 @@ export function AirboxMeshParametersInspectorSpecPanel({
               {
                 id: "growth",
                 label: "Growth g_air",
-                value: d.hasGrowthRate ? String(d.growthRate) : "Default (1.3)",
+                value: d.hasGrowthRate ? String(d.growthRate) : automaticSizingActive ? "Pending" : "Default (1.3)",
               },
             ]
           : [
@@ -470,7 +508,7 @@ export function AirboxMeshParametersInspectorSpecPanel({
             tone: "info",
           });
         }
-        if (!authoredPresent && policyRes.data?.effective_config) {
+        if (!automaticSizingActive && !authoredPresent && policyRes.data?.effective_config) {
           list.push({
             id: "inherited-defaults-notice",
             quickFix: {
@@ -503,19 +541,40 @@ export function AirboxMeshParametersInspectorSpecPanel({
         }
         return list;
       },
-      sections: buildAirboxMeshSizingSections({
-        effectiveEntries,
-        effectiveLane,
-        expandDraftToFitObjects,
-        kernel,
-        loadEffectiveDefaultsIntoDraft,
-        onResetDraftToSaved: () => setRestoredBanner(null),
-        outsideUniverseDiagnostics,
-      }),
+      sections: [
+        ...(effectiveLane === "fem" ? [{
+          icon: Sparkles,
+          id: "automatic-sizing",
+          title: "FEM preparation",
+          rows: [{
+            type: "custom" as const,
+            label: automaticSizingActive ? "Automatic airbox sizing" : "Manual mesh sizing",
+            wide: true,
+            render: (context: InspectorActionContext<AirboxMeshParamsDraft>) => (
+              <AutomaticMeshPreparationControl
+                disabled={JSON.stringify(context.draft) !== JSON.stringify(context.baseline)}
+                scene={scene.data}
+                sessionScopeKey={sessionScopeKey}
+              />
+            ),
+          }],
+        }] : []),
+        ...buildAirboxMeshSizingSections({
+          automaticActive: automaticSizingActive,
+          automaticPending: automaticSizingPending,
+          effectiveEntries,
+          effectiveLane,
+          expandDraftToFitObjects,
+          kernel,
+          loadEffectiveDefaultsIntoDraft,
+          onResetDraftToSaved: () => setRestoredBanner(null),
+          outsideUniverseDiagnostics,
+        }),
+      ],
       commitBar: {
         allowCleanApply: () =>
-          restoredBanner !== null ||
-          (!authoredPresent && Boolean(policyRes.data?.effective_config)),
+          !automaticSizingActive && (restoredBanner !== null ||
+          (!authoredPresent && Boolean(policyRes.data?.effective_config))),
         applyLabel: (_, dirty) =>
           dirty
             ? effectiveLane === "fdm"
@@ -536,6 +595,8 @@ export function AirboxMeshParametersInspectorSpecPanel({
     }),
     [
       applyDraftPolicy,
+      automaticSizingActive,
+      automaticSizingPending,
       authoredPresent,
       baseRevision,
       conflictNotice,
@@ -548,6 +609,7 @@ export function AirboxMeshParametersInspectorSpecPanel({
       policyRes,
       restoredBanner,
       runtimeStatus,
+      scene.data,
       seedGeneration,
       sessionScopeKey,
     ],
@@ -555,7 +617,7 @@ export function AirboxMeshParametersInspectorSpecPanel({
 
   return (
     <SpecInspectorHost
-      baseline={baseline}
+      baseline={displayBaseline}
       seedStagedOverrides={seedOverrides}
       selection={selection}
       spec={spec}

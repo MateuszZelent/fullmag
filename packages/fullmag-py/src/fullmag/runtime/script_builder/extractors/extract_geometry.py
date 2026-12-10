@@ -824,7 +824,12 @@ def _export_geometry_kind_params(
                 break
             child = child.geometry
     descriptor = _export_geometry_descriptor(geom, flatten_translation=flatten_translation)
-    return str(descriptor["geometry_kind"]), _normalize_mapping(descriptor["geometry_params"])
+    params = _normalize_mapping(descriptor["geometry_params"])
+    # The registration key travels in geometry_name. A flattened translation
+    # can expose a named child whose own identity must stay on the shape.
+    if not flatten_translation and registration_name is not None and params.get("name") == registration_name:
+        del params["name"]
+    return str(descriptor["geometry_kind"]), params
 
 
 def _export_geometry_descriptor(

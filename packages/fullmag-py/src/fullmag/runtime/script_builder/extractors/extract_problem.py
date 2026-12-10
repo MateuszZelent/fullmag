@@ -212,6 +212,11 @@ def export_builder_draft(
             ),
         },
         "mesh": _export_global_mesh_state(base_problem),
+        **(
+            {"automatic_mesh": copy.deepcopy(base_problem.runtime_metadata["mesh_workflow"]["automatic"])}
+            if (base_problem.runtime_metadata.get("mesh_workflow") or {}).get("automatic")
+            else {}
+        ),
         "universe": _export_universe(base_problem),
         "domain_frame": _export_domain_frame(base_problem, source_root=source_root),
         "stages": [

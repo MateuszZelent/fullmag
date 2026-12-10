@@ -840,10 +840,16 @@ function useObjectVisualizationPanelState(
         targetKind: resolvedTarget.kind,
       })
     : null;
+  const staleAirboxPreview = !artifactInspection && lane === "fem" &&
+    resolvedTarget?.kind === "airbox" &&
+    topologyFreshness === "stale" &&
+    manifest.status === "ready" &&
+    airboxFieldCarrierIdentity !== null;
   const renderResolution = settings && effectiveSettings
     ? resolveVisualizationRenderResolution({
         effectiveSettings,
         settings,
+        staleAirboxPreview,
         topologyFreshness,
       })
     : null;
@@ -1378,6 +1384,7 @@ function useObjectVisualizationPanelState(
     retryRejectedMutation,
     renderResolution,
     renderWarning,
+    staleAirboxPreview,
     regionCarrier,
     resetChildRegionTargets,
     resetTarget,
@@ -1924,6 +1931,7 @@ function ObjectVisualizationPanelView({
               artifactInspection={panel.artifactInspection}
               authoredMagnetizationAvailable={authoredMagnetizationAvailable}
               displaySettings={displaySettings}
+              boundsControlsDisabled={panel.staleAirboxPreview ? !settings.visible : passControlsDisabled}
               passControlsDisabled={passControlsDisabled}
               patch={patch}
               isFieldPending={isFieldPending}
@@ -1934,6 +1942,7 @@ function ObjectVisualizationPanelView({
               presentationRole={panel.presentationRole}
                 />
                 <VisualizationRenderModeSection
+              staleAirboxPreview={panel.staleAirboxPreview}
               artifactInspection={panel.artifactInspection}
               settings={settings}
               displaySettings={displaySettings}

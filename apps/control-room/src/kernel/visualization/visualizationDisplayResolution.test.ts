@@ -39,6 +39,34 @@ describe("resolveVisualizationTopologyFreshness", () => {
     });
   });
 
+  it("previews retained airbox nodes without stale fields or implicit edges", () => {
+    const resolve = (pointsVisible: boolean) => {
+      const settings = { ...visibleShaderVectorSettings, pointsVisible };
+      return resolveVisualizationRenderResolution({
+        effectiveSettings: settings,
+        settings,
+        staleAirboxPreview: true,
+        topologyFreshness: "stale",
+      });
+    };
+    const preview = resolve(true);
+    expect(preview.degradedReasons[0]?.message).toContain("previous airbox mesh");
+    expect(preview.finalSettings).toMatchObject({
+      geometryScope: "full",
+      pointsVisible: true,
+      renderMode: "points",
+      shaderVisible: false,
+      vectorsVisible: false,
+      wireframeVisible: false,
+    });
+    expect(resolve(false).finalSettings).toMatchObject({
+      pointsVisible: false,
+      renderMode: "off",
+      vectorsVisible: false,
+      wireframeVisible: false,
+    });
+  });
+
   it("treats explicit manifest provenance mismatch as stale before coverage heuristics", () => {
     expect(
       resolveVisualizationTopologyFreshness(

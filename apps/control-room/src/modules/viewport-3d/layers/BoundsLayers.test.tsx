@@ -278,6 +278,28 @@ describe("AirboxLayer", () => {
     ).toBe("hiddenEdges");
   });
 
+  it("renders retained airbox nodes with their original scope and no field passes", () => {
+    const settings = {
+      ...visibleWireframeAirbox,
+      geometryScope: "full" as const,
+      pointsVisible: true,
+      vectorsVisible: true,
+      wireframeVisible: false,
+    };
+    expect(resolveAirboxTopologyVisualizationSettings(settings, "stale")).toMatchObject({
+      geometryScope: "full",
+      pointsVisible: true,
+      renderMode: "points",
+      shaderVisible: false,
+      vectorsVisible: false,
+      wireframeVisible: false,
+    });
+    expect(resolveAirboxTopologyVisualizationSettings(settings, "unknown")).toMatchObject({
+      pointsVisible: false,
+      wireframeVisible: true,
+    });
+  });
+
   it("keeps full airbox wireframe scope when topology freshness is unknown", () => {
     expect(
       resolveAirboxTopologyVisualizationSettings(

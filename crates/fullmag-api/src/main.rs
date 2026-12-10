@@ -11606,6 +11606,19 @@ pub(crate) fn scene_mesh_signature(scene: &SceneDocument) -> Value {
     if let Some(reference) = scene.study.fem_domain_mesh.as_ref() {
         signature["fem_domain_mesh"] = json!(reference);
     }
+    if let Some(automatic) = scene.study.automatic_mesh.as_ref() {
+        // With field-guided sizing, the material and initial state also affect topology.
+        signature["automatic_mesh"] = json!({
+            "intent": automatic,
+            "demag_enabled": scene.study.demag_enabled,
+            "demag_realization": scene.study.demag_realization,
+            "materials": scene.materials,
+            "textures": scene.magnetization_assets,
+            "bindings": scene.objects.iter().filter(|object| object.role == "magnet").map(|object| {
+                (&object.id, &object.material_ref, &object.magnetization_ref)
+            }).collect::<Vec<_>>(),
+        });
+    }
     signature
 }
 

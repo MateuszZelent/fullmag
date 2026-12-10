@@ -135,6 +135,8 @@ export function AirboxRootInspectorSpecPanel({
     [currentManifest?.mesh_parts],
   );
 
+  const automatic = effectiveLane === "fem" &&
+    asRecord(asRecord(scene.data?.study?.automatic_mesh)?.airbox) !== null;
   const currentSceneRevision =
     asNumber(asRecord(scene.data)?.scene_revision) ??
     asNumber(asRecord(scene.data)?.revision);
@@ -446,7 +448,7 @@ export function AirboxRootInspectorSpecPanel({
         {
           id: "mode",
           label: "Extent mode",
-          value: d.extentMode === "manual" ? "Manual box" : "Auto padding",
+          value: automatic ? "Automatic sizing" : d.extentMode === "manual" ? "Manual box" : "Auto padding",
         },
         {
           id: "bc",
@@ -530,6 +532,9 @@ export function AirboxRootInspectorSpecPanel({
         return list;
       },
       sections: buildAirboxRootSpecSections({
+        automatic,
+        scene: scene.data,
+        sessionScopeKey,
         airboxParts,
         carrier,
         domainMeta,
@@ -637,6 +642,7 @@ export function AirboxRootInspectorSpecPanel({
     aggregate.elementCount,
     airboxParts,
     authoredPresent,
+    automatic,
     baseConfigText,
     baseRevision,
     carrier,

@@ -46,6 +46,8 @@ const mocks = vi.hoisted(() => ({
   patchTarget: vi.fn(),
   clearTarget: vi.fn(),
   discretization: "fdm" as "fdm" | "fem",
+  automaticReport: null as unknown,
+  automaticBodyIds: [] as string[],
 }));
 
 vi.mock("@/shared/charts/ScientificEChart", () => ({
@@ -387,7 +389,7 @@ vi.mock(
         },
       }),
     useMeshSharedDomainQualityResource: () => ready(null),
-    useMeshSharedDomainReportResource: () => ready(null),
+    useMeshSharedDomainReportResource: () => ready(mocks.automaticReport),
     useMeshSummaryResource: () => ready({ revision: 2 }),
     useObjectMeshPolicyResource: () =>
       ready({
@@ -420,6 +422,7 @@ vi.mock(
             name: "Waveguide",
           },
         ],
+        study: { automatic_mesh: { body_object_ids: mocks.automaticBodyIds } },
         revision: 3,
         scene_revision: 3,
       }),
@@ -458,6 +461,8 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     mocks.patchTarget.mockClear();
     mocks.clearTarget.mockClear();
     mocks.discretization = "fdm";
+    mocks.automaticReport = null;
+    mocks.automaticBodyIds = [];
   });
 
   afterEach(() => {
@@ -1166,5 +1171,102 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     expect(calledObjectId).toBe("wg-1");
     expect(sentReq.config.maximum_element_size).toBeCloseTo(5e-9, 15);
     expect(sentReq.config).not.toHaveProperty("minimum_element_size");
+  });
+
+  it("shows revision-matched automatic body settings and clears stale manual values while waiting", async () => {
+    mocks.discretization = "fem";
+    mocks.automaticBodyIds = ["wg-1"];
+    mocks.automaticReport = {
+      report: {
+        source_scene_revision: 3,
+        status: "complete",
+        automatic_mesh: {
+          status: "measured",
+          bounds_m: [[-18e-9, -12e-9, -12e-9], [18e-9, 12e-9, 12e-9]],
+          effective_settings: {
+            bodies: {
+              "wg-1": {
+                geometry_name: "Waveguide",
+                maximum_element_size: 4.5e-9,
+                minimum_element_size: 0.9e-9,
+                maximum_element_growth_rate: 1.6,
+                layer_cells: 3,
+                refinement_count: 7,
+                minimum_local_size_m: 0.8e-9,
+                maximum_transition_distance_m: 12e-9,
+                refinements_by_source: { ferromagnet: 7 },
+              },
+            },
+            algorithm_3d: 2,
+            optimize: "Netgen",
+            optimize_iterations: 1,
+          },
+        },
+      },
+    };
+
+    await act(async () => {
+      harness.root.render(
+        createElement(
+          InspectorEditSessionProvider,
+          null,
+          createElement(ObjectMeshInspectorSpecPanel, {
+            selection: {
+              kind: "object.mesh",
+              label: "Mesh",
+              moduleSource: "explorer",
+              nodeId: "model:object:wg-1:mesh",
+              objectId: "wg-1",
+              ref: { objectId: "wg-1" },
+            },
+          }),
+        ),
+      );
+    });
+
+    const hmaxInput = findElement(
+      harness.container,
+      (el) => el.tagName === "INPUT" && el.getAttribute("id") === "object.mesh-maximumElementSize",
+    );
+    const hminInput = findElement(
+      harness.container,
+      (el) => el.tagName === "INPUT" && el.getAttribute("id") === "object.mesh-minimumElementSize",
+    );
+    const growthInput = findElement(
+      harness.container,
+      (el) => el.tagName === "INPUT" && el.getAttribute("id") === "object.mesh-maximumElementGrowthRate",
+    );
+    expect(hmaxInput?.value).toBe("4.5");
+    expect(hminInput?.value).toBe("0.9");
+    expect(growthInput?.value).toBe("1.6");
+    expect(hmaxInput?.disabled).toBe(true);
+    expect(harness.container.textContent).toContain("Prepared Gmsh 3D algorithm");
+    expect(harness.container.textContent).toContain("target of 3 cells through the layer");
+    expect(harness.container.textContent).toContain("minimum local target 0.8 nm");
+    expect(harness.container.textContent).not.toContain("4 node planes");
+    expect(harness.container.textContent).toContain("Preparation targets met.");
+
+    mocks.automaticReport = null;
+    await act(async () => {
+      harness.root.render(
+        createElement(
+          InspectorEditSessionProvider,
+          null,
+          createElement(ObjectMeshInspectorSpecPanel, {
+            selection: {
+              kind: "object.mesh",
+              label: "Mesh",
+              moduleSource: "explorer",
+              nodeId: "model:object:wg-1:mesh",
+              objectId: "wg-1",
+              ref: { objectId: "wg-1" },
+            },
+          }),
+        ),
+      );
+    });
+    expect(hmaxInput?.value).toBe("");
+    expect(growthInput?.value).toBe("");
+    expect(harness.container.textContent).toContain("Waiting for FEM preparation");
   });
 });

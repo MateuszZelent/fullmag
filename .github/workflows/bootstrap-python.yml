@@ -99,10 +99,10 @@ jobs:
           packages/fullmag-py/tests/test_accepted_source_capture.py
           packages/fullmag-py/tests/test_stage_external_field_roundtrip.py
 
-      - name: Run real Gmsh exact-layer airbox grading regressions
+      - name: Run FEM airbox sizing and exact-layer mesh regressions
         run: |
           python -c "import gmsh"
-          python -m pytest -q scripts/test_box_layered_airbox_mesh.py
+          python -m pytest -q scripts/test_box_layered_airbox_mesh.py packages/fullmag-py/tests/test_fem_automatic_airbox_estimate.py
 
       - name: Run Göbel 2019 bimeron reproducibility contracts
         run: >-

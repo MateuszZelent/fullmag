@@ -111,19 +111,50 @@ export function resolveTopologyConstrainedVisualizationSettings(
   };
 }
 
+// A retained airbox still owns its node positions and edges. Field buffers
+// cannot be associated with the edited scene until the mesh is rebuilt.
+export function resolveRetainedAirboxVisualizationSettings(
+  settings: VisualizationTargetSettings,
+): VisualizationTargetSettings {
+  const pointsVisible = settings.visible && settings.pointsVisible;
+  const wireframeVisible = settings.visible && settings.wireframeVisible && !pointsVisible;
+  return {
+    ...resolveTopologyConstrainedVisualizationSettings(settings),
+    geometryScope: settings.geometryScope,
+    pointsVisible,
+    renderMode: pointsVisible ? "points" : wireframeVisible ? "wireframe" : "off",
+    surfaceColorSource: "solid",
+    viewportColorbarVisible: false,
+    wireframeVisible,
+  };
+}
+
 export function resolveVisualizationRenderResolution({
   effectiveSettings,
   settings,
+  staleAirboxPreview = false,
   topologyFreshness,
 }: {
   effectiveSettings: VisualizationTargetSettings;
   settings: VisualizationTargetSettings;
+  staleAirboxPreview?: boolean;
   topologyFreshness?: VisualizationTopologyFreshness | null;
 }): VisualizationRenderResolution {
   if (!topologyFreshness || topologyFreshness === "current") {
     return {
       degradedReasons: [],
       finalSettings: effectiveSettings,
+      requestedSettings: settings,
+    };
+  }
+
+  if (topologyFreshness === "stale" && staleAirboxPreview) {
+    return {
+      degradedReasons: [{
+        code: "topology-stale",
+        message: "Preview of the previous airbox mesh. Rebuild the shared-domain mesh to display the current scene.",
+      }],
+      finalSettings: resolveRetainedAirboxVisualizationSettings(effectiveSettings),
       requestedSettings: settings,
     };
   }

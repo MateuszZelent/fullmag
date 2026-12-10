@@ -7431,6 +7431,30 @@ describe("ControlRoomApi", () => {
     ]);
   });
 
+  it("requests only an airbox estimate for the selected scene revision", async () => {
+    const requests: unknown[] = [];
+    const estimate = {
+      scene_revision: 12,
+      bounds_min_m: [-2e-8, -1e-8, -3e-8],
+      bounds_max_m: [2e-8, 3e-8, 3e-8],
+      converged: true,
+      maximum_ratio: 0.83,
+    };
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      fetchImpl: async (url, init) => {
+        requests.push([String(url), init?.method, init?.body ? parseRequestBody(init.body) : null]);
+        return jsonResponse(estimate);
+      },
+    });
+    await expect(api.meshing.estimateAirbox({ expected_scene_revision: 12 })).resolves.toEqual(estimate);
+    expect(requests).toEqual([[
+      "http://127.0.0.1:8765/v2/sessions/current/meshing/estimates/airbox",
+      "POST",
+      { expected_scene_revision: 12 },
+    ]]);
+  });
+
   it("loads and replaces universe mesh policy resources through v2 meshing facade methods", async () => {
     const requests: Array<{ body: unknown; method: string | undefined; url: string }> = [];
     const api = new ControlRoomApi({

@@ -804,6 +804,10 @@ export const MESHING_INTERFACE_POLICY_PATH = openApiV2Path(
   "/v2/sessions/current/meshing/policies/interfaces/{interface_id}",
 );
 
+export const MESHING_AIRBOX_ESTIMATE_PATH = openApiV2Path(
+  "/v2/sessions/current/meshing/estimates/airbox",
+);
+
 export const MESHING_UNIVERSE_POLICY_PATH = openApiV2Path(
   "/v2/sessions/current/meshing/policies/universe",
 );

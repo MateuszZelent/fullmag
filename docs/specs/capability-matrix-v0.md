@@ -172,6 +172,15 @@ canonical interaction catalog plus explicit STT/SOT/thermal execution gates;
 study operations distinguish time-domain, eigenmode, frequency-response, and
 FFT availability. A missing planner snapshot makes all entries `stale`.
 
+## Field-guided conforming Tet4 preparation
+
+| Capability | FEM CPU | FEM GPU | FDM CPU/GPU | Evidence |
+|---|---|---|---|---|
+| `mesh.automatic` | Implemented for isolated Poisson Dirichlet and dipolar Robin | Same host preparation before native GPU solve | Unsupported | Unit and Gmsh checks. Device execution and accuracy are qualified per case. |
+
+The opt-in policy covers airbox extent, local air sizing and magnetic-body
+sizing. [Scientific contract](../physics/fem-field-guided-meshing.md)
+
 ## Mixed-P1 shared-domain target vocabulary
 
 The canonical target is defined by

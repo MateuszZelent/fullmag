@@ -54,6 +54,7 @@ use super::build_v2_router;
 
 pub(crate) fn sample_scene_document() -> fullmag_authoring::SceneDocument {
     let builder = fullmag_authoring::ScriptBuilderState {
+        automatic_mesh: None,
         shared_domain_mesh_source: None,
         interactive_session_requested: None,
         wait_for_solve: None,
@@ -17879,6 +17880,49 @@ async fn mesh_shared_domain_manifest_etag_changes_when_provenance_is_recovered()
     assert_eq!(second.status(), StatusCode::OK);
     let json = body_json(second).await;
     assert_eq!(json["source_scene_revision"], 3);
+}
+
+#[tokio::test]
+async fn airbox_estimate_rejects_stale_scene_before_running_the_pilot() {
+    let state = test_app_state_with_live_session().await;
+    let scene = sample_scene_document();
+    let revision = scene.revision;
+    state
+        .current_live_state
+        .write()
+        .await
+        .as_mut()
+        .unwrap()
+        .scene_document = Some(scene);
+    let response = build_v2_router()
+        .with_state(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/sessions/current/meshing/estimates/airbox")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "expected_scene_revision": revision + 1,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let snapshot = state.current_live_state.read().await;
+    assert_eq!(
+        snapshot
+            .as_ref()
+            .unwrap()
+            .scene_document
+            .as_ref()
+            .unwrap()
+            .revision,
+        revision
+    );
 }
 
 #[tokio::test]

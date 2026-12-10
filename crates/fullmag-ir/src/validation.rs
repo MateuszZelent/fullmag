@@ -1172,6 +1172,24 @@ pub(crate) fn validate_physics_object_problem(problem: &ProblemIRV04) -> Result<
             errors.extend(mesh_errors);
         }
     }
+    if let Some(automatic) = problem
+        .fem_mesh_policy()
+        .and_then(|policy| policy.automatic.as_ref())
+    {
+        if matches!(
+            problem.backend_policy.requested_backend,
+            crate::BackendTarget::Fdm | crate::BackendTarget::Hybrid
+        ) {
+            errors.push("mesh_semantics.requested_policy.automatic requires FEM execution".to_string());
+        }
+        for id in &automatic.body_object_ids {
+            if !problem.objects.iter().any(|object| object.object_id == *id) {
+                errors.push(format!(
+                    "mesh_semantics.requested_policy.automatic references unknown object '{id}'"
+                ));
+            }
+        }
+    }
     if problem.ir_version != crate::PROBLEM_IR_V04_VERSION {
         errors.push(format!(
             "ir_version must be '{}' for ProblemIRV04",

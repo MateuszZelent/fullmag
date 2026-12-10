@@ -180,6 +180,7 @@ export function VisualizationDisplayPassesSection({
   authoredMagnetizationAvailable = false,
   displaySettings,
   passControlsDisabled,
+  boundsControlsDisabled = passControlsDisabled,
   patch,
   isFieldPending,
   renderWarning,
@@ -192,6 +193,7 @@ export function VisualizationDisplayPassesSection({
   authoredMagnetizationAvailable?: boolean;
   displaySettings: VisualizationTargetSettings;
   passControlsDisabled: boolean;
+  boundsControlsDisabled?: boolean;
   patch: PatchVisualizationTarget;
   isFieldPending: IsVisualizationFieldPending;
   renderWarning: string | null;
@@ -227,7 +229,7 @@ export function VisualizationDisplayPassesSection({
           ...(capabilities.showBoundsControl
             ? [{
                 ariaLabel: "Toggle target bounds",
-                disabled: passControlsDisabled || isFieldPending("boundsVisible"),
+                disabled: boundsControlsDisabled || isFieldPending("boundsVisible"),
                 icon: <SquareDashed size={13} strokeWidth={1.75} aria-hidden="true" />,
                 id: "bounds",
                 label: "Bounds",
@@ -262,7 +264,7 @@ export function VisualizationDisplayPassesSection({
 
       {capabilities.showBoundsControl && settings.boundsVisible ? (
         <NumberField
-          disabled={isFieldPending("boundsOpacityPercent") || passControlsDisabled}
+          disabled={isFieldPending("boundsOpacityPercent") || boundsControlsDisabled}
           label="Bounds opacity"
           max={100}
           min={0}
@@ -305,6 +307,7 @@ export function VisualizationDisplayPassesSection({
 
 export function VisualizationRenderModeSection({
   artifactInspection = false,
+  staleAirboxPreview = false,
   settings,
   displaySettings,
   passControlsDisabled,
@@ -313,6 +316,7 @@ export function VisualizationRenderModeSection({
   target,
 }: {
   artifactInspection?: boolean;
+  staleAirboxPreview?: boolean;
   settings: VisualizationTargetSettings;
   displaySettings: VisualizationTargetSettings;
   passControlsDisabled: boolean;
@@ -324,16 +328,16 @@ export function VisualizationRenderModeSection({
   // A field-colored surface waits for a quantity before it can draw. Keep its
   // selected mode editable while the user chooses that quantity.
   const currentMode = resolveVisualizationDisplayMode(passControlsDisabled ? displaySettings : settings);
+  const preview = staleAirboxPreview && target.kind === "airbox";
   const renderModeOptions = RENDER_MODE_VALUES.filter(
-    (option) =>
-      option === "off" ||
-      capabilities.primaryRenderModes.includes(option),
+    (option) => option === "off" || capabilities.primaryRenderModes.includes(option),
   );
   const unsupportedCurrentMode =
     currentMode !== "off" &&
     !capabilities.primaryRenderModes.includes(currentMode);
-  const applyRenderMode = (value: VisualizationDisplayMode) =>
+  const applyRenderMode = (value: VisualizationDisplayMode) => {
     void patch(renderModeDisplayPatch(value));
+  };
 
   return (
     <div className="grid min-w-0 gap-1.5">
@@ -345,7 +349,7 @@ export function VisualizationRenderModeSection({
       ) : null}
       <VisualizationRenderModeControl
         disabled={
-          passControlsDisabled ||
+          (preview ? !settings.visible : passControlsDisabled) ||
           isFieldPending(
             "renderMode",
             "shaderVisible",

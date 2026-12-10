@@ -143,6 +143,7 @@ const kernelSpies = vi.hoisted(() => ({
   commandList: vi.fn(),
   commandSubmit: vi.fn(),
   commitTransaction: vi.fn(),
+  estimateAirbox: vi.fn(),
   executeCommand: vi.fn(),
   historyRecord: vi.fn(),
   invalidateResource: vi.fn(),
@@ -203,6 +204,7 @@ vi.mock("@/kernel/KernelContext", async () => {
         },
       },
       meshing: {
+        estimateAirbox: kernelSpies.estimateAirbox,
         replaceUniversePolicy: kernelSpies.replaceUniversePolicy,
         universePolicy: kernelSpies.universePolicyFetch,
       },
@@ -355,6 +357,7 @@ vi.mock("@/kernel/resources/geometryLifecycleResources", () => {
     useMeshBuildHistoryResource: () => ready({ history: [], revision: 1 }),
     useMeshBuildLatestSuccessful: () => ready(mockState.buildLatest),
     useMeshSharedDomainManifestResource: () => ready(mockState.manifest),
+    useMeshSharedDomainReportResource: () => ready({ report: null }),
     useMeshSharedDomainQualityGatesResource: () =>
       ready(mockState.qualityGatesShared),
     useMeshSharedDomainQualityResource: () => ready(mockState.quality),
@@ -542,6 +545,42 @@ describe("Wave 5 Slice 3 — Airbox & Boundary Faces 100% Feature-Parity Suite",
     harness.unmount();
     resetCrossSectionWorkspaceForTests();
   });
+
+  it.each(["airbox.root", "airbox.mesh.parameters"] as const)(
+    "keeps the pilot open in %s while the inspector refreshes the same scene",
+    async (kind) => {
+      mockState.discretization = "fem";
+      let finish!: (value: unknown) => void;
+      kernelSpies.estimateAirbox.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      const root = kind === "airbox.root";
+      const render = async () => act(async () => {
+        harness.root.render(
+          createElement(InspectorEditSessionProvider, null,
+            createElement(root ? AirboxRootInspectorSpecPanel : AirboxMeshParametersInspectorSpecPanel, {
+              selection: {
+                kind, label: root ? "Airbox" : "Parameters", moduleSource: "explorer",
+                nodeId: root ? "model:airbox" : "model:airbox:mesh:parameters", objectId: null, ref: null,
+              },
+            }),
+          ),
+        );
+      });
+      await render();
+      const trigger = findElement(harness.container, el =>
+        el.tagName === "BUTTON" && el.textContent?.trim() === "Preview automatic mesh");
+      await act(async () => { trigger!.click(); });
+      expect(kernelSpies.estimateAirbox).toHaveBeenCalledOnce();
+      const pending = harness.container.querySelector('[role="dialog"]');
+      expect(pending?.textContent).toContain("Sampling the field");
+      mockState.scene = { ...mockState.scene };
+      await render();
+      expect(kernelSpies.estimateAirbox.mock.calls[0][1].signal.aborted).toBe(false);
+      expect(harness.container.querySelector('[role="dialog"]')).toBe(pending);
+      await act(async () => { finish({ scene_revision: 4, converged: false }); });
+      expect(pending?.textContent).toContain("did not return mesh targets");
+      expect(kernelSpies.commitTransaction).not.toHaveBeenCalled();
+    },
+  );
 
   it("airbox.multilayer.target: hides FEM mesh nodes in FDM Multilayer, renders live b_demag + certified target provenance without 512B truncation, and triggers grid.build-fdm", async () => {
     const fdmAirboxNode = buildFdmAirboxNode(
@@ -896,6 +935,7 @@ describe("Wave 5 Slice 3 — Airbox & Boundary Faces 100% Feature-Parity Suite",
 
     expect(harness.container.textContent).toContain("Load Effective Defaults");
     expect(harness.container.textContent).toContain("Backend-effective Values");
+    expect(harness.container.textContent).toContain("Preview automatic mesh");
     assertCleanInspectorDom(harness.container);
 
     // When backend effective_config reports zero padding [0, 0, 0] in FEM mode,

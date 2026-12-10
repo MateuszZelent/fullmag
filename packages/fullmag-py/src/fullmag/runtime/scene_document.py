@@ -1573,6 +1573,7 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
             "rotated_interfacial_dmi": builder.get("rotated_interfacial_dmi"),
             "solver": solver,
             "universe_mesh": builder.get("universe"),
+            **({"automatic_mesh": copy.deepcopy(builder["automatic_mesh"])} if builder.get("automatic_mesh") else {}),
             "shared_domain_mesh": builder.get("mesh") or {},
             "mesh_defaults": builder.get("mesh") or {},
             "stages": [
@@ -2084,6 +2085,7 @@ def build_builder_from_scene_document(
         "solver": study.get("solver") or {},
         "mesh": study.get("shared_domain_mesh") or study.get("mesh_defaults") or {},
         "universe": study.get("universe_mesh") or scene.get("universe"),
+        **({"automatic_mesh": copy.deepcopy(study["automatic_mesh"])} if study.get("automatic_mesh") else {}),
         "stages": study.get("stages") or [],
         "study_pipeline": study.get("study_pipeline"),
         "table_autosave": study.get("table_autosave"),

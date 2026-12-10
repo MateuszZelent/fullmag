@@ -221,10 +221,21 @@ def _render_universe_mesh_kwargs(mesh: Mapping[str, object], *, backend: str) ->
         cell_size = mesh.get("cell_size") or mesh.get("common_cell_size")
         return {"cell_size": tuple(cell_size)} if _is_vector3(cell_size) else {}
     result: dict[str, object] = {}
-    for key in ("maximum_element_size", "minimum_element_size", "growth_rate"):
-        numeric = _finite_number(mesh.get(key))
-        if numeric is not None:
-            result[key] = numeric
+    # The Inspector writes canonical SceneDocument keys. Older builder
+    # drafts can carry only the Python keyword aliases.
+    for keyword, keys in (
+        ("maximum_element_size", ("airbox_hmax", "maximum_element_size", "hmax")),
+        ("minimum_element_size", ("airbox_hmin", "minimum_element_size", "hmin")),
+        ("growth_rate", ("airbox_growth_rate", "growth_rate", "maximum_element_growth_rate")),
+    ):
+        for key in keys:
+            numeric = _finite_number(mesh.get(key))
+            if numeric is not None:
+                result[keyword] = numeric
+                break
+    grading = mesh.get("airbox_grading") or mesh.get("grading")
+    if isinstance(grading, str) and grading.strip():
+        result["grading"] = grading
     result.update(_universe_feature_refinement_kwargs(mesh))
     return result
 
@@ -826,6 +837,26 @@ def _render_object_id_mesh_workflow(
     return [line.replace(f"{target}.mesh", target) for line in lines]
 
 
+def _automatic_mesh_statements(
+    automatic: object, meta: StatementMeta,
+) -> list[CallStmt]:
+    if not isinstance(automatic, Mapping):
+        return []
+    statements = []
+    airbox = automatic.get("airbox")
+    if isinstance(airbox, Mapping):
+        statements.append(CallStmt(
+            callee="study.airbox.auto", args=(True,), kwargs=tuple(airbox.items()), meta=meta,
+        ))
+    for object_id in automatic.get("body_object_ids", ()):
+        statements.append(CallStmt(
+            callee=f"study.objects.mesh.by_id({_py_repr(object_id)}).auto",
+            args=(True,),
+            meta=meta,
+        ))
+    return statements
+
+
 def _render_study_mesh_workflow(
     problem: Problem,
     magnet_vars: dict[str, str],
@@ -837,6 +868,15 @@ def _render_study_mesh_workflow(
         return []
     lines: list[str] = []
 
+    workflow = _normalize_mapping(problem.runtime_metadata.get("mesh_workflow"))
+    automatic = overrides.get("automatic_mesh", workflow.get("automatic"))
+    if automatic:
+        from fullmag.runtime.script_builder.render import render_statement
+
+        for statement in _automatic_mesh_statements(
+            automatic, StatementMeta(domain="mesh_workflow", field_path="mesh.automatic", surface="study"),
+        ):
+            lines.extend(render_statement(statement))
     global_mesh = _study_global_mesh_config(problem, overrides)
     global_kwargs = _render_mesh_kwargs(global_mesh, source_root=source_root)
     global_build_requested = bool(global_mesh.get("build_requested", False))
@@ -1279,6 +1319,9 @@ def emit_mesh_workflow(
                     body_stmts.append(_mesh_line_to_statement(line, meta=item_meta))
                 if _mesh_entry_requests_build(cfg):
                     body_stmts.append(CallStmt(callee=f"{target_var}.mesh.build", meta=item_meta))
+
+    if surface == "study":
+        body_stmts.extend(_automatic_mesh_statements(mesh.get("automatic"), meta))
 
     frozen_call = _render_frozen_magnetic_submesh_call(surface, global_mesh, source_root=source_root) if global_mesh else None
     if frozen_call:

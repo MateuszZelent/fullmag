@@ -1163,6 +1163,28 @@
         "build_fn"
       ]
     },
+    "GeometryMeshHandle.auto": {
+      "domain": "mesh_workflow",
+      "id": "GeometryMeshHandle.auto",
+      "name": "auto",
+      "owner": "GeometryMeshHandle",
+      "params": [
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "kind": "positional_or_keyword",
+          "meaning": "Enable or disable this feature or stage.",
+          "name": "enabled",
+          "required": true
+        }
+      ],
+      "summary": "Request local FEM sizing of this magnet during study preparation.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "GeometryMeshHandle.build": {
       "domain": "mesh_workflow",
       "id": "GeometryMeshHandle.build",
@@ -42766,6 +42788,57 @@
         "build_fn"
       ]
     },
+    "study.airbox.auto": {
+      "aliases": [
+        "StudyAirboxHandle.auto"
+      ],
+      "domain": "mesh_workflow",
+      "id": "study.airbox.auto",
+      "name": "auto",
+      "owner": "StudyAirboxHandle",
+      "params": [
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "kind": "positional_or_keyword",
+          "meaning": "Enable or disable this feature or stage.",
+          "name": "enabled",
+          "required": true
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Field atol parameter for study.airbox.auto (float | None).",
+          "name": "field_atol",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Field rtol parameter for study.airbox.auto (float | None).",
+          "name": "field_rtol",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Max dofs parameter for study.airbox.auto (int | None).",
+          "name": "max_dofs",
+          "required": false
+        }
+      ],
+      "summary": "Request a FEM Poisson domain and local mesh sizes during preparation.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
     "study.airbox.load": {
       "aliases": [
         "StudyAirboxHandle.load"
@@ -50735,7 +50808,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:1898",
+      "description": "Enum choices from fullmag/model/problem.py:1962",
       "id": "BackendTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -50791,7 +50864,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2092",
+      "description": "Enum choices from fullmag/model/problem.py:2156",
       "id": "DeviceTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -50821,7 +50894,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:1892",
+      "description": "Enum choices from fullmag/model/problem.py:1956",
       "id": "ExecutionMode",
       "labels": {
         "extended": "Extended",
@@ -50835,7 +50908,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:1905",
+      "description": "Enum choices from fullmag/model/problem.py:1969",
       "id": "ExecutionPrecision",
       "labels": {
         "double": "Double (FP64)",
@@ -50863,7 +50936,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:1910",
+      "description": "Enum choices from fullmag/model/problem.py:1974",
       "id": "FdmPrecisionPolicy",
       "labels": {
         "full_double": "Full Double (FP64)",
@@ -52062,6 +52135,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "94af490ebbd41ad26408de0901409b982d4ccc8118532d5bf9bf8ee2221b12b6",
+  "schema_sha256": "5dda856ad3e33edf085edd496dcf975de79d9fca46df2f12d79e7e08a1c3a8ef",
   "schema_version": "dsl_schema.v1"
 }

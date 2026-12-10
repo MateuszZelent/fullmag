@@ -1252,6 +1252,8 @@ impl SceneStudyStageState {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct SceneStudyState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_mesh: Option<fullmag_ir::FemAutomaticMeshIR>,
     #[serde(default, skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::domain_mesh_source::deserialize_present_source")]
     pub shared_domain_mesh_source: Option<crate::ScriptBuilderSharedDomainMeshSource>,

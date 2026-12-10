@@ -564,6 +564,10 @@ export interface MeshObjectConfigResource {
   object_id: string;
   revision: number;
 }
+export type MeshAirboxEstimateRequest =
+  components["schemas"]["MeshAirboxEstimateRequest"];
+export type MeshAirboxEstimateResource =
+  components["schemas"]["MeshAirboxEstimateResource"];
 export interface MeshUniverseConfigReplaceRequest {
   config: JsonObject;
   /** Resource revision the draft was based on; stale values return 409. */
