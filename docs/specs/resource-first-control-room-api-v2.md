@@ -617,8 +617,23 @@ request with `409`.
 
 Earlier completed stages and their outputs remain bound to the accepted run.
 A retry reads current workspace resource policy and uses the immutable Study
-inputs. Continuing within a stage requires the separate compatible checkpoint
-contract described in ADR 0025.
+inputs. Continuing within a stage requires the full solver state described
+in [ADR 0025](../adr/0025-persistent-runtime-and-observation-sources.md).
+
+For a retryable execution failure, the notice may include `checkpoint_step`,
+`checkpoint_time_s` and `checkpoint_sha256` together. The step is the absolute
+number of accepted steps and time is in seconds. The server inspects both
+generations of the exact failed attempt and offers the latest valid record.
+No paths or lease credentials cross the API.
+
+The optional `resume_checkpoint_sha256` in the retry request selects the
+advertised record. Omitting it restarts this stage. A different digest or a
+change between restart and resume on replay returns `409`. A preparation
+retry never accepts a checkpoint. The worker rechecks the selected bytes,
+the materialized input, solver implementation, mesh, device and time
+horizon before advancing. A rejected restore leaves the study stopped.
+It never substitutes a different step, restarts automatically or treats a
+display frame as solver state.
 
 ### Document open, runtime restore and Compute preparation
 

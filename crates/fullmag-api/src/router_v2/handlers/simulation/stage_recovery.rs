@@ -14,7 +14,7 @@ use serde_json::json;
 use super::preparation_recovery::{self, PreparationRetryAction};
 use crate::error::ApiError;
 use crate::router_v2::handlers::persistence::projects::{
-    retry_run_task_in_store, validate_run_task_retry_in_store,
+    retry_run_task_with_checkpoint_in_store, validate_run_task_retry_in_store,
 };
 use crate::router_v2::handlers::sessions::current_live_session_epoch;
 use crate::schemas::projects::{ProjectRunTaskRetryRequest, ProjectRunTaskRetryResource};
@@ -282,7 +282,28 @@ fn find_recovery(
             return Ok(None);
         };
         let steps = catalog_steps(study, &catalog)?;
-        if let Some(recovery) = find_execution_recovery(store, &read, study, &catalog, &steps)? {
+        if let Some(mut recovery) = find_execution_recovery(store, &read, study, &catalog, &steps)?
+        {
+            drop(read);
+            if let Some(RetryAction::Execution(id)) = &recovery.action {
+                if let Some((step, task)) =
+                    steps.iter().find(|(_, task)| task.task_id == id.as_str())
+                {
+                    if let Some(plan) = &step.execution_plan {
+                        // Missing, incompatible or damaged optional state must never
+                        // prevent recovery from the beginning of the stage.
+                        if let Ok(Some(saved)) =
+                            crate::accepted_study_worker::step_recovery::latest_for_attempt(
+                                store, run_id, task, plan,
+                            )
+                        {
+                            recovery.notice.checkpoint_step = Some(saved.step);
+                            recovery.notice.checkpoint_time_s = Some(saved.time_s);
+                            recovery.notice.checkpoint_sha256 = Some(saved.sha256);
+                        }
+                    }
+                }
+            }
             return Ok(Some(recovery));
         }
         if !store
@@ -489,6 +510,9 @@ fn make_notice(
         last_completed_stage_id: previous.map(|step| step.step_id.clone()),
         last_completed_stage_kind: previous.and_then(stage_kind),
         can_retry,
+        checkpoint_step: None,
+        checkpoint_time_s: None,
+        checkpoint_sha256: None,
         retry_unavailable_reason,
     }
 }
@@ -525,13 +549,18 @@ fn commit_retry(
             &existing.attempt_id,
             Some(existing.ownership_epoch),
         );
-        if replay_id != request.failure_id {
+        if replay_id != request.failure_id
+            || existing.resume_checkpoint_sha256 != request.resume_checkpoint_sha256
+        {
             return Err(stale_failure());
         }
         let task_id = TaskId::parse(existing.task_id).map_err(|_| stale_failure())?;
         return commit_execution_retry(store, study, &task_id, request);
     }
     if let Some(action) = replay_preparation_action(store, study, request)? {
+        if request.resume_checkpoint_sha256.is_some() {
+            return Err(stale_failure());
+        }
         let status =
             preparation_recovery::commit_preparation_retry(store, &action, &request.failure_id)?;
         return Ok((
@@ -544,6 +573,8 @@ fn commit_retry(
     };
     if recovery.notice.failure_id != request.failure_id
         || recovery.notice.catalog_revision != request.expected_catalog_revision
+        || (request.resume_checkpoint_sha256.is_some()
+            && request.resume_checkpoint_sha256 != recovery.notice.checkpoint_sha256)
     {
         return Err(stale_failure());
     }
@@ -615,7 +646,7 @@ fn commit_execution_retry(
     task_id: &TaskId,
     request: &StageRecoveryRetryRequest,
 ) -> Result<(StatusCode, RetryWake), ApiError> {
-    let (status, result) = retry_run_task_in_store(
+    let (status, result) = retry_run_task_with_checkpoint_in_store(
         store,
         &study.project_id,
         &study.run_id,
@@ -624,6 +655,7 @@ fn commit_execution_retry(
             retry_id: request.failure_id.clone(),
             expected_catalog_revision: request.expected_catalog_revision,
         },
+        request.resume_checkpoint_sha256.as_deref(),
     )?;
     Ok((status, RetryWake::Execution(result)))
 }
@@ -680,7 +712,6 @@ mod tests {
             "native solver did not converge"
         );
     }
-
 
     #[test]
     fn retry_identity_cannot_follow_a_different_run_stage_or_attempt() {
@@ -849,6 +880,7 @@ mod tests {
         assert_eq!(notice["stage_id"], fixture.step_id);
         assert_eq!(notice["phase"], "execution");
         assert_eq!(notice["stage_kind"], "eigenmodes");
+        assert!(notice.get("checkpoint_sha256").is_none());
         assert_eq!(notice["last_completed_stage_kind"], "relax");
         assert_eq!(notice["can_retry"], true);
         assert!(notice["message"]
@@ -863,6 +895,12 @@ mod tests {
                 "expected_catalog_revision": revision,
             })
         };
+        let mut forged = retry(before.revision);
+        forged["resume_checkpoint_sha256"] = json!("f".repeat(64));
+        assert_eq!(
+            request(&app, Method::POST, post, forged.clone()).await.0,
+            StatusCode::CONFLICT
+        );
         assert_eq!(
             request(&app, Method::POST, post, retry(before.revision + 1))
                 .await
@@ -899,6 +937,10 @@ mod tests {
         let (status, replay) = request(&app, Method::POST, post, retry(before.revision)).await;
         assert_eq!(status, StatusCode::OK, "{replay}");
         assert_eq!(replay["disposition"], "replayed");
+        assert_eq!(
+            request(&app, Method::POST, post, forged).await.0,
+            StatusCode::CONFLICT
+        );
         assert_eq!(
             store.list_retry_decisions(&fixture.run_id).unwrap().len(),
             1

@@ -421,10 +421,6 @@ pub(crate) struct ArtifactPipelineSender {
     queue_depth: Arc<AtomicUsize>,
     diagnostics: Arc<ArtifactPipelineDiagnosticsState>,
     physics_execution_context: Option<crate::physics_graph_execution::PhysicsGraphExecutionContext>,
-    #[cfg_attr(
-        not(any(feature = "fem-native", test)),
-        expect(dead_code, reason = "native FEM reads the stage autosave table schedule")
-    )]
     has_physical_time_stage_autosave_table: bool,
     #[cfg(any(feature = "cuda", feature = "fem-native"))]
     accepted_step_fields: Arc<Vec<(String, u64)>>,

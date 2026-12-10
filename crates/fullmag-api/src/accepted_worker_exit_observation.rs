@@ -13,7 +13,11 @@ use super::{ObservedWorkerProcess, SupervisorSlotOwner, SLOT_OWNER_FILE};
 pub(super) const SLOT_SCHEMA: &str = "fullmag.accepted_worker_supervisor_slot.v4";
 pub(super) const OBSERVATION_FILE: &str = "worker-exit-observation.v1.json";
 const CLEANUP_FILE: &str = "worker-tree-cleanup.v1.json";
+const WORKER_IDENTITY_FILE: &str = "worker-process-identity.v1.json";
+const SUPERVISOR_LOSS_EMPTY_FILE: &str = "supervisor-loss-empty-observed.v1.json";
+const SUPERVISOR_LOSS_FILE: &str = "supervisor-loss-tree-drained.v1.json";
 const SCHEMA: &str = "fullmag.accepted_worker_exit_observation.v1";
+const WORKER_IDENTITY_SCHEMA: &str = "fullmag.accepted_worker_process_identity.v1";
 const MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -29,6 +33,8 @@ pub(super) struct RawObservation {
     mount_namespace: String,
     worker_cgroup_path: Option<String>,
     worker_cgroup_identity: Option<(u64, u64)>,
+    worker_cgroup_root_path: Option<String>,
+    worker_cgroup_root_identity: Option<(u64, u64)>,
     slot_device: u64,
     slot_inode: u64,
     pub(super) claim: TaskClaim,
@@ -40,6 +46,30 @@ pub(super) struct RawObservation {
     stop_requested: bool,
     control_failure_reason: Option<String>,
     observed_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WorkerProcessIdentity {
+    schema_version: String,
+    owner_sha256: String,
+    supervisor_process_id: u32,
+    supervisor_start_token: String,
+    boot_id: String,
+    pid_namespace: String,
+    cgroup_namespace: String,
+    mount_namespace: String,
+    slot_device: u64,
+    slot_inode: u64,
+    pub(super) claim: TaskClaim,
+    pub(super) lease: FmsResourceLease,
+    pub(super) process_id: u32,
+    pub(super) process_start_token: String,
+    pub(super) worker_cgroup_path: Option<String>,
+    pub(super) worker_cgroup_identity: Option<(u64, u64)>,
+    pub(super) worker_cgroup_root_path: Option<String>,
+    pub(super) worker_cgroup_root_identity: Option<(u64, u64)>,
+    pub(super) observed_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl RawObservation {
@@ -64,6 +94,8 @@ impl RawObservation {
             || receipt.process_id != expected.process_id || receipt.process_start_token != expected.process_start_token
             || receipt.status_success != expected.status_success || receipt.exit_code != expected.exit_code
             || receipt.timed_out != expected.timed_out || receipt.stop_requested != expected.stop_requested
+            || receipt.termination_evidence.as_ref().is_some_and(|evidence|
+                *evidence != fullmag_session::FmsWorkerProcessTerminationEvidence::WaitStatus)
         { bail!("canonical worker exit differs from actual owned wait observation"); }
         Ok(())
     }
@@ -132,6 +164,125 @@ fn namespace() -> Result<(String, String)> {
         fs::read_link("/proc/self/ns/pid")?.to_string_lossy().into_owned()))
 }
 
+fn validate_worker_identity(
+    identity: &WorkerProcessIdentity,
+    owner: &SupervisorSlotOwner,
+    owner_bytes: &[u8],
+    directory: &File,
+    require_live_process: bool,
+) -> Result<()> {
+    validate_worker_identity_with_root(
+        identity,
+        owner,
+        owner_bytes,
+        directory,
+        require_live_process,
+        None,
+    )
+}
+
+fn validate_worker_identity_with_root(
+    identity: &WorkerProcessIdentity,
+    owner: &SupervisorSlotOwner,
+    owner_bytes: &[u8],
+    directory: &File,
+    require_live_process: bool,
+    delegation_root_override: Option<&Path>,
+) -> Result<()> {
+    let (boot, pid_namespace) = namespace()?;
+    let (slot_device, slot_inode, _) = metadata_identity(&directory.metadata()?);
+    if identity.schema_version != WORKER_IDENTITY_SCHEMA
+        || identity.owner_sha256 != fullmag_session::hex_sha256(owner_bytes)
+        || identity.supervisor_process_id != owner.process_id
+        || identity.supervisor_start_token != owner.process_start_token
+        || identity.claim.run_id.as_str() != owner.run_id
+        || identity.claim.task_id.as_str() != owner.task_id
+        || identity.claim.lease.resource_id != owner.resource_id.as_deref().unwrap_or_default()
+        || identity.lease.run_id != identity.claim.run_id.as_str()
+        || identity.lease.task_id != identity.claim.task_id.as_str()
+        || identity.lease.attempt_id != identity.claim.attempt_id.as_str()
+        || identity.lease.ownership_epoch != identity.claim.ownership_epoch.value()
+        || identity.lease.resource_id != identity.claim.lease.resource_id
+        || identity.lease.lease_token != identity.claim.lease.lease_token.as_str()
+        || identity.lease.heartbeat_sequence != identity.claim.lease.heartbeat_sequence
+        || identity.process_id == 0
+        || identity.process_start_token.trim().is_empty()
+        || identity.boot_id != boot
+        || identity.pid_namespace != pid_namespace
+        || identity.cgroup_namespace != fs::read_link("/proc/self/ns/cgroup")?.to_string_lossy().into_owned()
+        || identity.mount_namespace != fs::read_link("/proc/self/ns/mnt")?.to_string_lossy().into_owned()
+        || identity.slot_device != slot_device
+        || identity.slot_inode != slot_inode
+    {
+        bail!("worker pre-wait identity differs from its exact owner, claim, lease or namespace");
+    }
+    match (
+        identity.worker_cgroup_path.as_deref(),
+        identity.worker_cgroup_identity,
+        identity.worker_cgroup_root_path.as_deref(),
+        identity.worker_cgroup_root_identity,
+    ) {
+        (Some(cgroup_path), Some((device, inode)), Some(root_path), Some((root_device, root_inode))) => {
+            let path = Path::new(cgroup_path);
+            let root = Path::new(root_path);
+            let env_root = match delegation_root_override {
+                Some(path) => path.to_path_buf(),
+                None => std::env::var_os("FULLMAG_WORKER_CGROUP_ROOT")
+                    .context("worker cgroup delegation root is not configured")?
+                    .into(),
+            };
+            if !path.is_absolute()
+                || !root.is_absolute()
+                || path.parent() != Some(root)
+                || fs::canonicalize(&env_root)? != root
+                || path.file_name().and_then(|value| value.to_str())
+                    .and_then(|name| name.strip_prefix("fullmag-worker-"))
+                    .is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
+            {
+                bail!("worker pre-wait cgroup path is outside its exact delegation root");
+            }
+            let root_metadata = fs::symlink_metadata(root)?;
+            let cgroup_metadata = match fs::symlink_metadata(path) {
+                Ok(metadata) => Some(metadata),
+                Err(error) if !require_live_process && error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            if !root_metadata.is_dir()
+                || root_metadata.file_type().is_symlink()
+                || metadata_identity(&root_metadata).0 != root_device
+                || metadata_identity(&root_metadata).1 != root_inode
+                || cgroup_metadata.as_ref().is_some_and(|metadata|
+                    !metadata.is_dir()
+                        || metadata.file_type().is_symlink()
+                        || metadata_identity(metadata).0 != device
+                        || metadata_identity(metadata).1 != inode)
+                || (require_live_process && cgroup_metadata.is_none())
+            {
+                bail!("worker pre-wait cgroup root or child inode changed");
+            }
+            if require_live_process {
+                if super::process_start_token(identity.process_id)?.as_deref()
+                    != Some(identity.process_start_token.as_str())
+                {
+                    bail!("worker process identity changed before durable pre-wait publication");
+                }
+                let membership = fs::read_to_string(format!("/proc/{}/cgroup", identity.process_id))?;
+                let cgroup_leaf = path.file_name().and_then(|value| value.to_str())
+                    .context("worker cgroup leaf is invalid")?;
+                if membership.lines().find_map(|line| line.strip_prefix("0::"))
+                    .and_then(|value| Path::new(value).file_name())
+                    .and_then(|value| value.to_str()) != Some(cgroup_leaf)
+                {
+                    bail!("worker PID no longer belongs to its exact cgroup");
+                }
+            }
+        }
+        (None, None, None, None) if identity.lease.host_launch_binding.is_none() => {}
+        _ => bail!("host-bound worker pre-wait identity lacks exact cgroup ancestry"),
+    }
+    Ok(())
+}
+
 impl ObservationPublisher {
     pub(super) fn new(slot_path: &Path, claim: &TaskClaim, lease: &FmsResourceLease) -> Result<Self> {
         let directory = open_slot(slot_path)?;
@@ -159,6 +310,7 @@ impl ObservationPublisher {
             cgroup_namespace: fs::read_link("/proc/self/ns/cgroup")?.to_string_lossy().into_owned(),
             mount_namespace: fs::read_link("/proc/self/ns/mnt")?.to_string_lossy().into_owned(),
             worker_cgroup_path: None, worker_cgroup_identity: None,
+            worker_cgroup_root_path: None, worker_cgroup_root_identity: None,
             slot_device, slot_inode, claim: claim.clone(), lease: lease.clone(),
             process_id: 0, process_start_token: String::new(), unix_wait_status: 0,
             timed_out: false, stop_requested: false, control_failure_reason: None, observed_at: chrono::Utc::now(),
@@ -167,8 +319,35 @@ impl ObservationPublisher {
         Ok(Self { slot_path: slot_path.to_path_buf(), directory, owner_file, owner_bytes, owner, template, child_identity: std::cell::RefCell::new(None), published: std::cell::RefCell::new(None) })
     }
 
-    pub(super) fn bind_child(&self, identity: &super::owned_worker_process::LinuxPreReapIdentity) {
+    pub(super) fn bind_child(&self, identity: &super::owned_worker_process::LinuxPreReapIdentity) -> Result<()> {
+        let worker = WorkerProcessIdentity {
+            schema_version: WORKER_IDENTITY_SCHEMA.into(),
+            owner_sha256: fullmag_session::hex_sha256(&self.owner_bytes),
+            supervisor_process_id: self.owner.process_id,
+            supervisor_start_token: self.owner.process_start_token.clone(),
+            boot_id: self.template.boot_id.clone(),
+            pid_namespace: self.template.pid_namespace.clone(),
+            cgroup_namespace: self.template.cgroup_namespace.clone(),
+            mount_namespace: self.template.mount_namespace.clone(),
+            slot_device: self.template.slot_device,
+            slot_inode: self.template.slot_inode,
+            claim: self.template.claim.clone(),
+            lease: self.template.lease.clone(),
+            process_id: identity.process_id,
+            process_start_token: identity.start_token.clone(),
+            worker_cgroup_path: identity.cgroup_path.as_ref().map(|path| path.to_string_lossy().into_owned()),
+            worker_cgroup_identity: identity.cgroup_identity,
+            worker_cgroup_root_path: identity.cgroup_root_path.as_ref().map(|path| path.to_string_lossy().into_owned()),
+            worker_cgroup_root_identity: identity.cgroup_root_identity,
+            observed_at: chrono::Utc::now(),
+        };
+        validate_worker_identity(&worker, &self.owner, &self.owner_bytes, &self.directory, true)?;
+        let bytes = serde_json::to_vec(&worker)?;
+        self.publish_pending(WORKER_IDENTITY_FILE, &bytes, || {
+            validate_worker_identity(&worker, &self.owner, &self.owner_bytes, &self.directory, true)
+        });
         *self.child_identity.borrow_mut() = Some(identity.clone());
+        Ok(())
     }
 
     fn validate_owner(&self) -> Result<()> {
@@ -201,6 +380,8 @@ impl ObservationPublisher {
             if identity.process_id == process_id && Some(identity.start_token.as_str()) == process_start_token {
                 observation.worker_cgroup_path = identity.cgroup_path.as_ref().map(|path| path.to_string_lossy().into_owned());
                 observation.worker_cgroup_identity = identity.cgroup_identity;
+                observation.worker_cgroup_root_path = identity.cgroup_root_path.as_ref().map(|path| path.to_string_lossy().into_owned());
+                observation.worker_cgroup_root_identity = identity.cgroup_root_identity;
             }
         }
         if let Some((existing, _)) = self.published.borrow().as_ref() {
@@ -293,8 +474,25 @@ fn validate_tree_identity(raw: &RawObservation, require_removed: bool) -> Result
             uuid::Uuid::parse_str(id)?;
             let parent = path.parent().context("observed cgroup parent missing")?;
             let expected_root = std::env::var_os("FULLMAG_WORKER_CGROUP_ROOT").context("current cgroup delegation root missing")?;
-            if !path.is_absolute() || parent != Path::new(&expected_root) {
+            if !path.is_absolute() {
                 bail!("observed cgroup is outside the current exact delegation");
+            }
+            match (&raw.worker_cgroup_root_path, raw.worker_cgroup_root_identity) {
+                (Some(root), Some((root_device, root_inode))) => {
+                    let root = Path::new(root);
+                    let metadata = fs::symlink_metadata(root)?;
+                    if parent != root
+                        || fs::canonicalize(&expected_root)? != root
+                        || !metadata.is_dir()
+                        || metadata.file_type().is_symlink()
+                        || metadata_identity(&metadata).0 != root_device
+                        || metadata_identity(&metadata).1 != root_inode
+                    {
+                        bail!("observed cgroup delegation root ancestry or inode changed");
+                    }
+                }
+                (None, None) if parent == Path::new(&expected_root) => {}
+                _ => bail!("observed cgroup has incomplete exact delegation ancestry"),
             }
             let checked = fullmag_session::repository_path::checked_path(parent, name)?;
             match fs::symlink_metadata(&checked) {
@@ -308,7 +506,9 @@ fn validate_tree_identity(raw: &RawObservation, require_removed: bool) -> Result
                 Err(error) => return Err(error.into()),
             }
         }
-        (None, None) if raw.lease.host_launch_binding.is_none() => {}
+        (None, None) if raw.lease.host_launch_binding.is_none()
+            && raw.worker_cgroup_root_path.is_none()
+            && raw.worker_cgroup_root_identity.is_none() => {}
         _ => bail!("host-bound wait observation has no confirmed owned process-tree cleanup"),
     }
     Ok(())
@@ -338,6 +538,41 @@ fn read_slot_observation_for_scope(path: &Path, current_scope: bool) -> Result<R
         || raw.process_id == 0 || raw.process_start_token.is_empty()
         || raw.control_failure_reason.as_ref().is_some_and(|reason| reason.len() > 4096)
     { bail!("raw wait observation differs from exact slot/claim/namespace identity"); }
+    match open_relative(&directory, WORKER_IDENTITY_FILE, false) {
+        Ok(mut identity_file) => {
+            let identity: WorkerProcessIdentity = serde_json::from_slice(&read_file(&mut identity_file, MAX_BYTES)?)?;
+            if identity.schema_version != WORKER_IDENTITY_SCHEMA
+                || identity.owner_sha256 != raw.owner_sha256
+                || identity.supervisor_process_id != owner.process_id
+                || identity.supervisor_start_token != owner.process_start_token
+                || identity.claim != raw.claim
+                || identity.lease.run_id != raw.lease.run_id
+                || identity.lease.task_id != raw.lease.task_id
+                || identity.lease.attempt_id != raw.lease.attempt_id
+                || identity.lease.ownership_epoch != raw.lease.ownership_epoch
+                || identity.lease.resource_id != raw.lease.resource_id
+                || identity.lease.lease_token != raw.lease.lease_token
+                || identity.lease.heartbeat_sequence > raw.lease.heartbeat_sequence
+                || identity.process_id != raw.process_id
+                || identity.process_start_token != raw.process_start_token
+                || identity.worker_cgroup_path != raw.worker_cgroup_path
+                || identity.worker_cgroup_identity != raw.worker_cgroup_identity
+                || identity.worker_cgroup_root_path != raw.worker_cgroup_root_path
+                || identity.worker_cgroup_root_identity != raw.worker_cgroup_root_identity
+                || identity.boot_id != raw.boot_id
+                || identity.pid_namespace != raw.pid_namespace
+                || identity.cgroup_namespace != raw.cgroup_namespace
+                || identity.mount_namespace != raw.mount_namespace
+                || identity.slot_device != raw.slot_device
+                || identity.slot_inode != raw.slot_inode
+            {
+                bail!("pre-wait worker identity differs from actual wait observation");
+            }
+        }
+        Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|io|
+            io.kind() == std::io::ErrorKind::NotFound) => {}
+        Err(error) => return Err(error).context("read durable pre-wait worker identity"),
+    }
     // A raw reaped-root observation is not a process-tree termination proof.
     // Missing/partial cleanup evidence must hold the reservation, never infer
     // descendants are gone from root PID absence or a Completed event.
@@ -360,6 +595,534 @@ fn read_slot_observation_for_scope(path: &Path, current_scope: bool) -> Result<R
     cleanup_file.sync_all()?;
     directory.sync_all()?;
     Ok(raw)
+}
+
+fn exact_worker_process_is_live(pid: u32, start_token: &str) -> Result<bool> {
+    let path = PathBuf::from(format!("/proc/{pid}/stat"));
+    let stat = match fs::read_to_string(&path) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("read worker identity `{}`", path.display())),
+    };
+    let end = stat.rfind(')').context("worker stat command terminator missing")?;
+    let fields = stat[end + 1..].split_whitespace().collect::<Vec<_>>();
+    let state = fields.first().context("worker stat state missing")?;
+    let start = fields.get(19).context("worker stat start-time missing")?;
+    Ok(format!("linux-starttime-{start}") == start_token && !matches!(*state, "Z" | "X"))
+}
+
+fn cgroup_identity(identity: &WorkerProcessIdentity) -> Result<fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroupIdentity> {
+    let (Some(path), Some((device, inode)), Some(root_path), Some((root_device, root_inode))) = (
+        identity.worker_cgroup_path.as_deref(),
+        identity.worker_cgroup_identity,
+        identity.worker_cgroup_root_path.as_deref(),
+        identity.worker_cgroup_root_identity,
+    ) else {
+        bail!("supervisor-loss recovery requires an exact Linux worker cgroup identity");
+    };
+    Ok(fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroupIdentity {
+        root_path: PathBuf::from(root_path),
+        root_device,
+        root_inode,
+        path: PathBuf::from(path),
+        device,
+        inode,
+    })
+}
+
+fn persist_slot_record(directory: &File, name: &str, bytes: &[u8]) -> Result<()> {
+    match open_relative(directory, name, false) {
+        Ok(mut existing) => {
+            if read_file(&mut existing, MAX_BYTES)? != bytes {
+                bail!("immutable supervisor recovery evidence `{name}` conflicts with its existing bytes");
+            }
+            existing.sync_all()?;
+            directory.sync_all()?;
+            return Ok(());
+        }
+        Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|io|
+            io.kind() == std::io::ErrorKind::NotFound) => {}
+        Err(error) => return Err(error).with_context(|| format!("inspect supervisor recovery evidence `{name}`")),
+    }
+    let mut created = open_relative(directory, name, true)?;
+    created.write_all(bytes)?;
+    created.sync_all()?;
+    if created.metadata()?.len() != bytes.len() as u64 {
+        bail!("supervisor recovery evidence `{name}` has an unexpected length");
+    }
+    directory.sync_all()?;
+    Ok(())
+}
+
+fn tree_proof_matches_identity(
+    proof: &fullmag_session::FmsWorkerTreeDrainProof,
+    identity: &WorkerProcessIdentity,
+    store_id: &str,
+    owner_sha256: &str,
+    identity_sha256: &str,
+    lease_heartbeat_sequence: u64,
+    stop_requested: bool,
+) -> Result<()> {
+    let cgroup = cgroup_identity(identity)?;
+    if proof.schema_version != fullmag_session::FMS_WORKER_TREE_DRAIN_PROOF_SCHEMA
+        || proof.store_id != store_id
+        || proof.run_id != identity.claim.run_id.as_str()
+        || proof.task_id != identity.claim.task_id.as_str()
+        || proof.attempt_id != identity.claim.attempt_id.as_str()
+        || proof.ownership_epoch != identity.claim.ownership_epoch.value()
+        || proof.resource_id != identity.lease.resource_id
+        || proof.lease_token != identity.lease.lease_token
+        || proof.lease_heartbeat_sequence != lease_heartbeat_sequence
+        || proof.owner_sha256 != owner_sha256
+        || proof.worker_identity_sha256 != identity_sha256
+        || proof.supervisor_process_id != identity.supervisor_process_id
+        || proof.supervisor_start_token != identity.supervisor_start_token
+        || proof.worker_process_id != identity.process_id
+        || proof.worker_process_start_token != identity.process_start_token
+        || proof.boot_id != identity.boot_id
+        || proof.pid_namespace != identity.pid_namespace
+        || proof.cgroup_namespace != identity.cgroup_namespace
+        || proof.mount_namespace != identity.mount_namespace
+        || proof.slot_device != identity.slot_device
+        || proof.slot_inode != identity.slot_inode
+        || proof.cgroup_root_path != cgroup.root_path.to_string_lossy().into_owned()
+        || proof.cgroup_root_device != cgroup.root_device
+        || proof.cgroup_root_inode != cgroup.root_inode
+        || proof.cgroup_path != cgroup.path.to_string_lossy().into_owned()
+        || proof.cgroup_device != cgroup.device
+        || proof.cgroup_inode != cgroup.inode
+        || proof.stop_requested != stop_requested
+    {
+        bail!("supervisor-loss tree proof differs from its pre-wait worker identity");
+    }
+    proof.validate()?;
+    Ok(())
+}
+
+fn worker_loss_receipt(
+    identity: &WorkerProcessIdentity,
+    lease: &FmsResourceLease,
+    stop_requested: bool,
+    proof_sha256: String,
+) -> Result<FmsWorkerProcessExitReceipt> {
+    let key = format!(
+        "{}:{}:{}:{}:{}",
+        identity.claim.task_id.as_str(),
+        identity.claim.attempt_id.as_str(),
+        identity.claim.ownership_epoch.value(),
+        lease.resource_id,
+        lease.lease_token,
+    );
+    let receipt = FmsWorkerProcessExitReceipt {
+        schema_version: fullmag_session::FMS_WORKER_PROCESS_EXIT_RECEIPT_SCHEMA.into(),
+        receipt_id: format!("worker-process-exit-{}", fullmag_session::hex_sha256(key.as_bytes())),
+        run_id: identity.claim.run_id.as_str().into(),
+        task_id: identity.claim.task_id.as_str().into(),
+        attempt_id: identity.claim.attempt_id.as_str().into(),
+        ownership_epoch: identity.claim.ownership_epoch.value(),
+        resource_id: lease.resource_id.clone(),
+        lease_token: lease.lease_token.clone(),
+        lease_heartbeat_sequence: lease.heartbeat_sequence,
+        process_id: identity.process_id,
+        process_start_token: Some(identity.process_start_token.clone()),
+        termination_evidence: Some(fullmag_session::FmsWorkerProcessTerminationEvidence::SupervisorLostTreeDrained { proof_sha256: proof_sha256.clone() }),
+        status_success: false,
+        exit_code: None,
+        timed_out: false,
+        stop_requested,
+        failure_reason: Some(format!(
+            "accepted worker supervisor exited; exact worker cgroup was confirmed empty and removed; wait status unavailable; tree_drain_proof_sha256={proof_sha256}"
+        )),
+        observed_at: chrono::Utc::now(),
+    };
+    receipt.validate_for_lease(lease)?;
+    Ok(receipt)
+}
+
+/// Recover only when the exact supervisor is dead, its recorded worker process
+/// is no longer live, and its exact owned cgroup was observed empty. This path
+/// never signals or kills a live worker.
+pub(super) fn recover_lost_supervisor_tree(
+    store: &SessionStore,
+    run_id: &str,
+    task_id: &str,
+    resource_id: &str,
+) -> Result<Option<FmsWorkerProcessExitReceipt>> {
+    let relative = format!("supervisor-slots/resource-{}", fullmag_session::hex_sha256(resource_id.as_bytes()));
+    let slot_path = fullmag_session::repository_path::checked_path(store.root(), &relative)?;
+    if !slot_path.try_exists()? {
+        return Ok(None);
+    }
+    let directory = open_slot(&slot_path)?;
+    let mut owner_file = open_relative(&directory, SLOT_OWNER_FILE, false)?;
+    use std::os::fd::AsRawFd;
+    if unsafe { libc::flock(owner_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error().is_some_and(|code| {
+            code == libc::EWOULDBLOCK || code == libc::EAGAIN
+        }) {
+            return Ok(None);
+        }
+        return Err(error).context("lock stale supervisor owner for exact tree recovery");
+    }
+    let owner_bytes = read_file(&mut owner_file, 16 * 1024)?;
+    let owner: SupervisorSlotOwner = serde_json::from_slice(&owner_bytes)?;
+    if owner.schema_version != SLOT_SCHEMA || owner.run_id != run_id || owner.task_id != task_id
+        || owner.resource_id.as_deref() != Some(resource_id)
+    {
+        bail!("stale supervisor slot differs from exact current worker task");
+    }
+    if super::process_start_token(owner.process_id)?.as_deref() == Some(owner.process_start_token.as_str()) {
+        return Ok(None);
+    }
+    match open_relative(&directory, OBSERVATION_FILE, false) {
+        Ok(_) => {
+            super::promote_owned_wait_observation(store, run_id, task_id, resource_id)?;
+            return super::worker_process_exit_receipt_for_current_task(store, run_id, task_id);
+        }
+        Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|io|
+            io.kind() == std::io::ErrorKind::NotFound) => {}
+        Err(error) => return Err(error).context("inspect pending owned wait observation before tree recovery"),
+    }
+    let mut identity_file = open_relative(&directory, WORKER_IDENTITY_FILE, false)
+        .context("supervisor-loss recovery requires durable pre-wait worker identity")?;
+    let identity_bytes = read_file(&mut identity_file, MAX_BYTES)?;
+    let identity: WorkerProcessIdentity = serde_json::from_slice(&identity_bytes)?;
+    validate_worker_identity(&identity, &owner, &owner_bytes, &directory, false)?;
+    if identity.claim.run_id.as_str() != run_id || identity.claim.task_id.as_str() != task_id
+        || identity.lease.resource_id != resource_id
+    {
+        bail!("pre-wait worker identity differs from requested task/resource");
+    }
+    if exact_worker_process_is_live(identity.process_id, &identity.process_start_token)? {
+        tracing::warn!(run_id, task_id, resource_id, "supervisor died but the exact worker process is still live; retaining its lease without signalling it");
+        return Ok(None);
+    }
+
+    let catalog = store.read_run_catalog(run_id)?.context("supervisor-loss recovery requires the run catalog")?;
+    let task = catalog.tasks.iter().find(|task| task.task_id == task_id)
+        .context("supervisor-loss recovery task is missing from its run catalog")?;
+    if !matches!(task.lifecycle, fullmag_session::FmsTaskLifecycle::Running | fullmag_session::FmsTaskLifecycle::Stopping)
+        || task.attempt_id.as_deref() != Some(identity.claim.attempt_id.as_str())
+        || task.ownership_epoch != Some(identity.claim.ownership_epoch.value())
+        || task.resource_id.as_deref() != Some(resource_id)
+    {
+        tracing::warn!(run_id, task_id, "supervisor-loss recovery found a task settlement/identity conflict; retaining the lease");
+        return Ok(None);
+    }
+    if store.read_task_cancellation_intent(run_id, task_id)?.is_some() {
+        return Ok(None);
+    }
+    let recovered = fullmag_runtime_control::recover_coordinator(store, &identity.claim)?;
+    if !matches!(recovered.coordinator.phase(), fullmag_application::CoordinatorPhase::Running | fullmag_application::CoordinatorPhase::Stopping)
+        || !recovered.events.iter().any(|event| matches!(&event.event, fullmag_application::WorkerEvent::Started))
+    {
+        return Ok(None);
+    }
+    let starts = recovered.commands.iter().filter(|command| matches!(command.command, fullmag_application::WorkerCommand::Start)).collect::<Vec<_>>();
+    if starts.len() != 1 { return Ok(None); }
+    let inbox = fullmag_runtime_control::recover_worker_inbox(store, &identity.claim)?.checkpoint();
+    if inbox.pending.is_some() || !inbox.applied.iter().any(|command| command == starts[0]) {
+        tracing::warn!(run_id, task_id, "supervisor-loss recovery found ambiguous Start/Stop inbox evidence; retaining the lease");
+        return Ok(None);
+    }
+    let stop_requested = inbox.applied.iter().any(|command|
+        matches!(&command.command, fullmag_application::WorkerCommand::Stop { .. }));
+
+    let attempt_relative = format!(
+        "runs/{}/worker-attempts/{}/{}/epoch-{}",
+        run_id, task_id, identity.claim.attempt_id.as_str(), identity.claim.ownership_epoch.value()
+    );
+    let attempt = fullmag_session::repository_path::checked_path(store.root(), &attempt_relative)?;
+    if attempt.try_exists()? {
+        let complete = attempt.join("worker_execution_completed.v1.json");
+        match fs::symlink_metadata(&complete) {
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if store.read_artifact_catalog(run_id)?.is_some_and(|artifacts| artifacts.entries.iter().any(|entry|
+        entry.task_id == task_id && entry.attempt_id == identity.claim.attempt_id.as_str()
+            && entry.ownership_epoch == identity.claim.ownership_epoch.value())) {
+        return Ok(None);
+    }
+    let lease = store.read_resource_lease(run_id, resource_id, &identity.lease.lease_token)?
+        .context("supervisor-loss recovery exact resource lease is missing")?;
+    if lease.state != fullmag_session::FmsResourceLeaseState::Active
+        || lease.run_id != run_id || lease.task_id != task_id
+        || lease.attempt_id != identity.claim.attempt_id.as_str()
+        || lease.ownership_epoch != identity.claim.ownership_epoch.value()
+        || lease.resource_id != resource_id
+        || lease.lease_token != identity.lease.lease_token
+        || lease.heartbeat_sequence < identity.lease.heartbeat_sequence
+    {
+        bail!("supervisor-loss recovery lease differs from its exact pre-wait claim");
+    }
+    let mut claim = identity.claim.clone();
+    claim.lease.heartbeat_sequence = lease.heartbeat_sequence;
+    let cgroup = cgroup_identity(&identity)?;
+    let store_id = fullmag_session::host_resource_ledger::HostResourceLedger::store_id(store.root())?;
+    let owner_sha256 = fullmag_session::hex_sha256(&owner_bytes);
+    let worker_identity_sha256 = fullmag_session::hex_sha256(&identity_bytes);
+    let proof_base = |populated_zero_observed_at| fullmag_session::FmsWorkerTreeDrainProof {
+        schema_version: fullmag_session::FMS_WORKER_TREE_DRAIN_PROOF_SCHEMA.into(),
+        store_id: store_id.clone(), run_id: run_id.into(), task_id: task_id.into(),
+        attempt_id: claim.attempt_id.as_str().into(), ownership_epoch: claim.ownership_epoch.value(),
+        resource_id: lease.resource_id.clone(), lease_token: lease.lease_token.clone(),
+        lease_heartbeat_sequence: lease.heartbeat_sequence,
+        owner_sha256: owner_sha256.clone(), worker_identity_sha256: worker_identity_sha256.clone(),
+        supervisor_process_id: owner.process_id, supervisor_start_token: owner.process_start_token.clone(),
+        worker_process_id: identity.process_id, worker_process_start_token: identity.process_start_token.clone(),
+        boot_id: identity.boot_id.clone(), pid_namespace: identity.pid_namespace.clone(),
+        cgroup_namespace: identity.cgroup_namespace.clone(), mount_namespace: identity.mount_namespace.clone(),
+        slot_device: identity.slot_device, slot_inode: identity.slot_inode,
+        cgroup_root_path: cgroup.root_path.to_string_lossy().into_owned(),
+        cgroup_root_device: cgroup.root_device, cgroup_root_inode: cgroup.root_inode,
+        cgroup_path: cgroup.path.to_string_lossy().into_owned(), cgroup_device: cgroup.device,
+        cgroup_inode: cgroup.inode, stop_requested, populated_zero_observed_at,
+        cgroup_removed_at: None,
+    };
+    let empty_proof = match open_relative(&directory, SUPERVISOR_LOSS_EMPTY_FILE, false) {
+        Ok(mut file) => {
+            let proof: fullmag_session::FmsWorkerTreeDrainProof = serde_json::from_slice(&read_file(&mut file, MAX_BYTES)?)?;
+            tree_proof_matches_identity(&proof, &identity, &store_id, &owner_sha256, &worker_identity_sha256, lease.heartbeat_sequence, stop_requested)?;
+            if proof.cgroup_removed_at.is_some() { bail!("empty observation unexpectedly claims completed cgroup removal"); }
+            proof
+        }
+        Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) => {
+            if !fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroup::confirm_empty_exact(&cgroup)? {
+                tracing::warn!(run_id, task_id, "supervisor-loss recovery cgroup is missing or populated; retaining the lease");
+                return Ok(None);
+            }
+            let proof = proof_base(chrono::Utc::now());
+            proof.validate()?;
+            persist_slot_record(&directory, SUPERVISOR_LOSS_EMPTY_FILE, &serde_json::to_vec(&proof)?)?;
+            proof
+        }
+        Err(error) => return Err(error).context("read staged worker tree-empty proof"),
+    };
+    if fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroup::confirm_empty_exact(&cgroup)? {
+        fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroup::remove_empty_exact(&cgroup)?;
+    } else if !fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroup::confirm_removed_exact(&cgroup)? {
+        tracing::warn!(run_id, task_id, "exact worker cgroup is no longer provably empty; retaining the lease");
+        return Ok(None);
+    }
+    if !fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroup::confirm_removed_exact(&cgroup)? {
+        bail!("exact worker cgroup remained after empty-only removal");
+    }
+    let mut proof = empty_proof;
+    proof.cgroup_removed_at = Some(chrono::Utc::now());
+    proof.validate()?;
+    tree_proof_matches_identity(&proof, &identity, &store_id, &owner_sha256, &worker_identity_sha256, lease.heartbeat_sequence, stop_requested)?;
+    persist_slot_record(&directory, SUPERVISOR_LOSS_FILE, &serde_json::to_vec(&proof)?)?;
+    let proof_sha256 = fullmag_session::canonical_json_sha256(&serde_json::to_value(&proof)?);
+    let receipt = worker_loss_receipt(&identity, &lease, stop_requested, proof_sha256)?;
+    if let Some(existing) = store.read_worker_process_exit_receipt(run_id, &receipt.receipt_id)? {
+        if existing != receipt { bail!("existing supervisor-loss worker exit receipt differs from exact tree proof"); }
+    } else {
+        store.commit_worker_process_exit_receipt(&receipt)?;
+    }
+    archive_tree_drain_slot(store, &slot_path, &receipt)?;
+    confirm_tree_drain_archive(store, &receipt)?;
+    Ok(Some(receipt))
+}
+
+fn verify_tree_drain_slot_with(
+    store: &SessionStore,
+    path: &Path,
+    receipt: &FmsWorkerProcessExitReceipt,
+    delegation_root_override: Option<&Path>,
+    confirm_removed: &mut dyn FnMut(
+        &fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroupIdentity,
+    ) -> Result<bool>,
+) -> Result<()> {
+    let fullmag_session::FmsWorkerProcessTerminationEvidence::SupervisorLostTreeDrained { proof_sha256 } =
+        receipt.termination_evidence.as_ref().context("worker receipt has no tree-drain evidence")? else {
+        bail!("worker receipt does not carry supervisor-loss tree-drain evidence");
+    };
+    let directory = open_slot(path)?;
+    let mut owner_file = open_relative(&directory, SLOT_OWNER_FILE, false)?;
+    let owner_bytes = read_file(&mut owner_file, 16 * 1024)?;
+    let owner: SupervisorSlotOwner = serde_json::from_slice(&owner_bytes)?;
+    let mut identity_file = open_relative(&directory, WORKER_IDENTITY_FILE, false)?;
+    let identity_bytes = read_file(&mut identity_file, MAX_BYTES)?;
+    let identity: WorkerProcessIdentity = serde_json::from_slice(&identity_bytes)?;
+    validate_worker_identity_with_root(
+        &identity,
+        &owner,
+        &owner_bytes,
+        &directory,
+        false,
+        delegation_root_override,
+    )?;
+    if super::process_start_token(owner.process_id)?.as_deref() == Some(owner.process_start_token.as_str())
+        || exact_worker_process_is_live(identity.process_id, &identity.process_start_token)?
+    {
+        bail!("tree-drain archive conflicts with a live exact owner or worker process");
+    }
+    let mut proof_file = open_relative(&directory, SUPERVISOR_LOSS_FILE, false)?;
+    let proof: fullmag_session::FmsWorkerTreeDrainProof = serde_json::from_slice(&read_file(&mut proof_file, MAX_BYTES)?)?;
+    if proof.cgroup_removed_at.is_none() {
+        bail!("tree-drain archive proof does not confirm child cgroup removal");
+    }
+    let mut empty_file = open_relative(&directory, SUPERVISOR_LOSS_EMPTY_FILE, false)?;
+    let empty: fullmag_session::FmsWorkerTreeDrainProof = serde_json::from_slice(&read_file(&mut empty_file, MAX_BYTES)?)?;
+    let mut expected_empty = proof.clone();
+    expected_empty.cgroup_removed_at = None;
+    if empty != expected_empty {
+        bail!("tree-drain final proof differs from its durable populated=0 pre-removal evidence");
+    }
+    let store_id = fullmag_session::host_resource_ledger::HostResourceLedger::store_id(store.root())?;
+    let owner_sha256 = fullmag_session::hex_sha256(&owner_bytes);
+    let identity_sha256 = fullmag_session::hex_sha256(&identity_bytes);
+    tree_proof_matches_identity(
+        &proof, &identity, &store_id, &owner_sha256, &identity_sha256,
+        receipt.lease_heartbeat_sequence, receipt.stop_requested,
+    )?;
+    let proof_digest = fullmag_session::canonical_json_sha256(&serde_json::to_value(&proof)?);
+    if proof_digest != *proof_sha256
+        || proof.run_id != receipt.run_id
+        || proof.task_id != receipt.task_id
+        || proof.attempt_id != receipt.attempt_id
+        || proof.ownership_epoch != receipt.ownership_epoch
+        || proof.resource_id != receipt.resource_id
+        || proof.lease_token != receipt.lease_token
+        || proof.lease_heartbeat_sequence != receipt.lease_heartbeat_sequence
+        || proof.worker_process_id != receipt.process_id
+        || Some(proof.worker_process_start_token.as_str()) != receipt.process_start_token.as_deref()
+    {
+        bail!("tree-drain proof hash or process-exit receipt identity differs");
+    }
+    let cgroup = cgroup_identity(&identity)?;
+    if !confirm_removed(&cgroup)? {
+        bail!("tree-drain proof cgroup child path is present again");
+    }
+    if metadata_identity(&fs::symlink_metadata(path)?) != metadata_identity(&directory.metadata()?) {
+        bail!("tree-drain supervisor slot inode changed while verifying evidence");
+    }
+    Ok(())
+}
+
+fn archive_tree_drain_slot(
+    store: &SessionStore,
+    slot_path: &Path,
+    receipt: &FmsWorkerProcessExitReceipt,
+) -> Result<()> {
+    let mut confirm_removed = |identity: &fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroupIdentity| {
+        fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroup::confirm_removed_exact(identity)
+    };
+    archive_tree_drain_slot_with(store, slot_path, receipt, None, &mut confirm_removed)
+}
+
+fn archive_tree_drain_slot_with(
+    store: &SessionStore,
+    slot_path: &Path,
+    receipt: &FmsWorkerProcessExitReceipt,
+    delegation_root_override: Option<&Path>,
+    confirm_removed: &mut dyn FnMut(
+        &fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroupIdentity,
+    ) -> Result<bool>,
+) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    verify_tree_drain_slot_with(
+        store,
+        slot_path,
+        receipt,
+        delegation_root_override,
+        confirm_removed,
+    )?;
+    let entries = fs::read_dir(slot_path)?.collect::<std::io::Result<Vec<_>>>()?;
+    if entries.len() != 4 || entries.iter().any(|entry| {
+        let name = entry.file_name();
+        name != SLOT_OWNER_FILE && name != WORKER_IDENTITY_FILE
+            && name != SUPERVISOR_LOSS_EMPTY_FILE && name != SUPERVISOR_LOSS_FILE
+    }) {
+        bail!("supervisor-loss slot contains unexpected or incomplete recovery evidence");
+    }
+    let root = super::ensure_real_directory(store.root(), "worker-exit-observations")?;
+    let archive = root.join(&receipt.receipt_id);
+    if archive.try_exists()? {
+        verify_tree_drain_slot_with(
+            store,
+            &archive,
+            receipt,
+            delegation_root_override,
+            confirm_removed,
+        )?;
+        return Ok(());
+    }
+    let source_parent = super::archive_existing_parent(slot_path.parent().context("slot source parent missing")?)?;
+    let target_parent = super::archive_existing_parent(&root)?;
+    let directory = open_slot(slot_path)?;
+    super::require_same_archive_mount(&source_parent, &target_parent)?;
+    let from = std::ffi::CString::new(slot_path.file_name().context("slot source name missing")?.as_bytes())?;
+    let to = std::ffi::CString::new(receipt.receipt_id.as_bytes())?;
+    if unsafe { libc::renameat2(source_parent.as_raw_fd(), from.as_ptr(), target_parent.as_raw_fd(), to.as_ptr(), libc::RENAME_NOREPLACE) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("archive exact supervisor-loss tree proof without overwrite");
+    }
+    if metadata_identity(&fs::symlink_metadata(&archive)?) != metadata_identity(&directory.metadata()?) {
+        bail!("archived supervisor-loss slot inode differs from the exact source");
+    }
+    source_parent.sync_all()?;
+    target_parent.sync_all()?;
+    File::open(store.root())?.sync_all()?;
+    verify_tree_drain_slot_with(
+        store,
+        &archive,
+        receipt,
+        delegation_root_override,
+        confirm_removed,
+    )
+}
+
+pub(super) fn confirm_tree_drain_archive(
+    store: &SessionStore,
+    receipt: &FmsWorkerProcessExitReceipt,
+) -> Result<()> {
+    let mut confirm_removed = |identity: &fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroupIdentity| {
+        fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroup::confirm_removed_exact(identity)
+    };
+    confirm_tree_drain_archive_with(store, receipt, None, &mut confirm_removed)
+}
+
+fn confirm_tree_drain_archive_with(
+    store: &SessionStore,
+    receipt: &FmsWorkerProcessExitReceipt,
+    delegation_root_override: Option<&Path>,
+    confirm_removed: &mut dyn FnMut(
+        &fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroupIdentity,
+    ) -> Result<bool>,
+) -> Result<()> {
+    if !matches!(receipt.termination_evidence.as_ref(),
+        Some(fullmag_session::FmsWorkerProcessTerminationEvidence::SupervisorLostTreeDrained { .. }))
+    {
+        return Ok(());
+    }
+    let archived = fullmag_session::repository_path::checked_path(
+        store.root(), &format!("worker-exit-observations/{}", receipt.receipt_id),
+    )?;
+    if archived.try_exists()? {
+        verify_tree_drain_slot_with(
+            store,
+            &archived,
+            receipt,
+            delegation_root_override,
+            confirm_removed,
+        )
+    } else {
+        let active = fullmag_session::repository_path::checked_path(
+            store.root(), &format!("supervisor-slots/resource-{}", fullmag_session::hex_sha256(receipt.resource_id.as_bytes())),
+        )?;
+        archive_tree_drain_slot_with(
+            store,
+            &active,
+            receipt,
+            delegation_root_override,
+            confirm_removed,
+        )
+    }
 }
 
 pub(super) fn read_pending(
@@ -406,7 +1169,11 @@ fn archive_canonical_slot(store: &SessionStore, slot_path: &Path, current_scope:
         .context("raw wait observation cannot be archived before canonical receipt publication")?;
     raw.validate_receipt(&receipt)?;
     let entries = fs::read_dir(slot_path)?.take(4).collect::<std::io::Result<Vec<_>>>()?;
-    if entries.len() != 3 || entries.iter().any(|entry| entry.file_name() != SLOT_OWNER_FILE && entry.file_name() != OBSERVATION_FILE && entry.file_name() != CLEANUP_FILE) {
+    if !matches!(entries.len(), 3 | 4) || entries.iter().any(|entry| {
+        let name = entry.file_name();
+        name != SLOT_OWNER_FILE && name != OBSERVATION_FILE && name != CLEANUP_FILE
+            && name != WORKER_IDENTITY_FILE
+    }) {
         bail!("raw wait observation slot has unexpected evidence");
     }
     let root = super::ensure_real_directory(store.root(), "worker-exit-observations")?;
@@ -463,6 +1230,11 @@ pub(super) fn archive_canonical_task_slots(store: &SessionStore, run_id: &str, t
 /// Complete durability barriers after a crash between rename and directory fsync.
 /// Legacy receipts have no raw archive; they retain their existing contract.
 pub(super) fn confirm_archived(store: &SessionStore, receipt: &FmsWorkerProcessExitReceipt) -> Result<()> {
+    if matches!(receipt.termination_evidence.as_ref(),
+        Some(fullmag_session::FmsWorkerProcessTerminationEvidence::SupervisorLostTreeDrained { .. }))
+    {
+        return confirm_tree_drain_archive(store, receipt);
+    }
     let relative = format!("worker-exit-observations/{}", receipt.receipt_id);
     let archive = fullmag_session::repository_path::checked_path(store.root(), &relative)?;
     if !archive.try_exists()? { return Ok(()); }
@@ -514,7 +1286,7 @@ mod tests {
         command.args(["-c", "exit 7"]).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = super::super::owned_worker_process::OwnedWorkerProcess::spawn(&mut command, &BTreeSet::new(), None, None).unwrap();
         let identity = child.pre_reap_identity().clone();
-        publisher.bind_child(&identity);
+        publisher.bind_child(&identity).unwrap();
         let status = child.wait_with_reap_observer(|status| {
             publisher.publish_reaped(status, identity.process_id, Some(&identity.start_token), false, false, None);
         }).unwrap();
@@ -528,6 +1300,244 @@ mod tests {
         assert_eq!(raw.outcome().output.status.code(), Some(7));
         assert_eq!(raw.process_start_token, identity.start_token);
         (root, store, slot, raw)
+    }
+
+    #[test]
+    fn supervisor_loss_proof_requires_the_exact_persisted_cgroup_identity() {
+        let (root, store, slot, raw) = actual_wait_fixture();
+        let cgroup_root = root.join("delegated-cgroups");
+        let cgroup_name = format!("fullmag-worker-{}", uuid::Uuid::new_v4());
+        let cgroup_path = cgroup_root.join(cgroup_name);
+        fs::create_dir(&cgroup_root).unwrap();
+        fs::create_dir(&cgroup_path).unwrap();
+        let root_identity = metadata_identity(&fs::symlink_metadata(&cgroup_root).unwrap());
+        let child_identity = metadata_identity(&fs::symlink_metadata(&cgroup_path).unwrap());
+        let owner_bytes = fs::read(&slot.owner_path).unwrap();
+        let owner: super::super::SupervisorSlotOwner = serde_json::from_slice(&owner_bytes).unwrap();
+        let (boot_id, pid_namespace) = namespace().unwrap();
+        let (slot_device, slot_inode, _) = metadata_identity(&fs::symlink_metadata(&slot.path).unwrap());
+        let identity = WorkerProcessIdentity {
+            schema_version: WORKER_IDENTITY_SCHEMA.into(),
+            owner_sha256: fullmag_session::hex_sha256(&owner_bytes),
+            supervisor_process_id: owner.process_id,
+            supervisor_start_token: owner.process_start_token,
+            boot_id,
+            pid_namespace,
+            cgroup_namespace: fs::read_link("/proc/self/ns/cgroup").unwrap().to_string_lossy().into_owned(),
+            mount_namespace: fs::read_link("/proc/self/ns/mnt").unwrap().to_string_lossy().into_owned(),
+            slot_device,
+            slot_inode,
+            claim: raw.claim.clone(),
+            lease: raw.lease.clone(),
+            process_id: raw.process_id,
+            process_start_token: raw.process_start_token.clone(),
+            worker_cgroup_path: Some(cgroup_path.to_string_lossy().into_owned()),
+            worker_cgroup_identity: Some((child_identity.0, child_identity.1)),
+            worker_cgroup_root_path: Some(cgroup_root.to_string_lossy().into_owned()),
+            worker_cgroup_root_identity: Some((root_identity.0, root_identity.1)),
+            observed_at: chrono::Utc::now(),
+        };
+        let owner_sha256 = fullmag_session::hex_sha256(&owner_bytes);
+        let identity_sha256 = fullmag_session::hex_sha256(&serde_json::to_vec(&identity).unwrap());
+        let cgroup = cgroup_identity(&identity).unwrap();
+        let store_id = fullmag_session::host_resource_ledger::HostResourceLedger::store_id(store.root()).unwrap();
+        let mut proof = fullmag_session::FmsWorkerTreeDrainProof {
+            schema_version: fullmag_session::FMS_WORKER_TREE_DRAIN_PROOF_SCHEMA.into(),
+            store_id: store_id.clone(),
+            run_id: raw.claim.run_id.as_str().into(),
+            task_id: raw.claim.task_id.as_str().into(),
+            attempt_id: raw.claim.attempt_id.as_str().into(),
+            ownership_epoch: raw.claim.ownership_epoch.value(),
+            resource_id: raw.lease.resource_id.clone(),
+            lease_token: raw.lease.lease_token.clone(),
+            lease_heartbeat_sequence: raw.lease.heartbeat_sequence,
+            owner_sha256: owner_sha256.clone(),
+            worker_identity_sha256: identity_sha256.clone(),
+            supervisor_process_id: identity.supervisor_process_id,
+            supervisor_start_token: identity.supervisor_start_token.clone(),
+            worker_process_id: identity.process_id,
+            worker_process_start_token: identity.process_start_token.clone(),
+            boot_id: identity.boot_id.clone(),
+            pid_namespace: identity.pid_namespace.clone(),
+            cgroup_namespace: identity.cgroup_namespace.clone(),
+            mount_namespace: identity.mount_namespace.clone(),
+            slot_device,
+            slot_inode,
+            cgroup_root_path: cgroup.root_path.to_string_lossy().into_owned(),
+            cgroup_root_device: cgroup.root_device,
+            cgroup_root_inode: cgroup.root_inode,
+            cgroup_path: cgroup.path.to_string_lossy().into_owned(),
+            cgroup_device: cgroup.device,
+            cgroup_inode: cgroup.inode,
+            stop_requested: false,
+            populated_zero_observed_at: chrono::Utc::now(),
+            cgroup_removed_at: None,
+        };
+
+        tree_proof_matches_identity(
+            &proof,
+            &identity,
+            &store_id,
+            &owner_sha256,
+            &identity_sha256,
+            raw.lease.heartbeat_sequence,
+            false,
+        )
+        .unwrap();
+        proof.cgroup_inode = proof.cgroup_inode.saturating_add(1);
+        assert!(
+            tree_proof_matches_identity(
+                &proof,
+                &identity,
+                &store_id,
+                &owner_sha256,
+                &identity_sha256,
+                raw.lease.heartbeat_sequence,
+                false,
+            )
+            .is_err(),
+            "a proof for a replaced cgroup inode must not authenticate this worker"
+        );
+        let mut missing_cgroup = identity;
+        missing_cgroup.worker_cgroup_identity = None;
+        assert!(cgroup_identity(&missing_cgroup).is_err());
+
+        drop(slot);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn committed_supervisor_loss_receipt_archives_active_proof_after_restart() {
+        let (root, store, slot, raw) = actual_wait_fixture();
+        let cgroup_root = root.join("delegated-cgroups");
+        let cgroup_path = cgroup_root.join(format!("fullmag-worker-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&cgroup_root).unwrap();
+        fs::create_dir(&cgroup_path).unwrap();
+        let root_identity = metadata_identity(&fs::symlink_metadata(&cgroup_root).unwrap());
+        let child_identity = metadata_identity(&fs::symlink_metadata(&cgroup_path).unwrap());
+
+        let mut owner: super::super::SupervisorSlotOwner =
+            serde_json::from_slice(&fs::read(&slot.owner_path).unwrap()).unwrap();
+        owner.process_id = u32::MAX;
+        owner.process_start_token = "linux-starttime-1".into();
+        let owner_bytes = serde_json::to_vec(&owner).unwrap();
+        fs::write(&slot.owner_path, &owner_bytes).unwrap();
+        let (boot_id, pid_namespace) = namespace().unwrap();
+        let (slot_device, slot_inode, _) = metadata_identity(&fs::symlink_metadata(&slot.path).unwrap());
+        let identity = WorkerProcessIdentity {
+            schema_version: WORKER_IDENTITY_SCHEMA.into(),
+            owner_sha256: fullmag_session::hex_sha256(&owner_bytes),
+            supervisor_process_id: owner.process_id,
+            supervisor_start_token: owner.process_start_token.clone(),
+            boot_id,
+            pid_namespace,
+            cgroup_namespace: fs::read_link("/proc/self/ns/cgroup").unwrap().to_string_lossy().into_owned(),
+            mount_namespace: fs::read_link("/proc/self/ns/mnt").unwrap().to_string_lossy().into_owned(),
+            slot_device,
+            slot_inode,
+            claim: raw.claim.clone(),
+            lease: raw.lease.clone(),
+            process_id: u32::MAX - 1,
+            process_start_token: "linux-starttime-2".into(),
+            worker_cgroup_path: Some(cgroup_path.to_string_lossy().into_owned()),
+            worker_cgroup_identity: Some((child_identity.0, child_identity.1)),
+            worker_cgroup_root_path: Some(cgroup_root.to_string_lossy().into_owned()),
+            worker_cgroup_root_identity: Some((root_identity.0, root_identity.1)),
+            observed_at: chrono::Utc::now(),
+        };
+        let identity_bytes = serde_json::to_vec(&identity).unwrap();
+        fs::write(slot.path.join(WORKER_IDENTITY_FILE), &identity_bytes).unwrap();
+        for name in [OBSERVATION_FILE, CLEANUP_FILE] {
+            fs::remove_file(slot.path.join(name)).unwrap();
+        }
+
+        let cgroup = cgroup_identity(&identity).unwrap();
+        let store_id = fullmag_session::host_resource_ledger::HostResourceLedger::store_id(store.root()).unwrap();
+        let owner_sha256 = fullmag_session::hex_sha256(&owner_bytes);
+        let worker_identity_sha256 = fullmag_session::hex_sha256(&identity_bytes);
+        let observed_empty_at = chrono::Utc::now();
+        let empty_proof = fullmag_session::FmsWorkerTreeDrainProof {
+            schema_version: fullmag_session::FMS_WORKER_TREE_DRAIN_PROOF_SCHEMA.into(),
+            store_id: store_id.clone(),
+            run_id: raw.claim.run_id.as_str().into(),
+            task_id: raw.claim.task_id.as_str().into(),
+            attempt_id: raw.claim.attempt_id.as_str().into(),
+            ownership_epoch: raw.claim.ownership_epoch.value(),
+            resource_id: raw.lease.resource_id.clone(),
+            lease_token: raw.lease.lease_token.clone(),
+            lease_heartbeat_sequence: raw.lease.heartbeat_sequence,
+            owner_sha256: owner_sha256.clone(),
+            worker_identity_sha256: worker_identity_sha256.clone(),
+            supervisor_process_id: identity.supervisor_process_id,
+            supervisor_start_token: identity.supervisor_start_token.clone(),
+            worker_process_id: identity.process_id,
+            worker_process_start_token: identity.process_start_token.clone(),
+            boot_id: identity.boot_id.clone(),
+            pid_namespace: identity.pid_namespace.clone(),
+            cgroup_namespace: identity.cgroup_namespace.clone(),
+            mount_namespace: identity.mount_namespace.clone(),
+            slot_device,
+            slot_inode,
+            cgroup_root_path: cgroup.root_path.to_string_lossy().into_owned(),
+            cgroup_root_device: cgroup.root_device,
+            cgroup_root_inode: cgroup.root_inode,
+            cgroup_path: cgroup.path.to_string_lossy().into_owned(),
+            cgroup_device: cgroup.device,
+            cgroup_inode: cgroup.inode,
+            stop_requested: false,
+            populated_zero_observed_at: observed_empty_at,
+            cgroup_removed_at: None,
+        };
+        let mut final_proof = empty_proof.clone();
+        final_proof.cgroup_removed_at = Some(observed_empty_at + chrono::Duration::milliseconds(1));
+        empty_proof.validate().unwrap();
+        final_proof.validate().unwrap();
+        fs::write(
+            slot.path.join(SUPERVISOR_LOSS_EMPTY_FILE),
+            serde_json::to_vec(&empty_proof).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            slot.path.join(SUPERVISOR_LOSS_FILE),
+            serde_json::to_vec(&final_proof).unwrap(),
+        )
+        .unwrap();
+        let proof_sha256 = fullmag_session::canonical_json_sha256(&serde_json::to_value(&final_proof).unwrap());
+        let receipt = worker_loss_receipt(&identity, &identity.lease, false, proof_sha256).unwrap();
+        let receipt_path = fullmag_session::repository_path::checked_path(store.root(), &receipt.relative_path().unwrap()).unwrap();
+        fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+        fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let committed = store
+            .read_worker_process_exit_receipt(&receipt.run_id, &receipt.receipt_id)
+            .unwrap()
+            .unwrap();
+
+        // Simulate process death after the canonical receipt commit, before rename.
+        fs::remove_dir(&cgroup_path).unwrap();
+        let fake_delegation_root = cgroup_root.clone();
+        let mut exact_empty_tree = |observed: &fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroupIdentity| {
+            Ok(observed == &cgroup && !observed.path.exists())
+        };
+        confirm_tree_drain_archive_with(
+            &store,
+            &committed,
+            Some(&fake_delegation_root),
+            &mut exact_empty_tree,
+        )
+        .unwrap();
+        assert!(!slot.path.exists());
+        let archived = store.root().join("worker-exit-observations").join(&receipt.receipt_id);
+        assert!(archived.is_dir());
+        confirm_tree_drain_archive_with(
+            &store,
+            &committed,
+            Some(&fake_delegation_root),
+            &mut exact_empty_tree,
+        )
+        .unwrap();
+
+        drop(slot);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

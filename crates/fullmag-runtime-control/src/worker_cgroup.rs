@@ -38,6 +38,18 @@ pub struct LinuxWorkerCgroup {
     removed: Mutex<bool>,
 }
 
+/// Path and inode fence for recovering one delegated worker cgroup after its
+/// owning supervisor has disappeared.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LinuxWorkerCgroupIdentity {
+    pub root_path: PathBuf,
+    pub root_device: u64,
+    pub root_inode: u64,
+    pub path: PathBuf,
+    pub device: u64,
+    pub inode: u64,
+}
+
 /// Prove that the configured delegation can create a child, enforce/read back
 /// a real CPU quota, kill the empty cgroup, and remove that exact child.
 pub fn probe_delegated_cpu_quota() -> io::Result<()> {
@@ -82,6 +94,62 @@ impl LinuxWorkerCgroup {
             )
         })?;
         Self::prepare_under(Path::new(&root), cpu_millis)
+    }
+
+    /// Return the exact root and child directory identities retained by this
+    /// cgroup handle. Callers persist this before they can wait on a worker.
+    pub fn recovery_identity(&self) -> io::Result<LinuxWorkerCgroupIdentity> {
+        self.directory.ensure_exact_path()?;
+        let root_path = self
+            .directory
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("worker cgroup has no delegation root"))?
+            .to_path_buf();
+        let root_identity = file_identity(self.directory.parent.as_raw_fd())?;
+        let child_identity = file_identity(self.directory.child.as_raw_fd())?;
+        if child_identity != self.directory.identity {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "worker cgroup handle no longer names its exact child inode",
+            ));
+        }
+        Ok(LinuxWorkerCgroupIdentity {
+            root_path,
+            root_device: root_identity.device as u64,
+            root_inode: root_identity.inode as u64,
+            path: self.directory.path.clone(),
+            device: child_identity.device as u64,
+            inode: child_identity.inode as u64,
+        })
+    }
+
+    /// Observe populated=0 for only the exact previously persisted cgroup.
+    /// A missing path is not a drain proof and returns false.
+    pub fn confirm_empty_exact(identity: &LinuxWorkerCgroupIdentity) -> io::Result<bool> {
+        let Some(directory) = open_recovery_directory(identity)? else {
+            return Ok(false);
+        };
+        directory.ensure_exact_path()?;
+        let events = read_control(&directory.child, "cgroup.events")?;
+        Ok(!parse_cgroup_populated(&events)?)
+    }
+
+    /// Confirm that the exact child directory has been removed under the
+    /// persisted delegation-root inode. A replacement path fails closed.
+    pub fn confirm_removed_exact(identity: &LinuxWorkerCgroupIdentity) -> io::Result<bool> {
+        Ok(open_recovery_directory(identity)?.is_none())
+    }
+
+    /// Remove only the exact cgroup previously proven empty. This method never
+    /// writes cgroup.kill and refuses a populated tree.
+    pub fn remove_empty_exact(identity: &LinuxWorkerCgroupIdentity) -> io::Result<()> {
+        let Some(directory) = open_recovery_directory(identity)? else {
+            return Ok(());
+        };
+        directory.ensure_exact_path()?;
+        require_empty_cgroup_events(&read_control(&directory.child, "cgroup.events")?)?;
+        directory.remove_exact()
     }
 
     /// Register an async-signal-safe pre-exec hook which places the child PID
@@ -284,6 +352,69 @@ impl LinuxWorkerCgroup {
         *removed = true;
         Ok(())
     }
+}
+
+
+fn open_recovery_directory(
+    identity: &LinuxWorkerCgroupIdentity,
+) -> io::Result<Option<OwnedCgroupDirectory>> {
+    let configured_root = std::env::var_os(ROOT_ENV)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "delegated cgroup root is not configured"))?;
+    let root_path = validate_root_path(Path::new(&configured_root))?;
+    if root_path != identity.root_path
+        || identity.path.parent() != Some(identity.root_path.as_path())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "recovered worker cgroup is outside the configured exact delegation root",
+        ));
+    }
+    let root = open_directory(&root_path)?;
+    validate_delegated_root(&root)?;
+    let root_identity = file_identity(root.as_raw_fd())?;
+    if root_identity.device as u64 != identity.root_device
+        || root_identity.inode as u64 != identity.root_inode
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "configured cgroup root differs from the persisted root inode",
+        ));
+    }
+    let name = identity
+        .path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "worker cgroup leaf is invalid"))?;
+    let uuid = name.strip_prefix("fullmag-worker-")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "worker cgroup leaf is not owned"))?;
+    Uuid::parse_str(uuid)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let name = CString::new(name)?;
+    let child_identity = match identity_at(root.as_raw_fd(), &name) {
+        Ok(child_identity) => child_identity,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    validate_recovery_child_identity(identity, &child_identity)?;
+    let child = open_at(
+        root.as_raw_fd(),
+        &name,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+    )?;
+    if file_identity(child.as_raw_fd())? != child_identity {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "opened worker cgroup child differs from its parent entry",
+        ));
+    }
+    Ok(Some(OwnedCgroupDirectory {
+        parent: root,
+        child,
+        name,
+        path: identity.path.clone(),
+        identity: child_identity,
+    }))
 }
 
 struct OwnedCgroupDirectory {
@@ -690,6 +821,32 @@ fn parse_cgroup_populated(value: &str) -> io::Result<bool> {
     })
 }
 
+fn require_empty_cgroup_events(value: &str) -> io::Result<()> {
+    if parse_cgroup_populated(value)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to remove a populated recovered worker cgroup",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_recovery_child_identity(
+    expected: &LinuxWorkerCgroupIdentity,
+    observed: &FileIdentity,
+) -> io::Result<()> {
+    if observed.file_type != libc::S_IFDIR
+        || observed.device as u64 != expected.device
+        || observed.inode as u64 != expected.inode
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "recovered worker cgroup child differs from the persisted inode",
+        ));
+    }
+    Ok(())
+}
+
 fn write_current_pid_to_cgroup(procs_fd: RawFd) -> io::Result<()> {
     // Command::pre_exec invokes this after fork. Keep the path limited to
     // async-signal-safe syscalls and stack-only decimal conversion.
@@ -744,7 +901,11 @@ fn poisoned_lock_error() -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_cpu_max, parse_cgroup_populated, parse_cpu_max, require_cpu_controller};
+    use super::{
+        format_cpu_max, parse_cgroup_populated, parse_cpu_max, require_cgroup_empty_events,
+        require_cpu_controller, validate_recovery_child_identity, FileIdentity,
+        LinuxWorkerCgroupIdentity,
+    };
     use std::io::ErrorKind;
 
     #[test]
@@ -776,5 +937,36 @@ mod tests {
         assert!(parse_cgroup_populated("frozen 0\n").is_err());
         assert!(require_cpu_controller("cpu cpuset\n", "fixture").is_ok());
         assert!(require_cpu_controller("cpuset\n", "fixture").is_err());
+    }
+
+    #[test]
+    fn recovered_tree_rejects_populated_cgroup_and_changed_child_inode() {
+        assert_eq!(
+            require_cgroup_empty_events("populated 1\n").unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(require_cgroup_empty_events("populated 0\n").is_ok());
+
+        let expected = LinuxWorkerCgroupIdentity {
+            root_path: "/delegated".into(),
+            root_device: 1,
+            root_inode: 2,
+            path: "/delegated/fullmag-worker-00000000-0000-0000-0000-000000000001".into(),
+            device: 1,
+            inode: 3,
+        };
+        let original = FileIdentity {
+            device: 1,
+            inode: 3,
+            file_type: libc::S_IFDIR,
+        };
+        assert!(validate_recovery_child_identity(&expected, &original).is_ok());
+        let replaced = FileIdentity { inode: 4, ..original };
+        assert_eq!(
+            validate_recovery_child_identity(&expected, &replaced)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
     }
 }

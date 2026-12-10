@@ -894,6 +894,7 @@ fn archive_roundtrip_preserves_task_scoped_accepted_preparation_receipt() {
         lease_heartbeat_sequence: 0,
         process_id: 42,
         process_start_token: Some("archive-fixture-process".into()),
+        termination_evidence: None,
         status_success: false,
         exit_code: Some(1),
         timed_out: false,

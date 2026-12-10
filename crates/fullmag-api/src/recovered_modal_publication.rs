@@ -2180,6 +2180,7 @@ pub(crate) mod tests {
                 lease_heartbeat_sequence: 0,
                 process_id: 4242,
                 process_start_token: None,
+                termination_evidence: None,
                 status_success: false,
                 exit_code: Some(1),
                 timed_out: false,

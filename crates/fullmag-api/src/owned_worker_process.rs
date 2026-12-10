@@ -20,15 +20,20 @@ pub(super) struct LinuxPreReapIdentity {
     pub(super) start_token: String,
     pub(super) cgroup_path: Option<std::path::PathBuf>,
     pub(super) cgroup_identity: Option<(u64, u64)>,
+    pub(super) cgroup_root_path: Option<std::path::PathBuf>,
+    pub(super) cgroup_root_identity: Option<(u64, u64)>,
 }
 
 #[cfg(target_os = "linux")]
-fn capture_linux_pre_reap_identity(pid: u32, owned_cgroup: bool) -> io::Result<LinuxPreReapIdentity> {
+fn capture_linux_pre_reap_identity(
+    pid: u32,
+    owned_cgroup: Option<&LinuxWorkerCgroup>,
+) -> io::Result<LinuxPreReapIdentity> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
     let end = stat.rfind(')').ok_or_else(|| io::Error::other("worker stat command terminator missing"))?;
     let start = stat[end + 1..].split_whitespace().nth(19)
         .ok_or_else(|| io::Error::other("worker pre-reap start time missing"))?;
-    let cgroup_path = if owned_cgroup {
+    let cgroup_binding = if let Some(cgroup) = owned_cgroup {
         let membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
         let unified = membership.lines().find_map(|line| line.strip_prefix("0::"))
             .ok_or_else(|| io::Error::other("worker unified cgroup identity missing"))?;
@@ -37,19 +42,22 @@ fn capture_linux_pre_reap_identity(pid: u32, owned_cgroup: bool) -> io::Result<L
         let uuid = name.strip_prefix("fullmag-worker-")
             .ok_or_else(|| io::Error::other("worker cgroup is not a private owned child"))?;
         if uuid::Uuid::parse_str(uuid).is_err() { return Err(io::Error::other("worker cgroup leaf identity invalid")); }
-        let root = std::env::var_os("FULLMAG_WORKER_CGROUP_ROOT")
-            .ok_or_else(|| io::Error::other("worker cgroup delegation root missing"))?;
-        let path = std::path::Path::new(&root).join(name);
-        let metadata = std::fs::symlink_metadata(&path)?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(io::Error::other("worker cgroup identity is not a real directory"));
+        let binding = cgroup.recovery_identity()?;
+        if binding.path.file_name().and_then(|value| value.to_str()) != Some(name)
+            || !cgroup.contains_pid(pid)?
+        {
+            return Err(io::Error::other("worker PID is outside its exact private cgroup identity"));
         }
-        Some(path)
+        Some(binding)
     } else { None };
-    use std::os::unix::fs::MetadataExt;
-    let cgroup_identity = cgroup_path.as_ref().map(std::fs::symlink_metadata).transpose()?
-        .map(|metadata| (metadata.dev(), metadata.ino()));
-    Ok(LinuxPreReapIdentity { process_id: pid, start_token: format!("linux-starttime-{start}"), cgroup_path, cgroup_identity })
+    Ok(LinuxPreReapIdentity {
+        process_id: pid,
+        start_token: format!("linux-starttime-{start}"),
+        cgroup_path: cgroup_binding.as_ref().map(|binding| binding.path.clone()),
+        cgroup_identity: cgroup_binding.as_ref().map(|binding| (binding.device, binding.inode)),
+        cgroup_root_path: cgroup_binding.as_ref().map(|binding| binding.root_path.clone()),
+        cgroup_root_identity: cgroup_binding.as_ref().map(|binding| (binding.root_device, binding.root_inode)),
+    })
 }
 
 pub(super) struct OwnedWorkerProcess {
@@ -114,7 +122,7 @@ impl OwnedWorkerProcess {
                 let mut failure = None;
                 let mut retries = 0u64;
                 loop {
-                    match capture_linux_pre_reap_identity(child.id(), linux_cgroup.is_some()) {
+                    match capture_linux_pre_reap_identity(child.id(), linux_cgroup.as_ref()) {
                         Ok(identity) => break (identity, failure),
                         Err(error) => {
                             if failure.is_none() {
@@ -317,7 +325,7 @@ impl OwnedWorkerProcess {
     pub(super) fn unowned_test_fixture(child: Child) -> Self {
         Self {
             #[cfg(target_os = "linux")]
-            pre_reap_identity: capture_linux_pre_reap_identity(child.id(), false).expect("test child pre-reap identity"),
+            pre_reap_identity: capture_linux_pre_reap_identity(child.id(), None).expect("test child pre-reap identity"),
             child,
             startup_failure: None,
             #[cfg(target_os = "linux")]

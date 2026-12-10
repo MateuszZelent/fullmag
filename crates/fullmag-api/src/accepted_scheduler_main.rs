@@ -1535,14 +1535,18 @@ fn recover_exited_worker_tasks(
             {
                 continue;
             }
-            let Some(process_exit_receipt) =
+            let process_exit_receipt = match
                 accepted_study_supervisor::worker_process_exit_receipt_for_current_task(
-                    store,
-                    run_id.as_str(),
-                    &task.task_id,
+                    store, run_id.as_str(), &task.task_id,
                 )?
-            else {
-                continue;
+            {
+                Some(receipt) => receipt,
+                None => match accepted_study_supervisor::recover_lost_supervisor_worker_exit(
+                    store, run_id.as_str(), &task.task_id, resource_id,
+                )? {
+                    Some(receipt) => receipt,
+                    None => continue,
+                },
             };
             recovered = true;
             match accepted_study_supervisor::run_supervised_accepted_worker_with_host(
