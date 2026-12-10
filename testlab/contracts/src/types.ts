@@ -1707,11 +1707,15 @@ export type PhysicsVerdictKind =
   | "not_evaluated";
 
 export interface FemAirboxConfig {
+  readonly mode?: "auto" | "manual";
   readonly padding_factor: number;
   readonly boundary: "poisson_robin" | "poisson_dirichlet";
   readonly hmax_nm: number;
   readonly hmin_nm?: number | null;
   readonly growth_rate: number;
+  readonly field_atol?: number | null;
+  readonly field_rtol?: number | null;
+  readonly max_dofs?: number | null;
 }
 
 export interface SolverExecutionSpec {
@@ -1791,6 +1795,7 @@ export interface Mx3ExpectExpression {
 export interface Mx3TranslateResponse {
   readonly translator_source: "fullmag_importer" | "static_analyzer";
   readonly study_py: string;
+  readonly fem_study_py?: string;
   readonly diagnostics: readonly ImporterDiagnosticItem[];
   readonly fidelity_status: FidelityStatusKind;
   readonly extracted_expects: readonly Mx3ExpectExpression[];
