@@ -10685,6 +10685,14 @@ void modal_nonzero_k_floquet_shared_domain_nearest_reports_shifted_ksp_diagnosti
                   contains(hard_ksp_window_result.diagnostics_json,
                            "\"shifted_ksp_failure_probe\":{\"schema_version\":\"shifted_ksp_failure_probe.v1\""),
               "window hard KSP failure preserves the failing subwindow probe in aggregate diagnostics");
+        const auto failed_subwindows = json_array_objects(json_array_after_key(
+            hard_ksp_window_result.diagnostics_json, "\"subwindows\":"));
+        check(failed_subwindows.size() == 1u &&
+                  json_member_has_literal(failed_subwindows.front().c_str(),
+                                          "\"unsupported_reason\":",
+                                          "\"floquet_slepc_solve_failed\""),
+              "the failure belongs to the only attempted subwindow");
+        check_native_hard_ksp_budget_failure(failed_subwindows.front().c_str());
         check(contains(hard_ksp_window_result.diagnostics_json,
                        "\"complete\":false,\"execution_lane\":\"production_cpu\"") &&
                   contains(hard_ksp_window_result.diagnostics_json,
