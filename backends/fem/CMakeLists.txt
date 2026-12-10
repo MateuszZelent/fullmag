@@ -241,6 +241,7 @@ set(FEM_SOURCES
     cpu/frequency_domain/slepc_modal_eigen.cpp
     cpu/frequency_domain/spectral_transform.cpp
     src/frequency_domain/conservative_orbit_abi.cpp
+    src/frequency_domain/waveguide_orbit_abi.cpp
     gpu/cuda/demag_poisson/cudss_direct_solver.cpp
     gpu/cuda/demag_poisson/hypre_device_solver.cpp
     gpu/cuda/demag_poisson/hypre_pcg_graph_solver.cpp
@@ -741,6 +742,7 @@ if(FULLMAG_USE_MFEM_STACK)
         target_sources(fullmag_fem PRIVATE
             cpu/frequency_domain/nonlinear/conservative_orbit.cpp
             cpu/frequency_domain/nonlinear/fem_orbit_field.cpp
+            cpu/frequency_domain/nonlinear/waveguide_orbit_field.cpp
         )
         target_link_libraries(fullmag_fem PRIVATE PETSC::petsc SLEPC::slepc)
     else()
@@ -1689,6 +1691,14 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC)
     add_fem_source_facade_contract(
         fem_conservative_orbit_abi_contract
         tests/frequency_domain/conservative_orbit_abi_contract.cpp
+    )
+    add_fem_source_facade_contract(
+        fem_waveguide_orbit_abi_contract
+        tests/frequency_domain/waveguide_orbit_abi_contract.cpp
+    )
+    add_fem_source_facade_contract(
+        fem_waveguide_orbit_field_contract
+        tests/frequency_domain/waveguide_orbit_field_contract.cpp
     )
     add_fem_source_facade_contract(
         fem_shifted_ksp_true_convergence_contract
