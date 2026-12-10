@@ -129,7 +129,7 @@
   },
   "devDependencies": {
     "@eslint/compat": "2.1.1",
-    "@playwright/test": "1.65.1",
+    "@playwright/test": "1.65.2",
     "@storybook/addon-a11y": "^10.6.9",
     "@storybook/nextjs-vite": "^10.6.9",
     "@tailwindcss/postcss": "^4.3.5",
