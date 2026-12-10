@@ -13,13 +13,15 @@ Po utracie procesu obliczeniowego w aktywnym Study otwórz **Review failure**, j
 
 Backend musi potwierdzić zakończenie poprzedniej próby i zwolnienie jej przydziału. Wygaśnięcie sygnału aktywności samo w sobie nie dowodzi śmierci procesu. Przy niejednoznacznym stanie procesu opcja ponowienia pozostaje zablokowana. Ręczne zatrzymanie przez operatora nie jest awarią.
 
+Wznowienie zachowuje rodzaj urządzenia poprzedniej próby. Przebieg GPU czeka na ten sam GPU. **Restart stage** wybiera zasoby ponownie zgodnie z żądaniem etapu.
+
 Wznowienie wewnątrz etapu wymaga adaptera obsługującego kompletny stan konkretnej konfiguracji. Obejmuje wybrane przebiegi LLG w FDM CPU, FDM CUDA i natywnym FEM. Ograniczenia są sprawdzane w kodzie każdej realizacji. Między innymi zewnętrzny automatyczny zapis tabeli lub całego etapu, śledzenie rdzenia wiru i przebiegi wymagające dodatkowej historii mogą wykluczyć wznowienie. Dla Eigensolve surowy wynik pojedynczego punktu nie pozwala wznowić przerwanej iteracji. W takich przypadkach dostępne pozostaje ponowienie etapu, jeśli pozwala na to stan zadania.
 
 ## Trwałość i pochodzenie
 
 W prywatnym katalogu próby worker zapisuje naprzemiennie dwa pliki. Zapis tymczasowy otrzymuje nagłówek, stan algorytmu oraz sumę SHA-256. Dopiero po synchronizacji pliku następuje atomowa podmiana jednej generacji. Na systemach Unix worker synchronizuje też katalog. W limicie przestrzeni na zapis trzeba uwzględnić obie generacje oraz plik tymczasowy. Duże stany i częste synchronizacje mogą wydłużyć obliczenia.
 
-Po awarii backend sprawdza obie generacje i wybiera najnowszą poprawną. Jeżeli awaria przerwała zapis, po wznowieniu może być potrzebne powtórzenie pracy wykonanej od poprzedniego pełnego zapisu. Wybór operatora wskazuje dokładny skrót. Późniejsza utrata lub podmiana wybranych danych blokuje odtworzenie. Każda próba ma osobny katalog. Zapis solvera nie scala automatycznie częściowych plików wyjściowych obu prób ani nie odzyskuje danych po utracie dysku.
+Po awarii backend sprawdza obie generacje i wybiera najnowszą poprawną. Jeżeli awaria przerwała zapis, po wznowieniu może być potrzebne powtórzenie pracy wykonanej od poprzedniego pełnego zapisu. W ścisłym FEM GPU wybór może wskazywać wcześniejszy krok, z którego nowa próba wykona i potwierdzi co najmniej jeden krok na urządzeniu. Wybór operatora wskazuje dokładny skrót. Późniejsza utrata lub podmiana wybranych danych blokuje odtworzenie. Każda próba ma osobny katalog. Zapis solvera nie scala automatycznie częściowych plików wyjściowych obu prób ani nie odzyskuje danych po utracie dysku.
 
 Wynik wznowionego obliczenia zawiera w `metadata.json` sekcję `solver_resume`. Pola `step` i `time_s` wskazują stan początkowy kontynuacji, a `previous_attempt_id`, `previous_ownership_epoch` i `checkpoint_sha256` identyfikują źródło. Wartość `earlier_samples_included: false` oznacza, że seria próbek obejmuje tylko nową próbę. Przy analizie wymagającej pełnej serii czasowej wybierz **Restart stage**.
 

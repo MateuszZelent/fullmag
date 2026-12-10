@@ -5260,8 +5260,8 @@ accepted worker failed: execute accepted worker Start: controlled failure\n";
         let persisted = fullmag_runtime_control::recover_worker_inbox(&fixture.store, &fixture.claim)
             .unwrap()
             .checkpoint();
-        assert!(persisted.pending.is_none());
         assert_eq!(persisted.applied, vec![start]);
+        assert!(persisted.pending.is_none());
         let mut coordinator =
             fullmag_application::DurableWorkerCoordinator::new(recovered.coordinator);
         commit_worker_event(

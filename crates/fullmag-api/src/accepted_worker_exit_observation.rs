@@ -13,6 +13,7 @@ use super::{ObservedWorkerProcess, SupervisorSlotOwner, SLOT_OWNER_FILE};
 pub(super) const SLOT_SCHEMA: &str = "fullmag.accepted_worker_supervisor_slot.v4";
 pub(super) const OBSERVATION_FILE: &str = "worker-exit-observation.v1.json";
 const CLEANUP_FILE: &str = "worker-tree-cleanup.v1.json";
+const WAIT_EMPTY_FILE: &str = "wait-cgroup-empty.v1.json";
 const WORKER_IDENTITY_FILE: &str = "worker-process-identity.v1.json";
 const SUPERVISOR_LOSS_EMPTY_FILE: &str = "supervisor-loss-empty-observed.v1.json";
 const SUPERVISOR_LOSS_FILE: &str = "supervisor-loss-tree-drained.v1.json";
@@ -129,9 +130,13 @@ fn require_single_file(file: &File) -> Result<()> {
 }
 
 fn open_relative(directory: &File, name: &str, create: bool) -> Result<File> {
+    let flags = if create { libc::O_RDWR | libc::O_CREAT | libc::O_EXCL } else { libc::O_RDONLY };
+    open_relative_with_flags(directory, name, flags)
+}
+
+fn open_relative_with_flags(directory: &File, name: &str, flags: i32) -> Result<File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     let name = std::ffi::CString::new(name)?;
-    let flags = if create { libc::O_RDWR | libc::O_CREAT | libc::O_EXCL } else { libc::O_RDONLY };
     let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK, 0o600) };
     if fd < 0 { return Err(std::io::Error::last_os_error().into()); }
     let file = unsafe { File::from_raw_fd(fd) };
@@ -189,9 +194,21 @@ fn validate_worker_identity_with_root(
     require_live_process: bool,
     delegation_root_override: Option<&Path>,
 ) -> Result<()> {
+    validate_worker_owner(identity, owner, owner_bytes)?;
     let (boot, pid_namespace) = namespace()?;
     let (slot_device, slot_inode, _) = metadata_identity(&directory.metadata()?);
-    if identity.schema_version != WORKER_IDENTITY_SCHEMA
+    if identity.boot_id != boot || identity.pid_namespace != pid_namespace
+        || identity.cgroup_namespace != fs::read_link("/proc/self/ns/cgroup")?.to_string_lossy().into_owned()
+        || identity.mount_namespace != fs::read_link("/proc/self/ns/mnt")?.to_string_lossy().into_owned()
+        || identity.slot_device != slot_device || identity.slot_inode != slot_inode
+    {
+        bail!("worker pre-wait identity differs from the current namespace or supervisor slot");
+    }
+    validate_worker_delegation(identity, require_live_process, delegation_root_override)
+}
+
+fn validate_worker_owner(identity: &WorkerProcessIdentity, owner: &SupervisorSlotOwner, owner_bytes: &[u8]) -> Result<()> {
+    if owner.schema_version != SLOT_SCHEMA || identity.schema_version != WORKER_IDENTITY_SCHEMA
         || identity.owner_sha256 != fullmag_session::hex_sha256(owner_bytes)
         || identity.supervisor_process_id != owner.process_id
         || identity.supervisor_start_token != owner.process_start_token
@@ -207,15 +224,13 @@ fn validate_worker_identity_with_root(
         || identity.lease.heartbeat_sequence != identity.claim.lease.heartbeat_sequence
         || identity.process_id == 0
         || identity.process_start_token.trim().is_empty()
-        || identity.boot_id != boot
-        || identity.pid_namespace != pid_namespace
-        || identity.cgroup_namespace != fs::read_link("/proc/self/ns/cgroup")?.to_string_lossy().into_owned()
-        || identity.mount_namespace != fs::read_link("/proc/self/ns/mnt")?.to_string_lossy().into_owned()
-        || identity.slot_device != slot_device
-        || identity.slot_inode != slot_inode
     {
-        bail!("worker pre-wait identity differs from its exact owner, claim, lease or namespace");
+        bail!("worker pre-wait identity differs from its exact owner, claim or lease");
     }
+    Ok(())
+}
+
+fn validate_worker_delegation(identity: &WorkerProcessIdentity, require_live_process: bool, delegation_root_override: Option<&Path>) -> Result<()> {
     match (
         identity.worker_cgroup_path.as_deref(),
         identity.worker_cgroup_identity,
@@ -533,7 +548,7 @@ fn read_slot_observation(path: &Path) -> Result<RawObservation> {
     read_slot_observation_for_scope(path, true)
 }
 
-fn read_slot_observation_for_scope(path: &Path, current_scope: bool) -> Result<RawObservation> {
+fn read_slot_wait(path: &Path, current_scope: bool) -> Result<(File, RawObservation, Vec<u8>)> {
     let directory = open_slot(path)?;
     let mut owner_file = open_relative(&directory, SLOT_OWNER_FILE, false)?;
     let owner_bytes = read_file(&mut owner_file, 16 * 1024)?;
@@ -588,6 +603,17 @@ fn read_slot_observation_for_scope(path: &Path, current_scope: bool) -> Result<R
             io.kind() == std::io::ErrorKind::NotFound) => {}
         Err(error) => return Err(error).context("read durable pre-wait worker identity"),
     }
+    super::worker_process_exit_receipt(&raw.claim, &raw.lease, &raw.outcome())?;
+    if metadata_identity(&fs::symlink_metadata(path)?) != metadata_identity(&directory.metadata()?) {
+        bail!("wait observation slot changed while reading");
+    }
+    raw_file.sync_all()?;
+    directory.sync_all()?;
+    Ok((directory, raw, bytes))
+}
+
+fn read_slot_observation_for_scope(path: &Path, current_scope: bool) -> Result<RawObservation> {
+    let (directory, raw, bytes) = read_slot_wait(path, current_scope)?;
     // A raw reaped-root observation is not a process-tree termination proof.
     // Missing/partial cleanup evidence must hold the reservation, never infer
     // descendants are gone from root PID absence or a Completed event.
@@ -601,12 +627,14 @@ fn read_slot_observation_for_scope(path: &Path, current_scope: bool) -> Result<R
         bail!("worker tree cleanup receipt differs from the actual wait observation");
     }
     if current_scope { validate_tree_identity(&raw, true)?; }
-    super::worker_process_exit_receipt(&raw.claim, &raw.lease, &raw.outcome())?;
-    if metadata_identity(&fs::symlink_metadata(path)?) != metadata_identity(&directory.metadata()?) {
-        bail!("wait observation slot changed while reading");
+    if let Some(empty_bytes) = optional_slot_bytes(&directory, WAIT_EMPTY_FILE)? {
+        let empty: CleanupObservation = serde_json::from_slice(&empty_bytes)?;
+        validate_wait_empty(&empty, &raw, &bytes)?;
+        if cleanup.confirmed_at < empty.confirmed_at { bail!("worker cleanup predates its recovered empty observation"); }
     }
-    // Replay confirms the original file/directory barriers, never rewrites it.
-    raw_file.sync_all()?;
+    if metadata_identity(&fs::symlink_metadata(path)?) != metadata_identity(&directory.metadata()?) {
+        bail!("wait observation slot changed while confirming cleanup");
+    }
     cleanup_file.sync_all()?;
     directory.sync_all()?;
     Ok(raw)
@@ -645,7 +673,29 @@ fn cgroup_identity(identity: &WorkerProcessIdentity) -> Result<fullmag_runtime_c
     })
 }
 
+fn optional_slot_bytes(directory: &File, name: &str) -> Result<Option<Vec<u8>>> {
+    match open_relative(directory, name, false) {
+        Ok(mut file) => Ok(Some(read_file(&mut file, MAX_BYTES)?)),
+        Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|io|
+            io.kind() == std::io::ErrorKind::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn persist_slot_record(directory: &File, name: &str, bytes: &[u8]) -> Result<()> {
+    persist_slot_record_with(directory, name, bytes, |file, data| Ok(file.write_all(data)?))
+}
+
+fn persist_slot_record_with(directory: &File, name: &str, bytes: &[u8], write: impl FnOnce(&mut File, &[u8]) -> Result<()>) -> Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    if bytes.len() > MAX_BYTES { bail!("supervisor recovery evidence exceeds its byte bound"); }
+    // One writer per directory, including callers reopening the same directory in this process.
+    let guard_fd = unsafe { libc::openat(directory.as_raw_fd(), c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if guard_fd < 0 { return Err(std::io::Error::last_os_error().into()); }
+    let guard = unsafe { File::from_raw_fd(guard_fd) };
+    if unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("lock supervisor evidence publication");
+    }
     match open_relative(directory, name, false) {
         Ok(mut existing) => {
             if read_file(&mut existing, MAX_BYTES)? != bytes {
@@ -657,16 +707,68 @@ fn persist_slot_record(directory: &File, name: &str, bytes: &[u8]) -> Result<()>
         }
         Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|io|
             io.kind() == std::io::ErrorKind::NotFound) => {}
-        Err(error) => return Err(error).with_context(|| format!("inspect supervisor recovery evidence `{name}`")),
+        Err(error) => return Err(error),
     }
-    let mut created = open_relative(directory, name, true)?;
-    created.write_all(bytes)?;
-    created.sync_all()?;
-    if created.metadata()?.len() != bytes.len() as u64 {
-        bail!("supervisor recovery evidence `{name}` has an unexpected length");
+    // Only the unpublished, reserved sibling can be rewritten after a crash. Its
+    // final name appears in one create-only rename after the complete file barrier.
+    let stage_name = format!(".{name}.publishing");
+    let mut stage = open_relative_with_flags(directory, &stage_name, libc::O_CREAT | libc::O_RDWR)?;
+    if stage.metadata()?.len() > MAX_BYTES as u64 { bail!("unpublished supervisor evidence exceeds its byte bound"); }
+    stage.set_len(0)?;
+    write(&mut stage, bytes)?;
+    stage.sync_all()?;
+    if read_file(&mut stage, MAX_BYTES)? != bytes
+        || metadata_identity(&open_relative(directory, &stage_name, false)?.metadata()?) != metadata_identity(&stage.metadata()?) {
+        bail!("staged supervisor recovery evidence `{name}` changed");
+    }
+    let from = std::ffi::CString::new(stage_name)?;
+    let to = std::ffi::CString::new(name)?;
+    if unsafe { libc::renameat2(directory.as_raw_fd(), from.as_ptr(), directory.as_raw_fd(), to.as_ptr(), libc::RENAME_NOREPLACE) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("publish complete supervisor evidence without replacement");
+    }
+    if metadata_identity(&open_relative(directory, name, false)?.metadata()?) != metadata_identity(&stage.metadata()?) {
+        bail!("published supervisor recovery evidence `{name}` changed before its directory barrier");
     }
     directory.sync_all()?;
     Ok(())
+}
+
+fn validate_wait_empty(proof: &CleanupObservation, raw: &RawObservation, bytes: &[u8]) -> Result<()> {
+    if proof.schema_version != "fullmag.accepted_worker_raw_wait_empty.v1"
+        || proof.raw_sha256 != fullmag_session::hex_sha256(bytes) || proof.owner_sha256 != raw.owner_sha256
+        || proof.slot_device != raw.slot_device || proof.slot_inode != raw.slot_inode
+        || proof.confirmed_at < raw.observed_at {
+        bail!("recovered empty cgroup does not belong to this exact raw wait");
+    }
+    Ok(())
+}
+
+fn complete_interrupted_wait_cleanup(
+    directory: &File, raw: &RawObservation, raw_bytes: &[u8],
+    mut confirm_empty: impl FnMut() -> Result<bool>,
+    mut remove_empty: impl FnMut() -> Result<()>,
+    mut confirm_removed: impl FnMut() -> Result<bool>,
+) -> Result<bool> {
+    let empty = match optional_slot_bytes(directory, WAIT_EMPTY_FILE)? {
+        Some(bytes) => serde_json::from_slice::<CleanupObservation>(&bytes)?,
+        None => {
+            if !confirm_empty()? { return Ok(false); }
+            CleanupObservation {
+                schema_version: "fullmag.accepted_worker_raw_wait_empty.v1".into(),
+                raw_sha256: fullmag_session::hex_sha256(raw_bytes), owner_sha256: raw.owner_sha256.clone(),
+                slot_device: raw.slot_device, slot_inode: raw.slot_inode, confirmed_at: chrono::Utc::now(),
+            }
+        }
+    };
+    validate_wait_empty(&empty, raw, raw_bytes)?;
+    persist_slot_record(directory, WAIT_EMPTY_FILE, &serde_json::to_vec(&empty)?)?;
+    if confirm_empty()? { remove_empty()?; }
+    if !confirm_removed()? { return Ok(false); }
+    let mut cleanup = empty;
+    cleanup.schema_version = "fullmag.accepted_worker_tree_cleanup.v1".into();
+    cleanup.confirmed_at = chrono::Utc::now();
+    persist_slot_record(directory, CLEANUP_FILE, &serde_json::to_vec(&cleanup)?)?;
+    Ok(true)
 }
 
 /// A previous recovery process may have published the removal proof and
@@ -785,6 +887,10 @@ fn worker_loss_receipt(
     Ok(receipt)
 }
 
+fn command_has_solver_effect(command: &fullmag_application::WorkerCommand) -> bool {
+    !matches!(command, fullmag_application::WorkerCommand::Heartbeat { .. })
+}
+
 /// Recover only when the exact supervisor is dead, its recorded worker process
 /// is no longer live, and its exact owned cgroup was observed empty. This path
 /// never signals or kills a live worker.
@@ -821,14 +927,10 @@ pub(super) fn recover_lost_supervisor_tree(
     if super::process_start_token(owner.process_id)?.as_deref() == Some(owner.process_start_token.as_str()) {
         return Ok(None);
     }
-    match open_relative(&directory, OBSERVATION_FILE, false) {
-        Ok(_) => {
-            super::promote_owned_wait_observation(store, run_id, task_id, resource_id)?;
-            return super::worker_process_exit_receipt_for_current_task(store, run_id, task_id);
-        }
-        Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|io|
-            io.kind() == std::io::ErrorKind::NotFound) => {}
-        Err(error) => return Err(error).context("inspect pending owned wait observation before tree recovery"),
+    let has_wait = optional_slot_bytes(&directory, OBSERVATION_FILE)?.is_some();
+    if has_wait && optional_slot_bytes(&directory, CLEANUP_FILE)?.is_some() {
+        super::promote_owned_wait_observation(store, run_id, task_id, resource_id)?;
+        return super::worker_process_exit_receipt_for_current_task(store, run_id, task_id);
     }
     let mut identity_file = open_relative(&directory, WORKER_IDENTITY_FILE, false)
         .context("supervisor-loss recovery requires durable pre-wait worker identity")?;
@@ -856,42 +958,47 @@ pub(super) fn recover_lost_supervisor_tree(
         tracing::warn!(run_id, task_id, "supervisor-loss recovery found a task settlement/identity conflict; retaining the lease");
         return Ok(None);
     }
-    if store.read_task_cancellation_intent(run_id, task_id)?.is_some() {
-        return Ok(None);
-    }
-    let recovered = fullmag_runtime_control::recover_coordinator(store, &identity.claim)?;
-    if !matches!(recovered.coordinator.phase(), fullmag_application::CoordinatorPhase::Running | fullmag_application::CoordinatorPhase::Stopping)
-        || !recovered.events.iter().any(|event| matches!(&event.event, fullmag_application::WorkerEvent::Started))
-    {
-        return Ok(None);
-    }
-    let starts = recovered.commands.iter().filter(|command| matches!(command.command, fullmag_application::WorkerCommand::Start)).collect::<Vec<_>>();
-    if starts.len() != 1 { return Ok(None); }
-    let inbox = fullmag_runtime_control::recover_worker_inbox(store, &identity.claim)?.checkpoint();
-    if inbox.pending.is_some() || !inbox.applied.iter().any(|command| command == starts[0]) {
-        tracing::warn!(run_id, task_id, "supervisor-loss recovery found ambiguous Start/Stop inbox evidence; retaining the lease");
-        return Ok(None);
-    }
-    let stop_requested = inbox.applied.iter().any(|command|
-        matches!(&command.command, fullmag_application::WorkerCommand::Stop { .. }));
-
-    let attempt_relative = format!(
-        "runs/{}/worker-attempts/{}/{}/epoch-{}",
-        run_id, task_id, identity.claim.attempt_id.as_str(), identity.claim.ownership_epoch.value()
-    );
-    let attempt = fullmag_session::repository_path::checked_path(store.root(), &attempt_relative)?;
-    if attempt.try_exists()? {
-        let complete = attempt.join("worker_execution_completed.v1.json");
-        match fs::symlink_metadata(&complete) {
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+    let mut stop_requested = false;
+    if !has_wait {
+        if store.read_task_cancellation_intent(run_id, task_id)?.is_some() {
+            return Ok(None);
         }
-    }
-    if store.read_artifact_catalog(run_id)?.is_some_and(|artifacts| artifacts.entries.iter().any(|entry|
-        entry.task_id == task_id && entry.attempt_id == identity.claim.attempt_id.as_str()
-            && entry.ownership_epoch == identity.claim.ownership_epoch.value())) {
-        return Ok(None);
+        let recovered = fullmag_runtime_control::recover_coordinator(store, &identity.claim)?;
+        if !matches!(recovered.coordinator.phase(), fullmag_application::CoordinatorPhase::Running | fullmag_application::CoordinatorPhase::Stopping)
+            || !recovered.events.iter().any(|event| matches!(&event.event, fullmag_application::WorkerEvent::Started))
+        {
+            return Ok(None);
+        }
+        let starts = recovered.commands.iter().filter(|command| matches!(command.command, fullmag_application::WorkerCommand::Start)).collect::<Vec<_>>();
+        if starts.len() != 1 { return Ok(None); }
+        let inbox = fullmag_runtime_control::recover_worker_inbox(store, &identity.claim)?.checkpoint();
+        // The failed-exit reconciler allows the last lease heartbeat to be unacknowledged.
+        let pending_effect = inbox.pending.as_ref().is_some_and(|pending| command_has_solver_effect(&pending.command));
+        if pending_effect || !inbox.applied.iter().any(|command| command == starts[0]) {
+            tracing::warn!(run_id, task_id, "supervisor-loss recovery found ambiguous Start/Stop inbox evidence; retaining the lease");
+            return Ok(None);
+        }
+        stop_requested = inbox.applied.iter().any(|command|
+            matches!(&command.command, fullmag_application::WorkerCommand::Stop { .. }));
+
+        let attempt_relative = format!(
+            "runs/{}/worker-attempts/{}/{}/epoch-{}",
+            run_id, task_id, identity.claim.attempt_id.as_str(), identity.claim.ownership_epoch.value()
+        );
+        let attempt = fullmag_session::repository_path::checked_path(store.root(), &attempt_relative)?;
+        if attempt.try_exists()? {
+            let complete = attempt.join("worker_execution_completed.v1.json");
+            match fs::symlink_metadata(&complete) {
+                Ok(_) => return Ok(None),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if store.read_artifact_catalog(run_id)?.is_some_and(|artifacts| artifacts.entries.iter().any(|entry|
+            entry.task_id == task_id && entry.attempt_id == identity.claim.attempt_id.as_str()
+                && entry.ownership_epoch == identity.claim.ownership_epoch.value())) {
+            return Ok(None);
+        }
     }
     let lease = store.read_resource_lease(run_id, resource_id, &identity.lease.lease_token)?
         .context("supervisor-loss recovery exact resource lease is missing")?;
@@ -908,6 +1015,21 @@ pub(super) fn recover_lost_supervisor_tree(
     let mut claim = identity.claim.clone();
     claim.lease.heartbeat_sequence = lease.heartbeat_sequence;
     let cgroup = cgroup_identity(&identity)?;
+    if has_wait {
+        let (wait_directory, raw, bytes) = read_slot_wait(&slot_path, true)?;
+        if metadata_identity(&wait_directory.metadata()?) != metadata_identity(&directory.metadata()?)
+            || optional_slot_bytes(&directory, WORKER_IDENTITY_FILE)?.as_deref() != Some(identity_bytes.as_slice()) {
+            bail!("supervisor slot or pre-wait identity was replaced during raw wait cleanup");
+        }
+        use fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroup;
+        if !complete_interrupted_wait_cleanup(&directory, &raw, &bytes,
+            || Ok(LinuxWorkerCgroup::confirm_empty_exact(&cgroup)?),
+            || Ok(LinuxWorkerCgroup::remove_empty_exact(&cgroup)?),
+            || Ok(LinuxWorkerCgroup::confirm_removed_exact(&cgroup)?),
+        )? { return Ok(None); }
+        super::promote_owned_wait_observation(store, run_id, task_id, resource_id)?;
+        return super::worker_process_exit_receipt_for_current_task(store, run_id, task_id);
+    }
     let store_id = fullmag_session::host_resource_ledger::HostResourceLedger::store_id(store.root())?;
     let owner_sha256 = fullmag_session::hex_sha256(&owner_bytes);
     let worker_identity_sha256 = fullmag_session::hex_sha256(&identity_bytes);
@@ -943,11 +1065,12 @@ pub(super) fn recover_lost_supervisor_tree(
             }
             let proof = proof_base(chrono::Utc::now());
             proof.validate()?;
-            persist_slot_record(&directory, SUPERVISOR_LOSS_EMPTY_FILE, &serde_json::to_vec(&proof)?)?;
             proof
         }
         Err(error) => return Err(error).context("read staged worker tree-empty proof"),
     };
+    // Re-establish the file and directory barriers if the last publisher died after rename.
+    persist_slot_record(&directory, SUPERVISOR_LOSS_EMPTY_FILE, &serde_json::to_vec(&empty_proof)?)?;
     if fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroup::confirm_empty_exact(&cgroup)? {
         fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroup::remove_empty_exact(&cgroup)?;
     } else if !fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroup::confirm_removed_exact(&cgroup)? {
@@ -971,7 +1094,11 @@ pub(super) fn recover_lost_supervisor_tree(
     Ok(Some(receipt))
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum DrainEvidenceScope { Live, Archived }
+
 fn verify_tree_drain_slot_with(
+    scope: DrainEvidenceScope,
     store: &SessionStore,
     path: &Path,
     receipt: &FmsWorkerProcessExitReceipt,
@@ -984,6 +1111,14 @@ fn verify_tree_drain_slot_with(
         receipt.termination_evidence.as_ref().context("worker receipt has no tree-drain evidence")? else {
         bail!("worker receipt does not carry supervisor-loss tree-drain evidence");
     };
+    let entries = fs::read_dir(path)?.take(5).collect::<std::io::Result<Vec<_>>>()?;
+    if entries.len() != 4 || entries.iter().any(|entry| {
+        let name = entry.file_name();
+        name != SLOT_OWNER_FILE && name != WORKER_IDENTITY_FILE
+            && name != SUPERVISOR_LOSS_EMPTY_FILE && name != SUPERVISOR_LOSS_FILE
+    }) {
+        bail!("supervisor-loss slot contains unexpected or incomplete recovery evidence");
+    }
     let directory = open_slot(path)?;
     let mut owner_file = open_relative(&directory, SLOT_OWNER_FILE, false)?;
     let owner_bytes = read_file(&mut owner_file, 16 * 1024)?;
@@ -991,18 +1126,14 @@ fn verify_tree_drain_slot_with(
     let mut identity_file = open_relative(&directory, WORKER_IDENTITY_FILE, false)?;
     let identity_bytes = read_file(&mut identity_file, MAX_BYTES)?;
     let identity: WorkerProcessIdentity = serde_json::from_slice(&identity_bytes)?;
-    validate_worker_identity_with_root(
-        &identity,
-        &owner,
-        &owner_bytes,
-        &directory,
-        false,
-        delegation_root_override,
-    )?;
-    if super::process_start_token(owner.process_id)?.as_deref() == Some(owner.process_start_token.as_str())
-        || exact_worker_process_is_live(identity.process_id, &identity.process_start_token)?
-    {
-        bail!("tree-drain archive conflicts with a live exact owner or worker process");
+    if scope == DrainEvidenceScope::Live {
+        validate_worker_identity_with_root(&identity, &owner, &owner_bytes, &directory, false, delegation_root_override)?;
+        if super::process_start_token(owner.process_id)?.as_deref() == Some(owner.process_start_token.as_str())
+            || exact_worker_process_is_live(identity.process_id, &identity.process_start_token)? {
+            bail!("tree-drain archive conflicts with a live exact owner or worker process");
+        }
+    } else {
+        validate_worker_owner(&identity, &owner, &owner_bytes)?;
     }
     let mut proof_file = open_relative(&directory, SUPERVISOR_LOSS_FILE, false)?;
     let proof: fullmag_session::FmsWorkerTreeDrainProof = serde_json::from_slice(&read_file(&mut proof_file, MAX_BYTES)?)?;
@@ -1038,7 +1169,7 @@ fn verify_tree_drain_slot_with(
         bail!("tree-drain proof hash or process-exit receipt identity differs");
     }
     let cgroup = cgroup_identity(&identity)?;
-    if !confirm_removed(&cgroup)? {
+    if scope == DrainEvidenceScope::Live && !confirm_removed(&cgroup)? {
         bail!("tree-drain proof cgroup child path is present again");
     }
     if metadata_identity(&fs::symlink_metadata(path)?) != metadata_identity(&directory.metadata()?) {
@@ -1071,24 +1202,18 @@ fn archive_tree_drain_slot_with(
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     verify_tree_drain_slot_with(
+        DrainEvidenceScope::Live,
         store,
         slot_path,
         receipt,
         delegation_root_override,
         confirm_removed,
     )?;
-    let entries = fs::read_dir(slot_path)?.collect::<std::io::Result<Vec<_>>>()?;
-    if entries.len() != 4 || entries.iter().any(|entry| {
-        let name = entry.file_name();
-        name != SLOT_OWNER_FILE && name != WORKER_IDENTITY_FILE
-            && name != SUPERVISOR_LOSS_EMPTY_FILE && name != SUPERVISOR_LOSS_FILE
-    }) {
-        bail!("supervisor-loss slot contains unexpected or incomplete recovery evidence");
-    }
     let root = super::ensure_real_directory(store.root(), "worker-exit-observations")?;
     let archive = root.join(&receipt.receipt_id);
     if archive.try_exists()? {
         verify_tree_drain_slot_with(
+            DrainEvidenceScope::Live,
             store,
             &archive,
             receipt,
@@ -1113,6 +1238,7 @@ fn archive_tree_drain_slot_with(
     target_parent.sync_all()?;
     File::open(store.root())?.sync_all()?;
     verify_tree_drain_slot_with(
+        DrainEvidenceScope::Live,
         store,
         &archive,
         receipt,
@@ -1149,13 +1275,18 @@ fn confirm_tree_drain_archive_with(
         store.root(), &format!("worker-exit-observations/{}", receipt.receipt_id),
     )?;
     if archived.try_exists()? {
+        if store.read_worker_process_exit_receipt(&receipt.run_id, &receipt.receipt_id)?.as_ref() != Some(receipt) {
+            bail!("archived tree proof does not match the canonical process exit receipt");
+        }
         verify_tree_drain_slot_with(
+            DrainEvidenceScope::Archived,
             store,
             &archived,
             receipt,
             delegation_root_override,
             confirm_removed,
-        )
+        )?;
+        confirm_archive_barriers(store, &archived)
     } else {
         let active = fullmag_session::repository_path::checked_path(
             store.root(), &format!("supervisor-slots/resource-{}", fullmag_session::hex_sha256(receipt.resource_id.as_bytes())),
@@ -1168,6 +1299,16 @@ fn confirm_tree_drain_archive_with(
             confirm_removed,
         )
     }
+}
+
+fn confirm_archive_barriers(store: &SessionStore, archive: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let source = store.root().join("supervisor-slots");
+    let target = archive.parent().context("archived evidence parent missing")?;
+    for path in [archive, target, source.as_path(), store.root()] {
+        OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path)?.sync_all()?;
+    }
+    Ok(())
 }
 
 pub(super) fn read_pending(
@@ -1213,11 +1354,11 @@ fn archive_canonical_slot(store: &SessionStore, slot_path: &Path, current_scope:
     let receipt = store.read_worker_process_exit_receipt(raw.claim.run_id.as_str(), &expected.receipt_id)?
         .context("raw wait observation cannot be archived before canonical receipt publication")?;
     raw.validate_receipt(&receipt)?;
-    let entries = fs::read_dir(slot_path)?.take(5).collect::<std::io::Result<Vec<_>>>()?;
-    if !matches!(entries.len(), 3 | 4) || entries.iter().any(|entry| {
+    let entries = fs::read_dir(slot_path)?.take(6).collect::<std::io::Result<Vec<_>>>()?;
+    if !matches!(entries.len(), 3..=5) || entries.iter().any(|entry| {
         let name = entry.file_name();
         name != SLOT_OWNER_FILE && name != OBSERVATION_FILE && name != CLEANUP_FILE
-            && name != WORKER_IDENTITY_FILE
+            && name != WORKER_IDENTITY_FILE && name != WAIT_EMPTY_FILE
     }) {
         bail!("raw wait observation slot has unexpected evidence");
     }
@@ -1345,6 +1486,62 @@ mod tests {
         assert_eq!(raw.outcome().output.status.code(), Some(7));
         assert_eq!(raw.process_start_token, identity.start_token);
         (root, store, slot, raw)
+    }
+
+    #[test]
+    fn interrupted_recovery_record_is_never_visible_and_canonical_bytes_are_immutable() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = open_slot(root.path()).unwrap();
+        let name = SUPERVISOR_LOSS_EMPTY_FILE;
+        let expected = br#"{"test":"complete"}"#;
+        let failed = persist_slot_record_with(&directory, name, expected, |file, bytes| {
+            file.write_all(&bytes[..5])?;
+            bail!("interrupted evidence publication")
+        });
+        assert!(failed.is_err());
+        assert!(optional_slot_bytes(&directory, name).unwrap().is_none());
+        persist_slot_record(&directory, name, expected).unwrap();
+        persist_slot_record(&directory, name, expected).unwrap();
+        assert!(persist_slot_record(&directory, name, b"other bytes").is_err());
+        assert_eq!(fs::read(root.path().join(name)).unwrap().as_slice(), expected);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn recovered_raw_wait_preserves_its_exit_status_across_interrupted_empty_cleanup() {
+        let (root, _store, slot, _) = actual_wait_fixture();
+        fs::remove_file(slot.path.join(CLEANUP_FILE)).unwrap();
+        let (directory, raw, bytes) = read_slot_wait(&slot.path, true).unwrap();
+        assert_eq!(raw.outcome().output.status.code(), Some(7));
+        assert!(!complete_interrupted_wait_cleanup(&directory, &raw, &bytes,
+            || Ok(false), || panic!("a missing cgroup cannot be removed"), || Ok(true)).unwrap());
+        assert!(!slot.path.join(WAIT_EMPTY_FILE).exists());
+        assert!(complete_interrupted_wait_cleanup(&directory, &raw, &bytes,
+            || Ok(true), || bail!("interruption following empty-only removal"), || Ok(true)).is_err());
+        assert!(slot.path.join(WAIT_EMPTY_FILE).is_file());
+        assert!(!slot.path.join(CLEANUP_FILE).exists());
+        // A repopulated or replaced child still forbids confirming the original cleanup.
+        assert!(!complete_interrupted_wait_cleanup(&directory, &raw, &bytes,
+            || Ok(false), || panic!("must never signal a worker"), || Ok(false)).unwrap());
+        assert!(complete_interrupted_wait_cleanup(&directory, &raw, &bytes,
+            || Ok(false), || panic!("already absent"), || Ok(true)).unwrap());
+        let confirmed = read_slot_observation(&slot.path).unwrap();
+        assert_eq!(confirmed.outcome().output.status.code(), Some(7));
+        assert_eq!(fs::read(slot.path.join(OBSERVATION_FILE)).unwrap(), bytes);
+        let mut changed = raw.clone();
+        changed.slot_inode += 1;
+        assert!(complete_interrupted_wait_cleanup(&directory, &changed, &bytes,
+            || Ok(true), || panic!("foreign intent"), || Ok(true)).is_err());
+        drop(slot);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_heartbeat_has_no_solver_effect_and_start_stop_remain_fenced() {
+        use fullmag_application::WorkerCommand;
+        assert!(!command_has_solver_effect(&WorkerCommand::Heartbeat { lease_heartbeat_sequence: 2 }));
+        assert!(command_has_solver_effect(&WorkerCommand::Start));
+        assert!(command_has_solver_effect(&WorkerCommand::Stop { reason: "operator".into() }));
     }
 
     #[test]
@@ -1563,6 +1760,11 @@ mod tests {
         let mut exact_empty_tree = |observed: &fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroupIdentity| {
             Ok(observed == &cgroup && !observed.path.exists())
         };
+        let other_delegation = root.join("replacement-delegation");
+        fs::create_dir(&other_delegation).unwrap();
+        assert!(confirm_tree_drain_archive_with(&store, &committed, Some(&other_delegation),
+            &mut exact_empty_tree).is_err(), "the active slot still needs its exact live delegation");
+        assert!(slot.path.exists());
         confirm_tree_drain_archive_with(
             &store,
             &committed,
@@ -1573,13 +1775,20 @@ mod tests {
         assert!(!slot.path.exists());
         let archived = store.root().join("worker-exit-observations").join(&receipt.receipt_id);
         assert!(archived.is_dir());
-        confirm_tree_drain_archive_with(
-            &store,
-            &committed,
-            Some(&fake_delegation_root),
-            &mut exact_empty_tree,
-        )
-        .unwrap();
+        let mut no_live_probe = |_: &fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroupIdentity| -> Result<bool> {
+            panic!("canonical published history must not probe a replacement runtime")
+        };
+        let slots = store.root().join("supervisor-slots");
+        let saved_slots = store.root().join("moved-test-slots");
+        fs::rename(&slots, &saved_slots).unwrap();
+        assert!(confirm_tree_drain_archive_with(&store, &committed, Some(&other_delegation),
+            &mut no_live_probe).is_err(), "the source parent barrier is required even after rename");
+        fs::rename(saved_slots, slots).unwrap();
+        confirm_tree_drain_archive_with(&store, &committed, Some(&other_delegation), &mut no_live_probe).unwrap();
+        let mut foreign_receipt = committed.clone();
+        foreign_receipt.observed_at += chrono::Duration::seconds(1);
+        assert!(confirm_tree_drain_archive_with(&store, &foreign_receipt, Some(&other_delegation),
+            &mut no_live_probe).is_err());
 
         drop(slot);
         fs::remove_dir_all(root).unwrap();

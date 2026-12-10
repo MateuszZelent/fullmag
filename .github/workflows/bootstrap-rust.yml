@@ -78,8 +78,12 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::tests::started_solver_exit_137_does_not_schedule_automatic_retry -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::accepted_worker_exit_observation::tests::supervisor_loss_proof_requires_the_exact_persisted_cgroup_identity -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::accepted_worker_exit_observation::tests::committed_supervisor_loss_receipt_archives_active_proof_after_restart -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::accepted_worker_exit_observation::tests::interrupted_recovery_record_is_never_visible_and_canonical_bytes_are_immutable -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::accepted_worker_exit_observation::tests::recovered_raw_wait_preserves_its_exit_status_across_interrupted_empty_cleanup -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::accepted_worker_exit_observation::tests::interrupted_heartbeat_has_no_solver_effect_and_start_stop_remain_fenced -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runtime-control --lib worker_cgroup::tests::recovered_tree_rejects_populated_cgroup_and_changed_child_inode -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::tests::durable_retry_decision_is_fenced_and_idempotent -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runtime-control --lib claim::tests::checkpoint_retry_keeps_the_device_and_the_original_gpu -- --exact || failed=1
           cargo test --locked -p fullmag-runner --lib solver_recovery::tests --no-fail-fast || failed=1
           cargo test --locked -p fullmag-runner --lib step_recovery --no-fail-fast || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib fdm::cpu::reference::tests::accepted_fdm_step_checkpoint_resumes_exactly_after_process_death -- --exact || failed=1
@@ -218,8 +222,11 @@ jobs:
           cargo test --locked -p fullmag-runner --lib native_fem::object_average::tests
           FULLMAG_FEM_LIB_DIR=/usr/lib cargo check --locked -p fullmag-runner --features fem-native --tests
 
-      - name: Type-check the native FEM frequency-response adapter
-        run: FULLMAG_FEM_LIB_DIR=/usr/lib cargo check --locked -p fullmag-api --features fem-gpu --bins
+      - name: Type-check native FEM GPU runner tests and API adapters
+        run: |
+          FULLMAG_FEM_LIB_DIR=/usr/lib cargo check --locked -p fullmag-runner --features fem-gpu --tests
+          FULLMAG_FEM_LIB_DIR=/usr/lib cargo check --locked -p fullmag-api --features fem-gpu --bins
+          python3 -B -m unittest scripts.test_compare_fem_llg_time_domain_qualification
 
       - name: Verify macrospin susceptibility from the production RF payload
         run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-gpu --lib frequency_response::tests::production_rf_payload_matches_macrospin_gyromagnetic_susceptibility -- --exact

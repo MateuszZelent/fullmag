@@ -39,11 +39,10 @@ use super::engine::FemEngineKind;
 /// Whether the native FEM LLG lane has a complete, reproducible accepted-step
 /// state that can be checkpointed and restored without replaying physics.
 ///
-/// The supported lane deliberately excludes solver histories and stateful
-/// interactions. Static LLG and overdamped LLG with fixed Heun/RK4 steps can
-/// continue from the exact accepted magnetization, absolute clock and stage
-/// waveform origin. Output clocks are deterministic from the plan and saved
-/// with each checkpoint.
+/// Fixed Heun/RK4 checkpoints carry the accepted magnetization, measured
+/// timestep, absolute clock, waveform origin and output cursors. Overdamped
+/// relaxation also restores its native energy history and stop controller.
+/// Stateful interactions and other integrator histories require their own restore contract.
 pub(crate) fn supports_step_recovery(plan: &FemPlanIR, outputs: &[OutputIR]) -> bool {
     let supported_integrator = matches!(plan.integrator, Some(IntegratorChoice::Heun | IntegratorChoice::Rk4));
     let supported_relaxation = plan.relaxation.as_ref().is_none_or(|control| {

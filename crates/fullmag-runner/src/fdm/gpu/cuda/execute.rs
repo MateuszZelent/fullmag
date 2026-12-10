@@ -2366,17 +2366,19 @@ fn execute_cuda_fdm_impl(
     } else {
         backend.snapshot_step_stats(plan.grid.cells)?
     };
+    ensure_single_object_scalars(&mut current_stats, "free");
     if let Some((step, time_s, _)) = recovered_solver_clock {
         if current_stats.step != step || current_stats.time.to_bits() != time_s.to_bits() {
             return Err(RunError {
                 message: "restored FDM CUDA backend clock disagrees with its checkpoint".to_string(),
             });
         }
+        // A terminal checkpoint completes from this verified native endpoint.
+        latest_stats = Some(current_stats.clone());
     }
     let mut last_policy_snapshot_step: Option<u64> = Some(current_stats.step);
     let mut last_full_snapshot_step: Option<u64> =
         initial_stats_full.then_some(current_stats.step);
-    ensure_single_object_scalars(&mut current_stats, "free");
     capture_initial_cuda_fields(
         &backend,
         plan,
@@ -3536,6 +3538,72 @@ mod adaptive_batch_tests {
         OutputIR, RegionalFieldDriveIR, ResolvedSolvedAntennaDriveBasisIR, SolvedAntennaDriveIR,
         StudyKindIR, TimeDependenceIR,
     };
+
+    #[test]
+    fn terminal_checkpoint_publishes_the_original_cuda_state_without_another_step() {
+        use crate::artifact_pipeline::ArtifactPipeline;
+        use crate::artifacts::FieldArtifactContext;
+        use crate::solver_recovery::StepRecovery;
+        use super::{FdmGpuAcceptedStateSnapshotV1, FDM_GPU_ACCEPTED_STATE_SNAPSHOT_FILE};
+
+        let checkpoint_dir = tempfile::tempdir().unwrap();
+        let checkpoint = StepRecovery::for_test(checkpoint_dir.path());
+        let plan = FdmPlanIR {
+            grid: GridDimensions { cells: [1, 1, 1] },
+            cell_size: [5.0e-9; 3],
+            region_mask: vec![0],
+            initial_magnetization: vec![[0.8, 0.0, 0.6]],
+            material: FdmMaterialIR {
+                saturation_magnetisation: 8.0e5,
+                damping: 0.1,
+                ..Default::default()
+            },
+            gyromagnetic_ratio: 2.211e5,
+            precision: ExecutionPrecision::Double,
+            integrator: Some(IntegratorChoice::Heun),
+            fixed_timestep: Some(2.0e-15),
+            enable_exchange: false,
+            enable_demag: false,
+            external_field: Some([0.0, 0.0, 8.0e5]),
+            ..FdmPlanIR::default()
+        };
+        let duration = 3.0e-15;
+        let run = |recovery| {
+            let output = tempfile::tempdir().unwrap();
+            let context = FieldArtifactContext {
+                snapshot_owner: None,
+                problem_name: "cuda-terminal-checkpoint".into(),
+                ir_version: "v0".into(),
+                source_hash: None,
+                execution_mode: ExecutionMode::Strict,
+                layout: serde_json::json!({"kind": "fdm", "cell_count": 1}),
+                magnetization_field_semantics: Ok(None),
+                execution_resolution: None,
+            };
+            let mut pipeline = ArtifactPipeline::start(output.path().into(), context, 2).unwrap();
+            let mut sender = pipeline.sender();
+            sender.solver_recovery = Some(recovery);
+            let result = execute_cuda_fdm(
+                BackendTarget::Fdm, "gpu", ExecutionMode::Strict, &plan, duration,
+                &[], None, Some(sender), None,
+            ).unwrap();
+            pipeline.finish().unwrap();
+            let artifact = result.auxiliary_artifacts.iter().find(|artifact|
+                artifact.relative_path == FDM_GPU_ACCEPTED_STATE_SNAPSHOT_FILE).unwrap();
+            let snapshot: FdmGpuAcceptedStateSnapshotV1 =
+                serde_json::from_slice(&artifact.bytes).unwrap();
+            snapshot.validate().unwrap();
+            (snapshot, result.result.final_magnetization)
+        };
+
+        let baseline = run(checkpoint.clone());
+        assert_eq!(baseline.0.clock.accepted_step, 2);
+        assert_eq!(baseline.0.clock.time_seconds, duration);
+        assert_eq!(baseline.0.clock.dt_seconds, Some(duration - 2.0e-15));
+        assert_ne!(baseline.1, plan.initial_magnetization);
+        let resumed = run(checkpoint.resume_for_test());
+        assert_eq!(resumed, baseline);
+    }
 
     #[test]
     fn step_recovery_admission_requires_llg_without_separate_outputs() {

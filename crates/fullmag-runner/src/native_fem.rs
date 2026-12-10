@@ -9402,25 +9402,62 @@ impl NativeFemBackend {
         Ok(())
     }
 
+    pub(crate) fn export_accepted_control(
+        &self,
+        accepted_step: u64,
+        accepted_time_s: f64,
+    ) -> Result<Vec<u8>, RunError> {
+        let mut bytes = vec![0; ffi::FULLMAG_FEM_ACCEPTED_CONTROL_MAX_BYTES_V1];
+        let mut written = 0;
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_export_accepted_control_v1(
+                self.handle,
+                accepted_step,
+                accepted_time_s,
+                bytes.as_mut_ptr(),
+                bytes.len() as u64,
+                &mut written,
+            )
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("exporting accepted native FEM controller state failed"));
+        }
+        if written == 0 || written > bytes.len() as u64 {
+            return Err(RunError {
+                message: "native FEM returned an invalid accepted controller state length".into(),
+            });
+        }
+        bytes.truncate(written as usize);
+        Ok(bytes)
+    }
+
     pub(crate) fn restore_accepted_state(
         &mut self,
         magnetization: &[[f64; 3]],
         accepted_step: u64,
         accepted_time_s: f64,
         waveform_origin_time_s: f64,
+        control: &[u8],
     ) -> Result<(), RunError> {
+        if control.is_empty() || control.len() > ffi::FULLMAG_FEM_ACCEPTED_CONTROL_MAX_BYTES_V1 {
+            return Err(RunError {
+                message: "invalid accepted native FEM controller state length".into(),
+            });
+        }
         let flat = magnetization
             .iter()
             .flat_map(|value| value.iter().copied())
             .collect::<Vec<_>>();
         let rc = unsafe {
-            ffi::fullmag_fem_backend_restore_accepted_state_v1(
+            ffi::fullmag_fem_backend_restore_accepted_state_v2(
                 self.handle,
                 flat.as_ptr(),
                 flat.len() as u64,
                 accepted_step,
                 accepted_time_s,
                 waveform_origin_time_s,
+                control.as_ptr(),
+                control.len() as u64,
             )
         };
         if rc != ffi::FULLMAG_FEM_OK {
