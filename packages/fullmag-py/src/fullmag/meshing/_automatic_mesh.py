@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from time import monotonic
 
@@ -28,10 +29,26 @@ from ._mesh_features import (
 from ._mesh_targets import SharedDomainBuildReport, _resolve_requested_partition_hmaxs
 
 
-ALGORITHM = "fullmag.automatic-fem-mesh.v8"
+ALGORITHM = "fullmag.automatic-fem-mesh.v10"
 CAVITY_PILOT_CURVATURE = 0.60
 GROWTH_PROFILES = (1.50, 1.30, 1.15)
+LAYERED_GROWTH_PROFILES = (2.20, *GROWTH_PROFILES)
+_AIR_SIZING_KEYS = {
+    "airbox_hmin", "airbox_hmax", "airbox_growth_rate", "airbox_grading",
+    "airbox_curvature_factor", "airbox_narrow_region_resolution",
+}
+_BODY_SIZING_KEYS = {
+    "hmin", "minimum_element_size", "hmax", "maximum_element_size", "bulk_hmax",
+    "growth_rate", "maximum_element_growth_rate", "size_factor", "size_preset", "calibrate_for",
+    "size_from_curvature", "curvature_factor", "narrow_regions", "narrow_region_resolution",
+    "surface_maximum_element_size", "surface_hmax", "interface_maximum_element_size",
+    "interface_hmax", "interface_thickness", "transition_distance", "transition_growth",
+    "edge_hmax", "edge_maximum_element_size", "edge_thickness", "edge_transition_distance",
+    "corner_hmax", "corner_maximum_element_size", "corner_extent", "corner_transition_distance", "size_fields",
+}
+
 MAX_PROFILE_ATTEMPTS = 3
+MAX_LAYERED_PROFILE_ATTEMPTS = 9
 DEFAULT_FIELD_ATOL = 1000.0
 DEFAULT_FIELD_RTOL = 0.02
 MAX_GEOMETRY_PROBES = 96
@@ -54,6 +71,7 @@ class LocalSize:
     target_m: float
     reason: str
     cylinder: _NormalCylinder | None = None
+    seed_m: np.ndarray | None = None
 
 
 def _bounds(geometries):
@@ -160,25 +178,31 @@ def _air_field_sizes(mesh, reference, anchors, atol, rtol):
             target = 0.60 * diameter / np.sqrt(ratio)
             sizes.append(LocalSize(
                 AIR_OWNER, vertices.min(axis=0), vertices.max(axis=0), target, "field_interpolation",
+                seed_m=vertices.mean(axis=0),
             ))
     return sizes, {"probes": len(sampled_vertices), "maximum_ratio": float(ratios.max(initial=0)),
                    "maximum_error_Apm": float(errors.max(initial=0))}
 
 
-def _body_sizes(mesh, samples, selection, hmax):
+def _material_lengths(material):
+    exchange, ms, ku = material["Aex"], material["Ms"], material["Ku1"]
+    exchange_length = np.sqrt(2 * exchange / (4e-7 * np.pi * ms**2)) if exchange > 0 and ms > 0 else None
+    wall_length = np.sqrt(exchange / ku) if exchange > 0 and ku > 0 else None
+    return exchange_length, wall_length
+
+
+def _body_sizes(mesh, samples, selection, hmax, forced_targets=None):
     targets, report = [], {}
     for name, indices, cells, material, sample in samples:
         if name not in selection:
             continue
         exchange = material["Aex"]
-        ms = material["Ms"]
-        ku = material["Ku1"]
         # The exchange length is a starting upper bound, not an error estimate.
-        exchange_length = np.sqrt(2 * exchange / (4e-7 * np.pi * ms**2)) if exchange > 0 and ms > 0 else None
-        wall_length = np.sqrt(exchange / ku) if exchange > 0 and ku > 0 else None
-        material_cap = min([hmax, *[x for x in (exchange_length, wall_length) if x is not None]])
+        exchange_length, wall_length = _material_lengths(material)
+        target = (forced_targets or {}).get(name, hmax)
+        material_cap = min([target, *[x for x in (exchange_length, wall_length) if x is not None]])
         all_points = mesh.nodes[np.unique(cells)]
-        if material_cap < hmax:
+        if material_cap < target:
             targets.append(LocalSize(name, all_points.min(axis=0), all_points.max(axis=0),
                                      float(material_cap), "material_length"))
         probes = cells[np.linspace(0, len(indices) - 1, min(len(indices), MAX_FIELD_PROBES)).astype(int)]
@@ -206,6 +230,86 @@ class _MeshFloorConflict(ValueError):
     """A local size request would violate an authored minimum."""
 
 
+def resolve_automatic_mesh_recipes(recipes, workflow, object_ids):
+    """Keep recipe structure but let forced owners supply new size targets."""
+    from dataclasses import fields, replace
+    from fullmag.model.discretization import PerObjectMeshRecipe
+
+    forced = set(workflow["automatic"].get("forced_body_object_ids", ()))
+    if not recipes or not forced:
+        return recipes
+    overrides = {
+        parameter.name: [] if parameter.name == "size_fields" else None
+        for parameter in fields(PerObjectMeshRecipe)
+        if parameter.name in _BODY_SIZING_KEYS
+    }
+    return {
+        name: replace(recipe, **overrides) if object_ids.get(name) in forced else recipe
+        for name, recipe in recipes.items()
+    }
+
+
+def _resolve_forced_sizing(geometries, universe, workflow, materials, object_ids):
+    from ._mesh_targets import (
+        _geometry_owner_alias_index, _resolve_geometry_owner_name, _resolve_per_geometry_overrides,
+    )
+
+    automatic = workflow["automatic"]
+    force_air = (automatic.get("airbox") or {}).get("force", False)
+    forced_ids = set(automatic.get("forced_body_object_ids", ()))
+    if not force_air and not forced_ids:
+        return universe, workflow
+
+    forced = {name for name, object_id in object_ids.items() if object_id in forced_ids}
+    if force_air:
+        universe = {key: value for key, value in universe.items() if key not in _AIR_SIZING_KEYS}
+    else:
+        universe = dict(universe)
+    options = dict(workflow.get("mesh_options") or {})
+    global_floor = options.pop("minimum_element_size", None) or options.get("hmin")
+    options.pop("hmin", None)
+    all_bodies_forced = len(forced) == len(geometries)
+    if all_bodies_forced:
+        options = {key: value for key, value in options.items()
+                   if key not in _BODY_SIZING_KEYS or key == "size_fields"}
+
+    size_fields = options.get("size_fields")
+    if isinstance(size_fields, list):
+        owners, aliases, _ = _geometry_owner_alias_index(geometries)
+
+        def keep_field(field):
+            if not isinstance(field, Mapping):
+                return False
+            params = field.get("params")
+            owner = (params if isinstance(params, Mapping) else field).get("GeometryName")
+            if owner == AIR_OWNER:
+                return not force_air
+            if force_air and all_bodies_forced and owner is None:
+                return False
+            return _resolve_geometry_owner_name(owner, owner_names=owners, alias_candidates=aliases) not in forced
+
+        options["size_fields"] = [field for field in size_fields if keep_field(field)]
+
+    entries = _resolve_per_geometry_overrides(workflow.get("per_geometry"), geometries=geometries)
+    result = []
+    for geometry in geometries:
+        name = geometry.geometry_name
+        entry = dict(entries.get(name, {}), geometry=name)
+        if name in forced:
+            entry = {key: value for key, value in entry.items() if key not in _BODY_SIZING_KEYS}
+            low, high = geometry_bounds(geometry)
+            exchange, wall = _material_lengths(materials[name])
+            maximum = min(size for size in (float(np.max(np.subtract(high, low))) / 5, exchange, wall)
+                          if size is not None)
+            entry.update(mode="custom", hmax=maximum, maximum_element_size=maximum)
+        elif global_floor is not None:
+            authored_floor = entry.get("minimum_element_size") or entry.get("hmin") or 0.
+            floor = max(float(global_floor), float(authored_floor))
+            entry.update(hmin=floor, minimum_element_size=floor)
+        result.append(entry)
+    return universe, {**workflow, "per_geometry": result, "mesh_options": options}
+
+
 def _size_limits(owners, universe, workflow, owner_name_by_id):
     """Resolve the same owner constraints for the field builder and its report."""
     options = workflow.get("mesh_options") or {}
@@ -228,11 +332,99 @@ def _size_limits(owners, universe, workflow, owner_name_by_id):
         name: (floors.get(name, global_floor), owner_growth.get(name, float(body_growth)))
         for name in owners
     }
+    for object_id in (workflow.get("automatic") or {}).get("forced_body_object_ids", ()):
+        name = owner_name_by_id.get(object_id)
+        if name in owners:
+            limits[name] = (None, 1.3)
     limits[AIR_OWNER] = (universe.get("airbox_hmin"), air_growth)
     return limits
 
 
-def _local_descriptors(sizes, universe, workflow, far, owner_name_by_id):
+@dataclass(frozen=True)
+class _LayeredBox:
+    in_plane_size_m: float
+    layers: int
+
+    def in_plane_probes(self, low, high):
+        # Fixed interior and near-edge locations are independent of the mesh.
+        fractions = [(x, y) for x in (0.03, 0.49, 0.96) for y in (0.06, 0.47, 0.97)]
+        return low[:2] + (high[:2] - low[:2]) * fractions
+
+    def features(self, low, high, marker):
+        from ._mesh_features import Feature
+
+        chord = (high[2] - low[2]) / MAGNETIC_LAYER_CELLS
+        return [Feature((*xy, low[2]), (*xy, high[2]), marker, chord, "ferromagnet")
+                for xy in self.in_plane_probes(low, high)]
+
+    def field_probes(self, low, high):
+        xy = self.in_plane_probes(low, high)
+        zs = low[2] + (high[2] - low[2]) * np.array([0.25, 0.5, 0.75])
+        return np.column_stack((np.repeat(xy, len(zs), axis=0), np.tile(zs, len(xy))))
+
+
+def _layered_box_workflow(geometries, hints, workflow, materials, object_ids, per_object_recipes):
+    from fullmag.model.geometry import Box
+    from ._mesh_targets import _resolve_per_geometry_overrides, resolve_object_preview_target
+    from ._size_field_plan import _mesh_options_from_runtime_metadata
+
+    if len(geometries) != 1 or not isinstance(geometries[0], Box):
+        return None, workflow
+    geometry = geometries[0]
+    options = _mesh_options_from_runtime_metadata(
+        workflow, geometries=geometries, default_hmax=hints.hmax, bounds_by_name=None,
+        include_size_fields=False,
+    )
+    if options.mesh_strategy != "thin_film_tetrahedral":
+        return None, workflow
+    if options.sweep_direction not in (None, "auto", "z"):
+        raise ValueError("automatic thin-film Box meshing requires the film thickness along z")
+    if options.sweep_direction != "z":
+        from ._gmsh_swept import classify_sweepability
+
+        thin_axis = classify_sweepability(geometry).thin_axis
+        if thin_axis in (0, 1) and geometry.size[thin_axis] < geometry.size[2]:
+            raise ValueError("automatic thin-film Box meshing requires the film thickness along z")
+    if options.periodic_pair_ids or per_object_recipes:
+        raise ValueError("automatic thin-film Box meshing requires an isolated shared-domain workflow")
+    name = geometry.geometry_name
+    in_plane_size = resolve_object_preview_target(
+        geometry, hints, mesh_workflow=workflow,
+    ).hmax
+    layers = options.through_thickness_elements or 1
+    selected = object_ids.get(name) in workflow["automatic"].get("body_object_ids", ())
+    if not selected:
+        return _LayeredBox(in_plane_size, layers), workflow
+
+    exchange, wall = _material_lengths(materials[name])
+    in_plane_size = min(x for x in (in_plane_size, exchange, wall) if x is not None)
+    floor, _ = _size_limits({name}, {}, workflow, {v: k for k, v in object_ids.items()})[name]
+    if floor is not None and float(floor) > in_plane_size:
+        raise _MeshFloorConflict(
+            f"automatic thin-film in-plane mesh floor conflict on {name!r}: "
+            f"needed {in_plane_size:.3e} m but minimum is {float(floor):.3e} m"
+        )
+
+    forced = object_ids.get(name) in workflow["automatic"].get("forced_body_object_ids", ())
+    layers = MAGNETIC_LAYER_CELLS if forced else max(layers, MAGNETIC_LAYER_CELLS)
+    raw_entries = workflow.get("per_geometry") or []
+    entries_by_owner = _resolve_per_geometry_overrides(raw_entries, geometries=geometries)
+    body = entries_by_owner.get(name, {})
+    # A legacy workflow hmax and the canonical maximum both describe XY
+    # here. Publish the change only in the resolved build workflow.
+    body = {**body, "geometry": name, "hmax": in_plane_size, "maximum_element_size": in_plane_size}
+    resolved = {
+        **workflow,
+        "per_geometry": [body],
+        "mesh_options": {
+            **(workflow.get("mesh_options") or {}),
+            "through_thickness_elements": layers,
+        },
+    }
+    return _LayeredBox(in_plane_size, layers), resolved
+
+
+def _local_descriptors(sizes, universe, workflow, far, owner_name_by_id, *, layered_air=False):
     limits = _size_limits({size.owner for size in sizes}, universe, workflow, owner_name_by_id)
     descriptors = []
     for size in sizes:
@@ -253,6 +445,10 @@ def _local_descriptors(sizes, universe, workflow, far, owner_name_by_id):
         if size.cylinder is None:
             kind = "ComponentRestrictedGradedBox"
             params["Size"] = np.maximum(size.maximum_m - size.minimum_m, size.target_m).tolist()
+            if layered_air and size.owner == AIR_OWNER:
+                params["LinearDistance"] = True
+                if size.seed_m is not None:
+                    params["InteriorSeed"] = size.seed_m.tolist()
         else:
             kind = "ComponentRestrictedGradedCylinder"
             params.update(Axis=size.cylinder.axis.tolist(), Radius=size.cylinder.radius_m,
@@ -346,14 +542,14 @@ class _GradedMesh:
     measurements: dict
 
 
-def _growth_rates(universe, *, automatic_air):
+def _growth_rates(universe, *, automatic_air, layered=False):
     authored = universe.get("airbox_growth_rate")
     if authored is not None or not automatic_air:
         return (authored,)
-    return GROWTH_PROFILES
+    return LAYERED_GROWTH_PROFILES if layered else GROWTH_PROFILES
 
 
-def _select_grading(initial_sizes, *, rates, budget, build, assess):
+def _select_grading(initial_sizes, *, rates, budget, build, assess, max_attempts=MAX_PROFILE_ATTEMPTS):
     """Compare meshes with a common pilot and independent local correction histories."""
     best = None
     best_score = None
@@ -365,7 +561,7 @@ def _select_grading(initial_sizes, *, rates, budget, build, assess):
             if any(row["status"] in {"passed", "budget_exceeded"} for row in history):
                 break
         sizes = list(initial_sizes)
-        for refinement in range(MAX_PROFILE_ATTEMPTS):
+        for refinement in range(max_attempts):
             attempt = len(history) + 1
             emit_progress_event({
                 "kind": "mesh_build_phase", "phase": "automatic_mesh",
@@ -430,8 +626,10 @@ def _pilot_workflow(workflow, include_mesh_proposal):
     settings = dict(workflow or {})
     automatic = settings.get("automatic") or {}
     settings["automatic"] = {"airbox": automatic.get("airbox") or {}}
-    if include_mesh_proposal and automatic.get("body_object_ids"):
-        settings["automatic"]["body_object_ids"] = automatic["body_object_ids"]
+    if include_mesh_proposal:
+        for key in ("body_object_ids", "forced_body_object_ids"):
+            if automatic.get(key):
+                settings["automatic"][key] = automatic[key]
     for key in ("mesh_options", "default_mesh"):
         if settings.get(key):
             settings[key] = pilot_options(settings[key])
@@ -441,7 +639,7 @@ def _pilot_workflow(workflow, include_mesh_proposal):
 
 
 def _pilot_proposal(sizes, *, features, selected_bodies, object_ids, targets, universe,
-                    pilot_tetrahedra, field_probes):
+                    pilot_tetrahedra, field_probes, rates):
     by_owner = defaultdict(list)
     for size in sizes:
         by_owner[size.owner].append(size.target_m)
@@ -450,8 +648,10 @@ def _pilot_proposal(sizes, *, features, selected_bodies, object_ids, targets, un
     return {
         "far_element_size_m": universe["airbox_hmax"],
         "minimum_local_size_m": min(by_owner[AIR_OWNER], default=None),
-        "growth_rates": list(_growth_rates(universe, automatic_air=True)),
-        "curvature_factor": universe["airbox_curvature_factor"],
+        "growth_rates": list(rates),
+        # The typed proposal uses a scalar. Zero reports disabled CAD
+        # curvature sizing on the layered route.
+        "curvature_factor": universe.get("airbox_curvature_factor") or 0.0,
         "gap_cells": AIR_GAP_CELLS,
         "layer_cells": MAGNETIC_LAYER_CELLS,
         "minimum_gap_m": min(gap_spans, default=None),
@@ -479,7 +679,7 @@ def estimate_automatic_airbox(geometries, hints, *, universe, workflow, source_i
 
     partition_targets = {}
 
-    def bounded_pilot(box, pilot_workflow):
+    def check_pilot(box, pilot_workflow, film):
         # Screen the actual owner overrides before Gmsh can allocate a large
         # mesh. Thin directions still cost at least one cell across the box.
         far, targets = _resolve_requested_partition_hmaxs(
@@ -492,18 +692,22 @@ def estimate_automatic_airbox(geometries, hints, *, universe, workflow, source_i
             for geometry in geometries:
                 low, high = geometry_bounds(geometry)
                 size = np.subtract(high, low)
-                work += np.prod(np.maximum(1.0, size / targets[geometry.geometry_name]))
+                cells = np.maximum(1.0, size / targets[geometry.geometry_name])
+                if film is not None:
+                    # The Box extrudes every XY cell through exactly this many z layers.
+                    cells[2] = film.layers
+                work += np.prod(cells)
         if not np.isfinite(work) or work > MAX_ESTIMATE_NOMINAL_CELLS:
             raise ValueError(
                 "The airbox estimate pilot budget was exceeded. "
                 "Check the body and air maximum element sizes and padding."
             )
-        return build(box, pilot_workflow)
 
     choice, mesh_proposal = _prepare_automatic_mesh(
         geometries, hints, universe=proposal, workflow=settings, source_inputs=source_inputs,
-        materials=materials, object_ids=object_ids, build=bounded_pilot, estimate_only=True,
+        materials=materials, object_ids=object_ids, build=build, estimate_only=True, pilot_preflight=check_pilot,
         proposal_targets=partition_targets if include_mesh_proposal else None,
+        per_object_recipes=per_object_recipes,
     )
     chosen = next((entry for entry in choice.report["candidates"] if entry["selected"]), None)
     errors = chosen.get("roi_errors", {}) if chosen else {}
@@ -520,16 +724,18 @@ def estimate_automatic_airbox(geometries, hints, *, universe, workflow, source_i
 
 
 def realize_automatic_mesh(geometries, hints, *, universe, workflow, source_inputs,
-                           materials, object_ids, build):
+                           materials, object_ids, build, per_object_recipes=None):
     """Run mesh preparation on one authored source snapshot and its constraints."""
     return _prepare_automatic_mesh(
         geometries, hints, universe=universe, workflow=workflow, source_inputs=source_inputs,
         materials=materials, object_ids=object_ids, build=build, estimate_only=False,
+        per_object_recipes=per_object_recipes,
     )
 
 
 def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inputs,
-                            materials, object_ids, build, estimate_only, proposal_targets=None):
+                            materials, object_ids, build, estimate_only, proposal_targets=None,
+                            per_object_recipes=None, pilot_preflight=None):
     started = monotonic()
     automatic = workflow["automatic"]
     air = automatic.get("airbox")
@@ -541,9 +747,37 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
         raise ValueError("automatic mesh preparation requires native OCC magnetic bodies")
     if hints.order != 1 or hints.mesh is not None:
         raise ValueError("automatic mesh preparation requires generated first-order tetrahedra")
-    base = dict(universe or {})
+    base, workflow = _resolve_forced_sizing(geometries, dict(universe or {}), workflow, materials, object_ids)
+    film, workflow = _layered_box_workflow(
+        geometries, hints, workflow, materials, object_ids, per_object_recipes,
+    )
+    forced_ids = set(automatic.get("forced_body_object_ids", ()))
+    reference_hmax = float(hints.hmax)
+    if forced_ids:
+        # The FEM hint still contains the original user target. Derive shared
+        # pilot distances from the active sizes of all magnetic partitions.
+        _, body_targets = _resolve_requested_partition_hmaxs(
+            geometries, hints, airbox_hmax=None, mesh_workflow=workflow,
+            per_object_recipes=per_object_recipes,
+        )
+        reference_hmax = max(body_targets.values())
+    force_air = (air or {}).get("force", False)
+    rates = _growth_rates(base, automatic_air=do_air, layered=film is not None and force_air)
     body_low, body_high = _bounds(geometries)
     span = body_high - body_low
+    uniform_box = None
+    if do_air and film is not None:
+        from ._box_reference import UniformBoxReference
+
+        name = geometries[0].geometry_name
+        source = source_inputs["textures"][name]
+        if source["spec"]["kind"] == "uniform":
+            center = (0.5 * (body_low + body_high))[None, :]
+            direction = prepare_initial_magnetization(
+                source["spec"], center,
+                object_transform=source["transform"], target_bounds=source["bounds"],
+            )[0]
+            uniform_box = UniformBoxReference(body_low, body_high, materials[name]["Ms"] * direction)
     if base.get("size") is not None:
         size = np.asarray(base["size"], dtype=float)
         center = np.asarray(base.get("center", (0, 0, 0)), dtype=float)
@@ -552,20 +786,38 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
     else:
         fixed = None
         minimum = np.asarray(base.get("padding") or (0, 0, 0), dtype=float)
-        margin = np.maximum(minimum, max(float(hints.hmax), float(np.max(span)) * 0.15))
+        margin = np.maximum(minimum, max(reference_hmax, float(np.max(span)) * 0.15))
         if not do_air and np.all(minimum > 0):
             margin = minimum
         pilot_low, pilot_high = body_low - margin, body_high + margin
 
     if not (np.all(pilot_low < body_low) and np.all(pilot_high > body_high)):
         raise ValueError("automatic FEM mesh requires positive clearance on all open faces")
-    far = float(base.get("airbox_hmax") or max(hints.hmax, np.max(span) / 5))
+    if estimate_only and proposal_targets is None and uniform_box is not None:
+        from ._airbox_extent import choose_airbox
+
+        choice = choose_airbox(
+            uniform_box, (body_low, body_high),
+            {geometries[0].geometry_name: film.field_probes(body_low, body_high)},
+            padding_m=np.maximum(base.get("padding") or (0, 0, 0), np.max(span) * 0.125),
+            fixed_bounds_m=fixed, boundary=qualified,
+            field_atol=0.3 * air.get("field_atol", DEFAULT_FIELD_ATOL),
+            field_rtol=0.3 * air.get("field_rtol", DEFAULT_FIELD_RTOL),
+        )
+        return choice, None
+
+    air_scale = float(np.max(span)) / 5
+    far = air_scale if force_air else float(base.get("airbox_hmax") or max(reference_hmax, air_scale))
     pilot_universe = _universe(base, pilot_low, pilot_high, far, automatic_air=False)
 
     def build_pilot(box):
+        if pilot_preflight is not None:
+            pilot_preflight(box, workflow, film)
         mesh, rows, report = build(box, workflow)
         if report.degraded or np.any(mesh.cell_types != "tet4"):
-            raise ValueError("automatic mesh preparation requires the conforming OCC Tet4 route")
+            raise ValueError("automatic mesh preparation requires conforming Tet4")
+        if film is not None and report.build_mode != "single_geometry_geo_layered_box":
+            raise ValueError("automatic thin-film preparation requires the layered Tet4 route")
         return mesh, {item["geometry_name"]: item["marker"] for item in rows}
 
     pilot, marker_by_name = build_pilot(pilot_universe)
@@ -579,11 +831,16 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
     air_markers = set(marker_by_name.values()) if do_air else set()
     body_markers = {marker_by_name[name] for name in selected_bodies}
 
+    film_probes = film.features(body_low, body_high, next(iter(body_markers))) if film and body_markers else []
+
     def inspect_pilot(mesh):
+        if film is not None:
+            # One convex Box has no inter-body gap or cavity.
+            return film_probes, set()
         # For body-only sizing, use the air rays to detect concavity without
         # applying any of their size requests to the manual air domain.
         observed = _discover(mesh, air_markers or body_markers, body_markers)
-        return observed, {f.same_body_marker for f in observed if _subcell_cavity(f, hints.hmax)}
+        return observed, {f.same_body_marker for f in observed if _subcell_cavity(f, reference_hmax)}
 
     features, cavity_markers = inspect_pilot(pilot)
     screen_tetrahedra = int(pilot.n_elements)
@@ -603,7 +860,7 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
                 f"at {first.start_m} to {first.end_m}"
             )
         features = list(dict.fromkeys([*features, *retraced]))
-        cavity_markers = {f.same_body_marker for f in features if _subcell_cavity(f, hints.hmax)}
+        cavity_markers = {f.same_body_marker for f in features if _subcell_cavity(f, reference_hmax)}
     clearance_anchors = [f for f in features if f.same_body_marker is not None]
     if not do_air:
         features = [f for f in features if f.kind == "ferromagnet"]
@@ -612,6 +869,7 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
     air_sizes = []
 
     reference = None
+    reference_method = None
     extent_report = None
     resolution_atol = DEFAULT_FIELD_ATOL
     resolution_rtol = DEFAULT_FIELD_RTOL
@@ -626,17 +884,25 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
         resolution_rtol = air.get("field_rtol", DEFAULT_FIELD_RTOL)
         budget = air.get("max_dofs")
         magnetic_cells = np.concatenate([cell for _, _, cell, _, _ in samples])
-        m = np.concatenate([
-            material["Ms"] * sample(pilot.nodes[cell].reshape(-1, 3)).reshape(len(cell), 4, 3)
-            for _, _, cell, material, sample in samples
-        ])
         magnetic_nodes, indexed_cells = np.unique(magnetic_cells, return_inverse=True)
         near_points = pilot.nodes[magnetic_nodes]
-        reference = MagnetostaticReference(near_points, indexed_cells.reshape(-1, 4), m)
+        if uniform_box is not None:
+            reference = uniform_box
+            reference_method = "uniform_box_rectangular_faces"
+        else:
+            m = np.concatenate([
+                material["Ms"] * sample(pilot.nodes[cell].reshape(-1, 3)).reshape(len(cell), 4, 3)
+                for _, _, cell, material, sample in samples
+            ])
+            reference = MagnetostaticReference(near_points, indexed_cells.reshape(-1, 4), m)
+            reference_method = "tetrahedral_sources"
         probes = {}
         for name, _, cells, _, _ in samples:
-            selected = cells[np.linspace(0, len(cells) - 1, min(len(cells), 24)).astype(int)]
-            probes[name] = pilot.nodes[selected].mean(axis=1)
+            if film is not None:
+                probes[name] = film.field_probes(body_low, body_high)
+            else:
+                selected = cells[np.linspace(0, len(cells) - 1, min(len(cells), 24)).astype(int)]
+                probes[name] = pilot.nodes[selected].mean(axis=1)
         gaps = [0.5 * (np.asarray(f.start_m) + np.asarray(f.end_m)) for f in features if f.kind == "air_gap"]
         if gaps:
             probes["gaps"] = np.asarray(gaps)[np.linspace(0, len(gaps) - 1, min(len(gaps), 32)).astype(int)]
@@ -660,24 +926,35 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
 
     def normal_size(feature, factor=0.59):
         if feature.kind == "air_gap":
-            return _size_for_normal(feature, AIR_OWNER, factor, confined=_subcell_cavity(feature, hints.hmax))
+            return _size_for_normal(feature, AIR_OWNER, factor, confined=_subcell_cavity(feature, reference_hmax))
         return _size_for_normal(feature, name_by_marker[feature.marker], factor,
                                 confined=feature.marker in cavity_markers)
 
-    sizes = [normal_size(feature) for feature in features]
-    body_sizes, body_report = _body_sizes(pilot, samples, selected_bodies, float(hints.hmax))
+    # Exact layer planes enforce the normal chord independently of XY.
+    sizes = [] if film is not None else [normal_size(feature) for feature in features]
+    body_hmax = film.in_plane_size_m if film is not None else reference_hmax
+    forced_targets = {
+        entry["geometry"]: entry["hmax"]
+        for entry in workflow.get("per_geometry") or []
+        if object_ids.get(entry["geometry"]) in forced_ids
+    }
+    body_sizes, body_report = _body_sizes(
+        pilot, samples, selected_bodies, body_hmax, forced_targets,
+    )
     sizes.extend(body_sizes)
     sizes.extend(air_sizes)
 
-    final_universe = _universe(base, *bounds, far, automatic_air=do_air)
+    final_universe = _universe(base, *bounds, far, automatic_air=do_air and film is None)
     if estimate_only:
         # Check authored floors using the same rules as the first real candidate.
-        trial = {**final_universe, "airbox_growth_rate": _growth_rates(base, automatic_air=True)[0]}
-        _local_descriptors(sizes, trial, workflow, max(far, hints.hmax), name_by_id)
+        trial = {**final_universe, "airbox_growth_rate": rates[0]}
+        _local_descriptors(
+            sizes, trial, workflow, max(far, reference_hmax), name_by_id, layered_air=film is not None,
+        )
         return choice, _pilot_proposal(
             sizes, features=features, selected_bodies=selected_bodies, object_ids=object_ids,
             targets=proposal_targets, universe=final_universe, pilot_tetrahedra=pilot.n_elements,
-            field_probes=pilot_field["probes"],
+            field_probes=pilot_field["probes"], rates=rates,
         )
     authored_options = workflow.get("mesh_options") or {}
 
@@ -686,16 +963,22 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
         if growth is not None:
             candidate["airbox_growth_rate"] = growth
         descriptors = _local_descriptors(
-            local_sizes, candidate, workflow, max(far, hints.hmax), name_by_id,
+            local_sizes, candidate, workflow, max(far, reference_hmax), name_by_id, layered_air=film is not None,
+        )
+        default_options = (
+            {"algorithm_3d": 10, "optimize": "Netgen", "optimize_iterations": 2}
+            if film is None else {}
         )
         prepared_options = {
-            "algorithm_3d": 10, "optimize": "Netgen", "optimize_iterations": 2,
+            **default_options,
             **authored_options,
             "size_fields": list(authored_options.get("size_fields") or []) + descriptors,
         }
         mesh, rows, mesh_report = build(candidate, {**workflow, "mesh_options": prepared_options})
         if mesh_report.degraded or np.any(mesh.cell_types != "tet4"):
-            raise ValueError("automatic mesh attempt did not produce the conforming OCC Tet4 route")
+            raise ValueError("automatic mesh attempt did not produce conforming Tet4")
+        if film is not None and mesh_report.build_mode != "single_geometry_geo_layered_box":
+            raise ValueError("automatic mesh attempt did not preserve the layered Tet4 route")
         if {item["geometry_name"]: item["marker"] for item in rows} != marker_by_name:
             raise ValueError("automatic mesh changed the marker identities of its pilot")
         return mesh, rows, mesh_report
@@ -703,7 +986,7 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
     def assess_candidate(mesh, refinement):
         # Measure newly traced normals on the realized interfaces, whose
         # position can move with CAD faceting. Keep the field anchors fixed.
-        final_features = _discover(mesh, air_markers, body_markers)
+        final_features = film_probes if film is not None else _discover(mesh, air_markers, body_markers)
         retraced, missing = retrace_same_body_clearances(mesh, clearance_anchors)
         if do_air:
             final_features = list(dict.fromkeys([*final_features, *retraced]))
@@ -722,14 +1005,15 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
             corrections, field = _air_field_sizes(
                 mesh, reference, field_anchors, resolution_atol, resolution_rtol,
             )
-        for row in failed:
-            feature = final_features[row["feature_index"]]
-            corrections.append(normal_size(feature, factor=0.56 / (1.3 ** refinement)))
+        if film is None:
+            for row in failed:
+                feature = final_features[row["feature_index"]]
+                corrections.append(normal_size(feature, factor=0.56 / (1.3 ** refinement)))
         return measurements, field, corrections
 
-    rates = _growth_rates(base, automatic_air=do_air)
     best, history = _select_grading(
         sizes, rates=rates, budget=budget, build=build_candidate, assess=assess_candidate,
+        max_attempts=MAX_LAYERED_PROFILE_ATTEMPTS if film is not None and do_air else MAX_PROFILE_ATTEMPTS,
     )
     selected = history[best.attempt - 1]
     if selected["growth_rate"] is not None:
@@ -746,6 +1030,13 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
         "extent": extent_report,
         "geometry": _geometry_report(best.measurements),
         "texture_pilot": body_report,
+        "reference_method": reference_method,
+        "force": {
+            "airbox": force_air,
+            "body_object_ids": list(automatic.get("forced_body_object_ids", ())),
+        },
+        **({"thin_film": {"in_plane_maximum_element_size_m": film.in_plane_size_m,
+                         "through_thickness_elements": film.layers}} if film is not None else {}),
         "pilot_tetrahedra": int(pilot.n_elements),
         "cavity_screen": {
             "initial_tetrahedra": screen_tetrahedra,

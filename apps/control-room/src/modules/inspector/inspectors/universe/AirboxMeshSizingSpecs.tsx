@@ -107,7 +107,7 @@ export function AirboxMeshParametersInspectorSpecPanel({
     if (!automaticSizingActive) return baseline;
     return {
       ...baseline,
-      ...automaticAirboxDraftPatch(preparedAutomaticMesh?.settings),
+      ...automaticAirboxDraftPatch(preparedAutomaticMesh),
     };
   }, [automaticSizingActive, baseline, preparedAutomaticMesh]);
 

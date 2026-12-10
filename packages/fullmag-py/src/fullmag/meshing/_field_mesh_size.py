@@ -24,7 +24,11 @@ def field_error_on_tetrahedra(reference, vertices):
     quadrature_m = np.einsum("qv,cvd->cqd", _QUADRATURE, vertices)
     midpoints_m = vertices[:, _TET_EDGES].mean(axis=2)
     dofs = np.concatenate((vertices, midpoints_m), axis=1)
-    potential, _ = reference.sample(dofs.reshape(-1, 3))
+    sample_potential = getattr(reference, "potential", None)
+    if sample_potential is None:
+        potential, _ = reference.sample(dofs.reshape(-1, 3))
+    else:
+        potential = sample_potential(dofs.reshape(-1, 3))
     _, field = reference.sample(quadrature_m.reshape(-1, 3))
     field = field.reshape(n, 4, 3)
     potential = potential.reshape(n, 10)

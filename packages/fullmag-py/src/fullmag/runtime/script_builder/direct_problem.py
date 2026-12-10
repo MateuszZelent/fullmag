@@ -3967,6 +3967,7 @@ def materialize_loaded_problem(
         _resolve_initial_magnetization_selection,
     )
     from .domains.mesh_workflow import (
+        _automatic_mesh_body_ids,
         _render_universe_kwargs,
         _render_universe_mesh_kwargs,
     )
@@ -4527,11 +4528,12 @@ def materialize_loaded_problem(
                 study.universe.mesh(**um_kwargs)
         automatic = builder.get("automatic_mesh")
         if isinstance(automatic, Mapping):
+            selected, forced = _automatic_mesh_body_ids(automatic)
             airbox = automatic.get("airbox")
             if isinstance(airbox, Mapping):
                 study.airbox.auto(True, **dict(airbox))
-            for object_id in automatic.get("body_object_ids", ()):
-                study.objects.mesh.by_id(object_id).auto(True)
+            for object_id in selected:
+                study.objects.mesh.by_id(object_id).auto(True, force=object_id in forced)
         if (
             validated_persisted_mesh is not None
             and resolved_pinned_mesh_path is not None

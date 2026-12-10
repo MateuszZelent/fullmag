@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   automaticAirboxDraftPatch,
+  automaticBodyDraftPatch,
   buildAutomaticMeshToggleMergePatch,
   automaticMeshTargetsMet,
   resolveFreshAutomaticMeshSettings,
@@ -43,6 +44,23 @@ const preparedResource = {
         algorithm_3d: 1,
         optimize: "Netgen",
         optimize_iterations: 1,
+      },
+    },
+  },
+};
+
+const measured = preparedResource.report.automatic_mesh;
+const bodyWithoutFloor = { ...measured.effective_settings.bodies["body-a"], minimum_element_size: null };
+const forcedResource = {
+  report: {
+    ...preparedResource.report,
+    automatic_mesh: {
+      ...measured,
+      force: { airbox: true, body_object_ids: ["body-a"] },
+      effective_settings: {
+        ...measured.effective_settings,
+        airbox: { ...measured.effective_settings.airbox, airbox_curvature_factor: null },
+        bodies: { "body-a": bodyWithoutFloor, "body-b": bodyWithoutFloor },
       },
     },
   },
@@ -167,8 +185,10 @@ describe("automatic mesh preparation report", () => {
 
   it("shows the generated gap target even when the global narrow-region field is unset", () => {
     const { airbox } = preparedResource.report.automatic_mesh.effective_settings;
+    const prepared = resolveFreshAutomaticMeshSettings(preparedResource, 7)!;
     expect(automaticAirboxDraftPatch({
-      airbox: { ...airbox, airbox_narrow_region_resolution: null },
+      ...prepared,
+      settings: { ...prepared.settings, airbox: { ...airbox, airbox_narrow_region_resolution: null } },
     })).toMatchObject({
       hasNarrowGapResolution: true,
       narrowGapResolution: 4,
@@ -176,6 +196,32 @@ describe("automatic mesh preparation report", () => {
       airboxHmaxM: 4.8e-9,
       growthRate: 1.5,
     });
+  });
+
+  it("shows a removed floor only on the partitions the current report actually forced", () => {
+    const prepared = resolveFreshAutomaticMeshSettings(forcedResource, 7)!;
+    const floor = { minimumElementSize: 14e-9 };
+    expect({ ...floor, ...automaticBodyDraftPatch(prepared, "body-a") }).toMatchObject({
+      minimumElementSize: null, maximumElementSize: 4e-9,
+    });
+    expect({ ...floor, ...automaticBodyDraftPatch(prepared, "body-b") }).toMatchObject(floor);
+    expect(automaticAirboxDraftPatch(prepared)).toMatchObject({ hasAirboxHmin: false, airboxHmaxM: 4.8e-9 });
+    const constrained = resolveFreshAutomaticMeshSettings(preparedResource, 7);
+    expect({ hasAirboxHmin: true, ...automaticAirboxDraftPatch(constrained) }.hasAirboxHmin).toBe(true);
+    const stale = resolveFreshAutomaticMeshSettings(forcedResource, 8);
+    expect(automaticBodyDraftPatch(stale, "body-a")).toBeNull();
+    expect(buildAutomaticMeshToggleMergePatch({ scene: automaticScene, enabled: false, prepared: stale }).universe)
+      .toBeUndefined();
+  });
+
+  it("hides authored curvature and narrow-region controls only for a body with current forced sizing", () => {
+    const authored = { curvatureFactor: "0.99", sizeFromCurvature: "44", narrowRegions: "12", narrowRegionResolution: "17" };
+    const prepared = resolveFreshAutomaticMeshSettings(forcedResource, 7);
+    expect({ ...authored, ...automaticBodyDraftPatch(prepared, "body-a") }).toMatchObject({
+      curvatureFactor: "", sizeFromCurvature: "", narrowRegions: "", narrowRegionResolution: "",
+    });
+    expect({ ...authored, ...automaticBodyDraftPatch(prepared, "body-b") }).toMatchObject(authored);
+    expect({ ...authored, ...automaticBodyDraftPatch(null, "body-a") }).toMatchObject(authored);
   });
 
   it("does not treat an unmet tolerance as a successful prepared target", () => {
@@ -271,6 +317,29 @@ describe("automatic mesh toggle scene patch", () => {
     expect(patch.universe).toEqual(patch.study.universe_mesh);
   });
 
+  it("releases ignored limits and their aliases in both mirrors when switching forced air to manual", () => {
+    const config = {
+      ...automaticScene.universe,
+      airbox_hmin: 14e-9, minimum_element_size: 14e-9, hmin: 14e-9,
+      maximum_element_size: 18e-9, hmax: 18e-9,
+      curvature_factor: 0.4,
+    };
+    const scene = {
+      ...automaticScene, universe: config,
+      study: { ...automaticScene.study, automatic_mesh: { airbox: { force: true } }, universe_mesh: config },
+    };
+    const prepared = resolveFreshAutomaticMeshSettings(forcedResource, 7);
+    const patch = buildAutomaticMeshToggleMergePatch({ scene, enabled: false, prepared });
+    expect(patch.universe).toEqual(patch.study.universe_mesh);
+    expect(patch.universe).toMatchObject({
+      mode: "manual", size: [36e-9, 24e-9, 24e-9],
+      airbox_hmin: null, minimum_element_size: null, hmin: null,
+      airbox_hmax: 4.8e-9, maximum_element_size: null, hmax: null,
+      airbox_curvature_factor: null, curvature_factor: null,
+      custom: "preserved",
+    });
+  });
+
   it("does not synthesize manual targets when no current report is available", () => {
     const patch = buildAutomaticMeshToggleMergePatch({
       bodyId: undefined,
@@ -302,6 +371,21 @@ describe("automatic mesh toggle scene patch", () => {
       study: {
         automatic_mesh: { body_object_ids: ["body-b"] },
       },
+    });
+  });
+
+  it("removes the disabled body from the forced sizing subset", () => {
+    const patch = buildAutomaticMeshToggleMergePatch({
+      bodyId: "body-a",
+      enabled: false,
+      scene: {
+        ...automaticScene,
+        study: { automatic_mesh: { body_object_ids: ["body-a", "body-b"], forced_body_object_ids: ["body-a"] } },
+      },
+      prepared: null,
+    });
+    expect(patch).toEqual({
+      study: { automatic_mesh: { body_object_ids: ["body-b"], forced_body_object_ids: null } },
     });
   });
 

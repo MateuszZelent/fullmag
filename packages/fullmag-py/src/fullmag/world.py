@@ -2685,18 +2685,22 @@ class GeometryMeshHandle:
     def __init__(self, owner: MagnetHandle | _AuxiliaryMeshOwner) -> None:
         self._owner = owner
 
-    def auto(self, enabled: bool) -> "GeometryMeshHandle":
-        """Request local FEM sizing of this magnet during study preparation."""
+    def auto(self, enabled: bool, *, force: bool = False) -> "GeometryMeshHandle":
+        """Request local FEM sizing, optionally replacing authored size limits."""
         self._owner._assert_active_context()
         if type(enabled) is not bool:
             raise TypeError("body.mesh.auto(enabled) requires a bool")
+        if type(force) is not bool:
+            raise TypeError("body.mesh.auto force requires a bool")
+        if force and not enabled:
+            raise ValueError("body.mesh.auto force requires enabled=True")
         if not isinstance(self._owner, MagnetHandle):
             raise ValueError("body.mesh.auto requires a magnetic FEM object")
         object_id = self._owner.object_id or self._owner._name
         if enabled:
-            _state._automatic_mesh_objects.add(object_id)
+            _state._automatic_mesh_objects[object_id] = force
         else:
-            _state._automatic_mesh_objects.discard(object_id)
+            _state._automatic_mesh_objects.pop(object_id, None)
         return self
 
     def __call__(
@@ -3716,7 +3720,7 @@ class _WorldState:
     _api_surface: str = "flat"
     _study_universe: StudyUniverseConfig | None = None
     _automatic_airbox: dict[str, float | int] | None = None
-    _automatic_mesh_objects: set[str] = field(default_factory=set)
+    _automatic_mesh_objects: dict[str, bool] = field(default_factory=dict)
     _domain_mesh_source: str | None = None
     _domain_region_markers: list[dict[str, object]] | None = None
     _domain_marker_owners: list[dict[str, object]] | None = None
@@ -7117,6 +7121,7 @@ class StudyAirboxHandle:
         self,
         enabled: bool,
         *,
+        force: bool = False,
         field_atol: float | None = None,
         field_rtol: float | None = None,
         max_dofs: int | None = None,
@@ -7124,13 +7129,18 @@ class StudyAirboxHandle:
         """Request a FEM Poisson domain and local mesh sizes during preparation.
 
         field_atol is in A/m, field_rtol is dimensionless, and max_dofs
-        is a positive bound on potential degrees of freedom.
+        is a positive bound on potential degrees of freedom. Force lets
+        preparation choose new air size targets and grading.
         """
         if self._owner_state is not _state.current():
             raise RuntimeError("airbox handle belongs to a different authoring context")
         if type(enabled) is not bool:
             raise TypeError("study.airbox.auto(enabled) requires a bool")
-        options: dict[str, float | int] = {}
+        if type(force) is not bool:
+            raise TypeError("study.airbox.auto force requires a bool")
+        if force and not enabled:
+            raise ValueError("study.airbox.auto force requires enabled=True")
+        options: dict[str, float | int] = {"force": True} if force else {}
         for name, value in (("field_atol", field_atol), ("field_rtol", field_rtol)):
             if value is None:
                 continue
@@ -10665,6 +10675,9 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
         automatic["airbox"] = dict(_state._automatic_airbox)
     if _state._automatic_mesh_objects:
         automatic["body_object_ids"] = sorted(_state._automatic_mesh_objects)
+        forced = sorted(object_id for object_id, force in _state._automatic_mesh_objects.items() if force)
+        if forced:
+            automatic["forced_body_object_ids"] = forced
     if not explicit_mesh_api and not automatic:
         return None
     if automatic and _state._backend == "fdm":

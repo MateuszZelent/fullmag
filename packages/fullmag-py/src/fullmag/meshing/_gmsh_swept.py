@@ -3937,6 +3937,7 @@ def _generate_padded_layered_box_airbox_mesh(
         gmsh.model.setPhysicalName(2, 10, "mag_air_interface")
 
         from ._gmsh_occ import (
+            AUTOMATIC_AIR_OWNER,
             _add_periodic_boundary_physical_groups,
             _configure_axis_periodic_surfaces,
             _scale_periodic_boundary_pairs,
@@ -4046,6 +4047,39 @@ def _generate_padded_layered_box_airbox_mesh(
         )
 
         preexisting_fields = [int(body_upper_restricted), int(airbox_field)]
+        component_volume_tags = {geometry.geometry_name: body_volumes}
+        automatic_air_fields = [
+            field["params"] for field in final_options.size_fields
+            if field.get("automatic") is True
+            and field.get("params", {}).get("GeometryName") == AUTOMATIC_AIR_OWNER
+        ]
+        if automatic_air_fields:
+            if AUTOMATIC_AIR_OWNER in component_volume_tags:
+                raise ValueError("automatic thin-film mesh requires an unambiguous air volume")
+            component_volume_tags[AUTOMATIC_AIR_OWNER] = air_volumes
+
+            # A local size field can be invisible to the volume mesher if the
+            # surrounding tetrahedra have no vertices inside its small core.
+            # Seed the interiors of measured offending air cells.
+            seeds = {}
+            outer_low, outer_high = np.array([xmin, ymin, zmin]), np.array([xmax, ymax, zmax])
+            body_low = np.array([-half_x, -half_y, body_bottom])
+            body_high = np.array([half_x, half_y, body_top])
+            for params in automatic_air_fields:
+                if "InteriorSeed" not in params:
+                    continue
+                point = np.asarray(params["InteriorSeed"], dtype=float) * SCALE
+                if not (np.all(point > outer_low + 1e-8) and np.all(point < outer_high - 1e-8)):
+                    continue
+                if np.all(point >= body_low - 1e-8) and np.all(point <= body_high + 1e-8):
+                    continue
+                key = tuple(point.round(9))
+                h = float(params["VIn"]) * SCALE
+                seeds[key] = min(seeds.get(key, h), h)
+            if seeds:
+                tags = [gmsh.model.geo.addPoint(*point, h) for point, h in sorted(seeds.items())]
+                gmsh.model.geo.synchronize()
+                gmsh.model.mesh.embed(0, tags, 3, air_volume)
         _apply_mesh_options(
             gmsh,
             body_hmax_scaled,
@@ -4054,7 +4088,7 @@ def _generate_padded_layered_box_airbox_mesh(
             hscale=SCALE,
             preexisting_field_ids=preexisting_fields,
             airbox_maximum_element_size=h_outer_scaled,
-            component_volume_tags={geometry.geometry_name: body_volumes},
+            component_volume_tags=component_volume_tags,
             component_surface_tags={geometry.geometry_name: interface_surfaces},
         )
         with _GmshProgressLogger(gmsh):
