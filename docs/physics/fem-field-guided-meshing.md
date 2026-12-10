@@ -309,8 +309,14 @@ surface facets can substantially underestimate the aperture. In that case
 one additional pilot limits the curvature factor to 0.60 or the tighter
 authored value. All field sources, probes and normal segments are then
 recomputed. Both pilots use the same screening rule during preview.
-A lost cavity marker interrupts preparation. A gap between separate bodies
-cannot stand in for a missing same-body clearance.
+Every sampled subcell passage must have a new same-body air segment
+whose midpoint lies within half its original width of the original
+midpoint. This spatial check allows facet motion while rejecting a new
+sample from a distant hole in the same strip. It runs on the refined
+pilot and on each realized candidate. Missing pilot coverage stops
+preparation. Missing candidate coverage fails its geometry check.
+This locality rule is a sampling safeguard, not a count of connected
+components.
 
 For such a narrow air passage the initial target is $t=0.59 w/(2 N_a)$
 with $N_a=4$. Its transverse footprint uses $b=N_a t$. In the affected

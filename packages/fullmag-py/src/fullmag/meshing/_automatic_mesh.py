@@ -25,7 +25,7 @@ from ._mesh_features import AIR_GAP_CELLS, MAGNETIC_LAYER_CELLS, discover_featur
 from ._mesh_targets import SharedDomainBuildReport, _resolve_requested_partition_hmaxs
 
 
-ALGORITHM = "fullmag.automatic-fem-mesh.v6"
+ALGORITHM = "fullmag.automatic-fem-mesh.v7"
 CAVITY_PILOT_CURVATURE = 0.60
 GROWTH_PROFILES = (1.50, 1.30, 1.15)
 MAX_PROFILE_ATTEMPTS = 3
@@ -301,6 +301,22 @@ def _discover(mesh, air_markers, body_markers):
     ]
 
 
+def _missing_cavity_markers(required, observed):
+    """Match local air samples even when the same solid has multiple holes."""
+    centers = defaultdict(list)
+    for feature in observed:
+        if feature.same_body_marker is not None:
+            centers[feature.same_body_marker].append(0.5 * np.add(feature.start_m, feature.end_m))
+    missing = set()
+    for feature in required:
+        wall = feature.same_body_marker
+        center = 0.5 * np.add(feature.start_m, feature.end_m)
+        radius = 0.5 * np.linalg.norm(np.subtract(feature.end_m, feature.start_m))
+        if not any(np.linalg.norm(point - center) <= radius for point in centers[wall]):
+            missing.add(wall)
+    return missing
+
+
 def _feature_namespace(features):
     return {(feature.kind, feature.same_body_marker or feature.marker) for feature in features}
 
@@ -561,12 +577,12 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
         # For body-only sizing, use the air rays to detect concavity without
         # applying any of their size requests to the manual air domain.
         observed = _discover(mesh, air_markers or body_markers, body_markers)
-        return observed, {f.same_body_marker for f in observed if _subcell_cavity(f, hints.hmax)}
+        return observed, [f for f in observed if _subcell_cavity(f, hints.hmax)]
 
-    features, cavity_markers = inspect_pilot(pilot)
+    features, cavities = inspect_pilot(pilot)
     screen_tetrahedra = int(pilot.n_elements)
     curvature = pilot_universe.get("airbox_curvature_factor")
-    if cavity_markers and (curvature is None or curvature > CAVITY_PILOT_CURVATURE):
+    if cavities and (curvature is None or curvature > CAVITY_PILOT_CURVATURE):
         curvature = CAVITY_PILOT_CURVATURE
         pilot, refined_markers = build_pilot({**pilot_universe, "airbox_curvature_factor": curvature})
         if refined_markers != marker_by_name:
@@ -574,9 +590,10 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
         features, refined_cavities = inspect_pilot(pilot)
         # Better faceting can move a measured aperture above hmax. Losing
         # its wall identity altogether makes the pilot unreliable.
-        if not cavity_markers.issubset({f.same_body_marker for f in features}):
+        if _missing_cavity_markers(cavities, features):
             raise ValueError("curvature pilot lost a sampled same-body clearance")
-        cavity_markers = refined_cavities
+        cavities = refined_cavities
+    cavity_markers = {f.same_body_marker for f in cavities}
     if not do_air:
         features = [f for f in features if f.kind == "ferromagnet"]
     sampled_names = materials if do_air else sorted(selected_bodies)
@@ -675,12 +692,15 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
     def assess_candidate(mesh, refinement):
         # Measure newly traced normals on the realized interfaces, whose
         # position can move with CAD faceting. Keep the field anchors fixed.
-        final_features = _discover(mesh, air_markers, body_markers)
-        missing_scopes = sorted(_feature_namespace(features) - _feature_namespace(final_features))
+        final_features = _discover(mesh, air_markers or cavity_markers, body_markers)
+        missing = _feature_namespace(features) - _feature_namespace(final_features)
+        missing.update(("air_gap", marker) for marker in _missing_cavity_markers(cavities, final_features))
+        if not do_air:
+            final_features = [f for f in final_features if f.kind == "ferromagnet"]
         measurements = measure_features(mesh, final_features)
         failed = [row for row in measurements["features"] if not row["pass"]]
-        measurements["missing_scopes"] = missing_scopes
-        measurements["pass"] = not (failed or missing_scopes)
+        measurements["missing_scopes"] = sorted(missing)
+        measurements["pass"] = not (failed or missing)
         corrections = []
         field = None
         if reference is not None:

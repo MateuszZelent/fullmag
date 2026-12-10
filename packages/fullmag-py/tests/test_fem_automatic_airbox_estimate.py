@@ -168,6 +168,17 @@ def test_bore_normal_retains_its_full_length_but_localizes_the_curvature_limit()
     }
 
 
+def test_distant_hole_in_the_same_body_cannot_replace_a_lost_cavity():
+    def bore(x, z=0, marker=2):
+        return Feature((x - 1, 0, z), (x + 1, 0, z), 0, 0.5, "air_gap", same_body_marker=marker)
+
+    pilot = [bore(-4), bore(4)]
+    observed = [bore(-4, z=0.3), bore(4, marker=1)]
+    assert automatic_mesh._missing_cavity_markers(pilot, observed) == {2}
+    observed.append(bore(4, z=0.4))
+    assert not automatic_mesh._missing_cavity_markers(pilot, observed)
+
+
 @pytest.mark.parametrize("fine_region", ["body", "air", "override"])
 def test_estimate_rejects_excessive_pilot_before_calling_gmsh(fine_region):
     geometry = fm.Box((2e-6, 2e-6, 2e-6), name="cube_geom")
