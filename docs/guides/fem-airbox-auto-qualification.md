@@ -56,6 +56,74 @@ i dolnego limitu rozmiaru elementu. Odczytaj wynik w **Airbox → Mesh →
 Parameters** oraz w **Mesh** odpowiedniego obiektu. **Edit manually**
 umożliwia ręczną edycję parametrów z ostatniej udanej próby bieżącej rewizji.
 
+## Otwór w górnym pasku i ponowna kontrola granicy
+
+Wersja `fullmag.automatic-fem-mesh.v6` z commita
+`3723e8dc236624b75b8ddcdae19a25c8c1c99bbe` rozróżnia ściany jednego
+obiektu i powierzchnie różnych obiektów. Przykłady
+[CPU](../../examples/airbox_auto_qualification/airbox_perforated_cpu.py)
+i [GPU](../../examples/airbox_auto_qualification/airbox_perforated_gpu.py)
+odejmują walec o średnicy 3 nm od górnego paska. Oś walca przebiega przez
+x = 4 nm i y = 0. Dolny pasek jest pełny.
+
+Pierwsza siatka miała 1 858 Tet4. Pięć sond znalazło przeciwległe ściany
+tego samego paska. Najkrótszy prześwit miał 2,309 nm przy początkowym
+`hmax` równym 4 nm. Po ograniczeniu współczynnika krzywizny do 0,60
+siatka wstępna miała 3 883 Tet4, 13 takich sond i minimum 2,913 nm.
+Najmniejszy lokalny cel w powietrzu wyniósł 0,215 nm.
+Ostateczna siatka przeszła 130 kontroli geometrycznych, w tym osiem
+ponownie wyznaczonych odcinków powietrza między ścianami górnego paska.
+Otwór pominięty przez pierwszą siatkę lub wszystkie sondy może pozostać
+niewykryty. Liczba sond zależy od triangulacji.
+
+Poniższe wyniki pochodzą z przygotowania siatki dla obu żądań urządzenia
+w każdej geometrii. W parach porównano współrzędne, łączność, znaczniki
+i wyniki pomiarów. Wszystkie pary dały identyczne dane oraz status
+`measured`. Natywne wykonanie kroku solvera dla tej wersji wymaga osobnej
+kwalifikacji. Historyczne wyniki solvera dla pełnych pasków i powłok
+podano w dalszej części.
+
+| Geometria | Airbox [nm] | Tet4 | DOF P2 | Sondy geometrii | Wskaźnik pola | Wskaźnik granicy |
+|---|---|---:|---:|---:|---:|---:|
+| Pełne paski | 36 × 24 × 24 | 77 536 | 105 777 | 129/129 | 0,9040 | 0,9702 |
+| Powłoki | 60 × 60 × 28 | 232 553 | 314 001 | 142/142 | 0,9415 | 0,4360 |
+| Paski z otworem | 36 × 24 × 24 | 286 834 | 387 178 | 130/130 | 0,8847 | 0,8673 |
+
+Każdy wskaźnik to największy stosunek odpowiedniego błędu do limitu.
+Po korekcie sumowania strumieni na krawędziach i w narożnikach błąd
+w płaskiej szczelinie wyniósł 9 956,30 A/m dla marginesu 3 nm oraz
+2 323,83 A/m dla 6 nm przy limicie 2 395,09 A/m. Dla pasków z otworem
+wskaźnik granicy zmalał z 3,274 do 0,867. Gradacja 1,50 spełniła wymagania
+w pierwszej próbie dla otworu. Przy 1,30 pozostał wskaźnik pola 1,125
+po dwóch poprawkach. Zachowano tolerancje 3 000 A/m i 4% oraz budżet
+480 000 DOF P2.
+
+### Niezależny pomiar wokół otworu
+
+Wybierz komórki górnego paska o środkach w zakresie 2,5 < z < 5,5 nm.
+Porównaj dwa pierścienie 1,5 ≤ r < 2,0 nm wokół osi otworu i wokół osi
+kontrolnej przy x = −4 nm, y = 0. Rozmiar liniowy elementu definiujemy
+jako pierwiastek sześcienny z objętości V. Mediana ∛V wyniosła 0,1452 nm
+przy otworze (4 448 Tet4) i 0,1931 nm w kontroli (2 194 Tet4). Spadek
+wyniósł 24,8%. Każdy z 12 sektorów po 30° przy otworze miał mniejszą medianę
+niż cały pierścień kontrolny.
+
+Przetnij tetraedry prostymi, ograniczając ich parametr do przedziału,
+w którym wszystkie współrzędne barycentryczne są nieujemne. Posortuj
+odcinki według początku, sprawdź ciągłość pokrycia i porównaj najdłuższą
+cięciwę z limitem wyliczonym z rzeczywistej długości przekroju.
+
+| Przekrój | Liczba linii | Tet4 na linię | Najdłuższa cięciwa | Limit |
+|---|---:|---:|---:|---:|
+| Średnice w powietrzu na z = 3,27, 4,17 i 4,86 nm, kąty od 7° co 15° | 36 | 32–41 | 0,359 nm | ¼ szerokości |
+| Pionowo przez materiał przy r = 1,85 nm, kąty od 7° co 15° | 24 | 35–47 | 0,456 nm | ⅓ grubości |
+
+Zmierzona średnica wyniosła 2,9935–2,9986 nm. Największa odchyłka końca
+odcinka od powierzchni CAD wyniosła 0,0035 nm. Wszystkie 60 linii spełniło
+kryteria długości i pokrycia. W tym przykładzie sprawdzono również dziewięć
+przekrojów obu pasków i szczeliny zgodnie z tabelą na początku przewodnika.
+Najdłuższe cięciwy wyniosły 0,607 nm w szczelinie i 0,760 nm w materiale.
+
 ## Kwalifikacja doboru gradacji z 10 grudnia 2026
 
 Weryfikacja algorytmu gradacji dotyczy commita `852390207f5a648d4bfa5ec87bbf70c57ce12033`. Próby w grupie
