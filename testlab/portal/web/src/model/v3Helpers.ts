@@ -992,7 +992,10 @@ export function replaceWizardMx3Criteria(
   return [...rows.filter(row => row.sourceLine == null), ...mx3ExpectsToWizardCriteria(expects)];
 }
 
-export function wizardCriterionIssue(row: WizardCriterionDraft): string | null {
+export function wizardCriterionIssue(row: WizardCriterionDraft, sourceKind?: StudySourceKind): string | null {
+  if (row.mode === "oracle_mumax3" && sourceKind === "fullmag_python") {
+    return "To kryterium wymaga źródła MuMax3. Wybierz stałą wartość albo wróć do skryptu .mx3.";
+  }
   if (!row.metricKey.trim()) return "Podaj nazwę obserwabli.";
   if (row.mode !== "oracle_mumax3") {
     if (!row.expectedValue.trim() || !Number.isFinite(Number(row.expectedValue))) {
@@ -1019,7 +1022,7 @@ export function appendWizardOraclePreset(
     /^\s*(?:Dind|Dbulk)\s*=\s*[+-]?0(?:\.0*)?(?:e[+-]?\d+)?\s*;?\s*(?:\/\/[^\n]*)?$/gim,
     "",
   );
-  const dmiActive = /\b(?:(?:ext_(?:Inter|Scale))?D(?:ind|bulk)|Include)\b/i.test(cleanedMx3);
+  const dmiActive = /\b(?:(?:ext_(?:Inter|Scale))?D(?:ind|bulk)|Include|TableAddAs|TableAddVar)\b/i.test(cleanedMx3);
   const templates =
     preset === "m_average"
       ? [
@@ -1060,10 +1063,11 @@ export function buildAssertionsFromWizardCriteria(
   criteria: readonly WizardCriterionDraft[],
   stepId: string,
   reservedIds: readonly string[] = [],
+  sourceKind?: StudySourceKind,
 ): (NumericCloseAssertion | ParityCloseAssertion)[] {
   const used = new Set(reservedIds);
   return criteria.map((row, i) => {
-    const issue = wizardCriterionIssue(row);
+    const issue = wizardCriterionIssue(row, sourceKind);
     if (issue) throw new Error(`Kryterium ${i + 1} (${row.id}): ${issue}`);
     const field = row.metricKey.trim();
     const assertionId = allocateUniqueId(row.id.trim() || field, used, row.sourceLine, i);

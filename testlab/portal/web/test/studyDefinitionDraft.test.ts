@@ -122,6 +122,7 @@ test("supports switching criteria between numeric.close and MuMax3 parity.close,
     gpu_model: "RTX 4090",
     created_at: "2026-12-10T18:00:00Z",
     observables: { mx_final: 0.9912, e_total_final: -1.2e-17 },
+    observable_artifact: { path: "observables.json", sha256: "c".repeat(64) },
     ovf_summary: {
       file: "final_m.ovf",
       sha256: "b".repeat(64),
@@ -164,8 +165,8 @@ test("supports switching criteria between numeric.close and MuMax3 parity.close,
     assert.equal(frozenMx.reference.sha256, undefined);
     assert.equal(frozenMx.reference.source, "mumax3_oracle");
     assert.equal(frozenMx.reference.oracle_run_id, "run_mx_99");
-    assert.equal(frozenMx.reference.oracle_artifact_path, "final_m.ovf");
-    assert.equal(frozenMx.reference.oracle_artifact_sha256, "b".repeat(64));
+    assert.equal(frozenMx.reference.oracle_artifact_path, "observables.json");
+    assert.equal(frozenMx.reference.oracle_artifact_sha256, "c".repeat(64));
   }
 
   // Switching row kind numeric.close -> parity.close works cleanly

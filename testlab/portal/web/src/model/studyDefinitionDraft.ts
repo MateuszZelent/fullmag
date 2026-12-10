@@ -34,7 +34,7 @@ export function isMx3DmiActive(mx3Source?: string | null): boolean {
     /^\s*(?:Dind|Dbulk)\s*=\s*[+-]?0(?:\.0*)?(?:e[+-]?\d+)?\s*;?\s*(?:\/\/[^\n]*)?$/gim,
     "",
   );
-  return /\b(?:(?:ext_(?:Inter|Scale))?D(?:ind|bulk)|Include)\b/i.test(cleaned);
+  return /\b(?:(?:ext_(?:Inter|Scale))?D(?:ind|bulk)|Include|TableAddAs|TableAddVar)\b/i.test(cleaned);
 }
 
 export function toEditableRows(assertions: readonly ScenarioAssertion[]): EditableAssertionRow[] {
@@ -114,6 +114,81 @@ export interface StudyLiveScriptDraft {
   readonly translation: Mx3TranslateResponse | null;
 }
 
+export interface SavedOracleScript {
+  readonly versionId: string;
+  readonly content: string;
+  readonly sha256: string;
+}
+
+export function savedOracleScriptSha(
+  versionId: string,
+  currentSource: string | undefined,
+  saved: SavedOracleScript | null,
+): string | null {
+  return saved?.versionId === versionId && currentSource === saved.content &&
+    /^[a-f0-9]{64}$/i.test(saved.sha256) ? saved.sha256 : null;
+}
+
+export function oracleReferenceForSource(
+  response: OracleReferenceResponse | null,
+  scope: { scenarioId: string; versionId: string; scriptSha256: string | null },
+): OracleReferenceResponse | null {
+  return scope.scriptSha256 && response?.scenario_id === scope.scenarioId &&
+    response.version_id === scope.versionId && response.script_sha256 === scope.scriptSha256
+    ? response : null;
+}
+
+export function oracleObservableArtifact(reference: OracleReferenceResponse | null) {
+  const artifact = reference?.observable_artifact;
+  return reference?.found && reference.lab_run_id && reference.attempt_id &&
+    artifact?.path === "observables.json" && /^[a-f0-9]{64}$/i.test(artifact.sha256) ? artifact : null;
+}
+
+/** Stop polling at the first terminal snapshot and ignore any read completed after cleanup. */
+export function watchOracleReference(
+  read: () => Promise<OracleReferenceResponse>,
+  receive: (result: OracleReferenceResponse) => void,
+  onError: () => void,
+): () => void {
+  let active = true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const refresh = async () => {
+    try {
+      const result = await read();
+      if (!active) return;
+      receive(result);
+      if (!result.inflight_run) return;
+    } catch {
+      if (!active) return;
+      onError();
+    }
+    timer = setTimeout(() => void refresh(), 3000);
+  };
+  void refresh();
+  return () => { active = false; clearTimeout(timer); };
+}
+
+export function updateEditableAssertion(
+  row: EditableAssertionRow,
+  patch: Partial<EditableAssertionRow>,
+): EditableAssertionRow {
+  const updated = { ...row, ...patch };
+  if ("field" in patch && row.kind === "parity.close" && row.referenceField === row.field) {
+    return { ...updated, referenceField: updated.field };
+  }
+  if ("expectedValue" in patch && patch.expectedValue !== row.expectedValue) {
+    return {
+      ...updated,
+      referenceSha256: "",
+      ...(row.referenceSource === "mumax3_oracle" || row.oracleRunId ? {
+        referenceSource: "", oracleRunId: "", oracleArtifactPath: "", oracleArtifactSha256: "",
+        description: updated.description.startsWith("Zamrożono z MuMax3 Oracle (") ? "" : updated.description,
+      } : {}),
+    };
+  }
+  return updated;
+}
+
 export function retainedDefinitionRows(rows: readonly EditableAssertionRow[], stepId: string) {
   return rows.filter(
     (row) =>
@@ -177,17 +252,28 @@ export function createOracleParityRow(params: {
   };
 }
 
+export function editableParitySource(row: EditableAssertionRow): ParityCloseAssertion["baseline"]["source"] | null {
+  if (row.kind !== "parity.close") return null;
+  return row.baselineSource ?? (row.raw.kind === "parity.close" ? row.raw.baseline.source : "oracle_mumax3");
+}
+
 export function switchEditableRowKind(
   row: EditableAssertionRow,
   nextKind: "numeric.close" | "parity.close",
   oracleObservedValue?: number,
 ): EditableAssertionRow {
-  if (row.kind === nextKind) return row;
-  const field = row.field.trim() || "mx_final";
-  const artifact = row.artifact.trim() || "observables.json";
+  if (row.kind === nextKind && (
+    nextKind !== "parity.close" || (editableParitySource(row) === "oracle_mumax3" &&
+      !(row.raw.kind === "parity.close" && row.raw.baseline.variant_id))
+  )) return row;
+  const field = row.field.trim();
+  const artifact = row.artifact.trim();
+  const metadata = row.raw.kind === "parity.close" || row.raw.kind === "numeric.close"
+    ? { norm: row.raw.norm, source_line: row.raw.source_line } : {};
   if (nextKind === "parity.close") {
     const baselineField = row.referenceField.trim() || field;
     const raw: ParityCloseAssertion = {
+      ...metadata,
       assertion_id: row.assertion_id,
       step_id: row.step_id,
       kind: "parity.close",
@@ -206,6 +292,7 @@ export function switchEditableRowKind(
       referenceField: baselineField,
       baselineSource: "oracle_mumax3",
       referenceSha256: "",
+      referenceSource: "",
       oracleRunId: "",
       oracleArtifactPath: "",
       oracleArtifactSha256: "",
@@ -216,14 +303,15 @@ export function switchEditableRowKind(
   const fallbackVal =
     oracleObservedValue !== undefined && Number.isFinite(oracleObservedValue)
       ? String(oracleObservedValue)
-      : row.expectedValue.trim() || "0";
+      : row.expectedValue.trim();
   const raw: NumericCloseAssertion = {
+    ...metadata,
     assertion_id: row.assertion_id,
     step_id: row.step_id,
     kind: "numeric.close",
     actual: { artifact, field },
     reference: { field: row.referenceField.trim() || field },
-    expected_value: Number(fallbackVal),
+    ...(fallbackVal ? { expected_value: Number(fallbackVal) } : {}),
     atol: Number(row.atol) || 0,
     rtol: Number(row.rtol) || 0,
     unit: row.unit || "1",
@@ -236,9 +324,16 @@ export function switchEditableRowKind(
     field,
     referenceField: row.referenceField.trim() || field,
     baselineSource: undefined,
+    referenceSource: "",
     expectedValue: fallbackVal,
     raw,
   };
+}
+
+function isCalibrationTarget(row: EditableAssertionRow, stepId: string): boolean {
+  return (row.kind === "numeric.close" || row.kind === "parity.close") &&
+    row.step_id === stepId && row.artifact.trim() === "observables.json" &&
+    (!row.referenceField.trim() || row.referenceField.trim() === row.field.trim());
 }
 
 export function appendOraclePresetRows(
@@ -249,7 +344,7 @@ export function appendOraclePresetRows(
 ): EditableAssertionRow[] {
   const existingFields = new Set(
     rows
-      .filter((r) => r.kind === "numeric.close" || r.kind === "parity.close")
+      .filter((r) => isCalibrationTarget(r, stepId))
       .map((r) => r.field.trim()),
   );
   const existingIds = new Set(rows.map((r) => r.assertion_id.trim()));
@@ -334,6 +429,25 @@ export function defaultSelectedCalibrationFields(
   return selected;
 }
 
+export function freezeOracleRow(row: EditableAssertionRow, oracleRef: OracleReferenceResponse, field: string): EditableAssertionRow {
+  const artifact = oracleObservableArtifact(oracleRef);
+  const measured = oracleRef.observables[field];
+  if (!artifact || !oracleRef.lab_run_id || typeof measured !== "number" || !Number.isFinite(measured)) {
+    throw new Error("Brak wartości w potwierdzonym artefakcie observables.json tej próby MuMax3.");
+  }
+  return {
+    ...switchEditableRowKind(row, "numeric.close", measured),
+    expectedValue: String(measured),
+    referenceField: field,
+    referenceSha256: "",
+    referenceSource: "mumax3_oracle",
+    oracleRunId: oracleRef.lab_run_id,
+    oracleArtifactPath: artifact.path,
+    oracleArtifactSha256: artifact.sha256,
+    description: `Zamrożono z MuMax3 Oracle (${oracleRef.lab_run_id} · ${artifact.path})`,
+  };
+}
+
 export function applyOracleCalibrationSelection(
   rows: readonly EditableAssertionRow[],
   params: {
@@ -343,78 +457,33 @@ export function applyOracleCalibrationSelection(
     readonly oracleRef: OracleReferenceResponse;
   },
 ): EditableAssertionRow[] {
-  const selectedSet = new Set(params.selectedFields.map((f) => f.trim()).filter(Boolean));
-  if (selectedSet.size === 0) return [...rows];
-
-  const catalogByField = new Map(CALIBRATION_OBSERVABLE_CATALOG.map((c) => [c.field, c]));
-  const existingIds = new Set(rows.map((r) => r.assertion_id.trim()));
-  const touchedFields = new Set<string>();
-  const ovfFile = params.oracleRef.ovf_summary?.file || "table.txt";
-  const ovfSha = params.oracleRef.ovf_summary?.sha256 || "";
-  const oracleRunId = params.oracleRef.lab_run_id || "";
+  const { stepId, oracleRef, mode } = params;
+  if (!oracleRef.found) return [...rows];
+  const remaining = new Set(params.selectedFields.filter((field) =>
+    Object.hasOwn(oracleRef.observables, field) && Number.isFinite(oracleRef.observables[field])));
+  if (!remaining.size) return [...rows];
+  const selected = new Set(remaining);
+  const existingIds = new Set(rows.map((row) => row.assertion_id.trim()));
+  const apply = (row: EditableAssertionRow, field: string) => mode === "freeze"
+    ? freezeOracleRow(row, oracleRef, field)
+    : switchEditableRowKind(row, "parity.close");
 
   const updated = rows.map((row) => {
-    if (row.kind !== "numeric.close" && row.kind !== "parity.close") return row;
     const field = row.field.trim();
-    if (!selectedSet.has(field)) return row;
-    const val = params.oracleRef.observables[field];
-    touchedFields.add(field);
-    if (params.mode === "parity") {
-      return switchEditableRowKind(row, "parity.close");
-    }
-    if (typeof val !== "number" || !Number.isFinite(val)) return row;
-    const asNumeric = switchEditableRowKind(row, "numeric.close", val);
-    return {
-      ...asNumeric,
-      expectedValue: String(val),
-      referenceSha256: "",
-      referenceSource: "mumax3_oracle",
-      oracleRunId,
-      oracleArtifactPath: ovfFile,
-      oracleArtifactSha256: ovfSha,
-      description: `Zamrożono z MuMax3 Oracle (${oracleRunId || "cache"} · ${ovfFile})`,
-    };
+    if (!isCalibrationTarget(row, stepId) || !selected.has(field)) return row;
+    remaining.delete(field);
+    return apply(row, field);
   });
-
-  const additions: EditableAssertionRow[] = [];
-  for (const field of params.selectedFields) {
-    if (touchedFields.has(field)) continue;
-    const val = params.oracleRef.observables[field];
-    const meta = catalogByField.get(field) ?? {
-      field,
-      label: field,
-      unit: field.startsWith("e_") ? "J" : "1",
-      defaultAtol: field.startsWith("e_") ? "1e-24" : "0.001",
-      defaultRtol: field.startsWith("e_") ? "0.01" : "0",
-      isEnergy: field.startsWith("e_"),
-    };
-    const baseParity = createOracleParityRow({
-      stepId: params.stepId,
-      field,
-      atol: meta.defaultAtol,
-      rtol: meta.defaultRtol,
-      unit: meta.unit,
-      existingIds,
+  for (const field of remaining) {
+    const meta = CALIBRATION_OBSERVABLE_CATALOG.find((item) => item.field === field);
+    if (!meta) continue;
+    const row = createOracleParityRow({
+      stepId, field, atol: meta.defaultAtol, rtol: meta.defaultRtol, unit: meta.unit, existingIds,
     });
-    existingIds.add(baseParity.assertion_id);
-    if (params.mode === "parity") {
-      additions.push(baseParity);
-    } else if (typeof val === "number" && Number.isFinite(val)) {
-      const frozen = switchEditableRowKind(baseParity, "numeric.close", val);
-      additions.push({
-        ...frozen,
-        expectedValue: String(val),
-        referenceSha256: "",
-        referenceSource: "mumax3_oracle",
-        oracleRunId,
-        oracleArtifactPath: ovfFile,
-        oracleArtifactSha256: ovfSha,
-        description: `Zamrożono z MuMax3 Oracle (${oracleRunId || "cache"} · ${ovfFile})`,
-      });
-    }
+    existingIds.add(row.assertion_id);
+    updated.push(apply(row, field));
   }
-
-  return [...updated, ...additions];
+  return updated;
 }
 
 export function buildAssertionsFromEditable(rows: readonly EditableAssertionRow[]): ScenarioAssertion[] {
@@ -511,6 +580,16 @@ export function buildAssertionsFromEditable(rows: readonly EditableAssertionRow[
       ...(desc ? { description: desc } : {}),
     };
   });
+}
+
+export function definitionRequiresOracle(
+  versionId: string,
+  saved: readonly ScenarioAssertion[],
+  draft?: Pick<StudyLiveScriptDraft, "versionId" | "assertionsDirty" | "assertionRows"> | null,
+): boolean {
+  return draft?.versionId === versionId && draft.assertionsDirty
+    ? draft.assertionRows.some(row => editableParitySource(row) === "oracle_mumax3")
+    : saved.some(assertion => assertion.kind === "parity.close" && assertion.baseline.source === "oracle_mumax3");
 }
 
 export function definitionAssertionsForVersion(

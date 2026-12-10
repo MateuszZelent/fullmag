@@ -49,9 +49,17 @@ import {
   CALIBRATION_OBSERVABLE_CATALOG,
   createOracleParityRow,
   defaultSelectedCalibrationFields,
+  editableParitySource,
+  freezeOracleRow,
+  oracleObservableArtifact,
+  oracleReferenceForSource,
+  savedOracleScriptSha,
   retainedDefinitionRows,
   switchEditableRowKind,
   toEditableRows,
+  updateEditableAssertion,
+  watchOracleReference,
+  type SavedOracleScript,
   type EditableAssertionRow,
   type StudyLiveScriptDraft,
 } from "../model/studyDefinitionDraft";
@@ -75,6 +83,8 @@ export interface StudyDefinitionTabProps {
   readonly version: ScenarioVersionRecord;
   readonly recentRuns: readonly LabRunRecord[];
   readonly liveDraft?: StudyLiveScriptDraft | null;
+  readonly oracleRefresh?: number;
+  readonly onOracleCalibrationStarted: (versionId: string) => void;
   readonly onVersionCreated: (updated: ScenarioDetailRecord, newVersionId: string) => void;
   readonly onDraftScriptsChange?: (draft: StudyLiveScriptDraft | null) => void;
   readonly onProceedToVariants?: () => void;
@@ -109,13 +119,12 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   // MuMax3 Oracle calibration reference state
-  const [oracleRef, setOracleRef] = useState<OracleReferenceResponse | null>(null);
+  const [receivedOracleRef, setOracleRef] = useState<OracleReferenceResponse | null>(null);
   const [loadingOracleRef, setLoadingOracleRef] = useState(false);
   const [runningOracleCalibration, setRunningOracleCalibration] = useState(false);
   const [selectedCalibFields, setSelectedCalibFields] = useState<string[]>([]);
   const lastOracleAttemptRef = useRef<string | null>(null);
-  const mx3SourceRef = useRef<string | undefined>(undefined);
-  mx3SourceRef.current = fileContents["reference.mx3"];
+  const [savedMx3, setSavedMx3] = useState<SavedOracleScript | null>(null);
 
   // Side-by-side .mx3 -> Fullmag translator & multi-file compare state
   const [editorLayout, setEditorLayout] = useState<"split" | "files">(() =>
@@ -160,6 +169,12 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     fileContents["reference.mx3"] !== undefined;
   const isDraftAttachedMx3 =
     fileContents["reference.mx3"] !== undefined && !files.includes("reference.mx3");
+  const mx3Source = fileContents["reference.mx3"];
+  const oracleScriptSha = savedOracleScriptSha(version.version_id, mx3Source, savedMx3);
+  const oracleRef = oracleReferenceForSource(receivedOracleRef, {
+    scenarioId: scenario.scenario_id, versionId: version.version_id, scriptSha256: oracleScriptSha,
+  });
+  const freezeArtifact = oracleObservableArtifact(oracleRef);
   const supportsFemPreview = version.mode === "solver_headless" && isPhysicalSolverStudy(scenario)
     && version.entrypoint.endsWith(".py");
   const isTranslatedFdm = liveTranslation != null && fileContents[version.entrypoint] === liveTranslation.study_py;
@@ -234,6 +249,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     setLiveTranslation(draftForVersion?.translation ?? null);
     setPreviousEntrypointBeforeTranslate(null);
     setOracleRef(null);
+    setSavedMx3(null);
     setSelectedCalibFields([]);
     setRunningOracleCalibration(false);
     lastOracleAttemptRef.current = null;
@@ -272,7 +288,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               list.includes("reference.mx3") ? "reference.mx3" : null,
               list.includes(version.entrypoint) ? version.entrypoint : null,
               list.includes("observables.py") ? "observables.py" : null,
-            ].filter((p): p is string => p !== null && pendingFiles[p] === undefined),
+            ].filter((p): p is string => p !== null && (pendingFiles[p] === undefined || p === "reference.mx3")),
           ),
         );
         const nextMap: Record<string, string> = {};
@@ -282,13 +298,16 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
             const loadedPairs = await Promise.all(
               preloadPaths.map(async (p) => {
                 const res = await testlabApi.readVersionFile(version.version_id, p);
-                return [p, res.content] as const;
+                return [p, res] as const;
               }),
             );
             if (!cancelled) {
-              for (const [p, content] of loadedPairs) {
+              for (const [p, file] of loadedPairs) {
                 loadedFilesRef.current.add(`${version.version_id}::${p}`);
-                nextMap[p] = content;
+                nextMap[p] = file.content;
+                if (p === "reference.mx3") {
+                  setSavedMx3({ versionId: version.version_id, content: file.content, sha256: file.sha256 });
+                }
               }
             }
           } finally {
@@ -568,19 +587,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
 
   const handleUpdateAssertion = (idx: number, patch: Partial<EditableAssertionRow>) => {
     invalidateTranslation();
-    setAssertionRows((prev) =>
-      prev.map((r, i) => {
-        if (i !== idx) return r;
-        const next: EditableAssertionRow = { ...r, ...patch };
-        if ("field" in patch && r.kind === "parity.close" && r.referenceField === r.field) {
-          return { ...next, referenceField: patch.field ?? next.field };
-        }
-        if ("expectedValue" in patch) {
-          return { ...next, referenceSha256: "" };
-        }
-        return next;
-      }),
-    );
+    setAssertionRows((prev) => prev.map((row, i) => i === idx ? updateEditableAssertion(row, patch) : row));
     setAssertionsDirty(true);
   };
 
@@ -589,8 +596,12 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     setAssertionRows((prev) =>
       prev.map((r, i) => {
         if (i !== idx) return r;
-        const observed = oracleRef?.observables[r.referenceField || r.field];
-        return switchEditableRowKind(r, nextKind, observed);
+        const field = r.referenceField || r.field;
+        if (nextKind === "numeric.close" && editableParitySource(r) === "oracle_mumax3" && oracleRef &&
+          freezeArtifact && Number.isFinite(oracleRef.observables[field])) {
+          return freezeOracleRow(r, oracleRef, field);
+        }
+        return switchEditableRowKind(r, nextKind);
       }),
     );
     setAssertionsDirty(true);
@@ -654,64 +665,27 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     setAssertionsDirty(true);
   };
 
-  // Load latest MuMax3 Oracle reference values matching current version's reference.mx3
   useEffect(() => {
-    if (!hasMx3File) {
-      setOracleRef(null);
+    if (!oracleScriptSha) {
+      setLoadingOracleRef(false);
       return;
     }
-    let cancelled = false;
-    const fetchOracleRef = async (silent = false) => {
-      if (!silent) setLoadingOracleRef(true);
-      try {
-        const res = await testlabApi.getStudyOracleReference(scenario.scenario_id, version.version_id);
-        if (cancelled) return;
-        setOracleRef(res);
-        if (res.found && res.attempt_id && res.attempt_id !== lastOracleAttemptRef.current) {
-          lastOracleAttemptRef.current = res.attempt_id;
-          setSelectedCalibFields(
-            defaultSelectedCalibrationFields(res.observables, mx3SourceRef.current),
-          );
+    const scope = { scenarioId: scenario.scenario_id, versionId: version.version_id, scriptSha256: oracleScriptSha };
+    setLoadingOracleRef(true);
+    return watchOracleReference(
+      () => testlabApi.getStudyOracleReference(scope.scenarioId, scope.versionId),
+      (response) => {
+        const matched = oracleReferenceForSource(response, scope);
+        setLoadingOracleRef(false);
+        setOracleRef(matched);
+        if (matched?.found && matched.attempt_id && matched.attempt_id !== lastOracleAttemptRef.current) {
+          lastOracleAttemptRef.current = matched.attempt_id;
+          setSelectedCalibFields(defaultSelectedCalibrationFields(matched.observables, mx3Source));
         }
-      } catch {
-        // Keep previous reference on transient network error.
-      } finally {
-        if (!cancelled && !silent) setLoadingOracleRef(false);
-      }
-    };
-    void fetchOracleRef(false);
-    return () => {
-      cancelled = true;
-    };
-  }, [hasMx3File, scenario.scenario_id, version.version_id, reloadTick]);
-
-  // Poll while a MuMax3 Oracle calibration run is queued or running
-  useEffect(() => {
-    if (!hasMx3File || (!oracleRef?.inflight_run && !runningOracleCalibration)) return;
-    let cancelled = false;
-    const timer = window.setInterval(() => {
-      void testlabApi
-        .getStudyOracleReference(scenario.scenario_id, version.version_id)
-        .then((res) => {
-          if (cancelled) return;
-          setOracleRef(res);
-          if (res.found && res.attempt_id && res.attempt_id !== lastOracleAttemptRef.current) {
-            lastOracleAttemptRef.current = res.attempt_id;
-            setSelectedCalibFields(
-              defaultSelectedCalibrationFields(res.observables, mx3SourceRef.current),
-            );
-          }
-          if (!res.inflight_run) {
-            setRunningOracleCalibration(false);
-          }
-        })
-        .catch(() => {});
-    }, 3000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [hasMx3File, oracleRef?.inflight_run, runningOracleCalibration, scenario.scenario_id, version.version_id]);
+      },
+      () => setLoadingOracleRef(false),
+    );
+  }, [oracleScriptSha, mx3Source, scenario.scenario_id, version.version_id, props.oracleRefresh, reloadTick]);
 
   const handleToggleCalibField = (field: string) => {
     setSelectedCalibFields((prev) =>
@@ -720,7 +694,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   };
 
   const handleApplyCalibration = (mode: "parity" | "freeze") => {
-    if (!oracleRef?.found || selectedCalibFields.length === 0) return;
+    if (!oracleRef?.found || !selectedCalibFields.length || (mode === "freeze" && !freezeArtifact)) return;
     invalidateTranslation();
     const stepId = version.manifest.steps[0]?.step_id ?? "s1";
     const nextRows = applyOracleCalibrationSelection(assertionRows, {
@@ -760,24 +734,11 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         baseline_mode: "oracle_mumax3",
         variants: [],
       });
-      const latestRef = await testlabApi.getStudyOracleReference(scenario.scenario_id, targetVersionId);
-      setOracleRef(latestRef);
-      if (latestRef.found && latestRef.attempt_id) {
-        lastOracleAttemptRef.current = latestRef.attempt_id;
-        setSelectedCalibFields(
-          defaultSelectedCalibrationFields(latestRef.observables, fileContents["reference.mx3"]),
-        );
-      }
-      if (!latestRef.inflight_run) {
-        setRunningOracleCalibration(false);
-      }
-      setStatusMessage(
-        latestRef.found && !forceRerun && !latestRef.inflight_run
-          ? `Załadowano istniejący wynik MuMax3 Oracle z cache (${latestRef.lab_run_id}) dla bieżącego reference.mx3.`
-          : `Zlecono uruchomienie MuMax3 Oracle (${camp.campaign_id}) — zmierzone wartości z .ovf i table.txt pojawią się automatycznie po zakończeniu.`,
-      );
+      props.onOracleCalibrationStarted(targetVersionId);
+      setStatusMessage(`Zlecono kalibrację MuMax3 (${camp.campaign_id}). Wynik pojawi się po zakończeniu biegu.`);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
       setRunningOracleCalibration(false);
     }
   };
@@ -1352,16 +1313,17 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   </span>
                 ) : (
                   <span className="tl-pill">
-                    {loadingOracleRef ? "Sprawdzanie…" : "Brak zapisanego wyniku dla bieżącego .mx3"}
+                    {loadingOracleRef ? "Sprawdzanie…" : !oracleScriptSha && dirtyFiles["reference.mx3"]
+                      ? "Zmodyfikowany skrypt — uruchom kalibrację tej wersji" : "Brak zapisanego wyniku dla bieżącego .mx3"}
                   </span>
                 )}
               </div>
               <p className="tl-surface-card__subtitle" style={{ marginTop: 2 }}>
                 {oracleRef?.found ? (
                   <>
-                    Źródło: <code>{oracleRef.ovf_summary?.file ?? "table.txt"}</code>
+                    Wartości: <code>observables.json</code>
                     {oracleRef.ovf_summary
-                      ? ` (${oracleRef.ovf_summary.grid_nodes.join("×")}, ${oracleRef.ovf_summary.format}, sha:${oracleRef.ovf_summary.sha256.slice(0, 8)})`
+                      ? ` · OVF: ${oracleRef.ovf_summary.file} (${oracleRef.ovf_summary.grid_nodes.join("×")}, ${oracleRef.ovf_summary.format})`
                       : ""}
                     {oracleRef.lab_run_id ? ` · bieg ${oracleRef.lab_run_id}` : ""}
                   </>
@@ -1384,7 +1346,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 type="button"
                 className="fm-button fm-button--primary"
                 style={{ fontSize: 12, paddingInline: 11 }}
-                disabled={runningOracleCalibration || savingVersion || Boolean(oracleRef?.inflight_run)}
+                disabled={!mx3Source?.trim() || runningOracleCalibration || savingVersion || Boolean(oracleRef?.inflight_run)}
                 onClick={() => void handleRunMumaxCalibration(Boolean(oracleRef?.found))}
                 data-testid="definition-run-mumax-calibration-btn"
               >
@@ -1460,12 +1422,13 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   type="button"
                   className="fm-button fm-button--secondary"
                   style={{ fontSize: 11.5, paddingInline: 10 }}
-                  disabled={selectedCalibFields.length === 0}
+                  disabled={!freezeArtifact || selectedCalibFields.length === 0}
                   onClick={() => handleApplyCalibration("freeze")}
                   data-testid="definition-freeze-oracle-numeric-btn"
                 >
                   Zamroź wybrane ({selectedCalibFields.length}) jako stałe wartości (numeric.close)
                 </button>
+                {!freezeArtifact ? <span className="tl-field-help">Zamrożenie wymaga potwierdzonego pliku observables.json tej próby.</span> : null}
               </div>
             </div>
           ) : null}
@@ -1548,10 +1511,10 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
             </thead>
             <tbody>
               {assertionRows.map((row, idx) => {
-                const oracleObservedVal =
-                  row.kind === "parity.close"
-                    ? oracleRef?.observables[row.referenceField || row.field]
-                    : undefined;
+                const baseline = editableParitySource(row);
+                const otherBaseline = baseline && baseline !== "oracle_mumax3" ? baseline : null;
+                const oracleObservedVal = baseline === "oracle_mumax3"
+                  ? oracleRef?.observables[row.referenceField || row.field] : undefined;
                 return (
                 <tr key={`${row.assertion_id}-${idx}`}>
                   <td style={{ width: 130 }}>
@@ -1569,7 +1532,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                         className="tl-select"
                         style={{ height: 28, fontSize: 11.5 }}
                         aria-label={`Źródło wartości oczekiwanej dla ${row.assertion_id}`}
-                        value={row.kind}
+                        value={otherBaseline ?? row.kind}
                         onChange={(e) =>
                           handleSwitchAssertionKind(
                             idx,
@@ -1578,6 +1541,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                         }
                         data-testid={`def-kind-select-${idx}`}
                       >
+                        {otherBaseline ? <option value={otherBaseline}>{otherBaseline === "baseline_variant" ? "Wariant bazowy" : "Wzorzec analityczny"}</option> : null}
                         <option value="numeric.close">Stała wartość (numeric.close)</option>
                         <option value="parity.close">MuMax3 Oracle (parity.close)</option>
                       </select>
@@ -1620,7 +1584,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                         />
                         {row.oracleRunId ? (
                           <div style={{ fontSize: 10, color: "var(--fm-text-muted)", marginTop: 2 }}>
-                            MuMax3 · {row.oracleArtifactPath || "table.txt"}
+                            MuMax3{row.oracleArtifactPath ? ` · ${row.oracleArtifactPath}` : ""}
                             {row.oracleArtifactSha256 ? ` (${row.oracleArtifactSha256.slice(0, 6)})` : ""}
                           </div>
                         ) : null}
@@ -1630,13 +1594,13 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                         <span className="tl-pill tl-pill--solver" style={{ fontSize: 10.5 }}>
                           {typeof oracleObservedVal === "number"
                             ? `Oracle: ${formatScientific(oracleObservedVal, 4)}`
-                            : "Z MuMax3 Oracle"}
+                            : otherBaseline === "baseline_variant" ? "Z wariantu bazowego" : otherBaseline === "analytical" ? "Ze wzorca analitycznego" : "Z MuMax3 Oracle"}
                         </span>
                         <input
                           className="tl-input tl-input--mono"
                           style={{ height: 22, fontSize: 10.5 }}
-                          aria-label={`Pole bazowe MuMax3 dla ${row.assertion_id}`}
-                          placeholder="pole bazowe MuMax3"
+                          aria-label={`Pole bazowe dla ${row.assertion_id}`}
+                          placeholder="pole bazowe"
                           value={row.referenceField}
                           onChange={(e) => handleUpdateAssertion(idx, { referenceField: e.target.value })}
                           data-testid={`def-baseline-field-${idx}`}

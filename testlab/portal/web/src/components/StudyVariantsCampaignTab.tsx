@@ -18,7 +18,6 @@ import {
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
-  hasOracleParityAssertions,
   type ComparisonCampaignRecord,
   type FemAirboxConfig,
   type LlgIntegratorChoice,
@@ -38,7 +37,7 @@ import {
   parseCustomSweepPoints,
   resolveComparePairSelection,
 } from "../model/v3Helpers";
-import { definitionAssertionsForVersion, type StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
+import { definitionAssertionsForVersion, definitionRequiresOracle, type StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
 
 export interface StudyVariantsCampaignTabProps {
@@ -111,7 +110,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
     initialStudyAirbox(mergeStudyVariantsWithDefaults(version.default_variants)),
   );
   const [integrator, setIntegrator] = useState<LlgIntegratorChoice>("rk4");
-  const [includeMumax3Oracle, setIncludeMumax3Oracle] = useState<boolean>(
+  const [requestedMumax3Oracle, setIncludeMumax3Oracle] = useState<boolean>(
     () =>
       version.source_kind === "mx3" || (version.package_files ?? []).includes("reference.mx3"),
   );
@@ -142,29 +141,8 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
 
   const planReqSeqRef = useRef(0);
 
-  const requiresOracleParity = useMemo(() => {
-    try {
-      const effective = definitionAssertionsForVersion(
-        version.version_id,
-        version.manifest.assertions,
-        props.liveDraft,
-      );
-      return hasOracleParityAssertions(effective);
-    } catch {
-      return (
-        props.liveDraft?.versionId === version.version_id &&
-        props.liveDraft.assertionRows.some(
-          (r) => r.kind === "parity.close" && (r.baselineSource ?? "oracle_mumax3") === "oracle_mumax3",
-        )
-      ) || hasOracleParityAssertions(version.manifest.assertions);
-    }
-  }, [version.version_id, version.manifest.assertions, props.liveDraft]);
-
-  useEffect(() => {
-    if (requiresOracleParity && !includeMumax3Oracle) {
-      setIncludeMumax3Oracle(true);
-    }
-  }, [requiresOracleParity, includeMumax3Oracle]);
+  const requiresOracleParity = definitionRequiresOracle(version.version_id, version.manifest.assertions, props.liveDraft);
+  const includeMumax3Oracle = requestedMumax3Oracle || requiresOracleParity;
 
   // Reset form state whenever scenario/version changes
   useEffect(() => {
@@ -289,6 +267,9 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
 
   const buildRenderRequest = useCallback(() => {
     if (airboxIssue) throw new Error(airboxIssue);
+    if (requiresOracleParity && !effectiveMx3Source.trim()) {
+      throw new Error("Kryteria MuMax3 Oracle wymagają niepustego skryptu reference.mx3 w Definicji.");
+    }
     return {
       study_py: effectiveStudyPy,
       reference_mx3: hasMx3Source ? effectiveMx3Source : null,
@@ -302,6 +283,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
     };
   }, [
     airboxIssue,
+    requiresOracleParity,
     effectiveStudyPy,
     effectiveMx3Source,
     hasMx3Source,
@@ -754,7 +736,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
                 <input
                   type="checkbox"
                   name="include_mumax3_oracle"
-                  checked={includeMumax3Oracle || requiresOracleParity}
+                  checked={includeMumax3Oracle}
                   disabled={requiresOracleParity}
                   onChange={(e) => setIncludeMumax3Oracle(e.target.checked)}
                   data-testid="study-opt-mumax3-oracle"

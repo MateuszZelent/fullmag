@@ -584,6 +584,8 @@ export function StudyWizard(props: StudyWizardProps) {
   // Expected assertion criteria (supports multiple expect() / expectv() entries)
   const [criteria, setCriteria] = useState<WizardCriterionDraft[]>([]);
 
+  const showCriterionSource = sourceKind === "mx3" || criteria.some((row) => row.mode === "oracle_mumax3");
+
   // Step 2: Translation state
   const [translation, setTranslation] = useState<Mx3TranslateResponse | null>(null);
   const [translating, setTranslating] = useState(false);
@@ -915,7 +917,7 @@ export function StudyWizard(props: StudyWizardProps) {
         effectiveCriteria = replaceWizardMx3Criteria(criteria, tr.extracted_expects);
       }
 
-      const numericAssertions = buildAssertionsFromWizardCriteria(effectiveCriteria, "run_study", ["solver_ok"]);
+      const numericAssertions = buildAssertionsFromWizardCriteria(effectiveCriteria, "run_study", ["solver_ok"], sourceKind);
       if (numericAssertions.length === 0) {
         throw new Error("Dodaj co najmniej jedno porównywalne kryterium liczbowe lub wzorzec MuMax3 Oracle w kroku Źródło.");
       }
@@ -1495,7 +1497,7 @@ export function StudyWizard(props: StudyWizardProps) {
                   <table className="tl-table">
                     <thead>
                       <tr>
-                        {sourceKind === "mx3" ? <th scope="col">Źródło wzorca</th> : null}
+                        {showCriterionSource ? <th scope="col">Źródło wzorca</th> : null}
                         <th scope="col">Obserwabla (pole)</th>
                         <th scope="col">Wartość oczekiwana</th>
                         <th scope="col">atol</th>
@@ -1507,7 +1509,7 @@ export function StudyWizard(props: StudyWizardProps) {
                     <tbody>
                       {criteria.map((row, idx) => (
                         <tr key={`${row.id}-${idx}`} data-testid={`wizard-criterion-row-${idx}`}>
-                          {sourceKind === "mx3" ? (
+                          {showCriterionSource ? (
                             <td style={{ width: 136 }}>
                               <select
                                 aria-label={`Źródło kryterium ${idx + 1}`}
@@ -1527,7 +1529,7 @@ export function StudyWizard(props: StudyWizardProps) {
                                 data-testid={`wizard-criterion-mode-${idx}`}
                               >
                                 <option value="fixed">Stała wartość</option>
-                                <option value="oracle_mumax3">MuMax3 Oracle</option>
+                                <option value="oracle_mumax3" disabled={sourceKind !== "mx3"}>MuMax3 Oracle</option>
                               </select>
                             </td>
                           ) : null}
@@ -1543,7 +1545,7 @@ export function StudyWizard(props: StudyWizardProps) {
                                 })
                               }
                             />
-                            {wizardCriterionIssue(row) ? <div className="tl-field-help">{wizardCriterionIssue(row)}</div> : null}
+                            {wizardCriterionIssue(row, sourceKind) ? <div className="tl-field-help">{wizardCriterionIssue(row, sourceKind)}</div> : null}
                             {row.sourceLine ? (
                               <div style={{ fontSize: 10.5, color: "var(--fm-text-muted)", marginTop: 2 }}>
                                 <code>reference.mx3:{row.sourceLine}</code>
@@ -1697,7 +1699,7 @@ export function StudyWizard(props: StudyWizardProps) {
                       <code>reference.mx3</code> (<code>expect</code> / <code>expectv</code>)
                     </strong>
                     <span className="tl-pill">
-                      Aktywne z .mx3: {criteria.filter(row => row.sourceLine != null && !wizardCriterionIssue(row)).length}
+                      Aktywne z .mx3: {criteria.filter(row => row.sourceLine != null && !wizardCriterionIssue(row, sourceKind)).length}
                     </span>
                   </div>
                   <button
@@ -1732,7 +1734,7 @@ export function StudyWizard(props: StudyWizardProps) {
                           </td>
                           <td className="tl-mono" style={{ fontSize: 11 }}>
                             {row.sourceLabel ?? row.id}
-                            {wizardCriterionIssue(row) ? <div className="tl-field-help">{wizardCriterionIssue(row)}</div> : null}
+                            {wizardCriterionIssue(row, sourceKind) ? <div className="tl-field-help">{wizardCriterionIssue(row, sourceKind)}</div> : null}
                           </td>
                           <td>
                             <input
@@ -1744,6 +1746,7 @@ export function StudyWizard(props: StudyWizardProps) {
                             />
                           </td>
                           <td style={{ width: 120 }}>
+                            {row.mode === "oracle_mumax3" ? <span>MuMax3 Oracle</span> : (
                             <input
                               aria-label={`Wartość oczekiwana kroku translacji ${idx + 1}`}
                               className="tl-input tl-input--mono"
@@ -1751,6 +1754,7 @@ export function StudyWizard(props: StudyWizardProps) {
                               value={row.expectedValue}
                               onChange={(e) => updateCriterion(idx, { expectedValue: e.target.value })}
                             />
+                            )}
                           </td>
                           <td style={{ width: 96 }}>
                             <input
@@ -2388,7 +2392,7 @@ export function StudyWizard(props: StudyWizardProps) {
               <div className="tl-fact-tile">
                 <span className="tl-fact-tile__label">Dystrybucja na workery</span>
                 <span className="tl-fact-tile__value">
-                  {renderedPlan?.worker_summary.length ?? 0} grup(y) · {criteria.filter((row) => !wizardCriterionIssue(row)).length} kryt.
+                  {renderedPlan?.worker_summary.length ?? 0} grup(y) · {criteria.filter((row) => !wizardCriterionIssue(row, sourceKind)).length} kryt.
                 </span>
               </div>
             </div>
