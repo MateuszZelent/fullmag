@@ -691,6 +691,11 @@ try {
       ),
       segmentedFits:
         !segmentedRect || segmentedRect.right <= overviewRect.right + 0.5,
+      segmentedLabelsTruncate: segmentedItems.length > 0 && segmentedItems.every((item) => {
+        const style = getComputedStyle(item);
+        return ["hidden", "clip"].includes(style.overflowX) &&
+          style.textOverflow === "ellipsis" && style.whiteSpace === "nowrap";
+      }),
       segmentedItemsFit: segmentedItems.every(
         (item) =>
           item.scrollWidth <= item.clientWidth &&
@@ -714,6 +719,7 @@ try {
     geometry.groupShadows.every((shadow) => shadow === "none"),
     `Ordinary Inspector groups must not have shadows: ${JSON.stringify(geometry.groupShadows)}`,
   );
+  assert(geometry.segmentedLabelsTruncate, "Display mode labels must use a single line with ellipsis when clipped.");
   assert(geometry.segmentedFits, "Render Mode segmented control is clipped.");
   assert(
     geometry.segmentedItemsFit,
