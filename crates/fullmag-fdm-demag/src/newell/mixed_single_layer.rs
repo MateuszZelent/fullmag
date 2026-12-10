@@ -14,12 +14,11 @@ pub fn compute_single_layer_mixed_newell_kernels(
     } else {
         (2 * nx, ny, nx, ny / 2 + 1)
     };
-    let pz = 2;
-    let len = px * py * pz;
+    let len = px * py;
     let mut kernels = NewellKernels {
         px,
         py,
-        pz,
+        pz: 1,
         n_xx: vec![0.0; len],
         n_yy: vec![0.0; len],
         n_zz: vec![0.0; len],

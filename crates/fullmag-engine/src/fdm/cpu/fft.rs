@@ -1,5 +1,6 @@
 //! FFT workspace, Newell kernel spectra, and 3D FFT transforms for spectral demag.
 
+use fullmag_ir::is_mixed_lateral_periodicity;
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 use sha2::{Digest, Sha256};
@@ -145,13 +146,14 @@ fn checked_workspace_resolution(
 ) -> Result<ResolvedFdmPeriodicWorkspace, String> {
     let mut image_terms = 1_u64;
     let mut padded = [0_u64; 3];
+    let compact_z = cells[2] == 1 && is_mixed_lateral_periodicity(periodic);
     for axis in 0..3 {
         if cells[axis] == 0 {
             return Err(format!("grid count on axis {axis} must be positive"));
         }
         let cells_u64 = u64::try_from(cells[axis])
             .map_err(|_| format!("grid count on axis {axis} is not representable as u64"))?;
-        padded[axis] = if periodic[axis] {
+        padded[axis] = if periodic[axis] || (axis == 2 && compact_z) {
             cells_u64
         } else {
             cells_u64
@@ -346,6 +348,7 @@ impl FftWorkspace {
     ///
     /// For periodic axes: padded size = N (no zero-padding).
     /// For open axes: padded size = 2*N (standard zero-padding).
+    /// A single layer with mixed lateral periodicity has only one Z plane.
     ///
     /// `image_counts` specifies how many image repetitions to include in
     /// each periodic axis for the truncated-images demag kernel.
@@ -1224,7 +1227,8 @@ fn periodic_newell_kernel_cache_bytes(cells: [usize; 3], periodic: [bool; 3]) ->
     } else {
         cells[1].checked_mul(2)?
     };
-    let pz = if periodic[2] {
+    let compact_z = cells[2] == 1 && is_mixed_lateral_periodicity(periodic);
+    let pz = if periodic[2] || compact_z {
         cells[2]
     } else {
         cells[2].checked_mul(2)?
@@ -1437,8 +1441,9 @@ fn compute_periodic_newell_kernels(
 #[cfg(test)]
 mod periodic_newell_kernel_cache_tests {
     use super::{
+        checked_workspace_resolution, clone_periodic_newell_kernels,
         compute_periodic_newell_kernels, compute_periodic_newell_kernels_cached,
-        periodic_newell_kernel_cache_bytes, PeriodicNewellKernelCacheKey,
+        periodic_newell_kernel_cache_bytes, FftWorkspace, PeriodicNewellKernelCacheKey,
     };
 
     type Parameters = ([usize; 3], [f64; 3], [bool; 3], [u32; 3]);
@@ -1464,8 +1469,19 @@ mod periodic_newell_kernel_cache_tests {
         )
         .unwrap();
 
-        assert_eq!([x.px, x.py, x.pz], [500, 4, 2]);
-        assert_eq!([y.px, y.py, y.pz], [4, 500, 2]);
+        assert_eq!([x.px, x.py, x.pz], [500, 4, 1]);
+        assert_eq!([y.px, y.py, y.pz], [4, 500, 1]);
+        for (kernel, cells, periodic, image_counts) in [
+            (&x, [500, 2, 1], [true, false, false], [images, 0, 0]),
+            (&y, [2, 500, 1], [false, true, false], [0, images, 0]),
+        ] {
+            let budget = checked_workspace_resolution(cells, periodic, image_counts)
+                .expect("mixed periodic workspace resolves");
+            assert_eq!(budget.padded_counts, [kernel.px as u64, kernel.py as u64, 1]);
+            for component in arrays(kernel) {
+                assert_eq!(component.len(), kernel.px * kernel.py);
+            }
+        }
         for (actual, expected) in [
             (x.n_xx[0], expected_xx),
             (x.n_zz[0], expected_zz),
@@ -1483,6 +1499,73 @@ mod periodic_newell_kernel_cache_tests {
         assert_eq!(x.n_xy[750], 0.0);
         assert_eq!(y.n_yy[4], y.n_yy[1996]);
         assert_eq!(y.n_xy[5], -y.n_xy[1997]);
+    }
+
+    #[test]
+    fn mixed_single_layer_convolution_matches_legacy_zero_padding() {
+        let (nx, ny) = (7, 6);
+        let (dx, dy, dz) = (5e-9, 8e-9, 20e-9);
+        for (periodic, images) in [
+            ([true, false, false], [32, 0, 0]),
+            ([false, true, false], [0, 32, 0]),
+        ] {
+            let single_layer = compute_periodic_newell_kernels(
+                nx, ny, 1, dx, dy, dz, periodic, images,
+            )
+            .unwrap();
+            assert_eq!(single_layer.pz, 1);
+            let mut doubled = clone_periodic_newell_kernels(&single_layer);
+            doubled.pz = 2;
+            let doubled_len = doubled.px * doubled.py * doubled.pz;
+            for component in [
+                &mut doubled.n_xx,
+                &mut doubled.n_yy,
+                &mut doubled.n_zz,
+                &mut doubled.n_xy,
+                &mut doubled.n_xz,
+                &mut doubled.n_yz,
+            ] {
+                component.resize(doubled_len, 0.0);
+            }
+            let mut compact = FftWorkspace::from_real_kernels(
+                nx, ny, 1, dx, dy, dz, single_layer, periodic, images,
+            );
+            let mut legacy = FftWorkspace::from_real_kernels(
+                nx, ny, 1, dx, dy, dz, doubled, periodic, images,
+            );
+            let moment = |cell: usize| {
+                let x = (cell % nx) as f64;
+                let y = (cell / nx) as f64;
+                [0.1 * (x - y), 0.2 * (x + y), 0.07 * (x * y - 2.0)]
+            };
+            compact.convolve_moments(moment);
+            legacy.convolve_moments(moment);
+            for y in 0..ny {
+                for x in 0..nx {
+                    let a = compact.convolved_field_at(x, y, 0);
+                    let b = legacy.convolved_field_at(x, y, 0);
+                    for (a, b) in a.into_iter().zip(b) {
+                        assert!((a - b).abs() <= 2e-14, "field at ({x}, {y}): {a} versus {b}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_single_layer_periodic_cache_accounts_for_one_z_plane() {
+        let cells = [512, 512, 1];
+        let one_plane_bytes = 512 * 1024 * 6 * std::mem::size_of::<f64>();
+        for periodic in [[true, false, false], [false, true, false]] {
+            assert_eq!(
+                periodic_newell_kernel_cache_bytes(cells, periodic),
+                Some(one_plane_bytes)
+            );
+        }
+        assert_eq!(
+            periodic_newell_kernel_cache_bytes([512, 512, 2], [true, false, false]),
+            None
+        );
     }
 
     #[test]

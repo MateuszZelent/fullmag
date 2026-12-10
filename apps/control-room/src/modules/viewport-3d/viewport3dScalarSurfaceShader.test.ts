@@ -181,6 +181,8 @@ describe("viewport3dScalarSurfaceShader", () => {
     });
     const vertexShader = material.vertexShader;
     const version = material.version;
+    const minUniform = material.uniforms.fmScalarMin;
+    const maxUniform = material.uniforms.fmScalarMax;
 
     expect(material.uniforms.fmRepresentationId.value).toBe(1);
     expect(material.uniforms.fmColorModeId.value).toBe(2);
@@ -190,7 +192,13 @@ describe("viewport3dScalarSurfaceShader", () => {
     updated.colorMode = "z";
     updated.complexRepresentation = "imag";
     updated.colorPalette = "coolwarm";
+    updated.range = { min: -4, max: 5 };
     updateScalarSurfaceShaderMaterial(material, updated, 0.75);
+
+    expect(material.uniforms.fmScalarMin).toBe(minUniform);
+    expect(material.uniforms.fmScalarMax).toBe(maxUniform);
+    expect(minUniform.value).toBe(-4);
+    expect(maxUniform.value).toBe(5);
 
     expect(material.uniforms.fmRepresentationId.value).toBe(2);
     expect(material.uniforms.fmColorModeId.value).toBe(4);
