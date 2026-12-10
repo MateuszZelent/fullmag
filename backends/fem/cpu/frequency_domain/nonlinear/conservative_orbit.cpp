@@ -249,6 +249,152 @@ bool map_to_sphere(
         all_finite(magnetization.data(), magnetization.size());
 }
 
+struct ContinuationRequest {
+    const ConservativeOrbitResult *previous_anchor = nullptr;
+    const ConservativeOrbitResult *current_anchor = nullptr;
+    double arclength_step = 0.0;
+};
+
+bool fingerprint_is_zero(
+    const ConservativeOrbitPhysicsFingerprint &fingerprint) noexcept
+{
+    return std::all_of(fingerprint.begin(), fingerprint.end(),
+                       [](std::uint8_t value) { return value == 0u; });
+}
+
+bool close_relative(double left, double right, double tolerance) noexcept
+{
+    if (!std::isfinite(left) || !std::isfinite(right)) {
+        return false;
+    }
+    const double scale = std::max(std::abs(left), std::abs(right));
+    return scale == 0.0 || std::abs(left - right) <= tolerance * scale;
+}
+
+double phase_correlation(
+    const std::vector<double> &cosine_terms,
+    const std::vector<double> &sine_terms,
+    double constant_term,
+    double phase_shift) noexcept
+{
+    double correlation = constant_term;
+    for (std::size_t harmonic = 1u; harmonic < cosine_terms.size(); ++harmonic) {
+        const double angle = static_cast<double>(harmonic) * phase_shift;
+        correlation += cosine_terms[harmonic] * std::cos(angle) +
+            sine_terms[harmonic] * std::sin(angle);
+    }
+    return correlation;
+}
+
+bool align_orbit_phase(
+    const std::vector<double> &reference,
+    const std::vector<double> &input,
+    std::size_t harmonics,
+    std::size_t spin_count,
+    const std::vector<double> &normalized_weights,
+    std::vector<double> &aligned)
+{
+    if (reference.size() != input.size() || harmonics == 0u || spin_count == 0u ||
+        harmonics > std::numeric_limits<std::size_t>::max() / 32u) {
+        return false;
+    }
+    double constant_term = 0.0;
+    std::vector<double> cosine_terms(harmonics + 1u, 0.0);
+    std::vector<double> sine_terms(harmonics + 1u, 0.0);
+    for (std::size_t spin = 0u; spin < spin_count; ++spin) {
+        for (std::size_t component = 0u; component < 2u; ++component) {
+            const std::size_t index = coefficient_index(0u, spin, component, spin_count);
+            constant_term += normalized_weights[spin] * reference[index] * input[index];
+        }
+        for (std::size_t harmonic = 1u; harmonic <= harmonics; ++harmonic) {
+            const std::size_t cosine_mode = 2u * harmonic - 1u;
+            const std::size_t sine_mode = 2u * harmonic;
+            for (std::size_t component = 0u; component < 2u; ++component) {
+                const double reference_cosine = reference[coefficient_index(
+                    cosine_mode, spin, component, spin_count)];
+                const double reference_sine = reference[coefficient_index(
+                    sine_mode, spin, component, spin_count)];
+                const double input_cosine = input[coefficient_index(
+                    cosine_mode, spin, component, spin_count)];
+                const double input_sine = input[coefficient_index(
+                    sine_mode, spin, component, spin_count)];
+                cosine_terms[harmonic] += normalized_weights[spin] *
+                    (reference_cosine * input_cosine + reference_sine * input_sine);
+                sine_terms[harmonic] += normalized_weights[spin] *
+                    (reference_cosine * input_sine - reference_sine * input_cosine);
+            }
+        }
+    }
+    const std::size_t sample_count = std::max<std::size_t>(128u, 32u * harmonics);
+    const double phase_step = kTwoPi / static_cast<double>(sample_count);
+    std::size_t best_index = 0u;
+    double best_value = -std::numeric_limits<double>::infinity();
+    for (std::size_t index = 0u; index < sample_count; ++index) {
+        const double value = phase_correlation(
+            cosine_terms, sine_terms, constant_term,
+            phase_step * static_cast<double>(index));
+        if (value > best_value) {
+            best_value = value;
+            best_index = index;
+        }
+    }
+    if (!std::isfinite(best_value)) {
+        return false;
+    }
+
+    // Refine the globally best sampled phase over its immediate interval.
+    // The Fourier shift is evaluated analytically, so this does not resample
+    // or interpolate the orbit itself.
+    double left = phase_step * static_cast<double>(best_index) - phase_step;
+    double right = phase_step * static_cast<double>(best_index) + phase_step;
+    constexpr double golden_ratio_conjugate = 0.6180339887498948482;
+    double first = right - golden_ratio_conjugate * (right - left);
+    double second = left + golden_ratio_conjugate * (right - left);
+    double first_value = phase_correlation(
+        cosine_terms, sine_terms, constant_term, first);
+    double second_value = phase_correlation(
+        cosine_terms, sine_terms, constant_term, second);
+    for (std::size_t iteration = 0u; iteration < 64u; ++iteration) {
+        if (first_value < second_value) {
+            left = first;
+            first = second;
+            first_value = second_value;
+            second = left + golden_ratio_conjugate * (right - left);
+            second_value = phase_correlation(
+                cosine_terms, sine_terms, constant_term, second);
+        } else {
+            right = second;
+            second = first;
+            second_value = first_value;
+            first = right - golden_ratio_conjugate * (right - left);
+            first_value = phase_correlation(
+                cosine_terms, sine_terms, constant_term, first);
+        }
+    }
+    const double phase_shift = 0.5 * (left + right);
+    aligned = input;
+    for (std::size_t harmonic = 1u; harmonic <= harmonics; ++harmonic) {
+        const std::size_t cosine_mode = 2u * harmonic - 1u;
+        const std::size_t sine_mode = 2u * harmonic;
+        const double angle = static_cast<double>(harmonic) * phase_shift;
+        const double cosine = std::cos(angle);
+        const double sine = std::sin(angle);
+        for (std::size_t spin = 0u; spin < spin_count; ++spin) {
+            for (std::size_t component = 0u; component < 2u; ++component) {
+                const std::size_t cosine_index = coefficient_index(
+                    cosine_mode, spin, component, spin_count);
+                const std::size_t sine_index = coefficient_index(
+                    sine_mode, spin, component, spin_count);
+                const double old_cosine = input[cosine_index];
+                const double old_sine = input[sine_index];
+                aligned[cosine_index] = old_cosine * cosine + old_sine * sine;
+                aligned[sine_index] = -old_cosine * sine + old_sine * cosine;
+            }
+        }
+    }
+    return all_finite(aligned.data(), aligned.size());
+}
+
 struct ResidualWorkspace {
     const ConservativeOrbitProblem &problem;
     std::size_t mode_count = 0u;
@@ -272,6 +418,13 @@ struct ResidualWorkspace {
     std::vector<double> canonical_residual;
     std::vector<double> snes_state;
     std::vector<double> snes_residual;
+    bool palc_mode = false;
+    std::vector<double> palc_tangent_q;
+    std::vector<double> palc_predictor_q;
+    double palc_tangent_frequency = 0.0;
+    double palc_predictor_frequency = 0.0;
+    double palc_tangent_action = 0.0;
+    double palc_predictor_action = 0.0;
     double total_spin_action = 0.0;
     double target_action_normalized = 0.0;
     double phase_speed = 0.0;
@@ -393,6 +546,315 @@ struct ResidualWorkspace {
     }
 };
 
+double projected_action_normalized(
+    const double *coefficients,
+    std::size_t harmonics,
+    std::size_t spin_count,
+    const std::vector<double> &normalized_weights) noexcept
+{
+    double action = 0.0;
+    for (std::size_t harmonic = 1u; harmonic <= harmonics; ++harmonic) {
+        const std::size_t cosine_mode = 2u * harmonic - 1u;
+        const std::size_t sine_mode = 2u * harmonic;
+        for (std::size_t spin = 0u; spin < spin_count; ++spin) {
+            const double q1_cosine = coefficients[coefficient_index(
+                cosine_mode, spin, 0u, spin_count)];
+            const double q1_sine = coefficients[coefficient_index(
+                sine_mode, spin, 0u, spin_count)];
+            const double q2_cosine = coefficients[coefficient_index(
+                cosine_mode, spin, 1u, spin_count)];
+            const double q2_sine = coefficients[coefficient_index(
+                sine_mode, spin, 1u, spin_count)];
+            action += normalized_weights[spin] * static_cast<double>(harmonic) *
+                (q1_cosine * q2_sine - q1_sine * q2_cosine);
+        }
+    }
+    return action;
+}
+
+double phase_speed_from_coefficients(
+    const double *coefficients,
+    std::size_t harmonics,
+    std::size_t spin_count,
+    const std::vector<double> &normalized_weights) noexcept
+{
+    double speed_sq = 0.0;
+    for (std::size_t harmonic = 1u; harmonic <= harmonics; ++harmonic) {
+        const std::size_t cosine_mode = 2u * harmonic - 1u;
+        const std::size_t sine_mode = 2u * harmonic;
+        const double harmonic_value = static_cast<double>(harmonic);
+        const double harmonic_sq = harmonic_value * harmonic_value;
+        for (std::size_t spin = 0u; spin < spin_count; ++spin) {
+            for (std::size_t component = 0u; component < 2u; ++component) {
+                const double cosine = coefficients[coefficient_index(
+                    cosine_mode, spin, component, spin_count)];
+                const double sine = coefficients[coefficient_index(
+                    sine_mode, spin, component, spin_count)];
+                speed_sq += normalized_weights[spin] * harmonic_sq *
+                    (cosine * cosine + sine * sine);
+            }
+        }
+    }
+    return std::sqrt(speed_sq);
+}
+
+bool validate_palc_anchors(
+    const ConservativeOrbitProblem &problem,
+    const ConservativeOrbitResult &previous,
+    const ConservativeOrbitResult &current,
+    std::size_t expected_phase_samples,
+    std::size_t expected_validation_samples,
+    char *error,
+    std::size_t error_capacity)
+{
+    if (fingerprint_is_zero(problem.physics_fingerprint) ||
+        previous.physics_fingerprint != problem.physics_fingerprint ||
+        current.physics_fingerprint != problem.physics_fingerprint) {
+        write_message(error, error_capacity,
+                      "PALC requires matching nonzero physics fingerprints on both certified anchors");
+        return false;
+    }
+    if (previous.certified == false || current.certified == false) {
+        write_message(error, error_capacity,
+                      "PALC anchors must be positively certified conservative orbits");
+        return false;
+    }
+    std::size_t mode_count = 0u;
+    std::size_t coefficient_count = 0u;
+    std::size_t sampled_count = 0u;
+    if (problem.harmonics > (std::numeric_limits<std::size_t>::max() - 1u) / 2u ||
+        !checked_product(2u, problem.harmonics, &mode_count) ||
+        mode_count == std::numeric_limits<std::size_t>::max() ||
+        !checked_product(problem.spin_count, mode_count + 1u, &coefficient_count) ||
+        !checked_product(coefficient_count, 2u, &coefficient_count) ||
+        !checked_product(problem.spin_count, current.seed_phase_count, &sampled_count) ||
+        !checked_product(sampled_count, 3u, &sampled_count)) {
+        write_message(error, error_capacity, "PALC anchor dimensions overflow");
+        return false;
+    }
+    const ConservativeOrbitResult *anchors[2] = {&previous, &current};
+    for (const ConservativeOrbitResult *anchor : anchors) {
+        if (anchor->spin_count != problem.spin_count ||
+            anchor->harmonics != problem.harmonics ||
+            anchor->seed_phase_count == 0u ||
+            anchor->seed_phase_count != current.seed_phase_count ||
+            anchor->phase_samples != expected_phase_samples ||
+            anchor->validation_samples != expected_validation_samples ||
+            anchor->q_coefficients_aos.size() != coefficient_count ||
+            anchor->sampled_m_aos.size() != sampled_count ||
+            anchor->reference_m_aos.size() != 3u * problem.spin_count ||
+            anchor->tangent_frame_xyz.size() != 6u * problem.spin_count) {
+            write_message(error, error_capacity,
+                          "PALC anchors have incompatible spin, Fourier, phase, or chart layouts");
+            return false;
+        }
+        if (!all_finite(anchor->q_coefficients_aos.data(), coefficient_count) ||
+            !all_finite(anchor->sampled_m_aos.data(), sampled_count) ||
+            !all_finite(anchor->reference_m_aos.data(), 3u * problem.spin_count) ||
+            !all_finite(anchor->tangent_frame_xyz.data(), 6u * problem.spin_count) ||
+            !std::isfinite(anchor->angular_frequency_rad_s) ||
+            anchor->angular_frequency_rad_s <= 0.0 ||
+            !close_relative(anchor->frequency_reference_rad_s,
+                            problem.frequency_seed_rad_s, 1.0e-12) ||
+            !std::isfinite(anchor->action_j_s) || anchor->action_j_s <= 0.0 ||
+            !std::isfinite(anchor->projected_residual) ||
+            anchor->projected_residual > problem.residual_rtol ||
+            !std::isfinite(anchor->relative_llg_residual) ||
+            anchor->relative_llg_residual > problem.residual_rtol ||
+            !std::isfinite(anchor->unfolding_parameter)) {
+            write_message(error, error_capacity,
+                          "PALC anchor is not finite or does not meet the requested orbit tolerances");
+            return false;
+        }
+        for (std::size_t index = 0u; index < 3u * problem.spin_count; ++index) {
+            if (std::abs(anchor->reference_m_aos[index] - problem.reference_m_aos[index]) >
+                1.0e-12) {
+                write_message(error, error_capacity,
+                              "PALC anchors do not share the current Lambert chart reference");
+                return false;
+            }
+        }
+        for (std::size_t index = 0u; index < sampled_count; index += 3u) {
+            const double *magnetization = anchor->sampled_m_aos.data() + index;
+            const double norm = std::sqrt(
+                magnetization[0] * magnetization[0] +
+                magnetization[1] * magnetization[1] +
+                magnetization[2] * magnetization[2]);
+            const double *reference = problem.reference_m_aos +
+                3u * ((index / 3u) % problem.spin_count);
+            const double projection = magnetization[0] * reference[0] +
+                magnetization[1] * reference[1] + magnetization[2] * reference[2];
+            if (!std::isfinite(norm) || std::abs(norm - 1.0) > 1.0e-8 ||
+                projection <= -1.0 + 1.0e-12) {
+                write_message(error, error_capacity,
+                              "PALC anchor samples leave the unit sphere or Lambert chart");
+                return false;
+            }
+        }
+    }
+    std::vector<double> expected_frames;
+    if (!make_tangent_frames(problem.reference_m_aos, problem.spin_count, expected_frames)) {
+        write_message(error, error_capacity,
+                      "failed to construct the PALC Lambert chart tangent frame");
+        return false;
+    }
+    for (const ConservativeOrbitResult *anchor : anchors) {
+        for (std::size_t index = 0u; index < expected_frames.size(); ++index) {
+            if (std::abs(anchor->tangent_frame_xyz[index] - expected_frames[index]) > 1.0e-12) {
+                write_message(error, error_capacity,
+                              "PALC anchors use incompatible Lambert chart tangent frames");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool configure_palc(
+    ResidualWorkspace &workspace,
+    const ConservativeOrbitResult &previous,
+    const ConservativeOrbitResult &current,
+    double arclength_step,
+    char *error,
+    std::size_t error_capacity)
+{
+    if (!std::isfinite(arclength_step) || arclength_step <= 0.0) {
+        write_message(error, error_capacity,
+                      "PALC arclength step must be positive and finite");
+        return false;
+    }
+    const std::size_t coefficient_count = workspace.state_count - 2u;
+    std::vector<double> aligned_previous;
+    if (!align_orbit_phase(
+            current.q_coefficients_aos, previous.q_coefficients_aos,
+            workspace.problem.harmonics, workspace.problem.spin_count,
+            workspace.normalized_weights, aligned_previous)) {
+        write_message(error, error_capacity,
+                      "failed to phase-align the two PALC orbit anchors");
+        return false;
+    }
+    const double previous_projected_action = projected_action_normalized(
+        aligned_previous.data(), workspace.problem.harmonics,
+        workspace.problem.spin_count, workspace.normalized_weights);
+    const double current_projected_action = projected_action_normalized(
+        current.q_coefficients_aos.data(), workspace.problem.harmonics,
+        workspace.problem.spin_count, workspace.normalized_weights);
+    const double previous_stored_action = previous.action_j_s / workspace.total_spin_action;
+    const double current_stored_action = current.action_j_s / workspace.total_spin_action;
+    const double previous_action_error = std::abs(
+        previous_projected_action - previous_stored_action) /
+        std::max(std::abs(previous_projected_action), std::abs(previous_stored_action));
+    const double current_action_error = std::abs(
+        current_projected_action - current_stored_action) /
+        std::max(std::abs(current_projected_action), std::abs(current_stored_action));
+    if (!std::isfinite(previous_action_error) ||
+        previous_action_error > workspace.problem.residual_rtol ||
+        !std::isfinite(current_action_error) ||
+        current_action_error > workspace.problem.residual_rtol) {
+        write_message(error, error_capacity,
+                      "PALC anchor dense action does not match its projected Fourier action");
+        return false;
+    }
+
+    workspace.q_seed_coefficients = current.q_coefficients_aos;
+    if (!synthesize_coordinates(
+            workspace.q_seed_coefficients.data(), workspace.basis,
+            workspace.basis_derivative, workspace.phase_count,
+            workspace.problem.spin_count, workspace.problem.harmonics,
+            workspace.q_seed, workspace.q_seed_derivative)) {
+        write_message(error, error_capacity,
+                      "current PALC anchor has non-finite Fourier coordinates");
+        return false;
+    }
+    workspace.phase_speed = phase_speed_from_coefficients(
+        workspace.q_seed_coefficients.data(), workspace.problem.harmonics,
+        workspace.problem.spin_count, workspace.normalized_weights);
+    workspace.target_action_normalized = current_projected_action;
+    if (!std::isfinite(workspace.phase_speed) || workspace.phase_speed <= 1.0e-12 ||
+        !std::isfinite(workspace.target_action_normalized) ||
+        workspace.target_action_normalized <= 0.0) {
+        write_message(error, error_capacity,
+                      "PALC current anchor must be nonstationary with positive action");
+        return false;
+    }
+
+    const double frequency_scale = workspace.problem.frequency_seed_rad_s;
+    const double previous_frequency = previous.angular_frequency_rad_s / frequency_scale;
+    const double current_frequency = current.angular_frequency_rad_s / frequency_scale;
+    const double frequency_delta = current_frequency - previous_frequency;
+    const double action_delta = current_stored_action - previous_stored_action;
+    double secant_norm_sq = frequency_delta * frequency_delta + action_delta * action_delta;
+    workspace.palc_tangent_q.assign(coefficient_count, 0.0);
+    for (std::size_t mode = 0u; mode < workspace.mode_count; ++mode) {
+        for (std::size_t spin = 0u; spin < workspace.problem.spin_count; ++spin) {
+            for (std::size_t component = 0u; component < 2u; ++component) {
+                const std::size_t index = coefficient_index(
+                    mode, spin, component, workspace.problem.spin_count);
+                const double difference =
+                    current.q_coefficients_aos[index] - aligned_previous[index];
+                workspace.palc_tangent_q[index] = difference;
+                secant_norm_sq += workspace.normalized_weights[spin] *
+                    difference * difference;
+            }
+        }
+    }
+    if (!std::isfinite(secant_norm_sq) || secant_norm_sq <= 1.0e-24) {
+        write_message(error, error_capacity,
+                      "PALC anchors do not define a nonstationary oriented branch tangent");
+        return false;
+    }
+    const double inverse_norm = 1.0 / std::sqrt(secant_norm_sq);
+    for (double &component : workspace.palc_tangent_q) {
+        component *= inverse_norm;
+    }
+    workspace.palc_tangent_frequency = frequency_delta * inverse_norm;
+    workspace.palc_tangent_action = action_delta * inverse_norm;
+    workspace.palc_predictor_q = current.q_coefficients_aos;
+    for (std::size_t index = 0u; index < coefficient_count; ++index) {
+        workspace.palc_predictor_q[index] +=
+            arclength_step * workspace.palc_tangent_q[index];
+    }
+    workspace.palc_predictor_frequency =
+        current_frequency + arclength_step * workspace.palc_tangent_frequency;
+    workspace.palc_predictor_action =
+        current_stored_action + arclength_step * workspace.palc_tangent_action;
+    if (!all_finite(workspace.palc_predictor_q.data(), coefficient_count) ||
+        !std::isfinite(workspace.palc_predictor_frequency) ||
+        workspace.palc_predictor_frequency <= 0.0 ||
+        !std::isfinite(workspace.palc_predictor_action)) {
+        write_message(error, error_capacity,
+                      "PALC predictor is non-finite or has nonpositive frequency");
+        return false;
+    }
+    workspace.palc_mode = true;
+    return true;
+}
+
+double palc_hyperplane_residual(
+    const ResidualWorkspace &workspace,
+    const double *state,
+    double normalized_action) noexcept
+{
+    const std::size_t coefficient_count = workspace.state_count - 2u;
+    double hyperplane = 0.0;
+    for (std::size_t mode = 0u; mode < workspace.mode_count; ++mode) {
+        for (std::size_t spin = 0u; spin < workspace.problem.spin_count; ++spin) {
+            for (std::size_t component = 0u; component < 2u; ++component) {
+                const std::size_t index = coefficient_index(
+                    mode, spin, component, workspace.problem.spin_count);
+                hyperplane += workspace.normalized_weights[spin] *
+                    workspace.palc_tangent_q[index] *
+                    (state[index] - workspace.palc_predictor_q[index]);
+            }
+        }
+    }
+    hyperplane += workspace.palc_tangent_frequency *
+        (state[coefficient_count] - workspace.palc_predictor_frequency);
+    hyperplane += workspace.palc_tangent_action *
+        (normalized_action - workspace.palc_predictor_action);
+    return hyperplane;
+}
+
 bool evaluate_residual(
     ResidualWorkspace &workspace,
     const double *state,
@@ -453,8 +915,6 @@ bool evaluate_residual(
     const double unfolding = state[coefficient_count + 1u];
     const double inverse_phase_count = 1.0 /
         static_cast<double>(workspace.phase_count);
-    const double projected_target =
-        workspace.target_action_normalized / workspace.phase_speed;
     std::fill(residual, residual + workspace.state_count, 0.0);
 
     for (std::size_t phase = 0u; phase < workspace.phase_count; ++phase) {
@@ -501,10 +961,17 @@ bool evaluate_residual(
                 workspace.phase_speed;
             residual[coefficient_count + 1u] += inverse_phase_count *
                 workspace.normalized_weights[spin] *
-                (q1 * dq2 - q2 * dq1) / (2.0 * workspace.phase_speed);
+                (q1 * dq2 - q2 * dq1) / 2.0;
         }
     }
-    residual[coefficient_count + 1u] -= projected_target;
+    if (workspace.palc_mode) {
+        residual[coefficient_count + 1u] = palc_hyperplane_residual(
+            workspace, state, residual[coefficient_count + 1u]);
+    } else {
+        residual[coefficient_count + 1u] =
+            (residual[coefficient_count + 1u] - workspace.target_action_normalized) /
+            workspace.phase_speed;
+    }
 
     for (std::size_t mode = 0u; mode < workspace.mode_count; ++mode) {
         for (std::size_t phase = 0u; phase < workspace.phase_count; ++phase) {
@@ -994,38 +1461,83 @@ bool validate_problem(
 
 } // namespace
 
-ConservativeOrbitStatus solve_conservative_orbit(
+static ConservativeOrbitStatus solve_conservative_orbit_impl(
     const ConservativeOrbitProblem &problem,
     ConservativeOrbitResult *out_result,
     char *error_message,
-    std::size_t error_capacity) noexcept
+    std::size_t error_capacity,
+    const ContinuationRequest *continuation) noexcept
 {
     if (out_result == nullptr) {
         write_message(error_message, error_capacity, "conservative orbit result pointer is null");
+        return ConservativeOrbitStatus::invalid_input;
+    }
+    if (continuation != nullptr &&
+        (out_result == continuation->previous_anchor ||
+         out_result == continuation->current_anchor)) {
+        write_message(error_message, error_capacity,
+                      "PALC output must not alias either input anchor");
         return ConservativeOrbitStatus::invalid_input;
     }
     *out_result = ConservativeOrbitResult{};
     if (error_message != nullptr && error_capacity != 0u) {
         error_message[0] = '\0';
     }
+    ConservativeOrbitProblem resolved = problem;
+    if (continuation != nullptr) {
+        if (continuation->previous_anchor == nullptr ||
+            continuation->current_anchor == nullptr ||
+            !std::isfinite(continuation->arclength_step) ||
+            continuation->arclength_step <= 0.0 ||
+            problem.spin_count == 0u ||
+            continuation->current_anchor->seed_phase_count == 0u) {
+            write_message(error_message, error_capacity,
+                          "PALC requires two anchors, a positive step, and a non-empty phase layout");
+            return ConservativeOrbitStatus::invalid_input;
+        }
+        std::size_t sample_values = 0u;
+        if (!checked_product(
+                continuation->current_anchor->seed_phase_count,
+                problem.spin_count, &sample_values) ||
+            !checked_product(sample_values, 3u, &sample_values) ||
+            continuation->current_anchor->sampled_m_aos.size() != sample_values) {
+            write_message(error_message, error_capacity,
+                          "current PALC anchor has an incompatible sampled orbit layout");
+            return ConservativeOrbitStatus::invalid_input;
+        }
+        resolved.seed_phase_count = continuation->current_anchor->seed_phase_count;
+        resolved.seed_m_aos = continuation->current_anchor->sampled_m_aos.data();
+        resolved.target_action_j_s = 0.0;
+    }
     std::size_t phase_samples = 0u;
     std::size_t validation_samples = 0u;
     std::size_t state_count = 0u;
     if (!validate_problem(
-            problem, &phase_samples, &validation_samples, &state_count,
+            resolved, &phase_samples, &validation_samples, &state_count,
             error_message, error_capacity)) {
         return ConservativeOrbitStatus::invalid_input;
     }
+    resolved.phase_samples = phase_samples;
+    resolved.validation_samples = validation_samples;
 #if defined(PETSC_USE_COMPLEX)
     write_message(error_message, error_capacity,
                   "conservative orbit SNES requires a real-scalar PETSc build");
     return ConservativeOrbitStatus::nonlinear_solve_failed;
 #else
     try {
-        ConservativeOrbitProblem resolved = problem;
-        resolved.phase_samples = phase_samples;
-        resolved.validation_samples = validation_samples;
+        if (continuation != nullptr && !validate_palc_anchors(
+                resolved, *continuation->previous_anchor,
+                *continuation->current_anchor, phase_samples,
+                validation_samples, error_message, error_capacity)) {
+            return ConservativeOrbitStatus::invalid_input;
+        }
         ResidualWorkspace workspace(resolved);
+        if (continuation != nullptr && !configure_palc(
+                workspace, *continuation->previous_anchor,
+                *continuation->current_anchor, continuation->arclength_step,
+                error_message, error_capacity)) {
+            return ConservativeOrbitStatus::invalid_input;
+        }
         if (workspace.state_count != state_count ||
             !std::isfinite(workspace.phase_speed) || workspace.phase_speed <= 1.0e-12 ||
             !std::isfinite(workspace.target_action_normalized) ||
@@ -1036,11 +1548,20 @@ ConservativeOrbitStatus solve_conservative_orbit(
         }
         std::vector<double> state(state_count, 0.0);
         const std::size_t coefficient_count = state_count - 2u;
-        std::copy(
-            workspace.q_seed_coefficients.begin(),
-            workspace.q_seed_coefficients.end(), state.begin());
-        state[coefficient_count] = 1.0;
-        state[coefficient_count + 1u] = 0.0;
+        if (continuation == nullptr) {
+            std::copy(
+                workspace.q_seed_coefficients.begin(),
+                workspace.q_seed_coefficients.end(), state.begin());
+            state[coefficient_count] = 1.0;
+            state[coefficient_count + 1u] = 0.0;
+        } else {
+            std::copy(
+                workspace.palc_predictor_q.begin(),
+                workspace.palc_predictor_q.end(), state.begin());
+            state[coefficient_count] = workspace.palc_predictor_frequency;
+            state[coefficient_count + 1u] =
+                continuation->current_anchor->unfolding_parameter;
+        }
         std::vector<double> residual(state_count, 0.0);
 
         std::unique_lock<std::mutex> runtime_lock(
@@ -1065,10 +1586,10 @@ ConservativeOrbitStatus solve_conservative_orbit(
         }
         const double projected_tolerance = std::min(
             1.0e-10, 0.01 * problem.residual_rtol);
-        // For a fixed finite-amplitude loop the residual is affine in
-        // frequency. Fit this one scalar before the coupled Newton solve.
         double projected_error = max_abs(residual.data(), residual.size());
-        if (projected_error > projected_tolerance) {
+        // For a fixed-action loop the residual is affine in frequency, so fit
+        // the scalar before Newton. PALC must retain its secant predictor.
+        if (continuation == nullptr && projected_error > projected_tolerance) {
             const double fitted_frequency = fit_seed_frequency(workspace);
             if (std::isfinite(fitted_frequency) && fitted_frequency > 0.0 &&
                 fitted_frequency != state[coefficient_count]) {
@@ -1254,21 +1775,55 @@ ConservativeOrbitStatus solve_conservative_orbit(
             (void)error_handler.pop();
             return ConservativeOrbitStatus::residual_rejected;
         }
-        const double action_relative_error = std::abs(
-            validation_action / workspace.target_action_normalized - 1.0);
-        if (!std::isfinite(action_relative_error) || action_relative_error > problem.residual_rtol) {
-            write_two_real_message(
-                error_message, error_capacity,
-                "independently evaluated action relative error %.6e exceeds %.6e",
-                action_relative_error, problem.residual_rtol);
-            (void)error_handler.pop();
-            return ConservativeOrbitStatus::residual_rejected;
+        if (continuation == nullptr) {
+            const double action_relative_error = std::abs(
+                validation_action / workspace.target_action_normalized - 1.0);
+            if (!std::isfinite(action_relative_error) ||
+                action_relative_error > problem.residual_rtol) {
+                write_two_real_message(
+                    error_message, error_capacity,
+                    "independently evaluated action relative error %.6e exceeds %.6e",
+                    action_relative_error, problem.residual_rtol);
+                (void)error_handler.pop();
+                return ConservativeOrbitStatus::residual_rejected;
+            }
+        } else {
+            const double projected_action = projected_action_normalized(
+                state.data(), problem.harmonics, problem.spin_count,
+                workspace.normalized_weights);
+            const double action_scale = std::max(
+                std::abs(projected_action), std::abs(validation_action));
+            const double action_projection_error = action_scale > 0.0
+                ? std::abs(validation_action - projected_action) / action_scale
+                : std::numeric_limits<double>::infinity();
+            if (!std::isfinite(action_projection_error) ||
+                action_projection_error > problem.residual_rtol) {
+                write_two_real_message(
+                    error_message, error_capacity,
+                    "dense action differs from projected action by %.6e (tolerance %.6e)",
+                    action_projection_error, problem.residual_rtol);
+                (void)error_handler.pop();
+                return ConservativeOrbitStatus::residual_rejected;
+            }
+            const double dense_hyperplane_error = palc_hyperplane_residual(
+                workspace, state.data(), validation_action);
+            if (!std::isfinite(dense_hyperplane_error) ||
+                std::abs(dense_hyperplane_error) > problem.residual_rtol) {
+                write_two_real_message(
+                    error_message, error_capacity,
+                    "PALC hyperplane residual with dense action %.6e exceeds %.6e",
+                    dense_hyperplane_error, problem.residual_rtol);
+                (void)error_handler.pop();
+                return ConservativeOrbitStatus::residual_rejected;
+            }
+            out_result->projected_residual = std::max(
+                projected_error, std::abs(dense_hyperplane_error));
         }
 
         std::vector<double> seed_phases;
         std::vector<double> seed_basis;
         std::vector<double> seed_basis_derivative;
-        make_uniform_phases(seed_phases, problem.seed_phase_count);
+        make_uniform_phases(seed_phases, resolved.seed_phase_count);
         make_basis(
             seed_phases, problem.harmonics,
             seed_basis, seed_basis_derivative);
@@ -1278,11 +1833,11 @@ ConservativeOrbitStatus solve_conservative_orbit(
         std::vector<double> seed_transverse;
         if (!synthesize_coordinates(
                 state.data(), seed_basis, seed_basis_derivative,
-                problem.seed_phase_count, problem.spin_count, problem.harmonics,
+                resolved.seed_phase_count, problem.spin_count, problem.harmonics,
                 seed_q, seed_q_derivative) ||
             !map_to_sphere(
                 seed_q, workspace.reference.data(), workspace.frames,
-                problem.seed_phase_count, problem.spin_count, seed_scale,
+                resolved.seed_phase_count, problem.spin_count, seed_scale,
                 seed_transverse, out_result->sampled_m_aos)) {
             write_message(error_message, error_capacity,
                           "sampled orbit leaves the fixed Lambert-Darboux chart");
@@ -1336,6 +1891,11 @@ ConservativeOrbitStatus solve_conservative_orbit(
                           "failed to restore the PETSc error handler");
             return ConservativeOrbitStatus::nonlinear_solve_failed;
         }
+        out_result->spin_count = problem.spin_count;
+        out_result->seed_phase_count = resolved.seed_phase_count;
+        out_result->frequency_reference_rad_s = problem.frequency_seed_rad_s;
+        out_result->physics_fingerprint = problem.physics_fingerprint;
+        out_result->certified = true;
         return ConservativeOrbitStatus::success;
     } catch (const std::bad_alloc &) {
         write_message(error_message, error_capacity,
@@ -1347,6 +1907,31 @@ ConservativeOrbitStatus solve_conservative_orbit(
         return ConservativeOrbitStatus::nonlinear_solve_failed;
     }
 #endif
+}
+
+ConservativeOrbitStatus solve_conservative_orbit(
+    const ConservativeOrbitProblem &problem,
+    ConservativeOrbitResult *out_result,
+    char *error_message,
+    std::size_t error_capacity) noexcept
+{
+    return solve_conservative_orbit_impl(
+        problem, out_result, error_message, error_capacity, nullptr);
+}
+
+ConservativeOrbitStatus correct_conservative_orbit_palc(
+    const ConservativeOrbitProblem &problem,
+    const ConservativeOrbitResult &previous_anchor,
+    const ConservativeOrbitResult &current_anchor,
+    double arclength_step,
+    ConservativeOrbitResult *out_result,
+    char *error_message,
+    std::size_t error_capacity) noexcept
+{
+    const ContinuationRequest continuation{
+        &previous_anchor, &current_anchor, arclength_step};
+    return solve_conservative_orbit_impl(
+        problem, out_result, error_message, error_capacity, &continuation);
 }
 
 } // namespace fullmag::fem::fd

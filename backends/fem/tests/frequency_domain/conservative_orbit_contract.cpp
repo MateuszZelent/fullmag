@@ -4,11 +4,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
 
-enum class FieldKind { larmor, cubic };
+enum class FieldKind { larmor, cubic, uniaxial_cubic };
 
 struct FieldData {
     FieldKind kind = FieldKind::larmor;
@@ -45,11 +46,20 @@ bool evaluate_field(
             const std::size_t offset = 3u * (phase * spin_count + spin);
             for (std::size_t component = 0u; component < 3u; ++component) {
                 const double m = magnetization_aos[offset + component];
-                effective_field_aos[offset + component] =
-                    field->kind == FieldKind::larmor
-                        ? (component == 2u ? field->field_z_a_per_m : 0.0)
-                        : (component == 2u ? 1.0 : 0.0) -
-                            2.0 * field->cubic_strength * m * (1.0 - m * m);
+                if (field->kind == FieldKind::larmor) {
+                    effective_field_aos[offset + component] =
+                        component == 2u ? field->field_z_a_per_m : 0.0;
+                } else if (field->kind == FieldKind::cubic) {
+                    effective_field_aos[offset + component] =
+                        (component == 2u ? 1.0 : 0.0) -
+                        2.0 * field->cubic_strength * m * (1.0 - m * m);
+                } else {
+                    const double mz = magnetization_aos[offset + 2u];
+                    effective_field_aos[offset + component] = component == 2u
+                        ? field->field_z_a_per_m - 2.0 * field->cubic_strength *
+                            mz * (1.0 - mz * mz)
+                        : 0.0;
+                }
             }
         }
     }
@@ -182,6 +192,213 @@ bool truncated_cubic_orbit_is_rejected()
     return passed;
 }
 
+fullmag::fem::fd::ConservativeOrbitPhysicsFingerprint test_physics_fingerprint()
+{
+    fullmag::fem::fd::ConservativeOrbitPhysicsFingerprint fingerprint{};
+    for (std::size_t index = 0u; index < fingerprint.size(); ++index) {
+        fingerprint[index] = static_cast<std::uint8_t>(index + 1u);
+    }
+    return fingerprint;
+}
+
+double projected_action_normalized(const std::vector<double> &coefficients)
+{
+    constexpr std::size_t spin_count = 1u;
+    constexpr std::size_t harmonics = 2u;
+    double action = 0.0;
+    for (std::size_t harmonic = 1u; harmonic <= harmonics; ++harmonic) {
+        const std::size_t cosine_mode = 2u * harmonic - 1u;
+        const std::size_t sine_mode = 2u * harmonic;
+        const double q1_cosine = coefficients[(cosine_mode * spin_count) * 2u];
+        const double q1_sine = coefficients[(sine_mode * spin_count) * 2u];
+        const double q2_cosine = coefficients[(cosine_mode * spin_count) * 2u + 1u];
+        const double q2_sine = coefficients[(sine_mode * spin_count) * 2u + 1u];
+        action += static_cast<double>(harmonic) *
+            (q1_cosine * q2_sine - q1_sine * q2_cosine);
+    }
+    return action;
+}
+
+double palc_hyperplane_error(
+    const fullmag::fem::fd::ConservativeOrbitResult &previous,
+    const fullmag::fem::fd::ConservativeOrbitResult &current,
+    const fullmag::fem::fd::ConservativeOrbitResult &candidate,
+    double arclength_step,
+    double frequency_reference,
+    double action_scale)
+{
+    if (previous.q_coefficients_aos.size() != current.q_coefficients_aos.size() ||
+        current.q_coefficients_aos.size() != candidate.q_coefficients_aos.size()) {
+        return std::numeric_limits<double>::infinity();
+    }
+    std::vector<double> secant(current.q_coefficients_aos.size(), 0.0);
+    double norm_sq = 0.0;
+    for (std::size_t index = 0u; index < secant.size(); ++index) {
+        secant[index] = current.q_coefficients_aos[index] - previous.q_coefficients_aos[index];
+        norm_sq += secant[index] * secant[index];
+    }
+    const double frequency_delta =
+        (current.angular_frequency_rad_s - previous.angular_frequency_rad_s) /
+        frequency_reference;
+    const double action_delta =
+        (current.action_j_s - previous.action_j_s) / action_scale;
+    norm_sq += frequency_delta * frequency_delta + action_delta * action_delta;
+    if (!std::isfinite(norm_sq) || norm_sq <= 0.0) {
+        return std::numeric_limits<double>::infinity();
+    }
+    const double inverse_norm = 1.0 / std::sqrt(norm_sq);
+    double hyperplane = 0.0;
+    for (std::size_t index = 0u; index < secant.size(); ++index) {
+        const double tangent = secant[index] * inverse_norm;
+        const double predictor = current.q_coefficients_aos[index] +
+            arclength_step * tangent;
+        hyperplane += tangent * (candidate.q_coefficients_aos[index] - predictor);
+    }
+    const double tangent_frequency = frequency_delta * inverse_norm;
+    const double predictor_frequency = current.angular_frequency_rad_s / frequency_reference +
+        arclength_step * tangent_frequency;
+    hyperplane += tangent_frequency *
+        (candidate.angular_frequency_rad_s / frequency_reference - predictor_frequency);
+    const double tangent_action = action_delta * inverse_norm;
+    const double predictor_action = current.action_j_s / action_scale +
+        arclength_step * tangent_action;
+    hyperplane += tangent_action *
+        (candidate.action_j_s / action_scale - predictor_action);
+    return hyperplane;
+}
+
+bool finite_angle_nonlinear_macrospin_continues_through_fold()
+{
+    using namespace fullmag::fem::fd;
+    constexpr std::size_t phase_count = 64u;
+    constexpr double gamma0 = 1.0;
+    constexpr double field_z = 2.0;
+    constexpr double cubic_strength = 0.4;
+    constexpr double spin_action = 3.0e-26;
+    constexpr double first_angle = 0.698131700797732; // 40 degrees
+    constexpr double second_angle = 0.872664625997165; // 50 degrees
+    constexpr double step = 0.16;
+    const double reference[3] = {0.0, 0.0, 1.0};
+    const double action_weight[1] = {spin_action};
+    const auto fingerprint = test_physics_fingerprint();
+    FieldData field{};
+    field.kind = FieldKind::uniaxial_cubic;
+    field.field_z_a_per_m = field_z;
+    field.cubic_strength = cubic_strength;
+
+    const std::vector<double> base_seed = cone_seed(phase_count, second_angle);
+    ConservativeOrbitProblem problem{};
+    problem.spin_count = 1u;
+    problem.seed_phase_count = phase_count;
+    problem.harmonics = 2u;
+    problem.seed_m_aos = base_seed.data();
+    problem.reference_m_aos = reference;
+    problem.spin_action_j_s = action_weight;
+    problem.gamma0_m_per_a_s = gamma0;
+    problem.frequency_seed_rad_s = gamma0 * field_z;
+    problem.residual_rtol = 1.0e-8;
+    problem.physics_fingerprint = fingerprint;
+    problem.field = ConservativeOrbitFieldCallback{nullptr, evaluate_field};
+    problem.field.user_context = &field;
+
+    auto solve_anchor = [&](double angle, ConservativeOrbitResult &result) {
+        const std::vector<double> seed = cone_seed(phase_count, angle);
+        ConservativeOrbitProblem fixed_action_problem = problem;
+        fixed_action_problem.seed_m_aos = seed.data();
+        fixed_action_problem.target_action_j_s = spin_action * (1.0 - std::cos(angle));
+        char error[512]{};
+        const ConservativeOrbitStatus status = solve_conservative_orbit(
+            fixed_action_problem, &result, error, sizeof(error));
+        return check(status == ConservativeOrbitStatus::success, error) && result.certified;
+    };
+
+    ConservativeOrbitResult previous{};
+    ConservativeOrbitResult current{};
+    bool passed = solve_anchor(first_angle, previous);
+    passed &= solve_anchor(second_angle, current);
+    if (!previous.certified || !current.certified) {
+        return false;
+    }
+    passed &= check(previous.angular_frequency_rad_s > current.angular_frequency_rad_s,
+                    "analytic nonlinear macrospin branch must approach its frequency minimum");
+
+    ConservativeOrbitResult mismatched_anchor = current;
+    mismatched_anchor.physics_fingerprint[0] ^= 0x80u;
+    ConservativeOrbitResult rejected{};
+    char error[512]{};
+    const ConservativeOrbitStatus mismatch_status = correct_conservative_orbit_palc(
+        problem, previous, mismatched_anchor, step, &rejected, error, sizeof(error));
+    passed &= check(mismatch_status == ConservativeOrbitStatus::invalid_input,
+                    "PALC must reject an anchor with a different physics fingerprint");
+
+    ConservativeOrbitResult after_fold{};
+    error[0] = '\0';
+    const ConservativeOrbitStatus first_status = correct_conservative_orbit_palc(
+        problem, previous, current, step, &after_fold, error, sizeof(error));
+    passed &= check(first_status == ConservativeOrbitStatus::success, error);
+    if (first_status != ConservativeOrbitStatus::success) {
+        return false;
+    }
+    passed &= check(std::abs(palc_hyperplane_error(
+        previous, current, after_fold, step,
+        problem.frequency_seed_rad_s, spin_action)) < 1.0e-8,
+        "first nonlinear result must satisfy the exact PALC hyperplane");
+
+    ConservativeOrbitResult beyond_fold{};
+    error[0] = '\0';
+    const ConservativeOrbitStatus second_status = correct_conservative_orbit_palc(
+        problem, current, after_fold, step, &beyond_fold, error, sizeof(error));
+    passed &= check(second_status == ConservativeOrbitStatus::success, error);
+    if (second_status != ConservativeOrbitStatus::success) {
+        return false;
+    }
+    passed &= check(std::abs(palc_hyperplane_error(
+        current, after_fold, beyond_fold, step,
+        problem.frequency_seed_rad_s, spin_action)) < 1.0e-8,
+        "second nonlinear result must satisfy the exact PALC hyperplane");
+
+    auto check_exact_macrospin = [&](const ConservativeOrbitResult &result) {
+        const double angle = std::acos(std::clamp(
+            1.0 - result.action_j_s / spin_action, -1.0, 1.0));
+        const double mz = std::cos(angle);
+        const double expected_frequency = gamma0 * (
+            field_z - 2.0 * cubic_strength * mz * (1.0 - mz * mz));
+        bool ok = true;
+        ok &= check(result.relative_llg_residual < 1.0e-8,
+                    "PALC orbit must pass independent nonlinear full LLG validation");
+        ok &= check(close_to(result.angular_frequency_rad_s, expected_frequency, 1.0e-8),
+                    "PALC frequency must match the analytic finite-angle macrospin family");
+        ok &= check(close_to(
+            projected_action_normalized(result.q_coefficients_aos),
+            result.action_j_s / spin_action, 1.0e-8),
+            "dense PALC action must match the projected nonlinear action");
+        const std::vector<double> expected = cone_seed(result.seed_phase_count, angle);
+        if (result.sampled_m_aos.size() != expected.size()) {
+            return check(false, "PALC must reconstruct the finite-angle orbit samples");
+        }
+        double maximum_difference = 0.0;
+        for (std::size_t index = 0u; index < expected.size(); ++index) {
+            maximum_difference = std::max(
+                maximum_difference,
+                std::abs(result.sampled_m_aos[index] - expected[index]));
+        }
+        ok &= check(maximum_difference < 1.0e-7,
+                    "PALC magnetization must reconstruct the analytic finite-angle orbit");
+        return ok;
+    };
+    passed &= check_exact_macrospin(after_fold);
+    passed &= check_exact_macrospin(beyond_fold);
+    const double turning_angle = std::acos(1.0 / std::sqrt(3.0));
+    const double after_fold_angle = std::acos(std::clamp(
+        1.0 - after_fold.action_j_s / spin_action, -1.0, 1.0));
+    passed &= check(after_fold_angle > turning_angle,
+                    "PALC predictor/corrector must pass the analytic frequency turning point");
+    passed &= check(beyond_fold.action_j_s > after_fold.action_j_s &&
+                    beyond_fold.angular_frequency_rad_s > after_fold.angular_frequency_rad_s,
+                    "continuation beyond the fold must increase action and frequency");
+    return passed;
+}
+
 } // namespace
 
 int main()
@@ -189,5 +406,7 @@ int main()
     const bool frequency_fit_ok = larmor_cone_is_recovered(2.443460952792061);
     const bool shape_correction_ok = larmor_cone_is_recovered(2.356194490192345);
     const bool cubic_rejection_ok = truncated_cubic_orbit_is_rejected();
-    return frequency_fit_ok && shape_correction_ok && cubic_rejection_ok ? 0 : 1;
+    const bool palc_turning_point_ok = finite_angle_nonlinear_macrospin_continues_through_fold();
+    return frequency_fit_ok && shape_correction_ok && cubic_rejection_ok &&
+        palc_turning_point_ok ? 0 : 1;
 }

@@ -1,9 +1,13 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace fullmag::fem::fd {
+
+using ConservativeOrbitPhysicsFingerprint = std::array<std::uint8_t, 32>;
 
 enum class ConservativeOrbitStatus {
     success,
@@ -48,15 +52,23 @@ struct ConservativeOrbitProblem {
     double frequency_seed_rad_s = 0.0;
     double target_action_j_s = 0.0;
     double residual_rtol = 1.0e-8;
+    // SHA-256 of the fixed Hamiltonian, mesh/material state, and wavevector.
+    // Required by PALC to prevent mixing anchors from different problems.
+    ConservativeOrbitPhysicsFingerprint physics_fingerprint{};
     ConservativeOrbitFieldCallback field{};
 };
 
 struct ConservativeOrbitResult {
+    bool certified = false;
+    std::size_t spin_count = 0;
+    std::size_t seed_phase_count = 0;
     double angular_frequency_rad_s = 0.0;
+    double frequency_reference_rad_s = 0.0;
     double action_j_s = 0.0;
     double relative_llg_residual = 0.0;
     double projected_residual = 0.0;
     double unfolding_parameter = 0.0;
+    ConservativeOrbitPhysicsFingerprint physics_fingerprint{};
     std::size_t harmonics = 0;
     std::size_t phase_samples = 0;
     std::size_t validation_samples = 0;
@@ -74,6 +86,23 @@ struct ConservativeOrbitResult {
 
 ConservativeOrbitStatus solve_conservative_orbit(
     const ConservativeOrbitProblem &problem,
+    ConservativeOrbitResult *out_result,
+    char *error_message,
+    std::size_t error_capacity) noexcept;
+
+// Corrects one predictor on the conservative Tier 2A branch. Both anchors
+// must be positively certified results of the same fixed Hamiltonian,
+// discretization, chart, phase layout, and Fourier convention. Their phase
+// gauges are aligned by a Fourier shift before forming the oriented secant.
+// The positive arclength step advances from current_anchor in the direction
+// previous_anchor -> current_anchor. problem.physics_fingerprint must be the
+// same nonzero SHA-256 value as both anchors. out_result must not alias either
+// anchor. The action target in problem is ignored for this PALC correction.
+ConservativeOrbitStatus correct_conservative_orbit_palc(
+    const ConservativeOrbitProblem &problem,
+    const ConservativeOrbitResult &previous_anchor,
+    const ConservativeOrbitResult &current_anchor,
+    double arclength_step,
     ConservativeOrbitResult *out_result,
     char *error_message,
     std::size_t error_capacity) noexcept;
