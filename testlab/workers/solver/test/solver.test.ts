@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 import { createPortalServer } from "@testlab/api";
@@ -89,6 +90,7 @@ async function startPortal(workerToken: string, workerId = "runner-solver-test-1
     dir,
     baseUrl,
     store,
+    server,
     async stop() {
       await new Promise<void>((resolve, reject) =>
         server.close((err) => (err ? reject(err) : resolve())),
@@ -1591,17 +1593,28 @@ out_dir = Path(os.environ["TESTLAB_OUTPUT_DIR"])
     assert.equal(parsed.observables.e_total_final, undefined);
   });
 
-  it("standalone runner-solver process (main.js top-level await) stays alive across idle polls and exits 0 on SIGTERM", async () => {
-    const portal = await startPortal("keepalive-worker-token", "runner-solver-keepalive-test");
-    const { spawn } = await import("node:child_process");
-    const mainJs = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist/main.js");
+  it("keeps the standalone runner-solver alive through idle polls and exits cleanly on SIGTERM", async () => {
+    const workerId = "runner-solver-keepalive-test";
+    const token = "keepalive-worker-token";
+    const portal = await startPortal(token, workerId);
     try {
+      const idlePolls = new Promise<void>((resolve) => {
+        let emptyClaims = 0;
+        portal.server.prependListener("request", (request, response) => {
+          if (request.method === "POST" && request.url === "/api/workers/claim") {
+            response.once("finish", () => {
+              if (response.statusCode === 204 && ++emptyClaims === 3) resolve();
+            });
+          }
+        });
+      });
+      const mainJs = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist/main.js");
       const child = spawn(process.execPath, [mainJs], {
         env: {
           ...process.env,
           FULLMAGVALID_HUB_URL: portal.baseUrl,
-          FULLMAGVALID_WORKER_ID: "runner-solver-keepalive-test",
-          FULLMAGVALID_WORKER_TOKEN: "keepalive-worker-token",
+          FULLMAGVALID_WORKER_ID: workerId,
+          FULLMAGVALID_WORKER_TOKEN: token,
           FULLMAGVALID_POLL_INTERVAL_MS: "150",
           CUDA_VISIBLE_DEVICES: "",
         },
@@ -1610,35 +1623,35 @@ out_dir = Path(os.environ["TESTLAB_OUTPUT_DIR"])
 
       let stdout = "";
       let stderr = "";
-      child.stdout.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
+      child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+      const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("close", (code, signal) => resolve({ code, signal }));
       });
-      child.stderr.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8");
-      });
-
-      let exitedEarly = false;
-      const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
-        child.once("exit", (code, signal) => resolve({ code, signal }));
-      });
-      exitPromise.then(() => {
-        exitedEarly = true;
-      });
-
-      // Wait ~900 ms (~6 idle poll cycles at 150 ms) — must stay alive without exiting code 13.
-      await new Promise((r) => setTimeout(r, 900));
-      assert.equal(
-        exitedEarly,
-        false,
-        `Worker exited prematurely during idle polling! stdout=${stdout} stderr=${stderr}`,
+      const timer = new AbortController();
+      const timeout = delay(15_000, undefined, { ref: false, signal: timer.signal }).then(() =>
+        assert.fail(`Worker did not finish idle polling or shutdown in time. stdout=${stdout} stderr=${stderr}`),
       );
-      assert.match(stdout, /"event":"testlab\.worker\.started"/);
-      assert.doesNotMatch(stderr, /unsettled top-level await/i);
-
-      child.kill("SIGTERM");
-      const { code } = await exitPromise;
-      assert.equal(code, 0, `Expected clean exit code 0 on SIGTERM, got ${code}; stderr=${stderr}`);
-      assert.doesNotMatch(stderr, /unsettled top-level await/i);
+      try {
+        await Promise.race([
+          idlePolls,
+          closed.then(({ code, signal }) => {
+            assert.fail(`Worker exited before three idle polls (${code ?? signal}). stdout=${stdout} stderr=${stderr}`);
+          }),
+          timeout,
+        ]);
+        assert.match(stdout, /"event":"testlab\.worker\.started"/);
+        assert.ok(child.kill("SIGTERM"), "worker should still be running after three idle polls");
+        const { code, signal } = await Promise.race([closed, timeout]);
+        assert.equal(signal, null);
+        assert.equal(code, 0, `Expected clean exit on SIGTERM, got ${code}; stderr=${stderr}`);
+        assert.doesNotMatch(stderr, /unsettled top-level await/i);
+      } finally {
+        timer.abort();
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        await closed.catch(() => undefined);
+      }
     } finally {
       await portal.stop();
     }
