@@ -671,15 +671,24 @@ fn retry_preparation_launch_within<L, T>(
     mut elapsed: impl FnMut() -> std::time::Duration,
     mut wait: impl FnMut(std::time::Duration),
 ) -> Result<T> {
+    const DEADLINE_ELAPSED: &str = "preparation launch validation deadline elapsed";
     let mut previous_error: Option<anyhow::Error> = None;
     loop {
-        if let Some(error) = previous_error.take() {
-            if elapsed() >= budget {
-                return Err(error.context("preparation launch validation deadline elapsed"));
-            }
+        if elapsed() >= budget {
+            return Err(previous_error.map_or_else(
+                || anyhow::anyhow!(DEADLINE_ELAPSED),
+                |error| error.context(DEADLINE_ELAPSED),
+            ));
         }
-        match open_ledger().and_then(&mut validate) {
-            Ok(value) => return Ok(value),
+        let result = open_ledger().and_then(|ledger| {
+            if elapsed() >= budget {
+                bail!(DEADLINE_ELAPSED);
+            }
+            validate(ledger)
+        });
+        match result {
+            Ok(value) if elapsed() < budget => return Ok(value),
+            Ok(_) => bail!(DEADLINE_ELAPSED),
             Err(error) => {
                 let retryable = error.chain().any(|cause| {
                     cause.is::<fullmag_session::host_resource_ledger::ComputeNodeSampleNotCurrent>()
@@ -690,7 +699,7 @@ fn retry_preparation_launch_within<L, T>(
                 }
                 let remaining = budget.saturating_sub(elapsed());
                 if remaining.is_zero() {
-                    return Err(error.context("preparation launch validation deadline elapsed"));
+                    return Err(error.context(DEADLINE_ELAPSED));
                 }
                 previous_error = Some(error);
                 wait(remaining.min(std::time::Duration::from_millis(250)));
@@ -750,6 +759,38 @@ mod tests {
         assert_eq!(result, "validated");
         assert_eq!(elapsed.get(), Duration::from_secs(6));
         assert_eq!(validations, 1);
+    }
+
+    #[test]
+    fn preparation_launch_wait_rejects_success_after_the_shared_deadline() {
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        let budget = Duration::from_secs(35);
+        for slow_open in [true, false] {
+            let elapsed = Cell::new(Duration::ZERO);
+            let mut validations = 0;
+            let error = retry_preparation_launch_within(
+                budget,
+                || {
+                    if slow_open {
+                        elapsed.set(budget + Duration::from_secs(1));
+                    }
+                    Ok("pinned ledger")
+                },
+                |ledger| {
+                    assert_eq!(ledger, "pinned ledger");
+                    validations += 1;
+                    elapsed.set(budget);
+                    Ok(())
+                },
+                || elapsed.get(),
+                |_| panic!("a slow successful operation must not retry"),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("preparation launch validation deadline elapsed"));
+            assert_eq!(validations, if slow_open { 0 } else { 1 });
+        }
     }
 
     #[test]
