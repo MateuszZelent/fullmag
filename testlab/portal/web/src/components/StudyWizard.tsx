@@ -37,14 +37,20 @@ import type {
 import { testlabApi } from "../api/client";
 import { buildTargetRevisionPayload, type TargetRevisionSelection } from "../model/v2Helpers";
 import {
+  autoAirboxIssue,
   buildNumericAssertionsFromWizardCriteria,
+  createFemPreviewRequest,
   createDefaultStudyVariants,
+  DEFAULT_STUDY_AIRBOX,
   getWizardSteps,
   createMx3TranslationScope,
+  presentFemPreview,
   replaceWizardMx3Criteria,
   wizardCriterionIssue,
   resolveComparePairSelection,
   resolveWizardSourceSwitch,
+  watchFemPreview,
+  type FemPreviewResult,
   type WizardCriterionDraft,
 } from "../model/v3Helpers";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
@@ -584,25 +590,13 @@ export function StudyWizard(props: StudyWizardProps) {
   useEffect(() => () => translationScope.invalidate(), [translationScope]);
   const [translateError, setTranslateError] = useState<string | null>(null);
   const [translateRightView, setTranslateRightView] = useState<"fdm" | "fem">("fdm");
-  const [translateFemPreviewPy, setTranslateFemPreviewPy] = useState<string | null>(null);
-  const [translateFemPreviewLoading, setTranslateFemPreviewLoading] = useState(false);
-  const translateFemSeqRef = useRef(0);
+  const [femPreviewResult, setFemPreviewResult] = useState<FemPreviewResult | null>(null);
 
   // Step 3: Solver variants, Planner capabilities, Airbox & Sweep
   const [capabilities, setCapabilities] = useState<PlannerCapabilityCell[]>([]);
   const [variants, setVariants] = useState<StudyVariantConfigRecord[]>(createDefaultStudyVariants);
   const [sweepPreset, setSweepPreset] = useState<SweepPresetId>("dt_fs");
-  const [airbox, setAirbox] = useState<FemAirboxConfig>({
-    mode: "auto",
-    padding_factor: 3.0,
-    boundary: "poisson_robin",
-    hmax_nm: 8.0,
-    hmin_nm: 2.0,
-    growth_rate: 1.35,
-    field_atol: null,
-    field_rtol: null,
-    max_dofs: null,
-  });
+  const [airbox, setAirbox] = useState<FemAirboxConfig>(DEFAULT_STUDY_AIRBOX);
   const [activeScriptVariantId, setActiveScriptVariantId] = useState<string>("fdm-cpu-fp64");
   const [wizardScriptViewMode, setWizardScriptViewMode] = useState<"single" | "compare">("single");
   const [wizardCompareLeft, setWizardCompareLeft] = useState<string>("");
@@ -636,6 +630,7 @@ export function StudyWizard(props: StudyWizardProps) {
       ),
     [variants],
   );
+  const airboxIssue = hasEnabledAirboxFem ? autoAirboxIssue(airbox) : null;
 
   // Sync Airbox parameters into enabled FEM Airbox variants (pure state updaters)
   const updateAirbox = useCallback(
@@ -668,7 +663,6 @@ export function StudyWizard(props: StudyWizardProps) {
       if (!current()) return null;
       setTranslation(tr);
       setStudyPy(tr.study_py);
-      setTranslateFemPreviewPy(tr.fem_study_py ?? null);
       setCriteria(prev => replaceWizardMx3Criteria(prev, tr.extracted_expects));
       return tr;
     } catch (err) {
@@ -680,10 +674,12 @@ export function StudyWizard(props: StudyWizardProps) {
   }, [mx3Source, translationScope]);
 
   const refreshVariantPlan = useCallback(async () => {
-    if (sourceKind === "mx3" && !studyPy.trim()) {
+    const reqSeq = ++planReqSeqRef.current;
+    if (airboxIssue || (sourceKind === "mx3" && !studyPy.trim())) {
+      setRenderedPlan(null);
+      setRenderingPlan(false);
       return;
     }
-    const reqSeq = ++planReqSeqRef.current;
     setRenderingPlan(true);
     try {
       const sw = SWEEP_PRESETS[sweepPreset];
@@ -709,6 +705,7 @@ export function StudyWizard(props: StudyWizardProps) {
       }
     }
   }, [
+    airboxIssue,
     includeMumax3Oracle,
     mumax3ForceRerun,
     mumax3IncludeSweep,
@@ -719,58 +716,13 @@ export function StudyWizard(props: StudyWizardProps) {
     variants,
   ]);
 
-  // Live-refresh Step 2 FEM (automesh) preview whenever studyPy changes on the translation step
-  useEffect(() => {
-    if (currentStep.id !== "translate" || !studyPy.trim()) {
-      return undefined;
-    }
-    if (translation?.fem_study_py && studyPy === translation.study_py) {
-      setTranslateFemPreviewPy(translation.fem_study_py);
-      setTranslateFemPreviewLoading(false);
-      return undefined;
-    }
-    const seq = ++translateFemSeqRef.current;
-    setTranslateFemPreviewLoading(true);
-    const timer = setTimeout(() => {
-      void testlabApi
-        .renderStudyVariants({
-          study_py: studyPy,
-          reference_mx3: sourceKind === "mx3" ? mx3Source : null,
-          include_mumax3_oracle: false,
-          variants: [
-            {
-              variant_id: "fem-gpu-robin",
-              label: "FEM GPU FP64 (Poisson-Robin + Automesh)",
-              enabled: true,
-              spec: {
-                engine: "fullmag",
-                discretization: "fem",
-                device: "gpu",
-                precision: "double",
-                execution_mode: "strict",
-                fem_demag: airbox.boundary,
-                fem_airbox: { ...airbox, mode: airbox.mode ?? "auto" },
-                integrator: "rk4",
-              },
-            },
-          ],
-        })
-        .then((plan) => {
-          if (seq === translateFemSeqRef.current) {
-            setTranslateFemPreviewPy(plan.jobs[0]?.effective_script ?? null);
-          }
-        })
-        .catch(() => {
-          // Keep last preview on transient error.
-        })
-        .finally(() => {
-          if (seq === translateFemSeqRef.current) {
-            setTranslateFemPreviewLoading(false);
-          }
-        });
-    }, 220);
-    return () => clearTimeout(timer);
-  }, [currentStep.id, studyPy, sourceKind, mx3Source, translation, airbox]);
+  const femPreviewRequest = useMemo(() => (
+    currentStep.id === "translate" && translateRightView === "fem"
+      ? createFemPreviewRequest(studyPy, sourceKind === "mx3" ? mx3Source : null, airbox, translation)
+      : null
+  ), [currentStep.id, translateRightView, studyPy, sourceKind, mx3Source, airbox, translation]);
+  useEffect(() => watchFemPreview(femPreviewRequest, testlabApi.renderStudyVariants, setFemPreviewResult), [femPreviewRequest]);
+  const femPreview = presentFemPreview(femPreviewRequest, femPreviewResult);
 
   // Auto-refresh variant preview when entering Variants or Queue step or when parameters change
   useEffect(() => {
@@ -870,6 +822,10 @@ export function StudyWizard(props: StudyWizardProps) {
     if (translating || submitting) return;
     const targetStep = steps[targetIdx];
     if (!targetStep) return;
+    if (targetStep.id === "queue" && airboxIssue) {
+      setSubmitError(airboxIssue);
+      return;
+    }
     if (sourceKind === "mx3" && targetStep.id !== "source" && !translation) {
       const current = translationScope.begin();
       const tr = await runMx3Translation(current);
@@ -936,6 +892,7 @@ export function StudyWizard(props: StudyWizardProps) {
     setSubmitting(true);
     setSubmitError(null);
     try {
+      if (airboxIssue) throw new Error(airboxIssue);
       const cleanId = scenarioId.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
       if (!cleanId) {
         throw new Error("Podaj poprawny identyfikator badania (scenario_id).");
@@ -1778,7 +1735,7 @@ export function StudyWizard(props: StudyWizardProps) {
                   <label className="tl-label" htmlFor="wiz-tr-py" style={{ margin: 0 }}>
                     {translateRightView === "fem" ? (
                       <>
-                        Wariant Fullmag FEM (<code>automesh</code> — podgląd na żywo)
+                        Wariant Fullmag FEM (podgląd na żywo)
                       </>
                     ) : (
                       <>
@@ -1803,7 +1760,7 @@ export function StudyWizard(props: StudyWizardProps) {
                       onClick={() => setTranslateRightView("fem")}
                       data-testid="wizard-tr-fem-btn"
                     >
-                      FEM (automesh)
+                      FEM
                     </button>
                   </div>
                 </div>
@@ -1811,17 +1768,13 @@ export function StudyWizard(props: StudyWizardProps) {
                   <FullmagCodeEditor
                     id="wiz-tr-py"
                     language="python"
-                    fileLabel="variants/fem-automesh.py"
-                    statusBadge={translateFemPreviewLoading ? "odświeżanie…" : "auto FEM (automesh)"}
+                    fileLabel="variants/fem.py"
+                    statusBadge={femPreview.badge}
                     readOnly
-                    ariaLabel="Wygenerowany skrypt Fullmag FEM (automesh)"
+                    ariaLabel="Wygenerowany skrypt Fullmag FEM"
                     minHeight={360}
                     maxHeight={560}
-                    value={
-                      translateFemPreviewPy ??
-                      translation?.fem_study_py ??
-                      "# Generowanie wariantu FEM (automesh)…\n"
-                    }
+                    value={femPreview.text}
                     testId="wizard-tr-fem-editor"
                   />
                 ) : (
@@ -1961,7 +1914,7 @@ export function StudyWizard(props: StudyWizardProps) {
                     <button
                       type="button"
                       className="tl-segmented__btn"
-                      aria-pressed={(airbox.mode ?? "auto") === "auto"}
+                      aria-pressed={airbox.mode === "auto"}
                       onClick={() => updateAirbox({ mode: "auto" })}
                       data-testid="wizard-airbox-mode-auto"
                     >
@@ -1978,12 +1931,12 @@ export function StudyWizard(props: StudyWizardProps) {
                     </button>
                   </div>
                   <span style={{ fontSize: 11.5, color: "var(--fm-text-secondary)" }}>
-                    {(airbox.mode ?? "auto") === "auto"
-                      ? "Fullmag automatycznie dobiera rozmiar Airboxa (study.airbox.auto(True)) oraz siatkę obiektu (body.mesh.auto(True))."
+                    {airbox.mode === "auto"
+                      ? "Automatyczny dobór dotyczy izolowanych geometrii z demagnetyzacją Poissona i analitycznym stanem początkowym. Przy przemiataniach NX/NY/NZ siatkę określa wariant przestrzenny."
                       : "Ręczne wymiary Airboxa (padding × rozmiar obiektu) oraz jawna gradacja Gmsh."}
                   </span>
                 </div>
-                {(airbox.mode ?? "auto") === "auto" ? (
+                {airbox.mode === "auto" ? (
                   <div className="tl-form-grid tl-form-grid--5">
                     <div className="tl-field">
                       <label className="tl-label" htmlFor="wiz-ab-bound">Warunek brzegowy</label>
@@ -2019,17 +1972,11 @@ export function StudyWizard(props: StudyWizardProps) {
                         id="wiz-ab-atol"
                         type="number"
                         step="any"
-                        min="1"
+                        min={Number.MIN_VALUE}
                         placeholder="domyślnie 1000"
                         className="tl-input tl-input--mono"
                         value={airbox.field_atol ?? ""}
-                        onChange={(e) => {
-                          const raw = e.target.value.trim();
-                          const num = Number(raw);
-                          updateAirbox({
-                            field_atol: raw && Number.isFinite(num) && num > 0 ? num : null,
-                          });
-                        }}
+                        onChange={(e) => updateAirbox({ field_atol: e.target.value === "" ? null : e.target.valueAsNumber })}
                       />
                     </div>
                     <div className="tl-field">
@@ -2042,13 +1989,7 @@ export function StudyWizard(props: StudyWizardProps) {
                         placeholder="domyślnie 0.02"
                         className="tl-input tl-input--mono"
                         value={airbox.field_rtol ?? ""}
-                        onChange={(e) => {
-                          const raw = e.target.value.trim();
-                          const num = Number(raw);
-                          updateAirbox({
-                            field_rtol: raw && Number.isFinite(num) && num >= 0 ? num : null,
-                          });
-                        }}
+                        onChange={(e) => updateAirbox({ field_rtol: e.target.value === "" ? null : e.target.valueAsNumber })}
                       />
                     </div>
                     <div className="tl-field">
@@ -2056,18 +1997,13 @@ export function StudyWizard(props: StudyWizardProps) {
                       <input
                         id="wiz-ab-dofs"
                         type="number"
-                        step="1000"
-                        min="1000"
-                        placeholder="bez limitu"
+                        step="1"
+                        min="1"
+                        max={Number.MAX_SAFE_INTEGER}
+                        placeholder="bez limitu P2"
                         className="tl-input tl-input--mono"
                         value={airbox.max_dofs ?? ""}
-                        onChange={(e) => {
-                          const raw = e.target.value.trim();
-                          const num = Math.floor(Number(raw));
-                          updateAirbox({
-                            max_dofs: raw && Number.isFinite(num) && num > 0 ? num : null,
-                          });
-                        }}
+                        onChange={(e) => updateAirbox({ max_dofs: e.target.value === "" ? null : e.target.valueAsNumber })}
                       />
                     </div>
                   </div>

@@ -15,7 +15,7 @@ import {
   Wand2,
   XCircle,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type {
   DraftCriteriaEvalResponse,
@@ -29,10 +29,16 @@ import { testlabApi } from "../api/client";
 import { inferEditorLanguageFromFilename } from "../editor/cmLanguages";
 import {
   buildNumericAssertionsFromMx3Expects,
+  createFemPreviewRequest,
   createMx3TranslationScope,
+  DEFAULT_STUDY_AIRBOX,
+  isPhysicalSolverStudy,
   mx3ComparisonIssue,
   formatScientific,
+  presentFemPreview,
   resolveComparePairSelection,
+  watchFemPreview,
+  type FemPreviewResult,
 } from "../model/v3Helpers";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
 import {
@@ -108,9 +114,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const [translating, setTranslating] = useState(false);
   const [translationScope] = useState(createMx3TranslationScope);
   const [liveTranslation, setLiveTranslation] = useState<Mx3TranslateResponse | null>(null);
-  const [femPreviewPy, setFemPreviewPy] = useState<string | null>(null);
-  const [femPreviewLoading, setFemPreviewLoading] = useState(false);
-  const femPreviewSeqRef = useRef(0);
+  const [femPreviewResult, setFemPreviewResult] = useState<FemPreviewResult | null>(null);
   const [previousEntrypointBeforeTranslate, setPreviousEntrypointBeforeTranslate] = useState<{
     readonly content: string;
     readonly wasDirty: boolean;
@@ -140,7 +144,10 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     fileContents["reference.mx3"] !== undefined;
   const isDraftAttachedMx3 =
     fileContents["reference.mx3"] !== undefined && !files.includes("reference.mx3");
-  const supportsFemPreview = version.mode === "solver_headless" && version.entrypoint.endsWith(".py");
+  const supportsFemPreview = version.mode === "solver_headless" && isPhysicalSolverStudy(scenario)
+    && version.entrypoint.endsWith(".py");
+  const isTranslatedFdm = liveTranslation != null && fileContents[version.entrypoint] === liveTranslation.study_py;
+  const baseLabel = isTranslatedFdm ? "Fullmag FDM" : "Skrypt bazowy Fullmag";
   const canSplitCompare = effectiveFiles.length >= 2 || hasMx3File || supportsFemPreview;
 
   const compareOptions = [
@@ -150,13 +157,13 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         relPath === "reference.mx3"
           ? "MuMax3 (reference.mx3)"
           : relPath === version.entrypoint
-            ? `Fullmag FDM (${relPath})`
+            ? `${baseLabel} (${relPath})`
             : relPath === "observables.py"
               ? "Analiza i obserwable (observables.py)"
               : relPath,
     })),
     ...(supportsFemPreview
-      ? [{ key: FEM_AUTOMESH_PREVIEW_KEY, label: "Fullmag FEM (automesh)" }]
+      ? [{ key: FEM_AUTOMESH_PREVIEW_KEY, label: "Fullmag FEM" }]
       : []),
   ];
   const preferredLeftFile = effectiveFiles.includes("reference.mx3")
@@ -178,6 +185,11 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     rightCompareFile || defaultRightFile,
     preferredLeftFile,
   );
+
+  const selectRightComparison = (key: string) => {
+    if (key === comparePair.leftKey) setLeftCompareFile(comparePair.rightKey);
+    setRightCompareFile(key);
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -204,8 +216,6 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     setStatusMessage(null);
     setErrorMessage(null);
     setLiveTranslation(draftForVersion?.translation ?? null);
-    setFemPreviewPy(draftForVersion?.translation?.fem_study_py ?? null);
-    setFemPreviewLoading(false);
     setPreviousEntrypointBeforeTranslate(null);
     setLeftCompareFile("");
     setRightCompareFile("");
@@ -308,70 +318,14 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     }
   }, [fileContents, dirtyFiles, filesState.versionId, version.version_id, version.entrypoint, assertionRows, assertionsDirty, liveTranslation]);
 
-  // Live-render canonical FEM (automesh) variant preview whenever scenario.py changes
-  const activeEntrypointPy = fileContents[version.entrypoint] ?? "";
-  useEffect(() => {
-    if (!supportsFemPreview || !activeEntrypointPy.trim()) {
-      setFemPreviewPy(null);
-      setFemPreviewLoading(false);
-      return undefined;
-    }
-    if (liveTranslation?.fem_study_py && activeEntrypointPy === liveTranslation.study_py) {
-      setFemPreviewPy(liveTranslation.fem_study_py);
-      setFemPreviewLoading(false);
-      return undefined;
-    }
-    const seq = ++femPreviewSeqRef.current;
-    setFemPreviewLoading(true);
-    const timer = setTimeout(() => {
-      void testlabApi
-        .renderStudyVariants({
-          study_py: activeEntrypointPy,
-          reference_mx3: fileContents["reference.mx3"] ?? null,
-          include_mumax3_oracle: false,
-          variants: [
-            {
-              variant_id: "fem-gpu-robin",
-              label: "FEM GPU FP64 (Poisson-Robin + Automesh)",
-              enabled: true,
-              spec: {
-                engine: "fullmag",
-                discretization: "fem",
-                device: "gpu",
-                precision: "double",
-                execution_mode: "strict",
-                fem_demag: "poisson_robin",
-                fem_airbox: {
-                  mode: "auto",
-                  padding_factor: 3.0,
-                  boundary: "poisson_robin",
-                  hmax_nm: 8.0,
-                  hmin_nm: 2.0,
-                  growth_rate: 1.35,
-                },
-                integrator: "rk4",
-              },
-            },
-          ],
-        })
-        .then((plan) => {
-          if (seq === femPreviewSeqRef.current) {
-            setFemPreviewPy(plan.jobs[0]?.effective_script ?? null);
-          }
-        })
-        .catch(() => {
-          // Keep last rendered preview on transient errors.
-        })
-        .finally(() => {
-          if (seq === femPreviewSeqRef.current) {
-            setFemPreviewLoading(false);
-          }
-        });
-    }, 220);
-    return () => {
-      clearTimeout(timer);
-    };
-  }, [supportsFemPreview, activeEntrypointPy, fileContents["reference.mx3"], liveTranslation]);
+  const studyPy = fileContents[version.entrypoint] ?? "";
+  const referenceMx3 = fileContents["reference.mx3"] ?? null;
+  const femPreviewRequest = useMemo(() => {
+    if (!supportsFemPreview || filesState.versionId !== version.version_id) return null;
+    return createFemPreviewRequest(studyPy, referenceMx3, DEFAULT_STUDY_AIRBOX, liveTranslation);
+  }, [supportsFemPreview, filesState.versionId, version.version_id, studyPy, referenceMx3, liveTranslation]);
+  useEffect(() => watchFemPreview(femPreviewRequest, testlabApi.renderStudyVariants, setFemPreviewResult), [femPreviewRequest]);
+  const femPreview = presentFemPreview(femPreviewRequest, femPreviewResult);
 
   // Lazy-load any file selected in single-file tab view or side-by-side compare panes
   useEffect(() => {
@@ -537,9 +491,6 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         });
       }
       setLiveTranslation(result);
-      if (result.fem_study_py) {
-        setFemPreviewPy(result.fem_study_py);
-      }
       setFileContents((prev) => ({ ...prev, [version.entrypoint]: result.study_py }));
       setDirtyFiles((prev) => ({ ...prev, [version.entrypoint]: true }));
       const autoAppliedCount = mergeExtractedExpectsIntoRows(result.extracted_expects);
@@ -1007,14 +958,12 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 }
                 fileLabel={
                   comparePair.leftKey === FEM_AUTOMESH_PREVIEW_KEY
-                    ? "variants/fem-automesh.py"
+                    ? "variants/fem.py"
                     : comparePair.leftKey
                 }
                 statusBadge={
                   comparePair.leftKey === FEM_AUTOMESH_PREVIEW_KEY
-                    ? femPreviewLoading
-                      ? "odświeżanie…"
-                      : "auto FEM (automesh)"
+                    ? femPreview.badge
                     : dirtyFiles[comparePair.leftKey]
                       ? "zmieniony"
                       : null
@@ -1026,7 +975,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 ariaLabel={`Zawartość pliku ${comparePair.leftKey}`}
                 value={
                   comparePair.leftKey === FEM_AUTOMESH_PREVIEW_KEY
-                    ? (femPreviewPy ?? "# Generowanie wariantu FEM (automesh)…\n")
+                    ? femPreview.text
                     : (fileContents[comparePair.leftKey] ?? "")
                 }
                 onChange={(next) => handleEditFile(comparePair.leftKey, next)}
@@ -1048,7 +997,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                     className="tl-select tl-input--mono"
                     aria-label="Wybierz plik dla prawego panelu porównania"
                     value={comparePair.rightKey}
-                    onChange={(e) => setRightCompareFile(e.target.value)}
+                    onChange={(e) => selectRightComparison(e.target.value)}
                     data-testid="def-compare-right-select"
                   >
                     {compareOptions.map((opt) => (
@@ -1061,11 +1010,11 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   <span className="tl-label" style={{ margin: 0 }}>
                     {comparePair.rightKey === version.entrypoint ? (
                       <>
-                        Fullmag FDM (<code>{version.entrypoint}</code>)
+                        {baseLabel} (<code>{version.entrypoint}</code>)
                       </>
                     ) : comparePair.rightKey === FEM_AUTOMESH_PREVIEW_KEY ? (
                       <>
-                        Fullmag FEM (<code>automesh</code>)
+                        Fullmag FEM
                       </>
                     ) : (
                       <>
@@ -1075,24 +1024,24 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   </span>
                 )}
                 {supportsFemPreview ? (
-                  <div className="tl-segmented" role="group" aria-label="Szybkie przełączanie FDM i FEM">
+                  <div className="tl-segmented" role="group" aria-label="Skrypt bazowy i wariant FEM">
                     <button
                       type="button"
                       className="tl-segmented__btn"
                       aria-pressed={comparePair.rightKey === version.entrypoint}
-                      onClick={() => setRightCompareFile(version.entrypoint)}
+                      onClick={() => selectRightComparison(version.entrypoint)}
                       data-testid="def-right-fdm-btn"
                     >
-                      FDM
+                      {isTranslatedFdm ? "FDM" : "Skrypt bazowy"}
                     </button>
                     <button
                       type="button"
                       className="tl-segmented__btn"
                       aria-pressed={comparePair.rightKey === FEM_AUTOMESH_PREVIEW_KEY}
-                      onClick={() => setRightCompareFile(FEM_AUTOMESH_PREVIEW_KEY)}
+                      onClick={() => selectRightComparison(FEM_AUTOMESH_PREVIEW_KEY)}
                       data-testid="def-right-fem-btn"
                     >
-                      FEM (automesh)
+                      FEM
                     </button>
                   </div>
                 ) : null}
@@ -1106,14 +1055,12 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 }
                 fileLabel={
                   comparePair.rightKey === FEM_AUTOMESH_PREVIEW_KEY
-                    ? "variants/fem-automesh.py"
+                    ? "variants/fem.py"
                     : comparePair.rightKey
                 }
                 statusBadge={
                   comparePair.rightKey === FEM_AUTOMESH_PREVIEW_KEY
-                    ? femPreviewLoading
-                      ? "odświeżanie…"
-                      : "auto FEM (automesh)"
+                    ? femPreview.badge
                     : dirtyFiles[comparePair.rightKey]
                       ? "zmieniony"
                       : null
@@ -1125,7 +1072,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 ariaLabel={`Zawartość pliku ${comparePair.rightKey}`}
                 value={
                   comparePair.rightKey === FEM_AUTOMESH_PREVIEW_KEY
-                    ? (femPreviewPy ?? "# Generowanie wariantu FEM (automesh)…\n")
+                    ? femPreview.text
                     : (fileContents[comparePair.rightKey] ?? "")
                 }
                 onChange={(next) => handleEditFile(comparePair.rightKey, next)}

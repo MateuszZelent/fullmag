@@ -3,10 +3,14 @@ import type {
   CampaignDagNodeRecord,
   ComparisonCampaignRecord,
   ExecutionStatusKind,
+  FemAirboxConfig,
   FidelityStatusKind,
   Mx3ExpectExpression,
+  Mx3TranslateResponse,
   NumericCloseAssertion,
   PhysicsVerdictKind,
+  RenderedVariantJobPreview,
+  RenderVariantsRequest,
   ScenarioRecord,
   SolverEngineKind,
   StudySourceKind,
@@ -34,6 +38,35 @@ export function getWizardSteps(sourceKind: StudySourceKind): readonly WizardStep
     { id: "variants", number: 2, label: "Warianty FDM/FEM, Airbox & Sweep", shortLabel: "2. Warianty i Sweep" },
     { id: "queue", number: 3, label: "Kolejka, workery i start", shortLabel: "3. Kolejka i start" },
   ];
+}
+
+export const DEFAULT_STUDY_AIRBOX: FemAirboxConfig = {
+  mode: "auto",
+  padding_factor: 3,
+  boundary: "poisson_robin",
+  hmax_nm: 8,
+  hmin_nm: 2,
+  growth_rate: 1.35,
+  field_atol: null,
+  field_rtol: null,
+  max_dofs: null,
+};
+
+export function initialStudyAirbox(variants: readonly StudyVariantConfigRecord[]): FemAirboxConfig {
+  const saved = variants.find((variant) => variant.enabled && variant.spec.fem_airbox)?.spec.fem_airbox
+    ?? variants.find((variant) => variant.spec.fem_airbox)?.spec.fem_airbox;
+  return saved ? { ...saved, mode: saved.mode ?? "manual" } : DEFAULT_STUDY_AIRBOX;
+}
+
+export function autoAirboxIssue(airbox: FemAirboxConfig): string | null {
+  if (airbox.mode !== "auto") return null;
+  const { field_atol: atol, field_rtol: rtol, max_dofs: budget } = airbox;
+  if (atol != null && (!Number.isFinite(atol) || atol <= 0)) return "field_atol musi być dodatnią, skończoną liczbą.";
+  if (rtol != null && (!Number.isFinite(rtol) || rtol < 0)) return "field_rtol musi być nieujemną, skończoną liczbą.";
+  if (budget != null && (!Number.isSafeInteger(budget) || budget <= 0)) {
+    return "max_dofs musi być dodatnią, bezpieczną liczbą całkowitą.";
+  }
+  return null;
 }
 
 export function createDefaultStudyVariants(): StudyVariantConfigRecord[] {
@@ -79,7 +112,7 @@ export function createDefaultStudyVariants(): StudyVariantConfigRecord[] {
     },
     {
       variant_id: "fem-gpu-robin",
-      label: "FEM GPU FP64 (Poisson-Robin + Automesh)",
+      label: "FEM GPU FP64 (Poisson)",
       enabled: false,
       spec: {
         engine: "fullmag",
@@ -88,23 +121,13 @@ export function createDefaultStudyVariants(): StudyVariantConfigRecord[] {
         precision: "double",
         execution_mode: "strict",
         fem_demag: "poisson_robin",
-        fem_airbox: {
-          mode: "auto",
-          padding_factor: 3.0,
-          boundary: "poisson_robin",
-          hmax_nm: 8.0,
-          hmin_nm: 2.0,
-          growth_rate: 1.35,
-          field_atol: null,
-          field_rtol: null,
-          max_dofs: null,
-        },
+        fem_airbox: DEFAULT_STUDY_AIRBOX,
         integrator: "rk4",
       },
     },
     {
       variant_id: "fem-cpu-robin",
-      label: "FEM CPU FP64 (Poisson-Robin + Automesh)",
+      label: "FEM CPU FP64 (Poisson)",
       enabled: false,
       spec: {
         engine: "fullmag",
@@ -113,17 +136,7 @@ export function createDefaultStudyVariants(): StudyVariantConfigRecord[] {
         precision: "double",
         execution_mode: "strict",
         fem_demag: "poisson_robin",
-        fem_airbox: {
-          mode: "auto",
-          padding_factor: 3.0,
-          boundary: "poisson_robin",
-          hmax_nm: 8.0,
-          hmin_nm: 2.0,
-          growth_rate: 1.35,
-          field_atol: null,
-          field_rtol: null,
-          max_dofs: null,
-        },
+        fem_airbox: DEFAULT_STUDY_AIRBOX,
         integrator: "rk4",
       },
     },
@@ -170,7 +183,13 @@ export function mergeStudyVariantsWithDefaults(
   if (!savedVariants || savedVariants.length === 0) {
     return catalog;
   }
-  const remaining = savedVariants.map((saved, idx) => ({ saved, idx, used: false }));
+  const remaining = savedVariants.map((variant) => {
+    const airbox = variant.spec.fem_airbox;
+    const saved = airbox && airbox.mode == null
+      ? { ...variant, spec: { ...variant.spec, fem_airbox: { ...airbox, mode: "manual" as const } } }
+      : variant;
+    return { saved, used: false };
+  });
 
   const merged: StudyVariantConfigRecord[] = catalog.map((base) => {
     const baseSig = solverVariantSignature(base);
@@ -188,7 +207,6 @@ export function mergeStudyVariantsWithDefaults(
         ? {
             ...base.spec.fem_airbox,
             ...match.spec.fem_airbox,
-            mode: match.spec.fem_airbox.mode ?? "auto",
           }
         : match.spec.fem_airbox !== undefined
           ? match.spec.fem_airbox
@@ -209,6 +227,82 @@ export function mergeStudyVariantsWithDefaults(
     }
   }
   return merged;
+}
+
+interface FemPreviewRequest {
+  readonly payload: RenderVariantsRequest;
+  readonly cachedScript: string | null;
+  readonly issue: string | null;
+}
+
+export type FemPreviewResult = { readonly request: FemPreviewRequest } & (
+  | { readonly script: string }
+  | { readonly error: string }
+);
+
+export function createFemPreviewRequest(
+  studyPy: string,
+  referenceMx3: string | null,
+  airbox: FemAirboxConfig,
+  translation: Pick<Mx3TranslateResponse, "study_py" | "fem_study_py"> | null,
+): FemPreviewRequest | null {
+  if (!studyPy.trim()) return null;
+  const defaults = Object.keys(DEFAULT_STUDY_AIRBOX) as (keyof FemAirboxConfig)[];
+  const matchesDefaults = defaults.every((key) => (airbox[key] ?? null) === DEFAULT_STUDY_AIRBOX[key]);
+  return {
+    issue: autoAirboxIssue(airbox),
+    cachedScript: matchesDefaults && translation?.study_py === studyPy ? translation.fem_study_py ?? null : null,
+    payload: {
+      study_py: studyPy,
+      reference_mx3: referenceMx3,
+      include_mumax3_oracle: false,
+      variants: [{
+        variant_id: "fem-gpu-robin", label: "FEM GPU FP64", enabled: true,
+        spec: {
+          engine: "fullmag", discretization: "fem", device: "gpu", precision: "double",
+          execution_mode: "strict", integrator: "rk4", fem_demag: airbox.boundary, fem_airbox: airbox,
+        },
+      }],
+    },
+  };
+}
+
+type FemPreviewJob = Pick<RenderedVariantJobPreview, "effective_script" | "blocked" | "block_reason">;
+
+export function watchFemPreview(
+  request: FemPreviewRequest | null,
+  render: (payload: RenderVariantsRequest) => Promise<{ readonly jobs: readonly FemPreviewJob[] }>,
+  publish: (result: FemPreviewResult) => void,
+): (() => void) | undefined {
+  if (!request || request.cachedScript || request.issue) return;
+  let active = true;
+  const timer = setTimeout(async () => {
+    try {
+      const { jobs } = await render(request.payload);
+      if (!active) return;
+      const job = jobs[0];
+      if (!job || job.blocked || !job.effective_script.trim()) {
+        publish({ request, error: job?.block_reason || "Brak dostępnego skryptu FEM." });
+      } else {
+        publish({ request, script: job.effective_script });
+      }
+    } catch (error) {
+      if (active) publish({ request, error: error instanceof Error ? error.message : String(error) });
+    }
+  }, 220);
+  return () => {
+    active = false;
+    clearTimeout(timer);
+  };
+}
+
+export function presentFemPreview(request: FemPreviewRequest | null, result: FemPreviewResult | null) {
+  if (!request) return { text: "# Brak skryptu źródłowego.", badge: "brak źródła" };
+  if (request.issue) return { text: `# ${request.issue}`, badge: "podgląd niedostępny" };
+  if (request.cachedScript) return { text: request.cachedScript, badge: "podgląd FEM" };
+  if (result?.request !== request) return { text: "# Generowanie wariantu FEM…", badge: "odświeżanie…" };
+  if ("error" in result) return { text: `# ${result.error}`, badge: "podgląd niedostępny" };
+  return { text: result.script, badge: "podgląd FEM" };
 }
 
 export interface ParsedSweepPoint {

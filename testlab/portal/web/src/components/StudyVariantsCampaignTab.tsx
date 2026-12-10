@@ -31,6 +31,8 @@ import type {
 import { testlabApi } from "../api/client";
 import { buildTargetRevisionPayload, type TargetRevisionSelection } from "../model/v2Helpers";
 import {
+  autoAirboxIssue,
+  initialStudyAirbox,
   mergeStudyVariantsWithDefaults,
   parseCustomSweepPoints,
   resolveComparePairSelection,
@@ -88,30 +90,6 @@ const PRESET_SWEEPS: Record<
   },
 };
 
-const DEFAULT_AIRBOX: FemAirboxConfig = {
-  mode: "auto",
-  padding_factor: 3.0,
-  boundary: "poisson_robin",
-  hmax_nm: 8.0,
-  hmin_nm: 2.0,
-  growth_rate: 1.35,
-  field_atol: null,
-  field_rtol: null,
-  max_dofs: null,
-};
-
-function extractInitialAirbox(variants: readonly StudyVariantConfigRecord[]): FemAirboxConfig {
-  const withAirbox = variants.find((v) => v.spec.fem_airbox);
-  if (withAirbox?.spec.fem_airbox) {
-    return {
-      ...DEFAULT_AIRBOX,
-      ...withAirbox.spec.fem_airbox,
-      mode: withAirbox.spec.fem_airbox.mode ?? "auto",
-    };
-  }
-  return { ...DEFAULT_AIRBOX };
-}
-
 export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
   const { scenario, version } = props;
 
@@ -129,7 +107,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
     mergeStudyVariantsWithDefaults(version.default_variants),
   );
   const [airbox, setAirbox] = useState<FemAirboxConfig>(() =>
-    extractInitialAirbox(mergeStudyVariantsWithDefaults(version.default_variants)),
+    initialStudyAirbox(mergeStudyVariantsWithDefaults(version.default_variants)),
   );
   const [integrator, setIntegrator] = useState<LlgIntegratorChoice>("rk4");
   const [includeMumax3Oracle, setIncludeMumax3Oracle] = useState<boolean>(
@@ -167,7 +145,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
   useEffect(() => {
     const merged = mergeStudyVariantsWithDefaults(version.default_variants);
     setVariants(merged);
-    setAirbox(extractInitialAirbox(merged));
+    setAirbox(initialStudyAirbox(merged));
     const firstEnabledIntegrator = merged.find((v) => v.enabled)?.spec.integrator;
     setIntegrator(firstEnabledIntegrator ?? "rk4");
     const hasMx3Pkg =
@@ -267,6 +245,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
       ),
     [variants],
   );
+  const airboxIssue = hasEnabledAirboxFem ? autoAirboxIssue(airbox) : null;
 
   const effectiveSweep = useMemo(() => {
     if (sweepPreset !== "custom") {
@@ -284,6 +263,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
   }, [sweepPreset, customParamName, customParamUnit, customValuesText]);
 
   const buildRenderRequest = useCallback(() => {
+    if (airboxIssue) throw new Error(airboxIssue);
     return {
       study_py: effectiveStudyPy,
       reference_mx3: hasMx3Source ? effectiveMx3Source : null,
@@ -296,6 +276,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
       sweep_points: effectiveSweep.points,
     };
   }, [
+    airboxIssue,
     effectiveStudyPy,
     effectiveMx3Source,
     hasMx3Source,
@@ -325,6 +306,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
       }
     } catch (err) {
       if (seq === planReqSeqRef.current) {
+        setRenderedPlan(null);
         setRenderError(err instanceof Error ? err.message : String(err));
       }
     } finally {
@@ -877,7 +859,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
                 <button
                   type="button"
                   className="tl-segmented__btn"
-                  aria-pressed={(airbox.mode ?? "auto") === "auto"}
+                  aria-pressed={airbox.mode === "auto"}
                   onClick={() => updateAirbox({ mode: "auto" })}
                   data-testid="study-airbox-mode-auto"
                 >
@@ -894,12 +876,12 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
                 </button>
               </div>
               <span style={{ fontSize: 11.5, color: "var(--fm-text-secondary)" }}>
-                {(airbox.mode ?? "auto") === "auto"
-                  ? "Fullmag automatycznie dobiera rozmiar Airboxa (study.airbox.auto(True)) oraz siatkę obiektu (body.mesh.auto(True))."
+                {airbox.mode === "auto"
+                  ? "Automatyczny dobór dotyczy izolowanych geometrii z demagnetyzacją Poissona i analitycznym stanem początkowym. Przy przemiataniach NX/NY/NZ siatkę określa wariant przestrzenny."
                   : "Ręczne wymiary Airboxa (padding × rozmiar obiektu) oraz jawna gradacja Gmsh."}
               </span>
             </div>
-            {(airbox.mode ?? "auto") === "auto" ? (
+            {airbox.mode === "auto" ? (
               <div className="tl-form-grid tl-form-grid--5">
                 <div className="tl-field">
                   <label className="tl-label" htmlFor="st-ab-bound">Warunek brzegowy</label>
@@ -936,17 +918,11 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
                     name="airbox_field_atol"
                     type="number"
                     step="any"
-                    min="1"
+                    min={Number.MIN_VALUE}
                     placeholder="domyślnie 1000"
                     className="tl-input tl-input--mono"
                     value={airbox.field_atol ?? ""}
-                    onChange={(e) => {
-                      const raw = e.target.value.trim();
-                      const num = Number(raw);
-                      updateAirbox({
-                        field_atol: raw && Number.isFinite(num) && num > 0 ? num : null,
-                      });
-                    }}
+                    onChange={(e) => updateAirbox({ field_atol: e.target.value === "" ? null : e.target.valueAsNumber })}
                   />
                 </div>
                 <div className="tl-field">
@@ -960,13 +936,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
                     placeholder="domyślnie 0.02"
                     className="tl-input tl-input--mono"
                     value={airbox.field_rtol ?? ""}
-                    onChange={(e) => {
-                      const raw = e.target.value.trim();
-                      const num = Number(raw);
-                      updateAirbox({
-                        field_rtol: raw && Number.isFinite(num) && num >= 0 ? num : null,
-                      });
-                    }}
+                    onChange={(e) => updateAirbox({ field_rtol: e.target.value === "" ? null : e.target.valueAsNumber })}
                   />
                 </div>
                 <div className="tl-field">
@@ -975,18 +945,13 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
                     id="st-ab-dofs"
                     name="airbox_max_dofs"
                     type="number"
-                    step="1000"
-                    min="1000"
-                    placeholder="bez limitu"
+                    step="1"
+                    min="1"
+                    max={Number.MAX_SAFE_INTEGER}
+                    placeholder="bez limitu P2"
                     className="tl-input tl-input--mono"
                     value={airbox.max_dofs ?? ""}
-                    onChange={(e) => {
-                      const raw = e.target.value.trim();
-                      const num = Math.floor(Number(raw));
-                      updateAirbox({
-                        max_dofs: raw && Number.isFinite(num) && num > 0 ? num : null,
-                      });
-                    }}
+                    onChange={(e) => updateAirbox({ max_dofs: e.target.value === "" ? null : e.target.valueAsNumber })}
                   />
                 </div>
               </div>
