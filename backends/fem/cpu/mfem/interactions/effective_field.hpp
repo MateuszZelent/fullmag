@@ -61,6 +61,9 @@ bool refresh_initial_effective_field_from_plan(
     const fullmag_fem_plan_desc &plan,
     std::string &error);
 
+// Implicit solvers evaluate a fresh field for each trial magnetization.
+enum class DemagFieldEvaluation { FollowRefreshPolicy, Fresh };
+
 bool compute_effective_fields_for_magnetization(
     Context &ctx,
     const std::vector<double> &m_xyz,
@@ -73,7 +76,8 @@ bool compute_effective_fields_for_magnetization(
     bool allow_interrupt,
     PhaseTimings *timings,
     std::string &error,
-    uint64_t stage_identity = 0);
+    uint64_t stage_identity = 0,
+    DemagFieldEvaluation demag_evaluation = DemagFieldEvaluation::FollowRefreshPolicy);
 #endif
 
 } // namespace fullmag::fem

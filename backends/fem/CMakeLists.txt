@@ -32,6 +32,7 @@ set(FEM_PUBLIC_HEADERS
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_mtj_interfaces.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_mtj_transport.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_mtj_eigen.h
+    ${CMAKE_SOURCE_DIR}/include/fullmag_fem_nonlinear_orbit.h
 )
 
 set(FEM_SOURCES
@@ -239,6 +240,7 @@ set(FEM_SOURCES
     cpu/frequency_domain/production_cpu_driven_response.cpp
     cpu/frequency_domain/slepc_modal_eigen.cpp
     cpu/frequency_domain/spectral_transform.cpp
+    src/frequency_domain/conservative_orbit_abi.cpp
     gpu/cuda/demag_poisson/cudss_direct_solver.cpp
     gpu/cuda/demag_poisson/hypre_device_solver.cpp
     gpu/cuda/demag_poisson/hypre_pcg_graph_solver.cpp
@@ -736,6 +738,10 @@ if(FULLMAG_USE_MFEM_STACK)
         fullmag_private_string_define(fullmag_fem FULLMAG_FEM_SLEPC_FIND_MODULE_FILE "${SLEPc_FIND_MODULE_FILE}")
         fullmag_private_string_define(fullmag_fem FULLMAG_FEM_PETSC_LIBRARY_PATH "${PETSc_LIBRARY}")
         fullmag_private_string_define(fullmag_fem FULLMAG_FEM_SLEPC_LIBRARY_PATH "${SLEPc_LIBRARY}")
+        target_sources(fullmag_fem PRIVATE
+            cpu/frequency_domain/nonlinear/conservative_orbit.cpp
+            cpu/frequency_domain/nonlinear/fem_orbit_field.cpp
+        )
         target_link_libraries(fullmag_fem PRIVATE PETSC::petsc SLEPC::slepc)
     else()
         target_compile_definitions(fullmag_fem PUBLIC FULLMAG_FEM_WITH_SLEPC=0)
@@ -1675,6 +1681,15 @@ add_fem_source_facade_contract(
     tests/frequency_domain/floquet_modal_solver_test.cpp
 )
 if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC)
+    add_fem_source_facade_contract(
+        fem_conservative_orbit_contract
+        tests/frequency_domain/conservative_orbit_contract.cpp
+    )
+    target_link_libraries(fem_conservative_orbit_contract PRIVATE PETSC::petsc MPI::MPI_CXX)
+    add_fem_source_facade_contract(
+        fem_conservative_orbit_abi_contract
+        tests/frequency_domain/conservative_orbit_abi_contract.cpp
+    )
     add_fem_source_facade_contract(
         fem_shifted_ksp_true_convergence_contract
         tests/frequency_domain/shifted_ksp_true_convergence_test.cpp
