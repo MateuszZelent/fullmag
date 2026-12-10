@@ -30,85 +30,110 @@ porównania z niezależnie zagęszczonym wzorcem.
 
 [Kontrakt naukowy](../physics/fem-field-guided-meshing.md)
 
-## Wyniki z 9–10 grudnia 2026
+## Dwa tryby w Inspectorze
 
-Kod wykonawczy był przypięty do commita `0cbf2a89e1612b349218b03f9cbd52ff9120cc38`.
-Próby uruchomiono w grupie `fullmag-worktree-fullmag-fe2e378714eb0b96`, z próbą
-DEV `fa1baa1d2ca8483eb33f13f1c677a93d` i konfiguracją
+W węźle **Airbox** wybierz **Estimate airbox size**, aby przeliczyć granice
+na podstawie zapisanej sceny. Po udanym oszacowaniu **Use dimensions** wpisuje
+rozmiar i środek do szkicu **Manual Box**. Dostosuj wartości i wybierz **Apply**.
+Ta operacja zachowuje parametry siatki powietrza i ustawienia obiektów. Zmiana sceny unieważnia poprzedni wynik. Gdy żaden z badanych
+rozmiarów nie spełni tolerancji, Inspector sygnalizuje to przy przycisku.
+
+**Automatic airbox sizing** włącza dobór wymiarów, gradacji i zagęszczeń
+przy przygotowaniu FEM. Zastępuje ręczne wymiary oraz przypięte parametry
+rozmiaru maksymalnego, gradacji, krzywizny i wąskich obszarów. Zachowuje
+minimalny margines i dolny limit rozmiaru elementu. Po wyłączeniu automatu
+możesz edytować wymiary i parametry z ostatniej udanej próby bieżącej rewizji.
+Włącz
+**Automatic body sizing** dla każdej warstwy, której wnętrze ma również
+podlegać optymalizacji. Po przygotowaniu sprawdź wartości w **Airbox → Mesh
+→ Parameters** oraz w **Mesh** odpowiedniego obiektu. Dolny limit rozmiaru
+elementu jest ograniczeniem użytkownika. Najmniejsza wartość lokalna opisuje
+pola zagęszczeń z wybranej próby.
+
+## Kwalifikacja doboru gradacji z 10 grudnia 2026
+
+Weryfikacja algorytmu gradacji dotyczy commita `852390207f5a648d4bfa5ec87bbf70c57ce12033`. Próby w grupie
+`fullmag-worktree-fullmag-fe2e378714eb0b96` miały wspólną próbę DEV
+`fa1baa1d2ca8483eb33f13f1c677a93d` i konfigurację
 `f2442d0ca6c2f47353ee896f85d5c749ddd9e318353d309bc9d8820a22d3901e`.
-Każda próba wykonała krok `1e-17 s` w podwójnej precyzji. API wykonania
-potwierdziło `fem_cpu_native` i `fem_native_gpu` oraz zgodność urządzeń
-zamówionych z wykonawczymi. Host wykrył NVIDIA GeForce RTX 4080 SUPER (SM 8.9).
-Szczegóły zakończonych prób w API identyfikują silnik, a identyfikator karty
-pozostał w tym widoku pusty. Metadane każdej sondy pola wskazały odpowiednie
-urządzenie, precyzję i bieżący wynik FEM.
+Każda wykonała krok `1e-17 s` w podwójnej precyzji. Metadane wykonania i sond
+potwierdziły urządzenia zamówione przez skrypty oraz silniki `fem_cpu_native`
+i `fem_native_gpu`. Host zgłosił NVIDIA GeForce RTX 4080 SUPER (SM 8.9).
 
-| Geometria | Airbox i margines na każdej ścianie | Tet4 i DOF potencjału P2 | Najdłuższe przecięcie elementu w szczelinie | Najdłuższe przecięcie elementu w materiale |
-|---|---|---:|---:|---:|
-| Dwie płaskie warstwy | 36 × 24 × 24 nm, 6 nm | 86 781 i 120 268 | 0,686 nm | 1,149 nm |
-| Dwie zakrzywione powłoki | 60 × 60 × 28 nm, 10 nm | 263 686 i 359 299 | 0,553 nm | 1,084 nm |
+Wszystkie cztery raporty zwróciły `measured`. Wybór uwzględnia pełny koszt P2
+i wymaga jednoczesnego spełnienia kryteriów pola i geometrii. Wskaźnik pola
+w tabeli to maksymalny stosunek błędu interpolacji do lokalnej tolerancji.
+Wartość dopuszczalna wynosi 1.
 
-CPU i GPU w obrębie każdej pary miały identyczne bajty topologii FMMT. Dla każdej
-geometrii przeszło dziewięć odcinków pomiarowych i wszystkie objętości tetraedrów
-były dodatnie. Znacznik FMMT koduje maskę powietrza i materiału. Poszczególne
-warstwy rozróżniono za pomocą zakresów części objętościowych z manifestu tej samej
-rewizji. Każdy zakres sprawdzono względem maski oraz markerów geometrii z raportu.
-Dla powłok największa odchyłka końców pokrycia od przekroju CAD wyniosła
-0,0038 nm przy dopuszczonych 0,02 nm. Największa odchyłka radialna środka
-trójkątnej fasety od cylindra wyniosła 0,0118 nm.
+| Geometria | Airbox i margines na każdej ścianie | Gradacja | Tet4 | DOF P2 | Sondy geometrii | Wskaźnik pola |
+|---|---|---:|---:|---:|---:|---:|
+| Warstwy płaskie | 36 × 24 × 24 nm, 6 nm | 1,50 | 77 536 | 105 777 | 129/129 | 0,9040 |
+| Powłoki zakrzywione | 60 × 60 × 28 nm, 10 nm | 1,50 | 232 553 | 314 001 | 142/142 | 0,9415 |
 
-W przybliżonym teście ścian Robin mniejszy margines 3 nm dla warstw dał w szczelinie
-oszacowanie 10,15 kA/m. Przy 6 nm było to 2,36 kA/m przy dopuszczonych 2,40 kA/m.
-Dla powłok margines 5 nm dał 5,44 kA/m, a 10 nm dało 1,08 kA/m przy tym samym
-progu w zaokrągleniu. Są to błędy odcięcia oszacowane przez model pomocniczy.
+Dla warstw płaskich profil 1,50 przeszedł po dwóch poprawkach miejscowych.
+Profil 1,30 wymagał 137 573 DOF P2 po jednej poprawce. Dla powłok profil 1,50
+przeszedł od razu. Przy 1,30 pozostały naruszenia kryterium geometrycznego
+po obu poprawkach. W tych przykładach wystarczyły dwa profile. Automat
+uruchamia rezerwowy profil 1,15, gdy wcześniejsze próby nie wyłonią
+akceptowalnej siatki w ramach budżetu i ograniczeń.
 
-| Geometria | Mediana ∛objętości komórki w szczelinie | Mediana ∛objętości komórki w dalszym powietrzu | 95. percentyl stosunku najdłuższej krawędzi sąsiadujących komórek w powietrzu |
-|---|---:|---:|---:|
-| Dwie płaskie warstwy | 0,421 nm | 0,737 nm | 1,285 |
-| Dwie zakrzywione powłoki | 0,415 nm | 0,833 nm | 1,263 |
+W teście granicy Robin w szczelinie płaskiej margines 3 nm dał błąd
+odcięcia 10,15 kA/m, a 6 nm dało 2,36 kA/m przy dopuszczonych 2,40 kA/m.
+Dla powłok margines 5 nm dał 5,44 kA/m, a 10 nm dało 1,08 kA/m.
+Obliczenie pomocnicze zachowało budżet 100 000 niewiadomych, rozdzielczości
+obu siatek i 30% tolerancji pola. Limit 480 000 DOF dotyczy potencjału FEM.
 
-Przyjęto środki komórek w geometrycznej szczelinie oraz ponad 4 nm poza
-obwiednią osiową ferromagnetyków. Obok każdej wspólnej ściany porównano
-maksymalne długości krawędzi dwóch tetraedrów. Parametr gradacji w próbach
-wynosił 1,30. W powietrzu maksymalne rzeczywiste ilorazy wyniosły odpowiednio
-2,13 i 1,90. Porównanie różnych wartości tego parametru przy
-takim samym błędzie pozostaje otwartą częścią kalibracji kosztu.
+## Geometria i lokalne zagęszczenia
+
+W każdej parze CPU i GPU dały identyczne bajty topologii FMMT. Obie geometrie
+przeszły po dziewięć niezależnych odcinków kontrolnych. Wszystkie tetraedry
+miały dodatnią objętość. Zakresy części objętościowych z manifestu tej samej
+rewizji rozróżniają warstwy. Każdy zakres sprawdzono względem maski
+powietrze–materiał i markerów raportu.
+
+| Geometria | Najdłuższy odcinek w szczelinie | Najdłuższy odcinek w materiale | Mediana ∛V w szczelinie | Mediana ∛V w dalszym powietrzu | Stosunek krawędzi w powietrzu, P95 i maks. |
+|---|---:|---:|---:|---:|---:|
+| Warstwy płaskie | 0,760 nm | 0,962 nm | 0,392 nm | 0,946 nm | 1,309 i 2,616 |
+| Powłoki zakrzywione | 0,587 nm | 1,022 nm | 0,388 nm | 1,041 nm | 1,291 i 2,071 |
+
+Dalsze powietrze obejmuje środki komórek ponad 4 nm poza osiową obwiednią
+ferromagnetyków. Dla każdej wspólnej ściany w powietrzu porównywano najdłuższe
+krawędzie obu komórek. Współczynnik 1,50 steruje przestrzennym wzrostem
+rozmiaru docelowego. Rzeczywiste ilorazy zależą też od kształtu tetraedrów.
+
+W powłokach największa suma odchyłek końców przekroju od CAD wyniosła
+0,0032 nm przy limicie 0,02 nm. Maksymalna strzałka cięciwy krawędzi na
+cylindrach wyniosła 0,0552 nm przy limicie 0,2 nm. Odchyłka radialna środka
+fasety trójkątnej wyniosła maksymalnie 0,0114 nm.
+
+Wersja `0cbf2a89e1612b349218b03f9cbd52ff9120cc38` zwracała
+`tolerance_unmet` dla obu geometrii. Dla warstw wskaźnik pola wynosił 1,30.
+W wewnętrznej powłoce jeden odcinek mierzył 1,394 nm przy limicie 1,335 nm.
+Ponowne przecięcie nowej siatki wzdłuż tej samej zapisanej normalnej dało
+13 tetraedrów i maksymalny odcinek 0,840 nm. Przyjęto mniejszy z dwóch limitów
+obliczonych dla pierwotnego i nowego przecięcia.
+
+## Porównanie pola
 
 | Geometria | Sondy wektorowe `H_demag` | Maks. różnica CPU–GPU [A/m] | Energia demag CPU [J] | Energia demag GPU [J] |
 |---|---:|---:|---:|---:|
-| Dwie płaskie warstwy | 15 | 1,77 × 10⁻⁷ | 8,506883 × 10⁻²⁰ | 8,506883 × 10⁻²⁰ |
-| Dwie zakrzywione powłoki | 27 | 5,91 × 10⁻⁷ | 7,956491 × 10⁻¹⁹ | 7,956491 × 10⁻¹⁹ |
+| Warstwy płaskie | 15 | 2,25 × 10⁻⁷ | 8,495842 × 10⁻²⁰ | 8,495842 × 10⁻²⁰ |
+| Powłoki zakrzywione | 27 | 8,08 × 10⁻⁷ | 7,956046 × 10⁻¹⁹ | 7,956046 × 10⁻¹⁹ |
 
-Pole w płaskim układzie porównano z niezależnym całkowaniem ładunków na
-prostokątnych powierzchniach. RMS różnicy dla CPU wyniósł 1,21 kA/m w szczelinie
-oraz 1,53 i 2,12 kA/m w warstwach. Dla powłok wykorzystano całkowanie ładunków
-na czterech cylindrach z analitycznym całkowaniem po osi. Przy promieniu 14 nm
-różnica RMS wyniosła 1,00 kA/m. W szczelinie, 0,5 nm od ścian, ten sam pomiar
-dał 50,5–58,1 kA/m względem pola punktowego w przestrzeni otwartej.
-
-Sondy `H_demag` interpolują ciągłe węzłowe pole P1. Powtórzenie istniejącej
-projekcji na wspólne węzły na tej samej siatce z analitycznym wektorem pola
-zmniejszyło różnicę odpowiednich obserwabli do 0,58–1,07 kA/m RMS we wszystkich
-dziewięciu grupach promieni. Wskaźnik siatki ocenia lokalną reprezentację
-gradientu potencjału P2. Pole publikowane po uśrednieniu P1 wymaga osobnego
-kryterium dla sond po obu stronach interfejsu. [Rekonstrukcja pola z potencjału](../../backends/fem/cpu/mfem/interactions/demag_poisson_recovery.cpp)
+W płaskim układzie porównanie z całką ładunków na prostokątnych powierzchniach
+dało RMS różnicy 1,46 kA/m w szczelinie oraz 2,42 i 2,18 kA/m w warstwach.
+Dla powłok wykorzystano całkowanie ładunków na czterech cylindrach z analitycznym
+całkowaniem po osi. Przy promieniu 14 nm RMS różnicy wyniósł 0,57 kA/m.
+W szczelinie 0,5 nm od ścian porównanie z otwartym polem punktowym dało
+28,1–32,4 kA/m. Sondy FEM interpolują ciągłe pole węzłowe P1 na granicy
+materiału. Po zastosowaniu tej samej projekcji P1 do wzorca analitycznego
+różnice dla dziewięciu grup promieni wyniosły 0,55–1,07 kA/m RMS.
+[Rekonstrukcja pola z potencjału](../../backends/fem/cpu/mfem/interactions/demag_poisson_recovery.cpp)
 
 Dodatkowa próba geometryczna OCC na jednej bryle z otwartym rowkiem o szerokości
-4 nm i cylindrycznym otworem dała poprawne cztery przekroje. Najdłuższy odcinek
-w rowku miał 0,754 nm, a w otworze 0,846 nm. Ten przypadek sprawdza samą siatkę.
+4 nm i cylindrycznym otworem dała poprawne cztery przekroje w pierwotnej
+kwalifikacji. Najdłuższy odcinek w rowku miał 0,754 nm, a w otworze 0,846 nm.
 
-W Chromium oba przełączniki były aktywne. Inspector pokazał wymiary wybranej
-domeny i komunikat o niespełnionych celach. Viewport WebGL miał działający
-bufor 834 × 454 px.
-
-## Status kwalifikacji
-
-Obie pary przeszły ustalone przekroje i test zgodności CPU–GPU. Raport automatu
-pozostał w stanie `tolerance_unmet`. W płaskim układzie przechodzą wszystkie
-132 sondy geometrii. Maksimum estymatora interpolacji P2 wyniosło 1,30 progu.
-Dla powłok przechodzą 142 ze 143 sond wewnętrznych automatu. Jedna ocena długości cięciwy w materiale przekroczyła lokalny limit o około 4,4%.
-Przygotowanie odnotowało około 80 s dla warstw i 341 s dla powłok w tej grupie.
-Dalszej kwalifikacji wymagają porównania z niezależnie zagęszczonymi siatkami
-przy stałych obserwablach, inne orientacje magnetyzacji, koszt pełnego cyklu
-oraz domyślny profil dla szerszej klasy geometrii. Obie metody są dostępne po
-jawnym włączeniu.
+Kwalifikacja obejmuje zadany stan początkowy i jeden krok solvera. Dla oceny
+zbieżności w trakcie relaksacji potrzebne są niezależnie zagęszczane siatki,
+te same obserwable i inne orientacje magnetyzacji.

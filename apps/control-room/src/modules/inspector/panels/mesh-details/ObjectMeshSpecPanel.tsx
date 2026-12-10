@@ -56,6 +56,13 @@ import {
 } from "./MeshQualityAndHistorySpecViews";
 import { AutomaticMeshPreparationControl } from "./AutomaticMeshPreparationControl";
 import { SpecInspectorHost } from "./SpecInspectorHost";
+import { useFreshAutomaticMeshSettings } from "./useFreshAutomaticMeshSettings";
+import {
+  automaticBodyDraftPatch,
+  automaticMeshTargetsMet,
+  automaticRefinementSummary,
+  hasAutomaticBodyIntent,
+} from "./automaticMeshPreparationSettings";
 
 function safeModField<M extends object, K extends keyof M>(
   mod: M,
@@ -243,6 +250,17 @@ export function ObjectMeshInspectorSpecPanel({
   const scene = geometryLifecycleResources.useSceneResource({
     enabled: Boolean(objectId),
   });
+  const automaticBodyActive = femMode && hasAutomaticBodyIntent(scene.data, objectId);
+  const preparedAutomaticMesh = useFreshAutomaticMeshSettings(
+    scene.data,
+    automaticBodyActive,
+  );
+  const automaticBodyReport = useMemo(
+    () => automaticBodyActive
+      ? automaticBodyDraftPatch(preparedAutomaticMesh?.settings, objectId)
+      : null,
+    [automaticBodyActive, objectId, preparedAutomaticMesh],
+  );
   const policyRes = geometryLifecycleResources.useObjectMeshPolicyResource(objectId, {
     enabled: Boolean(objectId) && femMode,
   });
@@ -318,6 +336,67 @@ export function ObjectMeshInspectorSpecPanel({
     });
     return toSpecDraft(rawDraft);
   }, [effectiveTarget, resource]);
+
+  const displayBaseline = useMemo<ObjectMeshSpecDraft>(() => {
+    if (!automaticBodyActive) return baseline;
+
+    const authored = asRecord(resource.config) ?? {};
+    const explicitMinimum =
+      asNumber(authored.minimum_element_size) ??
+      asNumber(authored.hmin) ??
+      null;
+    const explicitCurvature = asNumber(authored.curvature_factor);
+    const explicitSizeFromCurvature = asNumber(authored.size_from_curvature);
+    const explicitNarrowRegions = asNumber(authored.narrow_regions);
+    const explicitNarrowResolution = asNumber(authored.narrow_region_resolution);
+    const automaticFields: Partial<ObjectMeshSpecDraft> = {
+      maximumElementSize: null,
+      minimumElementSize: explicitMinimum,
+      maximumElementGrowthRate: "",
+      curvatureFactor: explicitCurvature === null ? "" : String(explicitCurvature),
+      sizeFromCurvature:
+        explicitSizeFromCurvature === null ? "" : String(explicitSizeFromCurvature),
+      narrowRegions: explicitNarrowRegions === null ? "" : String(explicitNarrowRegions),
+      narrowRegionResolution:
+        explicitNarrowResolution === null ? "" : String(explicitNarrowResolution),
+      transitionDistance: "",
+      transitionGrowth: "",
+      algorithm2d: "",
+      algorithm3d: "",
+      optimize: "",
+      optimizeIterations: "",
+      order: "1",
+    };
+
+    return {
+      ...baseline,
+      ...automaticFields,
+      ...(automaticBodyReport ?? {}) as Partial<ObjectMeshSpecDraft>,
+    };
+  }, [automaticBodyActive, automaticBodyReport, baseline, resource.config]);
+
+  const automaticBodySummary = useMemo(() => {
+    if (!automaticBodyActive) return null;
+    const body = asRecord(asRecord(preparedAutomaticMesh?.settings.bodies)?.[objectId]);
+    const geometryName = asString(body?.geometry_name);
+    const refinementSummary = automaticRefinementSummary(body);
+    let targetStatus: string;
+    if (!preparedAutomaticMesh) {
+      targetStatus = "Waiting for FEM preparation."
+    } else if (!body) {
+      targetStatus = "The current report has no resolved settings for this body.";
+    } else if (automaticMeshTargetsMet(preparedAutomaticMesh)) {
+      targetStatus = "Preparation targets met.";
+    } else {
+      targetStatus = "Tolerance missed. Review the preparation report."
+    }
+    return {
+      geometryName,
+      refinementSummary,
+      settingsAvailable: Boolean(body),
+      targetStatus,
+    };
+  }, [automaticBodyActive, objectId, preparedAutomaticMesh]);
 
   const [restoredOverrides, setRestoredOverrides] =
     useState<Partial<ObjectMeshSpecDraft> | undefined>(undefined);
@@ -442,7 +521,26 @@ export function ObjectMeshInspectorSpecPanel({
   const persistObjectPolicy = useCallback(
     async (draft: ObjectMeshSpecDraft): Promise<boolean> => {
       if (!objectId) return false;
-      const synced = toPolicyDraft(draft);
+      const manualDraft = automaticBodyActive
+        ? {
+            ...draft,
+            maximumElementSize: baseline.maximumElementSize,
+            minimumElementSize: baseline.minimumElementSize,
+            maximumElementGrowthRate: baseline.maximumElementGrowthRate,
+            curvatureFactor: baseline.curvatureFactor,
+            sizeFromCurvature: baseline.sizeFromCurvature,
+            narrowRegions: baseline.narrowRegions,
+            narrowRegionResolution: baseline.narrowRegionResolution,
+            transitionDistance: baseline.transitionDistance,
+            transitionGrowth: baseline.transitionGrowth,
+            algorithm2d: baseline.algorithm2d,
+            algorithm3d: baseline.algorithm3d,
+            optimize: baseline.optimize,
+            optimizeIterations: baseline.optimizeIterations,
+            order: baseline.order,
+          }
+        : draft;
+      const synced = toPolicyDraft(manualDraft);
       if (synced.present) {
         const capErr = validateObjectMeshTopologyCapabilities(
           synced,
@@ -529,6 +627,8 @@ export function ObjectMeshInspectorSpecPanel({
       kernel.api.meshing,
       kernel.api.resourceCacheScope,
       kernel.resources,
+      automaticBodyActive,
+      baseline,
       objectId,
       sessionScopeKey,
       setRestoredOverrides,
@@ -652,14 +752,27 @@ export function ObjectMeshInspectorSpecPanel({
   );
 
   const spec = useMemo<InspectorSpec<ObjectMeshSpecDraft>>(() => {
+    const automaticLabel = (
+      field: keyof ObjectMeshSpecDraft,
+      preparedLabel: string,
+      automaticLabel: string,
+      manualLabel: string,
+    ) => {
+      if (!automaticBodyActive) return manualLabel;
+      return automaticBodyReport && Object.hasOwn(automaticBodyReport, field)
+        ? preparedLabel
+        : automaticLabel;
+    };
     const realizedElements =
       qualityStatistics?.elementCount ??
       asNumber(topologyRes.data?.elementCount) ??
       asNumber(asRecord(qualityRes.data)?.element_count);
-    const customDisabled = (d: ObjectMeshSpecDraft) =>
-      d.policyMode !== "custom"
+    const customDisabled = (d: ObjectMeshSpecDraft) => {
+      if (automaticBodyActive) return "Set by FEM";
+      return d.policyMode !== "custom"
         ? "Switch Policy ownership to Custom object policy to edit per-object mesh parameters."
         : null;
+    };
     const studyFdm = asRecord(asRecord(asRecord(scene.data)?.study)?.fdm);
     const authoredDefaultCell =
       Array.isArray(studyFdm?.default_cell) && studyFdm.default_cell.length >= 3
@@ -743,9 +856,11 @@ export function ObjectMeshInspectorSpecPanel({
         statePill: (d) =>
           fdmMode
             ? { label: "Structured mask", tone: "info" }
-            : d.policyMode === "custom"
-              ? { label: "Custom policy", tone: "ok" }
-              : { label: "Inherited", tone: "neutral" },
+            : automaticBodyActive
+              ? { label: "Automatic", tone: "info" }
+              : d.policyMode === "custom"
+                ? { label: "Custom policy", tone: "ok" }
+                : { label: "Inherited", tone: "neutral" },
         title: () => `${objectName} Mesh`,
       },
       facts: (d) => {
@@ -772,7 +887,7 @@ export function ObjectMeshInspectorSpecPanel({
           {
             id: "mode",
             label: "Policy mode",
-            value: d.policyMode === "custom" ? "Custom override" : "Inherit domain",
+            value: automaticBodyActive ? "Automatic" : d.policyMode === "custom" ? "Custom override" : "Inherit domain",
           },
           { id: "source", label: "Geometry source", value: geometryKind },
           {
@@ -1018,7 +1133,25 @@ export function ObjectMeshInspectorSpecPanel({
                   wide: true,
                   render: () => <AutomaticMeshPreparationControl bodyId={objectId} scene={scene.data} sessionScopeKey={sessionScopeKey} />,
                 }] : []),
+                ...(automaticBodySummary ? [{
+                  type: "custom" as const,
+                  wide: true,
+                  render: () => (
+                    <div className="space-y-1" data-slot="automatic-body-resolved-settings">
+                      <p>
+                        {automaticBodySummary.geometryName
+                          ? `Prepared settings for ${automaticBodySummary.geometryName}. `
+                          : "Automatic body settings. "}
+                        {automaticBodySummary.targetStatus}
+                      </p>
+                      {automaticBodySummary.settingsAvailable && automaticBodySummary.refinementSummary && (
+                        <p>{automaticBodySummary.refinementSummary}.</p>
+                      )}
+                    </div>
+                  ),
+                }] : []),
                 {
+                  showWhen: () => !automaticBodyActive,
                   key: "policyMode",
                   label: "Policy ownership",
                   options: [
@@ -1031,6 +1164,7 @@ export function ObjectMeshInspectorSpecPanel({
                 {
                   format: () =>
                     `${formatLengthSmartLocal(asNumber(recordField(effectiveTarget, "minimum_element_size"))) ?? "unset"} → ${formatLengthSmartLocal(asNumber(recordField(effectiveTarget, "maximum_element_size"))) ?? "unset"} (${sanitizeMeshDisplayText(recordField(effectiveTarget, "source"), "domain")})`,
+                  showWhen: () => !automaticBodyActive,
                   label: "Effective target",
                   mono: true,
                   type: "readonly",
@@ -1071,7 +1205,12 @@ export function ObjectMeshInspectorSpecPanel({
                   defaultDisplayUnit: "nm",
                   disabledReason: customDisabled,
                   key: "maximumElementSize",
-                  label: "Maximum element size",
+                  label: automaticLabel(
+                    "maximumElementSize",
+                    "Prepared maximum element size",
+                    "Automatic maximum element size",
+                    "Maximum element size",
+                  ),
                   min: 0,
                   minExclusive: true,
                   placeholder: "Inherit",
@@ -1088,7 +1227,12 @@ export function ObjectMeshInspectorSpecPanel({
                   defaultDisplayUnit: "nm",
                   disabledReason: customDisabled,
                   key: "minimumElementSize",
-                  label: "Minimum element size",
+                  label: automaticLabel(
+                    "minimumElementSize",
+                    "Prepared minimum element size",
+                    "Minimum element size constraint",
+                    "Minimum element size",
+                  ),
                   min: 0,
                   minExclusive: true,
                   placeholder: "Inherit",
@@ -1103,7 +1247,12 @@ export function ObjectMeshInspectorSpecPanel({
                 {
                   disabledReason: customDisabled,
                   key: "maximumElementGrowthRate",
-                  label: "Maximum growth rate",
+                  label: automaticLabel(
+                    "maximumElementGrowthRate",
+                    "Prepared maximum growth rate",
+                    "Maximum growth rate",
+                    "Maximum growth rate",
+                  ),
                   mono: true,
                   placeholder: "1.3",
                   symbol: <>g</>,
@@ -1112,7 +1261,12 @@ export function ObjectMeshInspectorSpecPanel({
                 {
                   disabledReason: customDisabled,
                   key: "curvatureFactor",
-                  label: "Curvature factor",
+                  label: automaticLabel(
+                    "curvatureFactor",
+                    "Prepared curvature factor",
+                    "Curvature factor",
+                    "Curvature factor",
+                  ),
                   mono: true,
                   placeholder: "0.35",
                   symbol: <>&kappa;</>,
@@ -1137,14 +1291,19 @@ export function ObjectMeshInspectorSpecPanel({
                 {
                   disabledReason: customDisabled,
                   key: "narrowRegionResolution",
-                  label: "Narrow region resolution",
+                  label: automaticLabel(
+                    "narrowRegionResolution",
+                    "Prepared narrow region resolution",
+                    "Narrow region resolution",
+                    "Narrow region resolution",
+                  ),
                   mono: true,
                   placeholder: "2",
                   type: "text",
                 },
                 {
                   disabledReason: (d) =>
-                    d.policyMode !== "custom"
+                    automaticBodyActive ? "Automatic sizing uses linear tetrahedra." : d.policyMode !== "custom"
                       ? "Switch to Custom object policy to edit FEM order."
                       : d.meshStrategy === "swept_prism"
                         ? "Exact layered prism fixes polynomial order to P1."
@@ -1165,6 +1324,7 @@ export function ObjectMeshInspectorSpecPanel({
               defaultOpen: true,
               icon: Layers,
               id: "sweep-strategy",
+              showWhen: () => !automaticBodyActive,
               modeTabId: "policy",
               rows: [
                 {
@@ -1189,14 +1349,15 @@ export function ObjectMeshInspectorSpecPanel({
                   type: "select",
                 },
                 {
-                  disabledReason: (d) =>
-                    d.policyMode !== "custom" || d.meshStrategy !== "swept_prism"
-                      ? "Select Custom object policy and Layered prism (exact) to choose layer count."
-                      : !topologyCapabilities.layeredPrism.enabled
-                        ? sanitizeMeshDisplayText(
-                            topologyCapabilities.layeredPrism.reason,
-                          )
-                        : null,
+                  disabledReason: (d) => {
+                    if (d.policyMode !== "custom" || d.meshStrategy !== "swept_prism") {
+                      return "Select Custom object policy and Layered prism (exact) to choose layer count.";
+                    }
+                    if (!topologyCapabilities.layeredPrism.enabled) {
+                      return sanitizeMeshDisplayText(topologyCapabilities.layeredPrism.reason);
+                    }
+                    return null;
+                  },
                   key: "throughThicknessElements",
                   label: "Through-thickness elements",
                   options: [
@@ -1235,7 +1396,12 @@ export function ObjectMeshInspectorSpecPanel({
                 {
                   disabledReason: customDisabled,
                   key: "algorithm3d",
-                  label: "Gmsh 3D algorithm",
+                  label: automaticLabel(
+                    "algorithm3d",
+                    "Prepared Gmsh 3D algorithm",
+                    "Gmsh 3D algorithm",
+                    "Gmsh 3D algorithm",
+                  ),
                   mono: true,
                   placeholder: "1",
                   type: "text",
@@ -1251,7 +1417,12 @@ export function ObjectMeshInspectorSpecPanel({
                 {
                   disabledReason: customDisabled,
                   key: "optimize",
-                  label: "Post-mesh optimizer",
+                  label: automaticLabel(
+                    "optimize",
+                    "Prepared post-mesh optimizer",
+                    "Post-mesh optimizer",
+                    "Post-mesh optimizer",
+                  ),
                   options: [
                     { label: "Inherited", value: "" },
                     { label: "Netgen", value: "Netgen" },
@@ -1263,7 +1434,12 @@ export function ObjectMeshInspectorSpecPanel({
                 {
                   disabledReason: customDisabled,
                   key: "optimizeIterations",
-                  label: "Optimizer iterations",
+                  label: automaticLabel(
+                    "optimizeIterations",
+                    "Prepared optimizer iterations",
+                    "Optimizer iterations",
+                    "Optimizer iterations",
+                  ),
                   mono: true,
                   placeholder: "1",
                   type: "text",
@@ -1810,6 +1986,9 @@ export function ObjectMeshInspectorSpecPanel({
           },
     };
   }, [
+    automaticBodyActive,
+    automaticBodyReport,
+    automaticBodySummary,
     buildHistoryEntries,
     commandContext,
     effectiveTarget,
@@ -1840,7 +2019,7 @@ export function ObjectMeshInspectorSpecPanel({
 
   return (
     <SpecInspectorHost
-      baseline={baseline}
+      baseline={displayBaseline}
       seedStagedOverrides={restoredOverrides}
       selection={selection}
       spec={spec}

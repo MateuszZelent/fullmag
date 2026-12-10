@@ -173,6 +173,7 @@ import {
   MESHING_SHARED_DOMAIN_MANIFEST_PATH,
   MESHING_SHARED_DOMAIN_TOPOLOGY_PATH,
   MESHING_SUMMARY_PATH,
+  MESHING_AIRBOX_ESTIMATE_PATH,
   MESHING_UNIVERSE_POLICY_PATH,
   MESHING_UNIVERSE_QUALITY_PATH,
   MESHING_UNIVERSE_REPORT_PATH,
@@ -521,6 +522,8 @@ import type {
   MaterialReferenceResource,
   MaterialResource,
   MeshActiveBuildResource,
+  MeshAirboxEstimateRequest,
+  MeshAirboxEstimateResource,
   MeshBuildHistoryResource,
   MeshCapabilitiesResource,
   MeshHistogramBinElementsResource,
@@ -3444,6 +3447,12 @@ export class ControlRoomApi {
       ),
     sharedDomainTopology: (options?: BinaryRequestOptions) =>
       this.requestTopology(MESHING_SHARED_DOMAIN_TOPOLOGY_PATH, options),
+    estimateAirbox: (request: MeshAirboxEstimateRequest, options?: RequestOptions) =>
+      this.postJson<MeshAirboxEstimateResource, MeshAirboxEstimateRequest>(
+        MESHING_AIRBOX_ESTIMATE_PATH,
+        request,
+        { timeoutMs: 190_000, ...options },
+      ),
     universePolicy: (options?: RequestOptions) =>
       this.requestJson<MeshUniverseConfigResource>(
         MESHING_UNIVERSE_POLICY_PATH,

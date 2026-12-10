@@ -9,6 +9,8 @@ import {
   Ruler,
 } from "lucide-react";
 import type { InspectorSectionSpec } from "../../template";
+import type { SceneResource } from "@/kernel/api/apiTypes";
+import { AirboxExtentControl } from "./AirboxExtentControl";
 import { visualizationTargetIdForSceneObject } from "@/kernel/selection/selectionTypes";
 import { Button } from "@/shared/ui/Button";
 import type { AirboxMeshPolicyLane } from "../../panels/airbox/airboxMeshPolicyDraft";
@@ -41,6 +43,9 @@ type RegionLegendItem = NonNullable<
 >["region_legend"][number];
 
 export interface BuildAirboxRootSpecSectionsArgs {
+  automatic: boolean;
+  scene: SceneResource | null | undefined;
+  sessionScopeKey: string | undefined;
   airboxParts: ReturnType<typeof findAirboxParts>;
   carrier: ReturnType<typeof findCanonicalAirboxPart>;
   domainMeta: ReturnType<typeof useDomainMetaResource>;
@@ -63,6 +68,9 @@ export interface BuildAirboxRootSpecSectionsArgs {
 }
 
 export function buildAirboxRootSpecSections({
+  automatic,
+  scene,
+  sessionScopeKey,
   airboxParts,
   carrier,
   domainMeta,
@@ -85,7 +93,21 @@ export function buildAirboxRootSpecSections({
       id: "extent",
       rows: [
         {
+          type: "custom",
+          wide: true,
+          showWhen: () => effectiveLane === "fem",
+          render: (context) => (
+            <AirboxExtentControl
+              automatic={automatic}
+              context={context}
+              scene={scene}
+              sessionScopeKey={sessionScopeKey}
+            />
+          ),
+        },
+        {
           key: "extentMode",
+          showWhen: () => !automatic,
           label: "Extent mode",
           options: [
             { label: "Auto Padding", value: "auto" },
@@ -117,7 +139,7 @@ export function buildAirboxRootSpecSections({
           defaultDisplayUnit: "nm",
           key: "manualSizeM",
           label: "Manual box size (X, Y, Z)",
-          showWhen: (d) => d.extentMode === "manual",
+          showWhen: (d) => !automatic && d.extentMode === "manual",
           symbol: <>L</>,
           type: "vector3",
           units: LENGTH_UNITS,
@@ -130,7 +152,7 @@ export function buildAirboxRootSpecSections({
         {
           key: "hasManualCenter",
           label: "Specify manual box center",
-          showWhen: (d) => d.extentMode === "manual",
+          showWhen: (d) => !automatic && d.extentMode === "manual",
           structural: true,
           type: "switch",
         },
@@ -138,7 +160,7 @@ export function buildAirboxRootSpecSections({
           defaultDisplayUnit: "nm",
           key: "manualCenterM",
           label: "Manual box center (X, Y, Z)",
-          showWhen: (d) => d.extentMode === "manual" && d.hasManualCenter,
+          showWhen: (d) => !automatic && d.extentMode === "manual" && d.hasManualCenter,
           symbol: (
             <>
               r<sub>0</sub>

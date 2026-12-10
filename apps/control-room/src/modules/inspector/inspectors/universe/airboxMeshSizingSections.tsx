@@ -17,7 +17,6 @@ import {
   type useSafeGeometryDiagnosticsResource,
 } from "../../panels/airbox/airboxSpecShared";
 import type { AirboxMeshParamsDraft } from "./airboxMeshParamsDraft";
-
 type OutsideUniverseDiagnostic = NonNullable<
   ReturnType<typeof useSafeGeometryDiagnosticsResource>["data"]
 >["diagnostics"][number];
@@ -29,6 +28,8 @@ export interface AirboxEffectivePolicyEntry {
 }
 
 export interface BuildAirboxMeshSizingSectionsArgs {
+  automaticActive: boolean;
+  automaticPending: boolean;
   effectiveEntries: AirboxEffectivePolicyEntry[];
   effectiveLane: AirboxMeshPolicyLane;
   expandDraftToFitObjects: (
@@ -44,6 +45,8 @@ export interface BuildAirboxMeshSizingSectionsArgs {
 }
 
 export function buildAirboxMeshSizingSections({
+  automaticActive,
+  automaticPending,
   effectiveEntries,
   effectiveLane,
   expandDraftToFitObjects,
@@ -52,19 +55,22 @@ export function buildAirboxMeshSizingSections({
   onResetDraftToSaved,
   outsideUniverseDiagnostics,
 }: BuildAirboxMeshSizingSectionsArgs): InspectorSectionSpec<AirboxMeshParamsDraft>[] {
+  const automaticFieldHint = "Set by FEM";
   return [
     {
       defaultOpen: true,
       footer: (ctx) => (
         <div className="flex flex-wrap items-center gap-2">
-          <Button
-            size="sm"
-            type="button"
-            variant="secondary"
-            onClick={() => loadEffectiveDefaultsIntoDraft(ctx.patchDraft)}
-          >
-            Load Effective Defaults
-          </Button>
+          {!automaticActive && (
+            <Button
+              size="sm"
+              type="button"
+              variant="secondary"
+              onClick={() => loadEffectiveDefaultsIntoDraft(ctx.patchDraft)}
+            >
+              Load Effective Defaults
+            </Button>
+          )}
           <Button
             size="sm"
             type="button"
@@ -82,15 +88,17 @@ export function buildAirboxMeshSizingSections({
       id: "exterior-sizing",
       rows: [
         {
+          disabledReason: automaticActive ? () => automaticFieldHint : undefined,
           key: "hasAirboxHmax",
-          label: "Specify far-field max element size",
+          label: automaticActive ? "Use prepared far-field max size" : "Specify far-field max element size",
           structural: true,
           type: "switch",
         },
         {
           defaultDisplayUnit: "nm",
+          disabledReason: automaticActive ? () => automaticFieldHint : undefined,
           key: "airboxHmaxM",
-          label: "Max exterior element size",
+          label: automaticActive ? "Prepared far-field max element size" : "Max exterior element size",
           min: 1e-12,
           minExclusive: true,
           scrub: "log",
@@ -108,6 +116,7 @@ export function buildAirboxMeshSizingSections({
               : null,
         },
         {
+          hint: automaticActive ? "An authored h_min remains an explicit floor during automatic sizing." : undefined,
           key: "hasAirboxHmin",
           label: "Specify interface min element size",
           structural: true,
@@ -130,8 +139,9 @@ export function buildAirboxMeshSizingSections({
           units: LENGTH_UNITS,
         },
         {
+          disabledReason: automaticActive ? () => automaticFieldHint : undefined,
           key: "gradingChoice",
-          label: "Exterior element grading",
+          label: automaticActive ? "Prepared exterior element grading" : "Exterior element grading",
           options: [
             { label: "Default", value: "default" },
             { label: "Auto", value: "auto" },
@@ -141,14 +151,16 @@ export function buildAirboxMeshSizingSections({
           type: "segmented",
         },
         {
+          disabledReason: automaticActive ? () => automaticFieldHint : undefined,
           key: "hasGrowthRate",
-          label: "Specify exterior growth rate",
+          label: automaticActive ? "Use prepared exterior growth rate" : "Specify exterior growth rate",
           structural: true,
           type: "switch",
         },
         {
+          disabledReason: automaticActive ? () => automaticFieldHint : undefined,
           key: "growthRate",
-          label: "Exterior growth rate",
+          label: automaticActive ? "Prepared exterior growth rate" : "Exterior growth rate",
           max: 10,
           min: 1.01,
           showWhen: (d) => d.hasGrowthRate,
@@ -170,12 +182,14 @@ export function buildAirboxMeshSizingSections({
       id: "curvature-narrow-gaps",
       rows: [
         {
+          disabledReason: automaticActive ? () => automaticFieldHint : undefined,
           key: "hasCurvatureFactor",
           label: "Enable curved-surface air refinement",
           structural: true,
           type: "switch",
         },
         {
+          disabledReason: automaticActive ? () => automaticFieldHint : undefined,
           key: "curvatureFactor",
           label: "Airbox curvature factor",
           max: 10,
@@ -189,11 +203,12 @@ export function buildAirboxMeshSizingSections({
           ),
           type: "number",
           validate: (_val, d) =>
-            d.hasCurvatureFactor && !d.hasAirboxHmax
+            d.hasCurvatureFactor && !d.hasAirboxHmax && !automaticActive
               ? "Curvature factor requires specifying Max exterior element size (h_max,air)."
               : null,
         },
         {
+          disabledReason: automaticActive ? () => automaticFieldHint : undefined,
           key: "hasNarrowGapResolution",
           label: "Enable narrow-region air-gap refinement",
           structural: true,
@@ -201,8 +216,9 @@ export function buildAirboxMeshSizingSections({
         },
         {
           hint: "Target number of elements resolved across narrow air gaps between bodies.",
+          disabledReason: automaticActive ? () => automaticFieldHint : undefined,
           key: "narrowGapResolution",
-          label: "Elements across narrow air gaps",
+          label: automaticActive ? "Target cells across detected gaps" : "Elements across narrow air gaps",
           max: 32,
           min: 0.1,
           showWhen: (d) => d.hasNarrowGapResolution,
@@ -214,7 +230,7 @@ export function buildAirboxMeshSizingSections({
           ),
           type: "number",
           validate: (_val, d) =>
-            d.hasNarrowGapResolution && !d.hasAirboxHmax
+            d.hasNarrowGapResolution && !d.hasAirboxHmax && !automaticActive
               ? "Narrow-region resolution requires specifying Max exterior element size (h_max,air)."
               : null,
         },
@@ -228,6 +244,7 @@ export function buildAirboxMeshSizingSections({
       id: "universe-geometry-policy",
       rows: [
         {
+          showWhen: () => !automaticActive,
           key: "extentMode",
           label: "Domain extent mode",
           options: [
@@ -258,6 +275,9 @@ export function buildAirboxMeshSizingSections({
         },
         {
           defaultDisplayUnit: "nm",
+          disabledReason: automaticActive
+            ? () => "The prepared box dimensions are shown in FEM preparation above."
+            : undefined,
           key: "manualSizeM",
           label: "Manual box size (X, Y, Z)",
           showWhen: (d) => d.extentMode === "manual",
@@ -271,6 +291,9 @@ export function buildAirboxMeshSizingSections({
               : null,
         },
         {
+          disabledReason: automaticActive
+            ? () => "The prepared box center is shown in FEM preparation above."
+            : undefined,
           key: "hasManualCenter",
           label: "Specify manual box center",
           showWhen: (d) => d.extentMode === "manual",
@@ -279,6 +302,9 @@ export function buildAirboxMeshSizingSections({
         },
         {
           defaultDisplayUnit: "nm",
+          disabledReason: automaticActive
+            ? () => "The prepared box center is shown in FEM preparation above."
+            : undefined,
           key: "manualCenterM",
           label: "Manual box center (X, Y, Z)",
           showWhen: (d) => d.extentMode === "manual" && d.hasManualCenter,
@@ -412,6 +438,7 @@ export function buildAirboxMeshSizingSections({
           wide: true,
         },
       ],
+      showWhen: () => !automaticPending,
       title: "Backend-effective Values",
     },
   ];
