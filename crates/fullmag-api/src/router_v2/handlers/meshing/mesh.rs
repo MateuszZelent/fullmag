@@ -26,6 +26,7 @@ use crate::fem_slice_overlay::{collect_fem_slice_overlay, FemSliceOverlayInput};
 use crate::field_slice::{resolve_slice_query, FieldSliceQuery, SlicePlane};
 use crate::schemas::mesh::{
     MeshActiveBuildResource, MeshAirboxEstimateRequest, MeshAirboxEstimateResource,
+    MeshAirboxSizingProposal,
     MeshBuildCancelResponse, MeshBuildDiagnosticsResource,
     MeshBuildHistoryResource,
     MeshBuildPolicyDiffResource, MeshBuildProvenanceResource, MeshBuildPublishedResourcesResource,
@@ -668,6 +669,7 @@ struct AirboxPilotResult {
     bounds_m: [[f64; 3]; 2],
     converged: bool,
     maximum_ratio: Option<f64>,
+    mesh_proposal: Option<MeshAirboxSizingProposal>,
 }
 
 #[utoipa::path(
@@ -723,7 +725,9 @@ pub async fn estimate_mesh_airbox(
             Some(&asset_root),
             &scene,
         )?;
-        crate::script::estimate_airbox_for_scene(&repo_root, &asset_root, &scene)
+        crate::script::estimate_airbox_for_scene(
+            &repo_root, &asset_root, &scene, request.include_mesh_proposal,
+        )
     })
     .await
     .map_err(|error| ApiError::internal(format!("airbox estimate task failed: {error}")))??;
@@ -749,6 +753,9 @@ pub async fn estimate_mesh_airbox(
     }
     let pilot: AirboxPilotResult = serde_json::from_slice(&output.stdout)
         .map_err(|error| ApiError::internal(format!("invalid airbox estimate: {error}")))?;
+    if pilot.mesh_proposal.is_some() != request.include_mesh_proposal {
+        return Err(ApiError::internal("The airbox pilot returned an unexpected proposal mode."));
+    }
     let [low, high] = pilot.bounds_m;
     if (0..3).any(|axis| high[axis] <= low[axis] || !(high[axis] - low[axis]).is_finite())
         || pilot
@@ -766,6 +773,7 @@ pub async fn estimate_mesh_airbox(
         bounds_max_m: high,
         converged: pilot.converged,
         maximum_ratio: pilot.maximum_ratio,
+        mesh_proposal: pilot.mesh_proposal,
     }))
 }
 
@@ -1019,7 +1027,7 @@ pub async fn get_mesh_shared_domain_report(
             .find(|status| status.kind == "automatic_mesh")
         {
             report["automatic_mesh"] = json!(automatic.details);
-            report["source_scene_revision"] = json!(mesh_source_scene_revision(&snapshot));
+            report["source_scene_revision"] = json!(recorded_mesh_source_revision(mesh_workspace));
         }
         if let (Some(target), Ok(Value::Object(fields))) =
             (report.as_object_mut(), serde_json::to_value(build_report))
@@ -4454,6 +4462,19 @@ struct MeshBuildProvenance {
     geometry_realization_revision: Option<u64>,
 }
 
+// Only a recorded build revision can authorize copying numerical settings
+// into a manual policy. Object coverage alone says nothing about airbox edits.
+fn recorded_mesh_source_revision(workspace: &Value) -> Option<u64> {
+    first_workspace_u64(
+        workspace,
+        &[
+            &["last_build_summary", "source_scene_revision"],
+            &["last_build_summary", "geometry_realization", "source_scene_revision"],
+            &["source_scene_revision"],
+        ],
+    )
+}
+
 fn mesh_build_provenance(snapshot: &SessionStateResponse) -> MeshBuildProvenance {
     // Field-only preparation owns a source mesh; independent sampling objects
     // intentionally do not belong to that mesh. Invalid prepared ownership must
@@ -4475,30 +4496,11 @@ fn mesh_build_provenance(snapshot: &SessionStateResponse) -> MeshBuildProvenance
             geometry_realization_revision: None,
         }).unwrap_or_default();
     }
-    let last_build = snapshot
-        .mesh_workspace
-        .as_ref()
-        .and_then(|workspace| workspace.get("last_build_summary"));
+    let workspace = snapshot.mesh_workspace.as_deref();
     let provenance = MeshBuildProvenance {
-        source_scene_revision: last_build
-            .and_then(|summary| summary.get("source_scene_revision"))
-            .and_then(Value::as_u64)
-            .or_else(|| {
-                last_build
-                    .and_then(|summary| summary.get("geometry_realization"))
-                    .and_then(|realization| realization.get("source_scene_revision"))
-                    .and_then(Value::as_u64)
-            })
-            .or_else(|| {
-                snapshot
-                    .mesh_workspace
-                    .as_ref()
-                    .and_then(|workspace| workspace.get("source_scene_revision"))
-                    .and_then(Value::as_u64)
-            }),
-        geometry_realization_revision: last_build
-            .and_then(|summary| summary.get("geometry_realization"))
-            .and_then(|realization| realization.get("realization_revision"))
+        source_scene_revision: workspace.and_then(recorded_mesh_source_revision),
+        geometry_realization_revision: workspace
+            .and_then(|value| value.pointer("/last_build_summary/geometry_realization/realization_revision"))
             .and_then(Value::as_u64),
     };
 
@@ -5839,6 +5841,21 @@ fn collect_part_source_node_indices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_mesh_settings_require_recorded_build_provenance() {
+        let mut workspace = json!({
+            "active_build": {"source_scene_revision": 12},
+            "last_build_summary": {"status": "completed"},
+        });
+        assert_eq!(recorded_mesh_source_revision(&workspace), None);
+        workspace["source_scene_revision"] = json!(11);
+        assert_eq!(recorded_mesh_source_revision(&workspace), Some(11));
+        workspace["last_build_summary"]["geometry_realization"] = json!({"source_scene_revision": 10});
+        assert_eq!(recorded_mesh_source_revision(&workspace), Some(10));
+        workspace["last_build_summary"]["source_scene_revision"] = json!(9);
+        assert_eq!(recorded_mesh_source_revision(&workspace), Some(9));
+    }
 
     #[test]
     fn size_histograms_preserve_si_volume_variation() {

@@ -27907,6 +27907,35 @@
         ],
         "type": "object"
       },
+      "MeshAirboxBodyProposal": {
+        "properties": {
+          "maximum_element_size_m": {
+            "format": "double",
+            "type": "number"
+          },
+          "minimum_local_size_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "object_id": {
+            "type": "string"
+          },
+          "refinement_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "object_id",
+          "maximum_element_size_m",
+          "refinement_count"
+        ],
+        "type": "object"
+      },
       "MeshAirboxEstimateRequest": {
         "additionalProperties": false,
         "properties": {
@@ -27915,6 +27944,10 @@
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "include_mesh_proposal": {
+            "description": "Also sample local sizing targets on the pilot without building candidate meshes.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -27949,6 +27982,16 @@
               "null"
             ]
           },
+          "mesh_proposal": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MeshAirboxSizingProposal"
+              }
+            ]
+          },
           "scene_revision": {
             "format": "int64",
             "minimum": 0,
@@ -27960,6 +28003,89 @@
           "bounds_min_m",
           "bounds_max_m",
           "converged"
+        ],
+        "type": "object"
+      },
+      "MeshAirboxSizingProposal": {
+        "description": "Initial targets on the pilot. The final growth profile is selected during preparation.",
+        "properties": {
+          "body_targets": {
+            "items": {
+              "$ref": "#/components/schemas/MeshAirboxBodyProposal"
+            },
+            "type": "array"
+          },
+          "curvature_factor": {
+            "format": "double",
+            "type": "number"
+          },
+          "far_element_size_m": {
+            "format": "double",
+            "type": "number"
+          },
+          "field_probes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "field_refinements": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "gap_cells": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "gap_refinements": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "growth_rates": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "layer_cells": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "minimum_gap_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "minimum_local_size_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "pilot_tetrahedra": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "far_element_size_m",
+          "growth_rates",
+          "curvature_factor",
+          "gap_cells",
+          "layer_cells",
+          "gap_refinements",
+          "field_refinements",
+          "field_probes",
+          "pilot_tetrahedra",
+          "body_targets"
         ],
         "type": "object"
       },

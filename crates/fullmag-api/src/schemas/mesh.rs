@@ -216,6 +216,34 @@ pub struct MeshSemanticsResource {
 pub struct MeshAirboxEstimateRequest {
     /// Committed scene whose magnetic sources and boundary conditions to sample.
     pub expected_scene_revision: u64,
+    /// Also sample local sizing targets on the pilot without building candidate meshes.
+    #[serde(default)]
+    pub include_mesh_proposal: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, ToSchema)]
+pub struct MeshAirboxBodyProposal {
+    pub object_id: String,
+    pub maximum_element_size_m: f64,
+    pub minimum_local_size_m: Option<f64>,
+    pub refinement_count: u64,
+}
+
+/// Initial targets on the pilot. The final growth profile is selected during preparation.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, ToSchema)]
+pub struct MeshAirboxSizingProposal {
+    pub far_element_size_m: f64,
+    pub minimum_local_size_m: Option<f64>,
+    pub growth_rates: Vec<f64>,
+    pub curvature_factor: f64,
+    pub gap_cells: u32,
+    pub layer_cells: u32,
+    pub minimum_gap_m: Option<f64>,
+    pub gap_refinements: u64,
+    pub field_refinements: u64,
+    pub field_probes: u64,
+    pub pilot_tetrahedra: u64,
+    pub body_targets: Vec<MeshAirboxBodyProposal>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, ToSchema)]
@@ -226,6 +254,8 @@ pub struct MeshAirboxEstimateResource {
     pub converged: bool,
     /// Largest estimated cutoff error divided by its allowed error over sampled regions.
     pub maximum_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_proposal: Option<MeshAirboxSizingProposal>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, ToSchema)]

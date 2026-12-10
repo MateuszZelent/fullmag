@@ -997,6 +997,8 @@ use utoipa::OpenApi;
         crate::schemas::mesh::MeshSemanticsResource,
         crate::schemas::mesh::MeshAirboxEstimateRequest,
         crate::schemas::mesh::MeshAirboxEstimateResource,
+        crate::schemas::mesh::MeshAirboxBodyProposal,
+        crate::schemas::mesh::MeshAirboxSizingProposal,
         crate::schemas::mesh::MeshUniverseConfigResource,
         crate::schemas::mesh::MeshUniverseConfigReplaceRequest,
         crate::schemas::mesh::MeshUniverseReportResource,

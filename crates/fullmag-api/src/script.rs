@@ -5254,6 +5254,7 @@ pub(crate) fn estimate_airbox_for_scene(
     repo_root: &Path,
     asset_root: &Path,
     scene: &SceneDocument,
+    include_mesh_proposal: bool,
 ) -> Result<Output, ApiError> {
     let directory = tempfile::Builder::new()
         .prefix("fullmag-airbox-")
@@ -5264,17 +5265,21 @@ pub(crate) fn estimate_airbox_for_scene(
         .map_err(|error| ApiError::internal(format!("encode airbox scene: {error}")))?;
     fs::write(&scene_path, input)
         .map_err(|error| ApiError::internal(format!("stage airbox scene: {error}")))?;
+    let mut args = vec![
+        "-m".into(),
+        "fullmag.runtime.helper".into(),
+        "estimate-airbox".into(),
+        "--scene-json".into(),
+        scene_path.display().to_string(),
+        "--asset-source-root".into(),
+        asset_root.display().to_string(),
+    ];
+    if include_mesh_proposal {
+        args.push("--include-mesh-proposal".into());
+    }
     run_python_helper_with_policy(
         repo_root,
-        &[
-            "-m".into(),
-            "fullmag.runtime.helper".into(),
-            "estimate-airbox".into(),
-            "--scene-json".into(),
-            scene_path.display().to_string(),
-            "--asset-source-root".into(),
-            asset_root.display().to_string(),
-        ],
+        &args,
         PythonHelperOutputPolicy::BoundedAirboxEstimate {
             workspace_root: directory.path(),
         },

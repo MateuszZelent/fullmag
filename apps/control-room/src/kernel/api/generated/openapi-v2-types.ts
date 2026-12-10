@@ -17767,12 +17767,23 @@ export interface components {
             /** Format: int64 */
             source_scene_revision?: number | null;
         };
+        MeshAirboxBodyProposal: {
+            /** Format: double */
+            maximum_element_size_m: number;
+            /** Format: double */
+            minimum_local_size_m?: number | null;
+            object_id: string;
+            /** Format: int64 */
+            refinement_count: number;
+        };
         MeshAirboxEstimateRequest: {
             /**
              * Format: int64
              * @description Committed scene whose magnetic sources and boundary conditions to sample.
              */
             expected_scene_revision: number;
+            /** @description Also sample local sizing targets on the pilot without building candidate meshes. */
+            include_mesh_proposal?: boolean;
         };
         MeshAirboxEstimateResource: {
             bounds_max_m: number[];
@@ -17783,8 +17794,34 @@ export interface components {
              * @description Largest estimated cutoff error divided by its allowed error over sampled regions.
              */
             maximum_ratio?: number | null;
+            mesh_proposal?: null | components["schemas"]["MeshAirboxSizingProposal"];
             /** Format: int64 */
             scene_revision: number;
+        };
+        /** @description Initial targets on the pilot. The final growth profile is selected during preparation. */
+        MeshAirboxSizingProposal: {
+            body_targets: components["schemas"]["MeshAirboxBodyProposal"][];
+            /** Format: double */
+            curvature_factor: number;
+            /** Format: double */
+            far_element_size_m: number;
+            /** Format: int64 */
+            field_probes: number;
+            /** Format: int64 */
+            field_refinements: number;
+            /** Format: int32 */
+            gap_cells: number;
+            /** Format: int64 */
+            gap_refinements: number;
+            growth_rates: number[];
+            /** Format: int32 */
+            layer_cells: number;
+            /** Format: double */
+            minimum_gap_m?: number | null;
+            /** Format: double */
+            minimum_local_size_m?: number | null;
+            /** Format: int64 */
+            pilot_tetrahedra: number;
         };
         MeshAirboxTargetResource: {
             /** Format: double */
