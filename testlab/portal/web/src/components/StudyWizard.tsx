@@ -37,14 +37,20 @@ import type {
 import { testlabApi } from "../api/client";
 import { buildTargetRevisionPayload, type TargetRevisionSelection } from "../model/v2Helpers";
 import {
+  autoAirboxIssue,
   buildNumericAssertionsFromWizardCriteria,
+  createFemPreviewRequest,
   createDefaultStudyVariants,
+  DEFAULT_STUDY_AIRBOX,
   getWizardSteps,
   createMx3TranslationScope,
+  presentFemPreview,
   replaceWizardMx3Criteria,
   wizardCriterionIssue,
   resolveComparePairSelection,
   resolveWizardSourceSwitch,
+  watchFemPreview,
+  type FemPreviewResult,
   type WizardCriterionDraft,
 } from "../model/v3Helpers";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
@@ -583,18 +589,14 @@ export function StudyWizard(props: StudyWizardProps) {
   const [translationScope] = useState(createMx3TranslationScope);
   useEffect(() => () => translationScope.invalidate(), [translationScope]);
   const [translateError, setTranslateError] = useState<string | null>(null);
+  const [translateRightView, setTranslateRightView] = useState<"fdm" | "fem">("fdm");
+  const [femPreviewResult, setFemPreviewResult] = useState<FemPreviewResult | null>(null);
 
   // Step 3: Solver variants, Planner capabilities, Airbox & Sweep
   const [capabilities, setCapabilities] = useState<PlannerCapabilityCell[]>([]);
   const [variants, setVariants] = useState<StudyVariantConfigRecord[]>(createDefaultStudyVariants);
   const [sweepPreset, setSweepPreset] = useState<SweepPresetId>("dt_fs");
-  const [airbox, setAirbox] = useState<FemAirboxConfig>({
-    padding_factor: 3.0,
-    boundary: "poisson_robin",
-    hmax_nm: 8.0,
-    hmin_nm: 2.0,
-    growth_rate: 1.35,
-  });
+  const [airbox, setAirbox] = useState<FemAirboxConfig>(DEFAULT_STUDY_AIRBOX);
   const [activeScriptVariantId, setActiveScriptVariantId] = useState<string>("fdm-cpu-fp64");
   const [wizardScriptViewMode, setWizardScriptViewMode] = useState<"single" | "compare">("single");
   const [wizardCompareLeft, setWizardCompareLeft] = useState<string>("");
@@ -628,6 +630,7 @@ export function StudyWizard(props: StudyWizardProps) {
       ),
     [variants],
   );
+  const airboxIssue = hasEnabledAirboxFem ? autoAirboxIssue(airbox) : null;
 
   // Sync Airbox parameters into enabled FEM Airbox variants (pure state updaters)
   const updateAirbox = useCallback(
@@ -671,10 +674,12 @@ export function StudyWizard(props: StudyWizardProps) {
   }, [mx3Source, translationScope]);
 
   const refreshVariantPlan = useCallback(async () => {
-    if (sourceKind === "mx3" && !studyPy.trim()) {
+    const reqSeq = ++planReqSeqRef.current;
+    if (airboxIssue || (sourceKind === "mx3" && !studyPy.trim())) {
+      setRenderedPlan(null);
+      setRenderingPlan(false);
       return;
     }
-    const reqSeq = ++planReqSeqRef.current;
     setRenderingPlan(true);
     try {
       const sw = SWEEP_PRESETS[sweepPreset];
@@ -700,6 +705,7 @@ export function StudyWizard(props: StudyWizardProps) {
       }
     }
   }, [
+    airboxIssue,
     includeMumax3Oracle,
     mumax3ForceRerun,
     mumax3IncludeSweep,
@@ -709,6 +715,14 @@ export function StudyWizard(props: StudyWizardProps) {
     sweepPreset,
     variants,
   ]);
+
+  const femPreviewRequest = useMemo(() => (
+    currentStep.id === "translate" && translateRightView === "fem"
+      ? createFemPreviewRequest(studyPy, sourceKind === "mx3" ? mx3Source : null, airbox, translation)
+      : null
+  ), [currentStep.id, translateRightView, studyPy, sourceKind, mx3Source, airbox, translation]);
+  useEffect(() => watchFemPreview(femPreviewRequest, testlabApi.renderStudyVariants, setFemPreviewResult), [femPreviewRequest]);
+  const femPreview = presentFemPreview(femPreviewRequest, femPreviewResult);
 
   // Auto-refresh variant preview when entering Variants or Queue step or when parameters change
   useEffect(() => {
@@ -808,6 +822,10 @@ export function StudyWizard(props: StudyWizardProps) {
     if (translating || submitting) return;
     const targetStep = steps[targetIdx];
     if (!targetStep) return;
+    if (targetStep.id === "queue" && airboxIssue) {
+      setSubmitError(airboxIssue);
+      return;
+    }
     if (sourceKind === "mx3" && targetStep.id !== "source" && !translation) {
       const current = translationScope.begin();
       const tr = await runMx3Translation(current);
@@ -874,6 +892,7 @@ export function StudyWizard(props: StudyWizardProps) {
     setSubmitting(true);
     setSubmitError(null);
     try {
+      if (airboxIssue) throw new Error(airboxIssue);
       const cleanId = scenarioId.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
       if (!cleanId) {
         throw new Error("Podaj poprawny identyfikator badania (scenario_id).");
@@ -1709,20 +1728,68 @@ export function StudyWizard(props: StudyWizardProps) {
                 />
               </div>
               <div className="tl-field">
-                <label className="tl-label" htmlFor="wiz-tr-py">
-                  Wygenerowany skrypt Fullmag (<code>scenario.py</code> — pełna edycja)
-                </label>
-                <FullmagCodeEditor
-                  id="wiz-tr-py"
-                  language="python"
-                  fileLabel="scenario.py"
-                  ariaLabel="Wygenerowany skrypt Fullmag (scenario.py)"
-                  minHeight={360}
-                  maxHeight={560}
-                  value={studyPy}
-                  onChange={handleEditStudyPy}
-                  testId="wizard-tr-py-editor"
-                />
+                <div
+                  className="tl-split-pane-header"
+                  style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+                >
+                  <label className="tl-label" htmlFor="wiz-tr-py" style={{ margin: 0 }}>
+                    {translateRightView === "fem" ? (
+                      <>
+                        Wariant Fullmag FEM (podgląd na żywo)
+                      </>
+                    ) : (
+                      <>
+                        Wygenerowany skrypt Fullmag FDM (<code>scenario.py</code> — pełna edycja)
+                      </>
+                    )}
+                  </label>
+                  <div className="tl-segmented" role="group" aria-label="Przełącz wariant FDM i FEM">
+                    <button
+                      type="button"
+                      className="tl-segmented__btn"
+                      aria-pressed={translateRightView === "fdm"}
+                      onClick={() => setTranslateRightView("fdm")}
+                      data-testid="wizard-tr-fdm-btn"
+                    >
+                      FDM (scenario.py)
+                    </button>
+                    <button
+                      type="button"
+                      className="tl-segmented__btn"
+                      aria-pressed={translateRightView === "fem"}
+                      onClick={() => setTranslateRightView("fem")}
+                      data-testid="wizard-tr-fem-btn"
+                    >
+                      FEM
+                    </button>
+                  </div>
+                </div>
+                {translateRightView === "fem" ? (
+                  <FullmagCodeEditor
+                    id="wiz-tr-py"
+                    language="python"
+                    fileLabel="variants/fem.py"
+                    statusBadge={femPreview.badge}
+                    readOnly
+                    ariaLabel="Wygenerowany skrypt Fullmag FEM"
+                    minHeight={360}
+                    maxHeight={560}
+                    value={femPreview.text}
+                    testId="wizard-tr-fem-editor"
+                  />
+                ) : (
+                  <FullmagCodeEditor
+                    id="wiz-tr-py"
+                    language="python"
+                    fileLabel="scenario.py"
+                    ariaLabel="Wygenerowany skrypt Fullmag (scenario.py)"
+                    minHeight={360}
+                    maxHeight={560}
+                    value={studyPy}
+                    onChange={handleEditStudyPy}
+                    testId="wizard-tr-py-editor"
+                  />
+                )}
               </div>
             </div>
           </div>
@@ -1833,74 +1900,183 @@ export function StudyWizard(props: StudyWizardProps) {
                 <legend className="tl-fieldset__legend">
                   Konfiguracja FEM Airbox i siatki Gmsh (aktualizuje skrypt FEM na żywo)
                 </legend>
-                <div className="tl-form-grid tl-form-grid--5">
-                  <div className="tl-field">
-                    <label className="tl-label" htmlFor="wiz-ab-bound">Warunek brzegowy</label>
-                    <select
-                      id="wiz-ab-bound"
-                      className="tl-select"
-                      value={airbox.boundary}
-                      onChange={(e) =>
-                        updateAirbox({
-                          boundary: e.target.value as FemAirboxConfig["boundary"],
-                        })
-                      }
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: 8,
+                    marginBottom: 10,
+                  }}
+                >
+                  <div className="tl-segmented" role="group" aria-label="Tryb FEM Airbox i siatki">
+                    <button
+                      type="button"
+                      className="tl-segmented__btn"
+                      aria-pressed={airbox.mode === "auto"}
+                      onClick={() => updateAirbox({ mode: "auto" })}
+                      data-testid="wizard-airbox-mode-auto"
                     >
-                      <option value="poisson_robin">Poisson-Robin (MFEM)</option>
-                      <option value="poisson_dirichlet">Poisson-Dirichlet (MFEM)</option>
-                    </select>
+                      Automatyczny (automesh — zalecany)
+                    </button>
+                    <button
+                      type="button"
+                      className="tl-segmented__btn"
+                      aria-pressed={airbox.mode === "manual"}
+                      onClick={() => updateAirbox({ mode: "manual" })}
+                      data-testid="wizard-airbox-mode-manual"
+                    >
+                      Ręczny (manual padding / Gmsh)
+                    </button>
                   </div>
-                  <div className="tl-field">
-                    <label className="tl-label" htmlFor="wiz-ab-pad">Airbox padding (× rozmiar)</label>
-                    <input
-                      id="wiz-ab-pad"
-                      type="number"
-                      step="any"
-                      min="1.5"
-                      max="10"
-                      className="tl-input tl-input--mono"
-                      value={airbox.padding_factor}
-                      onChange={(e) => updateAirbox({ padding_factor: Number(e.target.value) || 3 })}
-                    />
-                  </div>
-                  <div className="tl-field">
-                    <label className="tl-label" htmlFor="wiz-ab-hmax">Gmsh h_max (nm)</label>
-                    <input
-                      id="wiz-ab-hmax"
-                      type="number"
-                      step="any"
-                      min="0.5"
-                      className="tl-input tl-input--mono"
-                      value={airbox.hmax_nm}
-                      onChange={(e) => updateAirbox({ hmax_nm: Number(e.target.value) || 8 })}
-                    />
-                  </div>
-                  <div className="tl-field">
-                    <label className="tl-label" htmlFor="wiz-ab-hmin">Gmsh h_min (nm)</label>
-                    <input
-                      id="wiz-ab-hmin"
-                      type="number"
-                      step="any"
-                      min="0.2"
-                      className="tl-input tl-input--mono"
-                      value={airbox.hmin_nm ?? 2}
-                      onChange={(e) => updateAirbox({ hmin_nm: Number(e.target.value) || 2 })}
-                    />
-                  </div>
-                  <div className="tl-field">
-                    <label className="tl-label" htmlFor="wiz-ab-grow">Growth rate</label>
-                    <input
-                      id="wiz-ab-grow"
-                      type="number"
-                      step="any"
-                      min="1.05"
-                      max="2.5"
-                      className="tl-input tl-input--mono"
-                      value={airbox.growth_rate}
-                      onChange={(e) => updateAirbox({ growth_rate: Number(e.target.value) || 1.35 })}
-                    />
-                  </div>
+                  <span style={{ fontSize: 11.5, color: "var(--fm-text-secondary)" }}>
+                    {airbox.mode === "auto"
+                      ? "Automatyczny dobór dotyczy izolowanych geometrii z demagnetyzacją Poissona i analitycznym stanem początkowym. Przy przemiataniach NX/NY/NZ siatkę określa wariant przestrzenny."
+                      : "Ręczne wymiary Airboxa (padding × rozmiar obiektu) oraz jawna gradacja Gmsh."}
+                  </span>
                 </div>
+                {airbox.mode === "auto" ? (
+                  <div className="tl-form-grid tl-form-grid--5">
+                    <div className="tl-field">
+                      <label className="tl-label" htmlFor="wiz-ab-bound">Warunek brzegowy</label>
+                      <select
+                        id="wiz-ab-bound"
+                        className="tl-select"
+                        value={airbox.boundary}
+                        onChange={(e) =>
+                          updateAirbox({
+                            boundary: e.target.value as FemAirboxConfig["boundary"],
+                          })
+                        }
+                      >
+                        <option value="poisson_robin">Poisson-Robin (MFEM)</option>
+                        <option value="poisson_dirichlet">Poisson-Dirichlet (MFEM)</option>
+                      </select>
+                    </div>
+                    <div className="tl-field">
+                      <label className="tl-label" htmlFor="wiz-ab-hmax">Limit pilota h_max (nm)</label>
+                      <input
+                        id="wiz-ab-hmax"
+                        type="number"
+                        step="any"
+                        min="0.5"
+                        className="tl-input tl-input--mono"
+                        value={airbox.hmax_nm}
+                        onChange={(e) => updateAirbox({ hmax_nm: Number(e.target.value) || 8 })}
+                      />
+                    </div>
+                    <div className="tl-field">
+                      <label className="tl-label" htmlFor="wiz-ab-atol">field_atol (A/m, opc.)</label>
+                      <input
+                        id="wiz-ab-atol"
+                        type="number"
+                        step="any"
+                        min={Number.MIN_VALUE}
+                        placeholder="domyślnie 1000"
+                        className="tl-input tl-input--mono"
+                        value={airbox.field_atol ?? ""}
+                        onChange={(e) => updateAirbox({ field_atol: e.target.value === "" ? null : e.target.valueAsNumber })}
+                      />
+                    </div>
+                    <div className="tl-field">
+                      <label className="tl-label" htmlFor="wiz-ab-rtol">field_rtol (opc.)</label>
+                      <input
+                        id="wiz-ab-rtol"
+                        type="number"
+                        step="any"
+                        min="0"
+                        placeholder="domyślnie 0.02"
+                        className="tl-input tl-input--mono"
+                        value={airbox.field_rtol ?? ""}
+                        onChange={(e) => updateAirbox({ field_rtol: e.target.value === "" ? null : e.target.valueAsNumber })}
+                      />
+                    </div>
+                    <div className="tl-field">
+                      <label className="tl-label" htmlFor="wiz-ab-dofs">max_dofs (opc.)</label>
+                      <input
+                        id="wiz-ab-dofs"
+                        type="number"
+                        step="1"
+                        min="1"
+                        max={Number.MAX_SAFE_INTEGER}
+                        placeholder="bez limitu P2"
+                        className="tl-input tl-input--mono"
+                        value={airbox.max_dofs ?? ""}
+                        onChange={(e) => updateAirbox({ max_dofs: e.target.value === "" ? null : e.target.valueAsNumber })}
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="tl-form-grid tl-form-grid--5">
+                    <div className="tl-field">
+                      <label className="tl-label" htmlFor="wiz-ab-bound">Warunek brzegowy</label>
+                      <select
+                        id="wiz-ab-bound"
+                        className="tl-select"
+                        value={airbox.boundary}
+                        onChange={(e) =>
+                          updateAirbox({
+                            boundary: e.target.value as FemAirboxConfig["boundary"],
+                          })
+                        }
+                      >
+                        <option value="poisson_robin">Poisson-Robin (MFEM)</option>
+                        <option value="poisson_dirichlet">Poisson-Dirichlet (MFEM)</option>
+                      </select>
+                    </div>
+                    <div className="tl-field">
+                      <label className="tl-label" htmlFor="wiz-ab-pad">Airbox padding (× rozmiar)</label>
+                      <input
+                        id="wiz-ab-pad"
+                        type="number"
+                        step="any"
+                        min="1.5"
+                        max="10"
+                        className="tl-input tl-input--mono"
+                        value={airbox.padding_factor}
+                        onChange={(e) => updateAirbox({ padding_factor: Number(e.target.value) || 3 })}
+                      />
+                    </div>
+                    <div className="tl-field">
+                      <label className="tl-label" htmlFor="wiz-ab-hmax">Gmsh h_max (nm)</label>
+                      <input
+                        id="wiz-ab-hmax"
+                        type="number"
+                        step="any"
+                        min="0.5"
+                        className="tl-input tl-input--mono"
+                        value={airbox.hmax_nm}
+                        onChange={(e) => updateAirbox({ hmax_nm: Number(e.target.value) || 8 })}
+                      />
+                    </div>
+                    <div className="tl-field">
+                      <label className="tl-label" htmlFor="wiz-ab-hmin">Gmsh h_min (nm)</label>
+                      <input
+                        id="wiz-ab-hmin"
+                        type="number"
+                        step="any"
+                        min="0.2"
+                        className="tl-input tl-input--mono"
+                        value={airbox.hmin_nm ?? 2}
+                        onChange={(e) => updateAirbox({ hmin_nm: Number(e.target.value) || 2 })}
+                      />
+                    </div>
+                    <div className="tl-field">
+                      <label className="tl-label" htmlFor="wiz-ab-grow">Growth rate</label>
+                      <input
+                        id="wiz-ab-grow"
+                        type="number"
+                        step="any"
+                        min="1.05"
+                        max="2.5"
+                        className="tl-input tl-input--mono"
+                        value={airbox.growth_rate}
+                        onChange={(e) => updateAirbox({ growth_rate: Number(e.target.value) || 1.35 })}
+                      />
+                    </div>
+                  </div>
+                )}
               </fieldset>
             ) : null}
 

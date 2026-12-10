@@ -34,6 +34,19 @@ const MAX_TOTAL_INTERACTIVE_LINE_POINTS = 5_000;
 
 export type ChartYScaleMode = "linear" | "log";
 export type ChartAxisSlot = 0 | 1;
+export type ChartGridStyle = "subtle" | "full" | "none";
+
+export interface ChartTwinXAxis {
+  label: string;
+  unit: string;
+  min?: number;
+  max?: number;
+}
+
+export interface ChartReferenceLine {
+  value: number;
+  label?: string;
+}
 
 export interface ChartAxisDomain {
   min?: number | null;
@@ -123,6 +136,14 @@ export interface ChartRenderSeries {
   emphasized?: boolean;
   /** Optional physics symbol label (e.g. "⟨m_z⟩", "E_tot", "τ_max") for rich tooltip. */
   symbolLabel?: string;
+  /** Optional stroke dash override (`"solid" | "dashed" | "dotted"`). */
+  lineStyleType?: "solid" | "dashed" | "dotted";
+  /** Optional stroke width override in pixels. */
+  lineWidth?: number;
+  /** Optional explicit area gradient fill override (overrides single-series default when set). */
+  areaFill?: boolean;
+  /** Optional explicit visible point markers override. */
+  showMarkers?: boolean;
   id: string;
   kind: "line" | "scatter";
   label: string;
@@ -196,6 +217,12 @@ export interface ChartRenderModel {
   singleSeriesAreaFill?: boolean;
   /** Hide X-axis tick labels (useful for stacked synchronized panes). */
   hideXLabels?: boolean;
+  /** Optional secondary top X2 axis (Twin X). */
+  twinXAxis?: ChartTwinXAxis | null;
+  /** Optional horizontal dashed reference/threshold line on Y1. */
+  referenceLine?: ChartReferenceLine | null;
+  /** Background split-line grid density (`"subtle"` horizontal-only default, `"full"`, or `"none"`). */
+  gridStyle?: ChartGridStyle;
 }
 
 export type ChartResultExportContext = Pick<
@@ -275,6 +302,7 @@ export function createChartRendererOwner(
 ): ChartRendererOwner {
   let chart: ChartRendererInstance | null = null;
   let disposed = false;
+  let hasUsedTwinX = false;
   const entries = Object.entries(listeners) as [
     ChartRendererEventName,
     (event: unknown) => void,
@@ -324,11 +352,13 @@ export function createChartRendererOwner(
       if (!disposed) chart?.resize();
     },
     update(model, tokens) {
-      if (!disposed && chart)
+      if (!disposed && chart) {
+        if (model.twinXAxis) hasUsedTwinX = true;
         chart.setOption(chartRenderModelToEChartsOption(model, tokens), {
           notMerge: false,
-          replaceMerge: ["series", "yAxis"],
+          replaceMerge: hasUsedTwinX ? ["series", "xAxis", "yAxis"] : ["series", "yAxis"],
         });
+      }
     },
   };
 }
@@ -674,6 +704,31 @@ export function chartRenderModelToEChartsOption(
     }
   }
 
+  if (model.referenceLine && Number.isFinite(model.referenceLine.value)) {
+    const refValue = model.referenceLine.value;
+    const canRenderOnY1 = y1ScaleMode !== "log" || refValue > 0;
+    if (canRenderOnY1) {
+      const refLabel = model.referenceLine.label
+        ? sanitizeLabelText(model.referenceLine.label)
+        : "";
+      markLineData.push({
+        yAxis: refValue,
+        silent: true,
+        lineStyle: { color: warningHue, width: 1.4, type: [6, 4] },
+        label: {
+          show: Boolean(refLabel),
+          formatter: refLabel,
+          position: "insideEndTop",
+          color: warningHue,
+          fontFamily,
+          fontSize: 10,
+          fontWeight: 600,
+          distance: [4, 2],
+        },
+      });
+    }
+  }
+
   let deltaMarkArea: Record<string, unknown> | undefined;
   if (
     model.deltaCursors?.enabled &&
@@ -744,6 +799,91 @@ export function chartRenderModelToEChartsOption(
   const xDomain = model.xDomain ?? model.xAxis.domain;
   const xMinBound = resolveDomainBound(xDomain?.min, false);
   const xMaxBound = resolveDomainBound(xDomain?.max, false);
+  const hasTwinX = Boolean(model.twinXAxis);
+  const gridStyle: ChartGridStyle = model.gridStyle ?? "subtle";
+
+  const primaryXAxis = {
+    axisLabel: {
+      show: !model.hideXLabels,
+      color: textMuted,
+      fontFamily,
+      fontSize: 10,
+      formatter: scaledAxisLabelFormatter(axisScale(xScale), 4),
+      hideOverlap: true,
+      margin: 8,
+    },
+    axisLine: { show: false },
+    axisTick: { show: false },
+    ...(xMinBound !== undefined ? { min: xMinBound } : {}),
+    ...(xMaxBound !== undefined ? { max: xMaxBound } : {}),
+    name: model.hideXLabels
+      ? ""
+      : chartAxisName(
+          parseLabelAndUnit(model.xAxis.label, model.xAxis.unit).baseLabel,
+          xScale,
+        ),
+    nameGap: 24,
+    nameLocation: "middle" as const,
+    nameTextStyle: {
+      color: textMuted,
+      fontFamily,
+      fontSize: 10.5,
+      fontWeight: 500,
+    },
+    splitLine:
+      gridStyle === "full"
+        ? {
+            show: true,
+            lineStyle: {
+              color: borderSubtle,
+              type: [3, 3] as [number, number],
+              width: 1,
+            },
+          }
+        : { show: false },
+    type: "value" as const,
+  };
+
+  let xAxisOption: EChartsOption["xAxis"] = primaryXAxis;
+  if (model.twinXAxis) {
+    const x2 = model.twinXAxis;
+    const x2Min = resolveDomainBound(x2.min, false);
+    const x2Max = resolveDomainBound(x2.max, false);
+    const x2Extrema: [number, number] | null =
+      x2Min !== undefined && x2Max !== undefined ? [x2Min, x2Max] : null;
+    const x2Scale = createChartDisplayTransform(x2.unit, x2Extrema);
+    const secondaryTopXAxis = {
+      axisLabel: {
+        show: true,
+        color: resolvedTokens.accent,
+        fontFamily,
+        fontSize: 10,
+        formatter: scaledAxisLabelFormatter(axisScale(x2Scale), 4),
+        hideOverlap: true,
+        margin: 6,
+      },
+      axisLine: { show: false },
+      axisTick: { show: false },
+      ...(x2Min !== undefined ? { min: x2Min } : {}),
+      ...(x2Max !== undefined ? { max: x2Max } : {}),
+      name: chartAxisName(
+        parseLabelAndUnit(x2.label, x2.unit).baseLabel,
+        x2Scale,
+      ),
+      nameGap: 20,
+      nameLocation: "middle" as const,
+      nameTextStyle: {
+        color: resolvedTokens.accent,
+        fontFamily,
+        fontSize: 10,
+        fontWeight: 500,
+      },
+      position: "top" as const,
+      splitLine: { show: false },
+      type: "value" as const,
+    };
+    xAxisOption = [primaryXAxis, secondaryTopXAxis];
+  }
 
   return {
     // Live data: no animation on updates. Series hide/show done by filtering series array externally.
@@ -766,7 +906,7 @@ export function chartRenderModelToEChartsOption(
       containLabel: true,
       left: 10,
       right: hasTwinY ? (yAxisCount > 2 ? 60 + (yAxisCount - 2) * 56 : 56) : 16,
-      top: hasTwinY ? 28 : 24,
+      top: hasTwinX ? 46 : hasTwinY ? 28 : 24,
     },
 
     // External ChartLegend component is the single source of truth for series visibility.
@@ -819,13 +959,28 @@ export function chartRenderModelToEChartsOption(
         }
       }
 
-      const lineWidth = isHighlighted ? 2.25 : series.emphasized ? 2.0 : 1.8;
-      const lineStyle = isDimmed
-        ? { color, width: lineWidth, opacity: 0.2 }
-        : { color, width: lineWidth };
+      const baseLineWidth =
+        typeof series.lineWidth === "number" &&
+        Number.isFinite(series.lineWidth) &&
+        series.lineWidth > 0
+          ? series.lineWidth
+          : series.emphasized
+            ? 2.0
+            : 1.8;
+      const lineWidth = isHighlighted ? Math.max(2.25, baseLineWidth + 0.45) : baseLineWidth;
+      const lineStyle = {
+        color,
+        width: lineWidth,
+        ...(series.lineStyleType && series.lineStyleType !== "solid"
+          ? { type: series.lineStyleType }
+          : {}),
+        ...(isDimmed ? { opacity: 0.2 } : {}),
+      };
 
+      const wantAreaFill =
+        series.areaFill !== undefined ? series.areaFill : isSingleLineChart;
       const areaStyle =
-        isSingleLineChart && !isDimmed && color
+        wantAreaFill && !isDimmed && color
           ? {
               color: {
                 type: "linear" as const,
@@ -841,6 +996,7 @@ export function chartRenderModelToEChartsOption(
             }
           : undefined;
 
+      const explicitMarkers = series.showMarkers === true;
       const attachDecorations = visibleIndex === 0;
 
       return {
@@ -848,22 +1004,23 @@ export function chartRenderModelToEChartsOption(
         connectNulls: false,
         data: dataPoints,
         emphasis: {
-          itemStyle: linePointHitTargets && color ? { color } : undefined,
-          lineStyle: { color, width: 2.4 },
+          itemStyle: (linePointHitTargets || explicitMarkers) && color ? { color } : undefined,
+          lineStyle: { color, width: Math.max(2.4, lineWidth + 0.4) },
           scale: false,
         },
         // `showSymbol: false` removes LineView's per-datum event targets. Keep
         // bounded lines point-selectable with transparent (but hit-testable)
         // fills; opacity zero is culled by ZRender and cannot receive clicks.
-        itemStyle: hasHybridizationColoring
-          ? color
-            ? { color, ...(isDimmed ? { opacity: 0.2 } : {}) }
-            : undefined
-          : linePointHitTargets
-            ? { color: "transparent" }
-            : color
+        itemStyle:
+          hasHybridizationColoring || explicitMarkers
+            ? color
               ? { color, ...(isDimmed ? { opacity: 0.2 } : {}) }
-              : undefined,
+              : undefined
+            : linePointHitTargets
+              ? { color: "transparent" }
+              : color
+                ? { color, ...(isDimmed ? { opacity: 0.2 } : {}) }
+                : undefined,
         lineStyle,
         ...(areaStyle ? { areaStyle } : {}),
         ...(attachDecorations && markLineData.length > 0
@@ -882,12 +1039,13 @@ export function chartRenderModelToEChartsOption(
         progressive: 0,
         silent: series.selectable === false,
         showSymbol:
+          explicitMarkers ||
           series.kind === "scatter" ||
           hasHybridizationColoring ||
           linePointHitTargets,
         symbol: "circle",
         symbolSize:
-          hasHybridizationColoring
+          explicitMarkers || hasHybridizationColoring
             ? 5
             : series.kind === "line"
               ? 2
@@ -992,38 +1150,8 @@ export function chartRenderModelToEChartsOption(
       trigger: "axis",
     },
 
-    // ── X Axis — auto-scaled, horizontal-only grid (vertical={false}) ────────
-    xAxis: {
-      axisLabel: {
-        show: !model.hideXLabels,
-        color: textMuted,
-        fontFamily,
-        fontSize: 10,
-        formatter: scaledAxisLabelFormatter(axisScale(xScale), 4),
-        hideOverlap: true,
-        margin: 8,
-      },
-      axisLine: { show: false },
-      axisTick: { show: false },
-      ...(xMinBound !== undefined ? { min: xMinBound } : {}),
-      ...(xMaxBound !== undefined ? { max: xMaxBound } : {}),
-      name: model.hideXLabels
-        ? ""
-        : chartAxisName(
-            parseLabelAndUnit(model.xAxis.label, model.xAxis.unit).baseLabel,
-            xScale,
-          ),
-      nameGap: 24,
-      nameLocation: "middle",
-      nameTextStyle: {
-        color: textMuted,
-        fontFamily,
-        fontSize: 10.5,
-        fontWeight: 500,
-      },
-      splitLine: { show: false },
-      type: "value",
-    },
+    // ── X Axis (single primary X1, or [X1 bottom, X2 top] when Twin X is enabled) ─
+    xAxis: xAxisOption,
 
     // ── Y Axes — Linear or Log, Twin Y1 | Y2, horizontal dashed gridlines ────
     yAxis: normalizedYAxes.map((axis, index) => {
@@ -1095,7 +1223,7 @@ export function chartRenderModelToEChartsOption(
             type: [3, 3] as [number, number],
             width: 1,
           },
-          show: index === 0,
+          show: index === 0 && gridStyle !== "none",
         },
       };
 

@@ -4,6 +4,7 @@ import {
   Activity,
   Box,
   Check,
+  Crosshair,
   Database,
   Download,
   FileCheck,
@@ -15,6 +16,7 @@ import {
   Plus,
   ShieldCheck,
   SlidersHorizontal,
+  Table2,
   type LucideIcon,
 } from "lucide-react";
 import {
@@ -50,6 +52,12 @@ import {
   useInspectorTabs,
 } from "@/modules/inspector/public";
 import {
+  liveChartsUiStore,
+  useLiveChartsUiSelector,
+  type LiveChartsLeftTab,
+  type LiveChartsRightTool,
+} from "@/modules/live-charts/public";
+import {
   setViewport3DInspectorContext,
   useViewport3DInspectorContext,
 } from "@/modules/viewport-3d/public";
@@ -67,7 +75,10 @@ import { useKernel } from "../KernelContext";
 import { useSessionStatusSelector } from "../resources/useSessionStatus";
 import { analyzeShellState, useAnalyzeShellState } from "./analyzeShellState";
 import { useLayoutSelector } from "./useLayout";
-import { isAnalyzeViewportModule } from "./ViewportTabHost.model";
+import {
+  isAnalyzeViewportModule,
+  isLiveChartsViewportModule,
+} from "./ViewportTabHost.model";
 import { useWorkspaceSessionMode } from "./WorkspaceContentScope";
 import {
   buildLeftRailZones,
@@ -87,6 +98,18 @@ const INSPECTOR_TAB_ICONS: Record<string, LucideIcon> = {
   properties: SlidersHorizontal,
   provenance: GitBranch,
   quality: Gauge,
+};
+
+const LIVE_CHARTS_LEFT_ICONS: Record<LiveChartsLeftTab, LucideIcon> = {
+  explorer: Database,
+  windows: LayoutGrid,
+  entries: Table2,
+};
+
+const LIVE_CHARTS_RIGHT_ICONS: Record<LiveChartsRightTool, LucideIcon> = {
+  inspector: SlidersHorizontal,
+  measure: Crosshair,
+  export: Download,
 };
 
 interface RenderableRailItem {
@@ -160,6 +183,15 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
     (layout) => layout.activeViewportMainModuleId,
   );
   const isAnalyze = isAnalyzeViewportModule(activeViewportId);
+  const isLiveCharts = isLiveChartsViewportModule(activeViewportId);
+  const liveChartsLeftDrawerMode = useLiveChartsUiSelector(
+    (s) => s.leftDrawerMode,
+  );
+  const activeLiveChartsLeftTab = useLiveChartsUiSelector((s) => s.leftTab);
+  const liveChartsRightToolActive = useLiveChartsUiSelector(
+    (s) => s.rightToolActive,
+  );
+  const activeLiveChartsRightTool = useLiveChartsUiSelector((s) => s.rightTool);
 
   const explorerTab = useExplorerStoreSelector((explorer) => explorer.activeTab);
   const [liveErrorScope, setLiveErrorScope] = useState<LeftRailLiveErrorScope>({
@@ -305,6 +337,9 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
     if (side === "left") {
       const model = buildLeftRailZones({
         isAnalyze,
+        isLiveCharts,
+        liveChartsLeftDrawerMode,
+        activeLiveChartsLeftTab,
         sessionMode,
         explorerTabs: EXPLORER_TABS,
         activeExplorerTab: explorerTab,
@@ -333,6 +368,22 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
             }),
           };
         }
+        if (item.kind === "live-charts-left" && item.liveChartsTab) {
+          const tab = item.liveChartsTab;
+          return {
+            id: item.id,
+            label: item.label,
+            active: item.active,
+            disabled: item.disabled,
+            disabledReason: item.disabledReason,
+            icon: LIVE_CHARTS_LEFT_ICONS[tab],
+            tone: item.tone,
+            onSelect: choose(item.active, item.disabled, () => {
+              liveChartsUiStore.setLeftDrawerMode("live-charts");
+              liveChartsUiStore.setLeftTab(tab);
+            }),
+          };
+        }
         return {
           id: item.id,
           label: item.label,
@@ -345,6 +396,9 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
           onSelect: choose(item.active, item.disabled, () => {
             if (isAnalyze) {
               analyzeShellState.setLeftDrawerView("explorer");
+            }
+            if (isLiveCharts) {
+              liveChartsUiStore.setLeftDrawerMode("explorer");
             }
             setExplorerActiveTab(item.id as (typeof EXPLORER_TABS)[number]["id"]);
           }),
@@ -360,6 +414,9 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
 
     const model = buildRightRailZones({
       isAnalyze,
+      isLiveCharts,
+      liveChartsRightToolActive,
+      activeLiveChartsRightTool,
       sessionMode,
       inspectorContext,
       rightAnalyzeToolActive,
@@ -388,6 +445,9 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
           tone: item.tone,
           onSelect: choose(item.active, item.disabled, () => {
             analyzeShellState.setRightAnalyzeToolActive(false);
+            if (isLiveCharts) {
+              liveChartsUiStore.setRightToolActive(false);
+            }
             setViewport3DInspectorContext("selection");
           }),
         };
@@ -404,8 +464,27 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
           tone: item.tone,
           onSelect: choose(item.active, item.disabled, () => {
             analyzeShellState.setRightAnalyzeToolActive(false);
+            if (isLiveCharts) {
+              liveChartsUiStore.setRightToolActive(false);
+            }
             setViewport3DInspectorContext("selection");
             setInspectorActiveTab(tabId);
+          }),
+        };
+      }
+      if (item.kind === "live-charts-right" && item.liveChartsTool) {
+        const tool = item.liveChartsTool;
+        return {
+          id: item.id,
+          label: item.label,
+          active: item.active,
+          disabled: item.disabled,
+          disabledReason: item.disabledReason,
+          icon: LIVE_CHARTS_RIGHT_ICONS[tool],
+          tone: item.tone,
+          onSelect: choose(item.active, item.disabled, () => {
+            liveChartsUiStore.setRightTool(tool);
+            liveChartsUiStore.setRightToolActive(true);
           }),
         };
       }
@@ -460,6 +539,8 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
     activeAnalyzeModuleId,
     activeAnalyzeRightToolId,
     activeDatasetKinds,
+    activeLiveChartsLeftTab,
+    activeLiveChartsRightTool,
     activeLoadedPlugin,
     explorerIconById,
     explorerTab,
@@ -467,8 +548,11 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
     inspectorTab,
     inspectorTabs,
     isAnalyze,
+    isLiveCharts,
     kernel.analysisContext,
     leftDrawerView,
+    liveChartsLeftDrawerMode,
+    liveChartsRightToolActive,
     manifestIconById,
     open,
     rightAnalyzeToolActive,
@@ -513,10 +597,14 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
           side === "left"
             ? isAnalyze
               ? "Analyze modules and workspace explorer"
-              : "Model builder panels"
+              : isLiveCharts
+                ? "Live Charts data explorer and workspace panels"
+                : "Model builder panels"
             : isAnalyze
               ? "Selection and Analyze tool panels"
-              : "Inspector panels"
+              : isLiveCharts
+                ? "Selection and Live Charts tool panels"
+                : "Inspector panels"
         }
         aria-orientation="vertical"
         className="fm-side-rail"
@@ -576,6 +664,13 @@ export function WorkspaceSideRail({ side }: { side: "left" | "right" }) {
                         }
                         item.onSelect();
                       }}
+                      style={
+                        item.tone === "study"
+                          ? ({
+                              "--fm-accent": "var(--fm-hue-study-text)",
+                            } as CSSProperties)
+                          : undefined
+                      }
                       title={accessibleLabel}
                       type="button"
                     >
