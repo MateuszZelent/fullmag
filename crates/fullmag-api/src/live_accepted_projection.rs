@@ -6395,7 +6395,7 @@ mod tests {
                 "accepted_step_id": "relax",
                 "accepted_task_id": "task-relax",
                 "accepted_artifact_ids": ["artifact-relax-anchor"]
-            }));
+            }).into());
             snapshot.stage_execution = Some(crate::session::accepted_stage_execution_state(
                 vec![crate::session::accepted_stage_record(
                     stage_id,
@@ -10324,13 +10324,14 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(predecessor.lifecycle, fullmag_session::FmsTaskLifecycle::Succeeded);
-        let predecessor_workspace = json!({
+        let predecessor_workspace: crate::shared_json::SharedJson = json!({
             "accepted_run_id": fixture.run_id,
             "accepted_step_id": "relax",
             "accepted_task_id": predecessor.task_id,
             "accepted_artifact_ids": predecessor.artifact_ids.clone(),
             "accepted_anchor_sha256": fixture.relax_handoff_sha256.clone(),
-        });
+        })
+        .into();
         let state = crate::router_v2::tests::test_app_state_with_live_session().await;
         let (session_epoch, scene_revision, execution_input) = {
             let mut current = state.current_live_state.write().await;
