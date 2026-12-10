@@ -14,6 +14,18 @@ async function press(key: string) {
   });
 }
 
+async function openArrangementMenu(trigger: HTMLButtonElement) {
+  await vi.waitFor(() => expect(trigger.getAttribute("aria-expanded")).toBe("false"));
+  trigger.focus();
+  await press("Enter");
+  await vi.waitFor(() => {
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    const menuId = trigger.getAttribute("aria-controls");
+    const menu = menuId ? document.getElementById(menuId) : null;
+    expect(menu?.querySelector('[role="menuitem"]')).toBeTruthy();
+  });
+}
+
 async function focusMenuItem(label: string) {
   const itemCount = document.querySelectorAll('[role="menuitem"]').length;
   for (let index = 0; index <= itemCount; index += 1) {
@@ -47,8 +59,7 @@ it("exchanges two chart windows by keyboard and restores focus to the layout act
     await act(async () => { root.render(<LiveChartsDataExplorer />); });
     const trigger = Array.from(host.querySelectorAll("button")).find((button) => button.textContent === "Arrange Magnetization");
     if (!trigger) throw new Error("Missing keyboard layout action for Magnetization");
-    trigger.focus();
-    await press("Enter");
+    await openArrangementMenu(trigger);
     const menuItem = (label: string) => {
       const match = Array.from(document.querySelectorAll('[role="menuitem"]')).find((item) => item.textContent === label);
       if (!match) throw new Error(`Missing menu item: ${label}`);
@@ -70,20 +81,20 @@ it("exchanges two chart windows by keyboard and restores focus to the layout act
     await focusMenuItem("Swap positions");
     await press("Enter");
     expect(liveChartsUiStore.getSnapshot().paneOrder.slice(0, 2)).toEqual(["energy", "mag"]);
-    expect(document.activeElement).toBe(trigger);
+    await vi.waitFor(() => expect(document.activeElement).toBe(trigger));
 
     // Another workspace's stage cannot authorize this panel's placements.
     const foreign = document.createElement("div");
     foreign.className = "fm-workspace-body";
     host.append(foreign);
     foreign.append(stage);
-    await press("Enter");
+    await openArrangementMenu(trigger);
     expect(menuItem("Full screen").getAttribute("aria-disabled")).toBe("true");
     await press("Escape");
 
     // A second local stage appearing after the menu opened invalidates even a previously enabled action.
     host.prepend(stage);
-    await press("Enter");
+    await openArrangementMenu(trigger);
     expect(menuItem("Full screen").getAttribute("aria-disabled")).toBe(null);
     host.append(stage.cloneNode());
     await focusMenuItem("Full screen");
