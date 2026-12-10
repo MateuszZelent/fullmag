@@ -678,7 +678,8 @@ export class Mumax3OracleAdapter {
 
     const cancelled = ctx.isCancelled();
     const timedOut = ctx.isTimedOut();
-    if (dockerContainerName && (cancelled || timedOut || exitCode !== 0)) {
+    const ok = exitCode === 0 && !cancelled && !timedOut;
+    if (dockerContainerName && !ok) {
       await execFileAsync(this.dockerBin, ["rm", "-f", dockerContainerName], {
         timeout: 5000,
       }).catch(() => {
@@ -815,7 +816,7 @@ export class Mumax3OracleAdapter {
           observables.m_norm_final = observables.m_norm = Math.hypot(...components);
         }
       }
-      if (averageSource === "unavailable") {
+      if (ok && averageSource === "unavailable") {
         fidelityChecks.push({
           check_id: "mumax3_m_average", label: "MuMax3 m.Average()",
           expected: "terminal magnetization averaged over the geometry", observed: "missing",
@@ -865,7 +866,6 @@ export class Mumax3OracleAdapter {
       script_sha256: scriptSha256,
     };
 
-    const ok = exitCode === 0 && !cancelled && !timedOut;
     const hasFailedExpect = expectRes.checks.some((c) => !c.passed);
     const fidelityStatus: FidelityStatusKind = hasFailedExpect
       ? "diverged"
