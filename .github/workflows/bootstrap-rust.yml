@@ -293,6 +293,7 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::accepted_worker_exit_observation::tests::committed_supervisor_loss_receipt_archives_active_proof_after_restart -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runtime-control --lib worker_cgroup::tests::recovered_tree_rejects_populated_cgroup_and_changed_child_inode -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::tests::durable_retry_decision_is_fenced_and_idempotent -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runtime-control --lib claim::tests::checkpoint_retry_keeps_the_device_and_the_original_gpu -- --exact
           cargo test --locked -p fullmag-runner --lib solver_recovery::tests --no-fail-fast
           cargo test --locked -p fullmag-runner --lib step_recovery --no-fail-fast
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib fdm::cpu::reference::tests::accepted_fdm_step_checkpoint_resumes_exactly_after_process_death -- --exact
