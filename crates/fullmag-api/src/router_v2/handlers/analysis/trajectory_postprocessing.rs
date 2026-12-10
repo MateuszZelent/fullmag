@@ -2787,9 +2787,20 @@ impl SpatialLayout {
 }
 
 fn select_primary_array<'a>(
-    arrays: &'a [ZarrArrayMeta],
+    index: &'a ZarrStoreIndex,
     requested: Option<&str>,
 ) -> Result<&'a ZarrArrayMeta, ApiError> {
+    let schema = index
+        .root_attrs
+        .get("provenance")
+        .and_then(|provenance| provenance.get("schema_version"))
+        .and_then(Value::as_str);
+    if schema == Some("fullmag.nonlinear_spin_wave_orbit.v1") {
+        return Err(ApiError::bad_request(
+            "Nonlinear spin-wave orbit data requires FEM mesh-aware analysis; regular-grid trajectory analysis is unavailable.",
+        ));
+    }
+    let arrays = &index.arrays;
     if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(found) = arrays.iter().find(|a| a.name == req || a.rel_prefix == req) {
             return Ok(found);
@@ -3246,7 +3257,7 @@ pub(crate) fn inspect_trajectory_on_disk(
                 ZarrSource::open_dir(path)
             };
             let index = index_zarr_store(&mut source, format)?;
-            let primary = select_primary_array(&index.arrays, array_name)?.clone();
+            let primary = select_primary_array(&index, array_name)?.clone();
             let grid_hint = resolve_grid_hint_from_zarr(&primary, &index, &mut source);
             let attrs = merged_zarr_attrs(&primary, &index);
             let layout = SpatialLayout::from_shape_attrs_and_hint(
@@ -3394,7 +3405,7 @@ pub(crate) fn read_trajectory_frame_on_disk(
                 ZarrSource::open_dir(path)
             };
             let index = index_zarr_store(&mut source, format)?;
-            let primary = select_primary_array(&index.arrays, array_name)?.clone();
+            let primary = select_primary_array(&index, array_name)?.clone();
             let grid_hint = resolve_grid_hint_from_zarr(&primary, &index, &mut source);
             let attrs = merged_zarr_attrs(&primary, &index);
             let layout = SpatialLayout::from_shape_attrs_and_hint(
@@ -4448,7 +4459,7 @@ pub(crate) fn run_trajectory_pipeline_on_disk(
                 ZarrSource::open_dir(path)
             };
             let index = index_zarr_store(&mut source, format)?;
-            let primary = select_primary_array(&index.arrays, spec.array_name.as_deref())?.clone();
+            let primary = select_primary_array(&index, spec.array_name.as_deref())?.clone();
             let grid_hint = resolve_grid_hint_from_zarr(&primary, &index, &mut source);
             let attrs = merged_zarr_attrs(&primary, &index);
             let layout = SpatialLayout::from_shape_attrs_and_hint(
@@ -4870,7 +4881,7 @@ fn load_reference_m0_roi_zyxc(
                 ZarrSource::open_dir(&resolved)
             };
             let index = index_zarr_store(&mut source, fmt)?;
-            let primary = select_primary_array(&index.arrays, array_name)?.clone();
+            let primary = select_primary_array(&index, array_name)?.clone();
             let grid_hint = resolve_grid_hint_from_zarr(&primary, &index, &mut source);
             let attrs = merged_zarr_attrs(&primary, &index);
             let ref_layout = SpatialLayout::from_shape_attrs_and_hint(
@@ -8018,6 +8029,44 @@ mod tests {
             stft_window_samples: None,
             stft_hop_samples: None,
             absorber_margin_cells: None,
+        }
+    }
+
+    #[test]
+    fn trajectory_readers_reject_nonlinear_fem_orbit_stores() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("orbit.zarr");
+        write_zarr_v2_store(
+            &store,
+            [2, 1, 1, 1, 3],
+            [2, 1, 1, 1, 3],
+            1.0e-12,
+            [1.0e-9; 3],
+            false,
+            |_, _, _, _| [0.0, 0.0, 1.0],
+        );
+        for method in ["hbm_s2", "tw_bloch_s2"] {
+            fs::write(
+                store.join(".zattrs"),
+                serde_json::to_vec(&json!({
+                    "schema_version": "fullmag.stage_autosave.v1",
+                    "target": "nonlinear_orbit",
+                    "provenance": {
+                        "schema_version": "fullmag.nonlinear_spin_wave_orbit.v1",
+                        "method": method,
+                    },
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let inspect = inspect_trajectory_on_disk(&store, None);
+            assert!(
+                matches!(inspect, Err(error) if error.message.contains("FEM mesh-aware analysis"))
+            );
+            let frame = read_trajectory_frame_on_disk(&store, None, 0, None);
+            assert!(
+                matches!(frame, Err(error) if error.message.contains("FEM mesh-aware analysis"))
+            );
         }
     }
 
