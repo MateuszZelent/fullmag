@@ -141,14 +141,12 @@ bool context_initialize_poisson(Context &ctx, std::string &error)
         }
 
         // The micromagnetic state remains nodal P1.  On meshes made only from
-        // MFEM elements with quadratic H1 support, open-boundary Poisson demag
-        // uses an independent quadratic scalar-potential space so edge DOFs
-        // can resolve the thin-film surface charge.  MFEM's H1 pyramid basis
-        // currently aborts for order > 1, however.  Mixed prism/pyramid/tet
-        // meshes therefore resolve to the compatible P1 potential space; this
-        // is an explicit topology policy, not a silent downgrade.  The legacy
-        // static periodic reduction is node-class based and remains P1 until
-        // periodic P2 equivalence classes are implemented explicitly.
+        // MFEM elements with quadratic H1 support, both open-boundary and
+        // periodic Poisson demag use an independent quadratic scalar-potential
+        // space (with periodic vertex/edge/face DOF equivalence classes) so
+        // edge DOFs resolve thin-film surface charge and sharp-rim demag.
+        // MFEM's H1 pyramid basis currently aborts for order > 1, and scalar
+        // potential tie reduction remains node-class P1.
         bool has_pyramid = false;
         for (int element = 0; element < mesh->GetNE(); ++element) {
             if (mesh->GetElementBaseGeometry(element) == mfem::Geometry::PYRAMID) {
@@ -156,12 +154,10 @@ bool context_initialize_poisson(Context &ctx, std::string &error)
                 break;
             }
         }
-        const bool periodic_reduction =
-            demag_periodic_poisson_reduction_requested(ctx);
         const bool tie_reduction =
             demag_scalar_potential_tie_reduction_requested(ctx);
         const int potential_order =
-            periodic_reduction || tie_reduction || has_pyramid ? 1 : 2;
+            tie_reduction || has_pyramid ? 1 : 2;
         auto *potential_fec = new mfem::H1_FECollection(
             potential_order,
             mesh->Dimension());
@@ -197,6 +193,15 @@ bool context_initialize_poisson(Context &ctx, std::string &error)
             static_cast<uint64_t>(potential_fes->GetTrueVSize());
         ctx.poisson_demag.poisson_bilinear = poisson_bilinear;
         ctx.poisson_demag.gf_potential = gf_potential;
+
+        if (!initialize_demag_periodic_potential_classes(
+                ctx,
+                *mesh,
+                *potential_fes,
+                error)) {
+            rollback_setup();
+            return false;
+        }
 
         if (!initialize_demag_poisson_boundary_operator(
                 ctx,

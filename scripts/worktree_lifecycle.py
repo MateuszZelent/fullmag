@@ -151,6 +151,9 @@ def close_worktree(
     container_cleanup = None
     if remove_containers:
         container_cleanup = _stop_and_remove_group_containers(compose_project)
+        from docker_result_archive import stop_workspace_archive
+
+        stop_workspace_archive(compose_project)
 
     record = storage.register(
         layout,
@@ -459,6 +462,23 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
             else:
                 applied["errors"].append(f"rm container {c['name']}: {res.stderr.strip()}")
 
+        from docker_result_archive import stop_workspace_archive
+
+        archive_stop_failed = set()
+        archive_projects = {item["compose_project"] for item in safe_to_reclaim} | {
+            container["project"] for container in orphaned_containers
+        }
+        for project in sorted(archive_projects):
+            if _list_group_containers(project):
+                archive_stop_failed.add(project)
+                applied["errors"].append(f"archive service {project}: Compose containers still present")
+                continue
+            try:
+                stop_workspace_archive(project)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                archive_stop_failed.add(project)
+                applied["errors"].append(f"archive service {project}: {error}")
+
         # 2. Remove private Docker volumes of safe_to_reclaim and orphaned groups.
         vol_targets = sorted(
             {v for item in safe_to_reclaim for v in item.get("volumes", ())} | set(orphaned_volumes)
@@ -507,6 +527,8 @@ def gc_worktrees(repo_root: str | Path, *, apply: bool = False) -> dict[str, Any
 
         # 5. Remove merged clean worktrees (NO --force!) and their merged local branches.
         for item in safe_to_reclaim:
+            if item["compose_project"] in archive_stop_failed:
+                continue
             if item["kind"] == "merged-clean-worktree":
                 wt_path = Path(item["path"])
                 # Remove any untracked .next* dir inside apps/control-room and stray in-tree target/ before clean removal.

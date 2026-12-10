@@ -1681,18 +1681,22 @@ pub(super) fn build_native_shared_domain_modal_problem<'a>(
         .types
         .iter()
         .any(|cell_type| matches!(cell_type, fullmag_ir::FemCellTypeIR::Pyramid5));
-    // Note 0830, eq-open-airbox-p1-p2-coupling: match relaxation's
-    // demag_poisson_lifecycle.cpp policy on open_airbox_k0 (V_phi = P2 on
-    // non-pyramid open meshes, P1 on pyramid meshes) and enforce the stationary
-    // transverse-torque certificate gate when the equilibrium was not forced.
+    let has_scalar_potential_ties = plan
+        .mesh_build_report
+        .as_ref()
+        .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
+        .is_some_and(|cert| !cert.scalar_potential_tie_pairs.is_empty());
+    // Match relaxation's demag_poisson_lifecycle.cpp policy across open_airbox_k0,
+    // periodic k=0, and Floquet k!=0 shared-domain Poisson airbox solves:
+    // V_phi = P2 on non-pyramid, non-tie meshes; P1 on pyramid or tie meshes.
+    if has_pyramid_cells || has_scalar_potential_ties {
+        extension_flags |= MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P1;
+    } else {
+        extension_flags |= MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2;
+    }
     if is_open_airbox_k0 && pair_stats.magnetic_pair_count == 0 && pair_stats.airbox_pair_count == 0
     {
         extension_flags |= MODAL_INTERACTIONS_FLAG_LUMPED_NODAL_LLG;
-        if has_pyramid_cells {
-            extension_flags |= MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P1;
-        } else {
-            extension_flags |= MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2;
-        }
     }
     let enforce_stationary_torque = is_open_airbox_k0
         && !linearization_state.acceptance_certificate.forced

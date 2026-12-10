@@ -2749,14 +2749,6 @@ fn validate_fem_demag_accuracy_contract(
             )],
         });
     }
-    if !mesh.periodic_node_pairs.is_empty() {
-        return Err(PlanError {
-            reasons: vec![format!(
-                "fem_demag_accuracy_contract_failed: profile={} requires potential_order=2, but periodic node-class Poisson resolves to P1",
-                profile.expect("validated above")
-            )],
-        });
-    }
     Ok(())
 }
 
@@ -2805,6 +2797,22 @@ mod fem_demag_accuracy_contract_tests {
             Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin),
         )
         .expect("nonperiodic all-tet Poisson must satisfy the P2 contract");
+    }
+
+    #[test]
+    fn p2_accuracy_contract_accepts_periodic_all_tet_poisson() {
+        let mut mesh = tet_mesh();
+        mesh.periodic_node_pairs.push(fullmag_ir::MeshPeriodicNodePairIR {
+            pair_id: "x_seam".to_string(),
+            node_a: 0,
+            node_b: 1,
+        });
+        validate_fem_demag_accuracy_contract(
+            &problem_with_contract(),
+            &mesh,
+            Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin),
+        )
+        .expect("periodic all-tet Poisson resolves to P2 and must satisfy the P2 contract");
     }
 
     #[test]

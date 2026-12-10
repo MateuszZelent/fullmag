@@ -1623,11 +1623,7 @@ export type ExecutionProfileCatalogQuery = NonNullable<paths["/v2/platform/compu
 export type OutputStorageDefaultsRequest = components["schemas"]["OutputStorageDefaultsRequest"];
 export type OutputStorageSettings = components["schemas"]["OutputStorageSettingsSchema"];
 
-/**
- * Request shapes of the workspace database routes. The answers are returned
- * as `unknown` and validated by the start screen's parsers
- * (modules/start/model/workspaceApiTypes.ts) until generated types replace both.
- */
+/** Query shape of the workspace item list, whose legacy response remains runtime-validated. */
 export interface WorkspaceItemsQuery {
   readonly kind?: "all" | "project" | "script" | "result";
   readonly sort?: "last_used" | "name" | "modified" | "use_count";
@@ -1635,6 +1631,10 @@ export interface WorkspaceItemsQuery {
   readonly limit?: number;
   readonly includeMissing?: boolean;
 }
+
+export type WorkspaceArchivedResult = components["schemas"]["WorkspaceArchivedResult"];
+export type WorkspaceArchivedResultList = components["schemas"]["WorkspaceArchivedResultList"];
+export type WorkspaceItem = components["schemas"]["WorkspaceItem"];
 
 export interface WorkspaceRootWire {
   readonly path: string;

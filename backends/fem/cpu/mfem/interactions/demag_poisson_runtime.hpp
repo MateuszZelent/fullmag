@@ -136,6 +136,8 @@ struct PoissonDemagRuntimeState {
     mfem::Vector *periodic_rhs = nullptr;
     mfem::Vector *periodic_solution = nullptr;
     PeriodicPoissonReducedWorkspace *periodic_workspace = nullptr;
+    std::vector<uint32_t> periodic_potential_reduced_dof;
+    uint64_t periodic_potential_reduced_dof_count = 0;
     bool periodic_reduced_ready = false;
     mfem::SparseMatrix *tie_matrix = nullptr;
     mfem::Vector *tie_rhs = nullptr;

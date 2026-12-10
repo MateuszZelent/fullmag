@@ -103,9 +103,7 @@ bool assemble_mixed_demag_operators_with_row_maps(
         const mfem::FiniteElement *potential_fe = potential_fes->GetFE(elem);
         const mfem::FiniteElement *state_fe = state_fes->GetFE(elem);
         if (potential_fe == nullptr || potential_fe->GetOrder() != expected_potential_order) {
-            error = (periodic_node_class_reduction || tie_node_class_reduction)
-                ? "strict FEM GPU node-class-reduced demag found a non-P1 element in the potential FE space"
-                : "strict FEM GPU nonperiodic demag found an element whose order differs from the resolved potential order";
+            error = "strict FEM GPU demag found an element whose order differs from the resolved potential order";
             return false;
         }
         if (state_fe == nullptr || state_fe->GetOrder() != 1) {
