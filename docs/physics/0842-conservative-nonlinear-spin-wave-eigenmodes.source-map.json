@@ -1,0 +1,330 @@
+{
+  "document": {
+    "path": "docs/physics/0842-conservative-nonlinear-spin-wave-eigenmodes.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "planned"
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "planned"
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "planned"
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "planned"
+    }
+  ],
+  "equations": [
+    {
+      "id": "nonlinear-conservative-orbit",
+      "symbols": [
+        "omega",
+        "m",
+        "phase",
+        "gamma",
+        "H"
+      ],
+      "sources": [
+        "solver",
+        "validation"
+      ]
+    },
+    {
+      "id": "nonlinear-lambert-map",
+      "symbols": [
+        "m",
+        "m0",
+        "E",
+        "Q"
+      ],
+      "sources": [
+        "chart"
+      ]
+    },
+    {
+      "id": "nonlinear-orbit-action",
+      "symbols": [
+        "I",
+        "Q",
+        "s",
+        "j",
+        "phase",
+        "energy",
+        "omega",
+        "mu0",
+        "Ms",
+        "V"
+      ],
+      "sources": [
+        "action",
+        "solver"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "omega",
+      "latex": "\\omega",
+      "meaning": "Częstotliwość kątowa",
+      "si_unit": "\\mathrm{rad\\,s^{-1}}"
+    },
+    {
+      "id": "time",
+      "latex": "t",
+      "meaning": "Czas",
+      "si_unit": "\\mathrm{s}"
+    },
+    {
+      "id": "phase",
+      "latex": "\\tau",
+      "meaning": "Faza",
+      "si_unit": "\\mathrm{rad}"
+    },
+    {
+      "id": "m",
+      "latex": "\\mathbf m",
+      "meaning": "Magnetyzacja zredukowana",
+      "si_unit": "1"
+    },
+    {
+      "id": "m0",
+      "latex": "\\mathbf m_0",
+      "meaning": "Biegun mapy",
+      "si_unit": "1"
+    },
+    {
+      "id": "E",
+      "latex": "E",
+      "meaning": "Zorientowana baza styczna",
+      "si_unit": "1"
+    },
+    {
+      "id": "Q",
+      "latex": "\\mathbf Q",
+      "meaning": "Współrzędne kanoniczne Lamberta",
+      "si_unit": "1"
+    },
+    {
+      "id": "gamma",
+      "latex": "\\gamma_0",
+      "meaning": "Dodatni współczynnik żyromagnetyczny dla pola w $\\mathrm{A\\,m^{-1}}$",
+      "si_unit": "\\mathrm{m\\,A^{-1}\\,s^{-1}}"
+    },
+    {
+      "id": "H",
+      "latex": "\\mathbf H_{\\rm eff}",
+      "meaning": "Pole efektywne pełnej konfiguracji magnetyzacji",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "s",
+      "latex": "s_j",
+      "meaning": "Waga działania spinu $j$",
+      "si_unit": "\\mathrm{J\\,s}"
+    },
+    {
+      "id": "j",
+      "latex": "j",
+      "meaning": "Indeks spinu",
+      "si_unit": "1"
+    },
+    {
+      "id": "energy",
+      "latex": "\\overline{\\mathcal E}",
+      "meaning": "Średnia energia orbity",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "I",
+      "latex": "\\mathcal I",
+      "meaning": "Działanie orbity",
+      "si_unit": "\\mathrm{J\\,s}"
+    },
+    {
+      "id": "k",
+      "latex": "\\mathbf k",
+      "meaning": "Wektor falowy",
+      "si_unit": "\\mathrm{rad\\,m^{-1}}"
+    },
+    {
+      "id": "r",
+      "latex": "\\mathbf r",
+      "meaning": "Położenie",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "K",
+      "latex": "K",
+      "meaning": "Rząd obcięcia szeregu Fouriera",
+      "si_unit": "1"
+    },
+    {
+      "id": "Ms",
+      "latex": "M_{s,j}",
+      "meaning": "Magnetyzacja nasycenia spinu $j$",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "V",
+      "latex": "V_j",
+      "meaning": "Objętość przypisana do spinu $j$",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "mu0",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność magnetyczna próżni",
+      "si_unit": "\\mathrm{N\\,A^{-2}}"
+    }
+  ],
+  "sources": [
+    {
+      "id": "solver",
+      "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py",
+      "symbol": "solve_conservative_orbit",
+      "responsibility": "Obliczenie i weryfikacja orbity pełnego LLG."
+    },
+    {
+      "id": "chart",
+      "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py",
+      "symbol": "_lambert",
+      "responsibility": "Dokładna rekonstrukcja magnetyzacji w otwartej mapie."
+    },
+    {
+      "id": "action",
+      "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py",
+      "symbol": "_action_density",
+      "responsibility": "Wyznaczenie działania okresowej orbity."
+    },
+    {
+      "id": "validation",
+      "path": "packages/fullmag-py/tests/test_nonlinear_eigenmodes.py",
+      "symbol": "test_anharmonic_travelling_wave_closes_on_ring",
+      "responsibility": "Porównanie pełnej trajektorii fali z integracją czasową."
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "effective_field",
+        "type": "Callable",
+        "default": "wymagany",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "Skończone pole w kształcie magnetyzacji",
+        "meaning": "Operator pola zachowawczego",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Wywołanie lokalne poza ProblemIR"
+      },
+      {
+        "python": "seed_m",
+        "type": "ArrayLike",
+        "default": "wymagany",
+        "si_unit": "1",
+        "validation": "Wektory jednostkowe na równomiernej siatce fazowej od zera",
+        "meaning": "Orbita startowa w postaci [faza, spin, składowa]",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Wywołanie lokalne poza ProblemIR"
+      },
+      {
+        "python": "reference_m",
+        "type": "ArrayLike",
+        "default": "wymagany",
+        "si_unit": "1",
+        "validation": "Wektor jednostkowy dla każdego spinu",
+        "meaning": "Stałe bieguny mapy",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Wywołanie lokalne poza ProblemIR"
+      },
+      {
+        "python": "gamma0_m_per_a_s",
+        "type": "float",
+        "default": "wymagany",
+        "si_unit": "\\mathrm{m\\,A^{-1}\\,s^{-1}}",
+        "validation": "Dodatni, skończony",
+        "meaning": "Skala precesji",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Wywołanie lokalne poza ProblemIR"
+      },
+      {
+        "python": "spin_action_j_s",
+        "type": "ArrayLike",
+        "default": "wymagany",
+        "si_unit": "\\mathrm{J\\,s}",
+        "validation": "Dodatni skalar albo jedna dodatnia waga na spin",
+        "meaning": "Waga działania w modelu przestrzennym",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Wywołanie lokalne poza ProblemIR"
+      },
+      {
+        "python": "frequency_seed_rad_s",
+        "type": "float",
+        "default": "wymagany",
+        "si_unit": "\\mathrm{rad\\,s^{-1}}",
+        "validation": "Dodatnia, skończona",
+        "meaning": "Przybliżenie startowe częstości",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Wywołanie lokalne poza ProblemIR"
+      },
+      {
+        "python": "harmonics",
+        "type": "int",
+        "default": "8",
+        "si_unit": "1",
+        "validation": "Co najmniej jeden i co najmniej $2K+1$ próbek startowych",
+        "meaning": "Liczba dodatnich harmonicznych",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Wywołanie lokalne poza ProblemIR"
+      },
+      {
+        "python": "phase_samples",
+        "type": "int lub None",
+        "default": "max(8K+1, 64)",
+        "si_unit": "1",
+        "validation": "Przynajmniej $4K+1$ punktów dla całkowitego wejścia",
+        "meaning": "Liczba faz używanych do rzutowania residuum",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Wywołanie lokalne poza ProblemIR"
+      },
+      {
+        "python": "action_j_s",
+        "type": "float lub None",
+        "default": "działanie obciętej orbity startowej",
+        "si_unit": "\\mathrm{J\\,s}",
+        "validation": "Dodatnie, skończone",
+        "meaning": "Zadana wartość działania orbity",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Wywołanie lokalne poza ProblemIR"
+      },
+      {
+        "python": "residual_rtol",
+        "type": "float",
+        "default": "1e-8",
+        "si_unit": "1",
+        "validation": "W przedziale $(0,1)$",
+        "meaning": "Tolerancja względnego pełnego residuum",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Wywołanie lokalne poza ProblemIR"
+      },
+      {
+        "python": "max_evaluations",
+        "type": "int",
+        "default": "2000",
+        "si_unit": "1",
+        "validation": "Dodatnia liczba całkowita",
+        "meaning": "Limit wywołań residuum przez korektor MINPACK",
+        "backend_support": "Referencja CPU",
+        "problem_ir": "Wywołanie lokalne poza ProblemIR"
+      }
+    ]
+  }
+}
