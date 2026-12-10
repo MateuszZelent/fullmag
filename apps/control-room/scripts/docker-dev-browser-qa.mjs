@@ -30,7 +30,8 @@ const fixtureDataPath = fileURLToPath(new URL("./fixtures/scratch-authoring/fdm.
 const cameraSourcePath = fileURLToPath(new URL("./lib/viewport-camera-browser-qa.mjs", import.meta.url));
 const terminalTelemetrySourcePath = fileURLToPath(new URL("./docker-dev-terminal-telemetry.mjs", import.meta.url));
 const planarFieldEvidenceSourcePath = fileURLToPath(new URL("./lib/planar-field-evidence.mjs", import.meta.url));
-const expectedVersion = process.env.CONTROL_ROOM_EXPECTED_PLAYWRIGHT_VERSION ?? "1.65.1";
+const pinnedPlaywrightVersion = "1.65.2";
+const expectedVersion = process.env.CONTROL_ROOM_EXPECTED_PLAYWRIGHT_VERSION ?? pinnedPlaywrightVersion;
 // Leave room for bounded UI restoration and result publication before the
 // managed outer runtime deadline expires.
 const timeout = Math.min(Number.parseInt(process.env.CONTROL_ROOM_BROWSER_QA_TIMEOUT_MS ?? "180000", 10), 30_000);
@@ -2187,7 +2188,7 @@ const main = async () => {
     throw new Error("Canvas-only browser QA cannot prepare a viewport fixture");
   }
   if (!publicUrl) throw new Error("CONTROL_ROOM_PUBLIC_URL is required");
-  if (playwrightPackage.version !== expectedVersion || expectedVersion !== "1.65.1") {
+  if (playwrightPackage.version !== expectedVersion || expectedVersion !== pinnedPlaywrightVersion) {
     throw new Error(`Playwright package ${playwrightPackage.version} does not match ${expectedVersion}`);
   }
   if ((!canvasOnly || expectPlanarAirbox) && typeof PNG?.sync?.read !== "function") {

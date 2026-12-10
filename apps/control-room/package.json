@@ -129,7 +129,7 @@
   },
   "devDependencies": {
     "@eslint/compat": "2.1.1",
-    "@playwright/test": "1.65.1",
+    "@playwright/test": "1.65.2",
     "@storybook/addon-a11y": "11.0.3",
     "@storybook/nextjs-vite": "11.0.3",
     "@tailwindcss/postcss": "^4.3.5",
@@ -142,7 +142,7 @@
     "eslint-config-next": "16.4.6",
     "jsdom": "31.0.1",
     "openapi-typescript": "^7.13.0",
-    "playwright": "1.65.1",
+    "playwright": "1.65.2",
     "storybook": "11.0.3",
     "tailwindcss": "^4.3.5",
     "typescript": "npm:@typescript/typescript6@6.0.2",
