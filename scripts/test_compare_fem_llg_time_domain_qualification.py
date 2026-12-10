@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -84,7 +85,11 @@ def qualification(device: str) -> dict[str, object]:
                 }
             ]
         },
-        "relax_to_run": {"endpoint_m": [1.0, 0.0, 0.0]},
+        "relax_to_run": {
+            "accepted_dt_s": 1.0e-15,
+            "handoff_m": [1.0, 0.0, 0.0],
+            "endpoint_m": [math.cos(1.0e-4), math.sin(1.0e-4), 0.0],
+        },
     }
     if device == "gpu":
         document["qualification_mode"] = "strict"

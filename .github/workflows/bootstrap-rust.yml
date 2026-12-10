@@ -200,8 +200,11 @@ jobs:
           cargo test --locked -p fullmag-runner --lib native_fem::object_average::tests
           FULLMAG_FEM_LIB_DIR=/usr/lib cargo check --locked -p fullmag-runner --features fem-native --tests
 
-      - name: Type-check the native FEM frequency-response adapter
-        run: FULLMAG_FEM_LIB_DIR=/usr/lib cargo check --locked -p fullmag-api --features fem-gpu --bins
+      - name: Type-check native FEM GPU runner tests and API adapters
+        run: |
+          FULLMAG_FEM_LIB_DIR=/usr/lib cargo check --locked -p fullmag-runner --features fem-gpu --tests
+          FULLMAG_FEM_LIB_DIR=/usr/lib cargo check --locked -p fullmag-api --features fem-gpu --bins
+          python3 -B -m unittest scripts.test_compare_fem_llg_time_domain_qualification
 
       - name: Verify macrospin susceptibility from the production RF payload
         run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-gpu --lib frequency_response::tests::production_rf_payload_matches_macrospin_gyromagnetic_susceptibility -- --exact

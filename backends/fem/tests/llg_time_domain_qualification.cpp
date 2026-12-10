@@ -422,6 +422,173 @@ void qualify_accepted_state_restore_case(
     fullmag_fem_backend_destroy(baseline);
 }
 
+std::vector<uint8_t> export_control(fullmag_fem_backend *backend, const fullmag_fem_step_stats &stats)
+{
+    std::vector<uint8_t> bytes(FULLMAG_FEM_ACCEPTED_CONTROL_MAX_BYTES_V1);
+    uint64_t written = 0;
+    require(fullmag_fem_backend_export_accepted_control_v1(
+        backend, stats.step, stats.time_seconds, bytes.data(), bytes.size(), &written) == FULLMAG_FEM_OK,
+        std::string("export accepted control: ") + last_error(backend));
+    require(written > 0 && written <= bytes.size(), "accepted control must fit the documented ABI bound");
+    bytes.resize(written);
+    return bytes;
+}
+
+void qualify_relax_checkpoint(
+    fullmag_fem_relax_stop stop,
+    uint64_t checkpoint_step,
+    fullmag_fem_stage_stop_reason expected_reason)
+{
+    constexpr double dt = 2.0e-16;
+    const bool challenge_previous_energy = expected_reason == FULLMAG_FEM_STAGE_STOP_REASON_GRADIENT;
+    const auto initial = uniform_magnetization(0.0, 0.0, 1.0);
+    auto plan = base_plan(initial, 0.1,
+        challenge_previous_energy ? FULLMAG_FEM_INTEGRATOR_HEUN : FULLMAG_FEM_INTEGRATOR_RK4, dt);
+    plan.has_precession_enabled = 1;
+    plan.precession_enabled = 0;
+    plan.relax_stop = stop;
+    auto *baseline = fullmag_fem_backend_create(&plan);
+    require(baseline != nullptr, "create baseline for Relax checkpoint");
+    require_requested_execution_lane(baseline);
+    fullmag_fem_step_stats checkpoint{};
+    for (uint64_t step = 0; step < checkpoint_step; ++step) {
+        require(fullmag_fem_backend_step(baseline, dt, &checkpoint) == FULLMAG_FEM_OK,
+            std::string("advance Relax to checkpoint: ") + last_error(baseline));
+    }
+    require(checkpoint.step == checkpoint_step && checkpoint.total_energy_joules < 0.0,
+        "stationary magnetization in the applied field must have negative accepted energy");
+    fullmag_fem_stage_completion completion{};
+    require(fullmag_fem_backend_stage_completion(baseline, &completion) == FULLMAG_FEM_OK && !completion.has_reason,
+        "checkpoint must precede completion");
+    const auto m = copy_field(baseline, FULLMAG_FEM_OBSERVABLE_M, "accepted Relax magnetization");
+    const auto control = export_control(baseline, checkpoint);
+    const auto placeholder = uniform_magnetization(0.0, 1.0, 0.0);
+    auto resume_plan = plan;
+    resume_plan.initial_magnetization_xyz = placeholder.data();
+    auto *resumed = fullmag_fem_backend_create(&resume_plan);
+    require(resumed != nullptr, "create fresh backend for Relax checkpoint");
+    require_requested_execution_lane(resumed);
+
+    if (challenge_previous_energy) {
+        uint8_t sentinel = 0xa5;
+        uint64_t written = 9;
+        require(fullmag_fem_backend_export_accepted_control_v1(
+            baseline, checkpoint.step, checkpoint.time_seconds, &sentinel, 1, &written) == FULLMAG_FEM_ERR_INVALID &&
+            written == 0 && sentinel == 0xa5, "a short output buffer must receive no partial record");
+        require(fullmag_fem_backend_restore_accepted_state_v1(
+            resumed, m.data(), m.size(), checkpoint.step, checkpoint.time_seconds, 0.0) == FULLMAG_FEM_ERR_INVALID,
+            "field-only V1 must reject Relax with an active stop controller");
+        const auto restore = [&](fullmag_fem_backend *target, const std::vector<double> &field,
+                                 uint64_t step, double time, const std::vector<uint8_t> &bytes) {
+            return fullmag_fem_backend_restore_accepted_state_v2(
+                target, field.data(), field.size(), step, time, 0.0, bytes.data(), bytes.size());
+        };
+        auto truncated = control;
+        truncated.pop_back();
+        auto corrupted = control;
+        corrupted[corrupted.size() / 2] ^= 0x80;
+        auto invalid_m = m;
+        invalid_m[0] = 2.0;
+        require(restore(resumed, m, checkpoint.step, checkpoint.time_seconds, truncated) == FULLMAG_FEM_ERR_INVALID &&
+            restore(resumed, m, checkpoint.step, checkpoint.time_seconds, corrupted) == FULLMAG_FEM_ERR_INVALID &&
+            restore(resumed, m, checkpoint.step + 1, checkpoint.time_seconds, control) == FULLMAG_FEM_ERR_INVALID &&
+            restore(resumed, m, checkpoint.step, std::nextafter(checkpoint.time_seconds, 1.0), control) == FULLMAG_FEM_ERR_INVALID &&
+            restore(resumed, invalid_m, checkpoint.step, checkpoint.time_seconds, control) == FULLMAG_FEM_ERR_INVALID,
+            "reject incomplete records, mismatched clocks and invalid magnetization before installation");
+        auto incompatible_plan = resume_plan;
+        ++incompatible_plan.relax_stop.max_steps;
+        auto *incompatible = fullmag_fem_backend_create(&incompatible_plan);
+        require(incompatible != nullptr, "create backend with different active stop threshold");
+        require(restore(incompatible, m, checkpoint.step, checkpoint.time_seconds, control) == FULLMAG_FEM_ERR_INVALID,
+            "same stop mode with a different threshold must reject the control record");
+        fullmag_fem_backend_destroy(incompatible);
+        fullmag_fem_step_stats fresh{};
+        require(copy_field(resumed, FULLMAG_FEM_OBSERVABLE_M, "unchanged fresh field") == placeholder &&
+            fullmag_fem_backend_snapshot_stats(resumed, &fresh) == FULLMAG_FEM_OK &&
+            fresh.step == 0 && fresh.time_seconds == 0.0, "failed restores must preserve the fresh field and clock");
+    }
+
+    require(fullmag_fem_backend_restore_accepted_state_v2(
+        resumed, m.data(), m.size(), checkpoint.step, checkpoint.time_seconds, 0.0,
+        control.data(), control.size()) == FULLMAG_FEM_OK, std::string("restore Relax control: ") + last_error(resumed));
+    fullmag_fem_step_stats observed{};
+    require(fullmag_fem_backend_snapshot_stats(resumed, &observed) == FULLMAG_FEM_OK &&
+        export_control(resumed, observed) == control, "observing restored statistics must preserve the exact controller");
+
+    if (challenge_previous_energy) {
+        // Both contexts see the same higher-energy candidate. Losing the previous
+        // accepted energy on resume would accept it on the very next call.
+        const auto reversed = uniform_magnetization(0.0, 0.0, -1.0);
+        for (auto *backend : {baseline, resumed}) {
+            require(fullmag_fem_backend_upload_magnetization_f64(backend, reversed.data(), reversed.size()) == FULLMAG_FEM_OK,
+                "install the high-energy candidate for the next acceptance decision");
+        }
+    }
+    fullmag_fem_step_stats expected{}, actual{};
+    require(fullmag_fem_backend_step(baseline, dt, &expected) == FULLMAG_FEM_OK, "advance uninterrupted Relax");
+    require(fullmag_fem_backend_step(resumed, dt, &actual) == FULLMAG_FEM_OK, "advance resumed Relax");
+    const auto terminal_control = export_control(baseline, expected);
+    require(actual.step == expected.step && actual.time_seconds == expected.time_seconds &&
+        export_control(resumed, actual) == terminal_control, "resumed and uninterrupted stop history must match");
+    if (challenge_previous_energy) {
+        require(expected.step == checkpoint.step && expected.rejected_attempts > 0,
+            "an increase over the accepted energy must reject the step");
+    } else {
+        require(expected.step == checkpoint.step + 1, "the next accepted sample must complete Relax");
+    }
+    const auto terminal_m = copy_field(baseline, FULLMAG_FEM_OBSERVABLE_M, "terminal Relax field");
+    require(copy_field(resumed, FULLMAG_FEM_OBSERVABLE_M, "resumed terminal field") == terminal_m,
+        "resumed and uninterrupted terminal fields must match");
+    require(fullmag_fem_backend_stage_completion(baseline, &completion) == FULLMAG_FEM_OK &&
+        completion.has_reason && completion.reason == expected_reason && completion.has_metric_name,
+        "uninterrupted Relax must publish the expected stop criterion");
+    if (challenge_previous_energy) {
+        require(completion.energy_rejected_attempts > 0 && completion.controller_tightening_count > 0 &&
+            completion.controller_at_floor, "the recovered stop must include all energy retries and tightening");
+    }
+    auto *terminal = fullmag_fem_backend_create(&resume_plan);
+    require(terminal != nullptr, "create backend to restore terminal Relax checkpoint");
+    require(fullmag_fem_backend_restore_accepted_state_v2(
+        terminal, terminal_m.data(), terminal_m.size(), expected.step, expected.time_seconds, 0.0,
+        terminal_control.data(), terminal_control.size()) == FULLMAG_FEM_OK, "restore terminal Relax checkpoint");
+    fullmag_fem_stage_completion restored{};
+    require(fullmag_fem_backend_stage_completion(terminal, &restored) == FULLMAG_FEM_OK && restored.has_reason &&
+        restored.reason == expected_reason && restored.has_metric_name &&
+        std::strcmp(restored.metric_name, completion.metric_name) == 0 &&
+        restored.metric_value == completion.metric_value && restored.threshold == completion.threshold &&
+        export_control(terminal, expected) == terminal_control, "publish the recovered stop before any further step");
+    fullmag_fem_backend_destroy(terminal);
+    fullmag_fem_backend_destroy(resumed);
+    fullmag_fem_backend_destroy(baseline);
+}
+
+void qualify_accepted_control()
+{
+    fullmag_fem_relax_stop stop{};
+    stop.has_max_steps = 1;
+    stop.max_steps = 10;
+    qualify_relax_checkpoint(stop, 1, FULLMAG_FEM_STAGE_STOP_REASON_GRADIENT);
+    stop.max_steps = 2;
+    qualify_relax_checkpoint(stop, 1, FULLMAG_FEM_STAGE_STOP_REASON_MAX_STEPS);
+    stop = {};
+    stop.has_torque_tolerance_apm = 1;
+    stop.torque_tolerance_apm = 1.0;
+    qualify_relax_checkpoint(stop, 2, FULLMAG_FEM_STAGE_STOP_REASON_TORQUE);
+    stop = {};
+    stop.has_energy_tolerance_j = 1;
+    stop.energy_tolerance_j = 1.0e-30;
+    qualify_relax_checkpoint(stop, 49, FULLMAG_FEM_STAGE_STOP_REASON_ENERGY);
+    stop = {};
+    stop.has_max_pseudotime_s = 1;
+    stop.max_pseudotime_s = 4.0e-16;
+    qualify_relax_checkpoint(stop, 1, FULLMAG_FEM_STAGE_STOP_REASON_MAX_PSEUDOTIME);
+    stop = {};
+    stop.has_max_physical_time_s = 1;
+    stop.max_physical_time_s = 4.0e-16;
+    qualify_relax_checkpoint(stop, 1, FULLMAG_FEM_STAGE_STOP_REASON_MAX_PHYSICAL_TIME);
+    std::puts("FEM fixed-step Relax accepted-control continuation PASS");
+}
+
 void qualify_accepted_state_restore()
 {
     for (const auto integrator : {FULLMAG_FEM_INTEGRATOR_HEUN, FULLMAG_FEM_INTEGRATOR_RK4}) {
@@ -1921,6 +2088,11 @@ void write_antenna_mixed_cpu(const std::filesystem::path &output, bool periodic)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && std::string(argv[1]) == "accepted-control-cpu") {
+        qualify_accepted_control();
+        std::puts("PASS: fem_accepted_control_checkpoint_cpu");
+        return 0;
+    }
     require(
         argc == 2 || argc == 3,
         "usage: fem_llg_time_domain_qualification OUTPUT_JSON [cpu|gpu|antenna-cpu|antenna-frozen-cpu|antenna-mixed-cpu|antenna-mixed-pbc-cpu]");
@@ -1946,6 +2118,7 @@ int main(int argc, char **argv)
         g_use_gpu = lane == "gpu";
     }
     qualify_accepted_state_restore();
+    qualify_accepted_control();
     std::vector<MacrospinResult> results;
     for (double alpha : {0.1, 1.0, 10.0}) {
         results.push_back(qualify_macrospin(alpha));

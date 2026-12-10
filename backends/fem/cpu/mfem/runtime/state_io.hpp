@@ -46,5 +46,23 @@ int context_restore_accepted_state_v1(
     double accepted_time_s,
     double waveform_origin_time_s,
     std::string &error);
+int context_export_accepted_control_v1(
+    const Context &ctx,
+    uint64_t accepted_step,
+    double accepted_time_s,
+    uint8_t *out,
+    uint64_t capacity,
+    uint64_t *written,
+    std::string &error);
+int context_restore_accepted_state_v2(
+    Context &ctx,
+    const double *m_xyz,
+    uint64_t len,
+    uint64_t accepted_step,
+    double accepted_time_s,
+    double waveform_origin_time_s,
+    const uint8_t *control,
+    uint64_t control_len,
+    std::string &error);
 
 } // namespace fullmag::fem

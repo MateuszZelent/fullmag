@@ -23,6 +23,7 @@ on:
           - bias-field-artifacts
           - browser
           - positive-mass
+          - accepted-control-cpu
           - floquet-source-moments
           - native-modal
           - native-receipt
@@ -603,6 +604,14 @@ jobs:
       contents: read
     uses: ./.github/workflows/fem-positive-mass-contract.yml
 
+  fem-accepted-control-cpu-contract:
+    if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'accepted-control-cpu')) }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/fem-positive-mass-contract.yml
+    with:
+      contract_profile: accepted-control-cpu
+
   fem-floquet-source-moments-contract:
     if: ${{ inputs.qualification || (github.event_name == 'workflow_dispatch' && (inputs.contract_scope == 'full' || inputs.contract_scope == 'floquet-source-moments')) }}
     permissions:
@@ -753,6 +762,7 @@ jobs:
     needs:
       - bias-field-artifact-contracts
       - fem-positive-mass-contract
+      - fem-accepted-control-cpu-contract
       - fem-floquet-source-moments-contract
       - fem-floquet-modal-slepc-contract
       - fem-generic-modal-slepc-contract

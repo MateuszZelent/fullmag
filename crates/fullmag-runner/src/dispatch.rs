@@ -4611,6 +4611,7 @@ fn execute_native_fem(
             last_preview_revision,
             vortex_during_run.as_ref(),
             thermal_spectrum.as_mut(),
+            engine == FemEngine::NativeGpu && execution_mode == ExecutionMode::Strict,
         )?;
         latest_stats = outcome.latest_stats;
         terminal_stats = None;
@@ -4838,7 +4839,7 @@ mod tests {
         assert!(source.contains("let needs_initial_snapshot = !is_resuming_solver_state"));
         let llg = include_str!("fem/relax/llg_overdamped.rs");
         let restore = llg
-            .find("recovery.restore_binary::<FemLlgRecoveryMetadataV1>()")
+            .find("recovery.restore_binary::<FemLlgRecoveryMetadataV2>()")
             .expect("FEM LLG checkpoint restore");
         let publish = llg
             .find("publish_initial_scalar_without_field_snapshot(")

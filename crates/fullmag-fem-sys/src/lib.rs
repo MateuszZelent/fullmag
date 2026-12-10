@@ -780,6 +780,7 @@ pub struct fullmag_fem_relax_stop {
     pub max_physical_time_s: f64,
 }
 
+pub const FULLMAG_FEM_ACCEPTED_CONTROL_MAX_BYTES_V1: usize = 1024;
 pub const FULLMAG_FEM_HYSTERESIS_STAGE_CONFIG_V1_ABI_VERSION: u32 = 1;
 
 #[repr(C)]
@@ -4223,6 +4224,26 @@ extern "C" {
         accepted_step: u64,
         accepted_time_s: f64,
         waveform_origin_time_s: f64,
+    ) -> i32;
+
+    pub fn fullmag_fem_backend_export_accepted_control_v1(
+        handle: *mut fullmag_fem_backend,
+        accepted_step: u64,
+        accepted_time_s: f64,
+        out: *mut u8,
+        capacity: u64,
+        written: *mut u64,
+    ) -> i32;
+
+    pub fn fullmag_fem_backend_restore_accepted_state_v2(
+        handle: *mut fullmag_fem_backend,
+        m_xyz: *const f64,
+        len: u64,
+        accepted_step: u64,
+        accepted_time_s: f64,
+        waveform_origin_time_s: f64,
+        control: *const u8,
+        control_len: u64,
     ) -> i32;
 
     pub fn fullmag_fem_backend_apply_demag_tangent_f64(

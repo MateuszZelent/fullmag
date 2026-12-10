@@ -2101,6 +2101,11 @@ target_include_directories(fem_llg_time_domain_qualification PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+if(FULLMAG_USE_MFEM_STACK)
+    add_custom_target(fem_accepted_control_checkpoint_cpu DEPENDS fem_llg_time_domain_qualification)
+    add_test(NAME fem_accepted_control_checkpoint_cpu
+        COMMAND fem_llg_time_domain_qualification accepted-control-cpu)
+endif()
 
 add_executable(fem_heun_step_contract tests/heun_step_contract.cpp)
 target_link_libraries(fem_heun_step_contract PRIVATE fullmag_fem)

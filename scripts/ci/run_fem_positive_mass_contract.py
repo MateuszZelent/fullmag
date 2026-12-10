@@ -418,6 +418,21 @@ CONTRACT_PROFILES["floquet-source-moments"] = {
 }
 
 
+CONTRACT_PROFILES["accepted-control-cpu"] = {
+    **CONTRACT_PROFILES["positive-mass"],
+    "slug": "fem-accepted-control-cpu-contract",
+    "schema": "fullmag.ci.fem.accepted_control_checkpoint_cpu_contract.v1",
+    "preflight_schema": "fullmag.ci.fem.accepted_control_checkpoint_cpu_preflight.v1",
+    "qualification_scope": "mfem_cpu_llg_accepted_controller_checkpoint_source_contract_only",
+    "tests": [{
+        "name": "fem_accepted_control_checkpoint_cpu",
+        "source_suffix": "backends/fem/tests/llg_time_domain_qualification.cpp",
+        "marker": "PASS: fem_accepted_control_checkpoint_cpu",
+        "compile_definitions": ["-DFULLMAG_HAS_MFEM_STACK=1"],
+    }],
+}
+
+
 def _contract_profile(profile_id: str) -> dict[str, Any]:
     try:
         return CONTRACT_PROFILES[profile_id]

@@ -10,6 +10,7 @@
 #include "context.hpp"
 #include "core/fem_field_buffers.hpp"
 #include "cpu/mfem/interactions/effective_field.hpp"
+#include "cpu/mfem/runtime/accepted_control.hpp"
 #include "cpu/mfem/runtime/aos_field.hpp"
 #include "cpu/mfem/runtime/mfem_host_access.hpp"
 #include "fem_common.hpp"
@@ -773,19 +774,46 @@ int context_copy_linearization_field_f64(
     return FULLMAG_FEM_OK;
 }
 
-int context_restore_accepted_state_v1(
+namespace {
+
+bool supports_accepted_state(const Context &ctx, std::string &error)
+{
+    if (ctx.base_plan.precision != FULLMAG_FEM_PRECISION_DOUBLE ||
+        (ctx.base_plan.integrator != FULLMAG_FEM_INTEGRATOR_HEUN &&
+         ctx.base_plan.integrator != FULLMAG_FEM_INTEGRATOR_RK4) ||
+        !(ctx.base_plan.dt_seconds > 0.0) || !std::isfinite(ctx.base_plan.dt_seconds) ||
+        ctx.adaptive_dt.enabled || ctx.demag.enabled || ctx.thermal_brown.temperature > 0.0) {
+        error = "accepted-state recovery supports only FP64 fixed-step Heun/RK4 without adaptive stepping, demag, or thermal noise";
+        return false;
+    }
+    if (ctx.frozen_spins.enabled() || ctx.mesh.periodic_reduced_node_count != 0 ||
+        !ctx.zeeman.regional_drives.empty() || ctx.oersted.has_cylinder ||
+        ctx.oersted.has_explicit_field || ctx.oersted.has_scaled_basis_field ||
+        ctx.oersted.has_stage_callback || ctx.stage_transport.has_stage_callback ||
+        ctx.tunnel_transport.enabled || ctx.tier2_spin_transport.enabled ||
+        ctx.stt.zhang_li_enabled || ctx.stt.slonczewski_enabled || ctx.sot.enabled ||
+        ctx.magnetoelastic.enabled || ctx.cpu_mechanics != nullptr ||
+        ctx.gpu_mechanics != nullptr || ctx.interlayer_exchange.enabled ||
+        ctx.exchange_bias.enabled || ctx.interfacial_anisotropy.enabled) {
+        error = "accepted-state recovery is unsupported with stateful interactions, constraints, or stage callbacks";
+        return false;
+    }
+    return true;
+}
+
+int restore_accepted_state(
     Context &ctx,
     const double *m_xyz,
     uint64_t len,
     uint64_t accepted_step,
     double accepted_time_s,
     double waveform_origin_time_s,
+    const accepted_control::Record *control,
     std::string &error)
 {
-    const auto unsupported = [&error](const char *reason) {
-        error = std::string("accepted-state restore is unsupported for this native FEM plan: ") + reason;
+    if (!supports_accepted_state(ctx, error)) {
         return FULLMAG_FEM_ERR_INVALID;
-    };
+    }
     if (m_xyz == nullptr) {
         error = "accepted-state restore received a null magnetization pointer";
         return FULLMAG_FEM_ERR_INVALID;
@@ -802,25 +830,8 @@ int context_restore_accepted_state_v1(
         return FULLMAG_FEM_ERR_INVALID;
     }
     if (ctx.state.step_count != 0) {
-        return unsupported("the backend already accepted a step");
-    }
-    if (ctx.base_plan.precision != FULLMAG_FEM_PRECISION_DOUBLE ||
-        (ctx.base_plan.integrator != FULLMAG_FEM_INTEGRATOR_HEUN &&
-         ctx.base_plan.integrator != FULLMAG_FEM_INTEGRATOR_RK4) ||
-        !(ctx.base_plan.dt_seconds > 0.0) || !std::isfinite(ctx.base_plan.dt_seconds) ||
-        ctx.adaptive_dt.enabled || ctx.demag.enabled || ctx.thermal_brown.temperature > 0.0) {
-        return unsupported("only FP64 fixed-step Heun/RK4 without adaptive stepping, demag, or thermal noise is supported");
-    }
-    if (ctx.frozen_spins.enabled() || ctx.mesh.periodic_reduced_node_count != 0 ||
-        !ctx.zeeman.regional_drives.empty() || ctx.oersted.has_cylinder ||
-        ctx.oersted.has_explicit_field || ctx.oersted.has_scaled_basis_field ||
-        ctx.oersted.has_stage_callback || ctx.stage_transport.has_stage_callback ||
-        ctx.tunnel_transport.enabled || ctx.tier2_spin_transport.enabled ||
-        ctx.stt.zhang_li_enabled || ctx.stt.slonczewski_enabled || ctx.sot.enabled ||
-        ctx.magnetoelastic.enabled || ctx.cpu_mechanics != nullptr ||
-        ctx.gpu_mechanics != nullptr || ctx.interlayer_exchange.enabled ||
-        ctx.exchange_bias.enabled || ctx.interfacial_anisotropy.enabled) {
-        return unsupported("stateful interactions, constraints, or stage callbacks are active");
+        error = "accepted-state restore requires a fresh backend before its first accepted step";
+        return FULLMAG_FEM_ERR_INVALID;
     }
     if (waveform_origin_time_s != ctx.zeeman.stage_start_time_s) {
         error = "accepted-state restore waveform origin does not match the initialized stage";
@@ -882,7 +893,93 @@ int context_restore_accepted_state_v1(
     ctx.gpu_state.device.rk.endpoint_consumed = true;
     ctx.gpu_state.device.rk.endpoint_operator_signature = 0;
     ctx.gpu_state.device.fields.accepted_observables_valid = false;
+    if (control != nullptr) {
+        accepted_control::install(ctx, *control);
+    }
     return FULLMAG_FEM_OK;
+}
+
+} // namespace
+
+int context_restore_accepted_state_v1(
+    Context &ctx,
+    const double *m_xyz,
+    uint64_t len,
+    uint64_t accepted_step,
+    double accepted_time_s,
+    double waveform_origin_time_s,
+    std::string &error)
+{
+    if (has_relax_stop_criteria(ctx)) {
+        error = "accepted-state V1 cannot restore Relax without the accepted control history required by V2";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    return restore_accepted_state(
+        ctx, m_xyz, len, accepted_step, accepted_time_s, waveform_origin_time_s, nullptr, error);
+}
+
+int context_export_accepted_control_v1(
+    const Context &ctx,
+    uint64_t accepted_step,
+    double accepted_time_s,
+    uint8_t *out,
+    uint64_t capacity,
+    uint64_t *written,
+    std::string &error)
+{
+    if (written != nullptr) {
+        *written = 0;
+    }
+    if (written == nullptr || out == nullptr || capacity < sizeof(accepted_control::Record)) {
+        error = "accepted control export requires a sufficiently large output buffer and a written length";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (!supports_accepted_state(ctx, error)) {
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (accepted_step == 0 || accepted_step != ctx.state.step_count ||
+        !std::isfinite(accepted_time_s) || accepted_time_s <= 0.0 || accepted_time_s != ctx.state.current_time) {
+        error = "accepted control export requires the current accepted step and absolute time";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    const auto record = accepted_control::capture(ctx);
+    if (!accepted_control::valid(record, record.binding)) {
+        error = "accepted control history is incomplete or invalid";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::memcpy(out, &record, sizeof(record));
+    *written = sizeof(record);
+    return FULLMAG_FEM_OK;
+}
+
+int context_restore_accepted_state_v2(
+    Context &ctx,
+    const double *m_xyz,
+    uint64_t len,
+    uint64_t accepted_step,
+    double accepted_time_s,
+    double waveform_origin_time_s,
+    const uint8_t *control,
+    uint64_t control_len,
+    std::string &error)
+{
+    if (control == nullptr || control_len != sizeof(accepted_control::Record)) {
+        error = "accepted-state V2 requires the complete native control record";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    accepted_control::Record record{};
+    std::memcpy(&record, control, sizeof(record));
+    const auto expected = accepted_control::binding(ctx, accepted_step, accepted_time_s, waveform_origin_time_s);
+    if (!accepted_control::valid(record, expected)) {
+        error = "accepted-state V2 control record is invalid or does not match the step, time, or stage policy";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (record.tightenings.integer() == 0 && record.dt_s.real() != ctx.base_plan.dt_seconds) {
+        error = "accepted-state V2 fixed timestep does not match the initialized plan";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    return restore_accepted_state(
+        ctx, m_xyz, len, accepted_step, accepted_time_s, waveform_origin_time_s, &record, error);
 }
 
 int context_upload_magnetization_f64(
