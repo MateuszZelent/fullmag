@@ -770,95 +770,63 @@ function unwrapOuterParens(expr: string): string {
   return current;
 }
 
+function resolveMx3Sample(
+  expr: string,
+  aliases: ReadonlyMap<string, string>,
+  aliasLines: ReadonlyMap<string, number>,
+  line: number,
+): { expression: string; sampledAt: number } {
+  const expression = unwrapOuterParens(expr);
+  const reference = expression.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*(\[\s*[012]\s*\]|(?:\.\s*comp\s*\(\s*[012]\s*\))?\.\s*average\s*\(\s*\)|\.\s*get\s*\(\s*\))?$/i);
+  if (reference) {
+    const name = reference[1]!.toLowerCase();
+    const bound = aliases.get(name);
+    if (bound !== undefined) {
+      return { expression: bound + (reference[2] ?? ""), sampledAt: aliasLines.get(name) ?? line };
+    }
+  }
+  return { expression, sampledAt: line };
+}
+
 function inferFullmagObservableFromMx3Expect(
-  rawLabel: string,
-  actualExpr: string,
+  label: string,
+  expression: string,
   component: "x" | "y" | "z" | null,
-  exprAliases: ReadonlyMap<string, string>,
-): { readonly observable_key: string; readonly unit: string } {
-  // Expand simple 1-level alias expressions such as `m1 := m.average(); expect("mx", m1[0], ...)`.
-  let expandedActual = unwrapOuterParens(actualExpr);
-  const aliasIndexMatch = expandedActual.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*(\[\s*[012]\s*\])?$/);
-  if (aliasIndexMatch) {
-    const aliasName = aliasIndexMatch[1]!.toLowerCase();
-    const boundExpr = exprAliases.get(aliasName);
-    if (boundExpr) {
-      expandedActual = aliasIndexMatch[2]
-        ? `${unwrapOuterParens(boundExpr)}${aliasIndexMatch[2]}`
-        : unwrapOuterParens(boundExpr);
-    }
-  }
-
-  const normActual = expandedActual.replace(/\s+/g, "").toLowerCase();
-  const normLabel = rawLabel.trim().toLowerCase();
-  const cleanLabel =
-    rawLabel
-      .trim()
-      .replace(/[^a-zA-Z0-9_]+/g, "_")
-      .replace(/^_+|_+$/g, "") || "expect";
-
+  hasDmi: boolean,
+): Pick<Mx3ExpectExpression, "observable_key" | "unit" | "comparison_issue"> {
+  const actual = expression.replace(/\s+/g, "").toLowerCase();
+  const rawKey = label.trim().replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "expect";
+  const manualKey = /_final$/i.test(rawKey) ? "expect:" + label : rawKey;
   if (component !== null) {
-    if (
-      normActual === "m" ||
-      normActual === "m.average()" ||
-      normLabel === "m" ||
-      normLabel === "<m>"
-    ) {
-      return { observable_key: `m${component}_final`, unit: "1" };
+    if (actual === "m" || actual === "m.average()") {
+      return { observable_key: "m" + component + "_final", unit: "1" };
     }
-    const base = cleanLabel.replace(/_[012]$/, "");
-    let unit = "1";
-    if (/^b(?:_|ext|demag|eff|anis|exch)/i.test(base) || /^b(?:_|ext|demag|eff)/i.test(normActual)) {
-      unit = "T";
-    } else if (/^h(?:_|eff|demag|exch)/i.test(base)) {
-      unit = "A/m";
+  } else {
+    const axis = actual.match(/^m\.average\(\)\[([012])\]$/)
+      ?? actual.match(/^m\.comp\(([012])\)\.average\(\)$/);
+    if (axis) return { observable_key: "m" + "xyz"[Number(axis[1])] + "_final", unit: "1" };
+
+    const energy = actual.match(/^e_(total|anis|exch|demag|zeeman)(?:\.get\(\))?$/)?.[1];
+    if (energy === "exch" && hasDmi) {
+      return {
+        observable_key: manualKey,
+        unit: "J",
+        comparison_issue: "MuMax3 E_exch obejmuje wymianę i DMI. Fullmag zapisuje te energie oddzielnie.",
+      };
     }
-    return { observable_key: `${base}_${component}`, unit };
+    const energyKeys: Record<string, string> = {
+      total: "e_total_final", anis: "e_ani_final", exch: "e_ex_final",
+      demag: "e_demag_final", zeeman: "e_ext_final",
+    };
+    if (energy) return { observable_key: energyKeys[energy]!, unit: "J" };
   }
 
-  // Direct magnetization component average: m.Comp(0).Average(), m.average()[0], m[0]
-  const mCompMatch =
-    normActual.match(/^m(?:\.average\(\))?\[([012])\]$/) ??
-    normActual.match(/^m\.comp\(([012])\)\.average\(\)$/);
-  if (mCompMatch) {
-    const axis = mCompMatch[1] === "0" ? "x" : mCompMatch[1] === "1" ? "y" : "z";
-    return { observable_key: `m${axis}_final`, unit: "1" };
-  }
-  const hasArithmeticOp = /[/*+-]/.test(normActual);
-  if (!hasArithmeticOp && (normLabel === "mx" || normLabel === "my" || normLabel === "mz")) {
-    return { observable_key: `${normLabel}_final`, unit: "1" };
-  }
-
-  // Direct scalar energy readout (never match dimensionless ratios such as volume*avg/E_demag.Get())
-  if (/^e_total(?:\.get\(\))?$/.test(normActual)) {
-    return { observable_key: "e_total_final", unit: "J" };
-  }
-  if (/^e_anis(?:\.get\(\))?$/.test(normActual)) {
-    return { observable_key: "e_ani_final", unit: "J" };
-  }
-  if (/^e_exch(?:\.get\(\))?$/.test(normActual)) {
-    return { observable_key: "e_ex_final", unit: "J" };
-  }
-  if (/^e_demag(?:\.get\(\))?$/.test(normActual)) {
-    return { observable_key: "e_demag_final", unit: "J" };
-  }
-  if (/^e_zeeman(?:\.get\(\))?$/.test(normActual)) {
-    return { observable_key: "e_ext_final", unit: "J" };
-  }
-
-  if (normLabel === "energy_ratio_r" || /^(?:abs\()?de0\/de1\)?$/.test(normActual)) {
-    return { observable_key: "energy_ratio_R", unit: "1" };
-  }
-
-  let unit = "1";
-  if (!normActual.includes("/")) {
-    if (/^b(?:_|ext|demag|eff)/i.test(normActual) || /^b(?:_|ext|demag|eff)/i.test(cleanLabel)) {
-      unit = "T";
-    } else if (/^e_(?:total|anis|exch|demag|zeeman|dmi)/i.test(normActual)) {
-      unit = "J";
-    }
-  }
-  return { observable_key: cleanLabel, unit };
+  return {
+    observable_key: component === null ? manualKey : manualKey + "_" + component,
+    unit: /^b_\w+(?:\.average\(\))?(?:\[[012]\])?$/.test(actual) ? "T"
+      : /^h_\w+(?:\.average\(\))?(?:\[[012]\])?$/.test(actual) ? "A/m" : "1",
+    comparison_issue: "Brak odpowiadającej obserwabli Fullmaga dla tego wyrażenia MuMax3.",
+  };
 }
 
 function parseSiNumberWithOptionalUnit(raw: string): number | null {
@@ -1159,6 +1127,11 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   let enableDemag = true;
   let initialAlpha = 0.02;
   let fixDtVal: number | null = null;
+  const adaptiveRk4Issue = "FixDt=0 wymaga kroku adaptacyjnego. Wygenerowany RK4 Fullmaga obsługuje wyłącznie krok stały.";
+  let stepIssue: string | null = null;
+  let trajectoryIssue: string | null = null;
+  let hasUnresolvedDmi = false;
+  const samplesWithDmi = new Set<number>();
   let tableAutoSaveS: number | null = null;
 
   const diagnostics: ImporterDiagnosticItem[] = [];
@@ -1169,12 +1142,22 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   ]);
   const vectorVars = new Map<string, [number, number, number]>();
   const exprAliases = new Map<string, string>();
+  const exprAliasLines = new Map<string, number>();
+  const expectSampledAt = new Map<Mx3ExpectExpression, number>();
+  const addExpect = (expectation: Mx3ExpectExpression, sampledAt: number): void => {
+    const item = trajectoryIssue && !expectation.comparison_issue
+      ? { ...expectation, comparison_issue: trajectoryIssue } : expectation;
+    extractedExpects.push(item);
+    expectSampledAt.set(item, sampledAt);
+  };
   const commentState = { inBlock: false };
 
   interface StagePlan {
     readonly kind: "run" | "relax" | "minimize";
     readonly durationS: number | null;
     readonly alpha: number;
+    readonly fixDt: number | null;
+    readonly stepIssue: string | null;
     readonly resetM: [number, number, number] | null;
     readonly bExt: [number, number, number] | null;
     readonly line: number;
@@ -1210,6 +1193,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     const rawLine = lines[i] ?? "";
     const stripped = stripMx3LineComments(rawLine, commentState).trim();
     if (!stripped) continue;
+    if (hasUnresolvedDmi || dindVal !== 0 || dbulkVal !== 0) samplesWithDmi.add(lineNo);
 
     if (/^SetGridsize\s*\(/i.test(stripped)) {
       const inner = extractCallInner(stripped.replace(/;$/, ""), /^SetGridsize\s*\(/i);
@@ -1256,14 +1240,36 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       continue;
     }
 
-    const assignMatch = stripped.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*(:?=)\s*(.+)$/);
+    if (/^(?:Dind|Dbulk)\s*\.|^ext_(?:Inter|Scale)(?:Dind|Dbulk)\s*\(/i.test(stripped)) {
+      hasUnresolvedDmi = true;
+    }
+    if (/^SetSolver\s*\(/i.test(stripped)) {
+      const mode = extractCallInner(stripped.replace(/;$/, ""), /^SetSolver\s*\(/i);
+      if (mode && parseSimpleNumberExpr(mode, scalarVars) === 4 && fixDtVal === null && !stepIssue) {
+        stepIssue = adaptiveRk4Issue;
+      }
+      continue;
+    }
+    const mutation = stripped.match(/^([A-Za-z_]\w*)\s*(\+=|-=|\+\+|--)\s*(.*?)\s*;?$/);
+    const assignment = mutation
+      ? mutation[1] + " = " + mutation[1] + mutation[2]![0] + "(" + (mutation[3] || "1") + ")"
+      : stripped;
+    const assignMatch = assignment.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*(:?=)\s*(.+)$/);
     if (assignMatch) {
       const lhs = assignMatch[1] ?? "";
       const op = assignMatch[2] ?? "=";
       const lhsLower = lhs.toLowerCase();
       const rhs = (assignMatch[3] ?? "").replace(/;$/, "").trim();
+      const numVal = parseSimpleNumberExpr(rhs, scalarVars);
+      const vecVal = parseMx3Vector3(rhs, scalarVars, vectorVars);
+      const uniform = lhsLower === "m" ? parseMx3UniformInit(rhs, scalarVars) : null;
+      const sample = resolveMx3Sample(rhs, exprAliases, exprAliasLines, lineNo);
+      scalarVars.delete(lhsLower);
+      vectorVars.delete(lhsLower);
+      exprAliases.delete(lhsLower);
+      exprAliasLines.delete(lhsLower);
       if (op === "=" && lhsLower === "msat") {
-        const parsed = parseSimpleNumberExpr(rhs, scalarVars);
+        const parsed = numVal;
         if (parsed !== null && parsed >= 0) {
           msatVal = parsed;
           scalarVars.set(lhsLower, parsed);
@@ -1271,7 +1277,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
           recordUnsupportedExpr(lineNo, "Msat", "unsupported_numeric_expression", rhs, `${msatVal}`);
         }
       } else if (op === "=" && lhsLower === "aex") {
-        const parsed = parseSimpleNumberExpr(rhs, scalarVars);
+        const parsed = numVal;
         if (parsed !== null && parsed >= 0) {
           aexVal = parsed;
           scalarVars.set(lhsLower, parsed);
@@ -1279,7 +1285,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
           recordUnsupportedExpr(lineNo, "Aex", "unsupported_numeric_expression", rhs, `${aexVal}`);
         }
       } else if (op === "=" && lhsLower === "ku1") {
-        const parsed = parseSimpleNumberExpr(rhs, scalarVars);
+        const parsed = numVal;
         if (parsed !== null) {
           ku1Val = parsed;
           scalarVars.set(lhsLower, parsed);
@@ -1287,19 +1293,25 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
           recordUnsupportedExpr(lineNo, "Ku1", "unsupported_numeric_expression", rhs, `${ku1Val}`);
         }
       } else if (op === "=" && lhsLower === "dind") {
-        const parsed = parseSimpleNumberExpr(rhs, scalarVars);
+        const parsed = numVal;
         if (parsed !== null) {
           dindVal = parsed;
           scalarVars.set(lhsLower, parsed);
+        } else {
+          hasUnresolvedDmi = true;
+          recordUnsupportedExpr(lineNo, lhs, "unsupported_numeric_expression", rhs, String(dindVal));
         }
       } else if (op === "=" && lhsLower === "dbulk") {
-        const parsed = parseSimpleNumberExpr(rhs, scalarVars);
+        const parsed = numVal;
         if (parsed !== null) {
           dbulkVal = parsed;
           scalarVars.set(lhsLower, parsed);
+        } else {
+          hasUnresolvedDmi = true;
+          recordUnsupportedExpr(lineNo, lhs, "unsupported_numeric_expression", rhs, String(dbulkVal));
         }
       } else if (op === "=" && lhsLower === "b_ext") {
-        const parsedVec = parseMx3Vector3(rhs, scalarVars, vectorVars);
+        const parsedVec = vecVal;
         if (parsedVec === null) {
           recordUnsupportedExpr(lineNo, "B_ext", "unsupported_vector_expression", rhs, "(0, 0, 0)");
         } else if (!seenStage) {
@@ -1317,7 +1329,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
           });
         }
       } else if (op === "=" && lhsLower === "anisu") {
-        const parsedVec = parseMx3Vector3(rhs, scalarVars, vectorVars);
+        const parsedVec = vecVal;
         if (parsedVec !== null && (parsedVec[0] !== 0 || parsedVec[1] !== 0 || parsedVec[2] !== 0)) {
           anisUVal = parsedVec;
         } else {
@@ -1333,18 +1345,22 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
           recordUnsupportedExpr(lineNo, "EnableDemag", "unsupported_boolean_expression", rhs, String(enableDemag));
         }
       } else if (op === "=" && lhsLower === "fixdt") {
-        const parsed = parseSimpleNumberExpr(rhs, scalarVars);
+        const parsed = numVal;
         if (parsed !== null && parsed > 0) {
           fixDtVal = parsed;
+          stepIssue = null;
           scalarVars.set(lhsLower, parsed);
         } else if (parsed === 0) {
           fixDtVal = null;
+          stepIssue = adaptiveRk4Issue;
           scalarVars.set(lhsLower, 0);
         } else {
+          fixDtVal = null;
+          stepIssue = "Nie ustalono kroku czasowego MuMax3 dla tego etapu.";
           recordUnsupportedExpr(lineNo, "FixDt", "unsupported_numeric_expression", rhs, "None");
         }
       } else if (op === "=" && lhsLower === "alpha") {
-        const parsed = parseSimpleNumberExpr(rhs, scalarVars);
+        const parsed = numVal;
         if (parsed === null || parsed < 0) {
           recordUnsupportedExpr(lineNo, "alpha", "unsupported_numeric_expression", rhs, `${currentAlpha}`);
         } else {
@@ -1365,7 +1381,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
           }
         }
       } else if (op === "=" && lhsLower === "m") {
-        const parsedVec = parseMx3UniformInit(rhs, scalarVars);
+        const parsedVec = uniform;
         if (parsedVec === null) {
           recordUnsupportedExpr(lineNo, "m", "unsupported_initial_magnetization", rhs, "uniform(1, 0, 0)");
         } else if (!seenStage) {
@@ -1382,18 +1398,14 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
             severity: "unsupported",
           });
         }
+      } else if (numVal !== null) {
+        scalarVars.set(lhsLower, numVal);
+      } else if (vecVal !== null) {
+        vectorVars.set(lhsLower, vecVal);
       } else {
-        // User-defined constant, vector variable, or expression alias (e.g. `TOL := 1e-5`, `N := 64`, `m1 := m.average()`).
-        const numVal = parseSimpleNumberExpr(rhs, scalarVars);
-        if (numVal !== null) {
-          scalarVars.set(lhsLower, numVal);
-        } else {
-          const vecVal = parseMx3Vector3(rhs, scalarVars, vectorVars);
-          if (vecVal !== null) {
-            vectorVars.set(lhsLower, vecVal);
-          } else {
-            exprAliases.set(lhsLower, rhs);
-          }
+        exprAliases.set(lhsLower, sample.expression);
+        if (/\.\s*(?:get|average)\s*\(/i.test(sample.expression)) {
+          exprAliasLines.set(lhsLower, sample.sampledAt);
         }
       }
       continue;
@@ -1409,10 +1421,20 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       } else {
         recordUnsupportedExpr(lineNo, "Run", "unsupported_numeric_expression", stripped, "1e-9");
       }
+      if (stepIssue) {
+        trajectoryIssue ??= stepIssue;
+        diagnostics.push({
+          line: lineNo, construct: stepIssue === adaptiveRk4Issue
+            ? "unsupported_adaptive_rk4" : "unsupported_timestep",
+          symbol: "Run", severity: "unsupported", message: stepIssue,
+        });
+      }
       stages.push({
         kind: "run",
         durationS,
         alpha: currentAlpha,
+        fixDt: fixDtVal,
+        stepIssue,
         resetM: pendingMReset,
         bExt: pendingBExt,
         line: lineNo,
@@ -1428,6 +1450,8 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
         kind: "relax",
         durationS: null,
         alpha: currentAlpha,
+        fixDt: fixDtVal,
+        stepIssue,
         resetM: pendingMReset,
         bExt: pendingBExt,
         line: lineNo,
@@ -1443,6 +1467,8 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
         kind: "minimize",
         durationS: null,
         alpha: currentAlpha,
+        fixDt: fixDtVal,
+        stepIssue,
         resetM: pendingMReset,
         bExt: pendingBExt,
         line: lineNo,
@@ -1458,13 +1484,16 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       if (parts && parts.length === 4) {
         const rawLabel = unquoteMx3String(parts[0]!) ?? parts[0]!.trim();
         const actualExpr = parts[1]!.trim();
+        const sample = resolveMx3Sample(actualExpr, exprAliases, exprAliasLines, lineNo);
         const wantVec = parseMx3Vector3(parts[2]!, scalarVars, vectorVars);
         const tol = parseSimpleNumberExpr(parts[3]!, scalarVars);
         const components: readonly ("x" | "y" | "z")[] = ["x", "y", "z"];
         for (let c = 0; c < 3; c += 1) {
           const comp = components[c]!;
-          const mapped = inferFullmagObservableFromMx3Expect(rawLabel, actualExpr, comp, exprAliases);
-          extractedExpects.push({
+          const mapped = inferFullmagObservableFromMx3Expect(
+            rawLabel, sample.expression, comp, samplesWithDmi.has(sample.sampledAt) || samplesWithDmi.has(lineNo),
+          );
+          addExpect({
             line: lineNo,
             label: `${rawLabel || "expectv"}[${c}]`,
             actual_expr: `${actualExpr}[${c}]`,
@@ -1472,9 +1501,8 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
             tolerance: tol,
             kind: "vector_component",
             component: comp,
-            observable_key: mapped.observable_key,
-            unit: mapped.unit,
-          });
+            ...mapped,
+          }, sample.sampledAt);
         }
       }
       continue;
@@ -1486,10 +1514,13 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       if (parts && parts.length === 4) {
         const rawLabel = unquoteMx3String(parts[0]!) ?? parts[0]!.trim();
         const actualExpr = parts[1]!.trim();
+        const sample = resolveMx3Sample(actualExpr, exprAliases, exprAliasLines, lineNo);
         const expectedVal = parseSimpleNumberExpr(parts[2]!, scalarVars);
         const tol = parseSimpleNumberExpr(parts[3]!, scalarVars);
-        const mapped = inferFullmagObservableFromMx3Expect(rawLabel, actualExpr, null, exprAliases);
-        extractedExpects.push({
+        const mapped = inferFullmagObservableFromMx3Expect(
+          rawLabel, sample.expression, null, samplesWithDmi.has(sample.sampledAt) || samplesWithDmi.has(lineNo),
+        );
+        addExpect({
           line: lineNo,
           label: rawLabel || "expect",
           actual_expr: actualExpr,
@@ -1497,9 +1528,8 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
           tolerance: tol,
           kind: "scalar",
           component: null,
-          observable_key: mapped.observable_key,
-          unit: mapped.unit,
-        });
+          ...mapped,
+        }, sample.sampledAt);
       }
       continue;
     }
@@ -1513,7 +1543,27 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   const effectiveStages: readonly StagePlan[] =
     stages.length > 0
       ? stages
-      : [{ kind: "run", durationS: 1e-9, alpha: initialAlpha, resetM: null, bExt: null, line: 1 }];
+      : [{ kind: "run", durationS: 1e-9, alpha: initialAlpha, fixDt: fixDtVal, stepIssue, resetM: null, bExt: null, line: 1 }];
+
+  const lastStage = stages.at(-1);
+  const unappliedStateChange = lastStage && diagnostics.find((diagnostic) =>
+    diagnostic.line > lastStage.line &&
+      (diagnostic.construct === "mid_stage_state_reset" || diagnostic.construct === "mid_stage_field_change"),
+  );
+  const assessedExpects = extractedExpects.map((expectation): Mx3ExpectExpression => {
+    if (expectation.comparison_issue) return expectation;
+    if (!lastStage) {
+      return { ...expectation, comparison_issue: "Źródło nie wykonuje etapu odpowiadającego końcowemu wynikowi Fullmaga." };
+    }
+    const sampledAt = expectSampledAt.get(expectation) ?? expectation.line;
+    if (sampledAt < lastStage.line) {
+      return { ...expectation, comparison_issue: "Odczyt pochodzi sprzed ostatniego etapu i wymaga wyniku z tamtego etapu." };
+    }
+    if (unappliedStateChange && sampledAt > unappliedStateChange.line) {
+      return { ...expectation, comparison_issue: "Odczyt następuje po zmianie stanu, której nie obejmuje ostatni wynik Fullmaga." };
+    }
+    return expectation;
+  });
 
   const fmtVec3 = (v: readonly [number, number, number]): string =>
     `(${formatPythonFloat(v[0])}, ${formatPythonFloat(v[1])}, ${formatPythonFloat(v[2])})`;
@@ -1571,14 +1621,12 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     outLines.push("study.disable_demag()");
   }
 
-  const solverArgs: string[] = ['integrator="rk4"'];
-  if (fixDtVal !== null) {
-    solverArgs.push(`fix_dt=${formatScaledNumber(fixDtVal)}`);
-  }
-  outLines.push(`study.solver(${solverArgs.join(", ")})`);
+  let configuredFixDt = effectiveStages[0]!.fixDt;
+  const initialTimestep = configuredFixDt === null ? "" : ", fix_dt=" + formatScaledNumber(configuredFixDt);
+  outLines.push('study.solver(integrator="rk4"' + initialTimestep + ')');
 
   const saveEvery = tableAutoSaveS ?? 20.0e-12;
-  const expectKeys = new Set(extractedExpects.map((e) => e.observable_key).filter(Boolean));
+  const expectKeys = new Set(assessedExpects.filter((e) => !e.comparison_issue).map((e) => e.observable_key));
   outLines.push("");
   outLines.push(`study.save("E_total", every=${formatScaledNumber(saveEvery)})`);
   if (ku1Val !== 0.0 || expectKeys.has("e_ani_final")) {
@@ -1627,6 +1675,12 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     prevAlpha = st.alpha;
 
     if (st.kind === "run") {
+      if (st.stepIssue) {
+        outLines.push("raise ValueError(" + pyStringLiteral(st.stepIssue) + ")");
+      } else if (st.fixDt !== null && st.fixDt !== configuredFixDt) {
+        outLines.push("study.solver(fix_dt=" + formatScaledNumber(st.fixDt) + ")");
+        configuredFixDt = st.fixDt;
+      }
       outLines.push(
         `study.stages.add_run(${formatScaledNumber(st.durationS ?? 1e-9)}, stage_id="stage_${formatPythonInt(stageNum)}")`,
       );
@@ -1651,7 +1705,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     study_py: studyPy,
     diagnostics,
     fidelity_status: fidelityStatus,
-    extracted_expects: extractedExpects,
+    extracted_expects: assessedExpects,
     detected_grid: grid,
     detected_cell_m: cell,
     stages_detected: effectiveStages.length,
