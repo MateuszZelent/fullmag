@@ -462,7 +462,7 @@ export function checkSolverSpecLegality(spec: SolverExecutionSpec): SolverLegali
     if (
       spec.fem_airbox.max_dofs !== undefined &&
       spec.fem_airbox.max_dofs !== null &&
-      (!Number.isInteger(spec.fem_airbox.max_dofs) || spec.fem_airbox.max_dofs <= 0)
+      (!Number.isSafeInteger(spec.fem_airbox.max_dofs) || spec.fem_airbox.max_dofs <= 0)
     ) {
       return {
         supported: false,
@@ -520,7 +520,7 @@ export function canonicalSolverSpecHash(
     fem_demag: spec.fem_demag ?? null,
     fem_airbox: spec.fem_airbox
       ? {
-          mode: spec.fem_airbox.mode ?? "auto",
+          mode: spec.fem_airbox.mode ?? "manual",
           padding_factor: spec.fem_airbox.padding_factor,
           boundary: spec.fem_airbox.boundary,
           hmax_nm: spec.fem_airbox.hmax_nm,
@@ -530,7 +530,11 @@ export function canonicalSolverSpecHash(
           field_rtol: spec.fem_airbox.field_rtol ?? null,
           max_dofs: spec.fem_airbox.max_dofs ?? null,
         }
-      : null,
+      : spec.discretization === "fem" &&
+          spec.fem_demag !== "fredkin_koehler" &&
+          spec.fem_airbox === undefined
+        ? "default_automatic"
+        : null,
     integrator: spec.integrator ?? null,
     relaxation: spec.relaxation ?? null,
     sweep_param_name: spec.sweep_param_name ?? null,
@@ -2236,16 +2240,20 @@ function isDemagExplicitlyDisabled(source: string, studyVar: string): boolean {
 }
 
 function hasPeriodicPbc(source: string, studyVar: string): boolean {
-  const pbcSpan = findPythonCallSpan(source, new RegExp(`^\\s*${studyVar}\\.pbc\\s*\\(`));
-  if (!pbcSpan) return false;
-  const parts = splitPythonTopLevelArgs(pbcSpan.innerArgs) ?? [];
-  return parts.some(
-    (arg) => /^(?:[xyz]\s*=\s*)?True\b/.test(arg) || /^(?:[xyz]\s*=\s*)?[1-9]\d*$/.test(arg),
-  );
+  const pattern = `^\\s*${studyVar}\\.pbc\\s*\\(`;
+  const matches = source.match(new RegExp(pattern, "gm"));
+  if (!matches) return false;
+  // Expressions and repeated assignments cannot establish that all axes are open.
+  if (matches.length !== 1) return true;
+  const span = findPythonCallSpan(source, new RegExp(pattern));
+  const parts = span && splitPythonTopLevelArgs(span.innerArgs);
+  return !parts || parts.some((arg) => !/^(?:[xyz]\s*=\s*)?(?:False|0)$/.test(arg)
+    && !/^demag\s*=\s*(?:"open"|'open')$/.test(arg)
+    && !/^images\s*=\s*None$/.test(arg));
 }
 
-function hasSampledMagnetization(source: string): boolean {
-  return /\bSampledMagnetization\s*\(/.test(source);
+function hasUnsupportedAutomaticMeshInput(source: string): boolean {
+  return /\b(?:ImportedGeometry|SampledMagnetization)\s*\(/.test(source);
 }
 
 function formatAutoAirboxCall(studyVar: string, airbox: FemAirboxConfig): string {
@@ -2269,7 +2277,7 @@ function formatAutoAirboxCall(studyVar: string, airbox: FemAirboxConfig): string
   if (
     airbox.max_dofs !== null &&
     airbox.max_dofs !== undefined &&
-    Number.isInteger(airbox.max_dofs) &&
+    Number.isSafeInteger(airbox.max_dofs) &&
     airbox.max_dofs > 0
   ) {
     args.push(`max_dofs=${formatPythonInt(airbox.max_dofs)}`);
@@ -2361,9 +2369,11 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
   const demagStrategy = isFem ? (spec.fem_demag ?? "poisson_robin") : null;
   const requestedAirbox =
     isFem && demagStrategy !== "fredkin_koehler"
-      ? spec.fem_airbox === undefined
-        ? DEFAULT_AIRBOX
-        : spec.fem_airbox
+      ? spec.fem_airbox ?? ({
+          ...DEFAULT_AIRBOX,
+          boundary: demagStrategy ?? DEFAULT_AIRBOX.boundary,
+          mode: spec.fem_airbox === null ? "manual" : "auto",
+        } satisfies FemAirboxConfig)
       : null;
 
   let code = baseStudyPy.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trimEnd();
@@ -2453,7 +2463,8 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
   // 3. Discretization-specific canonical Fullmag DSL blocks (FDM vs FEM Automesh vs FEM Manual Airbox vs FEM Fredkin-Koehler)
   const demagDisabled = isDemagExplicitlyDisabled(code, studyVar);
   const airbox =
-    requestedAirbox !== null && !(demagDisabled && requestedAirbox.mode !== "manual")
+    requestedAirbox !== null &&
+      !(demagDisabled && (spec.fem_airbox == null || requestedAirbox.mode === "auto"))
       ? requestedAirbox
       : null;
   let usedAutoMesh = false;
@@ -2470,15 +2481,14 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
     const pad = safePositiveNumber(airbox?.padding_factor ?? DEFAULT_AIRBOX.padding_factor, DEFAULT_AIRBOX.padding_factor);
 
     const periodicActive = hasPeriodicPbc(code, studyVar);
-    const sampledInit = hasSampledMagnetization(code);
     // Automatic FEM airbox + body sizing (`fullmag.automatic-fem-mesh.v8`) is qualified for
     // isolated open geometries with enabled Poisson demag and analytic initial magnetization.
     const useAutoMesh =
       airbox !== null &&
-      airbox.mode !== "manual" &&
+      airbox.mode === "auto" &&
       !demagDisabled &&
       !periodicActive &&
-      !sampledInit &&
+      !hasUnsupportedAutomaticMeshInput(code) &&
       sweepSpatialAxis === null;
 
     // Refine FEM body mesh monotonically with spatial sweep NX/NY/NZ when active.

@@ -2195,6 +2195,59 @@ expectv("m", m.average(), wantM, TOL)
   assert.equal(byLabel("m[2]").tolerance, 1e-5);
 });
 
+const automaticMeshFixture = () => analyzeMx3Source([
+  "SetGridsize(32, 32, 1)",
+  "SetCellsize(4e-9, 4e-9, 4e-9)",
+  "Msat = 800e3",
+  "Aex = 13e-12",
+  "m = uniform(1, 0, 0)",
+  "Run(1e-9)",
+].join("\n")).study_py;
+
+const automaticMeshFemSpec = {
+  engine: "fullmag", discretization: "fem", device: "cpu", precision: "double",
+} as const;
+
+test("FEM automesh keeps legacy saved airboxes manual", () => {
+  const fem_airbox = {
+    boundary: "poisson_robin", padding_factor: 5, hmax_nm: 7, hmin_nm: 2, growth_rate: 1.6,
+  } as const;
+  const legacy = { ...automaticMeshFemSpec, fem_airbox };
+  const explicitManual = { ...legacy, fem_airbox: { ...fem_airbox, mode: "manual" } as const };
+  const explicitAuto = { ...legacy, fem_airbox: { ...fem_airbox, mode: "auto" } as const };
+  const base = automaticMeshFixture();
+  const rendered = generateVariantScript(base, legacy);
+  assert.match(rendered, /study\.universe\.mesh\(/);
+  assert.match(rendered, /growth_rate=1\.6/);
+  assert.doesNotMatch(rendered, /airbox\.auto|mesh\.auto/);
+  assert.equal(rendered, generateVariantScript(base, explicitManual));
+  assert.equal(canonicalSolverSpecHash(legacy), canonicalSolverSpecHash(explicitManual));
+  assert.notEqual(canonicalSolverSpecHash(legacy), canonicalSolverSpecHash(explicitAuto));
+});
+
+test("FEM automesh default honors a requested Dirichlet boundary", () => {
+  const source = generateVariantScript(automaticMeshFixture(), {
+    ...automaticMeshFemSpec, fem_demag: "poisson_dirichlet",
+  });
+  assert.match(source, /study\.airbox\.auto\(True\)/);
+  assert.match(source, /study\.demag\(realization="poisson_dirichlet"\)/);
+});
+
+test("FEM automesh does not assume a dynamic periodic axis is open", () => {
+  const base = automaticMeshFixture();
+  const periodic = base.replace("study.demag()", "periodic = True\nstudy.pbc(x=periodic)\nstudy.demag()");
+  const open = base.replace("study.demag()", "study.pbc(x=False, y=False, z=False)\nstudy.demag()");
+  assert.doesNotMatch(generateVariantScript(periodic, automaticMeshFemSpec), /airbox\.auto|mesh\.auto/);
+  assert.match(generateVariantScript(open, automaticMeshFemSpec), /study\.airbox\.auto\(True\)/);
+});
+
+test("FEM automesh does not get emitted for imported STL geometry", () => {
+  const source = automaticMeshFixture().replace(/fm\.Box\([^\n]*?\)/, 'fm.ImportedGeometry("case.stl")');
+  const generated = generateVariantScript(source, automaticMeshFemSpec);
+  assert.match(generated, /fm\.ImportedGeometry\("case\.stl"\)/);
+  assert.doesNotMatch(generated, /airbox\.auto|mesh\.auto/);
+});
+
 test("analyzeMx3Source and generateVariantScript emit default FEM automesh (study.airbox.auto + body.mesh.auto) and strip it cleanly for FDM/manual/PBC/no-demag", () => {
   const mx3WithDemag = [
     "SetGridsize(32, 32, 1)",
