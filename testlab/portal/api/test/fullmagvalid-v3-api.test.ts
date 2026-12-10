@@ -766,10 +766,12 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
         found: boolean;
         script_sha256: string | null;
         observables: Record<string, number>;
+        observable_artifact: { path: string; sha256: string } | null;
       };
       assert.equal(refBody.found, false);
       assert.ok(refBody.script_sha256 && refBody.script_sha256.length === 64);
       assert.deepEqual(refBody.observables, {});
+      assert.equal(refBody.observable_artifact, null);
 
       // Disabling MuMax3 Oracle on a parity.close (oracle_mumax3) scenario must return 400
       const blockedCampRes = await fetch(`${baseUrl}/api/studies/api-oracle-ref-study/campaigns`, {

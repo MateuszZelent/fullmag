@@ -2219,6 +2219,7 @@ export interface OracleReferenceResponse {
   readonly gpu_model: string | null;
   readonly created_at: string | null;
   readonly observables: Readonly<Record<string, number>>;
+  readonly observable_artifact: { readonly path: string; readonly sha256: string } | null;
   readonly ovf_summary: OvfSummaryRecord | null;
   readonly inflight_run: {
     readonly lab_run_id: string;
