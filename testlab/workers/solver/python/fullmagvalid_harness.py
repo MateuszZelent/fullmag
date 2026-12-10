@@ -15,6 +15,8 @@ import math
 import os
 import re
 import runpy
+import struct
+import zlib
 from pathlib import Path
 from typing import Any, Callable
 
@@ -550,6 +552,157 @@ def _resolve_stage_until_seconds(problem: Any, default_until: float | None) -> f
     return None
 
 
+def _summarize_magnetization_vectors(vectors: Any) -> dict[str, Any] | None:
+    """Compute active-point magnetization averages from an iterable of 3-vectors."""
+    if vectors is None:
+        return None
+    point_count = 0
+    active_count = 0
+    sum_x = 0.0
+    sum_y = 0.0
+    sum_z = 0.0
+    norm_err_max = 0.0
+    try:
+        for vec in vectors:
+            if not isinstance(vec, (list, tuple)) and not hasattr(vec, "__len__"):
+                return None
+            if len(vec) != 3:
+                return None
+            vx, vy, vz = float(vec[0]), float(vec[1]), float(vec[2])
+            if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vz)):
+                return None
+            point_count += 1
+            norm = math.sqrt(vx * vx + vy * vy + vz * vz)
+            if norm > 1.0e-12:
+                active_count += 1
+                sum_x += vx
+                sum_y += vy
+                sum_z += vz
+                err = abs(norm - 1.0)
+                if err > norm_err_max:
+                    norm_err_max = err
+    except (TypeError, ValueError):
+        return None
+    if point_count == 0:
+        return None
+    denom = active_count if active_count > 0 else 1
+    mx = sum_x / denom if active_count > 0 else 0.0
+    my = sum_y / denom if active_count > 0 else 0.0
+    mz = sum_z / denom if active_count > 0 else 0.0
+    return {
+        "point_count": point_count,
+        "active_point_count": active_count,
+        "mx_final": mx,
+        "my_final": my,
+        "mz_final": mz,
+        "m_norm_final": math.sqrt(mx * mx + my * my + mz * mz),
+        "norm_error_max": norm_err_max if active_count > 0 else 0.0,
+    }
+
+
+def _read_zarr_v2_stdlib_last_frame(dataset_dir: Path) -> list[tuple[float, float, float]] | None:
+    """Lightweight stdlib fallback for uncompressed/zlib single-chunk Zarr v2 vector arrays."""
+    meta_path = dataset_dir / ".zarray"
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    shape = meta.get("shape")
+    chunks = meta.get("chunks")
+    dtype = str(meta.get("dtype") or "")
+    if not isinstance(shape, list) or not shape or shape[-1] != 3:
+        return None
+    if not isinstance(chunks, list) or len(chunks) != len(shape):
+        return None
+    if any(int(c) < int(s) for c, s in zip(chunks, shape)):
+        return None
+    fmt_map = {"<f4": ("<", "f", 4), ">f4": (">", "f", 4), "<f8": ("<", "d", 8), ">f8": (">", "d", 8)}
+    if dtype not in fmt_map:
+        return None
+    endian, code, itemsize = fmt_map[dtype]
+    chunk_key = ".".join("0" for _ in shape)
+    chunk_path = dataset_dir / chunk_key
+    if not chunk_path.is_file():
+        return None
+    try:
+        raw = chunk_path.read_bytes()
+    except OSError:
+        return None
+    compressor = meta.get("compressor")
+    if isinstance(compressor, dict):
+        cid = str(compressor.get("id") or "").lower()
+        if cid in ("zlib", "gzip"):
+            try:
+                raw = zlib.decompress(raw, 16 + zlib.MAX_WBITS if cid == "gzip" else zlib.MAX_WBITS)
+            except zlib.error:
+                return None
+        elif cid:
+            return None
+    total_elems = 1
+    for dim in shape:
+        total_elems *= int(dim)
+    if len(raw) < total_elems * itemsize:
+        return None
+    values = struct.unpack(f"{endian}{total_elems}{code}", raw[: total_elems * itemsize])
+    if len(shape) >= 3:
+        frame_elems = total_elems // int(shape[0])
+        frame_vals = values[(int(shape[0]) - 1) * frame_elems :]
+    else:
+        frame_vals = values
+    n_vecs = len(frame_vals) // 3
+    return [(float(frame_vals[i * 3]), float(frame_vals[i * 3 + 1]), float(frame_vals[i * 3 + 2])) for i in range(n_vecs)]
+
+
+def _read_zarr_final_magnetization(stage_dir: Path) -> tuple[dict[str, Any], str] | None:
+    """Locate a Zarr store in stage_dir and summarize its final magnetization frame."""
+    if not stage_dir.is_dir():
+        return None
+    zarr_roots: list[Path] = []
+    if stage_dir.name.endswith(".zarr"):
+        zarr_roots.append(stage_dir)
+    try:
+        for child in sorted(stage_dir.iterdir()):
+            if child.is_dir() and not child.is_symlink() and child.name.endswith(".zarr"):
+                zarr_roots.append(child)
+    except OSError:
+        return None
+
+    candidate_datasets = ("m", "magnetization", "fields/m", "fields/magnetization", "values")
+    for zroot in zarr_roots:
+        # 1. Prefer zarr + numpy when installed in the runtime container.
+        try:
+            import numpy as _np  # type: ignore[import-not-found]
+            import zarr as _zarr  # type: ignore[import-not-found]
+
+            store = _zarr.open(str(zroot), mode="r")
+            for ds_name in candidate_datasets:
+                if ds_name in store:
+                    arr = store[ds_name]
+                    shape = getattr(arr, "shape", ())
+                    if shape and shape[-1] == 3:
+                        frame = _np.asarray(arr[-1] if len(shape) >= 3 else arr[...], dtype=float).reshape(-1, 3)
+                        stats = _summarize_magnetization_vectors(frame.tolist())
+                        if stats is not None:
+                            rel_ds = f"{zroot.name}/{ds_name}"
+                            return stats, rel_ds
+        except Exception:
+            pass
+
+        # 2. Pure-stdlib fallback for Zarr v2 datasets.
+        for ds_name in candidate_datasets:
+            ds_dir = zroot / ds_name
+            if not ds_dir.is_dir():
+                continue
+            vecs = _read_zarr_v2_stdlib_last_frame(ds_dir)
+            if vecs is not None:
+                stats = _summarize_magnetization_vectors(vecs)
+                if stats is not None:
+                    return stats, f"{zroot.name}/{ds_name}"
+    return None
+
+
 def _extract_problem_m0_vec(problem: Any) -> tuple[float, float, float] | None:
     magnets = getattr(problem, "magnets", ()) or ()
     if not magnets:
@@ -885,6 +1038,7 @@ def execute_captured_study(
                 "steps": steps,
                 "provenance": native_prov,
                 "explicit_m_reset": has_explicit_m_reset,
+                "output_dir": Path(getattr(res, "output_dir", None) or stage_out_dir),
             }
         )
         prev_final_m = getattr(res, "final_magnetization", None)
@@ -944,6 +1098,67 @@ def execute_captured_study(
         val = _extract_attr_float(final_step, *attr_names)
         if val is not None:
             observables[key] = val
+
+    # Compute active-point magnetization summary from final_magnetization or Zarr when needed
+    # and always emit m_norm_final + final_m_summary.json for MuMax3 parity comparisons.
+    final_stage_rec = stage_results[-1]
+    final_m_summary: dict[str, Any] | None = None
+    has_step_m = all(k in observables for k in ("mx_final", "my_final", "mz_final"))
+    field_stats = _summarize_magnetization_vectors(
+        getattr(final_stage_rec["result"], "final_magnetization", None)
+    )
+    field_source: str | None = "final_magnetization" if field_stats is not None else None
+    zarr_rel_path: str | None = None
+    if field_stats is None and not has_step_m:
+        zarr_found = _read_zarr_final_magnetization(Path(final_stage_rec["output_dir"]))
+        if zarr_found is not None:
+            field_stats, zarr_rel_path = zarr_found
+            field_source = "zarr"
+
+    if not has_step_m and field_stats is not None:
+        observables["mx_final"] = field_stats["mx_final"]
+        observables["my_final"] = field_stats["my_final"]
+        observables["mz_final"] = field_stats["mz_final"]
+        observables["m_norm_final"] = field_stats["m_norm_final"]
+        final_m_summary = {
+            "source": field_source,
+            "point_count": field_stats["point_count"],
+            "active_point_count": field_stats["active_point_count"],
+            "mx_final": field_stats["mx_final"],
+            "my_final": field_stats["my_final"],
+            "mz_final": field_stats["mz_final"],
+            "m_norm_final": field_stats["m_norm_final"],
+            "norm_error_max": field_stats["norm_error_max"],
+            **({"zarr_path": zarr_rel_path} if zarr_rel_path else {}),
+        }
+    elif has_step_m:
+        mx_f = float(observables["mx_final"])
+        my_f = float(observables["my_final"])
+        mz_f = float(observables["mz_final"])
+        m_norm_f = math.sqrt(mx_f * mx_f + my_f * my_f + mz_f * mz_f)
+        observables["m_norm_final"] = m_norm_f
+        final_m_summary = {
+            "source": "steps",
+            "mx_final": mx_f,
+            "my_final": my_f,
+            "mz_final": mz_f,
+            "m_norm_final": m_norm_f,
+            **(
+                {
+                    "point_count": field_stats["point_count"],
+                    "active_point_count": field_stats["active_point_count"],
+                    "norm_error_max": field_stats["norm_error_max"],
+                }
+                if field_stats is not None
+                else {}
+            ),
+        }
+
+    if final_m_summary is not None:
+        (target_dir / "final_m_summary.json").write_text(
+            json.dumps(final_m_summary, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
     # Automatically compute two-stage energy conservation ratio when 2+ stages report E_total.
     if len(stage_results) >= 2:

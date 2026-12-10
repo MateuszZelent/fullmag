@@ -172,6 +172,133 @@ class NativeStageEvidenceTests(unittest.TestCase):
         self.assertIsNone(result["gpu_model"])
         self.assertIsNone(result["run_id"])
 
+    def test_emits_m_norm_final_and_final_m_summary_from_steps(self):
+        self.execute_gpu_stages(native_records, allocated=GPU_B)
+        obs = json.loads((self.root / "observables.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(obs["mx_final"], 1.0)
+        self.assertAlmostEqual(obs["my_final"], 0.0)
+        self.assertAlmostEqual(obs["mz_final"], 0.0)
+        self.assertAlmostEqual(obs["m_norm_final"], 1.0)
+        summary_path = self.root / "final_m_summary.json"
+        self.assertTrue(summary_path.is_file())
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        self.assertEqual(summary["source"], "steps")
+        self.assertAlmostEqual(summary["m_norm_final"], 1.0)
+
+    def test_falls_back_to_final_magnetization_active_cells_when_steps_omit_m(self):
+        runtime = SimpleNamespace(backend_target="fdm", device_target="cpu", execution_precision="double", execution_mode="strict")
+        problem = SimpleNamespace(runtime=runtime)
+
+        class RelaxSim:
+            def __init__(self, _):
+                pass
+
+            def run(self, *, until, output_dir):
+                root = Path(output_dir)
+                write_records(root, *native_records(root, gpu=None))
+                return SimpleNamespace(
+                    status="completed",
+                    output_dir=output_dir,
+                    backend="fdm",
+                    mode="strict",
+                    precision="double",
+                    steps=[{"time": until, "e_total": -2.5e-18}],
+                    final_magnetization=[
+                        [0.0, 0.0, 1.0],
+                        [0.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                    ],
+                )
+
+        stages = [SimpleNamespace(stage_id="relax_1", problem=problem, default_until_seconds=1e-12)]
+        spec = {"device": "cpu", "discretization": "fdm", "precision": "double", "execution_mode": "strict"}
+        execute_captured_study(
+            fm_module=SimpleNamespace(Simulation=RelaxSim),
+            captured_stages=stages,
+            workspace_problem=None,
+            script_globals={},
+            out_dir=self.root,
+            spec=spec,
+        )
+        obs = json.loads((self.root / "observables.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(obs["mx_final"], 0.0)
+        self.assertAlmostEqual(obs["my_final"], 0.0)
+        self.assertAlmostEqual(obs["mz_final"], 1.0)
+        self.assertAlmostEqual(obs["m_norm_final"], 1.0)
+        summary = json.loads((self.root / "final_m_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["source"], "final_magnetization")
+        self.assertEqual(summary["point_count"], 3)
+        self.assertEqual(summary["active_point_count"], 2)
+        self.assertAlmostEqual(summary["norm_error_max"], 0.0)
+
+    def test_falls_back_to_zarr_magnetization_dataset_when_steps_and_final_m_absent(self):
+        import struct
+
+        runtime = SimpleNamespace(backend_target="fdm", device_target="cpu", execution_precision="double", execution_mode="strict")
+        problem = SimpleNamespace(runtime=runtime)
+
+        class ZarrOnlySim:
+            def __init__(self, _):
+                pass
+
+            def run(self, *, until, output_dir):
+                root = Path(output_dir)
+                write_records(root, *native_records(root, gpu=None))
+                m_dir = root / "fields.zarr" / "m"
+                m_dir.mkdir(parents=True, exist_ok=True)
+                (root / "fields.zarr" / ".zgroup").write_text(json.dumps({"zarr_format": 2}), encoding="utf-8")
+                (m_dir / ".zarray").write_text(
+                    json.dumps(
+                        {
+                            "zarr_format": 2,
+                            "shape": [2, 2, 3],
+                            "chunks": [2, 2, 3],
+                            "dtype": "<f8",
+                            "compressor": None,
+                            "fill_value": 0.0,
+                            "order": "C",
+                            "filters": None,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                # Frame 0: (1, 0, 0); Frame 1 (final): (0.6, 0.8, 0.0) and (0.6, 0.8, 0.0)
+                vals = [
+                    1.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                    0.6, 0.8, 0.0, 0.6, 0.8, 0.0,
+                ]
+                (m_dir / "0.0.0").write_bytes(struct.pack("<12d", *vals))
+                return SimpleNamespace(
+                    status="completed",
+                    output_dir=output_dir,
+                    backend="fdm",
+                    mode="strict",
+                    precision="double",
+                    steps=[{"time": until, "e_total": -1.0e-18}],
+                    final_magnetization=None,
+                )
+
+        stages = [SimpleNamespace(stage_id="relax_zarr", problem=problem, default_until_seconds=1e-12)]
+        spec = {"device": "cpu", "discretization": "fdm", "precision": "double", "execution_mode": "strict"}
+        execute_captured_study(
+            fm_module=SimpleNamespace(Simulation=ZarrOnlySim),
+            captured_stages=stages,
+            workspace_problem=None,
+            script_globals={},
+            out_dir=self.root,
+            spec=spec,
+        )
+        obs = json.loads((self.root / "observables.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(obs["mx_final"], 0.6, places=6)
+        self.assertAlmostEqual(obs["my_final"], 0.8, places=6)
+        self.assertAlmostEqual(obs["mz_final"], 0.0, places=6)
+        self.assertAlmostEqual(obs["m_norm_final"], 1.0, places=6)
+        summary = json.loads((self.root / "final_m_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["source"], "zarr")
+        self.assertEqual(summary["point_count"], 2)
+        self.assertEqual(summary["active_point_count"], 2)
+        self.assertTrue(str(summary["zarr_path"]).endswith("fields.zarr/m"))
+
 
 if __name__ == "__main__":
     unittest.main()
