@@ -1,5 +1,6 @@
 """Regression tests for the bounded automatic FEM grading search."""
 
+import os
 from types import SimpleNamespace
 
 import numpy as np
@@ -7,6 +8,8 @@ import pytest
 
 from fullmag.meshing import _automatic_mesh as auto
 from fullmag.meshing import _field_mesh_size as indicators
+from fullmag.meshing._magnetostatic_reference import MagnetostaticReference
+from fullmag.runtime.loader import load_problem_from_script
 
 
 def mesh_with_air_pair(extra=False):
@@ -142,3 +145,38 @@ def test_infeasible_initial_floor_is_an_error():
     size = auto.LocalSize(auto.AIR_OWNER, np.zeros(3), np.ones(3), 0.1, "test")
     with pytest.raises(ValueError, match="automatic mesh floor conflict"):
         auto._local_descriptors([size], {"airbox_hmin": 0.2}, {}, 1.0, {})
+
+
+@pytest.mark.skipif(os.environ.get("FULLMAG_RUN_GMSH_TESTS") == "0", reason="Gmsh regression disabled")
+def test_potential_cap_does_not_coarsen_boundary_estimator(tmp_path, monkeypatch):
+    pytest.importorskip("gmsh")
+
+    # A zero reference isolates spacing from the field-dependent box search.
+    def zero_field(self, points_m, quadrature=None):
+        return np.zeros(len(points_m)), np.zeros((len(points_m), 3))
+
+    monkeypatch.setattr(MagnetostaticReference, "sample", zero_field)
+    monkeypatch.setenv("FULLMAG_FEM_MESH_CACHE_DIR", str(tmp_path / "cache"))
+    script = tmp_path / "small_budget.py"
+    script.write_text("""import fullmag as fm
+study = fm.study("small_budget")
+study.engine("fem")
+study.device("cpu", precision="double")
+study.universe(mode="auto")
+body = study.geometry(fm.Box((8e-9, 8e-9, 8e-9)), name="cube")
+body.Ms = 800e3
+body.Aex = 13e-12
+body.m = fm.texture.uniform(1, 0, 0)
+body.mesh(hmax=4e-9)
+study.demag(realization="poisson_robin")
+study.airbox.auto(True, field_atol=3000.0, field_rtol=0.04, max_dofs=20000)
+study.stages.add_relax(stage_id="prepare", algorithm="projected_gradient_bb", max_steps=1)
+""")
+    problem = load_problem_from_script(script, lightweight_assets=True).problem
+    ir = problem.to_ir(include_geometry_assets=True)
+    report = ir["problem_meta"]["runtime_metadata"]["automatic_mesh_result"]
+    chosen = report["attempts"][report["selected_attempt"] - 1]
+    first_box = report["extent"]["candidates"][0]
+    assert not first_box["spacing_adapted_to_budget"]
+    assert chosen["potential_dofs"] <= report["max_potential_dofs"] == 20_000
+    assert first_box["fine_dofs"] > report["max_potential_dofs"]

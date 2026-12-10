@@ -184,7 +184,7 @@ sets a lower bound for candidate clearance.
 | `study.airbox.auto.enabled` | bool | required | $1$ | Boolean from the active study context | Enable airbox extent and air sizing | FEM CPU/GPU | `automatic.airbox presence` |
 | `study.airbox.auto.field_atol` | float or None | None (1000 A/m at Prepare) | $\mathrm{A\,m^{-1}}$ | Finite, strictly positive, enabled request | Set the absolute field tolerance | FEM CPU/GPU | `automatic.airbox.field_atol` |
 | `study.airbox.auto.field_rtol` | float or None | None (0.02 at Prepare) | $1$ | Finite, nonnegative, enabled request | Set the relative field tolerance | FEM CPU/GPU | `automatic.airbox.field_rtol` |
-| `study.airbox.auto.max_dofs` | int or None | None (no authored cap) | $1$ | Positive safe integer up to 2**53 - 1, enabled request | Limit potential DOF | FEM CPU/GPU | `automatic.airbox.max_dofs` |
+| `study.airbox.auto.max_dofs` | int or None | None (no authored cap) | $1$ | Positive safe integer up to 2**53 - 1, enabled request | Limit FEM potential DOF | FEM CPU/GPU | `automatic.airbox.max_dofs` |
 | `body.mesh.auto.enabled` | bool | required | $1$ | Boolean on a magnetic body in the active study context | Select the body for local sizing | FEM CPU/GPU | `automatic.body_object_ids` |
 
 (fem-auto-problem-ir)=
@@ -235,7 +235,15 @@ Both devices use OCC Tet4 preparation on the host. The pilot supplies oriented
 facets and the initial P1 magnetization. The reference evaluator cancels
 interior faces with equal traces. Two finite-volume resolutions estimate the
 harmonic cutoff correction. The preparation tests increasing clearances and
-selects the first box meeting the reported cutoff budget.
+selects the first box meeting the reported cutoff budget. Its probe regions
+are the sampled magnetic bodies and detected clearances. Planar monitors
+sample the resulting domain and can include empty pixels outside it.
+
+The authored `max_dofs` limits each candidate's P2 potential space and is
+recorded as `max_potential_dofs`. The harmonic estimator has its own limit
+of 100,000 finite-volume cells, recorded as `extent.max_dofs`. Each box
+records the two grid resolutions and whether this internal limit required
+coarser sampling. Tightening the FEM cap leaves both grids unchanged.
 
 The final mesh receives separate local limits for air and magnetic owners.
 Shared facets receive the strictest incident field. The geometric checks trace

@@ -24,7 +24,7 @@ from ._mesh_features import discover_features, measure_features
 from ._mesh_targets import SharedDomainBuildReport
 
 
-ALGORITHM = "fullmag.automatic-fem-mesh.v2"
+ALGORITHM = "fullmag.automatic-fem-mesh.v3"
 GROWTH_PROFILES = (1.50, 1.30, 1.15)
 MAX_PROFILE_ATTEMPTS = 3
 DEFAULT_FIELD_ATOL = 1000.0
@@ -413,7 +413,7 @@ def realize_automatic_mesh(geometries, hints, *, universe, workflow, source_inpu
             reference, (body_low, body_high), probes,
             padding_m=np.maximum(base.get("padding") or (0, 0, 0), np.max(span) * 0.125),
             fixed_bounds_m=fixed, boundary=qualified, field_atol=0.3 * resolution_atol,
-            field_rtol=0.3 * resolution_rtol, max_dofs=budget,
+            field_rtol=0.3 * resolution_rtol,
         )
         bounds = tuple(np.asarray(point, dtype=float) for point in choice.bounds_m)
         extent_report = choice.report
@@ -490,6 +490,7 @@ def realize_automatic_mesh(geometries, hints, *, universe, workflow, source_inpu
         "texture_pilot": body_report,
         "pilot_tetrahedra": int(pilot.n_elements),
         "potential_order": 2 if do_air else None,
+        "max_potential_dofs": budget,
         "attempts": history,
         "selected_attempt": best.attempt,
         "seconds": monotonic() - started,

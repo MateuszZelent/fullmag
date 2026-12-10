@@ -475,7 +475,7 @@
         "default": "None (no authored cap)",
         "si_unit": "1",
         "validation": "Positive safe integer up to 2**53 - 1, enabled request",
-        "meaning": "Limit potential DOF",
+        "meaning": "Limit FEM potential DOF",
         "backend_support": "FEM CPU/GPU",
         "problem_ir": "automatic.airbox.max_dofs"
       },
