@@ -613,6 +613,16 @@ def build_proof(read_control: Read, read_store: Read, *, iteration: str,
     process = drain.get("process_receipt", {})
     process_fields = {"schema", "state", "api_pid", "api_exit_code", "accepted_store",
                       "bootstrap", "qualification", "service_owner", "terminal_service_owner"}
+    require(isinstance(process, dict), "native process receipt is partial or unsupported")
+    # Older v1 receipts predate the launcher-owned API UUID. If present it
+    # must match the pinned preflight, which is also checked against RunIntent.
+    if "api_instance_id" in process:
+        api_id = process["api_instance_id"]
+        require(isinstance(api_id, str) and api_id == preflight.get("api_instance_id")
+                and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", api_id)
+                and api_id != "00000000-0000-0000-0000-000000000000",
+                "native process API identity is invalid or differs from the session")
+        process_fields.add("api_instance_id")
     recovery_annotations = {"container_recovery", "container_recovery_authorization"}
     terminal_annotation = {"terminal_observation"}
     supported_process_shapes = (

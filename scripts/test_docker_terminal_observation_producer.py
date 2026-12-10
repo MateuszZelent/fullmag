@@ -308,6 +308,44 @@ class ProducerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.build()
 
+    def bind_process_api(self, api_id):
+        self.change_preflight(lambda value: value.update(
+            api_instance_id=api_id, request_scope_epoch=f"{api_id}:1"))
+        self.mutate(f"runs/{RUN}/run_intent.json", lambda value:
+                    value["specification"]["parameters"]["live_workspace"].update(
+                        api_instance_id=api_id), self.store)
+        self.change_native(lambda value: value.update(api_instance_id=api_id))
+
+    def test_drained_process_api_matches_the_pinned_session_and_preserves_raw_drain(self):
+        self.bind_process_api("346dfd7e-f50e-450a-ad3e-97a42d8e2ddc")
+        proof = self.build()
+        self.assertEqual(proof["drain_sha256"], producer.sha(self.control[BASE + "backend-drain.json"]))
+        self.assertEqual(proof["run_id"], RUN)
+        self.assertNotIn("api_instance_id", proof)
+
+    def test_foreign_process_api_is_rejected_even_after_rehashing_the_drain(self):
+        self.bind_process_api("346dfd7e-f50e-450a-ad3e-97a42d8e2ddc")
+        self.change_native(lambda value: value.update(api_instance_id="20677930-1755-4bb2-aa0f-7a6f6cf33b74"))
+        with self.assertRaisesRegex(ValueError, "native process API identity"):
+            self.build()
+
+    def test_matching_invalid_process_api_is_rejected(self):
+        for invalid in (None, 42, "", "fixture-api", "00000000-0000-0000-0000-000000000000",
+                        "346DFD7E-F50E-450A-AD3E-97A42D8E2DDC"):
+            with self.subTest(invalid=invalid):
+                self.bind_process_api(invalid)
+                with self.assertRaisesRegex(ValueError, "native process API identity"):
+                    self.build()
+
+    def test_process_api_does_not_allow_unknown_fields_or_partial_recovery(self):
+        for key in ("shutdown_error", "container_recovery", "container_recovery_authorization"):
+            with self.subTest(key=key):
+                self.control = dict(self.controls)
+                self.bind_process_api("346dfd7e-f50e-450a-ad3e-97a42d8e2ddc")
+                self.change_native(lambda value: value.update({key: {}}))
+                with self.assertRaisesRegex(ValueError, "partial or unsupported"):
+                    self.build()
+
     def test_partial_native_receipt_is_rejected(self):
         self.change_native(lambda value: value.update(shutdown_error="unknown"))
         with self.assertRaises(ValueError):
