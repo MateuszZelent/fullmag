@@ -641,6 +641,18 @@
       "responsibility": "Retain omitted GPU defaults and CPU PETSc sentinels; reject signed negative iteration budgets before conversion."
     },
     {
+      "id": "source-floquet-gpu-path-cache",
+      "path": "crates/fullmag-runner/src/native_fem.rs",
+      "symbol": "ModalGpuPathCache",
+      "responsibility": "Own the native cuDSS cache across a serial GPU path and release it when the path returns."
+    },
+    {
+      "id": "source-floquet-gpu-cache-contract",
+      "path": "backends/fem/tests/frequency_domain/gpu_floquet_modal_pencil_contract.cpp",
+      "symbol": "void verify_gpu_floquet_modal_pencil",
+      "responsibility": "Check cross-sample symbolic reuse, separate path ownership and frequency parity against the native dense oracle."
+    },
+    {
       "id": "source-floquet-factor-phase-log",
       "path": "backends/fem/cpu/frequency_domain/modal/floquet_modal_solver.cpp",
       "symbol": "emit_floquet_factor_phase_marker",

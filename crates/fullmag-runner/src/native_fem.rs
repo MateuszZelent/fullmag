@@ -204,6 +204,33 @@ mod mesh_preparation;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub use mesh_preparation::prepare_fem_mesh_space;
 
+/// Own the native cuDSS cache for the synchronous k-point loop on this thread.
+#[cfg(feature = "fem-gpu")]
+pub(crate) struct ModalGpuPathCache(std::marker::PhantomData<std::rc::Rc<()>>);
+
+#[cfg(feature = "fem-gpu")]
+impl ModalGpuPathCache {
+    pub(crate) fn begin() -> Result<Option<Self>, RunError> {
+        // SAFETY: the guard cannot move to another thread. Only the owner
+        // that successfully began the cache can call its matching end.
+        match unsafe { ffi::fullmag_fem_modal_gpu_path_cache_begin_v1() } {
+            ffi::FULLMAG_FEM_OK => Ok(Some(Self(std::marker::PhantomData))),
+            ffi::FULLMAG_FEM_ERR_UNAVAILABLE => Ok(None),
+            status => Err(RunError {
+                message: format!("cannot begin native GPU k-path cache (status {status})"),
+            }),
+        }
+    }
+}
+
+#[cfg(feature = "fem-gpu")]
+impl Drop for ModalGpuPathCache {
+    fn drop(&mut self) {
+        // SAFETY: Drop runs on the same thread that entered the cache.
+        unsafe { ffi::fullmag_fem_modal_gpu_path_cache_end_v1() }
+    }
+}
+
 /// Release the process-owned GPU modal runtime after the last native job.
 #[cfg(feature = "fem-gpu")]
 pub fn finalize_native_fem_gpu_modal_runtime() -> Result<(), i32> {

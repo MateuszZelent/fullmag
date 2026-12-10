@@ -3997,6 +3997,8 @@ extern "C" {
     pub fn fullmag_fem_frequency_domain_result_v20_destroy(
         result: *mut FullmagFemFrequencyDomainResultV20,
     );
+    pub fn fullmag_fem_modal_gpu_path_cache_begin_v1() -> i32;
+    pub fn fullmag_fem_modal_gpu_path_cache_end_v1();
     pub fn fullmag_fem_modal_eigen_gpu_runtime_finalize() -> i32;
     pub fn fullmag_fem_compute_p2_tet4_edge_dofs(
         mesh: *const fullmag_fem_mesh_desc,

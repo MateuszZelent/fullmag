@@ -79,6 +79,7 @@ extern "C" PetscErrorCode PetscObjectGetId(PetscObject, PetscObjectId *);
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -130,19 +131,19 @@ bool is_non_hermitian_gpu_problem(
 
 bool destroy_cached_gpu_context_locked() noexcept;
 #if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
-gpu::AugmentedModalGpuSession *&cached_cudss_modal_session() noexcept
+// A serial KPath lends its cache to its per-sample native scopes. Concurrent
+// paths run on different threads and never borrow each other's GPU resources.
+thread_local std::optional<std::unique_ptr<gpu::AugmentedModalGpuSession>> path_cudss_session;
+
+std::unique_ptr<gpu::AugmentedModalGpuSession> &cached_cudss_modal_session() noexcept
 {
-    static gpu::AugmentedModalGpuSession *session = nullptr;
-    return session;
+    static std::unique_ptr<gpu::AugmentedModalGpuSession> unscoped_session;
+    return path_cudss_session ? *path_cudss_session : unscoped_session;
 }
 
 void release_cached_cudss_modal_session_locked() noexcept
 {
-    gpu::AugmentedModalGpuSession *session = cached_cudss_modal_session();
-    if (session != nullptr) {
-        delete session;
-        cached_cudss_modal_session() = nullptr;
-    }
+    cached_cudss_modal_session().reset();
 }
 #endif
 #if PETSC_VERSION_LT(3, 13, 0)
@@ -5169,6 +5170,22 @@ FrequencyDomainStatus solve_gpu_frequency_window_locked(
 
 } // namespace
 
+#if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
+bool begin_modal_gpu_path_cache() noexcept
+{
+    if (path_cudss_session) return false;
+    path_cudss_session.emplace();
+    return true;
+}
+
+void end_modal_gpu_path_cache() noexcept
+{
+    const std::lock_guard<std::mutex> lock(
+        fullmag::fem::runtime::petsc_slepc_process_mutex());
+    path_cudss_session.reset();
+}
+#endif
+
 bool begin_modal_gpu_native_scope_v1(
     const std::uint8_t *session_context_sha256,
     std::uint64_t *token) noexcept
@@ -5233,7 +5250,9 @@ bool finish_modal_gpu_native_scope_v1(
         const std::lock_guard<std::mutex> lock(
             fullmag::fem::runtime::petsc_slepc_process_mutex());
 #if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
-        release_cached_cudss_modal_session_locked();
+        if (!path_cudss_session) {
+            release_cached_cudss_modal_session_locked();
+        }
 #endif
         GpuPersistentContext *cached = cached_gpu_context();
         if (cached != nullptr && cached->stage_owner_token == token) {
@@ -5374,14 +5393,14 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        auto *&session = cached_cudss_modal_session();
+        auto &session = cached_cudss_modal_session();
         if (session == nullptr) {
             auto created = gpu::AugmentedModalGpuSession::create(&failure);
             if (!created) {
                 return report_failure(FrequencyDomainStatus::operator_error,
                     failure != nullptr ? failure : "cudss_session_init_failed");
             }
-            session = created.release();
+            session = std::move(created);
         }
         const auto setup_begin = fullmag::fem::cuda_trace::host_activity_timestamp_ns();
         const auto solve_begin = std::chrono::steady_clock::now();

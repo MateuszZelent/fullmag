@@ -3972,6 +3972,15 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
         precomputed: RefCell::new(precomputed),
         parallel_report,
     };
+    #[cfg(feature = "fem-gpu")]
+    let path_cache = if engine == FemEngine::NativeGpu
+        && total_samples > 1
+        && native_gpu_modal_window_has_floquet_dynamic_demag_path(plan)
+    {
+        crate::native_fem::ModalGpuPathCache::begin()?
+    } else {
+        None
+    };
     let path_solve = match pool_interruption {
         Some((_, accepted_prefix_len)) => run_path_prefix_or_single_controlled(
             &adapter,
@@ -3989,6 +3998,8 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
             plan.mode_tracking.as_ref(),
         ),
     };
+    #[cfg(feature = "fem-gpu")]
+    drop(path_cache);
     let (mut path_result, direct_interruption) = match path_solve {
         Ok(PathSolveOutcome::Completed(result)) => (result, None),
         Ok(PathSolveOutcome::Interrupted {
@@ -4053,7 +4064,9 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
     {
         path_result.solver_model = crate::eigen::EigenSolverModel::ProductionCpuShiftInvert;
     }
-    if (periodic_airbox_k0_runtime_supported(plan) || open_airbox_k0_runtime)
+    if (periodic_airbox_k0_runtime_supported(plan)
+        || open_airbox_k0_runtime
+        || homogeneous_floquet_gpu_cudss_sample_identity(plan, &path_result).is_some())
         && engine == FemEngine::NativeGpu
     {
         path_result.solver_model = crate::eigen::EigenSolverModel::ProductionGpuModalDeviceKrylov;
