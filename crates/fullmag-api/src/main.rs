@@ -1367,6 +1367,7 @@ mod realtime_change_tests {
                 max_torque_Apm: 0.0,
                 max_torque_T: 0.0,
                 per_object_scalars: HashMap::new(),
+                direct_spin_torque: None,
                 table_expressions: Vec::new(),
             },
             terminal,

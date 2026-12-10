@@ -1919,6 +1919,8 @@ enum NativeFemPreviewObservable {
     HDrive,
     HEff,
     Torque,
+    TorqueStt,
+    TorqueSot,
     HAni,
     HDmi,
     HMel,
@@ -1939,6 +1941,8 @@ impl NativeFemPreviewObservable {
             QuantityId::HDrive => Self::HDrive,
             QuantityId::HEff => Self::HEff,
             QuantityId::Torque => Self::Torque,
+            QuantityId::TorqueStt => Self::TorqueStt,
+            QuantityId::TorqueSot => Self::TorqueSot,
             QuantityId::HAni => Self::HAni,
             QuantityId::HDmi => Self::HDmi,
             QuantityId::HMel => Self::HMel,
@@ -1980,6 +1984,12 @@ fn fem_preview_observable(quantity: &str) -> Result<ffi::fullmag_fem_observable,
         }
         NativeFemPreviewObservable::Torque => {
             ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_TORQUE
+        }
+        NativeFemPreviewObservable::TorqueStt => {
+            ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_TORQUE_STT
+        }
+        NativeFemPreviewObservable::TorqueSot => {
+            ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_TORQUE_SOT
         }
         NativeFemPreviewObservable::HAni => {
             ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_ANI
@@ -10254,6 +10264,51 @@ impl NativeFemBackend {
         })
     }
 
+    pub(crate) fn sample_direct_spin_torque(
+        &self,
+        plan: &fullmag_ir::FemPlanIR,
+        stats: &mut StepStats,
+    ) -> Result<(), RunError> {
+        let sot = plan.spin_torque_contract.as_ref().filter(|contract| {
+            contract.formula_version == "prescribed_sot.fullmag.v1"
+        });
+        let stt = has_zhang_li_stt(plan) || has_slonczewski_stt(plan);
+        if !stt && sot.is_none() {
+            return Ok(());
+        }
+        let max_norm = |quantity| -> Result<f64, RunError> {
+            let observable = fem_preview_observable(quantity)?;
+            let field = self.copy_field(observable, plan.mesh.nodes.len())?;
+            if field.iter().flatten().any(|value| !value.is_finite()) {
+                return Err(RunError {
+                    message: format!("native FEM {quantity} observation is non-finite"),
+                });
+            }
+            Ok(field.iter().map(|[x, y, z]| x.hypot(*y).hypot(*z)).fold(0.0, f64::max))
+        };
+        let prescribed_sot_current_density_am2 = if let Some(contract) = sot {
+            // The FEM SOT descriptor uses an absolute clock, including after resume.
+            let multiplier = contract.sot_envelope.as_ref().map_or(Ok(1.0), |envelope| {
+                crate::time_envelope::evaluate_time_envelope(envelope, stats.time)
+            }).map_err(|message| RunError { message })?;
+            let current = contract.sot_current_density.map(|density| density * multiplier);
+            if current.is_some_and(|value| !value.is_finite()) {
+                return Err(RunError {
+                    message: "prescribed SOT current density observation is non-finite".to_owned(),
+                });
+            }
+            current
+        } else {
+            None
+        };
+        stats.direct_spin_torque = Some(crate::DirectSpinTorqueSample {
+            max_stt_per_s: stt.then(|| max_norm("torque_stt")).transpose()?,
+            max_sot_per_s: sot.map(|_| max_norm("torque_sot")).transpose()?,
+            prescribed_sot_current_density_am2,
+        });
+        Ok(())
+    }
+
     fn copy_named_preview_vector_field(
         &self,
         name: &str,
@@ -16680,7 +16735,7 @@ mod tests {
         let expected_h_eff = vec![[0.0, 0.0, 0.0]; plan.mesh.nodes.len()];
         let mut backend = NativeFemBackend::create(plan)
             .unwrap_or_else(|error| panic!("{label} native FEM stage-time SOT create: {error}"));
-        let stats = backend
+        let mut stats = backend
             .step(plan.fixed_timestep.expect("fixed dt"))
             .unwrap_or_else(|error| panic!("{label} native FEM stage-time SOT step: {error}"));
         let actual_m = backend
@@ -16689,6 +16744,27 @@ mod tests {
         let actual_h_eff = backend
             .copy_h_eff(plan.mesh.nodes.len())
             .expect("copy stage-time SOT H_eff");
+        let observed = backend.copy_field(
+            fem_preview_observable("torque_sot").expect("SOT observable"),
+            plan.mesh.nodes.len(),
+        ).expect("accepted SOT field");
+        let expected = actual_m.iter().map(|&m| {
+            canonical_prescribed_sot_rhs_reference_at_time(plan, m, stats.time)
+        }).collect::<Vec<_>>();
+        assert_vector_field_close("accepted SOT field", &observed, &expected, 5e-7, 1e-8);
+        backend.sample_direct_spin_torque(plan, &mut stats).expect("SOT scalar observation");
+        let sample = stats.direct_spin_torque.expect("SOT scalar sample");
+        let peak = expected.iter().map(|[x, y, z]| x.hypot(*y).hypot(*z)).fold(0.0, f64::max);
+        assert_scalar_close("accepted peak SOT", sample.max_sot_per_s.unwrap(), peak, 5e-7, 1e-8);
+        assert_eq!(sample.max_stt_per_s, None);
+        let expected_current = 1.0e11 * (1.0 + 0.5 * (2.0 * std::f64::consts::PI * 1.0e12 * stats.time).sin());
+        assert_scalar_close(
+            "accepted prescribed current density",
+            sample.prescribed_sot_current_density_am2.unwrap(),
+            expected_current,
+            1e-12,
+            1e-8,
+        );
         assert_vector_field_close(
             &format!("{label} stage-time SOT m"),
             &actual_m,

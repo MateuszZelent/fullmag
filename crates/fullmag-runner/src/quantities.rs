@@ -418,9 +418,13 @@ fn fem_plan_enables_quantity(plan: &FemPlanIR, id: QuantityId) -> bool {
         QuantityId::VElectric | QuantityId::JCharge => {
             !plan.charge_transport_plans.is_empty() || !plan.spin_transport_plans.is_empty()
         }
-        QuantityId::SpinPotential | QuantityId::SpinCurrentTensor | QuantityId::TorqueStt => {
+        QuantityId::SpinPotential | QuantityId::SpinCurrentTensor => {
             !plan.spin_transport_plans.is_empty()
         }
+        QuantityId::TorqueStt => plan.current_density.is_some() && plan.stt_degree.is_some(),
+        QuantityId::TorqueSot => plan.spin_torque_contract.as_ref().is_some_and(|contract| {
+            contract.formula_version == "prescribed_sot.fullmag.v1"
+        }),
         QuantityId::EEx
         | QuantityId::U
         | QuantityId::Eps
@@ -445,7 +449,6 @@ fn fem_plan_enables_quantity(plan: &FemPlanIR, id: QuantityId) -> bool {
         | QuantityId::MatDind
         | QuantityId::MatDbulk
         | QuantityId::DmDt
-        | QuantityId::TorqueSot
         | QuantityId::UDot
         | QuantityId::EMel
         | QuantityId::EdenEl

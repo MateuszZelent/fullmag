@@ -913,6 +913,14 @@ pub struct CpuFixedCouplingTelemetry {
     pub recovery: CpuFixedTransferDiagnostics,
 }
 
+/// Direct spin-torque observations at the accepted physical time.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DirectSpinTorqueSample {
+    pub max_stt_per_s: Option<f64>,
+    pub max_sot_per_s: Option<f64>,
+    pub prescribed_sot_current_density_am2: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(non_snake_case)]
 pub struct StepStats {
@@ -960,6 +968,8 @@ pub struct StepStats {
     pub mech_max_pcg_iters: u32,
     #[serde(default)]
     pub mech_dt_refactor_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_spin_torque: Option<DirectSpinTorqueSample>,
     pub max_dm_dt: f64,
     /// Maximum total dynamic RHS norm in 1/s.
     ///
@@ -1387,6 +1397,7 @@ impl Default for StepStats {
             mech_amg_coarse_relax_type: 0,
             mech_max_pcg_iters: 0,
             mech_dt_refactor_count: 0,
+            direct_spin_torque: None,
             max_dm_dt: 0.0,
             max_rhs_norm_per_s: 0.0,
             max_rhs_all_norm_per_s: 0.0,

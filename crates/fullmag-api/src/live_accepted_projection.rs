@@ -2533,7 +2533,8 @@ fn accepted_scalar_row_already_projected(
         && previous_row.e_total.to_bits() == row.e_total.to_bits()
         && previous_row.mx.to_bits() == row.mx.to_bits()
         && previous_row.my.to_bits() == row.my.to_bits()
-        && previous_row.mz.to_bits() == row.mz.to_bits();
+        && previous_row.mz.to_bits() == row.mz.to_bits()
+        && previous_row.direct_spin_torque == row.direct_spin_torque;
     if !same_physical_row {
         return false;
     }
@@ -5851,6 +5852,10 @@ async fn apply_projection(
     let scalar_sample = scalar_stats.filter(|stats| stats.kind.is_physical_observation())
         .map(|stats| (stats, crate::types::ScalarRow::from_accepted_stats(stats)))
         .filter(|(_, row)| row.is_physical_observation());
+    use crate::router_v2::handlers::data::tables::observed_direct_spin_columns;
+    let previous_spin_columns = scalar_sample.as_ref().map(|_| {
+        observed_direct_spin_columns(&next.scalar_rows)
+    });
     // A new stage changes the series owner together with its first sample.
     // Keep the previous series available while its successor is being prepared.
     if scalar_sample.is_some()
@@ -5912,6 +5917,9 @@ async fn apply_projection(
             }
         }
     }
+
+    let table_columns_changed = previous_spin_columns
+        .is_some_and(|previous| previous != observed_direct_spin_columns(&next.scalar_rows));
 
     let live_stage_is_newer = live_observation.is_some();
     let live_field = live_observation.filter(|observation| observation.magnetization_values.is_some());
@@ -6162,14 +6170,29 @@ async fn apply_projection(
         }
     }
     crate::router_v2::handlers::sessions::status::record_current_live_heartbeat(state).await;
-    crate::publish_current_live_realtime_batch_changed_since(
-        state,
+    let mut changes = crate::current_live_realtime_changes_since(
         &realtime_state,
         Some(&previous_revisions),
+    );
+    if table_columns_changed {
+        changes.push(crate::schemas::realtime::RealtimeResourceChange {
+            resource: crate::schemas::realtime::RealtimeResourceName::Scalars,
+            revision: realtime_state.revisions.scalars_revision,
+            resource_id: Some("table:default:columns".into()),
+            quantity_ids: Vec::new(),
+            broad: false,
+            domain_generation_id: None,
+            recommended_fetch: Some("/v2/sessions/current/data/tables/default/columns".into()),
+        });
+    }
+    crate::publish_current_live_realtime_resource_changes(
+        state,
+        realtime_state.session_id,
+        realtime_state.run_id,
+        changes,
         true,
         100,
-    )
-    .await
+    ).await
 }
 
 fn install_verified_output_m(

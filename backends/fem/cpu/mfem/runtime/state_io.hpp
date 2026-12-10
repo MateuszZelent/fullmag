@@ -22,7 +22,7 @@ struct Context;
  */
 bool context_sync_gpu_magnetization_to_host(Context &ctx, std::string &error);
 int context_copy_field_f64(
-    const Context &ctx,
+    Context &ctx,
     fullmag_fem_observable observable,
     double *out_xyz,
     uint64_t out_len,

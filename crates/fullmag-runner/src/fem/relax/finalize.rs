@@ -743,6 +743,9 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex(
         let mut publication =
             preview_handoff.take_terminal_publication(elapsed_ns(terminal_preview_started));
         let mut terminal_stats = final_stats.clone();
+        if let Err(error) = backend.sample_direct_spin_torque(plan, &mut terminal_stats) {
+            eprintln!("[fullmag-runner] native FEM terminal spin torque sample: {}", error.message);
+        }
         terminal_stats.cached_preview_wall_time_ns = publication.wall_time_ns;
         terminal_stats.field_materialization_states = publication.materialization_states;
         terminal_stats.wall_time_ns = terminal_stats

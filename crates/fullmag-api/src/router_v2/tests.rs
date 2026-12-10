@@ -2650,6 +2650,7 @@ fn sample_scalar_row(step: u64, time: f64, e_total: f64) -> ScalarRow {
         max_torque_Apm: 2.0,
         max_torque_T: 0.002,
         per_object_scalars: HashMap::new(),
+        direct_spin_torque: None,
         table_expressions: Vec::new(),
     }
 }
@@ -3065,6 +3066,7 @@ async fn test_router_with_runtime_read_models() -> axum::Router {
                 max_torque_Apm: 13.0,
                 max_torque_T: 13.0 * 4.0 * std::f64::consts::PI * 1.0e-7,
                 per_object_scalars: HashMap::new(),
+                direct_spin_torque: None,
                 table_expressions: Vec::new(),
             },
             ScalarRow {
@@ -3096,6 +3098,7 @@ async fn test_router_with_runtime_read_models() -> axum::Router {
                 max_torque_Apm: 13.0,
                 max_torque_T: 13.0 * 4.0 * std::f64::consts::PI * 1.0e-7,
                 per_object_scalars: HashMap::new(),
+                direct_spin_torque: None,
                 table_expressions: Vec::new(),
             },
         ];

@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <string>
+#include <vector>
 
 namespace fullmag::fem {
 
@@ -25,6 +26,12 @@ bool gpu_rk_add_direct_torques(
     cudaStream_t stream,
     int n,
     double evaluation_time_s,
+    std::string &reason);
+
+bool gpu_copy_direct_spin_torque(
+    Context &ctx,
+    bool prescribed_sot,
+    std::vector<double> &values,
     std::string &reason);
 
 } // namespace fullmag::fem

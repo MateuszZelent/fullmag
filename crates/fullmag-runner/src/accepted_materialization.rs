@@ -547,6 +547,7 @@ pub(crate) fn evaluate_lane_observables(
                     return Err("accepted FEM GPU materialization requires the fem-gpu feature".into());
                 }
                 let mut exact_plan = plan.clone();
+                set_observation_time(&mut exact_plan.time_stage, input.clock.time_seconds);
                 if exact_plan.mfem_device_string.is_none() {
                     exact_plan.mfem_device_string = Some(if gpu { "cuda" } else { "cpu" }.into());
                 }
@@ -591,6 +592,10 @@ pub(crate) fn evaluate_lane_observables(
                 }
                 backend.upload_magnetization(input.values)
                     .map_err(|error| error.to_string())?;
+                backend.begin_stage_with_waveform_origin(
+                    exact_plan.time_stage.start_time_s,
+                    exact_plan.time_stage.waveform_origin_time_s(),
+                ).map_err(|error| error.to_string())?;
                 let node_count = exact_plan.mesh.nodes.len();
                 let stats = backend.snapshot_step_stats(node_count).map_err(|error| error.to_string())?;
                 let snapshots = _selected.iter().map(|quantity| {

@@ -10,6 +10,9 @@
 #include "context.hpp"
 #include "core/fem_field_buffers.hpp"
 #include "cpu/mfem/interactions/effective_field.hpp"
+#include "cpu/mfem/interactions/sot.hpp"
+#include "cpu/mfem/interactions/stt.hpp"
+#include "gpu/cuda/integrators/rk/rk_direct_torques.hpp"
 #include "cpu/mfem/runtime/accepted_control.hpp"
 #include "cpu/mfem/runtime/aos_field.hpp"
 #include "cpu/mfem/runtime/mfem_host_access.hpp"
@@ -447,7 +450,7 @@ bool context_sync_gpu_magnetization_to_host(Context &ctx, std::string &error)
 }
 
 int context_copy_field_f64(
-    const Context &ctx,
+    Context &ctx,
     fullmag_fem_observable observable,
     double *out_xyz,
     uint64_t out_len,
@@ -475,6 +478,47 @@ int context_copy_field_f64(
 
     if (observable == FULLMAG_FEM_OBSERVABLE_TORQUE) {
         return copy_torque_observable_f64(ctx, out_xyz, out_len, error);
+    }
+
+    if (observable == FULLMAG_FEM_OBSERVABLE_TORQUE_STT ||
+        observable == FULLMAG_FEM_OBSERVABLE_TORQUE_SOT) {
+        const bool prescribed_sot = observable == FULLMAG_FEM_OBSERVABLE_TORQUE_SOT;
+        if (prescribed_sot ? !ctx.sot.enabled
+                           : !(ctx.stt.slonczewski_enabled || ctx.stt.zhang_li_enabled)) {
+            error = "requested direct spin torque is disabled";
+            return FULLMAG_FEM_ERR_UNAVAILABLE;
+        }
+        std::vector<double> values;
+        if (ctx.gpu_state.device.lifecycle.allocated) {
+#if FULLMAG_HAS_CUDA_RUNTIME
+            if (!gpu_copy_direct_spin_torque(ctx, prescribed_sot, values, error)) {
+                return FULLMAG_FEM_ERR_INTERNAL;
+            }
+#else
+            error = "GPU direct spin torque requires CUDA runtime support";
+            return FULLMAG_FEM_ERR_UNAVAILABLE;
+#endif
+        } else {
+            if (ctx.state.m_xyz.size() != expected_len) {
+                error = "direct spin torque requires an accepted magnetization";
+                return FULLMAG_FEM_ERR_INVALID;
+            }
+            values.resize(expected_len, 0.0);
+            double max_rhs = 0.0;
+            if (prescribed_sot) {
+                add_sot_rhs_aos(ctx, ctx.state.m_xyz, values, max_rhs,
+                    ctx.state.current_time, ctx.zeeman.stage_start_time_s);
+            } else {
+                add_stt_rhs_aos(ctx, ctx.state.m_xyz, values, max_rhs);
+            }
+            ctx.frozen_spins.zero_frozen_rhs(values);
+        }
+        if (values.size() != expected_len) {
+            error = "direct spin torque field length mismatch";
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+        std::copy(values.begin(), values.end(), out_xyz);
+        return FULLMAG_FEM_OK;
     }
 
     if (const auto *visual_source =
