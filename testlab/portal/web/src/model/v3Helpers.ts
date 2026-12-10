@@ -8,6 +8,7 @@ import type {
   Mx3ExpectExpression,
   Mx3TranslateResponse,
   NumericCloseAssertion,
+  ParityCloseAssertion,
   PhysicsVerdictKind,
   RenderedVariantJobPreview,
   RenderVariantsRequest,
@@ -918,6 +919,7 @@ export function resolveComparePairSelection(
 
 export interface WizardCriterionDraft {
   readonly id: string;
+  readonly mode?: "fixed" | "oracle_mumax3";
   readonly metricKey: string;
   readonly expectedValue: string;
   readonly atol: string;
@@ -992,8 +994,10 @@ export function replaceWizardMx3Criteria(
 
 export function wizardCriterionIssue(row: WizardCriterionDraft): string | null {
   if (!row.metricKey.trim()) return "Podaj nazwę obserwabli.";
-  if (!row.expectedValue.trim() || !Number.isFinite(Number(row.expectedValue))) {
-    return "Podaj skończoną wartość oczekiwaną.";
+  if (row.mode !== "oracle_mumax3") {
+    if (!row.expectedValue.trim() || !Number.isFinite(Number(row.expectedValue))) {
+      return "Podaj skończoną wartość oczekiwaną.";
+    }
   }
   for (const [label, value] of [["atol", row.atol], ["rtol", row.rtol]] as const) {
     if (!value.trim() || !Number.isFinite(Number(value)) || Number(value) < 0) {
@@ -1004,18 +1008,80 @@ export function wizardCriterionIssue(row: WizardCriterionDraft): string | null {
   return null;
 }
 
-export function buildNumericAssertionsFromWizardCriteria(
+export function appendWizardOraclePreset(
+  rows: readonly WizardCriterionDraft[],
+  preset: "m_average" | "energies",
+  mx3Source?: string | null,
+): WizardCriterionDraft[] {
+  const existing = new Set(rows.map((r) => r.metricKey.trim()));
+  const usedIds = new Set(rows.map((r) => r.id.trim()));
+  const cleanedMx3 = (mx3Source ?? "").replace(
+    /^\s*(?:Dind|Dbulk)\s*=\s*[+-]?0(?:\.0*)?(?:e[+-]?\d+)?\s*;?\s*(?:\/\/[^\n]*)?$/gim,
+    "",
+  );
+  const dmiActive = /\b(?:(?:ext_(?:Inter|Scale))?D(?:ind|bulk)|Include)\b/i.test(cleanedMx3);
+  const templates =
+    preset === "m_average"
+      ? [
+          { key: "mx_final", atol: "0.001", rtol: "0", unit: "1", desc: "Średnia <mx> z MuMax3 Oracle" },
+          { key: "my_final", atol: "0.001", rtol: "0", unit: "1", desc: "Średnia <my> z MuMax3 Oracle" },
+          { key: "mz_final", atol: "0.001", rtol: "0", unit: "1", desc: "Średnia <mz> z MuMax3 Oracle" },
+        ]
+      : [
+          { key: "e_total_final", atol: "1e-24", rtol: "0.01", unit: "J", desc: "E_total z MuMax3 Oracle" },
+          {
+            key: dmiActive ? "e_exch_final" : "e_ex_final",
+            atol: "1e-24",
+            rtol: "0.01",
+            unit: "J",
+            desc: dmiActive ? "E_exch (+DMI) z MuMax3 Oracle" : "E_ex z MuMax3 Oracle",
+          },
+          { key: "e_demag_final", atol: "1e-24", rtol: "0.01", unit: "J", desc: "E_demag z MuMax3 Oracle" },
+        ];
+  const added: WizardCriterionDraft[] = [];
+  for (const tpl of templates) {
+    if (existing.has(tpl.key)) continue;
+    added.push({
+      id: allocateUniqueId(tpl.key, usedIds),
+      mode: "oracle_mumax3",
+      metricKey: tpl.key,
+      expectedValue: "",
+      atol: tpl.atol,
+      rtol: tpl.rtol,
+      unit: tpl.unit,
+      description: tpl.desc,
+    });
+    existing.add(tpl.key);
+  }
+  return [...rows, ...added];
+}
+
+export function buildAssertionsFromWizardCriteria(
   criteria: readonly WizardCriterionDraft[],
   stepId: string,
   reservedIds: readonly string[] = [],
-): NumericCloseAssertion[] {
+): (NumericCloseAssertion | ParityCloseAssertion)[] {
   const used = new Set(reservedIds);
   return criteria.map((row, i) => {
     const issue = wizardCriterionIssue(row);
     if (issue) throw new Error(`Kryterium ${i + 1} (${row.id}): ${issue}`);
     const field = row.metricKey.trim();
+    const assertionId = allocateUniqueId(row.id.trim() || field, used, row.sourceLine, i);
+    if (row.mode === "oracle_mumax3") {
+      return {
+        assertion_id: assertionId,
+        step_id: stepId,
+        kind: "parity.close",
+        actual: { artifact: "observables.json", field },
+        baseline: { source: "oracle_mumax3", field },
+        atol: Number(row.atol),
+        rtol: Number(row.rtol),
+        unit: row.unit.trim(),
+        description: row.description?.trim() || `Parytet ${field} względem MuMax3 Oracle`,
+      };
+    }
     return {
-      assertion_id: allocateUniqueId(row.id.trim() || field, used, row.sourceLine, i),
+      assertion_id: assertionId,
       step_id: stepId,
       kind: "numeric.close",
       actual: { artifact: "observables.json", field },
@@ -1028,6 +1094,18 @@ export function buildNumericAssertionsFromWizardCriteria(
       description: row.description?.trim() || `Oczekiwana wartość ${field} = ${row.expectedValue}`,
     };
   });
+}
+
+export function buildNumericAssertionsFromWizardCriteria(
+  criteria: readonly WizardCriterionDraft[],
+  stepId: string,
+  reservedIds: readonly string[] = [],
+): NumericCloseAssertion[] {
+  return buildAssertionsFromWizardCriteria(
+    criteria.map((c) => ({ ...c, mode: "fixed" as const })),
+    stepId,
+    reservedIds,
+  ) as NumericCloseAssertion[];
 }
 
 export function buildNumericAssertionsFromMx3Expects(

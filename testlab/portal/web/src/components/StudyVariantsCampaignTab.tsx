@@ -17,16 +17,17 @@ import {
 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import type {
-  ComparisonCampaignRecord,
-  FemAirboxConfig,
-  LlgIntegratorChoice,
-  PlannerCapabilityCell,
-  ProvisionerCheckoutInfo,
-  RenderVariantsResponse,
-  ScenarioDetailRecord,
-  ScenarioVersionRecord,
-  StudyVariantConfigRecord,
+import {
+  hasOracleParityAssertions,
+  type ComparisonCampaignRecord,
+  type FemAirboxConfig,
+  type LlgIntegratorChoice,
+  type PlannerCapabilityCell,
+  type ProvisionerCheckoutInfo,
+  type RenderVariantsResponse,
+  type ScenarioDetailRecord,
+  type ScenarioVersionRecord,
+  type StudyVariantConfigRecord,
 } from "@testlab/contracts";
 import { testlabApi } from "../api/client";
 import { buildTargetRevisionPayload, type TargetRevisionSelection } from "../model/v2Helpers";
@@ -140,6 +141,30 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   const planReqSeqRef = useRef(0);
+
+  const requiresOracleParity = useMemo(() => {
+    try {
+      const effective = definitionAssertionsForVersion(
+        version.version_id,
+        version.manifest.assertions,
+        props.liveDraft,
+      );
+      return hasOracleParityAssertions(effective);
+    } catch {
+      return (
+        props.liveDraft?.versionId === version.version_id &&
+        props.liveDraft.assertionRows.some(
+          (r) => r.kind === "parity.close" && (r.baselineSource ?? "oracle_mumax3") === "oracle_mumax3",
+        )
+      ) || hasOracleParityAssertions(version.manifest.assertions);
+    }
+  }, [version.version_id, version.manifest.assertions, props.liveDraft]);
+
+  useEffect(() => {
+    if (requiresOracleParity && !includeMumax3Oracle) {
+      setIncludeMumax3Oracle(true);
+    }
+  }, [requiresOracleParity, includeMumax3Oracle]);
 
   // Reset form state whenever scenario/version changes
   useEffect(() => {
@@ -729,14 +754,19 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
                 <input
                   type="checkbox"
                   name="include_mumax3_oracle"
-                  checked={includeMumax3Oracle}
+                  checked={includeMumax3Oracle || requiresOracleParity}
+                  disabled={requiresOracleParity}
                   onChange={(e) => setIncludeMumax3Oracle(e.target.checked)}
                   data-testid="study-opt-mumax3-oracle"
                 />
                 <span>
-                  <strong>Uruchom referencję w MuMax3 (.mx3)</strong>
+                  <strong>
+                    Uruchom referencję w MuMax3 (.mx3)
+                    {requiresOracleParity ? " (wymagane przez kryteria MuMax3 Oracle)" : ""}
+                  </strong>
                   <small>
-                    Uruchamia <code>reference.mx3</code> w MuMax3 CUDA FP32 i normalizuje <code>table.txt</code> jako wzorzec porównawczy.
+                    Uruchamia <code>reference.mx3</code> w MuMax3 CUDA FP32 i automatycznie odczytuje{" "}
+                    <code>.ovf</code>, <code>table.txt</code> oraz energie jako wartości oczekiwane.
                   </small>
                 </span>
               </label>
