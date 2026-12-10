@@ -75,12 +75,20 @@ Szereg Fouriera obcina współrzędne $\mathbf Q$, a pole efektywne liczone jest
 
 O akceptacji decyduje także względne residuum pełnego LLG na niezależnej, zagęszczonej i przesuniętej siatce fazowej, bez zmiennej pomocniczej. Mała norma rzutu Galerkina i wartość ostatniej zachowanej harmonicznej mogą współwystępować z dużym błędem dynamiki. Metody kwadraturowe z $4K+1$ punktami są dobrym wyborem startowym dla skończonych wielomianów trzeciego stopnia. Dokładna rekonstrukcja sferyczna i wyższe człony energii wymagają kontroli zbieżności kwadratury i liczby harmonicznych osobno.
 
+### Film i wielowarstwa 1D wzdłuż grubości
+
+Dla ośrodka niezmiennego translacyjnie w płaszczyźnie każda harmoniczna niesie wektor $h\mathbf k$. Warstwę reprezentują komórki o stałym namagnesowaniu w przedziale grubości. Dla $a=|h\mathbf k|>0$ rozwiązanie magnetostatyki w nieograniczonej przestrzeni używa jądra $G_a(z)=\exp(-a|z|)/(2a)$ i średniej pola po komórce docelowej. Pary komórek są sprzęgane również przez niemagnetyczne odstępy. Dla $h\mathbf k=0$ pole jest pionowe i lokalne, $H_{d,z}=-M_z$.
+
+Wymiana wzdłuż grubości używa strumieni na wspólnych ściankach z harmonicznie uśrednionym $A_{\rm ex}$. W płaszczyźnie działa ciągły symbol $-|h\mathbf k|^2$. Nieciągłość podłoża albo odstęp rozłącza strumień wymiany przy zachowaniu sprzężenia magnetostatycznego. Interfejsowe DMI w konwencji Fullmaga oblicza człony $\nabla_\parallel m_z-(\nabla_\parallel\cdot\mathbf m_\parallel)\hat z$ z gradientem $-ih\mathbf k$ i współczynnikiem $2D_{\rm ind}/(\mu_0 M_s)$. Swobodne powierzchnie filmu mają normalne równoległe do osi interfejsowej, więc na tych powierzchniach wkład DMI do naturalnego warunku brzegowego znika.
+
+`LayeredFilmField` przyjmuje przedziały komórek w $\mathrm m$, $M_s$ i statyczne pole polaryzujące w $\mathrm{A\,m^{-1}}$, $\mathbf k$ w $\mathrm{rad\,m^{-1}}$, $A_{\rm ex}$ w $\mathrm{J\,m^{-1}}$ oraz $D_{\rm ind}$ w $\mathrm{J\,m^{-2}}$. Realizacja obejmuje jednorodne parametry wewnątrz komórki, wymianę, pole Zeemana, demagnetyzację i DMI. Pole zwracane jest w $\mathrm{A\,m^{-1}}$ i może być przekazane do `solve_conservative_orbit`.
+
 (implementation-mapping)=
 ## Realizacja
 
 | Tor | Zakres |
 |---|---|
-| FDM CPU | Model referencyjny ze stanem komórkowym i polem przekazanym przez wywołującego. Integracja z natywnym backendem stanowi kolejny etap. |
+| FDM CPU | Model referencyjny dla stanów komórkowych, w tym fali biegnącej w wielowarstwie. Integracja z natywnym backendem stanowi kolejny etap. |
 | FDM GPU | Planowany solver macierzowo swobodny. |
 | FEM CPU | Planowana integracja z nieliniową słabą postacią LLG i polem Poissona. |
 | FEM GPU | Planowana integracja z natywną realizacją FEM. |
@@ -143,7 +151,7 @@ Requested intent określa model zachowawczy, działanie i rozdzielczość fazow�
 (validation)=
 ## Weryfikacja
 
-Testy obejmują stożek Larmora, niezależne całkowanie anizotropowej orbity makrospinu, odrzucenie fałszywej zbieżności przy $K=2$, falę wymienną o niezerowym $k$ oraz niezależną integrację wszystkich 24 spinów anharmonicznej fali biegnącej. Nie ma jeszcze kwalifikacji demagnetyzacji, FEM ani GPU.
+Testy obejmują stożek Larmora, niezależne całkowanie anizotropowej orbity makrospinu, odrzucenie fałszywej zbieżności przy $K=2$, falę wymienną o niezerowym $k$ oraz niezależną integrację wszystkich 24 spinów anharmonicznej fali biegnącej. Dla warstw sprawdzono granicę Kittela, harmoniczne demagnetyzacji i odwrócenie wektora falowego z DMI. FEM ani GPU nie przeszły kwalifikacji.
 
 (limitations)=
 ## Ograniczenia
@@ -166,3 +174,4 @@ Wykorzystany korektor gęsty jest przeznaczony dla małych układów. Pojedynczy
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py` | `_lambert` | Dokładna rekonstrukcja magnetyzacji w otwartej mapie. |
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py` | `_action_density` | Wyznaczenie działania okresowej orbity. |
 | `packages/fullmag-py/tests/test_nonlinear_eigenmodes.py` | `test_anharmonic_travelling_wave_closes_on_ring` | Porównanie pełnej trajektorii fali z integracją czasową. |
+| `packages/fullmag-py/src/fullmag/analysis/nonlinear_spin_wave_film.py` | `class LayeredFilmField` | Pola we wszystkich sektorach harmonicznych filmu. |

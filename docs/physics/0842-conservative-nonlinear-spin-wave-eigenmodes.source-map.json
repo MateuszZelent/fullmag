@@ -36,7 +36,8 @@
       ],
       "sources": [
         "solver",
-        "validation"
+        "validation",
+        "film"
       ]
     },
     {
@@ -211,6 +212,12 @@
       "path": "packages/fullmag-py/tests/test_nonlinear_eigenmodes.py",
       "symbol": "test_anharmonic_travelling_wave_closes_on_ring",
       "responsibility": "Porównanie pełnej trajektorii fali z integracją czasową."
+    },
+    {
+      "id": "film",
+      "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_spin_wave_film.py",
+      "symbol": "class LayeredFilmField",
+      "responsibility": "Pełne pole dla harmonicznych fali biegnącej w wielowarstwie."
     }
   ],
   "public_api": {
