@@ -336,6 +336,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Estimate replacement airbox dimensions from a SceneDocument without solving the study.",
     )
     estimate_airbox.add_argument("--scene-json", required=True, help="Path to SceneDocument JSON.")
+    estimate_airbox.add_argument("--include-mesh-proposal", action="store_true")
     estimate_airbox.add_argument(
         "--asset-source-root", type=Path, help="Directory for scene paths relative to the source script."
     )
@@ -484,6 +485,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = estimate_airbox_from_scene(
                 scene_document,
                 source_root=args.asset_source_root or Path(args.scene_json).resolve().parent,
+                include_mesh_proposal=args.include_mesh_proposal,
             )
         except Exception as error:
             message = str(error).strip() or type(error).__name__

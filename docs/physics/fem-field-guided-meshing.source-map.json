@@ -333,7 +333,7 @@
       "id": "airbox-pilot",
       "path": "packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py",
       "symbol": "estimate_automatic_airbox",
-      "responsibility": "Compute provisional bounds from a single pilot without mesh optimization.",
+      "responsibility": "Estimate bounds and optional initial refinement targets on one pilot.",
       "evidence_status": "source-check"
     },
     {

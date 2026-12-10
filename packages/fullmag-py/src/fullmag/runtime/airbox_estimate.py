@@ -1,4 +1,4 @@
-"""Dimension-only airbox estimation for a serialized SceneDocument."""
+"""Read-only airbox and mesh target estimation for a serialized SceneDocument."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from fullmag.model import BackendTarget
 from fullmag.runtime.script_builder.direct_problem import materialize_loaded_problem
 
 
-def _without_manual_dimensions(value: object) -> object:
+def _without_manual_dimensions(value: object, include_mesh_proposal: bool) -> object:
     if not isinstance(value, dict):
         return value
     result = dict(value)
@@ -22,6 +22,12 @@ def _without_manual_dimensions(value: object) -> object:
     result.pop("center", None)
     if had_manual_dimensions:
         result["mode"] = "auto"
+    if include_mesh_proposal:
+        # Match the automatic policy applied by the Inspector. Preserve padding and hmin.
+        for key in ("airbox_hmax", "maximum_element_size", "hmax", "airbox_growth_rate", "growth_rate",
+                    "airbox_grading", "airbox_curvature_factor", "curvature_factor",
+                    "airbox_narrow_region_resolution", "narrow_region_resolution"):
+            result.pop(key, None)
     return result
 
 
@@ -55,6 +61,7 @@ def _validate_result(result: object) -> dict[str, object]:
         "bounds_m": normalized_bounds,
         "converged": converged,
         "maximum_ratio": maximum_ratio,
+        **({"mesh_proposal": result["mesh_proposal"]} if "mesh_proposal" in result else {}),
     }
 
 
@@ -62,6 +69,7 @@ def estimate_airbox_from_scene(
     scene_document: Mapping[str, Any],
     *,
     source_root: str | Path | None = None,
+    include_mesh_proposal: bool = False,
 ) -> dict[str, object]:
     """Estimate replacement airbox bounds without executing user Python or solving the study."""
     if not isinstance(scene_document, Mapping):
@@ -88,14 +96,14 @@ def estimate_airbox_from_scene(
     else:
         raise ValueError("SceneDocument.study.automatic_mesh.airbox must be an object")
 
-    # Estimation uses the active airbox tolerances, if any. Body autosizing is
-    # unrelated to box dimensions and is intentionally omitted from this copy.
     study["automatic_mesh"] = {"airbox": airbox_options}
+    if include_mesh_proposal and automatic.get("body_object_ids"):
+        study["automatic_mesh"]["body_object_ids"] = automatic["body_object_ids"]
     if "universe_mesh" in study:
-        study["universe_mesh"] = _without_manual_dimensions(study["universe_mesh"])
+        study["universe_mesh"] = _without_manual_dimensions(study["universe_mesh"], include_mesh_proposal)
     scene["study"] = study
     if "universe" in scene:
-        scene["universe"] = _without_manual_dimensions(scene["universe"])
+        scene["universe"] = _without_manual_dimensions(scene["universe"], include_mesh_proposal)
 
     resolved_root = Path(source_root).resolve() if source_root is not None else Path.cwd().resolve()
     loaded = materialize_loaded_problem(
@@ -110,5 +118,6 @@ def estimate_airbox_from_scene(
         requested_backend=BackendTarget.FEM,
         source_root=resolved_root,
         _airbox_estimate_only=True,
+        _airbox_mesh_proposal=include_mesh_proposal,
     )
     return _validate_result(result)

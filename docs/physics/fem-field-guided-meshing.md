@@ -245,13 +245,26 @@ of 100,000 finite-volume cells, recorded as `extent.max_dofs`. Each box
 records the two grid resolutions and whether this internal limit required
 coarser sampling. Tightening the FEM cap leaves both grids unchanged.
 
-The Inspector's **Estimate airbox size** action evaluates the same boundary
-correction on a temporary pilot of the committed FEM scene. It uses the
-scene's tolerances or their defaults, retains minimum padding and treats the
-current manual box as replaceable. It stops before any automatic local size
-assignment, profile search, final tessellation or solver launch. Only a
-converged result for the same session and scene revision can populate the
-editable box dimensions and centre. Applying this draft keeps the mesh policy.
+The Inspector evaluates the boundary correction on a temporary pilot of
+the committed FEM scene. It retains the minimum padding and uses the scene's
+tolerances or their defaults. **Estimate airbox size** stops at the cutoff
+estimate. The editable draft receives only dimensions and centre, preserving
+the mesh policy. The pilot skips explicit post-mesh optimization.
+
+**Preview automatic mesh** also samples the initial field and traces normal
+segments in air and in bodies selected for automatic sizing. It reports the
+proposed far-field size, smallest local targets, gap and layer resolution,
+candidate growth factors and worst sampled cutoff error relative to its
+allowance. The preview uses the same initial sizing rules as preparation.
+The complete candidate meshes, budget checks and selection of a growth
+factor belong to FEM preparation. A preview alone cannot certify those checks.
+
+The dialog compares the proposed dimensions and centre with the current
+Universe. Applying a changed or previously unspecified extent requires
+explicit approval for the current session and scene revision. Accepting the
+automatic proposal records the approved box as fixed bounds and keeps local
+meshing automatic. Preparation evaluates that box against the cutoff criterion.
+A later change of geometry or sources may require a new proposal.
 
 Before Gmsh starts, the interactive estimate screens the initial air box and
 each magnetic bounding box at their requested partition sizes. For side
@@ -367,7 +380,7 @@ set and the selected box. It does not certify a global optimum.
 | `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `_select_grading` | Rank budget-compliant graded meshes and retain their measured errors. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_field_mesh_size.py` | `air_neighbor_growth` | Measure growth across shared air faces on the realized mesh. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `realize_automatic_mesh` | Local controls, candidate selection and evidence. | Source check |
-| `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `estimate_automatic_airbox` | Compute provisional bounds from a single pilot without mesh optimization. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `estimate_automatic_airbox` | Estimate bounds and optional initial refinement targets on one pilot. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `_effective_settings` | Read realized local fields and resolved settings from the selected mesh. | Source check |
 | `crates/fullmag-api/src/router_v2/handlers/meshing/mesh.rs` | `estimate_mesh_airbox` | Estimate bounds for the current committed scene revision. | Source check |
 | `crates/fullmag-api/src/router_v2/handlers/meshing/mesh.rs` | `get_mesh_shared_domain_report` | Publish automatic sizing evidence with the mesh revision. | Source check |

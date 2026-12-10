@@ -115,6 +115,27 @@ def test_manual_airbox_from_inspector_roundtrips_after_disabling_auto(tmp_path):
         assert problem.runtime_metadata["mesh_workflow"]["automatic"] == {"body_object_ids": ["layer-a"]}
 
 
+def test_approved_universe_is_fixed_while_mesh_sizing_stays_automatic(tmp_path):
+    from fullmag.runtime.script_builder.direct_problem import materialize_loaded_problem
+
+    path = tmp_path / "approved.py"
+    path.write_text(SCRIPT)
+    loaded, intent = load(path)
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+    approved = {
+        "mode": "manual", "size": [80e-9, 70e-9, 60e-9], "center": [1e-9, -2e-9, 0.0],
+        "padding": [20e-9] * 3,
+    }
+    scene["study"]["universe_mesh"] = scene["universe"] = approved
+    direct = materialize_loaded_problem(scene, source_root=tmp_path, lightweight_assets=True)
+    path.write_text(render_scene_document_as_script(scene))
+    exported, _ = load(path)
+    for problem in (direct.problem, exported.problem):
+        universe = problem.runtime_metadata["study_universe"]
+        assert {key: universe[key] for key in approved} == approved
+        assert problem.runtime_metadata["mesh_workflow"]["automatic"] == intent
+
+
 def test_disable_removes_only_the_selected_policy():
     fm.reset()
     study = fm.study("auto_off")

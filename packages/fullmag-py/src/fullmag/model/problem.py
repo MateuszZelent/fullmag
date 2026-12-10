@@ -1060,6 +1060,7 @@ def build_geometry_assets_for_request(
     _frozen_source_meshes: Mapping[str, dict] | None = None,
     _automatic_mesh_inputs: dict[str, object] | None = None,
     _airbox_estimate_only: bool = False,
+    _airbox_mesh_proposal: bool = False,
 ) -> dict[str, Any] | None:
     if discretization is None:
         if any(isinstance(entry, Mapping) and entry.get("source") is not None
@@ -1277,6 +1278,10 @@ def build_geometry_assets_for_request(
 
             if _automatic_mesh_inputs is None:
                 raise ValueError("airbox estimation requires FEM magnetization and boundary inputs")
+            per_object_recipes = {
+                name: replace(recipe, optimize=None, optimize_iters=None)
+                for name, recipe in (per_object_recipes or {}).items()
+            }
             result = estimate_automatic_airbox(
                 list(geometries),
                 discretization.fem,
@@ -1287,6 +1292,7 @@ def build_geometry_assets_for_request(
                 object_ids=geometry_object_ids or {},
                 build=build_shared_domain,
                 per_object_recipes=per_object_recipes,
+                include_mesh_proposal=_airbox_mesh_proposal,
             )
             return {"airbox_estimate": result}
 
@@ -4054,6 +4060,7 @@ class Problem:
           _copy_cached_geometry_assets: bool = True,
           _accepted_preparation: dict[str, object] | None = None,
           _airbox_estimate_only: bool = False,
+          _airbox_mesh_proposal: bool = False,
     ) -> dict[str, object]:
         self._validate_explicit_domain_marker_intent()
         from fullmag.runtime.domain_mesh_source import accept_domain_mesh_source
@@ -4339,6 +4346,7 @@ class Problem:
                 _frozen_source_meshes={name: item["document"]["source_mesh"] for name, item in source_preparations.items()},
                 _automatic_mesh_inputs=automatic_inputs,
                 _airbox_estimate_only=_airbox_estimate_only,
+                _airbox_mesh_proposal=_airbox_mesh_proposal,
             )
             if _airbox_estimate_only:
                 if not isinstance(geometry_assets, dict) or not isinstance(

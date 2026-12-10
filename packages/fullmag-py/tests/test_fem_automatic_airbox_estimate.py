@@ -89,6 +89,61 @@ def test_pilot_estimate_reuses_the_extent_kernel_and_does_not_size_or_build_fina
     }
 
 
+def test_mesh_proposal_samples_one_pilot_and_keeps_optimization_for_final_preparation(monkeypatch):
+    geometry = fm.Box((2.0, 2.0, 2.0), name="cube_geom")
+    pilot = _pilot_mesh()
+    pilot.element_markers[1] = 0
+    settings = {
+        "automatic": {"airbox": {}, "body_object_ids": ["cube-id"]},
+        "mesh_options": {"optimize": "Netgen", "algorithm_3d": 10},
+        "per_geometry": [{"geometry": "cube_geom", "optimize": "Gmsh"}],
+    }
+    builds = []
+
+    def build(box, workflow):
+        builds.append(workflow)
+        return pilot, [{"geometry_name": "cube_geom", "marker": 1}], SimpleNamespace(degraded=False)
+
+    gap = SimpleNamespace(kind="air_gap", marker=0, start_m=[-0.5, 0, 0], end_m=[0.5, 0, 0],
+                          target_element_size_m=0.25)
+    layer = SimpleNamespace(kind="ferromagnet", marker=1, start_m=[0, 0, 0], end_m=[0, 0, 0.3],
+                            target_element_size_m=0.1)
+    monkeypatch.setattr(automatic_mesh, "_discover", lambda *args: [gap, layer])
+    monkeypatch.setattr(automatic_mesh, "prepare_initial_magnetization",
+                        lambda spec, points, **kwargs: np.tile([0.0, 0.0, 1.0], (len(points), 1)))
+    monkeypatch.setattr(automatic_mesh, "_air_field_sizes", lambda *args: ([], {"probes": 1}))
+    monkeypatch.setattr(automatic_mesh, "_body_sizes", lambda *args: ([], {}))
+    monkeypatch.setattr(automatic_mesh, "_select_grading", lambda *args, **kwargs: pytest.fail("grading ran"))
+    monkeypatch.setattr("fullmag.meshing._airbox_extent.choose_airbox", lambda *args, **kwargs: SimpleNamespace(
+        bounds_m=([-3.0] * 3, [3.0] * 3),
+        report={"converged": True, "candidates": [{"selected": True, "roi_errors": {
+            "gaps": {"estimated_rms_Apm": 1.5, "tolerance_Apm": 2.0},
+        }}]},
+    ))
+    result = automatic_mesh.estimate_automatic_airbox(
+        [geometry], SimpleNamespace(order=1, mesh=None, hmax=1.0), universe={}, workflow=settings,
+        source_inputs={"boundary": "robin", "textures": {
+            "cube_geom": {"spec": {"kind": "uniform"}, "transform": None, "bounds": None},
+        }},
+        materials={"cube_geom": {"Ms": 800_000.0, "Aex": 13e-12, "Ku1": 0.0}},
+        object_ids={"cube_geom": "cube-id"}, build=build, include_mesh_proposal=True,
+    )
+    assert len(builds) == 1
+    assert builds[0]["mesh_options"] == {"algorithm_3d": 10}
+    assert "optimize" not in builds[0]["per_geometry"][0]
+    assert settings["mesh_options"]["optimize"] == "Netgen"
+    assert settings["per_geometry"][0]["optimize"] == "Gmsh"
+    assert result["maximum_ratio"] == 0.75
+    proposal = result["mesh_proposal"]
+    assert proposal["growth_rates"] == list(automatic_mesh.GROWTH_PROFILES)
+    assert proposal["minimum_gap_m"] == 1.0 and proposal["gap_cells"] == 4
+    assert proposal["minimum_local_size_m"] == pytest.approx(0.59 * 0.25)
+    assert proposal["body_targets"] == [{
+        "object_id": "cube-id", "maximum_element_size_m": 1.0,
+        "minimum_local_size_m": pytest.approx(0.059), "refinement_count": 1,
+    }]
+
+
 @pytest.mark.parametrize("fine_region", ["body", "air", "override"])
 def test_estimate_rejects_excessive_pilot_before_calling_gmsh(fine_region):
     geometry = fm.Box((2e-6, 2e-6, 2e-6), name="cube_geom")
@@ -167,7 +222,8 @@ def test_helper_estimate_airbox_writes_only_json_and_uses_code_three_for_rejecti
     asset_root = tmp_path / "script-directory"
     asset_root.mkdir()
 
-    def estimate(scene, *, source_root):
+    def estimate(scene, *, source_root, include_mesh_proposal):
+        assert not include_mesh_proposal
         assert source_root == asset_root
         return expected
 

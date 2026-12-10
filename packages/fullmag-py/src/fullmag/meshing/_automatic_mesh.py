@@ -386,15 +386,63 @@ def _select_grading(initial_sizes, *, rates, budget, build, assess):
     return best, history
 
 
-def estimate_automatic_airbox(geometries, hints, *, universe, workflow, source_inputs,
-                              materials, object_ids, build, per_object_recipes=None):
-    """Stop at the cutoff estimate, before assigning any local mesh sizes."""
+def _pilot_workflow(workflow, include_mesh_proposal):
+    """Keep pilot constraints but omit explicit post-mesh optimizers at every scope."""
+    def pilot_options(options):
+        return {key: value for key, value in options.items()
+                if key not in {"optimize", "optimize_iterations", "optimize_iters"}}
+
     settings = dict(workflow or {})
-    air = (settings.get("automatic") or {}).get("airbox") or {}
-    settings["automatic"] = {"airbox": air}
+    automatic = settings.get("automatic") or {}
+    settings["automatic"] = {"airbox": automatic.get("airbox") or {}}
+    if include_mesh_proposal and automatic.get("body_object_ids"):
+        settings["automatic"]["body_object_ids"] = automatic["body_object_ids"]
+    for key in ("mesh_options", "default_mesh"):
+        if settings.get(key):
+            settings[key] = pilot_options(settings[key])
+    if settings.get("per_geometry"):
+        settings["per_geometry"] = [pilot_options(entry) for entry in settings["per_geometry"]]
+    return settings
+
+
+def _pilot_proposal(sizes, *, features, selected_bodies, object_ids, targets, universe,
+                    pilot_tetrahedra, field_probes):
+    by_owner = defaultdict(list)
+    for size in sizes:
+        by_owner[size.owner].append(size.target_m)
+    gap_spans = [float(np.linalg.norm(np.subtract(feature.end_m, feature.start_m)))
+                 for feature in features if feature.kind == "air_gap"]
+    return {
+        "far_element_size_m": universe["airbox_hmax"],
+        "minimum_local_size_m": min(by_owner[AIR_OWNER], default=None),
+        "growth_rates": list(_growth_rates(universe, automatic_air=True)),
+        "curvature_factor": universe["airbox_curvature_factor"],
+        "gap_cells": AIR_GAP_CELLS,
+        "layer_cells": MAGNETIC_LAYER_CELLS,
+        "minimum_gap_m": min(gap_spans, default=None),
+        "gap_refinements": len(gap_spans),
+        "field_refinements": sum(size.reason == "field_interpolation" for size in sizes),
+        "field_probes": field_probes,
+        "pilot_tetrahedra": int(pilot_tetrahedra),
+        "body_targets": [{
+            "object_id": object_ids[name],
+            "maximum_element_size_m": targets[name],
+            "minimum_local_size_m": min(by_owner[name], default=None),
+            "refinement_count": len(by_owner[name]),
+        } for name in sorted(selected_bodies)],
+    }
+
+
+def estimate_automatic_airbox(geometries, hints, *, universe, workflow, source_inputs,
+                              materials, object_ids, build, per_object_recipes=None,
+                              include_mesh_proposal=False):
+    """Run one bounded pilot, optionally sampling initial local targets."""
+    settings = _pilot_workflow(workflow, include_mesh_proposal)
     proposal = dict(universe or {})
     proposal.pop("size", None)
     proposal.pop("center", None)
+
+    partition_targets = {}
 
     def bounded_pilot(box, pilot_workflow):
         # Screen the actual owner overrides before Gmsh can allocate a large
@@ -403,6 +451,7 @@ def estimate_automatic_airbox(geometries, hints, *, universe, workflow, source_i
             geometries, hints, airbox_hmax=box["airbox_hmax"],
             mesh_workflow=pilot_workflow, per_object_recipes=per_object_recipes,
         )
+        partition_targets.update(targets)
         with np.errstate(over="ignore"):
             work = np.prod(np.maximum(1.0, np.asarray(box["size"]) / far))
             for geometry in geometries:
@@ -416,9 +465,10 @@ def estimate_automatic_airbox(geometries, hints, *, universe, workflow, source_i
             )
         return build(box, pilot_workflow)
 
-    choice = _prepare_automatic_mesh(
+    choice, mesh_proposal = _prepare_automatic_mesh(
         geometries, hints, universe=proposal, workflow=settings, source_inputs=source_inputs,
         materials=materials, object_ids=object_ids, build=bounded_pilot, estimate_only=True,
+        proposal_targets=partition_targets if include_mesh_proposal else None,
     )
     chosen = next((entry for entry in choice.report["candidates"] if entry["selected"]), None)
     errors = chosen.get("roi_errors", {}) if chosen else {}
@@ -430,6 +480,7 @@ def estimate_automatic_airbox(geometries, hints, *, universe, workflow, source_i
         "bounds_m": [np.asarray(point, dtype=float).tolist() for point in choice.bounds_m],
         "converged": bool(choice.report["converged"]),
         "maximum_ratio": max(ratios, default=None),
+        **({"mesh_proposal": mesh_proposal} if mesh_proposal is not None else {}),
     }
 
 
@@ -443,7 +494,7 @@ def realize_automatic_mesh(geometries, hints, *, universe, workflow, source_inpu
 
 
 def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inputs,
-                            materials, object_ids, build, estimate_only):
+                            materials, object_ids, build, estimate_only, proposal_targets=None):
     started = monotonic()
     automatic = workflow["automatic"]
     air = automatic.get("airbox")
@@ -528,15 +579,15 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
             fixed_bounds_m=fixed, boundary=qualified, field_atol=0.3 * resolution_atol,
             field_rtol=0.3 * resolution_rtol,
         )
-        if estimate_only:
-            return choice
+        if estimate_only and proposal_targets is None:
+            return choice, None
         bounds = tuple(np.asarray(point, dtype=float) for point in choice.bounds_m)
         extent_report = choice.report
         pilot_cells = _probe_cells(pilot, pilot.element_markers == 0, near_points=near_points)
         field_anchors = pilot.nodes[pilot.cell_nodes.reshape(-1, 4)[pilot_cells]].mean(axis=1)
         if gaps:
             field_anchors = np.concatenate((field_anchors, probes["gaps"]))
-        air_sizes, _ = _air_field_sizes(
+        air_sizes, pilot_field = _air_field_sizes(
             pilot, reference, field_anchors, resolution_atol, resolution_rtol,
         )
 
@@ -547,6 +598,15 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
     sizes.extend(air_sizes)
 
     final_universe = _universe(base, *bounds, far, automatic_air=do_air)
+    if estimate_only:
+        # Check authored floors using the same rules as the first real candidate.
+        trial = {**final_universe, "airbox_growth_rate": _growth_rates(base, automatic_air=True)[0]}
+        _local_descriptors(sizes, trial, workflow, max(far, hints.hmax), name_by_id)
+        return choice, _pilot_proposal(
+            sizes, features=features, selected_bodies=selected_bodies, object_ids=object_ids,
+            targets=proposal_targets, universe=final_universe, pilot_tetrahedra=pilot.n_elements,
+            field_probes=pilot_field["probes"],
+        )
     authored_options = workflow.get("mesh_options") or {}
 
     def build_candidate(growth, local_sizes):
