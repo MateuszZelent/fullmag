@@ -1676,6 +1676,15 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             return;
           }
 
+          const studyOracleRefMatch = pathname.match(/^\/api\/studies\/([^/]+)\/oracle-reference$/);
+          if (method === "GET" && studyOracleRefMatch) {
+            const scenarioId = decodeURIComponent(studyOracleRefMatch[1]!);
+            const versionId = url.searchParams.get("version_id") || null;
+            const oracleRef = store.getScenarioOracleReference(scenarioId, versionId);
+            sendJson(res, 200, oracleRef);
+            return;
+          }
+
           const studyCampaignsMatch = pathname.match(/^\/api\/studies\/([^/]+)\/campaigns$/);
           if (method === "GET" && studyCampaignsMatch) {
             const scenarioId = studyCampaignsMatch[1]!;
