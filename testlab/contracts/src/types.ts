@@ -169,6 +169,9 @@ export interface NumericCloseAssertion {
     readonly sha256?: string;
     readonly field: string;
     readonly source?: string;
+    readonly oracle_run_id?: string;
+    readonly oracle_artifact_path?: string;
+    readonly oracle_artifact_sha256?: string;
   };
   readonly expected_value?: number | null;
   readonly norm?: "abs" | "rel" | "l2" | "linf";
@@ -2173,4 +2176,53 @@ export interface DraftCriteriaEvalResponse {
   readonly scenario_id: string;
   readonly would_pass: boolean;
   readonly results: readonly DraftCriteriaEvalItem[];
+}
+
+export interface OvfSummaryRecord {
+  readonly file: string;
+  readonly source_path?: string;
+  readonly sha256: string;
+  readonly format: string;
+  readonly endianness?: "little" | "big" | "text";
+  readonly valuedim: number;
+  readonly grid_nodes: readonly [number, number, number];
+  readonly cell_size_m: readonly [number, number, number];
+  readonly total_cells: number;
+  readonly active_cells: number;
+  readonly active_fraction: number;
+  readonly ovf_masked_geometry: boolean;
+  readonly ovf_mx_final: number;
+  readonly ovf_my_final: number;
+  readonly ovf_mz_final: number;
+  readonly ovf_m_norm_final: number;
+  readonly ovf_grid_mx_final: number;
+  readonly ovf_grid_my_final: number;
+  readonly ovf_grid_mz_final: number;
+  readonly ovf_m_rms_x: number;
+  readonly ovf_m_rms_y: number;
+  readonly ovf_m_rms_z: number;
+  readonly ovf_m_norm_max_err: number;
+  readonly ovf_uploaded?: boolean;
+  readonly ovf_upload_skipped_reason?: string | null;
+}
+
+export interface OracleReferenceResponse {
+  readonly scenario_id: string;
+  readonly version_id: string;
+  readonly script_sha256: string | null;
+  readonly found: boolean;
+  readonly lab_run_id: string | null;
+  readonly attempt_id: string | null;
+  readonly status: string | null;
+  readonly verdict: string | null;
+  readonly oracle_version: string | null;
+  readonly gpu_model: string | null;
+  readonly created_at: string | null;
+  readonly observables: Readonly<Record<string, number>>;
+  readonly ovf_summary: OvfSummaryRecord | null;
+  readonly inflight_run: {
+    readonly lab_run_id: string;
+    readonly attempt_id: string | null;
+    readonly status: string;
+  } | null;
 }

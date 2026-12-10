@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   canonicalizeScenarioYaml,
+  hasOracleParityAssertions,
   resolveTestRepositoryLayout,
   validateModeAndScope,
   validateScenarioDraftInput,
@@ -452,5 +453,94 @@ describe("validateScenarioDraftInput", () => {
     assert.ok(badRes.errors.some((e) => e.code === "INVALID_INPUT_SOURCE"));
     assert.ok(badRes.errors.some((e) => e.code === "INVALID_FIXTURE_BOUNDARY"));
     assert.ok(badRes.errors.some((e) => e.code === "INVALID_NUMERIC_ACTUAL"));
+  });
+
+  it("validates and serializes MuMax3 oracle OVF provenance fields on numeric.close and detects oracle parity assertions", () => {
+    const validSha = "a".repeat(64);
+    const okRes = validateScenarioDraftInput({
+      scenario_id: "mx3-oracle-frozen-prov",
+      title: "Frozen MuMax3 OVF Reference",
+      goal: "Verify OVF provenance fields round-trip cleanly without touching reference.sha256.",
+      mode: "solver_headless",
+      steps: [{ step_id: "s1", action: "Run study." }],
+      assertions: [
+        { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+        {
+          assertion_id: "mx_frozen",
+          step_id: "s1",
+          kind: "numeric.close",
+          actual: { artifact: "observables.json", field: "mx_final" },
+          reference: {
+            field: "mx_final",
+            source: "mumax3_oracle",
+            oracle_run_id: "run_oracle_1234",
+            oracle_artifact_path: "final_m.ovf",
+            oracle_artifact_sha256: validSha,
+          },
+          expected_value: -0.081426,
+          unit: "1",
+          atol: 1e-3,
+          rtol: 0,
+        },
+        {
+          assertion_id: "my_parity",
+          step_id: "s1",
+          kind: "parity.close",
+          actual: { artifact: "observables.json", field: "my_final" },
+          baseline: { source: "oracle_mumax3", field: "my_final" },
+          unit: "1",
+          atol: 1e-3,
+          rtol: 0,
+        },
+      ],
+    });
+    assert.equal(okRes.ok, true, JSON.stringify(okRes.errors));
+    assert.ok(okRes.manifest);
+    assert.equal(hasOracleParityAssertions(okRes.manifest.assertions), true);
+    assert.equal(
+      hasOracleParityAssertions(okRes.manifest.assertions.filter((a) => a.kind !== "parity.close")),
+      false,
+    );
+    const numA = okRes.manifest.assertions[1];
+    assert.equal(numA?.kind, "numeric.close");
+    if (numA?.kind === "numeric.close") {
+      assert.equal(numA.reference.sha256, undefined);
+      assert.equal(numA.reference.oracle_run_id, "run_oracle_1234");
+      assert.equal(numA.reference.oracle_artifact_path, "final_m.ovf");
+      assert.equal(numA.reference.oracle_artifact_sha256, validSha);
+    }
+    const yaml = canonicalizeScenarioYaml(okRes.manifest);
+    assert.match(yaml, /oracle_run_id: run_oracle_1234/);
+    assert.match(yaml, /oracle_artifact_path: final_m\.ovf/);
+    assert.match(yaml, new RegExp(`oracle_artifact_sha256: ${validSha}`));
+
+    const badProv = validateScenarioDraftInput({
+      scenario_id: "mx3-oracle-bad-prov",
+      title: "Bad OVF Provenance",
+      goal: "Reject invalid oracle_artifact_sha256 and path traversal in oracle_artifact_path.",
+      mode: "solver_headless",
+      steps: [{ step_id: "s1", action: "Run study." }],
+      assertions: [
+        { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+        {
+          assertion_id: "mx_bad",
+          step_id: "s1",
+          kind: "numeric.close",
+          actual: { artifact: "observables.json", field: "mx_final" },
+          reference: {
+            field: "mx_final",
+            oracle_artifact_path: "../escape.ovf",
+            oracle_artifact_sha256: "not-a-sha256",
+          },
+          expected_value: 0.5,
+          unit: "1",
+          atol: 1e-3,
+          rtol: 0,
+        },
+      ],
+    });
+    assert.equal(badProv.ok, false);
+    assert.ok(badProv.errors.some((e) => e.code === "INVALID_ORACLE_ARTIFACT_PATH"));
+    assert.ok(badProv.errors.some((e) => e.code === "INVALID_ORACLE_ARTIFACT_SHA256"));
   });
 });

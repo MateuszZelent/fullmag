@@ -88,6 +88,19 @@ function serializeAssertion(assertion: ScenarioAssertion): string[] {
       if (assertion.reference.source) {
         lines.push(`      source: ${quoteYamlScalar(assertion.reference.source)}`);
       }
+      if (assertion.reference.oracle_run_id) {
+        lines.push(`      oracle_run_id: ${quoteYamlScalar(assertion.reference.oracle_run_id)}`);
+      }
+      if (assertion.reference.oracle_artifact_path) {
+        lines.push(
+          `      oracle_artifact_path: ${quoteYamlScalar(assertion.reference.oracle_artifact_path)}`,
+        );
+      }
+      if (assertion.reference.oracle_artifact_sha256) {
+        lines.push(
+          `      oracle_artifact_sha256: ${quoteYamlScalar(assertion.reference.oracle_artifact_sha256)}`,
+        );
+      }
       if (assertion.expected_value !== undefined && assertion.expected_value !== null) {
         lines.push(`    expected_value: ${assertion.expected_value}`);
       }
