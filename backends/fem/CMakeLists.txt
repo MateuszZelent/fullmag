@@ -741,6 +741,7 @@ if(FULLMAG_USE_MFEM_STACK)
         fullmag_private_string_define(fullmag_fem FULLMAG_FEM_SLEPC_LIBRARY_PATH "${SLEPc_LIBRARY}")
         target_sources(fullmag_fem PRIVATE
             cpu/frequency_domain/nonlinear/conservative_orbit.cpp
+            cpu/frequency_domain/nonlinear/conservative_orbit_branch.cpp
             cpu/frequency_domain/nonlinear/fem_orbit_field.cpp
             cpu/frequency_domain/nonlinear/waveguide_orbit_field.cpp
         )
@@ -1688,6 +1689,10 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC)
         tests/frequency_domain/conservative_orbit_contract.cpp
     )
     target_link_libraries(fem_conservative_orbit_contract PRIVATE PETSC::petsc MPI::MPI_CXX)
+    add_fem_source_facade_contract(
+        fem_conservative_orbit_branch_contract
+        tests/frequency_domain/conservative_orbit_branch_contract.cpp
+    )
     add_fem_source_facade_contract(
         fem_conservative_orbit_abi_contract
         tests/frequency_domain/conservative_orbit_abi_contract.cpp

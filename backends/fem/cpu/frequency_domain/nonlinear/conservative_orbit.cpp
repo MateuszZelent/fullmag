@@ -1480,6 +1480,11 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
         return ConservativeOrbitStatus::invalid_input;
     }
     *out_result = ConservativeOrbitResult{};
+    const auto mark_retryable_palc_failure = [&]() noexcept {
+        if (continuation != nullptr) {
+            out_result->retryable_palc_failure = true;
+        }
+    };
     if (error_message != nullptr && error_capacity != 0u) {
         error_message[0] = '\0';
     }
@@ -1580,6 +1585,10 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
             const EvaluationFailure failure = workspace.failure;
             write_message(error_message, error_capacity, workspace.failure_message.data());
             (void)error_handler.pop();
+            if (failure == EvaluationFailure::chart ||
+                failure == EvaluationFailure::nonfinite) {
+                mark_retryable_palc_failure();
+            }
             return failure == EvaluationFailure::callback
                 ? ConservativeOrbitStatus::callback_failed
                 : ConservativeOrbitStatus::nonlinear_solve_failed;
@@ -1618,6 +1627,10 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
                                   workspace.failure_message.data());
                 }
                 (void)error_handler.pop();
+                if (failure == EvaluationFailure::chart ||
+                    failure == EvaluationFailure::nonfinite) {
+                    mark_retryable_palc_failure();
+                }
                 return failure == EvaluationFailure::callback
                     ? ConservativeOrbitStatus::callback_failed
                     : ConservativeOrbitStatus::nonlinear_solve_failed;
@@ -1626,6 +1639,10 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
                 const EvaluationFailure failure = workspace.failure;
                 write_message(error_message, error_capacity, workspace.failure_message.data());
                 (void)error_handler.pop();
+                if (failure == EvaluationFailure::chart ||
+                    failure == EvaluationFailure::nonfinite) {
+                    mark_retryable_palc_failure();
+                }
                 return failure == EvaluationFailure::callback
                     ? ConservativeOrbitStatus::callback_failed
                     : ConservativeOrbitStatus::nonlinear_solve_failed;
@@ -1645,6 +1662,10 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
                     static_cast<long long>(diagnostics.iterations));
             }
             (void)error_handler.pop();
+            if (!std::isfinite(projected_error) ||
+                projected_error > projected_tolerance) {
+                mark_retryable_palc_failure();
+            }
             return ConservativeOrbitStatus::nonlinear_solve_failed;
         }
 
@@ -1690,6 +1711,7 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
             write_message(error_message, error_capacity,
                           "independent validation grid leaves the fixed Lambert-Darboux chart");
             (void)error_handler.pop();
+            mark_retryable_palc_failure();
             return ConservativeOrbitStatus::residual_rejected;
         }
         std::vector<double> validation_field(
@@ -1773,6 +1795,7 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
             write_message(error_message, error_capacity,
                           "computed spin action is non-finite or nonpositive");
             (void)error_handler.pop();
+            mark_retryable_palc_failure();
             return ConservativeOrbitStatus::residual_rejected;
         }
         if (continuation == nullptr) {
@@ -1803,6 +1826,7 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
                     "dense action differs from projected action by %.6e (tolerance %.6e)",
                     action_projection_error, problem.residual_rtol);
                 (void)error_handler.pop();
+                mark_retryable_palc_failure();
                 return ConservativeOrbitStatus::residual_rejected;
             }
             const double dense_hyperplane_error = palc_hyperplane_residual(
@@ -1814,6 +1838,7 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
                     "PALC hyperplane residual with dense action %.6e exceeds %.6e",
                     dense_hyperplane_error, problem.residual_rtol);
                 (void)error_handler.pop();
+                mark_retryable_palc_failure();
                 return ConservativeOrbitStatus::residual_rejected;
             }
             out_result->projected_residual = std::max(
@@ -1842,6 +1867,7 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
             write_message(error_message, error_capacity,
                           "sampled orbit leaves the fixed Lambert-Darboux chart");
             (void)error_handler.pop();
+            mark_retryable_palc_failure();
             return ConservativeOrbitStatus::residual_rejected;
         }
 
@@ -1852,6 +1878,7 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
                 "unprojected LLG residual %.6e exceeds %.6e; increase harmonics or phase quadrature",
                 out_result->relative_llg_residual, problem.residual_rtol);
             (void)error_handler.pop();
+            mark_retryable_palc_failure();
             return ConservativeOrbitStatus::residual_rejected;
         }
 

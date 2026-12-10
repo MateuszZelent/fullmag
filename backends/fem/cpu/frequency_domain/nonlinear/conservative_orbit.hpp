@@ -60,6 +60,9 @@ struct ConservativeOrbitProblem {
 
 struct ConservativeOrbitResult {
     bool certified = false;
+    // True only when a failed PALC correction may be retried at a smaller
+    // pseudo-arclength step without changing the fixed problem or chart.
+    bool retryable_palc_failure = false;
     std::size_t spin_count = 0;
     std::size_t seed_phase_count = 0;
     double angular_frequency_rad_s = 0.0;
