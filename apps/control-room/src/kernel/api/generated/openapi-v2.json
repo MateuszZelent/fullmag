@@ -54725,6 +54725,28 @@
             "minimum": 0,
             "type": "integer"
           },
+          "checkpoint_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checkpoint_step": {
+            "description": "Last verified absolute accepted step in the failed worker attempt.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "checkpoint_time_s": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "failure_id": {
             "type": "string"
           },
@@ -54832,6 +54854,13 @@
           },
           "failure_id": {
             "type": "string"
+          },
+          "resume_checkpoint_sha256": {
+            "description": "Omit for a stage restart. A digest authorizes only this exact saved state.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "run_id": {
             "type": "string"

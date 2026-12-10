@@ -404,6 +404,9 @@ jobs:
           CONTROL_ROOM_INSPECTOR_STAGE_RECOVERY=1 \
             CONTROL_ROOM_INSPECTOR_REPORT_DIR="$CONTROL_ROOM_INSPECTOR_REPORT_DIR/stage-recovery" \
             pnpm --dir apps/control-room run smoke:inspector
+          CONTROL_ROOM_INSPECTOR_STAGE_RECOVERY=1 CONTROL_ROOM_INSPECTOR_RESUME_STEP=1 \
+            CONTROL_ROOM_INSPECTOR_REPORT_DIR="$CONTROL_ROOM_INSPECTOR_REPORT_DIR/step-resume" \
+            pnpm --dir apps/control-room run smoke:inspector
           CONTROL_ROOM_INSPECTOR_MATERIAL_AUDIT=1 \
             CONTROL_ROOM_INSPECTOR_REPORT_DIR="$CONTROL_ROOM_INSPECTOR_REPORT_DIR/material-regions" \
             pnpm --dir apps/control-room run smoke:inspector
