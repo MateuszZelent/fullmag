@@ -2790,9 +2790,8 @@ fn select_primary_array<'a>(
     index: &'a ZarrStoreIndex,
     requested: Option<&str>,
 ) -> Result<&'a ZarrArrayMeta, ApiError> {
-    let schema = index
-        .root_attrs
-        .get("provenance")
+    let primary = find_primary_array(&index.arrays, requested)?;
+    let schema = lookup_attr_value(primary, index, &["provenance"])
         .and_then(|provenance| provenance.get("schema_version"))
         .and_then(Value::as_str);
     if schema == Some("fullmag.nonlinear_spin_wave_orbit.v1") {
@@ -2800,7 +2799,13 @@ fn select_primary_array<'a>(
             "Nonlinear spin-wave orbit data requires FEM mesh-aware analysis; regular-grid trajectory analysis is unavailable.",
         ));
     }
-    let arrays = &index.arrays;
+    Ok(primary)
+}
+
+fn find_primary_array<'a>(
+    arrays: &'a [ZarrArrayMeta],
+    requested: Option<&str>,
+) -> Result<&'a ZarrArrayMeta, ApiError> {
     if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(found) = arrays.iter().find(|a| a.name == req || a.rel_prefix == req) {
             return Ok(found);
@@ -4416,6 +4421,20 @@ pub(crate) fn run_trajectory_pipeline_on_disk(
 ) -> Result<TrajectoryPostprocessResult, ApiError> {
     validate_pipeline_spec(spec)?;
     let format = detect_trajectory_format(path)?;
+    // Validate the selected Zarr array before accepting any cached transform.
+    let zarr_input = match format {
+        TrajectoryFormat::Hdf5 => None,
+        TrajectoryFormat::ZarrV2 | TrajectoryFormat::ZarrV3 | TrajectoryFormat::ZarrZip => {
+            let mut source = if format == TrajectoryFormat::ZarrZip {
+                ZarrSource::open_zip(path)?
+            } else {
+                ZarrSource::open_dir(path)
+            };
+            let index = index_zarr_store(&mut source, format)?;
+            let primary = select_primary_array(&index, spec.array_name.as_deref())?.clone();
+            Some((source, index, primary))
+        }
+    };
     let cache_key = compute_cache_key(path, spec);
 
     // 1. Check in-memory cache first.
@@ -4450,16 +4469,9 @@ pub(crate) fn run_trajectory_pipeline_on_disk(
     }
 
     // 3. Execute out-of-core transform.
-    let mut result = match format {
-        TrajectoryFormat::Hdf5 => run_hdf5_pipeline(path, spec, &cache_key)?,
-        TrajectoryFormat::ZarrV2 | TrajectoryFormat::ZarrV3 | TrajectoryFormat::ZarrZip => {
-            let mut source = if format == TrajectoryFormat::ZarrZip {
-                ZarrSource::open_zip(path)?
-            } else {
-                ZarrSource::open_dir(path)
-            };
-            let index = index_zarr_store(&mut source, format)?;
-            let primary = select_primary_array(&index, spec.array_name.as_deref())?.clone();
+    let mut result = match zarr_input {
+        None => run_hdf5_pipeline(path, spec, &cache_key)?,
+        Some((mut source, index, primary)) => {
             let grid_hint = resolve_grid_hint_from_zarr(&primary, &index, &mut source);
             let attrs = merged_zarr_attrs(&primary, &index);
             let layout = SpatialLayout::from_shape_attrs_and_hint(
@@ -8033,18 +8045,35 @@ mod tests {
     }
 
     #[test]
-    fn trajectory_readers_reject_nonlinear_fem_orbit_stores() {
+    fn trajectory_readers_reject_nonlinear_fem_orbits_before_cache_lookup() {
         let tmp = TempDir::new().unwrap();
-        let store = tmp.path().join("orbit.zarr");
+        let bundle = tmp.path().join("run.zarr");
+        let store = bundle.join("artifacts/nonlinear_orbit.zarr");
         write_zarr_v2_store(
             &store,
-            [2, 1, 1, 1, 3],
-            [2, 1, 1, 1, 3],
+            [8, 1, 1, 1, 3],
+            [8, 1, 1, 1, 3],
             1.0e-12,
             [1.0e-9; 3],
             false,
-            |_, _, _, _| [0.0, 0.0, 1.0],
+            |t, _, _, _| [0.0, 0.0, (t as f32).sin()],
         );
+        fs::write(bundle.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+        fs::write(
+            bundle.join(".zattrs"),
+            r#"{"schema_version":"fullmag.project_results.v1"}"#,
+        )
+        .unwrap();
+        let mut spec = base_spec(&bundle, TrajectoryOperation::TemporalFft);
+        spec.compute_device = TrajectoryComputeDevice::Cpu;
+        let cached_key = compute_cache_key(&bundle, &spec);
+        run_trajectory_pipeline_on_disk(&bundle, &spec, None).unwrap();
+        assert!(
+            run_trajectory_pipeline_on_disk(&bundle, &spec, None)
+                .unwrap()
+                .cached
+        );
+
         for method in ["hbm_s2", "tw_bloch_s2"] {
             fs::write(
                 store.join(".zattrs"),
@@ -8059,13 +8088,20 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-            let inspect = inspect_trajectory_on_disk(&store, None);
+            for path in [&store, &bundle] {
+                let inspect = inspect_trajectory_on_disk(path, None);
+                assert!(
+                    matches!(inspect, Err(error) if error.message.contains("FEM mesh-aware analysis"))
+                );
+                let frame = read_trajectory_frame_on_disk(path, None, 0, None);
+                assert!(
+                    matches!(frame, Err(error) if error.message.contains("FEM mesh-aware analysis"))
+                );
+            }
+            assert_eq!(compute_cache_key(&bundle, &spec), cached_key);
+            let transform = run_trajectory_pipeline_on_disk(&bundle, &spec, None);
             assert!(
-                matches!(inspect, Err(error) if error.message.contains("FEM mesh-aware analysis"))
-            );
-            let frame = read_trajectory_frame_on_disk(&store, None, 0, None);
-            assert!(
-                matches!(frame, Err(error) if error.message.contains("FEM mesh-aware analysis"))
+                matches!(transform, Err(error) if error.message.contains("FEM mesh-aware analysis"))
             );
         }
     }
