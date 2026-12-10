@@ -529,6 +529,25 @@ bool evaluate_residual(
     return true;
 }
 
+double fit_seed_frequency(const ResidualWorkspace &workspace) noexcept
+{
+    double numerator = 0.0;
+    double denominator = 0.0;
+    for (std::size_t phase = 0u; phase < workspace.phase_count; ++phase) {
+        for (std::size_t spin = 0u; spin < workspace.problem.spin_count; ++spin) {
+            const std::size_t index = 2u * (phase * workspace.problem.spin_count + spin);
+            const double tangent_1 = -workspace.q_derivative[index + 1u];
+            const double tangent_2 = workspace.q_derivative[index];
+            const double weight = workspace.normalized_weights[spin];
+            numerator += weight *
+                (workspace.canonical_residual[index] * tangent_1 +
+                 workspace.canonical_residual[index + 1u] * tangent_2);
+            denominator += weight * (tangent_1 * tangent_1 + tangent_2 * tangent_2);
+        }
+    }
+    return denominator > 0.0 ? 1.0 - numerator / denominator : 1.0;
+}
+
 struct SnesCallbackContext {
     ResidualWorkspace *workspace = nullptr;
 };
@@ -690,10 +709,17 @@ bool initialize_petsc_locked(char *error, std::size_t error_capacity) noexcept
     return true;
 }
 
+struct SnesDiagnostics {
+    SNESConvergedReason reason = SNES_CONVERGED_ITERATING;
+    KSPConvergedReason linear_reason = KSP_CONVERGED_ITERATING;
+    PetscInt iterations = 0;
+};
+
 bool run_snes(
     ResidualWorkspace &workspace,
     std::vector<double> &state,
     PetscInt max_iterations,
+    SnesDiagnostics &diagnostics,
     char *error_message,
     std::size_t error_capacity) noexcept
 {
@@ -727,7 +753,7 @@ bool run_snes(
     if (error == PETSC_SUCCESS) {
         // The global Jacobian remains a PETSc matrix-free operator.  No dense
         // coefficient Jacobian or linearized mode basis is materialized.
-        error = SNESSetUseMatrixFree(resources.snes, PETSC_TRUE, PETSC_FALSE);
+        error = SNESSetUseMatrixFree(resources.snes, PETSC_FALSE, PETSC_TRUE);
     }
     const double projected_tolerance = std::min(
         1.0e-10, 0.01 * workspace.problem.residual_rtol);
@@ -757,9 +783,14 @@ bool run_snes(
     if (error == PETSC_SUCCESS) {
         error = SNESSolve(resources.snes, nullptr, resources.input);
     }
-    SNESConvergedReason reason = SNES_CONVERGED_ITERATING;
     if (error == PETSC_SUCCESS) {
-        error = SNESGetConvergedReason(resources.snes, &reason);
+        error = SNESGetConvergedReason(resources.snes, &diagnostics.reason);
+    }
+    if (error == PETSC_SUCCESS) {
+        error = SNESGetIterationNumber(resources.snes, &diagnostics.iterations);
+    }
+    if (error == PETSC_SUCCESS) {
+        error = KSPGetConvergedReason(ksp, &diagnostics.linear_reason);
     }
     if (error == PETSC_SUCCESS) {
         const PetscScalar *solved = nullptr;
@@ -788,7 +819,6 @@ bool run_snes(
         }
         return false;
     }
-    (void)reason;
     return true;
 }
 
@@ -1035,11 +1065,30 @@ ConservativeOrbitStatus solve_conservative_orbit(
         }
         const double projected_tolerance = std::min(
             1.0e-10, 0.01 * problem.residual_rtol);
+        // For a fixed finite-amplitude loop the residual is affine in
+        // frequency. Fit this one scalar before the coupled Newton solve.
         double projected_error = max_abs(residual.data(), residual.size());
+        if (projected_error > projected_tolerance) {
+            const double fitted_frequency = fit_seed_frequency(workspace);
+            if (std::isfinite(fitted_frequency) && fitted_frequency > 0.0 &&
+                fitted_frequency != state[coefficient_count]) {
+                state[coefficient_count] = fitted_frequency;
+                if (!evaluate_residual(workspace, state.data(), residual.data())) {
+                    const EvaluationFailure failure = workspace.failure;
+                    write_message(error_message, error_capacity, workspace.failure_message.data());
+                    (void)error_handler.pop();
+                    return failure == EvaluationFailure::callback
+                        ? ConservativeOrbitStatus::callback_failed
+                        : ConservativeOrbitStatus::nonlinear_solve_failed;
+                }
+                projected_error = max_abs(residual.data(), residual.size());
+            }
+        }
+        SnesDiagnostics diagnostics{};
         if (projected_error > projected_tolerance) {
             const bool solved = run_snes(
                 workspace, state,
-                static_cast<PetscInt>(problem.max_iterations),
+                static_cast<PetscInt>(problem.max_iterations), diagnostics,
                 error_message, error_capacity);
             if (!solved) {
                 const EvaluationFailure failure = workspace.failure;
@@ -1064,10 +1113,16 @@ ConservativeOrbitStatus solve_conservative_orbit(
         }
         if (!std::isfinite(projected_error) || projected_error > projected_tolerance ||
             !std::isfinite(state[coefficient_count]) || state[coefficient_count] <= 0.0) {
-            write_two_real_message(
-                error_message, error_capacity,
-                "projected harmonic-balance residual %.6e exceeds tolerance %.6e or frequency is nonpositive",
-                projected_error, projected_tolerance);
+            if (error_message != nullptr && error_capacity != 0u) {
+                std::snprintf(
+                    error_message, error_capacity,
+                    "projected harmonic-balance residual %.6e (tolerance %.6e), frequency scale %.6e;"
+                    " SNES reason %d, KSP reason %d, nonlinear iterations %lld",
+                    projected_error, projected_tolerance, state[coefficient_count],
+                    static_cast<int>(diagnostics.reason),
+                    static_cast<int>(diagnostics.linear_reason),
+                    static_cast<long long>(diagnostics.iterations));
+            }
             (void)error_handler.pop();
             return ConservativeOrbitStatus::nonlinear_solve_failed;
         }
@@ -1193,9 +1248,19 @@ ConservativeOrbitStatus solve_conservative_orbit(
             ? std::sqrt(defect_norm_sq / velocity_norm_sq)
             : std::numeric_limits<double>::infinity();
         out_result->action_j_s = validation_action * workspace.total_spin_action;
-        if (!std::isfinite(out_result->action_j_s)) {
+        if (!std::isfinite(out_result->action_j_s) || out_result->action_j_s <= 0.0) {
             write_message(error_message, error_capacity,
-                          "computed spin action is non-finite");
+                          "computed spin action is non-finite or nonpositive");
+            (void)error_handler.pop();
+            return ConservativeOrbitStatus::residual_rejected;
+        }
+        const double action_relative_error = std::abs(
+            validation_action / workspace.target_action_normalized - 1.0);
+        if (!std::isfinite(action_relative_error) || action_relative_error > problem.residual_rtol) {
+            write_two_real_message(
+                error_message, error_capacity,
+                "independently evaluated action relative error %.6e exceeds %.6e",
+                action_relative_error, problem.residual_rtol);
             (void)error_handler.pop();
             return ConservativeOrbitStatus::residual_rejected;
         }

@@ -84,7 +84,7 @@ bool close_to(double actual, double expected, double relative_tolerance)
     return std::abs(actual - expected) <= relative_tolerance * scale;
 }
 
-bool larmor_cone_is_recovered()
+bool larmor_cone_is_recovered(double target_angle_rad)
 {
     using namespace fullmag::fem::fd;
     constexpr std::size_t phase_count = 48u;
@@ -107,7 +107,8 @@ bool larmor_cone_is_recovered()
     problem.reference_m_aos = reference;
     problem.spin_action_j_s = action_weight;
     problem.gamma0_m_per_a_s = gamma0;
-    problem.frequency_seed_rad_s = 4.4e8;
+    problem.frequency_seed_rad_s = 0.96 * gamma0 * field_z;
+    problem.target_action_j_s = spin_action * (1.0 - std::cos(target_angle_rad));
     problem.residual_rtol = 1.0e-9;
     problem.field = ConservativeOrbitFieldCallback{nullptr, evaluate_field};
     problem.field.user_context = &field;
@@ -117,11 +118,12 @@ bool larmor_cone_is_recovered()
     const ConservativeOrbitStatus status = solve_conservative_orbit(
         problem, &result, error, sizeof(error));
     bool passed = true;
+    const auto expected = cone_seed(phase_count, target_angle_rad);
     passed &= check(status == ConservativeOrbitStatus::success, error);
-    passed &= check(close_to(result.angular_frequency_rad_s, gamma0 * field_z, 1.0e-12),
+    passed &= check(close_to(result.angular_frequency_rad_s, gamma0 * field_z, 1.0e-10),
                     "Larmor angular frequency must equal gamma0*H in SI");
     passed &= check(close_to(
-        result.action_j_s, spin_action * (1.0 - std::cos(angle_rad)), 1.0e-12),
+        result.action_j_s, problem.target_action_j_s, 1.0e-10),
         "large-angle cone must retain the exact spin action");
     passed &= check(result.relative_llg_residual < 1.0e-10,
                     "accepted Larmor cone must pass the independent full LLG residual");
@@ -131,10 +133,10 @@ bool larmor_cone_is_recovered()
         double maximum_difference = 0.0;
         for (std::size_t index = 0u; index < seed.size(); ++index) {
             maximum_difference = std::max(
-                maximum_difference, std::abs(result.sampled_m_aos[index] - seed[index]));
+                maximum_difference, std::abs(result.sampled_m_aos[index] - expected[index]));
         }
-        passed &= check(maximum_difference < 1.0e-12,
-                        "reconstructed samples must match the seeded Larmor cone");
+        passed &= check(maximum_difference < 1.0e-9,
+                        "reconstructed samples must match the requested Larmor cone");
     }
     return passed;
 }
@@ -184,7 +186,8 @@ bool truncated_cubic_orbit_is_rejected()
 
 int main()
 {
-    const bool larmor_ok = larmor_cone_is_recovered();
+    const bool frequency_fit_ok = larmor_cone_is_recovered(2.443460952792061);
+    const bool shape_correction_ok = larmor_cone_is_recovered(2.356194490192345);
     const bool cubic_rejection_ok = truncated_cubic_orbit_is_rejected();
-    return larmor_ok && cubic_rejection_ok ? 0 : 1;
+    return frequency_fit_ok && shape_correction_ok && cubic_rejection_ok ? 0 : 1;
 }

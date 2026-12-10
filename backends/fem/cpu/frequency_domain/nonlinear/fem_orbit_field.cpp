@@ -4,6 +4,7 @@
 #include "core/fem_material_runtime.hpp"
 #include "cpu/mfem/interactions/effective_field.hpp"
 #include "cpu/mfem/runtime/mfem_device.hpp"
+#include "cpu/mfem/runtime/mpi_init.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -75,6 +76,11 @@ bool FemOrbitField::prepare(std::string &error) {
         error = "Conservative FEM orbit needs at least one magnetic node";
         return false;
     }
+#ifdef MFEM_USE_MPI
+    // Keep MPI ownership with the shared FEM lifecycle when SNES is the first
+    // PETSc operation, including Zeeman-only runs that skip a Hypre solve.
+    ensure_mpi_initialized();
+#endif
     m_full_ = ctx.state.m_xyz;
     return true;
 }
