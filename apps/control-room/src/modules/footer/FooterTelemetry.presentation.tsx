@@ -163,16 +163,42 @@ export function buildFooterTelemetryModel(
   );
   const activeSolverExecution = Boolean(status.run?.run_id) &&
     (isRuntimeStateActive(runtimeState) || activeStageMethod !== null);
-  const simTimeSeconds = stageHandoff
-    ? status.run?.solver_time ?? null
-    : (performanceClock?.timeSeconds ??
-        (completedRun
-          ? status.run?.solver_time ??
-            runSolverStatus?.sim_time_seconds ??
-            scalarSampleNumber(liveRow, "time")
-          : scalarSampleNumber(liveRow, "time") ??
-            runSolverStatus?.sim_time_seconds ??
-            status.run?.solver_time)) ?? null;
+  const callbackClock = performanceClock ? {
+    time: performanceClock.timeSeconds,
+    step: performanceClock.stepIndex,
+    source: `Solver update · step ${formatInteger(performanceClock.stepIndex)} · Attempt ${performanceClock.attemptId}${performanceFreshness(runtimePhase)}`,
+  } : null;
+  const scalarClock = {
+    time: scalarSampleNumber(liveRow, "time"),
+    step: scalarSampleNumber(liveRow, "step"),
+    source: scalarResourceTimeSource(resourceSample, scalarSample === resourceSample),
+  };
+  const solverClock = {
+    time: finiteOrNull(runSolverStatus?.sim_time_seconds),
+    step: runSolverStatus?.step_index ?? null,
+    source: "Source: solver status",
+  };
+  const runClock = {
+    time: finiteOrNull(status.run?.solver_time),
+    step: status.run?.solver_steps ?? null,
+    source: "Current run status",
+  };
+  const clocks = completedRun
+    ? [callbackClock, runClock, solverClock, scalarClock]
+    : [callbackClock, scalarClock, solverClock, runClock];
+  const directMinimizer = runtimeRelaxationAlgorithm !== null && runtimeRelaxationAlgorithm !== "llg_overdamped";
+  // Single-stage integrators share step indexes across these physical clocks.
+  const compareClockSteps = !completedRun && !directMinimizer && status.run?.stage_count === 1;
+  const physicalClock = stageHandoff
+    ? { ...runClock, source: "Run physical time · stage handoff" }
+    : clocks.reduce<typeof runClock | null>((latest, clock) => {
+        if (clock === null || clock.time === null || clock.time < 0) return latest;
+        if (!latest) return clock;
+        if (compareClockSteps && clock.step !== null && Number.isSafeInteger(clock.step) &&
+            clock.step > (latest.step ?? -1)) return clock;
+        return latest;
+      }, null);
+  const simTimeSeconds = physicalClock?.time ?? null;
   const currentStageIsLlg = isFooterLlgRuntimeStageMethod(activeStageMethod);
   const pseudoTimeSeconds = stageHandoff || currentStageIsLlg
     ? null
@@ -183,14 +209,8 @@ export function buildFooterTelemetryModel(
     scalarSampleNumber(liveRow, "active_runtime_s") ??
     objectNumber(runSolverStatus, "active_runtime_seconds") ??
     null;
-  const usesPseudoTime = !stageHandoff &&
-    runtimeRelaxationAlgorithm !== null &&
-    runtimeRelaxationAlgorithm !== "llg_overdamped" &&
-    pseudoTimeSeconds !== null;
-  const directMinimizerWithoutPseudoTime = !stageHandoff &&
-    runtimeRelaxationAlgorithm !== null &&
-    runtimeRelaxationAlgorithm !== "llg_overdamped" &&
-    !usesPseudoTime;
+  const usesPseudoTime = !stageHandoff && directMinimizer && pseudoTimeSeconds !== null;
+  const directMinimizerWithoutPseudoTime = !stageHandoff && directMinimizer && !usesPseudoTime;
   const primaryTimeSeconds = usesPseudoTime
     ? pseudoTimeSeconds
     : directMinimizerWithoutPseudoTime
@@ -323,19 +343,7 @@ export function buildFooterTelemetryModel(
       numeric: finiteOrNull(sample?.[0]),
     };
   };
-  const physicalTimeSource = stageHandoff
-    ? "Run physical time · stage handoff"
-    : performanceClock
-      ? `Solver update · step ${formatInteger(performanceClock.stepIndex)} · Attempt ${performanceClock.attemptId}${performanceFreshness(runtimePhase)}`
-    : completedRun
-      ? "Current run status"
-      : liveRow
-        ? scalarResourceTimeSource(resourceSample, scalarSample === resourceSample)
-      : runSolverStatus
-        ? "Source: solver status"
-        : status
-          ? "Source: session status"
-          : "Source unavailable";
+  const physicalTimeSource = physicalClock?.source ?? "Source unavailable";
   const pseudoTimeSource = liveRow && scalarSampleNumber(liveRow, "pseudo_time_s") !== null
     ? scalarResourceTimeSource(resourceSample, scalarSample === resourceSample)
     : runSolverStatus?.pseudo_time_seconds !== null && runSolverStatus?.pseudo_time_seconds !== undefined
