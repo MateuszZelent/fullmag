@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from time import monotonic
 
@@ -40,9 +41,10 @@ _BODY_SIZING_KEYS = {
     "hmin", "minimum_element_size", "hmax", "maximum_element_size", "bulk_hmax",
     "growth_rate", "maximum_element_growth_rate", "size_factor", "size_preset", "calibrate_for",
     "size_from_curvature", "curvature_factor", "narrow_regions", "narrow_region_resolution",
+    "surface_maximum_element_size", "surface_hmax", "interface_maximum_element_size",
     "interface_hmax", "interface_thickness", "transition_distance", "transition_growth",
-    "edge_hmax", "edge_thickness", "edge_transition_distance",
-    "corner_hmax", "corner_extent", "corner_transition_distance", "size_fields",
+    "edge_hmax", "edge_maximum_element_size", "edge_thickness", "edge_transition_distance",
+    "corner_hmax", "corner_maximum_element_size", "corner_extent", "corner_transition_distance", "size_fields",
 }
 
 MAX_PROFILE_ATTEMPTS = 3
@@ -248,7 +250,9 @@ def resolve_automatic_mesh_recipes(recipes, workflow, object_ids):
 
 
 def _resolve_forced_sizing(geometries, universe, workflow, materials, object_ids):
-    from ._mesh_targets import _resolve_per_geometry_overrides
+    from ._mesh_targets import (
+        _geometry_owner_alias_index, _resolve_geometry_owner_name, _resolve_per_geometry_overrides,
+    )
 
     automatic = workflow["automatic"]
     force_air = (automatic.get("airbox") or {}).get("force", False)
@@ -264,11 +268,27 @@ def _resolve_forced_sizing(geometries, universe, workflow, materials, object_ids
     options = dict(workflow.get("mesh_options") or {})
     global_floor = options.pop("minimum_element_size", None) or options.get("hmin")
     options.pop("hmin", None)
-    if global_floor is not None and not force_air:
-        universe["airbox_hmin"] = max(float(global_floor), float(universe.get("airbox_hmin") or 0.))
-    if len(forced) == len(geometries):
+    all_bodies_forced = len(forced) == len(geometries)
+    if all_bodies_forced:
         options = {key: value for key, value in options.items()
                    if key not in _BODY_SIZING_KEYS or key == "size_fields"}
+
+    size_fields = options.get("size_fields")
+    if isinstance(size_fields, list):
+        owners, aliases, _ = _geometry_owner_alias_index(geometries)
+
+        def keep_field(field):
+            if not isinstance(field, Mapping):
+                return False
+            params = field.get("params")
+            owner = (params if isinstance(params, Mapping) else field).get("GeometryName")
+            if owner == AIR_OWNER:
+                return not force_air
+            if force_air and all_bodies_forced and owner is None:
+                return False
+            return _resolve_geometry_owner_name(owner, owner_names=owners, alias_candidates=aliases) not in forced
+
+        options["size_fields"] = [field for field in size_fields if keep_field(field)]
 
     entries = _resolve_per_geometry_overrides(workflow.get("per_geometry"), geometries=geometries)
     result = []

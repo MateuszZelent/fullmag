@@ -206,7 +206,9 @@ targets in the selected air or magnetic partition before generating the
 pilot. For a layered tetrahedral Box, forced sizing also selects the
 normal layer count from the geometric criterion. A manually approved Universe, the requested field tolerances and
 potential DOF cap, geometric topology, and the prescribed initial
-magnetization still define the problem.
+magnetization still define the problem. Size fields owned by a forced
+partition are regenerated. Shared size fields remain active when a partition
+still uses manual sizing constraints.
 
 The optional true flag is serialized as `automatic.airbox.force`; forced
 body IDs are stored in `automatic.forced_body_object_ids`, a subset of

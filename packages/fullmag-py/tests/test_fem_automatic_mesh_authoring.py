@@ -189,13 +189,20 @@ def test_forced_sizing_keeps_authored_limits_for_unselected_partitions():
     sibling = fm.Box(size=(100e-9, 80e-9, 60e-9), name="sibling")
     workflow = {
         "automatic": {"body_object_ids": ["one"], "forced_body_object_ids": ["one"]},
-        "mesh_options": {"hmin": 4e-9},
+        "mesh_options": {
+            "hmin": 4e-9,
+            "size_fields": [
+                {"kind": "ComponentVolumeConstant", "params": {"GeometryName": owner, "VIn": 4e-9}}
+                for owner in ("forced_geom", "sibling")
+            ],
+        },
         "per_geometry": [
-            {"geometry": "forced", "hmin": 14e-9, "hmax": 14e-9, "maximum_element_growth_rate": 1.08},
+            {"geometry": "forced", "hmin": 14e-9, "hmax": 14e-9, "maximum_element_growth_rate": 1.08,
+             "edge_maximum_element_size": 0.5e-9, "corner_maximum_element_size": 0.2e-9},
             {"geometry": "sibling", "hmin": 5e-9, "hmax": 6e-9},
         ],
     }
-    universe = {"size": (300e-9, 200e-9, 200e-9), "airbox_hmin": 8e-9, "airbox_growth_rate": 1.5}
+    universe = {"size": (300e-9, 200e-9, 200e-9), "airbox_hmin": 1e-9, "airbox_growth_rate": 1.5}
     material = {"Aex": 15e-12, "Ms": 521e3, "Ku1": 164_814.}
     resolved_universe, resolved = _resolve_forced_sizing(
         [forced, sibling], universe, workflow, {"forced": material}, {"forced": "one", "sibling": "two"},
@@ -205,6 +212,9 @@ def test_forced_sizing_keeps_authored_limits_for_unselected_partitions():
     assert first["hmax"] < 14e-9
     assert "hmin" not in first
     assert "maximum_element_growth_rate" not in first
+    assert "edge_maximum_element_size" not in first
+    assert "corner_maximum_element_size" not in first
+    assert resolved["mesh_options"]["size_fields"] == workflow["mesh_options"]["size_fields"][1:]
     assert second["hmin"] == second["minimum_element_size"] == 5e-9
     assert second["hmax"] == 6e-9
     assert workflow["mesh_options"]["hmin"] == 4e-9
