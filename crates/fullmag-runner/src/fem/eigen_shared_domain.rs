@@ -4,12 +4,14 @@ use super::eigen_certificate::{
 use super::eigen_constants::{
     MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE,
     MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN,
+    MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE,
     MODAL_INTERACTIONS_FLAG_HAS_ROBIN_ORIGIN, MODAL_INTERACTIONS_FLAG_LOCAL_ROBIN,
-    MODAL_LINEARIZATION_TERM_ANISOTROPY, MODAL_LINEARIZATION_TERM_DAMPING,
-    MODAL_LINEARIZATION_TERM_DEMAG, MODAL_LINEARIZATION_TERM_DMI,
-    MODAL_LINEARIZATION_TERM_EXCHANGE, MODAL_LINEARIZATION_TERM_FIELD,
-    MODAL_LINEARIZATION_TERM_SURFACE_ANISOTROPY, SHARED_DOMAIN_K0_RUNTIME_UNAVAILABLE_DETAIL,
-    SHARED_DOMAIN_K0_RUNTIME_UNAVAILABLE_REASON,
+    MODAL_INTERACTIONS_FLAG_LUMPED_NODAL_LLG, MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P1,
+    MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2, MODAL_LINEARIZATION_TERM_ANISOTROPY,
+    MODAL_LINEARIZATION_TERM_DAMPING, MODAL_LINEARIZATION_TERM_DEMAG,
+    MODAL_LINEARIZATION_TERM_DMI, MODAL_LINEARIZATION_TERM_EXCHANGE,
+    MODAL_LINEARIZATION_TERM_FIELD, MODAL_LINEARIZATION_TERM_SURFACE_ANISOTROPY,
+    SHARED_DOMAIN_K0_RUNTIME_UNAVAILABLE_DETAIL, SHARED_DOMAIN_K0_RUNTIME_UNAVAILABLE_REASON,
 };
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 use fullmag_fem_sys as ffi;
@@ -1672,12 +1674,50 @@ pub(super) fn build_native_shared_domain_modal_problem<'a>(
     if boundary_kind == "dtn_robin" {
         extension_flags |= MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN;
     }
+    let is_open_airbox_k0 = open_airbox_k0_modal_requested(plan);
+    let has_pyramid_cells = plan
+        .mesh
+        .cells
+        .types
+        .iter()
+        .any(|cell_type| matches!(cell_type, fullmag_ir::FemCellTypeIR::Pyramid5));
+    let has_scalar_potential_ties = plan
+        .mesh_build_report
+        .as_ref()
+        .and_then(|report| report.mixed_layer_topology_certificate_v3.as_ref())
+        .is_some_and(|cert| !cert.scalar_potential_tie_pairs.is_empty());
+    // Match relaxation's demag_poisson_lifecycle.cpp policy across open_airbox_k0,
+    // periodic k=0, and Floquet k!=0 shared-domain Poisson airbox solves:
+    // V_phi = P2 on non-pyramid, non-tie meshes; P1 on pyramid or tie meshes.
+    if has_pyramid_cells || has_scalar_potential_ties {
+        extension_flags |= MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P1;
+    } else {
+        extension_flags |= MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2;
+    }
+    if is_open_airbox_k0 && pair_stats.magnetic_pair_count == 0 && pair_stats.airbox_pair_count == 0
+    {
+        extension_flags |= MODAL_INTERACTIONS_FLAG_LUMPED_NODAL_LLG;
+    }
+    let enforce_stationary_torque = is_open_airbox_k0
+        && !linearization_state.acceptance_certificate.forced
+        && linearization_state.acceptance_certificate.criterion == "torque"
+        && linearization_state.acceptance_certificate.threshold.is_finite()
+        && linearization_state.acceptance_certificate.threshold > 0.0;
+    let static_demag_torque_tolerance_a_per_m = if enforce_stationary_torque {
+        extension_flags |= MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE;
+        linearization_state.acceptance_certificate.threshold
+    } else {
+        0.0
+    };
     // R-2: Enable exact discrete static-exchange restoring term -(m0_i . R_ex_i)
     // and subtract lumped H_ex0 from the consistent N_i N_j static field integral
     // so nonuniform textures (antidot rims, domain walls, vortices) preserve exact
     // exchange Goldstone invariance without artificial consistent-mass stiffening.
     // MTJ modal solves use lumped mass or DG0 Ms and already match lumped H_ex0.
-    if plan.enable_exchange && !mtj_interfaces_require_modal_extension(plan) {
+    if plan.enable_exchange
+        && !mtj_interfaces_require_modal_extension(plan)
+        && extension_flags & MODAL_INTERACTIONS_FLAG_LUMPED_NODAL_LLG == 0
+    {
         extension_flags |= MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE;
     }
 
@@ -1716,7 +1756,8 @@ pub(super) fn build_native_shared_domain_modal_problem<'a>(
             surface_anisotropy_boundary_marker: 0,
             iec_pairs: Vec::new(),
             robin_origin_xyz,
-            static_demag_p1_transverse_torque_tolerance_a_per_m: 0.0,
+            static_demag_p1_transverse_torque_tolerance_a_per_m:
+                static_demag_torque_tolerance_a_per_m,
         }
     });
 

@@ -24,6 +24,34 @@ use std::path::Path;
 const DEFAULT_CASE_ID: &str = "default";
 const SOURCE_STAGE_KIND: &str = "relaxation";
 
+/// A completed Relax run that exhausted its budget cannot supply an equilibrium
+/// for a modal step. Repeating the same accepted input cannot extend that budget.
+#[derive(Debug)]
+pub(crate) struct RelaxHandoffBudgetExhausted(fullmag_ir::StageStopReason);
+
+impl std::fmt::Display for RelaxHandoffBudgetExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "relax_stage_handoff_completion_not_accepted: Relax reached {:?} before convergence", self.0)
+    }
+}
+
+impl std::error::Error for RelaxHandoffBudgetExhausted {}
+
+fn check_handoff_budget(completion: &StageCompletionIR) -> Result<()> {
+    use fullmag_ir::{StageMetricKind, StageStopReason};
+    if completion.status == "completed" && !completion.converged {
+        match (completion.reason, completion.metric) {
+            (Some(reason @ StageStopReason::MaxSteps), Some(StageMetricKind::Steps))
+            | (Some(reason @ (StageStopReason::MaxPseudotime | StageStopReason::MaxPhysicalTime)),
+               Some(StageMetricKind::RelaxationTimeS)) => {
+                return Err(RelaxHandoffBudgetExhausted(reason).into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 struct BoundedJsonWriter {
     bytes: Vec<u8>,
     maximum: usize,
@@ -171,6 +199,7 @@ pub(crate) fn collect_handoff(
         .completion
         .as_ref()
         .context("completed FEM Relax did not publish its completion certificate")?;
+    check_handoff_budget(completion)?;
     let maximum = usize::try_from(remaining_output_bytes)
         .unwrap_or(usize::MAX)
         .min(usize::try_from(step.claim.lease.budget.memory_bytes / 8).unwrap_or(usize::MAX))
@@ -623,6 +652,28 @@ pub(crate) fn prepare_modal_handoff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_completed_unconverged_budget_stop_is_a_terminal_handoff_error() {
+        let mut completion: StageCompletionIR = serde_json::from_value(serde_json::json!({
+            "status":"completed", "converged":false, "reason":"max_steps", "metric":"steps"
+        })).unwrap();
+        assert!(check_handoff_budget(&completion).unwrap_err().is::<RelaxHandoffBudgetExhausted>());
+        completion.converged = true;
+        assert!(check_handoff_budget(&completion).is_ok());
+        completion.converged = false;
+        completion.metric = Some(fullmag_ir::StageMetricKind::MaxTorqueApm);
+        assert!(check_handoff_budget(&completion).is_ok());
+        completion.reason = Some(fullmag_ir::StageStopReason::UserCancelled);
+        assert!(check_handoff_budget(&completion).is_ok());
+        completion.metric = Some(fullmag_ir::StageMetricKind::RelaxationTimeS);
+        for reason in [fullmag_ir::StageStopReason::MaxPseudotime, fullmag_ir::StageStopReason::MaxPhysicalTime] {
+            completion.reason = Some(reason);
+            assert!(check_handoff_budget(&completion).unwrap_err().is::<RelaxHandoffBudgetExhausted>());
+        }
+        completion.status = "cancelled".into();
+        assert!(check_handoff_budget(&completion).is_ok());
+    }
 
     #[test]
     fn static_pbc_execution_engine_maps_cpu_and_gpu_strictly() {

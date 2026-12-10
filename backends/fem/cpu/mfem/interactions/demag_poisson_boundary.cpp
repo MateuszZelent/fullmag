@@ -11,6 +11,7 @@
 #include "context.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -93,17 +94,20 @@ int film_neumann_gauge_pin_tdof(
     mfem::Array<int> marker(open_boundary_marker);
     mfem::Array<int> open_tdofs;
     potential_fes.GetEssentialTrueDofs(marker, open_tdofs);
+    const auto &dof_map = !ctx.poisson_demag.periodic_potential_reduced_dof.empty()
+        ? ctx.poisson_demag.periodic_potential_reduced_dof
+        : ctx.mesh.periodic_reduced_node;
+    const uint64_t reduced_dof_count = !ctx.poisson_demag.periodic_potential_reduced_dof.empty()
+        ? ctx.poisson_demag.periodic_potential_reduced_dof_count
+        : ctx.mesh.periodic_reduced_node_count;
     const bool reduced_classes =
-        ctx.mesh.periodic_reduced_node_count > 0 &&
-        ctx.mesh.periodic_reduced_node.size() == static_cast<size_t>(ctx.mesh.n_nodes);
+        reduced_dof_count > 0 &&
+        dof_map.size() == static_cast<size_t>(potential_fes.GetTrueVSize());
     if (!reduced_classes) {
         return open_tdofs.Size() > 0 ? open_tdofs[0] : -1;
     }
-    if (potential_fes.GetTrueVSize() != static_cast<int>(ctx.mesh.n_nodes)) {
-        return -1;
-    }
-    std::vector<uint32_t> class_size(ctx.mesh.periodic_reduced_node_count, 0u);
-    for (const uint32_t reduced : ctx.mesh.periodic_reduced_node) {
+    std::vector<uint32_t> class_size(static_cast<size_t>(reduced_dof_count), 0u);
+    for (const uint32_t reduced : dof_map) {
         if (reduced >= class_size.size()) {
             return -1;
         }
@@ -111,12 +115,119 @@ int film_neumann_gauge_pin_tdof(
     }
     for (int i = 0; i < open_tdofs.Size(); ++i) {
         const int tdof = open_tdofs[i];
-        if (tdof >= 0 && tdof < static_cast<int>(ctx.mesh.n_nodes) &&
-            class_size[ctx.mesh.periodic_reduced_node[static_cast<size_t>(tdof)]] == 1u) {
+        if (tdof >= 0 && static_cast<size_t>(tdof) < dof_map.size() &&
+            class_size[dof_map[static_cast<size_t>(tdof)]] == 1u) {
             return tdof;
         }
     }
     return -1;
+}
+
+class LocalDipoleRobinBoundaryIntegrator final : public mfem::BilinearFormIntegrator {
+public:
+    LocalDipoleRobinBoundaryIntegrator(
+        mfem::Mesh &mesh,
+        std::array<double, 3> origin_xyz,
+        double scale)
+        : mesh_(mesh), origin_xyz_(origin_xyz), scale_(scale > 0.0 ? scale : 2.0) {}
+
+    void AssembleElementMatrix(
+        const mfem::FiniteElement &el,
+        mfem::ElementTransformation &Trans,
+        mfem::DenseMatrix &elmat) override
+    {
+        const int nd = el.GetDof();
+        elmat.SetSize(nd, nd);
+        elmat = 0.0;
+        const int be = Trans.ElementNo;
+        int adj_elem = -1;
+        int adj_info = 0;
+        mesh_.GetBdrElementAdjacentElement(be, adj_elem, adj_info);
+        if (adj_elem < 0) {
+            return;
+        }
+        mfem::Vector elem_center(3);
+        mesh_.GetElementCenter(adj_elem, elem_center);
+        mfem::Vector shape(nd);
+        mfem::Vector x_pt(3);
+        mfem::Vector normal(3);
+        const mfem::IntegrationRule &ir = mfem::IntRules.Get(
+            el.GetGeomType(), std::max(4, 2 * el.GetOrder() + 2));
+        for (int p = 0; p < ir.GetNPoints(); ++p) {
+            const mfem::IntegrationPoint &ip = ir.IntPoint(p);
+            Trans.SetIntPoint(&ip);
+            el.CalcShape(ip, shape);
+            Trans.Transform(ip, x_pt);
+            mfem::CalcOrtho(Trans.Jacobian(), normal);
+            const double n_norm = normal.Norml2();
+            if (!(n_norm > 0.0) || !std::isfinite(n_norm)) {
+                continue;
+            }
+            double n_unit[3] = {normal[0] / n_norm, normal[1] / n_norm, normal[2] / n_norm};
+            const double out_dot =
+                (x_pt[0] - elem_center[0]) * n_unit[0] +
+                (x_pt[1] - elem_center[1]) * n_unit[1] +
+                (x_pt[2] - elem_center[2]) * n_unit[2];
+            if (out_dot < 0.0) {
+                n_unit[0] = -n_unit[0];
+                n_unit[1] = -n_unit[1];
+                n_unit[2] = -n_unit[2];
+            }
+            const double rx = x_pt[0] - origin_xyz_[0];
+            const double ry = x_pt[1] - origin_xyz_[1];
+            const double rz = x_pt[2] - origin_xyz_[2];
+            const double r2 = rx * rx + ry * ry + rz * rz;
+            if (!(r2 > 0.0) || !std::isfinite(r2)) {
+                continue;
+            }
+            const double r_dot_n = rx * n_unit[0] + ry * n_unit[1] + rz * n_unit[2];
+            const double beta_local = scale_ * std::max(0.0, r_dot_n / r2);
+            if (!(beta_local > 0.0) || !std::isfinite(beta_local)) {
+                continue;
+            }
+            const double w = Trans.Weight() * ip.weight * beta_local;
+            for (int i = 0; i < nd; ++i) {
+                for (int j = 0; j < nd; ++j) {
+                    elmat(i, j) += w * shape[i] * shape[j];
+                }
+            }
+        }
+    }
+
+private:
+    mfem::Mesh &mesh_;
+    std::array<double, 3> origin_xyz_;
+    double scale_;
+};
+
+std::array<double, 3> magnetic_volume_centroid_for_mesh(const Context &ctx)
+{
+    std::array<double, 3> origin = {0.0, 0.0, 0.0};
+    double total_vol = 0.0;
+    const size_t n_nodes = static_cast<size_t>(ctx.mesh.n_nodes);
+    const bool has_mask = ctx.mesh.magnetic_node_mask.size() == n_nodes;
+    const bool has_mass = ctx.integration_weights.mfem_lumped_mass.size() == n_nodes;
+    if (ctx.mesh.nodes_xyz.size() >= n_nodes * 3u) {
+        for (size_t i = 0; i < n_nodes; ++i) {
+            if (has_mask && ctx.mesh.magnetic_node_mask[i] == 0u) {
+                continue;
+            }
+            const double vol = has_mass ? ctx.integration_weights.mfem_lumped_mass[i] : 1.0;
+            if (!(vol > 0.0) || !std::isfinite(vol)) {
+                continue;
+            }
+            origin[0] += vol * ctx.mesh.nodes_xyz[3u * i + 0u];
+            origin[1] += vol * ctx.mesh.nodes_xyz[3u * i + 1u];
+            origin[2] += vol * ctx.mesh.nodes_xyz[3u * i + 2u];
+            total_vol += vol;
+        }
+    }
+    if (total_vol > 0.0) {
+        origin[0] /= total_vol;
+        origin[1] /= total_vol;
+        origin[2] /= total_vol;
+    }
+    return origin;
 }
 
 } // namespace
@@ -134,17 +245,20 @@ bool initialize_demag_poisson_boundary_operator(
         ? ctx.mfem_context.marker_maps.boundary.attribute(static_cast<uint32_t>(canonical_selector))
         : 0;
     if (ctx.demag.realization == 2 /* AIRBOX_ROBIN */) {
+        const bool is_local_dipole = ctx.poisson_demag.robin_beta_mode == 4;
         double c = ctx.poisson_demag.robin_beta_factor;
         if (ctx.poisson_demag.robin_beta_mode == 1) {
             c = 1.0;
         } else if (ctx.poisson_demag.robin_beta_mode == 2) {
             c = 2.0;
+        } else if (is_local_dipole) {
+            c = (std::isfinite(c) && c > 0.0) ? c : 2.0;
         }
 
         int periodic_axis_count = 0;
         const double R_star =
             robin_reference_radius_for_mesh(ctx, mesh, periodic_axis_count);
-        ctx.poisson_demag.robin_effective_beta = c / R_star;
+        ctx.poisson_demag.robin_effective_beta = is_local_dipole ? 1.0 : (c / R_star);
         // Exactly two periodic axes (a film): the G=0 potential is constant
         // in the open air, so the exact truncation is homogeneous Neumann.
         // Robin would leak a uniform stray field (N_zz = (1+beta d)/(1+beta L)).
@@ -172,8 +286,14 @@ bool initialize_demag_poisson_boundary_operator(
                 bdr_marker[attribute - 1] = 0;
             }
         }
-        bdr_mass->AddBoundaryIntegrator(
-            new mfem::MassIntegrator(), bdr_marker);
+        if (is_local_dipole && !film_pure_neumann) {
+            const std::array<double, 3> origin = magnetic_volume_centroid_for_mesh(ctx);
+            bdr_mass->AddBoundaryIntegrator(
+                new LocalDipoleRobinBoundaryIntegrator(mesh, origin, c), bdr_marker);
+        } else {
+            bdr_mass->AddBoundaryIntegrator(
+                new mfem::MassIntegrator(), bdr_marker);
+        }
         bdr_mass->Assemble();
         bdr_mass->Finalize();
 

@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import { ControlRoomApi, ControlRoomApiError } from "./ControlRoomApi";
 import {
+  WORKSPACE_ARCHIVED_RESULTS_PATH,
+  WORKSPACE_ARCHIVED_RESULT_RESTORE_PATH,
   WORKSPACE_ITEMS_PATH,
   WORKSPACE_ITEM_FORGET_PATH,
   WORKSPACE_ITEM_HISTORY_PATH,
@@ -52,6 +54,10 @@ describe("workspace API paths", () => {
     expect(WORKSPACE_ITEM_PIN_PATH).toBe("/v2/workspace/items/{id}/pin");
     expect(WORKSPACE_ITEM_FORGET_PATH).toBe("/v2/workspace/items/{id}/forget");
     expect(WORKSPACE_ITEM_HISTORY_PATH).toBe("/v2/workspace/items/{id}/history");
+    expect(WORKSPACE_ARCHIVED_RESULTS_PATH).toBe("/v2/workspace/archived-results");
+    expect(WORKSPACE_ARCHIVED_RESULT_RESTORE_PATH).toBe(
+      "/v2/workspace/archived-results/{id}/restore",
+    );
     expect(WORKSPACE_ROOTS_PATH).toBe("/v2/workspace/roots");
     expect(WORKSPACE_SCAN_PATH).toBe("/v2/workspace/scan");
   });
@@ -88,6 +94,16 @@ describe("ControlRoomApi.workspace", () => {
     const { api, calls } = clientWith(() => ok({ items: [] }));
     await api.workspace.items();
     expect(new URL(calls[0]?.url ?? "").search).toBe("");
+  });
+
+  it("lists archived metadata with GET and restores only by the explicit archive action", async () => {
+    const { api, calls } = clientWith(() => ok({ entries: [] }));
+    await api.workspace.archivedResults();
+    await api.workspace.restoreArchivedResult("archive/id", { timeoutMs: 0, priority: "high" });
+    expect(calls.map((call) => `${call.method} ${new URL(call.url).pathname}`)).toEqual([
+      "GET /v2/workspace/archived-results",
+      "POST /v2/workspace/archived-results/archive%2Fid/restore",
+    ]);
   });
 
   it("reads one item by its encoded id", async () => {

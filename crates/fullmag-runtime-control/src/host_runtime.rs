@@ -1254,7 +1254,11 @@ impl HostRuntimeAdmission {
                 snapshot.boot_id, current_boot_id
             ))));
         }
-        let freshness = snapshot.sample.freshness_at(now);
+        let freshness = snapshot.freshness_at_with_boot_clock(
+            now.clone(),
+            Some(current_boot_id.as_str()),
+            crate::compute_node_probe::current_boot_monotonic_ns().ok(),
+        );
         if freshness == SampleFreshness::Current {
             return Ok(Ok(snapshot));
         }

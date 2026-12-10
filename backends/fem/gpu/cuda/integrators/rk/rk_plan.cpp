@@ -33,6 +33,7 @@ bool has_local_field_operator(const Context &ctx)
         ctx.anisotropy.uniaxial_enabled || ctx.anisotropy.cubic_enabled ||
         ctx.magnetoelastic.enabled || gpu_mechanics_is_active(ctx) ||
         ctx.oersted.has_cylinder || ctx.oersted.has_explicit_field ||
+        ctx.oersted.has_scaled_basis_field ||
         (ctx.tunnel_transport.enabled && ctx.tunnel_transport.oersted_enabled) ||
         ctx.thermal_brown.temperature > 0.0;
 }
@@ -59,10 +60,12 @@ uint64_t demag_linear_solve_operator(const Context &ctx)
 uint64_t gpu_rk_required_operator_mask(const Context &ctx)
 {
     uint64_t mask =
-        FEM_GPU_OPERATOR_EXCHANGE |
         FEM_GPU_OPERATOR_LLG_RHS |
         FEM_GPU_OPERATOR_RK_STEPPER |
         FEM_GPU_OPERATOR_REDUCTIONS;
+    if (ctx.exchange.enabled) {
+        mask |= FEM_GPU_OPERATOR_EXCHANGE;
+    }
     if (has_local_field_operator(ctx)) {
         mask |= FEM_GPU_OPERATOR_LOCAL_FIELDS;
     }
@@ -211,10 +214,6 @@ GpuRkPlan gpu_rk_plan_device_resident(const Context &ctx, std::string &reason)
         reason = "GPU RK Slonczewski STT requires the canonical target-node mask on device";
         return plan;
     }
-    if (!ctx.exchange.enabled) {
-        reason = "GPU RK device-resident path requires enable_exchange=true";
-        return plan;
-    }
     if ((ctx.dmi.interfacial_enabled || ctx.dmi.rotated_interfacial_enabled) &&
         (!ctx.gpu_state.device.dmi_csr.interfacial.uploaded ||
             ctx.gpu_state.device.dmi_csr.interfacial.rows !=
@@ -260,8 +259,16 @@ GpuRkPlan gpu_rk_plan_device_resident(const Context &ctx, std::string &reason)
         reason = "GPU RK Barnett torque requires device-resident alpha when alpha_field is set";
         return plan;
     }
-    if ((ctx.oersted.has_cylinder || ctx.oersted.has_explicit_field) && ctx.oersted.h_xyz.empty()) {
+    if ((ctx.oersted.has_cylinder || ctx.oersted.has_explicit_field ||
+         ctx.oersted.has_scaled_basis_field) &&
+        ctx.oersted.h_xyz.empty()) {
         reason = "GPU RK device-resident path requires precomputed Oersted field data";
+        return plan;
+    }
+    if (ctx.oersted.has_scaled_basis_field &&
+        (ctx.oersted.h_basis_per_ampere_xyz.empty() ||
+         ctx.gpu_state.device.fields.h_oe_basis_per_ampere.x == nullptr)) {
+        reason = "GPU RK device-resident path requires uploaded Oersted scaled basis field";
         return plan;
     }
     if (ctx.thermal_brown.temperature > 0.0 && ctx.thermal_brown.seed == 0) {
@@ -331,9 +338,14 @@ GpuRkPlan gpu_rk_plan_device_resident(const Context &ctx, std::string &reason)
     }
 
     std::string exchange_reason;
-    const auto exchange_plan = gpu_exchange_plan_stage_exchange(ctx, exchange_reason);
-    plan.stage_exchange_device_resident = exchange_plan.stage_exchange_device_resident;
-    plan.exchange_operator_mode = exchange_plan.operator_mode;
+    if (ctx.exchange.enabled) {
+        const auto exchange_plan = gpu_exchange_plan_stage_exchange(ctx, exchange_reason);
+        plan.stage_exchange_device_resident = exchange_plan.stage_exchange_device_resident;
+        plan.exchange_operator_mode = exchange_plan.operator_mode;
+    } else {
+        plan.stage_exchange_device_resident = true;
+        plan.exchange_operator_mode = "disabled";
+    }
     if (ctx.demag.enabled) {
 #if FULLMAG_HAS_MFEM_STACK
         if (ctx.poisson_demag.gpu_demag_mode == FULLMAG_FEM_GPU_DEMAG_HYBRID_CPU_POISSON) {
@@ -356,7 +368,7 @@ GpuRkPlan gpu_rk_plan_device_resident(const Context &ctx, std::string &reason)
         return plan;
 #endif
     }
-    if (!exchange_plan.stage_exchange_device_resident) {
+    if (ctx.exchange.enabled && !plan.stage_exchange_device_resident) {
 #if FULLMAG_HAS_CUDA_RUNTIME
     plan.uses_cuda_kernels = true;
     plan.allows_exchange_host_sync = true;

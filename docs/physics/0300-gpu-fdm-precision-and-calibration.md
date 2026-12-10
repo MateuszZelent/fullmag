@@ -159,6 +159,21 @@ Calibration order is mandatory:
 
 The project must not validate `single` directly against CPU and skip GPU `double`.
 
+#### Pamięć asynchronicznego podglądu FDM CUDA
+
+Dla pojedynczej siatki CUDA etap bez aktywnego wyboru podglądu i z wyłączoną
+kadencją pól podglądowych może pominąć cztery bufory asynchronicznego
+podglądu. Dotyczy to odrębnej przestrzeni od buforów pełnych snapshotów
+pola i synchronicznego odczytu. Przeliczenie pola, odczyt wyjść i zapis
+snapshotów pozostają takie same. Kalibracja przed i po zmianie obejmuje
+zmierzone bajty alokacji, porównanie pól i ścieżkę zapisu snapshotu na GPU.
+Konstruktor legacy zachowuje dotychczasową pulę. Przebiegi z utrzymywanym
+kontekstem zachowują możliwość wznowienia podglądu. Dla niezależnego etapu
+CLI ustawienie `FULLMAG_DISABLE_PREVIEW_3D=1` wyłącza kadencję podglądu.
+Kanał postępu, plan wyjść i zapis pola do Zarr działają dalej.
+Binarka Rust i biblioteka natywna FDM muszą pochodzić z tej samej wersji
+pakietu, aby nowy symbol konstruktora był dostępny.
+
 #### Dopełnienie FFT demagnetyzacji FDM CUDA FP64
 
 Dla pojedynczej siatki z otwartymi brzegami `full_double` może użyć większej
@@ -512,6 +527,7 @@ Rejestr promuje wyłącznie wymienione workloady NUM-002 do
 | rozwiązywanie i fail-closed | `crates/fullmag-plan/src/fdm.rs` | `resolve_precision_policy` | FDM planner | testy planner policy conflict |
 | wersjonowana telemetria ABI | `native/include/fullmag_fdm.h` | `fullmag_fdm_backend_get_precision_policy_telemetry_v1` | FDM CUDA ABI | layout/FFI contract |
 | projekcja requested/resolved/executed | `crates/fullmag-runner/src/fdm/gpu/cuda/native/residency.rs` | `precision_policy_from_native` | FDM CUDA runner | native policy tests |
+| pamięć asynchronicznego podglądu | `backends/fdm/api/c_api.cpp` | `fullmag_fdm_backend_create_time_policy_v2_without_async_preview_checked` | FDM CUDA single grid | `native_fdm_without_async_preview_pool_preserves_field_snapshots_when_cuda_is_available` |
 | kształt i budżet dopełnienia FFT | `crates/fullmag-runner/src/fdm/gpu/cuda/native/demag_fft.rs` | `preferred_open_fft_shape` | FDM CUDA FP64 open | `native_fdm_padded_fp64_demag_matches_cpu_in_2d_and_3d_when_cuda_is_available` |
 | ponowienie po odmowie przydziału pamięci | `crates/fullmag-runner/src/fdm/gpu/cuda/native/demag_fft.rs` | `try_preferred_shape` | FDM CUDA FP64 open | `fdm_cuda_fft_padding_retries_only_memory_failure_and_preserves_baseline_error` |
 | rozmiar FFT w metadanych wykonania | `crates/fullmag-runner/src/fdm/gpu/cuda/native.rs` | `fft_execution_provenance` | FDM CUDA single grid | natywny odczyt tożsamości przestrzeni roboczej |

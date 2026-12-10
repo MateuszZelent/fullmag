@@ -2512,6 +2512,11 @@ extern "C" {
         out_handle: *mut *mut fullmag_fdm_backend,
     ) -> i32;
 
+    pub fn fullmag_fdm_backend_create_time_policy_v2_without_async_preview_checked(
+        plan: *const fullmag_fdm_plan_desc_v2,
+        out_handle: *mut *mut fullmag_fdm_backend,
+    ) -> i32;
+
     pub fn fullmag_fdm_backend_create_v2(
         plan: *const fullmag_fdm_multilayer_plan_desc_v2,
     ) -> *mut fullmag_fdm_backend;

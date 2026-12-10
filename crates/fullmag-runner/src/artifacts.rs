@@ -2997,16 +2997,16 @@ fn validate_immutable_generation_references(
                 }
             }
             if let Some(demag) = manifest.get("demag_field").and_then(serde_json::Value::as_object) {
-                if demag
-                    .get("storage")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("on_demand_p1_gradient")
-                {
+                let storage = demag.get("storage").and_then(serde_json::Value::as_str);
+                if matches!(
+                    storage,
+                    Some("on_demand_p1_gradient" | "on_demand_mfem_h1_p2_volume_average_gradient")
+                ) {
                     if demag.get("path").is_some_and(|v| !v.is_null()) {
                         return Err(Error::new(
                             ErrorKind::InvalidData,
                             format!(
-                                "physical potential v2 manifest '{relative}' must not declare eager demag_field.path for on_demand_p1_gradient"
+                                "physical potential v2 manifest '{relative}' must not declare eager demag_field.path for on-demand storage"
                             ),
                         ));
                     }
@@ -8656,7 +8656,7 @@ mod tests {
         );
         assert_eq!(
             metadata["resolved_periodic_images"]["padded_counts"],
-            serde_json::json!([4, 4, 2])
+            serde_json::json!([4, 4, 1])
         );
     }
 
@@ -8750,7 +8750,7 @@ mod tests {
         );
         assert_eq!(
             value["resolved"]["padded_counts"],
-            serde_json::json!([4, 4, 2])
+            serde_json::json!([4, 4, 1])
         );
         assert_eq!(value["resolved"]["fft_backend"], "rustfft");
         assert_eq!(
@@ -10311,6 +10311,20 @@ mod tests {
             .expect("Scientific open-k0 physical_potential.v2.json must validate");
 
         // Dangling potential path in v2 must fail.
+        let manifest_path = "eigen/mode_fields/sample_0000/mode_0000/physical_potential.v2.json";
+        let mut p2: serde_json::Value =
+            serde_json::from_slice(&open_k0_members[manifest_path]).unwrap();
+        p2["potential"]["representation_identity"] = "open_k0_identity_map_h1_p2".into();
+        p2["demag_field"]["storage"] = "on_demand_mfem_h1_p2_volume_average_gradient".into();
+        open_k0_members.insert(manifest_path.into(), serde_json::to_vec(&p2).unwrap());
+        validate_immutable_generation_references(&to_vec_pairs(&open_k0_members))
+            .expect("P2 on-demand field references its stored potential");
+        p2["demag_field"]["path"] = coeff_phi_chunk.into();
+        open_k0_members.insert(manifest_path.into(), serde_json::to_vec(&p2).unwrap());
+        let err = validate_immutable_generation_references(&to_vec_pairs(&open_k0_members))
+            .expect_err("P2 on-demand field must not claim an eager payload");
+        assert!(err.to_string().contains("eager demag_field.path"));
+
         let mut dangling_v2 = base_members.clone();
         dangling_v2.insert(
             "eigen/mode_fields/sample_0000/mode_0000/physical_potential.v2.json".to_string(),
@@ -14249,6 +14263,7 @@ mod tests {
                     excitation: fullmag_ir::FrequencyExcitationIR {
                         field_au_per_m: [0.0, 0.0, 1.0],
                         phase_rad: 0.0,
+                        spatial_profile: None,
                     },
                     frequencies_hz: fullmag_ir::FrequencySweepIR {
                         values_hz: vec![1.0e9, 2.0e9],
@@ -14402,6 +14417,7 @@ mod tests {
                     excitation: fullmag_ir::FrequencyExcitationIR {
                         field_au_per_m: [0.0, 0.0, 1.0],
                         phase_rad: 0.0,
+                        spatial_profile: None,
                     },
                     frequencies_hz: fullmag_ir::FrequencySweepIR {
                         values_hz: vec![1.0e9],
@@ -15655,6 +15671,7 @@ mod tests {
                     excitation: fullmag_ir::FrequencyExcitationIR {
                         field_au_per_m: [100.0, 0.0, 0.0],
                         phase_rad: 0.0,
+                        spatial_profile: None,
                     },
                     frequencies_hz: fullmag_ir::FrequencySweepIR {
                         values_hz: vec![1.1342e9],

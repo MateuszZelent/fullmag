@@ -1,5 +1,6 @@
 #pragma once
 
+#include "frequency_domain/cudss_memory_observation.hpp"
 #include "frequency_domain/modal_eigen_request.hpp"
 #include "frequency_domain/modal_eigen_result.hpp"
 
@@ -133,6 +134,8 @@ struct PoissonAirboxEigenBlockProblem {
     std::uint32_t progress_total_subwindows = 0;
     double progress_subwindow_elapsed_seconds = 0.0;
     double progress_window_elapsed_seconds = 0.0;
+    std::uint32_t magnetization_order = 1u;
+    std::uint32_t potential_order = 1u;
 };
 
 enum class PoissonAirboxModalLinearSolverRole : std::uint8_t {
@@ -608,6 +611,7 @@ struct PoissonAirboxModalEigenResult {
     bool reference_frequency_certified = false;
     std::uint32_t cudss_matrix_type_code = 0;
     std::uint32_t cudss_matrix_view_code = 0;
+    CudssSymbolicMemoryObservation cudss_symbolic_memory_observation{};
 
     struct AcceptedMode {
         std::uint32_t eigenpair_index = 0;

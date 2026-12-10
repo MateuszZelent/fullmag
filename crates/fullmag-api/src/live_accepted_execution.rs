@@ -148,6 +148,28 @@ enum LiveAcceptedSubmission {
     },
 }
 
+fn fem_modal_startup_source<'a>(
+    submission: &'a LiveAcceptedSubmission,
+    requested_backend: &str,
+    plan: &fullmag_authoring::StudyPlan,
+) -> Option<(&'a Path, &'a str)> {
+    use fullmag_authoring::{StudyPrimitiveStageKind, StudyStepKind};
+
+    let LiveAcceptedSubmission::Startup { source_path: Some(path), source_sha256, .. } = submission else {
+        return None;
+    };
+    let has_modal_task = plan.steps.iter().any(|step| {
+        step.enabled && matches!(
+            &step.kind,
+            StudyStepKind::Primitive {
+                stage_kind: StudyPrimitiveStageKind::Eigenmodes | StudyPrimitiveStageKind::FrequencyResponse,
+            }
+        )
+    });
+    (requested_backend.eq_ignore_ascii_case("fem") && has_modal_task)
+        .then_some((path.as_path(), source_sha256.as_str()))
+}
+
 /// Compatibility entry point for internal callers that do not manage the
 /// session transition guard. The HTTP command route uses the owned-guard form
 /// below so accepted preparation can release the transition while it waits.
@@ -3252,6 +3274,35 @@ fn prepare_live_accepted(
             } else {
                 config
             }
+        } else if let Some((startup_path, startup_sha256)) =
+            fem_modal_startup_source(&submission, &effective_scene.study.requested_backend, &study)
+        {
+            let entry = capture.manifest["entry_relative_path"]
+                .as_str()
+                .ok_or_else(|| ApiError::unprocessable("captured startup source entry missing"))?;
+            let source_bytes = capture
+                .files
+                .get(entry)
+                .ok_or_else(|| ApiError::unprocessable("captured startup source bytes missing"))?;
+            let effective_asset_root = startup_path.parent().or(asset_root);
+            let mut materialized_config = crate::script::applied_script_source_to_run_config(
+                repo_root,
+                workspace_root,
+                startup_path,
+                effective_asset_root,
+                source_bytes,
+                startup_sha256,
+                &prepared_request,
+                progress_sender.as_ref(),
+            )?;
+            let problems = std::iter::once(&mut materialized_config.ir)
+                .chain(materialized_config.stages.iter_mut().map(|stage| &mut stage.ir));
+            apply_docker_output_storage_binding(
+                problems,
+                &effective_scene,
+                Some(startup_path),
+            )?;
+            materialized_config
         } else {
             crate::script::scene_document_to_bound_prepared_script_config_with_asset_root(
                 repo_root, workspace_root, asset_root, &effective_scene, &prepared_request, &bound.problem,
@@ -4571,6 +4622,28 @@ mod tests {
         fullmag_ir::ProblemIR,
     ) {
         selected_b_scene_plan_with_assignment(None, None)
+    }
+
+    #[test]
+    fn fem_modal_startup_follows_enabled_tasks_in_the_canonical_plan() {
+        use fullmag_authoring::{StudyPrimitiveStageKind, StudyStepKind};
+
+        let (_, mut plan, _, _) = selected_b_scene_plan();
+        let submission = super::LiveAcceptedSubmission::Startup {
+            request_id: "startup".into(),
+            source_sha256: "a".repeat(64),
+            auto_run: false,
+            source_path: Some(std::path::PathBuf::from("modes.py")),
+        };
+        for stage_kind in [StudyPrimitiveStageKind::Eigenmodes, StudyPrimitiveStageKind::FrequencyResponse] {
+            plan.steps[1].kind = StudyStepKind::Primitive { stage_kind };
+            plan.steps[1].enabled = true;
+            let source = super::fem_modal_startup_source(&submission, "fem", &plan).unwrap();
+            assert_eq!(source.0, std::path::Path::new("modes.py"));
+            assert!(super::fem_modal_startup_source(&submission, "fdm", &plan).is_none());
+            plan.steps[1].enabled = false;
+            assert!(super::fem_modal_startup_source(&submission, "fem", &plan).is_none());
+        }
     }
 
     fn selected_b_scene_plan_with_assignment(

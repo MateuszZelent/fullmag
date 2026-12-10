@@ -2191,7 +2191,7 @@ def _native_contracts(values):
                    or value not in {"fem-demag-poisson", "fem-cuda-activity-trace",
                                     "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
                                     "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
-                                    "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale"}
+                                    "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential"}
                    for value in values)
             or len(values) > 1
             or len(set(values)) != len(values)):
@@ -8401,6 +8401,18 @@ def _retained_operation(
             or getattr(args, "saved_authoring_checkpoint", None)
             or getattr(args, "saved_authoring_checkpoint_sha256", None)):
         raise BuildControlError("Terminal observation capture requires a plain managed stop-only operation")
+    writer_stop_pin = getattr(args, "drained_writer_stop_sha256", None)
+    if writer_stop_pin is not None and (
+        not retire_only or not _SHA256.fullmatch(writer_stop_pin)
+        or bootstrap_pin is not None or prelaunch_failure_pin is not None or native_terminal_pin is not None
+        or any(getattr(args, name, None) for name in (
+            "held_fem_study_plan_sha256", "prepared_quarantine_sha256", "recovery_authorization",
+            "abandoned_diagnostic_proof", "terminal_observation_stop", "terminal_observation_proof",
+            "drained_successor_proof", "pending_recovery_successor", "lost_state_stop",
+            "offline_reconciliation", "readonly_result_archive_request", "fresh_storage_root",
+        ))
+    ):
+        raise BuildControlError("A post-drain writer stop may authorize only its own pinned fresh archive")
     if retire_only and (not recreate_services or restart_idle_service or stop_after_drain
             or resume_recreation_id is not None or refresh_frontend_service
             or getattr(args, "fresh_state", False) is not True
@@ -8660,10 +8672,14 @@ def _retained_operation(
     if abandoned_diagnostic is not None:
         validate_context(control, abandoned_diagnostic, actual, selected)
     retirement_drain_raw = None
+    retirement_writer = None
     if held_archive:
         held_archive_proof = verify_stopped_study(control, preparation_abort, previous, actual)
     elif retire_only and not archive_timeout:
         _require_retirement_stopped_pair(actual)
+        if writer_stop_pin is not None:
+            from docker_volume_drained_writer import verify_retirement
+            retirement_writer = verify_retirement(control, args, actual)
         from docker_volume_stop_unadmitted import _read_terminal_process_receipt
         retirement_drain_raw, _ = _read_terminal_process_receipt(actual["backend"], control)
     if legacy_oom_recreation:
@@ -9431,6 +9447,8 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
             recreate_inputs["prelaunch_failure_stop"] = {
                 "attempt": prelaunch_failure_pin[0], "terminal_sha256": prelaunch_failure_pin[1],
             }
+        if writer_stop_pin is not None:
+            recreate_inputs["drained_writer_stop_sha256"] = writer_stop_pin
         if archive_timeout:
             recreate_inputs["scheduler_timeout_stop"] = {"attempt": bootstrap_pin[0], "sha256": bootstrap_pin[1]}
         if held_archive:
@@ -9803,6 +9821,10 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                 leased_drain_raw, _ = _read_terminal_process_receipt(actual["backend"], control)
                 if leased_drain_raw != retirement_drain_raw:
                     raise BuildControlError("Retirement native drain changed under the operation lease")
+                if retirement_writer is not None:
+                    if verify_retirement(control, args, actual) != retirement_writer:
+                        raise BuildControlError("Retired ledger writer changed under the operation lease")
+                    operation["receipt"]["post_drain_ledger_writer"] = retirement_writer
                 control.write_bytes(operation["root"] + "/retirement-native-drain.json", leased_drain_raw)
                 operation["receipt"].update(retire_only=True,
                     retirement_native_drain_sha256=hashlib.sha256(leased_drain_raw).hexdigest())
@@ -9910,6 +9932,9 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                     if verify_stopped_study(control, preparation_abort, previous, stopped_actual,
                                             archive=archive) != held_archive_proof:
                         raise BuildControlError("Archived FEM study differs from its original reservation and owner")
+                if retirement_writer is not None:
+                    from docker_volume_drained_writer import verify_archive
+                    verify_archive(control, operation["receipt"]["attempt"], retirement_writer)
                 from docker_volume_linux_supervision_stop import pin_prepared_fresh_archive
                 pin_prepared_fresh_archive(control, operation, prepared_fresh_archive)
             operation["daemon_pending"] = False

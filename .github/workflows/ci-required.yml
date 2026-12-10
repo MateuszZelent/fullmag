@@ -30,6 +30,7 @@ jobs:
       pypi_build: ${{ steps.plan.outputs.pypi_build }}
       scoped_mesh_fields: ${{ steps.plan.outputs.scoped_mesh_fields }}
       shifted_ksp_true_convergence: ${{ steps.plan.outputs.shifted_ksp_true_convergence }}
+      testlab: ${{ steps.plan.outputs.testlab }}
     steps:
       - name: Checkout pull request head and full history
         uses: actions/checkout@v7
@@ -107,6 +108,11 @@ jobs:
     if: ${{ needs.gate_plan.result == 'success' && needs.gate_plan.outputs.shifted_ksp_true_convergence == 'true' }}
     uses: ./.github/workflows/shifted-ksp-true-convergence.yml
 
+  testlab:
+    needs: gate_plan
+    if: ${{ needs.gate_plan.result == 'success' && needs.gate_plan.outputs.testlab == 'true' }}
+    uses: ./.github/workflows/testlab-contracts.yml
+
   required:
     name: CI / required
     if: always()
@@ -123,6 +129,7 @@ jobs:
       - pypi_build
       - scoped_mesh_fields
       - shifted_ksp_true_convergence
+      - testlab
     runs-on: ubuntu-latest
     steps:
       - name: Checkout gate validator
@@ -144,4 +151,5 @@ jobs:
           RESULT_PYPI_BUILD: ${{ needs.pypi_build.result }}
           RESULT_SCOPED_MESH_FIELDS: ${{ needs.scoped_mesh_fields.result }}
           RESULT_SHIFTED_KSP_TRUE_CONVERGENCE: ${{ needs.shifted_ksp_true_convergence.result }}
+          RESULT_TESTLAB: ${{ needs.testlab.result }}
         run: python3 -B scripts/ci/ci_required.py validate

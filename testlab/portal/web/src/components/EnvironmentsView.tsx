@@ -74,7 +74,20 @@ export function EnvironmentsView(props: EnvironmentsViewProps) {
                       </span>
                     </td>
                     <td>
-                      {node.gpu_available ? (
+                      {node.gpu_devices && node.gpu_devices.length > 0 ? (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                          {node.gpu_devices.map((gpu) => (
+                            <div key={gpu.uuid} style={{ fontSize: 11 }}>
+                              <span className="tl-pill tl-pill--solver">
+                                <Cpu size={11} aria-hidden="true" />
+                                {gpu.model}
+                                {gpu.vram_total_mb ? ` (${Math.round(gpu.vram_total_mb / 1024)} GiB)` : ""}
+                              </span>{" "}
+                              <code style={{ fontSize: 10, color: "var(--fm-text-muted)" }}>{gpu.uuid}</code>
+                            </div>
+                          ))}
+                        </div>
+                      ) : node.gpu_available ? (
                         <span className="tl-pill tl-pill--solver">
                           <Cpu size={11} aria-hidden="true" />
                           {node.gpu_label ?? "CUDA GPU"}
@@ -210,6 +223,7 @@ export function EnvironmentsView(props: EnvironmentsViewProps) {
             <tr>
               <th>Worker ID</th>
               <th>Typ</th>
+              <th>Host / Widoczne GPU</th>
               <th>Środowiska</th>
               <th>Status</th>
             </tr>
@@ -219,6 +233,20 @@ export function EnvironmentsView(props: EnvironmentsViewProps) {
               <tr key={w.worker_id}>
                 <td><code>{w.worker_id}</code></td>
                 <td><code>{w.worker_type}</code></td>
+                <td style={{ fontSize: 11 }}>
+                  <div className="tl-mono">{w.node_id ?? "—"}</div>
+                  {w.gpu_devices && w.gpu_devices.length > 0 ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 2, marginTop: 2 }}>
+                      {w.gpu_devices.map((gpu) => (
+                        <div key={gpu.uuid} style={{ fontSize: 10, fontFamily: "var(--fm-font-mono)", color: "var(--fm-text-muted)" }}>
+                          {gpu.model} · {gpu.uuid}
+                        </div>
+                      ))}
+                    </div>
+                  ) : w.gpu_devices && w.gpu_devices.length === 0 ? (
+                    <div style={{ fontSize: 10, color: "var(--fm-text-muted)" }}>0 widocznych GPU</div>
+                  ) : null}
+                </td>
                 <td style={{ fontFamily: "var(--fm-font-mono)", fontSize: 11 }}>
                   {w.environment_ids.join(", ") || "wszystkie"}
                 </td>

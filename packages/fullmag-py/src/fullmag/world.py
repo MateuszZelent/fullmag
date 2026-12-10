@@ -185,6 +185,7 @@ from fullmag.model.study import (
     PiecewiseFieldSchedule,
     FemEigenSolverPolicy,
     FrequencyResponseSolverPolicy,
+    SpatialRfProfile,
     GammaResponseAnalysis,
     FiniteKResponseAnalysis,
     RelaxStop,
@@ -4184,6 +4185,8 @@ class FrequencyResponseStageSpec:
     include_mechanics: bool | None = None
     equilibrium_mechanics: EquilibriumMechanicalState | None = None
     mechanical_damping_policy: str | None = None
+    excitation_spatial_profile: SpatialRfProfile | Mapping[str, object] | None = None
+    excitation_field_t: tuple[float, float, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -4694,6 +4697,8 @@ def frequency_response_stage(
     frequencies_hz: Sequence[float],
     excitation_field_au_per_m: tuple[float, float, float] | None = None,
     excitation_phase_rad: float = 0.0,
+    excitation_spatial_profile: SpatialRfProfile | Mapping[str, object] | None = None,
+    excitation_field_t: tuple[float, float, float] | None = None,
     observable: str | None = None,
     include_demag: bool | None = None,
     equilibrium_source: str = "provided",
@@ -4726,6 +4731,8 @@ def frequency_response_stage(
         frequencies_hz=frequencies_hz,
         excitation_field_au_per_m=excitation_field_au_per_m,
         excitation_phase_rad=excitation_phase_rad,
+        excitation_spatial_profile=excitation_spatial_profile,
+        excitation_field_t=excitation_field_t,
         observable=observable,
         include_demag=include_demag,
         equilibrium_source=equilibrium_source,
@@ -4960,6 +4967,8 @@ def _capture_stage(
                 frequency_frequencies_hz=stage_spec.frequencies_hz,
                 frequency_excitation_field_au_per_m=stage_spec.excitation_field_au_per_m,
                 frequency_excitation_phase_rad=stage_spec.excitation_phase_rad,
+                frequency_excitation_spatial_profile=stage_spec.excitation_spatial_profile,
+                frequency_excitation_field_t=stage_spec.excitation_field_t,
                 frequency_observable=stage_spec.observable,
                 frequency_include_demag=stage_spec.include_demag,
                 frequency_equilibrium_source=stage_spec.equilibrium_source,
@@ -6459,6 +6468,8 @@ class StudyStagesBuilder:
         frequencies_hz: Sequence[float],
         excitation_field_au_per_m: tuple[float, float, float] | None = None,
         excitation_phase_rad: float = 0.0,
+        excitation_spatial_profile: SpatialRfProfile | Mapping[str, object] | None = None,
+        excitation_field_t: tuple[float, float, float] | None = None,
         observable: str | None = None,
         include_demag: bool | None = None,
         equilibrium_source: str = "provided",
@@ -6484,6 +6495,8 @@ class StudyStagesBuilder:
                 frequencies_hz=frequencies_hz,
                 excitation_field_au_per_m=excitation_field_au_per_m,
                 excitation_phase_rad=excitation_phase_rad,
+                excitation_spatial_profile=excitation_spatial_profile,
+                excitation_field_t=excitation_field_t,
                 observable=observable,
                 include_demag=include_demag,
                 equilibrium_source=equilibrium_source,
@@ -9127,6 +9140,8 @@ def frequency_response(
     frequencies_hz: Sequence[float],
     excitation_field_au_per_m: tuple[float, float, float] | None = None,
     excitation_phase_rad: float = 0.0,
+    excitation_spatial_profile: SpatialRfProfile | Mapping[str, object] | None = None,
+    excitation_field_t: tuple[float, float, float] | None = None,
     observable: str | None = None,
     include_demag: bool | None = None,
     equilibrium_source: str = "provided",
@@ -9161,6 +9176,8 @@ def frequency_response(
         frequency_frequencies_hz=frequencies_hz,
         frequency_excitation_field_au_per_m=excitation_field_au_per_m,
         frequency_excitation_phase_rad=excitation_phase_rad,
+        frequency_excitation_spatial_profile=excitation_spatial_profile,
+        frequency_excitation_field_t=excitation_field_t,
         frequency_observable=observable,
         frequency_include_demag=include_demag,
         frequency_equilibrium_source=equilibrium_source,
@@ -12178,6 +12195,8 @@ def _build_problem(
     frequency_frequencies_hz: Sequence[float] = (1.0e9,),
     frequency_excitation_field_au_per_m: tuple[float, float, float] | None = None,
     frequency_excitation_phase_rad: float = 0.0,
+    frequency_excitation_spatial_profile: SpatialRfProfile | Mapping[str, object] | None = None,
+    frequency_excitation_field_t: tuple[float, float, float] | None = None,
     frequency_observable: str | None = None,
     frequency_include_demag: bool | None = None,
     frequency_equilibrium_source: str = "provided",
@@ -12532,6 +12551,8 @@ def _build_problem(
             frequencies_hz=frequency_frequencies_hz,
             excitation_field_au_per_m=resolved_fr_excitation,
             excitation_phase_rad=frequency_excitation_phase_rad,
+            excitation_spatial_profile=frequency_excitation_spatial_profile,
+            excitation_field_t=frequency_excitation_field_t,
             include_demag=resolved_fr_include_demag,
             equilibrium_source=frequency_equilibrium_source,
             equilibrium_artifact=frequency_equilibrium_artifact,

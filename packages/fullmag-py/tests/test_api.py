@@ -2043,7 +2043,9 @@ class ProblemApiTests(unittest.TestCase):
             study = fm.study("pbc_test")
             study.engine("fem")
             study.pbc(x=True, y=True)
-            film = study.geometry(fm.Box(size=(20e-9, 20e-9, 5e-9), name="film"), name="film")
+            film = study.geometry(
+                fm.Box(size=(20e-9, 20e-9, 5e-9), name="film"), name="film"
+            )
             film.Ms = 800e3
             film.Aex = 13e-12
             film.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))
@@ -2065,6 +2067,33 @@ class ProblemApiTests(unittest.TestCase):
                     "axes": ["periodic", "periodic", "open"],
                     "demag": "open",
                 },
+            )
+        finally:
+            fm.reset()
+
+    def test_study_pbc_serializes_rank_one_k0_airbox(self) -> None:
+        fm.reset()
+        try:
+            study = fm.study("rank_one_pbc_test")
+            study.engine("fem")
+            study.pbc(x=True, demag="periodic_airbox_k0")
+            film = study.geometry(fm.Box(size=(20e-9, 20e-9, 5e-9), name="film"), name="film")
+            film.Ms = 800e3
+            film.Aex = 13e-12
+            film.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))
+
+            expected_pbc = {
+                "axes": ["periodic", "open", "open"],
+                "demag": "periodic_airbox_k0",
+            }
+            self.assertEqual(flat_world._state._pbc.to_ir(), expected_pbc)
+            self.assertEqual(
+                flat_world._state._default_mesh_spec.periodic_pair_ids,
+                ["x_faces"],
+            )
+            self.assertEqual(
+                flat_world._build_problem().to_ir(include_geometry_assets=False)["pbc"],
+                expected_pbc,
             )
         finally:
             fm.reset()

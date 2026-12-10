@@ -1738,7 +1738,7 @@ impl PreparedInitialMagnetization {
 }
 
 const ACCEPTED_LIVE_PREPARATION_WAIT_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(1800);
+    std::time::Duration::from_secs(crate::resource_limits::SCENE_PREPARATION_WAIT_SECONDS);
 const ACCEPTED_LIVE_PREPARATION_POLL_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(250);
 const ACCEPTED_LIVE_RUNTIME_FAILURE_POLL_INTERVAL: std::time::Duration =

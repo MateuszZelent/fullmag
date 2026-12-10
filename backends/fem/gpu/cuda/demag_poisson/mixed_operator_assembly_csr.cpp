@@ -2,17 +2,18 @@
  * GPU CUDA Poisson demag CSR operator assembly source contract.
  *
  * This source owns the default two-pass assembly of the strict GPU Poisson
- * demag RHS, magnetic-recovery, and visual-recovery CSR operators for the
- * nonperiodic path:
+ * demag RHS, magnetic-recovery, and visual-recovery CSR operators across
+ * nonperiodic, periodic class-reduced, and scalar-potential tie lanes:
  * - the symbolic pass builds each sparsity pattern from element DOF incidence
  *   (count, fill, then sort and deduplicate each row), so columns ascend
  *   within a row exactly as the legacy std::map iteration produced them;
  * - the numeric pass repeats the legacy element loop and adds every
  *   contribution into precomputed CSR positions in the same element,
- *   quadrature-point, i, k order, so every sum and every array is
- *   byte-identical to the row-map assembly.
- * It does not own validation, periodic node-class merging, the Robin boundary
- * mass, essential DOFs, recovery modes, fingerprints, upload, or destruction.
+ *   quadrature-point, i, k order, and periodic recovery rows merge in ascending
+ *   node order, so every sum and every array is byte-identical to the row-map
+ *   assembly.
+ * It does not own validation, the Robin boundary mass, essential DOFs,
+ * recovery modes, fingerprints, upload, or destruction.
  */
 
 #include "gpu/cuda/demag_poisson/mixed_operator_assembly.hpp"
@@ -23,6 +24,7 @@
 #include "fem_memory_trace.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +32,10 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #if FULLMAG_HAS_MFEM_STACK
 #include <mfem.hpp>
@@ -64,6 +70,19 @@ enum class IncidenceBlock {
     VisualRecovery,
 };
 
+inline uint32_t mapped_scalar_class_dof(
+    const MixedDemagAssemblyInput &input,
+    uint32_t dof)
+{
+    if (input.periodic_node_class_reduction) {
+        return periodic_scalar_column(*input.ctx, dof);
+    }
+    if (input.tie_node_class_reduction) {
+        return tie_scalar_column(*input.ctx, dof);
+    }
+    return dof;
+}
+
 void gather_element_incidence(
     const MixedDemagAssemblyInput &input,
     ElementIncidence &incidence)
@@ -88,6 +107,10 @@ void gather_element_incidence(
             if (gdof < 0 || static_cast<uint64_t>(gdof) >= input.potential_rows) {
                 return;
             }
+            const uint32_t mapped = mapped_scalar_class_dof(input, static_cast<uint32_t>(gdof));
+            if (static_cast<uint64_t>(mapped) >= input.rhs_rows) {
+                return;
+            }
         }
         for (const int dof : state_dofs) {
             const int gdof = signed_dof_index(dof);
@@ -96,7 +119,8 @@ void gather_element_incidence(
             }
         }
         for (const int dof : potential_dofs) {
-            incidence.potential_dofs.push_back(static_cast<uint32_t>(signed_dof_index(dof)));
+            incidence.potential_dofs.push_back(
+                mapped_scalar_class_dof(input, static_cast<uint32_t>(signed_dof_index(dof))));
         }
         for (const int dof : state_dofs) {
             incidence.state_nodes.push_back(static_cast<uint32_t>(signed_dof_index(dof)));
@@ -189,26 +213,43 @@ bool build_csr_pattern(
                 }
             });
     }
-    pattern.row_offsets.assign(static_cast<size_t>(rows) + 1u, 0u);
-    uint64_t write = 0;
-    for (size_t row = 0; row < static_cast<size_t>(rows); ++row) {
+    const size_t row_count = static_cast<size_t>(rows);
+    std::vector<uint32_t> unique_counts(row_count, 0u);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 256) num_threads(std::min(omp_get_max_threads(), 8)) if (columns.size() >= 250000u)
+#endif
+    for (ptrdiff_t row_idx = 0; row_idx < static_cast<ptrdiff_t>(row_count); ++row_idx) {
+        const size_t row = static_cast<size_t>(row_idx);
         const auto first = columns.begin() + static_cast<std::ptrdiff_t>(offsets[row]);
         const auto last = columns.begin() + static_cast<std::ptrdiff_t>(offsets[row + 1u]);
         std::sort(first, last);
         const auto unique_last = std::unique(first, last);
-        // In place: the write cursor never passes the read cursor.
-        for (auto column = first; column != unique_last; ++column) {
-            columns[static_cast<size_t>(write++)] = *column;
-        }
+        unique_counts[row] = static_cast<uint32_t>(unique_last - first);
+    }
+    pattern.row_offsets.assign(row_count + 1u, 0u);
+    uint64_t write = 0;
+    for (size_t row = 0; row < row_count; ++row) {
+        write += unique_counts[row];
         if (write > std::numeric_limits<uint32_t>::max()) {
             error = capacity_error;
             return false;
         }
         pattern.row_offsets[row + 1u] = static_cast<uint32_t>(write);
     }
-    pattern.col_indices.assign(
-        columns.begin(),
-        columns.begin() + static_cast<std::ptrdiff_t>(write));
+    pattern.col_indices.resize(static_cast<size_t>(write));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 256) num_threads(std::min(omp_get_max_threads(), 8)) if (write >= 250000u)
+#endif
+    for (ptrdiff_t row_idx = 0; row_idx < static_cast<ptrdiff_t>(row_count); ++row_idx) {
+        const size_t row = static_cast<size_t>(row_idx);
+        const uint32_t count = unique_counts[row];
+        if (count == 0u) {
+            continue;
+        }
+        const uint32_t *src = columns.data() + offsets[row];
+        uint32_t *dst = pattern.col_indices.data() + pattern.row_offsets[row];
+        std::copy(src, src + count, dst);
+    }
     return true;
 }
 
@@ -272,6 +313,163 @@ void drop_cleared_rows(
     values_z.resize(write);
 }
 
+struct RecoveryTriplet {
+    uint32_t col;
+    double x;
+    double y;
+    double z;
+};
+
+// Merges full-node recovery rows into periodic node classes in exact ascending
+// node order (matching std::map row merge bit-for-bit) and broadcasts each
+// merged class row back to every node belonging to that class.
+bool merge_and_broadcast_periodic_recovery_csr(
+    const std::vector<uint32_t> &periodic_reduced_node,
+    size_t reduced_count,
+    CsrPattern &pattern,
+    std::vector<double> &values_x,
+    std::vector<double> &values_y,
+    std::vector<double> &values_z,
+    const char *label_x,
+    const char *label_y,
+    const char *label_z,
+    const char *capacity_error,
+    std::string &error)
+{
+    const size_t node_count = periodic_reduced_node.size();
+    std::vector<uint64_t> class_offsets(reduced_count + 1u, 0u);
+    for (size_t node = 0; node < node_count; ++node) {
+        const size_t reduced = static_cast<size_t>(periodic_reduced_node[node]);
+        class_offsets[reduced + 1u] +=
+            static_cast<uint64_t>(pattern.row_offsets[node + 1u] - pattern.row_offsets[node]);
+    }
+    for (size_t cls = 1; cls <= reduced_count; ++cls) {
+        class_offsets[cls] += class_offsets[cls - 1u];
+    }
+
+    std::vector<RecoveryTriplet> buckets(static_cast<size_t>(class_offsets.back()));
+    {
+        std::vector<uint64_t> cursor(class_offsets.begin(), class_offsets.end() - 1);
+        for (size_t node = 0; node < node_count; ++node) {
+            const size_t reduced = static_cast<size_t>(periodic_reduced_node[node]);
+            uint64_t &dst = cursor[reduced];
+            for (uint32_t e = pattern.row_offsets[node]; e < pattern.row_offsets[node + 1u]; ++e) {
+                buckets[static_cast<size_t>(dst++)] = RecoveryTriplet{
+                    pattern.col_indices[e],
+                    values_x[e],
+                    values_y[e],
+                    values_z[e],
+                };
+            }
+        }
+    }
+
+    // Sort and merge duplicates per reduced class in parallel; stable_sort
+    // preserves exact ascending node order so floating-point sums are bit-exact.
+    std::vector<uint32_t> class_nnz(reduced_count, 0u);
+    std::vector<uint8_t> class_fail_code(reduced_count, 0u);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 256) num_threads(std::min(omp_get_max_threads(), 8)) if (buckets.size() >= 250000u)
+#endif
+    for (ptrdiff_t cls_idx = 0; cls_idx < static_cast<ptrdiff_t>(reduced_count); ++cls_idx) {
+        const size_t cls = static_cast<size_t>(cls_idx);
+        const uint64_t begin = class_offsets[cls];
+        const uint64_t end = class_offsets[cls + 1u];
+        if (begin == end) {
+            continue;
+        }
+        auto *first = buckets.data() + begin;
+        auto *last = buckets.data() + end;
+        std::stable_sort(
+            first,
+            last,
+            [](const RecoveryTriplet &a, const RecoveryTriplet &b) {
+                return a.col < b.col;
+            });
+        uint64_t write = begin;
+        uint64_t read = begin;
+        while (read < end) {
+            const uint32_t col = buckets[static_cast<size_t>(read)].col;
+            double sx = 0.0;
+            double sy = 0.0;
+            double sz = 0.0;
+            while (read < end && buckets[static_cast<size_t>(read)].col == col) {
+                const auto &t = buckets[static_cast<size_t>(read++)];
+                if (!std::isfinite(t.x)) { class_fail_code[cls] = 1u; break; }
+                sx += t.x;
+                if (!std::isfinite(sx)) { class_fail_code[cls] = 2u; break; }
+                if (!std::isfinite(t.y)) { class_fail_code[cls] = 3u; break; }
+                sy += t.y;
+                if (!std::isfinite(sy)) { class_fail_code[cls] = 4u; break; }
+                if (!std::isfinite(t.z)) { class_fail_code[cls] = 5u; break; }
+                sz += t.z;
+                if (!std::isfinite(sz)) { class_fail_code[cls] = 6u; break; }
+            }
+            if (class_fail_code[cls] != 0u) {
+                break;
+            }
+            buckets[static_cast<size_t>(write++)] = RecoveryTriplet{col, sx, sy, sz};
+        }
+        class_nnz[cls] = static_cast<uint32_t>(write - begin);
+    }
+
+    for (size_t cls = 0; cls < reduced_count; ++cls) {
+        switch (class_fail_code[cls]) {
+        case 1u: error = std::string("strict FEM GPU demag found a non-finite ") + label_x; return false;
+        case 2u: error = std::string("strict FEM GPU demag accumulated a non-finite ") + label_x; return false;
+        case 3u: error = std::string("strict FEM GPU demag found a non-finite ") + label_y; return false;
+        case 4u: error = std::string("strict FEM GPU demag accumulated a non-finite ") + label_y; return false;
+        case 5u: error = std::string("strict FEM GPU demag found a non-finite ") + label_z; return false;
+        case 6u: error = std::string("strict FEM GPU demag accumulated a non-finite ") + label_z; return false;
+        default: break;
+        }
+    }
+
+    std::vector<uint32_t> out_offsets(node_count + 1u, 0u);
+    uint64_t total_nnz = 0u;
+    for (size_t node = 0; node < node_count; ++node) {
+        const size_t reduced = static_cast<size_t>(periodic_reduced_node[node]);
+        total_nnz += class_nnz[reduced];
+        if (total_nnz > std::numeric_limits<uint32_t>::max()) {
+            error = capacity_error;
+            return false;
+        }
+        out_offsets[node + 1u] = static_cast<uint32_t>(total_nnz);
+    }
+
+    std::vector<uint32_t> out_cols(static_cast<size_t>(total_nnz));
+    std::vector<double> out_x(static_cast<size_t>(total_nnz));
+    std::vector<double> out_y(static_cast<size_t>(total_nnz));
+    std::vector<double> out_z(static_cast<size_t>(total_nnz));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 256) num_threads(std::min(omp_get_max_threads(), 8)) if (total_nnz >= 250000u)
+#endif
+    for (ptrdiff_t node_idx = 0; node_idx < static_cast<ptrdiff_t>(node_count); ++node_idx) {
+        const size_t node = static_cast<size_t>(node_idx);
+        const size_t reduced = static_cast<size_t>(periodic_reduced_node[node]);
+        const uint32_t count = class_nnz[reduced];
+        if (count == 0u) {
+            continue;
+        }
+        const uint64_t src_base = class_offsets[reduced];
+        const uint32_t dst_base = out_offsets[node];
+        for (uint32_t k = 0u; k < count; ++k) {
+            const auto &t = buckets[static_cast<size_t>(src_base + k)];
+            out_cols[dst_base + k] = t.col;
+            out_x[dst_base + k] = t.x;
+            out_y[dst_base + k] = t.y;
+            out_z[dst_base + k] = t.z;
+        }
+    }
+
+    pattern.row_offsets = std::move(out_offsets);
+    pattern.col_indices = std::move(out_cols);
+    values_x = std::move(out_x);
+    values_y = std::move(out_y);
+    values_z = std::move(out_z);
+    return true;
+}
+
 void publish_scalar_csr(
     DeviceCsrScalar &op,
     uint64_t rows,
@@ -297,14 +495,12 @@ bool assemble_mixed_demag_operators_with_csr(
     mfem::FiniteElementSpace *potential_fes = input.potential_fes;
     mfem::FiniteElementSpace *state_fes = input.state_fes;
     const bool dg0_lumped = input.dg0_lumped;
+    const bool nodal_ms = !ctx.material_fields.Ms_field.empty();
     const int expected_potential_order = input.expected_potential_order;
     const uint64_t state_rows = input.state_rows;
     const uint64_t potential_rows = input.potential_rows;
     const uint64_t rhs_rows = input.rhs_rows;
-    if (input.periodic_node_class_reduction) {
-        error = "strict FEM GPU demag CSR assembly does not merge periodic node classes";
-        return false;
-    }
+    const bool periodic_node_class_reduction = input.periodic_node_class_reduction;
 
     // Symbolic pass. Only one incidence array is alive at a time.
     CsrPattern rhs_pattern;
@@ -384,7 +580,7 @@ bool assemble_mixed_demag_operators_with_csr(
         const mfem::FiniteElement *potential_fe = potential_fes->GetFE(elem);
         const mfem::FiniteElement *state_fe = state_fes->GetFE(elem);
         if (potential_fe == nullptr || potential_fe->GetOrder() != expected_potential_order) {
-            error = "strict FEM GPU nonperiodic demag found an element whose order differs from the resolved potential order";
+            error = "strict FEM GPU demag found an element whose order differs from the resolved potential order";
             return false;
         }
         if (state_fe == nullptr || state_fe->GetOrder() != 1) {
@@ -413,7 +609,8 @@ bool assemble_mixed_demag_operators_with_csr(
                 error = "strict FEM GPU demag found an out-of-range potential DOF";
                 return false;
             }
-            potential_true_dofs[static_cast<size_t>(i)] = static_cast<uint32_t>(gdof);
+            potential_true_dofs[static_cast<size_t>(i)] =
+                mapped_scalar_class_dof(input, static_cast<uint32_t>(gdof));
             potential_signs[static_cast<size_t>(i)] = signed_dof_sign(potential_dofs[i]);
         }
         state_nodes.resize(static_cast<size_t>(state_ndof));
@@ -507,7 +704,7 @@ bool assemble_mixed_demag_operators_with_csr(
                     ? ctx.material_fields.runtime->realization().ms_a_per_m(
                           static_cast<size_t>(elem))
                     : 0.0;
-            } else if (!ctx.material_fields.Ms_field.empty()) {
+            } else if (nodal_ms) {
                 ms = 0.0;
                 for (int k = 0; k < state_ndof; ++k) {
                     ms += state_shape(k) * scalar_ms_value(
@@ -526,9 +723,11 @@ bool assemble_mixed_demag_operators_with_csr(
                 }
                 if (magnetic_element) {
                     magnetic_state_node[static_cast<size_t>(node_i)] = true;
-                    const double phys_projection_weight = dg0_lumped
-                        ? projection_weight * ms
-                        : projection_weight;
+                    // The lumped moment uses the nodal material value even
+                    // though the field projection uses the interpolated Ms.
+                    const double mass_ms = nodal_ms ? scalar_ms_value(ctx, node_i)
+                                                    : (dg0_lumped ? ms : 1.0);
+                    const double phys_projection_weight = projection_weight * mass_ms;
                     if (!add_finite(
                             recovery_weight[static_cast<size_t>(node_i)],
                             phys_projection_weight,
@@ -585,7 +784,7 @@ bool assemble_mixed_demag_operators_with_csr(
                     }
                     if (magnetic_element) {
                         const size_t recovery_position = recovery_positions[pair];
-                        const double phys_weight = dg0_lumped
+                        const double phys_weight = (dg0_lumped || nodal_ms)
                             ? -signed_weight * ms
                             : -signed_weight;
                         if (!add_finite(
@@ -608,6 +807,64 @@ bool assemble_mixed_demag_operators_with_csr(
         }
     }
     fem_memory_trace_phase("gpu_demag:csr_values_accumulated");
+
+    if (periodic_node_class_reduction) {
+        const size_t reduced_count =
+            static_cast<size_t>(ctx.mesh.periodic_reduced_node_count);
+        std::vector<double> reduced_visual_weight(reduced_count, 0.0);
+        std::vector<double> reduced_recovery_weight(reduced_count, 0.0);
+        std::vector<bool> reduced_magnetic_node(reduced_count, false);
+        for (size_t node = 0; node < visual_weight.size(); ++node) {
+            const size_t reduced =
+                static_cast<size_t>(ctx.mesh.periodic_reduced_node[node]);
+            if (!add_finite(
+                    reduced_visual_weight[reduced],
+                    visual_weight[node],
+                    "periodic visual recovery weight") ||
+                !add_finite(
+                    reduced_recovery_weight[reduced],
+                    recovery_weight[node],
+                    "periodic magnetic recovery weight")) {
+                return false;
+            }
+            if (magnetic_state_node[node]) {
+                reduced_magnetic_node[reduced] = true;
+            }
+        }
+        for (size_t node = 0; node < visual_weight.size(); ++node) {
+            const size_t reduced =
+                static_cast<size_t>(ctx.mesh.periodic_reduced_node[node]);
+            visual_weight[node] = reduced_visual_weight[reduced];
+            recovery_weight[node] = reduced_recovery_weight[reduced];
+            magnetic_state_node[node] = reduced_magnetic_node[reduced];
+        }
+        if (!merge_and_broadcast_periodic_recovery_csr(
+                ctx.mesh.periodic_reduced_node,
+                reduced_count,
+                visual_pattern,
+                visual_x,
+                visual_y,
+                visual_z,
+                "periodic visual recovery x",
+                "periodic visual recovery y",
+                "periodic visual recovery z",
+                "demag visual recovery x exceeds 32-bit CSR capacity",
+                error) ||
+            !merge_and_broadcast_periodic_recovery_csr(
+                ctx.mesh.periodic_reduced_node,
+                reduced_count,
+                recovery_pattern,
+                rec_x,
+                rec_y,
+                rec_z,
+                "periodic magnetic recovery x",
+                "periodic magnetic recovery y",
+                "periodic magnetic recovery z",
+                "strict FEM GPU demag recovery CSR operator exceeds 32-bit index capacity",
+                error)) {
+            return false;
+        }
+    }
 
     for (size_t node = 0; node < visual_weight.size(); ++node) {
         if (!std::isfinite(visual_weight[node]) || visual_weight[node] <= 0.0) {

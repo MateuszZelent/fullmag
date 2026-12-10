@@ -216,6 +216,7 @@ class PeriodicAntidotEigenmodesExampleTests(unittest.TestCase):
                 "cpu_threads": None,
                 "execution_mode": "strict",
                 "execution_precision": "double",
+                "parallel_execution": fm.ParallelExecutionPolicy().to_ir(),
             },
         )
         self.assertEqual(loaded.stages[1].entrypoint_kind, "flat_change_device")

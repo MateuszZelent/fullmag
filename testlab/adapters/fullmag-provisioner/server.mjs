@@ -17,6 +17,10 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { applyGpuVisibility, parseNvidiaSmiGpuList } from "../../workers/common/src/gpu-visibility.mjs";
+
+export { parseNvidiaSmiGpuList };
 
 const PORTAL_URL = (
   process.env.FULLMAGVALID_HUB_URL ||
@@ -49,7 +53,7 @@ function resolveRunnerContainerForWorker(workerId) {
   return RUNNER_UI_CONTAINER;
 }
 const POLL_MS = Math.max(500, Number(process.env.TESTLAB_PROVISIONER_POLL_MS || "1000"));
-const MAIN_REPO = resolveMainRepo(process.env.FULLMAG_MAIN_REPO || "/home/kkingstoun/git/fullmag");
+let mainRepo;
 
 function resolveMainRepo(candidate) {
   const abs = path.resolve(candidate);
@@ -66,7 +70,7 @@ function resolveMainRepo(candidate) {
   return abs;
 }
 
-function listDockerContainers() {
+function listDockerContainers(requireInventory = false) {
   try {
     const raw = execFileSync(
       "docker",
@@ -97,25 +101,85 @@ function listDockerContainers() {
       });
     }
     return out;
-  } catch {
+  } catch (error) {
+    if (requireInventory) throw error;
     return [];
   }
 }
 
-function detectHostGpu() {
-  try {
-    const out = execFileSync("nvidia-smi", ["--query-gpu=name", "--format=csv,noheader"], {
-      encoding: "utf8",
-      timeout: 4000,
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    if (out) {
-      return { gpu_available: true, gpu_label: out.split(/\r?\n/)[0].trim() };
-    }
-  } catch {
-    // No NVIDIA GPU available on host
+export function formatGpuDevicesLabel(devices) {
+  if (!Array.isArray(devices) || devices.length === 0) return null;
+  if (devices.length === 1) return devices[0].model;
+  const counts = new Map();
+  for (const dev of devices) {
+    counts.set(dev.model, (counts.get(dev.model) || 0) + 1);
   }
-  return { gpu_available: false, gpu_label: null };
+  return Array.from(counts.entries())
+    .map(([model, count]) => (count > 1 ? `${count}× ${model}` : model))
+    .join(" + ");
+}
+
+const gpuQuery = ["--query-gpu=index,uuid,name,memory.total", "--format=csv,noheader,nounits"];
+const gpuProbeOptions = { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] };
+
+function hostGpuInventory() {
+  return parseNvidiaSmiGpuList(execFileSync("nvidia-smi", gpuQuery, gpuProbeOptions));
+}
+
+function inspectGpuContainer(containerName) {
+  const raw = execFileSync("docker", ["inspect", "--type", "container", containerName], gpuProbeOptions);
+  return JSON.parse(raw)[0];
+}
+
+function solverGpuInventory(containerName) {
+  const container = inspectGpuContainer(containerName);
+  if (!container?.State?.Running || !/^[a-f0-9]{64}$/.test(container.Id) ||
+      !container.Config || !Array.isArray(container.Config.Env ?? []) || !container.HostConfig) return [];
+  const env = Object.create(null);
+  for (const entry of container.Config.Env ?? []) {
+    const eq = entry.indexOf("=");
+    if (eq > 0) env[entry.slice(0, eq)] = entry.slice(eq + 1);
+  }
+  const requests = (container.HostConfig.DeviceRequests ?? []).filter((request) => {
+    if (request?.Driver) return request.Driver === "nvidia";
+    return request?.Capabilities?.some((group) => Array.isArray(group) && group.includes("gpu"));
+  });
+  // Overlapping driver requests have no single, portable UUID mapping in a host-only probe.
+  if (requests.length > 1) return [];
+  const [request] = requests;
+  const ids = request?.DeviceIDs ?? [];
+  const count = request?.Count ?? 0;
+  if (!Array.isArray(ids) || !ids.every((id) => typeof id === "string" && id.length > 0) ||
+      !Number.isInteger(count) || count < -1 || (ids.length && count !== 0)) return [];
+
+  let live;
+  try {
+    live = parseNvidiaSmiGpuList(execFileSync("docker", ["exec", container.Id, "nvidia-smi", ...gpuQuery], gpuProbeOptions));
+  } catch {
+    // Positive counts name no particular UUID. Only explicit IDs or an unlimited grant support host fallback.
+    if (!ids.length && count !== -1) return [];
+    const host = hostGpuInventory();
+    const current = inspectGpuContainer(containerName);
+    if (current?.Id !== container.Id || !current.State?.Running) return [];
+    return applyGpuVisibility(host, env, host, ids);
+  }
+  if (request && !ids.length && count !== -1 && live.length > count) return [];
+  const selectors = [...ids, ...(env.NVIDIA_VISIBLE_DEVICES ?? "").split(",")].map((s) => s.trim());
+  // Host-facing ordinals can differ from container ordinals even for a single physical card.
+  // Exact live UUIDs need no second probe. Other selectors must be resolved on the host.
+  const needsHost = selectors.some((s) => s && !["all", "none", "void"].includes(s) && !live.some((gpu) => gpu.uuid === s));
+  return applyGpuVisibility(live, env, needsHost ? hostGpuInventory() : live, ids);
+}
+
+export function detectHostGpus() {
+  let devices = [];
+  try {
+    const solver = listDockerContainers(true).find((container) => container.name === RUNNER_SOLVER_CONTAINER && container.running);
+    devices = solver ? solverGpuInventory(solver.name) : applyGpuVisibility(hostGpuInventory(), process.env);
+  } catch {
+    // An uninspectable solver or failed inventory provides no schedulable UUIDs.
+  }
+  return { gpu_available: devices.length > 0, gpu_label: formatGpuDevicesLabel(devices), gpu_devices: devices };
 }
 
 function inspectCheckoutGitState(wtPath, headSha) {
@@ -204,7 +268,7 @@ const REPO_SUITE_MAX_OUTPUT_CHARS = 512 * 1024;
 function removeDetachedEvalWorktree(evalDir, pushLog) {
   if (!evalDir || !path.basename(evalDir).startsWith("_valid-")) return;
   try {
-    execFileSync("git", ["-C", MAIN_REPO, "worktree", "remove", "--force", evalDir], {
+    execFileSync("git", ["-C", mainRepo, "worktree", "remove", "--force", evalDir], {
       encoding: "utf8",
       timeout: 15_000,
     });
@@ -221,7 +285,7 @@ function ensureDetachedWorktreeForSha(targetSha, pushLog) {
     throw new Error(`Nieprawidłowy target_commit SHA: '${targetSha}'`);
   }
   const shortSha = targetSha.slice(0, 10);
-  const worktreesDir = path.resolve(MAIN_REPO, "..", "worktrees");
+  const worktreesDir = path.resolve(mainRepo, "..", "worktrees");
   const evalDir = path.join(worktreesDir, `_valid-${shortSha}`);
   if (existsSync(evalDir)) {
     // Verify existing detached worktree matches exact SHA and is strictly clean.
@@ -245,19 +309,19 @@ function ensureDetachedWorktreeForSha(targetSha, pushLog) {
     removeDetachedEvalWorktree(evalDir, pushLog);
   }
   try {
-    execFileSync("git", ["-C", MAIN_REPO, "cat-file", "-e", `${targetSha}^{commit}`], {
+    execFileSync("git", ["-C", mainRepo, "cat-file", "-e", `${targetSha}^{commit}`], {
       stdio: "ignore",
       timeout: 5000,
     });
   } catch {
     pushLog(`[PROVISIONER] Pobieranie commita ${shortSha} z origin (git fetch)...`, "build");
-    execFileSync("git", ["-C", MAIN_REPO, "fetch", "origin"], {
+    execFileSync("git", ["-C", mainRepo, "fetch", "origin"], {
       encoding: "utf8",
       timeout: 60_000,
     });
   }
   pushLog(`[PROVISIONER] Tworzenie czystego worktree ewaluacyjnego ${evalDir} @ ${shortSha}...`, "build");
-  execFileSync("git", ["-C", MAIN_REPO, "worktree", "add", "--detach", evalDir, targetSha], {
+  execFileSync("git", ["-C", mainRepo, "worktree", "add", "--detach", evalDir, targetSha], {
     encoding: "utf8",
     timeout: 30_000,
   });
@@ -268,7 +332,7 @@ function discoverRegisteredCheckouts() {
   const containers = listDockerContainers();
   let raw = "";
   try {
-    raw = execFileSync("git", ["-C", MAIN_REPO, "worktree", "list", "--porcelain"], {
+    raw = execFileSync("git", ["-C", mainRepo, "worktree", "list", "--porcelain"], {
       encoding: "utf8",
       timeout: 8000,
     });
@@ -292,7 +356,7 @@ function discoverRegisteredCheckouts() {
       }
     }
     if (!wtPath || !existsSync(wtPath)) continue;
-    const isMain = path.resolve(wtPath) === path.resolve(MAIN_REPO);
+    const isMain = path.resolve(wtPath) === path.resolve(mainRepo);
     const baseName = path.basename(wtPath);
     let checkoutId = isMain ? "master" : baseName;
     if (seenIds.has(checkoutId)) {
@@ -726,12 +790,12 @@ async function executeProvisionJob(job) {
     }
 
     if (!reused) {
-      const launcherPath = path.join(MAIN_REPO, "scripts", "docker_dev.py");
+      const launcherPath = path.join(mainRepo, "scripts", "docker_dev.py");
       const args = [
         "-u",
         launcherPath,
         "--repo-root",
-        MAIN_REPO,
+        mainRepo,
         "up",
         ...(needsFrontend ? [] : ["--headless"]),
         "--source-root",
@@ -744,7 +808,7 @@ async function executeProvisionJob(job) {
 
       const exitCode = await new Promise((resolve) => {
         const child = spawn("python3", args, {
-          cwd: MAIN_REPO,
+          cwd: mainRepo,
           env: { ...process.env, PYTHONUNBUFFERED: "1" },
           stdio: ["ignore", "pipe", "pipe"],
         });
@@ -870,7 +934,7 @@ let lastPublishedRefsHash = null;
 
 async function publishLocalRemoteSnapshot() {
   try {
-    const lsRaw = execFileSync("git", ["-C", MAIN_REPO, "ls-remote", "--heads", "origin"], {
+    const lsRaw = execFileSync("git", ["-C", mainRepo, "ls-remote", "--heads", "origin"], {
       encoding: "utf8",
       timeout: 15_000,
     });
@@ -904,7 +968,7 @@ async function publishLocalRemoteSnapshot() {
       try {
         const counts = execFileSync(
           "git",
-          ["-C", MAIN_REPO, "rev-list", "--left-right", "--count", `${pair.base_sha}...${pair.head_sha}`],
+          ["-C", mainRepo, "rev-list", "--left-right", "--count", `${pair.base_sha}...${pair.head_sha}`],
           { encoding: "utf8", timeout: 8000 },
         ).trim();
         const [behindRaw, aheadRaw] = counts.split(/\s+/);
@@ -912,7 +976,7 @@ async function publishLocalRemoteSnapshot() {
         const aheadBy = Number(aheadRaw || 0);
         const filesRaw = execFileSync(
           "git",
-          ["-C", MAIN_REPO, "diff", "--name-only", `${pair.base_sha}...${pair.head_sha}`],
+          ["-C", mainRepo, "diff", "--name-only", `${pair.base_sha}...${pair.head_sha}`],
           { encoding: "utf8", timeout: 8000 },
         );
         const changedFiles = filesRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
@@ -944,27 +1008,36 @@ async function publishLocalRemoteSnapshot() {
   }
 }
 
-async function mainLoop() {
-  const gpuInfo = detectHostGpu();
+export async function runProvisioner() {
+  mainRepo = resolveMainRepo(process.env.FULLMAG_MAIN_REPO || "/home/kkingstoun/git/fullmag");
+  let gpuInfo = detectHostGpus();
   console.log(
     JSON.stringify({
       event: "testlab.fullmag_provisioner.started",
       node_id: NODE_ID,
       portal_url: PORTAL_URL,
-      main_repo: MAIN_REPO,
+      main_repo: mainRepo,
       runner_ui_container: RUNNER_UI_CONTAINER,
+      runner_solver_container: RUNNER_SOLVER_CONTAINER,
       gpu_available: gpuInfo.gpu_available,
       gpu_label: gpuInfo.gpu_label,
+      gpu_count: gpuInfo.gpu_devices.length,
+      gpu_devices: gpuInfo.gpu_devices,
       checkouts_found: discoverRegisteredCheckouts().length,
     }),
   );
 
   let lastHeartbeat = 0;
+  let lastGpuProbe = Date.now();
   let lastRemoteSync = 0;
   while (true) {
     try {
       const now = Date.now();
       if (now - lastHeartbeat >= 5000) {
+        if (now - lastGpuProbe >= 15_000) {
+          gpuInfo = detectHostGpus();
+          lastGpuProbe = now;
+        }
         const checkouts = discoverRegisteredCheckouts().map(
           ({ frontend_container: _fc, backend_container: _bc, frontend_network: _fn, ...pub }) => pub,
         );
@@ -972,7 +1045,7 @@ async function mainLoop() {
           node_id: NODE_ID,
           hostname: os.hostname(),
           display_name: NODE_DISPLAY_NAME,
-          main_repo: MAIN_REPO,
+          main_repo: mainRepo,
           capabilities: [
             "fullmag-checkout-provision",
             "repo-suite",
@@ -981,6 +1054,7 @@ async function mainLoop() {
           ],
           gpu_available: gpuInfo.gpu_available,
           gpu_label: gpuInfo.gpu_label,
+          gpu_devices: gpuInfo.gpu_devices,
           checkouts,
         });
         lastHeartbeat = now;
@@ -1009,4 +1083,9 @@ async function mainLoop() {
   }
 }
 
-void mainLoop();
+if (
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
+) {
+  await runProvisioner();
+}

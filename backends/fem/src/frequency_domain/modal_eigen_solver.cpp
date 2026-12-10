@@ -896,12 +896,26 @@ std::string shared_domain_operator_provenance_json(
         "\"operator_digest\":\"" +
         escape_json_string(assembly.operator_digest) +
         "\",\"damping_mode\":\"" + escape_json_string(damping_mode) +
-        "\",\"static_demag_p1_computed\":" +
+        "\",\"magnetization_order\":" +
+        std::to_string(assembly.magnetization_order) +
+        ",\"potential_order\":" +
+        std::to_string(assembly.potential_order) +
+        ",\"q_dof_count\":" +
+        std::to_string(assembly.q_dof_count) +
+        ",\"phi_dof_count\":" +
+        std::to_string(assembly.phi_dof_count) +
+        ",\"static_demag_p1_computed\":" +
         std::string(assembly.static_demag_p1_computed ? "true" : "false") +
         ",\"static_demag_p1_cache_hit\":" +
         std::string(assembly.static_demag_p1_cache_hit ? "true" : "false") +
         ",\"static_demag_p1_max_transverse_torque_a_per_m\":" +
         format_double(assembly.static_demag_p1_max_transverse_torque_a_per_m) +
+        ",\"static_demag_max_transverse_torque_node\":" +
+        std::to_string(assembly.static_demag_max_transverse_torque_node) +
+        ",\"static_demag_max_transverse_torque_xyz\":[" +
+        format_double(assembly.static_demag_max_transverse_torque_xyz[0]) + "," +
+        format_double(assembly.static_demag_max_transverse_torque_xyz[1]) + "," +
+        format_double(assembly.static_demag_max_transverse_torque_xyz[2]) + "]" +
         ",\"quadrature\":" + assembly.quadrature_provenance_json + "}";
 }
 #endif
@@ -2350,6 +2364,8 @@ FrequencyDomainContractResult solve_gpu_floquet_shared_domain(
     PoissonAirboxEigenBlockProblem problem;
     problem.q_dof_count = phase_operator.q_complex_dof_count;
     problem.phi_dof_count = phase_operator.phi_dof_count;
+    problem.magnetization_order = assembly.magnetization_order > 0u ? assembly.magnetization_order : 1u;
+    problem.potential_order = assembly.potential_order > 0u ? assembly.potential_order : 1u;
     problem.target_kind = is_window ? "frequency_window" : "nearest_frequency";
     problem.target_frequency_hz = is_window
         ? 0.5 * (request.frequency_min_hz + request.frequency_max_hz)
@@ -2983,11 +2999,17 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
                 perturbative_damping,
                 request.operator_request.alpha);
         if (assembly_status != FrequencyDomainStatus::ok) {
+            const std::string failed_diag =
+                shared_domain_operator_provenance_json(
+                    shared_domain_assembly,
+                    "k0_shared_domain_assembly_failed");
             return validation_error_result(
                 "modal_eigen",
                 shared_domain_assembly.error_message,
                 "shared_domain_assembly_failed",
-                request.operator_request.operator_diagnostics_json);
+                !failed_diag.empty()
+                    ? failed_diag.c_str()
+                    : request.operator_request.operator_diagnostics_json);
         }
         k0_shared_domain_provenance =
             shared_domain_operator_provenance_json(
@@ -2998,6 +3020,10 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
         effective_request.poisson_airbox_block_enabled = 1;
         effective_request.poisson_airbox_q_dof_count = shared_domain_assembly.q_dof_count;
         effective_request.poisson_airbox_phi_dof_count = shared_domain_assembly.phi_dof_count;
+        effective_request.poisson_airbox_magnetization_order =
+            shared_domain_assembly.magnetization_order;
+        effective_request.poisson_airbox_potential_order =
+            shared_domain_assembly.potential_order;
         effective_request.poisson_airbox_a_qq_csr = shared_domain_assembly.a_qq.view();
         effective_request.poisson_airbox_a_qphi_csr = shared_domain_assembly.a_qphi.view();
         effective_request.poisson_airbox_a_phiq_csr = shared_domain_assembly.a_phiq.view();
@@ -3066,6 +3092,12 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
         PoissonAirboxEigenBlockProblem problem{};
         problem.q_dof_count = request.poisson_airbox_q_dof_count;
         problem.phi_dof_count = request.poisson_airbox_phi_dof_count;
+        problem.magnetization_order = request.poisson_airbox_magnetization_order > 0u
+            ? request.poisson_airbox_magnetization_order
+            : 1u;
+        problem.potential_order = request.poisson_airbox_potential_order > 0u
+            ? request.poisson_airbox_potential_order
+            : 1u;
         problem.A_qq = request.poisson_airbox_a_qq_csr;
         problem.A_qphi = request.poisson_airbox_a_qphi_csr;
         problem.A_phiq = request.poisson_airbox_a_phiq_csr;

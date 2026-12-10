@@ -2758,6 +2758,9 @@ pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DAMPING_PERTURBATIVE_FIRST_ORDER: 
 pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE: u32 = 1 << 3;
 pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE: u32 = 1 << 4;
 pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN: u32 = 1 << 5;
+pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2: u32 = 1 << 6;
+pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P1: u32 = 1 << 7;
+pub const FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_LUMPED_NODAL_LLG: u32 = 1 << 8;
 pub const FULLMAG_FEM_MODAL_CERTIFICATE_BINDING_UNSPECIFIED: u32 = 0;
 pub const FULLMAG_FEM_MODAL_CERTIFICATE_BINDING_ACCEPTED: u32 = 1;
 pub const FULLMAG_FEM_MODAL_CERTIFICATE_BINDING_UNVERIFIABLE: u32 = 2;
@@ -3994,7 +3997,51 @@ extern "C" {
     pub fn fullmag_fem_frequency_domain_result_v20_destroy(
         result: *mut FullmagFemFrequencyDomainResultV20,
     );
+    pub fn fullmag_fem_modal_gpu_path_cache_begin_v1() -> i32;
+    pub fn fullmag_fem_modal_gpu_path_cache_end_v1();
     pub fn fullmag_fem_modal_eigen_gpu_runtime_finalize() -> i32;
+    pub fn fullmag_fem_compute_p2_tet4_edge_dofs(
+        mesh: *const fullmag_fem_mesh_desc,
+        out_edge_dofs: *mut u32,
+        out_edge_dof_count: u64,
+        out_phi_dof_count: *mut u64,
+        error_buffer: *mut std::ffi::c_char,
+        error_buffer_len: usize,
+    ) -> i32;
+    pub fn fullmag_fem_p2_volume_average_gradient_workspace_create_v1(
+        mesh: *const fullmag_fem_mesh_desc,
+        out_workspace: *mut *mut std::ffi::c_void,
+        out_phi_dof_count: *mut u64,
+        out_element_count: *mut u64,
+        error_buffer: *mut std::ffi::c_char,
+        error_buffer_len: usize,
+    ) -> i32;
+    pub fn fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
+        workspace: *mut std::ffi::c_void,
+        phi_re: *const f64,
+        phi_im: *const f64,
+        phi_dof_count: u64,
+        out_element_field_re_im: *mut f64,
+        out_element_field_re_im_count: u64,
+        error_buffer: *mut std::ffi::c_char,
+        error_buffer_len: usize,
+    ) -> i32;
+    pub fn fullmag_fem_p2_volume_average_gradient_workspace_periodic_dof_map_v1(
+        workspace: *mut std::ffi::c_void,
+        vertex_reduced_class: *const u32,
+        vertex_class_count: u64,
+        periodic_node_pairs: *const u32,
+        periodic_node_pairs_len: u64,
+        out_dof_reduced_class: *mut u32,
+        out_dof_phase_vertex_pair: *mut u32,
+        out_dof_count: u64,
+        out_reduced_phi_dof_count: *mut u64,
+        error_buffer: *mut std::ffi::c_char,
+        error_buffer_len: usize,
+    ) -> i32;
+    pub fn fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(
+        workspace: *mut std::ffi::c_void,
+    );
     pub fn fullmag_fem_driven_response_solve(
         request: *const FullmagFemDrivenResponseRequest,
     ) -> FullmagFemFrequencyDomainResult;
@@ -4067,6 +4114,12 @@ extern "C" {
     pub fn fullmag_fem_backend_set_stage_oersted_callback_v1(
         handle: *mut fullmag_fem_backend,
         callback: *const fullmag_fem_stage_oersted_callback_v1,
+    ) -> i32;
+    pub fn fullmag_fem_backend_set_oersted_scaled_field_v1(
+        handle: *mut fullmag_fem_backend,
+        basis_h_xyz: *const f64,
+        basis_h_len: u64,
+        envelope: *const fullmag_fem_sot_envelope_desc,
     ) -> i32;
     pub fn fullmag_fem_backend_set_stage_transport_callback_v1(
         handle: *mut fullmag_fem_backend,

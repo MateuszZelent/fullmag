@@ -10,8 +10,50 @@ import { fileURLToPath } from "node:url";
 import { createPortalServer } from "@testlab/api";
 import { TestLabStore } from "@testlab/orchestration";
 import type { CertifiedAttemptResult, LabRunRecord, TelemetrySampleRow } from "@testlab/contracts";
+import { parseNvidiaSmiGpuList } from "@testlab/worker-common";
 
 import { createSolverRunnerLoop, ProcessSolverTargetAdapter } from "../dist/index.js";
+
+it("attributes a runtime solver's binary to its executed stages even when a different checkout is ready", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "testlab-solver-identity-"));
+  const nativeBuild = {
+    git_commit: "a".repeat(40), source_snapshot_sha256: "1".repeat(64),
+    worktree_state: "clean", built_at_utc: "2026-12-09T12:00:00Z",
+  };
+  const provisionedBuild = { ...nativeBuild, git_commit: "b".repeat(40) };
+  const adapter = new ProcessSolverTargetAdapter({ gpuProbe: async () => ({ sample: null, unavailableReason: "TEST_NO_GPU_DEVICE" }) });
+  try {
+    for (const [tier, recorded, expected] of [
+      ["runtime_solver", nativeBuild, nativeBuild], ["runtime_solver", null, null],
+      ["runtime_api", null, provisionedBuild],
+    ] as const) {
+      const out = mkdtempSync(path.join(root, "attempt-"));
+      const receipt = { run_id: "native-run", resolved_lane: "fdm_cpu", build_identity: recorded };
+      writeFileSync(path.join(root, "scenario.py"),
+        "from pathlib import Path\nPath('fullmag_execution.json').write_text(" + JSON.stringify(JSON.stringify(receipt)) + ")\n");
+      const noop = async () => {};
+      const result = await adapter.executeAttempt({
+        workDir: out, packageDir: root, outputDir: out, signal: new AbortController().signal,
+        assignment: {
+          attempt_id: "attempt", scenario_id: "scenario", version_id: "v1", requested_profile: "solver-cpu",
+          environment: { capabilities: [] }, evidence_tier: tier, target_checkout: "selected-checkout",
+        },
+        provisionFullmagCheckout: async () => ({
+          checkoutId: "selected-checkout", commitSha: provisionedBuild.git_commit, targetUrl: "http://backend",
+        }),
+        fetchFullmagBuildIdentity: async () => provisionedBuild,
+        isCancelled: () => false, isTimedOut: () => false,
+        updateStage: noop, appendLog: noop, flushLogs: noop, emitEvent: noop,
+        setTargetExecutionId: noop, uploadFile: noop, uploadArtifact: noop,
+      } as Parameters<ProcessSolverTargetAdapter["executeAttempt"]>[0]);
+      assert.equal(result.status, "completed");
+      assert.equal(result.executedCommitSha, provisionedBuild.git_commit);
+      assert.deepEqual(result.buildIdentity, expected);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 async function startPortal(workerToken: string, workerId = "runner-solver-test-1") {
   const dir = mkdtempSync(path.join(os.tmpdir(), "testlab-solver-e2e-"));
@@ -205,6 +247,7 @@ print("solver completed:", os.environ["TESTLAB_TARGET_EXECUTION_ID"])
         baseUrl: portal.baseUrl,
         workerId: "runner-solver-test-1",
         workerToken: "secret-worker-token-stage2",
+        gpuDevices: [{ uuid: "GPU-TEST-NO-TELEM", model: "Mock RTX 4090", index: 0 }],
         adapter,
       });
 
@@ -262,7 +305,7 @@ print("solver completed:", os.environ["TESTLAB_TARGET_EXECUTION_ID"])
       assert.ok(gpuResult.telemetry_summary?.missing_required_metrics.includes("gpu_util_pct"));
       assert.ok(gpuResult.telemetry_summary?.missing_required_metrics.includes("vram_peak_bytes"));
 
-      // Verify Case 5: Multi-GPU telemetry records every GPU device in telemetry.jsonl and summary.gpu_devices
+      // Verify Case 5: Multi-GPU host pins attempt to assigned UUID and isolates telemetry VRAM (never sums neighboring GPUs)
       const runMultiGpu = await enqueue({
         scenario_id: "solver-real-pass",
         environment_id: "env-solver-gpu",
@@ -274,6 +317,7 @@ print("solver completed:", os.environ["TESTLAB_TARGET_EXECUTION_ID"])
           samples: [
             {
               deviceId: "GPU-AAA",
+              model: "NVIDIA GeForce RTX 4090",
               driverVersion: "560.35.03",
               gpuUtilPct: 60,
               vramUsedBytes: 1024 * 1024 * 1024,
@@ -281,6 +325,7 @@ print("solver completed:", os.environ["TESTLAB_TARGET_EXECUTION_ID"])
             },
             {
               deviceId: "GPU-BBB",
+              model: "NVIDIA GeForce RTX 4090",
               driverVersion: "560.35.03",
               gpuUtilPct: 80,
               vramUsedBytes: 2048 * 1024 * 1024,
@@ -293,6 +338,10 @@ print("solver completed:", os.environ["TESTLAB_TARGET_EXECUTION_ID"])
         baseUrl: portal.baseUrl,
         workerId: "runner-solver-test-1",
         workerToken: "secret-worker-token-stage2",
+        gpuDevices: [
+          { uuid: "GPU-AAA", model: "NVIDIA GeForce RTX 4090", index: 0, vram_total_mb: 24564 },
+          { uuid: "GPU-BBB", model: "NVIDIA GeForce RTX 4090", index: 1, vram_total_mb: 24564 },
+        ],
         adapter: multiGpuAdapter,
       });
       assert.equal(await multiLoop.runOnce(), true);
@@ -302,9 +351,12 @@ print("solver completed:", os.environ["TESTLAB_TARGET_EXECUTION_ID"])
       const { result: multiResult } = (await multiRes.json()) as { result: CertifiedAttemptResult };
       assert.equal(multiResult.verdict, "passed");
       assert.equal(multiResult.telemetry_complete, true);
-      assert.equal(multiResult.telemetry_summary?.gpu_devices?.length, 2);
-      assert.equal(multiResult.telemetry_summary?.gpu_device_id, "GPU-AAA,GPU-BBB");
-      assert.equal(multiResult.telemetry_summary?.vram_peak_bytes, 3072 * 1024 * 1024);
+      assert.equal(multiResult.telemetry_summary?.gpu_devices?.length, 1);
+      assert.equal(multiResult.telemetry_summary?.gpu_device_id, "GPU-AAA");
+      assert.equal(multiResult.telemetry_summary?.vram_peak_bytes, 1024 * 1024 * 1024);
+      // The neutral Python fixture produces no native device metadata.
+      assert.equal(multiResult.gpu_uuid, null);
+      assert.equal(multiResult.gpu_model, null);
     } finally {
       await portal.stop();
     }
@@ -469,6 +521,7 @@ save_study_results(
         workerId: "runner-solver-v3",
         workerToken: "secret-v3-worker-token",
         capabilities: ["python3", "cpu", "gpu", "mumax3", "nvidia-telemetry"],
+        gpuDevices: [{ uuid: "GPU-MOCK-4090", model: "NVIDIA GeForce RTX 4090", index: 0 }],
         adapter: adapterWithMockMumax,
       });
 
@@ -526,6 +579,7 @@ save_study_results(
         workerId: "runner-solver-v3",
         workerToken: "secret-v3-worker-token",
         capabilities: ["python3", "cpu", "gpu", "mumax3"],
+        gpuDevices: [{ uuid: "GPU-MOCK-4090", model: "NVIDIA GeForce RTX 4090", index: 0 }],
         adapter: noMumaxAdapter,
       });
       assert.equal(await noMumaxLoop.runOnce(), true);
@@ -617,34 +671,96 @@ class _Step:
         self.mz = mz
 
 class _Res:
-    def __init__(self, steps, precision="double", device="cpu"):
+    def __init__(self, steps, precision="double", device=None, output_dir=None, run_id=None, final_m=None):
         self.status = "completed"
         self.steps = steps
         self.precision = precision
-        self.device = device
+        if device is not None:
+            self.device = device
         self.mode = "strict"
+        self.output_dir = output_dir
+        if run_id is not None:
+            self.run_id = run_id
+        self.final_magnetization = final_m
+
+class _RuntimeSelectionStub:
+    def __init__(self, backend_target="fdm", device_target="cpu", gpu_count=0, execution_precision="double", execution_mode="strict"):
+        self.backend_target = backend_target
+        self.device_target = device_target
+        self.gpu_count = gpu_count
+        self.execution_precision = execution_precision
+        self.execution_mode = execution_mode
+    def device(self, index):
+        raise RuntimeError("method .device(index) must never be misread as an attribute")
+    def engine(self, backend):
+        return _RuntimeSelectionStub(backend, self.device_target, self.gpu_count, self.execution_precision, self.execution_mode)
+    def cpu(self):
+        return _RuntimeSelectionStub(self.backend_target, "cpu", 0, self.execution_precision, self.execution_mode)
+    def gpu(self, count=1):
+        return _RuntimeSelectionStub(self.backend_target, "gpu", count, self.execution_precision, self.execution_mode)
 
 class _Sim:
+    executed_device_override = None
+    missing_execution_stages = set()
     def __init__(self, prob):
         self.prob = prob
     def run(self, until=None, output_dir=None):
+        out_p = Path(output_dir) if output_dir else None
+        dev_actual = _Sim.executed_device_override or (
+            "gpu" if getattr(self.prob.runtime, "device_target", "cpu") in ("gpu", "cuda") else "cpu"
+        )
+        if out_p is not None:
+            out_p.mkdir(parents=True, exist_ok=True)
+            resolved = {"run_id": "py-native-123456-1", "output_dir": str(out_p.resolve()), "data_format": "zarr"}
+            (out_p / "output-storage.json").write_text(json.dumps({
+                "schema": "fullmag.output_storage.resolved.v1",
+                "state": "succeeded",
+                "resolved": resolved,
+            }), encoding="utf-8")
+            (out_p / "metadata.json").write_text(json.dumps({
+                "status": "completed",
+                "problem_meta": {"runtime_metadata": {"resolved_output_storage": resolved}},
+                "execution_provenance": {
+                    "execution_engine": "cuda_fdm" if dev_actual == "gpu" else "cpu_reference",
+                    "precision": self.prob.runtime.execution_precision,
+                    "execution_resolution": {
+                        "fallback_occurred": False,
+                        "resolved_execution": {
+                            "backend": "fdm",
+                            "device": dev_actual,
+                            "precision": self.prob.runtime.execution_precision,
+                            "mode": "strict",
+                        },
+                    },
+                }
+            }), encoding="utf-8")
+        missing = out_p is not None and out_p.name in _Sim.missing_execution_stages
+        if missing:
+            (out_p / "metadata.json").write_text("{}", encoding="utf-8")
+        precision = None if missing else "double"
         alpha = self.prob.magnets[0].material.alpha
         if alpha > 0.5:
-            return _Res([_Step(0.0, -1.0, 0.99, 0.0, 0.1), _Step(until or 1e-9, -2.0, 0.0, 0.0, 1.0)])
-        return _Res([_Step(0.0, -1.0, 0.99, 0.0, 0.1), _Step(until or 1e-9, -1.0 - 1e-8, 0.99, 0.0, 0.1)])
+            return _Res([_Step(0.0, -1.0, 0.99, 0.0, 0.1), _Step(until or 1e-9, -2.0, 0.0, 0.0, 1.0)], precision=precision, output_dir=str(out_p) if out_p else None)
+        return _Res([_Step(0.0, -1.0, 0.99, 0.0, 0.1), _Step(until or 1e-9, -1.0 - 1e-8, 0.99, 0.0, 0.1)], precision=precision, output_dir=str(out_p) if out_p else None)
 
 class _Study:
     def __init__(self):
         self._alpha = 1.0
+        self._dev = "cpu"
+        self._prec = "double"
         self.stages = self
     def engine(self, e): return self
-    def device(self, d, precision="double"): return self
+    def device(self, d, precision="double"):
+        self._dev = d
+        self._prec = precision
+        return self
     def mode(self, m): return self
     def add_run(self, until, stage_id=None):
         mat = types.SimpleNamespace(alpha=self._alpha)
         mag = types.SimpleNamespace(material=mat, m0=types.SimpleNamespace(value=(0.99, 0.0, 0.1)))
-        prob = types.SimpleNamespace(magnets=[mag], runtime=types.SimpleNamespace(backend="fdm", device="cpu"))
-        captured.append(types.SimpleNamespace(stage_id=stage_id, problem=prob, default_until_seconds=until, action=None))
+        rt = _RuntimeSelectionStub("fdm", self._dev, 1 if self._dev == "gpu" else 0, self._prec, "strict")
+        prob = types.SimpleNamespace(magnets=[mag], runtime=rt)
+        captured.append(types.SimpleNamespace(stage_id=stage_id, problem=prob, default_until_seconds=until, action=None, magnetization_assignments=("reset",)))
 
 fm_mod = types.ModuleType("fullmag")
 world_mod = types.ModuleType("fullmag.world")
@@ -671,6 +787,7 @@ with tempfile.TemporaryDirectory() as td:
         encoding="utf-8",
     )
     out_dir = Path(td) / "out"
+    os.environ["TESTLAB_TARGET_EXECUTION_ID"] = "exec_should_be_replaced_by_native_run_id"
     os.environ["FULLMAGVALID_SOLVER_SPEC_JSON"] = json.dumps({
         "engine": "fullmag", "discretization": "fdm", "device": "cpu", "precision": "double"
     })
@@ -684,6 +801,91 @@ with tempfile.TemporaryDirectory() as td:
     assert exe["provenance_verified"] is True, exe
     assert exe["resolved_lane"] == "fdm_cpu", exe
     assert exe["fidelity_status"] == "verified", exe
+    # Regression B: Native solver run_id from output-storage.json MUST propagate as target_execution_id & run_id!
+    assert exe["target_execution_id"] == "py-native-123456-1", exe
+    assert exe["run_id"] == "py-native-123456-1", exe
+
+    # Regression C: CPU model MUST fail closed when spec requests GPU!
+    os.environ["FULLMAGVALID_SOLVER_SPEC_JSON"] = json.dumps({
+        "engine": "fullmag", "discretization": "fdm", "device": "gpu", "precision": "double"
+    })
+    failed_cpu_vs_gpu = False
+    try:
+        run_script_under_supervisor(script_file, Path(td) / "out_mismatch")
+    except RuntimeError as exc:
+        failed_cpu_vs_gpu = "Device fallback/mismatch" in str(exc)
+    assert failed_cpu_vs_gpu, "Expected RuntimeError when CPU model runs under GPU spec"
+
+    # Regression D: GPU model with silent CPU execution in metadata.json MUST fail closed!
+    gpu_script = Path(td) / "gpu_scenario.py"
+    gpu_script.write_text(
+        "import fullmag as fm\\n"
+        "study = fm.study('gpu_check')\\n"
+        "study.engine('fdm')\\n"
+        "study.device('gpu', precision='double')\\n"
+        "study.mode('strict')\\n"
+        "study.stages.add_run(1e-9, stage_id='stage_1')\\n",
+        encoding="utf-8",
+    )
+    _Sim.executed_device_override = "cpu"
+    failed_silent_fallback = False
+    try:
+        run_script_under_supervisor(gpu_script, Path(td) / "out_silent_fallback")
+    except RuntimeError as exc:
+        failed_silent_fallback = "Device fallback/mismatch" in str(exc)
+    finally:
+        _Sim.executed_device_override = None
+    assert failed_silent_fallback, "Expected RuntimeError when metadata.json proves CPU fallback for GPU request"
+
+    # A run ID and successful steps identify a run, not its execution configuration.
+    _Sim.missing_execution_stages = {"stage_1"}
+    try:
+        out_missing = Path(td) / "out_missing"
+        run_script_under_supervisor(gpu_script, out_missing)
+        exe_missing = json.loads((out_missing / "fullmag_execution.json").read_text(encoding="utf-8"))
+        assert exe_missing["run_id"] == "py-native-123456-1", exe_missing
+        assert exe_missing["resolved_solver_spec"] is None, exe_missing
+        assert exe_missing["provenance_verified"] is False, exe_missing
+
+        # A later stage with complete native metadata cannot attest the first stage.
+        gpu_two_stages = Path(td) / "gpu_two_stages.py"
+        gpu_two_stages.write_text(
+            gpu_script.read_text(encoding="utf-8")
+            + "study.stages.add_run(1e-9, stage_id='stage_2')\\n",
+            encoding="utf-8",
+        )
+        out_partial = Path(td) / "out_partial"
+        run_script_under_supervisor(gpu_two_stages, out_partial)
+        exe_partial = json.loads((out_partial / "fullmag_execution.json").read_text(encoding="utf-8"))
+        assert exe_partial["run_id"] == "py-native-123456-1", exe_partial
+        assert exe_partial["resolved_solver_spec"] is None, exe_partial
+        assert exe_partial["provenance_verified"] is False, exe_partial
+    finally:
+        _Sim.missing_execution_stages = set()
+
+    # Regression E: Direct run without FULLMAGVALID_SOLVER_SPEC_JSON (device='auto', no variant selection) succeeds cleanly!
+    os.environ.pop("FULLMAGVALID_SOLVER_SPEC_JSON", None)
+    os.environ["TESTLAB_REQUESTED_PROFILE"] = "fullmag-solver-gpu"
+    os.environ["TESTLAB_REQUESTED_LANE"] = "auto"
+    auto_script = Path(td) / "auto_scenario.py"
+    auto_script.write_text(
+        "import fullmag as fm\\n"
+        "study = fm.study('anis_direct')\\n"
+        "study.engine('fdm')\\n"
+        "study.device('auto', precision='double')\\n"
+        "study.mode('strict')\\n"
+        "study.stages.add_run(1e-9, stage_id='stage_1')\\n",
+        encoding="utf-8",
+    )
+    _Sim.executed_device_override = "gpu"
+    try:
+        out_direct = Path(td) / "out_direct"
+        run_script_under_supervisor(auto_script, out_direct)
+        exe_direct = json.loads((out_direct / "fullmag_execution.json").read_text(encoding="utf-8"))
+        assert exe_direct["resolved_lane"] == "fdm_gpu", exe_direct
+        assert exe_direct["target_execution_id"] == "py-native-123456-1", exe_direct
+    finally:
+        _Sim.executed_device_override = None
 
 print("CANONICAL_SUPERVISOR_OK")
 `;
@@ -893,6 +1095,7 @@ exit 1
         workerId: "runner-solver-hardened",
         workerToken: "secret-hardening-token",
         capabilities: ["python3", "cpu", "gpu", "mumax3", "nvidia-telemetry"],
+        gpuDevices: [{ uuid: "GPU-HARDEN", model: "NVIDIA GeForce RTX 4090", index: 0 }],
         adapter: hardenedAdapter,
       });
 
@@ -948,5 +1151,341 @@ exit 1
       rmSync(scratchDir, { recursive: true, force: true });
       await portal.stop();
     }
+  });
+
+  it("executes 2 GPU attempts concurrently inside one WorkerRunnerLoop on distinct UUIDs, starts 3rd (MuMax3 Docker --gpus device=<uuid>) only after release, and isolates per-GPU telemetry", async () => {
+    const portal = await startPortal("secret-multigpu-token", "runner-solver-dual");
+    const scratchDir = mkdtempSync(path.join(os.tmpdir(), "testlab-multigpu-"));
+    try {
+      // Fake docker binary that records exact --gpus argument and generates table.txt in mounted /work dir.
+      const fakeDockerBin = path.join(scratchDir, "docker");
+      const dockerArgsFile = path.join(scratchDir, "docker_args.txt");
+      const timelineFile = path.join(scratchDir, "timeline.jsonl");
+      writeFileSync(
+        fakeDockerBin,
+        `#!/bin/sh
+if [ "$1" = "rm" ]; then
+  exit 0
+fi
+printf '%s\\n' "$*" > ${JSON.stringify(dockerArgsFile)}
+HOST_OUT=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "-v" ]; then
+    HOST_OUT=$(printf '%s' "$arg" | cut -d: -f1)
+  fi
+  PREV="$arg"
+done
+START_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
+sleep 0.15
+END_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
+printf '{"job":"mumax3","start_ms":%s,"end_ms":%s}\\n' "$START_MS" "$END_MS" >> ${JSON.stringify(timelineFile)}
+mkdir -p "$HOST_OUT/study_oracle.out"
+cat > "$HOST_OUT/study_oracle.out/table.txt" <<'EOF'
+# t (s)\tmx ()\tmy ()\tmz ()\tE_total (J)
+0\t1.0\t0.0\t0.1\t-1.0e-18
+1e-9\t0.0\t0.0\t0.99\t-2.0e-18
+EOF
+echo "//GPU info: NVIDIA GeForce RTX 4090(24564MB), CUDA Driver 13.1, cc=8.9, using cc=89 PTX"
+exit 0
+`,
+        "utf8",
+      );
+      chmodSync(fakeDockerBin, 0o755);
+
+      const concurrentPyScript = `
+import json, os, time
+from pathlib import Path
+
+barrier_dir = Path(${JSON.stringify(scratchDir)}) / "barrier"
+barrier_dir.mkdir(parents=True, exist_ok=True)
+start_ms = int(time.time() * 1000)
+cuda_seen = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+alloc_uuid = os.environ.get("TESTLAB_ALLOCATED_GPU_UUID", "")
+disc = os.environ.get("FULLMAGVALID_DISCRETIZATION", "fdm")
+peer = "fem" if disc == "fdm" else "fdm"
+(barrier_dir / f"arrived_{disc}").write_text(cuda_seen, encoding="utf-8")
+peer_marker = barrier_dir / f"arrived_{peer}"
+saw_peer = False
+wait_deadline = time.monotonic() + 8.0
+while time.monotonic() < wait_deadline:
+    if peer_marker.exists():
+        saw_peer = True
+        break
+    time.sleep(0.05)
+time.sleep(0.15)
+end_ms = int(time.time() * 1000)
+with open(${JSON.stringify(timelineFile)}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"job": disc, "cuda_seen": cuda_seen, "alloc_uuid": alloc_uuid, "saw_peer": saw_peer, "start_ms": start_ms, "end_ms": end_ms}) + "\\n")
+out_dir = Path(os.environ["TESTLAB_OUTPUT_DIR"])
+(out_dir / "cuda_seen.txt").write_text(cuda_seen, encoding="utf-8")
+(out_dir / "observables.json").write_text(json.dumps({"mz_final": 0.99}), encoding="utf-8")
+(out_dir / "fullmag_execution.json").write_text(json.dumps({
+    "target_execution_id": f"native_{disc}",
+    "run_id": f"native_{disc}",
+    "resolved_lane": f"{disc}_gpu",
+    "confirmed_gpu_uuid": cuda_seen,
+    "confirmed_gpu_model": "NVIDIA GeForce RTX 4090",
+    "resolved_solver_spec": {
+        "engine": "fullmag",
+        "discretization": disc,
+        "device": "gpu",
+        "precision": "double",
+        "gpu_uuid": cuda_seen,
+        "gpu_model": "NVIDIA GeForce RTX 4090",
+        "host_node_id": os.environ.get("TESTLAB_ALLOCATED_NODE_ID"),
+    },
+    "fidelity_status": "verified",
+    "fidelity_checks": [],
+}), encoding="utf-8")
+`.trimStart();
+
+      const scenRes = await fetch(`${portal.baseUrl}/api/scenarios`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario_id: "multigpu-concurrent-worker-e2e",
+          title: "Multi-GPU Concurrent Worker E2E",
+          goal: "Verify 2 concurrent GPU runs in 1 worker + 3rd queued until release + per-GPU VRAM.",
+          mode: "solver_headless",
+          target: "fullmag-solver",
+          profile: "fullmag-solver-gpu",
+          evidence_tier: "legacy_compat",
+          entrypoint_source: concurrentPyScript,
+          package_files: { "reference.mx3": "SetGridsize(16,16,1)\nRun(1e-9)\n" },
+          steps: [{ step_id: "s1", action: "Run" }],
+          assertions: [
+            { assertion_id: "a1", step_id: "s1", kind: "solver.completed" },
+            {
+              assertion_id: "a2",
+              step_id: "s1",
+              kind: "numeric.close",
+              actual: { artifact: "observables.json", field: "mz_final" },
+              reference: { field: "mz_final" },
+              expected_value: 0.99,
+              atol: 0.05,
+              rtol: 0,
+              unit: "1",
+            },
+          ],
+        }),
+      });
+      assert.equal(scenRes.status, 201);
+
+      const enqueue = async (body: Record<string, unknown>) => {
+        const res = await fetch(`${portal.baseUrl}/api/runs`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        assert.equal(res.status, 202);
+        return (await res.json()) as { lab_run_id: string; attempt_id: string };
+      };
+
+      const runFdm = await enqueue({
+        scenario_id: "multigpu-concurrent-worker-e2e",
+        environment_id: "env-solver-gpu",
+        requested_profile: "solver-gpu-default",
+        force_rerun: true,
+        requested_solver_spec: { engine: "fullmag", discretization: "fdm", device: "gpu", precision: "double" },
+      });
+      const runFem = await enqueue({
+        scenario_id: "multigpu-concurrent-worker-e2e",
+        environment_id: "env-solver-gpu",
+        requested_profile: "solver-gpu-default",
+        force_rerun: true,
+        requested_solver_spec: { engine: "fullmag", discretization: "fem", device: "gpu", precision: "double" },
+      });
+      const runMumax = await enqueue({
+        scenario_id: "multigpu-concurrent-worker-e2e",
+        environment_id: "env-mumax3-oracle",
+        requested_profile: "mumax3-cuda-fp32",
+        force_rerun: true,
+        requested_solver_spec: {
+          engine: "mumax3",
+          discretization: "fdm",
+          device: "gpu",
+          precision: "single",
+          script_path: "reference.mx3",
+          oracle_cache_policy: "force_rerun",
+        },
+      });
+
+      const dualAdapter = new ProcessSolverTargetAdapter({
+        samplePeriodMs: 50,
+        // Probe deliberately returns BOTH GPUs with distinct VRAM; collector MUST filter by targetGpuUuid!
+        gpuProbe: async () => ({
+          samples: [
+            {
+              deviceId: "GPU-CONC-1111",
+              model: "NVIDIA GeForce RTX 4090",
+              driverVersion: "560.35",
+              gpuUtilPct: 55,
+              vramUsedBytes: 1100 * 1024 * 1024,
+              exclusive: true,
+            },
+            {
+              deviceId: "GPU-CONC-2222",
+              model: "NVIDIA GeForce RTX 4090",
+              driverVersion: "560.35",
+              gpuUtilPct: 88,
+              vramUsedBytes: 3300 * 1024 * 1024,
+              exclusive: true,
+            },
+          ],
+        }),
+        mumax3: {
+          dockerImage: "mumax3-mock:latest",
+          dockerBin: fakeDockerBin,
+          mumax3Bin: null,
+        },
+      });
+
+      const dualLoop = createSolverRunnerLoop({
+        baseUrl: portal.baseUrl,
+        workerId: "runner-solver-dual",
+        workerToken: "secret-multigpu-token",
+        nodeId: "ws-dual-e2e",
+        capabilities: ["python3", "cpu", "gpu", "mumax3", "nvidia-telemetry", "docker-isolated"],
+        gpuDevices: [
+          { uuid: "GPU-CONC-1111", model: "NVIDIA GeForce RTX 4090", index: 0, vram_total_mb: 24564 },
+          { uuid: "GPU-CONC-2222", model: "NVIDIA GeForce RTX 4090", index: 1, vram_total_mb: 24564 },
+        ],
+        pollIntervalMs: 100,
+        adapter: dualAdapter,
+      });
+
+      const loopPromise = dualLoop.start();
+      const deadline = Date.now() + 90_000;
+      let done = false;
+      let lastStates: Array<{ id: string; status: string; verdict: string | null; wait: string | null }> = [];
+      while (Date.now() < deadline) {
+        const states = await Promise.all(
+          [runFdm.lab_run_id, runFem.lab_run_id, runMumax.lab_run_id].map(async (id) => {
+            const res = await fetch(`${portal.baseUrl}/api/runs/${id}`);
+            const body = (await res.json()) as { run: LabRunRecord };
+            return body.run;
+          }),
+        );
+        lastStates = states.map((r) => ({
+          id: r.lab_run_id,
+          status: r.status,
+          verdict: r.verdict,
+          wait: r.attempts[0]?.wait_reason ?? null,
+        }));
+        if (states.every((r) => r.status === "completed" || r.status === "failed")) {
+          done = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      dualLoop.stop();
+      await loopPromise;
+      assert.equal(done, true, `All 3 GPU runs must finish cleanly; states=${JSON.stringify(lastStates)}`);
+
+      const timeline = (await import("node:fs"))
+        .readFileSync(timelineFile, "utf8")
+        .trim()
+        .split("\n")
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              job: string;
+              cuda_seen?: string;
+              saw_peer?: boolean;
+              start_ms: number;
+              end_ms: number;
+            },
+        );
+      assert.equal(timeline.length, 3);
+      const tFdm = timeline.find((e) => e.job === "fdm")!;
+      const tFem = timeline.find((e) => e.job === "fem")!;
+      const tMx = timeline.find((e) => e.job === "mumax3")!;
+
+      // First two overlapped concurrently on distinct GPUs (both observed live peer at barrier)!
+      assert.equal(tFdm.saw_peer, true, `FDM did not observe live concurrent FEM peer: ${JSON.stringify(timeline)}`);
+      assert.equal(tFem.saw_peer, true, `FEM did not observe live concurrent FDM peer: ${JSON.stringify(timeline)}`);
+      assert.ok(
+        Math.max(tFdm.start_ms, tFem.start_ms) < Math.min(tFdm.end_ms, tFem.end_ms),
+        `Expected concurrent execution of FDM & FEM: ${JSON.stringify(timeline)}`,
+      );
+      assert.notEqual(tFdm.cuda_seen, tFem.cuda_seen);
+      // Third (MuMax3) started ONLY after at least one of the first two completed!
+      assert.ok(
+        tMx.start_ms >= Math.min(tFdm.end_ms, tFem.end_ms) - 20,
+        `Expected 3rd run to wait until GPU released: ${JSON.stringify(timeline)}`,
+      );
+
+      // Verify Docker MuMax3 invocation passed --gpus device=<UUID> (NEVER --gpus all)!
+      const dockerArgs = (await import("node:fs")).readFileSync(dockerArgsFile, "utf8");
+      assert.match(dockerArgs, /--gpus device=GPU-CONC-(?:1111|2222)/);
+      assert.doesNotMatch(dockerArgs, /--gpus all/);
+
+      // Verify per-GPU VRAM isolation (1100 MiB on GPU-CONC-1111, 3300 MiB on GPU-CONC-2222, NEVER 4400 MiB!).
+      const fdmRes = (await (await fetch(`${portal.baseUrl}/api/attempts/${runFdm.attempt_id}/result`)).json()) as {
+        result: CertifiedAttemptResult;
+      };
+      const femRes = (await (await fetch(`${portal.baseUrl}/api/attempts/${runFem.attempt_id}/result`)).json()) as {
+        result: CertifiedAttemptResult;
+      };
+      const mxRes = (await (await fetch(`${portal.baseUrl}/api/attempts/${runMumax.attempt_id}/result`)).json()) as {
+        result: CertifiedAttemptResult;
+      };
+      assert.equal(fdmRes.result.verdict, "passed");
+      assert.equal(femRes.result.verdict, "passed");
+      assert.equal(mxRes.result.verdict, "passed");
+      assert.equal(fdmRes.result.gpu_uuid, "GPU-CONC-1111");
+      assert.equal(fdmRes.result.telemetry_summary?.vram_peak_bytes, 1100 * 1024 * 1024);
+      assert.equal(femRes.result.gpu_uuid, "GPU-CONC-2222");
+      assert.equal(femRes.result.telemetry_summary?.vram_peak_bytes, 3300 * 1024 * 1024);
+      assert.equal(mxRes.result.host_node_id, "ws-dual-e2e");
+      assert.ok(mxRes.result.gpu_uuid === "GPU-CONC-1111" || mxRes.result.gpu_uuid === "GPU-CONC-2222");
+    } finally {
+      rmSync(scratchDir, { recursive: true, force: true });
+      await portal.stop();
+    }
+  });
+
+  it("parseNvidiaSmiGpuList (worker-common & provisioner) preserves identical GPU models by UUID and excludes hidden GPUs", async () => {
+    const csv = [
+      "0, GPU-aaaa-1111, NVIDIA GeForce RTX 4090, 24564",
+      "1, GPU-bbbb-2222, NVIDIA GeForce RTX 4090, 24564",
+    ].join("\n");
+
+    const allWorker = parseNvidiaSmiGpuList(csv);
+    assert.equal(allWorker.length, 2);
+    assert.equal(allWorker[0]!.uuid, "GPU-aaaa-1111");
+    assert.equal(allWorker[1]!.uuid, "GPU-bbbb-2222");
+    assert.equal(allWorker[0]!.model, "NVIDIA GeForce RTX 4090");
+    assert.equal(allWorker[1]!.model, "NVIDIA GeForce RTX 4090");
+
+    assert.deepEqual(
+      parseNvidiaSmiGpuList(csv, "GPU-bbbb-2222").map((g) => g.uuid),
+      ["GPU-bbbb-2222"],
+    );
+    assert.deepEqual(
+      parseNvidiaSmiGpuList(csv, "1").map((g) => g.uuid),
+      ["GPU-bbbb-2222"],
+    );
+    assert.deepEqual(parseNvidiaSmiGpuList(csv, ""), []);
+    assert.deepEqual(parseNvidiaSmiGpuList(csv, "none"), []);
+    assert.deepEqual(parseNvidiaSmiGpuList(csv, "NoDevFiles"), []);
+
+    const provPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../../../adapters/fullmag-provisioner/server.mjs",
+    );
+    const provMod = (await import(provPath)) as {
+      parseNvidiaSmiGpuList: (csvOut: string, filter?: string | null) => Array<{ uuid: string; model: string }>;
+      formatGpuDevicesLabel: (devs: Array<{ uuid: string; model: string }>) => string | null;
+    };
+    const allProv = provMod.parseNvidiaSmiGpuList(csv);
+    assert.equal(allProv.length, 2);
+    assert.equal(provMod.formatGpuDevicesLabel(allProv), "2× NVIDIA GeForce RTX 4090");
+    assert.deepEqual(
+      provMod.parseNvidiaSmiGpuList(csv, "GPU-bbbb-2222").map((g) => g.uuid),
+      ["GPU-bbbb-2222"],
+    );
+    assert.deepEqual(provMod.parseNvidiaSmiGpuList(csv, "none"), []);
   });
 });

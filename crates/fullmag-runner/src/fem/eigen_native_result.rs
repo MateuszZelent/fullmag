@@ -655,6 +655,21 @@ pub(super) fn merge_poisson_airbox_modal_result_diagnostics(
         ("gauge_policy", &["gauge_policy"][..]),
         ("q_dof_count", &["q_dof_count"][..]),
         ("phi_dof_count", &["phi_dof_count"][..]),
+        (
+            "magnetization_order",
+            &["shared_domain_operator_provenance", "magnetization_order"][..],
+        ),
+        (
+            "potential_order",
+            &["shared_domain_operator_provenance", "potential_order"][..],
+        ),
+        (
+            "static_demag_p1_max_transverse_torque_a_per_m",
+            &[
+                "shared_domain_operator_provenance",
+                "static_demag_p1_max_transverse_torque_a_per_m",
+            ][..],
+        ),
         ("magnetic_pair_count", &["magnetic_pair_count"][..]),
         ("airbox_pair_count", &["airbox_pair_count"][..]),
         ("augmented_dof_count", &["augmented_dof_count"][..]),

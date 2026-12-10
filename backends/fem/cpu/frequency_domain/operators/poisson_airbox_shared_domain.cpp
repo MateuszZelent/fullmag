@@ -3,6 +3,8 @@
 #include "cpu/frequency_domain/floquet_k_classification.hpp"
 #include "cpu/frequency_domain/mfem_linearized_operator.hpp"
 
+#include <cstring>
+
 #if FULLMAG_HAS_MFEM_STACK
 
 #include "context.hpp"
@@ -11,6 +13,7 @@
 #include "core/cubic_anisotropy_derivatives.hpp"
 #include "core/fem_mesh.hpp"
 #include "core/petsc_slepc_runtime.hpp"
+#include "cpu/mfem/interactions/periodic_potential_classes.hpp"
 #include "cpu/mfem/runtime/mfem_mesh_builder.hpp"
 #include "core/fem_marker_map.hpp"
 #include "frequency_domain/canonical_digest.hpp"
@@ -27,10 +30,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
-#include <cstring>
 #include <deque>
 #include <limits>
 #include <map>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <memory>
 #include <mutex>
 #include <set>
@@ -154,9 +159,14 @@ const mfem::IntegrationRule &frequency_domain_p1_quadrature(
 constexpr std::uint32_t kInactiveMagneticClass = std::numeric_limits<std::uint32_t>::max();
 
 struct SparseAccumulator {
+    struct Row {
+        std::vector<std::uint32_t> cols{};
+        std::vector<double> vals{};
+    };
+
     std::uint64_t row_count = 0;
     std::uint64_t column_count = 0;
-    std::vector<std::map<std::uint32_t, double>> rows{};
+    std::vector<Row> rows{};
 
     SparseAccumulator(std::uint64_t rows_in, std::uint64_t columns_in)
         : row_count(rows_in)
@@ -165,12 +175,30 @@ struct SparseAccumulator {
     {
     }
 
+    void reserve(std::size_t /*expected_entries*/) {}
+
     void add(std::uint64_t row, std::uint64_t column, double value)
     {
         if (value == 0.0) {
             return;
         }
-        rows[static_cast<std::size_t>(row)][static_cast<std::uint32_t>(column)] += value;
+        if (row >= row_count || column >= column_count ||
+            row > std::numeric_limits<std::uint32_t>::max() ||
+            column > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::out_of_range("shared-domain CSR entry is out of range");
+        }
+        Row &target = rows[static_cast<std::size_t>(row)];
+        const auto col = static_cast<std::uint32_t>(column);
+        const auto it = std::lower_bound(target.cols.begin(), target.cols.end(), col);
+        const auto idx = static_cast<std::size_t>(it - target.cols.begin());
+        if (it != target.cols.end() && *it == col) {
+            target.vals[idx] += value;
+        } else {
+            target.cols.insert(it, col);
+            target.vals.insert(
+                target.vals.begin() + static_cast<std::ptrdiff_t>(idx),
+                value);
+        }
     }
 
     void finish(PoissonAirboxSharedDomainCsrMatrix &out) const
@@ -178,10 +206,13 @@ struct SparseAccumulator {
         out = PoissonAirboxSharedDomainCsrMatrix{};
         out.row_count = row_count;
         out.column_count = column_count;
-        out.row_offsets.reserve(rows.size() + 1u);
-        out.row_offsets.push_back(0u);
-        for (const auto &row : rows) {
-            for (const auto &[column, value] : row) {
+        const std::size_t nrows = rows.size();
+        out.row_offsets.assign(nrows + 1u, 0u);
+        std::uint64_t total_nnz = 0u;
+        for (std::size_t r = 0u; r < nrows; ++r) {
+            const Row &row = rows[r];
+            for (std::size_t k = 0u; k < row.cols.size(); ++k) {
+                const double value = row.vals[k];
                 if (value == 0.0) {
                     continue;
                 }
@@ -189,13 +220,27 @@ struct SparseAccumulator {
                     throw std::invalid_argument(
                         "shared-domain CSR assembly produced a non-finite value");
                 }
-                out.column_indices.push_back(column);
-                out.values.push_back(value);
+                ++total_nnz;
             }
-            if (out.values.size() > std::numeric_limits<std::uint32_t>::max()) {
+            if (total_nnz > std::numeric_limits<std::uint32_t>::max()) {
                 throw std::overflow_error("shared-domain CSR nnz exceeds uint32 range");
             }
-            out.row_offsets.push_back(static_cast<std::uint32_t>(out.values.size()));
+            out.row_offsets[r + 1u] = static_cast<std::uint32_t>(total_nnz);
+        }
+        out.column_indices.resize(static_cast<std::size_t>(total_nnz));
+        out.values.resize(static_cast<std::size_t>(total_nnz));
+        std::size_t write = 0u;
+        for (std::size_t r = 0u; r < nrows; ++r) {
+            const Row &row = rows[r];
+            for (std::size_t k = 0u; k < row.cols.size(); ++k) {
+                const double value = row.vals[k];
+                if (value == 0.0) {
+                    continue;
+                }
+                out.column_indices[write] = row.cols[k];
+                out.values[write] = value;
+                ++write;
+            }
         }
     }
 };
@@ -203,27 +248,42 @@ struct SparseAccumulator {
 using Complex = std::complex<double>;
 
 struct ComplexSparseAccumulator {
+    struct Triplet {
+        std::uint32_t row;
+        std::uint32_t col;
+        Complex value;
+    };
+
     std::uint64_t row_count = 0;
     std::uint64_t column_count = 0;
-    std::vector<std::map<std::uint32_t, Complex>> rows{};
+    std::vector<Triplet> triplets{};
 
     ComplexSparseAccumulator(std::uint64_t rows_in, std::uint64_t columns_in)
         : row_count(rows_in)
         , column_count(columns_in)
-        , rows(static_cast<std::size_t>(rows_in))
     {
+    }
+
+    void reserve(std::size_t expected_entries)
+    {
+        triplets.reserve(expected_entries);
     }
 
     void add(std::uint64_t row, std::uint64_t column, Complex value)
     {
         if (row >= row_count || column >= column_count ||
+            row > std::numeric_limits<std::uint32_t>::max() ||
             column > std::numeric_limits<std::uint32_t>::max()) {
             throw std::out_of_range("shared-domain complex CSR entry is out of range");
         }
         if (value == Complex{}) {
             return;
         }
-        rows[static_cast<std::size_t>(row)][static_cast<std::uint32_t>(column)] += value;
+        triplets.push_back(Triplet{
+            static_cast<std::uint32_t>(row),
+            static_cast<std::uint32_t>(column),
+            value,
+        });
     }
 
     void finish(PoissonAirboxSharedDomainComplexCsrMatrix &out) const
@@ -231,25 +291,102 @@ struct ComplexSparseAccumulator {
         out = PoissonAirboxSharedDomainComplexCsrMatrix{};
         out.row_count = row_count;
         out.column_count = column_count;
-        out.row_offsets.reserve(rows.size() + 1u);
-        out.row_offsets.push_back(0u);
-        for (const auto &row : rows) {
-            for (const auto &[column, value] : row) {
-                if (value == Complex{}) {
+        const std::size_t rows = static_cast<std::size_t>(row_count);
+        out.row_offsets.assign(rows + 1u, 0u);
+        if (triplets.empty()) {
+            return;
+        }
+
+        std::vector<std::uint64_t> offsets(rows + 1u, 0u);
+        for (const auto &t : triplets) {
+            ++offsets[static_cast<std::size_t>(t.row) + 1u];
+        }
+        for (std::size_t r = 1u; r <= rows; ++r) {
+            offsets[r] += offsets[r - 1u];
+        }
+
+        struct ColVal {
+            std::uint32_t col;
+            Complex value;
+        };
+        std::vector<ColVal> buckets(triplets.size());
+        {
+            std::vector<std::uint64_t> cursor(offsets.begin(), offsets.end() - 1);
+            for (const auto &t : triplets) {
+                const std::uint64_t dst = cursor[static_cast<std::size_t>(t.row)]++;
+                buckets[static_cast<std::size_t>(dst)] = ColVal{t.col, t.value};
+            }
+        }
+
+        std::vector<std::uint32_t> row_nnz(rows, 0u);
+        std::vector<std::uint8_t> row_nonfinite(rows, 0u);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 256) num_threads(std::min(omp_get_max_threads(), 8)) if (buckets.size() >= 250000u)
+#endif
+        for (std::ptrdiff_t r_idx = 0; r_idx < static_cast<std::ptrdiff_t>(rows); ++r_idx) {
+            const std::size_t r = static_cast<std::size_t>(r_idx);
+            const std::uint64_t begin = offsets[r];
+            const std::uint64_t end = offsets[r + 1u];
+            if (begin == end) {
+                continue;
+            }
+            std::stable_sort(
+                buckets.data() + begin,
+                buckets.data() + end,
+                [](const ColVal &a, const ColVal &b) { return a.col < b.col; });
+            std::uint64_t write = begin;
+            std::uint64_t read = begin;
+            while (read < end) {
+                const std::uint32_t col = buckets[static_cast<std::size_t>(read)].col;
+                Complex sum{};
+                while (read < end && buckets[static_cast<std::size_t>(read)].col == col) {
+                    sum += buckets[static_cast<std::size_t>(read++)].value;
+                }
+                if (sum == Complex{}) {
                     continue;
                 }
-                if (!std::isfinite(value.real()) || !std::isfinite(value.imag())) {
-                    throw std::invalid_argument(
-                        "shared-domain complex CSR assembly produced a non-finite value");
+                if (!std::isfinite(sum.real()) || !std::isfinite(sum.imag())) {
+                    row_nonfinite[r] = 1u;
+                    break;
                 }
-                out.column_indices.push_back(column);
-                out.values.push_back(value);
+                buckets[static_cast<std::size_t>(write++)] = ColVal{col, sum};
             }
-            if (out.values.size() > std::numeric_limits<std::uint32_t>::max()) {
+            row_nnz[r] = static_cast<std::uint32_t>(write - begin);
+        }
+
+        for (std::size_t r = 0u; r < rows; ++r) {
+            if (row_nonfinite[r] != 0u) {
+                throw std::invalid_argument(
+                    "shared-domain complex CSR assembly produced a non-finite value");
+            }
+        }
+        std::uint64_t total_nnz = 0u;
+        for (std::size_t r = 0u; r < rows; ++r) {
+            total_nnz += row_nnz[r];
+            if (total_nnz > std::numeric_limits<std::uint32_t>::max()) {
                 throw std::overflow_error(
                     "shared-domain complex CSR nnz exceeds uint32 range");
             }
-            out.row_offsets.push_back(static_cast<std::uint32_t>(out.values.size()));
+            out.row_offsets[r + 1u] = static_cast<std::uint32_t>(total_nnz);
+        }
+        out.column_indices.resize(static_cast<std::size_t>(total_nnz));
+        out.values.resize(static_cast<std::size_t>(total_nnz));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 256) num_threads(std::min(omp_get_max_threads(), 8)) if (total_nnz >= 250000u)
+#endif
+        for (std::ptrdiff_t r_idx = 0; r_idx < static_cast<std::ptrdiff_t>(rows); ++r_idx) {
+            const std::size_t r = static_cast<std::size_t>(r_idx);
+            const std::uint32_t count = row_nnz[r];
+            if (count == 0u) {
+                continue;
+            }
+            const std::uint64_t src_base = offsets[r];
+            const std::uint32_t dst_base = out.row_offsets[r];
+            for (std::uint32_t k = 0u; k < count; ++k) {
+                const auto &e = buckets[static_cast<std::size_t>(src_base + k)];
+                out.column_indices[dst_base + k] = e.col;
+                out.values[dst_base + k] = e.value;
+            }
         }
     }
 };
@@ -303,37 +440,78 @@ bool copy_mfem_complex_matrix(
         ComplexSparseAccumulator accumulator(
             static_cast<std::uint64_t>(real.Height()),
             static_cast<std::uint64_t>(real.Width()));
-        mfem::Array<int> real_columns;
-        mfem::Array<int> imaginary_columns;
-        mfem::Vector real_values;
-        mfem::Vector imaginary_values;
-        for (int row = 0; row < real.Height(); ++row) {
-            real.GetRow(row, real_columns, real_values);
-            imaginary.GetRow(row, imaginary_columns, imaginary_values);
-            if (real_columns.Size() != real_values.Size() ||
-                imaginary_columns.Size() != imaginary_values.Size()) {
-                error = "Floquet MFEM complex block row storage is inconsistent";
-                return false;
+        accumulator.reserve(
+            static_cast<std::size_t>(real.NumNonZeroElems()) +
+            static_cast<std::size_t>(imaginary.NumNonZeroElems()));
+        const bool real_finalized =
+            real.Finalized() && real.GetI() != nullptr &&
+            (real.NumNonZeroElems() == 0 || (real.GetJ() != nullptr && real.GetData() != nullptr));
+        const bool imag_finalized =
+            imaginary.Finalized() && imaginary.GetI() != nullptr &&
+            (imaginary.NumNonZeroElems() == 0 ||
+             (imaginary.GetJ() != nullptr && imaginary.GetData() != nullptr));
+        if (real_finalized && imag_finalized) {
+            const int *ri = real.GetI();
+            const int *rj = real.GetJ();
+            const double *rd = real.GetData();
+            const int *ii = imaginary.GetI();
+            const int *ij = imaginary.GetJ();
+            const double *id = imaginary.GetData();
+            for (int row = 0; row < real.Height(); ++row) {
+                for (int index = ri[row]; index < ri[row + 1]; ++index) {
+                    if (rj[index] < 0) {
+                        error = "Floquet MFEM complex block has a negative column index";
+                        return false;
+                    }
+                    accumulator.add(
+                        static_cast<std::uint64_t>(row),
+                        static_cast<std::uint64_t>(rj[index]),
+                        Complex(rd[index], 0.0));
+                }
+                for (int index = ii[row]; index < ii[row + 1]; ++index) {
+                    if (ij[index] < 0) {
+                        error = "Floquet MFEM complex block has a negative column index";
+                        return false;
+                    }
+                    accumulator.add(
+                        static_cast<std::uint64_t>(row),
+                        static_cast<std::uint64_t>(ij[index]),
+                        Complex(0.0, id[index]));
+                }
             }
-            for (int index = 0; index < real_columns.Size(); ++index) {
-                if (real_columns[index] < 0) {
-                    error = "Floquet MFEM complex block has a negative column index";
+        } else {
+            mfem::Array<int> real_columns;
+            mfem::Array<int> imaginary_columns;
+            mfem::Vector real_values;
+            mfem::Vector imaginary_values;
+            for (int row = 0; row < real.Height(); ++row) {
+                real.GetRow(row, real_columns, real_values);
+                imaginary.GetRow(row, imaginary_columns, imaginary_values);
+                if (real_columns.Size() != real_values.Size() ||
+                    imaginary_columns.Size() != imaginary_values.Size()) {
+                    error = "Floquet MFEM complex block row storage is inconsistent";
                     return false;
                 }
-                accumulator.add(
-                    static_cast<std::uint64_t>(row),
-                    static_cast<std::uint64_t>(real_columns[index]),
-                    Complex(real_values[index], 0.0));
-            }
-            for (int index = 0; index < imaginary_columns.Size(); ++index) {
-                if (imaginary_columns[index] < 0) {
-                    error = "Floquet MFEM complex block has a negative column index";
-                    return false;
+                for (int index = 0; index < real_columns.Size(); ++index) {
+                    if (real_columns[index] < 0) {
+                        error = "Floquet MFEM complex block has a negative column index";
+                        return false;
+                    }
+                    accumulator.add(
+                        static_cast<std::uint64_t>(row),
+                        static_cast<std::uint64_t>(real_columns[index]),
+                        Complex(real_values[index], 0.0));
                 }
-                accumulator.add(
-                    static_cast<std::uint64_t>(row),
-                    static_cast<std::uint64_t>(imaginary_columns[index]),
-                    Complex(0.0, imaginary_values[index]));
+                for (int index = 0; index < imaginary_columns.Size(); ++index) {
+                    if (imaginary_columns[index] < 0) {
+                        error = "Floquet MFEM complex block has a negative column index";
+                        return false;
+                    }
+                    accumulator.add(
+                        static_cast<std::uint64_t>(row),
+                        static_cast<std::uint64_t>(imaginary_columns[index]),
+                        Complex(0.0, imaginary_values[index]));
+                }
             }
         }
         accumulator.finish(out);
@@ -374,7 +552,37 @@ bool copy_real_csr_as_complex(
         }
     }
     try {
+        bool strictly_sorted_nonzero = true;
+        for (std::uint64_t row = 0u; row < source.row_count && strictly_sorted_nonzero; ++row) {
+            const std::uint32_t begin = source.row_offsets[row];
+            const std::uint32_t end = source.row_offsets[row + 1u];
+            for (std::uint32_t entry = begin; entry < end; ++entry) {
+                if (source.values[entry] == 0.0 ||
+                    (entry > begin &&
+                     source.column_indices[entry] <= source.column_indices[entry - 1u])) {
+                    strictly_sorted_nonzero = false;
+                    break;
+                }
+            }
+        }
+        if (strictly_sorted_nonzero) {
+            out = PoissonAirboxSharedDomainComplexCsrMatrix{};
+            out.row_count = source.row_count;
+            out.column_count = source.column_count;
+            out.row_offsets.assign(
+                source.row_offsets,
+                source.row_offsets + static_cast<std::size_t>(source.row_count + 1u));
+            out.column_indices.assign(
+                source.column_indices,
+                source.column_indices + static_cast<std::size_t>(source.values_len));
+            out.values.resize(static_cast<std::size_t>(source.values_len));
+            for (std::size_t entry = 0u; entry < static_cast<std::size_t>(source.values_len); ++entry) {
+                out.values[entry] = Complex(source.values[entry], 0.0);
+            }
+            return true;
+        }
         ComplexSparseAccumulator accumulator(source.row_count, source.column_count);
+        accumulator.reserve(static_cast<std::size_t>(source.values_len));
         for (std::uint64_t row = 0u; row < source.row_count; ++row) {
             for (std::uint32_t entry = source.row_offsets[row];
                  entry < source.row_offsets[row + 1u];
@@ -444,7 +652,54 @@ bool complex_csr_conjugate_transpose(
         return false;
     }
     try {
+        const std::size_t out_rows = static_cast<std::size_t>(source.column_count);
+        bool strictly_sorted_nonzero = true;
+        for (std::uint64_t row = 0u; row < source.row_count && strictly_sorted_nonzero; ++row) {
+            const std::uint32_t begin = source.row_offsets[static_cast<std::size_t>(row)];
+            const std::uint32_t end = source.row_offsets[static_cast<std::size_t>(row + 1u)];
+            for (std::uint32_t entry = begin; entry < end; ++entry) {
+                if (source.values[entry] == Complex{} ||
+                    (entry > begin &&
+                     source.column_indices[entry] <= source.column_indices[entry - 1u])) {
+                    strictly_sorted_nonzero = false;
+                    break;
+                }
+            }
+        }
+        if (strictly_sorted_nonzero &&
+            source.row_count <= std::numeric_limits<std::uint32_t>::max()) {
+            out = PoissonAirboxSharedDomainComplexCsrMatrix{};
+            out.row_count = source.column_count;
+            out.column_count = source.row_count;
+            out.row_offsets.assign(out_rows + 1u, 0u);
+            for (std::uint32_t col : source.column_indices) {
+                ++out.row_offsets[static_cast<std::size_t>(col) + 1u];
+            }
+            for (std::size_t r = 1u; r <= out_rows; ++r) {
+                out.row_offsets[r] += out.row_offsets[r - 1u];
+            }
+            const std::size_t nnz = source.values.size();
+            out.column_indices.resize(nnz);
+            out.values.resize(nnz);
+            std::vector<std::uint32_t> cursor(
+                out.row_offsets.begin(), out.row_offsets.end() - 1);
+            // Visiting source rows in ascending order guarantees strictly
+            // increasing transposed column indices in every output row.
+            for (std::uint64_t row = 0u; row < source.row_count; ++row) {
+                const std::uint32_t row_u32 = static_cast<std::uint32_t>(row);
+                const std::uint32_t begin = source.row_offsets[static_cast<std::size_t>(row)];
+                const std::uint32_t end = source.row_offsets[static_cast<std::size_t>(row + 1u)];
+                for (std::uint32_t entry = begin; entry < end; ++entry) {
+                    const std::uint32_t dst_row = source.column_indices[entry];
+                    const std::uint32_t pos = cursor[static_cast<std::size_t>(dst_row)]++;
+                    out.column_indices[pos] = row_u32;
+                    out.values[pos] = std::conj(source.values[entry]);
+                }
+            }
+            return true;
+        }
         ComplexSparseAccumulator accumulator(source.column_count, source.row_count);
+        accumulator.reserve(source.values.size());
         for (std::uint64_t row = 0u; row < source.row_count; ++row) {
             for (std::uint32_t entry = source.row_offsets[static_cast<std::size_t>(row)];
                  entry < source.row_offsets[static_cast<std::size_t>(row + 1u)];
@@ -463,12 +718,151 @@ bool complex_csr_conjugate_transpose(
     }
 }
 
+struct MonomialConstraintMap {
+    std::vector<std::uint32_t> col;
+    std::vector<Complex> val;
+    std::uint64_t reduced_cols = 0u;
+};
+
+// Detects periodic/Floquet phase constraint matrices where every row maps to
+// at most one reduced column (with a single complex phase factor).
+bool extract_monomial_constraint(
+    const PoissonAirboxSharedDomainComplexCsrMatrix &constraint,
+    MonomialConstraintMap &out)
+{
+    if (!complex_csr_is_valid(constraint) ||
+        constraint.column_count > std::numeric_limits<std::uint32_t>::max()) {
+        return false;
+    }
+    const std::size_t rows = static_cast<std::size_t>(constraint.row_count);
+    out.col.assign(rows, kInactiveMagneticClass);
+    out.val.assign(rows, Complex{});
+    out.reduced_cols = constraint.column_count;
+    for (std::size_t r = 0u; r < rows; ++r) {
+        const std::uint32_t begin = constraint.row_offsets[r];
+        const std::uint32_t end = constraint.row_offsets[r + 1u];
+        if (end - begin > 1u) {
+            return false;
+        }
+        if (end - begin == 1u) {
+            out.col[r] = constraint.column_indices[begin];
+            out.val[r] = constraint.values[begin];
+        }
+    }
+    return true;
+}
+
+// Fast single-pass L^H * M * R when L and R are monomial phase constraints.
+bool project_complex_csr_by_constraints(
+    const PoissonAirboxSharedDomainComplexCsrMatrix &left_constraint,
+    const PoissonAirboxSharedDomainComplexCsrMatrix &matrix,
+    const PoissonAirboxSharedDomainComplexCsrMatrix &right_constraint,
+    PoissonAirboxSharedDomainComplexCsrMatrix &out,
+    std::string &error)
+{
+    if (!complex_csr_is_valid(left_constraint) ||
+        !complex_csr_is_valid(matrix) ||
+        !complex_csr_is_valid(right_constraint) ||
+        left_constraint.row_count != matrix.row_count ||
+        right_constraint.row_count != matrix.column_count) {
+        error = "Floquet phase projection shape mismatch";
+        return false;
+    }
+    MonomialConstraintMap left_map{};
+    MonomialConstraintMap right_map{};
+    if (extract_monomial_constraint(left_constraint, left_map) &&
+        extract_monomial_constraint(right_constraint, right_map)) {
+        try {
+            ComplexSparseAccumulator accumulator(left_map.reduced_cols, right_map.reduced_cols);
+            accumulator.reserve(matrix.values.size());
+            for (std::uint64_t r = 0u; r < matrix.row_count; ++r) {
+                const std::uint32_t out_row = left_map.col[static_cast<std::size_t>(r)];
+                if (out_row == kInactiveMagneticClass) {
+                    continue;
+                }
+                const Complex left_conj = std::conj(left_map.val[static_cast<std::size_t>(r)]);
+                const std::uint32_t begin = matrix.row_offsets[static_cast<std::size_t>(r)];
+                const std::uint32_t end = matrix.row_offsets[static_cast<std::size_t>(r + 1u)];
+                for (std::uint32_t e = begin; e < end; ++e) {
+                    const std::uint32_t c = matrix.column_indices[e];
+                    const std::uint32_t out_col = right_map.col[static_cast<std::size_t>(c)];
+                    if (out_col == kInactiveMagneticClass) {
+                        continue;
+                    }
+                    accumulator.add(
+                        out_row,
+                        out_col,
+                        left_conj * (matrix.values[e] * right_map.val[static_cast<std::size_t>(c)]));
+                }
+            }
+            accumulator.finish(out);
+            return true;
+        } catch (const std::exception &exception) {
+            error = exception.what();
+            return false;
+        }
+    }
+    PoissonAirboxSharedDomainComplexCsrMatrix right_applied{};
+    PoissonAirboxSharedDomainComplexCsrMatrix left_adjoint{};
+    return complex_csr_multiply(matrix, right_constraint, right_applied, error) &&
+        complex_csr_conjugate_transpose(left_constraint, left_adjoint, error) &&
+        complex_csr_multiply(left_adjoint, right_applied, out, error);
+}
+
 bool project_real_csr_with_complex_constraint(
     const CsrMatrixView &full_matrix,
     const PoissonAirboxSharedDomainComplexCsrMatrix &constraint,
     PoissonAirboxSharedDomainComplexCsrMatrix &out,
     std::string &error)
 {
+    MonomialConstraintMap map{};
+    if (full_matrix.row_count == constraint.row_count &&
+        full_matrix.column_count == constraint.row_count &&
+        full_matrix.row_offsets != nullptr &&
+        full_matrix.row_offsets_len == full_matrix.row_count + 1u &&
+        full_matrix.column_indices_len == full_matrix.values_len &&
+        (full_matrix.values_len == 0u ||
+         (full_matrix.column_indices != nullptr && full_matrix.values != nullptr)) &&
+        extract_monomial_constraint(constraint, map)) {
+        try {
+            ComplexSparseAccumulator accumulator(map.reduced_cols, map.reduced_cols);
+            accumulator.reserve(static_cast<std::size_t>(full_matrix.values_len));
+            for (std::uint64_t r = 0u; r < full_matrix.row_count; ++r) {
+                const std::uint32_t begin = full_matrix.row_offsets[r];
+                const std::uint32_t end = full_matrix.row_offsets[r + 1u];
+                if (begin > end || end > full_matrix.values_len) {
+                    error = "shared-domain real CSR row offsets are not monotone";
+                    return false;
+                }
+                const std::uint32_t out_row = map.col[static_cast<std::size_t>(r)];
+                const Complex left_conj = std::conj(map.val[static_cast<std::size_t>(r)]);
+                for (std::uint32_t e = begin; e < end; ++e) {
+                    const std::uint32_t c = full_matrix.column_indices[e];
+                    const double v = full_matrix.values[e];
+                    if (c >= full_matrix.column_count || !std::isfinite(v)) {
+                        error = "shared-domain real CSR block contains an invalid entry";
+                        return false;
+                    }
+                    if (out_row == kInactiveMagneticClass) {
+                        continue;
+                    }
+                    const std::uint32_t out_col = map.col[static_cast<std::size_t>(c)];
+                    if (out_col == kInactiveMagneticClass) {
+                        continue;
+                    }
+                    accumulator.add(
+                        out_row,
+                        out_col,
+                        left_conj * (Complex(v, 0.0) * map.val[static_cast<std::size_t>(c)]));
+                }
+            }
+            accumulator.finish(out);
+            return true;
+        } catch (const std::exception &exception) {
+            error = exception.what();
+            return false;
+        }
+    }
     PoissonAirboxSharedDomainComplexCsrMatrix full_complex{};
     PoissonAirboxSharedDomainComplexCsrMatrix constrained{};
     PoissonAirboxSharedDomainComplexCsrMatrix adjoint{};
@@ -569,63 +963,103 @@ bool project_positive_tangent_mass_with_complex_constraint(
         return false;
     }
 
-    PoissonAirboxSharedDomainComplexCsrMatrix full_complex{};
-    PoissonAirboxSharedDomainComplexCsrMatrix constrained{};
-    PoissonAirboxSharedDomainComplexCsrMatrix adjoint{};
-    if (!copy_real_csr_as_complex(full_mass, full_complex, error) ||
-        !complex_csr_multiply(full_complex, constraint, constrained, error) ||
-        !complex_csr_conjugate_transpose(constraint, adjoint, error)) {
-        return false;
-    }
-
     try {
-        ComplexSparseAccumulator upper(adjoint.row_count, constrained.column_count);
-        for (std::uint64_t row = 0u; row < adjoint.row_count; ++row) {
-            for (std::uint32_t left_entry = adjoint.row_offsets[
-                     static_cast<std::size_t>(row)];
-                 left_entry < adjoint.row_offsets[static_cast<std::size_t>(row + 1u)];
-                 ++left_entry) {
-                const std::uint32_t middle = adjoint.column_indices[left_entry];
-                const Complex left_value = adjoint.values[left_entry];
-                for (std::uint32_t right_entry = constrained.row_offsets[
-                         static_cast<std::size_t>(middle)];
-                     right_entry < constrained.row_offsets[
-                         static_cast<std::size_t>(middle + 1u)];
-                     ++right_entry) {
-                    const std::uint32_t column = constrained.column_indices[right_entry];
-                    if (column < row) {
+        MonomialConstraintMap mono_map{};
+        PoissonAirboxSharedDomainComplexCsrMatrix upper_csr{};
+        if (extract_monomial_constraint(constraint, mono_map)) {
+            ComplexSparseAccumulator upper(mono_map.reduced_cols, mono_map.reduced_cols);
+            upper.reserve(static_cast<std::size_t>(full_mass.values_len));
+            for (std::uint64_t r = 0u; r < full_mass.row_count; ++r) {
+                const std::uint32_t out_row = mono_map.col[static_cast<std::size_t>(r)];
+                if (out_row == kInactiveMagneticClass) {
+                    continue;
+                }
+                const Complex left_conj = std::conj(mono_map.val[static_cast<std::size_t>(r)]);
+                for (std::uint32_t e = full_mass.row_offsets[r];
+                     e < full_mass.row_offsets[r + 1u];
+                     ++e) {
+                    const std::uint32_t c = full_mass.column_indices[e];
+                    const std::uint32_t out_col = mono_map.col[static_cast<std::size_t>(c)];
+                    if (out_col == kInactiveMagneticClass || out_col < out_row) {
                         continue;
                     }
                     upper.add(
-                        row,
-                        column,
-                        left_value * constrained.values[right_entry]);
+                        out_row,
+                        out_col,
+                        left_conj * (Complex(full_mass.values[e], 0.0) *
+                                     mono_map.val[static_cast<std::size_t>(c)]));
                 }
             }
+            upper.finish(upper_csr);
+        } else {
+            PoissonAirboxSharedDomainComplexCsrMatrix full_complex{};
+            PoissonAirboxSharedDomainComplexCsrMatrix constrained{};
+            PoissonAirboxSharedDomainComplexCsrMatrix adjoint{};
+            if (!copy_real_csr_as_complex(full_mass, full_complex, error) ||
+                !complex_csr_multiply(full_complex, constraint, constrained, error) ||
+                !complex_csr_conjugate_transpose(constraint, adjoint, error)) {
+                return false;
+            }
+            ComplexSparseAccumulator upper(adjoint.row_count, constrained.column_count);
+            for (std::uint64_t row = 0u; row < adjoint.row_count; ++row) {
+                for (std::uint32_t left_entry = adjoint.row_offsets[
+                         static_cast<std::size_t>(row)];
+                     left_entry < adjoint.row_offsets[static_cast<std::size_t>(row + 1u)];
+                     ++left_entry) {
+                    const std::uint32_t middle = adjoint.column_indices[left_entry];
+                    const Complex left_value = adjoint.values[left_entry];
+                    for (std::uint32_t right_entry = constrained.row_offsets[
+                             static_cast<std::size_t>(middle)];
+                         right_entry < constrained.row_offsets[
+                             static_cast<std::size_t>(middle + 1u)];
+                         ++right_entry) {
+                        const std::uint32_t column = constrained.column_indices[right_entry];
+                        if (column < row) {
+                            continue;
+                        }
+                        upper.add(
+                            row,
+                            column,
+                            left_value * constrained.values[right_entry]);
+                    }
+                }
+            }
+            upper.finish(upper_csr);
         }
 
-        ComplexSparseAccumulator hermitian(adjoint.row_count, constrained.column_count);
-        for (std::uint64_t row = 0u; row < adjoint.row_count; ++row) {
-            const auto diagonal = upper.rows[static_cast<std::size_t>(row)].find(
-                static_cast<std::uint32_t>(row));
-            if (diagonal == upper.rows[static_cast<std::size_t>(row)].end() ||
-                !std::isfinite(diagonal->second.real()) ||
-                !std::isfinite(diagonal->second.imag()) ||
-                !(diagonal->second.real() > 0.0)) {
+        ComplexSparseAccumulator hermitian(upper_csr.row_count, upper_csr.column_count);
+        hermitian.reserve(upper_csr.values.size() * 2u);
+        for (std::uint64_t row = 0u; row < upper_csr.row_count; ++row) {
+            const std::uint32_t begin = upper_csr.row_offsets[static_cast<std::size_t>(row)];
+            const std::uint32_t end = upper_csr.row_offsets[static_cast<std::size_t>(row + 1u)];
+            const std::uint32_t row_u32 = static_cast<std::uint32_t>(row);
+            const auto diag_it = std::lower_bound(
+                upper_csr.column_indices.begin() + begin,
+                upper_csr.column_indices.begin() + end,
+                row_u32);
+            if (diag_it == upper_csr.column_indices.begin() + end || *diag_it != row_u32) {
+                error = "Floquet positive tangent mass projection has a non-positive diagonal";
+                return false;
+            }
+            const Complex diag_val =
+                upper_csr.values[static_cast<std::size_t>(diag_it - upper_csr.column_indices.begin())];
+            if (!std::isfinite(diag_val.real()) ||
+                !std::isfinite(diag_val.imag()) ||
+                !(diag_val.real() > 0.0)) {
                 error = "Floquet positive tangent mass projection has a non-positive diagonal";
                 return false;
             }
             const double diagonal_scale = std::max(
-                std::abs(diagonal->second.real()),
-                std::abs(diagonal->second.imag()));
-            if (std::abs(diagonal->second.imag()) >
+                std::abs(diag_val.real()),
+                std::abs(diag_val.imag()));
+            if (std::abs(diag_val.imag()) >
                 64.0 * std::numeric_limits<double>::epsilon() * diagonal_scale) {
                 error = "Floquet positive tangent mass diagonal is not real to roundoff";
                 return false;
             }
-            for (const auto &[column, accumulated] :
-                 upper.rows[static_cast<std::size_t>(row)]) {
-                Complex value = accumulated;
+            for (std::uint32_t e = begin; e < end; ++e) {
+                const std::uint32_t column = upper_csr.column_indices[e];
+                Complex value = upper_csr.values[e];
                 if (row == column) {
                     // C^H M C has a real diagonal for real symmetric M.
                     // Materialize that exact structure rather than retaining
@@ -1167,6 +1601,241 @@ void add_csr_matrix(
     }
 }
 
+void reduce_mfem_matrix_to_csr(
+    const mfem::SparseMatrix &matrix,
+    const std::uint32_t *row_classes,
+    std::uint64_t reduced_rows,
+    const std::uint32_t *column_classes,
+    std::uint64_t reduced_columns,
+    PoissonAirboxSharedDomainCsrMatrix &out)
+{
+    out = PoissonAirboxSharedDomainCsrMatrix{};
+    out.row_count = reduced_rows;
+    out.column_count = reduced_columns;
+    const std::size_t nrows = static_cast<std::size_t>(reduced_rows);
+    out.row_offsets.assign(nrows + 1u, 0u);
+    if (nrows == 0u) {
+        return;
+    }
+
+    const int full_rows = matrix.Height();
+    const bool finalized =
+        matrix.Finalized() && matrix.GetI() != nullptr &&
+        (matrix.NumNonZeroElems() == 0 ||
+         (matrix.GetJ() != nullptr && matrix.GetData() != nullptr));
+    std::vector<std::uint64_t> offsets(nrows + 1u, 0u);
+    if (finalized) {
+        const int *mi = matrix.GetI();
+        const int *mj = matrix.GetJ();
+        const double *md = matrix.GetData();
+        for (int row = 0; row < full_rows; ++row) {
+            const std::uint32_t rr = row_classes[static_cast<std::size_t>(row)];
+            if (rr == kInactiveMagneticClass) {
+                continue;
+            }
+            std::uint64_t row_cnt = 0u;
+            for (int k = mi[row]; k < mi[row + 1]; ++k) {
+                if (md[k] != 0.0 &&
+                    column_classes[static_cast<std::size_t>(mj[k])] != kInactiveMagneticClass) {
+                    ++row_cnt;
+                }
+            }
+            offsets[static_cast<std::size_t>(rr) + 1u] += row_cnt;
+        }
+    } else {
+        mfem::Array<int> cols;
+        mfem::Vector vals;
+        for (int row = 0; row < full_rows; ++row) {
+            const std::uint32_t rr = row_classes[static_cast<std::size_t>(row)];
+            if (rr == kInactiveMagneticClass) {
+                continue;
+            }
+            matrix.GetRow(row, cols, vals);
+            std::uint64_t row_cnt = 0u;
+            for (int k = 0; k < cols.Size(); ++k) {
+                if (vals[k] != 0.0 &&
+                    column_classes[static_cast<std::size_t>(cols[k])] != kInactiveMagneticClass) {
+                    ++row_cnt;
+                }
+            }
+            offsets[static_cast<std::size_t>(rr) + 1u] += row_cnt;
+        }
+    }
+    for (std::size_t r = 1u; r <= nrows; ++r) {
+        offsets[r] += offsets[r - 1u];
+    }
+    if (offsets.back() == 0u) {
+        return;
+    }
+
+    struct ColVal {
+        std::uint32_t col;
+        double value;
+    };
+    std::vector<ColVal> buckets(static_cast<std::size_t>(offsets.back()));
+    {
+        std::vector<std::uint64_t> cursor(offsets.begin(), offsets.end() - 1);
+        if (finalized) {
+            const int *mi = matrix.GetI();
+            const int *mj = matrix.GetJ();
+            const double *md = matrix.GetData();
+            for (int row = 0; row < full_rows; ++row) {
+                const std::uint32_t rr = row_classes[static_cast<std::size_t>(row)];
+                if (rr == kInactiveMagneticClass) {
+                    continue;
+                }
+                std::uint64_t &dst = cursor[static_cast<std::size_t>(rr)];
+                for (int k = mi[row]; k < mi[row + 1]; ++k) {
+                    const double v = md[k];
+                    if (v == 0.0) {
+                        continue;
+                    }
+                    const std::uint32_t rc = column_classes[static_cast<std::size_t>(mj[k])];
+                    if (rc == kInactiveMagneticClass) {
+                        continue;
+                    }
+                    buckets[static_cast<std::size_t>(dst++)] = ColVal{rc, v};
+                }
+            }
+        } else {
+            mfem::Array<int> cols;
+            mfem::Vector vals;
+            for (int row = 0; row < full_rows; ++row) {
+                const std::uint32_t rr = row_classes[static_cast<std::size_t>(row)];
+                if (rr == kInactiveMagneticClass) {
+                    continue;
+                }
+                matrix.GetRow(row, cols, vals);
+                std::uint64_t &dst = cursor[static_cast<std::size_t>(rr)];
+                for (int k = 0; k < cols.Size(); ++k) {
+                    const double v = vals[k];
+                    if (v == 0.0) {
+                        continue;
+                    }
+                    const std::uint32_t rc = column_classes[static_cast<std::size_t>(cols[k])];
+                    if (rc == kInactiveMagneticClass) {
+                        continue;
+                    }
+                    buckets[static_cast<std::size_t>(dst++)] = ColVal{rc, v};
+                }
+            }
+        }
+    }
+
+    std::vector<std::uint32_t> row_nnz(nrows, 0u);
+    std::vector<std::uint8_t> row_nonfinite(nrows, 0u);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 256) num_threads(std::min(omp_get_max_threads(), 8)) if (buckets.size() >= 250000u)
+#endif
+    for (std::ptrdiff_t r_idx = 0; r_idx < static_cast<std::ptrdiff_t>(nrows); ++r_idx) {
+        const std::size_t r = static_cast<std::size_t>(r_idx);
+        const std::uint64_t begin = offsets[r];
+        const std::uint64_t end = offsets[r + 1u];
+        if (begin == end) {
+            continue;
+        }
+        std::stable_sort(
+            buckets.data() + begin,
+            buckets.data() + end,
+            [](const ColVal &a, const ColVal &b) { return a.col < b.col; });
+        std::uint64_t write = begin;
+        std::uint64_t read = begin;
+        while (read < end) {
+            const std::uint32_t col = buckets[static_cast<std::size_t>(read)].col;
+            double sum = 0.0;
+            while (read < end && buckets[static_cast<std::size_t>(read)].col == col) {
+                sum += buckets[static_cast<std::size_t>(read++)].value;
+            }
+            if (sum == 0.0) {
+                continue;
+            }
+            if (!std::isfinite(sum)) {
+                row_nonfinite[r] = 1u;
+                break;
+            }
+            buckets[static_cast<std::size_t>(write++)] = ColVal{col, sum};
+        }
+        row_nnz[r] = static_cast<std::uint32_t>(write - begin);
+    }
+    for (std::size_t r = 0u; r < nrows; ++r) {
+        if (row_nonfinite[r] != 0u) {
+            throw std::invalid_argument("shared-domain CSR assembly produced a non-finite value");
+        }
+    }
+    std::uint64_t total_nnz = 0u;
+    for (std::size_t r = 0u; r < nrows; ++r) {
+        total_nnz += row_nnz[r];
+        if (total_nnz > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::overflow_error("shared-domain CSR nnz exceeds uint32 range");
+        }
+        out.row_offsets[r + 1u] = static_cast<std::uint32_t>(total_nnz);
+    }
+    out.column_indices.resize(static_cast<std::size_t>(total_nnz));
+    out.values.resize(static_cast<std::size_t>(total_nnz));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 256) num_threads(std::min(omp_get_max_threads(), 8)) if (total_nnz >= 250000u)
+#endif
+    for (std::ptrdiff_t r_idx = 0; r_idx < static_cast<std::ptrdiff_t>(nrows); ++r_idx) {
+        const std::size_t r = static_cast<std::size_t>(r_idx);
+        const std::uint32_t count = row_nnz[r];
+        if (count == 0u) {
+            continue;
+        }
+        const std::uint64_t src_base = offsets[r];
+        const std::uint32_t dst_base = out.row_offsets[r];
+        for (std::uint32_t k = 0u; k < count; ++k) {
+            const auto &e = buckets[static_cast<std::size_t>(src_base + k)];
+            out.column_indices[dst_base + k] = e.col;
+            out.values[dst_base + k] = e.value;
+        }
+    }
+}
+
+void scale_transpose_real_csr(
+    const PoissonAirboxSharedDomainCsrMatrix &source,
+    double scale,
+    PoissonAirboxSharedDomainCsrMatrix &out)
+{
+    out = PoissonAirboxSharedDomainCsrMatrix{};
+    out.row_count = source.column_count;
+    out.column_count = source.row_count;
+    const std::size_t out_rows = static_cast<std::size_t>(out.row_count);
+    out.row_offsets.assign(out_rows + 1u, 0u);
+    const std::size_t nnz = source.values.size();
+    if (nnz == 0u || scale == 0.0) {
+        return;
+    }
+    for (std::size_t e = 0u; e < nnz; ++e) {
+        if (scale * source.values[e] != 0.0) {
+            ++out.row_offsets[static_cast<std::size_t>(source.column_indices[e]) + 1u];
+        }
+    }
+    for (std::size_t r = 1u; r <= out_rows; ++r) {
+        out.row_offsets[r] += out.row_offsets[r - 1u];
+    }
+    const std::size_t out_nnz = static_cast<std::size_t>(out.row_offsets.back());
+    out.column_indices.resize(out_nnz);
+    out.values.resize(out_nnz);
+    std::vector<std::uint32_t> cursor(out.row_offsets.begin(), out.row_offsets.end() - 1);
+    for (std::uint64_t row = 0u; row < source.row_count; ++row) {
+        const std::uint32_t begin = source.row_offsets[static_cast<std::size_t>(row)];
+        const std::uint32_t end = source.row_offsets[static_cast<std::size_t>(row + 1u)];
+        for (std::uint32_t e = begin; e < end; ++e) {
+            const double val = scale * source.values[e];
+            if (val == 0.0) {
+                continue;
+            }
+            if (!std::isfinite(val)) {
+                throw std::invalid_argument("shared-domain CSR assembly produced a non-finite value");
+            }
+            const std::uint32_t dst_row = source.column_indices[e];
+            const std::uint32_t dst = cursor[static_cast<std::size_t>(dst_row)]++;
+            out.column_indices[dst] = static_cast<std::uint32_t>(row);
+            out.values[dst] = val;
+        }
+    }
+}
+
 void add_csr_rectangular(
     const SparseAccumulator &source,
     const std::uint32_t *row_classes,
@@ -1175,15 +1844,22 @@ void add_csr_rectangular(
     std::uint32_t column_stride,
     SparseAccumulator &out)
 {
-    for (std::uint64_t row = 0; row < source.row_count; ++row) {
+    for (std::uint64_t row = 0u; row < source.row_count; ++row) {
         const std::uint64_t row_node = row / row_stride;
         const std::uint32_t row_component = static_cast<std::uint32_t>(row % row_stride);
         const std::uint32_t reduced_row_node = row_classes[row_node];
         if (reduced_row_node == kInactiveMagneticClass) {
             continue;
         }
-        for (const auto &[column_u32, value] : source.rows[static_cast<std::size_t>(row)]) {
-            const std::uint64_t column = column_u32;
+        const auto &src_row = source.rows[static_cast<std::size_t>(row)];
+        const std::uint64_t reduced_row =
+            static_cast<std::uint64_t>(reduced_row_node) * row_stride + row_component;
+        for (std::size_t k = 0u; k < src_row.cols.size(); ++k) {
+            const double val = src_row.vals[k];
+            if (val == 0.0) {
+                continue;
+            }
+            const std::uint64_t column = src_row.cols[k];
             const std::uint64_t column_node = column / column_stride;
             const std::uint32_t column_component =
                 static_cast<std::uint32_t>(column % column_stride);
@@ -1192,9 +1868,9 @@ void add_csr_rectangular(
                 continue;
             }
             out.add(
-                static_cast<std::uint64_t>(reduced_row_node) * row_stride + row_component,
+                reduced_row,
                 static_cast<std::uint64_t>(reduced_column_node) * column_stride + column_component,
-                value);
+                val);
         }
     }
 }
@@ -1302,12 +1978,20 @@ bool validate_interactions_extension(
         FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DAMPING_PERTURBATIVE_FIRST_ORDER |
         FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE |
         FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE |
-        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN;
+        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN |
+        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2 |
+        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P1 |
+        FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_LUMPED_NODAL_LLG;
     if (ext->abi_version != FULLMAG_FEM_MODAL_INTERACTIONS_EXTENSION_V1_ABI_VERSION ||
         ext->struct_size < sizeof(FullmagFemModalInteractionsExtensionV1) ||
         ext->reserved0 != 0u ||
         (ext->flags & ~kKnownFlags) != 0u) {
         copy_error(error_message, "interactions_extension_v1_header_invalid");
+        return false;
+    }
+    if ((ext->flags & FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2) != 0u &&
+        (ext->flags & FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P1) != 0u) {
+        copy_error(error_message, "conflicting_potential_order_flags");
         return false;
     }
     const auto finite_opt_span = [&](const double *ptr, std::uint64_t count, std::uint64_t expected) {
@@ -2013,10 +2697,12 @@ bool validate_canonical_reduction_map(
     return true;
 }
 
-// Note 0830, eq-k0-consistent-static-demag: static P1 demag of m0 realized with
-// the same scalar space, scalar classes and static outer boundary as the dynamic
-// shared-domain block, recovered by magnetic-class-reduced lumped projection
-// (R-1 / R-14). For dynamic DtN Robin, static k=0 demag uses pure_neumann (C-1).
+// Note 0830, eq-k0-consistent-static-demag & eq-open-airbox-p1-p2-coupling:
+// static demag of m0 realized with the same scalar potential space V_phi
+// (P1 or P2), scalar classes and static outer boundary as the dynamic
+// shared-domain block, recovered onto nodal P1 magnetization DOFs by
+// magnetic-class-reduced lumped projection (R-1 / R-14). For dynamic DtN Robin,
+// static k=0 demag uses pure_neumann (C-1).
 bool recompute_shared_domain_static_demag_p1(
     mfem::FiniteElementSpace &scalar_space,
     const std::vector<std::uint8_t> &magnetic_element_mask,
@@ -2036,11 +2722,20 @@ bool recompute_shared_domain_static_demag_p1(
     std::vector<double> &h_demag_xyz,
     std::string &error,
     const double *dg0_ms_per_element = nullptr,
-    std::uint64_t dg0_ms_element_count = 0u)
+    std::uint64_t dg0_ms_element_count = 0u,
+    mfem::FiniteElementSpace *potential_space = nullptr,
+    const std::uint32_t *potential_reduced_dof = nullptr,
+    std::uint64_t potential_reduced_dof_count = 0u)
 {
     mfem::Mesh *mesh = scalar_space.GetMesh();
     const int node_count = scalar_space.GetVSize();
-    if (mesh == nullptr || m0_xyz == nullptr || scalar_reduced_node == nullptr ||
+    mfem::FiniteElementSpace &phi_space =
+        potential_space != nullptr ? *potential_space : scalar_space;
+    const int phi_dof_count = phi_space.GetVSize();
+    const int phi_order = phi_space.GetFE(0)->GetOrder();
+    const bool is_mixed_p2 = phi_order > 1;
+    if (mesh == nullptr || phi_space.GetMesh() != mesh ||
+        m0_xyz == nullptr || scalar_reduced_node == nullptr ||
         scalar_reduced_node_count == 0u ||
         scalar_reduced_node_count > static_cast<std::uint64_t>(node_count) ||
         magnetic_element_mask.size() != static_cast<std::size_t>(mesh->GetNE()) ||
@@ -2051,8 +2746,31 @@ bool recompute_shared_domain_static_demag_p1(
         error = "consistent static demag requires one mesh, m0 and scalar classes";
         return false;
     }
-    const int reduced_count = static_cast<int>(scalar_reduced_node_count);
+    const bool use_explicit_p2_map =
+        is_mixed_p2 && potential_reduced_dof != nullptr && potential_reduced_dof_count > 0u;
+    if (is_mixed_p2 && !use_explicit_p2_map &&
+        scalar_reduced_node_count != static_cast<std::uint64_t>(node_count)) {
+        error = "consistent static demag P2 potential requires periodic P2 DOF classes or open non-periodic scalar classes";
+        return false;
+    }
+    if (use_explicit_p2_map &&
+        potential_reduced_dof_count > static_cast<std::uint64_t>(phi_dof_count)) {
+        error = "consistent static demag P2 potential reduced DOF count exceeds full P2 DOFs";
+        return false;
+    }
+    const int reduced_count = is_mixed_p2
+        ? (use_explicit_p2_map ? static_cast<int>(potential_reduced_dof_count) : phi_dof_count)
+        : static_cast<int>(scalar_reduced_node_count);
     const auto node_of = [](int dof) { return dof >= 0 ? dof : -1 - dof; };
+    const auto dof_sign_of = [](int dof) { return dof >= 0 ? 1.0 : -1.0; };
+    const auto phi_reduced_of = [&](int phi_dof) -> int {
+        if (is_mixed_p2) {
+            return use_explicit_p2_map
+                ? static_cast<int>(potential_reduced_dof[static_cast<std::size_t>(phi_dof)])
+                : phi_dof;
+        }
+        return static_cast<int>(scalar_reduced_node[static_cast<std::size_t>(phi_dof)]);
+    };
     const auto ms_at = [&](int node) {
         return saturation_magnetization.empty()
             ? uniform_saturation_magnetization
@@ -2066,7 +2784,7 @@ bool recompute_shared_domain_static_demag_p1(
             ? PoissonAirboxBoundaryKind::pure_neumann
             : static_boundary_kind;
 
-    mfem::BilinearForm form(&scalar_space);
+    mfem::BilinearForm form(&phi_space);
     form.AddDomainIntegrator(new mfem::DiffusionIntegrator());
     std::unique_ptr<mfem::ConstantCoefficient> robin_coefficient;
     if (effective_bc == PoissonAirboxBoundaryKind::robin) {
@@ -2091,9 +2809,9 @@ bool recompute_shared_domain_static_demag_p1(
             ? robin_origin_xyz
             : compute_magnetic_domain_centroid(
                   *mesh, magnetic_element_mask.data(), magnetic_element_mask.size());
-        mfem::SparseMatrix local_robin_mat(node_count, node_count);
+        mfem::SparseMatrix local_robin_mat(phi_dof_count, phi_dof_count);
         assemble_local_robin_boundary_matrix(
-            scalar_space, boundary_marker, origin, robin_local_scale, local_robin_mat);
+            phi_space, boundary_marker, origin, robin_local_scale, local_robin_mat);
         p_full_storage.reset(mfem::Add(1.0, form.SpMat(), 1.0, local_robin_mat));
         p_full_ptr = p_full_storage.get();
     }
@@ -2104,11 +2822,11 @@ bool recompute_shared_domain_static_demag_p1(
         const int *columns = p_full.HostReadJ();
         const double *values = p_full.HostReadData();
         for (int row = 0; row < p_full.Height(); ++row) {
-            const int reduced_row = static_cast<int>(scalar_reduced_node[row]);
+            const int reduced_row = phi_reduced_of(row);
             for (int cursor = row_offsets[row]; cursor < row_offsets[row + 1]; ++cursor) {
                 p_reduced.Add(
                     reduced_row,
-                    static_cast<int>(scalar_reduced_node[columns[cursor]]),
+                    phi_reduced_of(columns[cursor]),
                     values[cursor]);
             }
         }
@@ -2118,9 +2836,10 @@ bool recompute_shared_domain_static_demag_p1(
     mfem::Vector rhs(reduced_count);
     double *rhs_host = rhs.HostWrite();
     std::fill_n(rhs_host, reduced_count, 0.0);
-    mfem::Array<int> dofs;
-    mfem::Vector shape;
-    mfem::DenseMatrix dshape;
+    mfem::Array<int> mag_dofs;
+    mfem::Array<int> phi_dofs;
+    mfem::Vector mag_shape;
+    mfem::DenseMatrix phi_dshape;
     for (int element = 0; element < mesh->GetNE(); ++element) {
         if (magnetic_element_mask[static_cast<std::size_t>(element)] == 0u) {
             continue;
@@ -2132,50 +2851,59 @@ bool recompute_shared_domain_static_demag_p1(
             error = "consistent static demag DG0 Ms must be positive on magnetic elements";
             return false;
         }
-        scalar_space.GetElementDofs(element, dofs);
-        const mfem::FiniteElement *finite_element = scalar_space.GetFE(element);
+        scalar_space.GetElementDofs(element, mag_dofs);
+        phi_space.GetElementDofs(element, phi_dofs);
+        const mfem::FiniteElement *mag_fe = scalar_space.GetFE(element);
+        const mfem::FiniteElement *phi_fe = phi_space.GetFE(element);
         mfem::ElementTransformation *transformation = mesh->GetElementTransformation(element);
-        const mfem::IntegrationRule &rule = frequency_domain_p1_quadrature(*finite_element);
-        shape.SetSize(dofs.Size());
-        dshape.SetSize(dofs.Size(), 3);
+        const mfem::IntegrationRule &rule = is_mixed_p2
+            ? mfem::IntRules.Get(
+                  phi_fe->GetGeomType(),
+                  std::max(frequency_domain_p1_quadrature_order(mag_fe->GetGeomType()),
+                           2 * phi_fe->GetOrder()))
+            : frequency_domain_p1_quadrature(*mag_fe);
+        mag_shape.SetSize(mag_dofs.Size());
+        phi_dshape.SetSize(phi_dofs.Size(), 3);
         for (int point_index = 0; point_index < rule.GetNPoints(); ++point_index) {
             const mfem::IntegrationPoint &point = rule.IntPoint(point_index);
             transformation->SetIntPoint(&point);
-            finite_element->CalcShape(point, shape);
-            finite_element->CalcPhysDShape(*transformation, dshape);
+            mag_fe->CalcShape(point, mag_shape);
+            phi_fe->CalcPhysDShape(*transformation, phi_dshape);
             const double weight = transformation->Weight() * point.weight;
             double ms_q = elem_dg0_ms;
             if (dg0_ms_per_element == nullptr) {
                 ms_q = 0.0;
-                for (int local = 0; local < dofs.Size(); ++local) {
-                    ms_q += shape[local] * ms_at(node_of(dofs[local]));
+                for (int local = 0; local < mag_dofs.Size(); ++local) {
+                    ms_q += mag_shape[local] * ms_at(node_of(mag_dofs[local]));
                 }
             }
             double magnetization[3] = {0.0, 0.0, 0.0};
-            for (int local = 0; local < dofs.Size(); ++local) {
-                const int node = node_of(dofs[local]);
+            for (int local = 0; local < mag_dofs.Size(); ++local) {
+                const int node = node_of(mag_dofs[local]);
+                const double m_sign = dof_sign_of(mag_dofs[local]);
                 for (int axis = 0; axis < 3; ++axis) {
                     magnetization[axis] +=
-                        shape[local] * ms_q * m0_xyz[3 * static_cast<std::size_t>(node) + axis];
+                        m_sign * mag_shape[local] * ms_q *
+                        m0_xyz[3 * static_cast<std::size_t>(node) + axis];
                 }
             }
-            for (int local = 0; local < dofs.Size(); ++local) {
-                const int node = node_of(dofs[local]);
-                rhs_host[static_cast<int>(scalar_reduced_node[node])] += weight *
-                    (magnetization[0] * dshape(local, 0) +
-                     magnetization[1] * dshape(local, 1) +
-                     magnetization[2] * dshape(local, 2));
+            for (int local = 0; local < phi_dofs.Size(); ++local) {
+                const int phi_dof = node_of(phi_dofs[local]);
+                const double p_sign = dof_sign_of(phi_dofs[local]);
+                rhs_host[phi_reduced_of(phi_dof)] += weight * p_sign *
+                    (magnetization[0] * phi_dshape(local, 0) +
+                     magnetization[1] * phi_dshape(local, 1) +
+                     magnetization[2] * phi_dshape(local, 2));
             }
         }
     }
 
     if (effective_bc == PoissonAirboxBoundaryKind::dirichlet) {
         mfem::Array<int> essential;
-        scalar_space.GetEssentialTrueDofs(boundary_marker, essential);
+        phi_space.GetEssentialTrueDofs(boundary_marker, essential);
         std::set<int> reduced_essential;
         for (int index = 0; index < essential.Size(); ++index) {
-            reduced_essential.insert(
-                static_cast<int>(scalar_reduced_node[essential[index]]));
+            reduced_essential.insert(phi_reduced_of(essential[index]));
         }
         // Compute mean interior diagonal for conditioned Dirichlet diagonal scaling.
         double diag_sum = 0.0;
@@ -2219,35 +2947,55 @@ bool recompute_shared_domain_static_demag_p1(
         const double elem_dg0_ms = dg0_ms_per_element != nullptr
             ? dg0_ms_per_element[static_cast<std::size_t>(element)]
             : 0.0;
-        scalar_space.GetElementDofs(element, dofs);
-        const mfem::FiniteElement *finite_element = scalar_space.GetFE(element);
+        scalar_space.GetElementDofs(element, mag_dofs);
+        phi_space.GetElementDofs(element, phi_dofs);
+        const mfem::FiniteElement *mag_fe = scalar_space.GetFE(element);
+        const mfem::FiniteElement *phi_fe = phi_space.GetFE(element);
         mfem::ElementTransformation *transformation = mesh->GetElementTransformation(element);
-        const mfem::IntegrationRule &rule = frequency_domain_p1_quadrature(*finite_element);
-        shape.SetSize(dofs.Size());
-        dshape.SetSize(dofs.Size(), 3);
+        const mfem::IntegrationRule &rule = is_mixed_p2
+            ? mfem::IntRules.Get(
+                  phi_fe->GetGeomType(),
+                  std::max(frequency_domain_p1_quadrature_order(mag_fe->GetGeomType()),
+                           2 * phi_fe->GetOrder()))
+            : frequency_domain_p1_quadrature(*mag_fe);
+        mag_shape.SetSize(mag_dofs.Size());
+        phi_dshape.SetSize(phi_dofs.Size(), 3);
         for (int point_index = 0; point_index < rule.GetNPoints(); ++point_index) {
             const mfem::IntegrationPoint &point = rule.IntPoint(point_index);
             transformation->SetIntPoint(&point);
-            finite_element->CalcShape(point, shape);
-            finite_element->CalcPhysDShape(*transformation, dshape);
+            mag_fe->CalcShape(point, mag_shape);
+            phi_fe->CalcPhysDShape(*transformation, phi_dshape);
             const double weight = transformation->Weight() * point.weight;
-            double gradient[3] = {0.0, 0.0, 0.0};
-            for (int local = 0; local < dofs.Size(); ++local) {
-                const double value =
-                    potential_host[scalar_reduced_node[node_of(dofs[local])]];
-                for (int axis = 0; axis < 3; ++axis) {
-                    gradient[axis] += value * dshape(local, axis);
+            double ms_q = elem_dg0_ms;
+            if (dg0_ms_per_element == nullptr) {
+                ms_q = 0.0;
+                for (int local = 0; local < mag_dofs.Size(); ++local) {
+                    ms_q += mag_shape[local] * ms_at(node_of(mag_dofs[local]));
                 }
             }
-            for (int local = 0; local < dofs.Size(); ++local) {
-                const int node_idx = node_of(dofs[local]);
+            double gradient[3] = {0.0, 0.0, 0.0};
+            for (int local = 0; local < phi_dofs.Size(); ++local) {
+                const double p_sign = dof_sign_of(phi_dofs[local]);
+                const double value =
+                    p_sign * potential_host[phi_reduced_of(node_of(phi_dofs[local]))];
+                for (int axis = 0; axis < 3; ++axis) {
+                    gradient[axis] += value * phi_dshape(local, axis);
+                }
+            }
+            for (int local = 0; local < mag_dofs.Size(); ++local) {
+                const int node_idx = node_of(mag_dofs[local]);
                 const std::size_t node = static_cast<std::size_t>(node_idx);
-                const double ms_w = dg0_ms_per_element != nullptr ? elem_dg0_ms : ms_at(node_idx);
+                const double numerator_ms = dg0_ms_per_element != nullptr
+                    ? elem_dg0_ms
+                    : ms_q;
+                const double denominator_ms = dg0_ms_per_element != nullptr
+                    ? elem_dg0_ms
+                    : ms_at(node_idx);
                 for (int axis = 0; axis < 3; ++axis) {
                     field_accumulator[3u * node + static_cast<std::size_t>(axis)] -=
-                        ms_w * shape[local] * gradient[axis] * weight;
+                        numerator_ms * mag_shape[local] * gradient[axis] * weight;
                 }
-                mass_accumulator[node] += ms_w * shape[local] * weight;
+                mass_accumulator[node] += denominator_ms * mag_shape[local] * weight;
             }
         }
     }
@@ -3625,8 +4373,11 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
         const bool ext_has_spatial_aex = interactions_extension != nullptr &&
             interactions_extension->exchange_stiffness_per_node_j_per_m != nullptr;
         const bool use_lumped_mass =
-            mtj_extension != nullptr &&
-            (mtj_extension->mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS) != 0u;
+            (mtj_extension != nullptr &&
+             (mtj_extension->mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS) != 0u) ||
+            (interactions_extension != nullptr &&
+             (interactions_extension->flags &
+              FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_LUMPED_NODAL_LLG) != 0u);
         const bool consistent_static_exchange = !use_lumped_mass &&
             dg0_ms == nullptr &&
             interactions_extension != nullptr &&
@@ -4091,6 +4842,7 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
             return FrequencyDomainStatus::validation_error;
         }
         std::vector<double> ms_node_weight(static_cast<std::size_t>(node_count), 0.0);
+        std::vector<double> vol_node_weight(static_cast<std::size_t>(node_count), 0.0);
         if (needs_field_or_ani || has_mtj_surface_terms) {
             for (int element = 0; element < mesh->GetNE(); ++element) {
                 if (magnetic_element_mask[static_cast<std::size_t>(element)] == 0u) {
@@ -4132,6 +4884,8 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
                         }
                         ms_node_weight[static_cast<std::size_t>(node)] +=
                             shape[local] * ms_w * weight;
+                        vol_node_weight[static_cast<std::size_t>(node)] +=
+                            shape[local] * weight;
                     }
                 }
             }
@@ -4488,33 +5242,121 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
                 (mtj_extension != nullptr &&
                  mtj_extension->volume_only_h_eff0_xyz != nullptr)
                 ? mtj_extension->volume_only_h_eff0_xyz
-                : descriptor.effective_field_h_eff0_xyz;
+                : field_integral_h_eff0;
             if (use_lumped_mass) {
+                constexpr double kDefaultAxisZ[3] = {0.0, 0.0, 1.0};
+                constexpr double kDefaultAxisX[3] = {1.0, 0.0, 0.0};
+                constexpr double kDefaultAxisY[3] = {0.0, 1.0, 0.0};
                 for (std::uint64_t node = 0u; node < node_count; ++node) {
                     if (magnetic_node_mask[static_cast<std::size_t>(node)] == 0u) {
                         continue;
                     }
                     const double w_ms = ms_node_weight[static_cast<std::size_t>(node)];
-                    if (!finite_positive(w_ms)) {
+                    const double w_vol = vol_node_weight[static_cast<std::size_t>(node)];
+                    if (!finite_positive(w_ms) || !finite_positive(w_vol)) {
                         copy_error(error_message,
-                                   "native magnetic A_qq lumped nodal Ms weight must be positive");
+                                   "native magnetic A_qq lumped nodal Ms/volume weight must be positive");
                         return FrequencyDomainStatus::operator_error;
                     }
                     const TangentFrameNode &frame = tangent_frames[static_cast<std::size_t>(node)];
                     const double *tangent[2] = {frame.e1, frame.e2};
                     const double h_parallel = dot3(frame.m, &h_vol0_xyz[3u * node]);
                     const double coefficient = mu0 * w_ms;
+                    double hess_ani_weighted[3][3]{};
+                    if (ext_has_uniaxial) {
+                        const double ku1 = interactions_extension->ku1_per_node_j_per_m3 != nullptr
+                            ? interactions_extension->ku1_per_node_j_per_m3[node]
+                            : interactions_extension->uniform_ku1_j_per_m3;
+                        const double ku2 = interactions_extension->ku2_per_node_j_per_m3 != nullptr
+                            ? interactions_extension->ku2_per_node_j_per_m3[node]
+                            : interactions_extension->uniform_ku2_j_per_m3;
+                        const double *u_raw =
+                            interactions_extension->uniaxial_axis_per_node_xyz != nullptr
+                            ? &interactions_extension->uniaxial_axis_per_node_xyz[3u * node]
+                            : interactions_extension->uniform_uniaxial_axis_xyz;
+                        double u_hat[3]{};
+                        normalize_vec3(u_raw, u_hat, kDefaultAxisZ);
+                        const double mu = dot3(frame.m, u_hat);
+                        const double coeff = (-2.0 * ku1 - 12.0 * ku2 * mu * mu) * w_vol;
+                        for (int a = 0; a < 3; ++a) {
+                            for (int b = 0; b < 3; ++b) {
+                                hess_ani_weighted[a][b] += coeff * u_hat[a] * u_hat[b];
+                            }
+                        }
+                    } else if (has_legacy_uniaxial) {
+                        const double hk = descriptor.uniaxial_anisotropy_field_count == node_count
+                            ? descriptor.uniaxial_anisotropy_field_a_per_m[node]
+                            : anisotropy_field;
+                        double u_hat[3]{};
+                        if (descriptor.uniaxial_axis_xyz != nullptr) {
+                            normalize_vec3(&descriptor.uniaxial_axis_xyz[3u * node], u_hat, kDefaultAxisZ);
+                        } else {
+                            u_hat[0] = unit_anisotropy_axis[0];
+                            u_hat[1] = unit_anisotropy_axis[1];
+                            u_hat[2] = unit_anisotropy_axis[2];
+                        }
+                        const double coeff = -coefficient * hk;
+                        for (int a = 0; a < 3; ++a) {
+                            for (int b = 0; b < 3; ++b) {
+                                hess_ani_weighted[a][b] += coeff * u_hat[a] * u_hat[b];
+                            }
+                        }
+                    }
+                    if (ext_has_cubic) {
+                        const double kc1 = interactions_extension->kc1_per_node_j_per_m3 != nullptr
+                            ? interactions_extension->kc1_per_node_j_per_m3[node]
+                            : interactions_extension->uniform_kc1_j_per_m3;
+                        const double kc2 = interactions_extension->kc2_per_node_j_per_m3 != nullptr
+                            ? interactions_extension->kc2_per_node_j_per_m3[node]
+                            : interactions_extension->uniform_kc2_j_per_m3;
+                        const double kc3 = interactions_extension->kc3_per_node_j_per_m3 != nullptr
+                            ? interactions_extension->kc3_per_node_j_per_m3[node]
+                            : interactions_extension->uniform_kc3_j_per_m3;
+                        double c1[3]{}, c2[3]{}, c3[3]{};
+                        normalize_vec3(interactions_extension->cubic_axis1_xyz, c1, kDefaultAxisX);
+                        const double proj12 = dot3(interactions_extension->cubic_axis2_xyz, c1);
+                        double c2_orth[3] = {
+                            interactions_extension->cubic_axis2_xyz[0] - proj12 * c1[0],
+                            interactions_extension->cubic_axis2_xyz[1] - proj12 * c1[1],
+                            interactions_extension->cubic_axis2_xyz[2] - proj12 * c1[2]};
+                        if (!finite_positive(std::hypot(std::hypot(c2_orth[0], c2_orth[1]), c2_orth[2]))) {
+                            const double *alt = std::abs(c1[0]) < 0.9 ? kDefaultAxisX : kDefaultAxisY;
+                            const double p = dot3(alt, c1);
+                            c2_orth[0] = alt[0] - p * c1[0];
+                            c2_orth[1] = alt[1] - p * c1[1];
+                            c2_orth[2] = alt[2] - p * c1[2];
+                        }
+                        normalize_vec3(c2_orth, c2, kDefaultAxisY);
+                        c3[0] = c1[1] * c2[2] - c1[2] * c2[1];
+                        c3[1] = c1[2] * c2[0] - c1[0] * c2[2];
+                        c3[2] = c1[0] * c2[1] - c1[1] * c2[0];
+                        const double m_c[3] = {dot3(frame.m, c1), dot3(frame.m, c2), dot3(frame.m, c3)};
+                        const auto deriv = fullmag::fem::cubic_crystal_derivatives(m_c, kc1, kc2, kc3);
+                        const double *axes[3] = {c1, c2, c3};
+                        for (int p = 0; p < 3; ++p) {
+                            for (int q_idx = 0; q_idx < 3; ++q_idx) {
+                                const double hpq = deriv.hessian[p][q_idx] * w_vol;
+                                if (hpq == 0.0) continue;
+                                for (int a = 0; a < 3; ++a) {
+                                    for (int b = 0; b < 3; ++b) {
+                                        hess_ani_weighted[a][b] += hpq * axes[p][a] * axes[q_idx][b];
+                                    }
+                                }
+                            }
+                        }
+                    }
                     for (std::uint32_t row_component = 0; row_component < 2u; ++row_component) {
+                        const double *er = tangent[row_component];
                         for (std::uint32_t column_component = 0; column_component < 2u;
                              ++column_component) {
-                            double entry = 0.0;
-                            if (row_component == column_component) {
-                                entry += coefficient * h_parallel;
-                            }
-                            if (has_legacy_uniaxial) {
-                                entry -= coefficient * anisotropy_field *
-                                    dot3(tangent[row_component], unit_anisotropy_axis) *
-                                    dot3(tangent[column_component], unit_anisotropy_axis);
+                            const double *ec = tangent[column_component];
+                            double entry = row_component == column_component
+                                ? coefficient * h_parallel
+                                : 0.0;
+                            for (int a = 0; a < 3; ++a) {
+                                for (int b = 0; b < 3; ++b) {
+                                    entry += er[a] * hess_ani_weighted[a][b] * ec[b];
+                                }
                             }
                             assembled.add(
                                 2u * node + row_component,
@@ -5186,6 +6028,78 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                        "shared-domain assembly requires a three-dimensional nodal P1 FE space");
             return out_result->status;
         }
+        mfem::FiniteElementSpace &phi_space =
+            request.potential_space != nullptr ? *request.potential_space : *request.scalar_space;
+        if (phi_space.GetMesh() != request.scalar_space->GetMesh()) {
+            copy_error(out_result->error_message,
+                       "shared-domain potential space must share the exact MFEM mesh as scalar_space");
+            return out_result->status;
+        }
+        const int phi_order = phi_space.GetFE(0)->GetOrder();
+        if (phi_order != 1 && phi_order != 2) {
+            copy_error(out_result->error_message,
+                       "shared-domain potential space supports only H1 order 1 or 2");
+            return out_result->status;
+        }
+        const bool is_mixed_p2 = phi_order > 1;
+        const std::uint64_t full_phi_count =
+            static_cast<std::uint64_t>(phi_space.GetVSize());
+        const bool has_explicit_phi_map =
+            is_mixed_p2 &&
+            request.potential_reduced_dof != nullptr &&
+            request.potential_reduced_dof_count > 0u;
+        if (is_mixed_p2) {
+            mfem::Mesh *check_mesh = request.scalar_space->GetMesh();
+            for (int elem = 0; elem < check_mesh->GetNE(); ++elem) {
+                if (check_mesh->GetElementBaseGeometry(elem) == mfem::Geometry::PYRAMID) {
+                    copy_error(out_result->error_message,
+                               "shared-domain P2 potential space is unsupported on meshes containing pyramid elements");
+                    return out_result->status;
+                }
+            }
+            if (has_explicit_phi_map) {
+                std::string phi_class_error;
+                if (!validate_classes(
+                        request.potential_reduced_dof,
+                        full_phi_count,
+                        request.potential_reduced_dof_count,
+                        false,
+                        "potential_p2",
+                        phi_class_error)) {
+                    copy_error(out_result->error_message, phi_class_error.c_str());
+                    return out_result->status;
+                }
+            } else if (request.magnetic_phase_constraint == nullptr ||
+                       !request.skip_k0_blocks_for_floquet) {
+                if (request.scalar_reduced_node_count != node_count ||
+                    request.scalar_reduced_node == nullptr) {
+                    copy_error(out_result->error_message,
+                               "shared-domain P2 potential space requires periodic P2 DOF classes or open non-periodic scalar classes");
+                    return out_result->status;
+                }
+                for (std::uint64_t idx = 0u; idx < node_count; ++idx) {
+                    if (request.scalar_reduced_node[idx] != static_cast<std::uint32_t>(idx)) {
+                        copy_error(out_result->error_message,
+                                   "shared-domain P2 potential space requires explicit P2 classes for non-identity scalar classes");
+                        return out_result->status;
+                    }
+                }
+            }
+        }
+        const std::uint64_t reduced_phi_count = is_mixed_p2
+            ? (has_explicit_phi_map ? request.potential_reduced_dof_count : full_phi_count)
+            : request.scalar_reduced_node_count;
+        std::vector<std::uint32_t> identity_phi_reduced;
+        if (is_mixed_p2 && !has_explicit_phi_map) {
+            identity_phi_reduced.resize(static_cast<std::size_t>(full_phi_count));
+            for (std::uint64_t idx = 0u; idx < full_phi_count; ++idx) {
+                identity_phi_reduced[static_cast<std::size_t>(idx)] =
+                    static_cast<std::uint32_t>(idx);
+            }
+        }
+        const std::uint32_t *phi_reduced_map = is_mixed_p2
+            ? (has_explicit_phi_map ? request.potential_reduced_dof : identity_phi_reduced.data())
+            : request.scalar_reduced_node;
         if (!request.equivalence_classes_complete) {
             copy_error(out_result->error_message,
                        "shared-domain assembly requires complete scalar and magnetic equivalence classes");
@@ -5434,9 +6348,9 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
             probe.global_z_observable = global_z_consistent &&
                 global_z_norm_squared > 1.0e-24L;
             probe.h_functional_global_y.assign(
-                static_cast<std::size_t>(request.scalar_reduced_node_count), 0.0);
+                static_cast<std::size_t>(reduced_phi_count), 0.0);
             probe.h_functional_global_z.assign(
-                static_cast<std::size_t>(request.scalar_reduced_node_count), 0.0);
+                static_cast<std::size_t>(reduced_phi_count), 0.0);
         }
 
         mfem::Mesh *mesh = request.scalar_space->GetMesh();
@@ -5445,7 +6359,7 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
         // production sparse Floquet operator (Floquet builds its own complex blocks).
         if (!skip_k0_blocks) {
             std::unique_ptr<mfem::ConstantCoefficient> robin_coefficient;
-            mfem::BilinearForm scalar_form(request.scalar_space);
+            mfem::BilinearForm scalar_form(&phi_space);
             scalar_form.AddDomainIntegrator(new mfem::DiffusionIntegrator());
             if (request.boundary_kind == PoissonAirboxBoundaryKind::robin ||
                 request.boundary_kind == PoissonAirboxBoundaryKind::dtn_robin) {
@@ -5466,9 +6380,9 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                           request.magnetic_element_mask,
                           request.magnetic_element_count);
                 mfem::SparseMatrix local_robin_mat(
-                    static_cast<int>(node_count), static_cast<int>(node_count));
+                    static_cast<int>(full_phi_count), static_cast<int>(full_phi_count));
                 assemble_local_robin_boundary_matrix(
-                    *request.scalar_space,
+                    phi_space,
                     *request.robin_boundary_marker,
                     origin,
                     request.robin_local_scale,
@@ -5482,21 +6396,21 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                 // eliminated diagonals to the mean interior diagonal so P has
                 // no 1e8 scale jump against h ~ 1e-8.
                 mfem::Array<int> raw_essential;
-                request.scalar_space->GetEssentialTrueDofs(
+                phi_space.GetEssentialTrueDofs(
                     *request.robin_boundary_marker,
                     raw_essential);
                 for (int index = 0; index < raw_essential.Size(); ++index) {
                     const int dof = raw_essential[index];
-                    if (dof >= 0 && static_cast<std::uint64_t>(dof) < node_count) {
+                    if (dof >= 0 && static_cast<std::uint64_t>(dof) < full_phi_count) {
                         reduced_dirichlet_dofs.insert(
-                            request.scalar_reduced_node[static_cast<std::size_t>(dof)]);
+                            phi_reduced_map[static_cast<std::size_t>(dof)]);
                     }
                 }
                 double diag_sum = 0.0;
                 std::size_t diag_count = 0u;
-                for (std::uint64_t node = 0u; node < node_count; ++node) {
-                    if (reduced_dirichlet_dofs.count(request.scalar_reduced_node[node]) == 0u) {
-                        const double d = (*p_full)(static_cast<int>(node), static_cast<int>(node));
+                for (std::uint64_t dof = 0u; dof < full_phi_count; ++dof) {
+                    if (reduced_dirichlet_dofs.count(phi_reduced_map[dof]) == 0u) {
+                        const double d = (*p_full)(static_cast<int>(dof), static_cast<int>(dof));
                         if (std::isfinite(d) && d > 0.0) {
                             diag_sum += d;
                             ++diag_count;
@@ -5506,27 +6420,21 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                 const double diag_scale = diag_count > 0u
                     ? (diag_sum / static_cast<double>(diag_count))
                     : 1.0;
-                for (std::uint64_t node = 0u; node < node_count; ++node) {
-                    if (reduced_dirichlet_dofs.count(request.scalar_reduced_node[node]) != 0u) {
-                        p_full->EliminateRowCol(static_cast<int>(node), mfem::Operator::DIAG_ZERO);
-                        p_full->Set(static_cast<int>(node), static_cast<int>(node), diag_scale);
+                for (std::uint64_t dof = 0u; dof < full_phi_count; ++dof) {
+                    if (reduced_dirichlet_dofs.count(phi_reduced_map[dof]) != 0u) {
+                        p_full->EliminateRowCol(static_cast<int>(dof), mfem::Operator::DIAG_ZERO);
+                        p_full->Set(static_cast<int>(dof), static_cast<int>(dof), diag_scale);
                     }
                 }
             }
 
-            SparseAccumulator p_reduced(
-                request.scalar_reduced_node_count,
-                request.scalar_reduced_node_count);
-            add_mfem_matrix(
+            reduce_mfem_matrix_to_csr(
                 *p_full,
-                request.scalar_reduced_node,
-                request.scalar_reduced_node_count,
-                request.scalar_reduced_node,
-                request.scalar_reduced_node_count,
-                1u,
-                1u,
-                p_reduced);
-            p_reduced.finish(out_result->p);
+                phi_reduced_map,
+                reduced_phi_count,
+                phi_reduced_map,
+                reduced_phi_count,
+                out_result->p);
 
             SparseAccumulator a_qq_reduced(
                 2u * request.magnetic_reduced_node_count,
@@ -5543,7 +6451,7 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
 
         std::unique_ptr<SparseAccumulator> a_phiq_full;
         if (!skip_k0_blocks) {
-            a_phiq_full = std::make_unique<SparseAccumulator>(node_count, full_q_count);
+            a_phiq_full = std::make_unique<SparseAccumulator>(full_phi_count, full_q_count);
         }
         SparseAccumulator b_qq_full(full_q_count, full_q_count);
         std::unique_ptr<SparseAccumulator> d_qq_full;
@@ -5565,6 +6473,10 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
         }
         const bool need_alpha_interp =
             request.include_gilbert_damping || request.assemble_separate_damping_matrix;
+        mfem::Array<int> dofs;
+        mfem::Array<int> phi_dofs;
+        mfem::Vector shape;
+        mfem::DenseMatrix phi_physical_dshape;
         for (int element = 0; element < mesh->GetNE(); ++element) {
             if (request.magnetic_element_mask[static_cast<std::size_t>(element)] == 0u) {
                 continue;
@@ -5578,20 +6490,25 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                 out_result->status = FrequencyDomainStatus::validation_error;
                 return out_result->status;
             }
-            mfem::Array<int> dofs;
             request.scalar_space->GetElementDofs(element, dofs);
+            phi_space.GetElementDofs(element, phi_dofs);
             const mfem::FiniteElement *finite_element = request.scalar_space->GetFE(element);
+            const mfem::FiniteElement *phi_element = phi_space.GetFE(element);
             mfem::ElementTransformation *transformation =
                 mesh->GetElementTransformation(element);
-            const mfem::IntegrationRule &rule =
-                frequency_domain_p1_quadrature(*finite_element);
+            const mfem::IntegrationRule &rule = is_mixed_p2
+                ? mfem::IntRules.Get(
+                      phi_element->GetGeomType(),
+                      std::max(frequency_domain_p1_quadrature_order(finite_element->GetGeomType()),
+                               2 * phi_element->GetOrder()))
+                : frequency_domain_p1_quadrature(*finite_element);
+            shape.SetSize(dofs.Size());
+            phi_physical_dshape.SetSize(phi_dofs.Size(), 3);
             for (int point_index = 0; point_index < rule.GetNPoints(); ++point_index) {
                 const mfem::IntegrationPoint &point = rule.IntPoint(point_index);
                 transformation->SetIntPoint(&point);
-                mfem::Vector shape(dofs.Size());
-                mfem::DenseMatrix physical_dshape(dofs.Size(), 3);
                 finite_element->CalcShape(point, shape);
-                finite_element->CalcPhysDShape(*transformation, physical_dshape);
+                phi_element->CalcPhysDShape(*transformation, phi_physical_dshape);
                 const double weight = transformation->Weight() * point.weight;
                 if (!finite_positive(weight)) {
                     copy_error(out_result->error_message,
@@ -5695,12 +6612,16 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                             ms_delta_m_z[axis] +=
                                 shape[local] * local_ms * dof_sign * local_z[axis];
                         }
-                        const std::uint32_t scalar_class =
-                            request.scalar_reduced_node[node];
+                    }
+                    for (int local_phi = 0; local_phi < phi_dofs.Size(); ++local_phi) {
+                        const std::uint64_t phi_dof = static_cast<std::uint64_t>(
+                            phi_dofs[local_phi] >= 0 ? phi_dofs[local_phi] : -1 - phi_dofs[local_phi]);
+                        const double phi_sign = phi_dofs[local_phi] >= 0 ? 1.0 : -1.0;
+                        const std::uint32_t scalar_class = phi_reduced_map[phi_dof];
                         probe.h_functional_global_y[scalar_class] +=
-                            -dof_sign * physical_dshape(local, 1) * weight;
+                            -phi_sign * phi_physical_dshape(local_phi, 1) * weight;
                         probe.h_functional_global_z[scalar_class] +=
-                            -dof_sign * physical_dshape(local, 2) * weight;
+                            -phi_sign * phi_physical_dshape(local_phi, 2) * weight;
                     }
                     const double ms_delta_y_norm_squared =
                         ms_delta_m_y[0] * ms_delta_m_y[0] +
@@ -5720,19 +6641,19 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                     probe.magnetic_energy_scale_global_z_j +=
                         request.mu0_T_m_A * ms_delta_z_norm_squared * weight;
                 }
-                for (int local_test = 0; local_test < dofs.Size(); ++local_test) {
-                    const std::uint64_t test_node = static_cast<std::uint64_t>(
-                        dofs[local_test] >= 0 ? dofs[local_test] : -1 - dofs[local_test]);
-                    const double test_sign = dofs[local_test] >= 0 ? 1.0 : -1.0;
-                    for (int local_trial = 0; local_trial < dofs.Size(); ++local_trial) {
-                        const std::uint64_t trial_node = static_cast<std::uint64_t>(
-                            dofs[local_trial] >= 0 ? dofs[local_trial] : -1 - dofs[local_trial]);
-                        const double trial_sign = dofs[local_trial] >= 0 ? 1.0 : -1.0;
-                        if (!skip_k0_blocks) {
-                            double grad_test[3] = {
-                                physical_dshape(local_test, 0),
-                                physical_dshape(local_test, 1),
-                                physical_dshape(local_test, 2)};
+                if (!skip_k0_blocks) {
+                    for (int local_test = 0; local_test < phi_dofs.Size(); ++local_test) {
+                        const std::uint64_t test_phi_dof = static_cast<std::uint64_t>(
+                            phi_dofs[local_test] >= 0 ? phi_dofs[local_test] : -1 - phi_dofs[local_test]);
+                        const double test_sign = phi_dofs[local_test] >= 0 ? 1.0 : -1.0;
+                        const double grad_test[3] = {
+                            phi_physical_dshape(local_test, 0),
+                            phi_physical_dshape(local_test, 1),
+                            phi_physical_dshape(local_test, 2)};
+                        for (int local_trial = 0; local_trial < dofs.Size(); ++local_trial) {
+                            const std::uint64_t trial_node = static_cast<std::uint64_t>(
+                                dofs[local_trial] >= 0 ? dofs[local_trial] : -1 - dofs[local_trial]);
+                            const double trial_sign = dofs[local_trial] >= 0 ? 1.0 : -1.0;
                             for (std::uint32_t component = 0; component < 2u; ++component) {
                                 const double *trial_frame = component == 0u
                                     ? request.tangent_frames[trial_node].e1
@@ -5745,9 +6666,19 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                                     -test_sign * trial_sign * ms * shape[local_trial] *
                                     source_projection * weight;
                                 const std::uint64_t magnetic_dof = 2u * trial_node + component;
-                                a_phiq_full->add(test_node, magnetic_dof, source_entry);
+                                a_phiq_full->add(test_phi_dof, magnetic_dof, source_entry);
                             }
                         }
+                    }
+                }
+                for (int local_test = 0; local_test < dofs.Size(); ++local_test) {
+                    const std::uint64_t test_node = static_cast<std::uint64_t>(
+                        dofs[local_test] >= 0 ? dofs[local_test] : -1 - dofs[local_test]);
+                    const double test_sign = dofs[local_test] >= 0 ? 1.0 : -1.0;
+                    for (int local_trial = 0; local_trial < dofs.Size(); ++local_trial) {
+                        const std::uint64_t trial_node = static_cast<std::uint64_t>(
+                            dofs[local_trial] >= 0 ? dofs[local_trial] : -1 - dofs[local_trial]);
+                        const double trial_sign = dofs[local_trial] >= 0 ? 1.0 : -1.0;
                         if (!request.include_lumped_mass) {
                             // Assemble all four tangent-component entries.  The
                             // gyrotropic block is skew-symmetric only after the
@@ -5853,7 +6784,7 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                     return out_result->status;
                 }
                 double alpha_node = 0.0;
-                if (request.include_gilbert_damping) {
+                if (need_alpha_interp) {
                     alpha_node = node_alpha(request, node);
                     if (!std::isfinite(alpha_node) || alpha_node < 0.0) {
                         throw std::overflow_error(
@@ -5881,14 +6812,21 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                     frame.e1[2] * cross_e2[2];
                 b_qq_full.add(2u * node, 2u * node + 1u, -gyro_scale * gyrotropic_01);
                 b_qq_full.add(2u * node + 1u, 2u * node, +gyro_scale * gyrotropic_01);
-                if (request.include_gilbert_damping) {
-                    const double damp = -gyro_scale * alpha_node;
-                    if (!std::isfinite(damp)) {
+                if (need_alpha_interp) {
+                    const double positive_damp = gyro_scale * alpha_node;
+                    if (!std::isfinite(positive_damp)) {
                         throw std::overflow_error(
                             "shared-domain lumped Gilbert damping entry is non-finite");
                     }
-                    b_qq_full.add(2u * node, 2u * node, damp);
-                    b_qq_full.add(2u * node + 1u, 2u * node + 1u, damp);
+                    if (d_qq_full != nullptr) {
+                        d_qq_full->add(2u * node, 2u * node, positive_damp);
+                        d_qq_full->add(2u * node + 1u, 2u * node + 1u, positive_damp);
+                    }
+                    if (request.include_gilbert_damping &&
+                        !request.assemble_separate_damping_matrix) {
+                        b_qq_full.add(2u * node, 2u * node, -positive_damp);
+                        b_qq_full.add(2u * node + 1u, 2u * node + 1u, -positive_damp);
+                    }
                 }
                 if (positive_tangent_mass_full != nullptr) {
                     positive_tangent_mass_full->add(2u * node, 2u * node, w_vol);
@@ -5899,31 +6837,23 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
 
         if (!skip_k0_blocks) {
             SparseAccumulator a_phiq_reduced(
-                request.scalar_reduced_node_count,
+                reduced_phi_count,
                 2u * request.magnetic_reduced_node_count);
-            SparseAccumulator a_qphi_reduced(
-                2u * request.magnetic_reduced_node_count,
-                request.scalar_reduced_node_count);
             add_csr_rectangular(
                 *a_phiq_full,
-                request.scalar_reduced_node,
+                phi_reduced_map,
                 request.magnetic_reduced_node,
                 1u,
                 2u,
                 a_phiq_reduced);
             a_phiq_reduced.finish(out_result->a_phiq);
             // Form A_qphi as the exact algebraic transpose -mu0 * A_phiq^T
-            // after class reduction: eliminates a full SparseAccumulator pass
-            // and guarantees 0-ULP symmetry for MUMPS LDL^T and GPU cuDSS.
-            for (std::uint64_t phi_row = 0u; phi_row < out_result->a_phiq.row_count; ++phi_row) {
-                for (std::uint32_t entry = out_result->a_phiq.row_offsets[phi_row];
-                     entry < out_result->a_phiq.row_offsets[phi_row + 1u]; ++entry) {
-                    const std::uint32_t q_col = out_result->a_phiq.column_indices[entry];
-                    const double val = -request.mu0_T_m_A * out_result->a_phiq.values[entry];
-                    a_qphi_reduced.add(q_col, phi_row, val);
-                }
-            }
-            a_qphi_reduced.finish(out_result->a_qphi);
+            // in O(nnz) via two-pass counting sort: guarantees 0-ULP symmetry
+            // for MUMPS LDL^T and GPU cuDSS.
+            scale_transpose_real_csr(
+                out_result->a_phiq,
+                -request.mu0_T_m_A,
+                out_result->a_qphi);
         }
         if (!is_floquet_phase_path) {
             SparseAccumulator b_qq_reduced(
@@ -5951,13 +6881,14 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                 d_qq_reduced.finish(out_result->d_qq);
             }
         } else {
+            b_qq_full.finish(out_result->floquet_full_b_qq);
             if (!project_real_csr_with_complex_constraint(
                     *request.magnetic_a_qq_csr,
                     phase_constraint,
                     out_result->floquet_a_qq,
                     error) ||
-                !project_accumulator_with_complex_constraint(
-                    b_qq_full,
+                !project_real_csr_with_complex_constraint(
+                    out_result->floquet_full_b_qq.view(),
                     phase_constraint,
                     out_result->floquet_b_qq,
                     error)) {
@@ -5973,7 +6904,6 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
                 copy_error(out_result->error_message, error.c_str());
                 return out_result->status;
             }
-            b_qq_full.finish(out_result->floquet_full_b_qq);
             positive_tangent_mass_full->finish(
                 out_result->floquet_full_positive_tangent_mass);
             if (!project_positive_tangent_mass_with_complex_constraint(
@@ -5989,15 +6919,44 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
         if (request.boundary_kind == PoissonAirboxBoundaryKind::pure_neumann &&
             request.pure_neumann_gauge_policy ==
                 PoissonAirboxPureNeumannGaugePolicy::mean_zero_augmented) {
-            mfem::ConstantCoefficient one(1.0);
-            mfem::LinearForm mean_form(request.scalar_space);
-            mean_form.AddDomainIntegrator(new mfem::DomainLFIntegrator(one));
-            mean_form.Assemble();
             out_result->phi_mean_weights.assign(
-                static_cast<std::size_t>(request.scalar_reduced_node_count), 0.0);
-            for (std::uint64_t node = 0; node < node_count; ++node) {
-                out_result->phi_mean_weights[
-                    request.scalar_reduced_node[node]] += mean_form[static_cast<int>(node)];
+                static_cast<std::size_t>(reduced_phi_count), 0.0);
+            if (!is_mixed_p2) {
+                mfem::ConstantCoefficient one(1.0);
+                mfem::LinearForm mean_form(&phi_space);
+                mean_form.AddDomainIntegrator(new mfem::DomainLFIntegrator(one));
+                mean_form.Assemble();
+                for (std::uint64_t dof = 0; dof < full_phi_count; ++dof) {
+                    out_result->phi_mean_weights[
+                        phi_reduced_map[dof]] += mean_form[static_cast<int>(dof)];
+                }
+            } else {
+                // On H1(P2) tetrahedra, vertex basis functions have negative
+                // integral (-V/20 < 0), whereas diagonal L2 mass int phi_i^2 dV
+                // is strictly positive for every DOF on every cell type and
+                // normalizes to w^T * 1 = 1, removing only the constant
+                // pure-Neumann shift without affecting grad(phi) or eigenvalues.
+                mfem::ConstantCoefficient one(1.0);
+                mfem::MassIntegrator mass_integrator(one);
+                mfem::Array<int> element_dofs;
+                mfem::DenseMatrix element_mass;
+                const int element_count = mesh->GetNE();
+                for (int element = 0; element < element_count; ++element) {
+                    phi_space.GetElementDofs(element, element_dofs);
+                    const mfem::FiniteElement *fe = phi_space.GetFE(element);
+                    mfem::ElementTransformation *tr =
+                        mesh->GetElementTransformation(element);
+                    mass_integrator.AssembleElementMatrix(*fe, *tr, element_mass);
+                    for (int a = 0; a < element_dofs.Size(); ++a) {
+                        const int raw_dof = element_dofs[a];
+                        const int dof = raw_dof >= 0 ? raw_dof : (-1 - raw_dof);
+                        if (dof >= 0 &&
+                            static_cast<std::uint64_t>(dof) < full_phi_count) {
+                            out_result->phi_mean_weights[phi_reduced_map[dof]] +=
+                                element_mass(a, a);
+                        }
+                    }
+                }
             }
             long double weight_sum = 0.0L;
             for (double weight : out_result->phi_mean_weights) {
@@ -6062,10 +7021,13 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
             sizeof(out_result->damping_mode) - 1u);
 
         CanonicalDigestBuilder digest("poisson_airbox_shared_domain.assembly.v1");
-        digest.add_u64("full_phi_dof_count", node_count);
+        digest.add_u64("full_phi_dof_count", full_phi_count);
         digest.add_u64("full_q_dof_count", full_q_count);
-        digest.add_u64("phi_dof_count", request.scalar_reduced_node_count);
+        digest.add_u64("phi_dof_count", reduced_phi_count);
         digest.add_u64("q_dof_count", 2u * request.magnetic_reduced_node_count);
+        if (is_mixed_p2) {
+            digest.add_u64("potential_order", static_cast<std::uint64_t>(phi_order));
+        }
         digest.add_string("boundary_kind", boundary);
         digest.add_string("gauge_policy", gauge);
         digest.add_string("quadrature_policy", kFrequencyDomainP1QuadraturePolicy);
@@ -6172,9 +7134,11 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain(
         std::strncpy(out_result->operator_digest, hex.c_str(), sizeof(out_result->operator_digest) - 1u);
 
         out_result->full_q_dof_count = full_q_count;
-        out_result->full_phi_dof_count = node_count;
+        out_result->full_phi_dof_count = full_phi_count;
         out_result->q_dof_count = 2u * request.magnetic_reduced_node_count;
-        out_result->phi_dof_count = request.scalar_reduced_node_count;
+        out_result->phi_dof_count = reduced_phi_count;
+        out_result->magnetization_order = 1u;
+        out_result->potential_order = static_cast<std::uint32_t>(phi_order);
         out_result->status = FrequencyDomainStatus::ok;
         return out_result->status;
     } catch (const std::exception &exception) {
@@ -6341,6 +7305,63 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
         }
         mfem::H1_FECollection collection(1, mesh->Dimension());
         mfem::FiniteElementSpace scalar_space(mesh.get(), &collection);
+        const bool request_p2_potential = interactions_ext != nullptr &&
+            ((interactions_ext->flags & FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2) != 0u);
+        std::unique_ptr<mfem::H1_FECollection> potential_collection;
+        std::unique_ptr<mfem::FiniteElementSpace> potential_space;
+        int resolved_potential_order = 1;
+        if (request_p2_potential) {
+            for (int elem = 0; elem < mesh->GetNE(); ++elem) {
+                if (mesh->GetElementBaseGeometry(elem) == mfem::Geometry::PYRAMID) {
+                    copy_error(out_result->error_message,
+                               "shared-domain P2 potential is unsupported on meshes containing pyramid elements");
+                    return out_result->status;
+                }
+            }
+            potential_collection = std::make_unique<mfem::H1_FECollection>(2, mesh->Dimension());
+            potential_space = std::make_unique<mfem::FiniteElementSpace>(
+                mesh.get(), potential_collection.get());
+            resolved_potential_order = 2;
+        }
+        mfem::FiniteElementSpace *effective_potential_space =
+            potential_space != nullptr ? potential_space.get() : &scalar_space;
+        std::vector<std::uint32_t> periodic_p2_reduced_dof;
+        std::uint64_t periodic_p2_reduced_dof_count = 0u;
+        if (resolved_potential_order > 1 &&
+            (payload.magnetic_pair_count != 0u ||
+             payload.airbox_pair_count != 0u ||
+             payload.scalar_reduced_node_count != node_count)) {
+            std::vector<std::array<double, 3>> vertex_translations;
+            const std::uint32_t *pair_ptr =
+                (payload.mesh != nullptr && payload.mesh->periodic_node_pairs != nullptr &&
+                 payload.mesh->periodic_node_pairs_len > 0u)
+                    ? payload.mesh->periodic_node_pairs
+                    : nullptr;
+            const std::uint64_t pair_len =
+                pair_ptr != nullptr ? payload.mesh->periodic_node_pairs_len : 0u;
+            std::vector<std::array<double, 3>> p2_dof_translations;
+            if (!fullmag::fem::build_periodic_vertex_translations_from_mesh(
+                    *mesh,
+                    payload.scalar_reduced_node,
+                    payload.scalar_reduced_node_count,
+                    pair_ptr,
+                    pair_len,
+                    vertex_translations,
+                    error) ||
+                !fullmag::fem::build_periodic_potential_dof_classes(
+                    *mesh,
+                    *effective_potential_space,
+                    payload.scalar_reduced_node,
+                    payload.scalar_reduced_node_count,
+                    vertex_translations,
+                    periodic_p2_reduced_dof,
+                    p2_dof_translations,
+                    periodic_p2_reduced_dof_count,
+                    error)) {
+                copy_error(out_result->error_message, error.c_str());
+                return out_result->status;
+            }
+        }
         std::vector<std::uint8_t> magnetic_node_mask(static_cast<std::size_t>(node_count), 0u);
         for (std::uint32_t element = 0; element < source.n_elements; ++element) {
             if (magnetic_element_mask[element] == 0u) {
@@ -6586,7 +7607,11 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                        "shared-domain payload uses an unknown boundary kind");
             return out_result->status;
         }
-        const double resolved_robin_local_scale = 2.0;
+        const double resolved_robin_local_scale =
+            (boundary_kind == PoissonAirboxBoundaryKind::robin_local &&
+             finite_positive(payload.robin_beta))
+            ? payload.robin_beta
+            : 2.0;
         const bool resolved_has_robin_origin = interactions_ext != nullptr &&
             ((interactions_ext->flags & FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_HAS_ROBIN_ORIGIN) != 0u);
         const std::array<double, 3> resolved_robin_origin = resolved_has_robin_origin
@@ -6607,6 +7632,7 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
         }
         PoissonAirboxSharedDomainAssemblyRequest request{};
         request.scalar_space = &scalar_space;
+        request.potential_space = effective_potential_space;
         request.tangent_frames = tangent_frames.data();
         request.tangent_frame_count = node_count;
         request.magnetic_element_mask = magnetic_element_mask.data();
@@ -6640,8 +7666,11 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
             (mtj_extension != nullptr &&
              (mtj_extension->mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_INCLUDE_GILBERT_DAMPING) != 0u);
         request.include_lumped_mass =
-            mtj_extension != nullptr &&
-            (mtj_extension->mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS) != 0u;
+            (mtj_extension != nullptr &&
+             (mtj_extension->mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS) != 0u) ||
+            (interactions_ext != nullptr &&
+             (interactions_ext->flags &
+              FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_LUMPED_NODAL_LLG) != 0u);
         request.robin_local_scale = resolved_robin_local_scale;
         request.has_robin_origin = resolved_has_robin_origin;
         request.robin_origin_xyz = resolved_robin_origin;
@@ -6723,6 +7752,8 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
         std::vector<double> consistent_h_eff0_xyz;
         std::vector<double> consistent_volume_h_eff0_xyz;
         double static_demag_p1_max_transverse_torque = 0.0;
+        std::uint64_t static_demag_max_torque_node = 0u;
+        std::array<double, 3> static_demag_max_torque_xyz{0.0, 0.0, 0.0};
         bool static_demag_p1_computed = false;
         bool static_demag_p1_cache_hit = false;
         const double accepted_max_transverse_field_a_per_m =
@@ -6749,6 +7780,11 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
             cache_key_builder.add_u64("scalar_reduced_count", payload.scalar_reduced_node_count);
             cache_key_builder.add_u64("magnetic_reduced_count", payload.magnetic_reduced_node_count);
             cache_key_builder.add_u64("static_bc", static_cast<std::uint64_t>(static_bc));
+            if (resolved_potential_order > 1) {
+                cache_key_builder.add_u64(
+                    "potential_order",
+                    static_cast<std::uint64_t>(resolved_potential_order));
+            }
             cache_key_builder.add_double(
                 "static_robin_beta",
                 static_bc == PoissonAirboxBoundaryKind::robin ? payload.robin_beta : 0.0);
@@ -6786,7 +7822,10 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                         static_demag_p1,
                         error,
                         request.dg0_ms_per_element_a_per_m,
-                        request.dg0_element_count)) {
+                        request.dg0_element_count,
+                        effective_potential_space,
+                        periodic_p2_reduced_dof.empty() ? nullptr : periodic_p2_reduced_dof.data(),
+                        periodic_p2_reduced_dof_count)) {
                     copy_error(out_result->error_message, error.c_str());
                     return out_result->status;
                 }
@@ -6831,9 +7870,25 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                 const double ty = m_hat[2] * h_full_p1[0] - m_hat[0] * h_full_p1[2];
                 const double tz = m_hat[0] * h_full_p1[1] - m_hat[1] * h_full_p1[0];
                 const double torque_norm = std::sqrt(tx * tx + ty * ty + tz * tz);
-                if (std::isfinite(torque_norm)) {
-                    static_demag_p1_max_transverse_torque = std::max(
-                        static_demag_p1_max_transverse_torque, torque_norm);
+                if (!std::isfinite(torque_norm)) {
+                    out_result->magnetization_order = 1u;
+                    out_result->potential_order =
+                        static_cast<std::uint32_t>(resolved_potential_order);
+                    out_result->static_demag_p1_computed = static_demag_p1_computed;
+                    out_result->static_demag_p1_cache_hit = static_demag_p1_cache_hit;
+                    out_result->static_demag_max_transverse_torque_node = node;
+                    out_result->status = FrequencyDomainStatus::validation_error;
+                    copy_error(out_result->error_message,
+                               "static_demag_p1_transverse_torque_non_finite");
+                    return FrequencyDomainStatus::validation_error;
+                }
+                if (torque_norm > static_demag_p1_max_transverse_torque) {
+                    static_demag_p1_max_transverse_torque = torque_norm;
+                    static_demag_max_torque_node = node;
+                    if (static_cast<int>(node) < mesh->GetNV()) {
+                        const double *vx = mesh->GetVertex(static_cast<int>(node));
+                        static_demag_max_torque_xyz = {vx[0], vx[1], vx[2]};
+                    }
                 }
                 for (std::size_t axis = 0; axis < 3u; ++axis) {
                     consistent_h_eff0_xyz[3u * node + axis] += shift * m_hat[axis];
@@ -6852,9 +7907,10 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
             }
             std::fprintf(
                 stderr,
-                "[fullmag-fem] k0 consistent static demag: boundary=%s cache_hit=%d nodes=%llu "
+                "[fullmag-fem] k0 consistent static demag: potential_order=%d boundary=%s cache_hit=%d nodes=%llu "
                 "mean_parallel_shift_a_per_m=%.6e max_abs_parallel_shift_a_per_m=%.6e "
-                "max_transverse_torque_p1_a_per_m=%.6e\n",
+                "max_transverse_torque_a_per_m=%.6e worst_node=%llu\n",
+                resolved_potential_order,
                 payload.boundary_kind,
                 static_demag_p1_cache_hit ? 1 : 0,
                 static_cast<unsigned long long>(shifted_nodes),
@@ -6862,7 +7918,8 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                     ? static_cast<double>(parallel_shift_sum / shifted_nodes)
                     : 0.0,
                 max_parallel_shift,
-                static_demag_p1_max_transverse_torque);
+                static_demag_p1_max_transverse_torque,
+                static_cast<unsigned long long>(static_demag_max_torque_node));
             if (interactions_ext != nullptr &&
                 ((interactions_ext->flags &
                   FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE) != 0u)) {
@@ -6871,8 +7928,30 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                         ? interactions_ext->static_demag_p1_transverse_torque_tolerance_a_per_m
                         : accepted_max_transverse_field_a_per_m;
                 if (torque_tol > 0.0 && static_demag_p1_max_transverse_torque > torque_tol) {
-                    copy_error(out_result->error_message,
-                               "static_demag_p1_transverse_torque_exceeded");
+                    out_result->magnetization_order = 1u;
+                    out_result->potential_order =
+                        static_cast<std::uint32_t>(resolved_potential_order);
+                    out_result->static_demag_p1_computed = static_demag_p1_computed;
+                    out_result->static_demag_p1_cache_hit = static_demag_p1_cache_hit;
+                    out_result->static_demag_p1_max_transverse_torque_a_per_m =
+                        static_demag_p1_max_transverse_torque;
+                    out_result->static_demag_max_transverse_torque_node =
+                        static_demag_max_torque_node;
+                    out_result->static_demag_max_transverse_torque_xyz =
+                        static_demag_max_torque_xyz;
+                    out_result->status = FrequencyDomainStatus::validation_error;
+                    char msg_buf[256];
+                    std::snprintf(
+                        msg_buf,
+                        sizeof(msg_buf),
+                        "static_demag_p1_transverse_torque_exceeded: max=%.6e A/m > tol=%.6e A/m at node=%llu pos_m=(%.3e,%.3e,%.3e)",
+                        static_demag_p1_max_transverse_torque,
+                        torque_tol,
+                        static_cast<unsigned long long>(static_demag_max_torque_node),
+                        static_demag_max_torque_xyz[0],
+                        static_demag_max_torque_xyz[1],
+                        static_demag_max_torque_xyz[2]);
+                    copy_error(out_result->error_message, msg_buf);
                     return FrequencyDomainStatus::validation_error;
                 }
             }
@@ -6916,6 +7995,9 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
         }
         request.scalar_reduced_node = payload.scalar_reduced_node;
         request.scalar_reduced_node_count = payload.scalar_reduced_node_count;
+        request.potential_reduced_dof =
+            periodic_p2_reduced_dof.empty() ? nullptr : periodic_p2_reduced_dof.data();
+        request.potential_reduced_dof_count = periodic_p2_reduced_dof_count;
         request.magnetic_reduced_node = payload.magnetic_reduced_node;
         request.magnetic_reduced_node_count = payload.magnetic_reduced_node_count;
         request.equivalence_classes_complete = true;
@@ -6940,6 +8022,10 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                 assemble_poisson_airbox_shared_domain(request, out_result);
             out_result->static_demag_p1_max_transverse_torque_a_per_m =
                 static_demag_p1_max_transverse_torque;
+            out_result->static_demag_max_transverse_torque_node =
+                static_demag_max_torque_node;
+            out_result->static_demag_max_transverse_torque_xyz =
+                static_demag_max_torque_xyz;
             out_result->static_demag_p1_computed = static_demag_p1_computed;
             out_result->static_demag_p1_cache_hit = static_demag_p1_cache_hit;
             return st;
@@ -6950,6 +8036,7 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
 
         FloquetAirboxSharedDomainBlockRequest floquet_blocks_request{};
         floquet_blocks_request.scalar_space = &scalar_space;
+        floquet_blocks_request.potential_space = effective_potential_space;
         floquet_blocks_request.tangent_frames = tangent_frames.data();
         floquet_blocks_request.tangent_frame_count = tangent_frames.size();
         floquet_blocks_request.magnetic_element_mask = magnetic_element_mask.data();
@@ -7043,9 +8130,6 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
         PoissonAirboxSharedDomainComplexCsrMatrix scalar_constraint{};
         PoissonAirboxSharedDomainComplexCsrMatrix tangent_source{};
         PoissonAirboxSharedDomainComplexCsrMatrix tangent_constraint{};
-        PoissonAirboxSharedDomainComplexCsrMatrix scalar_constraint_adjoint{};
-        PoissonAirboxSharedDomainComplexCsrMatrix scalar_operator_times_constraint{};
-        PoissonAirboxSharedDomainComplexCsrMatrix source_times_constraint{};
         PoissonAirboxSharedDomainComplexCsrMatrix a_qphi{};
         if (!copy_mfem_complex_matrix(
                 *floquet_blocks.scalar_operator,
@@ -7063,18 +8147,10 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
                 *floquet_blocks.tangent_constraint,
                 tangent_constraint,
                 error) ||
-            !complex_csr_conjugate_transpose(
+            !project_complex_csr_by_constraints(
                 scalar_constraint,
-                scalar_constraint_adjoint,
-                error) ||
-            !complex_csr_multiply(
                 scalar_operator,
                 scalar_constraint,
-                scalar_operator_times_constraint,
-                error) ||
-            !complex_csr_multiply(
-                scalar_constraint_adjoint,
-                scalar_operator_times_constraint,
                 out_result->floquet_p,
                 error)) {
             copy_error(out_result->error_message, error.c_str());
@@ -7088,14 +8164,10 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
         for (auto &value : tangent_source.values) {
             value = -value;
         }
-        if (!complex_csr_multiply(
+        if (!project_complex_csr_by_constraints(
+                scalar_constraint,
                 tangent_source,
                 tangent_constraint,
-                source_times_constraint,
-                error) ||
-            !complex_csr_multiply(
-                scalar_constraint_adjoint,
-                source_times_constraint,
                 out_result->floquet_a_phiq,
                 error) ||
             !complex_csr_conjugate_transpose(
@@ -7195,6 +8267,10 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
         }
         out_result->floquet_k_rad_per_m = *floquet_k_rad_per_m;
         out_result->floquet_full_field_blocks = std::move(floquet_blocks);
+        out_result->phi_dof_count = out_result->floquet_p.row_count;
+        out_result->full_phi_dof_count =
+            static_cast<std::uint64_t>(effective_potential_space->GetVSize());
+        out_result->potential_order = static_cast<std::uint32_t>(resolved_potential_order);
         out_result->static_demag_p1_max_transverse_torque_a_per_m =
             static_demag_p1_max_transverse_torque;
         out_result->static_demag_p1_computed = static_demag_p1_computed;
@@ -7206,6 +8282,11 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
             CanonicalDigestBuilder floquet_digest(
                 "poisson_airbox_shared_domain.floquet_assembly.v2");
             floquet_digest.add_string("base_operator_digest", out_result->operator_digest);
+            if (resolved_potential_order > 1) {
+                floquet_digest.add_u64(
+                    "potential_order",
+                    static_cast<std::uint64_t>(resolved_potential_order));
+            }
             floquet_digest.add_double("k_x", out_result->floquet_k_rad_per_m[0]);
             floquet_digest.add_double("k_y", out_result->floquet_k_rad_per_m[1]);
             floquet_digest.add_double("k_z", out_result->floquet_k_rad_per_m[2]);
@@ -7249,6 +8330,509 @@ FrequencyDomainStatus assemble_poisson_airbox_shared_domain_payload(
     return out_result->status;
 }
 
+extern "C" int fullmag_fem_compute_p2_tet4_edge_dofs(
+    const fullmag_fem_mesh_desc *mesh_desc,
+    uint32_t *out_edge_dofs,
+    uint64_t out_edge_dof_count,
+    uint64_t *out_phi_dof_count,
+    char *error_buffer,
+    size_t error_buffer_len)
+{
+    auto write_err = [&](const char *msg) {
+        if (error_buffer != nullptr && error_buffer_len > 0u) {
+            std::strncpy(error_buffer, msg ? msg : "unknown error", error_buffer_len - 1u);
+            error_buffer[error_buffer_len - 1u] = '\0';
+        }
+    };
+    if (mesh_desc == nullptr || out_edge_dofs == nullptr || out_phi_dof_count == nullptr) {
+        write_err("fullmag_fem_compute_p2_tet4_edge_dofs requires non-null pointers");
+        return -1;
+    }
+    try {
+        fullmag::fem::FemMeshRuntimeState source{};
+        std::string error;
+        if (!import_modal_shared_domain_mesh(*mesh_desc, source, error)) {
+            write_err(error.c_str());
+            return -1;
+        }
+        if (out_edge_dof_count != 6u * static_cast<std::uint64_t>(source.n_elements)) {
+            write_err("out_edge_dof_count must equal 6 * element_count");
+            return -1;
+        }
+        std::unique_ptr<mfem::Mesh> mesh;
+        fullmag::fem::FemMarkerMaps marker_maps;
+        if (!fullmag::fem::build_mfem_mesh(source, mesh, error, &marker_maps)) {
+            write_err(error.c_str());
+            return -1;
+        }
+        if (mesh->Dimension() != 3 || static_cast<std::size_t>(mesh->GetNE()) != source.n_elements) {
+            write_err("P2 tet4 edge DOF map requires a 3D mesh matching source element count");
+            return -1;
+        }
+        mfem::H1_FECollection p2_fec(2, mesh->Dimension());
+        mfem::FiniteElementSpace p2_space(mesh.get(), &p2_fec);
+        const std::uint64_t phi_dofs = static_cast<std::uint64_t>(p2_space.GetTrueVSize());
+        const int n_edges = mesh->GetNEdges();
+        std::unordered_map<std::uint64_t, std::uint32_t> edge_dof_by_pair;
+        edge_dof_by_pair.reserve(static_cast<std::size_t>(n_edges) * 2u);
+        mfem::Array<int> edge_verts;
+        mfem::Array<int> edge_dofs;
+        for (int e = 0; e < n_edges; ++e) {
+            mesh->GetEdgeVertices(e, edge_verts);
+            p2_space.GetEdgeInteriorDofs(e, edge_dofs);
+            if (edge_verts.Size() != 2 || edge_dofs.Size() != 1 || edge_dofs[0] < 0) {
+                write_err("unexpected MFEM H1 P2 edge DOF layout");
+                return -1;
+            }
+            const std::uint32_t a = static_cast<std::uint32_t>(std::min(edge_verts[0], edge_verts[1]));
+            const std::uint32_t b = static_cast<std::uint32_t>(std::max(edge_verts[0], edge_verts[1]));
+            const std::uint64_t key = (static_cast<std::uint64_t>(a) << 32u) | static_cast<std::uint64_t>(b);
+            edge_dof_by_pair[key] = static_cast<std::uint32_t>(edge_dofs[0]);
+        }
+        static constexpr int kLocalPairs[6][2] = {{0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3}};
+        mfem::Array<int> elem_verts;
+        for (int elem = 0; elem < mesh->GetNE(); ++elem) {
+            if (mesh->GetElementType(elem) != mfem::Element::TETRAHEDRON) {
+                write_err("fullmag_fem_compute_p2_tet4_edge_dofs requires tetrahedral elements");
+                return -1;
+            }
+            mesh->GetElementVertices(elem, elem_verts);
+            if (elem_verts.Size() != 4) {
+                write_err("tetrahedron element vertex count mismatch");
+                return -1;
+            }
+            for (int p = 0; p < 6; ++p) {
+                const int va = elem_verts[kLocalPairs[p][0]];
+                const int vb = elem_verts[kLocalPairs[p][1]];
+                const std::uint32_t a = static_cast<std::uint32_t>(std::min(va, vb));
+                const std::uint32_t b = static_cast<std::uint32_t>(std::max(va, vb));
+                const std::uint64_t key = (static_cast<std::uint64_t>(a) << 32u) | static_cast<std::uint64_t>(b);
+                const auto it = edge_dof_by_pair.find(key);
+                if (it == edge_dof_by_pair.end() || it->second >= phi_dofs) {
+                    write_err("missing MFEM P2 edge DOF for tetrahedron edge");
+                    return -1;
+                }
+                out_edge_dofs[6u * static_cast<std::size_t>(elem) + static_cast<std::size_t>(p)] = it->second;
+            }
+        }
+        *out_phi_dof_count = phi_dofs;
+        return 0;
+    } catch (const std::exception &ex) {
+        write_err(ex.what());
+        return -1;
+    } catch (...) {
+        write_err("fullmag_fem_compute_p2_tet4_edge_dofs failed with unknown exception");
+        return -1;
+    }
+}
+
+namespace {
+
+struct P2VolumeAverageGradientWorkspace {
+    std::unique_ptr<mfem::Mesh> mesh;
+    std::unique_ptr<mfem::H1_FECollection> collection;
+    std::unique_ptr<mfem::FiniteElementSpace> space;
+    std::unique_ptr<mfem::GridFunction> real_field;
+    std::unique_ptr<mfem::GridFunction> imag_field;
+    std::uint64_t phi_dof_count = 0u;
+    std::uint64_t element_count = 0u;
+};
+
+void write_p2_gradient_workspace_error(
+    char *error_buffer,
+    std::size_t error_buffer_len,
+    const char *message)
+{
+    if (error_buffer != nullptr && error_buffer_len > 0u) {
+        std::strncpy(error_buffer, message == nullptr ? "unknown error" : message,
+                     error_buffer_len - 1u);
+        error_buffer[error_buffer_len - 1u] = '\0';
+    }
+}
+
+} // namespace
+
+extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_create_v1(
+    const fullmag_fem_mesh_desc *mesh_desc,
+    void **out_workspace,
+    std::uint64_t *out_phi_dof_count,
+    std::uint64_t *out_element_count,
+    char *error_buffer,
+    std::size_t error_buffer_len)
+{
+    write_p2_gradient_workspace_error(error_buffer, error_buffer_len, "");
+    if (out_workspace != nullptr) {
+        *out_workspace = nullptr;
+    }
+    if (out_phi_dof_count != nullptr) {
+        *out_phi_dof_count = 0u;
+    }
+    if (out_element_count != nullptr) {
+        *out_element_count = 0u;
+    }
+    if (mesh_desc == nullptr || out_workspace == nullptr ||
+        out_phi_dof_count == nullptr || out_element_count == nullptr) {
+        write_p2_gradient_workspace_error(
+            error_buffer, error_buffer_len,
+            "P2 volume-average gradient workspace create requires non-null outputs and mesh");
+        return -1;
+    }
+    try {
+        fullmag::fem::FemMeshRuntimeState source{};
+        std::string error;
+        if (!import_modal_shared_domain_mesh(*mesh_desc, source, error)) {
+            write_p2_gradient_workspace_error(error_buffer, error_buffer_len, error.c_str());
+            return -1;
+        }
+        auto workspace = std::make_unique<P2VolumeAverageGradientWorkspace>();
+        fullmag::fem::FemMarkerMaps marker_maps;
+        if (!fullmag::fem::build_mfem_mesh(source, workspace->mesh, error, &marker_maps)) {
+            write_p2_gradient_workspace_error(error_buffer, error_buffer_len, error.c_str());
+            return -1;
+        }
+        if (workspace->mesh == nullptr || workspace->mesh->Dimension() != 3 ||
+            workspace->mesh->GetNE() <= 0 ||
+            static_cast<std::uint64_t>(workspace->mesh->GetNE()) != source.n_elements) {
+            write_p2_gradient_workspace_error(
+                error_buffer, error_buffer_len,
+                "P2 volume-average gradient workspace requires a non-empty 3D source mesh");
+            return -1;
+        }
+        for (int element = 0; element < workspace->mesh->GetNE(); ++element) {
+            const auto geometry = workspace->mesh->GetElementGeometry(element);
+            if (geometry != mfem::Geometry::TETRAHEDRON &&
+                geometry != mfem::Geometry::PRISM &&
+                geometry != mfem::Geometry::CUBE) {
+                write_p2_gradient_workspace_error(
+                    error_buffer, error_buffer_len,
+                    "P2 volume-average gradient supports tet4, prism6, and hex8 elements");
+                return -1;
+            }
+        }
+        workspace->collection = std::make_unique<mfem::H1_FECollection>(
+            2, workspace->mesh->Dimension());
+        workspace->space = std::make_unique<mfem::FiniteElementSpace>(
+            workspace->mesh.get(), workspace->collection.get());
+        workspace->phi_dof_count =
+            static_cast<std::uint64_t>(workspace->space->GetTrueVSize());
+        workspace->element_count = static_cast<std::uint64_t>(workspace->mesh->GetNE());
+        if (workspace->phi_dof_count == 0u) {
+            write_p2_gradient_workspace_error(
+                error_buffer, error_buffer_len,
+                "P2 volume-average gradient workspace has no true DOFs");
+            return -1;
+        }
+        workspace->real_field = std::make_unique<mfem::GridFunction>(workspace->space.get());
+        workspace->imag_field = std::make_unique<mfem::GridFunction>(workspace->space.get());
+        for (int element = 0; element < workspace->mesh->GetNE(); ++element) {
+            const mfem::FiniteElement *fe = workspace->space->GetFE(element);
+            if (fe == nullptr || fe->GetOrder() != 2 || fe->GetDof() <= 0) {
+                write_p2_gradient_workspace_error(
+                    error_buffer, error_buffer_len,
+                    "P2 volume-average gradient workspace could not create an H1(P2) element basis");
+                return -1;
+            }
+        }
+        *out_phi_dof_count = workspace->phi_dof_count;
+        *out_element_count = workspace->element_count;
+        *out_workspace = workspace.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        write_p2_gradient_workspace_error(error_buffer, error_buffer_len, exception.what());
+    } catch (...) {
+        write_p2_gradient_workspace_error(
+            error_buffer, error_buffer_len,
+            "P2 volume-average gradient workspace creation failed with unknown exception");
+    }
+    return -1;
+}
+
+extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
+    void *opaque_workspace,
+    const double *phi_re,
+    const double *phi_im,
+    std::uint64_t phi_dof_count,
+    double *out_element_field_re_im,
+    std::uint64_t out_element_field_re_im_count,
+    char *error_buffer,
+    std::size_t error_buffer_len)
+{
+    write_p2_gradient_workspace_error(error_buffer, error_buffer_len, "");
+    if (opaque_workspace == nullptr || phi_re == nullptr || phi_im == nullptr ||
+        out_element_field_re_im == nullptr) {
+        write_p2_gradient_workspace_error(
+            error_buffer, error_buffer_len,
+            "P2 volume-average gradient evaluation requires non-null pointers");
+        return -1;
+    }
+    auto &workspace = *static_cast<P2VolumeAverageGradientWorkspace *>(opaque_workspace);
+    if (phi_dof_count != workspace.phi_dof_count ||
+        workspace.element_count > std::numeric_limits<std::uint64_t>::max() / 6u ||
+        out_element_field_re_im_count != 6u * workspace.element_count) {
+        write_p2_gradient_workspace_error(
+            error_buffer, error_buffer_len,
+            "P2 volume-average gradient input/output dimensions do not match workspace");
+        return -1;
+    }
+    try {
+        mfem::Vector real_true(static_cast<int>(workspace.phi_dof_count));
+        mfem::Vector imag_true(static_cast<int>(workspace.phi_dof_count));
+        for (std::uint64_t dof = 0u; dof < workspace.phi_dof_count; ++dof) {
+            if (!std::isfinite(phi_re[dof]) || !std::isfinite(phi_im[dof])) {
+                write_p2_gradient_workspace_error(
+                    error_buffer, error_buffer_len,
+                    "P2 volume-average gradient input contains a non-finite coefficient");
+                return -1;
+            }
+            real_true[static_cast<int>(dof)] = phi_re[dof];
+            imag_true[static_cast<int>(dof)] = phi_im[dof];
+        }
+        workspace.real_field->SetFromTrueDofs(real_true);
+        workspace.imag_field->SetFromTrueDofs(imag_true);
+
+        mfem::Vector grad_re(3), grad_im(3);
+        const auto output_index = [](std::uint64_t element, std::size_t axis) {
+            return static_cast<std::size_t>(element) * 6u + axis * 2u;
+        };
+        for (int element = 0; element < workspace.mesh->GetNE(); ++element) {
+            const mfem::FiniteElement *fe = workspace.space->GetFE(element);
+            mfem::ElementTransformation *transformation =
+                workspace.mesh->GetElementTransformation(element);
+            const mfem::IntegrationRule &rule = mfem::IntRules.Get(
+                fe->GetGeomType(), 2 * fe->GetOrder() + 4);
+            long double volume = 0.0L;
+            long double gradient_re[3] = {0.0L, 0.0L, 0.0L};
+            long double gradient_im[3] = {0.0L, 0.0L, 0.0L};
+            for (int q = 0; q < rule.GetNPoints(); ++q) {
+                const mfem::IntegrationPoint &point = rule.IntPoint(q);
+                transformation->SetIntPoint(&point);
+                const double jacobian_weight = transformation->Weight();
+                const double weight = point.weight * jacobian_weight;
+                if (!std::isfinite(jacobian_weight) || jacobian_weight <= 0.0 ||
+                    !std::isfinite(point.weight) || !std::isfinite(weight)) {
+                    write_p2_gradient_workspace_error(
+                        error_buffer, error_buffer_len,
+                        "P2 volume-average gradient requires finite quadrature weights and positive Jacobians");
+                    return -1;
+                }
+                workspace.real_field->GetGradient(*transformation, grad_re);
+                workspace.imag_field->GetGradient(*transformation, grad_im);
+                volume += static_cast<long double>(weight);
+                for (std::size_t axis = 0u; axis < 3u; ++axis) {
+                    if (!std::isfinite(grad_re[static_cast<int>(axis)]) ||
+                        !std::isfinite(grad_im[static_cast<int>(axis)])) {
+                        write_p2_gradient_workspace_error(
+                            error_buffer, error_buffer_len,
+                            "P2 volume-average gradient produced a non-finite element gradient");
+                        return -1;
+                    }
+                    gradient_re[axis] += static_cast<long double>(weight) *
+                        static_cast<long double>(grad_re[static_cast<int>(axis)]);
+                    gradient_im[axis] += static_cast<long double>(weight) *
+                        static_cast<long double>(grad_im[static_cast<int>(axis)]);
+                }
+            }
+            if (!(volume > 0.0L) || !std::isfinite(volume)) {
+                write_p2_gradient_workspace_error(
+                    error_buffer, error_buffer_len,
+                    "P2 volume-average gradient element has invalid volume");
+                return -1;
+            }
+            for (std::size_t axis = 0u; axis < 3u; ++axis) {
+                const double average_re = static_cast<double>(-gradient_re[axis] / volume);
+                const double average_im = static_cast<double>(-gradient_im[axis] / volume);
+                if (!std::isfinite(average_re) || !std::isfinite(average_im)) {
+                    write_p2_gradient_workspace_error(
+                        error_buffer, error_buffer_len,
+                        "P2 volume-average gradient element average is non-finite");
+                    return -1;
+                }
+                const std::size_t index = output_index(static_cast<std::uint64_t>(element), axis);
+                out_element_field_re_im[index] = average_re;
+                out_element_field_re_im[index + 1u] = average_im;
+            }
+        }
+        return 0;
+    } catch (const std::exception &exception) {
+        write_p2_gradient_workspace_error(error_buffer, error_buffer_len, exception.what());
+    } catch (...) {
+        write_p2_gradient_workspace_error(
+            error_buffer, error_buffer_len,
+            "P2 volume-average gradient evaluation failed with unknown exception");
+    }
+    return -1;
+}
+
+extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_periodic_dof_map_v1(
+    void *opaque_workspace,
+    const std::uint32_t *vertex_reduced_class,
+    std::uint64_t vertex_class_count,
+    const std::uint32_t *periodic_node_pairs,
+    std::uint64_t periodic_node_pairs_len,
+    std::uint32_t *out_dof_reduced_class,
+    std::uint32_t *out_dof_phase_vertex_pair,
+    std::uint64_t out_dof_count,
+    std::uint64_t *out_reduced_phi_dof_count,
+    char *error_buffer,
+    std::size_t error_buffer_len)
+{
+    write_p2_gradient_workspace_error(error_buffer, error_buffer_len, "");
+    if (opaque_workspace == nullptr || vertex_reduced_class == nullptr ||
+        vertex_class_count == 0u || out_dof_reduced_class == nullptr ||
+        out_dof_phase_vertex_pair == nullptr || out_reduced_phi_dof_count == nullptr) {
+        write_p2_gradient_workspace_error(
+            error_buffer, error_buffer_len,
+            "P2 periodic DOF map requires non-null workspace and output buffers");
+        return -1;
+    }
+    auto &workspace = *static_cast<P2VolumeAverageGradientWorkspace *>(opaque_workspace);
+    if (workspace.mesh == nullptr || workspace.space == nullptr ||
+        out_dof_count != workspace.phi_dof_count) {
+        write_p2_gradient_workspace_error(
+            error_buffer, error_buffer_len,
+            "P2 periodic DOF map output buffer length does not match workspace DOF count");
+        return -1;
+    }
+    try {
+        std::string error;
+        std::vector<std::array<double, 3>> vertex_translations;
+        if (!fullmag::fem::build_periodic_vertex_translations_from_mesh(
+                *workspace.mesh,
+                vertex_reduced_class,
+                vertex_class_count,
+                periodic_node_pairs,
+                periodic_node_pairs_len,
+                vertex_translations,
+                error)) {
+            write_p2_gradient_workspace_error(error_buffer, error_buffer_len, error.c_str());
+            return -1;
+        }
+        std::vector<std::uint32_t> dof_reduced_class;
+        std::vector<std::array<double, 3>> dof_translations;
+        std::vector<std::array<std::uint32_t, 2>> dof_phase_vertex_pairs;
+        std::uint64_t reduced_phi_count = 0u;
+        if (!fullmag::fem::build_periodic_potential_dof_classes(
+                *workspace.mesh,
+                *workspace.space,
+                vertex_reduced_class,
+                vertex_class_count,
+                vertex_translations,
+                dof_reduced_class,
+                dof_translations,
+                reduced_phi_count,
+                error,
+                &dof_phase_vertex_pairs)) {
+            write_p2_gradient_workspace_error(error_buffer, error_buffer_len, error.c_str());
+            return -1;
+        }
+        if (dof_reduced_class.size() != static_cast<std::size_t>(workspace.phi_dof_count) ||
+            dof_phase_vertex_pairs.size() != static_cast<std::size_t>(workspace.phi_dof_count)) {
+            write_p2_gradient_workspace_error(
+                error_buffer, error_buffer_len,
+                "P2 periodic DOF class map length mismatch");
+            return -1;
+        }
+        for (std::uint64_t d = 0u; d < workspace.phi_dof_count; ++d) {
+            out_dof_reduced_class[static_cast<std::size_t>(d)] =
+                dof_reduced_class[static_cast<std::size_t>(d)];
+            out_dof_phase_vertex_pair[2u * static_cast<std::size_t>(d)] =
+                dof_phase_vertex_pairs[static_cast<std::size_t>(d)][0];
+            out_dof_phase_vertex_pair[2u * static_cast<std::size_t>(d) + 1u] =
+                dof_phase_vertex_pairs[static_cast<std::size_t>(d)][1];
+        }
+        *out_reduced_phi_dof_count = reduced_phi_count;
+        return 0;
+    } catch (const std::exception &exception) {
+        write_p2_gradient_workspace_error(error_buffer, error_buffer_len, exception.what());
+    } catch (...) {
+        write_p2_gradient_workspace_error(
+            error_buffer, error_buffer_len,
+            "P2 periodic DOF map failed with unknown exception");
+    }
+    return -1;
+}
+
+extern "C" void fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(
+    void *opaque_workspace)
+{
+    delete static_cast<P2VolumeAverageGradientWorkspace *>(opaque_workspace);
+}
+
 } // namespace fullmag::fem::frequency_domain
+
+#else
+
+extern "C" int fullmag_fem_compute_p2_tet4_edge_dofs(
+    const fullmag_fem_mesh_desc *,
+    uint32_t *,
+    uint64_t,
+    uint64_t *,
+    char *error_buffer,
+    size_t error_buffer_len)
+{
+    if (error_buffer != nullptr && error_buffer_len > 0u) {
+        std::strncpy(error_buffer, "MFEM stack unavailable for P2 edge DOF map", error_buffer_len - 1u);
+        error_buffer[error_buffer_len - 1u] = '\0';
+    }
+    return -1;
+}
+
+extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_create_v1(
+    const fullmag_fem_mesh_desc *,
+    void **out_workspace,
+    std::uint64_t *out_phi_dof_count,
+    std::uint64_t *out_element_count,
+    char *error_buffer,
+    std::size_t error_buffer_len)
+{
+    if (out_workspace != nullptr) *out_workspace = nullptr;
+    if (out_phi_dof_count != nullptr) *out_phi_dof_count = 0u;
+    if (out_element_count != nullptr) *out_element_count = 0u;
+    if (error_buffer != nullptr && error_buffer_len > 0u) {
+        std::strncpy(error_buffer, "MFEM stack unavailable for P2 volume-average gradient", error_buffer_len - 1u);
+        error_buffer[error_buffer_len - 1u] = '\0';
+    }
+    return -1;
+}
+
+extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
+    void *,
+    const double *,
+    const double *,
+    std::uint64_t,
+    double *,
+    std::uint64_t,
+    char *error_buffer,
+    std::size_t error_buffer_len)
+{
+    if (error_buffer != nullptr && error_buffer_len > 0u) {
+        std::strncpy(error_buffer, "MFEM stack unavailable for P2 volume-average gradient", error_buffer_len - 1u);
+        error_buffer[error_buffer_len - 1u] = '\0';
+    }
+    return -1;
+}
+
+extern "C" int fullmag_fem_p2_volume_average_gradient_workspace_periodic_dof_map_v1(
+    void *,
+    const std::uint32_t *,
+    std::uint64_t,
+    const std::uint32_t *,
+    std::uint64_t,
+    std::uint32_t *,
+    std::uint32_t *,
+    std::uint64_t,
+    std::uint64_t *out_reduced_phi_dof_count,
+    char *error_buffer,
+    std::size_t error_buffer_len)
+{
+    if (out_reduced_phi_dof_count != nullptr) *out_reduced_phi_dof_count = 0u;
+    if (error_buffer != nullptr && error_buffer_len > 0u) {
+        std::strncpy(error_buffer, "MFEM stack unavailable for P2 periodic DOF map", error_buffer_len - 1u);
+        error_buffer[error_buffer_len - 1u] = '\0';
+    }
+    return -1;
+}
+
+extern "C" void fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(void *) {}
 
 #endif

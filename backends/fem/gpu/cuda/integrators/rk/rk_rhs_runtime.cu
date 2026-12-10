@@ -154,15 +154,25 @@ bool gpu_rk_accumulate_effective_field_for_magnetization(
             reason)) {
         return false;
     }
-    if (!gpu_rk_compute_legacy_sparse_exchange(
-            ctx.gpu_state.device,
-            m,
-            stream,
-            reason,
-            &ctx.gpu_state.execution_receipt,
-            &ctx.gpu_state.performance_counters,
-            compensated_exchange)) {
-        return false;
+    if (ctx.exchange.enabled) {
+        if (!gpu_rk_compute_legacy_sparse_exchange(
+                ctx.gpu_state.device,
+                m,
+                stream,
+                reason,
+                &ctx.gpu_state.execution_receipt,
+                &ctx.gpu_state.performance_counters,
+                compensated_exchange)) {
+            return false;
+        }
+    } else {
+        const size_t bytes = static_cast<size_t>(n) * sizeof(double);
+        auto &h_ex = ctx.gpu_state.device.fields.h_ex;
+        if (!cuda_ok(cudaMemsetAsync(h_ex.x, 0, bytes, stream), "zero h_ex.x", reason) ||
+            !cuda_ok(cudaMemsetAsync(h_ex.y, 0, bytes, stream), "zero h_ex.y", reason) ||
+            !cuda_ok(cudaMemsetAsync(h_ex.z, 0, bytes, stream), "zero h_ex.z", reason)) {
+            return false;
+        }
     }
     if (!exchange_timer.finish(reason)) {
         return false;

@@ -22,6 +22,9 @@ import type {
 
 export {
   defaultNvidiaGpuProbe,
+  detectVisibleNvidiaGpus,
+  isRealGpuUuid,
+  parseNvidiaSmiGpuList,
   ProcessTelemetryCollector,
   type CollectedTelemetry,
   type GpuProbeFn,

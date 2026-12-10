@@ -90,6 +90,10 @@ bool gpu_rk_has_discontinuous_or_host_drive(const Context &ctx)
         ctx.oersted.time_dep_kind >= FULLMAG_FEM_TIME_PULSE) {
         return true;
     }
+    if (ctx.oersted.has_scaled_basis_field &&
+        waveform_kind_is_discontinuous_or_host(ctx.oersted.scaled_envelope_kind)) {
+        return true;
+    }
     if (ctx.sot.enabled &&
         waveform_kind_is_discontinuous_or_host(ctx.sot.envelope_kind)) {
         return true;
@@ -154,6 +158,19 @@ uint64_t gpu_rk_fsal_operator_signature(const Context &ctx) noexcept
     signature = mix_signature(signature, ctx.zeeman.regional_drive_revision);
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.oersted.has_cylinder));
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.oersted.has_explicit_field));
+    signature = mix_signature(signature, static_cast<uint64_t>(ctx.oersted.has_scaled_basis_field));
+    signature = mix_signature(signature, ctx.oersted.scaled_basis_revision);
+    signature = mix_signature(signature, static_cast<uint64_t>(ctx.oersted.scaled_envelope_kind));
+    signature = mix_signature(signature, static_cast<uint64_t>(ctx.oersted.scaled_envelope_time_origin));
+    signature = mix_double(signature, ctx.oersted.scaled_envelope_value);
+    signature = mix_double(signature, ctx.oersted.scaled_envelope_amplitude);
+    signature = mix_double(signature, ctx.oersted.scaled_envelope_frequency_hz);
+    signature = mix_double(signature, ctx.oersted.scaled_envelope_phase_rad);
+    signature = mix_double(signature, ctx.oersted.scaled_envelope_offset);
+    signature = mix_double(signature, ctx.oersted.scaled_envelope_t_on_s);
+    signature = mix_double(signature, ctx.oersted.scaled_envelope_t_off_s);
+    signature = mix_double(signature, ctx.oersted.scaled_envelope_center_s);
+    signature = mix_double(signature, ctx.oersted.scaled_envelope_bandwidth_hz);
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.oersted.time_dep_kind));
     signature = mix_double(signature, ctx.oersted.current);
     signature = mix_double(signature, ctx.oersted.time_dep_freq);

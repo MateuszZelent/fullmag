@@ -289,15 +289,17 @@ pub(super) fn validate_eigen_path_selected_mode_artifacts(
                     });
                 }
             }
-            if potential
-                .get("representation_identity")
-                .and_then(Value::as_str)
-                == Some("open_k0_identity_map")
+            if matches!(
+                potential
+                    .get("representation_identity")
+                    .and_then(Value::as_str),
+                Some("open_k0_identity_map" | "open_k0_identity_map_h1_p2")
+            )
                 && indexed.contains_key(format!("{base}/potential_full.bin").as_str())
             {
                 return Err(RunError {
                     message: format!(
-                        "open_k0_identity_map v2 manifest must not emit potential_full.bin at {base}"
+                        "open-k0 identity-map v2 manifest must not emit potential_full.bin at {base}"
                     ),
                 });
             }
@@ -4149,7 +4151,7 @@ pub(super) fn eigen_path_solver_diagnostics(
     diagnostics
 }
 
-fn homogeneous_floquet_gpu_cudss_sample_identity<'a>(
+pub(super) fn homogeneous_floquet_gpu_cudss_sample_identity<'a>(
     plan: &FemEigenPlanIR,
     result: &'a crate::eigen::PathSolveResult,
 ) -> Option<&'a serde_json::Value> {
@@ -4172,11 +4174,9 @@ fn homogeneous_floquet_gpu_cudss_sample_identity<'a>(
         }
         None => false,
     };
-    if result.solver_model != crate::eigen::EigenSolverModel::ProductionGpuModalDeviceKrylov
-        || !result
-            .samples
-            .iter()
-            .all(|sample| sample.solver_model == result.solver_model)
+    if !result.samples.iter().all(|sample| {
+        sample.solver_model == crate::eigen::EigenSolverModel::ProductionGpuModalDeviceKrylov
+    })
         || !plan.enable_demag
         || !plan.operator.include_demag
         || !plan_has_nonzero_k
@@ -4669,12 +4669,11 @@ pub(super) fn materialize_selected_path_physical_potential_artifacts_for_profile
                         && demag_sidecars == 1
                 }
                 ModalStorageProfileIR::Scientific => {
+                    let demag_field = manifest.get("demag_field");
+                    let demag_storage = demag_field
+                        .and_then(|value| value.get("storage"))
+                        .and_then(Value::as_str);
                     let demag_ok = demag_sidecars == 0
-                        && manifest
-                            .get("demag_field")
-                            .and_then(|v| v.get("storage"))
-                            .and_then(Value::as_str)
-                            == Some("on_demand_p1_gradient")
                         && manifest
                             .get("demag_field")
                             .and_then(|v| v.get("path"))
@@ -4689,38 +4688,112 @@ pub(super) fn materialize_selected_path_physical_potential_artifacts_for_profile
                     let declared_sha = potential_obj
                         .and_then(|v| v.get("sha256"))
                         .and_then(Value::as_str);
+                    let zarr_chunk_matches = || {
+                        let expected_zarr_path = mode
+                            .get("coefficients")
+                            .and_then(|c| c.get("phi_reduced_complex_zarr_chunk_path"))
+                            .and_then(Value::as_str);
+                        let expected_zarr_sha = mode
+                            .get("coefficients")
+                            .and_then(|c| c.get("phi_reduced_complex_sha256"))
+                            .and_then(Value::as_str);
+                        declared_path.is_some()
+                            && declared_path == expected_zarr_path
+                            && declared_sha.is_some()
+                            && declared_sha == expected_zarr_sha
+                            && declared_path.is_some_and(|path| {
+                                let matching = artifacts
+                                    .iter()
+                                    .filter(|artifact| artifact.relative_path == path)
+                                    .collect::<Vec<_>>();
+                                matching.len() == 1
+                                    && declared_sha.is_some_and(|sha| {
+                                        format!(
+                                            "sha256:{:x}",
+                                            sha2::Sha256::digest(&matching[0].bytes)
+                                        ) == sha
+                                    })
+                            })
+                    };
                     let potential_ok = match rep {
                         Some("open_k0_identity_map") => {
-                            let expected_zarr_path = mode
-                                .get("coefficients")
-                                .and_then(|c| c.get("phi_reduced_complex_zarr_chunk_path"))
-                                .and_then(Value::as_str);
-                            let zarr_chunk_matches = declared_path.is_some()
-                                && declared_path == expected_zarr_path
-                                && declared_path.is_some_and(|p| {
-                                    let matching = artifacts
-                                        .iter()
-                                        .filter(|a| a.relative_path == p)
-                                        .collect::<Vec<_>>();
-                                    matching.len() == 1
-                                        && declared_sha.is_some_and(|sha| {
-                                            format!(
-                                                "sha256:{:x}",
-                                                sha2::Sha256::digest(&matching[0].bytes)
-                                            ) == sha
-                                        })
-                                });
                             potential_obj
                                 .and_then(|v| v.get("storage_format"))
                                 .and_then(Value::as_str)
                                 == Some("zarr_chunk")
                                 && potential_sidecars == 0
                                 && plan.mesh.periodic_node_pairs.is_empty()
-                                && zarr_chunk_matches
+                                && zarr_chunk_matches()
+                                && demag_storage == Some("on_demand_p1_gradient")
+                        }
+                        Some("open_k0_identity_map_h1_p2") => {
+                            let expected_count = mode
+                                .get("coefficients")
+                                .and_then(|coefficients| coefficients.get("phi_dof_count"))
+                                .and_then(Value::as_u64);
+                            let actual_count = potential_obj
+                                .and_then(|value| value.get("count"))
+                                .and_then(Value::as_u64);
+                            let expected_bytes = expected_count.and_then(|count| count.checked_mul(16));
+                            let actual_bytes = potential_obj
+                                .and_then(|value| value.get("byte_length"))
+                                .and_then(Value::as_u64);
+                            potential_obj
+                                .and_then(|value| value.get("storage_format"))
+                                .and_then(Value::as_str)
+                                == Some("zarr_chunk")
+                                && potential_obj
+                                    .and_then(|value| value.get("basis"))
+                                    .and_then(Value::as_str)
+                                    == Some("native_mfem_h1_p2")
+                                && potential_obj
+                                    .and_then(|value| value.get("dof_layout"))
+                                    .and_then(Value::as_str)
+                                    == Some("native_mfem_h1_p2_true_dof_order")
+                                && potential_obj
+                                    .and_then(|value| value.get("layout"))
+                                    .and_then(Value::as_str)
+                                    == Some("dof_major_real_imag")
+                                && potential_obj
+                                    .and_then(|value| value.get("association"))
+                                    .and_then(Value::as_str)
+                                    == Some("native_mfem_h1_p2_true_dofs")
+                                && potential_obj
+                                    .and_then(|value| value.get("source_order"))
+                                    .and_then(Value::as_u64)
+                                    == Some(2)
+                                && actual_count == expected_count
+                                && expected_count.is_some_and(|count| {
+                                    count > plan.mesh.nodes.len() as u64
+                                })
+                                && actual_bytes == expected_bytes
+                                && actual_bytes.is_some_and(|length| {
+                                    declared_path
+                                        .and_then(|path| {
+                                            artifacts
+                                                .iter()
+                                                .find(|artifact| artifact.relative_path == path)
+                                        })
+                                        .is_some_and(|artifact| artifact.bytes.len() as u64 == length)
+                                })
+                                && potential_obj
+                                    .and_then(|value| value.get("vertex_trace_count"))
+                                    .and_then(Value::as_u64)
+                                    == Some(plan.mesh.nodes.len() as u64)
+                                && potential_sidecars == 0
+                                && plan.mesh.periodic_node_pairs.is_empty()
+                                && zarr_chunk_matches()
+                                && demag_storage
+                                    == Some("on_demand_mfem_h1_p2_volume_average_gradient")
+                                && demag_field
+                                    .and_then(|value| value.get("association"))
+                                    .and_then(Value::as_str)
+                                    == Some("source_mesh_elements")
                         }
                         Some("expanded_full_potential") => {
                             declared_path == Some(potential_path.as_str())
                                 && potential_sidecars == 1
+                                && demag_storage == Some("on_demand_p1_gradient")
                         }
                         _ => false,
                     };
@@ -4809,7 +4882,7 @@ pub(super) fn materialize_selected_path_physical_potential_artifacts_for_profile
             .get("potential_representation")
             .and_then(Value::as_str)
             == Some("doubled_real_split_complex_coefficients");
-        let reduced = match (phi_real, phi_imag) {
+        let decoded_phi = match (phi_real, phi_imag) {
             (Some(real), Some(imag)) if !real.is_empty() || !imag.is_empty() => {
                 if real.len() != imag.len() {
                     return Err(RunError {
@@ -4866,27 +4939,6 @@ pub(super) fn materialize_selected_path_physical_potential_artifacts_for_profile
                 }
             }
         };
-        let reduced = if split_representation {
-            super::super::eigen_physical_potential::doubled_real_split_to_complex(
-                &reduced,
-                scalar_class_count.ok_or_else(|| RunError {
-                    message: "deferred physical-potential scalar class count is missing".into(),
-                })?,
-            )?
-        } else {
-            let expected_count = scalar_class_count.ok_or_else(|| RunError {
-                message: "deferred physical-potential scalar class count is missing".into(),
-            })?;
-            if reduced.len() != expected_count {
-                return Err(RunError {
-                    message: format!(
-                        "deferred physical-potential phi has {} coefficients; expected {expected_count} in {mode_path}",
-                        reduced.len(),
-                    ),
-                });
-            }
-            reduced
-        };
         let topology_ref = topology.as_ref().ok_or_else(|| RunError {
             message: "deferred physical-potential topology is missing".into(),
         })?;
@@ -4896,6 +4948,25 @@ pub(super) fn materialize_selected_path_physical_potential_artifacts_for_profile
         let scalar_class_count = scalar_class_count.ok_or_else(|| RunError {
             message: "deferred physical-potential scalar class count is missing".into(),
         })?;
+        let declared_phi_dof_count = mode
+            .get("coefficients")
+            .and_then(|coefficients| coefficients.get("phi_dof_count"))
+            .and_then(Value::as_u64)
+            .or_else(|| mode.get("phi_dof_count").and_then(Value::as_u64))
+            .unwrap_or(0);
+        // Native typed mode metadata currently records the true-DOF count. Use
+        // it to distinguish H1(P2) from the node-only P1 payload on older mode
+        // records that predate an explicit potential_order field.
+        let potential_order = mode
+            .get("potential_order")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| {
+                if declared_phi_dof_count > topology_ref.n_nodes as u64 {
+                    2
+                } else {
+                    1
+                }
+            });
         let point_plan = super::eigen_path_single_k_point_plan(plan, sample, false, None)?;
         let phases = super::super::eigen_mass_metric::canonical_shared_domain_phases(
             topology_ref,
@@ -4915,7 +4986,141 @@ pub(super) fn materialize_selected_path_physical_potential_artifacts_for_profile
         } else {
             None
         };
-        let generated =
+        let (reduced, p2_coefficients, p2_element_fields) = if potential_order == 2 {
+            let phi_reduced_all = if split_representation {
+                if decoded_phi.len() % 2 != 0 || decoded_phi.len() / 2 <= scalar_class_count {
+                    return Err(RunError {
+                        message: format!(
+                            "deferred H1(P2) doubled-real-split payload has invalid length {} in {mode_path}",
+                            decoded_phi.len()
+                        ),
+                    });
+                }
+                super::super::eigen_physical_potential::doubled_real_split_to_complex(
+                    &decoded_phi,
+                    decoded_phi.len() / 2,
+                )?
+            } else {
+                decoded_phi
+            };
+            let is_identity_open_map = scalar_class_count == topology_ref.n_nodes
+                && topology_ref.periodic_node_pairs.is_empty()
+                && scalar_classes_ref.len() == topology_ref.n_nodes
+                && phases.len() == topology_ref.n_nodes
+                && scalar_classes_ref
+                    .iter()
+                    .enumerate()
+                    .all(|(index, &class)| class as usize == index)
+                && phases.iter().all(|phase| {
+                    phase.re.to_bits() == 1.0_f64.to_bits()
+                        && phase.im.to_bits() == 0.0_f64.to_bits()
+                });
+            let mut workspace =
+                crate::native_fem::P2VolumeAverageGradientWorkspace::new(&plan.mesh)?;
+            if workspace.element_count() != topology_ref.n_elements {
+                return Err(RunError {
+                    message: format!(
+                        "deferred H1(P2) workspace element count {} does not match mesh element count {} for {mode_path}",
+                        workspace.element_count(),
+                        topology_ref.n_elements
+                    ),
+                });
+            }
+            let lifted_full = if is_identity_open_map {
+                if phi_reduced_all.len() != workspace.phi_dof_count()
+                    || (declared_phi_dof_count != 0
+                        && phi_reduced_all.len() as u64 != declared_phi_dof_count)
+                {
+                    return Err(RunError {
+                        message: format!(
+                            "deferred H1(P2) potential has {} coefficients; expected {} MFEM true DOFs for {mode_path}",
+                            phi_reduced_all.len(), workspace.phi_dof_count()
+                        ),
+                    });
+                }
+                phi_reduced_all.clone()
+            } else {
+                let periodic_map = workspace.periodic_dof_map(
+                    &plan.mesh,
+                    scalar_classes_ref,
+                    scalar_class_count,
+                )?;
+                if declared_phi_dof_count != 0
+                    && phi_reduced_all.len() as u64 != declared_phi_dof_count
+                {
+                    return Err(RunError {
+                        message: format!(
+                            "deferred periodic H1(P2) potential has {} coefficients; declared {} for {mode_path}",
+                            phi_reduced_all.len(), declared_phi_dof_count
+                        ),
+                    });
+                }
+                periodic_map.lift_reduced(&phi_reduced_all, &phases)?
+            };
+            let fields = if profile == ModalStorageProfileIR::Qualification {
+                let phi_re = lifted_full.iter().map(|value| value.re).collect::<Vec<_>>();
+                let phi_im = lifted_full.iter().map(|value| value.im).collect::<Vec<_>>();
+                Some(
+                    workspace
+                        .evaluate(&phi_re, &phi_im)?
+                        .into_iter()
+                        .map(|field| {
+                            [
+                                Complex64::new(field[0], field[1]),
+                                Complex64::new(field[2], field[3]),
+                                Complex64::new(field[4], field[5]),
+                            ]
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                None
+            };
+            let trace = phi_reduced_all[..scalar_class_count].to_vec();
+            (trace, Some(lifted_full), fields)
+        } else if potential_order == 1 {
+            let reduced = if split_representation {
+                super::super::eigen_physical_potential::doubled_real_split_to_complex(
+                    &decoded_phi,
+                    scalar_class_count,
+                )?
+            } else {
+                decoded_phi
+            };
+            if reduced.len() != scalar_class_count
+                || declared_phi_dof_count != 0 && reduced.len() as u64 != declared_phi_dof_count
+            {
+                return Err(RunError {
+                    message: format!(
+                        "deferred P1 phi has {} coefficients; expected {scalar_class_count} scalar classes in {mode_path}",
+                        reduced.len(),
+                    ),
+                });
+            }
+            (reduced, None, None)
+        } else {
+            return Err(RunError {
+                message: format!(
+                    "deferred physical-potential order {potential_order} is not supported in {mode_path}"
+                ),
+            });
+        };
+        let generated = if let Some(p2_coefficients) = p2_coefficients.as_deref() {
+            super::super::eigen_physical_potential::physical_potential_artifacts_for_profile_with_p2(
+                topology_ref,
+                &reduced,
+                scalar_class_count,
+                scalar_classes_ref,
+                &phases,
+                p2_coefficients,
+                p2_element_fields.as_deref(),
+                selected.sample_index,
+                selected.raw_mode_index,
+                &provenance,
+                profile,
+                open_k0_phi_zarr_ref,
+            )?
+        } else {
             super::super::eigen_physical_potential::physical_potential_artifacts_for_profile(
                 topology_ref,
                 &reduced,
@@ -4927,7 +5132,8 @@ pub(super) fn materialize_selected_path_physical_potential_artifacts_for_profile
                 &provenance,
                 profile,
                 open_k0_phi_zarr_ref,
-            )?;
+            )?
+        };
         for generated_artifact in generated {
             if let Some(existing) = artifacts
                 .iter()
@@ -6548,7 +6754,7 @@ mod deferred_physical_potential_tests {
         let mut sci_artifacts = base_artifacts;
         materialize_selected_path_physical_potential_artifacts_for_profile(
             &plan,
-            &[sample],
+            &[sample.clone()],
             &actual,
             &selected,
             ModalStorageProfileIR::Scientific,
@@ -6589,5 +6795,205 @@ mod deferred_physical_potential_tests {
             .flat_map(|c| c.re.to_le_bytes().into_iter().chain(c.im.to_le_bytes()))
             .collect();
         assert_eq!(reconstructed_bytes, *qual_demag);
+
+        // A manifest and chunk can agree with each other while disagreeing
+        // with the coefficient digest owned by the typed mode metadata.
+        // Rebinding must reject that mixed/stale coefficient payload.
+        let mut mismatched_phi_artifacts = sci_artifacts.clone();
+        let phi_chunk = mismatched_phi_artifacts
+            .iter_mut()
+            .find(|artifact| artifact.relative_path == phi_chunk_path)
+            .expect("Scientific mode retains its phi coefficient chunk");
+        phi_chunk.bytes[0] ^= 1;
+        let mismatched_sha = format!("sha256:{:x}", Sha256::digest(&phi_chunk.bytes));
+        let v2_manifest = mismatched_phi_artifacts
+            .iter_mut()
+            .find(|artifact| artifact.relative_path.ends_with("physical_potential.v2.json"))
+            .expect("Scientific mode has its physical-potential manifest");
+        let mut mismatched_manifest: Value = serde_json::from_slice(&v2_manifest.bytes).unwrap();
+        mismatched_manifest["potential"]["sha256"] = Value::String(mismatched_sha);
+        v2_manifest.bytes = serde_json::to_vec(&mismatched_manifest).unwrap();
+        assert!(materialize_selected_path_physical_potential_artifacts_for_profile(
+            &plan,
+            &[sample],
+            &actual,
+            &selected,
+            ModalStorageProfileIR::Scientific,
+            &mut mismatched_phi_artifacts,
+        )
+        .is_err());
+    }
+
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    #[test]
+    fn deferred_materialization_reassembles_scientific_and_qualification_h1_p2() {
+        use fullmag_ir::ModalStorageProfileIR;
+
+        let mut plan = crate::fem::eigen_tests::bounded_open_airbox_k0_execution_plan();
+        plan.mesh = fullmag_ir::MeshIR {
+            mesh_name: "deferred_p2_prism".to_string(),
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [0.0, 1.0, 1.0],
+            ],
+            cells: fullmag_ir::FemConnectivityIR {
+                types: vec![fullmag_ir::FemCellTypeIR::Prism6],
+                offsets: vec![0, 6],
+                nodes: vec![0, 1, 2, 3, 4, 5],
+                global_ordinals: vec![0],
+                mesh_parts: Vec::new(),
+            },
+            element_markers: vec![1],
+            facets: fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![[0, 1, 2]]),
+            boundary_markers: vec![1],
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            per_domain_quality: std::collections::HashMap::new(),
+        };
+        fullmag_ir::validate_mesh_for_execution(&plan.mesh).unwrap();
+        let topology = fullmag_engine::fem::MeshTopology::from_ir(&plan.mesh).unwrap();
+        let workspace =
+            crate::native_fem::P2VolumeAverageGradientWorkspace::new(&plan.mesh).unwrap();
+        assert_eq!(workspace.element_count(), topology.n_elements);
+        let phi = (0..workspace.phi_dof_count())
+            .map(|dof| Complex64::new(0.125 * (dof + 1) as f64, -0.0625 * dof as f64))
+            .collect::<Vec<_>>();
+        let phi_bytes = phi
+            .iter()
+            .flat_map(|value| {
+                value
+                    .re
+                    .to_le_bytes()
+                    .into_iter()
+                    .chain(value.im.to_le_bytes())
+            })
+            .collect::<Vec<_>>();
+        let phi_sha = format!("sha256:{:x}", Sha256::digest(&phi_bytes));
+        let phi_chunk_path =
+            "eigen/coefficients.zarr/sample_0005/mode_0001/phi_reduced_complex/0.0";
+        let source_mesh = plan.mesh.mixed_topology_fingerprint_v3().unwrap();
+        let operator_sig = format!("sha256:{}", "a".repeat(64));
+        let phase_sig = format!("sha256:{}", "b".repeat(64));
+        let mode_json = serde_json::json!({
+            "sample_index": 5,
+            "index": 1,
+            "raw_mode_index": 1,
+            "assembly_kind": "mfem_weak_form_shared_domain",
+            "potential_order": 2,
+            "phi_dof_count": phi.len(),
+            "source_mesh_topology_sha256": source_mesh,
+            "operator_input_signature_sha256": operator_sig,
+            "phase_constraint_sha256": phase_sig,
+            "coefficients": {
+                "phi_dof_count": phi.len(),
+                "phi_reduced_complex_zarr_chunk_path": phi_chunk_path,
+                "phi_reduced_complex_sha256": phi_sha,
+            }
+        });
+        let base_artifacts = vec![
+            AuxiliaryArtifact {
+                relative_path: "eigen/modes/sample_0005/mode_0001.json".into(),
+                bytes: serde_json::to_vec(&mode_json).unwrap(),
+            },
+            AuxiliaryArtifact {
+                relative_path:
+                    "eigen/mode_fields.zarr/sample_0005/mode_0001/vector_xyz_complex/0.0.0"
+                        .into(),
+                bytes: vec![0; topology.n_nodes * 3 * 16],
+            },
+            AuxiliaryArtifact {
+                relative_path: phi_chunk_path.into(),
+                bytes: phi_bytes.clone(),
+            },
+        ];
+        let sample = crate::eigen::KSampleDescriptor {
+            sample_index: 5,
+            label: Some("Gamma".into()),
+            segment_index: Some(0),
+            path_s: 0.0,
+            t_in_segment: 0.0,
+            k_vector: [0.0; 3],
+        };
+        let selected = BTreeSet::from([SampleModeId::new(5, 1)]);
+
+        let mut scientific = base_artifacts.clone();
+        materialize_selected_path_physical_potential_artifacts_for_profile(
+            &plan,
+            std::slice::from_ref(&sample),
+            &selected,
+            &selected,
+            ModalStorageProfileIR::Scientific,
+            &mut scientific,
+        )
+        .unwrap();
+        validate_eigen_path_selected_mode_artifacts(&scientific, &selected).unwrap();
+        let sci_manifest: Value = serde_json::from_slice(
+            &scientific
+                .iter()
+                .find(|artifact| artifact.relative_path.ends_with("physical_potential.v2.json"))
+                .unwrap()
+                .bytes,
+        )
+        .unwrap();
+        assert_eq!(sci_manifest["potential"]["path"], phi_chunk_path);
+        assert_eq!(sci_manifest["potential"]["basis"], "native_mfem_h1_p2");
+        assert_eq!(
+            sci_manifest["demag_field"]["storage"],
+            "on_demand_mfem_h1_p2_volume_average_gradient"
+        );
+        assert!(scientific.iter().all(|artifact| {
+            !artifact.relative_path.ends_with("potential_full.bin")
+                && !artifact.relative_path.ends_with("demag_element_full.bin")
+        }));
+
+        let mut qualification = base_artifacts;
+        let mut qualification_mode = mode_json;
+        qualification_mode["phi_real"] = serde_json::json!(phi.iter().map(|value| value.re).collect::<Vec<_>>());
+        qualification_mode["phi_imag"] = serde_json::json!(phi.iter().map(|value| value.im).collect::<Vec<_>>());
+        qualification[0].bytes = serde_json::to_vec(&qualification_mode).unwrap();
+        materialize_selected_path_physical_potential_artifacts_for_profile(
+            &plan,
+            std::slice::from_ref(&sample),
+            &selected,
+            &selected,
+            ModalStorageProfileIR::Qualification,
+            &mut qualification,
+        )
+        .unwrap();
+        validate_eigen_path_selected_mode_artifacts(&qualification, &selected).unwrap();
+        let qual_field = qualification
+            .iter()
+            .find(|artifact| artifact.relative_path.ends_with("demag_element_full.bin"))
+            .unwrap();
+        assert_eq!(qual_field.bytes.len(), topology.n_elements * 3 * 16);
+
+        let mut invalid_scientific = scientific.clone();
+        let manifest_artifact = invalid_scientific
+            .iter_mut()
+            .find(|artifact| artifact.relative_path.ends_with("physical_potential.v2.json"))
+            .unwrap();
+        let mut invalid_manifest: Value = serde_json::from_slice(&manifest_artifact.bytes).unwrap();
+        invalid_manifest["demag_field"]["storage"] = Value::String("on_demand_p1_gradient".into());
+        manifest_artifact.bytes = serde_json::to_vec(&invalid_manifest).unwrap();
+        assert!(materialize_selected_path_physical_potential_artifacts_for_profile(
+            &plan,
+            std::slice::from_ref(&sample),
+            &selected,
+            &selected,
+            ModalStorageProfileIR::Scientific,
+            &mut invalid_scientific,
+        )
+        .is_err());
+
+        let mut with_vertex_trace = scientific;
+        with_vertex_trace.push(AuxiliaryArtifact {
+            relative_path: "eigen/mode_fields/sample_0005/mode_0001/potential_full.bin".into(),
+            bytes: vec![0; topology.n_nodes * 16],
+        });
+        assert!(validate_eigen_path_selected_mode_artifacts(&with_vertex_trace, &selected).is_err());
     }
 }

@@ -840,8 +840,43 @@ function injectMumax3SweepParam(mx3Input: string, spec: SolverExecutionSpec): st
     const dimVal = rawNum !== null ? Math.round(rawNum) : Number.NaN;
     if (Number.isFinite(dimVal) && dimVal > 0) {
       const axisIdx = axisMatch[1]!.toLowerCase() === "nx" ? 0 : axisMatch[1]!.toLowerCase() === "ny" ? 1 : 2;
-      const assignExact = new RegExp(`^(\\s*)(${pname})(\\s*)(:?=)\\s*.*$`, "m");
-      const assignInsensitive = new RegExp(`^(\\s*)(${axisMatch[1]!})(\\s*)(:?=)\\s*.*$`, "im");
+      const assignExact = new RegExp(`^(\\s*)(${pname})(\\s*)(:?=)\\s*(.+)$`, "m");
+      const assignInsensitive = new RegExp(`^(\\s*)(${axisMatch[1]!})(\\s*)(:?=)\\s*(.+)$`, "im");
+
+      // Capture original grid dimension BEFORE updating SetGridsize/variable so we can
+      // preserve the physical magnet length L = N * cell when SetCellsize uses a numeric literal.
+      let oldDim: number | null = null;
+      const origGridMatch = mx3.match(/SetGridsize\s*\(([^)]+)\)/i);
+      const origGridParts = origGridMatch?.[1] ? splitTopLevelArgs(origGridMatch[1]) : null;
+      if (origGridParts && origGridParts.length === 3) {
+        const rawAxisArg = origGridParts[axisIdx]!.trim();
+        const directDim = parseSimpleNumberExpr(rawAxisArg);
+        if (directDim !== null && directDim > 0) {
+          oldDim = directDim;
+        } else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(rawAxisArg)) {
+          const varDefMatch = mx3.match(
+            new RegExp(`^\\s*${rawAxisArg}\\s*:?=\\s*([^\\n/]+)`, "m"),
+          );
+          if (varDefMatch?.[1]) {
+            const varDim = parseSimpleNumberExpr(varDefMatch[1].replace(/;.*$/, "").trim());
+            if (varDim !== null && varDim > 0) {
+              oldDim = varDim;
+            }
+          }
+        }
+      }
+      if (oldDim === null) {
+        const varFallback = mx3.match(assignExact) ?? mx3.match(assignInsensitive);
+        if (varFallback?.[5]) {
+          const parsedFallback = parseSimpleNumberExpr(
+            varFallback[5].replace(/\/\/.*$/, "").replace(/;.*$/, "").trim(),
+          );
+          if (parsedFallback !== null && parsedFallback > 0) {
+            oldDim = parsedFallback;
+          }
+        }
+      }
+
       let updatedVarAssignment = false;
       if (assignExact.test(mx3)) {
         mx3 = mx3.replace(assignExact, `$1$2$3$4 ${dimVal}`);
@@ -859,6 +894,30 @@ function injectMumax3SweepParam(mx3Input: string, spec: SolverExecutionSpec): st
         parts[axisIdx] = String(dimVal);
         return `SetGridsize(${parts[0]}, ${parts[1]}, ${parts[2]})`;
       });
+
+      // Keep physical magnet length L = oldDim * oldCell identical to Fullmag when SetCellsize
+      // specifies a numeric literal (not already a dynamic expression like L/nx).
+      if (oldDim !== null && oldDim > 0 && oldDim !== dimVal) {
+        const axisTokenRe = new RegExp(`\\b(?:${pname}|${axisMatch[1]!})\\b`, "i");
+        mx3 = mx3.replace(/SetCellsize\s*\(([^)]+)\)/i, (fullMatch, innerArgs: string) => {
+          const parts = splitTopLevelArgs(innerArgs);
+          if (!parts || parts.length !== 3) return fullMatch;
+          const cellArg = parts[axisIdx]!.trim();
+          if (axisTokenRe.test(cellArg)) {
+            return fullMatch;
+          }
+          const oldCell = parseSimpleNumberExpr(cellArg);
+          if (oldCell === null || oldCell <= 0) {
+            return fullMatch;
+          }
+          const newCell = (oldDim * oldCell) / dimVal;
+          if (!Number.isFinite(newCell) || newCell <= 0) {
+            return fullMatch;
+          }
+          parts[axisIdx] = formatScaledNumber(newCell);
+          return `SetCellsize(${parts[0]}, ${parts[1]}, ${parts[2]})`;
+        });
+      }
     }
     return `${mx3}\n`;
   }
@@ -887,7 +946,8 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   let anisUVal: [number, number, number] = [0, 0, 1];
   let dindVal = 0.0;
   let dbulkVal = 0.0;
-  let bExtVal: [number, number, number] | null = null;
+  let initialBExt: [number, number, number] | null = null;
+  let pendingBExt: [number, number, number] | null = null;
   let enableDemag = true;
   let initialAlpha = 0.02;
   let fixDtVal: number | null = null;
@@ -901,13 +961,13 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     readonly durationS: number | null;
     readonly alpha: number;
     readonly resetM: [number, number, number] | null;
+    readonly bExt: [number, number, number] | null;
     readonly line: number;
   }
 
   const stages: StagePlan[] = [];
   let currentAlpha = initialAlpha;
   let pendingMReset: [number, number, number] | null = null;
-  let seenInitialM = false;
   let seenStage = false;
   let initialMVec: [number, number, number] = [1, 0, 0];
 
@@ -1014,8 +1074,21 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
         if (parsed !== null) dbulkVal = parsed;
       } else if (lhs === "B_ext") {
         const parsedVec = parseMx3Vector3(rhs);
-        if (parsedVec !== null) {
-          bExtVal = parsedVec;
+        if (parsedVec === null) {
+          recordUnsupportedExpr(lineNo, "B_ext", "unsupported_vector_expression", rhs, "(0, 0, 0)");
+        } else if (!seenStage) {
+          initialBExt = parsedVec;
+        } else {
+          pendingBExt = parsedVec;
+          diagnostics.push({
+            line: lineNo,
+            construct: "mid_stage_field_change",
+            symbol: "B_ext",
+            message:
+              `Zmiana pola zewnetrznego 'B_ext = vector(${parsedVec.join(", ")})' po wczesniejszym etapie (linia ${lineNo}). ` +
+              "Wygenerowany skrypt Fullmaga aktualizuje study.b_ext(...) dokladnie przed kolejnym etapem.",
+            severity: "unsupported",
+          });
         }
       } else if (lhs === "anisU") {
         const parsedVec = parseMx3Vector3(rhs);
@@ -1064,10 +1137,9 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
         const parsedVec = parseMx3UniformInit(rhs);
         if (parsedVec === null) {
           recordUnsupportedExpr(lineNo, "m", "unsupported_initial_magnetization", rhs, "uniform(1, 0, 0)");
-        } else if (!seenStage && !seenInitialM) {
+        } else if (!seenStage) {
           initialMVec = parsedVec;
-          seenInitialM = true;
-        } else if (seenStage) {
+        } else {
           pendingMReset = parsedVec;
           diagnostics.push({
             line: lineNo,
@@ -1098,9 +1170,11 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
         durationS,
         alpha: currentAlpha,
         resetM: pendingMReset,
+        bExt: pendingBExt,
         line: lineNo,
       });
       pendingMReset = null;
+      pendingBExt = null;
       continue;
     }
 
@@ -1111,9 +1185,11 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
         durationS: null,
         alpha: currentAlpha,
         resetM: pendingMReset,
+        bExt: pendingBExt,
         line: lineNo,
       });
       pendingMReset = null;
+      pendingBExt = null;
       continue;
     }
 
@@ -1124,9 +1200,11 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
         durationS: null,
         alpha: currentAlpha,
         resetM: pendingMReset,
+        bExt: pendingBExt,
         line: lineNo,
       });
       pendingMReset = null;
+      pendingBExt = null;
       continue;
     }
 
@@ -1152,7 +1230,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   const effectiveStages: readonly StagePlan[] =
     stages.length > 0
       ? stages
-      : [{ kind: "run", durationS: 1e-9, alpha: initialAlpha, resetM: null, line: 1 }];
+      : [{ kind: "run", durationS: 1e-9, alpha: initialAlpha, resetM: null, bExt: null, line: 1 }];
 
   const fmtVec3 = (v: readonly [number, number, number]): string =>
     `(${formatPythonFloat(v[0])}, ${formatPythonFloat(v[1])}, ${formatPythonFloat(v[2])})`;
@@ -1168,7 +1246,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     "",
     'study = fm.study("mx3_translated_study")',
     'study.engine("fdm")',
-    'study.device("gpu", precision="double")',
+    'study.device("auto", precision="double")',
     'study.mode("strict")',
     "",
     "study.universe(",
@@ -1198,9 +1276,9 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   outLines.push(`film.m = fm.init.UniformMagnetization(${fmtVec3(initialMVec)})`);
   outLines.push("");
 
-  if (bExtVal !== null && (bExtVal[0] !== 0 || bExtVal[1] !== 0 || bExtVal[2] !== 0)) {
+  if (initialBExt !== null && (initialBExt[0] !== 0 || initialBExt[1] !== 0 || initialBExt[2] !== 0)) {
     outLines.push(
-      `study.b_ext(${formatScaledNumber(bExtVal[0])}, ${formatScaledNumber(bExtVal[1])}, ${formatScaledNumber(bExtVal[2])})`,
+      `study.b_ext(${formatScaledNumber(initialBExt[0])}, ${formatScaledNumber(initialBExt[1])}, ${formatScaledNumber(initialBExt[2])})`,
     );
   }
   outLines.push("study.exchange()");
@@ -1231,7 +1309,8 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     outLines.push("");
     const hasReset = st.resetM !== null;
     const hasAlphaChange = idx > 0 && Math.abs(st.alpha - prevAlpha) > 1e-15;
-    if (hasReset || hasAlphaChange) {
+    const hasBExtChange = st.bExt !== null;
+    if (hasReset || hasAlphaChange || hasBExtChange) {
       outLines.push(
         `# Stage ${stageNum} (.mx3 line ${formatPythonInt(st.line)}) — FIDELITY FIX: explicit state/parameter update`,
       );
@@ -1243,6 +1322,11 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     }
     if (hasAlphaChange) {
       outLines.push(`film.alpha = ${formatPythonFloat(st.alpha)}`);
+    }
+    if (st.bExt !== null) {
+      outLines.push(
+        `study.b_ext(${formatScaledNumber(st.bExt[0])}, ${formatScaledNumber(st.bExt[1])}, ${formatScaledNumber(st.bExt[2])})`,
+      );
     }
     prevAlpha = st.alpha;
 
@@ -1278,31 +1362,186 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   };
 }
 
+function stripPythonInlineComment(line: string): string {
+  let quote: string | null = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (quote) {
+      if (ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === "#") {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function scanPythonStatementEnd(lines: readonly string[], startLine: number): number {
+  let depth = 0;
+  let started = false;
+  let quote: string | null = null;
+  for (let i = startLine; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    for (let pos = 0; pos < line.length; pos += 1) {
+      const ch = line[pos]!;
+      if (quote) {
+        if (ch === "\\") {
+          pos += 1;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === "#") break;
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+      if (ch === "(" || ch === "[" || ch === "{") {
+        depth += 1;
+        started = true;
+      } else if (ch === ")" || ch === "]" || ch === "}") {
+        depth = Math.max(0, depth - 1);
+      }
+    }
+    if (started && depth === 0) {
+      return i;
+    }
+    if (!started && i === startLine && !/\\\s*$/.test(stripPythonInlineComment(line))) {
+      return i;
+    }
+  }
+  return startLine;
+}
+
+interface PythonCallSpan {
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly indent: string;
+  readonly fullText: string;
+  readonly innerArgs: string;
+}
+
+function findPythonCallSpan(source: string, callRegex: RegExp): PythonCallSpan | null {
+  const lines = source.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (!callRegex.test(line)) continue;
+    const endLine = scanPythonStatementEnd(lines, i);
+    const fullText = lines.slice(i, endLine + 1).join("\n");
+    const indent = (line.match(/^(\s*)/)?.[1]) ?? "";
+    const openIdx = fullText.indexOf("(");
+    if (openIdx === -1) return null;
+    // Locate the closing ')' matching openIdx (respecting strings and comments).
+    let depth = 0;
+    let quote: string | null = null;
+    let inComment = false;
+    let closeIdx = -1;
+    for (let pos = openIdx; pos < fullText.length; pos += 1) {
+      const ch = fullText[pos]!;
+      if (inComment) {
+        if (ch === "\n") inComment = false;
+        continue;
+      }
+      if (quote) {
+        if (ch === "\\") {
+          pos += 1;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === "#") {
+        inComment = true;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+      if (ch === "(") {
+        depth += 1;
+      } else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0) {
+          closeIdx = pos;
+          break;
+        }
+      }
+    }
+    if (closeIdx === -1) return null;
+    return {
+      startLine: i,
+      endLine,
+      indent,
+      fullText,
+      innerArgs: fullText.slice(openIdx + 1, closeIdx),
+    };
+  }
+  return null;
+}
+
+function splitPythonTopLevelArgs(inner: string): string[] | null {
+  const args: string[] = [];
+  let depth = 0;
+  let quote: string | null = null;
+  let inComment = false;
+  let start = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (inComment) {
+      if (ch === "\n") inComment = false;
+      continue;
+    }
+    if (quote) {
+      if (ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "#") {
+      inComment = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") {
+      depth += 1;
+    } else if (ch === ")" || ch === "]" || ch === "}") {
+      depth -= 1;
+      if (depth < 0) return null;
+    } else if (ch === "," && depth === 0) {
+      const piece = inner.slice(start, i).trim();
+      if (piece) args.push(piece);
+      start = i + 1;
+    }
+  }
+  if (depth !== 0 || quote !== null) return null;
+  const tail = inner.slice(start).trim();
+  if (tail) args.push(tail);
+  return args;
+}
+
 function stripCallStatement(source: string, callRegex: RegExp): string {
   const lines = source.split("\n");
   const out: string[] = [];
   let i = 0;
   while (i < lines.length) {
-    const line = lines[i]!;
-    if (callRegex.test(line)) {
-      let depth = 0;
-      let started = false;
-      while (i < lines.length) {
-        const cur = lines[i]!.replace(/#.*$/, "");
-        for (const ch of cur) {
-          if (ch === "(") {
-            depth += 1;
-            started = true;
-          } else if (ch === ")") {
-            depth = Math.max(0, depth - 1);
-          }
-        }
-        i += 1;
-        if (started && depth === 0) break;
-      }
+    if (callRegex.test(lines[i]!)) {
+      const endLine = scanPythonStatementEnd(lines, i);
+      i = endLine + 1;
       continue;
     }
-    out.push(line);
+    out.push(lines[i]!);
     i += 1;
   }
   return out.join("\n");
@@ -1318,22 +1557,7 @@ function replaceOrInsertCall(
   const lines = source.split("\n");
   for (let i = 0; i < lines.length; i += 1) {
     if (callRegex.test(lines[i]!)) {
-      let endIdx = i;
-      let depth = 0;
-      let started = false;
-      while (endIdx < lines.length) {
-        const cur = lines[endIdx]!.replace(/#.*$/, "");
-        for (const ch of cur) {
-          if (ch === "(") {
-            depth += 1;
-            started = true;
-          } else if (ch === ")") {
-            depth = Math.max(0, depth - 1);
-          }
-        }
-        if (started && depth === 0) break;
-        endIdx += 1;
-      }
+      const endIdx = scanPythonStatementEnd(lines, i);
       const next = [...lines.slice(0, i), ...replacement.split("\n"), ...lines.slice(endIdx + 1)];
       return next.join("\n");
     }
@@ -1341,22 +1565,7 @@ function replaceOrInsertCall(
 
   for (let i = 0; i < lines.length; i += 1) {
     if (anchorRegex.test(lines[i]!)) {
-      let endIdx = i;
-      let depth = 0;
-      let started = false;
-      while (endIdx < lines.length) {
-        const cur = lines[endIdx]!.replace(/#.*$/, "");
-        for (const ch of cur) {
-          if (ch === "(") {
-            depth += 1;
-            started = true;
-          } else if (ch === ")") {
-            depth = Math.max(0, depth - 1);
-          }
-        }
-        if (started && depth === 0) break;
-        endIdx += 1;
-      }
+      const endIdx = scanPythonStatementEnd(lines, i);
       const insertAt = position === "after" ? endIdx + 1 : i;
       const next = [...lines.slice(0, insertAt), ...replacement.split("\n"), ...lines.slice(insertAt)];
       return next.join("\n");
@@ -1365,30 +1574,178 @@ function replaceOrInsertCall(
   return `${source.trimEnd()}\n${replacement}\n`;
 }
 
-function extractBoxDimensionsFromStudy(source: string): [number, number, number] | null {
-  const boxMatch = source.match(/fm\.Box\s*\(([^)]+)\)/);
-  if (boxMatch?.[1]) {
-    const inner = boxMatch[1].replace(/size\s*=\s*\(([^)]+)\)/, "$1");
-    const parts = splitTopLevelArgs(inner);
-    if (parts && parts.length >= 3) {
-      const lx = parseSimpleNumberExpr(parts[0]!);
-      const ly = parseSimpleNumberExpr(parts[1]!);
-      const lz = parseSimpleNumberExpr(parts[2]!);
-      if (lx !== null && ly !== null && lz !== null && lx > 0 && ly > 0 && lz > 0) {
-        return [lx, ly, lz];
+function extractNumericConstantsFromPython(source: string): Map<string, number> {
+  const constants = new Map<string, number>([["pi", Math.PI]]);
+  const lines = source.split("\n");
+  for (const rawLine of lines) {
+    const clean = stripPythonInlineComment(rawLine).trim();
+    if (!clean || clean.startsWith("def ") || clean.startsWith("class ") || clean.startsWith("import ") || clean.startsWith("from ")) {
+      continue;
+    }
+    const eqIdx = clean.indexOf("=");
+    if (eqIdx <= 0 || clean[eqIdx + 1] === "=" || /[<>!+\-*/]/.test(clean[eqIdx - 1]!)) {
+      continue;
+    }
+    const lhsRaw = clean.slice(0, eqIdx).trim();
+    const rhsRaw = clean.slice(eqIdx + 1).trim();
+    const lhsNames = lhsRaw.split(",").map((s) => s.trim());
+    if (!lhsNames.every((n) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(n))) {
+      continue;
+    }
+    const rhsParts = lhsNames.length > 1 ? splitPythonTopLevelArgs(rhsRaw) : [rhsRaw];
+    if (!rhsParts || rhsParts.length !== lhsNames.length) continue;
+    for (let k = 0; k < lhsNames.length; k += 1) {
+      const evaluated = evalNumericExprWithConstants(rhsParts[k]!, constants);
+      if (evaluated !== null && Number.isFinite(evaluated)) {
+        constants.set(lhsNames[k]!, evaluated);
       }
     }
   }
-  const uniMatch = source.match(/size\s*=\s*\(\s*([^,()]+)\s*,\s*([^,()]+)\s*,\s*([^,()]+)\s*\)/);
-  if (uniMatch) {
-    const lx = parseSimpleNumberExpr(uniMatch[1]!);
-    const ly = parseSimpleNumberExpr(uniMatch[2]!);
-    const lz = parseSimpleNumberExpr(uniMatch[3]!);
-    if (lx !== null && ly !== null && lz !== null && lx > 0 && ly > 0 && lz > 0) {
-      return [lx, ly, lz];
+  return constants;
+}
+
+function evalNumericExprWithConstants(expr: string, constants: ReadonlyMap<string, number>): number | null {
+  const substituted = expr
+    .replace(/(\d)_(\d)/g, "$1$2")
+    .replace(/\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (token) => {
+      const val = constants.get(token);
+      return val !== undefined ? `(${String(val)})` : token;
+    });
+  return parseSimpleNumberExpr(substituted);
+}
+
+function extractBalancedInnerFromOffset(source: string, openParenIdx: number): string | null {
+  if (openParenIdx < 0 || source[openParenIdx] !== "(") return null;
+  let depth = 0;
+  let quote: string | null = null;
+  let inComment = false;
+  for (let i = openParenIdx; i < source.length; i += 1) {
+    const ch = source[i]!;
+    if (inComment) {
+      if (ch === "\n") inComment = false;
+      continue;
+    }
+    if (quote) {
+      if (ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "#") {
+      inComment = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        return source.slice(openParenIdx + 1, i);
+      }
     }
   }
   return null;
+}
+
+function parseTripleFromArgs(
+  args: readonly string[],
+  constants: ReadonlyMap<string, number>,
+): [number, number, number] | null {
+  if (args.length < 3) return null;
+  const x = evalNumericExprWithConstants(args[0]!, constants);
+  const y = evalNumericExprWithConstants(args[1]!, constants);
+  const z = evalNumericExprWithConstants(args[2]!, constants);
+  if (x !== null && y !== null && z !== null && x > 0 && y > 0 && z > 0) {
+    return [x, y, z];
+  }
+  return null;
+}
+
+function extractBoxDimensionsFromStudy(
+  source: string,
+  constants?: ReadonlyMap<string, number>,
+): [number, number, number] | null {
+  const env = constants ?? extractNumericConstantsFromPython(source);
+  const geomRe = /\bfm\.Box\s*\(/g;
+  let match: RegExpExecArray | null;
+  while ((match = geomRe.exec(source)) !== null) {
+    const openIdx = match.index + match[0].length - 1;
+    const inner = extractBalancedInnerFromOffset(source, openIdx);
+    if (!inner) continue;
+    const parts = splitPythonTopLevelArgs(inner);
+    if (!parts) continue;
+    const sizeArg = parts.find((p) => /^size\s*=/.test(p));
+    if (sizeArg) {
+      const tupleOpen = sizeArg.indexOf("(");
+      const tupleInner = tupleOpen >= 0 ? extractBalancedInnerFromOffset(sizeArg, tupleOpen) : null;
+      const tupleParts = tupleInner ? splitPythonTopLevelArgs(tupleInner) : null;
+      const parsed = tupleParts ? parseTripleFromArgs(tupleParts, env) : null;
+      if (parsed) return parsed;
+    }
+    const positional = parts.filter((p) => !/^[A-Za-z_]\w*\s*=/.test(p));
+    if (positional.length === 1 && positional[0]!.startsWith("(")) {
+      const tupleInner = extractBalancedInnerFromOffset(positional[0]!, 0);
+      const tupleParts = tupleInner ? splitPythonTopLevelArgs(tupleInner) : null;
+      const parsed = tupleParts ? parseTripleFromArgs(tupleParts, env) : null;
+      if (parsed) return parsed;
+    }
+    const parsedPos = parseTripleFromArgs(positional, env);
+    if (parsedPos) return parsedPos;
+  }
+
+  const uniSpan = findPythonCallSpan(source, /^\s*[A-Za-z_]\w*\.universe\s*\(/);
+  if (uniSpan) {
+    const parts = splitPythonTopLevelArgs(uniSpan.innerArgs);
+    const sizeArg = parts?.find((p) => /^size\s*=/.test(p));
+    if (sizeArg) {
+      const tupleOpen = sizeArg.indexOf("(");
+      const tupleInner = tupleOpen >= 0 ? extractBalancedInnerFromOffset(sizeArg, tupleOpen) : null;
+      const tupleParts = tupleInner ? splitPythonTopLevelArgs(tupleInner) : null;
+      const parsed = tupleParts ? parseTripleFromArgs(tupleParts, env) : null;
+      if (parsed) return parsed;
+    }
+  }
+  return null;
+}
+
+function extractCellDimensionsFromStudy(
+  source: string,
+  studyVar: string,
+  constants: ReadonlyMap<string, number>,
+): [number, number, number] | null {
+  const cellSpan = findPythonCallSpan(source, new RegExp(`^\\s*${studyVar}\\.cell\\s*\\(`));
+  if (!cellSpan) return null;
+  const parts = splitPythonTopLevelArgs(cellSpan.innerArgs);
+  if (!parts) return null;
+  return parseTripleFromArgs(parts, constants);
+}
+
+function extractUniverseCenterExpr(source: string, studyVar: string): string {
+  const uniSpan = findPythonCallSpan(source, new RegExp(`^\\s*${studyVar}\\.universe\\s*\\(`));
+  if (!uniSpan) return "(0.0, 0.0, 0.0)";
+  const parts = splitPythonTopLevelArgs(uniSpan.innerArgs);
+  const centerArg = parts?.find((p) => /^center\s*=/.test(p));
+  if (!centerArg) return "(0.0, 0.0, 0.0)";
+  const val = centerArg.replace(/^center\s*=\s*/, "").trim();
+  return val || "(0.0, 0.0, 0.0)";
+}
+
+function isDemagExplicitlyDisabled(source: string, studyVar: string): boolean {
+  if (new RegExp(`^\\s*${studyVar}\\.disable_demag\\s*\\(`, "m").test(source)) {
+    return true;
+  }
+  const demagSpan = findPythonCallSpan(source, new RegExp(`^\\s*${studyVar}\\.demag\\s*\\(`));
+  if (!demagSpan) return false;
+  const parts = splitPythonTopLevelArgs(demagSpan.innerArgs) ?? [];
+  return parts.some(
+    (arg) => /^enabled\s*=\s*False\b/.test(arg) || arg === "False",
+  );
 }
 
 function updateStudySolverCall(
@@ -1396,10 +1753,10 @@ function updateStudySolverCall(
   studyVar: string,
   integrator: string | null | undefined,
   sweepDtS: number | null,
+  dtConstUpdated = false,
 ): string {
-  const solverRe = new RegExp(`^(\\s*)${studyVar}\\.solver\\(([^\\n)]*)\\)`, "m");
-  const match = source.match(solverRe);
-  if (!match) {
+  const span = findPythonCallSpan(source, new RegExp(`^\\s*${studyVar}\\.solver\\s*\\(`));
+  if (!span) {
     const parts: string[] = [];
     if (integrator) parts.push(`integrator=${pyStringLiteral(integrator)}`);
     if (sweepDtS !== null) parts.push(`fix_dt=${formatScaledNumber(sweepDtS)}`);
@@ -1413,23 +1770,48 @@ function updateStudySolverCall(
     );
   }
 
-  let argsText = (match[2] ?? "").trim();
+  const parsedArgs = splitPythonTopLevelArgs(span.innerArgs);
+  if (!parsedArgs) return source;
+  const args = [...parsedArgs];
+
   if (integrator) {
-    if (/\bintegrator\s*=/.test(argsText)) {
-      argsText = argsText.replace(/\bintegrator\s*=\s*(?:"[^"]*"|'[^']*')/, `integrator=${pyStringLiteral(integrator)}`);
+    const intIdx = args.findIndex((a) => /^integrator\s*=/.test(a));
+    const replacement = `integrator=${pyStringLiteral(integrator)}`;
+    if (intIdx >= 0) {
+      args[intIdx] = replacement;
     } else {
-      argsText = argsText ? `${argsText}, integrator=${pyStringLiteral(integrator)}` : `integrator=${pyStringLiteral(integrator)}`;
+      args.push(replacement);
     }
   }
+
   if (sweepDtS !== null) {
     const dtLiteral = formatScaledNumber(sweepDtS);
-    if (/\bfix_dt\s*=/.test(argsText)) {
-      argsText = argsText.replace(/\bfix_dt\s*=\s*[^,)]+/, `fix_dt=${dtLiteral}`);
+    const fixDtIdx = args.findIndex((a) => /^(?:fix_dt|dt)\s*=/.test(a));
+    if (fixDtIdx >= 0) {
+      const existingVal = args[fixDtIdx]!.replace(/^(?:fix_dt|dt)\s*=\s*/, "").trim();
+      if (!(dtConstUpdated && existingVal === "DT")) {
+        args[fixDtIdx] = `fix_dt=${dtLiteral}`;
+      }
     } else {
-      argsText = argsText ? `${argsText}, fix_dt=${dtLiteral}` : `fix_dt=${dtLiteral}`;
+      args.push(`fix_dt=${dtLiteral}`);
     }
   }
-  return source.replace(solverRe, `$1${studyVar}.solver(${argsText})`);
+
+  const isMultiline = span.endLine > span.startLine;
+  const formattedCall = isMultiline
+    ? [
+        `${span.indent}${studyVar}.solver(`,
+        ...args.map((a) => `${span.indent}    ${a},`),
+        `${span.indent})`,
+      ].join("\n")
+    : `${span.indent}${studyVar}.solver(${args.join(", ")})`;
+
+  const lines = source.split("\n");
+  return [
+    ...lines.slice(0, span.startLine),
+    ...formattedCall.split("\n"),
+    ...lines.slice(span.endLine + 1),
+  ].join("\n");
 }
 
 function safePositiveNumber(val: unknown, fallback: number): number {
@@ -1453,7 +1835,6 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
       ? (spec.fem_airbox ?? DEFAULT_AIRBOX)
       : null;
 
-  const boxDims = extractBoxDimensionsFromStudy(baseStudyPy);
   let code = baseStudyPy.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trimEnd();
 
   // Strip any previous auto-generated variant banner comments to stay idempotent.
@@ -1486,28 +1867,41 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
   const sweepName = (spec.sweep_param_name ?? "").trim();
   const sweepSi = resolveSweepNumericSi(spec);
   let sweepDtS: number | null = null;
+  let dtConstUpdated = false;
+  let sweepSpatialAxis: 0 | 1 | 2 | null = null;
+  let sweepSpatialCount: number | null = null;
+
   if (sweepName && sweepSi !== null) {
     if (/^(?:dt|fix_dt|fixdt)$/i.test(sweepName)) {
       sweepDtS = sweepSi;
       if (/^\s*DT\s*=\s*[^\n]+$/m.test(code)) {
         code = code.replace(/^(\s*DT\s*=\s*)[^\n]+$/m, `$1${formatScaledNumber(sweepSi)}`);
+        dtConstUpdated = true;
       }
     } else if (/^(?:nx|ny|nz)$/i.test(sweepName)) {
       const dimInt = Math.max(1, Math.round(sweepSi));
+      const axis = (sweepName.toLowerCase() === "nx" ? 0 : sweepName.toLowerCase() === "ny" ? 1 : 2) as 0 | 1 | 2;
+      sweepSpatialAxis = axis;
+      sweepSpatialCount = dimInt;
       const upperName = sweepName.toUpperCase();
       const constRe = new RegExp(`^(\\s*(?:${upperName}|${sweepName})\\s*=\\s*)[^\\n]+$`, "m");
       if (constRe.test(code)) {
         code = code.replace(constRe, `$1${dimInt}`);
-      } else if (!isFem && boxDims) {
-        const axis = sweepName.toLowerCase() === "nx" ? 0 : sweepName.toLowerCase() === "ny" ? 1 : 2;
-        const cellMatch = code.match(new RegExp(`${studyVar}\\.cell\\(([^)]+)\\)`));
-        const cellParts = cellMatch?.[1] ? splitTopLevelArgs(cellMatch[1]) : null;
-        if (cellParts && cellParts.length === 3) {
-          cellParts[axis] = formatScaledNumber(boxDims[axis]! / dimInt);
-          code = code.replace(
-            new RegExp(`${studyVar}\\.cell\\([^)]+\\)`),
-            `${studyVar}.cell(${cellParts.join(", ")})`,
-          );
+      } else if (!isFem) {
+        const preConstants = extractNumericConstantsFromPython(code);
+        const preBoxDims = extractBoxDimensionsFromStudy(code, preConstants);
+        if (preBoxDims) {
+          const cellSpan = findPythonCallSpan(code, new RegExp(`^\\s*${studyVar}\\.cell\\s*\\(`));
+          const cellParts = cellSpan ? splitPythonTopLevelArgs(cellSpan.innerArgs) : null;
+          if (cellParts && cellParts.length === 3) {
+            cellParts[axis] = formatScaledNumber(preBoxDims[axis]! / dimInt);
+            const lines = code.split("\n");
+            code = [
+              ...lines.slice(0, cellSpan!.startLine),
+              `${cellSpan!.indent}${studyVar}.cell(${cellParts.join(", ")})`,
+              ...lines.slice(cellSpan!.endLine + 1),
+            ].join("\n");
+          }
         }
       }
     } else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(sweepName)) {
@@ -1519,33 +1913,79 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
     }
   }
 
+  // Resolve numeric constants, box dimensions, and cell dimensions AFTER sweep constant updates.
+  const constants = extractNumericConstantsFromPython(code);
+  const boxDims = extractBoxDimensionsFromStudy(code, constants);
+  const cellDims = extractCellDimensionsFromStudy(code, studyVar, constants);
+  const existingCenterExpr = extractUniverseCenterExpr(code, studyVar);
+
   // 3. Discretization-specific canonical Fullmag DSL blocks (FDM vs FEM Airbox vs FEM Fredkin-Koehler)
-  const demagDisabled = new RegExp(`^\\s*${studyVar}\\.disable_demag\\s*\\(`, "m").test(code);
+  const demagDisabled = isDemagExplicitlyDisabled(code, studyVar);
 
   if (isFem) {
     // FEM does not use study.cell(...)
-    code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.cell\\(`));
+    code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.cell\\s*\\(`));
 
-    const hmaxM = safePositiveNumber(airbox?.hmax_nm ?? DEFAULT_AIRBOX.hmax_nm, DEFAULT_AIRBOX.hmax_nm) * 1.0e-9;
-    const hminM = safePositiveNumber(airbox?.hmin_nm ?? DEFAULT_AIRBOX.hmin_nm ?? 2.0, 2.0) * 1.0e-9;
+    const airboxHmaxM =
+      safePositiveNumber(airbox?.hmax_nm ?? DEFAULT_AIRBOX.hmax_nm, DEFAULT_AIRBOX.hmax_nm) * 1.0e-9;
+    const airboxHminM =
+      safePositiveNumber(airbox?.hmin_nm ?? DEFAULT_AIRBOX.hmin_nm ?? 2.0, 2.0) * 1.0e-9;
     const growth = safePositiveNumber(airbox?.growth_rate ?? DEFAULT_AIRBOX.growth_rate, DEFAULT_AIRBOX.growth_rate);
     const pad = safePositiveNumber(airbox?.padding_factor ?? DEFAULT_AIRBOX.padding_factor, DEFAULT_AIRBOX.padding_factor);
 
+    // Refine FEM body mesh monotonically with spatial sweep NX/NY/NZ when active.
+    const sweepMeshH =
+      sweepSpatialAxis !== null && sweepSpatialCount !== null && boxDims
+        ? boxDims[sweepSpatialAxis]! / sweepSpatialCount
+        : null;
+    const bodyHmaxM =
+      sweepMeshH !== null && sweepMeshH > 0
+        ? sweepMeshH
+        : airbox
+          ? airboxHmaxM
+          : cellDims
+            ? Math.min(cellDims[0], cellDims[1])
+            : airboxHmaxM;
+    const bodyHminM =
+      sweepMeshH !== null && sweepMeshH > 0
+        ? Math.min(airboxHminM, bodyHmaxM * 0.5)
+        : Math.min(airboxHminM, bodyHmaxM);
+    // Grade the outer airbox mesh coarser than the magnetic body so geometric growth_rate
+    // avoids meshing the entire vacuum domain uniformly at the fine magnetic element size.
+    const airboxDims: [number, number, number] | null = boxDims
+      ? [
+          boxDims[0] * pad,
+          boxDims[1] * pad,
+          Math.max(boxDims[2] * pad, Math.min(boxDims[0], boxDims[1])),
+        ]
+      : null;
+    const minAirboxSpan = airboxDims ? Math.min(airboxDims[0], airboxDims[1], airboxDims[2]) : null;
+    const uniHmaxM = Math.max(
+      airboxHmaxM,
+      bodyHmaxM * 4.0,
+      minAirboxSpan !== null ? minAirboxSpan * 0.25 : 0.0,
+    );
+
     if (airbox) {
-      const uniSizeExpr = boxDims
-        ? `(${formatScaledNumber(boxDims[0] * pad)}, ${formatScaledNumber(boxDims[1] * pad)}, ${formatScaledNumber(Math.max(boxDims[2] * pad, Math.min(boxDims[0], boxDims[1])))})`
-        : `(3.0 * L, 3.0 * W, 3.0 * W)`;
-      const universeBlock = [
-        `${studyVar}.universe(`,
-        '    mode="manual",',
-        `    size=${uniSizeExpr},`,
-        "    center=(0.0, 0.0, 0.0),",
-        "    padding=(0.0, 0.0, 0.0),",
-        ")",
-      ].join("\n");
+      const universeBlock = airboxDims
+        ? [
+            `${studyVar}.universe(`,
+            '    mode="manual",',
+            `    size=(${formatScaledNumber(airboxDims[0])}, ${formatScaledNumber(airboxDims[1])}, ${formatScaledNumber(airboxDims[2])}),`,
+            `    center=${existingCenterExpr},`,
+            "    padding=(0.0, 0.0, 0.0),",
+            ")",
+          ].join("\n")
+        : [
+            `${studyVar}.universe(`,
+            '    mode="auto",',
+            `    center=${existingCenterExpr},`,
+            `    padding=(${formatScaledNumber(uniHmaxM * pad)}, ${formatScaledNumber(uniHmaxM * pad)}, ${formatScaledNumber(uniHmaxM * pad)}),`,
+            ")",
+          ].join("\n");
       const universeMeshBlock = [
         `${studyVar}.universe.mesh(`,
-        `    maximum_element_size=${formatScaledNumber(hmaxM)},`,
+        `    maximum_element_size=${formatScaledNumber(uniHmaxM)},`,
         `    growth_rate=${formatPythonFloat(growth)},`,
         '    grading="geometric",',
         ")",
@@ -1553,105 +1993,137 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
 
       code = replaceOrInsertCall(
         code,
-        new RegExp(`^\\s*${studyVar}\\.universe\\(`),
+        new RegExp(`^\\s*${studyVar}\\.universe\\s*\\(`),
         universeBlock,
-        new RegExp(`^\\s*${studyVar}\\.mode\\(`),
+        new RegExp(`^\\s*${studyVar}\\.mode\\s*\\(`),
         "after",
       );
       code = replaceOrInsertCall(
         code,
-        new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\(`),
+        new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\s*\\(`),
         universeMeshBlock,
-        new RegExp(`^\\s*${studyVar}\\.universe\\(`),
+        new RegExp(`^\\s*${studyVar}\\.universe\\s*\\(`),
         "after",
       );
     } else {
       // Fredkin-Koehler BEM-FEM uses body-only mesh (NO airbox universe).
-      code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\(`));
-      code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\(`));
-      code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\(`));
+      code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\s*\\(`));
+      code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\s*\\(`));
+      code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\s*\\(`));
     }
 
-    const bodyMeshBlock = [
-      `${bodyVar}.mesh.thin_film(`,
-      `    minimum_element_size=${formatScaledNumber(hminM)},`,
-      `    maximum_element_size=${formatScaledNumber(hmaxM)},`,
-      `    interface_maximum_element_size=${formatScaledNumber(hminM)},`,
-      "    layers=1,",
-      "    order=1,",
-      '    topology="tetrahedral",',
-      ")",
-    ].join("\n");
-    code = replaceOrInsertCall(
-      code,
-      new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\(`),
-      bodyMeshBlock,
-      new RegExp(`^\\s*${bodyVar}\\.m\\s*=`),
-      "after",
-    );
+    // Choose thin_film() ONLY for genuine thin-film slab geometries (both lateral dimensions >= 4 * thickness)
+    // WITH an explicit airbox universe (`_gmsh_swept.py` requires an airbox for layered tetrahedral Box),
+    // and bound interface_maximum_element_size strictly below half of the smaller lateral dimension.
+    // For body-only Fredkin-Koehler (no airbox), rods (e.g. 64 x 4 x 4 nm), cubes, spheres, or non-Box shapes,
+    // use standard 3D body.mesh(...).
+    const sortedDims = boxDims ? [...boxDims].sort((a, b) => b - a) : null;
+    const isThinFilmGeometry =
+      sortedDims !== null && sortedDims[2]! > 0 && sortedDims[1]! >= 4.0 * sortedDims[2]!;
+    const useThinFilmMesh = isThinFilmGeometry && airbox !== null;
+
+    const bodyMeshBlock = useThinFilmMesh
+      ? (() => {
+          const interfaceH = Math.min(bodyHminM, 0.25 * sortedDims[1]!);
+          return [
+            `${bodyVar}.mesh.thin_film(`,
+            `    minimum_element_size=${formatScaledNumber(bodyHminM)},`,
+            `    maximum_element_size=${formatScaledNumber(bodyHmaxM)},`,
+            `    interface_maximum_element_size=${formatScaledNumber(interfaceH)},`,
+            "    layers=1,",
+            "    order=1,",
+            '    topology="tetrahedral",',
+            ")",
+          ].join("\n");
+        })()
+      : [
+          `${bodyVar}.mesh(`,
+          `    minimum_element_size=${formatScaledNumber(bodyHminM)},`,
+          `    maximum_element_size=${formatScaledNumber(bodyHmaxM)},`,
+          "    order=1,",
+          ")",
+        ].join("\n");
+
+    // Strip any alternate body mesh form before inserting/replacing so thin_film and mesh never duplicate.
+    if (useThinFilmMesh) {
+      code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\s*\\(`));
+      code = replaceOrInsertCall(
+        code,
+        new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`),
+        bodyMeshBlock,
+        new RegExp(`^\\s*${bodyVar}\\.m\\s*=`),
+        "after",
+      );
+    } else {
+      code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`));
+      code = replaceOrInsertCall(
+        code,
+        new RegExp(`^\\s*${bodyVar}\\.mesh\\s*\\(`),
+        bodyMeshBlock,
+        new RegExp(`^\\s*${bodyVar}\\.m\\s*=`),
+        "after",
+      );
+    }
 
     if (!demagDisabled) {
       const realization = demagStrategy === "fredkin_koehler" ? "fredkin_koehler" : (airbox?.boundary ?? demagStrategy ?? "poisson_robin");
       code = replaceOrInsertCall(
         code,
-        new RegExp(`^\\s*${studyVar}\\.demag\\(`),
+        new RegExp(`^\\s*${studyVar}\\.demag\\s*\\(`),
         `${studyVar}.demag(realization=${pyStringLiteral(realization)})`,
-        new RegExp(`^\\s*${studyVar}\\.exchange\\(`),
+        new RegExp(`^\\s*${studyVar}\\.exchange\\s*\\(`),
         "after",
       );
       if (airbox) {
         code = replaceOrInsertCall(
           code,
-          new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\(`),
+          new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\s*\\(`),
           `${studyVar}.fem_demag_solver(solver="CG", preconditioner="AMG", rtol=1.0e-12, max_iterations=1000)`,
-          new RegExp(`^\\s*${studyVar}\\.demag\\(`),
+          new RegExp(`^\\s*${studyVar}\\.demag\\s*\\(`),
           "after",
         );
       }
-    } else if (airbox) {
-      code = replaceOrInsertCall(
-        code,
-        new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\(`),
-        `${studyVar}.fem_demag_solver(solver="CG", preconditioner="AMG", rtol=1.0e-12, max_iterations=1000)`,
-        new RegExp(`^\\s*${studyVar}\\.disable_demag\\(`),
-        "after",
-      );
+    } else {
+      // Preserve explicitly disabled demag (disable_demag() or demag(enabled=False)) untouched
+      // and avoid injecting an unused FEM demag Poisson solver.
+      code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\s*\\(`));
     }
 
-    code = updateStudySolverCall(code, studyVar, spec.integrator, sweepDtS);
+    code = updateStudySolverCall(code, studyVar, spec.integrator, sweepDtS, dtConstUpdated);
     code = replaceOrInsertCall(
       code,
-      new RegExp(`^\\s*${studyVar}\\.build_domain_mesh\\(`),
+      new RegExp(`^\\s*${studyVar}\\.build_domain_mesh\\s*\\(`),
       `${studyVar}.build_domain_mesh()`,
-      new RegExp(`^\\s*${studyVar}\\.solver\\(`),
+      new RegExp(`^\\s*${studyVar}\\.solver\\s*\\(`),
       "after",
     );
   } else {
     // FDM structured grid: strip FEM-only mesh/airbox/solver directives cleanly.
-    code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\(`));
-    code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\(`));
-    code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\(`));
-    code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.build_domain_mesh\\(`));
+    code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\s*\\(`));
+    code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`));
+    code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\s*\\(`));
+    code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\s*\\(`));
+    code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.build_domain_mesh\\s*\\(`));
 
-    if (!new RegExp(`^\\s*${studyVar}\\.cell\\(`, "m").test(code)) {
+    if (!new RegExp(`^\\s*${studyVar}\\.cell\\s*\\(`, "m").test(code)) {
       code = replaceOrInsertCall(
         code,
-        new RegExp(`^\\s*${studyVar}\\.cell\\(`),
+        new RegExp(`^\\s*${studyVar}\\.cell\\s*\\(`),
         `${studyVar}.cell(4.0e-9, 4.0e-9, 4.0e-9)`,
-        new RegExp(`^\\s*${studyVar}\\.(?:universe|mode)\\(`),
+        new RegExp(`^\\s*${studyVar}\\.(?:universe|mode)\\s*\\(`),
         "after",
       );
     }
-    if (!demagDisabled && new RegExp(`^\\s*${studyVar}\\.demag\\(`, "m").test(code)) {
+    if (!demagDisabled && new RegExp(`^\\s*${studyVar}\\.demag\\s*\\(`, "m").test(code)) {
       code = replaceOrInsertCall(
         code,
-        new RegExp(`^\\s*${studyVar}\\.demag\\(`),
+        new RegExp(`^\\s*${studyVar}\\.demag\\s*\\(`),
         `${studyVar}.demag()`,
-        new RegExp(`^\\s*${studyVar}\\.exchange\\(`),
+        new RegExp(`^\\s*${studyVar}\\.exchange\\s*\\(`),
         "after",
       );
     }
-    code = updateStudySolverCall(code, studyVar, spec.integrator, sweepDtS);
+    code = updateStudySolverCall(code, studyVar, spec.integrator, sweepDtS, dtConstUpdated);
   }
 
   // Collapse any runs of 3+ blank lines left by stripped blocks.

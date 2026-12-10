@@ -2,6 +2,7 @@
 #include "gpu/frequency_domain/modal_augmented_ritz.hpp"
 
 #if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
+#include "frequency_domain/modal_gpu_attestation_runtime_identity.hpp"
 #include "gpu/frequency_domain/modal_augmented_window.hpp"
 #include "gpu/frequency_domain/modal_augmented_window_count.hpp"
 #include "gpu/frequency_domain/modal_cudss_shift.hpp"
@@ -489,11 +490,22 @@ void verify_gpu_floquet_modal_pencil()
         require(std::abs(window->modes.front().frequency_hz - exact_hz) / exact_hz < 1.0e-10,
                 "Floquet augmented frequency_window lost < 1e-10 eigenfrequency parity");
 
+        require(fullmag_fem_modal_gpu_path_cache_begin_v1() == FULLMAG_FEM_OK,
+                "cannot begin Floquet KPath cache");
+        require(fullmag_fem_modal_gpu_path_cache_begin_v1() == FULLMAG_FEM_ERR_INVALID,
+                "nested path cache must preserve the existing owner");
+        std::array<std::uint8_t, 32> sample_identity{1};
+        std::uint64_t token = 0;
+        fd::ModalGpuNativeScopeReportV1 scope_report{};
+        require(fd::begin_modal_gpu_native_scope_v1(sample_identity.data(), &token),
+                "cannot start first native sample scope");
         auto published = std::make_unique<fd::PoissonAirboxModalEigenResult>();
         const std::array<double, 3> k_vec{0.25, 0.0, 0.0};
         require(fd::solve_floquet_airbox_modal_eigen_gpu_augmented(
                     window_problem, view, k_vec, mu0, published.get()) == fd::FrequencyDomainStatus::ok,
                 published->error_message);
+        require(fd::finish_modal_gpu_native_scope_v1(token, &scope_report),
+                "first native sample must release its own resources");
         const char *diag = published->diagnostics_json;
         require(published->window_complete && published->accepted_mode_count == 1u &&
                     std::strstr(diag, "\"spectrum_completeness\":\"certified_window\"") != nullptr &&
@@ -517,10 +529,15 @@ void verify_gpu_floquet_modal_pencil()
         dtn_problem.operator_input_digest = nullptr;
 
         auto kpt2 = std::make_unique<fd::PoissonAirboxModalEigenResult>();
+        sample_identity[0] = 2;
+        require(fd::begin_modal_gpu_native_scope_v1(sample_identity.data(), &token),
+                "cannot start second native sample scope");
         const std::array<double, 3> k_vec_2{0.5, 0.0, 0.0};
         require(fd::solve_floquet_airbox_modal_eigen_gpu_augmented(
                     dtn_problem, view, k_vec_2, mu0, kpt2.get()) == fd::FrequencyDomainStatus::ok,
                 kpt2->error_message);
+        require(fd::finish_modal_gpu_native_scope_v1(token, &scope_report),
+                "second native sample must release its own resources");
         require(kpt2->full_residual_certified &&
                     kpt2->eigen_residual_relative <= dtn_problem.residual_tolerance &&
                     kpt2->reconstructed_full_descriptor_backward_error == kpt2->eigen_residual_relative &&
@@ -529,6 +546,16 @@ void verify_gpu_floquet_modal_pencil()
         require(std::strstr(kpt2->diagnostics_json, "\"cudss_symbolic_analysis_count\":0") != nullptr &&
                     std::strstr(kpt2->diagnostics_json, "\"cudss_symbolic_analysis_reused\":true") != nullptr,
                 "O-3: second KPath point with same sparsity pattern must reuse cuDSS symbolic analysis");
+        fullmag_fem_modal_gpu_path_cache_end_v1();
+        require(fullmag_fem_modal_gpu_path_cache_begin_v1() == FULLMAG_FEM_OK,
+                "cannot begin the subsequent independent KPath");
+        auto fresh = std::make_unique<fd::PoissonAirboxModalEigenResult>();
+        require(fd::solve_floquet_airbox_modal_eigen_gpu_augmented(
+                    window_problem, view, k_vec, mu0, fresh.get()) == fd::FrequencyDomainStatus::ok,
+                fresh->error_message);
+        require(std::strstr(fresh->diagnostics_json, "\"cudss_symbolic_analysis_count\":1") != nullptr,
+                "a new KPath must acquire fresh cuDSS factors");
+        fullmag_fem_modal_gpu_path_cache_end_v1();
         std::fprintf(stderr, "C-1/R-9/O-3 GPU Floquet DtN Robin, null safety, and KPath symbolic reuse passed!\n");
     }
 #endif

@@ -271,7 +271,9 @@ pub(super) fn execute_fem_eigen_path_single_k(
             validate_modal_solver_policy_admission(plan, true, true)?;
             if let Some(handoff) = source_relax_handoff {
                 let prepared = prepare_single_k_stage_continuation(plan, handoff)?;
-                if !native_gpu_shared_domain_modal_supported(&prepared) {
+                if !native_gpu_shared_domain_modal_supported(&prepared)
+                    && !native_gpu_modal_window_has_floquet_dynamic_demag_path(&prepared)
+                {
                     return Err(RunError {
                         message: "relax_to_eigen_handoff_requires_shared_domain_modal_execution"
                             .to_string(),
@@ -1509,7 +1511,9 @@ pub(crate) fn execute_gpu_fem_eigen_with_progress_and_stage_handoff_and_producer
         );
     }
     let prepared = prepare_single_k_stage_continuation(plan, handoff)?;
-    if !native_gpu_shared_domain_modal_supported(&prepared) {
+    if !native_gpu_shared_domain_modal_supported(&prepared)
+        && !native_gpu_modal_window_has_floquet_dynamic_demag_path(&prepared)
+    {
         return Err(RunError {
             message: "relax_to_eigen_handoff_requires_shared_domain_modal_execution".to_string(),
         });
@@ -2592,8 +2596,15 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
         interrupt_after_materialization!(action, "writing_artifacts");
     }
 
-    let mut fourier_projector =
-        StreamingFourierProjector::from_outputs(outputs, &plan.mesh, &topology.magnetic_node_volumes)?;
+    let mut fourier_projector = StreamingFourierProjector::from_outputs_with_context(
+        outputs,
+        &plan.mesh,
+        &topology.magnetic_node_volumes,
+        Some(&plan.material),
+        &plan.object_segments,
+        &plan.mesh_parts,
+        artifact_sample_index,
+    )?;
 
     let (storage_profile, legacy_export) = resolve_modal_storage_profile(outputs);
     let emit_legacy_compat =
@@ -2728,7 +2739,16 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
         let frequency_hz = angular_frequency_real / (2.0 * std::f64::consts::PI);
         let frequency_imag_hz = angular_frequency_imag / (2.0 * std::f64::consts::PI);
         if let Some(projector) = fourier_projector.as_mut() {
-            projector.project_mode(mode_index, frequency_hz, frequency_imag_hz, &real, &imag);
+            projector.project_mode(
+                mode_index,
+                frequency_hz,
+                frequency_imag_hz,
+                &real,
+                &imag,
+                u32::try_from(mode_index)
+                    .ok()
+                    .is_some_and(|index| requested_modes.contains(&index)),
+            );
         }
         let damping_included = matches!(plan.damping_policy, EigenDampingPolicyIR::Include);
         let phasor_convention = if damping_included {
@@ -2965,7 +2985,7 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
         auxiliary_artifacts.push(json_artifact("eigen/spectrum.json", &summary_payload)?);
     }
     if let Some(projector) = fourier_projector {
-        auxiliary_artifacts.push(projector.into_artifact()?);
+        auxiliary_artifacts.extend(projector.into_artifacts()?);
     }
     auxiliary_artifacts.push(json_artifact(
         "eigen/metadata/eigen_summary.json",

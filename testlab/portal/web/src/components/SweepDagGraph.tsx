@@ -649,15 +649,26 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
             </div>
 
             <div className="tl-fact-tile">
-              <span className="tl-fact-tile__label">Czas, zasoby i worker</span>
+              <span className="tl-fact-tile__label">Czas, zasoby, host i GPU</span>
               <span className="tl-fact-tile__value tl-mono">
                 <Clock size={11} style={{ verticalAlign: "-1px", marginRight: 4 }} aria-hidden="true" />
                 {formatDurationMs(selectedNode.duration_ms)} · VRAM: {formatBytes(selectedNode.vram_peak_bytes)} · RAM:{" "}
                 {formatBytes(selectedNode.ram_peak_bytes)}
               </span>
-              <span style={{ fontSize: 11, color: "var(--fm-text-secondary)" }}>
-                Worker: {selectedNode.worker_id ?? "oczekuje"}
+              <span style={{ fontSize: 11, color: "var(--fm-text-secondary)", fontFamily: "var(--fm-font-mono)" }}>
+                Host: {selectedNode.host_node_id ?? "—"} · Worker: {selectedNode.worker_id ?? "oczekuje"}
+                {(selectedNode.commit_sha ?? activeCampaign.target_commit_sha)
+                  ? ` · SHA: ${(selectedNode.commit_sha ?? activeCampaign.target_commit_sha)!.slice(0, 8)}`
+                  : ""}
               </span>
+              {selectedNode.gpu_model || selectedNode.gpu_uuid ? (
+                <span
+                  style={{ fontSize: 10.5, color: "var(--fm-text-muted)", fontFamily: "var(--fm-font-mono)" }}
+                  title={selectedNode.gpu_uuid ?? undefined}
+                >
+                  GPU: {selectedNode.gpu_model ?? "CUDA"} ({selectedNode.gpu_uuid ?? "—"})
+                </span>
+              ) : null}
             </div>
           </div>
         </div>

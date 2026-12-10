@@ -71,6 +71,7 @@ jobs:
 
       - name: Verify optimized regional convergence gate
         run: |
+          python -B -m unittest discover -s scripts -p test_fullmagvalid_regional_exchange.py -v
           python -B -m unittest discover -s scripts/benchmarks -p test_regional_fdm_fem_convergence.py -v
           python -B -m unittest discover -s scripts/benchmarks -p test_fdm_regional_drive_density_abi_checks.py -v
 
@@ -116,6 +117,7 @@ jobs:
         run: >-
           python -m pytest -q
           packages/fullmag-py/tests/test_eigen_scene_merge_contract.py
+          packages/fullmag-py/tests/test_eigen_fourier_and_contracts.py
           packages/fullmag-py/tests/test_scene_document_problem_ir.py
           packages/fullmag-py/tests/test_absorbing_boundary.py
           packages/fullmag-py/tests/test_mesh_stl_fallback_owner_binding.py

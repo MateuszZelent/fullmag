@@ -519,6 +519,18 @@ def _render_output_statements(
                     fp_kwargs.append(f"k_max={_py_number(fp.k_max_rad_per_m)}")
                     fp_kwargs.append(f"count={fp.count}")
                     ctor = "fm.FourierProjection.line"
+                elif fp.k_grid_kind == "plane":
+                    fp_kwargs.append(f"e1={_py_literal(fp.e1)}")
+                    fp_kwargs.append(f"e2={_py_literal(fp.e2)}")
+                    fp_kwargs.append(f"k1_min={_py_number(fp.k1_min_rad_per_m)}")
+                    fp_kwargs.append(f"k1_max={_py_number(fp.k1_max_rad_per_m)}")
+                    fp_kwargs.append(f"n1={fp.n1}")
+                    fp_kwargs.append(f"k2_min={_py_number(fp.k2_min_rad_per_m)}")
+                    fp_kwargs.append(f"k2_max={_py_number(fp.k2_max_rad_per_m)}")
+                    fp_kwargs.append(f"n2={fp.n2}")
+                    if fp.origin_rad_per_m != (0.0, 0.0, 0.0):
+                        fp_kwargs.append(f"origin={_py_literal(fp.origin_rad_per_m)}")
+                    ctor = "fm.FourierProjection.plane"
                 else:
                     fp_kwargs.append(
                         f"k_vectors={_py_literal(list(fp.k_vectors_rad_per_m))}"
@@ -530,6 +542,16 @@ def _render_output_statements(
                     fp_kwargs.append(f"weighting={_py_repr(fp.weighting)}")
                 if fp.include_complex_amplitudes:
                     fp_kwargs.append("include_complex_amplitudes=True")
+                if fp.observable is not None:
+                    fp_kwargs.append(f"observable={_py_repr(fp.observable)}")
+                if fp.normalization is not None:
+                    fp_kwargs.append(f"normalization={_py_repr(fp.normalization)}")
+                if fp.window is not None:
+                    fp_kwargs.append(f"window={_py_repr(fp.window)}")
+                if fp.region_id is not None:
+                    fp_kwargs.append(f"region_id={_py_repr(fp.region_id)}")
+                if fp.phase_origin_m is not None:
+                    fp_kwargs.append(f"phase_origin_m={_py_literal(fp.phase_origin_m)}")
                 kwargs.append(f"fourier_projection={ctor}({', '.join(fp_kwargs)})")
             suffix = f", {', '.join(kwargs)}" if kwargs else ""
             lines.append(f"{_surface_call(surface, 'save')}(\"spectrum\"{suffix})")

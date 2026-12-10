@@ -75,7 +75,7 @@ pub use antenna_validity::{
     antenna_waveform_bandwidth_notes, classify_antenna_waveform_bandwidth,
 };
 pub use error::PlanError;
-pub use fem::damping_on_geometry_mesh;
+pub use fem::{damping_on_geometry_mesh, eigen_policy_floquet_phase_is_nontrivial};
 pub use material::validate_absorbing_region_boundary;
 pub use mtj::{
     has_any_mtj_feature, has_mtj_m1_fdm_interfaces, resolve_fdm_multilayer_mtj_interfaces,

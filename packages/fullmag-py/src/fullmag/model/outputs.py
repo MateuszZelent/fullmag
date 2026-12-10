@@ -261,6 +261,9 @@ class SaveResponse:
 
 _SUPPORTED_FOURIER_COMPONENTS = ("x", "y", "z")
 _SUPPORTED_FOURIER_WEIGHTINGS = {"fem_volume"}
+_SUPPORTED_FOURIER_OBSERVABLES = {"delta_m", "delta_M"}
+_SUPPORTED_FOURIER_NORMALIZATIONS = {"v1_fem_volume", "v2_volume_weighted_mean"}
+_SUPPORTED_FOURIER_WINDOWS = {"uniform", "hann", "tukey"}
 
 
 def _normalize_finite_vec3_output(
@@ -305,6 +308,20 @@ class FourierProjection:
     components: tuple[str, ...] = ("x", "y", "z")
     weighting: str = "fem_volume"
     include_complex_amplitudes: bool = False
+    origin_rad_per_m: tuple[float, float, float] | None = None
+    e1: tuple[float, float, float] | None = None
+    e2: tuple[float, float, float] | None = None
+    k1_min_rad_per_m: float | None = None
+    k1_max_rad_per_m: float | None = None
+    n1: int | None = None
+    k2_min_rad_per_m: float | None = None
+    k2_max_rad_per_m: float | None = None
+    n2: int | None = None
+    observable: str | None = None
+    normalization: str | None = None
+    window: str | None = None
+    region_id: str | None = None
+    phase_origin_m: tuple[float, float, float] | None = None
 
     @classmethod
     def line(
@@ -317,6 +334,11 @@ class FourierProjection:
         components: Sequence[str] = ("x", "y", "z"),
         weighting: str = "fem_volume",
         include_complex_amplitudes: bool = False,
+        observable: str | None = None,
+        normalization: str | None = None,
+        window: str | None = None,
+        region_id: str | None = None,
+        phase_origin_m: Sequence[float] | None = None,
     ) -> "FourierProjection":
         """Build a uniform 1D k-grid along ``direction`` (rad/m)."""
         return cls(
@@ -328,6 +350,15 @@ class FourierProjection:
             components=tuple(components),
             weighting=weighting,
             include_complex_amplitudes=include_complex_amplitudes,
+            observable=observable,
+            normalization=normalization,
+            window=window,
+            region_id=region_id,
+            phase_origin_m=(
+                _normalize_finite_vec3_output(phase_origin_m, "phase_origin_m")
+                if phase_origin_m is not None
+                else None
+            ),
         )
 
     @classmethod
@@ -338,6 +369,11 @@ class FourierProjection:
         components: Sequence[str] = ("x", "y", "z"),
         weighting: str = "fem_volume",
         include_complex_amplitudes: bool = False,
+        observable: str | None = None,
+        normalization: str | None = None,
+        window: str | None = None,
+        region_id: str | None = None,
+        phase_origin_m: Sequence[float] | None = None,
     ) -> "FourierProjection":
         """Build a projection over an explicit sequence of 3D k-vectors (rad/m)."""
         if isinstance(k_vectors, (str, bytes, bytearray)):
@@ -350,6 +386,63 @@ class FourierProjection:
             components=tuple(components),
             weighting=weighting,
             include_complex_amplitudes=include_complex_amplitudes,
+            observable=observable,
+            normalization=normalization,
+            window=window,
+            region_id=region_id,
+            phase_origin_m=(
+                _normalize_finite_vec3_output(phase_origin_m, "phase_origin_m")
+                if phase_origin_m is not None
+                else None
+            ),
+        )
+
+    @classmethod
+    def plane(
+        cls,
+        *,
+        e1: Sequence[float] = (1.0, 0.0, 0.0),
+        e2: Sequence[float] = (0.0, 1.0, 0.0),
+        k1_min: float,
+        k1_max: float,
+        n1: int,
+        k2_min: float,
+        k2_max: float,
+        n2: int,
+        origin: Sequence[float] = (0.0, 0.0, 0.0),
+        components: Sequence[str] = ("x", "y", "z"),
+        weighting: str = "fem_volume",
+        include_complex_amplitudes: bool = False,
+        observable: str | None = None,
+        normalization: str | None = None,
+        window: str | None = None,
+        region_id: str | None = None,
+        phase_origin_m: Sequence[float] | None = None,
+    ) -> "FourierProjection":
+        """Build a uniform 2D reciprocal plane grid spanned by ``e1`` and ``e2`` (rad/m)."""
+        return cls(
+            k_grid_kind="plane",
+            origin_rad_per_m=_normalize_finite_vec3_output(origin, "origin"),
+            e1=_normalize_finite_vec3_output(e1, "e1"),
+            e2=_normalize_finite_vec3_output(e2, "e2"),
+            k1_min_rad_per_m=k1_min,
+            k1_max_rad_per_m=k1_max,
+            n1=n1,
+            k2_min_rad_per_m=k2_min,
+            k2_max_rad_per_m=k2_max,
+            n2=n2,
+            components=tuple(components),
+            weighting=weighting,
+            include_complex_amplitudes=include_complex_amplitudes,
+            observable=observable,
+            normalization=normalization,
+            window=window,
+            region_id=region_id,
+            phase_origin_m=(
+                _normalize_finite_vec3_output(phase_origin_m, "phase_origin_m")
+                if phase_origin_m is not None
+                else None
+            ),
         )
 
     @classmethod
@@ -363,26 +456,52 @@ class FourierProjection:
         components = payload.get("components", ("x", "y", "z"))
         weighting = payload.get("weighting", "fem_volume")
         include_complex = payload.get("include_complex_amplitudes", False)
+        observable = payload.get("observable")
+        normalization = payload.get("normalization")
+        window = payload.get("window")
+        region_id = payload.get("region_id")
+        phase_origin_m = payload.get("phase_origin_m")
         if isinstance(components, (str, bytes, bytearray)):
             raise ValueError("fourier_projection.components must be a sequence of axes")
+        common = dict(
+            components=tuple(components),  # type: ignore[arg-type]
+            weighting=str(weighting),
+            include_complex_amplitudes=include_complex,  # type: ignore[arg-type]
+            observable=observable if observable is None else str(observable),
+            normalization=normalization if normalization is None else str(normalization),
+            window=window if window is None else str(window),
+            region_id=region_id if region_id is None else str(region_id),
+            phase_origin_m=phase_origin_m,  # type: ignore[arg-type]
+        )
         if kind == "line":
             return cls.line(
                 direction=k_grid.get("direction"),  # type: ignore[arg-type]
                 k_min=k_grid.get("k_min_rad_per_m"),  # type: ignore[arg-type]
                 k_max=k_grid.get("k_max_rad_per_m"),  # type: ignore[arg-type]
                 count=k_grid.get("count"),  # type: ignore[arg-type]
-                components=tuple(components),  # type: ignore[arg-type]
-                weighting=str(weighting),
-                include_complex_amplitudes=include_complex,  # type: ignore[arg-type]
+                **common,
             )
         if kind == "explicit":
             return cls.explicit(
                 k_vectors=k_grid.get("k_vectors_rad_per_m"),  # type: ignore[arg-type]
-                components=tuple(components),  # type: ignore[arg-type]
-                weighting=str(weighting),
-                include_complex_amplitudes=include_complex,  # type: ignore[arg-type]
+                **common,
             )
-        raise ValueError(f"fourier_projection.k_grid.kind must be 'line' or 'explicit', got {kind!r}")
+        if kind == "plane":
+            return cls.plane(
+                origin=k_grid.get("origin_rad_per_m", (0.0, 0.0, 0.0)),  # type: ignore[arg-type]
+                e1=k_grid.get("e1"),  # type: ignore[arg-type]
+                e2=k_grid.get("e2"),  # type: ignore[arg-type]
+                k1_min=k_grid.get("k1_min_rad_per_m"),  # type: ignore[arg-type]
+                k1_max=k_grid.get("k1_max_rad_per_m"),  # type: ignore[arg-type]
+                n1=k_grid.get("n1"),  # type: ignore[arg-type]
+                k2_min=k_grid.get("k2_min_rad_per_m"),  # type: ignore[arg-type]
+                k2_max=k_grid.get("k2_max_rad_per_m"),  # type: ignore[arg-type]
+                n2=k_grid.get("n2"),  # type: ignore[arg-type]
+                **common,
+            )
+        raise ValueError(
+            f"fourier_projection.k_grid.kind must be 'line', 'explicit', or 'plane', got {kind!r}"
+        )
 
     def __post_init__(self) -> None:
         if type(self.include_complex_amplitudes) is not bool:
@@ -392,6 +511,27 @@ class FourierProjection:
             supported = ", ".join(sorted(_SUPPORTED_FOURIER_WEIGHTINGS))
             raise ValueError(f"weighting must be one of: {supported}")
         object.__setattr__(self, "weighting", weighting)
+
+        if self.observable is not None:
+            if self.observable not in _SUPPORTED_FOURIER_OBSERVABLES:
+                supported = ", ".join(sorted(_SUPPORTED_FOURIER_OBSERVABLES))
+                raise ValueError(f"observable must be one of: {supported}")
+        if self.normalization is not None:
+            if self.normalization not in _SUPPORTED_FOURIER_NORMALIZATIONS:
+                supported = ", ".join(sorted(_SUPPORTED_FOURIER_NORMALIZATIONS))
+                raise ValueError(f"normalization must be one of: {supported}")
+        if self.window is not None:
+            if self.window not in _SUPPORTED_FOURIER_WINDOWS:
+                supported = ", ".join(sorted(_SUPPORTED_FOURIER_WINDOWS))
+                raise ValueError(f"window must be one of: {supported}")
+        if self.region_id is not None:
+            object.__setattr__(self, "region_id", require_non_empty(self.region_id, "region_id"))
+        if self.phase_origin_m is not None:
+            object.__setattr__(
+                self,
+                "phase_origin_m",
+                _normalize_finite_vec3_output(self.phase_origin_m, "phase_origin_m"),
+            )
 
         if isinstance(self.components, (str, bytes, bytearray)):
             raise ValueError("components must be a non-empty sequence of 'x', 'y', 'z'")
@@ -450,9 +590,60 @@ class FourierProjection:
             if not normalized_vectors:
                 raise ValueError("explicit FourierProjection requires at least one k_vectors entry")
             object.__setattr__(self, "k_vectors_rad_per_m", normalized_vectors)
+        elif self.k_grid_kind == "plane":
+            if self.e1 is None or self.e2 is None:
+                raise ValueError("plane FourierProjection requires e1 and e2 axes")
+            origin = _normalize_finite_vec3_output(
+                self.origin_rad_per_m if self.origin_rad_per_m is not None else (0.0, 0.0, 0.0),
+                "origin",
+            )
+            e1 = _normalize_finite_vec3_output(self.e1, "e1")
+            e2 = _normalize_finite_vec3_output(self.e2, "e2")
+            n1_norm = math.hypot(*e1)
+            n2_norm = math.hypot(*e2)
+            if n1_norm <= 0.0 or n2_norm <= 0.0:
+                raise ValueError("plane axes e1 and e2 must be non-zero")
+            cross = (
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            )
+            if math.hypot(*cross) <= 1e-9 * n1_norm * n2_norm:
+                raise ValueError("plane axes e1 and e2 must be linearly independent (non-collinear)")
+            for name, lo, hi, n_val in (
+                ("k1", self.k1_min_rad_per_m, self.k1_max_rad_per_m, self.n1),
+                ("k2", self.k2_min_rad_per_m, self.k2_max_rad_per_m, self.n2),
+            ):
+                if lo is None or hi is None or isinstance(lo, bool) or isinstance(hi, bool):
+                    raise ValueError(f"plane FourierProjection requires finite {name}_min and {name}_max")
+                lo_f = float(lo)
+                hi_f = float(hi)
+                if not math.isfinite(lo_f) or not math.isfinite(hi_f):
+                    raise ValueError(f"{name}_min and {name}_max must be finite")
+                if isinstance(n_val, bool) or not isinstance(n_val, Integral) or int(n_val) < 1:
+                    raise ValueError(f"{name} sample count must be a positive integer")
+                n_int = int(n_val)
+                if n_int == 1:
+                    if lo_f > hi_f:
+                        raise ValueError(f"{name}_min must be <= {name}_max")
+                elif lo_f >= hi_f:
+                    raise ValueError(f"{name}_min must be strictly less than {name}_max when count > 1")
+            n1_int = int(self.n1)  # type: ignore[arg-type]
+            n2_int = int(self.n2)  # type: ignore[arg-type]
+            if n1_int * n2_int > 1_000_000:
+                raise ValueError("plane FourierProjection total samples n1 * n2 must be <= 1000000")
+            object.__setattr__(self, "origin_rad_per_m", origin)
+            object.__setattr__(self, "e1", e1)
+            object.__setattr__(self, "e2", e2)
+            object.__setattr__(self, "k1_min_rad_per_m", float(self.k1_min_rad_per_m))  # type: ignore[arg-type]
+            object.__setattr__(self, "k1_max_rad_per_m", float(self.k1_max_rad_per_m))  # type: ignore[arg-type]
+            object.__setattr__(self, "n1", n1_int)
+            object.__setattr__(self, "k2_min_rad_per_m", float(self.k2_min_rad_per_m))  # type: ignore[arg-type]
+            object.__setattr__(self, "k2_max_rad_per_m", float(self.k2_max_rad_per_m))  # type: ignore[arg-type]
+            object.__setattr__(self, "n2", n2_int)
         else:
             raise ValueError(
-                f"k_grid_kind must be 'line' or 'explicit', got {self.k_grid_kind!r}"
+                f"k_grid_kind must be 'line', 'explicit', or 'plane', got {self.k_grid_kind!r}"
             )
 
     def to_ir(self) -> dict[str, object]:
@@ -465,17 +656,43 @@ class FourierProjection:
                 "k_max_rad_per_m": self.k_max_rad_per_m,
                 "count": self.count,
             }
+        elif self.k_grid_kind == "plane":
+            assert self.origin_rad_per_m is not None
+            assert self.e1 is not None and self.e2 is not None
+            k_grid = {
+                "kind": "plane",
+                "origin_rad_per_m": list(self.origin_rad_per_m),
+                "e1": list(self.e1),
+                "e2": list(self.e2),
+                "k1_min_rad_per_m": self.k1_min_rad_per_m,
+                "k1_max_rad_per_m": self.k1_max_rad_per_m,
+                "n1": self.n1,
+                "k2_min_rad_per_m": self.k2_min_rad_per_m,
+                "k2_max_rad_per_m": self.k2_max_rad_per_m,
+                "n2": self.n2,
+            }
         else:
             k_grid = {
                 "kind": "explicit",
                 "k_vectors_rad_per_m": [list(vec) for vec in self.k_vectors_rad_per_m],
             }
-        return {
+        payload: dict[str, object] = {
             "k_grid": k_grid,
             "components": list(self.components),
             "weighting": self.weighting,
             "include_complex_amplitudes": self.include_complex_amplitudes,
         }
+        if self.observable is not None:
+            payload["observable"] = self.observable
+        if self.normalization is not None:
+            payload["normalization"] = self.normalization
+        if self.window is not None:
+            payload["window"] = self.window
+        if self.region_id is not None:
+            payload["region_id"] = self.region_id
+        if self.phase_origin_m is not None:
+            payload["phase_origin_m"] = list(self.phase_origin_m)
+        return payload
 
 
 @dataclass(frozen=True, slots=True)

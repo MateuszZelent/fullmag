@@ -551,6 +551,13 @@ pub(super) fn native_modal_artifacts_with_typed_bundle(
                 }]),
             );
         }
+        if !object.contains_key("sample_count") {
+            let inferred_count = object
+                .get("sample_solver_diagnostics")
+                .and_then(serde_json::Value::as_array)
+                .map_or(1, Vec::len);
+            object.insert("sample_count".to_string(), serde_json::json!(inferred_count));
+        }
     }
     // The top-level diagnostics are also the source of the per-sample
     // provenance records consumed by artifacts-v2 validators.  Keep the
@@ -916,24 +923,25 @@ pub(super) fn native_modal_artifacts_with_typed_bundle(
         )
     });
     let mut fourier_projector = if has_fourier_projection {
-        let volumes = if let Some(weights) = node_mass_weights {
-            let mut full = vec![0.0_f64; plan.mesh.nodes.len()];
-            for (&node_idx, &weight) in reduction.active_nodes.iter().zip(weights.iter()) {
-                if node_idx < full.len() {
-                    full[node_idx] = weight;
-                }
-            }
-            full
-        } else {
-            fullmag_engine::fem::MeshTopology::from_ir(&plan.mesh)
-                .map_err(|error| RunError {
-                    message: format!(
-                        "O-8 Fourier projection requires valid mesh topology volumes: {error}"
-                    ),
-                })?
-                .magnetic_node_volumes
-        };
-        StreamingFourierProjector::from_outputs(outputs, &plan.mesh, &volumes)?
+        // Audit H5: Always integrate Fourier projections with true lumped tet4
+        // nodal magnetic volumes (V_e / 4 per node, summing to 100% of magnet volume)
+        // rather than consistent P1 mass diagonals (V_e / 10, only 40% of volume).
+        let volumes = fullmag_engine::fem::MeshTopology::from_ir(&plan.mesh)
+            .map_err(|error| RunError {
+                message: format!(
+                    "O-8 Fourier projection requires valid mesh topology volumes: {error}"
+                ),
+            })?
+            .magnetic_node_volumes;
+        StreamingFourierProjector::from_outputs_with_context(
+            outputs,
+            &plan.mesh,
+            &volumes,
+            Some(&plan.material),
+            &plan.object_segments,
+            &plan.mesh_parts,
+            sample_index,
+        )?
     } else {
         None
     };
@@ -1005,6 +1013,9 @@ pub(super) fn native_modal_artifacts_with_typed_bundle(
                 frequency_imag_hz,
                 &real,
                 &imag,
+                u32::try_from(mode_index)
+                    .ok()
+                    .is_some_and(|index| requested_modes.contains(&index)),
             );
         }
         let has_native_q_phi_payload = !mode.q_vector.is_empty() || !mode.phi_vector.is_empty();
@@ -1256,7 +1267,7 @@ pub(super) fn native_modal_artifacts_with_typed_bundle(
         auxiliary_artifacts.push(json_artifact("eigen/spectrum.json", &summary_payload)?);
     }
     if let Some(projector) = fourier_projector {
-        auxiliary_artifacts.push(projector.into_artifact()?);
+        auxiliary_artifacts.extend(projector.into_artifacts()?);
     }
     auxiliary_artifacts.push(json_artifact(
         "eigen/metadata/eigen_summary.json",

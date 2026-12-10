@@ -2720,6 +2720,9 @@ typedef struct {
 #define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_ENFORCE_STATIC_DEMAG_P1_TORQUE (1u << 3)
 #define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE (1u << 4)
 #define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_DTN_ROBIN_STATIC_PURE_NEUMANN (1u << 5)
+#define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P2 (1u << 6)
+#define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_POTENTIAL_ORDER_P1 (1u << 7)
+#define FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_LUMPED_NODAL_LLG (1u << 8)
 
 typedef struct {
     uint32_t node_a;
@@ -4449,6 +4452,16 @@ FULLMAG_FEM_API int fullmag_fem_backend_set_stage_oersted_callback_v1(
     fullmag_fem_backend *handle,
     const fullmag_fem_stage_oersted_callback_v1 *callback);
 
+/* Install or clear a separable scaled Oersted basis field H_oe(t) = I(t) * H_0
+ * for GPU or CPU RK evaluation at the stage time.
+ * Passing basis_h_xyz == NULL clears the scaled basis field and invalidates
+ * FSAL. When envelope == NULL, a constant multiplier of 1.0 is used. */
+FULLMAG_FEM_API int fullmag_fem_backend_set_oersted_scaled_field_v1(
+    fullmag_fem_backend *handle,
+    const double *basis_h_xyz,
+    uint64_t basis_h_len,
+    const fullmag_fem_sot_envelope_desc *envelope);
+
 /* Install or clear the append-only CPU reciprocal transport torque callback.
  * Passing NULL clears the hook and invalidates FSAL. */
 FULLMAG_FEM_API int fullmag_fem_backend_set_stage_transport_callback_v1(
@@ -5765,6 +5778,39 @@ FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_piezo_v1(
     double *out_strain,
     double *out_stress,
     uint64_t tensor_capacity);
+
+FULLMAG_FEM_API int fullmag_fem_compute_p2_tet4_edge_dofs(
+    const fullmag_fem_mesh_desc *mesh,
+    uint32_t *out_edge_dofs,
+    uint64_t out_edge_dof_count,
+    uint64_t *out_phi_dof_count,
+    char *error_buffer,
+    size_t error_buffer_len);
+
+/*
+ * Reusable MFEM H1(P2) element-average gradient evaluator for physical
+ * potential sidecars.  The workspace preserves the complete FE basis on each
+ * admitted non-pyramid 3D element (including prism/hex face and cell DOFs).
+ * Output is element-major [x.re,x.im,y.re,y.im,z.re,z.im] in A/m.
+ */
+FULLMAG_FEM_API int fullmag_fem_p2_volume_average_gradient_workspace_create_v1(
+    const fullmag_fem_mesh_desc *mesh,
+    void **out_workspace,
+    uint64_t *out_phi_dof_count,
+    uint64_t *out_element_count,
+    char *error_buffer,
+    size_t error_buffer_len);
+FULLMAG_FEM_API int fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
+    void *workspace,
+    const double *phi_re,
+    const double *phi_im,
+    uint64_t phi_dof_count,
+    double *out_element_field_re_im,
+    uint64_t out_element_field_re_im_count,
+    char *error_buffer,
+    size_t error_buffer_len);
+FULLMAG_FEM_API void fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(
+    void *workspace);
 
 #if defined(__cplusplus)
 static_assert(sizeof(fullmag_fem_region_piezo_v1) == 208,

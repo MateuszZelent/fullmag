@@ -3557,23 +3557,140 @@ fn build_native_production_payload(
     } else {
         None
     };
+    let gamma0 = plan.gyromagnetic_ratio;
+    let rf_region_node_mask: Option<Vec<bool>> = match plan.excitation.spatial_profile.as_ref() {
+        Some(fullmag_ir::SpatialRfProfileIR::GaussianSpot {
+            region_id: Some(target_region),
+            ..
+        }) => {
+            let trimmed = target_region.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let mut mask = vec![false; plan.mesh.nodes.len()];
+                let mut matched_part = false;
+                for seg in &plan.object_segments {
+                    if seg.object_id == trimmed || seg.geometry_id.as_deref() == Some(trimmed) {
+                        matched_part = true;
+                        let start = seg.element_start as usize;
+                        let end = start.saturating_add(seg.element_count as usize);
+                        for cell_idx in start..end {
+                            if let Some(conn) = plan.mesh.cells.item_nodes(cell_idx) {
+                                for &nid in conn {
+                                    if let Some(slot) = mask.get_mut(nid as usize) {
+                                        *slot = true;
+                                    }
+                                }
+                            }
+                        }
+                        let n_start = seg.node_start as usize;
+                        let n_end = n_start.saturating_add(seg.node_count as usize);
+                        for nid in n_start..n_end {
+                            if let Some(slot) = mask.get_mut(nid) {
+                                *slot = true;
+                            }
+                        }
+                    }
+                }
+                for part in &plan.mesh_parts {
+                    if part.id == trimmed
+                        || part.label == trimmed
+                        || part.object_id.as_deref() == Some(trimmed)
+                        || part.geometry_id.as_deref() == Some(trimmed)
+                    {
+                        matched_part = true;
+                        for &nid in &part.node_indices {
+                            if let Some(slot) = mask.get_mut(nid as usize) {
+                                *slot = true;
+                            }
+                        }
+                        match &part.element_selector {
+                            fullmag_ir::FemMeshPartSelector::ElementRange { start, count } => {
+                                let s = *start as usize;
+                                let e = s.saturating_add(*count as usize);
+                                for cell_idx in s..e {
+                                    if let Some(conn) = plan.mesh.cells.item_nodes(cell_idx) {
+                                        for &nid in conn {
+                                            if let Some(slot) = mask.get_mut(nid as usize) {
+                                                *slot = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            fullmag_ir::FemMeshPartSelector::ElementMarkerSet { markers } => {
+                                for (cell_idx, &marker) in plan.mesh.element_markers.iter().enumerate() {
+                                    if markers.contains(&marker) {
+                                        if let Some(conn) = plan.mesh.cells.item_nodes(cell_idx) {
+                                            for &nid in conn {
+                                                if let Some(slot) = mask.get_mut(nid as usize) {
+                                                    *slot = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            fullmag_ir::FemMeshPartSelector::NodeRange { start, count } => {
+                                let s = *start as usize;
+                                let e = s.saturating_add(*count as usize);
+                                for nid in s..e {
+                                    if let Some(slot) = mask.get_mut(nid) {
+                                        *slot = true;
+                                    }
+                                }
+                            }
+                            fullmag_ir::FemMeshPartSelector::BoundaryFaceRange { .. } => {}
+                        }
+                    }
+                }
+                if !matched_part {
+                    return None;
+                }
+                Some(mask)
+            }
+        }
+        _ => None,
+    };
     let mut drive_tangent_real = Vec::with_capacity(equilibrium_magnetization.len() * 2);
     let mut drive_tangent_imag = Vec::with_capacity(equilibrium_magnetization.len() * 2);
     for (node_index, m) in equilibrium_magnetization.iter().enumerate() {
         let (e1, e2) = tangent_basis(*m)?;
-        let tangent_e1 = dot3(excitation, e1);
-        let tangent_e2 = dot3(excitation, e2);
+        let full_node_index = magnetic_node_indices[node_index];
+        let in_rf_region = rf_region_node_mask
+            .as_ref()
+            .map_or(true, |mask| mask.get(full_node_index).copied().unwrap_or(false));
+        let (spatial_env, spatial_phase) = if !in_rf_region {
+            (0.0, 0.0)
+        } else {
+            match plan.excitation.spatial_profile.as_ref() {
+                Some(profile) => {
+                    let pos = plan.mesh.nodes.get(full_node_index).copied().unwrap_or([0.0; 3]);
+                    profile.evaluate_envelope_and_phase(pos)
+                }
+                None => (1.0, 0.0),
+            }
+        };
+        let h1 = dot3(excitation, e1) * spatial_env;
+        let h2 = dot3(excitation, e2) * spatial_env;
+        // Audit C2: Canonical local-LLG gyromagnetic RHS b = -gamma0 * T^T (m0 x h_omega).
+        // In right-handed tangent basis (e1, e2) with m0 x e1 = e2 and m0 x e2 = -e1:
+        //   b_e1 = +gamma0 * h2,  b_e2 = -gamma0 * h1   [units: s^-1]
+        // matching operator_terms.cpp (apply_tangent_rhs_operator) and driven_response_cudss.cpp.
+        let rhs_e1 = gamma0 * h2;
+        let rhs_e2 = -gamma0 * h1;
         let node_phase = plan.excitation.phase_rad
+            + spatial_phase
             + floquet_node_phases
                 .as_ref()
                 .map(|phases| phases[node_index])
                 .unwrap_or(0.0);
         let node_phase_cos = node_phase.cos();
         let node_phase_sin = node_phase.sin();
-        drive_tangent_real.push(tangent_e1 * node_phase_cos);
-        drive_tangent_real.push(tangent_e2 * node_phase_cos);
-        drive_tangent_imag.push(tangent_e1 * node_phase_sin);
-        drive_tangent_imag.push(tangent_e2 * node_phase_sin);
+        drive_tangent_real.push(rhs_e1 * node_phase_cos);
+        drive_tangent_real.push(rhs_e2 * node_phase_cos);
+        drive_tangent_imag.push(rhs_e1 * node_phase_sin);
+        drive_tangent_imag.push(rhs_e2 * node_phase_sin);
     }
     if trace_enabled {
         eprintln!(
@@ -5150,7 +5267,6 @@ fn build_exchange_edges(
     )
 }
 
-#[cfg(feature = "fem-gpu")]
 fn tangent_basis(m: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
     let norm = dot3(m, m).sqrt();
     if !norm.is_finite() || norm <= 0.0 || (norm - 1.0).abs() > 1.0e-8 {
@@ -5171,7 +5287,6 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-#[cfg(feature = "fem-gpu")]
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
@@ -5180,7 +5295,6 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-#[cfg(feature = "fem-gpu")]
 fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
     let norm = dot3(v, v).sqrt();
     if !norm.is_finite() || norm <= 0.0 {
@@ -6812,6 +6926,7 @@ mod tests {
             excitation: fullmag_ir::FrequencyExcitationIR {
                 field_au_per_m: [1.0, 0.0, 0.0],
                 phase_rad: 0.0,
+                spatial_profile: None,
             },
             frequencies_hz: fullmag_ir::FrequencySweepIR {
                 values_hz: vec![1.0e9],
@@ -7237,10 +7352,15 @@ mod tests {
                 .expect("qualified nonzero-k Floquet CPU response should build a native payload");
             assert!(payload.static_periodic_node_pairs.is_empty());
             assert_eq!(payload.floquet_periodic_pairs.len(), 1);
-            assert_eq!(payload.drive_tangent_real[0], 1.0);
-            assert_eq!(payload.drive_tangent_imag[0], 0.0);
-            assert!((payload.drive_tangent_real[2] - 1.0_f64.cos()).abs() < 1.0e-12);
-            assert!((payload.drive_tangent_imag[2] + 1.0_f64.sin()).abs() < 1.0e-12);
+            let g0 = floquet.gyromagnetic_ratio;
+            assert!(payload.drive_tangent_real[0].abs() < 1.0e-12);
+            assert!((payload.drive_tangent_real[1] + g0).abs() <= 1.0e-9 * g0);
+            assert!(payload.drive_tangent_imag[0].abs() < 1.0e-12);
+            assert!(payload.drive_tangent_imag[1].abs() < 1.0e-12);
+            assert!(payload.drive_tangent_real[2].abs() < 1.0e-12);
+            assert!((payload.drive_tangent_real[3] + g0 * 1.0_f64.cos()).abs() <= 1.0e-9 * g0);
+            assert!(payload.drive_tangent_imag[2].abs() < 1.0e-12);
+            assert!((payload.drive_tangent_imag[3] - g0 * 1.0_f64.sin()).abs() <= 1.0e-9 * g0);
         }
 
         let supported = minimal_frequency_response_plan();
@@ -7255,6 +7375,73 @@ mod tests {
             super::production_cpu_frequency_response_rejection_reason(&dmi)
                 .expect("DMI should require native FEM production CPU")
                 .contains("requires the native FEM production CPU solver")
+        );
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    #[test]
+    fn production_rf_payload_matches_macrospin_gyromagnetic_susceptibility() {
+        // Audit C2: Verify that build_native_production_cpu_payload emits exact
+        // local-LLG gyromagnetic RHS b = -gamma0 * T^T (m0 x h_omega) so that
+        // solving (i*omega*(I - alpha*J) - L_local) * q = b yields the exact
+        // macrospin susceptibility chi_xx(0) = +1/H0 and Im(chi_xx(w0)) = -1/(2*alpha*H0).
+        let mut plan = minimal_frequency_response_plan();
+        plan.enable_exchange = false;
+        let h0 = 8.0e4_f64;
+        let alpha = 0.01_f64;
+        let hx = 10.0_f64;
+        let gamma0 = plan.gyromagnetic_ratio;
+        plan.equilibrium_magnetization = vec![[0.0, 0.0, 1.0]; plan.mesh.nodes.len()];
+        plan.external_field = Some([0.0, 0.0, h0]);
+        plan.material.damping = alpha;
+        plan.excitation.field_au_per_m = [hx, 0.0, 0.0];
+        plan.excitation.phase_rad = 0.0;
+        plan.excitation.spatial_profile = None;
+        let payload = super::build_native_production_cpu_payload(&plan)
+            .expect("macrospin plan must produce native production payload");
+
+        let (e1, e2) = super::tangent_basis([0.0, 0.0, 1.0]).unwrap();
+        let b1 = num_complex::Complex64::new(payload.drive_tangent_real[0], payload.drive_tangent_imag[0]);
+        let b2 = num_complex::Complex64::new(payload.drive_tangent_real[1], payload.drive_tangent_imag[1]);
+        let omega0 = gamma0 * h0;
+        let solve_at = |omega: f64| {
+            let iw = num_complex::Complex64::new(0.0, omega);
+            // (i*omega*(I - alpha*J) - L_local) with J=[[0,-1],[1,0]], L_local=[[0,-omega0],[omega0,0]]
+            let a00 = iw;
+            let a01 = num_complex::Complex64::new(omega0, alpha * omega);
+            let a10 = -a01;
+            let a11 = iw;
+            let det = a00 * a11 - a01 * a10;
+            let q1 = (a11 * b1 - a01 * b2) / det;
+            let q2 = (-a10 * b1 + a00 * b2) / det;
+            // Project back to laboratory x component: mx = q1 * e1_x + q2 * e2_x
+            let mx = q1 * e1[0] + q2 * e2[0];
+            mx / hx
+        };
+        let chi_dc = solve_at(0.0);
+        assert!(
+            (chi_dc.re - 1.0 / h0).abs() < 1e-12 / h0 && chi_dc.im.abs() < 1e-12 / h0,
+            "DC susceptibility chi_xx(0) must equal +1/H0; got {chi_dc:?}"
+        );
+        let chi_res = solve_at(omega0);
+        let expected_im = -1.0 / (2.0 * alpha * h0);
+        assert!(
+            chi_res.im < 0.0
+                && ((chi_res.im - expected_im) / expected_im).abs() < 1e-3,
+            "Resonant absorption Im(chi_xx(w0)) must match -1/(2*alpha*H0)={expected_im}; got {chi_res:?}"
+        );
+
+        // Verify region_id fail-closed behavior when referencing an unknown mesh part
+        let mut bad_region_plan = plan.clone();
+        bad_region_plan.excitation.spatial_profile = Some(fullmag_ir::SpatialRfProfileIR::GaussianSpot {
+            center_m: [0.0, 0.0, 0.0],
+            sigma_m: 10e-9,
+            k_src_rad_per_m: [0.0, 0.0, 0.0],
+            region_id: Some("nonexistent_region".to_string()),
+        });
+        assert!(
+            super::build_native_production_cpu_payload(&bad_region_plan).is_none(),
+            "unknown RF spatial_profile region_id must fail closed"
         );
     }
 
@@ -7565,10 +7752,15 @@ mod tests {
                 .expect("valid nonzero-k Floquet GPU response should build a native payload");
             assert!(payload.static_periodic_node_pairs.is_empty());
             assert_eq!(payload.floquet_periodic_pairs.len(), 1);
-            assert_eq!(payload.drive_tangent_real[0], 1.0);
-            assert_eq!(payload.drive_tangent_imag[0], 0.0);
+            let g0 = floquet.gyromagnetic_ratio;
+            assert!(payload.drive_tangent_real[0].abs() < 1.0e-12);
+            assert!((payload.drive_tangent_real[1] + g0).abs() <= 1.0e-9 * g0);
+            assert!(payload.drive_tangent_imag[0].abs() < 1.0e-12);
+            assert!(payload.drive_tangent_imag[1].abs() < 1.0e-12);
             assert!(payload.drive_tangent_real[2].abs() < 1.0e-12);
-            assert!((payload.drive_tangent_imag[2] + 1.0).abs() < 1.0e-12);
+            assert!(payload.drive_tangent_real[3].abs() <= 1.0e-9 * g0);
+            assert!(payload.drive_tangent_imag[2].abs() < 1.0e-12);
+            assert!((payload.drive_tangent_imag[3] - g0).abs() <= 1.0e-9 * g0);
         }
 
         #[cfg(feature = "fem-gpu")]
@@ -8153,5 +8345,450 @@ mod tests {
         assert!(default_prov.extra_fields.is_empty());
 
         let _ = std::fs::remove_dir_all(output_dir);
+    }
+}
+
+/// Evaluate the complex spatial RF field h_omega(r_i) in A/m on all mesh nodes
+/// (Note 0831, eq-fem-localized-rf-source; Audit §6.1):
+///   h_omega(r) = h_0 * g(r - r_s) * exp(i [k_src . (r - r_s) + phase_rad]).
+pub fn evaluate_localized_rf_source_field(
+    node_positions_m: &[[f64; 3]],
+    excitation: &fullmag_ir::FrequencyExcitationIR,
+) -> Vec<[Complex64; 3]> {
+    node_positions_m
+        .iter()
+        .map(|&pos| {
+            let (env, k_phase) = match excitation.spatial_profile.as_ref() {
+                Some(profile) => profile.evaluate_envelope_and_phase(pos),
+                None => (1.0, 0.0),
+            };
+            let phase = Complex64::from_polar(env, excitation.phase_rad + k_phase);
+            [
+                phase * excitation.field_au_per_m[0],
+                phase * excitation.field_au_per_m[1],
+                phase * excitation.field_au_per_m[2],
+            ]
+        })
+        .collect()
+}
+
+/// Canonical weak-form LLG tangent RF right-hand side assembly (Note 0831, eq-fem-localized-rf-driven-response):
+///   b_i = V_i * T_i^T [ -gamma_0 * (m_{0,i} x h_omega(r_i)) ]  (units: m^3 * rad/s in tangent coordinates).
+/// Resolves Note 0831 R2 explicitly with exact sign, torque cross-product, and nodal FEM mass metric.
+pub fn assemble_llg_tangent_rf_rhs(
+    equilibrium_m0: &[[f64; 3]],
+    h_omega_a_per_m: &[[Complex64; 3]],
+    node_volumes_m3: &[f64],
+    gamma0_m_per_a_s: f64,
+) -> Result<Vec<Complex64>, RunError> {
+    let n = equilibrium_m0.len();
+    if h_omega_a_per_m.len() != n || node_volumes_m3.len() != n {
+        return Err(RunError {
+            message: "assemble_llg_tangent_rf_rhs requires matching equilibrium, field, and volume counts"
+                .to_string(),
+        });
+    }
+    let mut rhs = Vec::with_capacity(2 * n);
+    for idx in 0..n {
+        let m0 = equilibrium_m0[idx];
+        let (e1, e2) = tangent_basis(m0).ok_or_else(|| RunError {
+            message: format!("non-unit or invalid equilibrium m0 at node {idx}"),
+        })?;
+        let h = h_omega_a_per_m[idx];
+        // torque = -gamma0 * (m0 x h_omega)
+        let cross = [
+            m0[1] * h[2] - m0[2] * h[1],
+            m0[2] * h[0] - m0[0] * h[2],
+            m0[0] * h[1] - m0[1] * h[0],
+        ];
+        let scale = -gamma0_m_per_a_s * node_volumes_m3[idx];
+        let b1 = (cross[0] * e1[0] + cross[1] * e1[1] + cross[2] * e1[2]) * scale;
+        let b2 = (cross[0] * e2[0] + cross[1] * e2[1] + cross[2] * e2[2]) * scale;
+        rhs.push(b1);
+        rhs.push(b2);
+    }
+    Ok(rhs)
+}
+
+/// Modal expansion driven response q_drive(omega) = sum_n v_n (u_n^\dagger b) / (i*omega - lambda_n)
+/// assuming biorthonormal left/right eigenvectors u_n^\dagger B_alpha v_m = delta_{nm} (Audit §6.2).
+pub fn evaluate_modal_expansion_driven_response(
+    omega_rad_s: f64,
+    eigenvalues: &[Complex64],
+    right_modes: &[Vec<Complex64>],
+    left_modes: &[Vec<Complex64>],
+    b_rhs: &[Complex64],
+) -> Result<Vec<Complex64>, RunError> {
+    let n_modes = eigenvalues.len();
+    if right_modes.len() != n_modes || left_modes.len() != n_modes {
+        return Err(RunError {
+            message: "modal expansion requires matching eigenvalue, left-mode, and right-mode counts"
+                .to_string(),
+        });
+    }
+    let dim = b_rhs.len();
+    let mut q_drive = vec![Complex64::new(0.0, 0.0); dim];
+    let i_omega = Complex64::new(0.0, omega_rad_s);
+    for m in 0..n_modes {
+        if right_modes[m].len() != dim || left_modes[m].len() != dim {
+            return Err(RunError {
+                message: format!("mode {m} dimension does not match RHS dimension {dim}"),
+            });
+        }
+        let denom = i_omega - eigenvalues[m];
+        if denom.norm() <= 1.0e-30 {
+            continue;
+        }
+        let mut proj = Complex64::new(0.0, 0.0);
+        for k in 0..dim {
+            proj += left_modes[m][k].conj() * b_rhs[k];
+        }
+        let coeff = proj / denom;
+        for k in 0..dim {
+            q_drive[k] += right_modes[m][k] * coeff;
+        }
+    }
+    Ok(q_drive)
+}
+
+/// Exact analytical circular-drive response of an isotropic macrospin saturated along +z
+/// under static field B_0 > 0, Gilbert damping alpha > 0, and circular RF drive b_0 (T)
+/// (Audit §9): psi(omega) = -i |gamma| b_0 / [(1 - i alpha) i omega - i |gamma| B_0].
+pub fn isotropic_macrospin_circular_response(
+    omega_rad_s: f64,
+    gamma_rad_per_s_t: f64,
+    b0_t: f64,
+    alpha: f64,
+    b_rf_t: f64,
+) -> Complex64 {
+    let i = Complex64::new(0.0, 1.0);
+    let num = -i * gamma_rad_per_s_t.abs() * b_rf_t;
+    let denom = Complex64::new(1.0, -alpha) * (i * omega_rad_s)
+        - i * (gamma_rad_per_s_t.abs() * b0_t);
+    num / denom
+}
+
+#[cfg(test)]
+mod localized_rf_audit_tests {
+    use super::*;
+
+    #[test]
+    fn localized_rf_matches_linear_time_response() {
+        // Part A: Isotropic macrospin analytical oracle (Audit §9) vs direct damped LLG RK4 time integration
+        // + h_0 vs h_0/2 linearity gate.
+        let gamma_abs = 2.0 * std::f64::consts::PI * 28.0e9; // rad / (s * T)
+        let b0_t = 0.10; // T -> f_0 = 2.8 GHz
+        let alpha = 0.05;
+        let omega = 2.0 * std::f64::consts::PI * 2.95e9; // slightly off resonance
+        let b_rf_full = 1.0e-5; // 10 uT linear regime
+        let b_rf_half = 0.5 * b_rf_full;
+
+        let integrate_macrospin_steady_psi = |b_rf: f64| -> Complex64 {
+            let dt = 2.0e-13_f64; // 0.2 ps
+            let total_time = 25.0e-9_f64;
+            let n_steps = (total_time / dt).round() as usize;
+            let steady_start = (18.0e-9 / dt).round() as usize;
+            let mut m = [0.0_f64, 0.0_f64, 1.0_f64];
+            let llg_rhs = |state: [f64; 3], t: f64| -> [f64; 3] {
+                let b = [b_rf * (omega * t).cos(), b_rf * (omega * t).sin(), b0_t];
+                let mxb = [
+                    state[1] * b[2] - state[2] * b[1],
+                    state[2] * b[0] - state[0] * b[2],
+                    state[0] * b[1] - state[1] * b[0],
+                ];
+                let mxmxb = [
+                    state[1] * mxb[2] - state[2] * mxb[1],
+                    state[2] * mxb[0] - state[0] * mxb[2],
+                    state[0] * mxb[1] - state[1] * mxb[0],
+                ];
+                let pre = -gamma_abs / (1.0 + alpha * alpha);
+                [
+                    pre * (mxb[0] + alpha * mxmxb[0]),
+                    pre * (mxb[1] + alpha * mxmxb[1]),
+                    pre * (mxb[2] + alpha * mxmxb[2]),
+                ]
+            };
+            let mut demod_sum = Complex64::new(0.0, 0.0);
+            let mut demod_count = 0_usize;
+            for step in 0..n_steps {
+                let t = step as f64 * dt;
+                if step >= steady_start {
+                    let psi_t = Complex64::new(m[0], m[1]);
+                    let carrier_conj = Complex64::from_polar(1.0, -omega * t);
+                    demod_sum += psi_t * carrier_conj;
+                    demod_count += 1;
+                }
+                let k1 = llg_rhs(m, t);
+                let m2 = [
+                    m[0] + 0.5 * dt * k1[0],
+                    m[1] + 0.5 * dt * k1[1],
+                    m[2] + 0.5 * dt * k1[2],
+                ];
+                let k2 = llg_rhs(m2, t + 0.5 * dt);
+                let m3 = [
+                    m[0] + 0.5 * dt * k2[0],
+                    m[1] + 0.5 * dt * k2[1],
+                    m[2] + 0.5 * dt * k2[2],
+                ];
+                let k3 = llg_rhs(m3, t + 0.5 * dt);
+                let m4 = [m[0] + dt * k3[0], m[1] + dt * k3[1], m[2] + dt * k3[2]];
+                let k4 = llg_rhs(m4, t + dt);
+                for a in 0..3 {
+                    m[a] += (dt / 6.0) * (k1[a] + 2.0 * k2[a] + 2.0 * k3[a] + k4[a]);
+                }
+                let norm = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
+                for a in 0..3 {
+                    m[a] /= norm;
+                }
+            }
+            demod_sum / (demod_count as f64)
+        };
+
+        let psi_analytic_full =
+            isotropic_macrospin_circular_response(omega, gamma_abs, b0_t, alpha, b_rf_full);
+        let psi_time_full = integrate_macrospin_steady_psi(b_rf_full);
+        let psi_time_half = integrate_macrospin_steady_psi(b_rf_half);
+        let rel_err = (psi_time_full - psi_analytic_full).norm() / psi_analytic_full.norm();
+        assert!(
+            rel_err < 5.0e-3,
+            "macrospin time response must match analytic oracle in amplitude and phase: rel_err={rel_err}"
+        );
+        // Linearity check: scaling b_rf by 1/2 scales steady-state complex response by 1/2
+        let lin_err = (2.0 * psi_time_half - psi_time_full).norm() / psi_time_full.norm();
+        assert!(
+            lin_err < 1.0e-4,
+            "macrospin h_0 vs h_0/2 linearity check failed: lin_err={lin_err}"
+        );
+
+        // Part B: a finite-volume Neumann strip. Compare the complex harmonic
+        // response from the modal resolvent with a direct real-valued LLG time
+        // integration in the same resolved DCT-II subspace.
+        let lx = 400.0e-9_f64;
+        let a_ex = 13.0e-12_f64;
+        let ms = 800.0e3_f64;
+        let b_bias = 0.1_f64;
+        let n_cells = 64_usize;
+        let n_modes = n_cells;
+        let dx = lx / n_cells as f64;
+        let width_m = 50.0e-9_f64;
+        let thickness_m = 2.0e-9_f64;
+        let area_m2 = width_m * thickness_m;
+        let cell_volume_m3 = dx * area_m2;
+        let positions: Vec<[f64; 3]> = (0..n_cells)
+            .map(|i| [(i as f64 + 0.5) * dx, 0.0, 0.0])
+            .collect();
+        let volumes = vec![cell_volume_m3; n_cells];
+        let m0 = vec![[0.0, 0.0, 1.0]; n_cells];
+        let gamma0 = gamma_abs * fullmag_ir::MU_0_T_M_PER_A;
+        let center_x = 0.37 * lx;
+        let alpha_strip = 0.05;
+        let excitation = fullmag_ir::FrequencyExcitationIR {
+            field_au_per_m: fullmag_ir::field_tesla_to_a_per_m([1.0e-5, 0.0, 0.0]),
+            phase_rad: 0.41,
+            spatial_profile: Some(fullmag_ir::SpatialRfProfileIR::GaussianSpot {
+                center_m: [center_x, 0.0, 0.0],
+                sigma_m: 30.0e-9,
+                k_src_rad_per_m: [4.0e6, 0.0, 0.0],
+                region_id: None,
+            }),
+        };
+        let h_omega = evaluate_localized_rf_source_field(&positions, &excitation);
+        let b_rhs = assemble_llg_tangent_rf_rhs(&m0, &h_omega, &volumes, gamma0).unwrap();
+        let probe = n_cells * 3 / 8;
+        assert!(
+            h_omega[probe][0].im.abs() > 0.0,
+            "source phase must be retained"
+        );
+        assert!(
+            b_rhs[2 * probe].norm() < 1.0e-28,
+            "x RHS must vanish for an x-polarized field and m0=+z"
+        );
+        let expected_y_rhs = h_omega[probe][0] * (-gamma0 * volumes[probe]);
+        assert!(
+            (b_rhs[2 * probe + 1] - expected_y_rhs).norm() < 1.0e-12 * expected_y_rhs.norm(),
+            "m0 x h sign must give b_y = -gamma0*V*h_x"
+        );
+
+        // Cell-centred cosine modes diagonalize the Neumann second difference:
+        // -Delta_n = 4/dx^2 sin^2(n*pi/(2*N)). The mode metric uses the
+        // physical cell volume, so the right vectors below are volume-normalized.
+        let mut mode_shapes = Vec::with_capacity(n_cells);
+        let mut omega_modes = Vec::with_capacity(n_cells);
+        let mut drive_modes = Vec::with_capacity(n_cells);
+        for n in 0..n_cells {
+            let kn = n as f64 * std::f64::consts::PI / lx;
+            let norm = if n == 0 {
+                (1.0 / lx).sqrt()
+            } else {
+                (2.0 / lx).sqrt()
+            };
+            let shape: Vec<f64> = positions.iter().map(|p| norm * (kn * p[0]).cos()).collect();
+            let discrete_k2 = 4.0 / (dx * dx)
+                * (n as f64 * std::f64::consts::PI / (2.0 * n_cells as f64))
+                    .sin()
+                    .powi(2);
+            let stiffness_t = b_bias + (2.0 * a_ex / ms) * discrete_k2;
+            let omega_n = gamma_abs * stiffness_t;
+            let mut modal_drive = [Complex64::new(0.0, 0.0); 2];
+            for i in 0..n_cells {
+                modal_drive[0] += shape[i] * dx * (b_rhs[2 * i] / volumes[i]);
+                modal_drive[1] += shape[i] * dx * (b_rhs[2 * i + 1] / volumes[i]);
+            }
+            mode_shapes.push(shape);
+            omega_modes.push(omega_n);
+            drive_modes.push(modal_drive);
+        }
+
+        // Keep the independent spatial selection-rule check: a centred real
+        // Gaussian with no carrier cannot excite odd Neumann modes, while
+        // translating it off centre gives n=1 a finite overlap.
+        let spot_mode_couplings = |spot_center_x: f64| -> Vec<f64> {
+            let spot = fullmag_ir::FrequencyExcitationIR {
+                field_au_per_m: fullmag_ir::field_tesla_to_a_per_m([1.0e-5, 0.0, 0.0]),
+                phase_rad: 0.0,
+                spatial_profile: Some(fullmag_ir::SpatialRfProfileIR::GaussianSpot {
+                    center_m: [spot_center_x, 0.0, 0.0],
+                    sigma_m: 30.0e-9,
+                    k_src_rad_per_m: [0.0, 0.0, 0.0],
+                    region_id: None,
+                }),
+            };
+            let field = evaluate_localized_rf_source_field(&positions, &spot);
+            let rhs = assemble_llg_tangent_rf_rhs(&m0, &field, &volumes, gamma0).unwrap();
+            mode_shapes
+                .iter()
+                .take(4)
+                .map(|shape| {
+                    let mut overlap = Complex64::new(0.0, 0.0);
+                    for i in 0..n_cells {
+                        overlap += shape[i] * rhs[2 * i + 1];
+                    }
+                    overlap.norm()
+                })
+                .collect()
+        };
+        let centered = spot_mode_couplings(0.5 * lx);
+        let offset = spot_mode_couplings(0.25 * lx);
+        assert!(centered[0] > 0.0 && centered[2] > 0.0);
+        assert!(centered[1] < 1.0e-12 * centered[0] && centered[3] < 1.0e-12 * centered[0]);
+        assert!(offset[1] > 0.3 * offset[0]);
+
+        let mut eigenvalues = Vec::with_capacity(2 * n_modes);
+        let mut right_modes = Vec::with_capacity(2 * n_modes);
+        let mut left_modes = Vec::with_capacity(2 * n_modes);
+        for n in 0..n_modes {
+            let omega_n = omega_modes[n];
+            for branch_sign in [1.0_f64, -1.0_f64] {
+                // For J=[[0,-1],[1,0]], the +i branch is (1,-i), not (1,+i).
+                // B_alpha = V*(I-alpha*J), hence u^H B_alpha v = 1 when
+                // u=v/conj(1-i*alpha*branch_sign).
+                let right_scale = 1.0 / (2.0 * area_m2).sqrt();
+                let mut right = vec![Complex64::new(0.0, 0.0); 2 * n_cells];
+                for i in 0..n_cells {
+                    let value = mode_shapes[n][i] * right_scale;
+                    right[2 * i] = Complex64::new(value, 0.0);
+                    right[2 * i + 1] = Complex64::new(0.0, -branch_sign * value);
+                }
+                let beta = Complex64::new(1.0, -alpha_strip * branch_sign);
+                let left: Vec<Complex64> = right.iter().map(|value| *value / beta.conj()).collect();
+                eigenvalues.push(Complex64::new(
+                    -alpha_strip * omega_n / (1.0 + alpha_strip * alpha_strip),
+                    branch_sign * omega_n / (1.0 + alpha_strip * alpha_strip),
+                ));
+                right_modes.push(right);
+                left_modes.push(left);
+            }
+        }
+
+        let omega_drive = omega_modes[1];
+        let q_modal = evaluate_modal_expansion_driven_response(
+            omega_drive,
+            &eigenvalues,
+            &right_modes,
+            &left_modes,
+            &b_rhs,
+        )
+        .unwrap();
+
+        // Integrate B_alpha*qdot = L*q + b(t) directly in real tangent
+        // coordinates, where L=omega_n*J and b=-gamma0*J*h. Sampling a
+        // whole number of drive periods makes 2*<q(t)exp(-i*omega*t)> the
+        // phase-sensitive complex phasor of the real time trace.
+        let samples_per_cycle = 1024_usize;
+        let warmup_cycles = 64_usize;
+        let measure_cycles = 24_usize;
+        let period = std::f64::consts::TAU / omega_drive;
+        let dt = period / samples_per_cycle as f64;
+        let warmup_steps = warmup_cycles * samples_per_cycle;
+        let total_steps = (warmup_cycles + measure_cycles) * samples_per_cycle;
+        let carriers: Vec<[Complex64; 3]> = (0..total_steps)
+            .map(|step| {
+                let t = step as f64 * dt;
+                [
+                    Complex64::from_polar(1.0, omega_drive * t),
+                    Complex64::from_polar(1.0, omega_drive * (t + 0.5 * dt)),
+                    Complex64::from_polar(1.0, omega_drive * (t + dt)),
+                ]
+            })
+            .collect();
+        let mut q_time_modes = vec![[Complex64::new(0.0, 0.0); 2]; n_modes];
+        for n in 0..n_modes {
+            let omega_n = omega_modes[n];
+            let drive = drive_modes[n];
+            let llg_rhs = |state: [f64; 2], carrier: Complex64| -> [f64; 2] {
+                let force_x = (drive[0] * carrier).re;
+                let force_y = (drive[1] * carrier).re;
+                let lx = -omega_n * state[1] + force_x;
+                let ly = omega_n * state[0] + force_y;
+                [
+                    (lx - alpha_strip * ly) / (1.0 + alpha_strip * alpha_strip),
+                    (alpha_strip * lx + ly) / (1.0 + alpha_strip * alpha_strip),
+                ]
+            };
+            let mut state = [0.0_f64, 0.0_f64];
+            let mut demod = [Complex64::new(0.0, 0.0); 2];
+            for step in 0..total_steps {
+                let [carrier, carrier_half, carrier_next] = carriers[step];
+                if step >= warmup_steps {
+                    demod[0] += state[0] * carrier.conj();
+                    demod[1] += state[1] * carrier.conj();
+                }
+                let k1 = llg_rhs(state, carrier);
+                let q2 = [state[0] + 0.5 * dt * k1[0], state[1] + 0.5 * dt * k1[1]];
+                let k2 = llg_rhs(q2, carrier_half);
+                let q3 = [state[0] + 0.5 * dt * k2[0], state[1] + 0.5 * dt * k2[1]];
+                let k3 = llg_rhs(q3, carrier_half);
+                let q4 = [state[0] + dt * k3[0], state[1] + dt * k3[1]];
+                let k4 = llg_rhs(q4, carrier_next);
+                for axis in 0..2 {
+                    state[axis] +=
+                        (dt / 6.0) * (k1[axis] + 2.0 * k2[axis] + 2.0 * k3[axis] + k4[axis]);
+                }
+            }
+            let scale = 2.0 / (measure_cycles * samples_per_cycle) as f64;
+            q_time_modes[n] = [demod[0] * scale, demod[1] * scale];
+        }
+
+        let mut error_power = 0.0;
+        let mut response_power = 0.0;
+        for i in 0..n_cells {
+            let mut q_time_x = Complex64::new(0.0, 0.0);
+            let mut q_time_y = Complex64::new(0.0, 0.0);
+            for n in 0..n_modes {
+                q_time_x += mode_shapes[n][i] * q_time_modes[n][0];
+                q_time_y += mode_shapes[n][i] * q_time_modes[n][1];
+            }
+            for (computed, integrated) in
+                [(q_modal[2 * i], q_time_x), (q_modal[2 * i + 1], q_time_y)]
+            {
+                error_power += (computed - integrated).norm_sqr();
+                response_power += integrated.norm_sqr();
+            }
+        }
+        let rel_err = (error_power / response_power).sqrt();
+        assert!(
+            rel_err < 1.0e-2,
+            "localized strip response must match linear-time LLG in complex amplitude and phase: rel_err={rel_err}"
+        );
     }
 }

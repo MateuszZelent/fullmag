@@ -20,6 +20,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/analysis/runs/{run_id}/frequency-domain/eigen/fourier-query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-query` */
+        get: operations["analysis_get_analysis_runs_run_id_frequency_domain_eigen_fourier_query"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/analysis/runs/{run_id}/frequency-domain/eigen/fourier-spectrum.v2": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-spectrum.v2` */
+        get: operations["analysis_get_analysis_runs_run_id_frequency_domain_eigen_fourier_spectrum_v2"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/analysis/runs/{run_id}/recover-modal-publication": {
         parameters: {
             query?: never;
@@ -1204,6 +1238,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_query"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1": {
         parameters: {
             query?: never;
@@ -1212,6 +1262,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_spectrum_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v2": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_spectrum_v2"];
         put?: never;
         post?: never;
         delete?: never;
@@ -5563,6 +5629,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/current/workspace/limit-approvals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["workspace_get_sessions_current_workspace_limit_approvals"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/workspace/limit-approvals/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["workspace_post_sessions_current_workspace_limit_approvals_id"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/current/workspace/ribbon": {
         parameters: {
             query?: never;
@@ -5915,6 +6013,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/fourier-query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_query"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/fourier-spectrum.v1": {
         parameters: {
             query?: never;
@@ -5923,6 +6037,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_spectrum_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/fourier-spectrum.v2": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_spectrum_v2"];
         put?: never;
         post?: never;
         delete?: never;
@@ -10274,6 +10404,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/{session_id}/workspace/limit-approvals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["workspace_get_sessions_session_id_workspace_limit_approvals"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/workspace/limit-approvals/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["workspace_post_sessions_session_id_workspace_limit_approvals_id"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/{session_id}/workspace/ribbon": {
         parameters: {
             query?: never;
@@ -10316,6 +10478,38 @@ export interface paths {
         get: operations["workspace_get_sessions_session_id_workspace_tree_active_node"];
         put: operations["workspace_put_sessions_session_id_workspace_tree_active_node"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/workspace/archived-results": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["workspace_items_get_workspace_archived_results"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/workspace/archived-results/{id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["workspace_items_post_workspace_archived_results_id_restore"];
         delete?: never;
         options?: never;
         head?: never;
@@ -10496,6 +10690,22 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/v2/workspace/limits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["workspace_get_workspace_limits"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["workspace_patch_workspace_limits"];
         trace?: never;
     };
     "/v2/workspace/material-library": {
@@ -13349,6 +13559,59 @@ export interface components {
             /** @enum {string} */
             kind: "unmapped";
         };
+        EigenFourierKQueryCandidate: {
+            cluster_id: number;
+            cluster_size: number;
+            /** Format: double */
+            cluster_subspace_weight: number;
+            /** Format: double */
+            complex_amplitude_im?: number | null;
+            /** Format: double */
+            complex_amplitude_re?: number | null;
+            field_available: boolean;
+            /** Format: double */
+            frequency_hz: number;
+            /** Format: double */
+            frequency_imag_hz: number;
+            mode_id: string;
+            /** Format: int64 */
+            mode_index: number;
+            /** Format: double */
+            phase_alignment_rad: number;
+            phase_component?: string | null;
+            /** Format: double */
+            weight: number;
+        };
+        EigenFourierKQueryCluster: {
+            /** Format: double */
+            center_frequency_hz: number;
+            cluster_id: number;
+            mode_ids: string[];
+            mode_indices: number[];
+            /** Format: double */
+            subspace_weight: number;
+            subspace_weight_kind?: string | null;
+        };
+        EigenFourierKQueryResponse: {
+            candidates: components["schemas"]["EigenFourierKQueryCandidate"][];
+            cluster_subspace_weight_kind?: string | null;
+            clusters: components["schemas"]["EigenFourierKQueryCluster"][];
+            component: string;
+            exact_evaluation_unavailable_reason?: string | null;
+            generation_id?: string | null;
+            /** Format: double */
+            k_distance_rad_per_m: number;
+            normalization: string;
+            requested_k_rad_per_m: number[];
+            resolved_k_index: number;
+            resolved_k_rad_per_m: number[];
+            run_id?: string | null;
+            sampling_mode: string;
+            schema_version: string;
+            source_artifact_path: string;
+            source_schema_version: string;
+            status: string;
+        };
         EigenModeResourceRef: {
             artifact_revision: string;
             branch_id?: string | null;
@@ -16103,6 +16366,7 @@ export interface components {
         ImportSessionAssetRequest: {
             content_base64: string;
             file_name: string;
+            limit_consent?: null | components["schemas"]["ProjectFromScriptLimitConsent"];
             target_realization: string;
         };
         ImportedAssetSummary: {
@@ -16437,6 +16701,56 @@ export interface components {
             v_breakdown?: number;
             /** Format: double */
             v_half?: number | null;
+        };
+        /** @enum {string} */
+        LimitApprovalPhase: "preflight" | "publication";
+        /** @description The public, lease-free view of one approval gate. */
+        LimitApprovalResource: {
+            id: string;
+            phase: components["schemas"]["LimitApprovalPhase"];
+            /** Format: int64 */
+            policy_revision: number;
+            result_preserved: boolean | null;
+            /** Format: int64 */
+            revision: number;
+            status: components["schemas"]["LimitApprovalStatus"];
+            warnings: components["schemas"]["LimitWarning"][];
+        };
+        /** @enum {string} */
+        LimitApprovalStatus: "awaiting_limit_confirmation" | "warning" | "approved" | "cancelled";
+        /** @enum {string} */
+        LimitCategory: "storage_artifacts" | "gpu_memory" | "solvers_modal" | "import_workspace" | "timeouts";
+        /** @enum {string} */
+        LimitDecisionAction: "continue_once" | "raise_and_continue" | "cancel";
+        LimitDecisionRequest: {
+            action: components["schemas"]["LimitDecisionAction"];
+            /** Format: int64 */
+            expected_revision: number;
+        };
+        /** @enum {string} */
+        LimitEnforcement: "warn_and_ask" | "hard_block" | "allow_with_warning";
+        /** @enum {string} */
+        LimitId: "modal_artifact_bytes" | "disk_free_reserve_bytes" | "modal_gpu_reservation_bytes" | "cudss_peak_vram_bytes" | "modal_host_ram_bytes" | "saved_modal_fields" | "script_import_bytes" | "stl_import_bytes" | "source_capture_bytes" | "operation_elapsed_seconds" | "physical_disk_capacity" | "physical_gpu_capacity" | "physical_ram_capacity" | "host_lease_capacity" | "modal_bundle_v1_bytes" | "modal_manifest_metadata_bytes" | "modal_manifest_members" | "script_text_parser_bytes" | "script_disk_parser_bytes" | "stl_parser_bytes" | "stl_parser_triangles" | "source_capture_parser_bytes" | "source_capture_metadata_bytes" | "step_profile_receipt_bytes" | "local_json_request_bytes" | "project_archive_input_bytes" | "workspace_archive_bytes" | "workspace_archive_files" | "output_history_metadata_bytes" | "output_history_page_samples" | "output_history_pages" | "workspace_history_page_entries" | "recovery_log_bytes" | "python_helper_log_bytes" | "python_helper_deadline" | "source_capture_deadline" | "scene_preparation_wait_deadline";
+        /** @enum {string} */
+        LimitScope: "workspace" | "session" | "run_override";
+        /** @enum {string} */
+        LimitUnit: "bytes" | "count" | "seconds";
+        LimitWarning: {
+            /** Format: int64 */
+            available_value: number | null;
+            enforcement_mode: components["schemas"]["LimitEnforcement"];
+            label: string;
+            limit_id: components["schemas"]["LimitId"];
+            /** Format: int64 */
+            required_value: number;
+            /**
+             * Format: int64
+             * @description Recommended persisted value, when one setting can satisfy the warning.
+             */
+            setting_value: number | null;
+            /** Format: int64 */
+            threshold_value: number;
+            unit: components["schemas"]["LimitUnit"];
         };
         /** @description 1-based line and 1-based UTF-8 byte column within a Python script source. */
         LineCol: {
@@ -20059,12 +20373,44 @@ export interface components {
             executed_by_user: boolean;
         };
         /**
+         * @description One-time decision for an exact, preflighted script import. The server
+         *     re-captures the inputs and checks the current workspace policy before it
+         *     consumes this approval.
+         */
+        ProjectFromScriptLimitConsent: {
+            action: components["schemas"]["ProjectFromScriptLimitConsentAction"];
+            approval_id: string;
+            /**
+             * Format: int64
+             * @description The policy revision observed after the user's explicit decision. For
+             *     `raise_and_continue`, this is the revision returned by the limits PATCH.
+             */
+            expected_policy_revision: number;
+        };
+        /** @enum {string} */
+        ProjectFromScriptLimitConsentAction: "continue_once" | "raise_and_continue";
+        /**
+         * @description A preflight result returned with HTTP 409. `approval_id` is present when
+         *     this exact request has an available one-time decision.
+         */
+        ProjectFromScriptLimitGateResource: {
+            approval_id: string | null;
+            code: string;
+            /** @description SHA-256 identity of the operation and its exact captured content. */
+            content_sha256: string;
+            message: string;
+            /** Format: int64 */
+            policy_revision: number;
+            warnings: components["schemas"]["LimitWarning"][];
+        };
+        /**
          * @description Turns a Python script into a project. The operation EXECUTES the script in
          *     the Python helper (same trust model as a script run), so the request must
          *     carry explicit consent.
          */
         ProjectFromScriptRequest: {
             consent?: null | components["schemas"]["ProjectFromScriptConsent"];
+            limit_consent?: null | components["schemas"]["ProjectFromScriptLimitConsent"];
             /**
              * @description Where the script came from (for example `template:umag-sp1`,
              *     `mx3:model.mx3`, `script_file`); recorded in `script.json`.
@@ -25561,6 +25907,22 @@ export interface components {
             /** @description Absolute path of an existing `.fms`, `.py` or results folder. */
             path: string;
         };
+        /** @description A completed result listed from the local archive index. */
+        WorkspaceArchivedResult: {
+            /** Format: int64 */
+            archive_bytes: number;
+            completed_at: string;
+            /** @description Archive identity, distinct from a workspace item id or a run id. */
+            id: string;
+            name: string;
+            /** @description Result folder relative to the workspace root when already restored. */
+            restored_path?: string | null;
+            run_id: string;
+            source_folder: string;
+        };
+        WorkspaceArchivedResultList: {
+            entries: components["schemas"]["WorkspaceArchivedResult"][];
+        };
         WorkspaceEvent: {
             /** @description `desktop`, `cli`, `python` or `web`. */
             actor: string;
@@ -25640,6 +26002,58 @@ export interface components {
             stage_layouts: {
                 [key: string]: components["schemas"]["WorkspaceStageLayout"];
             };
+        };
+        WorkspaceLimit: {
+            allowed_enforcement_modes: components["schemas"]["LimitEnforcement"][];
+            allows_unlimited: boolean;
+            category: components["schemas"]["LimitCategory"];
+            /** Format: int64 */
+            current_value: number | null;
+            default_enforcement_mode: components["schemas"]["LimitEnforcement"];
+            /** Format: int64 */
+            default_value: number | null;
+            description: string;
+            editable: boolean;
+            enforcement_mode: components["schemas"]["LimitEnforcement"];
+            id: components["schemas"]["LimitId"];
+            label: string;
+            /** Format: int64 */
+            max_value: number | null;
+            /** Format: int64 */
+            min_value: number | null;
+            requires_restart: boolean;
+            scope: components["schemas"]["LimitScope"];
+            unit: components["schemas"]["LimitUnit"];
+        };
+        WorkspaceLimitChange: {
+            enforcement_mode: components["schemas"]["LimitEnforcement"];
+            id: components["schemas"]["LimitId"];
+            /** @enum {string} */
+            kind: "set";
+            /** Format: int64 */
+            value: number | null;
+        } | {
+            id: components["schemas"]["LimitId"];
+            /** @enum {string} */
+            kind: "reset";
+        } | {
+            /** @enum {string} */
+            kind: "reset_all";
+        };
+        WorkspaceLimitsPatch: {
+            changes: components["schemas"]["WorkspaceLimitChange"][];
+            /** Format: int64 */
+            expected_revision: number;
+        };
+        WorkspaceLimitsResource: {
+            limits: components["schemas"]["WorkspaceLimit"][];
+            /** Format: int64 */
+            revision: number;
+            /**
+             * Format: int64
+             * @description Free bytes on the filesystem of the accepted session store.
+             */
+            storage_free_bytes: number | null;
         };
         /** @enum {string} */
         WorkspaceOpenState: "ready" | "created" | "migrated" | "quarantined" | "read_only_newer_schema";
@@ -25783,6 +26197,111 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+        };
+    };
+    analysis_get_analysis_runs_run_id_frequency_domain_eigen_fourier_query: {
+        parameters: {
+            query: {
+                /** @description Optional explicit absolute host directory for standalone/external simulation folders. */
+                folder_path?: string;
+                /** @description Optional project identifier when resolving a durable project run. */
+                project_id?: string;
+                kx: number;
+                ky: number;
+                kz: number;
+                f_min_hz?: number;
+                f_max_hz?: number;
+                component?: string;
+                cluster_tol_hz?: number;
+                generation_id?: string;
+            };
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Run-scoped generation-pinned wavevector k mode candidate ranking */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EigenFourierKQueryResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Run or Fourier spectrum not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Requested generation_id does not match run generation */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_get_analysis_runs_run_id_frequency_domain_eigen_fourier_spectrum_v2: {
+        parameters: {
+            query?: {
+                /** @description Optional explicit absolute host directory for standalone/external simulation folders. */
+                folder_path?: string;
+                /** @description Optional project identifier when resolving a durable project run. */
+                project_id?: string;
+            };
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Run-scoped FEM normalized Fourier dispersion spectrum v2 I(k, f) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Run or Fourier spectrum v2 not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -26023,6 +26542,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Import limit requires a one-time decision, or a hard import budget blocks this request */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectFromScriptLimitGateResource"];
                 };
             };
             /** @description Script text exceeds 1 MiB */
@@ -30232,6 +30760,56 @@ export interface operations {
             };
         };
     };
+    analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_query: {
+        parameters: {
+            query: {
+                kx: number;
+                ky: number;
+                kz: number;
+                f_min_hz?: number;
+                f_max_hz?: number;
+                component?: string;
+                cluster_tol_hz?: number;
+                generation_id?: string;
+            };
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Generation-pinned wavevector k mode candidate and cluster ranking */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EigenFourierKQueryResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Requested generation_id does not match active generation */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_spectrum_v1: {
         parameters: {
             query?: never;
@@ -30245,6 +30823,40 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Frequency-domain finite-sample FEM-volume-weighted Fourier dispersion spectrum I(k, f) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_spectrum_v2: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Frequency-domain finite-sample normalized Fourier dispersion spectrum v2 I(k, f) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -46501,6 +47113,15 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description STL budget confirmation required or the import scope changed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectFromScriptLimitGateResource"];
+                };
+            };
         };
     };
     persistence_get_sessions_current_persistence_checkpoints: {
@@ -48636,6 +49257,102 @@ export interface operations {
             };
         };
     };
+    workspace_get_sessions_current_workspace_limit_approvals: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Limit notices for the current accepted run */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LimitApprovalResource"][];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No active workspace */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    workspace_post_sessions_current_workspace_limit_approvals_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Exact current-run approval identifier */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LimitDecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Limit decision persisted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LimitApprovalResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No current accepted run or approval */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Approval or policy revision changed, or approval is no longer actionable */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     workspace_get_sessions_current_workspace_ribbon: {
         parameters: {
             query?: never;
@@ -48988,6 +49705,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Import limit requires a one-time decision, or a hard import budget blocks this request */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectFromScriptLimitGateResource"];
                 };
             };
             /** @description Script or preview scene exceeds its size bound */
@@ -49837,6 +50563,59 @@ export interface operations {
             };
         };
     };
+    analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_query: {
+        parameters: {
+            query: {
+                kx: number;
+                ky: number;
+                kz: number;
+                f_min_hz?: number;
+                f_max_hz?: number;
+                component?: string;
+                cluster_tol_hz?: number;
+                generation_id?: string;
+            };
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Generation-pinned wavevector k mode candidate and cluster ranking */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EigenFourierKQueryResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Requested generation_id does not match active generation */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_spectrum_v1: {
         parameters: {
             query?: never;
@@ -49853,6 +50632,43 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Frequency-domain finite-sample FEM-volume-weighted Fourier dispersion spectrum I(k, f) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FrequencyDomainJsonArtifactResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_spectrum_v2: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Frequency-domain finite-sample normalized Fourier dispersion spectrum v2 I(k, f) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -66830,6 +67646,15 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description STL budget confirmation required or the import scope changed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectFromScriptLimitGateResource"];
+                };
+            };
         };
     };
     persistence_get_sessions_session_id_persistence_checkpoints: {
@@ -69092,6 +69917,107 @@ export interface operations {
             };
         };
     };
+    workspace_get_sessions_session_id_workspace_limit_approvals: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Limit notices for the current accepted run */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LimitApprovalResource"][];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No active workspace */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    workspace_post_sessions_session_id_workspace_limit_approvals_id: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+                /** @description Exact current-run approval identifier */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LimitDecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Limit decision persisted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LimitApprovalResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No current accepted run or approval */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Approval or policy revision changed, or approval is no longer actionable */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     workspace_get_sessions_session_id_workspace_ribbon: {
         parameters: {
             query?: never;
@@ -69361,6 +70287,113 @@ export interface operations {
             };
             /** @description No active workspace */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    workspace_items_get_workspace_archived_results: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Indexed archive metadata without restoring data */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceArchivedResultList"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The configured WSL archive service is unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    workspace_items_post_workspace_archived_results_id_restore: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque archive id from the workspace archive index */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Restored result registered as an ordinary workspace item */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceItem"];
+                };
+            };
+            /** @description Invalid archive id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Archive id is unknown */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Archive integrity or workspace registration conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description An archive restore is already in progress */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The archive share or WSL archive service is unavailable */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -70012,6 +71045,86 @@ export interface operations {
             };
             /** @description The item has no preview */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    workspace_get_workspace_limits: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Workspace resource limits and filesystem capacity */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceLimitsResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    workspace_patch_workspace_limits: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkspaceLimitsPatch"];
+            };
+        };
+        responses: {
+            /** @description Workspace policy saved with its current revision */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceLimitsResource"];
+                };
+            };
+            /** @description Invalid policy change */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Policy revision changed or workspace database is read-only */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -37,6 +37,7 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
   const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
+  const activeResultFieldRef = useAnalysisContextSelector((s) => s.activeResultFieldRef);
   const focusDatasetId = useAnalysisContextSelector((s) => s.focus?.datasetId ?? null);
   const focusStageId = useAnalysisContextSelector((s) => s.focus?.stageId ?? null);
   const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
@@ -77,6 +78,7 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
   useEigensolveSessionSync();
 
   const sortBy = useEigensolveSelector((s) => s.sortBy);
+  const kSampleFilter = useEigensolveSelector((s) => s.kSampleFilter);
   const selectionOwnerKey = useEigensolveSelector((s) => s.selectionOwnerKey);
   const rawSelectedModeId = useEigensolveSelector((s) => s.selectedModeId);
   const rawComparePairIds = useEigensolveSelector((s) => s.comparePairIds);
@@ -99,6 +101,13 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
   const nativeError =
     scopedSourceKey && nativeModes.sourceId === scopedSourceKey ? nativeModes.error : null;
 
+  const fallbackActiveRef =
+    activeResultFieldRef &&
+    activeResultFieldRef.sourceKind === "eigen-mode" &&
+    (!activeSource || activeResultFieldRef.sourceId === activeSource.id)
+      ? activeResultFieldRef
+      : null;
+
   const bundle = useMemo(() => {
     void rev;
     void activeSessionId;
@@ -111,6 +120,7 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       selectedModeId,
       allowClientStiffnessEstimate,
       material,
+      fallbackActiveRef,
       api: kernelApi,
       ...(activeSessionScopeKey ? { cacheScope: { sessionScopeKey: activeSessionScopeKey } } : {}),
       ...(scopedNativeModes && scopedNativeModes.length > 0
@@ -124,6 +134,7 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     activeSource,
     allowClientStiffnessEstimate,
     derivedRegistry,
+    fallbackActiveRef,
     kernelApi,
     material,
     rev,
@@ -131,6 +142,19 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
     selectedModeId,
     sortBy,
   ]);
+
+  const isMultiK = bundle.spectrumContext.kind === "dispersion";
+  const activeKSampleFilter =
+    isMultiK &&
+    kSampleFilter &&
+    bundle.spectrumContext.kPoints.some((pt) => pt.sampleId === kSampleFilter)
+      ? kSampleFilter
+      : null;
+  const visibleThumbnailModes = activeKSampleFilter
+    ? bundle.sortedModes.filter(
+        (m) => (m.sampleId ?? `sample-${m.sampleIndex ?? 0}`) === activeKSampleFilter,
+      )
+    : bundle.sortedModes;
 
   const effectiveModeCount =
     nativeStatus === "ready"
@@ -195,9 +219,10 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       />
 
       <ModeThumbnailStrip
-        modes={bundle.sortedModes}
+        modes={visibleThumbnailModes}
         ownerScopeKey={scopedSourceKey}
         selectedModeId={bundle.selectedMode?.id ?? null}
+        isMultiK={isMultiK}
       />
 
       <div

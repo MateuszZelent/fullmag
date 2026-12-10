@@ -115,7 +115,7 @@ pub(crate) struct Writer {
 /// Keeps the native writer lease alive across a complete publication.
 pub struct WriteTransaction {
     writer: Arc<Writer>,
-    token: String,
+    token: Option<String>,
 }
 
 /// Holds an existing store's native shared fence without writing owner metadata.
@@ -227,7 +227,7 @@ impl Writer {
             active.depth += 1;
             return Ok(WriteTransaction {
                 writer: self.clone(),
-                token: active.record.token.clone(),
+                token: Some(active.record.token.clone()),
             });
         }
         require_local_filesystem(&self.root)?;
@@ -271,39 +271,46 @@ impl Writer {
         });
         Ok(WriteTransaction {
             writer: self.clone(),
-            token,
+            token: Some(token),
         })
+    }
+}
+
+impl WriteTransaction {
+    /// Release this guard once. True confirms final durable publication and native unlock.
+    pub(crate) fn finish(&mut self) -> Result<bool> {
+        let Some(token) = self.token.take() else {
+            return Ok(false);
+        };
+        let mut held = self.writer.held.lock()
+            .map_err(|_| anyhow::anyhow!("writer mutex poisoned"))?;
+        let active = held.as_mut().context("writer lease disappeared before release")?;
+        if active.record.token != token {
+            bail!("refusing release of a different writer owner token");
+        }
+        if active.depth == 0 {
+            bail!("refusing release after writer lease depth already reached zero");
+        }
+        active.depth -= 1;
+        if active.depth != 0 {
+            return Ok(false);
+        }
+        active.record.released = true;
+        active.record.heartbeat_at = chrono::Utc::now();
+        let publication = write_owner_record(&self.writer.root, &active.record);
+        // Unlock the open file description even if publication failed. Retain the
+        // depth-zero sentinel if the kernel did not confirm the unlock.
+        active.lock.unlock().context("could not unlock native writer descriptor")?;
+        *held = None;
+        publication.context("could not persist writer release before native unlock")?;
+        Ok(true)
     }
 }
 
 impl Drop for WriteTransaction {
     fn drop(&mut self) {
-        let Ok(mut held) = self.writer.held.lock() else {
-            return;
-        };
-        let Some(active) = held.as_mut() else { return };
-        if active.record.token != self.token {
-            tracing::error!("refusing release of a different writer owner token");
-            return;
-        }
-        if active.depth == 0 {
-            tracing::error!("refusing release after writer lease depth already reached zero");
-            return;
-        }
-        active.depth -= 1;
-        if active.depth == 0 {
-            active.record.released = true;
-            active.record.heartbeat_at = chrono::Utc::now();
-            if let Err(error) = write_owner_record(&self.writer.root, &active.record) {
-                tracing::error!(%error, "could not persist writer release before native unlock");
-            }
-            // Unlock the shared open-file-description lock before closing our
-            // descriptor. Cloned/inherited descriptors can outlive this token.
-            if let Err(error) = active.lock.unlock() {
-                tracing::error!(%error, "could not unlock native writer descriptor; retaining it fail-closed");
-                return;
-            }
-            *held = None;
+        if let Err(error) = self.finish() {
+            tracing::error!(%error, "could not finish native writer transaction");
         }
     }
 }
@@ -504,6 +511,24 @@ pub(crate) fn require_local_filesystem(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_writer_finish_reports_failed_durable_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let writer = Writer::new(directory.path().to_owned());
+        let mut transaction = writer.acquire().unwrap();
+        let owner = directory.path().join(OWNER_RECORD_PATH);
+        let original = directory.path().join("before-release.json");
+        // Refuse the atomic replacement of this test store's owner record.
+        std::fs::rename(&owner, &original).unwrap();
+        std::fs::create_dir(&owner).unwrap();
+        let error = transaction.finish().unwrap_err();
+        assert!(format!("{error:#}").contains("persist writer release"));
+        let previous: OwnerRecord = serde_json::from_slice(&std::fs::read(original).unwrap()).unwrap();
+        assert!(!previous.released);
+        let lock = File::open(directory.path().join(LOCK_DESCRIPTOR_PATH)).unwrap();
+        lock.try_lock_shared().expect("publication failure leaked a native writer lock");
+    }
 
     #[test]
     fn lock_descriptor_is_stable_and_owner_is_separate() {

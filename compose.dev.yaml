@@ -209,7 +209,7 @@ services:
         source: fullmag-build-control
         target: /state/runs/docker-all/session-store/runtime-services
         volume: {nocopy: true, subpath: runtime-control/runtime-services}
-      # Per-group durable user data: workspace.db and related settings only.
+      # Per-group workspace data: database, settings, and locally restored results.
       # Runtime sessions/results remain in the per-run /state bind below.
       - type: bind
         source: ${FULLMAG_WORKSPACE_STATE_ROOT:?Managed group user-data namespace is required}

@@ -8,6 +8,8 @@ import type {
   ProjectFromScriptRequest,
   ProjectFromScriptResource,
   ScriptFidelityResource,
+  WorkspaceLimitsPatch,
+  WorkspaceLimitsResource,
 } from "../api/apiTypes";
 import type { ControlRoomApi } from "../api/ControlRoomApi";
 import {
@@ -15,6 +17,10 @@ import {
   validateProjectDocumentResource,
 } from "./ProjectDocumentValidation";
 import type { RunOutcomePreview, RunOutcomeRecord } from "./runOutcome";
+import {
+  submitWithImportLimitConsent,
+  type ScriptImportLimitConfirmation,
+} from "./ImportLimitConsent";
 
 const DEFAULT_PROJECT_NAME = "Untitled project";
 const DEFAULT_PROJECT_FILE_NAME = "fullmag-project.fms";
@@ -126,6 +132,9 @@ export interface ProjectDocumentApi {
         request: ProjectAuthoringUpdateRequest,
       ): Promise<ProjectDocumentResource>;
     };
+  };
+  readonly workspace?: {
+    updateLimits(request: WorkspaceLimitsPatch): Promise<WorkspaceLimitsResource>;
   };
 }
 
@@ -277,6 +286,7 @@ export class ProjectDocumentController {
     request: ProjectFromScriptRequest,
     activate?: (response: ProjectFromScriptResource, beforeSessionCreate: () => void, sessionCreateKnown: () => void) => Promise<ProjectAuthoringSessionBinding>,
     activationGuard?: { assertCurrent(): void; finalize(): void },
+    confirmImportLimits?: ScriptImportLimitConfirmation,
   ): Promise<ProjectFromScriptResource> {
     this.assertOperationAvailable();
     if (activate && this.unknownSessionCreateGeneration !== null) {
@@ -292,7 +302,18 @@ export class ProjectDocumentController {
     };
     try {
       this.setLoading();
-      const response = await this.api.persistence.projects.fromScript(request);
+      const response = await submitWithImportLimitConsent({
+        request,
+        submit: (submittedRequest) => this.api.persistence.projects.fromScript(submittedRequest),
+        withConsent: (baseRequest, limit_consent) => ({ ...baseRequest, limit_consent }),
+        updateLimits: this.api.workspace?.updateLimits,
+        confirm: confirmImportLimits,
+        scopeLabel: "script import",
+        assertCurrent: () => {
+          assertOwner();
+          activationGuard?.assertCurrent();
+        },
+      });
       const { script_import: scriptImport, scene_document: _sceneDocument, ...project } = response;
       this.pendingOutcomes = [];
       this.authoringSessionBinding = null;

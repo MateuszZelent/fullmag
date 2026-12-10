@@ -162,7 +162,8 @@ const char *first_unsupported_elementwise_ms_owner(const Context &ctx, bool gpu)
     if (ctx.sot.enabled) {
         return "prescribed SOT";
     }
-    if (ctx.oersted.has_cylinder || ctx.oersted.has_explicit_field) {
+    if (ctx.oersted.has_cylinder || ctx.oersted.has_explicit_field ||
+        ctx.oersted.has_scaled_basis_field) {
         return "Oersted interaction";
     }
     if (ctx.magnetoelastic.enabled) {

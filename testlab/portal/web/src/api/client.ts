@@ -943,11 +943,12 @@ export const testlabApi = {
 
   async getStudyCheckoutTrends(
     scenarioId: string,
-    params?: { metric?: string | null; limitCommits?: number },
+    params?: { metric?: string | null; limitCommits?: number; gpuUuid?: string | null },
   ): Promise<StudyCheckoutTrendsResponse> {
     const search = new URLSearchParams();
     if (params?.metric) search.set("metric", params.metric);
     if (params?.limitCommits) search.set("limit_commits", String(params.limitCommits));
+    if (params?.gpuUuid) search.set("gpu_uuid", params.gpuUuid);
     const qs = search.toString();
     const res = await apiRequest<{ trends: StudyCheckoutTrendsResponse }>(
       `/api/studies/${encodeURIComponent(scenarioId)}/checkout-trends${qs ? `?${qs}` : ""}`,

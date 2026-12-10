@@ -127,6 +127,7 @@ pub(super) fn create_single_grid(
     centered_periodic_xy_images: Option<[u32; 2]>,
     active_z_span: Option<u32>,
     allow_smooth_fft_padding: bool,
+    enable_async_preview_pool: bool,
 ) -> Result<*mut ffi::fullmag_fdm_backend, RunError> {
     let preferred = open_fft_shape_for_plan(
         plan,
@@ -158,7 +159,7 @@ pub(super) fn create_single_grid(
         }
         // All borrowed spectrum pointers are live through native construction.
         // A failed attempt destroys the handle and drops spectra before retrying.
-        create_handle(&descriptor)
+        create_handle(&descriptor, enable_async_preview_pool)
     })
 }
 
@@ -215,10 +216,17 @@ fn build_spectra(
 
 fn create_handle(
     plan_desc_v2: &ffi::fullmag_fdm_plan_desc_v2,
+    enable_async_preview_pool: bool,
 ) -> Result<*mut ffi::fullmag_fdm_backend, RunError> {
     let mut handle = std::ptr::null_mut();
     let create_status = unsafe {
-        ffi::fullmag_fdm_backend_create_time_policy_v2_checked(plan_desc_v2, &mut handle)
+        if enable_async_preview_pool {
+            ffi::fullmag_fdm_backend_create_time_policy_v2_checked(plan_desc_v2, &mut handle)
+        } else {
+            ffi::fullmag_fdm_backend_create_time_policy_v2_without_async_preview_checked(
+                plan_desc_v2, &mut handle,
+            )
+        }
     };
     if create_status != ffi::FULLMAG_FDM_OK {
         let message = match create_status {
