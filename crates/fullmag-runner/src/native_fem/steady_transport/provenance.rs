@@ -1,6 +1,17 @@
 use crate::types::{RunError, TransportExecutionProvenance};
 use fullmag_ir::ResolvedSpinTransportPlanIR;
 
+impl TransportExecutionProvenance {
+    /// Record the stage realization after the enclosing native run succeeds.
+    pub(crate) fn record_fem_oersted_stage_execution(&mut self, execution_engine: &str) {
+        if execution_engine == fullmag_engine::fem::FemBackendId::GpuNative.provenance_name()
+            && self.stage_coupling == super::super::stage_oersted::FEM_STAGE_OERSTED_CALLBACK_POLICY
+        {
+            self.stage_coupling = "fem_gpu_scaled_oersted_basis.v1".into();
+        }
+    }
+}
+
 pub(super) fn transport_provenance(
     resolved: &ResolvedSpinTransportPlanIR,
 ) -> Result<TransportExecutionProvenance, RunError> {

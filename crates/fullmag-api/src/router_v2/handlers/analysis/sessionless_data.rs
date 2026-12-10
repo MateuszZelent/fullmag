@@ -231,6 +231,73 @@ pub(crate) fn canonicalize_validated_host_entry(raw: &str) -> Result<PathBuf, Ap
 // Run / Folder Resolution Helper (Sessionless-First)
 // ============================================================================
 
+fn live_snapshot_run_id(snapshot: &crate::types::SessionStateResponse) -> &str {
+    snapshot
+        .run
+        .as_ref()
+        .map(|r| r.run_id.as_str())
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or(snapshot.session.run_id.as_str())
+}
+
+fn live_snapshot_matches_run_id(
+    snapshot: &crate::types::SessionStateResponse,
+    run_id: &str,
+    allow_current_alias: bool,
+) -> bool {
+    if allow_current_alias && (run_id == "current" || run_id == "run:current") {
+        return true;
+    }
+    let live_id = live_snapshot_run_id(snapshot);
+    !live_id.is_empty() && live_id == run_id
+}
+
+async fn find_live_session_by_run_id<T, F>(
+    state: &Arc<AppState>,
+    run_id: &str,
+    extractor: F,
+) -> Option<T>
+where
+    F: Fn(&crate::types::SessionStateResponse) -> Option<T>,
+{
+    {
+        let guard = state.current_live_state.read().await;
+        if let Some(snapshot) = guard.as_ref() {
+            if live_snapshot_matches_run_id(snapshot, run_id, true) {
+                if let Some(value) = extractor(snapshot) {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    if run_id == "current" || run_id == "run:current" || run_id.trim().is_empty() {
+        return None;
+    }
+    for (_sid, ctx) in state.all_live_sessions() {
+        let guard = ctx.current_live_state.read().await;
+        if let Some(snapshot) = guard.as_ref() {
+            if live_snapshot_matches_run_id(snapshot, run_id, false) {
+                if let Some(value) = extractor(snapshot) {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) async fn find_live_session_artifact_dir(
+    state: &Arc<AppState>,
+    run_id: &str,
+    project_id: Option<&str>,
+) -> Option<PathBuf> {
+    find_live_session_by_run_id(state, run_id, |snapshot| {
+        let dir = crate::session::current_artifact_dir(snapshot)?;
+        project_id.is_none_or(|pid| super::results::saved_run_dir_matches_project(state, run_id, &dir, pid))
+            .then_some(dir)
+    }).await
+}
+
 pub(crate) async fn resolve_run_or_folder_artifact_dir(
     state: &Arc<AppState>,
     run_id: &str,
@@ -248,15 +315,27 @@ pub(crate) async fn resolve_run_or_folder_artifact_dir(
     let active_snapshot = {
         let guard = state.current_live_state.read().await;
         guard.as_ref().and_then(|snapshot| {
-            let active_id = snapshot
-                .run
-                .as_ref()
-                .map(|r| r.run_id.clone())
-                .unwrap_or_else(|| snapshot.session.run_id.clone());
+            let active_id = live_snapshot_run_id(snapshot).to_string();
             let dir = crate::session::current_artifact_dir(snapshot)?;
             Some((active_id, dir))
         })
     };
+
+    if let Some(project) = project_id.map(str::trim).filter(|id| !id.is_empty()) {
+        let requested = if matches!(run_id, "run:current" | "current") {
+            active_snapshot.as_ref().map(|(id, _)| id.as_str()).unwrap_or_default()
+        } else {
+            run_id
+        };
+        let active_dir = active_snapshot.as_ref().map(|(_, dir)| dir.as_path());
+        if let Some(saved) = resolve_saved_run_artifact_dir_with_project(state, active_dir, requested, Some(project)) {
+            return Ok(saved);
+        }
+        if let Some(dir) = find_live_session_artifact_dir(state, requested, Some(project)).await {
+            return Ok(dir);
+        }
+        return Err(ApiError::not_found(format!("RESULT_RUN_NOT_FOUND: run '{run_id}' was not found in project '{project}'")));
+    }
 
     if run_id == "run:current"
         || run_id == "current"
@@ -270,6 +349,10 @@ pub(crate) async fn resolve_run_or_folder_artifact_dir(
         return Err(ApiError::not_found(format!(
             "RESULT_RUN_NOT_FOUND: run '{run_id}' requires an active session or explicit folder_path"
         )));
+    }
+
+    if let Some(live_dir) = find_live_session_artifact_dir(state, run_id, None).await {
+        return Ok(live_dir);
     }
 
     let active_dir = active_snapshot.as_ref().map(|(_, dir)| dir.as_path());
@@ -339,24 +422,17 @@ async fn active_session_mesh_for_live_run_scope(
     {
         return None;
     }
-    let guard = state.current_live_state.read().await;
-    let snapshot = guard.as_ref()?;
-    let active_id = snapshot
-        .run
-        .as_ref()
-        .map(|r| r.run_id.as_str())
-        .unwrap_or(snapshot.session.run_id.as_str());
-    if run_id != "current" && run_id != "run:current" && run_id != active_id {
-        return None;
-    }
-    let mesh = snapshot.fem_mesh.as_ref()?;
-    let payload: fullmag_runner::FemMeshPayload = (**mesh).clone();
-    let topology_fingerprint = fullmag_runner::fem_mesh_topology_fingerprint(&payload);
-    Some(RunScopedFemMesh {
-        payload,
-        mesh_revision: snapshot.mesh_revision.max(1),
-        topology_fingerprint,
+    find_live_session_by_run_id(state, run_id, |snapshot| {
+        let mesh = snapshot.fem_mesh.as_ref()?;
+        let payload: fullmag_runner::FemMeshPayload = (**mesh).clone();
+        let topology_fingerprint = fullmag_runner::fem_mesh_topology_fingerprint(&payload);
+        Some(RunScopedFemMesh {
+            payload,
+            mesh_revision: snapshot.mesh_revision.max(1),
+            topology_fingerprint,
+        })
     })
+    .await
 }
 
 #[utoipa::path(
@@ -1320,9 +1396,17 @@ async fn resolve_table_source_path(
     }
     match resolve_run_or_folder_artifact_dir(state, run_id, None, project_id).await {
         Ok(dir) => Ok(Some(dir)),
-        Err(err) if run_id == "active-study" || run_id == "current" => {
+        Err(err) if project_id.map(str::trim).is_none_or(str::is_empty)
+            && (run_id == "active-study" || run_id == "current") => {
             let has_live = state.current_live_state.read().await.is_some();
             if has_live {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) if project_id.map(str::trim).is_none_or(str::is_empty) => {
+            if find_live_session_by_run_id(state, run_id, |_| Some(())).await.is_some() {
                 Ok(None)
             } else {
                 Err(err)
@@ -1393,33 +1477,29 @@ pub async fn list_sessionless_run_tables(
         Vec::new()
     };
 
-    // Fallback to active live session scalar rows ONLY when the requested run matches
-    // the active live run (prevents cross-run scalar leakage for historical runs).
-    if tables.is_empty() && query.folder_path.is_none() {
-        let guard = state.current_live_state.read().await;
-        if let Some(snapshot) = guard.as_ref() {
-            let active_id = snapshot
-                .run
-                .as_ref()
-                .map(|r| r.run_id.as_str())
-                .unwrap_or(snapshot.session.run_id.as_str());
-            let matches_active = run_id == "current"
-                || run_id == "run:current"
-                || (!active_id.is_empty() && active_id == run_id);
-            if matches_active && !snapshot.scalar_rows.is_empty() {
-                let parsed = live_scalar_rows_as_parsed_table(&snapshot.scalar_rows);
-                let total_rows = parsed.rows.len() as u64;
-                tables.push(TableResource {
-                    table_id: "default".to_string(),
-                    revision: total_rows,
-                    schema_revision: 1,
-                    total_rows,
-                    columns: parsed.columns,
-                    rows_href: format!("/v2/analysis/runs/{run_id}/tables/default/rows"),
-                    columns_href: format!("/v2/analysis/runs/{run_id}/tables/default/rows"),
-                    binary_rows_href: format!("/v2/analysis/runs/{run_id}/tables/default/rows"),
-                });
-            }
+    // Fallback to matching live session scalar rows ONLY when the requested run matches
+    // an open live run (prevents cross-run scalar leakage for historical runs).
+    if tables.is_empty()
+        && query.folder_path.is_none()
+        && query.project_id.as_deref().map(str::trim).is_none_or(str::is_empty)
+    {
+        if let Some(parsed) = find_live_session_by_run_id(&state, &run_id, |snapshot| {
+            (!snapshot.scalar_rows.is_empty())
+                .then(|| live_scalar_rows_as_parsed_table(&snapshot.scalar_rows))
+        })
+        .await
+        {
+            let total_rows = parsed.rows.len() as u64;
+            tables.push(TableResource {
+                table_id: "default".to_string(),
+                revision: total_rows,
+                schema_revision: 1,
+                total_rows,
+                columns: parsed.columns,
+                rows_href: format!("/v2/analysis/runs/{run_id}/tables/default/rows"),
+                columns_href: format!("/v2/analysis/runs/{run_id}/tables/default/rows"),
+                binary_rows_href: format!("/v2/analysis/runs/{run_id}/tables/default/rows"),
+            });
         }
     }
 
@@ -1477,20 +1557,17 @@ pub async fn get_sessionless_run_table_rows(
     let parsed = match parsed_opt {
         Some(p) => p,
         None => {
-            if query.folder_path.is_none() && table_id == "default" {
-                let guard = state.current_live_state.read().await;
-                let matches_active = guard.as_ref().is_some_and(|snapshot| {
-                    let active_id = snapshot
-                        .run
-                        .as_ref()
-                        .map(|r| r.run_id.as_str())
-                        .unwrap_or(snapshot.session.run_id.as_str());
-                    run_id == "current"
-                        || run_id == "run:current"
-                        || (!active_id.is_empty() && active_id == run_id)
-                });
-                if matches_active {
-                    live_scalar_rows_as_parsed_table(&guard.as_ref().unwrap().scalar_rows)
+            if query.folder_path.is_none()
+                && query.project_id.as_deref().map(str::trim).is_none_or(str::is_empty)
+                && table_id == "default"
+            {
+                if let Some(live_parsed) =
+                    find_live_session_by_run_id(&state, &run_id, |snapshot| {
+                        Some(live_scalar_rows_as_parsed_table(&snapshot.scalar_rows))
+                    })
+                    .await
+                {
+                    live_parsed
                 } else {
                     return Err(ApiError::not_found(format!(
                         "table '{table_id}' not found for run '{run_id}'"
@@ -2582,4 +2659,149 @@ mod tests {
             "opposing column spike at row 23 must be preserved despite zero column sum (kept={kept:?})"
         );
     }
+
+    #[tokio::test]
+    async fn sessionless_endpoints_resolve_non_default_open_live_session_by_run_id() {
+        let tmp = TempDir::new().unwrap();
+        let dir_a = tmp.path().join("session_a_artifacts");
+        let dir_b = tmp.path().join("session_b_artifacts");
+        fs::create_dir_all(dir_a.join("tables/default")).unwrap();
+        fs::create_dir_all(dir_b.join("tables/default")).unwrap();
+        fs::write(
+            dir_a.join("tables/default/table.csv"),
+            "step,t,mx,my,mz\n0,0.0,1.0,0.0,0.0\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_b.join("tables/default/table.csv"),
+            "step,t,mx,my,mz\n0,0.0,-0.5,0.5,0.707\n1,1e-11,-0.4,0.6,0.692\n",
+        )
+        .unwrap();
+
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let template_snap = state
+            .current_live_state
+            .read()
+            .await
+            .clone()
+            .expect("template live snapshot");
+
+        let mut snap_a = template_snap.clone();
+        snap_a.session.session_id = "session-1hole".to_string();
+        snap_a.session.run_id = "run-live-1hole".to_string();
+        snap_a.session.artifact_dir = dir_a.to_string_lossy().to_string();
+        if let Some(run) = snap_a.run.as_mut() {
+            run.run_id = "run-live-1hole".to_string();
+            run.artifact_dir = dir_a.to_string_lossy().to_string();
+        }
+        snap_a.fem_mesh = None;
+        *state.current_live_state.write().await = Some(snap_a.clone());
+
+        let mut snap_b = template_snap;
+        snap_b.session.session_id = "session-2holes".to_string();
+        snap_b.session.run_id = "run-live-2holes".to_string();
+        snap_b.session.artifact_dir = dir_b.to_string_lossy().to_string();
+        if let Some(run) = snap_b.run.as_mut() {
+            run.run_id = "run-live-2holes".to_string();
+            run.artifact_dir = dir_b.to_string_lossy().to_string();
+        }
+        let mesh_b = single_tet_fem_mesh("two-holes-mesh", 20.0e-9);
+        let expected_fp_b = fullmag_runner::fem_mesh_topology_fingerprint(&mesh_b);
+        snap_b.fem_mesh = Some(mesh_b.into());
+
+        let ctx_a = Arc::new(crate::types::LiveSessionContext::new(16, 1));
+        ctx_a.current_live_state.try_write().unwrap().replace(snap_a);
+        let ctx_b = Arc::new(crate::types::LiveSessionContext::new(16, 1));
+        ctx_b.current_live_state.try_write().unwrap().replace(snap_b);
+        {
+            let mut sessions = state.live_sessions.write().unwrap();
+            sessions.insert("session-1hole".to_string(), ctx_a);
+            sessions.insert("session-2holes".to_string(), ctx_b);
+        }
+
+        // 1. Artifact directory lookup resolves non-default session B by concrete run_id.
+        let resolved_b = resolve_run_or_folder_artifact_dir(&state, "run-live-2holes", None, None)
+            .await
+            .expect("must resolve session-2holes artifact_dir from live_sessions");
+        assert_eq!(resolved_b, dir_b);
+
+        // 2. FEM mesh lookup resolves non-default session B's in-memory mesh by concrete run_id.
+        let mesh_scope_b =
+            active_session_mesh_for_live_run_scope(&state, "run-live-2holes", None, None)
+                .await
+                .expect("must resolve session-2holes fem_mesh from live_sessions");
+        assert_eq!(mesh_scope_b.topology_fingerprint, expected_fp_b);
+
+        // 3. Sessionless /tables endpoint returns session B's 2-row table, not session A's 1-row table.
+        let app = build_v2_router().with_state(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/analysis/runs/run-live-2holes/tables")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let list: TableListResource = serde_json::from_slice(&body).unwrap();
+        assert_eq!(list.tables.len(), 1);
+        assert_eq!(list.tables[0].total_rows, 2);
+    }
+
+    #[tokio::test]
+    async fn explicit_project_resolves_its_own_run_even_when_the_default_session_uses_the_same_id() {
+        let tmp = TempDir::new().unwrap();
+        let run = "run-shared-name";
+        let selected = tmp.path().join("projects/project-saved/runs").join(run);
+        let other = tmp.path().join("projects/project-live/runs").join(run);
+        for dir in [&selected, &other] {
+            fs::create_dir_all(dir.join("eigen")).unwrap();
+            fs::write(dir.join("eigen/spectrum.v2.json"), br#"{"schema_version":"eigen_spectrum.v2","samples":[]}"#).unwrap();
+        }
+        let base = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let mut state = (*base).clone();
+        state.current_workspace_root = tmp.path().to_path_buf();
+        let state = Arc::new(state);
+        {
+            let mut slot = state.current_live_state.write().await;
+            let snapshot = slot.as_mut().unwrap();
+            snapshot.session.run_id = run.to_owned();
+            snapshot.session.artifact_dir = other.to_string_lossy().to_string();
+            if let Some(active) = &mut snapshot.run {
+                active.run_id = run.to_owned();
+                active.artifact_dir = snapshot.session.artifact_dir.clone();
+            }
+        }
+        // A second open session can also own this same external run_id without having
+        // published a copy into the projects index. Check each candidate's ownership.
+        let second = tmp.path().join("other-live-artifacts");
+        fs::create_dir_all(&second).unwrap();
+        fs::write(second.join("manifest.json"), br#"{"project_id":"project-other-live"}"#).unwrap();
+        let mut snapshot = state.current_live_state.read().await.clone().unwrap();
+        snapshot.session.session_id = "other-open-session".into();
+        snapshot.session.artifact_dir = second.to_string_lossy().to_string();
+        if let Some(active) = &mut snapshot.run { active.artifact_dir = snapshot.session.artifact_dir.clone(); }
+        let ctx = Arc::new(crate::types::LiveSessionContext::new(16, 1));
+        *ctx.current_live_state.write().await = Some(snapshot);
+        state.live_sessions.write().unwrap().insert("other-open-session".into(), ctx);
+        let app = build_v2_router().with_state(state.clone());
+        for id in [run, "current", "run:current"] {
+            assert_eq!(resolve_run_or_folder_artifact_dir(&state, id, None, Some("project-other-live")).await.unwrap(), second);
+            assert_eq!(resolve_run_or_folder_artifact_dir(&state, id, None, Some("project-saved")).await.unwrap(), selected);
+            let err = resolve_run_or_folder_artifact_dir(&state, id, None, Some("project-absent")).await.unwrap_err();
+            assert_eq!(err.status, StatusCode::NOT_FOUND);
+            for resource in ["datasets", "tables"] {
+                let url = format!("/v2/analysis/runs/{id}/{resource}?project_id=project-absent");
+                let response = app.clone().oneshot(Request::builder().uri(url).body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            }
+        }
+        assert_eq!(resolve_run_or_folder_artifact_dir(&state, run, None, None).await.unwrap(), other);
+    }
+
 }

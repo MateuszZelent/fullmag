@@ -4355,6 +4355,38 @@ mod tests {
         plan
     }
 
+    #[test]
+    fn gpu_rk_source_requires_explicit_one_way_cpu_transport() {
+        use crate::fem::engine::explicit_cpu_oersted_basis;
+        let mut plan = external_lead_stage_plan();
+        let source = &mut plan.spin_transport_plans[0];
+        let descriptor = source.fem_cpu_double.as_mut().unwrap();
+        descriptor.polarization_p = 0.0;
+        descriptor.theta_sh = 0.0;
+
+        source.requested_execution.device = ExecutionDevice::Cpu;
+        assert!(explicit_cpu_oersted_basis(source));
+        let mut provenance = transport_provenance(source).unwrap();
+        provenance.record_fem_oersted_stage_execution("fem_cpu_native");
+        assert_eq!(provenance.stage_coupling, "fem_stage_oersted_callback.v1");
+        provenance.record_fem_oersted_stage_execution("fem_native_gpu");
+        assert_eq!(provenance.stage_coupling, "fem_gpu_scaled_oersted_basis.v1");
+        assert_eq!(provenance.resolved_device, "cpu");
+        provenance.stage_coupling = "none".into();
+        provenance.record_fem_oersted_stage_execution("fem_native_gpu");
+        assert_eq!(provenance.stage_coupling, "none");
+        source.requested_execution.device = ExecutionDevice::Auto;
+        assert!(!explicit_cpu_oersted_basis(source));
+        source.requested_execution.device = ExecutionDevice::Gpu;
+        assert!(!explicit_cpu_oersted_basis(source));
+        source.requested_execution.device = ExecutionDevice::Cpu;
+        source.resolved_device = ExecutionDevice::Gpu;
+        assert!(!explicit_cpu_oersted_basis(source));
+        source.resolved_device = ExecutionDevice::Cpu;
+        source.resolved_coupling = TransportCouplingIR::Bidirectional;
+        assert!(!explicit_cpu_oersted_basis(source));
+    }
+
     pub(crate) fn reciprocal_m2_oersted_stage_plan() -> fullmag_ir::FemPlanIR {
         let mut transport = request();
         transport.mesh.boundary_markers = vec![1, 3, 3, 2];

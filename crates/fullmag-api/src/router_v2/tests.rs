@@ -56770,6 +56770,7 @@ async fn asset_import_waits_for_transition_before_processing_file_content() {
             file_name: "transition-import.ovf".to_owned(),
             content_base64: "invalid-base64-must-not-be-decoded".to_owned(),
             target_realization: "fdm".to_owned(),
+            limit_consent: None,
         },
     );
     tokio::pin!(import);
@@ -56806,6 +56807,7 @@ async fn context_bound_asset_import_rejects_stale_epoch_before_decoding_or_writi
             file_name: "stale-import.ovf".to_owned(),
             content_base64: "invalid-base64-must-not-be-decoded".to_owned(),
             target_realization: "fdm".to_owned(),
+            limit_consent: None,
         },
     )
     .await
@@ -58183,7 +58185,8 @@ fn malformed_stl_upload_is_rejected_before_any_files_are_published() {
             file_name: "broken.stl".into(),
             content_base64: base64::engine::general_purpose::STANDARD.encode(b"not STL"),
             target_realization: "fem".into(),
-        });
+            limit_consent: None,
+        }, None);
     assert!(result.is_err());
     assert!(!imports.exists(), "invalid STL must not create a directory, file or manifest");
 }
@@ -58200,11 +58203,68 @@ fn stl_upload_receipt_pins_the_exact_original_bytes() {
             file_name: "face.stl".into(),
             content_base64: base64::engine::general_purpose::STANDARD.encode(source),
             target_realization: "fem".into(),
-        }).unwrap();
+            limit_consent: None,
+        }, None).unwrap();
+    let crate::SessionAssetImportOutcome::Imported(response) = response else {
+        panic!("receipt test must import before inspecting the receipt");
+    };
     assert_eq!(response.content_sha256, Some(format!("{:x}", Sha256::digest(source))));
     assert_eq!(std::fs::read(response.stored_path).unwrap(), source);
     assert_eq!(response.summary.triangle_count, Some(1));
     assert!(response.summary.element_count.is_none());
+}
+
+#[test]
+fn stl_upload_budget_approval_binds_original_session_scope_and_bytes() {
+    use base64::Engine as _;
+    use crate::resource_limits::{LimitEnforcement, LimitId, LimitsPolicy, WorkspaceLimitChange};
+    use crate::schemas::projects::{ProjectFromScriptLimitConsent, ProjectFromScriptLimitConsentAction};
+    use crate::SessionAssetImportOutcome::{Imported, LimitGate};
+
+    let source = b"solid face\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 2 0 0\nvertex 0 3 0\nendloop\nendfacet\nendsolid face\n";
+    let directory = tempfile::tempdir().unwrap();
+    let imports = directory.path().join("imports");
+    let policy_path = directory.path().join("workspace.db");
+    LimitsPolicy::update(&policy_path, 0, &[WorkspaceLimitChange::Set {
+        id: LimitId::StlImportBytes,
+        value: Some(1),
+        enforcement_mode: LimitEnforcement::WarnAndAsk,
+    }]).unwrap();
+    let mut state = test_app_state();
+    Arc::get_mut(&mut state).unwrap().workspace_db_path_override = Some(policy_path);
+    let context = crate::types::CurrentLiveRequestContext {
+        session_id: "session-stl".into(),
+        run_id: None,
+        session_epoch: 1,
+        request_scope_epoch: "first".into(),
+    };
+    let request = |limit_consent| crate::ImportSessionAssetRequest {
+        file_name: "face.stl".into(),
+        content_base64: base64::engine::general_purpose::STANDARD.encode(source),
+        target_realization: "geometry".into(),
+        limit_consent,
+    };
+    let submit = |context: &crate::types::CurrentLiveRequestContext, req| {
+        crate::import_asset_into_dir(&state, &context.session_id, imports.clone(), req, Some(context))
+    };
+    let LimitGate(gate) = submit(&context, request(None)).unwrap() else {
+        panic!("expected confirmation before publishing STL data");
+    };
+    assert!(!imports.exists());
+    let approved = || request(Some(ProjectFromScriptLimitConsent {
+        approval_id: gate.approval_id.clone().unwrap(),
+        expected_policy_revision: gate.policy_revision,
+        action: ProjectFromScriptLimitConsentAction::ContinueOnce,
+    }));
+    let mut stale = context.clone();
+    stale.request_scope_epoch = "other".into();
+    assert_eq!(submit(&stale, approved()).unwrap_err().status, StatusCode::CONFLICT);
+    assert!(!imports.exists());
+    let Imported(response) = submit(&context, approved()).unwrap() else {
+        panic!("the exact approved upload should finish");
+    };
+    assert_eq!(std::fs::read(response.stored_path).unwrap(), source);
+    assert_eq!(submit(&context, approved()).unwrap_err().status, StatusCode::CONFLICT);
 }
 
 #[tokio::test]

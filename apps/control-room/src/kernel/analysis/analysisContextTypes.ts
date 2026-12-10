@@ -47,6 +47,10 @@ export interface SavedRunAnalysisSource {
   readonly id: string;
   readonly runId: string;
   readonly projectId?: string;
+  /** Optional live session ID that produced this run (used to isolate session tabs). */
+  readonly sessionId?: string;
+  /** Optional human-readable problem/session name for disambiguation across sessions. */
+  readonly sessionName?: string;
   /** Optional backend API base URL owning this saved project run. */
   readonly apiBaseUrl?: string;
   /** Canonical absolute simulation folder path for sessionless loading. */

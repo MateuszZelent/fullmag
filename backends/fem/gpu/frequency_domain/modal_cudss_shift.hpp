@@ -1,5 +1,7 @@
 #pragma once
 
+#include "frequency_domain/cudss_memory_observation.hpp"
+
 #include <cuda_runtime_api.h>
 
 #include <cstddef>
@@ -40,6 +42,7 @@ public:
 
     std::uint32_t cudss_matrix_type_code() const noexcept;
     std::uint32_t cudss_matrix_view_code() const noexcept;
+    CudssSymbolicMemoryObservation symbolic_memory_observation() const noexcept;
 
     double2 *rhs() noexcept;
     const double2 *solution() const noexcept;

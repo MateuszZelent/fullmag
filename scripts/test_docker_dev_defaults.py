@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import docker_dev_defaults as defaults
 
@@ -342,12 +342,18 @@ class DockerDevDefaultsTests(unittest.TestCase):
         import docker_dev
         import bootstrap_docker_toolchain as bootstrap
         selected = defaults.ScriptDefaults(self.worktree, 32900)
+        calls = Mock()
         with patch.object(defaults, "resolve_defaults", return_value=selected), \
                 patch.object(docker_dev, "_require_native_windows"), \
-                patch.object(docker_dev, "up") as up:
+                patch.object(docker_dev, "up", calls.up), \
+                patch.object(docker_dev, "_refresh_workspace_archive", calls.archive):
             self.assertEqual(docker_dev.main(["--repo-root", str(self.main), "up"]), 0)
-        args = up.call_args.args[0]
+        args = calls.up.call_args.args[0]
         self.assertEqual((args.source_root, args.port), (self.worktree, 32900))
+        self.assertEqual(calls.mock_calls, [
+            call.up(args),
+            call.archive(self.main, self.worktree),
+        ])
         with patch.object(defaults, "resolve_defaults", return_value=selected) as source_defaults, \
                 patch.object(docker_dev, "_require_native_windows"), \
                 patch.object(bootstrap, "build", return_value={}) as build:

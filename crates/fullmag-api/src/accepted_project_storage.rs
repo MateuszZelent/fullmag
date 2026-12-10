@@ -165,30 +165,27 @@ impl AcceptedProjectStorage {
     /// Preflight peak per-filesystem storage for a modal stage with project output
     /// storage: scratch (`temp_dir`), CAS (`store.root()`), and the published
     /// output directory (`ProjectStorageLease::publish_directory`) all coexist
-    /// simultaneously before scratch cleanup, so shared filesystems sum all three
-    /// copies plus headroom.
-    pub(crate) fn preflight_modal_capacity(
+    /// simultaneously before scratch cleanup. The caller evaluates the additional reserve.
+    pub(crate) fn modal_storage_demands(
         problem: &ProblemIR,
         store: &SessionStore,
         step_id: &str,
         estimated_generation_bytes: u64,
         estimated_unique_cas_bytes: u64,
-        headroom_bytes: u64,
-    ) -> Result<()> {
+    ) -> Result<Vec<(PathBuf, u64)>> {
         let (settings, _, output) = Self::configuration(problem, store, step_id)?
             .context("modal stage requires canonical project output storage")?;
         let scratch = settings
             .temp_dir
             .as_deref()
             .context("project scratch parent missing")?;
-        crate::accepted_fem_modal_worker::preflight_storage_requirements(
-            estimated_generation_bytes,
-            headroom_bytes,
+        crate::accepted_fem_modal_worker::aggregate_storage_demands_per_fs(
             &[
                 (store.root(), estimated_unique_cas_bytes),
                 (Path::new(scratch), estimated_generation_bytes),
                 (output.as_path(), estimated_generation_bytes),
             ],
+            0,
         )
     }
 

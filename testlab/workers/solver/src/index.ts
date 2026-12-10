@@ -20,10 +20,13 @@ import {
   type ExecutionLane,
   type FidelityCheckRecord,
   type FidelityStatusKind,
+  type GpuDeviceDescriptor,
   type ResolvedSolverSpec,
   type WorkerClaimAssignment,
 } from "@testlab/contracts";
 import {
+  detectVisibleNvidiaGpus,
+  isRealGpuUuid,
   ProcessTelemetryCollector,
   WorkerProtocolClient,
   WorkerRunnerLoop,
@@ -139,6 +142,22 @@ function walkRelativeFiles(rootDir: string, currentDir = rootDir, rootReal?: str
     }
   }
   return files.sort();
+}
+
+function readNativeBuildIdentity(value: unknown): BuildIdentitySnapshot | null {
+  if (!value || typeof value !== "object") return null;
+  const { git_commit, built_at_utc, source_snapshot_sha256, worktree_state } = value as Record<string, unknown>;
+  if (typeof git_commit !== "string" || !/^[a-f0-9]{7,40}$/.test(git_commit) ||
+      typeof built_at_utc !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(built_at_utc)) {
+    return null;
+  }
+  return {
+    git_commit, built_at_utc,
+    source_snapshot_sha256: typeof source_snapshot_sha256 === "string" && /^[a-f0-9]{64}$/.test(source_snapshot_sha256)
+      ? source_snapshot_sha256 : null,
+    worktree_state: worktree_state === "clean" || worktree_state === "dirty" || worktree_state === "unknown"
+      ? worktree_state : null,
+  };
 }
 
 function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void {
@@ -493,7 +512,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         attachedNetwork = provisioned.attachedNetwork;
         attachedContainer = provisioned.attachedContainer;
         provisionedSoftwareLabel = `${provisioned.checkoutId}@${provisioned.commitSha.slice(0, 8)}`;
-        if (provisionedBackendApiUrl) {
+        if (provisionedBackendApiUrl && assignment.evidence_tier !== "runtime_solver") {
           provisionedBuildIdentity = await ctx.fetchFullmagBuildIdentity(provisionedBackendApiUrl);
         }
         await ctx.updateStage("checkout_build", "completed", {
@@ -575,6 +594,15 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
 
     // Strip all worker/portal credentials from the script environment.
     const reqSpec = assignment.requested_solver_spec ?? null;
+    const allocatedGpu = assignment.allocated_gpu ?? null;
+    const realGpuUuid = isRealGpuUuid(allocatedGpu?.uuid) ? allocatedGpu!.uuid.trim() : null;
+    const executionNodeId = assignment.allocated_node_id ?? allocatedGpu?.node_id ?? null;
+    const isExplicitCpuRun =
+      reqSpec?.device === "cpu" ||
+      (!allocatedGpu &&
+        (assignment.requested_lane === "fdm_cpu" ||
+          assignment.requested_lane === "fem_cpu" ||
+          assignment.requested_profile.toLowerCase().includes("cpu")));
     const existingPyPath = process.env.PYTHONPATH?.trim() || "";
     const effectivePythonPath = existsSync(HARNESS_PYTHON_DIR)
       ? existingPyPath
@@ -588,6 +616,18 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       TMPDIR: ctx.workDir,
       PYTHONUNBUFFERED: "1",
       ...(effectivePythonPath ? { PYTHONPATH: effectivePythonPath } : {}),
+      // Pin Fullmag runtime strictly to the assigned GPU UUID (or hide GPUs for explicit CPU runs).
+      ...(realGpuUuid && !isExplicitCpuRun
+        ? {
+            CUDA_VISIBLE_DEVICES: realGpuUuid,
+            NVIDIA_VISIBLE_DEVICES: realGpuUuid,
+            TESTLAB_ALLOCATED_GPU_UUID: realGpuUuid,
+            ...(allocatedGpu?.model ? { TESTLAB_ALLOCATED_GPU_MODEL: allocatedGpu.model } : {}),
+          }
+        : isExplicitCpuRun
+          ? { CUDA_VISIBLE_DEVICES: "" }
+          : {}),
+      ...(executionNodeId ? { TESTLAB_ALLOCATED_NODE_ID: executionNodeId } : {}),
       TESTLAB_OUTPUT_DIR: ctx.outputDir,
       TESTLAB_PACKAGE_DIR: ctx.packageDir,
       TESTLAB_FIXTURES_DIR: path.join(ctx.packageDir, "fixtures"),
@@ -620,6 +660,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       targetExecutionId,
       requestedProfile: assignment.requested_profile,
       resolvedProfile: assignment.requested_profile,
+      targetGpuUuid: isExplicitCpuRun ? null : realGpuUuid,
       samplePeriodMs: this.samplePeriodMs,
       gpuProbe: this.gpuProbe,
     });
@@ -631,7 +672,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     let stderrPartial = "";
     ctx.appendLog(
       "execution",
-      `▶ Start scenario.py (target_execution_id=${targetExecutionId}, profil=${assignment.requested_profile})`,
+      `▶ Start scenario.py (target_execution_id=${targetExecutionId}, profil=${assignment.requested_profile}${realGpuUuid && !isExplicitCpuRun ? `, GPU=${realGpuUuid}` : ""})`,
       "step",
     );
 
@@ -733,10 +774,130 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       }
     }
 
+    // Extract real Fullmag-issued execution ID, resolved lane, resolved solver spec, confirmed GPU, and fidelity checks
+    // BEFORE finalizing telemetry.jsonl so telemetry rows and summary bind to the native solver run_id.
+    let effectiveTargetExecutionId: string | null = targetExecutionId;
+    let resolvedLane: ExecutionLane | null = null;
+    let nativeBuildIdentity: BuildIdentitySnapshot | null = null;
+    let resolvedSolverSpec: ResolvedSolverSpec | null = null;
+    let fidelityStatus: FidelityStatusKind | null = null;
+    let fidelityChecks: FidelityCheckRecord[] = [];
+    let unsupportedReason: string | null = null;
+    let confirmedGpuUuid: string | null = null;
+    let confirmedGpuModel: string | null = null;
+    let resolvedHostNodeId: string | null = executionNodeId;
+    const fullmagExecPath = path.join(ctx.outputDir, "fullmag_execution.json");
+    let fullmagExecSafe = false;
+    if (existsSync(fullmagExecPath)) {
+      try {
+        const outReal = realpathSync(ctx.outputDir);
+        const outPrefix = outReal.endsWith(path.sep) ? outReal : `${outReal}${path.sep}`;
+        const st = lstatSync(fullmagExecPath);
+        fullmagExecSafe =
+          !st.isSymbolicLink() &&
+          st.isFile() &&
+          realpathSync(fullmagExecPath).startsWith(outPrefix);
+      } catch {
+        fullmagExecSafe = false;
+      }
+    }
+    if (fullmagExecSafe) {
+      try {
+        const parsedExec = JSON.parse(readFileSync(fullmagExecPath, "utf8")) as {
+          run_id?: string;
+          target_execution_id?: string;
+          resolved_lane?: string;
+          resolved_backend?: string;
+          resolved_device?: string;
+          resolved_solver_spec?: ResolvedSolverSpec;
+          build_identity?: unknown;
+          host_node_id?: string | null;
+          confirmed_gpu_uuid?: string | null;
+          confirmed_gpu_model?: string | null;
+          fidelity_status?: FidelityStatusKind;
+          fidelity_checks?: FidelityCheckRecord[];
+          unsupported_reason?: string | null;
+        };
+        nativeBuildIdentity = readNativeBuildIdentity(parsedExec.build_identity);
+        const realId = parsedExec.run_id?.trim() || parsedExec.target_execution_id?.trim() || null;
+        if (realId) {
+          effectiveTargetExecutionId = realId;
+        }
+        const laneStr =
+          parsedExec.resolved_lane?.trim() ||
+          (parsedExec.resolved_backend && parsedExec.resolved_device
+            ? `${parsedExec.resolved_backend}_${parsedExec.resolved_device}`.toLowerCase()
+            : null);
+        if (
+          laneStr === "fdm_cpu" ||
+          laneStr === "fdm_gpu" ||
+          laneStr === "fem_cpu" ||
+          laneStr === "fem_gpu"
+        ) {
+          resolvedLane = laneStr;
+        }
+        if (parsedExec.resolved_solver_spec && typeof parsedExec.resolved_solver_spec === "object") {
+          resolvedSolverSpec = parsedExec.resolved_solver_spec;
+        }
+        if (typeof parsedExec.host_node_id === "string" && parsedExec.host_node_id.trim()) {
+          resolvedHostNodeId = parsedExec.host_node_id.trim();
+        } else if (
+          typeof resolvedSolverSpec?.host_node_id === "string" &&
+          resolvedSolverSpec.host_node_id.trim()
+        ) {
+          resolvedHostNodeId = resolvedSolverSpec.host_node_id.trim();
+        }
+        if (
+          typeof parsedExec.confirmed_gpu_uuid === "string" &&
+          parsedExec.confirmed_gpu_uuid.trim()
+        ) {
+          confirmedGpuUuid = parsedExec.confirmed_gpu_uuid.trim();
+        } else if (
+          typeof resolvedSolverSpec?.gpu_uuid === "string" &&
+          resolvedSolverSpec.gpu_uuid.trim()
+        ) {
+          confirmedGpuUuid = resolvedSolverSpec.gpu_uuid.trim();
+        }
+        if (
+          typeof parsedExec.confirmed_gpu_model === "string" &&
+          parsedExec.confirmed_gpu_model.trim()
+        ) {
+          confirmedGpuModel = parsedExec.confirmed_gpu_model.trim();
+        } else if (
+          typeof resolvedSolverSpec?.gpu_model === "string" &&
+          resolvedSolverSpec.gpu_model.trim()
+        ) {
+          confirmedGpuModel = resolvedSolverSpec.gpu_model.trim();
+        } else if (
+          typeof resolvedSolverSpec?.gpu_name === "string" &&
+          resolvedSolverSpec.gpu_name.trim()
+        ) {
+          confirmedGpuModel = resolvedSolverSpec.gpu_name.trim();
+        }
+        if (
+          parsedExec.fidelity_status === "verified" ||
+          parsedExec.fidelity_status === "warning" ||
+          parsedExec.fidelity_status === "diverged" ||
+          parsedExec.fidelity_status === "not_applicable"
+        ) {
+          fidelityStatus = parsedExec.fidelity_status;
+        }
+        if (Array.isArray(parsedExec.fidelity_checks)) {
+          fidelityChecks = parsedExec.fidelity_checks;
+        }
+        if (typeof parsedExec.unsupported_reason === "string" && parsedExec.unsupported_reason.trim()) {
+          unsupportedReason = parsedExec.unsupported_reason.trim();
+        }
+      } catch {
+        // Malformed execution manifest — strict Hub runtime_solver verifier will flag incomplete.
+      }
+    }
+
     const collectedTelemetry = await telemetry.stop(
       solverDurationMs,
       fallbackRusage,
       telemetryPath,
+      effectiveTargetExecutionId,
     );
 
     // Upload telemetry.jsonl, stdout.log, stderr.log, and all produced files in outputDir
@@ -824,84 +985,24 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       };
     }
 
-    // Extract real Fullmag-issued execution ID, resolved lane, resolved solver spec, and fidelity checks from fullmag_execution.json
-    let effectiveTargetExecutionId: string | null = targetExecutionId;
-    let resolvedLane: ExecutionLane | null = null;
-    let resolvedSolverSpec: ResolvedSolverSpec | null = null;
-    let fidelityStatus: FidelityStatusKind | null = null;
-    let fidelityChecks: FidelityCheckRecord[] = [];
-    let unsupportedReason: string | null = null;
-    const fullmagExecPath = path.join(ctx.outputDir, "fullmag_execution.json");
-    let fullmagExecSafe = false;
-    if (existsSync(fullmagExecPath)) {
-      try {
-        const outReal = realpathSync(ctx.outputDir);
-        const outPrefix = outReal.endsWith(path.sep) ? outReal : `${outReal}${path.sep}`;
-        const st = lstatSync(fullmagExecPath);
-        fullmagExecSafe =
-          !st.isSymbolicLink() &&
-          st.isFile() &&
-          realpathSync(fullmagExecPath).startsWith(outPrefix);
-      } catch {
-        fullmagExecSafe = false;
-      }
-    }
-    if (fullmagExecSafe) {
-      try {
-        const parsedExec = JSON.parse(readFileSync(fullmagExecPath, "utf8")) as {
-          run_id?: string;
-          target_execution_id?: string;
-          resolved_lane?: string;
-          resolved_backend?: string;
-          resolved_device?: string;
-          resolved_solver_spec?: ResolvedSolverSpec;
-          fidelity_status?: FidelityStatusKind;
-          fidelity_checks?: FidelityCheckRecord[];
-          unsupported_reason?: string | null;
-        };
-        const realId = parsedExec.run_id?.trim() || parsedExec.target_execution_id?.trim() || null;
-        if (realId) {
-          effectiveTargetExecutionId = realId;
-        }
-        const laneStr =
-          parsedExec.resolved_lane?.trim() ||
-          (parsedExec.resolved_backend && parsedExec.resolved_device
-            ? `${parsedExec.resolved_backend}_${parsedExec.resolved_device}`.toLowerCase()
-            : null);
-        if (
-          laneStr === "fdm_cpu" ||
-          laneStr === "fdm_gpu" ||
-          laneStr === "fem_cpu" ||
-          laneStr === "fem_gpu"
-        ) {
-          resolvedLane = laneStr;
-        }
-        if (parsedExec.resolved_solver_spec && typeof parsedExec.resolved_solver_spec === "object") {
-          resolvedSolverSpec = parsedExec.resolved_solver_spec;
-        }
-        if (
-          parsedExec.fidelity_status === "verified" ||
-          parsedExec.fidelity_status === "warning" ||
-          parsedExec.fidelity_status === "diverged" ||
-          parsedExec.fidelity_status === "not_applicable"
-        ) {
-          fidelityStatus = parsedExec.fidelity_status;
-        }
-        if (Array.isArray(parsedExec.fidelity_checks)) {
-          fidelityChecks = parsedExec.fidelity_checks;
-        }
-        if (typeof parsedExec.unsupported_reason === "string" && parsedExec.unsupported_reason.trim()) {
-          unsupportedReason = parsedExec.unsupported_reason.trim();
-        }
-      } catch {
-        // Malformed execution manifest — strict Hub runtime_solver verifier will flag incomplete.
-      }
+    if (resolvedSolverSpec) {
+      resolvedSolverSpec = {
+        ...resolvedSolverSpec,
+        ...(resolvedHostNodeId ? { host_node_id: resolvedHostNodeId } : {}),
+        ...(confirmedGpuUuid && !resolvedSolverSpec.gpu_uuid ? { gpu_uuid: confirmedGpuUuid } : {}),
+        ...(confirmedGpuModel ? { gpu_model: confirmedGpuModel, gpu_name: confirmedGpuModel } : {}),
+      };
     }
     if (assignment.evidence_tier === "runtime_solver" && effectiveTargetExecutionId.startsWith("exec_")) {
       // Never forge an execution ID for strict runtime_solver scenarios.
       effectiveTargetExecutionId = null;
     }
 
+    const nativeSolver = assignment.evidence_tier === "runtime_solver";
+    const buildIdentity = nativeSolver ? nativeBuildIdentity : provisionedBuildIdentity;
+    const targetSoftwareVersion = nativeSolver
+      ? (nativeBuildIdentity?.git_commit ? `Fullmag@${nativeBuildIdentity.git_commit.slice(0, 12)}` : undefined)
+      : provisionedSoftwareLabel ?? this.cachedSoftwareVersion ?? undefined;
     return {
       status: ok ? "completed" : "failed",
       verifyArtifacts: true,
@@ -909,17 +1010,20 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       solverExitCode: exitCode,
       targetConfirmedStopped: true,
       resolvedProfile: assignment.requested_profile,
-      targetSoftwareVersion: provisionedSoftwareLabel ?? this.cachedSoftwareVersion ?? undefined,
-      // Report checkout Git SHA separately from binary buildIdentity.git_commit so Hub can detect BINARY_COMMIT_MISMATCH.
-      executedCommitSha: provisionedCommitSha ?? provisionedBuildIdentity?.git_commit ?? null,
+      targetSoftwareVersion,
+      // The provisioned checkout and the binary that produced the simulation are independent witnesses.
+      executedCommitSha: provisionedCommitSha ?? buildIdentity?.git_commit ?? null,
       executedCommitDate: provisionedCommitDate,
-      buildIdentity: provisionedBuildIdentity,
+      buildIdentity,
       resolvedLane,
       resolvedSolverSpec,
       fidelityStatus,
       fidelityChecks,
       unsupportedReason,
       targetExecutionId: effectiveTargetExecutionId,
+      executionNodeId: resolvedHostNodeId,
+      confirmedGpuUuid,
+      confirmedGpuModel,
       solverDurationMs,
       telemetry: collectedTelemetry.summary,
       message: ok
@@ -937,8 +1041,12 @@ export function createSolverRunnerLoop(options: {
   readonly baseUrl: string;
   readonly workerId: string;
   readonly workerToken?: string;
+  readonly nodeId?: string | null;
   readonly environmentIds?: readonly string[];
   readonly capabilities?: readonly string[];
+  readonly gpuDevices?: readonly GpuDeviceDescriptor[];
+  readonly detectGpuDevices?: () => Promise<readonly GpuDeviceDescriptor[]>;
+  readonly maxConcurrency?: number;
   readonly pollIntervalMs?: number;
   readonly adapter?: SolverTargetAdapter;
 }): WorkerRunnerLoop {
@@ -964,9 +1072,16 @@ export function createSolverRunnerLoop(options: {
     client,
     workerId: options.workerId,
     workerType: "runner-solver",
+    nodeId: options.nodeId,
     supportedModes: ["solver_headless"],
     capabilities: options.capabilities ?? defaultCapabilities,
     environmentIds: options.environmentIds,
+    gpuDevices: options.gpuDevices,
+    detectGpuDevices:
+      options.gpuDevices === undefined
+        ? (options.detectGpuDevices ?? (() => detectVisibleNvidiaGpus()))
+        : undefined,
+    maxConcurrency: options.maxConcurrency,
     pollIntervalMs: options.pollIntervalMs,
     executor: (ctx) => adapter.executeAttempt(ctx),
   });

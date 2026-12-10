@@ -41,6 +41,35 @@ def _observation(status: str, **fields: object) -> dict[str, object]:
 
 
 class DockerDevRunScriptTests(unittest.TestCase):
+    def test_limit_notices_show_threshold_and_headless_policy(self):
+        # Load the fixed observer's helper declarations without starting its
+        # HTTP loop, then exercise the exact terminal log formatting.
+        declarations = run_script_module.API_OBSERVER_SCRIPT.split(
+            'mode = os.environ.get("FULLMAG_RUN_OBSERVER_MODE")', 1,
+        )[0]
+        namespace = {}
+        exec(compile(declarations, "<managed-run-observer>", "exec"), namespace)
+        approval = {
+            "id": "approval-" + "a" * 32,
+            "status": "awaiting_limit_confirmation",
+            "warnings": [{
+                "label": "Modal artifact budget",
+                "unit": "bytes", "required_value": 3, "threshold_value": 2,
+                "available_value": 9,
+            }],
+        }
+        entries = namespace["approval_log_entries"]([approval])
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["level"], "WARN")
+        self.assertIn("required 3 bytes, threshold 2 bytes, available 9 bytes", entries[0]["message"])
+        self.assertIn("select Warn only", entries[0]["message"])
+        terminal = []
+        seen = set()
+        for _ in range(2):
+            run_script_module._emit_logs({"logs": entries}, terminal.append, seen, 0)
+        self.assertEqual(len(terminal), 1)
+        self.assertIn("Settings > Limits & Budgets", terminal[0])
+
     def test_unknown_activation_reports_bounded_cause_without_retry(self):
         for error in (run_script_module.BuildControlError('Exact retained helper mismatch'),
                       OSError(30,'Read-only file system','/storage/.initialize.lock')):
@@ -565,6 +594,8 @@ class DockerDevRunScriptTests(unittest.TestCase):
                         "total": 2,
                         "entries": [log_a, log_b],
                     })
+                if path == "/v2/sessions/current/workspace/limit-approvals":
+                    return Response([])
                 raise AssertionError((request.get_method(), path, timeout))
 
         environ = {

@@ -158,6 +158,7 @@ where
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(1);
     let mut p2_gradient_workspace: Option<native_fem::P2VolumeAverageGradientWorkspace> = None;
+    let mut p2_periodic_map: Option<native_fem::P2PeriodicDofMap> = None;
     let mut artifacts = Vec::new();
     for raw_mode_index in selected {
         let mode_index = raw_mode_index as usize;
@@ -166,91 +167,13 @@ where
         else {
             continue;
         };
-        let mut p2_element_fields: Option<Vec<[Complex64; 3]>> = None;
-        let mut p2_coefficients: Option<&[Complex64]> = None;
-        let reduced = if !phi_vector.is_empty() {
+        let phi_reduced_all = if !phi_vector.is_empty() {
             if potential_order == 2 && phi_vector.len() > scalar_class_count {
-                if p2_gradient_workspace.is_none() {
-                    let source_mesh = mesh.ok_or_else(|| RunError {
-                        message: "P2 physical potential export requires the source mesh for MFEM element-gradient recovery".to_string(),
-                    })?;
-                    let is_identity_open_map = scalar_class_count == topology.n_nodes
-                        && topology.periodic_node_pairs.is_empty()
-                        && scalar_classes.len() == topology.n_nodes
-                        && phases.len() == topology.n_nodes
-                        && scalar_classes
-                            .iter()
-                            .enumerate()
-                            .all(|(idx, &cls)| cls as usize == idx)
-                        && phases
-                            .iter()
-                            .all(|p| {
-                                p.re.to_bits() == 1.0_f64.to_bits()
-                                    && p.im.to_bits() == 0.0_f64.to_bits()
-                            });
-                    if !is_identity_open_map {
-                        return Err(RunError {
-                            message: "P2 physical potential export requires the identity open-airbox scalar class mapping".to_string(),
-                        });
-                    }
-                    let workspace =
-                        native_fem::P2VolumeAverageGradientWorkspace::new(source_mesh)?;
-                    if workspace.element_count() != topology.n_elements {
-                        return Err(RunError {
-                            message: format!(
-                                "MFEM P2 recovery workspace element count {} does not match mesh topology element count {}",
-                                workspace.element_count(),
-                                topology.n_elements
-                            ),
-                        });
-                    }
-                    if phi_vector.len() != workspace.phi_dof_count() {
-                        return Err(RunError {
-                            message: format!(
-                                "native P2 phi payload length {} does not match MFEM H1(P2) DOF count {}",
-                                phi_vector.len(),
-                                workspace.phi_dof_count()
-                            ),
-                        });
-                    }
-                    p2_gradient_workspace = Some(workspace);
-                }
-                if let Some(object) = provenance.as_object_mut() {
-                    object.insert(
-                        "potential_export_projection".to_string(),
-                        serde_json::json!("h1_p2_vertex_nodal_trace"),
-                    );
-                    object.insert(
-                        "potential_dof_count".to_string(),
-                        serde_json::json!(phi_vector.len()),
-                    );
-                }
-                if profile == fullmag_ir::ModalStorageProfileIR::Qualification {
-                    let phi_re = phi_vector.iter().map(|value| value.re).collect::<Vec<_>>();
-                    let phi_im = phi_vector.iter().map(|value| value.im).collect::<Vec<_>>();
-                    let recovered = p2_gradient_workspace
-                        .as_mut()
-                        .expect("P2 workspace is initialized above")
-                        .evaluate(&phi_re, &phi_im)?;
-                    p2_element_fields = Some(
-                        recovered
-                            .into_iter()
-                            .map(|field| {
-                                [
-                                    Complex64::new(field[0], field[1]),
-                                    Complex64::new(field[2], field[3]),
-                                    Complex64::new(field[4], field[5]),
-                                ]
-                            })
-                            .collect(),
-                    );
-                }
-                p2_coefficients = Some(phi_vector);
-                phi_vector[..scalar_class_count].to_vec()
+                phi_vector.to_vec()
             } else if potential_order >= 2 {
                 return Err(RunError {
                     message: format!(
-                        "native potential order {potential_order} is not exportable as H1(P2), or its phi payload has {} coefficients instead of a complete vector larger than {} source nodes",
+                        "native potential order {potential_order} is not exportable as H1(P2), or its phi payload has {} coefficients instead of a complete vector larger than {} scalar classes",
                         phi_vector.len(), scalar_class_count
                     ),
                 });
@@ -264,12 +187,22 @@ where
                     ),
                 });
             }
-        } else if potential_order >= 2 {
-            return Err(RunError {
-                message: "P2 physical potential export requires the full native H1(P2) coefficient vector".to_string(),
-            });
         } else if !floquet_potential_real_split.is_empty() {
-            doubled_real_split_to_complex(floquet_potential_real_split, scalar_class_count)?
+            if potential_order == 2
+                && floquet_potential_real_split.len() % 2 == 0
+                && floquet_potential_real_split.len() / 2 > scalar_class_count
+            {
+                doubled_real_split_to_complex(
+                    floquet_potential_real_split,
+                    floquet_potential_real_split.len() / 2,
+                )?
+            } else if potential_order >= 2 {
+                return Err(RunError {
+                    message: "P2 physical potential export requires the full native H1(P2) coefficient vector".to_string(),
+                });
+            } else {
+                doubled_real_split_to_complex(floquet_potential_real_split, scalar_class_count)?
+            }
         } else {
             return Err(RunError {
                 message: format!(
@@ -277,9 +210,99 @@ where
                 ),
             });
         };
+
+        let mut p2_element_fields: Option<Vec<[Complex64; 3]>> = None;
+        let mut p2_coefficients_owned: Option<Vec<Complex64>> = None;
+        let reduced = if potential_order == 2 {
+            let is_identity_open_map = scalar_class_count == topology.n_nodes
+                && topology.periodic_node_pairs.is_empty()
+                && scalar_classes.len() == topology.n_nodes
+                && phases.len() == topology.n_nodes
+                && scalar_classes
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, &cls)| cls as usize == idx)
+                && phases.iter().all(|p| {
+                    p.re.to_bits() == 1.0_f64.to_bits() && p.im.to_bits() == 0.0_f64.to_bits()
+                });
+            if p2_gradient_workspace.is_none() {
+                let source_mesh = mesh.ok_or_else(|| RunError {
+                    message: "P2 physical potential export requires the source mesh for MFEM element-gradient recovery".to_string(),
+                })?;
+                let workspace = native_fem::P2VolumeAverageGradientWorkspace::new(source_mesh)?;
+                if workspace.element_count() != topology.n_elements {
+                    return Err(RunError {
+                        message: format!(
+                            "MFEM P2 recovery workspace element count {} does not match mesh topology element count {}",
+                            workspace.element_count(),
+                            topology.n_elements
+                        ),
+                    });
+                }
+                if !is_identity_open_map {
+                    p2_periodic_map = Some(workspace.periodic_dof_map(
+                        source_mesh,
+                        scalar_classes,
+                        scalar_class_count,
+                    )?);
+                }
+                p2_gradient_workspace = Some(workspace);
+            }
+            let workspace = p2_gradient_workspace
+                .as_mut()
+                .expect("P2 workspace is initialized above");
+            let lifted_full = if is_identity_open_map {
+                if phi_reduced_all.len() != workspace.phi_dof_count() {
+                    return Err(RunError {
+                        message: format!(
+                            "native P2 phi payload length {} does not match MFEM H1(P2) DOF count {}",
+                            phi_reduced_all.len(),
+                            workspace.phi_dof_count()
+                        ),
+                    });
+                }
+                phi_reduced_all.clone()
+            } else {
+                p2_periodic_map
+                    .as_ref()
+                    .expect("periodic P2 DOF map is initialized above")
+                    .lift_reduced(&phi_reduced_all, phases)?
+            };
+            if let Some(object) = provenance.as_object_mut() {
+                object.insert(
+                    "potential_export_projection".to_string(),
+                    serde_json::json!("h1_p2_vertex_nodal_trace"),
+                );
+                object.insert(
+                    "potential_dof_count".to_string(),
+                    serde_json::json!(phi_reduced_all.len()),
+                );
+            }
+            if profile == fullmag_ir::ModalStorageProfileIR::Qualification {
+                let phi_re = lifted_full.iter().map(|value| value.re).collect::<Vec<_>>();
+                let phi_im = lifted_full.iter().map(|value| value.im).collect::<Vec<_>>();
+                let recovered = workspace.evaluate(&phi_re, &phi_im)?;
+                p2_element_fields = Some(
+                    recovered
+                        .into_iter()
+                        .map(|field| {
+                            [
+                                Complex64::new(field[0], field[1]),
+                                Complex64::new(field[2], field[3]),
+                                Complex64::new(field[4], field[5]),
+                            ]
+                        })
+                        .collect(),
+                );
+            }
+            p2_coefficients_owned = Some(lifted_full);
+            phi_reduced_all[..scalar_class_count].to_vec()
+        } else {
+            phi_reduced_all
+        };
         let open_k0_phi_zarr_ref =
             written_bundle.and_then(|bundle| bundle.phi_zarr_ref(sample_index, raw_mode_index as u64));
-        if let Some(p2_coefficients) = p2_coefficients {
+        if let Some(p2_coefficients) = p2_coefficients_owned.as_deref() {
             artifacts.extend(physical_potential_artifacts_for_profile_with_p2(
                 topology,
                 &reduced,
@@ -4101,6 +4124,14 @@ fn insert_native_poisson_airbox_hardened_contract(
                 .all(|value| value.is_finite() && *value >= 0.0) =>
         {
             Some(q.max(phi).max(gauge))
+        }
+        (Some(q), Some(phi), None)
+            if floquet_gpu
+                && [q, phi]
+                    .iter()
+                    .all(|value| value.is_finite() && *value >= 0.0) =>
+        {
+            Some(q.max(phi))
         }
         _ => None,
     };

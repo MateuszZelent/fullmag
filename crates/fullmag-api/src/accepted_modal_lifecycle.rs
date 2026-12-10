@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::accepted_fem_modal_worker as adapter;
+#[path = "modal_limits.rs"]
+mod modal_limits;
 
 pub(crate) const PROGRESS_FILE: &str = "modal_eigen_progress.v1.json";
 const PROGRESS_SCHEMA: &str = "fullmag.accepted_modal_eigen_progress.v1";
@@ -383,6 +385,15 @@ pub(crate) fn execute(
                 &result.outputs[0],
                 &prepared.publish_context(),
             )?;
+            if let Err(error) = modal_limits::record_publication(
+                store,
+                &step.claim,
+                session_id,
+                &result.outputs[0],
+                None,
+            ) {
+                tracing::warn!(%error, "could not recover modal publication limit notice");
+            }
         } else {
             adapter::restore_published_closure(
                 &result.outputs[0],
@@ -403,33 +414,41 @@ pub(crate) fn execute(
         &step.claim,
         &step.step_id,
     )?;
-    if prepared
-        .problem
-        .problem_meta
-        .runtime_metadata
-        .contains_key("output_storage")
-    {
-        let headroom = adapter::modal_preflight_headroom_bytes(prepared.estimated_generation_bytes);
-        crate::accepted_project_storage::AcceptedProjectStorage::preflight_modal_capacity(
+    let storage_demands = if prepared.problem.problem_meta.runtime_metadata.contains_key("output_storage") {
+        crate::accepted_project_storage::AcceptedProjectStorage::modal_storage_demands(
             &prepared.problem,
             store,
             &step.step_id,
             prepared.estimated_generation_bytes,
             prepared.estimated_generation_bytes,
-            headroom,
-        )
-        .with_context(|| {
-            format!(
-                "FEM modal solve preflight storage check failed: estimated_bytes={}",
-                prepared.estimated_generation_bytes,
-            )
-        })?;
+        )?
     } else {
-        adapter::preflight_storage_capacity(
-            prepared.estimated_generation_bytes,
-            prepared.required_free_storage_bytes,
-            store.root(),
-        )?;
+        adapter::aggregate_storage_demands_per_fs(
+            &[(store.root(), prepared.estimated_generation_bytes.saturating_mul(2))],
+            0,
+        )?
+    };
+    if !modal_limits::preflight(
+        store,
+        &step.claim,
+        session_id,
+        &prepared,
+        &storage_demands,
+        super::captured_source_bytes_for_first_task(accepted, &step.step_id),
+        interrupt,
+    )? {
+        return Ok(AcceptedRunnerExecution {
+            status: RunStatus::Cancelled,
+            completed_step_count: 0,
+            outputs: Vec::new(),
+            attempt_output_dir: store.root().to_path_buf(),
+            recovered_from_receipt: false,
+            accepted_state_ref: None,
+            observation_source: None,
+            terminal_publication: None,
+            terminal_stats: None,
+            completion: None,
+        });
     }
     let attempt =
         match retry_store_writer_busy(|| create_private_attempt_output_dir(store, &step.claim)) {
@@ -468,6 +487,7 @@ pub(crate) fn execute(
             prepared.requested_modes(),
         );
         progress.write_initial();
+        let started_at = Instant::now();
         let output = adapter::execute(
             store,
             &prepared,
@@ -503,7 +523,19 @@ pub(crate) fn execute(
                     None,
                     None,
                 )?;
-                if outputs[0].codec_id != fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_ID {
+                if outputs[0].codec_id == fullmag_application::MODAL_EIGEN_MANIFEST_CODEC_ID {
+                    // Recording a policy notice is separate from the durable
+                    // completion barrier. A failed notice must preserve the solved output.
+                    if let Err(error) = modal_limits::record_publication(
+                        store,
+                        &step.claim,
+                        session_id,
+                        &outputs[0],
+                        Some(started_at.elapsed()),
+                    ) {
+                        tracing::warn!(%error, "could not record modal publication limit notice");
+                    }
+                } else {
                     adapter::restore_published_closure(
                         &outputs[0],
                         &prepared,
@@ -684,6 +716,57 @@ mod tests {
 
     #[test]
     fn streaming_modal_publication_v2_ingests_files_via_put_file_dedups_and_skips_analysis_unpack() {
+        exercise_streaming_modal_publication(false);
+    }
+
+    #[test]
+    #[ignore = "streams and verifies more than 2 GiB of logical modal members"]
+    fn approves_streamed_modal_result_over_two_gib_without_losing_cas_members() {
+        exercise_streaming_modal_publication(true);
+    }
+
+    const SPARSE_MEMBER_BYTES: u64 = 128 * 1024 * 1024;
+    const SPARSE_MEMBER_COUNT: usize = 17;
+
+    fn add_sparse_members(
+        root: &Path,
+        original: fullmag_session::frequency_domain_artifact_generation::GenerationCommit,
+    ) -> fullmag_session::frequency_domain_artifact_generation::GenerationCommit {
+        use fullmag_session::frequency_domain_artifact_generation as generation;
+        let payload = root.join("large-modal-test-member");
+        std::fs::File::create(&payload).unwrap().set_len(SPARSE_MEMBER_BYTES).unwrap();
+        let member = generation::hash_file_with_budget(&payload, SPARSE_MEMBER_BYTES).unwrap();
+
+        let mut content = original.content.clone();
+        let new_paths: Vec<_> = (0..SPARSE_MEMBER_COUNT)
+            .map(|index| format!("eigen/large-budget-test/chunk-{index:02}.bin"))
+            .collect();
+        for path in &new_paths {
+            content.members.insert(path.clone(), member.clone());
+        }
+        let commit = generation::GenerationCommit {
+            generation_id: generation::generation_id(&content).unwrap(),
+            content,
+        };
+        let parent = root.join(generation::GENERATION_DIRECTORY);
+        let source = parent.join(original.generation_id.strip_prefix("sha256:").unwrap());
+        let target = parent.join(commit.generation_id.strip_prefix("sha256:").unwrap());
+        for path in original.content.members.keys() {
+            let path_in_target = target.join(path);
+            std::fs::create_dir_all(path_in_target.parent().unwrap()).unwrap();
+            std::fs::hard_link(source.join(path), path_in_target).unwrap();
+        }
+        for path in &new_paths {
+            let path_in_target = target.join(path);
+            std::fs::create_dir_all(path_in_target.parent().unwrap()).unwrap();
+            std::fs::hard_link(&payload, path_in_target).unwrap();
+        }
+        std::fs::write(root.join(generation::IMMUTABLE_COMMIT_PATH),
+            serde_json::to_vec_pretty(&commit).unwrap()).unwrap();
+        commit
+    }
+
+    fn exercise_streaming_modal_publication(large: bool) {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::open(directory.path().join("store")).unwrap();
         let step_id = "eigen";
@@ -874,6 +957,13 @@ mod tests {
         send_event(&mut coordinator, 1, WorkerEvent::Started);
 
         let session_id = "simulation-modal-v2-test";
+        {
+            let transaction = store.read_transaction().unwrap();
+            let claim = coordinator.checkpoint().claim.identity();
+            crate::resource_limit_approval::validate_preflight_claim_readonly(
+                &store, &transaction, &claim,
+            ).expect("preflight claim validation must reuse the held read transaction");
+        }
         let runtime_id = format!(
             "runtime:modal:{}:epoch-{}",
             claim.attempt_id.as_str(),
@@ -982,6 +1072,7 @@ mod tests {
         )
         .unwrap();
 
+        let commit = if large { add_sparse_members(&attempt, commit) } else { commit };
         let pins_before_modal = pin_file_hashes(&store);
         let output = adapter::publish_streaming_manifest_v2(&store, &context, &attempt, None)
             .unwrap();
@@ -996,7 +1087,7 @@ mod tests {
 
         let manifest = decode_modal_eigen_manifest_v2(&output.bytes).unwrap();
         assert_eq!(manifest.generation_id, commit.generation_id);
-        assert_eq!(manifest.member_count, 7);
+        assert_eq!(manifest.member_count as usize, 7 + if large { SPARSE_MEMBER_COUNT } else { 0 });
         assert!(
             manifest.unique_cas_bytes < manifest.logical_bytes,
             "duplicate vector.bin + zarr 0.0.0 must deduplicate CAS bytes: unique={} logical={}",
@@ -1006,6 +1097,7 @@ mod tests {
         assert_eq!(
             manifest.logical_bytes - manifest.unique_cas_bytes,
             shared_field_bytes.len() as u64
+                + if large { SPARSE_MEMBER_BYTES * (SPARSE_MEMBER_COUNT as u64 - 1) } else { 0 }
         );
         for member in manifest.members.values() {
             assert_eq!(
@@ -1100,6 +1192,38 @@ mod tests {
             pins_after_commit, pins_before_modal,
             "all temporary member/manifest/study-output-manifest CAS pins must be retired after catalog commit"
         );
+
+        if large {
+            use crate::resource_limit_approval::{
+                decide_limit_approval, find_limit_approval_binding, list_limit_approvals,
+                workspace_limit_database, LimitApprovalStatus, LimitDecisionAction,
+            };
+            assert!(manifest.logical_bytes > fullmag_application::MODAL_EIGEN_BUNDLE_MAX_BYTES as u64);
+            assert!(manifest.unique_cas_bytes < 256 * 1024 * 1024);
+            modal_limits::record_publication(
+                &store,
+                &active_claim,
+                &context.identity.session_id,
+                &output,
+                Some(Duration::ZERO),
+            )
+            .unwrap();
+            let db = workspace_limit_database(&store).unwrap();
+            let records = list_limit_approvals(&db, &context.identity.session_id, &active_claim.run_id).unwrap();
+            let notice = records.first().unwrap();
+            assert_eq!(notice.status, LimitApprovalStatus::AwaitingLimitConfirmation);
+            assert_eq!(notice.warnings[0].required_value, manifest.logical_bytes);
+            let binding = find_limit_approval_binding(
+                &db, &context.identity.session_id, &active_claim.run_id, &notice.id,
+            ).unwrap();
+            assert_eq!(binding.generation_id.as_deref(), Some(manifest.generation_id.as_str()));
+            let approved = decide_limit_approval(
+                &db, &binding, &notice.id, notice.revision, LimitDecisionAction::ContinueOnce,
+            ).unwrap();
+            assert_eq!(approved.resource.status, LimitApprovalStatus::Approved);
+            assert!(store.gc_preview().unwrap().candidates.is_empty());
+            assert_eq!(store.cas().get(&manifest_object_ref).unwrap(), Some(output.bytes.clone()));
+        }
 
         // Complete task & release lease, delete run, and verify full CAS reclamation.
         send_event(

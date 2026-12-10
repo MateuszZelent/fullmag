@@ -111,6 +111,8 @@ mod preview;
 mod quantities;
 mod quantity_data_plane;
 mod realtime_policy;
+mod resource_limits;
+mod resource_limit_approval;
 mod router_v2;
 mod run_intent_persistence;
 mod readonly_result_archive;
@@ -139,7 +141,7 @@ use script::*;
 use session::*;
 use types::*;
 
-const LOCAL_BRIDGE_BODY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
+const LOCAL_BRIDGE_BODY_LIMIT_BYTES: usize = resource_limits::JSON_REQUEST_MAX_BYTES as usize;
 
 #[derive(Debug, Clone)]
 pub(crate) struct CurrentLiveRealtimeState {
@@ -9418,11 +9420,17 @@ async fn current_live_realtime_heartbeat_duration(state: &AppState) -> Duration 
     Duration::from_millis(u64::from(heartbeat_ms))
 }
 
+#[derive(Debug)]
+pub(crate) enum SessionAssetImportOutcome {
+    Imported(SessionAssetImportResponse),
+    LimitGate(crate::schemas::projects::ProjectFromScriptLimitGateResource),
+}
+
 pub(crate) async fn import_asset_for_current_workspace(
     state: &Arc<AppState>,
     request_context: &CurrentLiveRequestContext,
     req: ImportSessionAssetRequest,
-) -> Result<SessionAssetImportResponse, ApiError> {
+) -> Result<SessionAssetImportOutcome, ApiError> {
     // Pin the workspace before writing files, and retain ownership through
     // artifact-index refresh and realtime publication.
     let _transition = state.current_live_session_transition.lock().await;
@@ -9443,7 +9451,15 @@ pub(crate) async fn import_asset_for_current_workspace(
         (session_id, artifact_dir.join("imports"))
     };
 
-    let response = import_asset_into_dir(state, &session_id, imports_dir.clone(), req)?;
+    let imported = import_asset_into_dir(
+        state, &session_id, imports_dir.clone(), req, Some(request_context),
+    )?;
+    let response = match imported {
+        SessionAssetImportOutcome::Imported(response) => response,
+        SessionAssetImportOutcome::LimitGate(gate) => {
+            return Ok(SessionAssetImportOutcome::LimitGate(gate));
+        }
+    };
     validate_current_live_request_context(state, request_context).await?;
     let artifacts = read_artifacts_from_dir(imports_dir.parent())?;
     validate_current_live_request_context(state, request_context).await?;
@@ -9474,7 +9490,7 @@ pub(crate) async fn import_asset_for_current_workspace(
         ensure_current_live_request_context(snapshot, request_context, session_epoch)?;
     }
     publish_current_live_realtime_batch_changed(state, &realtime_state, false, 0).await?;
-    Ok(response)
+    Ok(SessionAssetImportOutcome::Imported(response))
 }
 
 fn import_asset_into_dir(
@@ -9482,7 +9498,8 @@ fn import_asset_into_dir(
     session_id: &str,
     imports_dir: PathBuf,
     req: ImportSessionAssetRequest,
-) -> Result<SessionAssetImportResponse, ApiError> {
+    request_context: Option<&CurrentLiveRequestContext>,
+) -> Result<SessionAssetImportOutcome, ApiError> {
     let safe_file_name = sanitize_file_name(&req.file_name);
     if safe_file_name.is_empty() {
         return Err(ApiError::bad_request("file_name must not be empty"));
@@ -9495,6 +9512,37 @@ fn import_asset_into_dir(
     // Parse before publishing either the file or its manifest. A malformed
     // upload must not leave an orphaned, unvalidated source in the workspace.
     let summary = summarize_uploaded_asset(&safe_file_name, &bytes)?;
+    let content_sha256 = fullmag_session::hex_sha256(&bytes);
+    if safe_file_name.to_ascii_lowercase().ends_with(".stl") {
+        if let Some(context) = request_context {
+            use crate::resource_limits::{LimitId, LimitsPolicy};
+            use crate::router_v2::handlers::persistence::script_project::limit_approval::check_import_limits;
+            use crate::router_v2::handlers::workspace_limits::{map_policy_error, workspace_db_path};
+
+            let path = workspace_db_path(state)?;
+            let policy = LimitsPolicy::load(&path).map_err(map_policy_error)?;
+            let warnings: Vec<_> = policy
+                .maximum_warning(LimitId::StlImportBytes, bytes.len() as u64, None)
+                .into_iter()
+                .collect();
+            let import_identity = fullmag_session::canonical_json_sha256(&serde_json::json!({
+                "operation": "session_stl_asset_import",
+                "session_id": context.session_id,
+                "session_epoch": context.session_epoch,
+                "request_scope_epoch": context.request_scope_epoch,
+                "file_name": safe_file_name,
+                "target_realization": req.target_realization,
+                "content_sha256": content_sha256,
+            }));
+            if let Some(gate) = check_import_limits(
+                &path, &import_identity, &warnings, &policy, req.limit_consent,
+            )? {
+                return Ok(SessionAssetImportOutcome::LimitGate(gate));
+            }
+        }
+    } else if req.limit_consent.is_some() {
+        return Err(ApiError::bad_request("import consent applies to STL assets"));
+    }
     std::fs::create_dir_all(&imports_dir)?;
 
     let asset_id = format!("asset-{}", uuid_v4_hex());
@@ -9503,7 +9551,7 @@ fn import_asset_into_dir(
     let artifact_ref = format!("imports/{stored_name}");
     std::fs::write(&stored_path, &bytes)?;
     let response = SessionAssetImportResponse {
-        content_sha256: Some(format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&bytes))),
+        content_sha256: Some(content_sha256),
         asset_id: asset_id.clone(),
         session_id: session_id.to_string(),
         artifact_ref,
@@ -9518,7 +9566,7 @@ fn import_asset_into_dir(
     })?;
     std::fs::write(manifest_path, manifest_text)?;
 
-    Ok(response)
+    Ok(SessionAssetImportOutcome::Imported(response))
 }
 
 #[allow(dead_code)]

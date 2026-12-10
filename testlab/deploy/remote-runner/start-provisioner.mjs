@@ -52,4 +52,5 @@ process.env.FULLMAGVALID_RUNNER_SOLVER_CONTAINER =
 process.env.FULLMAGVALID_RUNNER_UI_CONTAINER =
   process.env.FULLMAGVALID_RUNNER_UI_CONTAINER || "fullmagvalid-remote-runner-runner-ui-1";
 
-await import(path.join(repoRoot, "testlab/adapters/fullmag-provisioner/server.mjs"));
+const { runProvisioner } = await import("../../adapters/fullmag-provisioner/server.mjs");
+await runProvisioner();

@@ -1255,11 +1255,17 @@ async fn load_result_indices_for_run_with_project(
         })
     };
 
-    let targets_active = requested_run_id == "run:current"
-        || requested_run_id == "current"
-        || active_snapshot
-            .as_ref()
-            .is_some_and(|(active_id, _)| active_id == requested_run_id);
+    let project_id = project_id.map(str::trim).filter(|id| !id.is_empty());
+    let alias = matches!(requested_run_id, "run:current" | "current");
+    let requested_run_id = if alias && project_id.is_some() {
+        active_snapshot.as_ref().map(|(id, _)| id.as_str()).filter(|id| !id.is_empty())
+            .ok_or_else(|| ApiError::not_found("RESULT_RUN_NOT_FOUND: no current run for the requested project"))?
+    } else {
+        requested_run_id
+    };
+    let targets_active = project_id.is_none()
+        && (alias || active_snapshot.as_ref().is_some_and(|(active_id, _)| active_id == requested_run_id));
+    let can_bridge_global = project_id.is_none_or(|pid| durable_run_matches_project(state, requested_run_id, pid));
 
     let active_dir = active_snapshot
         .as_ref()
@@ -1269,25 +1275,30 @@ async fn load_result_indices_for_run_with_project(
         .filter(|pid| !pid.is_empty())
         .and_then(|pid| resolve_explicit_project_saved_run_dir(state, requested_run_id, pid));
 
+    let live_session_dir = if !targets_active && explicit_project_dir.is_none() {
+        crate::router_v2::handlers::analysis::sessionless_data::find_live_session_artifact_dir(
+            state,
+            requested_run_id,
+            project_id,
+        ).await
+    } else {
+        None
+    };
+
     let mut collection = if targets_active {
         load_result_indices(state).await?
     } else if let Some(saved_dir) = explicit_project_dir {
         let mut loaded = load_result_indices_from_saved_dir(&saved_dir, requested_run_id)?;
-        bridge_session_store_solution_sets_into_collection(
-            state,
-            requested_run_id,
-            &mut loaded.datasets,
-        );
+        if can_bridge_global {
+            bridge_session_store_solution_sets_into_collection(state, requested_run_id, &mut loaded.datasets);
+        }
         loaded
     } else if let Some(mut cas_loaded) =
         try_load_cas_modal_result_indices_for_run(state, requested_run_id, project_id).await?
     {
-        if let Some(saved_dir) = resolve_saved_run_artifact_dir_with_project(
-            state,
-            active_dir,
-            requested_run_id,
-            project_id,
-        ) {
+        if let Some(saved_dir) = live_session_dir.clone().or_else(|| {
+            resolve_saved_run_artifact_dir_with_project(state, active_dir, requested_run_id, project_id)
+        }) {
             if let Ok(local_loaded) =
                 load_result_indices_from_saved_dir(&saved_dir, requested_run_id)
             {
@@ -1305,21 +1316,16 @@ async fn load_result_indices_for_run_with_project(
         }
         cas_loaded
     } else {
-        if let Some(saved_dir) = resolve_saved_run_artifact_dir_with_project(
-            state,
-            active_dir,
-            requested_run_id,
-            project_id,
-        ) {
+        if let Some(saved_dir) = live_session_dir.or_else(|| {
+            resolve_saved_run_artifact_dir_with_project(state, active_dir, requested_run_id, project_id)
+        }) {
             let mut loaded = load_result_indices_from_saved_dir(&saved_dir, requested_run_id)?;
-            bridge_session_store_solution_sets_into_collection(
-                state,
-                requested_run_id,
-                &mut loaded.datasets,
-            );
+            if can_bridge_global {
+                bridge_session_store_solution_sets_into_collection(state, requested_run_id, &mut loaded.datasets);
+            }
             loaded
-        } else if let Some(store_datasets) =
-            load_session_store_datasets_for_run(state, requested_run_id)
+        } else if let Some(store_datasets) = can_bridge_global
+            .then(|| load_session_store_datasets_for_run(state, requested_run_id)).flatten()
         {
             ResultIndexCollection {
                 run_id: requested_run_id.to_string(),
@@ -1594,7 +1600,12 @@ pub(crate) fn resolve_saved_run_candidate(run_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn saved_run_dir_matches_project(resolved_dir: &Path, expected_project_id: &str) -> bool {
+pub(crate) fn durable_run_matches_project(state: &AppState, run_id: &str, project: &str) -> bool {
+    state.submit_store_root.as_ref().and_then(|root| fullmag_session::SessionStore::open_existing(root).ok())
+        .is_some_and(|store| crate::modal_artifact_source::cas_run_matches_project_id(&store, run_id, project))
+}
+
+pub(crate) fn saved_run_dir_matches_project(state: &AppState, run_id: &str, resolved_dir: &Path, expected_project_id: &str) -> bool {
     let mut probe = Some(resolved_dir);
     for _ in 0..5 {
         let Some(dir) = probe else { break };
@@ -1631,7 +1642,10 @@ fn saved_run_dir_matches_project(resolved_dir: &Path, expected_project_id: &str)
             return window[1] == expected_project_id;
         }
     }
-    true
+    // A RunIntent owns its own store directory; a matching name alone cannot bind an external live directory.
+    let stored = state.submit_store_root.as_ref().and_then(|root| root.join("runs").join(run_id).canonicalize().ok());
+    stored.is_some_and(|root| resolved_dir.canonicalize().is_ok_and(|dir| dir.starts_with(root)))
+        && durable_run_matches_project(state, run_id, expected_project_id)
 }
 
 pub(crate) fn resolve_explicit_project_saved_run_dir(
@@ -1672,7 +1686,8 @@ pub(crate) fn resolve_saved_run_artifact_dir_with_project(
     if !is_safe_saved_run_id(requested_run_id) {
         return None;
     }
-    if let Some(project_id) = project_id.filter(|id| is_safe_saved_run_id(id)) {
+    if let Some(project_id) = project_id.map(str::trim).filter(|id| !id.is_empty()) {
+        if !is_safe_saved_run_id(project_id) { return None; }
         if let Some(resolved) =
             resolve_explicit_project_saved_run_dir(state, requested_run_id, project_id)
         {
@@ -1681,7 +1696,7 @@ pub(crate) fn resolve_saved_run_artifact_dir_with_project(
         // Fallback into SessionStore runs ONLY when the resolved run's manifest does not
         // belong to a different project (prevents cross-project silent leaks).
         let fallback = resolve_saved_run_artifact_dir(state, active_artifact_dir, requested_run_id)?;
-        if saved_run_dir_matches_project(&fallback, project_id) {
+        if saved_run_dir_matches_project(state, requested_run_id, &fallback, project_id) {
             return Some(fallback);
         }
         return None;

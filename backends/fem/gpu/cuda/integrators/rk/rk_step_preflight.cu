@@ -70,8 +70,9 @@ bool gpu_rk_prepare_step_preflight(
         reason = "GPU RK device-resident step requires FemGpuState device source of truth";
         return false;
     }
-    if (plan.exchange_operator_mode == nullptr ||
-        std::string(plan.exchange_operator_mode) != "legacy_sparse_gpu") {
+    if (ctx.exchange.enabled &&
+        (plan.exchange_operator_mode == nullptr ||
+         std::string(plan.exchange_operator_mode) != "legacy_sparse_gpu")) {
         reason = "GPU RK device-resident step requires legacy_sparse_gpu exchange operator mode";
         return false;
     }

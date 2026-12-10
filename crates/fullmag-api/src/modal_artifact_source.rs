@@ -150,6 +150,26 @@ impl ModalArtifactSource {
         }
     }
 
+    /// Check the selected vector member's physical length without fetching its heavy data.
+    pub(crate) fn stored_member_length(&self, path: &str) -> Option<u64> {
+        let rel = validate_relative_member_path(path).ok()?;
+        match self {
+            Self::LocalDirectory { root, generation: Some(gen) } => gen.stored_member_length(root, rel),
+            Self::LocalDirectory { generation: None, .. } => self.member_byte_length(rel),
+            Self::CasManifest { store, manifest, local_fast_root, .. } => {
+                let member = manifest.members.get(rel)?;
+                if store.cas().stored_file_length(&member.object_ref) == Some(member.byte_length) {
+                    return Some(member.byte_length);
+                }
+                let hex = manifest.generation_id.strip_prefix("sha256:")?;
+                let directory = fullmag_session::frequency_domain_artifact_generation::GENERATION_DIRECTORY;
+                let physical = checked_path(local_fast_root.as_ref()?, &format!("{directory}/{hex}/{rel}")).ok()?;
+                let metadata = fs::symlink_metadata(physical).ok()?;
+                (metadata.is_file() && metadata.len() == member.byte_length).then_some(member.byte_length)
+            }
+        }
+    }
+
     pub(crate) fn generation_id(&self) -> Option<&str> {
         match self {
             Self::LocalDirectory { generation, .. } => {
@@ -348,14 +368,36 @@ impl ModalArtifactSource {
 
 fn collect_local_dir_relative_paths(root: &Path, normalized_prefix: &str) -> Vec<String> {
     let mut results = BTreeSet::new();
+    let Ok(canonical_root) = fs::canonicalize(root) else {
+        return Vec::new();
+    };
     let start_rel = normalized_prefix.trim_end_matches('/');
     let start_path = if start_rel.is_empty() {
-        root.to_path_buf()
+        canonical_root.clone()
     } else {
-        match checked_path(root, start_rel) {
-            Ok(path) => path,
-            Err(_) => return Vec::new(),
+        if start_rel.contains('\\') || start_rel.contains(':') || start_rel.contains('\0') {
+            return Vec::new();
         }
+        let mut candidate = canonical_root.clone();
+        for part in start_rel.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return Vec::new();
+            }
+            candidate.push(part);
+            let Ok(meta) = fs::symlink_metadata(&candidate) else {
+                return Vec::new();
+            };
+            if meta.file_type().is_symlink() {
+                return Vec::new();
+            }
+        }
+        let Ok(canonical_start) = fs::canonicalize(&candidate) else {
+            return Vec::new();
+        };
+        if !canonical_start.starts_with(&canonical_root) {
+            return Vec::new();
+        }
+        canonical_start
     };
     if !start_path.is_dir() {
         return Vec::new();
@@ -376,7 +418,7 @@ fn collect_local_dir_relative_paths(root: &Path, normalized_prefix: &str) -> Vec
             if ft.is_dir() {
                 stack.push(path);
             } else if ft.is_file() {
-                if let Ok(rel) = path.strip_prefix(root) {
+                if let Ok(rel) = path.strip_prefix(&canonical_root) {
                     let rel_str = rel.to_string_lossy().replace('\\', "/");
                     if rel_str.starts_with(normalized_prefix) {
                         results.insert(rel_str);

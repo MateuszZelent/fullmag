@@ -1526,7 +1526,7 @@ mod single_layer_workspace_tests {
     }
 
     #[test]
-    fn single_layer_specialization_excludes_3d_pbc_and_non_open_demag() {
+    fn workspace_shape_respects_fdm_boundary_and_demag_modes() {
         let three_dimensional = make_problem([3, 2, 2], None);
         assert_eq!(three_dimensional.create_workspace().pz, 4);
 
@@ -1542,7 +1542,22 @@ mod single_layer_workspace_tests {
                 periodic_workspace.py,
                 periodic_workspace.pz
             ],
-            [3, 4, 2]
+            [3, 4, 1]
+        );
+
+        let mut periodic_xy = periodic_x;
+        periodic_xy.boundary_policy.y = crate::AxisBoundary::Periodic;
+        periodic_xy.demag_boundary = FdmDemagBoundary::PeriodicTruncatedImages {
+            image_counts: [1, 1, 0],
+        };
+        let periodic_workspace = periodic_xy.create_workspace();
+        assert_eq!(
+            [
+                periodic_workspace.px,
+                periodic_workspace.py,
+                periodic_workspace.pz
+            ],
+            [3, 2, 2]
         );
 
         let mut periodic_stencil_open_demag = make_problem([3, 2, 1], None);

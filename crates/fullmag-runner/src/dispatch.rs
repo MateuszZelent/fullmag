@@ -1940,7 +1940,11 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
     if plan
         .spin_transport_plans
         .iter()
-        .any(|p| p.fem_tier2_broken_h1.is_none())
+        .any(|p| {
+            p.fem_tier2_broken_h1.is_none()
+                && (crate::solver_runtime::selection::all_in_gpu_fem_env_requested()
+                    || !crate::fem::engine::explicit_cpu_oersted_basis(p))
+        })
     {
         if fem_gpu_execution_forced() || strict_fem_gpu_requested(problem) {
             return Err(RunError {
@@ -3042,9 +3046,14 @@ pub(crate) fn execute_fem_with_context_in_mode_and_vortex<'a>(
             }
         }
         if has_conforming_spin_transport || !normalized_plan.charge_transport_plans.is_empty() {
-            if engine != FemEngine::CpuNative {
+            let explicit_cpu_basis = normalized_plan.charge_transport_plans.is_empty()
+                && !all_in_gpu_fem_env_requested()
+                && normalized_plan.spin_transport_plans.iter()
+                    .filter(|plan| plan.fem_tier2_broken_h1.is_none())
+                    .all(crate::fem::engine::explicit_cpu_oersted_basis);
+            if engine != FemEngine::CpuNative && !explicit_cpu_basis {
                 return Err(RunError {
-                    message: "FEM charge/spin transport resolved CPU-double, but runtime selected GPU; refusing hidden fallback before provenance".to_string(),
+                    message: "FEM charge/spin transport requires CPU-double. GPU RK accepts only an explicitly requested CPU one-way Oersted basis.".into(),
                 });
             }
             let charge =
@@ -3220,6 +3229,9 @@ pub(crate) fn execute_fem_with_context_in_mode_and_vortex<'a>(
         for snapshot in &mut bundle.field_snapshots {
             next_revision = next_revision.saturating_add(1);
             snapshot.revision = next_revision;
+        }
+        for module in &mut bundle.provenance {
+            module.record_fem_oersted_stage_execution(&executed.provenance.execution_engine);
         }
         executed
             .provenance
@@ -3890,10 +3902,10 @@ pub(crate) fn native_fem_gpu_rk_plan_is_device_resident_for_plan(
 ) -> bool {
     let exchange_device_resident = gpu_rk_plan.exchange_only_enabled
         && gpu_rk_plan.stage_exchange_device_resident
-        && matches!(
+        && (matches!(
             gpu_rk_plan.exchange_operator_mode.as_str(),
             "legacy_sparse_gpu" | "partial_assembly_gpu"
-        );
+        ) || (!plan.enable_exchange && gpu_rk_plan.exchange_operator_mode == "disabled"));
     let demag_device_resident = !plan.enable_demag
         || (gpu_rk_plan.uses_gpu_poisson
             && matches!(
@@ -4214,16 +4226,26 @@ fn execute_native_fem(
     if engine == FemEngine::NativeGpu {
         backend.set_gpu_execution_request(execution_mode == ExecutionMode::Strict)?;
     }
-    let gpu_rk_plan_info = backend.gpu_rk_plan_info()?;
-    if let Some(provider) =
+    if let Some(mut provider) =
         StageOerstedProvider::from_plan_with_coupled(plan, coupled_stage_provider.clone())?
     {
-        if engine != FemEngine::CpuNative {
-            return Err(RunError {
-                message: "native FEM stage Oersted callback is qualified only on the CPU lane; refusing GPU fallback".into(),
-            });
+        if engine == FemEngine::NativeGpu {
+            let expected_len = plan.mesh.nodes.len() * 3;
+            let Some((unit_field, envelope)) =
+                provider.materialize_separable_gpu_basis(expected_len)?
+            else {
+                return Err(RunError {
+                    message: "native FEM coupled stage Oersted callback is qualified only on the CPU lane; refusing GPU fallback".into(),
+                });
+            };
+            backend.set_oersted_scaled_field(&unit_field, envelope.as_ref())?;
+        } else {
+            backend.install_stage_oersted_provider(Box::new(provider))?;
         }
-        backend.install_stage_oersted_provider(Box::new(provider))?;
+    } else if crate::native_fem::plan_requests_stage_oersted_callback(plan) {
+        return Err(RunError {
+            message: "FEM stage Oersted source was requested but no provider could be materialized".into(),
+        });
     }
     if let Some(provider) = crate::native_fem::StageTransportProvider::from_plan_with_coupled(
         plan,
@@ -4240,6 +4262,7 @@ fn execute_native_fem(
             message: "FEM stage transport callback was requested by the planner but no provider could be materialized".into(),
         });
     }
+    let gpu_rk_plan_info = backend.gpu_rk_plan_info()?;
     let strict_gpu_preflight = strict_native_fem_gpu_stage_preflight(
         engine,
         execution_mode,
@@ -10199,7 +10222,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_fem_oersted_only_plan_falls_back_to_cpu_with_gpu_rk_reason() {
+    fn auto_fem_oersted_only_plan_admits_gpu_rk() {
         let resolution = apply_fem_gpu_plan_constraints(
             &oersted_only_fem_plan(),
             EngineResolution {
@@ -10209,12 +10232,10 @@ mod tests {
             false,
             None,
         )
-        .expect("auto FEM must resolve a GPU-RK-ineligible Oersted-only plan to CPU");
+        .expect("Oersted-only GPU plan with disabled exchange is now device-resident GPU-RK eligible");
 
-        assert_eq!(resolution.engine, FemEngine::CpuNative);
-        let fallback = resolution.fallback.expect("auto fallback provenance");
-        assert_eq!(fallback.reason, "fem_gpu_rk_plan_ineligible");
-        assert!(fallback.message.contains("enable_exchange=true"));
+        assert_eq!(resolution.engine, FemEngine::NativeGpu);
+        assert!(resolution.fallback.is_none());
     }
 
     #[test]
@@ -10296,8 +10317,8 @@ mod tests {
     }
 
     #[test]
-    fn strict_fem_oersted_only_gpu_plan_fails_closed_before_execution() {
-        let err = apply_fem_gpu_plan_constraints(
+    fn strict_fem_oersted_only_gpu_plan_admits_gpu_rk() {
+        let resolution = apply_fem_gpu_plan_constraints(
             &oersted_only_fem_plan(),
             EngineResolution {
                 engine: FemEngine::NativeGpu,
@@ -10306,10 +10327,10 @@ mod tests {
             true,
             None,
         )
-        .expect_err("strict GPU must reject a GPU-RK-ineligible Oersted-only plan");
+        .expect("strict Oersted-only GPU plan with disabled exchange is device-resident GPU-RK eligible");
 
-        assert!(err.message.contains("fem_gpu_rk_plan_ineligible"));
-        assert!(err.message.contains("enable_exchange=true"));
+        assert_eq!(resolution.engine, FemEngine::NativeGpu);
+        assert!(resolution.fallback.is_none());
     }
 
     #[test]

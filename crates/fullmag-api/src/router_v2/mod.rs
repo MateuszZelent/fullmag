@@ -1270,6 +1270,14 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             patch(handlers::material_library::patch_version),
         )
         .route(
+            "/v2/workspace/archived-results",
+            get(handlers::workspace_archived_results::list_archived_results),
+        )
+        .route(
+            "/v2/workspace/archived-results/:id/restore",
+            post(handlers::workspace_archived_results::restore_archived_result),
+        )
+        .route(
             "/v2/workspace/items",
             get(handlers::workspace_items::list_items).post(handlers::workspace_items::post_item),
         )
@@ -1317,6 +1325,19 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             "/v2/workspace/settings/:key",
             get(handlers::workspace_items::get_setting)
                 .put(handlers::workspace_items::put_setting),
+        )
+        .route(
+            "/v2/workspace/limits",
+            get(handlers::workspace_limits::get_workspace_limits)
+                .patch(handlers::workspace_limits::patch_workspace_limits),
+        )
+        .route(
+            "/v2/sessions/current/workspace/limit-approvals",
+            get(handlers::workspace_limit_approvals::get_limit_approvals),
+        )
+        .route(
+            "/v2/sessions/current/workspace/limit-approvals/:id",
+            post(handlers::workspace_limit_approvals::post_limit_decision),
         )
         .route(
             "/v2/workspace/roots",

@@ -1476,6 +1476,7 @@ static std::optional<AugmentedRitzBlock> solve_augmented_ritz_impl(
         return std::nullopt;
     }
     auto *factor = impl.shift_factor.get();
+    measured.cudss_symbolic_memory_observation = factor->symbolic_memory_observation();
     if (!factor->prepare_device_replay(failure)) {
         return std::nullopt;
     }
