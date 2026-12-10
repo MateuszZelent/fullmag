@@ -2905,8 +2905,9 @@ impl FmsWorkerTreeDrainProof {
         if self.schema_version != FMS_WORKER_TREE_DRAIN_PROOF_SCHEMA {
             bail!("unsupported worker tree-drain proof schema `{}`", self.schema_version);
         }
+        crate::host_resource_ledger::validate_store_identity(&self.store_id)
+            .context("invalid worker tree-drain proof store_id")?;
         for (value, field) in [
-            (self.store_id.as_str(), "store_id"),
             (self.run_id.as_str(), "run_id"),
             (self.task_id.as_str(), "task_id"),
             (self.attempt_id.as_str(), "attempt_id"),
@@ -2916,8 +2917,9 @@ impl FmsWorkerTreeDrainProof {
             crate::repository_path::validate_store_id(value)
                 .with_context(|| format!("invalid worker tree-drain proof {field}"))?;
         }
+        // The lease starts at sequence zero. Its exact value is checked against
+        // the durable lease and the pre-wait identity during reconciliation.
         if self.ownership_epoch == 0
-            || self.lease_heartbeat_sequence == 0
             || self.supervisor_process_id == 0
             || self.worker_process_id == 0
         {

@@ -6016,7 +6016,7 @@ fn validate_gpu_uuid(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_store_identity(value: &str) -> Result<()> {
+pub(crate) fn validate_store_identity(value: &str) -> Result<()> {
     let digest = value
         .strip_prefix("sha256:")
         .context("store_id must use the canonical sha256 identity prefix")?;

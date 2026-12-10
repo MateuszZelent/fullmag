@@ -821,6 +821,7 @@ fn tree_proof_matches_identity(
         || proof.resource_id != identity.lease.resource_id
         || proof.lease_token != identity.lease.lease_token
         || proof.lease_heartbeat_sequence != lease_heartbeat_sequence
+        || proof.lease_heartbeat_sequence < identity.lease.heartbeat_sequence
         || proof.owner_sha256 != owner_sha256
         || proof.worker_identity_sha256 != identity_sha256
         || proof.supervisor_process_id != identity.supervisor_process_id
@@ -1443,6 +1444,10 @@ mod tests {
     use std::process::{Command, Stdio};
 
     fn actual_wait_fixture() -> (PathBuf, SessionStore, super::super::SupervisorSlot, RawObservation) {
+        wait_fixture_at_heartbeat(1)
+    }
+
+    fn wait_fixture_at_heartbeat(heartbeat_sequence: u64) -> (PathBuf, SessionStore, super::super::SupervisorSlot, RawObservation) {
         let root = std::env::temp_dir().join(format!("fullmag-raw-wait-{}", uuid::Uuid::new_v4()));
         let store = SessionStore::open(&root).unwrap();
         let claim = TaskClaim {
@@ -1453,7 +1458,7 @@ mod tests {
             lease: ResourceLease {
                 resource_id: "cpu-observed".into(), kind: ResourceKind::Cpu,
                 budget: ResourceBudget { cpu_millis: 1000, memory_bytes: 1048576, gpu_memory_bytes: 0, storage_bytes: 1048576 },
-                lease_token: LeaseToken::parse("lease-observed").unwrap(), heartbeat_sequence: 1,
+                lease_token: LeaseToken::parse("lease-observed").unwrap(), heartbeat_sequence,
             },
         };
         let now = chrono::Utc::now();
@@ -1464,7 +1469,7 @@ mod tests {
             run_id: claim.run_id.as_str().into(), task_id: claim.task_id.as_str().into(), attempt_id: claim.attempt_id.as_str().into(),
             ownership_epoch: 1, lease_token: claim.lease.lease_token.as_str().into(),
             state: fullmag_session::FmsResourceLeaseState::Active, acquired_at: now, heartbeat_at: now,
-            heartbeat_sequence: 1, released_at: None, host_launch_binding: None,
+            heartbeat_sequence, released_at: None, host_launch_binding: None,
         };
         let slot = super::super::SupervisorSlot::acquire(&store, claim.run_id.as_str(), claim.task_id.as_str(), &lease.resource_id, 1, false).unwrap();
         let publisher = ObservationPublisher::new(&slot.path, &claim, &lease).unwrap();
@@ -1626,6 +1631,21 @@ mod tests {
             false,
         )
         .unwrap();
+        for invalid in [
+            "not-a-ledger-identity".to_owned(),
+            "a".repeat(64),
+            format!("sha256:{}", "A".repeat(64)),
+            format!("sha256:{}", "a".repeat(63)),
+        ] {
+            let mut malformed = proof.clone();
+            malformed.store_id = invalid;
+            assert!(malformed.validate().is_err());
+        }
+        let mut stale = proof.clone();
+        stale.lease_heartbeat_sequence = 0;
+        assert!(tree_proof_matches_identity(
+            &stale, &identity, &store_id, &owner_sha256, &identity_sha256, 0, false,
+        ).is_err());
         proof.cgroup_inode = proof.cgroup_inode.saturating_add(1);
         assert!(
             tree_proof_matches_identity(
@@ -1650,7 +1670,8 @@ mod tests {
 
     #[test]
     fn committed_supervisor_loss_receipt_archives_active_proof_after_restart() {
-        let (root, store, slot, raw) = actual_wait_fixture();
+        // The supervisor can disappear before sending its first heartbeat.
+        let (root, store, slot, raw) = wait_fixture_at_heartbeat(0);
         let cgroup_root = root.join("delegated-cgroups");
         let cgroup_path = cgroup_root.join(format!("fullmag-worker-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&cgroup_root).unwrap();
