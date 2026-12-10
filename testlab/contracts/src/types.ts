@@ -1784,6 +1784,8 @@ export interface Mx3ExpectExpression {
   readonly component?: "x" | "y" | "z" | null;
   readonly observable_key?: string;
   readonly unit?: string;
+  /** The source observation needs manual review before creating a comparison. */
+  readonly comparison_issue?: string;
 }
 
 export interface Mx3TranslateResponse {

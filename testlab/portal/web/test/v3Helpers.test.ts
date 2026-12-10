@@ -340,7 +340,7 @@ describe("wizard source switching and side-by-side script comparison helpers", (
         line: 28,
         label: "m[0]",
         actual_expr: "m.average()[0]",
-        expected_value: -0.874,
+        expected_value: 0.59293,
         tolerance: 1e-3,
         kind: "vector_component" as const,
         component: "x" as const,
@@ -374,7 +374,7 @@ describe("wizard source switching and side-by-side script comparison helpers", (
       [
         { id: "mx_final", field: "mx_final", expected: 0.59293, atol: 1e-3, unit: "1", line: 24 },
         { id: "my_final", field: "my_final", expected: 0.63278, atol: 1e-3, unit: "1", line: 24 },
-        { id: "mx_final_l28", field: "mx_final", expected: -0.874, atol: 1e-3, unit: "1", line: 28 },
+        { id: "mx_final_l28", field: "mx_final", expected: 0.59293, atol: 1e-3, unit: "1", line: 28 },
         { id: "e_total_final", field: "e_total_final", expected: -1.25e-18, atol: 1e-22, unit: "J", line: 30 },
       ],
     );
@@ -391,7 +391,7 @@ describe("wizard source switching and side-by-side script comparison helpers", (
       [
         ["mx_final", "mx_final", 0.59293, 1e-3, "1"],
         ["my_final", "my_final", 0.63278, 1e-3, "1"],
-        ["mx_final_l28", "mx_final", -0.874, 1e-3, "1"],
+        ["mx_final_l28", "mx_final", 0.59293, 1e-3, "1"],
         ["e_total_final", "e_total_final", -1.25e-18, 1e-22, "J"],
       ],
     );

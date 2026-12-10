@@ -40,12 +40,15 @@ import {
   buildNumericAssertionsFromWizardCriteria,
   createDefaultStudyVariants,
   getWizardSteps,
-  mx3ExpectsToWizardCriteria,
+  createMx3TranslationScope,
+  replaceWizardMx3Criteria,
+  wizardCriterionIssue,
   resolveComparePairSelection,
   resolveWizardSourceSwitch,
   type WizardCriterionDraft,
 } from "../model/v3Helpers";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
+import { Mx3ExpectReview } from "./Mx3ExpectReview";
 
 export interface StudyWizardProps {
   readonly targetRevision: TargetRevisionSelection;
@@ -522,20 +525,6 @@ const SWEEP_PRESETS: Record<
   },
 };
 
-const DEFAULT_ANISENERGY_CRITERIA: readonly WizardCriterionDraft[] = [
-  {
-    id: "energy_ratio_R",
-    metricKey: "energy_ratio_R",
-    expectedValue: "0",
-    atol: "1e-6",
-    rtol: "0",
-    unit: "1",
-    sourceLine: 75,
-    sourceLabel: "energy_ratio_R",
-    description: 'Wykryto z reference.mx3:75 expect("energy_ratio_R", dE0/dE1)',
-  },
-];
-
 const DEFAULT_REGIONAL_EXCHANGE_CRITERIA: readonly WizardCriterionDraft[] = [
   {
     id: "energy_relative",
@@ -586,13 +575,13 @@ export function StudyWizard(props: StudyWizardProps) {
   const [mumax3ForceRerun, setMumax3ForceRerun] = useState(false);
 
   // Expected assertion criteria (supports multiple expect() / expectv() entries)
-  const [criteria, setCriteria] = useState<WizardCriterionDraft[]>(() => [
-    ...DEFAULT_ANISENERGY_CRITERIA,
-  ]);
+  const [criteria, setCriteria] = useState<WizardCriterionDraft[]>([]);
 
   // Step 2: Translation state
   const [translation, setTranslation] = useState<Mx3TranslateResponse | null>(null);
   const [translating, setTranslating] = useState(false);
+  const [translationScope] = useState(createMx3TranslationScope);
+  useEffect(() => () => translationScope.invalidate(), [translationScope]);
   const [translateError, setTranslateError] = useState<string | null>(null);
 
   // Step 3: Solver variants, Planner capabilities, Airbox & Sweep
@@ -663,24 +652,23 @@ export function StudyWizard(props: StudyWizardProps) {
     [airbox],
   );
 
-  const runMx3Translation = useCallback(async (): Promise<Mx3TranslateResponse | null> => {
+  const runMx3Translation = useCallback(async (current = translationScope.begin()): Promise<Mx3TranslateResponse | null> => {
     setTranslating(true);
     setTranslateError(null);
     try {
       const tr = await testlabApi.translateMx3(mx3Source);
+      if (!current()) return null;
       setTranslation(tr);
       setStudyPy(tr.study_py);
-      if (tr.extracted_expects.length > 0) {
-        setCriteria(mx3ExpectsToWizardCriteria(tr.extracted_expects));
-      }
+      setCriteria(prev => replaceWizardMx3Criteria(prev, tr.extracted_expects));
       return tr;
     } catch (err) {
-      setTranslateError(err instanceof Error ? err.message : String(err));
+      if (current()) setTranslateError(err instanceof Error ? err.message : String(err));
       return null;
     } finally {
-      setTranslating(false);
+      if (current()) setTranslating(false);
     }
-  }, [mx3Source]);
+  }, [mx3Source, translationScope]);
 
   const refreshVariantPlan = useCallback(async () => {
     if (sourceKind === "mx3" && !studyPy.trim()) {
@@ -733,7 +721,25 @@ export function StudyWizard(props: StudyWizardProps) {
     return undefined;
   }, [currentStep.id, refreshVariantPlan]);
 
+  const invalidateTranslation = () => {
+    translationScope.invalidate();
+    setTranslating(false);
+    setTranslateError(null);
+  };
+  const handleEditMx3 = (next: string) => {
+    if (next === mx3Source) return;
+    invalidateTranslation();
+    setTranslation(null);
+    setCriteria(prev => replaceWizardMx3Criteria(prev, []));
+    setMx3Source(next);
+  };
+  const handleEditStudyPy = (next: string) => {
+    if (next === studyPy) return;
+    invalidateTranslation();
+    setStudyPy(next);
+  };
   const handleSelectSourceKind = (kind: StudySourceKind) => {
+    invalidateTranslation();
     const next = resolveWizardSourceSwitch({
       nextKind: kind,
       currentMx3Source: mx3Source,
@@ -754,6 +760,8 @@ export function StudyWizard(props: StudyWizardProps) {
   };
 
   const applyPreset = (preset: "anisenergy" | "regional_exchange") => {
+    invalidateTranslation();
+    setStepIdx(0);
     setRenderedPlan(null);
     setTranslateError(null);
     setShowStep1CompareMx3(false);
@@ -770,7 +778,7 @@ export function StudyWizard(props: StudyWizardProps) {
       setObservablesPy("");
       setIncludeMumax3Oracle(true);
       setSweepPreset("dt_fs");
-      setCriteria([...DEFAULT_ANISENERGY_CRITERIA]);
+      setCriteria([]);
       setTranslation(null);
     } else {
       setSourceKind("fullmag_python");
@@ -801,7 +809,9 @@ export function StudyWizard(props: StudyWizardProps) {
     const targetStep = steps[targetIdx];
     if (!targetStep) return;
     if (sourceKind === "mx3" && targetStep.id !== "source" && !translation) {
-      const tr = await runMx3Translation();
+      const current = translationScope.begin();
+      const tr = await runMx3Translation(current);
+      if (!current()) return;
       if (!tr) {
         const translateIdx = steps.findIndex((s) => s.id === "translate");
         if (translateIdx !== -1) {
@@ -846,9 +856,9 @@ export function StudyWizard(props: StudyWizardProps) {
       ...prev,
       {
         id: `metric_${prev.length + 1}`,
-        metricKey: "mz_final",
-        expectedValue: "0",
-        atol: "1e-4",
+        metricKey: "",
+        expectedValue: "",
+        atol: "",
         rtol: "0",
         unit: "1",
       },
@@ -860,6 +870,7 @@ export function StudyWizard(props: StudyWizardProps) {
   };
 
   const handleFinish = async (launchCampaign: boolean) => {
+    const current = translationScope.begin();
     setSubmitting(true);
     setSubmitError(null);
     try {
@@ -872,7 +883,8 @@ export function StudyWizard(props: StudyWizardProps) {
       let effectiveDiagnostics = translation?.diagnostics ?? [];
       let effectiveCriteria = criteria;
       if (sourceKind === "mx3" && !translation) {
-        const tr = await runMx3Translation();
+        const tr = await runMx3Translation(current);
+        if (!current()) return;
         if (!tr) {
           throw new Error(
             "Translacja skryptu .mx3 nie powiodła się — popraw skrypt przed utworzeniem badania.",
@@ -880,11 +892,13 @@ export function StudyWizard(props: StudyWizardProps) {
         }
         effectiveStudyPy = tr.study_py;
         effectiveDiagnostics = tr.diagnostics;
-        if (tr.extracted_expects.length > 0) {
-          effectiveCriteria = mx3ExpectsToWizardCriteria(tr.extracted_expects);
-        }
+        effectiveCriteria = replaceWizardMx3Criteria(criteria, tr.extracted_expects);
       }
 
+      const numericAssertions = buildNumericAssertionsFromWizardCriteria(effectiveCriteria, "run_study", ["solver_ok"]);
+      if (numericAssertions.length === 0) {
+        throw new Error("Dodaj co najmniej jedno porównywalne kryterium liczbowe w kroku Źródło.");
+      }
       const sw = SWEEP_PRESETS[sweepPreset];
       const plan = await testlabApi.renderStudyVariants({
         study_py: effectiveStudyPy,
@@ -897,6 +911,7 @@ export function StudyWizard(props: StudyWizardProps) {
         sweep_param_unit: sw.unit,
         sweep_points: sw.points,
       });
+      if (!current()) return;
       setRenderedPlan(plan);
 
       const packageFiles: Record<string, string> = {};
@@ -912,10 +927,7 @@ export function StudyWizard(props: StudyWizardProps) {
         }
       }
 
-      const numericAssertions = buildNumericAssertionsFromWizardCriteria(
-        effectiveCriteria,
-        "run_study",
-      );
+
       const hasFem = variants.some((v) => v.enabled && v.spec.discretization === "fem");
       const hasGpu = variants.some((v) => v.enabled && v.spec.device === "gpu");
 
@@ -1062,6 +1074,7 @@ export function StudyWizard(props: StudyWizardProps) {
               type="button"
               className="fm-button fm-button--secondary"
               style={{ fontSize: 11.5, paddingInline: 10 }}
+              disabled={submitting}
               onClick={() => applyPreset("anisenergy")}
               data-testid="wizard-preset-anisenergy"
             >
@@ -1072,6 +1085,7 @@ export function StudyWizard(props: StudyWizardProps) {
               type="button"
               className="fm-button fm-button--secondary"
               style={{ fontSize: 11.5, paddingInline: 10 }}
+              disabled={submitting}
               onClick={() => applyPreset("regional_exchange")}
               data-testid="wizard-preset-regional"
             >
@@ -1124,6 +1138,7 @@ export function StudyWizard(props: StudyWizardProps) {
                   type="button"
                   className={`tl-mode-tile ${sourceKind === "mx3" ? "tl-mode-tile--selected" : ""}`}
                   data-tone="physics"
+                  disabled={submitting}
                   aria-pressed={sourceKind === "mx3"}
                   onClick={() => handleSelectSourceKind("mx3")}
                   data-testid="wizard-source-mx3"
@@ -1144,6 +1159,7 @@ export function StudyWizard(props: StudyWizardProps) {
                   type="button"
                   className={`tl-mode-tile ${sourceKind === "fullmag_python" ? "tl-mode-tile--selected" : ""}`}
                   data-tone="ui"
+                  disabled={submitting}
                   aria-pressed={sourceKind === "fullmag_python"}
                   onClick={() => handleSelectSourceKind("fullmag_python")}
                   data-testid="wizard-source-python"
@@ -1339,10 +1355,7 @@ export function StudyWizard(props: StudyWizardProps) {
                       minHeight={290}
                       maxHeight={500}
                       value={mx3Source}
-                      onChange={(nextVal) => {
-                        setMx3Source(nextVal);
-                        setTranslation(null);
-                      }}
+                      onChange={handleEditMx3}
                       testId="wizard-step1-mx3-editor"
                     />
                   </div>
@@ -1358,7 +1371,7 @@ export function StudyWizard(props: StudyWizardProps) {
                       minHeight={290}
                       maxHeight={500}
                       value={studyPy}
-                      onChange={setStudyPy}
+                      onChange={handleEditStudyPy}
                       testId="wizard-source-editor"
                     />
                   </div>
@@ -1376,14 +1389,7 @@ export function StudyWizard(props: StudyWizardProps) {
                   minHeight={290}
                   maxHeight={500}
                   value={sourceKind === "mx3" ? mx3Source : studyPy}
-                  onChange={(nextVal) => {
-                    if (sourceKind === "mx3") {
-                      setMx3Source(nextVal);
-                      setTranslation(null);
-                    } else {
-                      setStudyPy(nextVal);
-                    }
-                  }}
+                  onChange={sourceKind === "mx3" ? handleEditMx3 : handleEditStudyPy}
                   testId="wizard-source-editor"
                 />
               )}
@@ -1405,7 +1411,7 @@ export function StudyWizard(props: StudyWizardProps) {
               >
                 <span style={{ fontSize: 11.5, color: "var(--fm-text-secondary)" }}>
                   {sourceKind === "mx3"
-                    ? "Wywołania expect() oraz expectv() z reference.mx3 zostaną automatycznie wykryte i załadowane w kroku 2 (translacja)."
+                    ? "W kroku 2 zobaczysz wszystkie wykryte oczekiwania z reference.mx3. Porównywalne wartości uzupełnią poniższą tabelę."
                     : "Wszystkie poniższe kryteria zostaną zapisane jako asercje numeric.close w pakiecie badania."}
                 </span>
                 <button
@@ -1448,10 +1454,10 @@ export function StudyWizard(props: StudyWizardProps) {
                               onChange={(e) =>
                                 updateCriterion(idx, {
                                   metricKey: e.target.value,
-                                  id: e.target.value.trim() || row.id,
                                 })
                               }
                             />
+                            {wizardCriterionIssue(row) ? <div className="tl-field-help">{wizardCriterionIssue(row)}</div> : null}
                             {row.sourceLine ? (
                               <div style={{ fontSize: 10.5, color: "var(--fm-text-muted)", marginTop: 2 }}>
                                 <code>reference.mx3:{row.sourceLine}</code>
@@ -1598,21 +1604,22 @@ export function StudyWizard(props: StudyWizardProps) {
                       Wykryto {translation.extracted_expects.length} oczekiwań w{" "}
                       <code>reference.mx3</code> (<code>expect</code> / <code>expectv</code>)
                     </strong>
-                    <span className="tl-pill tl-pill--ok">
-                      Automatycznie załadowano ({criteria.length} aktywnych)
+                    <span className="tl-pill">
+                      Aktywne z .mx3: {criteria.filter(row => row.sourceLine != null && !wizardCriterionIssue(row)).length}
                     </span>
                   </div>
                   <button
                     type="button"
                     className="fm-button fm-button--ghost"
                     style={{ fontSize: 11, minHeight: 24, paddingInline: 8 }}
-                    onClick={() => setCriteria(mx3ExpectsToWizardCriteria(translation.extracted_expects))}
+                    onClick={() => setCriteria(prev => replaceWizardMx3Criteria(prev, translation.extracted_expects))}
                   >
                     <RotateCcw size={11} aria-hidden="true" />
                     <span>Przywróć wszystkie z .mx3</span>
                   </button>
                 </div>
-                <div className="tl-table-scroll" tabIndex={0} role="region" aria-label="Wykryte kryteria referencyjne z MuMax3">
+                <Mx3ExpectReview expects={translation.extracted_expects} />
+                <div className="tl-table-scroll" tabIndex={0} role="region" aria-label="Edytowalne kryteria liczbowe">
                   <table className="tl-table">
                     <thead>
                       <tr>
@@ -1633,6 +1640,7 @@ export function StudyWizard(props: StudyWizardProps) {
                           </td>
                           <td className="tl-mono" style={{ fontSize: 11 }}>
                             {row.sourceLabel ?? row.id}
+                            {wizardCriterionIssue(row) ? <div className="tl-field-help">{wizardCriterionIssue(row)}</div> : null}
                           </td>
                           <td>
                             <input
@@ -1696,7 +1704,7 @@ export function StudyWizard(props: StudyWizardProps) {
                   minHeight={360}
                   maxHeight={560}
                   value={mx3Source}
-                  onChange={setMx3Source}
+                  onChange={handleEditMx3}
                   testId="wizard-tr-mx3-editor"
                 />
               </div>
@@ -1712,7 +1720,7 @@ export function StudyWizard(props: StudyWizardProps) {
                   minHeight={360}
                   maxHeight={560}
                   value={studyPy}
-                  onChange={setStudyPy}
+                  onChange={handleEditStudyPy}
                   testId="wizard-tr-py-editor"
                 />
               </div>
@@ -2131,7 +2139,7 @@ export function StudyWizard(props: StudyWizardProps) {
               <div className="tl-fact-tile">
                 <span className="tl-fact-tile__label">Dystrybucja na workery</span>
                 <span className="tl-fact-tile__value">
-                  {renderedPlan?.worker_summary.length ?? 0} grup(y) · {criteria.filter((c) => c.metricKey.trim()).length} kryt.
+                  {renderedPlan?.worker_summary.length ?? 0} grup(y) · {criteria.filter((row) => !wizardCriterionIssue(row)).length} kryt.
                 </span>
               </div>
             </div>
