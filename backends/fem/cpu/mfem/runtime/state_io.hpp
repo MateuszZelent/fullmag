@@ -38,5 +38,13 @@ int context_upload_magnetization_f64(
     const double *m_xyz,
     uint64_t len,
     std::string &error);
+int context_restore_accepted_state_v1(
+    Context &ctx,
+    const double *m_xyz,
+    uint64_t len,
+    uint64_t accepted_step,
+    double accepted_time_s,
+    double waveform_origin_time_s,
+    std::string &error);
 
 } // namespace fullmag::fem

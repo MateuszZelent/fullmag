@@ -7417,6 +7417,25 @@ void fullmag_fem_preview_snapshot_destroy(fullmag_fem_preview_snapshot *snapshot
     }
 }
 
+int fullmag_fem_backend_restore_accepted_state_v1(
+    fullmag_fem_backend *handle,
+    const double *m_xyz,
+    uint64_t len,
+    uint64_t accepted_step,
+    double accepted_time_s,
+    double waveform_origin_time_s
+) {
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_restore_accepted_state_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    handle->last_error.clear();
+    return fullmag::fem::context_restore_accepted_state_v1(
+        handle->context, m_xyz, len, accepted_step, accepted_time_s,
+        waveform_origin_time_s, handle->last_error);
+}
+
 int fullmag_fem_backend_upload_magnetization_f64(
     fullmag_fem_backend *handle,
     const double *m_xyz,

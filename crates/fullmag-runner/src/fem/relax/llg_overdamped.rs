@@ -31,6 +31,10 @@ use crate::relaxation::{RelaxationEnergyPlateauWindow, RelaxationTorqueConfirmat
 use crate::schedules::{advance_due_schedules, is_due, OutputSchedule};
 #[cfg(feature = "fem-native")]
 use crate::solver_profile::{current_thread_cpu_time_ns, elapsed_current_thread_cpu_ns};
+#[cfg(feature = "fem-native")]
+use crate::solver_recovery::StepRecovery;
+#[cfg(feature = "fem-native")]
+use serde::{Deserialize, Serialize};
 use crate::types::{ExecutionProvenance, RelaxationControllerPolicyProvenance};
 #[cfg(feature = "fem-native")]
 use crate::types::{LiveStepConsumer, RunError, StepAction, StepStats, StepUpdate};
@@ -39,6 +43,224 @@ use crate::types::{LiveStepConsumer, RunError, StepAction, StepStats, StepUpdate
 use super::preview::FemPreviewHandoff;
 #[cfg(feature = "fem-native")]
 use super::scalars::{ensure_fem_object_scalars, publish_initial_scalar_without_field_snapshot};
+
+#[cfg(feature = "fem-native")]
+const FEM_LLG_RECOVERY_SCHEMA_V1: u32 = 1;
+
+#[cfg(feature = "fem-native")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct FemLlgScheduleRecoveryV1 {
+    name: String,
+    every_seconds_bits: u64,
+    next_time_bits: u64,
+    last_sampled_time_bits: Option<u64>,
+}
+
+#[cfg(feature = "fem-native")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct FemLlgRecoveryMetadataV1 {
+    schema_version: u32,
+    engine: String,
+    node_count: usize,
+    integrator: IntegratorChoice,
+    fixed_timestep_bits: u64,
+    stage_start_time_bits: u64,
+    waveform_origin_time_bits: u64,
+    until_time_bits: u64,
+    precession_enabled: bool,
+    overdamped: bool,
+    max_steps: Option<u64>,
+    max_relaxation_time_bits: Option<u64>,
+    field_schedules: Vec<FemLlgScheduleRecoveryV1>,
+}
+
+#[cfg(feature = "fem-native")]
+fn fem_llg_engine_tag(engine: FemEngine) -> &'static str {
+    match engine {
+        FemEngine::CpuNative => "fem_native_cpu",
+        FemEngine::NativeGpu => "fem_native_gpu",
+    }
+}
+
+#[cfg(feature = "fem-native")]
+fn fem_llg_recovery_metadata(
+    plan: &FemPlanIR,
+    engine: FemEngine,
+    node_count: usize,
+    until_time_s: f64,
+    field_schedules: &[OutputSchedule],
+) -> Result<FemLlgRecoveryMetadataV1, RunError> {
+    let integrator = plan.integrator.ok_or_else(|| RunError {
+        message: "FEM LLG recovery requires an explicitly resolved integrator".into(),
+    })?;
+    let fixed_timestep = plan.fixed_timestep.filter(|dt| dt.is_finite() && *dt > 0.0).ok_or_else(|| RunError {
+        message: "FEM LLG recovery requires a finite positive fixed timestep".into(),
+    })?;
+    if !plan.time_stage.start_time_s.is_finite()
+        || !plan.time_stage.waveform_origin_time_s().is_finite()
+        || !until_time_s.is_finite()
+    {
+        return Err(RunError {
+            message: "FEM LLG recovery requires finite stage and run clocks".into(),
+        });
+    }
+    let field_schedules = field_schedules
+        .iter()
+        .map(|schedule| FemLlgScheduleRecoveryV1 {
+            name: schedule.name.clone(),
+            every_seconds_bits: schedule.every_seconds.to_bits(),
+            next_time_bits: schedule.next_time.to_bits(),
+            last_sampled_time_bits: schedule.last_sampled_time.map(f64::to_bits),
+        })
+        .collect();
+    let relaxation = plan.relaxation.as_ref();
+    Ok(FemLlgRecoveryMetadataV1 {
+        schema_version: FEM_LLG_RECOVERY_SCHEMA_V1,
+        engine: fem_llg_engine_tag(engine).to_string(),
+        node_count,
+        integrator,
+        fixed_timestep_bits: fixed_timestep.to_bits(),
+        stage_start_time_bits: plan.time_stage.start_time_s.to_bits(),
+        waveform_origin_time_bits: plan.time_stage.waveform_origin_time_s().to_bits(),
+        until_time_bits: until_time_s.to_bits(),
+        precession_enabled: !llg_overdamped_uses_pure_damping(plan.relaxation.as_ref()),
+        overdamped: relaxation.is_some_and(|control| {
+            control.algorithm == RelaxationAlgorithmIR::LlgOverdamped
+        }),
+        max_steps: relaxation.and_then(|control| control.stop.max_steps),
+        max_relaxation_time_bits: relaxation
+            .and_then(|control| control.stop.max_relaxation_time_s)
+            .map(f64::to_bits),
+        field_schedules,
+    })
+}
+
+#[cfg(feature = "fem-native")]
+fn validate_fem_llg_recovery_metadata(
+    saved: &FemLlgRecoveryMetadataV1,
+    plan: &FemPlanIR,
+    engine: FemEngine,
+    node_count: usize,
+    until_time_s: f64,
+    field_schedules: &[OutputSchedule],
+    accepted_time_s: f64,
+) -> Result<(), RunError> {
+    let expected = fem_llg_recovery_metadata(
+        plan,
+        engine,
+        node_count,
+        until_time_s,
+        field_schedules,
+    )?;
+    let compatible = saved.schema_version == expected.schema_version
+        && saved.engine == expected.engine
+        && saved.node_count == expected.node_count
+        && saved.integrator == expected.integrator
+        && saved.fixed_timestep_bits == expected.fixed_timestep_bits
+        && saved.stage_start_time_bits == expected.stage_start_time_bits
+        && saved.waveform_origin_time_bits == expected.waveform_origin_time_bits
+        && saved.until_time_bits == expected.until_time_bits
+        && saved.precession_enabled == expected.precession_enabled
+        && saved.overdamped == expected.overdamped
+        && saved.max_steps == expected.max_steps
+        && saved.max_relaxation_time_bits == expected.max_relaxation_time_bits
+        && saved.field_schedules.len() == expected.field_schedules.len();
+    if !compatible {
+        return Err(RunError {
+            message: "selected FEM LLG checkpoint does not match this engine, plan clock, integrator, or output schedule".into(),
+        });
+    }
+    let stage_start = plan.time_stage.start_time_s;
+    for (saved_schedule, expected_schedule) in
+        saved.field_schedules.iter().zip(&expected.field_schedules)
+    {
+        let next_time = f64::from_bits(saved_schedule.next_time_bits);
+        let last_sampled_time = saved_schedule.last_sampled_time_bits.map(f64::from_bits);
+        if saved_schedule.name != expected_schedule.name
+            || saved_schedule.every_seconds_bits != expected_schedule.every_seconds_bits
+            || !next_time.is_finite()
+            || next_time < stage_start
+            || last_sampled_time.is_some_and(|time| {
+                !time.is_finite() || time < stage_start || time > accepted_time_s + crate::schedules::OUTPUT_TIME_TOLERANCE
+            })
+        {
+            return Err(RunError {
+                message: "selected FEM LLG checkpoint has an invalid field-output schedule cursor".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "fem-native")]
+fn encode_fem_llg_magnetization(magnetization: &[[f64; 3]]) -> Result<Vec<u8>, RunError> {
+    let byte_len = magnetization
+        .len()
+        .checked_mul(3)
+        .and_then(|count| count.checked_mul(std::mem::size_of::<f64>()))
+        .ok_or_else(|| RunError {
+            message: "FEM LLG checkpoint magnetization size overflow".into(),
+        })?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(byte_len).map_err(|error| RunError {
+        message: format!("allocating FEM LLG checkpoint magnetization failed: {error}"),
+    })?;
+    for value in magnetization.iter().flatten() {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+#[cfg(feature = "fem-native")]
+fn decode_fem_llg_magnetization(
+    bytes: &[u8],
+    node_count: usize,
+) -> Result<Vec<[f64; 3]>, RunError> {
+    let expected_len = node_count
+        .checked_mul(3)
+        .and_then(|count| count.checked_mul(std::mem::size_of::<f64>()))
+        .ok_or_else(|| RunError {
+            message: "FEM LLG checkpoint magnetization size overflow".into(),
+        })?;
+    if bytes.len() != expected_len {
+        return Err(RunError {
+            message: "FEM LLG checkpoint magnetization payload has the wrong length".into(),
+        });
+    }
+    let values = bytes
+        .chunks_exact(std::mem::size_of::<f64>())
+        .map(|chunk| f64::from_le_bytes(chunk.try_into().expect("eight-byte f64 chunk")))
+        .collect::<Vec<_>>();
+    Ok(values
+        .chunks_exact(3)
+        .map(|value| [value[0], value[1], value[2]])
+        .collect())
+}
+
+#[cfg(feature = "fem-native")]
+fn save_fem_llg_checkpoint(
+    recovery: &StepRecovery,
+    backend: &NativeFemBackend,
+    plan: &FemPlanIR,
+    engine: FemEngine,
+    node_count: usize,
+    until_time_s: f64,
+    field_schedules: &[OutputSchedule],
+    stats: &StepStats,
+) -> Result<(), RunError> {
+    let magnetization = backend.copy_m(node_count)?;
+    let payload = encode_fem_llg_magnetization(&magnetization)?;
+    let metadata = fem_llg_recovery_metadata(
+        plan,
+        engine,
+        node_count,
+        until_time_s,
+        field_schedules,
+    )?;
+    recovery.save_binary(stats.step, stats.time, &metadata, &payload)
+}
 
 fn convergence_controller_policy() -> RelaxationControllerPolicyProvenance {
     RelaxationControllerPolicyProvenance {
@@ -233,12 +455,98 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
     vortex_during_run: Option<&crate::native_fem::mtj_transport::NativeFemVortexTrackerContext>,
     mut thermal_spectrum: Option<&mut crate::spin_wave_sampling::ThermalSpectrumCapture>,
 ) -> Result<LlgOverdampedExecution, RunError> {
+    let separate_field_schedules = artifacts.separates_fem_llg_field_schedules(plan);
+    let mut current_time = plan.time_stage.start_time_s;
+    let recovery = artifacts.solver_recovery();
+    let mut resumed_at_checkpoint = false;
+    if let Some(recovery) = recovery.as_ref().filter(|recovery| recovery.is_resuming()) {
+        let Some((accepted_step, accepted_time_s, metadata, payload)) =
+            recovery.restore_binary::<FemLlgRecoveryMetadataV1>()?
+        else {
+            return Err(RunError {
+                message: "selected FEM LLG recovery source did not contain a checkpoint".into(),
+            });
+        };
+        validate_fem_llg_recovery_metadata(
+            &metadata,
+            plan,
+            engine,
+            node_count,
+            until_seconds,
+            field_schedules,
+            accepted_time_s,
+        )?;
+        let magnetization = decode_fem_llg_magnetization(&payload, node_count)?;
+        backend.restore_accepted_state(
+            &magnetization,
+            accepted_step,
+            accepted_time_s,
+            f64::from_bits(metadata.waveform_origin_time_bits),
+        )?;
+        let restored_payload = encode_fem_llg_magnetization(&backend.copy_m(node_count)?)?;
+        if restored_payload != payload {
+            return Err(RunError {
+                message: "native FEM accepted-state restore changed magnetization checkpoint bits".into(),
+            });
+        }
+        let mut restored_stats = backend.snapshot_step_stats(node_count)?;
+        if restored_stats.step != accepted_step || restored_stats.time != accepted_time_s {
+            return Err(RunError {
+                message: "native FEM snapshot did not confirm the restored accepted step and absolute time".into(),
+            });
+        }
+        restored_stats.dt = dt;
+        ensure_fem_object_scalars(&mut restored_stats, plan);
+        for (schedule, saved) in field_schedules.iter_mut().zip(&metadata.field_schedules) {
+            schedule.next_time = f64::from_bits(saved.next_time_bits);
+            schedule.last_sampled_time = saved.last_sampled_time_bits.map(f64::from_bits);
+        }
+        current_time = accepted_time_s;
+        current_stats = restored_stats;
+
+        let due_fields = field_schedules
+            .iter()
+            .filter(|schedule| is_due(current_time, schedule.next_time))
+            .map(|schedule| schedule.name.clone())
+            .collect::<Vec<_>>();
+        let due = super::snapshots::field_sample_targets(
+            due_fields.iter().map(String::as_str),
+            Vec::new(),
+            separate_field_schedules,
+        );
+        for (name, targets) in due {
+            let metrics = super::snapshots::record_field_sample(
+                backend,
+                engine,
+                plan,
+                artifacts,
+                node_count,
+                name,
+                &current_stats,
+                targets,
+            )?;
+            apply_artifact_enqueue_metrics(&mut current_stats, metrics);
+        }
+        advance_due_schedules(field_schedules, current_time);
+        // Publish the verified source state into the new attempt before any new
+        // native step, so another worker failure still has a local recovery point.
+        save_fem_llg_checkpoint(
+            recovery,
+            backend,
+            plan,
+            engine,
+            node_count,
+            until_seconds,
+            field_schedules,
+            &current_stats,
+        )?;
+        resumed_at_checkpoint = true;
+    }
     if let Some(capture) = thermal_spectrum.as_deref_mut() {
         capture.observe(backend, &current_stats)?;
     }
-    let separate_field_schedules = artifacts.separates_fem_llg_field_schedules(plan);
-    let mut latest_stats: Option<StepStats> = None;
-    let mut current_time = plan.time_stage.start_time_s;
+    let mut latest_stats: Option<StepStats> =
+        resumed_at_checkpoint.then(|| current_stats.clone());
     let mut backend_completion: Option<fullmag_ir::StageCompletionIR> = None;
     let mut cancelled = false;
     let mut paused = false;
@@ -309,7 +617,18 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
         .as_ref()
         .is_some_and(|consumer| consumer.initial_snapshot);
 
-    while !cancelled && !paused && current_time < until_seconds && !at_physical_end(current_time) {
+    let restored_max_steps_reached = resumed_at_checkpoint
+        && plan
+            .relaxation
+            .as_ref()
+            .and_then(|control| control.stop.max_steps)
+            .is_some_and(|max_steps| current_stats.step >= max_steps);
+    while !cancelled
+        && !paused
+        && !restored_max_steps_reached
+        && current_time < until_seconds
+        && !at_physical_end(current_time)
+    {
         if pending_initial_snapshot {
             pending_initial_snapshot = false;
             if let Some(live) = live.as_mut() {
@@ -534,6 +853,18 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
         }
         latest_stats = Some(stats.clone());
         current_stats = stats.clone();
+        if let Some(recovery) = recovery.as_ref() {
+            save_fem_llg_checkpoint(
+                recovery,
+                backend,
+                plan,
+                engine,
+                node_count,
+                until_seconds,
+                field_schedules,
+                &stats,
+            )?;
+        }
         if let Some(live) = live.as_mut() {
             let heavy_payload_due = live.field_cadence.heavy_payload_due(stats.step);
             // The full catalog carries a synchronous m of this step. An extra

@@ -9402,6 +9402,33 @@ impl NativeFemBackend {
         Ok(())
     }
 
+    pub(crate) fn restore_accepted_state(
+        &mut self,
+        magnetization: &[[f64; 3]],
+        accepted_step: u64,
+        accepted_time_s: f64,
+        waveform_origin_time_s: f64,
+    ) -> Result<(), RunError> {
+        let flat = magnetization
+            .iter()
+            .flat_map(|value| value.iter().copied())
+            .collect::<Vec<_>>();
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_restore_accepted_state_v1(
+                self.handle,
+                flat.as_ptr(),
+                flat.len() as u64,
+                accepted_step,
+                accepted_time_s,
+                waveform_origin_time_s,
+            )
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("restoring accepted native FEM state failed"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn reconfigure_hysteresis_stage(
         &mut self,
         plan: &fullmag_ir::FemPlanIR,

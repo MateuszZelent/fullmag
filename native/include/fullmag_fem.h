@@ -4631,6 +4631,23 @@ FULLMAG_FEM_API int fullmag_fem_backend_upload_magnetization_f64(
 );
 
 /*
+ * Restore one exact accepted state for deterministic fixed-step LLG
+ * continuation. The magnetization is validated and installed without
+ * normalization or periodic projection. This ABI is restricted to FP64,
+ * fixed-step Heun/RK4, without adaptive stepping, demag warm-start, thermal
+ * noise, periodic/frozen constraints, or stateful interaction callbacks.
+ * Call only on a fresh stage before its first accepted step.
+ */
+FULLMAG_FEM_API int fullmag_fem_backend_restore_accepted_state_v1(
+    fullmag_fem_backend *handle,
+    const double *m_xyz,
+    uint64_t len,
+    uint64_t accepted_step,
+    double accepted_time_s,
+    double waveform_origin_time_s
+);
+
+/*
  * Apply the native demag tangent operator to the supplied tangent
  * magnetization field.
  *

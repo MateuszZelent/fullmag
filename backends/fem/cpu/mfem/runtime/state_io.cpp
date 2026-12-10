@@ -27,7 +27,9 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -768,6 +770,118 @@ int context_copy_linearization_field_f64(
     const uint64_t bytes = sizeof(double) * out_len;
     record_device_to_host(ctx.transfer_audit.audit, bytes);
     std::memcpy(out_xyz, source->data(), static_cast<size_t>(bytes));
+    return FULLMAG_FEM_OK;
+}
+
+int context_restore_accepted_state_v1(
+    Context &ctx,
+    const double *m_xyz,
+    uint64_t len,
+    uint64_t accepted_step,
+    double accepted_time_s,
+    double waveform_origin_time_s,
+    std::string &error)
+{
+    const auto unsupported = [&error](const char *reason) {
+        error = std::string("accepted-state restore is unsupported for this native FEM plan: ") + reason;
+        return FULLMAG_FEM_ERR_INVALID;
+    };
+    if (m_xyz == nullptr) {
+        error = "accepted-state restore received a null magnetization pointer";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (ctx.mesh.n_nodes > std::numeric_limits<uint64_t>::max() / 3u ||
+        len != static_cast<uint64_t>(ctx.mesh.n_nodes) * 3u) {
+        error = "accepted-state restore magnetization length mismatch";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (accepted_step == 0 || !std::isfinite(accepted_time_s) ||
+        !std::isfinite(waveform_origin_time_s) || accepted_time_s <= ctx.state.current_time ||
+        waveform_origin_time_s < 0.0 || waveform_origin_time_s > accepted_time_s) {
+        error = "accepted-state restore requires a positive step and finite forward time with a valid waveform origin";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (ctx.state.step_count != 0) {
+        return unsupported("the backend already accepted a step");
+    }
+    if (ctx.base_plan.precision != FULLMAG_FEM_PRECISION_DOUBLE ||
+        (ctx.base_plan.integrator != FULLMAG_FEM_INTEGRATOR_HEUN &&
+         ctx.base_plan.integrator != FULLMAG_FEM_INTEGRATOR_RK4) ||
+        !(ctx.base_plan.dt_seconds > 0.0) || !std::isfinite(ctx.base_plan.dt_seconds) ||
+        ctx.adaptive_dt.enabled || ctx.demag.enabled || ctx.thermal_brown.temperature > 0.0) {
+        return unsupported("only FP64 fixed-step Heun/RK4 without adaptive stepping, demag, or thermal noise is supported");
+    }
+    if (ctx.frozen_spins.enabled() || ctx.mesh.periodic_reduced_node_count != 0 ||
+        !ctx.zeeman.regional_drives.empty() || ctx.oersted.has_cylinder ||
+        ctx.oersted.has_explicit_field || ctx.oersted.has_scaled_basis_field ||
+        ctx.oersted.has_stage_callback || ctx.stage_transport.has_stage_callback ||
+        ctx.tunnel_transport.enabled || ctx.tier2_spin_transport.enabled ||
+        ctx.stt.zhang_li_enabled || ctx.stt.slonczewski_enabled || ctx.sot.enabled ||
+        ctx.magnetoelastic.enabled || ctx.cpu_mechanics != nullptr ||
+        ctx.gpu_mechanics != nullptr || ctx.interlayer_exchange.enabled ||
+        ctx.exchange_bias.enabled || ctx.interfacial_anisotropy.enabled) {
+        return unsupported("stateful interactions, constraints, or stage callbacks are active");
+    }
+    if (waveform_origin_time_s != ctx.zeeman.stage_start_time_s) {
+        error = "accepted-state restore waveform origin does not match the initialized stage";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (!ctx.mesh.magnetic_node_mask.empty() &&
+        ctx.mesh.magnetic_node_mask.size() != static_cast<size_t>(ctx.mesh.n_nodes)) {
+        error = "accepted-state restore magnetic-node mask size mismatch";
+        return FULLMAG_FEM_ERR_INTERNAL;
+    }
+    std::vector<double> restored_m(m_xyz, m_xyz + static_cast<size_t>(len));
+    constexpr double unit_roundoff_budget = 8.0 * std::numeric_limits<double>::epsilon();
+    for (size_t node = 0; node < static_cast<size_t>(ctx.mesh.n_nodes); ++node) {
+        const size_t base = node * 3u;
+        const double x = restored_m[base];
+        const double y = restored_m[base + 1u];
+        const double z = restored_m[base + 2u];
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+            error = "accepted-state restore magnetization contains non-finite values";
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        const bool active = ctx.mesh.magnetic_node_mask.empty() ||
+            ctx.mesh.magnetic_node_mask[node] != 0u;
+        if (active && std::abs(std::hypot(std::hypot(x, y), z) - 1.0) > unit_roundoff_budget) {
+            error = "accepted-state restore requires bit-preserving unit magnetization on active nodes";
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+    }
+
+    if (ctx.gpu_state.device.lifecycle.allocated) {
+        const bool uploaded = can_use_packed_gpu_transfer(ctx)
+            ? gpu_state_upload_magnetization_aos_packed(
+                  ctx.gpu_state.device, restored_m.data(), len, ctx.transfer_audit.audit,
+                  ctx.gpu_state.cuda.compute_stream, error)
+            : gpu_state_upload_magnetization_aos(
+                  ctx.gpu_state.device, restored_m.data(), len, ctx.transfer_audit.audit, error);
+        if (!uploaded) {
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+    } else {
+        record_host_to_device(ctx.transfer_audit.audit, sizeof(double) * len);
+    }
+
+    ctx.state.m_xyz = std::move(restored_m);
+    ctx.state.step_count = accepted_step;
+    ctx.state.current_time = accepted_time_s;
+    ctx.zeeman.stage_start_time_s = waveform_origin_time_s;
+    ctx.zeeman.regional_drive_revision += 1u;
+    ctx.zeeman.h_drive_materialized = false;
+    ctx.relaxation.cached_current_stats_valid = false;
+    ctx.relaxation.tangent_plane_prev_direction_xyz.clear();
+    ctx.stepper.workspace.fsal_valid = false;
+    ctx.adaptive_dt.prev_error_norm = 1.0;
+    ctx.adaptive_dt.has_prev_error_norm = false;
+    ctx.demag.cache_valid = false;
+    ctx.demag.last_refresh_time = -1.0;
+    ctx.gpu_state.device.rk.fsal_valid = false;
+    ctx.gpu_state.device.rk.endpoint_valid = false;
+    ctx.gpu_state.device.rk.endpoint_consumed = true;
+    ctx.gpu_state.device.rk.endpoint_operator_signature = 0;
+    ctx.gpu_state.device.fields.accepted_observables_valid = false;
     return FULLMAG_FEM_OK;
 }
 

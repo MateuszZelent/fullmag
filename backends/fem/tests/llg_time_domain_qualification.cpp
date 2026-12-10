@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -324,6 +325,111 @@ struct MacrospinResult {
     uint64_t accepted_steps = 0;
     uint64_t rejected_attempts = 0;
 };
+
+std::vector<double> copy_field(
+    fullmag_fem_backend *backend,
+    fullmag_fem_observable observable,
+    const char *label);
+
+void qualify_accepted_state_restore_case(
+    fullmag_fem_integrator integrator,
+    bool precession_enabled)
+{
+    constexpr double dt = 1.0e-15;
+    constexpr uint64_t checkpoint_step = 4;
+    const auto initial = uniform_magnetization(0.6, 0.0, 0.8);
+    auto plan = base_plan(initial, 0.1, integrator, dt);
+    plan.has_precession_enabled = 1;
+    plan.precession_enabled = precession_enabled ? 1 : 0;
+    plan.stage_start_time_s = 1.0e-12;
+    plan.enable_demag = 0;
+
+    fullmag_fem_backend *baseline = fullmag_fem_backend_create(&plan);
+    require(baseline != nullptr, "create accepted-state baseline backend");
+    require_requested_execution_lane(baseline);
+    fullmag_fem_step_stats checkpoint_stats{};
+    for (uint64_t step = 0; step < checkpoint_step; ++step) {
+        require(
+            fullmag_fem_backend_step(baseline, dt, &checkpoint_stats) == FULLMAG_FEM_OK,
+            std::string("advance accepted-state baseline: ") + last_error(baseline));
+    }
+    require(checkpoint_stats.step == checkpoint_step, "baseline checkpoint step index");
+    const auto checkpoint_m = copy_field(baseline, FULLMAG_FEM_OBSERVABLE_M, "checkpoint M");
+
+    fullmag_fem_step_stats expected_stats{};
+    require(
+        fullmag_fem_backend_step(baseline, dt, &expected_stats) == FULLMAG_FEM_OK,
+        std::string("advance accepted-state baseline continuation: ") + last_error(baseline));
+    const auto expected_m = copy_field(baseline, FULLMAG_FEM_OBSERVABLE_M, "expected continuation M");
+
+    fullmag_fem_backend *resumed = fullmag_fem_backend_create(&plan);
+    require(resumed != nullptr, "create accepted-state resumed backend");
+    require_requested_execution_lane(resumed);
+    require(
+        fullmag_fem_backend_begin_stage_v2(resumed, plan.stage_start_time_s, 0.0) == FULLMAG_FEM_OK,
+        std::string("initialize fresh restore stage: ") + last_error(resumed));
+
+    require(
+        fullmag_fem_backend_restore_accepted_state_v1(
+            resumed, checkpoint_m.data(), checkpoint_m.size() - 1,
+            checkpoint_stats.step, checkpoint_stats.time_seconds, 0.0) != FULLMAG_FEM_OK,
+        "accepted-state restore must reject a truncated magnetization payload");
+    auto invalid_m = checkpoint_m;
+    invalid_m[0] = 2.0;
+    require(
+        fullmag_fem_backend_restore_accepted_state_v1(
+            resumed, invalid_m.data(), invalid_m.size(),
+            checkpoint_stats.step, checkpoint_stats.time_seconds, 0.0) != FULLMAG_FEM_OK,
+        "accepted-state restore must reject non-unit active magnetization");
+    require(
+        fullmag_fem_backend_restore_accepted_state_v1(
+            resumed, checkpoint_m.data(), checkpoint_m.size(),
+            checkpoint_stats.step, checkpoint_stats.time_seconds, 1.0e-30) != FULLMAG_FEM_OK,
+        "accepted-state restore must reject a mismatched sub-ps waveform origin exactly");
+    require(
+        fullmag_fem_backend_restore_accepted_state_v1(
+            resumed, checkpoint_m.data(), checkpoint_m.size(),
+            checkpoint_stats.step, checkpoint_stats.time_seconds, 0.0) == FULLMAG_FEM_OK,
+        std::string("restore accepted native FEM state: ") + last_error(resumed));
+
+    const auto restored_m = copy_field(resumed, FULLMAG_FEM_OBSERVABLE_M, "restored M");
+    require(
+        std::memcmp(checkpoint_m.data(), restored_m.data(), checkpoint_m.size() * sizeof(double)) == 0,
+        "accepted-state restore must preserve checkpoint magnetization bits exactly");
+    fullmag_fem_step_stats restored_stats{};
+    require(
+        fullmag_fem_backend_snapshot_stats(resumed, &restored_stats) == FULLMAG_FEM_OK,
+        std::string("snapshot restored accepted state: ") + last_error(resumed));
+    require(restored_stats.step == checkpoint_stats.step, "restored native step index");
+    require(restored_stats.time_seconds == checkpoint_stats.time_seconds,
+        "restored native absolute time");
+
+    fullmag_fem_step_stats actual_stats{};
+    require(
+        fullmag_fem_backend_step(resumed, dt, &actual_stats) == FULLMAG_FEM_OK,
+        std::string("advance restored continuation: ") + last_error(resumed));
+    const auto actual_m = copy_field(resumed, FULLMAG_FEM_OBSERVABLE_M, "actual continuation M");
+    require(actual_stats.step == expected_stats.step, "continued step index matches uninterrupted run");
+    require(actual_stats.time_seconds == expected_stats.time_seconds,
+        "continued absolute time matches uninterrupted run");
+    for (size_t i = 0; i < actual_m.size(); ++i) {
+        require(
+            std::abs(actual_m[i] - expected_m[i]) <= 2.0e-12,
+            "continued magnetization diverged from uninterrupted native LLG trajectory");
+    }
+    require_gpu_device_source_of_truth(resumed, "accepted-state continuation");
+    fullmag_fem_backend_destroy(resumed);
+    fullmag_fem_backend_destroy(baseline);
+}
+
+void qualify_accepted_state_restore()
+{
+    for (const auto integrator : {FULLMAG_FEM_INTEGRATOR_HEUN, FULLMAG_FEM_INTEGRATOR_RK4}) {
+        qualify_accepted_state_restore_case(integrator, true);
+        qualify_accepted_state_restore_case(integrator, false);
+    }
+    std::puts("FEM fixed-step LLG accepted-state continuation PASS");
+}
 
 MacrospinResult qualify_macrospin(double alpha)
 {
@@ -1839,6 +1945,7 @@ int main(int argc, char **argv)
         require(lane == "cpu" || lane == "gpu", "qualification lane must be cpu or gpu");
         g_use_gpu = lane == "gpu";
     }
+    qualify_accepted_state_restore();
     std::vector<MacrospinResult> results;
     for (double alpha : {0.1, 1.0, 10.0}) {
         results.push_back(qualify_macrospin(alpha));

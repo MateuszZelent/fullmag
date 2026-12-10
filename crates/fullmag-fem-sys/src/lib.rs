@@ -4216,6 +4216,14 @@ extern "C" {
         m_xyz: *const f64,
         len: u64,
     ) -> i32;
+    pub fn fullmag_fem_backend_restore_accepted_state_v1(
+        handle: *mut fullmag_fem_backend,
+        m_xyz: *const f64,
+        len: u64,
+        accepted_step: u64,
+        accepted_time_s: f64,
+        waveform_origin_time_s: f64,
+    ) -> i32;
 
     pub fn fullmag_fem_backend_apply_demag_tangent_f64(
         handle: *mut fullmag_fem_backend,
@@ -4868,6 +4876,18 @@ mod tests {
             fullmag_fem_backend_begin_stage;
         let _split_clock: unsafe extern "C" fn(*mut fullmag_fem_backend, f64, f64) -> i32 =
             fullmag_fem_backend_begin_stage_v2;
+    }
+
+    #[test]
+    fn accepted_state_restore_v1_has_a_versioned_native_symbol() {
+        let _restore: unsafe extern "C" fn(
+            *mut fullmag_fem_backend,
+            *const f64,
+            u64,
+            u64,
+            f64,
+            f64,
+        ) -> i32 = fullmag_fem_backend_restore_accepted_state_v1;
     }
 
     #[test]
