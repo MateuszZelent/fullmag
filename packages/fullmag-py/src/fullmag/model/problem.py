@@ -116,6 +116,7 @@ from fullmag.model.study import (
     FrequencyResponse,
     Hysteresis,
     IvSweep,
+    NonlinearDispersion,
     Relaxation,
     RfFrequencySweep,
     TimeEvolution,
@@ -2991,7 +2992,7 @@ class Problem:
     name: str
     magnets: Sequence[Ferromagnet]
     energy: Sequence[EnergyTerm]
-    study: FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | FrequencyResponse | Hysteresis | IvSweep | BiasCurrentSweep | RfFrequencySweep | None = None
+    study: FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | NonlinearDispersion | FrequencyResponse | Hysteresis | IvSweep | BiasCurrentSweep | RfFrequencySweep | None = None
     dynamics: LLG | None = None
     outputs: Sequence[LegacyOutputSpec] | None = None
     discretization: DiscretizationHints | None = None
@@ -4062,6 +4063,11 @@ class Problem:
           _airbox_estimate_only: bool = False,
           _airbox_mesh_proposal: bool = False,
     ) -> dict[str, object]:
+        if isinstance(self.study, NonlinearDispersion) and self.study.waveguide is not None:
+            # The authored waveguide cross section is already the solver mesh.
+            # Keep geometry/material identity in ProblemIR without generating a
+            # separate full 3D tetrahedral mesh for this study.
+            include_geometry_assets = False
         self._validate_explicit_domain_marker_intent()
         from fullmag.runtime.domain_mesh_source import accept_domain_mesh_source
         accept_domain_mesh_source(self)
@@ -4733,7 +4739,7 @@ class Problem:
             hybrid=self.discretization.hybrid,
         )
 
-    def _normalize_study(self) -> FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | FrequencyResponse | Hysteresis | IvSweep | BiasCurrentSweep | RfFrequencySweep:
+    def _normalize_study(self) -> FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | NonlinearDispersion | FrequencyResponse | Hysteresis | IvSweep | BiasCurrentSweep | RfFrequencySweep:
         if self.study is not None and (self.dynamics is not None or self.outputs is not None):
             raise ValueError(
                 "Problem accepts either study=... or the legacy dynamics=... and outputs=... shape, not both"

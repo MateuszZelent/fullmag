@@ -374,6 +374,33 @@ pub(crate) fn execution_plan_log_lines(
                 fem.frequencies_hz.values_hz.len()
             ));
         }
+        BackendPlanIR::FemWaveguideOrbit(waveguide) => {
+            lines.push("Backend plan: fem_waveguide_orbit (tw_bloch_s2; conservative nonlinear orbit)".to_string());
+            lines.push(format!(
+                "Waveguide cross section: {} nodes, {} triangles, {} outer Dirichlet edges",
+                waveguide.nodes_uv_m.len(),
+                waveguide.triangles.len(),
+                waveguide.outer_dirichlet_edges.len()
+            ));
+            lines.push(format!(
+                "Resolved signed axial wave number: {:.6e} rad/m (zero is supported)",
+                waveguide.wave_number_rad_per_m
+            ));
+            if let fullmag_ir::StudyIR::NonlinearDispersion { orbit, .. } = &stage.ir.study {
+                if let Some(authored) = orbit.waveguide.as_deref() {
+                    let k = authored.k_vector_rad_per_m;
+                    lines.push(format!(
+                        "Requested orbit: method={:?}, regime={:?}, k=[{:.6e}, {:.6e}, {:.6e}] rad/m, harmonics={}, output phases={}",
+                        orbit.method,
+                        orbit.regime,
+                        k[0], k[1], k[2],
+                        orbit.harmonics,
+                        orbit.output_phase_count
+                    ));
+                }
+            }
+            lines.push("Execution route: dedicated FEM waveguide orbit solver; field samples use orbital_phase, without time-step rows".to_string());
+        }
         BackendPlanIR::FdmEigen(fdm) => {
             lines.push("Backend plan: fdm_eigen (virieux_floquet_1d_coupled)".to_string());
             lines.push(format!(
@@ -646,6 +673,38 @@ pub(crate) fn current_artifact_layout(
                 "domain_frame": domain_frame,
                 "domain_mesh_mode": fem.domain_mesh_mode,
                 "frequency_count": fem.frequencies_hz.values_hz.len(),
+            })
+        }
+        BackendPlanIR::FemWaveguideOrbit(waveguide) => {
+            let (method, regime, requested_wavevector, phase_count) = match &problem.study {
+                fullmag_ir::StudyIR::NonlinearDispersion { orbit, .. } => (
+                    Some(orbit.method),
+                    Some(orbit.regime),
+                    orbit.waveguide.as_deref().map(|request| request.k_vector_rad_per_m),
+                    orbit.output_phase_count,
+                ),
+                _ => (None, None, None, 0),
+            };
+            serde_json::json!({
+                "backend": "fem_waveguide_orbit",
+                "stage_kind": "nonlinear_dispersion",
+                "method": method,
+                "regime": regime,
+                "requested_wavevector_rad_per_m": requested_wavevector,
+                "resolved_signed_wave_number_rad_per_m": waveguide.wave_number_rad_per_m,
+                "waveguide_frame": waveguide.frame,
+                "cross_section": {
+                    "node_count": waveguide.nodes_uv_m.len(),
+                    "triangle_count": waveguide.triangles.len(),
+                    "magnetic_element_count": waveguide.magnetic_element_mask.iter().filter(|value| **value != 0).count(),
+                    "outer_dirichlet_edge_count": waveguide.outer_dirichlet_edges.len(),
+                },
+                "field_quantity": "m",
+                "sample_coordinate": "orbital_phase",
+                "sample_coordinate_unit": "rad",
+                "sample_count": phase_count,
+                "time_step_rows": false,
+                "mesh_representation": "2d_waveguide_cross_section",
             })
         }
         BackendPlanIR::FdmEigen(fdm) => serde_json::json!({

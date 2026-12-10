@@ -86,7 +86,8 @@ impl PhysicsGraphExecutionContext {
             | BackendPlanIR::FdmFrequencyResponse(_)
             | BackendPlanIR::FemEigen(_)
             | BackendPlanIR::AntennaExternalLeadInspection(_)
-            | BackendPlanIR::FemFrequencyResponse(_) => {}
+            | BackendPlanIR::FemFrequencyResponse(_)
+            | BackendPlanIR::FemWaveguideOrbit(_) => {}
         }
         workflow.extend(energy.iter().cloned());
         Ok(Self {

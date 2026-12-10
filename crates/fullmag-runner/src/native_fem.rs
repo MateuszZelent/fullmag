@@ -21,6 +21,10 @@ mod charge_transport;
 mod eigen;
 mod frequency_domain;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) mod nonlinear_orbit;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) mod waveguide_orbit;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 mod mtj_interfaces;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub(crate) mod mtj_transport;
@@ -1371,6 +1375,11 @@ fn pack_native_mixed_body_certificate(
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 fn resolve_native_fem_plan_dt_seconds(plan: &fullmag_ir::FemPlanIR) -> Result<f64, RunError> {
+    if plan.time_stage.study_kind == fullmag_ir::StudyKindIR::NonlinearDispersion {
+        // The shared field carrier requires a positive ABI value for dt.
+        // Orbital solves never advance this carrier with a timestep.
+        return Ok(crate::NON_LLG_RELAXATION_ABI_DT_PLACEHOLDER);
+    }
     if plan.is_elastic_only() {
         return Ok(plan
             .fixed_timestep
@@ -1438,6 +1447,9 @@ fn native_fem_relax_stop_from_plan(plan: &fullmag_ir::FemPlanIR) -> ffi::fullmag
 fn native_fem_adaptive_config_from_plan(
     plan: &fullmag_ir::FemPlanIR,
 ) -> Result<Option<ffi::fullmag_fem_adaptive_config_v2>, RunError> {
+    if plan.time_stage.study_kind == fullmag_ir::StudyKindIR::NonlinearDispersion {
+        return Ok(None);
+    }
     plan.adaptive_timestep
         .as_ref()
         .map(

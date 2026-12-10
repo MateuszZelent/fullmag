@@ -421,6 +421,27 @@ pub enum BackendPlanIR {
     Fem(FemPlanIR),
     FemEigen(FemEigenPlanIR),
     FemFrequencyResponse(FemFrequencyResponsePlanIR),
+    FemWaveguideOrbit(FemWaveguideOrbitPlanIR),
+}
+
+/// Realized P1 cross section for the conservative traveling-wave orbit.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FemWaveguideOrbitPlanIR {
+    pub frame: crate::WaveguideFrameIR,
+    pub nodes_uv_m: Vec<[f64; 2]>,
+    pub triangles: Vec<[u32; 3]>,
+    pub magnetic_element_mask: Vec<u8>,
+    pub outer_dirichlet_edges: Vec<[u32; 2]>,
+    pub ms_a_per_m_by_element: Vec<f64>,
+    pub exchange_j_per_m_by_element: Vec<f64>,
+    pub uniaxial_k1_j_per_m3_by_element: Vec<f64>,
+    pub uniaxial_axis_xyz_by_element: Vec<[f64; 3]>,
+    pub bias_field_a_per_m: [f64; 3],
+    pub gamma0_m_per_a_s: f64,
+    pub demag_enabled: bool,
+    pub wave_number_rad_per_m: f64,
+    pub reference_m_xyz: Vec<[f64; 3]>,
 }
 
 /// A standalone charge/current/Oersted inspection, not a magnetic FEM plan.

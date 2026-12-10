@@ -135,6 +135,7 @@ try:
         FrequencyResponse,
         Hysteresis,
         IvSweep,
+        NonlinearDispersion,
         Relaxation,
         RfFrequencySweep,
         TableAutosave,
@@ -1027,6 +1028,95 @@ def _render_stages(
                 ):
                     _emit_solver_transition(reset_solver_call)
 
+        if isinstance(study, NonlinearDispersion):
+            expected_method = "tw_bloch_s2" if study.waveguide is not None else "hbm_s2"
+            authored_method = _override_string(
+                stage_override, "method", expected_method
+            )
+            authored_regime = _override_string(
+                stage_override, "regime", "conservative_nnm"
+            )
+            if authored_method != expected_method or authored_regime != "conservative_nnm":
+                raise ValueError(
+                    "canonical rewrite nonlinear dispersion method/regime do not match its waveguide"
+                )
+            seed_angle = _override_number(
+                stage_override, "seed_angle_rad", study.seed_angle_rad
+            )
+            frequency_seed = _override_number(
+                stage_override,
+                "frequency_seed_rad_s",
+                study.frequency_seed_rad_s,
+            )
+            if seed_angle is None or frequency_seed is None:
+                raise ValueError("canonical rewrite received invalid nonlinear dispersion seeds")
+            call_parts = [
+                f"seed_angle_rad={_py_float_roundtrip(seed_angle)}",
+                f"frequency_seed_rad_s={_py_float_roundtrip(frequency_seed)}",
+            ]
+            if stage.stage_id is not None:
+                call_parts.insert(0, f"stage_id={_py_repr(stage.stage_id)}")
+            action_target = _override_number(
+                stage_override,
+                "action_target_j_s",
+                study.action_target_j_s,
+            )
+            if action_target is not None:
+                call_parts.append(
+                    f"action_target_j_s={_py_float_roundtrip(action_target)}"
+                )
+            harmonics = _override_int(stage_override, "harmonics", study.harmonics)
+            if harmonics is None:
+                raise ValueError("canonical rewrite received invalid nonlinear dispersion harmonics")
+            if harmonics != 8:
+                call_parts.append(f"harmonics={harmonics}")
+            for key, value in (
+                ("phase_samples", study.phase_samples),
+                ("validation_samples", study.validation_samples),
+            ):
+                resolved = _override_int(stage_override, key, value)
+                if resolved is not None:
+                    call_parts.append(f"{key}={resolved}")
+            output_phase_count = _override_int(
+                stage_override,
+                "output_phase_count",
+                study.output_phase_count,
+            )
+            if output_phase_count is None:
+                raise ValueError("canonical rewrite received invalid nonlinear dispersion output_phase_count")
+            if output_phase_count != 64:
+                call_parts.append(f"output_phase_count={output_phase_count}")
+            residual_rtol = _override_number(
+                stage_override,
+                "llg_residual_rtol",
+                study.llg_residual_rtol,
+            )
+            if residual_rtol is None:
+                raise ValueError("canonical rewrite received invalid nonlinear dispersion llg_residual_rtol")
+            if residual_rtol != 1e-8:
+                call_parts.append(
+                    f"llg_residual_rtol={_py_float_roundtrip(residual_rtol)}"
+                )
+            waveguide = (
+                stage_override.get("waveguide")
+                if "waveguide" in stage_override
+                else study.waveguide
+            )
+            if waveguide is not None:
+                if not isinstance(waveguide, Mapping):
+                    raise ValueError("canonical rewrite received an invalid nonlinear waveguide request")
+                call_parts.append(
+                    "waveguide="
+                    + format_literal(
+                        waveguide,
+                        style=DEFAULT_STYLE,
+                        float_mode="roundtrip",
+                        allow_none=False,
+                        context="nonlinear waveguide request",
+                    )
+                )
+            lines.append(f"study.stages.add_nonlinear_dispersion({', '.join(call_parts)})")
+            continue
         if isinstance(study, Eigenmodes):
             raw_count = stage_override.get("eigen_count")
             if raw_count in (None, ""):
@@ -2044,6 +2134,8 @@ def _stage_override_for(
             expected_kind = "eigenmodes"
         elif isinstance(stage.problem.study, FrequencyResponse):
             expected_kind = "frequency_response"
+        elif isinstance(stage.problem.study, NonlinearDispersion):
+            expected_kind = "nonlinear_dispersion"
         else:
             expected_kind = "run"
     override_kind = override.get("kind")

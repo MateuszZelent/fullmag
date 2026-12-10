@@ -207,6 +207,10 @@ pub(crate) fn effective_fem_device_request_for_plan(
     problem: &ProblemIR,
     plan: &FemPlanIR,
 ) -> String {
+    if plan.time_stage.study_kind == fullmag_ir::StudyKindIR::NonlinearDispersion {
+        let requested = effective_fem_device_request(problem);
+        return if requested == "auto" { "cpu".into() } else { requested };
+    }
     plan.mesh_build_report
         .as_ref()
         .and_then(|report| report.mixed_topology_provenance.as_ref())

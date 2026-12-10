@@ -190,6 +190,7 @@ pub use fullmag_engine::fem::MeshTopology;
 mod fem_baseline;
 mod fem_eigen;
 mod frequency_response;
+mod nonlinear_orbit;
 pub use frequency_response::{frequency_response_input_descriptor, FrequencyResponseInputDescriptor};
 pub use frequency_response::{
     collect_publish_accepted_frequency_response_artifacts,
@@ -664,7 +665,8 @@ pub fn frozen_spins_runtime_status_for_backend_plan(
         | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::FemEigen(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
-        | BackendPlanIR::FemFrequencyResponse(_) => return Ok(None),
+        | BackendPlanIR::FemFrequencyResponse(_)
+        | BackendPlanIR::FemWaveguideOrbit(_) => return Ok(None),
     };
     let Some(frozen_plan) = frozen_plan else {
         return Ok(None);
@@ -2485,6 +2487,7 @@ fn require_supported_fem_topology(
         | BackendPlanIR::FdmMultilayer(_)
         | BackendPlanIR::FdmEigen(_)
         | BackendPlanIR::FdmFrequencyResponse(_)
+        | BackendPlanIR::FemWaveguideOrbit(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_) => return Ok(()),
     };
     let mut cell_families = mesh.cells.types.clone();
@@ -3604,6 +3607,7 @@ pub fn validate_execution_plan_mechanics_support(
         | BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)
         | BackendPlanIR::AntennaRetainedDirectFieldInspection(_)
         | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)
+        | BackendPlanIR::FemWaveguideOrbit(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_) => Ok(()),
     }
 }
@@ -4368,9 +4372,9 @@ fn validate_parallel_execution_workflow(
                     message: "parallel_execution adaptive is unsupported for FEM stages without a Relax prerequisite or Eigen k-path".into(),
                 });
             }
-            BackendPlanIR::FemFrequencyResponse(_) => {
+            BackendPlanIR::FemFrequencyResponse(_) | BackendPlanIR::FemWaveguideOrbit(_) => {
                 return Err(RunError {
-                    message: "parallel_execution adaptive is unsupported for FEM frequency-response workflows; use serial execution".into(),
+                    message: "parallel_execution adaptive is unsupported for this FEM analysis; use serial execution".into(),
                 });
             }
             BackendPlanIR::AntennaFieldOnly(_)
@@ -4894,6 +4898,9 @@ fn run_planned_problem_with_artifact_context(
     artifact_identity: Option<&eigen::FrequencyDomainArtifactIdentity>,
     frozen_stage: Option<(&constraints::FrozenStageContextV1, Option<&fullmag_ir::ResolvedFrozenSpinsPlanIR>)>,
 ) -> Result<RunResult, RunError> {
+    if matches!(problem.study, fullmag_ir::StudyIR::NonlinearDispersion { .. }) {
+        return nonlinear_orbit::run_nonlinear_dispersion(problem, plan, output_dir, None);
+    }
     let mut performance = run_performance_integration::start(problem, plan, output_dir, "terminal_replay_no_callback");
     let result = (|| {
     if frozen_stage.is_some() && !matches!(plan.backend_plan, BackendPlanIR::Fdm(_)) {
@@ -5077,6 +5084,9 @@ fn run_planned_problem_with_artifact_context(
                 response, use_gpu, &plan.output_plan.outputs, output_dir,
             )
         }
+        BackendPlanIR::FemWaveguideOrbit(_) => Err(RunError {
+            message: "FEM waveguide orbit requires its nonlinear_dispersion entry point".into(),
+        }),
         BackendPlanIR::FemFrequencyResponse(response) => {
             let stage_context =
                 types::FemStageExecutionContext::from_backend_plan(&plan.backend_plan)
@@ -5568,6 +5578,9 @@ fn run_planned_problem_with_callback_artifact_context(
     artifact_identity: Option<&eigen::FrequencyDomainArtifactIdentity>,
     frozen_stage: Option<(&constraints::FrozenStageContextV1, Option<&fullmag_ir::ResolvedFrozenSpinsPlanIR>)>,
 ) -> Result<RunResult, RunError> {
+    if matches!(problem.study, fullmag_ir::StudyIR::NonlinearDispersion { .. }) {
+        return nonlinear_orbit::run_nonlinear_dispersion(problem, plan, output_dir, None);
+    }
     let mut performance = run_performance_integration::start(problem, plan, output_dir, "live_callback");
     let result = (|| {
     let mut consumer = bind_live_magnetization_layout(plan, on_step);
@@ -5842,6 +5855,9 @@ fn run_planned_problem_with_callback_artifact_context(
                 response, use_gpu, &plan.output_plan.outputs, output_dir,
             )
         }
+        BackendPlanIR::FemWaveguideOrbit(_) => Err(RunError {
+            message: "FEM waveguide orbit requires its nonlinear_dispersion entry point".into(),
+        }),
         BackendPlanIR::FemFrequencyResponse(response) => {
             let coupled_resolution =
                 resolve_fem_coupled_frequency_response_engine(problem, response)?;
@@ -5964,7 +5980,8 @@ fn run_planned_problem_with_callback_artifact_context(
         | BackendPlanIR::FdmEigen(_)
         | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
-        | BackendPlanIR::FemFrequencyResponse(_) => [0, 0, 0],
+        | BackendPlanIR::FemFrequencyResponse(_)
+        | BackendPlanIR::FemWaveguideOrbit(_) => [0, 0, 0],
     };
     on_step(StepUpdate {
         coupled_checkpoint: None,
@@ -6498,6 +6515,9 @@ fn run_planned_problem_with_live_preview_artifact_context(
     frozen_stage: Option<(&constraints::FrozenStageContextV1, Option<&fullmag_ir::ResolvedFrozenSpinsPlanIR>)>,
     recovery: Option<solver_recovery::StepRecovery>,
 ) -> Result<RunResult, RunError> {
+    if matches!(problem.study, fullmag_ir::StudyIR::NonlinearDispersion { .. }) {
+        return nonlinear_orbit::run_nonlinear_dispersion(problem, plan, output_dir, interrupt_requested);
+    }
     let mut performance = run_performance_integration::start(problem, plan, output_dir, "live_callback");
     let result = (|| {
     let mut consumer = bind_live_magnetization_layout(plan, on_step);
@@ -6821,6 +6841,9 @@ fn run_planned_problem_with_live_preview_artifact_context(
                 response, use_gpu, &plan.output_plan.outputs, output_dir,
             )
         }
+        BackendPlanIR::FemWaveguideOrbit(_) => Err(RunError {
+            message: "FEM waveguide orbit requires its nonlinear_dispersion entry point".into(),
+        }),
         BackendPlanIR::FemFrequencyResponse(response) => {
             let coupled_resolution =
                 resolve_fem_coupled_frequency_response_engine(problem, response)?;
@@ -6924,7 +6947,8 @@ fn run_planned_problem_with_live_preview_artifact_context(
         | BackendPlanIR::FdmEigen(_)
         | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
-        | BackendPlanIR::FemFrequencyResponse(_) => [0, 0, 0],
+        | BackendPlanIR::FemFrequencyResponse(_)
+        | BackendPlanIR::FemWaveguideOrbit(_) => [0, 0, 0],
     };
     let final_m = match &plan.backend_plan {
         BackendPlanIR::AntennaFieldOnly(_)
@@ -6943,7 +6967,8 @@ fn run_planned_problem_with_live_preview_artifact_context(
         | BackendPlanIR::FdmEigen(_)
         | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
-        | BackendPlanIR::FemFrequencyResponse(_) => None,
+        | BackendPlanIR::FemFrequencyResponse(_)
+        | BackendPlanIR::FemWaveguideOrbit(_) => None,
     };
     let cached_preview_fields = if matches!(plan.backend_plan, BackendPlanIR::Fdm(_))
         && interactive_runtime::should_materialize_terminal_fields(executed.result.status)
@@ -7641,6 +7666,9 @@ pub fn snapshot_planned_problem_preview(
             message: "interactive preview snapshot is not supported for FEM eigenmode plans"
                 .to_string(),
         }),
+        BackendPlanIR::FemWaveguideOrbit(_) => Err(RunError {
+            message: "waveguide orbit fields are available from the saved phase samples".into(),
+        }),
         BackendPlanIR::FemFrequencyResponse(_) => Err(RunError {
             message:
                 "interactive preview snapshot is not supported for FEM frequency-response plans"
@@ -7705,6 +7733,9 @@ pub fn snapshot_planned_problem_vector_fields(
         BackendPlanIR::FemEigen(_) => Err(RunError {
             message: "interactive vector-field snapshots are not supported for FEM eigenmode plans"
                 .to_string(),
+        }),
+        BackendPlanIR::FemWaveguideOrbit(_) => Err(RunError {
+            message: "waveguide orbit fields are available from the saved phase samples".into(),
         }),
         BackendPlanIR::FemFrequencyResponse(_) => Err(RunError {
             message:
@@ -8090,6 +8121,15 @@ pub fn resolve_planned_runtime_engine(
                 accelerator: accelerator.to_string(),
             })
         }
+        BackendPlanIR::FemWaveguideOrbit(_) => {
+            crate::solver_runtime::registry::resolve_fem_nonlinear_orbit_runtime(problem, None)?;
+            Ok(RuntimeEngineInfo {
+                backend_family: "fem_waveguide_orbit".into(),
+                engine_id: dispatch::fem_engine_id(dispatch::FemEngine::CpuNative).into(),
+                engine_label: "Native FEM CPU waveguide orbit".into(),
+                accelerator: "cpu".into(),
+            })
+        }
         BackendPlanIR::FemFrequencyResponse(_) => {
             let (engine_id, engine_label, accelerator) =
                 fem_frequency_response_runtime_engine_info();
@@ -8344,6 +8384,25 @@ pub fn resolve_planned_runtime_capabilities(
                 capabilities_for_fem_eigen_engine(engine),
             ))
         }
+        BackendPlanIR::FemWaveguideOrbit(_) => Ok(BackendCapabilities {
+            engine_id: capabilities::RuntimeEngineId::FemCpuNative,
+            capability_profile_version: "fem_waveguide_orbit.v1".into(),
+            supported_terms: Vec::new(),
+            term_scopes: Default::default(),
+            feature_capabilities: Default::default(),
+            supported_demag_realizations: Vec::new(),
+            preview_quantities: Vec::new(),
+            snapshot_quantities: Vec::new(),
+            scalar_outputs: Vec::new(),
+            resolved_quantity_registry: None,
+            approximate_operators: Vec::new(),
+            supports_frequency_response: false,
+            supports_coupled_magnetoelastic_quasistatic: false,
+            supports_coupled_magnetoelastic_elastodynamic: false,
+            supports_frequency_domain_elastodynamics: false,
+            supports_coupled_eigenmodes: false,
+            supports_lossy_fallback_override: false,
+        }),
         BackendPlanIR::FemFrequencyResponse(_) => {
             Ok(mark_study_quantity_registry_as_resolved_plan(
                 capabilities_for_fem_frequency_response_validation_engine(
@@ -8611,6 +8670,7 @@ pub(crate) fn resolve_planned_session_runtime_with_registry_and_preview(
             })
         }
         (BackendPlanIR::Fem(_), dispatch::DispatchEngine::Fem(engine))
+        | (BackendPlanIR::FemWaveguideOrbit(_), dispatch::DispatchEngine::Fem(engine))
         | (
             BackendPlanIR::AntennaExternalLeadInspection(_),
             dispatch::DispatchEngine::Fem(engine),
@@ -8741,6 +8801,7 @@ fn configured_control_pool_threads(problem: &ProblemIR, plan: &ExecutionPlanIR) 
         BackendPlanIR::Fem(_)
             | BackendPlanIR::FemEigen(_)
             | BackendPlanIR::FemFrequencyResponse(_)
+            | BackendPlanIR::FemWaveguideOrbit(_)
     );
     let configured_threads = configured_cpu_threads(problem);
     let native_threads = native_fem_lane

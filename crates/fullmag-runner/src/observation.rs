@@ -603,6 +603,7 @@ impl ObservationProviderResolver {
             BackendPlanIR::Fem(_) => Some(ObservationLane::FemMagneticOnly),
             BackendPlanIR::FemEigen(_)
             | BackendPlanIR::FemFrequencyResponse(_)
+            | BackendPlanIR::FemWaveguideOrbit(_)
             | BackendPlanIR::FdmEigen(_)
             | BackendPlanIR::FdmFrequencyResponse(_)
             | BackendPlanIR::AntennaExternalLeadInspection(_) => None,

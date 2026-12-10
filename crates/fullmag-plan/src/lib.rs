@@ -38,6 +38,7 @@ mod material_transition;
 mod mechanics;
 mod mesh;
 pub mod mtj;
+mod nonlinear_waveguide;
 mod oersted;
 mod physics_graph;
 pub mod preparation;
@@ -241,8 +242,36 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
             .map_err(|reasons| PlanError { reasons })?;
     }
 
+    if let StudyIR::NonlinearDispersion { orbit, .. } = &problem.study {
+        if let Some(request) = orbit.waveguide.as_deref() {
+            let waveguide = nonlinear_waveguide::resolve(problem, request)
+                .map_err(|reasons| PlanError { reasons })?;
+            let device = util::runtime_device_request(problem).unwrap_or("auto");
+            let execution_plan = ExecutionPlanIR {
+                common: fullmag_ir::CommonPlanMeta {
+                    ir_version: fullmag_ir::IR_VERSION.into(),
+                    requested_backend: problem.backend_policy.requested_backend,
+                    resolved_backend: BackendTarget::Fem,
+                    execution_mode: problem.validation_profile.execution_mode,
+                    material_field_plans: Vec::new(),
+                },
+                backend_plan: fullmag_ir::BackendPlanIR::FemWaveguideOrbit(waveguide),
+                output_plan: fullmag_ir::OutputPlanIR { outputs: Vec::new() },
+                provenance: fullmag_ir::ProvenancePlanIR {
+                    notes: vec![format!(
+                        "Nonlinear LLG orbit: requested_device={device}, resolved_device=cpu, projection=tw_bloch_s2, regime=conservative_nnm"
+                    )],
+                    ..Default::default()
+                },
+            };
+            return finalize_execution_plan(problem, parsed_compute_resources.as_ref(), execution_plan);
+        }
+    }
+
     let mut errors = Vec::new();
+    let nonlinear_orbit = matches!(problem.study, StudyIR::NonlinearDispersion { .. });
     let resolved_backend = match problem.backend_policy.requested_backend {
+        BackendTarget::Auto if nonlinear_orbit => BackendTarget::Fem,
         BackendTarget::Fdm => BackendTarget::Fdm,
         BackendTarget::Auto => {
             if let Err(reason) = mesh::reject_auto_backend_mixed_fem_topology(problem) {
@@ -269,6 +298,20 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
             .is_some_and(|automatic| !automatic.is_null())
     {
         errors.push("automatic mesh preparation requires FEM execution".to_string());
+    }
+
+    if nonlinear_orbit {
+        if resolved_backend != BackendTarget::Fem || util::runtime_requests_cuda(problem) {
+            errors.push("nonlinear_dispersion currently requires native FEM CPU; fallback=none".into());
+        }
+        if problem.backend_policy.execution_precision == fullmag_ir::ExecutionPrecision::Single {
+            errors.push("nonlinear_dispersion requires FP64".into());
+        }
+        if problem.materials.iter().any(|m| {
+            m.damping != 0.0 || m.alpha_field.as_ref().is_some_and(|field| field.iter().any(|&a| a != 0.0))
+        }) {
+            errors.push("nonlinear_dispersion conservative_nnm requires zero Gilbert damping".into());
+        }
     }
 
     let spin_wave_request = problem
@@ -401,6 +444,44 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         BackendTarget::Auto => unreachable!("auto backend should resolve before dispatch"),
     }?;
 
+    if nonlinear_orbit {
+        let fullmag_ir::BackendPlanIR::Fem(fem) = &execution_plan.backend_plan else {
+            unreachable!("nonlinear_dispersion planning requires a FEM carrier");
+        };
+        let reason = if fem.fe_order != 1 || fem.precision != fullmag_ir::ExecutionPrecision::Double {
+            Some("nonlinear_dispersion requires an FP64 FEM P1 carrier")
+        } else if !fem.mesh.periodic_node_pairs.is_empty() {
+            Some("nonlinear_dispersion hbm_s2 does not support periodic node constraints")
+        } else if fem.material.damping != 0.0 || fem.material.alpha_field.as_ref().is_some_and(|field| field.iter().any(|&a| a != 0.0)) {
+            Some("nonlinear_dispersion resolved nonzero Gilbert damping")
+        } else if fem.frozen_spins.is_some() {
+            Some("nonlinear_dispersion does not support frozen spin constraints")
+        } else if !fem.field_drives.is_empty() || !fem.solved_antenna_drive_bases.is_empty() ||
+            !fem.mask_field_term_bases.is_empty() || !fem.charge_transport_plans.is_empty() ||
+            !fem.spin_transport_plans.is_empty() || problem.energy_terms.iter().any(|term| {
+                matches!(term, fullmag_ir::EnergyTermIR::OerstedCylinder { .. } | fullmag_ir::EnergyTermIR::OerstedField { .. })
+            }) || !problem.spin_torque_modules.is_empty() ||
+            problem.current_density.is_some_and(|j| j.iter().any(|&v| v != 0.0)) {
+            Some("nonlinear_dispersion requires static magnetic fields without current or torque drives")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(PlanError { reasons: vec![reason.into()] });
+        }
+        execution_plan.provenance.notes.push(format!(
+            "Nonlinear LLG orbit: requested_device={}, resolved_device=cpu, projection=hbm_s2, regime=conservative_nnm",
+            util::runtime_device_request(problem).unwrap_or("auto")
+        ));
+    }
+    finalize_execution_plan(problem, parsed_compute_resources.as_ref(), execution_plan)
+}
+
+fn finalize_execution_plan(
+    problem: &ProblemIR,
+    compute_resources: Option<&fullmag_ir::ComputeResourcesIR>,
+    mut execution_plan: ExecutionPlanIR,
+) -> Result<ExecutionPlanIR, PlanError> {
     execution_plan
         .provenance
         .notes
@@ -415,7 +496,7 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         .extend(antenna_validity_notes(problem));
 
     if problem.physics_graph.is_some() {
-        let notes = physics_graph_provenance_notes(problem, resolved_backend)
+        let notes = physics_graph_provenance_notes(problem, execution_plan.common.resolved_backend)
             .map_err(|reasons| PlanError { reasons })?;
         execution_plan.provenance.notes.extend(notes);
         execution_plan.provenance.physics_graph =
@@ -424,7 +505,7 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
     }
 
     execution_plan.provenance.gpu_selection =
-        extract_gpu_selection_provenance(problem, parsed_compute_resources.as_ref());
+        extract_gpu_selection_provenance(problem, compute_resources);
 
     Ok(execution_plan)
 }

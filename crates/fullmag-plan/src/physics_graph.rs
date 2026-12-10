@@ -750,6 +750,29 @@ pub fn physics_graph_realization_provenance(
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             return Err(vec!["antenna inspection does not execute the magnetic physics-graph realization pipeline".into()]);
         }
+        BackendPlanIR::FemWaveguideOrbit(plan) => {
+            let topology_fingerprint =
+                fullmag_ir::canonical_ir_json_sha256(&waveguide_topology(plan))
+                    .map_err(|error| vec![format!("cannot hash waveguide topology: {error}")])?;
+            let realizations = modules
+                .iter()
+                .map(|module| {
+                    if matches!(module.status.as_str(), "active" | "configured") {
+                        return Err(format!(
+                            "active physics_graph module '{}' is unavailable for waveguide orbits",
+                            module.module_id,
+                        ));
+                    }
+                    Ok(semantic_only_realization(
+                        module,
+                        &topology_fingerprint,
+                        format!("module status '{}' is not executable", module.status),
+                    ))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|reason| vec![reason]);
+            (topology_fingerprint, realizations)
+        }
         BackendPlanIR::Fem(plan) => (
             plan.mesh.topology_fingerprint_v6(),
             realize_fem_modules(plan, &modules, &executed),
@@ -1423,7 +1446,8 @@ fn backend_lane(backend_plan: &BackendPlanIR) -> BackendTarget {
         | BackendPlanIR::Fem(_)
         | BackendPlanIR::FemEigen(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
-        | BackendPlanIR::FemFrequencyResponse(_) => BackendTarget::Fem,
+        | BackendPlanIR::FemFrequencyResponse(_)
+        | BackendPlanIR::FemWaveguideOrbit(_) => BackendTarget::Fem,
     }
 }
 
@@ -1435,6 +1459,17 @@ fn parse_backend_lane(value: &str) -> Result<BackendTarget, String> {
         "hybrid" => Ok(BackendTarget::Hybrid),
         other => Err(format!("unknown execution lane '{other}'")),
     }
+}
+
+fn waveguide_topology(plan: &fullmag_ir::FemWaveguideOrbitPlanIR) -> Value {
+    serde_json::json!({
+        "backend": "fem_waveguide_orbit",
+        "frame": plan.frame,
+        "nodes_uv_m": plan.nodes_uv_m,
+        "triangles": plan.triangles,
+        "magnetic_element_mask": plan.magnetic_element_mask,
+        "outer_dirichlet_edges": plan.outer_dirichlet_edges,
+    })
 }
 
 fn mesh_revision(backend_plan: &BackendPlanIR) -> Result<u64, Vec<String>> {
@@ -1493,6 +1528,7 @@ fn mesh_revision(backend_plan: &BackendPlanIR) -> Result<u64, Vec<String>> {
             "backend": "fem_frequency_response",
             "mesh": plan.mesh,
         }),
+        BackendPlanIR::FemWaveguideOrbit(plan) => waveguide_topology(plan),
     };
     let bytes = serde_json::to_vec(&value)
         .map_err(|error| vec![format!("cannot serialize mesh revision payload: {error}")])?;

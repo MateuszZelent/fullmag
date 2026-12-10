@@ -116,6 +116,7 @@ fn study_kind_name(study_kind: StudyKindIR) -> &'static str {
         StudyKindIR::RfFrequencySweep => "rf_frequency_sweep",
         StudyKindIR::Eigenmodes => "eigenmodes",
         StudyKindIR::FrequencyResponse => "frequency_response",
+        StudyKindIR::NonlinearDispersion => "nonlinear_dispersion",
     }
 }
 

@@ -94,6 +94,7 @@ impl AutosaveTargetWriter for TxtAutosaveWriter {
         }
         let (clock_kind, coordinate) = match entry.coordinate {
             StageSampleCoordinate::PhysicalTime { time_s } => ("physical_time", time_s),
+            StageSampleCoordinate::OrbitalPhase { phase_rad } => ("orbital_phase", phase_rad),
             StageSampleCoordinate::AcceptedStep { accepted_step } => {
                 ("accepted_step", accepted_step as f64)
             }

@@ -3,8 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import re
-from typing import Literal, Mapping, Sequence
+from typing import Annotated, Literal, Mapping, Sequence
 
+from fullmag._schema_meta import ParamMeta
 from fullmag.model.constraints import FrozenSpins
 from fullmag.model.dynamics import LLG
 from fullmag.model.eigen import BiasFieldSweep, ModeTracking, coerce_k_sampling
@@ -23,6 +24,8 @@ from fullmag._validation import (
     SamplingPeriod,
     auto_sinc_sampling_policy_ir,
     normalize_sampling_period,
+    parse_finite_float,
+    parse_integer,
     require_non_empty,
     require_non_negative,
     require_positive,
@@ -1707,6 +1710,507 @@ class Eigenmodes:
             payload["equilibrium_mechanics"] = self.equilibrium_mechanics.to_ir()
         if self.mechanical_damping_policy is not None:
             payload["mechanical_damping_policy"] = self.mechanical_damping_policy
+        return payload
+
+
+def _waveguide_object(
+    value: object,
+    context: str,
+    *,
+    required: set[str],
+    optional: set[str] = frozenset(),
+) -> dict[str, object]:
+    if not isinstance(value, Mapping):
+        raise TypeError(f"{context} must be a mapping")
+    payload = dict(value)
+    if any(not isinstance(key, str) for key in payload):
+        raise TypeError(f"{context} keys must be strings")
+    missing = required - set(payload)
+    if missing:
+        raise ValueError(f"{context} is missing required field(s): {', '.join(sorted(missing))}")
+    unknown = set(payload) - required - optional
+    if unknown:
+        raise ValueError(f"{context} has unsupported field(s): {', '.join(sorted(unknown))}")
+    return payload
+
+
+def _waveguide_sequence(value: object, context: str) -> list[object]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        raise TypeError(f"{context} must be a sequence")
+    return list(value)
+
+
+def _waveguide_float_vector(value: object, length: int, context: str) -> list[float]:
+    entries = _waveguide_sequence(value, context)
+    if len(entries) != length:
+        raise ValueError(f"{context} must contain exactly {length} values")
+    output: list[float] = []
+    for index, entry in enumerate(entries):
+        number = parse_finite_float(entry, f"{context}[{index}]")
+        assert number is not None
+        output.append(number)
+    return output
+
+
+def _waveguide_u64(value: object, context: str) -> int:
+    number = parse_integer(value, context, minimum=0)
+    assert number is not None
+    if number > 0xFFFF_FFFF_FFFF_FFFF:
+        raise ValueError(f"{context} must fit in the u64 range")
+    return number
+
+
+def _waveguide_id(value: object, context: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{context} must be a non-empty string")
+    return value
+
+
+def _normalize_waveguide_request(value: object) -> dict[str, object]:
+    """Validate and copy the strict cross-section waveguide request wire shape."""
+    request = _waveguide_object(
+        value,
+        "waveguide",
+        required={"frame", "cross_section_mesh", "k_vector_rad_per_m", "reference_m_xyz"},
+        optional={"magnetostatic_bc", "action_target_j_s_per_m"},
+    )
+
+    raw_frame = _waveguide_object(
+        request["frame"],
+        "waveguide.frame",
+        required={"origin_m", "e_u", "e_v", "axis_unit"},
+    )
+    frame = {
+        key: _waveguide_float_vector(raw_frame[key], 3, f"waveguide.frame.{key}")
+        for key in ("origin_m", "e_u", "e_v", "axis_unit")
+    }
+
+    raw_mesh = _waveguide_object(
+        request["cross_section_mesh"],
+        "waveguide.cross_section_mesh",
+        required={"schema", "nodes_uv_m", "triangles", "edges", "regions", "boundary_components"},
+    )
+    if raw_mesh["schema"] != "fullmag.waveguide-cross-section-mesh.v1":
+        raise ValueError("waveguide.cross_section_mesh.schema is unsupported")
+    nodes_raw = _waveguide_sequence(raw_mesh["nodes_uv_m"], "waveguide.cross_section_mesh.nodes_uv_m")
+    if not nodes_raw:
+        raise ValueError("waveguide.cross_section_mesh.nodes_uv_m must not be empty")
+    nodes = [
+        _waveguide_float_vector(node, 2, f"waveguide.cross_section_mesh.nodes_uv_m[{index}]")
+        for index, node in enumerate(nodes_raw)
+    ]
+
+    triangles_raw = _waveguide_sequence(raw_mesh["triangles"], "waveguide.cross_section_mesh.triangles")
+    if not triangles_raw:
+        raise ValueError("waveguide.cross_section_mesh.triangles must not be empty")
+    triangles: list[dict[str, object]] = []
+    magnetic_region_ids: set[str] = set()
+    for index, raw_triangle in enumerate(triangles_raw):
+        context = f"waveguide.cross_section_mesh.triangles[{index}]"
+        triangle = _waveguide_object(raw_triangle, context, required={"nodes", "region_id"})
+        triangle_nodes = _waveguide_sequence(triangle["nodes"], f"{context}.nodes")
+        if len(triangle_nodes) != 3:
+            raise ValueError(f"{context}.nodes must contain exactly 3 indices")
+        node_ids = [_waveguide_u64(node, f"{context}.nodes[{i}]") for i, node in enumerate(triangle_nodes)]
+        if any(node >= len(nodes) for node in node_ids):
+            raise ValueError(f"{context}.nodes contains an out-of-range index")
+        region_id = _waveguide_id(triangle["region_id"], f"{context}.region_id")
+        triangles.append({"nodes": node_ids, "region_id": region_id})
+
+    edges_raw = _waveguide_sequence(raw_mesh["edges"], "waveguide.cross_section_mesh.edges")
+    if not edges_raw:
+        raise ValueError("waveguide.cross_section_mesh.edges must not be empty")
+    edges: list[dict[str, object]] = []
+    for index, raw_edge in enumerate(edges_raw):
+        context = f"waveguide.cross_section_mesh.edges[{index}]"
+        edge = _waveguide_object(raw_edge, context, required={"nodes", "incidences"})
+        edge_nodes = _waveguide_sequence(edge["nodes"], f"{context}.nodes")
+        if len(edge_nodes) != 2:
+            raise ValueError(f"{context}.nodes must contain exactly 2 indices")
+        node_ids = [_waveguide_u64(node, f"{context}.nodes[{i}]") for i, node in enumerate(edge_nodes)]
+        if any(node >= len(nodes) for node in node_ids):
+            raise ValueError(f"{context}.nodes contains an out-of-range index")
+        incidences_raw = _waveguide_sequence(edge["incidences"], f"{context}.incidences")
+        incidences: list[dict[str, int]] = []
+        for incidence_index, raw_incidence in enumerate(incidences_raw):
+            incidence_context = f"{context}.incidences[{incidence_index}]"
+            incidence = _waveguide_object(
+                raw_incidence,
+                incidence_context,
+                required={"triangle_index", "local_edge_index"},
+            )
+            triangle_index = _waveguide_u64(
+                incidence["triangle_index"], f"{incidence_context}.triangle_index"
+            )
+            local_edge_index = _waveguide_u64(
+                incidence["local_edge_index"], f"{incidence_context}.local_edge_index"
+            )
+            if triangle_index >= len(triangles) or local_edge_index > 2:
+                raise ValueError(f"{incidence_context} has an out-of-range index")
+            incidences.append({"triangle_index": triangle_index, "local_edge_index": local_edge_index})
+        edges.append({"nodes": node_ids, "incidences": incidences})
+
+    regions_raw = _waveguide_sequence(raw_mesh["regions"], "waveguide.cross_section_mesh.regions")
+    if not regions_raw:
+        raise ValueError("waveguide.cross_section_mesh.regions must not be empty")
+    regions: list[dict[str, str]] = []
+    region_ids: set[str] = set()
+    for index, raw_region in enumerate(regions_raw):
+        context = f"waveguide.cross_section_mesh.regions[{index}]"
+        if not isinstance(raw_region, Mapping):
+            raise TypeError(f"{context} must be a mapping")
+        kind = raw_region.get("kind")
+        if kind == "magnetic":
+            region = _waveguide_object(
+                raw_region,
+                context,
+                required={"kind", "region_id", "object_id", "material_id"},
+            )
+            magnetic_region_ids.add(_waveguide_id(region["region_id"], f"{context}.region_id"))
+            normalized_region = {
+                "kind": "magnetic",
+                "region_id": _waveguide_id(region["region_id"], f"{context}.region_id"),
+                "object_id": _waveguide_id(region["object_id"], f"{context}.object_id"),
+                "material_id": _waveguide_id(region["material_id"], f"{context}.material_id"),
+            }
+        elif kind == "air":
+            region = _waveguide_object(
+                raw_region,
+                context,
+                required={"kind", "region_id", "object_id"},
+            )
+            normalized_region = {
+                "kind": "air",
+                "region_id": _waveguide_id(region["region_id"], f"{context}.region_id"),
+                "object_id": _waveguide_id(region["object_id"], f"{context}.object_id"),
+            }
+        else:
+            raise ValueError(f"{context}.kind must be 'magnetic' or 'air'")
+        region_ids.add(normalized_region["region_id"])
+        regions.append(normalized_region)
+    if not magnetic_region_ids:
+        raise ValueError("waveguide.cross_section_mesh must declare a magnetic region")
+    if any(triangle["region_id"] not in region_ids for triangle in triangles):
+        raise ValueError("waveguide.cross_section_mesh.triangles references an unknown region_id")
+    magnetic_nodes = {
+        node
+        for triangle in triangles
+        if triangle["region_id"] in magnetic_region_ids
+        for node in triangle["nodes"]
+    }
+    if not magnetic_nodes:
+        raise ValueError("waveguide.cross_section_mesh magnetic regions contain no nodes")
+
+    boundary_raw = _waveguide_sequence(
+        raw_mesh["boundary_components"], "waveguide.cross_section_mesh.boundary_components"
+    )
+    if not boundary_raw:
+        raise ValueError("waveguide.cross_section_mesh.boundary_components must not be empty")
+    boundaries: list[dict[str, object]] = []
+    boundary_ids: set[str] = set()
+    for index, raw_boundary in enumerate(boundary_raw):
+        context = f"waveguide.cross_section_mesh.boundary_components[{index}]"
+        boundary = _waveguide_object(
+            raw_boundary,
+            context,
+            required={"boundary_component_id", "region_id", "loop_kind", "half_edges"},
+        )
+        loop_kind = boundary["loop_kind"]
+        if loop_kind not in {"outer", "hole"}:
+            raise ValueError(f"{context}.loop_kind must be 'outer' or 'hole'")
+        half_edges_raw = _waveguide_sequence(boundary["half_edges"], f"{context}.half_edges")
+        half_edges: list[dict[str, int]] = []
+        for half_index, raw_half_edge in enumerate(half_edges_raw):
+            half_context = f"{context}.half_edges[{half_index}]"
+            half_edge = _waveguide_object(
+                raw_half_edge,
+                half_context,
+                required={"triangle_index", "local_edge_index"},
+            )
+            triangle_index = _waveguide_u64(half_edge["triangle_index"], f"{half_context}.triangle_index")
+            local_edge_index = _waveguide_u64(half_edge["local_edge_index"], f"{half_context}.local_edge_index")
+            if triangle_index >= len(triangles) or local_edge_index > 2:
+                raise ValueError(f"{half_context} has an out-of-range index")
+            half_edges.append({"triangle_index": triangle_index, "local_edge_index": local_edge_index})
+        boundary_id = _waveguide_id(boundary["boundary_component_id"], f"{context}.boundary_component_id")
+        if boundary_id in boundary_ids:
+            raise ValueError("waveguide.cross_section_mesh boundary component ids must be unique")
+        boundary_ids.add(boundary_id)
+        region_id = _waveguide_id(boundary["region_id"], f"{context}.region_id")
+        if region_id not in region_ids:
+            raise ValueError(f"{context}.region_id references an unknown region")
+        boundaries.append({
+            "boundary_component_id": boundary_id,
+            "region_id": region_id,
+            "loop_kind": loop_kind,
+            "half_edges": half_edges,
+        })
+
+    normalized_mesh: dict[str, object] = {
+        "schema": "fullmag.waveguide-cross-section-mesh.v1",
+        "nodes_uv_m": nodes,
+        "triangles": triangles,
+        "edges": edges,
+        "regions": regions,
+        "boundary_components": boundaries,
+    }
+    k_vector = _waveguide_float_vector(
+        request["k_vector_rad_per_m"], 3, "waveguide.k_vector_rad_per_m"
+    )
+    reference_raw = _waveguide_sequence(request["reference_m_xyz"], "waveguide.reference_m_xyz")
+    if len(reference_raw) != len(nodes):
+        raise ValueError("waveguide.reference_m_xyz must contain one vector per cross-section node")
+    reference = [
+        _waveguide_float_vector(vector, 3, f"waveguide.reference_m_xyz[{index}]")
+        for index, vector in enumerate(reference_raw)
+    ]
+    for node_index, vector in enumerate(reference):
+        if node_index in magnetic_nodes:
+            magnitude = math.hypot(*vector)
+            if not math.isclose(magnitude, 1.0, rel_tol=1e-12, abs_tol=1e-12):
+                raise ValueError(
+                    f"waveguide.reference_m_xyz[{node_index}] must be a unit magnetic vector"
+                )
+        elif any(component != 0.0 for component in vector):
+            raise ValueError(
+                f"waveguide.reference_m_xyz[{node_index}] must be zero at air nodes"
+            )
+
+    normalized: dict[str, object] = {
+        "frame": frame,
+        "cross_section_mesh": normalized_mesh,
+        "k_vector_rad_per_m": k_vector,
+        "reference_m_xyz": reference,
+    }
+    raw_bc = request.get("magnetostatic_bc")
+    if raw_bc is not None:
+        bc = _waveguide_object(
+            raw_bc,
+            "waveguide.magnetostatic_bc",
+            required={"kind", "boundary_component_ids"},
+        )
+        if bc["kind"] != "finite_air_cross_section_dirichlet":
+            raise ValueError("waveguide.magnetostatic_bc.kind is unsupported")
+        boundary_component_ids_raw = _waveguide_sequence(
+            bc["boundary_component_ids"],
+            "waveguide.magnetostatic_bc.boundary_component_ids",
+        )
+        boundary_component_ids = [
+            _waveguide_id(item, f"waveguide.magnetostatic_bc.boundary_component_ids[{index}]")
+            for index, item in enumerate(boundary_component_ids_raw)
+        ]
+        if any(item not in boundary_ids for item in boundary_component_ids):
+            raise ValueError("waveguide.magnetostatic_bc references an unknown boundary component")
+        normalized["magnetostatic_bc"] = {
+            "kind": "finite_air_cross_section_dirichlet",
+            "boundary_component_ids": boundary_component_ids,
+        }
+    raw_action = request.get("action_target_j_s_per_m")
+    if raw_action is not None:
+        action = parse_finite_float(
+            raw_action,
+            "waveguide.action_target_j_s_per_m",
+            positive=True,
+        )
+        assert action is not None
+        normalized["action_target_j_s_per_m"] = action
+
+    return normalized
+
+
+@dataclass(frozen=True, slots=True)
+class WaveguideOrbit:
+    """Strict authoring request for a 2.5D nonlinear waveguide orbit."""
+
+    frame: Mapping[str, object]
+    cross_section_mesh: Mapping[str, object]
+    k_vector_rad_per_m: Annotated[
+        Sequence[float],
+        ParamMeta(unit="rad/m", control="expression"),
+    ]
+    reference_m_xyz: Annotated[
+        Sequence[Sequence[float]],
+        ParamMeta(control="expression"),
+    ]
+    magnetostatic_bc: Annotated[
+        Mapping[str, object] | None,
+        ParamMeta(control="expression"),
+    ] = None
+    action_target_j_s_per_m: Annotated[
+        float | None,
+        ParamMeta(unit="J*s/m", min=0.0, exclusive_min=True, control="scientific_number"),
+    ] = None
+
+    def __post_init__(self) -> None:
+        request: dict[str, object] = {
+            "frame": self.frame,
+            "cross_section_mesh": self.cross_section_mesh,
+            "k_vector_rad_per_m": self.k_vector_rad_per_m,
+            "reference_m_xyz": self.reference_m_xyz,
+        }
+        if self.magnetostatic_bc is not None:
+            request["magnetostatic_bc"] = self.magnetostatic_bc
+        if self.action_target_j_s_per_m is not None:
+            request["action_target_j_s_per_m"] = self.action_target_j_s_per_m
+        normalized = _normalize_waveguide_request(request)
+        object.__setattr__(self, "frame", normalized["frame"])
+        object.__setattr__(self, "cross_section_mesh", normalized["cross_section_mesh"])
+        object.__setattr__(self, "k_vector_rad_per_m", normalized["k_vector_rad_per_m"])
+        object.__setattr__(self, "reference_m_xyz", normalized["reference_m_xyz"])
+        object.__setattr__(self, "magnetostatic_bc", normalized.get("magnetostatic_bc"))
+        object.__setattr__(
+            self,
+            "action_target_j_s_per_m",
+            normalized.get("action_target_j_s_per_m"),
+        )
+
+    def to_ir(self) -> dict[str, object]:
+        request: dict[str, object] = {
+            "frame": self.frame,
+            "cross_section_mesh": self.cross_section_mesh,
+            "k_vector_rad_per_m": self.k_vector_rad_per_m,
+            "reference_m_xyz": self.reference_m_xyz,
+        }
+        if self.magnetostatic_bc is not None:
+            request["magnetostatic_bc"] = self.magnetostatic_bc
+        if self.action_target_j_s_per_m is not None:
+            request["action_target_j_s_per_m"] = self.action_target_j_s_per_m
+        return _normalize_waveguide_request(request)
+
+
+@dataclass(frozen=True, slots=True)
+class NonlinearDispersion:
+    """Conservative nonlinear periodic-orbit study using HBM or waveguide Bloch dynamics."""
+
+    seed_angle_rad: float
+    frequency_seed_rad_s: float
+    dynamics: LLG = field(default_factory=LLG)
+    action_target_j_s: float | None = None
+    harmonics: int = 8
+    phase_samples: int | None = None
+    validation_samples: int | None = None
+    output_phase_count: int = 64
+    llg_residual_rtol: float = 1e-8
+    waveguide: WaveguideOrbit | Mapping[str, object] | None = None
+
+    def __post_init__(self) -> None:
+        seed_angle = parse_finite_float(self.seed_angle_rad, "seed_angle_rad")
+        assert seed_angle is not None
+        if not 0.0 < seed_angle < math.pi:
+            raise ValueError("seed_angle_rad must be in (0, pi)")
+        object.__setattr__(self, "seed_angle_rad", seed_angle)
+
+        frequency = parse_finite_float(
+            self.frequency_seed_rad_s,
+            "frequency_seed_rad_s",
+            positive=True,
+        )
+        assert frequency is not None
+        object.__setattr__(self, "frequency_seed_rad_s", frequency)
+
+        if self.action_target_j_s is not None:
+            action = parse_finite_float(
+                self.action_target_j_s,
+                "action_target_j_s",
+                positive=True,
+            )
+            assert action is not None
+            object.__setattr__(self, "action_target_j_s", action)
+
+        waveguide = None
+        if isinstance(self.waveguide, WaveguideOrbit):
+            waveguide = self.waveguide.to_ir()
+        elif self.waveguide is not None:
+            waveguide = _normalize_waveguide_request(self.waveguide)
+        if waveguide is not None and self.action_target_j_s is not None:
+            raise ValueError(
+                "waveguide orbit action must use waveguide.action_target_j_s_per_m; "
+                "action_target_j_s is only for full 3D hbm_s2"
+            )
+        object.__setattr__(self, "waveguide", waveguide)
+
+        harmonics = parse_integer(self.harmonics, "harmonics", minimum=1)
+        assert harmonics is not None
+        if harmonics > 0xFFFF_FFFF:
+            raise ValueError("harmonics must fit in the u32 range")
+        object.__setattr__(self, "harmonics", harmonics)
+
+        if self.phase_samples is not None:
+            phase_samples = parse_integer(
+                self.phase_samples,
+                "phase_samples",
+                minimum=4 * harmonics + 1,
+            )
+            assert phase_samples is not None
+            if phase_samples > 0xFFFF_FFFF:
+                raise ValueError("phase_samples must fit in the u32 range")
+            object.__setattr__(self, "phase_samples", phase_samples)
+
+        if self.validation_samples is not None:
+            validation_samples = parse_integer(
+                self.validation_samples,
+                "validation_samples",
+                minimum=1,
+            )
+            assert validation_samples is not None
+            if validation_samples > 0xFFFF_FFFF:
+                raise ValueError("validation_samples must fit in the u32 range")
+            projection_samples = (
+                self.phase_samples
+                if self.phase_samples is not None
+                else max(8 * harmonics + 1, 64)
+            )
+            minimum_validation_samples = 2 * projection_samples + 1
+            if validation_samples < minimum_validation_samples:
+                raise ValueError(
+                    "validation_samples must be at least twice the projection sample count plus one"
+                )
+            object.__setattr__(self, "validation_samples", validation_samples)
+
+        output_phase_count = parse_integer(
+            self.output_phase_count,
+            "output_phase_count",
+            minimum=2 * harmonics + 1,
+        )
+        assert output_phase_count is not None
+        if output_phase_count > 0xFFFF_FFFF:
+            raise ValueError("output_phase_count must fit in the u32 range")
+        object.__setattr__(self, "output_phase_count", output_phase_count)
+
+        residual_rtol = parse_finite_float(
+            self.llg_residual_rtol,
+            "llg_residual_rtol",
+            positive=True,
+        )
+        assert residual_rtol is not None
+        if residual_rtol >= 1.0:
+            raise ValueError("llg_residual_rtol must be in (0, 1)")
+        object.__setattr__(self, "llg_residual_rtol", residual_rtol)
+
+        if not isinstance(self.dynamics, LLG):
+            raise TypeError("dynamics must be an LLG instance")
+
+    def to_ir(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "kind": "nonlinear_dispersion",
+            "dynamics": self.dynamics.to_ir(),
+            "method": "tw_bloch_s2" if self.waveguide is not None else "hbm_s2",
+            "regime": "conservative_nnm",
+            "seed_angle_rad": self.seed_angle_rad,
+            "frequency_seed_rad_s": self.frequency_seed_rad_s,
+            "harmonics": self.harmonics,
+            "output_phase_count": self.output_phase_count,
+            "llg_residual_rtol": self.llg_residual_rtol,
+            "sampling": {"outputs": []},
+        }
+        if self.waveguide is not None:
+            payload["waveguide"] = _normalize_waveguide_request(self.waveguide)
+        if self.action_target_j_s is not None:
+            payload["action_target_j_s"] = self.action_target_j_s
+        if self.phase_samples is not None:
+            payload["phase_samples"] = self.phase_samples
+        if self.validation_samples is not None:
+            payload["validation_samples"] = self.validation_samples
         return payload
 
 

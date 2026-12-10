@@ -1316,6 +1316,9 @@ impl ProblemIR {
                         );
                     }
                 }
+                StudyIR::NonlinearDispersion { .. } => {
+                    errors.push("elastic_only does not support nonlinear_dispersion studies".into());
+                }
                 StudyIR::Eigenmodes {
                     operator,
                     include_mechanics,
@@ -4372,6 +4375,18 @@ match &study {
                 "antenna_field_solve uses stage output requests, not magnetic time sampling"
                     .to_string(),
             );
+        }
+    }
+    StudyIR::NonlinearDispersion { dynamics, orbit, sampling } => {
+        validate_frequency_response_dynamics(dynamics, &mut errors);
+        if let Err(orbit_errors) = orbit.validate() {
+            errors.extend(orbit_errors);
+        }
+        if !sampling.outputs.is_empty() || sampling.table_autosave.is_some() || sampling.stage_autosave.is_some() {
+            errors.push("nonlinear_dispersion uses phase-resolved orbit output, not time-stage sampling".into());
+        }
+        if matches!(study.mechanics(), Some(mechanics) if !matches!(mechanics, MechanicsIR::Disabled)) {
+            errors.push("nonlinear_dispersion conservative_nnm does not support active mechanics".into());
         }
     }
     StudyIR::TimeEvolution { dynamics, .. } => {

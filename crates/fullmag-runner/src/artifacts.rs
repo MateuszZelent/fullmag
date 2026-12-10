@@ -607,7 +607,8 @@ fn effective_execution_request(
         }
         BackendPlanIR::Fem(_)
         | BackendPlanIR::FemEigen(_)
-        | BackendPlanIR::FemFrequencyResponse(_) => {
+        | BackendPlanIR::FemFrequencyResponse(_)
+        | BackendPlanIR::FemWaveguideOrbit(_) => {
             let authored_device =
                 normalize_execution_device(runtime_device(problem).unwrap_or("auto"));
             if problem.validation_profile.execution_mode == fullmag_ir::ExecutionMode::Strict
@@ -1053,6 +1054,13 @@ fn mesh_runtime_metadata(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Valu
             "node_count": inspection.input.combined_mesh.nodes.len(),
             "element_count": inspection.input.combined_mesh.cell_count(),
             "field_sampling_topology_digest": inspection.input.field_sampling.topology_digest,
+        }),
+        BackendPlanIR::FemWaveguideOrbit(plan) => serde_json::json!({
+            "scope": "fem_waveguide_orbit",
+            "node_count": plan.nodes_uv_m.len(),
+            "element_count": plan.triangles.len(),
+            "boundary_edge_count": plan.outer_dirichlet_edges.len(),
+            "frame": plan.frame,
         }),
         BackendPlanIR::FemFrequencyResponse(fem) => serde_json::json!({
             "mesh_name": fem.mesh.mesh_name,
@@ -5112,7 +5120,8 @@ fn periodic_mesh(plan: &fullmag_ir::ExecutionPlanIR) -> Option<&fullmag_ir::Mesh
         BackendPlanIR::Fem(fem) => Some(&fem.mesh),
         BackendPlanIR::FemEigen(fem) => Some(&fem.mesh),
         BackendPlanIR::FemFrequencyResponse(fem) => Some(&fem.mesh),
-        BackendPlanIR::Fdm(_)
+        BackendPlanIR::FemWaveguideOrbit(_)
+        | BackendPlanIR::Fdm(_)
         | BackendPlanIR::FdmMultilayer(_)
         | BackendPlanIR::FdmEigen(_)
         | BackendPlanIR::FdmFrequencyResponse(_)
@@ -5144,7 +5153,8 @@ fn periodic_material_fields(
         | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::FemEigen(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
-        | BackendPlanIR::FemFrequencyResponse(_) => (None, None, None, None),
+        | BackendPlanIR::FemFrequencyResponse(_)
+        | BackendPlanIR::FemWaveguideOrbit(_) => (None, None, None, None),
     }
 }
 
@@ -7118,6 +7128,13 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
                     .and_then(|validation| validation.material.effective_magnetisation),
             },
             "k0_kittel_validation": fem.k0_kittel_validation,
+        }),
+        BackendPlanIR::FemWaveguideOrbit(plan) => serde_json::json!({
+            "backend": "fem_waveguide_orbit",
+            "n_nodes": plan.nodes_uv_m.len(),
+            "n_elements": plan.triangles.len(),
+            "signed_wave_number_rad_per_m": plan.wave_number_rad_per_m,
+            "coordinate": "orbital_phase",
         }),
         BackendPlanIR::FemFrequencyResponse(fem) => serde_json::json!({
             "backend": "fem_frequency_response",

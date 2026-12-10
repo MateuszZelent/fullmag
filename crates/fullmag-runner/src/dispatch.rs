@@ -641,7 +641,7 @@ pub(crate) fn normalized_runtime_element_markers(plan: &FemPlanIR) -> Result<Vec
     }
 }
 
-fn normalized_fem_plan_for_runtime(plan: &FemPlanIR) -> Result<FemPlanIR, RunError> {
+pub(crate) fn normalized_fem_plan_for_runtime(plan: &FemPlanIR) -> Result<FemPlanIR, RunError> {
     if plan.is_elastic_only() {
         return Ok(plan.clone());
     }
@@ -1690,6 +1690,11 @@ pub(crate) fn resolve_with_registry_for_plan(
                 None,
                 multilayer.fft.as_ref(),
             ),
+            BackendPlanIR::Fem(fem)
+                if fem.time_stage.study_kind == fullmag_ir::StudyKindIR::NonlinearDispersion =>
+            {
+                resolve_fem_nonlinear_orbit_runtime(problem, Some(registry))
+            }
             BackendPlanIR::Fem(fem) => resolve_fem_engine_with_registry(
                 problem,
                 registry,
@@ -1715,6 +1720,9 @@ pub(crate) fn resolve_with_registry_for_plan(
             }
             BackendPlanIR::FemFrequencyResponse(_) => {
                 resolve_fem_engine_with_registry(problem, registry, explicit_selection, None, false)
+            }
+            BackendPlanIR::FemWaveguideOrbit(_) => {
+                resolve_fem_nonlinear_orbit_runtime(problem, Some(registry))
             }
             BackendPlanIR::FdmEigen(fdm_eigen) => {
                 crate::fdm::spectral::validate_fdm_eigen_execution_support(fdm_eigen)?;
@@ -1817,6 +1825,9 @@ pub(crate) fn resolve_with_registry_for_plan(
                     })
                 }
             }
+            BackendPlanIR::FemWaveguideOrbit(_) => {
+                resolve_fem_nonlinear_orbit_runtime(problem, None)
+            }
             BackendPlanIR::FemFrequencyResponse(_) => {
                 let resolution = resolve_fem_engine_with_trail(problem)?;
                 Ok(DispatchEngineResolution {
@@ -1882,6 +1893,25 @@ pub(crate) fn resolve_with_registry_for_plan(
         crate::validate_execution_plan_mechanics_support(plan)?;
     }
     Ok(resolved)
+}
+
+fn resolve_fem_nonlinear_orbit_runtime(
+    problem: &ProblemIR,
+    registry: Option<&RuntimeRegistry>,
+) -> Result<DispatchEngineResolution, RunError> {
+    let resolved = crate::solver_runtime::registry::resolve_fem_nonlinear_orbit_runtime(
+        problem, registry,
+    )?;
+    Ok(DispatchEngineResolution {
+        engine: DispatchEngine::Fem(FemEngine::CpuNative),
+        fallback: resolved.fallback,
+        runtime_family: resolved.runtime_family,
+        worker: resolved.worker,
+        resolved_backend: resolved.resolved_backend,
+        resolved_device: resolved.resolved_device,
+        resolved_precision: resolved.resolved_precision,
+        fem_crossover_decision: resolved.fem_crossover_decision,
+    })
 }
 
 pub(crate) fn resolve_fdm_spectral_use_gpu(
@@ -2152,6 +2182,7 @@ pub fn stage_step_time_frame(
         }
         BackendPlanIR::FemEigen(_)
         | BackendPlanIR::FemFrequencyResponse(_)
+        | BackendPlanIR::FemWaveguideOrbit(_)
         | BackendPlanIR::FdmEigen(_)
         | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_) => StageStepTimeFrame::StageLocal,
@@ -2986,6 +3017,11 @@ pub(crate) fn execute_fem_with_context_in_mode_and_vortex<'a>(
     let _ = vortex_terminal_override;
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     let _ = physics_execution_context;
+    if plan.time_stage.study_kind == fullmag_ir::StudyKindIR::NonlinearDispersion {
+        return Err(RunError {
+            message: "nonlinear_dispersion must use the dedicated periodic LLG orbit runner".into(),
+        });
+    }
     let normalized_plan = normalized_fem_plan_for_runtime(plan)?;
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     if normalized_plan.is_elastic_only() {

@@ -16,6 +16,7 @@ from fullmag.model.study import (
     FrequencyResponse,
     Hysteresis,
     IvSweep,
+    NonlinearDispersion,
     Relaxation,
     RfFrequencySweep,
     TimeEvolution,
@@ -286,6 +287,7 @@ def _export_study_pipeline_node(
 def _infer_pipeline_stage_kind(stage_draft: dict[str, object]) -> str:
     kind = str(stage_draft.get("kind") or "").strip().lower()
     if kind in {
+        "nonlinear_dispersion",
         "save_state",
         "load_state",
         "set_transport_current",
@@ -305,6 +307,11 @@ def _infer_pipeline_stage_kind(stage_draft: dict[str, object]) -> str:
     }:
         return kind
     entrypoint = str(stage_draft.get("entrypoint_kind") or "").strip().lower()
+    if kind == "nonlinear_dispersion" or entrypoint in {
+        "nonlinear_dispersion",
+        "flat_nonlinear_dispersion",
+    }:
+        return "nonlinear_dispersion"
     if entrypoint == "relax" or "relax" in kind:
         return "relax"
     if entrypoint == "frequency_response" or "frequency_response" in kind:
@@ -341,6 +348,7 @@ def _study_pipeline_stage_label(
         "export": "Export",
         "fft_response": "FFT Response",
         "frequency_response": "Frequency Response",
+        "nonlinear_dispersion": "Nonlinear Dispersion",
         "hysteresis": "Hysteresis",
         "iv_sweep": "I-V Sweep",
         "load_state": "Load State",
@@ -570,6 +578,37 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
             )
         return payload
     dynamics = study.dynamics
+    if isinstance(study, NonlinearDispersion):
+        payload: dict[str, object] = {
+            "kind": "nonlinear_dispersion",
+            "entrypoint_kind": stage.entrypoint_kind,
+            "method": "tw_bloch_s2" if study.waveguide is not None else "hbm_s2",
+            "regime": "conservative_nnm",
+            "integrator": dynamics.integrator,
+            "fixed_timestep": _text_number(dynamics.fixed_timestep),
+            "relax_algorithm": "",
+            "torque_tolerance": "",
+            "energy_tolerance": "",
+            "max_steps": "",
+            "seed_angle_rad": study.seed_angle_rad,
+            "frequency_seed_rad_s": study.frequency_seed_rad_s,
+            "harmonics": study.harmonics,
+            "output_phase_count": study.output_phase_count,
+            "llg_residual_rtol": study.llg_residual_rtol,
+        }
+        if study.waveguide is not None:
+            payload["waveguide"] = study.waveguide
+        if study.action_target_j_s is not None:
+            payload["action_target_j_s"] = study.action_target_j_s
+        if study.phase_samples is not None:
+            payload["phase_samples"] = study.phase_samples
+        if study.validation_samples is not None:
+            payload["validation_samples"] = study.validation_samples
+        if dynamics.adaptive_timestep is not None:
+            payload["adaptive_timestep"] = _stage_adaptive_timestep_draft(
+                dynamics.adaptive_timestep
+            )
+        return payload
     if isinstance(study, Eigenmodes):
         solver_policy = study.solver_policy
         payload = {

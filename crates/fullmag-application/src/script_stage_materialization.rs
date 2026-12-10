@@ -36,7 +36,8 @@ pub fn resolve_script_until_seconds(
             "no stop time provided. Define DEFAULT_UNTIL in the script for time-evolution runs"
         ),
         fullmag_ir::StudyIR::Eigenmodes { .. } => Ok(0.0),
-        fullmag_ir::StudyIR::FrequencyResponse { .. } => Ok(0.0),
+        fullmag_ir::StudyIR::FrequencyResponse { .. }
+        | fullmag_ir::StudyIR::NonlinearDispersion { .. } => Ok(0.0),
         fullmag_ir::StudyIR::Hysteresis { .. }
         | fullmag_ir::StudyIR::IvSweep { .. }
         | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
@@ -1705,6 +1706,9 @@ fn materialize_pipeline_primitive(
                 materialize_pipeline_relax(base, payload).map(Some)
             }
             "eigenmodes" => materialize_pipeline_eigenmodes(current_ir, payload).map(Some),
+            "nonlinear_dispersion" => {
+                materialize_pipeline_nonlinear_dispersion(current_ir, payload).map(Some)
+            }
             "frequency_response" => {
                 materialize_pipeline_frequency_response(current_ir, payload).map(Some)
             }
@@ -2529,7 +2533,8 @@ fn frequency_response_sampling_from(base: &fullmag_ir::SamplingIR) -> fullmag_ir
 fn normalize_stage_sampling(ir: &mut ProblemIR) {
     match &mut ir.study {
         fullmag_ir::StudyIR::FieldOnly { .. } => {}
-        fullmag_ir::StudyIR::AntennaFieldSolve { .. } => {}
+        fullmag_ir::StudyIR::AntennaFieldSolve { .. }
+        | fullmag_ir::StudyIR::NonlinearDispersion { .. } => {}
         fullmag_ir::StudyIR::TimeEvolution { sampling, .. }
         | fullmag_ir::StudyIR::Relaxation { sampling, .. }
         | fullmag_ir::StudyIR::Hysteresis { sampling, .. }
@@ -3281,6 +3286,70 @@ pub fn materialize_pipeline_eigenmodes(
         mechanical_damping_policy: None,
     };
 
+    Ok(ResolvedScriptStage::solver(ir, 0.0, entrypoint_kind))
+}
+
+pub(crate) fn parse_nonlinear_orbit_payload(
+    payload: &BTreeMap<String, Value>,
+) -> Result<fullmag_ir::NonlinearOrbitParametersIR> {
+    use fullmag_ir::{NonlinearOrbitMethodIR, NonlinearOrbitParametersIR, NonlinearOrbitRegimeIR};
+
+    const ORBIT_FIELDS: &[&str] = &[
+        "kind", "entrypoint_kind", "stage_id", "integrator", "fixed_timestep", "adaptive_timestep",
+        "magnetization_assignments", "wait_for_solve", "interactive_session_requested",
+        "method", "regime", "waveguide", "seed_angle_rad", "frequency_seed_rad_s", "action_target_j_s",
+        "harmonics", "phase_samples", "validation_samples", "output_phase_count",
+        "llg_residual_rtol",
+    ];
+    for key in payload.keys() {
+        if !ORBIT_FIELDS.contains(&key.as_str()) && payload_field_is_set(payload, key) {
+            bail!("unsupported nonlinear_dispersion payload field '{key}'");
+        }
+    }
+
+    let orbit = NonlinearOrbitParametersIR {
+        method: payload.get("method").cloned().map(serde_json::from_value)
+            .transpose()?.unwrap_or(NonlinearOrbitMethodIR::HbmS2),
+        regime: payload.get("regime").cloned().map(serde_json::from_value)
+            .transpose()?.unwrap_or(NonlinearOrbitRegimeIR::ConservativeNnm),
+        waveguide: payload
+            .get("waveguide")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .flatten(),
+        seed_angle_rad: payload_f64(payload, "seed_angle_rad")?
+            .context("nonlinear_dispersion requires seed_angle_rad")?,
+        frequency_seed_rad_s: payload_f64(payload, "frequency_seed_rad_s")?
+            .context("nonlinear_dispersion requires frequency_seed_rad_s")?,
+        action_target_j_s: payload_f64(payload, "action_target_j_s")?,
+        harmonics: payload_u32(payload, "harmonics")?.unwrap_or(8),
+        phase_samples: payload_u32(payload, "phase_samples")?,
+        validation_samples: payload_u32(payload, "validation_samples")?,
+        output_phase_count: payload_u32(payload, "output_phase_count")?.unwrap_or(64),
+        llg_residual_rtol: payload_f64(payload, "llg_residual_rtol")?.unwrap_or(1e-8),
+    };
+    orbit.validate().map_err(|errors| anyhow::anyhow!("{}", errors.join("; ")))?;
+    Ok(orbit)
+}
+
+fn materialize_pipeline_nonlinear_dispersion(
+    base_ir: &ProblemIR,
+    payload: &BTreeMap<String, Value>,
+) -> Result<ResolvedScriptStage> {
+    let mut ir = base_ir.clone();
+    let dynamics = required_study_dynamics(&ir.study, "nonlinear dispersion pipeline stage")?;
+    ir.study = fullmag_ir::StudyIR::NonlinearDispersion {
+        dynamics,
+        orbit: parse_nonlinear_orbit_payload(payload)?,
+        sampling: fullmag_ir::SamplingIR {
+            outputs: Vec::new(),
+            table_autosave: None,
+            stage_autosave: None,
+        },
+    };
+    let entrypoint_kind = payload_string(payload, "entrypoint_kind")
+        .unwrap_or_else(|| "study_pipeline_nonlinear_dispersion".to_string());
     Ok(ResolvedScriptStage::solver(ir, 0.0, entrypoint_kind))
 }
 
@@ -5674,6 +5743,28 @@ fn linear_sweep_values(start: f64, stop: f64, steps: u64) -> Result<Vec<f64>> {
             start + (stop - start) * t
         })
         .collect())
+}
+
+#[cfg(test)]
+mod nonlinear_orbit_payload_tests {
+    use super::*;
+
+    #[test]
+    fn orbit_payload_preserves_authored_values_and_rejects_unsupported_wavevector() {
+        let mut payload = BTreeMap::from([
+            ("seed_angle_rad".into(), serde_json::json!(1.1344640137963142)),
+            ("frequency_seed_rad_s".into(), serde_json::json!("3040343244.0822")),
+            ("harmonics".into(), serde_json::json!(3)),
+        ]);
+        let orbit = parse_nonlinear_orbit_payload(&payload).unwrap();
+        assert_eq!(orbit.seed_angle_rad, 1.1344640137963142);
+        assert_eq!(orbit.frequency_seed_rad_s, 3040343244.0822);
+        assert_eq!(orbit.harmonics, 3);
+
+        payload.insert("k_sampling".into(), serde_json::json!({"kind": "k_path"}));
+        let error = parse_nonlinear_orbit_payload(&payload).unwrap_err();
+        assert!(error.to_string().contains("unsupported nonlinear_dispersion payload field"));
+    }
 }
 
 #[cfg(test)]

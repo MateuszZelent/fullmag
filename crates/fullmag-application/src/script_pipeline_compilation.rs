@@ -248,7 +248,7 @@ fn validate_physical_snapshot_coverage(document:&StudyPipelineDocument,nodes:&[S
         if node.authored_step_id.trim().is_empty() || !ids.insert(&node.authored_step_id) {return Err(reject());}
         match authored_node(&document.nodes,&node.authored_step_id) {
             Some(StudyPipelineNode::Group{..})=>{},
-            Some(StudyPipelineNode::Primitive{stage_kind,..}) if matches!(stage_kind.as_str(),"relax"|"run"|"eigenmodes"|"antenna_field_solve")=>{},
+            Some(StudyPipelineNode::Primitive{stage_kind,..}) if matches!(stage_kind.as_str(),"relax"|"run"|"eigenmodes"|"nonlinear_dispersion"|"antenna_field_solve")=>{},
             Some(node) if is_input_configuration_node(node) || is_save_state_node(node)=>{},
             _=>return Err(reject()),
         }
@@ -264,6 +264,12 @@ fn validate_physical_snapshot_coverage(document:&StudyPipelineDocument,nodes:&[S
             ("relax", None, fullmag_ir::StudyIR::Relaxation { .. })
             | ("run", None, fullmag_ir::StudyIR::TimeEvolution { .. })
             | ("eigenmodes", None, fullmag_ir::StudyIR::Eigenmodes { .. }) => {},
+            ("nonlinear_dispersion", None, fullmag_ir::StudyIR::NonlinearDispersion { orbit, .. }) => {
+                let authored = crate::script_stage_materialization::parse_nonlinear_orbit_payload(payload)?;
+                if &authored != orbit {
+                    bail!("nonlinear_dispersion snapshot for '{}' differs from its authored parameters", binding.authored_step_id);
+                }
+            },
             ("antenna_field_solve", Some(crate::script_stage_contract::ScriptExecutionStageAction::AntennaFieldSolve {
                 stage_id, port_mode_id, port_mode_ids,
             }), _) => {

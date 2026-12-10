@@ -4187,6 +4187,12 @@ pub fn validate_requested_execution(
                 step.step_id
             )
         })?;
+        if matches!(
+            &execution.backend_plan,
+            fullmag_ir::BackendPlanIR::FemWaveguideOrbit(_)
+        ) {
+            bail!("accepted nonlinear waveguide orbit execution is unavailable until its phase artifact codec is supported");
+        }
         let entry = catalog
             .entries()
             .iter()
@@ -4374,6 +4380,7 @@ pub fn validate_requested_execution(
             fullmag_ir::BackendPlanIR::FdmFrequencyResponse(plan) => Some(plan.fdm_base.precision),
             fullmag_ir::BackendPlanIR::FemEigen(plan) => Some(plan.precision),
             fullmag_ir::BackendPlanIR::FemFrequencyResponse(plan) => Some(plan.precision),
+            fullmag_ir::BackendPlanIR::FemWaveguideOrbit(_) => None,
             // The current generic FEM plan has no separate resolved-precision
             // field. Its planner validates the requested precision before it
             // emits this plan; a typed execution receipt remains future work.

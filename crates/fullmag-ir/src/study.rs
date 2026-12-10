@@ -156,6 +156,7 @@ pub enum StudyKindIR {
     RfFrequencySweep,
     Eigenmodes,
     FrequencyResponse,
+    NonlinearDispersion,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1785,6 +1786,117 @@ pub struct AntennaFieldSolveSelectionIR {
     pub port_mode_id: String,
 }
 
+/// Harmonic-balance method for a finite-amplitude LLG orbit.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NonlinearOrbitMethodIR {
+    HbmS2,
+    TwBlochS2,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NonlinearOrbitRegimeIR {
+    ConservativeNnm,
+}
+
+/// Requested cross section of a continuously translation-invariant waveguide.
+/// Magnetization and wave vector are global Cartesian components.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NonlinearWaveguideRequestIR {
+    pub frame: crate::WaveguideFrameIR,
+    pub cross_section_mesh: crate::waveguide_mesh::WaveguideCrossSectionMeshIR,
+    pub k_vector_rad_per_m: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnetostatic_bc: Option<crate::WaveguideMagnetostaticBoundaryConditionIR>,
+    /// Dense cross-section node order, with zeros at nonmagnetic nodes.
+    pub reference_m_xyz: Vec<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_target_j_s_per_m: Option<f64>,
+}
+
+/// Authored numerical controls and amplitude constraint shared by orbit backends.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NonlinearOrbitParametersIR {
+    pub method: NonlinearOrbitMethodIR,
+    pub regime: NonlinearOrbitRegimeIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waveguide: Option<Box<NonlinearWaveguideRequestIR>>,
+    pub seed_angle_rad: f64,
+    pub frequency_seed_rad_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_target_j_s: Option<f64>,
+    pub harmonics: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_samples: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_samples: Option<u32>,
+    pub output_phase_count: u32,
+    pub llg_residual_rtol: f64,
+}
+
+impl NonlinearOrbitParametersIR {
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        if !(self.seed_angle_rad > 0.0 && self.seed_angle_rad < std::f64::consts::PI) {
+            errors.push("nonlinear_dispersion.seed_angle_rad must be between zero and pi".into());
+        }
+        let positive_finite = |x: f64| x.is_finite() && x > 0.0;
+        match (self.method, self.waveguide.as_deref()) {
+            (NonlinearOrbitMethodIR::HbmS2, None) => {}
+            (NonlinearOrbitMethodIR::TwBlochS2, Some(waveguide)) => {
+                if self.action_target_j_s.is_some() {
+                    errors.push("tw_bloch_s2 takes waveguide.action_target_j_s_per_m".into());
+                }
+                if waveguide.action_target_j_s_per_m.is_some_and(|x| !positive_finite(x)) {
+                    errors.push("waveguide.action_target_j_s_per_m must be finite and positive".into());
+                }
+                if waveguide.reference_m_xyz.len() != waveguide.cross_section_mesh.nodes_uv_m.len()
+                    || waveguide.reference_m_xyz.iter().flatten().any(|x| !x.is_finite())
+                {
+                    errors.push("waveguide.reference_m_xyz must contain a finite vector for every node".into());
+                }
+                if let Err(error) = crate::validate_waveguide_frame(waveguide.frame)
+                    .and_then(|frame| frame.project_global_k(waveguide.k_vector_rad_per_m))
+                {
+                    errors.push(format!("invalid tw_bloch_s2 frame or axial wave vector: {error}"));
+                }
+            }
+            (NonlinearOrbitMethodIR::HbmS2, Some(_)) => {
+                errors.push("hbm_s2 uses a full three-dimensional FEM carrier".into());
+            }
+            (NonlinearOrbitMethodIR::TwBlochS2, None) => {
+                errors.push("tw_bloch_s2 requires a waveguide cross section".into());
+            }
+        }
+        if !positive_finite(self.frequency_seed_rad_s) {
+            errors.push("nonlinear_dispersion.frequency_seed_rad_s must be finite and positive".into());
+        }
+        if self.action_target_j_s.is_some_and(|x| !positive_finite(x)) {
+            errors.push("nonlinear_dispersion.action_target_j_s must be finite and positive".into());
+        }
+        if !(self.llg_residual_rtol > 0.0 && self.llg_residual_rtol < 1.0) {
+            errors.push("nonlinear_dispersion.llg_residual_rtol must be between zero and one".into());
+        }
+        let k = u64::from(self.harmonics);
+        if k == 0 {
+            errors.push("nonlinear_dispersion.harmonics must be at least one".into());
+        }
+        if u64::from(self.output_phase_count) < 2 * k + 1 {
+            errors.push("nonlinear_dispersion.output_phase_count must be at least 2K+1".into());
+        }
+        let phase_count = self.phase_samples.map(u64::from).unwrap_or((8 * k + 1).max(64));
+        if phase_count < 4 * k + 1 {
+            errors.push("nonlinear_dispersion.phase_samples must be at least 4K+1".into());
+        }
+        if self.validation_samples.is_some_and(|n| u64::from(n) < 2 * phase_count + 1) {
+            errors.push("nonlinear_dispersion.validation_samples must be at least 2M+1 for M projection phases".into());
+        }
+        if errors.is_empty() { Ok(()) } else { Err(errors) }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StudyIR {
@@ -1801,6 +1913,12 @@ pub enum StudyIR {
         sampling: SamplingIR,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mechanics: Option<MechanicsIR>,
+    },
+    NonlinearDispersion {
+        dynamics: DynamicsIR,
+        #[serde(flatten)]
+        orbit: NonlinearOrbitParametersIR,
+        sampling: SamplingIR,
     },
     Relaxation {
         algorithm: RelaxationAlgorithmIR,
@@ -2005,6 +2123,7 @@ impl StudyIR {
             Self::TimeEvolution { .. } => StudyKindIR::TimeEvolution,
             Self::Relaxation { .. } => StudyKindIR::Relaxation,
             Self::Eigenmodes { .. } => StudyKindIR::Eigenmodes,
+            Self::NonlinearDispersion { .. } => StudyKindIR::NonlinearDispersion,
             Self::FrequencyResponse { .. } => StudyKindIR::FrequencyResponse,
             Self::Hysteresis { .. } => StudyKindIR::Hysteresis,
             Self::IvSweep { .. } => StudyKindIR::IvSweep,
@@ -2022,6 +2141,7 @@ impl StudyIR {
         match self {
             StudyIR::AntennaFieldSolve { .. } => None,
             StudyIR::TimeEvolution { dynamics, .. }
+            | StudyIR::NonlinearDispersion { dynamics, .. }
             | StudyIR::Eigenmodes { dynamics, .. }
             | StudyIR::FrequencyResponse { dynamics, .. } => Some(dynamics),
             StudyIR::Relaxation { dynamics, .. } => dynamics.as_ref(),
@@ -2039,6 +2159,7 @@ impl StudyIR {
             | StudyIR::AntennaFieldSolve { sampling, .. }
             | StudyIR::TimeEvolution { sampling, .. }
             | StudyIR::Relaxation { sampling, .. }
+            | StudyIR::NonlinearDispersion { sampling, .. }
             | StudyIR::Eigenmodes { sampling, .. }
             | StudyIR::FrequencyResponse { sampling, .. }
             | StudyIR::Hysteresis { sampling, .. }
@@ -2054,6 +2175,7 @@ impl StudyIR {
             | StudyIR::AntennaFieldSolve { sampling, .. }
             | StudyIR::TimeEvolution { sampling, .. }
             | StudyIR::Relaxation { sampling, .. }
+            | StudyIR::NonlinearDispersion { sampling, .. }
             | StudyIR::Eigenmodes { sampling, .. }
             | StudyIR::FrequencyResponse { sampling, .. }
             | StudyIR::Hysteresis { sampling, .. }
@@ -2068,6 +2190,7 @@ impl StudyIR {
             StudyIR::FieldOnly { .. }
             | StudyIR::AntennaFieldSolve { .. }
             | StudyIR::TimeEvolution { .. }
+            | StudyIR::NonlinearDispersion { .. }
             | StudyIR::Eigenmodes { .. }
             | StudyIR::FrequencyResponse { .. }
             | StudyIR::Hysteresis { .. }
@@ -2103,7 +2226,8 @@ impl StudyIR {
                     mechanics.as_ref()
                 })
             }),
-            StudyIR::Eigenmodes { dynamics, .. }
+            StudyIR::NonlinearDispersion { dynamics, .. }
+            | StudyIR::Eigenmodes { dynamics, .. }
             | StudyIR::FrequencyResponse { dynamics, .. } => {
                 let DynamicsIR::Llg { mechanics, .. } = dynamics;
                 mechanics.as_ref()
