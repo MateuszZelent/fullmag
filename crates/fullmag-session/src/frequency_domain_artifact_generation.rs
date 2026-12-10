@@ -316,6 +316,13 @@ impl GenerationCapture {
             _ => Err(invalid("generation capture layout does not match its schema")),
         }
     }
+    /// Inspect the captured member's regular file without reading its payload.
+    pub fn stored_member_length(&self, root: &Path, relative: &str) -> Option<u64> {
+        let declared = self.commit.content.members.get(relative)?;
+        let metadata = fs::symlink_metadata(self.checked_member_path(root, relative).ok()?).ok()?;
+        (metadata.is_file() && metadata.len() == declared.byte_length).then_some(declared.byte_length)
+    }
+
     pub fn ensure_current(&self, root: &Path) -> io::Result<()> {
         let current = capture(root)?.ok_or_else(|| invalid("generation commit disappeared"))?;
         if current.commit_digest != self.commit_digest || current.commit != self.commit || current.layout != self.layout {

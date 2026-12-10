@@ -64,7 +64,7 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
       catalogRevision,
     });
   const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
-    findCatalogRunForSource(s.runs, activeSource),
+    findCatalogRunForSource(s.runs, activeSource, s),
   );
   const windowDiagnostics = useEigensolveSelector((s) => s.windowDiagnostics);
   const scopedWindowCompleteness =

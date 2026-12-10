@@ -135,7 +135,7 @@ export function HysteresisCenterWorkspace({
     [activeSource, focus, preferredStageId],
   );
   const targetKey = target
-    ? `${target.sourceId}:${target.runId}:${target.folderPath ?? ""}:${target.stageId}:${reloadToken}`
+    ? `${target.sourceId}:${target.runId}:${target.projectId ?? ""}:${target.folderPath ?? ""}:${target.stageId}:${reloadToken}`
     : null;
 
   const effectiveLoadDeps = useMemo<HysteresisSessionlessLoadDeps>(

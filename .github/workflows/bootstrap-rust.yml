@@ -229,6 +229,14 @@ jobs:
           cargo test --locked -p fullmag-workspace --lib material_catalog
           cargo test --locked -p fullmag-application --lib script_source_capture
 
+      - name: Verify Analyze catalog, session scope and stored eigenvectors
+        env:
+          RUST_MIN_STACK: 16777216
+        run: |
+          cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::run_catalog::tests::
+          cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::analysis::sessionless_data::tests::
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::data::fields::tests::eigen_mode_metadata_returns_404_for_spectrum_only_mode_and_500_for_orphaned_payload -- --exact
+
       - name: Run shared accepted-inspection read contracts
         run: |
           cargo test -p fullmag-session --lib read_transaction

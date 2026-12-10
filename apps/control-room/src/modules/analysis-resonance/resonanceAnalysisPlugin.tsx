@@ -11,6 +11,7 @@ import {
   analysisContextStore,
   mapProductKindToDatasetKind,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
   useDerivedDatasetRegistry,
   type AnalyzeModulePlugin,
   type AnalyzeModuleWorkspaceProps,
@@ -18,6 +19,8 @@ import {
 import {
   fetchRunScopedDatasetItems,
   fetchRunScopedDatasets,
+  fetchRunScopedEigenSpectrumV2,
+  fetchRunScopedFourierSpectrumV1,
   fetchRunScopedMagneticResponseSweep,
 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { Badge } from "@/shared/ui/Badge";
@@ -36,6 +39,7 @@ import { resonanceModuleStore, useResonanceSelector } from "./resonanceStore";
 function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Element {
   const kernel = useContext(KernelContext);
   const kernelApi = kernel?.api;
+  const analysisContext = useAnalysisContextStore();
   const derivedRegistry = useDerivedDatasetRegistry();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
@@ -70,10 +74,14 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
     }
   }, [activeSource?.id]);
 
-  // Load native eigen_spectrum modes for saved-run / active-study so Virtual Antenna / mu-BLS
-  // operates on simulated modes whenever published by the solver.
+  // Load native eigen_spectrum modes & magnetic response sweep for saved-run / active-study
+  // so Virtual Antenna / mu-BLS operates on simulated modes whenever published by the solver.
   useEffect(() => {
     if (!activeSource || (activeSource.kind !== "saved-run" && activeSource.kind !== "active-study")) {
+      resonanceModuleStore.patchState({
+        nativeEigenModes: { sourceId: null, modes: [] },
+        nativeResponseSweep: { sourceId: null, payload: null },
+      });
       return;
     }
     const pinnedSourceId = activeSource.id;
@@ -108,29 +116,81 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
         });
       });
 
-    void fetchRunScopedDatasets(runId, query, clientTarget, { signal: controller.signal })
-      .then(async (catalog) => {
-        if (!alive || controller.signal.aborted) return;
+    const loadResonanceEigenModes = async () => {
+      try {
+        const catalog = await fetchRunScopedDatasets(runId, query, clientTarget, {
+          signal: controller.signal,
+        });
         const eigenDs = (catalog?.items ?? []).find(
           (ds) =>
             mapProductKindToDatasetKind(ds.product_kind, ds.title ?? "") === "eigen_spectrum" ||
             ds.product_kind === "modal_eigen",
         );
-        if (!eigenDs) {
-          resonanceModuleStore.patchState({
-            nativeEigenModes: { sourceId: pinnedSourceId, modes: [] },
-          });
-          return;
+        if (eigenDs) {
+          const allItems: unknown[] = [];
+          let cursor: string | undefined;
+          const seenCursors = new Set<string>();
+          for (let pageIdx = 0; pageIdx < 20; pageIdx += 1) {
+            const page = await fetchRunScopedDatasetItems(
+              runId,
+              eigenDs.dataset_id,
+              { ...query, limit: 200, ...(cursor ? { cursor } : {}) },
+              clientTarget,
+              { signal: controller.signal },
+            );
+            if (Array.isArray(page?.items) && page.items.length > 0) {
+              allItems.push(...page.items);
+            }
+            const nextCursor =
+              typeof page?.next_cursor === "string" && page.next_cursor.trim().length > 0
+                ? page.next_cursor.trim()
+                : null;
+            if (!nextCursor || seenCursors.has(nextCursor) || !Array.isArray(page?.items) || page.items.length === 0) {
+              break;
+            }
+            seenCursors.add(nextCursor);
+            cursor = nextCursor;
+          }
+          const parsed = extractAntennaModesFromEigenPayload({ items: allItems });
+          if (parsed.length > 0) {
+            return parsed;
+          }
         }
-        const page = await fetchRunScopedDatasetItems(
-          runId,
-          eigenDs.dataset_id,
-          { ...query, limit: 200 },
-          clientTarget,
-          { signal: controller.signal },
-        );
+      } catch (err) {
+        if (controller.signal.aborted) throw err;
+      }
+
+      if (runId !== "current" && runId !== "run:current") {
+        const targetFieldT = resonanceModuleStore.get().material.H0_mT * 1e-3;
+        const specV2 = await fetchRunScopedEigenSpectrumV2(runId, query, clientTarget, {
+          signal: controller.signal,
+        }).catch(() => null);
+        if (specV2?.status === "ready" && specV2.payload) {
+          const parsed = extractAntennaModesFromEigenPayload(specV2.payload, {
+            targetFieldT,
+          });
+          if (parsed.length > 0) {
+            return parsed;
+          }
+        }
+        const fourierV1 = await fetchRunScopedFourierSpectrumV1(runId, query, clientTarget, {
+          signal: controller.signal,
+        }).catch(() => null);
+        if (fourierV1?.status === "ready" && fourierV1.payload) {
+          const parsed = extractAntennaModesFromEigenPayload(fourierV1.payload, {
+            targetFieldT,
+          });
+          if (parsed.length > 0) {
+            return parsed;
+          }
+        }
+      }
+      return [];
+    };
+
+    void loadResonanceEigenModes()
+      .then((parsed) => {
         if (!alive || controller.signal.aborted) return;
-        const parsed = extractAntennaModesFromEigenPayload({ modes: page?.items ?? [] });
         resonanceModuleStore.patchState({
           nativeEigenModes: { sourceId: pinnedSourceId, modes: parsed },
         });
@@ -245,7 +305,7 @@ function ResonanceCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Elem
           <Button
             size="sm"
             variant="ghost"
-            onClick={() => analysisContextStore.setAnalyticOnlyNotice(false)}
+            onClick={() => analysisContext.setAnalyticOnlyNotice(false)}
           >
             Dismiss
           </Button>
