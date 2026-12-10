@@ -1992,9 +1992,8 @@ where
     #[cfg(target_os = "linux")]
     let failed_reap = |status: ExitStatus, identity: &owned_worker_process::LinuxPreReapIdentity, cleanup: bool, reason: &str| {
         if let Some(observation) = observation {
-            let _ = observation.bind_child(identity);
             if cleanup { observation.confirm_cleanup(); }
-            else { observation.publish_reaped(status, identity.process_id, Some(&identity.start_token), false, false, Some(reason)); }
+            else { observation.publish_failed_spawn(status, identity, reason); }
         }
     };
     let child = OwnedWorkerProcess::spawn_with_reap_observer(&mut command, cpu_ids, cpu_rate_limit, linux_cgroup,

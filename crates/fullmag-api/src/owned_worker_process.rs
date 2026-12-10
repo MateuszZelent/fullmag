@@ -16,12 +16,34 @@ mod startup_gate;
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug)]
 pub(super) struct LinuxPreReapIdentity {
+    exited_before_admission: bool,
     pub(super) process_id: u32,
     pub(super) start_token: String,
     pub(super) cgroup_path: Option<std::path::PathBuf>,
     pub(super) cgroup_identity: Option<(u64, u64)>,
     pub(super) cgroup_root_path: Option<std::path::PathBuf>,
     pub(super) cgroup_root_identity: Option<(u64, u64)>,
+}
+
+#[cfg(target_os = "linux")]
+fn unreaped_child_exited(pid: u32) -> io::Result<bool> {
+    if pid == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid child PID"));
+    }
+    // SAFETY: waitid writes one initialized siginfo_t for our exact child.
+    // WNOWAIT preserves its authoritative status for the normal reap observer.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID, pid, &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { info.si_pid() } == pid as libc::pid_t
+        && matches!(info.si_code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED))
 }
 
 #[cfg(target_os = "linux")]
@@ -33,6 +55,7 @@ fn capture_linux_pre_reap_identity(
     let end = stat.rfind(')').ok_or_else(|| io::Error::other("worker stat command terminator missing"))?;
     let start = stat[end + 1..].split_whitespace().nth(19)
         .ok_or_else(|| io::Error::other("worker pre-reap start time missing"))?;
+    let mut exited_before_admission = false;
     let cgroup_binding = if let Some(cgroup) = owned_cgroup {
         let membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
         let unified = membership.lines().find_map(|line| line.strip_prefix("0::"))
@@ -43,14 +66,22 @@ fn capture_linux_pre_reap_identity(
             .ok_or_else(|| io::Error::other("worker cgroup is not a private owned child"))?;
         if uuid::Uuid::parse_str(uuid).is_err() { return Err(io::Error::other("worker cgroup leaf identity invalid")); }
         let binding = cgroup.recovery_identity()?;
-        if binding.path.file_name().and_then(|value| value.to_str()) != Some(name)
-            || !cgroup.contains_pid(pid)?
-        {
+        if binding.path.file_name().and_then(|value| value.to_str()) != Some(name) {
             return Err(io::Error::other("worker PID is outside its exact private cgroup identity"));
+        }
+        if !cgroup.contains_pid(pid)? {
+            // A zombie has already left cgroup.procs. Only a confirmed exit
+            // of this exact child can enter the failed-launch reap path.
+            if !unreaped_child_exited(pid)? {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+                    "live worker PID is outside its assigned CPU quota cgroup"));
+            }
+            exited_before_admission = true;
         }
         Some(binding)
     } else { None };
     Ok(LinuxPreReapIdentity {
+        exited_before_admission,
         process_id: pid,
         start_token: format!("linux-starttime-{start}"),
         cgroup_path: cgroup_binding.as_ref().map(|binding| binding.path.clone()),
@@ -123,7 +154,12 @@ impl OwnedWorkerProcess {
                 let mut retries = 0u64;
                 loop {
                     match capture_linux_pre_reap_identity(child.id(), linux_cgroup.as_ref()) {
-                        Ok(identity) => break (identity, failure),
+                        Ok(identity) => {
+                            if identity.exited_before_admission {
+                                failure.get_or_insert_with(|| "worker exited before CPU quota admission".into());
+                            }
+                            break (identity, failure);
+                        }
                         Err(error) => {
                             if failure.is_none() {
                                 let mut reason = format!("capture worker pre-reap identity: {error}");
@@ -518,6 +554,24 @@ mod linux_cpu_affinity_tests {
     use super::{linux_cpu_affinity_words, linux_kernel_affinity_mask_bytes, OwnedWorkerProcess};
     use std::collections::BTreeSet;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn early_exit_proof_never_admits_a_live_child_or_consumes_its_wait_status() {
+        let mut child = Command::new("sh")
+            .args(["-c", "read ignored; exit 23"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(!super::unreaped_child_exited(child.id()).unwrap());
+        drop(child.stdin.take());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !super::unreaped_child_exited(child.id()).unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(child.wait().unwrap().code(), Some(23));
+        assert!(super::unreaped_child_exited(child.id()).is_err());
+    }
 
     #[test]
     fn cpu_ids_form_a_dynamic_mask_with_the_kernel_minimum_width() {

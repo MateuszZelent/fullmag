@@ -287,6 +287,7 @@ jobs:
           cargo test -p fullmag-api --bin fullmag-api docker_startup::tests
           cargo test --locked -p fullmag-api --bin fullmag-api stage_recovery --no-fail-fast
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::tests::signaled_solver_exit_stays_failed_until_an_explicit_retry -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor owned_worker_process::linux_cpu_affinity_tests::early_exit_proof_never_admits_a_live_child_or_consumes_its_wait_status -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::tests::started_solver_exit_137_does_not_schedule_automatic_retry -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::accepted_worker_exit_observation::tests::supervisor_loss_proof_requires_the_exact_persisted_cgroup_identity -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::accepted_worker_exit_observation::tests::committed_supervisor_loss_receipt_archives_active_proof_after_restart -- --exact

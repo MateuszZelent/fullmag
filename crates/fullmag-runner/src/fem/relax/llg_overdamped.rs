@@ -250,7 +250,7 @@ fn save_fem_llg_checkpoint(
     field_schedules: &[OutputSchedule],
     stats: &StepStats,
 ) -> Result<(), RunError> {
-    let magnetization = backend.copy_m(node_count)?;
+    let magnetization = super::snapshots::copy_native_fem_field_snapshot(backend, "m", node_count)?;
     let payload = encode_fem_llg_magnetization(&magnetization)?;
     let metadata = fem_llg_recovery_metadata(
         plan,
@@ -483,7 +483,9 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             accepted_time_s,
             f64::from_bits(metadata.waveform_origin_time_bits),
         )?;
-        let restored_payload = encode_fem_llg_magnetization(&backend.copy_m(node_count)?)?;
+        let restored_payload = encode_fem_llg_magnetization(
+            &super::snapshots::copy_native_fem_field_snapshot(backend, "m", node_count)?,
+        )?;
         if restored_payload != payload {
             return Err(RunError {
                 message: "native FEM accepted-state restore changed magnetization checkpoint bits".into(),
@@ -623,10 +625,8 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             .as_ref()
             .and_then(|control| control.stop.max_steps)
             .is_some_and(|max_steps| current_stats.step >= max_steps);
-    while !cancelled
-        && !paused
+    while !cancelled && !paused && current_time < until_seconds
         && !restored_max_steps_reached
-        && current_time < until_seconds
         && !at_physical_end(current_time)
     {
         if pending_initial_snapshot {

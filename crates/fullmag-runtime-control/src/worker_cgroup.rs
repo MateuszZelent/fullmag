@@ -902,7 +902,7 @@ fn poisoned_lock_error() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_cpu_max, parse_cgroup_populated, parse_cpu_max, require_cgroup_empty_events,
+        format_cpu_max, parse_cgroup_populated, parse_cpu_max, require_empty_cgroup_events,
         require_cpu_controller, validate_recovery_child_identity, FileIdentity,
         LinuxWorkerCgroupIdentity,
     };
@@ -942,10 +942,10 @@ mod tests {
     #[test]
     fn recovered_tree_rejects_populated_cgroup_and_changed_child_inode() {
         assert_eq!(
-            require_cgroup_empty_events("populated 1\n").unwrap_err().kind(),
+            require_empty_cgroup_events("populated 1\n").unwrap_err().kind(),
             ErrorKind::PermissionDenied
         );
-        assert!(require_cgroup_empty_events("populated 0\n").is_ok());
+        assert!(require_empty_cgroup_events("populated 0\n").is_ok());
 
         let expected = LinuxWorkerCgroupIdentity {
             root_path: "/delegated".into(),

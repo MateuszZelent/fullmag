@@ -363,6 +363,21 @@ impl ObservationPublisher {
         Ok(())
     }
 
+    /// The failed-launch cleanup callback already owns a real wait status.
+    /// Carry its pre-reap identity into the raw observation without trying
+    /// to re-open the dead PID or publishing a synthetic live identity.
+    pub(super) fn publish_failed_spawn(
+        &self,
+        status: ExitStatus,
+        identity: &super::owned_worker_process::LinuxPreReapIdentity,
+        reason: &str,
+    ) {
+        *self.child_identity.borrow_mut() = Some(identity.clone());
+        self.publish_reaped(
+            status, identity.process_id, Some(&identity.start_token), false, false, Some(reason),
+        );
+    }
+
     pub(super) fn publish_reaped(
         &self, status: ExitStatus, process_id: u32, process_start_token: Option<&str>,
         timed_out: bool, stop_requested: bool, control_failure_reason: Option<&str>,
@@ -654,6 +669,37 @@ fn persist_slot_record(directory: &File, name: &str, bytes: &[u8]) -> Result<()>
     Ok(())
 }
 
+/// A previous recovery process may have published the removal proof and
+/// exited before committing the receipt. Reuse only that exact proof.
+fn finish_tree_drain_proof(
+    directory: &File,
+    mut empty: fullmag_session::FmsWorkerTreeDrainProof,
+) -> Result<fullmag_session::FmsWorkerTreeDrainProof> {
+    empty.validate()?;
+    if empty.cgroup_removed_at.is_some() {
+        bail!("expected the empty observation before removal");
+    }
+    match open_relative(directory, SUPERVISOR_LOSS_FILE, false) {
+        Ok(mut file) => {
+            let saved: fullmag_session::FmsWorkerTreeDrainProof =
+                serde_json::from_slice(&read_file(&mut file, MAX_BYTES)?)?;
+            saved.validate()?;
+            empty.cgroup_removed_at = saved.cgroup_removed_at;
+            if empty.cgroup_removed_at.is_none() || empty != saved {
+                bail!("persisted removal proof differs from the observed empty worker tree");
+            }
+        }
+        Err(error) if error.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) => {
+            empty.cgroup_removed_at = Some(chrono::Utc::now());
+        }
+        Err(error) => return Err(error).context("read the final worker tree-drain proof"),
+    }
+    empty.validate()?;
+    persist_slot_record(directory, SUPERVISOR_LOSS_FILE, &serde_json::to_vec(&empty)?)?;
+    Ok(empty)
+}
+
 fn tree_proof_matches_identity(
     proof: &fullmag_session::FmsWorkerTreeDrainProof,
     identity: &WorkerProcessIdentity,
@@ -911,11 +957,8 @@ pub(super) fn recover_lost_supervisor_tree(
     if !fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroup::confirm_removed_exact(&cgroup)? {
         bail!("exact worker cgroup remained after empty-only removal");
     }
-    let mut proof = empty_proof;
-    proof.cgroup_removed_at = Some(chrono::Utc::now());
-    proof.validate()?;
+    let proof = finish_tree_drain_proof(&directory, empty_proof)?;
     tree_proof_matches_identity(&proof, &identity, &store_id, &owner_sha256, &worker_identity_sha256, lease.heartbeat_sequence, stop_requested)?;
-    persist_slot_record(&directory, SUPERVISOR_LOSS_FILE, &serde_json::to_vec(&proof)?)?;
     let proof_sha256 = fullmag_session::canonical_json_sha256(&serde_json::to_value(&proof)?);
     let receipt = worker_loss_receipt(&identity, &lease, stop_requested, proof_sha256)?;
     if let Some(existing) = store.read_worker_process_exit_receipt(run_id, &receipt.receipt_id)? {
@@ -1011,6 +1054,7 @@ fn archive_tree_drain_slot(
 ) -> Result<()> {
     let mut confirm_removed = |identity: &fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroupIdentity| {
         fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroup::confirm_removed_exact(identity)
+            .context("verify removal of the exact worker cgroup before archiving")
     };
     archive_tree_drain_slot_with(store, slot_path, receipt, None, &mut confirm_removed)
 }
@@ -1083,6 +1127,7 @@ pub(super) fn confirm_tree_drain_archive(
 ) -> Result<()> {
     let mut confirm_removed = |identity: &fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroupIdentity| {
         fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroup::confirm_removed_exact(identity)
+            .context("verify removal of the archived worker cgroup")
     };
     confirm_tree_drain_archive_with(store, receipt, None, &mut confirm_removed)
 }
@@ -1168,7 +1213,7 @@ fn archive_canonical_slot(store: &SessionStore, slot_path: &Path, current_scope:
     let receipt = store.read_worker_process_exit_receipt(raw.claim.run_id.as_str(), &expected.receipt_id)?
         .context("raw wait observation cannot be archived before canonical receipt publication")?;
     raw.validate_receipt(&receipt)?;
-    let entries = fs::read_dir(slot_path)?.take(4).collect::<std::io::Result<Vec<_>>>()?;
+    let entries = fs::read_dir(slot_path)?.take(5).collect::<std::io::Result<Vec<_>>>()?;
     if !matches!(entries.len(), 3 | 4) || entries.iter().any(|entry| {
         let name = entry.file_name();
         name != SLOT_OWNER_FILE && name != OBSERVATION_FILE && name != CLEANUP_FILE
@@ -1488,20 +1533,21 @@ mod tests {
             populated_zero_observed_at: observed_empty_at,
             cgroup_removed_at: None,
         };
-        let mut final_proof = empty_proof.clone();
-        final_proof.cgroup_removed_at = Some(observed_empty_at + chrono::Duration::milliseconds(1));
         empty_proof.validate().unwrap();
-        final_proof.validate().unwrap();
         fs::write(
             slot.path.join(SUPERVISOR_LOSS_EMPTY_FILE),
             serde_json::to_vec(&empty_proof).unwrap(),
         )
         .unwrap();
-        fs::write(
-            slot.path.join(SUPERVISOR_LOSS_FILE),
-            serde_json::to_vec(&final_proof).unwrap(),
-        )
-        .unwrap();
+        // A crash between the final proof and the receipt must preserve the
+        // original removal timestamp and digest when the scheduler restarts.
+        fs::remove_dir(&cgroup_path).unwrap();
+        let directory = open_slot(&slot.path).unwrap();
+        let final_proof = finish_tree_drain_proof(&directory, empty_proof.clone()).unwrap();
+        assert_eq!(finish_tree_drain_proof(&directory, empty_proof.clone()).unwrap(), final_proof);
+        let mut foreign = empty_proof;
+        foreign.cgroup_inode += 1;
+        assert!(finish_tree_drain_proof(&directory, foreign).is_err());
         let proof_sha256 = fullmag_session::canonical_json_sha256(&serde_json::to_value(&final_proof).unwrap());
         let receipt = worker_loss_receipt(&identity, &identity.lease, false, proof_sha256).unwrap();
         let receipt_path = fullmag_session::repository_path::checked_path(store.root(), &receipt.relative_path().unwrap()).unwrap();
@@ -1513,7 +1559,6 @@ mod tests {
             .unwrap();
 
         // Simulate process death after the canonical receipt commit, before rename.
-        fs::remove_dir(&cgroup_path).unwrap();
         let fake_delegation_root = cgroup_root.clone();
         let mut exact_empty_tree = |observed: &fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroupIdentity| {
             Ok(observed == &cgroup && !observed.path.exists())
