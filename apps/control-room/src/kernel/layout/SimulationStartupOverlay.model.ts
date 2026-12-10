@@ -6,6 +6,8 @@ import type { KernelApi } from "../types";
 export type SimulationStartupOverlayState = SimulationPreparationViewModel & {
   /** Why a queued preparation cannot be admitted, when the host reports it. */
   readonly admissionBlocker?: string | null;
+  /** Refreshes the authoritative preparation snapshot while an exact retry is acknowledged. */
+  readonly refetchPreparation?: () => void;
 };
 
 export interface SimulationStartupOverlayOptions {

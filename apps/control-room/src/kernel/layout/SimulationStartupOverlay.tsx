@@ -23,6 +23,7 @@ import { useKernel } from "../KernelContext";
 import { statusRefreshIntervalMs } from "../realtime/communicationPolicy";
 import { useRealtimeConnection } from "../realtime/useRealtimeConnection";
 import { SimulationPreparationFailureDialog } from "./SimulationPreparationFailureDialog";
+import { requestStageRecoveryDialogOpen } from "./stageRecoveryDialogRequest";
 
 import { usePlatformComputeNodesResource } from "../resources/runtimeExplorerResources";
 import { useSessionStatusSelector } from "../resources/useSessionStatus";
@@ -80,8 +81,12 @@ function useAllowMissingSessionSmoke(): boolean {
 }
 
 export function SimulationStartupOverlayView({
+  managedRecoveryActive = false,
+  managedRecoveryResolved = false,
   state,
 }: {
+  readonly managedRecoveryActive?: boolean;
+  readonly managedRecoveryResolved?: boolean;
   state: SimulationStartupOverlayState;
 }) {
   // Reading state the backend already has (a page reload) is not preparation;
@@ -96,6 +101,8 @@ export function SimulationStartupOverlayView({
   return (
     <SimulationPreparationWindow
       key={preparationId}
+      managedRecoveryActive={managedRecoveryActive}
+      managedRecoveryResolved={managedRecoveryResolved}
       preparationId={preparationId}
       state={state}
     />
@@ -103,9 +110,13 @@ export function SimulationStartupOverlayView({
 }
 
 function SimulationPreparationWindow({
+  managedRecoveryActive,
+  managedRecoveryResolved,
   preparationId,
   state,
 }: {
+  readonly managedRecoveryActive: boolean;
+  readonly managedRecoveryResolved: boolean;
   preparationId: string;
   state: SimulationStartupOverlayState;
 }) {
@@ -360,14 +371,20 @@ function SimulationPreparationWindow({
               <footer className="fm-simulation-startup__footer">
                 <p>
                   {state.failure
-                    ? "Preparation failed. Review the diagnostics before starting again."
+                    ? managedRecoveryActive
+                      ? "Preparation failed. The study remains paused while you review recovery options."
+                      : "Preparation failed. Review the diagnostics before starting again."
                     : state.kind === "resource-error"
                       ? "Preparation status is unavailable. Check the backend connection."
                       : "Preparation continues in the background, even when this window is closed."}
                 </p>
                 {(state.failure && state.preparation) ||
                 state.kind === "resource-error" ? (
-                  <SimulationPreparationFailureActions state={state} />
+                  <SimulationPreparationFailureActions
+                    managedRecoveryActive={managedRecoveryActive}
+                    managedRecoveryResolved={managedRecoveryResolved}
+                    state={state}
+                  />
                 ) : null}
               </footer>
             </AccordionContent>
@@ -502,8 +519,12 @@ function resolveProgressValueText(
 }
 
 function SimulationPreparationFailureActions({
+  managedRecoveryActive,
+  managedRecoveryResolved,
   state,
 }: {
+  readonly managedRecoveryActive: boolean;
+  readonly managedRecoveryResolved: boolean;
   state: SimulationStartupOverlayState;
 }) {
   const snapshot = state.preparation;
@@ -519,14 +540,20 @@ function SimulationPreparationFailureActions({
   return (
     <SimulationPreparationFailureAttempt
       key={failureIdentity}
+      managedRecoveryActive={managedRecoveryActive}
+      managedRecoveryResolved={managedRecoveryResolved}
       state={state}
     />
   );
 }
 
 function SimulationPreparationFailureAttempt({
+  managedRecoveryActive,
+  managedRecoveryResolved,
   state,
 }: {
+  readonly managedRecoveryActive: boolean;
+  readonly managedRecoveryResolved: boolean;
   state: SimulationStartupOverlayState;
 }) {
   const kernel = useKernel();
@@ -534,7 +561,13 @@ function SimulationPreparationFailureAttempt({
   const [copyState, setCopyState] = useState<"copied" | "failed" | "idle">(
     "idle",
   );
-  const [dialogOpen, setDialogOpen] = useState(false);
+  const [dialogPreference, setDialogOpen] = useState<boolean | null>(null);
+  const [observedManagedFailure, setObservedManagedFailure] = useState(false);
+  if (managedRecoveryActive && !observedManagedFailure) setObservedManagedFailure(true);
+  const dialogOpen = dialogPreference ?? Boolean(
+    snapshot && state.failure && managedRecoveryResolved &&
+    !managedRecoveryActive && !observedManagedFailure,
+  );
   const diagnosticReport = snapshot
     ? serializeSimulationPreparationDiagnostics(snapshot)
     : "";
@@ -566,22 +599,27 @@ function SimulationPreparationFailureAttempt({
                   : "Copy diagnostics"}
             </Button>
             <Button
-              onClick={() => setDialogOpen(true)}
+              onClick={() => {
+                if (managedRecoveryActive) requestStageRecoveryDialogOpen();
+                else setDialogOpen(true);
+              }}
               size="sm"
               type="button"
             >
-              View error details
+              {managedRecoveryActive ? "View recovery details" : "View error details"}
             </Button>
           </>
         ) : null}
-        <Button
-          onClick={openDiagnostics}
-          size="sm"
-          type="button"
-          variant="primary"
-        >
-          Open full diagnostics
-        </Button>
+        {!managedRecoveryActive ? (
+          <Button
+            onClick={openDiagnostics}
+            size="sm"
+            type="button"
+            variant="secondary"
+          >
+            Open full diagnostics
+          </Button>
+        ) : null}
       </div>
       <SimulationPreparationFailureDialog
         copyState={copyState}
@@ -672,7 +710,10 @@ export function useSimulationStartupOverlayState(): SimulationStartupOverlayStat
     );
   }, [startupRefetch, shouldRefresh]);
 
-  return visibleState;
+  return {
+    ...visibleState,
+    refetchPreparation: preparation.refetch,
+  };
 }
 
 function scheduleRepeatingTimeout(

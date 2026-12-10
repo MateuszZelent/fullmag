@@ -401,6 +401,9 @@ jobs:
             CONTROL_ROOM_MTJ_FIXTURE_LANE=fdm \
             pnpm --dir apps/control-room run smoke:mtj-authoring-ui
           pnpm --dir apps/control-room run smoke:inspector
+          CONTROL_ROOM_INSPECTOR_STAGE_RECOVERY=1 \
+            CONTROL_ROOM_INSPECTOR_REPORT_DIR="$CONTROL_ROOM_INSPECTOR_REPORT_DIR/stage-recovery" \
+            pnpm --dir apps/control-room run smoke:inspector
           CONTROL_ROOM_INSPECTOR_MATERIAL_AUDIT=1 \
             CONTROL_ROOM_INSPECTOR_REPORT_DIR="$CONTROL_ROOM_INSPECTOR_REPORT_DIR/material-regions" \
             pnpm --dir apps/control-room run smoke:inspector

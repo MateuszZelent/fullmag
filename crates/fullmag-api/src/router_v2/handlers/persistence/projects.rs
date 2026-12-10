@@ -881,6 +881,7 @@ pub async fn command_batch(
         }
         ProjectBatchCommandAction::Retry => fullmag_session::FmsBatchCommandAction::Retry,
     };
+    let wake_state = state.clone();
     let result = tokio::task::spawn_blocking(move || {
         let store_root = state
             .submit_store_root
@@ -1087,6 +1088,15 @@ pub async fn command_batch(
     })
     .await
     .map_err(|error| ApiError::internal(format!("batch command task failed: {error}")))??;
+    if let Some(task) = result.1.retry.as_ref().map(|retry| &retry.task) {
+        let _ = crate::live_accepted_projection::wake_after_exact_retry(
+            &wake_state,
+            &task.run_id,
+            &task.task_id,
+            task.catalog_revision,
+        )
+        .await;
+    }
     Ok((result.0, Json(result.1)))
 }
 
@@ -1531,6 +1541,178 @@ pub async fn cancel_run_task(
     Ok((result.0, Json(result.1)))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunTaskRetryCandidate {
+    pub(crate) catalog_revision: u64,
+    pub(crate) attempt_id: String,
+    pub(crate) ownership_epoch: u64,
+}
+
+/// Read-only eligibility check shared by current-simulation retry discovery
+/// and the durable project retry command. The returned attempt identity is
+/// advisory until the write path revalidates it under the store writer lock.
+pub(crate) fn validate_run_task_retry_in_store(
+    store: &fullmag_session::SessionStore,
+    transaction: &fullmag_session::ReadTransaction,
+    project_id: &ProjectId,
+    run_id: &RunId,
+    task_id: &TaskId,
+    expected_catalog_revision: Option<u64>,
+) -> Result<RunTaskRetryCandidate, ApiError> {
+    let run_intent = store
+        .read_run_intent(run_id.as_str())
+        .map_err(|error| ApiError::internal(format!("reading accepted run intent: {error:#}")))?
+        .ok_or_else(|| ApiError::not_found("accepted run intent is missing"))?;
+    let specification: RunSpecification = serde_json::from_value(run_intent.specification)
+        .map_err(|error| ApiError::internal(format!("invalid durable RunSpec: {error}")))?;
+    if specification.snapshot.project_id != *project_id {
+        return Err(ApiError::conflict("run belongs to another project"));
+    }
+    let candidate = retry_run_task_candidate_in_store(
+        store,
+        run_id,
+        task_id,
+        expected_catalog_revision,
+    )?;
+    if store
+        .list_retry_decisions(run_id.as_str())
+        .map_err(|error| ApiError::internal(format!("reading existing retry decisions: {error:#}")))?
+        .iter()
+        .any(|decision| {
+            decision.task_id == task_id.as_str()
+                && decision.attempt_id == candidate.attempt_id
+                && decision.ownership_epoch == candidate.ownership_epoch
+        })
+    {
+        return Err(ApiError::conflict_with_code(
+            "run_task_retry_already_decided",
+            "a durable decision already exists for the current attempt",
+        ));
+    }
+    let decision = retry_decision_for_candidate(
+        run_id,
+        task_id,
+        &candidate,
+        "retry-validation",
+    );
+    ensure_retry_terminal_proof(store, &decision)?;
+    if store
+        .read_active_resource_lease_for_retry_decision_readonly(&decision, transaction)
+        .map_err(|error| ApiError::internal(format!("checking retry lease: {error:#}")))?
+        .is_some()
+    {
+        return Err(ApiError::conflict_with_code(
+            "run_task_retry_lease_active",
+            "the previous worker lease is still active; refresh after reconciliation",
+        ));
+    }
+    Ok(candidate)
+}
+
+fn retry_run_task_candidate_in_store(
+    store: &fullmag_session::SessionStore,
+    run_id: &RunId,
+    task_id: &TaskId,
+    expected_catalog_revision: Option<u64>,
+) -> Result<RunTaskRetryCandidate, ApiError> {
+    let catalog = store
+        .read_run_catalog(run_id.as_str())
+        .map_err(|error| ApiError::internal(format!("reading run catalog for retry: {error:#}")))?
+        .ok_or_else(|| ApiError::conflict("task catalog has not been materialized"))?;
+    if expected_catalog_revision.is_some_and(|expected| catalog.revision != expected) {
+        let expected = expected_catalog_revision.unwrap_or_default();
+        return Err(ApiError::conflict_with_code(
+            "run_task_retry_revision_conflict",
+            format!(
+                "task catalog revision changed from {} to {}; refresh before retrying",
+                expected, catalog.revision
+            ),
+        ));
+    }
+    let task = catalog
+        .tasks
+        .iter()
+        .find(|task| task.task_id == task_id.as_str())
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("task is missing from the run catalog"))?;
+    if !matches!(
+        task.lifecycle,
+        fullmag_session::FmsTaskLifecycle::Failed
+            | fullmag_session::FmsTaskLifecycle::Interrupted
+    ) {
+        return Err(ApiError::conflict_with_code(
+            "run_task_retry_state_conflict",
+            "only failed or interrupted tasks can be retried",
+        ));
+    }
+    let (Some(attempt_id), Some(ownership_epoch), Some(resource_id)) = (
+        task.attempt_id.as_deref(),
+        task.ownership_epoch,
+        task.resource_id.as_deref(),
+    ) else {
+        return Err(ApiError::conflict_with_code(
+            "run_task_retry_terminal_proof_required",
+            "retry requires a reconciled task attempt and resource identity",
+        ));
+    };
+
+    let matching_receipts = store
+        .list_worker_process_exit_receipts(run_id.as_str())
+        .map_err(|error| ApiError::internal(format!("reading worker exit receipts: {error:#}")))?
+        .into_iter()
+        .filter(|receipt| {
+            receipt.task_id == task_id.as_str()
+                && receipt.attempt_id == attempt_id
+                && receipt.ownership_epoch == ownership_epoch
+                && receipt.run_id == run_id.as_str()
+                && receipt.resource_id == resource_id
+        })
+        .collect::<Vec<_>>();
+    if matching_receipts.len() != 1 {
+        return Err(ApiError::conflict_with_code(
+            "run_task_retry_terminal_proof_required",
+            "retry requires one durable process-exit receipt for the current attempt",
+        ));
+    }
+    let receipt = matching_receipts
+        .first()
+        .ok_or_else(|| ApiError::internal("matching worker exit receipt disappeared"))?;
+    receipt
+        .validate_for_task(&task)
+        .map_err(|error| ApiError::internal(format!("invalid worker exit receipt: {error:#}")))?;
+    if receipt.status_success || receipt.stop_requested {
+        return Err(ApiError::conflict_with_code(
+            "run_task_retry_terminal_proof_required",
+            "successful or operator-stopped attempts cannot be retried",
+        ));
+    }
+    Ok(RunTaskRetryCandidate {
+        catalog_revision: catalog.revision,
+        attempt_id: attempt_id.into(),
+        ownership_epoch,
+    })
+}
+
+fn retry_decision_for_candidate(
+    run_id: &RunId,
+    task_id: &TaskId,
+    candidate: &RunTaskRetryCandidate,
+    decision_id: &str,
+) -> fullmag_session::FmsRetryDecision {
+    fullmag_session::FmsRetryDecision {
+        schema_version: fullmag_session::FMS_RETRY_DECISION_SCHEMA.into(),
+        decision_id: decision_id.into(),
+        run_id: run_id.as_str().into(),
+        task_id: task_id.as_str().into(),
+        attempt_id: candidate.attempt_id.clone(),
+        ownership_epoch: candidate.ownership_epoch,
+        trigger: fullmag_session::FmsRetryTrigger::ExplicitOperatorRequest,
+        action: fullmag_session::FmsRetryAction::Retry,
+        reason: "explicit local operator retry".into(),
+        created_at: Utc::now(),
+    }
+}
+
 #[utoipa::path(
     post,
     path = "/v2/persistence/projects/{project_id}/runs/{run_id}/tasks/{task_id}/retry",
@@ -1560,6 +1742,7 @@ pub async fn retry_run_task(
         .map_err(|error| ApiError::bad_request(format!("invalid run_id: {error}")))?;
     let task_id = TaskId::parse(task_id)
         .map_err(|error| ApiError::bad_request(format!("invalid task_id: {error}")))?;
+    let wake_state = state.clone();
     let result = tokio::task::spawn_blocking(move || {
         let store_root = state
             .submit_store_root
@@ -1570,10 +1753,17 @@ pub async fn retry_run_task(
     })
     .await
     .map_err(|error| ApiError::internal(format!("run task retry failed: {error}")))??;
+    let _ = crate::live_accepted_projection::wake_after_exact_retry(
+        &wake_state,
+        &result.1.run_id,
+        &result.1.task_id,
+        result.1.catalog_revision,
+    )
+    .await;
     Ok((result.0, Json(result.1)))
 }
 
-fn retry_run_task_in_store(
+pub(crate) fn retry_run_task_in_store(
     store: &fullmag_session::SessionStore,
     project_id: &ProjectId,
     run_id: &RunId,
@@ -1680,76 +1870,12 @@ fn retry_run_task_in_store(
         ));
     }
 
-    let catalog = store
-        .read_run_catalog(run_id.as_str())
-        .map_err(|error| ApiError::internal(format!("reading run catalog for retry: {error:#}")))?
-        .ok_or_else(|| ApiError::conflict("task catalog has not been materialized"))?;
-    if catalog.revision != request.expected_catalog_revision {
-        return Err(ApiError::conflict_with_code(
-            "run_task_retry_revision_conflict",
-            format!(
-                "task catalog revision changed from {} to {}; refresh before retrying",
-                request.expected_catalog_revision, catalog.revision
-            ),
-        ));
-    }
-    let task = catalog
-        .tasks
-        .iter()
-        .find(|task| task.task_id == task_id.as_str())
-        .cloned()
-        .ok_or_else(|| ApiError::not_found("task is missing from the run catalog"))?;
-    if !matches!(
-        task.lifecycle,
-        fullmag_session::FmsTaskLifecycle::Failed
-            | fullmag_session::FmsTaskLifecycle::Interrupted
-    ) {
-        return Err(ApiError::conflict_with_code(
-            "run_task_retry_state_conflict",
-            "only failed or interrupted tasks can be retried",
-        ));
-    }
-    let (Some(attempt_id), Some(ownership_epoch), Some(resource_id)) = (
-        task.attempt_id.as_deref(),
-        task.ownership_epoch,
-        task.resource_id.as_deref(),
-    ) else {
-        return Err(ApiError::conflict_with_code(
-            "run_task_retry_terminal_proof_required",
-            "retry requires a reconciled task attempt and resource identity",
-        ));
-    };
-
-    let mut matching_receipts = store
-        .list_worker_process_exit_receipts(run_id.as_str())
-        .map_err(|error| ApiError::internal(format!("reading worker exit receipts: {error:#}")))?
-        .into_iter()
-        .filter(|receipt| {
-            receipt.task_id == task_id.as_str()
-                && receipt.attempt_id == attempt_id
-                && receipt.ownership_epoch == ownership_epoch
-                && receipt.run_id == run_id.as_str()
-                && receipt.resource_id == resource_id
-        })
-        .collect::<Vec<_>>();
-    if matching_receipts.len() != 1 {
-        return Err(ApiError::conflict_with_code(
-            "run_task_retry_terminal_proof_required",
-            "retry requires one durable process-exit receipt for the current attempt",
-        ));
-    }
-    let receipt = matching_receipts
-        .pop()
-        .ok_or_else(|| ApiError::internal("matching worker exit receipt disappeared"))?;
-    receipt
-        .validate_for_task(&task)
-        .map_err(|error| ApiError::internal(format!("invalid worker exit receipt: {error:#}")))?;
-    if receipt.status_success || receipt.stop_requested {
-        return Err(ApiError::conflict_with_code(
-            "run_task_retry_terminal_proof_required",
-            "successful or operator-stopped attempts cannot be retried",
-        ));
-    }
+    let candidate = retry_run_task_candidate_in_store(
+        store,
+        run_id,
+        task_id,
+        Some(request.expected_catalog_revision),
+    )?;
 
     let prior_attempt_decision = store
         .list_retry_decisions(run_id.as_str())
@@ -1757,8 +1883,8 @@ fn retry_run_task_in_store(
         .into_iter()
         .find(|decision| {
             decision.task_id == task_id.as_str()
-                && decision.attempt_id == attempt_id
-                && decision.ownership_epoch == ownership_epoch
+                && decision.attempt_id == candidate.attempt_id
+                && decision.ownership_epoch == candidate.ownership_epoch
         });
     if let Some(existing) = prior_attempt_decision {
         if existing.action != fullmag_session::FmsRetryAction::Retry {
@@ -1807,18 +1933,7 @@ fn retry_run_task_in_store(
         ));
     }
 
-    let decision = fullmag_session::FmsRetryDecision {
-        schema_version: fullmag_session::FMS_RETRY_DECISION_SCHEMA.into(),
-        decision_id: request.retry_id.clone(),
-        run_id: run_id.as_str().into(),
-        task_id: task_id.as_str().into(),
-        attempt_id: attempt_id.into(),
-        ownership_epoch,
-        trigger: fullmag_session::FmsRetryTrigger::ExplicitOperatorRequest,
-        action: fullmag_session::FmsRetryAction::Retry,
-        reason: "explicit local operator retry".into(),
-        created_at: Utc::now(),
-    };
+    let decision = retry_decision_for_candidate(run_id, task_id, &candidate, &request.retry_id);
     ensure_retry_terminal_proof(&store, &decision)?;
     if store
         .read_active_resource_lease_for_retry_decision(&decision)

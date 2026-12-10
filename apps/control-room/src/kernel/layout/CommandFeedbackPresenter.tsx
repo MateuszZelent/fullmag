@@ -20,6 +20,9 @@ import type {
 } from "../commands/CommandFeedbackController";
 import { useKernel } from "../KernelContext";
 import { useCommandQueueResource } from "../resources/studyRuntimeResources";
+import { useStageRecoveryResourceContext } from "../resources/stageRecoveryResources";
+import { isManagedRecoveryCommandFeedback } from "./stageRecoveryDialogModel";
+import { requestStageRecoveryDialogOpen } from "./stageRecoveryDialogRequest";
 
 const EMPTY_NOTICES: readonly CommandFeedbackNotice[] = Object.freeze([]);
 const noopSubscribe = () => () => {};
@@ -62,6 +65,7 @@ export function CommandFeedbackPresenter() {
   const kernel = useKernel();
   const controller = kernel.commandFeedback;
   const notices = useCommandFeedbackNotices(controller);
+  const stageRecovery = useStageRecoveryResourceContext();
   const hasPendingBackendCommands = controller?.hasPendingBackendCommands() ?? false;
   const commandQueue = useCommandQueueResource({
     enabled: hasPendingBackendCommands,
@@ -111,7 +115,18 @@ export function CommandFeedbackPresenter() {
             <ToastDescription>{notice.message}</ToastDescription>
           </div>
           <div className="fm-toast__actions">
-            {notice.tone === "error" || notice.tone === "warning" ? (
+            {isManagedRecoveryCommandFeedback(
+              notice,
+              stageRecovery?.sessionIdentity ?? null,
+              stageRecovery?.data ?? null,
+            ) ? (
+              <ToastAction
+                altText="Open the failed simulation stage recovery dialog"
+                onClick={requestStageRecoveryDialogOpen}
+              >
+                Review failure
+              </ToastAction>
+            ) : notice.tone === "error" || notice.tone === "warning" ? (
               <ToastAction
                 altText="Open command diagnostics in the bottom panel"
                 onClick={openDiagnostics}

@@ -733,6 +733,14 @@ export type LivePreparationMaterializationResource =
 export type SolverStatusResource = components["schemas"]["SolverStatusResource"];
 export type StageExecutionResource =
   components["schemas"]["StageExecutionResource"];
+export type StageRecoveryResource =
+  components["schemas"]["StageRecoveryResource"];
+export type StageRecoveryNotice =
+  components["schemas"]["StageRecoveryNotice"];
+export type StageRecoveryRetryRequest =
+  components["schemas"]["StageRecoveryRetryRequest"];
+export type StageRecoveryRetryResource =
+  components["schemas"]["StageRecoveryRetryResource"];
 export type HysteresisStagePlanSchema =
   components["schemas"]["HysteresisStagePlanSchema"];
 export type HysteresisStageSaturationSchema =

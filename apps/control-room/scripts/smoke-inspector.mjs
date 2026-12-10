@@ -449,6 +449,23 @@ await page.context().grantPermissions(["clipboard-read", "clipboard-write"], {
 });
 await installInspectorFixtureApi(page, fixture);
 
+if (process.env.CONTROL_ROOM_INSPECTOR_STAGE_RECOVERY === "1") {
+  try {
+    const { qualifyStageRecovery } = await import("./lib/stage-recovery-browser.mjs");
+    await qualifyStageRecovery({
+      page,
+      workspaceUrl,
+      outputDir,
+      sessionStatus: inspectorSessionStatus(fixture),
+      normalizePath: normalizeInspectorFixtureSessionPath,
+      fulfillJson,
+    });
+  } finally {
+    await browser.close();
+  }
+  process.exit(0);
+}
+
 if (process.env.CONTROL_ROOM_INSPECTOR_FDM_BUILD_GRID === "1") {
   try {
     const { qualifyFdmBuildGrid } = await import("./lib/fdm-build-grid-browser.mjs");

@@ -98,8 +98,12 @@ vi.mock("@/shared/ui/Dialog", async () => {
     },
     DialogContent: ({
       children,
+      onOpenAutoFocus,
       ...props
-    }: ComponentProps<"section">) => {
+    }: ComponentProps<"section"> & {
+      onOpenAutoFocus?: (event: { preventDefault: () => void }) => void;
+    }) => {
+      void onOpenAutoFocus;
       const context = React.useContext(DialogContext);
       return context.open ? (
         <section role="dialog" {...props}>
@@ -580,7 +584,7 @@ describe("mounted simulation preparation UI", () => {
     dom.restore();
   });
 
-  it("opens failure details only after an explicit action and allows manual reopen", async () => {
+  it("automatically opens generic preparation details after recovery lookup and allows manual reopen", async () => {
     const clipboardWrite = vi.fn<(text: string) => Promise<void>>();
     clipboardWrite.mockResolvedValue(undefined);
     const dom = installSimulationPreparationTestDom({
@@ -613,18 +617,23 @@ describe("mounted simulation preparation UI", () => {
     await act(async () => {
       root.render(
         <KernelContext.Provider value={kernel}>
-          <SimulationStartupOverlayView state={model} />
+          <SimulationStartupOverlayView
+            managedRecoveryActive={false}
+            managedRecoveryResolved
+            state={model}
+          />
         </KernelContext.Provider>,
       );
       await Promise.resolve();
     });
     await settleDialog();
 
-    expect(findDialogs(dom.document.body)).toHaveLength(0);
+    expect(findDialogs(dom.document.body)).toHaveLength(1);
     expect(container.textContent).toContain("Simulation preparation failed");
+    expect(findButton(container, "Open full diagnostics").className).toContain(
+      "fm-button--secondary",
+    );
 
-    await act(async () => findButton(container, "View failure details").click());
-    await act(async () => findButton(container, "View error details").click());
     const dialogs = findDialogs(dom.document.body);
     expect(dialogs).toHaveLength(1);
     expect(dom.document.body.textContent).toContain(
@@ -669,13 +678,17 @@ describe("mounted simulation preparation UI", () => {
     await act(async () => fullReportSummary.click());
     expect(fullReport.hasAttribute("open")).toBe(true);
 
-    await act(async () => findButton(dom.document.body, "Close").click());
+    await act(async () => findButton(dom.document.body, "Leave paused").click());
     expect(findDialogs(dom.document.body)).toHaveLength(0);
 
     await act(async () => {
       root.render(
         <KernelContext.Provider value={kernel}>
-          <SimulationStartupOverlayView state={model} />
+          <SimulationStartupOverlayView
+            managedRecoveryActive={false}
+            managedRecoveryResolved
+            state={model}
+          />
         </KernelContext.Provider>,
       );
       await Promise.resolve();
@@ -718,7 +731,7 @@ describe("mounted simulation preparation UI", () => {
     );
     expect(findButton(dom.document.body, "Copy again")).toBeTruthy();
 
-    await act(async () => findButton(dom.document.body, "Close").click());
+    await act(async () => findButton(dom.document.body, "Leave paused").click());
     const nextFailure = {
       ...failedPreparationFixture(),
       revision: 9,
@@ -741,6 +754,47 @@ describe("mounted simulation preparation UI", () => {
 
     await act(async () => root.unmount());
     dom.restore();
+  });
+
+  it("keeps managed preparation recovery primary and suppresses only its duplicate diagnostics shortcut", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const { kernel } = makeKernel({
+      loadPreparation: async () => preparationFixture(),
+      loadStatus: async () => statusFixture(),
+    });
+    const model = resolveSimulationPreparationViewModel(
+      resource(failedPreparationFixture()),
+      resource(statusFixture()),
+      20_000,
+    );
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={kernel}>
+            <SimulationStartupOverlayView
+              managedRecoveryActive
+              managedRecoveryResolved
+              state={model}
+            />
+          </KernelContext.Provider>,
+        );
+      });
+      await settleDialog();
+
+      expect(findDialogs(dom.document.body)).toHaveLength(0);
+      expect(findButton(container, "View recovery details")).toBeTruthy();
+      expect(findButton(container, "Copy diagnostics")).toBeTruthy();
+      expect(findElements(container, (element) =>
+        element.tagName === "BUTTON" && element.textContent.trim() === "Open full diagnostics",
+      )).toHaveLength(0);
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
   });
 
   it("reports the exact omitted predicate count without a second truncation message", async () => {
