@@ -178,11 +178,31 @@ test("parseOvf2Buffer parses Binary 4 (LE & BE), Binary 8, Text, masked SetGeom,
   assert.ok(Math.abs(res8.ovf_mx_final - 0.6) < 1e-12);
   assert.ok(Math.abs(res8.ovf_my_final - 0.8) < 1e-12);
 
+  const declaredUnits = (unit: string, type = "rectangular") => Buffer.from(
+    buildOvf2BinaryBuffer({ nodes: [1, 1, 1], steps: [4, 4, 4], vectors: [[1, 0, 0]], bytesPerFloat: 4 })
+      .toString("latin1").replace("# meshunit: m\n", `# meshunit: ${unit}\n`)
+      .replace("# meshtype: rectangular", `# meshtype: ${type}`), "latin1",
+  );
+  assert.deepEqual(parseOvf2Buffer(declaredUnits("nm")).cell_size_m, [4e-9, 4e-9, 4e-9]);
+  assert.deepEqual(parseOvf2Buffer(declaredUnits("nm ## cell dimensions")).cell_size_m, [4e-9, 4e-9, 4e-9]);
+  assert.throws(() => parseOvf2Buffer(declaredUnits("pixels")), /meshunit/i);
+  assert.throws(() => parseOvf2Buffer(declaredUnits("m", "irregular")), /meshtype/i);
+
+  // SaveAs preserves the actual quantity and units in the MuMax3 header.
+  const fieldInTesla = Buffer.from(declaredUnits("m").toString("latin1")
+    .replace("# Title: m", "# Title: B_ext").replace("# valueunits: 1 1 1", "# valueunits: T T T"), "latin1");
+  assert.throws(() => parseOvf2Buffer(fieldInTesla), /magnetization|valueunits/i);
+
   // 4. Text OVF 2.0
   const textOvf = Buffer.from(
     [
       "# OOMMF OVF 2.0",
       "# Begin: Header",
+      "# Title: m",
+      "# valuelabels: m_x m_y m_z",
+      "# meshtype: rectangular",
+      "# meshunit: m",
+      "# valueunits: 1 1 1",
       "# valuedim: 3",
       "# xnodes: 2",
       "# ynodes: 1",
@@ -249,15 +269,21 @@ test("buildSafeFinalStateEpilogue and parseFmvScalarOutputs capture Relax() stat
   ].join("\n");
   const epi1 = buildSafeFinalStateEpilogue(relaxOnly);
   assert.ok(epi1.appendedLines.includes("TableSave()"));
-  assert.ok(epi1.appendedLines.some((l) => l.includes('SaveAs(m, "__fmv_final_m")')));
+  const average = epi1.appendedLines.find((line) => line.includes("__FMV_M_AVERAGE_"));
+  for (const component of [0, 1, 2]) assert.ok(average?.includes(`m.Comp(${component}).Average()`));
+  assert.ok(epi1.appendedLines.some((l) => l.startsWith('SaveAs(m, "__fmv_final_m_')));
   assert.ok(epi1.appendedLines.some((l) => l.includes("__FMV_SCALAR__:e_total=")));
   assert.ok(epi1.script.startsWith(relaxOnly));
 
-  // Explicit TableSave() + Save(m) AFTER Relax() should NOT duplicate TableSave/SaveAs
+  // Keep an authored final row, but independently bind the OVF to the execution epilogue.
   const alreadySaved = `${relaxOnly}\nTableSave()\nSave(m)\n`;
   const epi2 = buildSafeFinalStateEpilogue(alreadySaved);
   assert.ok(!epi2.appendedLines.includes("TableSave()"));
-  assert.ok(!epi2.appendedLines.some((l) => l.includes("SaveAs(")));
+  assert.ok(epi2.appendedLines.some((line) => line.includes("SaveAs(m,")));
+  const mutated = buildSafeFinalStateEpilogue(`${alreadySaved}m = Uniform(0, 1, 0)\n`);
+  assert.ok(mutated.appendedLines.includes("TableSave()"));
+  const custom = buildSafeFinalStateEpilogue(`${relaxOnly}\nSaveAs(m, "equilibrium")\n`);
+  assert.ok(custom.appendedLines.some((line) => line.includes("SaveAs(m,")));
   assert.ok(epi2.appendedLines.some((l) => l.includes("__FMV_SCALAR__:e_total=")));
 
   // __FMV_SCALAR__ parser extracts SI energies and respects DMI guard
@@ -281,7 +307,7 @@ test("buildSafeFinalStateEpilogue and parseFmvScalarOutputs capture Relax() stat
   assert.equal(withDmi.e_ex_final, undefined);
 });
 
-test("findFinalMagnetizationOvf ignores auxiliary fields and picks latest frame or epilogue OVF", () => {
+test("findFinalMagnetizationOvf only accepts the dedicated final capture from this output directory", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-ovf-find-"));
   try {
     const outDir = path.join(dir, "study_oracle.out");
@@ -290,16 +316,22 @@ test("findFinalMagnetizationOvf ignores auxiliary fields and picks latest frame 
     writeFileSync(path.join(outDir, "H_demag000005.ovf"), "dummy");
     writeFileSync(path.join(outDir, "m000002.ovf"), "dummy");
     writeFileSync(path.join(outDir, "m000010.ovf"), "dummy");
-    assert.equal(path.basename(findFinalMagnetizationOvf(dir)!), "m000010.ovf");
+    writeFileSync(path.join(outDir, "equilibrium.ovf"), "custom magnetization after earlier numbered output");
+    writeFileSync(path.join(outDir, "custom_field.ovf"), "other vector quantity");
+    writeFileSync(path.join(dir, "__fmv_final_m.ovf"), "another directory");
+    assert.equal(findFinalMagnetizationOvf(outDir, "__fmv_final_m.ovf"), null);
 
     writeFileSync(path.join(outDir, "__fmv_final_m.ovf"), "dummy");
-    assert.equal(path.basename(findFinalMagnetizationOvf(dir)!), "__fmv_final_m.ovf");
+    assert.equal(path.basename(findFinalMagnetizationOvf(outDir, "__fmv_final_m.ovf")!), "__fmv_final_m.ovf");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("Mumax3OracleAdapter extracts observables from OVF + __FMV_SCALAR__ without table.txt and preserves original script_sha256", async () => {
+type CaptureFormat = "ovf2" | "zarr_v2" | "hdf5" | "missing";
+async function verifyGeometryAverage(
+  table: string, printed: string, expected: number | undefined, source: string, capture: CaptureFormat = "ovf2",
+) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-oracle-ovf-e2e-"));
   try {
     const pkgDir = path.join(dir, "pkg");
@@ -318,13 +350,27 @@ test("Mumax3OracleAdapter extracts observables from OVF + __FMV_SCALAR__ without
       vectors: [
         [0, 0, 1],
         [0, 0, 0],
-        [0, 0, 1],
+        [0, 0, -1],
         [0, 0, 0],
       ],
       bytesPerFloat: 4,
     });
     const ovfB64 = ovfBuf.toString("base64");
 
+    const epilogue = buildSafeFinalStateEpilogue(mx3Raw);
+    const stem = epilogue.ovfFilename!.slice(0, -4);
+    const captureFiles: Record<CaptureFormat, string[]> = {
+      ovf2: [`printf '%s' '${ovfB64}' | base64 -d > "$OUT_DIR/${stem}.ovf"`],
+      zarr_v2: [
+        `mkdir -p "$OUT_DIR/${stem}"`,
+        `printf '%s' '{"zarr_format":2,"shape":[1,1,2,2,3]}' > "$OUT_DIR/${stem}/.zarray"`,
+      ],
+      hdf5: [
+        `mkdir -p "$OUT_DIR/${stem}"`,
+        `printf '%s' 'iUhERg0KGgo=' | base64 -d > "$OUT_DIR/${stem}/${stem}.h5"`,
+      ],
+      missing: [],
+    };
     const fakeMumax = path.join(dir, "fake-mumax3.sh");
     writeFileSync(
       fakeMumax,
@@ -337,7 +383,10 @@ test("Mumax3OracleAdapter extracts observables from OVF + __FMV_SCALAR__ without
         '  if [ "$1" = "-o" ]; then OUT_DIR="$2"; shift 2; else shift; fi',
         "done",
         'mkdir -p "$OUT_DIR"',
-        `printf '%s' '${ovfB64}' | base64 -d > "$OUT_DIR/__fmv_final_m.ovf"`,
+        ...captureFiles[capture],
+        ...(table === "missing" ? [] : ['printf "# t (s)\\tmx ()\\tmy ()\\tmz ()\\n1e-9\\t0\\t0\\t0.6\\n" > "$OUT_DIR/table.txt"']),
+        ...(table === "invalid_final" ? ['printf "2e-9\\tNaN\\t0\\t0\\n" >> "$OUT_DIR/table.txt"'] : []),
+        ...(printed ? [`echo "//${buildSafeFinalStateEpilogue(mx3Raw).averageMarker} ${printed}"`] : []),
         'echo "//Using CUDA 0: NVIDIA RTX 4090 (mock)"',
         'echo "//__FMV_SCALAR__:e_total= -5.2e-18"',
         'echo "//__FMV_SCALAR__:e_demag= 1.1e-18"',
@@ -389,38 +438,68 @@ test("Mumax3OracleAdapter extracts observables from OVF + __FMV_SCALAR__ without
     } as never);
 
     assert.equal(result.status, "completed");
-    assert.equal(result.fidelityStatus, "verified");
+    assert.equal(result.fidelityStatus, expected === undefined ? "warning" : "verified");
     assert.ok(uploaded.has("observables.json"));
-    assert.ok(uploaded.has("ovf_summary.json"));
-    assert.ok(uploaded.has("final_m.ovf"));
+    assert.equal(uploaded.has("ovf_summary.json"), capture === "ovf2");
+    assert.equal(uploaded.has("final_m.ovf"), capture === "ovf2");
 
     const obs = JSON.parse(uploaded.get("observables.json")!.toString("utf8")) as Record<string, number>;
-    assert.ok(Math.abs((obs.mz_final ?? 0) - 1.0) < 1e-6);
-    assert.ok(Math.abs((obs.ovf_mz_final ?? 0) - 1.0) < 1e-6);
-    assert.ok(Math.abs((obs.ovf_grid_mz_final ?? 0) - 0.5) < 1e-6);
-    assert.ok(Math.abs((obs.m_norm_final ?? 0) - 1.0) < 1e-6);
+    // Two opposite spins have geometry fractions 1 and 0.25 (plus two vacuum cells).
+    assert.equal(obs.ovf_mz_final, capture === "ovf2" ? 0 : undefined);
+    assert.equal(obs.ovf_grid_mz_final, capture === "ovf2" ? 0 : undefined);
+    assert.equal(obs.mz_final, expected);
+    if (expected !== undefined) {
+      assert.equal(obs.m_norm_final, Math.hypot(obs.mx_final!, obs.my_final!, expected));
+    } else {
+      for (const key of ["mx_final", "my_final", "m_norm_final"]) assert.equal(obs[key], undefined);
+    }
+    if (table === "valid") assert.equal(obs.table_mz_final, 0.6);
     assert.equal(obs.e_total_final, -5.2e-18);
     assert.equal(obs.e_demag_final, 1.1e-18);
 
-    const ovfSum = JSON.parse(uploaded.get("ovf_summary.json")!.toString("utf8")) as {
-      ovf_masked_geometry: boolean;
-      active_cells: number;
-      total_cells: number;
-    };
-    assert.equal(ovfSum.ovf_masked_geometry, true);
-    assert.equal(ovfSum.active_cells, 2);
-    assert.equal(ovfSum.total_cells, 4);
+    if (capture === "ovf2") {
+      const ovfSum = JSON.parse(uploaded.get("ovf_summary.json")!.toString("utf8")) as {
+        ovf_masked_geometry: boolean;
+        active_cells: number;
+        total_cells: number;
+      };
+      assert.equal(ovfSum.ovf_masked_geometry, true);
+      assert.equal(ovfSum.active_cells, 2);
+      assert.equal(ovfSum.total_cells, 4);
+    }
 
     const execMeta = JSON.parse(uploaded.get("oracle_execution.json")!.toString("utf8")) as {
+      final_m_capture: { format: string; source_path: string | null };
+      magnetization_average_source: string;
       oracle_capture_version: string;
       auto_capture_epilogue: string[];
       script_sha256: string;
       executed_script_sha256: string;
     };
+    assert.equal(execMeta.final_m_capture.format, capture);
+    assert.equal(execMeta.final_m_capture.source_path, capture === "missing" ? null :
+      `study_oracle.out/${stem}${capture === "ovf2" ? ".ovf" : capture === "zarr_v2" ? "/.zarray" : `/${stem}.h5`}`);
+    assert.equal(execMeta.magnetization_average_source, source);
     assert.equal(execMeta.oracle_capture_version, "ovf_epilogue_v2");
     assert.ok(execMeta.auto_capture_epilogue.length >= 2);
     assert.notEqual(execMeta.script_sha256, execMeta.executed_script_sha256);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-});
+}
+
+for (const [table, printed, expected, source] of [
+  ["valid", "0 0 0.625", 0.6, "mumax3_table"],
+  ["missing", "0.3 0.4 0.6", 0.6, "mumax3_component_average"],
+  ["missing", "0.3 0.4", undefined, "unavailable"],
+  ["missing", "", undefined, "unavailable"],
+  ["invalid_final", "0 0 0.625", 0.625, "mumax3_component_average"],
+] as const) {
+  test(`MuMax3 preserves the geometry-weighted average (${table} table, '${printed}' report)`, () =>
+    verifyGeometryAverage(table, printed, expected, source));
+}
+
+for (const capture of ["zarr_v2", "hdf5", "missing"] as const) {
+  test(`MuMax3 records ${capture} output independently of its terminal average`, () =>
+    verifyGeometryAverage("missing", "0.3 0.4 0.6", 0.6, "mumax3_component_average", capture));
+}

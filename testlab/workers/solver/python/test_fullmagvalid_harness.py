@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from fullmagvalid_harness import _read_native_stage_provenance, execute_captured_study
+from fullmagvalid_harness import _read_native_stage_provenance, _read_zarr_final_magnetization, execute_captured_study
 
 
 GPU_A = "GPU-11111111-1111-1111-1111-111111111111"
@@ -203,11 +203,8 @@ class NativeStageEvidenceTests(unittest.TestCase):
                     mode="strict",
                     precision="double",
                     steps=[{"time": until, "e_total": -2.5e-18}],
-                    final_magnetization=[
-                        [0.0, 0.0, 1.0],
-                        [0.0, 0.0, 0.0],
-                        [0.0, 0.0, 1.0],
-                    ],
+                    # Moment weights 3:1 would give +0.5. The vectors cannot determine them.
+                    final_magnetization=[[0., 0., 1.], [0., 0., 0.], [0., 0., -1.]],
                 )
 
         stages = [SimpleNamespace(stage_id="relax_1", problem=problem, default_until_seconds=1e-12)]
@@ -221,12 +218,12 @@ class NativeStageEvidenceTests(unittest.TestCase):
             spec=spec,
         )
         obs = json.loads((self.root / "observables.json").read_text(encoding="utf-8"))
-        self.assertAlmostEqual(obs["mx_final"], 0.0)
-        self.assertAlmostEqual(obs["my_final"], 0.0)
-        self.assertAlmostEqual(obs["mz_final"], 1.0)
-        self.assertAlmostEqual(obs["m_norm_final"], 1.0)
+        self.assertNotIn("mx_final", obs)
+        self.assertNotIn("m_norm_final", obs)
         summary = json.loads((self.root / "final_m_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["canonical_status"], "missing_moment_weights")
         self.assertEqual(summary["source"], "final_magnetization")
+        self.assertAlmostEqual(summary["active_point_mean"][2], 0.0)
         self.assertEqual(summary["point_count"], 3)
         self.assertEqual(summary["active_point_count"], 2)
         self.assertAlmostEqual(summary["norm_error_max"], 0.0)
@@ -289,15 +286,55 @@ class NativeStageEvidenceTests(unittest.TestCase):
             spec=spec,
         )
         obs = json.loads((self.root / "observables.json").read_text(encoding="utf-8"))
-        self.assertAlmostEqual(obs["mx_final"], 0.6, places=6)
-        self.assertAlmostEqual(obs["my_final"], 0.8, places=6)
-        self.assertAlmostEqual(obs["mz_final"], 0.0, places=6)
-        self.assertAlmostEqual(obs["m_norm_final"], 1.0, places=6)
+        self.assertNotIn("mx_final", obs)
+        self.assertNotIn("m_norm_final", obs)
         summary = json.loads((self.root / "final_m_summary.json").read_text(encoding="utf-8"))
         self.assertEqual(summary["source"], "zarr")
+        self.assertEqual(summary["canonical_status"], "missing_moment_weights")
+        self.assertEqual(summary["active_point_mean"], [0.6, 0.8, 0.0])
         self.assertEqual(summary["point_count"], 2)
         self.assertEqual(summary["active_point_count"], 2)
         self.assertTrue(str(summary["zarr_path"]).endswith("fields.zarr/m"))
+
+    def test_native_field_series_reads_component_major_final_chunk_and_checks_step(self):
+        import struct
+        field = self.root / "artifacts/fields/m.zarr"
+        field.mkdir(parents=True)
+        (field / ".zattrs").write_text(json.dumps({
+            "observable": "m", "unit": "1", "axes": ["sample", "component", "cell"],
+            "component_order": ["x", "y", "z"], "storage_layout": "soa_component_major",
+            "sample_index_file": "samples.csv",
+        }))
+        (field / ".zarray").write_text(json.dumps({
+            "zarr_format": 2, "shape": [2, 3, 4], "chunks": [1, 3, 4], "dtype": "<f8",
+            "compressor": None, "filters": None, "order": "C", "dimension_separator": ".",
+        }))
+        # Four active x-directed spins with opposite orientation at one site.
+        (field / "0.0.0").write_bytes(struct.pack("<12d", *([0] * 8 + [1] * 4)))
+        (field / "1.0.0").write_bytes(struct.pack("<12d", *([1, 1, 1, -1] + [0] * 8)))
+        (field / "samples.csv").write_text(
+            "sample,step,time,solver_dt,chunk_key,dtype,scalar_bytes,cell_count\n"
+            "0,0,0,1e-13,0.0.0,<f8,8,4\n1,7,1e-12,1e-13,1.0.0,<f8,8,4\n"
+        )
+        found = _read_zarr_final_magnetization(self.root, final_step={"step": 7, "time": 1e-12})
+        self.assertEqual(found[1], "artifacts/fields/m.zarr")
+        self.assertEqual(found[0]["active_point_mean"], [0.5, 0, 0])
+        self.assertIsNone(_read_zarr_final_magnetization(self.root, final_step={"step": 8, "time": 2e-12}))
+
+    def test_one_spatial_frame_includes_both_z_planes(self):
+        import struct
+        m = self.root / "fields.zarr/m"
+        m.mkdir(parents=True)
+        (m / ".zarray").write_text(json.dumps({
+            "zarr_format": 2, "shape": [2, 1, 1, 3], "chunks": [2, 1, 1, 3], "dtype": "<f8",
+            "compressor": None, "filters": None, "order": "C",
+        }))
+        (m / "0.0.0.0").write_bytes(struct.pack("<6d", 1, 0, 0, 0, 1, 0))
+        found = _read_zarr_final_magnetization(self.root)
+        self.assertEqual(found[0]["active_point_mean"], [0.5, 0.5, 0])
+        self.assertEqual(found[0]["point_count"], 2)
+        (m / ".zattrs").write_text(json.dumps({"quantity_id": "H_eff", "units": "A/m"}))
+        self.assertIsNone(_read_zarr_final_magnetization(self.root))
 
 
 if __name__ == "__main__":

@@ -1,14 +1,15 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
-  readdirSync,
+  openSync,
   readFileSync,
+  readSync,
   realpathSync,
   writeFileSync,
-  type Stats,
 } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -21,6 +22,7 @@ import {
   type ResolvedSolverSpec,
 } from "@testlab/contracts";
 import {
+  findDirectOutputFile,
   findFinalMagnetizationOvf,
   parseOvf2Buffer,
   toOvfSummaryRecord,
@@ -155,49 +157,6 @@ export function parseMumax3TableTxt(raw: string, mx3Source?: string): ParsedMuma
   };
 }
 
-function findTableTxtRecursive(
-  rootDir: string,
-  currentDir = rootDir,
-  rootReal?: string,
-): string | null {
-  if (!existsSync(currentDir)) return null;
-  let resolvedRoot: string;
-  try {
-    resolvedRoot = rootReal ?? realpathSync(rootDir);
-  } catch {
-    return null;
-  }
-  const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`;
-  for (const entry of readdirSync(currentDir)) {
-    const full = path.join(currentDir, entry);
-    let st: Stats;
-    try {
-      st = lstatSync(full);
-    } catch {
-      continue;
-    }
-    if (st.isSymbolicLink()) {
-      continue;
-    }
-    let resolvedFull: string;
-    try {
-      resolvedFull = realpathSync(full);
-    } catch {
-      continue;
-    }
-    if (!resolvedFull.startsWith(rootPrefix)) {
-      continue;
-    }
-    if (st.isFile() && entry.toLowerCase() === "table.txt") {
-      return full;
-    }
-    if (st.isDirectory()) {
-      const nested = findTableTxtRecursive(rootDir, full, resolvedRoot);
-      if (nested) return nested;
-    }
-  }
-  return null;
-}
 
 // Go's float formatting includes NaN and signed Inf. Match the fixed suffix so
 // a free-form MuMax3 label can itself contain colons, brackets or Unicode.
@@ -217,6 +176,39 @@ const PHYSICAL_CHANNEL = /^(?:m[xyz]|m_norm|time_s|e_(?:total|anis?|ex(?:ch)?|de
 
 const MUMAX_ORACLE_CAPTURE_VERSION = "ovf_epilogue_v2";
 const MAX_OVF_UPLOAD_BYTES = 16 * 1024 * 1024;
+
+// SaveAs can use structured storage on extended MuMax3 builds. Recognize
+// only the exact dataset written by our final capture, without loading its field.
+function findStructuredCapture(outputDir: string, ovfFilename: string): { format: string; path: string } | null {
+  const stem = path.basename(ovfFilename, ".ovf");
+  const directory = path.join(outputDir, stem);
+  try {
+    if (!lstatSync(outputDir).isDirectory()) return null;
+    const metadata = findDirectOutputFile(directory, ".zarray");
+    if (metadata && lstatSync(metadata).size <= 32 * 1024) {
+      const header = JSON.parse(readFileSync(metadata, "utf8"));
+      if (header?.zarr_format === 2 && Array.isArray(header.shape) && header.shape.length === 5 && header.shape[4] === 3) {
+        return { format: "zarr_v2", path: metadata };
+      }
+    }
+    const hdf5 = findDirectOutputFile(directory, `${stem}.h5`);
+    if (hdf5) {
+      const fd = openSync(hdf5, "r");
+      try {
+        const signature = Buffer.alloc(8);
+        if (readSync(fd, signature, 0, signature.length, 0) === signature.length
+            && signature.equals(Buffer.from("894844460d0a1a0a", "hex"))) {
+          return { format: "hdf5", path: hdf5 };
+        }
+      } finally {
+        closeSync(fd);
+      }
+    }
+  } catch {
+    // An absent or unreadable format marker supplies no capture evidence.
+  }
+  return null;
+}
 
 function isMx3SourceWithoutActiveDmi(mx3Source: string | undefined): boolean {
   if (mx3Source === undefined) return false;
@@ -238,34 +230,27 @@ function stripMx3CommentsForEpilogue(mx3Source: string): string {
 export function buildSafeFinalStateEpilogue(mx3Source: string): {
   readonly script: string;
   readonly appendedLines: readonly string[];
+  readonly ovfFilename: string | null;
+  readonly averageMarker: string | null;
 } {
   const cleaned = stripMx3CommentsForEpilogue(mx3Source);
   const hasSimulationSetup =
-    /\b(?:SetGridsize|SetMesh|Run|Relax|Minimize|Steps)\s*\(/i.test(cleaned);
+    /\b(?:SetGridsize|SetMesh|SetGridSizeFromFile|Run|RunWhile|Relax|Minimize|Steps|Include)\s*\(/i.test(cleaned);
   if (!hasSimulationSetup) {
-    return { script: mx3Source, appendedLines: [] };
+    return { script: mx3Source, appendedLines: [], ovfFilename: null, averageMarker: null };
   }
 
-  const evolutionRe = /\b(?:Run|Relax|Minimize|Steps)\s*\(/gi;
-  let lastEvolutionEnd = 0;
-  let m: RegExpExecArray | null;
-  while ((m = evolutionRe.exec(cleaned)) !== null) {
-    lastEvolutionEnd = m.index + m[0].length;
-  }
-
-  const tail = cleaned.slice(lastEvolutionEnd);
-  const hasFinalTableSave = /\bTableSave\s*\(/i.test(tail);
-  const hasFinalMSave =
-    /\bSave\s*\(\s*m\s*\)/i.test(tail) || /\bSaveAs\s*\(\s*m\s*,/i.test(tail);
-
-  const appendedLines: string[] = [];
-  if (!hasFinalTableSave) {
-    appendedLines.push("TableSave()");
-  }
-  if (!hasFinalMSave) {
-    appendedLines.push('SaveAs(m, "__fmv_final_m")');
-  }
+  // Only an unconditional final TableSave followed by output-only statements
+  // proves the row is current. Assignments, conditionals and loops can change m.
+  const hasFinalTableRow = /(?:^|[;\n])\s*TableSave\s*\(\s*\)\s*;?\s*(?:(?:Save\s*\(\s*m\s*\)|SaveAs\s*\(\s*m\s*,\s*"[^"\n]*"\s*\))\s*;?\s*)*$/i.test(cleaned);
+  const captureId = createHash("sha256").update(mx3Source).digest("hex").slice(0, 20);
+  const stem = `__fmv_final_m_${captureId}`;
+  const averageMarker = `__FMV_M_AVERAGE_${captureId}=`;
+  const appendedLines: string[] = hasFinalTableRow ? [] : ["TableSave()"];
+  // Set the format only after the author's output. MuMax3 also permits OVF1 and DUMP.
+  appendedLines.push("OutputFormat = OVF2_BINARY", `SaveAs(m, "${stem}")`);
   appendedLines.push(
+    `print("${averageMarker}", m.Comp(0).Average(), m.Comp(1).Average(), m.Comp(2).Average())`,
     'print("__FMV_SCALAR__:e_total=", E_total.Get())',
     'print("__FMV_SCALAR__:e_exch=", E_exch.Get())',
     'print("__FMV_SCALAR__:e_demag=", E_demag.Get())',
@@ -280,7 +265,7 @@ export function buildSafeFinalStateEpilogue(mx3Source: string): {
     ...appendedLines,
     "",
   ].join("\n");
-  return { script, appendedLines };
+  return { script, appendedLines, ovfFilename: `${stem}.ovf`, averageMarker };
 }
 
 const FMV_SCALAR_LINE_RE = new RegExp(
@@ -724,13 +709,19 @@ export class Mumax3OracleAdapter {
 
     // Parse table.txt, final magnetization .ovf, __FMV_SCALAR__ energies, and expect() outputs
     const observables: Record<string, number> = {};
-    const tablePath = findTableTxtRecursive(ctx.outputDir);
+    const tablePath = findDirectOutputFile(mumaxOutDir, "table.txt");
     let parsedSeries: ParsedMumaxTable | null = null;
     if (tablePath && existsSync(tablePath)) {
       const tableText = readFileSync(tablePath, "utf8");
       parsedSeries = parseMumax3TableTxt(tableText, rawMx3Text);
       if (parsedSeries) {
-        for (const [k, ch] of Object.entries(parsedSeries.channels)) {
+        // The series parser tolerates incomplete interior rows for plotting. A
+        // previous row must never stand in for an unreadable terminal sample.
+        const lines = tableText.trim().split(/\r?\n/);
+        const lastRow = lines.findLast((line) => line.trim() && !line.trimStart().startsWith("#"));
+        const terminal = lastRow && parseMumax3TableTxt(`${lines[0]}\n${lastRow}`, rawMx3Text);
+        const finalChannels: ParsedMumaxTable["channels"] = terminal ? terminal.channels : {};
+        for (const [k, ch] of Object.entries(finalChannels)) {
           const last = ch.values[ch.values.length - 1];
           if (typeof last === "number" && Number.isFinite(last)) {
             observables[`${k}_final`] = last;
@@ -749,7 +740,7 @@ export class Mumax3OracleAdapter {
     const fidelityChecks: FidelityCheckRecord[] = [];
     let ovfSummaryRecord: OvfSummaryRecord | null = null;
     let ovfFileToUpload: string | null = null;
-    const ovfPath = findFinalMagnetizationOvf(ctx.outputDir);
+    const ovfPath = epilogue.ovfFilename && findFinalMagnetizationOvf(mumaxOutDir, epilogue.ovfFilename);
     if (ovfPath && existsSync(ovfPath)) {
       try {
         const ovfBuf = readFileSync(ovfPath);
@@ -781,41 +772,8 @@ export class Mumax3OracleAdapter {
         observables.ovf_m_rms_z = parsedOvf.ovf_m_rms_z;
         observables.ovf_m_norm_max_err = parsedOvf.ovf_m_norm_max_err;
 
-        if (parsedOvf.ovf_masked_geometry) {
-          // Preserve MuMax3 full-grid table.txt averages separately and align canonical mx_final/my_final/mz_final
-          // with active magnetic cells so masked SetGeom comparisons match Fullmag magnetic-domain averages.
-          if (typeof observables.mx_final === "number") observables.table_mx_final = observables.mx_final;
-          if (typeof observables.my_final === "number") observables.table_my_final = observables.my_final;
-          if (typeof observables.mz_final === "number") observables.table_mz_final = observables.mz_final;
-          if (typeof observables.m_norm_final === "number") {
-            observables.table_m_norm_final = observables.m_norm_final;
-          }
-          observables.mx_final = parsedOvf.ovf_mx_final;
-          observables.my_final = parsedOvf.ovf_my_final;
-          observables.mz_final = parsedOvf.ovf_mz_final;
-          observables.m_norm_final = parsedOvf.ovf_m_norm_final;
-          observables.mx = parsedOvf.ovf_mx_final;
-          observables.my = parsedOvf.ovf_my_final;
-          observables.mz = parsedOvf.ovf_mz_final;
-          observables.m_norm = parsedOvf.ovf_m_norm_final;
-        } else {
-          if (!Object.hasOwn(observables, "mx_final")) {
-            observables.mx_final = parsedOvf.ovf_mx_final;
-            observables.mx = parsedOvf.ovf_mx_final;
-          }
-          if (!Object.hasOwn(observables, "my_final")) {
-            observables.my_final = parsedOvf.ovf_my_final;
-            observables.my = parsedOvf.ovf_my_final;
-          }
-          if (!Object.hasOwn(observables, "mz_final")) {
-            observables.mz_final = parsedOvf.ovf_mz_final;
-            observables.mz = parsedOvf.ovf_mz_final;
-          }
-          if (!Object.hasOwn(observables, "m_norm_final")) {
-            observables.m_norm_final = parsedOvf.ovf_m_norm_final;
-            observables.m_norm = parsedOvf.ovf_m_norm_final;
-          }
-        }
+        // A nonzero reduced spin identifies an occupied cell, but does not
+        // encode MuMax3's fractional geometry weight when EdgeSmooth is used.
         writeFileSync(
           path.join(ctx.outputDir, "ovf_summary.json"),
           JSON.stringify(ovfSummaryRecord, null, 2) + "\n",
@@ -831,6 +789,37 @@ export class Mumax3OracleAdapter {
           observed: msg,
           passed: false,
           severity: "warning",
+        });
+      }
+    }
+
+    const axes = ["mx", "my", "mz"] as const;
+    let averageSource = "unavailable";
+    if (axes.every((key) => Object.hasOwn(observables, `${key}_final`))) {
+      averageSource = "mumax3_table";
+      for (const key of [...axes, "m_norm"]) {
+        observables[`table_${key}_final`] = observables[`${key}_final`]!;
+      }
+    } else if (epilogue.averageMarker) {
+      // All three geometry-weighted components must come from the same
+      // epilogue print. A partial print never borrows a component from OVF.
+      const number = `(${MUMAX_NUMBER})`;
+      const printed = new RegExp(`^\\s*(?://\\s*)?${epilogue.averageMarker}\\s*${number}\\s+${number}\\s+${number}\\s*$`, "m").exec(stdoutText);
+      if (printed) {
+        const components = printed.slice(1).map(Number);
+        if (components.every(Number.isFinite)) {
+          averageSource = "mumax3_component_average";
+          axes.forEach((key, index) => {
+            observables[`${key}_final`] = observables[key] = components[index]!;
+          });
+          observables.m_norm_final = observables.m_norm = Math.hypot(...components);
+        }
+      }
+      if (averageSource === "unavailable") {
+        fidelityChecks.push({
+          check_id: "mumax3_m_average", label: "MuMax3 m.Average()",
+          expected: "terminal magnetization averaged over the geometry", observed: "missing",
+          passed: false, severity: "warning",
         });
       }
     }
@@ -882,8 +871,13 @@ export class Mumax3OracleAdapter {
       ? "diverged"
       : !ok
         ? "not_applicable"
-        : "verified";
+        : fidelityChecks.some((check) => !check.passed)
+          ? "warning"
+          : "verified";
 
+    const structured = epilogue.ovfFilename && !ovfPath ? findStructuredCapture(mumaxOutDir, epilogue.ovfFilename) : null;
+    const capturePath = ovfPath ?? structured?.path;
+    const ovfStatus = ovfSummaryRecord ? "parsed" : ovfPath ? "unreadable" : epilogue.ovfFilename ? "missing" : "not_requested";
     const oracleExecJson = {
       target_execution_id: targetExecutionId,
       resolved_lane: "fdm_gpu",
@@ -898,6 +892,12 @@ export class Mumax3OracleAdapter {
       executed_script_sha256: executedScriptSha256,
       oracle_capture_version: MUMAX_ORACLE_CAPTURE_VERSION,
       auto_capture_epilogue: epilogue.appendedLines,
+      final_m_capture: {
+        ovf_status: ovfStatus,
+        format: ovfSummaryRecord ? "ovf2" : structured?.format ?? ovfStatus,
+        source_path: capturePath ? path.relative(ctx.outputDir, capturePath).split(path.sep).join("/") : null,
+      },
+      magnetization_average_source: averageSource,
       ovf_summary: ovfSummaryRecord,
     };
     writeFileSync(

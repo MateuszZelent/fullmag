@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, realpathSync, type Stats } from "node:fs";
+import { lstatSync } from "node:fs";
 import path from "node:path";
 
 import type { OvfSummaryRecord } from "@testlab/contracts";
@@ -59,7 +59,7 @@ export function parseOvf2Buffer(buf: Buffer): ParsedOvf2Summary {
     throw new Error("Invalid OVF 2.0 file: missing '# Begin: Data' marker.");
   }
 
-  const headerText = buf.subarray(0, dataBegin.lineStart).toString("latin1");
+  const headerText = buf.subarray(0, dataBegin.lineStart).toString("utf8");
   const headerLines = headerText.split(/\r?\n/);
   const firstLine = headerLines.find((l) => l.trim().length > 0)?.trim() ?? "";
   if (!/^#\s*OOMMF\s+OVF\s+2\.0\b/i.test(firstLine)) {
@@ -70,7 +70,7 @@ export function parseOvf2Buffer(buf: Buffer): ParsedOvf2Summary {
   for (const line of headerLines) {
     const m = line.match(/^#\s*([A-Za-z0-9_ ]+?)\s*:\s*(.*)$/);
     if (!m) continue;
-    meta.set(m[1]!.trim().toLowerCase(), m[2]!.trim());
+    meta.set(m[1]!.trim().toLowerCase(), m[2]!.split("##", 1)[0]!.trim());
   }
 
   const parsePosInt = (key: string): number => {
@@ -81,19 +81,34 @@ export function parseOvf2Buffer(buf: Buffer): ParsedOvf2Summary {
     }
     return val;
   };
-  const parsePosFloat = (key: string, fallback = 0): number => {
+  const parsePosFloat = (key: string): number => {
     const raw = meta.get(key);
-    if (raw === undefined) return fallback;
     const val = Number(raw);
-    if (!Number.isFinite(val) || val < 0) {
+    if (!Number.isFinite(val) || val <= 0) {
       throw new Error(`Invalid OVF 2.0 header field '${key}': ${String(raw)}`);
     }
     return val;
   };
 
+  if (meta.get("meshtype")?.toLowerCase() !== "rectangular") {
+    throw new Error("OVF magnetization requires meshtype rectangular.");
+  }
   const valuedim = parsePosInt("valuedim");
   if (valuedim !== 3) {
     throw new Error(`Expected 3-component vector OVF (valuedim=3), got valuedim=${valuedim}.`);
+  }
+  // The filename can be chosen by SaveAs. The MuMax3 writer retains the
+  // quantity's three component labels and dimensionless units in the header.
+  const simpleLabels = (key: string) => (meta.get(key) ?? "").split(/\s+/)
+    .map((label) => label.replace(/^[{"]|[}"]$/g, ""));
+  const labels = simpleLabels("valuelabels");
+  const units = simpleLabels("valueunits");
+  if (labels.length !== 3 || !["x", "y", "z"].every((axis, i) =>
+    labels[i]?.toLowerCase().replace("_", "") === `m${axis}`)) {
+    throw new Error("OVF magnetization requires ordered m_x, m_y and m_z component labels.");
+  }
+  if (!meta.has("valueunits") || ![1, 3].includes(units.length) || !units.every((unit) => unit === "1" || unit === "")) {
+    throw new Error("Reduced magnetization requires dimensionless OVF valueunits.");
   }
   const nx = parsePosInt("xnodes");
   const ny = parsePosInt("ynodes");
@@ -103,9 +118,21 @@ export function parseOvf2Buffer(buf: Buffer): ParsedOvf2Summary {
     throw new Error(`Invalid OVF cell count ${totalCells} (${nx}x${ny}x${nz}).`);
   }
 
-  const dx = parsePosFloat("xstepsize", 0);
-  const dy = parsePosFloat("ystepsize", 0);
-  const dz = parsePosFloat("zstepsize", 0);
+  const lengthUnits = new Map<string, number>([
+    ["m", 1], ["cm", 1e-2], ["mm", 1e-3], ["um", 1e-6], ["µm", 1e-6], ["μm", 1e-6],
+    ["nm", 1e-9], ["pm", 1e-12], ["Å", 1e-10],
+  ]);
+  const meshunit = meta.get("meshunit");
+  const scale = lengthUnits.get(meshunit ?? "");
+  if (scale === undefined) throw new Error(`Unknown OVF meshunit: ${meshunit}`);
+  const step = (key: string) => {
+    const value = parsePosFloat(key) * scale;
+    if (!Number.isFinite(value) || value <= 0) throw new Error(`Invalid OVF SI spacing ${key}.`);
+    return value;
+  };
+  const dx = step("xstepsize");
+  const dy = step("ystepsize");
+  const dz = step("zstepsize");
 
   const fmtMatch = dataBegin.text.match(/^#\s*Begin:\s*Data\s+(Binary\s+4|Binary\s+8|Text)\s*$/i);
   if (!fmtMatch) {
@@ -303,85 +330,18 @@ export function toOvfSummaryRecord(
   };
 }
 
-const AUXILIARY_OVF_RE =
-  /^(?:b_|h_|e_|edens|regions|geom|msat|aex|alpha|ku|kc|dind|dbulk|m_full|torque|j_|spin|temp|phi|u_)/i;
-const EPILOGUE_OVF_RE = /^__fmv_final_m(?:[_0-9].*)?\.ovf$/i;
-const MAGNETIZATION_OVF_RE = /^m(?:\d+|_(?:final|relax\w*|end|out|state|step\w*|init|\d+))?\.ovf$/i;
-
-function naturalFrameOrder(a: string, b: string): number {
-  const baseA = path.basename(a);
-  const baseB = path.basename(b);
-  const numA = baseA.match(/(\d+)\.ovf$/i);
-  const numB = baseB.match(/(\d+)\.ovf$/i);
-  if (numA && numB) {
-    const diff = Number(numA[1]) - Number(numB[1]);
-    if (diff !== 0) return diff;
-  }
-  return baseA.localeCompare(baseB, "en", { numeric: true, sensitivity: "base" });
-}
-
-function collectOvfFilesRecursive(
-  rootDir: string,
-  currentDir: string,
-  rootPrefix: string,
-  out: string[],
-): void {
-  if (!existsSync(currentDir)) return;
-  for (const entry of readdirSync(currentDir)) {
-    const full = path.join(currentDir, entry);
-    let st: Stats;
-    try {
-      st = lstatSync(full);
-    } catch {
-      continue;
-    }
-    if (st.isSymbolicLink()) continue;
-    let resolvedFull: string;
-    try {
-      resolvedFull = realpathSync(full);
-    } catch {
-      continue;
-    }
-    if (!resolvedFull.startsWith(rootPrefix)) continue;
-    if (st.isFile() && entry.toLowerCase().endsWith(".ovf")) {
-      out.push(full);
-    } else if (st.isDirectory()) {
-      collectOvfFilesRecursive(rootDir, full, rootPrefix, out);
-    }
-  }
-}
-
-export function findFinalMagnetizationOvf(rootDir: string): string | null {
-  if (!existsSync(rootDir)) return null;
-  let resolvedRoot: string;
+// MuMax3 writes a file beneath its -o directory. A sibling store or an earlier
+// Save(m) cannot attest to the state after the last statement of this attempt.
+export function findDirectOutputFile(directory: string, filename: string): string | null {
+  if (!filename || path.basename(filename) !== filename) return null;
+  const candidate = path.join(directory, filename);
   try {
-    resolvedRoot = realpathSync(rootDir);
+    return lstatSync(directory).isDirectory() && lstatSync(candidate).isFile() ? candidate : null;
   } catch {
     return null;
   }
-  const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`;
-  const allOvfs: string[] = [];
-  collectOvfFilesRecursive(rootDir, rootDir, rootPrefix, allOvfs);
-  if (allOvfs.length === 0) return null;
+}
 
-  const epilogueMatches = allOvfs.filter((p) => EPILOGUE_OVF_RE.test(path.basename(p)));
-  if (epilogueMatches.length > 0) {
-    epilogueMatches.sort(naturalFrameOrder);
-    return epilogueMatches[epilogueMatches.length - 1]!;
-  }
-
-  const mMatches = allOvfs.filter((p) => {
-    const base = path.basename(p);
-    return !AUXILIARY_OVF_RE.test(base) && MAGNETIZATION_OVF_RE.test(base);
-  });
-  if (mMatches.length > 0) {
-    mMatches.sort(naturalFrameOrder);
-    return mMatches[mMatches.length - 1]!;
-  }
-
-  // Fallback for custom SaveAs(m, "custom_name") when no standard m*.ovf exists:
-  const nonAux = allOvfs.filter((p) => !AUXILIARY_OVF_RE.test(path.basename(p)));
-  if (nonAux.length === 0) return null;
-  nonAux.sort(naturalFrameOrder);
-  return nonAux[nonAux.length - 1]!;
+export function findFinalMagnetizationOvf(directory: string, filename = "__fmv_final_m.ovf"): string | null {
+  return findDirectOutputFile(directory, filename);
 }

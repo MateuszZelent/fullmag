@@ -8,6 +8,7 @@ solver provenance, and experiment fidelity checks.
 """
 from __future__ import annotations
 
+import csv
 import datetime as _dt
 import inspect
 import json
@@ -592,115 +593,135 @@ def _summarize_magnetization_vectors(vectors: Any) -> dict[str, Any] | None:
     return {
         "point_count": point_count,
         "active_point_count": active_count,
-        "mx_final": mx,
-        "my_final": my,
-        "mz_final": mz,
-        "m_norm_final": math.sqrt(mx * mx + my * my + mz * mz),
+        "active_point_mean": [mx, my, mz] if active_count else None,
+        "active_point_mean_norm": math.hypot(mx, my, mz) if active_count else None,
         "norm_error_max": norm_err_max if active_count > 0 else 0.0,
     }
 
 
-def _read_zarr_v2_stdlib_last_frame(dataset_dir: Path) -> list[tuple[float, float, float]] | None:
-    """Lightweight stdlib fallback for uncompressed/zlib single-chunk Zarr v2 vector arrays."""
-    meta_path = dataset_dir / ".zarray"
-    if not meta_path.is_file():
+def _read_zarr_chunk(path: Path, meta: dict[str, Any], count: int) -> memoryview | None:
+    """Read the exact contiguous float chunk written by a v2 field writer."""
+    dtype = meta.get("dtype")
+    if (dtype not in ("<f4", ">f4", "<f8", ">f8") or meta.get("zarr_format") != 2 or meta.get("order") != "C"
+            or meta.get("filters") or meta.get("dimension_separator", ".") != "."):
         return None
+    codec = meta.get("compressor")
     try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    shape = meta.get("shape")
-    chunks = meta.get("chunks")
-    dtype = str(meta.get("dtype") or "")
-    if not isinstance(shape, list) or not shape or shape[-1] != 3:
-        return None
-    if not isinstance(chunks, list) or len(chunks) != len(shape):
-        return None
-    if any(int(c) < int(s) for c, s in zip(chunks, shape)):
-        return None
-    fmt_map = {"<f4": ("<", "f", 4), ">f4": (">", "f", 4), "<f8": ("<", "d", 8), ">f8": (">", "d", 8)}
-    if dtype not in fmt_map:
-        return None
-    endian, code, itemsize = fmt_map[dtype]
-    chunk_key = ".".join("0" for _ in shape)
-    chunk_path = dataset_dir / chunk_key
-    if not chunk_path.is_file():
-        return None
-    try:
-        raw = chunk_path.read_bytes()
-    except OSError:
-        return None
-    compressor = meta.get("compressor")
-    if isinstance(compressor, dict):
-        cid = str(compressor.get("id") or "").lower()
-        if cid in ("zlib", "gzip"):
-            try:
-                raw = zlib.decompress(raw, 16 + zlib.MAX_WBITS if cid == "gzip" else zlib.MAX_WBITS)
-            except zlib.error:
+        raw = path.read_bytes()
+        if codec is not None:
+            if not isinstance(codec, dict) or codec.get("id") not in ("gzip", "zlib"):
                 return None
-        elif cid:
-            return None
-    total_elems = 1
-    for dim in shape:
-        total_elems *= int(dim)
-    if len(raw) < total_elems * itemsize:
+            raw = zlib.decompress(raw, 16 + zlib.MAX_WBITS if codec["id"] == "gzip" else zlib.MAX_WBITS)
+    except (OSError, zlib.error):
         return None
-    values = struct.unpack(f"{endian}{total_elems}{code}", raw[: total_elems * itemsize])
-    if len(shape) >= 3:
-        frame_elems = total_elems // int(shape[0])
-        frame_vals = values[(int(shape[0]) - 1) * frame_elems :]
-    else:
-        frame_vals = values
-    n_vecs = len(frame_vals) // 3
-    return [(float(frame_vals[i * 3]), float(frame_vals[i * 3 + 1]), float(frame_vals[i * 3 + 2])) for i in range(n_vecs)]
+    return memoryview(raw) if len(raw) == count * int(dtype[-1]) else None
 
 
-def _read_zarr_final_magnetization(stage_dir: Path) -> tuple[dict[str, Any], str] | None:
-    """Locate a Zarr store in stage_dir and summarize its final magnetization frame."""
+def _read_native_field_mean(field: Path, final_step: Any) -> dict[str, Any] | None:
+    """Decode the runner's [sample,component,cell] series and its accepted-step index."""
+    attrs = _read_json_dict(field / ".zattrs") or {}
+    meta = _read_json_dict(field / ".zarray") or {}
+    shape = meta.get("shape")
+    dtype = meta.get("dtype")
+    if (attrs.get("observable") != "m" or attrs.get("unit") != "1"
+            or attrs.get("axes") != ["sample", "component", "cell"]
+            or attrs.get("component_order") != ["x", "y", "z"]
+            or attrs.get("storage_layout") != "soa_component_major"
+            or attrs.get("sample_index_file") != "samples.csv"
+            or not isinstance(shape, list) or len(shape) != 3 or shape[1] != 3
+            or any(type(n) is not int or n <= 0 for n in shape)
+            or meta.get("chunks") != [1, 3, shape[2]] or dtype not in ("<f4", "<f8")):
+        return None
+    last_sample, count = shape[0] - 1, shape[2]
+    key = f"{last_sample}.0.0"
+    try:
+        with (field / "samples.csv").open(encoding="utf-8", newline="") as records:
+            row = None
+            for row in csv.DictReader(records):
+                pass
+        if (row is None or int(row["sample"]) != last_sample or row["chunk_key"] != key
+                or row["dtype"] != dtype or int(row["scalar_bytes"]) != int(dtype[-1])
+                or int(row["cell_count"]) != count):
+            return None
+        stamp = float(row["time"])
+        step = int(row["step"])
+        final_time = _extract_attr_float(final_step, "time", "t")
+        final_index = _extract_attr_float(final_step, "step")
+        if (not math.isfinite(stamp) or step < 0 or (final_time is None and final_index is None)
+                or (final_index is not None and step != final_index)
+                or (final_time is not None and not math.isclose(stamp, final_time, rel_tol=1e-13))):
+            return None
+    except (OSError, csv.Error, KeyError, TypeError, ValueError):
+        return None
+    data = _read_zarr_chunk(field / key, meta, 3 * count)
+    if data is None:
+        return None
+    stride = count * int(dtype[-1])
+    scalar = "<f" if dtype == "<f4" else "<d"
+    components = [struct.iter_unpack(scalar, data[c * stride:(c + 1) * stride]) for c in range(3)]
+    stats = _summarize_magnetization_vectors((x[0], y[0], z[0]) for x, y, z in zip(*components))
+    if stats is not None:
+        stats.update(sample=last_sample, step=step, time_s=stamp)
+    return stats
+
+
+def _read_row_field_mean(dataset: Path) -> dict[str, Any] | None:
+    """Point-row and [z,y,x,c] diagnostics for a uniquely identified m dataset."""
+    meta = _read_json_dict(dataset / ".zarray") or {}
+    shape = meta.get("shape")
+    if (not isinstance(shape, list) or len(shape) not in (2, 3, 4, 5) or shape[-1] != 3
+            or any(type(n) is not int or n <= 0 for n in shape)):
+        return None
+    attrs = _read_json_dict(dataset / ".zattrs") or {}
+    if (attrs.get("observable", "m") != "m" or attrs.get("quantity_id", "m") != "m"
+            or attrs.get("unit", "1") not in ("1", "") or attrs.get("units", "1") not in ("1", "")
+            or attrs.get("component_order", ["x", "y", "z"]) != ["x", "y", "z"]
+            or attrs.get("storage_layout") == "soa_component_major"
+            or attrs.get("dimension_order") in (["sample", "value"], ["sample", "quantity"])):
+        return None
+    has_time = len(shape) in (3, 5)  # [t,n,c], [t,z,y,x,c]; one [z,y,x,c] is a volume.
+    chunks = meta.get("chunks")
+    if chunks == shape or (has_time and chunks == [1, *shape[1:]]):
+        per_frame = has_time and chunks[0] == 1
+        keys = [shape[0] - 1 if per_frame else 0] + [0] * (len(shape) - 1)
+        raw = _read_zarr_chunk(dataset / ".".join(map(str, keys)), meta, math.prod(chunks))
+        if raw is not None:
+            dtype = meta["dtype"]
+            frame = raw[-math.prod(shape[1:]) * int(dtype[-1]):] if has_time else raw
+            code = dtype[0] + ("fff" if dtype[-1] == "4" else "ddd")
+            return _summarize_magnetization_vectors(struct.iter_unpack(code, frame))
+    return None
+
+
+def _read_zarr_final_magnetization(stage_dir: Path, final_step: Any = None) -> tuple[dict[str, Any], str] | None:
+    """Select this stage's known magnetization store; ambiguous choices have no provenance."""
     if not stage_dir.is_dir():
         return None
-    zarr_roots: list[Path] = []
-    if stage_dir.name.endswith(".zarr"):
-        zarr_roots.append(stage_dir)
-    try:
-        for child in sorted(stage_dir.iterdir()):
-            if child.is_dir() and not child.is_symlink() and child.name.endswith(".zarr"):
-                zarr_roots.append(child)
-    except OSError:
+    native = [p for p in (stage_dir / "artifacts/fields/m.zarr", stage_dir / "fields/m.zarr") if p.is_dir()]
+    if native:
+        if len(native) != 1:
+            return None
+        stats = _read_native_field_mean(native[0], final_step)
+        return (stats, native[0].relative_to(stage_dir).as_posix()) if stats is not None else None
+
+    roots = [stage_dir] if stage_dir.name.endswith(".zarr") else [p for p in stage_dir.glob("*.zarr") if p.is_dir() and not p.is_symlink()]
+    datasets = [root / name for root in roots for name in ("m", "magnetization", "fields/m", "fields/magnetization")
+                if (root / name).is_dir() and not (root / name).is_symlink()]
+    if len(datasets) != 1:
         return None
-
-    candidate_datasets = ("m", "magnetization", "fields/m", "fields/magnetization", "values")
-    for zroot in zarr_roots:
-        # 1. Prefer zarr + numpy when installed in the runtime container.
+    dataset = datasets[0]
+    stats = _read_row_field_mean(dataset)
+    if stats is None:
+        # The public reader handles compressed/chunked and v3 structured grids.
         try:
-            import numpy as _np  # type: ignore[import-not-found]
-            import zarr as _zarr  # type: ignore[import-not-found]
-
-            store = _zarr.open(str(zroot), mode="r")
-            for ds_name in candidate_datasets:
-                if ds_name in store:
-                    arr = store[ds_name]
-                    shape = getattr(arr, "shape", ())
-                    if shape and shape[-1] == 3:
-                        frame = _np.asarray(arr[-1] if len(shape) >= 3 else arr[...], dtype=float).reshape(-1, 3)
-                        stats = _summarize_magnetization_vectors(frame.tolist())
-                        if stats is not None:
-                            rel_ds = f"{zroot.name}/{ds_name}"
-                            return stats, rel_ds
-        except Exception:
-            pass
-
-        # 2. Pure-stdlib fallback for Zarr v2 datasets.
-        for ds_name in candidate_datasets:
-            ds_dir = zroot / ds_name
-            if not ds_dir.is_dir():
-                continue
-            vecs = _read_zarr_v2_stdlib_last_frame(ds_dir)
-            if vecs is not None:
-                stats = _summarize_magnetization_vectors(vecs)
-                if stats is not None:
-                    return stats, f"{zroot.name}/{ds_name}"
-    return None
+            from fullmag.init import load_field_state
+            field = load_field_state(dataset, format="zarr", sample=-1)
+            if field.quantity_id not in ("m", "magnetization") or field.units not in (None, "", "1"):
+                return None
+            stats = _summarize_magnetization_vectors(field.values)
+        except (ImportError, OSError, ValueError, TypeError, RuntimeError, KeyError, IndexError):
+            return None
+    return (stats, dataset.relative_to(stage_dir).as_posix()) if stats is not None else None
 
 
 def _extract_problem_m0_vec(problem: Any) -> tuple[float, float, float] | None:
@@ -1099,66 +1120,34 @@ def execute_captured_study(
         if val is not None:
             observables[key] = val
 
-    # Compute active-point magnetization summary from final_magnetization or Zarr when needed
-    # and always emit m_norm_final + final_m_summary.json for MuMax3 parity comparisons.
+    # Native step components use the moment measure Ms dV (note 0910). The
+    # reduced field alone cannot reconstruct material weights or FEM nodal volumes.
     final_stage_rec = stage_results[-1]
-    final_m_summary: dict[str, Any] | None = None
-    has_step_m = all(k in observables for k in ("mx_final", "my_final", "mz_final"))
-    field_stats = _summarize_magnetization_vectors(
-        getattr(final_stage_rec["result"], "final_magnetization", None)
-    )
-    field_source: str | None = "final_magnetization" if field_stats is not None else None
-    zarr_rel_path: str | None = None
-    if field_stats is None and not has_step_m:
-        zarr_found = _read_zarr_final_magnetization(Path(final_stage_rec["output_dir"]))
-        if zarr_found is not None:
-            field_stats, zarr_rel_path = zarr_found
-            field_source = "zarr"
-
-    if not has_step_m and field_stats is not None:
-        observables["mx_final"] = field_stats["mx_final"]
-        observables["my_final"] = field_stats["my_final"]
-        observables["mz_final"] = field_stats["mz_final"]
-        observables["m_norm_final"] = field_stats["m_norm_final"]
-        final_m_summary = {
-            "source": field_source,
-            "point_count": field_stats["point_count"],
-            "active_point_count": field_stats["active_point_count"],
-            "mx_final": field_stats["mx_final"],
-            "my_final": field_stats["my_final"],
-            "mz_final": field_stats["mz_final"],
-            "m_norm_final": field_stats["m_norm_final"],
-            "norm_error_max": field_stats["norm_error_max"],
-            **({"zarr_path": zarr_rel_path} if zarr_rel_path else {}),
-        }
-    elif has_step_m:
-        mx_f = float(observables["mx_final"])
-        my_f = float(observables["my_final"])
-        mz_f = float(observables["mz_final"])
-        m_norm_f = math.sqrt(mx_f * mx_f + my_f * my_f + mz_f * mz_f)
-        observables["m_norm_final"] = m_norm_f
-        final_m_summary = {
-            "source": "steps",
-            "mx_final": mx_f,
-            "my_final": my_f,
-            "mz_final": mz_f,
-            "m_norm_final": m_norm_f,
-            **(
-                {
-                    "point_count": field_stats["point_count"],
-                    "active_point_count": field_stats["active_point_count"],
-                    "norm_error_max": field_stats["norm_error_max"],
-                }
-                if field_stats is not None
-                else {}
-            ),
-        }
-
-    if final_m_summary is not None:
-        (target_dir / "final_m_summary.json").write_text(
-            json.dumps(final_m_summary, indent=2) + "\n",
-            encoding="utf-8",
-        )
+    has_step_m = all(key in observables for key in ("mx_final", "my_final", "mz_final"))
+    stats = _summarize_magnetization_vectors(getattr(final_stage_rec["result"], "final_magnetization", None))
+    source = "final_magnetization" if stats is not None else None
+    zarr_path = None
+    if stats is None and not has_step_m:
+        found = _read_zarr_final_magnetization(Path(final_stage_rec["output_dir"]), final_step=final_step)
+        if found is not None:
+            stats, zarr_path = found
+            source = "zarr"
+    summary: dict[str, Any] = {
+        "source": "steps" if has_step_m else source,
+        "canonical_status": "available" if has_step_m else ("missing_moment_weights" if stats else "unavailable"),
+    }
+    if has_step_m:
+        components = [observables[key] for key in ("mx_final", "my_final", "mz_final")]
+        observables["m_norm_final"] = math.hypot(*components)
+        summary.update(mx_final=components[0], my_final=components[1], mz_final=components[2],
+                       m_norm_final=observables["m_norm_final"])
+    if stats is not None:
+        summary.update(stats, field_source=source)
+        if source == "zarr":
+            summary["field_frame"] = "matched_terminal_step" if "step" in stats else "last_stored_frame"
+        if zarr_path is not None:
+            summary["zarr_path"] = zarr_path
+    (target_dir / "final_m_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     # Automatically compute two-stage energy conservation ratio when 2+ stages report E_total.
     if len(stage_results) >= 2:
