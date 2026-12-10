@@ -52,6 +52,12 @@ import {
   zoomSkfViewRange,
 } from "./dispersionModel";
 import { createDispersionModuleStore } from "./dispersionStore";
+import {
+  buildCanonicalBlochModeFieldRef,
+  jumpToBlochModeVisualization,
+  jumpToFourierModeVisualization,
+  syncBlochModeFieldSelection,
+} from "./fourierColormap";
 
 function makeBaseRecipe(operation: "dispersion_1d" | "dispersion_3d") {
   return {
@@ -898,6 +904,112 @@ describe("analysis-dispersion plugin (Decision 2B & Review Focus #4)", () => {
       suppressCutoffArtifacts: false,
     });
     expect(raw.points).toHaveLength(nK);
+  });
+
+  it("preserves wavevector metadata for Fourier and Bloch mode jumps and promotes Bloch provenance", () => {
+    const contextStore = createAnalysisContextStore({
+      activeSource: {
+        kind: "saved-run",
+        id: "run:cofeb-k-test",
+        runId: "cofeb-k-test",
+        label: "CoFeB",
+        discretization: "fem",
+      },
+    });
+
+    const fourierRef = jumpToFourierModeVisualization(
+      {
+        modeIndex: 13,
+        frequencyGHz: 1.01,
+        kCoordRadPerUm: -29.5,
+        peakIntensity: 0.9,
+        axisLabel: "k_x",
+        kVectorRadPerM: [-29.5e6, 0, 0],
+      },
+      "split-3d",
+      contextStore,
+    );
+    expect(fourierRef?.sampleIndex).toBe(0);
+    expect(fourierRef?.kVectorRadPerM).toEqual([-29.5e6, 0, 0]);
+    expect(fourierRef?.kProvenance).toBe("fourier-peak");
+    expect(fourierRef?.wavevectorLabel).toContain("FT k_x*");
+    expect(contextStore.get().focus.kRadPerM).toEqual([-29.5e6, 0]);
+
+    const directFourierRef = buildCanonicalEigenModeFieldRef(
+      {
+        modeIndex: 4,
+        frequencyGHz: 0.55,
+        kCoordRadPerUm: -23.0,
+        peakIntensity: 0.8,
+      },
+      contextStore.get().activeSource,
+    );
+    expect(directFourierRef.kVectorRadPerM).toEqual([-23.0e6, 0, 0]);
+    expect(directFourierRef.sampleIndex).toBe(0);
+
+    const blochMode = {
+      id: "sample-2:mode-1",
+      sampleIndex: 2,
+      sampleId: "k-2",
+      sampleLabel: "DE · k_y=8.0",
+      modeIndex: 1,
+      label: "Mode 2",
+      frequencyGHz: 4.15,
+      kVectorRadPerM: [0, 8e6, 0] as readonly [number, number, number],
+      kCoordRadPerUm: 8.0,
+      quantityId: "analysis:eigen:sample-0002:mode-0001",
+      hasSpatialVector: true,
+      runId: "bloch-run-9",
+      discretization: "fem" as const,
+    };
+    expect(buildCanonicalBlochModeFieldRef(blochMode, contextStore.get().activeSource)).toBeNull();
+    expect(jumpToBlochModeVisualization(blochMode, "pin-b", contextStore)).toBeNull();
+    contextStore.setActiveSource({
+      kind: "saved-run", id: "run:bloch-run-9", runId: "bloch-run-9", label: "Bloch", discretization: "fem",
+    });
+    const blochRef = buildCanonicalBlochModeFieldRef(blochMode, contextStore.get().activeSource);
+    expect(blochRef?.sampleIndex).toBe(2);
+    expect(blochRef?.modeIndex).toBe(1);
+    expect(blochRef?.quantityId).toBe("analysis:eigen:sample-0002:mode-0001");
+    expect(blochRef?.kVectorRadPerM).toEqual([0, 8e6, 0]);
+    expect(blochRef?.kProvenance).toBe("bloch");
+    expect(blochRef?.wavevectorLabel).toContain("k_y = 8.00");
+
+    jumpToBlochModeVisualization(blochMode, "eigensolve", contextStore);
+    expect(contextStore.get().activeModuleId).toBe("analysis.eigensolve");
+    expect(contextStore.get().activeResultFieldRef?.sampleIndex).toBe(2);
+    expect(contextStore.get().focus.sampleIndex).toBe(2);
+    expect(contextStore.get().focus.kRadPerM).toEqual([0, 8e6]);
+
+    const previous = contextStore.get().activeResultFieldRef;
+    const spectrumOnly = { ...blochMode, id: "spectrum-only", hasSpatialVector: false, quantityId: undefined };
+    expect(syncBlochModeFieldSelection(spectrumOnly, contextStore)).toBeNull();
+    for (const target of ["split-2d", "split-3d", "pin-b"] as const) {
+      expect(jumpToBlochModeVisualization(spectrumOnly, target, contextStore)).toBeNull();
+      expect(contextStore.get().activeResultFieldRef).toBe(previous);
+      expect(contextStore.get().secondaryResultFieldRef).toBeNull();
+    }
+    const registry = createDerivedDatasetRegistry();
+    const blochBundle = resolveDispersionBundle({
+      activeSource: contextStore.get().activeSource,
+      activeDerivedDatasetId: null,
+      registry,
+      material: DEFAULT_DISPERSION_MATERIAL,
+      uiRegime: "dipolar_de_bv",
+      analyticOverlayEnabled: true,
+      showPssw: false,
+      f0GHz: null,
+      pathKind: "de",
+      angleDeg: 0,
+      nativeBlochPoints: [
+        { kCoordRadPerUm: 0, kzRadPerUm: 0, kyRadPerUm: 0, freqGHz: 2.1, intensity: 1 },
+        { kCoordRadPerUm: 8.0, kzRadPerUm: 0, kyRadPerUm: 8.0, freqGHz: 4.15, intensity: 1 },
+      ],
+      nativeBlochModeCount: 2,
+      nativeBlochKPointCount: 2,
+    });
+    expect(blochBundle.provenanceBadge).toBe("SIMULATED BLOCH + KS");
+    expect(blochBundle.simulated1DPoints).toHaveLength(2);
   });
 
   it("displays 5-state honesty, Recovered badge, Incomplete window warning, explicit failed analytic warning, and K0 spatial FT projection count in DispersionCenterWorkspace", async () => {

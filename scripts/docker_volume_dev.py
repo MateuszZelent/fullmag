@@ -5867,7 +5867,7 @@ def stop_idle(args):
 
 
 def retire_stopped(args):
-    """Archive a genuinely drained stopped group without starting a replacement."""
+    """Archive the stopped group after an authenticated drain or an explicit pre-Ready stop proof."""
     return _retained_operation(args, recreate_services=True, retire_only=True)
 
 
@@ -8361,6 +8361,8 @@ def _retained_operation(
     resume_recreation_id=None, refresh_frontend_service=False, retire_only=False,
 ):
     """Resume one exact retained start; a frontend-only recovery never restarts the backend."""
+    from docker_control_namespace_reader import option as namespace_reader_option
+    reader = namespace_reader_option(args, retire_only=retire_only)
     from docker_volume_fenced_idle_stop import options as fenced_idle_options
     fenced_idle_pins = fenced_idle_options(args, stop_only=restart_idle_service and stop_after_drain)
     capture_terminal = getattr(args, "capture_terminal_observation", False)
@@ -8385,16 +8387,30 @@ def _retained_operation(
         stop_after_drain=stop_after_drain, resume_recreation_id=resume_recreation_id,
         refresh_frontend_service=refresh_frontend_service, retire_only=retire_only,
     )
-    from docker_volume_empty_api_abort import fresh_pin as empty_api_abort_fresh_pin
-    empty_api_abort_pin = empty_api_abort_fresh_pin(
+    from docker_volume_empty_api_abort import StopProfile, fresh_pin as empty_bootstrap_pin, stop_profile
+    bootstrap_profile = stop_profile(legacy_mode_args)
+    bootstrap_pin = empty_bootstrap_pin(
         legacy_mode_args, recreate_services=recreate_services, restart_idle_service=restart_idle_service,
         stop_after_drain=stop_after_drain, resume_recreation_id=resume_recreation_id,
         refresh_frontend_service=refresh_frontend_service, retire_only=retire_only,
     )
+    archive_timeout = bootstrap_pin is not None and bootstrap_profile is StopProfile.SCHEDULER_TIMEOUT
     if capture_terminal and (not restart_idle_service or not stop_after_drain
             or getattr(args, "saved_authoring_checkpoint", None)
             or getattr(args, "saved_authoring_checkpoint_sha256", None)):
         raise BuildControlError("Terminal observation capture requires a plain managed stop-only operation")
+    writer_stop_pin = getattr(args, "drained_writer_stop_sha256", None)
+    if writer_stop_pin is not None and (
+        not retire_only or not _SHA256.fullmatch(writer_stop_pin)
+        or bootstrap_pin is not None or prelaunch_failure_pin is not None or native_terminal_pin is not None
+        or any(getattr(args, name, None) for name in (
+            "held_fem_study_plan_sha256", "prepared_quarantine_sha256", "recovery_authorization",
+            "abandoned_diagnostic_proof", "terminal_observation_stop", "terminal_observation_proof",
+            "drained_successor_proof", "pending_recovery_successor", "lost_state_stop",
+            "offline_reconciliation", "readonly_result_archive_request", "fresh_storage_root",
+        ))
+    ):
+        raise BuildControlError("A post-drain writer stop may authorize only its own pinned fresh archive")
     if retire_only and (not recreate_services or restart_idle_service or stop_after_drain
             or resume_recreation_id is not None or refresh_frontend_service
             or getattr(args, "fresh_state", False) is not True
@@ -8446,7 +8462,8 @@ def _retained_operation(
     identity = _compose_identity(layout)
     from docker_build_control import toolchain_configuration
     configured = toolchain_configuration(selected, identity)
-    control = BuildControl(identity, configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"])
+    helper_image = configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
+    control = BuildControl(identity, helper_image, **({"pending_namespace_read": reader} if reader else {}))
     control.prepare()
     if not re.fullmatch(r"[0-9a-f]{32}", args.attempt):
         raise BuildControlError("Resume requires an exact attempt UUID")
@@ -8498,7 +8515,15 @@ def _retained_operation(
     prepared_fresh_archive = require_prepared_fresh_archive(
         control, args, previous, document, recreate_services=recreate_services,
         allow_running_frontend=True)
-    retained_contracts = _retained_prepared_fresh_contracts(previous, document, prepared_fresh_archive)
+    if archive_timeout:
+        # This archive never starts a replacement or executes a native contract.
+        # The selected checkout will validate its own contract on a later start.
+        from docker_volume_scheduler_timeout_stop import archive_contracts
+        if prepared_fresh_archive is not None or preparation_abort is not None:
+            raise BuildControlError("Scheduler timeout archive cannot consume a preparation")
+        retained_contracts = archive_contracts(previous, document)
+    else:
+        retained_contracts = _retained_prepared_fresh_contracts(previous, document, prepared_fresh_archive)
     requested_contracts = getattr(args, "native_contract", None)
     if requested_contracts is None and retained_contracts:
         args.native_contract = list(retained_contracts)
@@ -8642,8 +8667,12 @@ def _retained_operation(
     if abandoned_diagnostic is not None:
         validate_context(control, abandoned_diagnostic, actual, selected)
     retirement_drain_raw = None
-    if retire_only:
+    retirement_writer = None
+    if retire_only and not archive_timeout:
         _require_retirement_stopped_pair(actual)
+        if writer_stop_pin is not None:
+            from docker_volume_drained_writer import verify_retirement
+            retirement_writer = verify_retirement(control, args, actual)
         from docker_volume_stop_unadmitted import _read_terminal_process_receipt
         retirement_drain_raw, _ = _read_terminal_process_receipt(actual["backend"], control)
     if legacy_oom_recreation:
@@ -9030,12 +9059,10 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                 source_root=str(selected), attempt=args.attempt, config_sha256=args.config_sha256,
                 actual=actual, store_root=prelaunch_failure_store,
             )
-        empty_api_abort_archive = None
-        if empty_api_abort_pin is not None:
-            from docker_volume_empty_api_abort import validate_fresh as validate_empty_api_abort_fresh
-            empty_api_abort_archive = validate_empty_api_abort_fresh(
-                control, args, selected, actual, empty_api_abort_pin,
-            )
+        empty_bootstrap_archive = None
+        if bootstrap_pin is not None:
+            from docker_volume_empty_api_abort import validate_fresh as validate_empty_bootstrap
+            empty_bootstrap_archive = validate_empty_bootstrap(control, args, selected, actual, bootstrap_pin)
         native_terminal_archive = None
         if native_terminal_pin is not None:
             from docker_volume_native_terminal_stop import validate_fresh as validate_native_terminal_fresh
@@ -9405,12 +9432,18 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
         destination_storage = _validate_fresh_storage_root(args, selected, layout, identity)
         recreate_inputs = {"attempt": args.attempt, "config_sha256": args.config_sha256,
                            **operator_probe_record}
+        if reader is not None:
+            recreate_inputs["completed_namespace_reader"] = control.completed_namespace_reader
         if destination_storage is not None:
             recreate_inputs["fresh_storage_root"] = destination_storage
         if prelaunch_failure_pin is not None:
             recreate_inputs["prelaunch_failure_stop"] = {
                 "attempt": prelaunch_failure_pin[0], "terminal_sha256": prelaunch_failure_pin[1],
             }
+        if writer_stop_pin is not None:
+            recreate_inputs["drained_writer_stop_sha256"] = writer_stop_pin
+        if archive_timeout:
+            recreate_inputs["scheduler_timeout_stop"] = {"attempt": bootstrap_pin[0], "sha256": bootstrap_pin[1]}
         if abandoned_diagnostic is not None:
             recreate_inputs["abandoned_diagnostic"] = dict(abandoned_diagnostic.metadata)
         if helper_source_binding is not None:
@@ -9515,11 +9548,16 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                 if leased_prelaunch_archive != prelaunch_failure_archive:
                     raise BuildControlError("Prelaunch failure offline-preservation proof changed under recreation lease")
                 operation["receipt"]["prelaunch_failure_fresh_archive"] = leased_prelaunch_archive
-            if empty_api_abort_pin is not None:
-                leased_empty_api_abort = validate_empty_api_abort_fresh(control, args, selected, actual, empty_api_abort_pin)
-                if leased_empty_api_abort != empty_api_abort_archive:
-                    raise BuildControlError("Empty API-abort fresh-state proof changed under recreation lease")
-                operation["receipt"]["empty_api_abort_fresh_archive"] = leased_empty_api_abort
+            if bootstrap_pin is not None:
+                leased_bootstrap = validate_empty_bootstrap(control, args, selected, actual, bootstrap_pin)
+                if leased_bootstrap != empty_bootstrap_archive:
+                    raise BuildControlError("Empty bootstrap proof changed under recreation lease")
+                operation["receipt"][bootstrap_profile.receipt_key + "_fresh_archive"] = leased_bootstrap
+                if archive_timeout:
+                    ids_to_archive = {role: row["Id"] for role, row in actual.items()}
+                    from docker_volume_empty_api_abort import _assert_consumers
+                    _assert_consumers(control, operation, ids_to_archive, "recreate-services")
+                    operation["receipt"]["retire_only"] = True
             if native_terminal_pin is not None:
                 leased_native_terminal = validate_native_terminal_fresh(
                     control, stop_attempt=native_terminal_pin[0], stop_sha256=native_terminal_pin[1],
@@ -9761,12 +9799,16 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                 if leased_post_build != post_build_generation:
                     raise BuildControlError("Post-build continuation differs under recreate lease")
                 actual["backend"] = leased_backend
-            if retire_only:
+            if retire_only and not archive_timeout:
                 _require_retirement_stopped_pair(actual)
                 from docker_volume_stop_unadmitted import _read_terminal_process_receipt
                 leased_drain_raw, _ = _read_terminal_process_receipt(actual["backend"], control)
                 if leased_drain_raw != retirement_drain_raw:
                     raise BuildControlError("Retirement native drain changed under the operation lease")
+                if retirement_writer is not None:
+                    if verify_retirement(control, args, actual) != retirement_writer:
+                        raise BuildControlError("Retired ledger writer changed under the operation lease")
+                    operation["receipt"]["post_drain_ledger_writer"] = retirement_writer
                 control.write_bytes(operation["root"] + "/retirement-native-drain.json", leased_drain_raw)
                 operation["receipt"].update(retire_only=True,
                     retirement_native_drain_sha256=hashlib.sha256(leased_drain_raw).hexdigest())
@@ -9849,6 +9891,10 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                                    for service, identifier in ids.items()}
                 validate_context(control, abandoned_diagnostic, boundary_actual, selected,
                                  operation_helper_id=operation["helper_container_id"])
+            if archive_timeout:
+                if validate_empty_bootstrap(control, args, selected, stopped_actual, bootstrap_pin) != empty_bootstrap_archive:
+                    raise BuildControlError("Scheduler timeout evidence changed before archiving the stopped pair")
+                _assert_consumers(control, operation, ids, "recreate-services")
             docker_capture("rm", *ids.values())
             if helper_ids:
                 docker_capture("rm", *helper_ids)
@@ -9861,6 +9907,9 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                     source_root=str(selected),
                     removed_containers=list(ids.values()),
                 )
+                if retirement_writer is not None:
+                    from docker_volume_drained_writer import verify_archive
+                    verify_archive(control, operation["receipt"]["attempt"], retirement_writer)
                 from docker_volume_linux_supervision_stop import pin_prepared_fresh_archive
                 pin_prepared_fresh_archive(control, operation, prepared_fresh_archive)
             operation["daemon_pending"] = False

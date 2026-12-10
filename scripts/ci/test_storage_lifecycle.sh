@@ -79,6 +79,7 @@ python -B scripts/test_docker_volume_no_spawn_loader_reconcile.py -v
 python -B scripts/test_docker_volume_linux_supervision_stop.py -v
 python -B scripts/test_docker_volume_cancelled_recovery_archive.py -v
 python -B scripts/test_docker_volume_cold_budget_restore.py -v
+python -B scripts/test_docker_volume_drained_writer.py -v
 python -B scripts/test_docker_terminal_observation_lifecycle.py -v
 python -B scripts/test_docker_terminal_observation_producer.py -v
 python -B scripts/test_docker_terminal_observation_exit.py -v
@@ -104,6 +105,7 @@ python -B scripts/test_docker_volume_native_terminal_stop.py -v
 python -B scripts/test_docker_volume_prelaunch_failure_stop.py -v
 python -B scripts/test_docker_volume_empty_api_abort.py -v
 python -B scripts/test_docker_dev_defaults.py -v
+python -B scripts/test_fullmag_results_archive.py -v
 python -B scripts/test_docker_dev_run_script.py -v
 python -B scripts/test_docker_dev_run_observer.py -v
 python -B scripts/test_just_foreground_script_shell.py -v

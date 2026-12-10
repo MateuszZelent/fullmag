@@ -46,6 +46,14 @@ CACHE_ONLY_PHASES = frozenset(("toolchain", "image-dev", "image-backend", "cache
 LABEL_SCHEMA = "fullmag.build-control.v1"
 
 
+def cache_publication_lock(attempt_path):
+    """Keep a late cache writer and failure confirmation off the same attempt directory."""
+    path = shlex.quote(attempt_path)
+    return (f'test -d {path}; test ! -L {path}; test "$(readlink -f -- {path})" = {path}; '
+            f'exec 8<{path}; flock -n 8; '
+            f'test "$(stat -Lc %d:%i /proc/self/fd/8)" = "$(stat -Lc %d:%i {path})"; ')
+
+
 class BuildControlError(RuntimeError):
     pass
 
@@ -382,7 +390,7 @@ def toolchain_configuration(repo, identity, *, direct_dev=False, cuda_target=Non
 
 
 class BuildControl:
-    def __init__(self, identity, helper_image):
+    def __init__(self, identity, helper_image, *, pending_namespace_read=None):
         self.identity = dict(identity)
         self.project = identity["project_name"]
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", self.project):
@@ -407,7 +415,10 @@ class BuildControl:
         self.namespace_registry_sha256 = None
         self._active_operation = None
         from docker_control_namespace import resolve_namespace
-        resolve_namespace(self)
+        if pending_namespace_read is None:
+            resolve_namespace(self)
+        else:
+            resolve_namespace(self, pending_reader=pending_namespace_read)
 
     def subpath(self, relative=""):
         if relative:
@@ -766,7 +777,33 @@ class BuildControl:
                   f"t=$(mktemp '{parent}/.publish.XXXXXXXX'); "
                   "trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; sync \"$t\"; "
                   f"mv -T -- \"$t\" '{path}'; sync '{parent}'")
-        result = bounded_capture(self.helper_args(script), data=data, timeout=90)
+        cache_record = (relative == "backend/group-storage.json"
+                        or re.fullmatch(r"development/attempts/[0-9a-f]{32}/backend-cache\.json", relative) is not None)
+        operation = self._active_operation if cache_record else None
+        leased_cache = operation is not None and operation["receipt"].get("phase") == "development"
+        if leased_cache:
+            identifier = self._assert_live_operation_helper(operation)
+            token = operation["receipt"].get("attempt")
+            if (not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token)
+                    or operation.get("root") != "development/attempts/" + token
+                    or relative not in ("backend/group-storage.json", operation["root"] + "/backend-cache.json")):
+                raise ControlOutcomeUnknown("Development cache publication differs from its lease; resources retained")
+            attempt_path = self.path(operation["root"])
+            active = shlex.quote(self.path("active"))
+            terminal = shlex.quote(attempt_path + "/terminal.json")
+            guard = (cache_publication_lock(attempt_path)
+                     + f'test -f {active}; test ! -L {active}; test "$(stat -c %h {active})" = 1; '
+                     + f'test "$(cat {active})" = {token}; test ! -e {terminal}; test ! -L {terminal}; ')
+            command = [*docker_argv("exec"), "-i", "--user", "65532:65532", identifier,
+                       "/bin/bash", "-euo", "pipefail", "-c", self._namespace_guard(guard + script)]
+        else:
+            command = self.helper_args(script)
+        result = bounded_capture(command, data=data, timeout=90)
+        if leased_cache:
+            self._assert_live_operation_helper(operation)
+            if result.returncode:
+                raise ControlOutcomeUnknown("Development cache publication was not acknowledged; resources retained: "
+                                            + result.stderr.decode("utf-8", "replace")[-1024:])
         if result.returncode:
             raise BuildControlError(result.stderr.decode("utf-8", "replace"))
 

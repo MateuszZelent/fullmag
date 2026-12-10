@@ -134,12 +134,20 @@ function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   }, [payload?.components]);
 
   const savedModeAvailability = getSavedModeAvailabilityForActiveRun(activeSource);
-  const selectedModeSpectrumOnly =
-    selectedMode !== null && savedModeAvailability.isModeSaved(selectedMode.modeIndex) === false;
+  const catalogModeSaved = selectedMode
+    ? savedModeAvailability.isModeSaved(selectedMode.modeIndex)
+    : null;
+  const effectiveModeSaved =
+    selectedMode?.fieldAvailable !== undefined
+      ? selectedMode.fieldAvailable
+      : catalogModeSaved;
+  const selectedModeSpectrumOnly = selectedMode !== null && effectiveModeSaved === false;
   const spectrumOnlyReason =
-    savedModeAvailability.summaryLabel === "none"
-      ? "No 3D spatial vector fields were saved at this sample."
-      : `3D spatial vector fields saved for modes ${savedModeAvailability.summaryLabel}. Higher/other modes have full spectral I(k, f) data.`;
+    selectedMode?.fieldAvailable === false
+      ? "Only the spectrum was saved for this mode."
+      : savedModeAvailability.summaryLabel === "none"
+        ? "No 3D spatial vector fields were saved at this sample."
+        : `3D spatial vector fields saved for modes ${savedModeAvailability.summaryLabel}. Higher/other modes have full spectral I(k, f) data.`;
   const colormapLabel =
     FOURIER_COLORMAP_SPECS.find((c) => c.id === colormap)?.label ?? colormap;
   const hasCustomAxes =

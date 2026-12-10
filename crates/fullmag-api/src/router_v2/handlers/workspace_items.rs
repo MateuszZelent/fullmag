@@ -32,6 +32,7 @@ use crate::router_v2::handlers::analysis::results::dir_has_saved_result_artifact
 use crate::router_v2::handlers::analysis::sessionless_data::canonicalize_validated_host_path;
 use crate::router_v2::handlers::persistence::solutions::saved_geometry as saved_geometry_binary;
 use crate::error::ApiError;
+use crate::resource_limits::WORKSPACE_HISTORY_MAX_ENTRIES;
 use crate::schemas::analysis_sessionless::{
     WorkspaceBrowseEntry, WorkspaceBrowseEntryKind, WorkspaceBrowseQuery, WorkspaceBrowseResponse,
 };
@@ -50,7 +51,6 @@ use crate::schemas::workspace_items::{
 const DEFAULT_LIMIT: usize = 200;
 const MAX_LIMIT: usize = 1000;
 const DEFAULT_HISTORY_LIMIT: usize = 100;
-const MAX_HISTORY_LIMIT: usize = 500;
 const DETAIL_EVENTS: usize = 30;
 const MAX_ROOTS: usize = 64;
 /// `kv` key the desktop host keeps its project roots under.
@@ -1173,7 +1173,7 @@ pub(crate) fn history_at(
     let limit = query
         .limit
         .unwrap_or(DEFAULT_HISTORY_LIMIT)
-        .clamp(1, MAX_HISTORY_LIMIT);
+        .clamp(1, WORKSPACE_HISTORY_MAX_ENTRIES);
     let events = workspace.history(id, limit).map_err(map_error)?;
     Ok(WorkspaceHistory {
         events: events.iter().map(event_dto).collect(),

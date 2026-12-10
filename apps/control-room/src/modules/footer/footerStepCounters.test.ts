@@ -337,4 +337,35 @@ describe("footer stage and run step counters", () => {
       missingStageIndexes: [0, 1, 2, 3],
     });
   });
+
+  it("treats waiting_for_compute between stages as an active handoff instead of idle", () => {
+    const waitingStatus = {
+      ...status,
+      solver: { ...status.solver, state: "waiting_for_compute" },
+    };
+    const execution = stageExecution({
+      active_stage_index: null,
+      completed_stage_indexes: [0],
+      runtime_state: "waiting_for_compute",
+      stage_statuses: ["completed", "waiting_for_compute"],
+      total_stages: 2,
+      stages: [
+        { index: 0, stage_id: "relax", status: "completed", completed_step: 393 },
+        { index: 1, stage_id: "eigenmodes", status: "waiting_for_compute" },
+      ],
+    });
+    const selection = resolveFooterStageSelection(waitingStatus, execution);
+    expect(selection).toMatchObject({
+      runActive: true,
+      terminal: false,
+      activeStageIndex: null,
+      handoff: { fromStageIndex: 0, toStageIndex: 1 },
+    });
+    const counters = resolveFooterStepCounters(waitingStatus, execution, null, null, "idle", selection);
+    expect(counters).toMatchObject({
+      runSteps: 393,
+      runStepsExact: true,
+      handoff: { fromStageIndex: 0, toStageIndex: 1 },
+    });
+  });
 });

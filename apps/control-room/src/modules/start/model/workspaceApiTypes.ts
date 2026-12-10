@@ -2,15 +2,16 @@
  * Wire shapes and parsers of the workspace database as the backend serves it
  * over HTTP (GET /v2/workspace/items, /items/{id}, /roots, POST /scan, ...).
  *
- * The routes are hand-declared in the typed client (`api.workspace`) and these
- * types are hand-written until the generated OpenAPI types describe them; when
- * they do, replace the interfaces below with the generated ones and keep the
- * parsers as the runtime check. Every field marked optional may be absent: a
- * parser never throws on a missing optional field, it leaves it `undefined`,
- * and the view renders "unavailable" for that field. Only an item without an
- * identity (id, kind, path, name) is rejected, and a list skips and counts it.
+ * Product semantics are adapted here above the `api.workspace` facade. The
+ * archived-result wire types come from generated OpenAPI; the older workspace
+ * item list and detail shapes remain runtime-validated below. Optional fields
+ * are left `undefined`; invalid item rows are skipped and counted.
  */
 
+import type {
+  WorkspaceArchivedResult,
+  WorkspaceArchivedResultList,
+} from "@/kernel/api/apiTypes";
 import { parseFramesSummary, type FramesSummary } from "./framesModel";
 import {
   parseProvenance,
@@ -55,6 +56,8 @@ export interface ApiWorkspaceItem {
   readonly thumbnailOrigin?: ApiThumbnailOrigin;
 }
 
+export type ApiWorkspaceArchivedResult = WorkspaceArchivedResult;
+
 export type ApiThumbnailOrigin = "item" | "source_project";
 const THUMBNAIL_ORIGINS: readonly ApiThumbnailOrigin[] = ["item", "source_project"];
 
@@ -63,6 +66,48 @@ export interface ApiWorkspaceList {
   readonly outcome: WorkspaceOutcome;
   /** Items without a usable identity; left out and counted. */
   readonly skipped: number;
+}
+
+/** Validates the typed TrueNAS archive index before it reaches Home. */
+export function parseApiWorkspaceArchivedResultList(
+  raw: unknown,
+): WorkspaceArchivedResultList {
+  if (!isRecord(raw) || !Array.isArray(raw.entries)) throw invalid("archived result list");
+  const seen = new Set<string>();
+  const entries = raw.entries.map((value): ApiWorkspaceArchivedResult => {
+    if (!isRecord(value)) throw invalid("archived result");
+    const id = str(value.id);
+    const runId = str(value.run_id);
+    const name = str(value.name);
+    const sourceFolder = str(value.source_folder);
+    const completedAt = str(value.completed_at);
+    const archiveBytes = num(value.archive_bytes);
+    const restoredPath = value.restored_path == null ? undefined : str(value.restored_path);
+    if (
+      !id ||
+      !runId ||
+      !name ||
+      !sourceFolder ||
+      !completedAt ||
+      archiveBytes === undefined ||
+      archiveBytes < 0 ||
+      (value.restored_path != null && restoredPath === undefined) ||
+      seen.has(id)
+    ) {
+      throw invalid("archived result");
+    }
+    seen.add(id);
+    return {
+      id,
+      run_id: runId,
+      name,
+      source_folder: sourceFolder,
+      completed_at: completedAt,
+      archive_bytes: archiveBytes,
+      ...(restoredPath === undefined ? {} : { restored_path: restoredPath }),
+    };
+  });
+  return { entries };
 }
 
 /* ── Details ────────────────────────────────────────────────────────────── */

@@ -3403,6 +3403,15 @@ fn materialize_pipeline_frequency_response(
                 default_excitation,
             )?,
             phase_rad: excitation_phase_rad,
+            spatial_profile: payload
+                .get("frequency_excitation_spatial_profile")
+                .filter(|value| !value.is_null())
+                .cloned()
+                .map(serde_json::from_value::<fullmag_ir::SpatialRfProfileIR>)
+                .transpose()
+                .map_err(|error| {
+                    anyhow::anyhow!("invalid frequency_excitation_spatial_profile: {error}")
+                })?,
         },
         frequencies_hz: fullmag_ir::FrequencySweepIR {
             values_hz: frequencies_hz,

@@ -142,12 +142,12 @@ def _validate_source_transfer(control, receipt, *, namespace, receipt_path):
         raise BuildControlError("Source-transfer authorization differs from archived quarantine")
 
 
-def resolve_namespace(control):
+def resolve_namespace(control, *, pending_reader=None):
     """Resolve one immutable, explicitly authorized retirement boundary."""
     inspection = docker_capture("volume", "inspect", control.volume, allow_failure=True)
     if inspection.returncode:
         names = docker_capture("volume", "ls", "--format", "{{.Name}}").stdout.decode().splitlines()
-        if control.volume in names:
+        if control.volume in names or pending_reader is not None:
             raise BuildControlError("Existing control volume could not be inspected")
         return
     records = json.loads(inspection.stdout)
@@ -155,7 +155,11 @@ def resolve_namespace(control):
             or any((records[0].get("Labels") or {}).get(k) != v
                    for k, v in control.shared_labels.items())):
         raise BuildControlError("Control registry volume ownership differs")
-    raw = _raw(control, REGISTRY_PATH, optional=True)
+    if pending_reader is not None:
+        from docker_control_namespace_reader import complete
+        raw = complete(control, pending_reader)
+    else:
+        raw = _raw(control, REGISTRY_PATH, optional=True)
     if raw is None:
         return
     registry = json.loads(raw)

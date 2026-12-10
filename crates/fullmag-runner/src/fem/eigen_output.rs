@@ -4825,10 +4825,20 @@ pub(super) fn classify_polarization(
     }
 }
 
-/// Streaming FEM-volume-weighted Fourier projector (O-8):
-///   F_{n,alpha}(k) = sum_{a in Omega_m} V_a * delta_m_{n,alpha}(r_a) * exp(-i k . r_a)
-///   I_alpha(k, f_n) = |F_{n,alpha}(k)|^2
-///   I_total(k, f_n) = sum_{alpha in components} I_alpha(k, f_n)
+pub const FOURIER_PROJECTION_NODES_PATH: &str = "eigen/fourier_projection_nodes/sample_0000.v1.bin";
+pub const FOURIER_PROJECTION_NODES_SCHEMA: &str = "eigen_fourier_projection_nodes.v1";
+pub const FOURIER_PROJECTION_NODES_ENCODING: &str =
+    "f64le_xyz_m_mass_volume_m3_projection_weight_m3_observable_scale";
+pub const FOURIER_PROJECTION_NODE_RECORD_BYTES: usize = 6 * std::mem::size_of::<f64>();
+
+pub fn fourier_projection_nodes_path(sample_index: u32) -> String {
+    format!("eigen/fourier_projection_nodes/sample_{sample_index:04}.v1.bin")
+}
+
+/// Streaming FEM-volume-weighted Fourier projector (O-8 + Fourier v2):
+///   v1: F^{(v1)}_{n,p}(k) = sum_{a in Omega_m} V_a * delta_m_{n,p}(r_a) * exp(-i k . r_a)
+///   v2: F^{(v2)}_{n,p}(k) = (1 / W_R) * sum_{a in R} w_a * V_a * delta_m_{n,p}(r_a) * exp(-i k . (r_a - r_*))
+///   I_p(k, f_n) = |F_{n,p}(k)|^2,  I_total(k, f_n) = sum_{p in components} I_p(k, f_n).
 ///
 /// Processes one mode at a time with O(N_k) working memory so full 3D eigenvectors
 /// can be released immediately when `OutputIR::EigenMode` is not requested.
@@ -4836,15 +4846,180 @@ pub(super) struct StreamingFourierProjector {
     config: fullmag_ir::EigenFourierProjectionIR,
     k_vectors: Vec<[f64; 3]>,
     component_indices: Vec<usize>,
-    magnetic_nodes: Vec<(usize, f64, [f64; 3])>,
-    modes: Vec<serde_json::Value>,
+    /// (node_idx, v1_volume, v2_windowed_weight, pos_m, observable_scale)
+    magnetic_nodes: Vec<(usize, f64, f64, [f64; 3], f64)>,
+    total_v2_weight: f64,
+    phase_origin_m: [f64; 3],
+    window_name: String,
+    observable_name: String,
+    observable_unit: String,
+    sample_index: u32,
+    topology_fingerprint: String,
+    node_positions_m: Vec<[f64; 3]>,
+    magnetic_node_volumes_m3: Vec<f64>,
+    projection_node_weights_m3: Vec<f64>,
+    observable_scale_by_node: Vec<f64>,
+    modes_v1: Vec<serde_json::Value>,
+    modes_v2: Vec<serde_json::Value>,
+}
+
+fn spatial_window_weight_1d(u: f64, window: &str) -> f64 {
+    let u = u.clamp(0.0, 1.0);
+    match window {
+        "hann" => 0.5 * (1.0 - (std::f64::consts::TAU * u).cos()),
+        "tukey" => {
+            let alpha = 0.25_f64;
+            if u < 0.5 * alpha {
+                0.5 * (1.0 + (std::f64::consts::PI * (2.0 * u / alpha - 1.0)).cos())
+            } else if u > 1.0 - 0.5 * alpha {
+                0.5 * (1.0 + (std::f64::consts::PI * (2.0 * u / alpha - 2.0 / alpha + 1.0)).cos())
+            } else {
+                1.0
+            }
+        }
+        _ => 1.0,
+    }
+}
+
+/// Audit H5: Only taper along an axis when the mesh has >= 3 distinct coordinate
+/// levels (at least one strictly interior point `1e-6 < u < 1 - 1e-6`).
+/// A single-layer thin film (`z in {0, t}`) has only 2 boundary levels; tapering
+/// along z would evaluate `hann(0) = hann(1) = 0` at every node and collapse the
+/// entire spectrum to zero.
+fn compute_spatial_window_weights(
+    nodes: &[(usize, f64, [f64; 3])],
+    window: &str,
+) -> Vec<f64> {
+    if nodes.is_empty() || window == "uniform" {
+        return vec![1.0; nodes.len()];
+    }
+    let mut mins = [f64::INFINITY; 3];
+    let mut maxs = [f64::NEG_INFINITY; 3];
+    for &(_, _, pos) in nodes {
+        for axis in 0..3 {
+            mins[axis] = mins[axis].min(pos[axis]);
+            maxs[axis] = maxs[axis].max(pos[axis]);
+        }
+    }
+    let mut taper_axis = [false; 3];
+    for axis in 0..3 {
+        let span = maxs[axis] - mins[axis];
+        if span > 1.0e-18 {
+            taper_axis[axis] = nodes.iter().any(|&(_, _, pos)| {
+                let u = (pos[axis] - mins[axis]) / span;
+                u > 1.0e-6 && u < 1.0 - 1.0e-6
+            });
+        }
+    }
+    nodes
+        .iter()
+        .map(|&(_, _, pos)| {
+            let mut w = 1.0_f64;
+            for axis in 0..3 {
+                if taper_axis[axis] {
+                    let span = maxs[axis] - mins[axis];
+                    let u = (pos[axis] - mins[axis]) / span;
+                    w *= spatial_window_weight_1d(u, window);
+                }
+            }
+            w
+        })
+        .collect()
+}
+
+fn region_lumped_volumes(
+    mesh: &fullmag_ir::MeshIR,
+    object_segments: &[fullmag_ir::FemObjectSegmentIR],
+    mesh_parts: &[fullmag_ir::FemMeshPartIR],
+    target_region: &str,
+) -> Result<Vec<f64>, RunError> {
+    let trimmed = target_region.trim();
+    if trimmed.is_empty() {
+        return Err(RunError {
+            message: "fourier_projection.region_id must not be empty".to_string(),
+        });
+    }
+    let mut matched = false;
+    let mut cell_mask = vec![false; mesh.cells.types.len()];
+    for seg in object_segments {
+        if seg.object_id == trimmed || seg.geometry_id.as_deref() == Some(trimmed) {
+            matched = true;
+            let start = (seg.element_start as usize).min(cell_mask.len());
+            let end = start
+                .saturating_add(seg.element_count as usize)
+                .min(cell_mask.len());
+            for slot in &mut cell_mask[start..end] {
+                *slot = true;
+            }
+        }
+    }
+    for part in mesh_parts {
+        if part.id == trimmed
+            || part.label == trimmed
+            || part.object_id.as_deref() == Some(trimmed)
+            || part.geometry_id.as_deref() == Some(trimmed)
+        {
+            matched = true;
+            match &part.element_selector {
+                fullmag_ir::FemMeshPartSelector::ElementRange { start, count } => {
+                    let s = (*start as usize).min(cell_mask.len());
+                    let e = s.saturating_add(*count as usize).min(cell_mask.len());
+                    for slot in &mut cell_mask[s..e] {
+                        *slot = true;
+                    }
+                }
+                fullmag_ir::FemMeshPartSelector::ElementMarkerSet { markers } => {
+                    for (cell_idx, &marker) in mesh.element_markers.iter().enumerate() {
+                        if markers.contains(&marker) && cell_idx < cell_mask.len() {
+                            cell_mask[cell_idx] = true;
+                        }
+                    }
+                }
+                fullmag_ir::FemMeshPartSelector::BoundaryFaceRange { .. }
+                | fullmag_ir::FemMeshPartSelector::NodeRange { .. } => {}
+            }
+        }
+    }
+    if !matched {
+        return Err(RunError {
+            message: format!(
+                "fourier_projection.region_id '{trimmed}' did not match any mesh part or object segment"
+            ),
+        });
+    }
+    MeshTopology::magnetic_lumped_node_volumes(mesh, |index| cell_mask[index])
+        .map_err(|error| RunError {
+            message: format!("invalid Fourier region geometry for '{trimmed}': {error}"),
+        })
 }
 
 impl StreamingFourierProjector {
+    #[allow(dead_code)]
     pub(super) fn from_outputs(
         outputs: &[OutputIR],
         mesh: &fullmag_ir::MeshIR,
         magnetic_node_volumes: &[f64],
+    ) -> Result<Option<Self>, RunError> {
+        Self::from_outputs_with_context(outputs, mesh, magnetic_node_volumes, None, &[], &[], 0)
+    }
+
+    pub(super) fn from_outputs_with_material(
+        outputs: &[OutputIR],
+        mesh: &fullmag_ir::MeshIR,
+        magnetic_node_volumes: &[f64],
+        material: Option<&fullmag_ir::MaterialIR>,
+    ) -> Result<Option<Self>, RunError> {
+        Self::from_outputs_with_context(outputs, mesh, magnetic_node_volumes, material, &[], &[], 0)
+    }
+
+    pub(super) fn from_outputs_with_context(
+        outputs: &[OutputIR],
+        mesh: &fullmag_ir::MeshIR,
+        magnetic_node_volumes: &[f64],
+        material: Option<&fullmag_ir::MaterialIR>,
+        object_segments: &[fullmag_ir::FemObjectSegmentIR],
+        mesh_parts: &[fullmag_ir::FemMeshPartIR],
+        sample_index: usize,
     ) -> Result<Option<Self>, RunError> {
         let Some(config) = outputs.iter().find_map(|output| match output {
             OutputIR::EigenSpectrum {
@@ -4864,6 +5039,17 @@ impl StreamingFourierProjector {
                 ),
             });
         }
+        if magnetic_node_volumes.len() != mesh.nodes.len() {
+            return Err(RunError {
+                message: "Fourier magnetic node-volume count does not match mesh node count".to_string(),
+            });
+        }
+        let sample_index = u32::try_from(sample_index).map_err(|_| RunError {
+            message: "Fourier sample index exceeds u32 range".to_string(),
+        })?;
+        let topology_fingerprint = mesh.mixed_topology_fingerprint_v3().map_err(|error| RunError {
+            message: format!("Fourier source mesh topology is invalid: {error}"),
+        })?;
         let k_vectors = config.resolve_k_vectors().map_err(|message| RunError {
             message: format!("invalid eigen_spectrum.fourier_projection k_grid: {message}"),
         })?;
@@ -4884,7 +5070,21 @@ impl StreamingFourierProjector {
                 }),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let magnetic_nodes = magnetic_node_volumes
+        let effective_volumes: std::borrow::Cow<'_, [f64]> = match config
+            .region_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(region) => std::borrow::Cow::Owned(region_lumped_volumes(
+                mesh,
+                object_segments,
+                mesh_parts,
+                region,
+            )?),
+            None => std::borrow::Cow::Borrowed(magnetic_node_volumes),
+        };
+        let raw_nodes = effective_volumes
             .iter()
             .enumerate()
             .filter_map(|(node_idx, &vol)| {
@@ -4895,12 +5095,102 @@ impl StreamingFourierProjector {
                 }
             })
             .collect::<Vec<_>>();
+        let window_name = config
+            .window
+            .clone()
+            .unwrap_or_else(|| "uniform".to_string());
+        let observable_name = config
+            .observable
+            .clone()
+            .unwrap_or_else(|| "delta_m".to_string());
+        let observable_unit = match observable_name.as_str() {
+            "delta_m" => "1".to_string(),
+            "delta_M" => "A/m".to_string(),
+            other => {
+                return Err(RunError {
+                    message: format!("unsupported fourier_projection observable '{other}'"),
+                });
+            }
+        };
+        let window_weights = compute_spatial_window_weights(&raw_nodes, &window_name);
+        let mut total_v2_weight = 0.0_f64;
+        let mut centroid_num = [0.0_f64; 3];
+        let mut projection_node_weights_m3 = vec![0.0; mesh.nodes.len()];
+        let mut observable_scale_by_node = vec![1.0; mesh.nodes.len()];
+        for ((node_idx, vol, pos), win_w) in raw_nodes.into_iter().zip(window_weights.into_iter()) {
+            let obs_scale = if observable_name == "delta_M" {
+                let mat = material.ok_or_else(|| RunError {
+                    message: "fourier_projection observable='delta_M' requires material saturation magnetisation Ms".to_string(),
+                })?;
+                let ms = mat
+                    .ms_field
+                    .as_ref()
+                    .and_then(|field| field.get(node_idx).copied())
+                    .unwrap_or(mat.saturation_magnetisation);
+                if !ms.is_finite() || ms <= 0.0 {
+                    return Err(RunError {
+                        message: format!(
+                            "fourier_projection observable='delta_M' requires positive finite Ms at node {node_idx}"
+                        ),
+                    });
+                }
+                ms
+            } else {
+                1.0
+            };
+            let v2_w = vol * win_w;
+            projection_node_weights_m3[node_idx] = v2_w;
+            observable_scale_by_node[node_idx] = obs_scale;
+            total_v2_weight += v2_w;
+            for axis in 0..3 {
+                centroid_num[axis] += v2_w * pos[axis];
+            }
+        }
+        if !(total_v2_weight.is_finite() && total_v2_weight > 0.0) {
+            return Err(RunError {
+                message: format!(
+                    "eigen_spectrum.fourier_projection produced non-positive total spatial weight ({total_v2_weight}) for window='{window_name}'"
+                ),
+            });
+        }
+        // v1 integrates delta_m over the full magnetic mesh. The v2 weights are
+        // zero outside its requested region, even at shared interface nodes.
+        let magnetic_nodes = magnetic_node_volumes
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, volume)| volume > 0.0)
+            .map(|(index, volume)| (
+                index,
+                volume,
+                projection_node_weights_m3[index],
+                mesh.nodes[index],
+                observable_scale_by_node[index],
+            ))
+            .collect();
+        let phase_origin_m = config.phase_origin_m.unwrap_or([
+            centroid_num[0] / total_v2_weight,
+            centroid_num[1] / total_v2_weight,
+            centroid_num[2] / total_v2_weight,
+        ]);
         Ok(Some(Self {
             config,
             k_vectors,
             component_indices,
             magnetic_nodes,
-            modes: Vec::new(),
+            total_v2_weight,
+            phase_origin_m,
+            window_name,
+            observable_name,
+            observable_unit,
+            sample_index,
+            topology_fingerprint,
+            node_positions_m: mesh.nodes.clone(),
+            magnetic_node_volumes_m3: magnetic_node_volumes.to_vec(),
+            projection_node_weights_m3,
+            observable_scale_by_node,
+            modes_v1: Vec::new(),
+            modes_v2: Vec::new(),
         }))
     }
 
@@ -4911,11 +5201,17 @@ impl StreamingFourierProjector {
         frequency_imag_hz: f64,
         real: &[Vector3],
         imag: &[Vector3],
+        field_available: bool,
     ) {
         let nk = self.k_vectors.len();
         let nc = self.component_indices.len();
-        let mut accum_re = vec![vec![0.0_f64; nk]; nc];
-        let mut accum_im = vec![vec![0.0_f64; nk]; nc];
+        let mut v1_re = vec![vec![0.0_f64; nk]; nc];
+        let mut v1_im = vec![vec![0.0_f64; nk]; nc];
+        let mut v2_re = vec![vec![0.0_f64; nk]; nc];
+        let mut v2_im = vec![vec![0.0_f64; nk]; nc];
+        let same_measure = self.window_name == "uniform"
+            && self.config.region_id.is_none()
+            && self.observable_name == "delta_m";
 
         match &self.config.k_grid {
             fullmag_ir::EigenFourierKGridIR::Line { count, .. } => {
@@ -4927,16 +5223,20 @@ impl StreamingFourierProjector {
                     (k_end[1] - k_start[1]) / denom,
                     (k_end[2] - k_start[2]) / denom,
                 ];
-                for &(node_idx, vol, pos) in &self.magnetic_nodes {
+                for &(node_idx, vol, v2_w, pos, obs_scale) in &self.magnetic_nodes {
                     let r_vec = real[node_idx];
                     let i_vec = imag[node_idx];
-                    let mut w_re = [0.0_f64; 3];
-                    let mut w_im = [0.0_f64; 3];
+                    let mut w1_re = [0.0_f64; 3];
+                    let mut w1_im = [0.0_f64; 3];
+                    let mut w2_re = [0.0_f64; 3];
+                    let mut w2_im = [0.0_f64; 3];
                     let mut nonzero = false;
                     for (ci, &comp) in self.component_indices.iter().enumerate() {
-                        w_re[ci] = vol * r_vec[comp];
-                        w_im[ci] = vol * i_vec[comp];
-                        nonzero |= w_re[ci] != 0.0 || w_im[ci] != 0.0;
+                        w1_re[ci] = vol * r_vec[comp];
+                        w1_im[ci] = vol * i_vec[comp];
+                        w2_re[ci] = v2_w * obs_scale * r_vec[comp];
+                        w2_im[ci] = v2_w * obs_scale * i_vec[comp];
+                        nonzero |= w1_re[ci] != 0.0 || w1_im[ci] != 0.0;
                     }
                     if !nonzero {
                         continue;
@@ -4960,23 +5260,32 @@ impl StreamingFourierProjector {
                             }
                         }
                         for ci in 0..nc {
-                            accum_re[ci][j] += w_re[ci] * p_re - w_im[ci] * p_im;
-                            accum_im[ci][j] += w_re[ci] * p_im + w_im[ci] * p_re;
+                            v1_re[ci][j] += w1_re[ci] * p_re - w1_im[ci] * p_im;
+                            v1_im[ci][j] += w1_re[ci] * p_im + w1_im[ci] * p_re;
+                            if !same_measure {
+                                v2_re[ci][j] += w2_re[ci] * p_re - w2_im[ci] * p_im;
+                                v2_im[ci][j] += w2_re[ci] * p_im + w2_im[ci] * p_re;
+                            }
                         }
                     }
                 }
             }
-            fullmag_ir::EigenFourierKGridIR::Explicit { .. } => {
-                for &(node_idx, vol, pos) in &self.magnetic_nodes {
+            fullmag_ir::EigenFourierKGridIR::Explicit { .. }
+            | fullmag_ir::EigenFourierKGridIR::Plane { .. } => {
+                for &(node_idx, vol, v2_w, pos, obs_scale) in &self.magnetic_nodes {
                     let r_vec = real[node_idx];
                     let i_vec = imag[node_idx];
-                    let mut w_re = [0.0_f64; 3];
-                    let mut w_im = [0.0_f64; 3];
+                    let mut w1_re = [0.0_f64; 3];
+                    let mut w1_im = [0.0_f64; 3];
+                    let mut w2_re = [0.0_f64; 3];
+                    let mut w2_im = [0.0_f64; 3];
                     let mut nonzero = false;
                     for (ci, &comp) in self.component_indices.iter().enumerate() {
-                        w_re[ci] = vol * r_vec[comp];
-                        w_im[ci] = vol * i_vec[comp];
-                        nonzero |= w_re[ci] != 0.0 || w_im[ci] != 0.0;
+                        w1_re[ci] = vol * r_vec[comp];
+                        w1_im[ci] = vol * i_vec[comp];
+                        w2_re[ci] = v2_w * obs_scale * r_vec[comp];
+                        w2_im[ci] = v2_w * obs_scale * i_vec[comp];
+                        nonzero |= w1_re[ci] != 0.0 || w1_im[ci] != 0.0;
                     }
                     if !nonzero {
                         continue;
@@ -4985,66 +5294,694 @@ impl StreamingFourierProjector {
                         let theta = -(k[0] * pos[0] + k[1] * pos[1] + k[2] * pos[2]);
                         let (p_im, p_re) = theta.sin_cos();
                         for ci in 0..nc {
-                            accum_re[ci][j] += w_re[ci] * p_re - w_im[ci] * p_im;
-                            accum_im[ci][j] += w_re[ci] * p_im + w_im[ci] * p_re;
+                            v1_re[ci][j] += w1_re[ci] * p_re - w1_im[ci] * p_im;
+                            v1_im[ci][j] += w1_re[ci] * p_im + w1_im[ci] * p_re;
+                            if !same_measure {
+                                v2_re[ci][j] += w2_re[ci] * p_re - w2_im[ci] * p_im;
+                                v2_im[ci][j] += w2_re[ci] * p_im + w2_im[ci] * p_re;
+                            }
                         }
                     }
                 }
             }
         }
 
-        let mut intensity_total = vec![0.0_f64; nk];
-        let mut intensity_by_component = serde_json::Map::new();
-        for (ci, label) in self.config.components.iter().enumerate() {
-            let mut comp_intensity = Vec::with_capacity(nk);
-            for j in 0..nk {
-                let re = accum_re[ci][j];
-                let im = accum_im[ci][j];
-                let power = re * re + im * im;
-                comp_intensity.push(power);
-                intensity_total[j] += power;
+        // Apply v2 normalization 1 / W_R and phase-origin shift exp(+i k . r_*)
+        let inv_w = if self.total_v2_weight > 0.0 {
+            1.0 / self.total_v2_weight
+        } else {
+            0.0
+        };
+        for j in 0..nk {
+            let k = self.k_vectors[j];
+            let shift_angle =
+                k[0] * self.phase_origin_m[0] + k[1] * self.phase_origin_m[1] + k[2] * self.phase_origin_m[2];
+            let (sh_im, sh_re) = shift_angle.sin_cos();
+            for ci in 0..nc {
+                let raw_re = if same_measure { v1_re[ci][j] } else { v2_re[ci][j] };
+                let raw_im = if same_measure { v1_im[ci][j] } else { v2_im[ci][j] };
+                v2_re[ci][j] = inv_w * (raw_re * sh_re - raw_im * sh_im);
+                v2_im[ci][j] = inv_w * (raw_re * sh_im + raw_im * sh_re);
             }
-            intensity_by_component.insert(label.clone(), serde_json::json!(comp_intensity));
         }
 
-        let mut mode_entry = serde_json::json!({
-            "mode_index": mode_index,
-            "frequency_hz": frequency_hz,
-            "frequency_imag_hz": frequency_imag_hz,
-            "intensity_total": intensity_total,
-            "intensity_by_component": serde_json::Value::Object(intensity_by_component),
-        });
-        if self.config.include_complex_amplitudes {
-            let mut amps_re = serde_json::Map::new();
-            let mut amps_im = serde_json::Map::new();
+        let build_mode_entry = |re_arr: &[Vec<f64>], im_arr: &[Vec<f64>], include_v2_meta: bool| {
+            let mut intensity_total = vec![0.0_f64; nk];
+            let mut intensity_by_component = serde_json::Map::new();
             for (ci, label) in self.config.components.iter().enumerate() {
-                amps_re.insert(label.clone(), serde_json::json!(accum_re[ci]));
-                amps_im.insert(label.clone(), serde_json::json!(accum_im[ci]));
+                let mut comp_intensity = Vec::with_capacity(nk);
+                for j in 0..nk {
+                    let re = re_arr[ci][j];
+                    let im = im_arr[ci][j];
+                    let power = re * re + im * im;
+                    comp_intensity.push(power);
+                    intensity_total[j] += power;
+                }
+                intensity_by_component.insert(label.clone(), serde_json::json!(comp_intensity));
             }
-            if let Some(obj) = mode_entry.as_object_mut() {
-                obj.insert(
-                    "amplitudes_real_by_component".to_string(),
-                    serde_json::Value::Object(amps_re),
-                );
-                obj.insert(
-                    "amplitudes_imag_by_component".to_string(),
-                    serde_json::Value::Object(amps_im),
-                );
+            let mut mode_entry = if include_v2_meta {
+                serde_json::json!({
+                    "mode_index": mode_index,
+                    "mode_id": format!("mode-{:04}", mode_index),
+                    "field_available": field_available,
+                    "frequency_hz": frequency_hz,
+                    "frequency_imag_hz": frequency_imag_hz,
+                    "intensity_total": intensity_total,
+                    "intensity_by_component": serde_json::Value::Object(intensity_by_component),
+                })
+            } else {
+                serde_json::json!({
+                    "mode_index": mode_index,
+                    "frequency_hz": frequency_hz,
+                    "frequency_imag_hz": frequency_imag_hz,
+                    "intensity_total": intensity_total,
+                    "intensity_by_component": serde_json::Value::Object(intensity_by_component),
+                })
+            };
+            if self.config.include_complex_amplitudes || include_v2_meta {
+                let mut amps_re = serde_json::Map::new();
+                let mut amps_im = serde_json::Map::new();
+                for (ci, label) in self.config.components.iter().enumerate() {
+                    amps_re.insert(label.clone(), serde_json::json!(re_arr[ci]));
+                    amps_im.insert(label.clone(), serde_json::json!(im_arr[ci]));
+                }
+                if let Some(obj) = mode_entry.as_object_mut() {
+                    obj.insert(
+                        "amplitudes_real_by_component".to_string(),
+                        serde_json::Value::Object(amps_re),
+                    );
+                    obj.insert(
+                        "amplitudes_imag_by_component".to_string(),
+                        serde_json::Value::Object(amps_im),
+                    );
+                }
             }
-        }
-        self.modes.push(mode_entry);
+            mode_entry
+        };
+
+        self.modes_v1.push(build_mode_entry(&v1_re, &v1_im, false));
+        self.modes_v2.push(build_mode_entry(&v2_re, &v2_im, true));
     }
 
-    pub(super) fn into_artifact(self) -> Result<AuxiliaryArtifact, RunError> {
+    pub(super) fn v1_artifact(&self) -> Result<AuxiliaryArtifact, RunError> {
         let payload = serde_json::json!({
             "schema_version": "eigen_fourier_spectrum.v1",
             "weighting": "fem_volume",
             "components": self.config.components,
             "k_vectors_rad_per_m": self.k_vectors,
-            "modes": self.modes,
+            "modes": self.modes_v1,
         });
         json_artifact("eigen/fourier_spectrum.v1.json", &payload)
     }
+
+    pub(super) fn v2_artifact(&self) -> Result<AuxiliaryArtifact, RunError> {
+        let k_grid_meta = serde_json::to_value(&self.config.k_grid).unwrap_or(serde_json::Value::Null);
+        let projection_nodes_path = fourier_projection_nodes_path(self.sample_index);
+        let payload = serde_json::json!({
+            "schema_version": "eigen_fourier_spectrum.v2",
+            "sample_index": self.sample_index,
+            "projection_nodes": {
+                "schema_version": FOURIER_PROJECTION_NODES_SCHEMA,
+                "artifact_path": projection_nodes_path,
+                "record_encoding": FOURIER_PROJECTION_NODES_ENCODING,
+                "node_count": self.node_positions_m.len(),
+                "topology_fingerprint": self.topology_fingerprint,
+            },
+            "phase_convention": "exp_minus_i_k_dot_r_minus_r0",
+            "observable": self.observable_name,
+            "observable_unit": self.observable_unit,
+            "normalization": "v2_volume_weighted_mean",
+            "weighting": self.config.weighting,
+            "window": self.window_name,
+            "region_id": self.config.region_id,
+            "phase_origin_m": self.phase_origin_m,
+            "total_weight_m3": self.total_v2_weight,
+            "k_grid": k_grid_meta,
+            "components": self.config.components,
+            "k_vectors_rad_per_m": self.k_vectors,
+            "modes": self.modes_v2,
+        });
+        json_artifact("eigen/fourier_spectrum.v2.json", &payload)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn into_artifact(self) -> Result<AuxiliaryArtifact, RunError> {
+        self.v1_artifact()
+    }
+
+    fn projection_nodes_artifact(&self) -> Result<AuxiliaryArtifact, RunError> {
+        let capacity = self
+            .node_positions_m
+            .len()
+            .checked_mul(FOURIER_PROJECTION_NODE_RECORD_BYTES)
+            .ok_or_else(|| RunError {
+                message: "Fourier projection-node artifact size overflow".to_string(),
+            })?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(capacity).map_err(|error| RunError {
+            message: format!("failed to reserve Fourier projection-node payload: {error}"),
+        })?;
+        for node_index in 0..self.node_positions_m.len() {
+            let position = self.node_positions_m[node_index];
+            let record = [
+                position[0],
+                position[1],
+                position[2],
+                self.magnetic_node_volumes_m3[node_index],
+                self.projection_node_weights_m3[node_index],
+                self.observable_scale_by_node[node_index],
+            ];
+            if record.iter().any(|value| !value.is_finite()) {
+                return Err(RunError {
+                    message: format!(
+                        "Fourier projection-node record {node_index} contains a non-finite value"
+                    ),
+                });
+            }
+            for value in record {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        Ok(AuxiliaryArtifact {
+            relative_path: fourier_projection_nodes_path(self.sample_index),
+            bytes,
+        })
+    }
+
+    pub(super) fn into_artifacts(self) -> Result<Vec<AuxiliaryArtifact>, RunError> {
+        Ok(vec![
+            self.v1_artifact()?,
+            self.v2_artifact()?,
+            self.projection_nodes_artifact()?,
+        ])
+    }
+}
+
+/// Input mode field for exact arbitrary-k Fourier projection and mass-metric cluster ranking.
+#[derive(Debug, Clone)]
+pub struct FourierKQueryModeInput {
+    pub mode_index: usize,
+    pub mode_id: String,
+    pub frequency_hz: f64,
+    pub frequency_imag_hz: f64,
+    pub real: Vec<Vector3>,
+    pub imag: Vec<Vector3>,
+}
+
+/// Mass-metric cluster projection summary (Audit §5.3: G = V^\dagger M V, w = a G^{-1} a^\dagger).
+#[derive(Debug, Clone)]
+pub struct FourierKClusterSummary {
+    pub cluster_id: usize,
+    pub mode_indices: Vec<usize>,
+    pub mode_ids: Vec<String>,
+    pub center_frequency_hz: f64,
+    pub subspace_weight: f64,
+    pub representative_coefficients: Vec<Complex64>,
+}
+
+/// Projection measure and observable selection used by an exact arbitrary-k query.
+#[derive(Debug, Clone, Copy)]
+pub struct FourierKQueryProjection<'a> {
+    /// Region/window-weighted volume measure used by the Fourier numerator.
+    pub node_weights_m3: &'a [f64],
+    /// Per-node observable conversion, e.g. Ms for delta_M and 1 for delta_m.
+    pub observable_scale_by_node: &'a [f64],
+    /// Configured projection components, in the producer's component order.
+    pub components: &'a [String],
+}
+
+/// Ranked mode candidate at an exact arbitrary wavevector k_*.
+#[derive(Debug, Clone)]
+pub struct FourierKRankedCandidate {
+    pub mode_index: usize,
+    pub mode_id: String,
+    pub frequency_hz: f64,
+    pub frequency_imag_hz: f64,
+    pub weight: f64,
+    pub complex_amplitude: Complex64,
+    pub phase_alignment_rad: f64,
+    pub phase_component: Option<String>,
+    pub cluster_id: usize,
+    pub cluster_size: usize,
+    pub cluster_subspace_weight: f64,
+}
+
+/// Complete exact arbitrary-k query evaluation result.
+#[derive(Debug, Clone)]
+pub struct FourierKQueryResult {
+    pub k_rad_per_m: [f64; 3],
+    pub component: String,
+    pub phase_origin_m: [f64; 3],
+    pub total_weight_m3: f64,
+    pub candidates: Vec<FourierKRankedCandidate>,
+    pub clusters: Vec<FourierKClusterSummary>,
+}
+
+/// Audit H4: Scale-invariant, diagonal-equilibrated Hermitian PSD pseudoinverse
+/// solve `G x = rhs` with relative rank tolerance `1e-12 * sigma_max`.
+/// Handles arbitrary physical volume scales (e.g. 1e-24 m^3), ill-scaled
+/// non-orthogonal cluster bases, and rank-deficient collinear duplicates.
+fn solve_hermitian_linear_system(
+    matrix: &[Vec<Complex64>],
+    rhs: &[Complex64],
+) -> Option<Vec<Complex64>> {
+    let n = matrix.len();
+    if n == 0 || rhs.len() != n {
+        return None;
+    }
+    let diag: Vec<f64> = (0..n)
+        .map(|i| matrix[i][i].re.max(0.0))
+        .collect();
+    let max_diag = diag.iter().copied().fold(0.0_f64, f64::max);
+    if !max_diag.is_finite() || max_diag <= 0.0 {
+        return None;
+    }
+    let active_threshold = 1.0e-24 * max_diag;
+    let inv_sqrt_d: Vec<f64> = diag
+        .iter()
+        .map(|&d| if d > active_threshold { 1.0 / d.sqrt() } else { 0.0 })
+        .collect();
+
+    let mut scaled = nalgebra::DMatrix::<nalgebra::Complex<f64>>::zeros(n, n);
+    let mut rhs_scaled = nalgebra::DVector::<nalgebra::Complex<f64>>::zeros(n);
+    for i in 0..n {
+        let si = inv_sqrt_d[i];
+        rhs_scaled[i] = nalgebra::Complex::new(rhs[i].re * si, rhs[i].im * si);
+        for j in 0..n {
+            let sj = inv_sqrt_d[j];
+            let gij = matrix[i][j];
+            let gji = matrix[j][i].conj();
+            let avg = 0.5 * (gij + gji);
+            scaled[(i, j)] = nalgebra::Complex::new(avg.re * si * sj, avg.im * si * sj);
+        }
+    }
+    let svd = scaled.svd(true, true);
+    let u = svd.u?;
+    let v_t = svd.v_t?;
+    let s_max = svd
+        .singular_values
+        .iter()
+        .copied()
+        .fold(0.0_f64, f64::max);
+    if !s_max.is_finite() || s_max <= 0.0 {
+        return None;
+    }
+    let s_tol = 1.0e-12 * s_max;
+    let mut z = nalgebra::DVector::<nalgebra::Complex<f64>>::zeros(n);
+    for k in 0..n {
+        let sigma = svd.singular_values[k];
+        if sigma > s_tol {
+            let mut dot = nalgebra::Complex::new(0.0, 0.0);
+            for i in 0..n {
+                dot += u[(i, k)].conj() * rhs_scaled[i];
+            }
+            z[k] = dot / sigma;
+        }
+    }
+    let mut x = vec![Complex64::new(0.0, 0.0); n];
+    for i in 0..n {
+        let mut acc = nalgebra::Complex::new(0.0, 0.0);
+        for k in 0..n {
+            acc += v_t[(k, i)].conj() * z[k];
+        }
+        let val = Complex64::new(acc.re * inv_sqrt_d[i], acc.im * inv_sqrt_d[i]);
+        if !val.re.is_finite() || !val.im.is_finite() {
+            return None;
+        }
+        x[i] = val;
+    }
+    Some(x)
+}
+
+/// Evaluate exact Fourier projections for a configured projection measure and the
+/// independent magnetic volume mass metric used by degenerate-cluster ranking.
+pub fn evaluate_exact_fourier_k_query_with_projection(
+    node_positions_m: &[[f64; 3]],
+    magnetic_node_volumes_m3: &[f64],
+    projection: &FourierKQueryProjection<'_>,
+    modes: &[FourierKQueryModeInput],
+    k_rad_per_m: [f64; 3],
+    component: &str,
+    cluster_tol_hz: f64,
+    phase_origin_override_m: Option<[f64; 3]>,
+) -> Result<FourierKQueryResult, RunError> {
+    let n_nodes = node_positions_m.len();
+    if magnetic_node_volumes_m3.len() != n_nodes
+        || projection.node_weights_m3.len() != n_nodes
+        || projection.observable_scale_by_node.len() != n_nodes
+    {
+        return Err(RunError {
+            message: "Fourier geometry, magnetic mass, projection weights, and observable scales must have matching node counts".to_string(),
+        });
+    }
+    if !k_rad_per_m.iter().all(|v| v.is_finite()) {
+        return Err(RunError {
+            message: "k_rad_per_m must contain finite values".to_string(),
+        });
+    }
+    if node_positions_m
+        .iter()
+        .flatten()
+        .any(|value| !value.is_finite())
+    {
+        return Err(RunError {
+            message: "node_positions_m must contain only finite coordinates".to_string(),
+        });
+    }
+
+    let component_axis = |label: &str| match label {
+        "x" | "mx" => Some(0_usize),
+        "y" | "my" => Some(1_usize),
+        "z" | "mz" => Some(2_usize),
+        _ => None,
+    };
+    let mut configured_axes = Vec::new();
+    for label in projection.components {
+        let axis = component_axis(label).ok_or_else(|| RunError {
+            message: format!("unsupported configured Fourier component '{label}'"),
+        })?;
+        if !configured_axes.contains(&axis) {
+            configured_axes.push(axis);
+        }
+    }
+    if configured_axes.is_empty() {
+        return Err(RunError {
+            message: "exact Fourier query requires at least one configured component".to_string(),
+        });
+    }
+    let active_components: Vec<usize> = match component {
+        "total" | "all" => configured_axes.clone(),
+        "x" | "mx" => configured_axes
+            .contains(&0)
+            .then_some(0)
+            .into_iter()
+            .collect(),
+        "y" | "my" => configured_axes
+            .contains(&1)
+            .then_some(1)
+            .into_iter()
+            .collect(),
+        "z" | "mz" => configured_axes
+            .contains(&2)
+            .then_some(2)
+            .into_iter()
+            .collect(),
+        other => {
+            return Err(RunError {
+                message: format!("unsupported fourier query component '{other}'"),
+            });
+        }
+    };
+    let active_component_labels: Vec<&'static str> = active_components
+        .iter()
+        .map(|&axis| match axis {
+            0 => "x",
+            1 => "y",
+            _ => "z",
+        })
+        .collect();
+
+    let mut mass_nodes = Vec::new();
+    let mut total_mass_weight = 0.0_f64;
+    let mut projection_nodes = Vec::new();
+    let mut total_projection_weight = 0.0_f64;
+    let mut centroid_num = [0.0_f64; 3];
+    for idx in 0..n_nodes {
+        let mass = magnetic_node_volumes_m3[idx];
+        let projection_weight = projection.node_weights_m3[idx];
+        let observable_scale = projection.observable_scale_by_node[idx];
+        if !mass.is_finite() || mass < 0.0 {
+            return Err(RunError {
+                message: format!("invalid magnetic node volume at node {idx}"),
+            });
+        }
+        if !projection_weight.is_finite() || projection_weight < 0.0 {
+            return Err(RunError {
+                message: format!("invalid Fourier projection weight at node {idx}"),
+            });
+        }
+        if !observable_scale.is_finite() || observable_scale <= 0.0 {
+            return Err(RunError {
+                message: format!("invalid Fourier observable scale at node {idx}"),
+            });
+        }
+        if mass > 0.0 {
+            mass_nodes.push((idx, mass));
+            total_mass_weight += mass;
+        }
+        if projection_weight > 0.0 {
+            projection_nodes.push((idx, projection_weight, node_positions_m[idx]));
+            total_projection_weight += projection_weight;
+            for axis in 0..3 {
+                centroid_num[axis] += projection_weight * node_positions_m[idx][axis];
+            }
+        }
+    }
+    if !(total_mass_weight.is_finite() && total_mass_weight > 0.0) {
+        return Err(RunError {
+            message: "evaluate_exact_fourier_k_query requires positive magnetic node volumes".to_string(),
+        });
+    }
+    if !(total_projection_weight.is_finite() && total_projection_weight > 0.0) {
+        return Err(RunError {
+            message: "exact Fourier query requires positive configured projection weight".to_string(),
+        });
+    }
+    let phase_origin_m = phase_origin_override_m.unwrap_or([
+        centroid_num[0] / total_projection_weight,
+        centroid_num[1] / total_projection_weight,
+        centroid_num[2] / total_projection_weight,
+    ]);
+    if !phase_origin_m.iter().all(|value| value.is_finite()) {
+        return Err(RunError {
+            message: "Fourier phase origin must contain finite coordinates".to_string(),
+        });
+    }
+
+    // Precompute exp(-i k . (r - r_*)) only for nodes in the configured region.
+    let node_phases: Vec<Complex64> = projection_nodes
+        .iter()
+        .map(|&(_, _, pos)| {
+            let theta = -(k_rad_per_m[0] * (pos[0] - phase_origin_m[0])
+                + k_rad_per_m[1] * (pos[1] - phase_origin_m[1])
+                + k_rad_per_m[2] * (pos[2] - phase_origin_m[2]));
+            let (s, c) = theta.sin_cos();
+            Complex64::new(c, s)
+        })
+        .collect();
+
+    // Per-mode component amplitudes F_{n,p}(k_*), applying the producer's
+    // configured region/window weights and observable conversion exactly.
+    let mut mode_comp_amps: Vec<Vec<Complex64>> = Vec::with_capacity(modes.len());
+    for mode in modes {
+        if mode.real.len() != n_nodes || mode.imag.len() != n_nodes {
+            return Err(RunError {
+                message: format!(
+                    "mode {} field length does not match mesh node count",
+                    mode.mode_id
+                ),
+            });
+        }
+        let mut amps = vec![Complex64::new(0.0, 0.0); active_components.len()];
+        for (&(node_idx, weight, _), &phase) in projection_nodes.iter().zip(node_phases.iter()) {
+            let scaled_phase = phase
+                * (weight * projection.observable_scale_by_node[node_idx]
+                    / total_projection_weight);
+            for (ci, &comp) in active_components.iter().enumerate() {
+                let dm = Complex64::new(mode.real[node_idx][comp], mode.imag[node_idx][comp]);
+                amps[ci] += dm * scaled_phase;
+            }
+        }
+        mode_comp_amps.push(amps);
+    }
+
+    // Group modes by frequency into clusters within cluster_tol_hz.
+    let mut sorted_order: Vec<usize> = (0..modes.len()).collect();
+    sorted_order.sort_by(|&a, &b| {
+        modes[a]
+            .frequency_hz
+            .total_cmp(&modes[b].frequency_hz)
+            .then_with(|| modes[a].mode_index.cmp(&modes[b].mode_index))
+    });
+    let mut cluster_groups: Vec<Vec<usize>> = Vec::new();
+    let tol = cluster_tol_hz.max(0.0);
+    for idx in sorted_order {
+        if let Some(last) = cluster_groups.last_mut() {
+            let anchor_f = modes[*last.first().unwrap()].frequency_hz;
+            if (modes[idx].frequency_hz - anchor_f).abs() <= tol {
+                last.push(idx);
+                continue;
+            }
+        }
+        cluster_groups.push(vec![idx]);
+    }
+
+    let mut mode_cluster_info = vec![(0_usize, 1_usize, 0.0_f64); modes.len()];
+    let mut clusters = Vec::with_capacity(cluster_groups.len());
+    for (cluster_id, group) in cluster_groups.iter().enumerate() {
+        let r = group.len();
+        // Keep the magnetic-volume mass metric independent of the projection's
+        // spatial window and observable scale.
+        let mut gram = vec![vec![Complex64::new(0.0, 0.0); r]; r];
+        for a in 0..r {
+            let ma = &modes[group[a]];
+            for b in a..r {
+                let mb = &modes[group[b]];
+                let mut acc = Complex64::new(0.0, 0.0);
+                for &(node_idx, vol) in &mass_nodes {
+                    let w_norm = vol / total_mass_weight;
+                    for comp in 0..3 {
+                        let va = Complex64::new(ma.real[node_idx][comp], ma.imag[node_idx][comp]);
+                        let vb = Complex64::new(mb.real[node_idx][comp], mb.imag[node_idx][comp]);
+                        acc += va.conj() * vb * w_norm;
+                    }
+                }
+                gram[a][b] = acc;
+                if a != b {
+                    gram[b][a] = acc.conj();
+                }
+            }
+        }
+
+        let mut subspace_weight = 0.0_f64;
+        let mut best_comp_weight = -1.0_f64;
+        let mut best_rep = vec![Complex64::new(0.0, 0.0); r];
+        if r > 0 {
+            best_rep[0] = Complex64::new(1.0, 0.0);
+        }
+        for ci in 0..active_components.len() {
+            let a_row: Vec<Complex64> = group.iter().map(|&idx| mode_comp_amps[idx][ci]).collect();
+            let rhs: Vec<Complex64> = a_row.iter().map(|v| v.conj()).collect();
+            if let Some(c_raw) = solve_hermitian_linear_system(&gram, &rhs) {
+                let comp_w = a_row
+                    .iter()
+                    .zip(c_raw.iter())
+                    .map(|(a_i, c_i)| (*a_i * *c_i).re)
+                    .sum::<f64>()
+                    .max(0.0);
+                subspace_weight += comp_w;
+                if comp_w > best_comp_weight {
+                    best_comp_weight = comp_w;
+                    if comp_w > 1.0e-30 {
+                        let scale = 1.0 / comp_w.sqrt();
+                        best_rep = c_raw.into_iter().map(|v| v * scale).collect();
+                    }
+                }
+            }
+        }
+
+        let center_frequency_hz =
+            group.iter().map(|&idx| modes[idx].frequency_hz).sum::<f64>() / (r as f64);
+        let mode_indices: Vec<usize> = group.iter().map(|&idx| modes[idx].mode_index).collect();
+        let mode_ids: Vec<String> = group.iter().map(|&idx| modes[idx].mode_id.clone()).collect();
+        for &idx in group {
+            mode_cluster_info[idx] = (cluster_id, r, subspace_weight);
+        }
+        clusters.push(FourierKClusterSummary {
+            cluster_id,
+            mode_indices,
+            mode_ids,
+            center_frequency_hz,
+            subspace_weight,
+            representative_coefficients: best_rep,
+        });
+    }
+
+    let mut candidates = Vec::with_capacity(modes.len());
+    for (idx, mode) in modes.iter().enumerate() {
+        let amps = &mode_comp_amps[idx];
+        let weight: f64 = amps.iter().map(|c| c.norm_sqr()).sum();
+        // A strict greater-than update preserves the first configured component
+        // on exact power ties, matching the grid-backed API path.
+        let mut dominant: Option<(usize, f64)> = None;
+        for (component_index, amp) in amps.iter().enumerate() {
+            let magnitude = amp.re.hypot(amp.im);
+            if dominant.map_or(true, |(_, best_magnitude)| magnitude > best_magnitude) {
+                dominant = Some((component_index, magnitude));
+            }
+        }
+        let (dominant_amp, phase_component) = match dominant {
+            Some((component_index, _)) => {
+                let amp = amps[component_index];
+                if amp.re.is_finite()
+                    && amp.im.is_finite()
+                    && (amp.re != 0.0 || amp.im != 0.0)
+                {
+                    (
+                        amp,
+                        Some(active_component_labels[component_index].to_string()),
+                    )
+                } else {
+                    (Complex64::new(0.0, 0.0), None)
+                }
+            }
+            None => (Complex64::new(0.0, 0.0), None),
+        };
+        let phase_alignment_rad = if phase_component.is_some() {
+            -dominant_amp.arg()
+        } else {
+            0.0
+        };
+        let (cluster_id, cluster_size, cluster_subspace_weight) = mode_cluster_info[idx];
+        candidates.push(FourierKRankedCandidate {
+            mode_index: mode.mode_index,
+            mode_id: mode.mode_id.clone(),
+            frequency_hz: mode.frequency_hz,
+            frequency_imag_hz: mode.frequency_imag_hz,
+            weight,
+            complex_amplitude: dominant_amp,
+            phase_alignment_rad,
+            phase_component,
+            cluster_id,
+            cluster_size,
+            cluster_subspace_weight,
+        });
+    }
+    candidates.sort_by(|a, b| {
+        b.weight
+            .total_cmp(&a.weight)
+            .then_with(|| a.frequency_hz.total_cmp(&b.frequency_hz))
+            .then_with(|| a.mode_index.cmp(&b.mode_index))
+    });
+
+    Ok(FourierKQueryResult {
+        k_rad_per_m,
+        component: component.to_string(),
+        phase_origin_m,
+        total_weight_m3: total_projection_weight,
+        candidates,
+        clusters,
+    })
+}
+
+/// Backward-compatible exact-k evaluator for uniform delta_m projections over
+/// all magnetic nodes and all Cartesian components.
+pub fn evaluate_exact_fourier_k_query(
+    node_positions_m: &[[f64; 3]],
+    node_volumes_m3: &[f64],
+    modes: &[FourierKQueryModeInput],
+    k_rad_per_m: [f64; 3],
+    component: &str,
+    cluster_tol_hz: f64,
+    phase_origin_override_m: Option<[f64; 3]>,
+) -> Result<FourierKQueryResult, RunError> {
+    let projection_scales = vec![1.0; node_positions_m.len()];
+    let components = vec!["x".to_string(), "y".to_string(), "z".to_string()];
+    let projection = FourierKQueryProjection {
+        node_weights_m3: node_volumes_m3,
+        observable_scale_by_node: &projection_scales,
+        components: &components,
+    };
+    evaluate_exact_fourier_k_query_with_projection(
+        node_positions_m,
+        node_volumes_m3,
+        &projection,
+        modes,
+        k_rad_per_m,
+        component,
+        cluster_tol_hz,
+        phase_origin_override_m,
+    )
 }
 
 #[cfg(test)]
@@ -5083,6 +6020,11 @@ mod fourier_projection_tests {
                 components: vec!["y".to_string(), "z".to_string()],
                 weighting: "fem_volume".to_string(),
                 include_complex_amplitudes: true,
+                observable: None,
+                normalization: None,
+                window: None,
+                region_id: None,
+                phase_origin_m: None,
             }),
         }];
         let mut projector = StreamingFourierProjector::from_outputs(&outputs, &mesh, &volumes)
@@ -5097,7 +6039,7 @@ mod fourier_projection_tests {
             .iter()
             .map(|p| [0.0, (k0 * p[0]).sin(), 0.0])
             .collect();
-        projector.project_mode(0, 5.2e9, 0.0, &real, &imag);
+        projector.project_mode(0, 5.2e9, 0.0, &real, &imag, true);
         drop(real);
         drop(imag);
         let artifact = projector.into_artifact().expect("artifact serializes");
@@ -5123,6 +6065,566 @@ mod fourier_projection_tests {
         assert!(intensities[8].as_f64().unwrap() < 1e-24 * expected_peak);
         assert!(parsed["modes"][0]["amplitudes_real_by_component"]["y"].is_array());
         assert!(parsed["modes"][0]["amplitudes_imag_by_component"]["y"].is_array());
+    }
+
+    #[test]
+    fn finite_fourier_preserves_signed_k_and_cluster_weight() {
+        let n_nodes = 32_usize;
+        let dx = 5.0e-9;
+        let nodes: Vec<[f64; 3]> = (0..n_nodes).map(|i| [i as f64 * dx, 0.0, 0.0]).collect();
+        let volumes = vec![2.0e-24; n_nodes];
+        let k_star = 2.0 * std::f64::consts::PI / (8.0 * dx);
+        let mesh = fullmag_ir::MeshIR {
+            mesh_name: "finite_fourier_audit".to_string(),
+            nodes: nodes.clone(),
+            cells: fullmag_ir::FemConnectivityIR::empty(),
+            element_markers: Vec::new(),
+            facets: fullmag_ir::FemFacetConnectivityIR::empty(),
+            boundary_markers: Vec::new(),
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            per_domain_quality: std::collections::HashMap::new(),
+        };
+
+        // 1) Constant field delta_m_z == 1.0 must produce exact F(0) == 1.0 in v2 normalization
+        let const_real = vec![[0.0, 0.0, 1.0]; n_nodes];
+        let const_imag = vec![[0.0, 0.0, 0.0]; n_nodes];
+        let outputs_single = vec![OutputIR::EigenSpectrum {
+            quantity: "eigenfrequency".to_string(),
+            scope: None,
+            fourier_projection: Some(fullmag_ir::EigenFourierProjectionIR {
+                k_grid: fullmag_ir::EigenFourierKGridIR::Explicit {
+                    k_vectors_rad_per_m: vec![[0.0, 0.0, 0.0]],
+                },
+                components: vec!["z".to_string()],
+                weighting: "fem_volume".to_string(),
+                include_complex_amplitudes: true,
+                observable: Some("delta_m".to_string()),
+                normalization: Some("v2_volume_weighted_mean".to_string()),
+                window: Some("uniform".to_string()),
+                region_id: None,
+                phase_origin_m: Some([0.0, 0.0, 0.0]),
+            }),
+        }];
+        let mut proj = StreamingFourierProjector::from_outputs(&outputs_single, &mesh, &volumes)
+            .unwrap()
+            .unwrap();
+        proj.project_mode(0, 1.0e9, 0.0, &const_real, &const_imag, false);
+        let artifacts = proj.into_artifacts().unwrap();
+        assert_eq!(artifacts.len(), 3);
+        assert_eq!(artifacts[0].relative_path, "eigen/fourier_spectrum.v1.json");
+        assert_eq!(artifacts[1].relative_path, "eigen/fourier_spectrum.v2.json");
+        assert_eq!(
+            artifacts[2].relative_path,
+            FOURIER_PROJECTION_NODES_PATH
+        );
+        let v2: serde_json::Value = serde_json::from_slice(&artifacts[1].bytes).unwrap();
+        assert_eq!(v2["schema_version"], "eigen_fourier_spectrum.v2");
+        assert_eq!(v2["sample_index"], 0);
+        assert_eq!(v2["modes"][0]["field_available"], false);
+        assert_eq!(
+            v2["projection_nodes"]["artifact_path"],
+            fourier_projection_nodes_path(0)
+        );
+        let f0_re = v2["modes"][0]["amplitudes_real_by_component"]["z"][0]
+            .as_f64()
+            .unwrap();
+        let f0_im = v2["modes"][0]["amplitudes_imag_by_component"]["z"][0]
+            .as_f64()
+            .unwrap();
+        assert!((f0_re - 1.0).abs() < 1e-12 && f0_im.abs() < 1e-12);
+
+        // 2) Signed k preservation: exp(+i k_* x) peaks at +k_*, vanishes at -k_*, and vice versa
+        let wave_plus_re: Vec<Vector3> = nodes
+            .iter()
+            .map(|p| [0.0, 0.0, (k_star * p[0]).cos()])
+            .collect();
+        let wave_plus_im: Vec<Vector3> = nodes
+            .iter()
+            .map(|p| [0.0, 0.0, (k_star * p[0]).sin()])
+            .collect();
+        let wave_minus_re: Vec<Vector3> = nodes
+            .iter()
+            .map(|p| [0.0, 0.0, (-k_star * p[0]).cos()])
+            .collect();
+        let wave_minus_im: Vec<Vector3> = nodes
+            .iter()
+            .map(|p| [0.0, 0.0, (-k_star * p[0]).sin()])
+            .collect();
+
+        let modes = vec![
+            FourierKQueryModeInput {
+                mode_index: 0,
+                mode_id: "mode-0000".to_string(),
+                frequency_hz: 2.0e9,
+                frequency_imag_hz: 0.0,
+                real: wave_plus_re.clone(),
+                imag: wave_plus_im.clone(),
+            },
+            FourierKQueryModeInput {
+                mode_index: 1,
+                mode_id: "mode-0001".to_string(),
+                frequency_hz: 2.0e9,
+                frequency_imag_hz: 0.0,
+                real: wave_minus_re.clone(),
+                imag: wave_minus_im.clone(),
+            },
+        ];
+
+        let q_plus = evaluate_exact_fourier_k_query(
+            &nodes,
+            &volumes,
+            &modes,
+            [k_star, 0.0, 0.0],
+            "z",
+            1.0e5,
+            Some([0.0, 0.0, 0.0]),
+        )
+        .unwrap();
+        assert_eq!(q_plus.candidates[0].mode_index, 0);
+        assert!((q_plus.candidates[0].weight - 1.0).abs() < 1e-12);
+        assert!(q_plus.candidates[1].weight < 1e-24);
+
+        let q_minus = evaluate_exact_fourier_k_query(
+            &nodes,
+            &volumes,
+            &modes,
+            [-k_star, 0.0, 0.0],
+            "z",
+            1.0e5,
+            Some([0.0, 0.0, 0.0]),
+        )
+        .unwrap();
+        assert_eq!(q_minus.candidates[0].mode_index, 1);
+        assert!((q_minus.candidates[0].weight - 1.0).abs() < 1e-12);
+        assert!(q_minus.candidates[1].weight < 1e-24);
+
+        // 3) Unitary basis rotation of a degenerate 2-mode cluster preserves a G^{-1} a^\dagger
+        let angle = 0.73_f64;
+        let phase_rot = Complex64::from_polar(1.0, 0.41);
+        let u00 = Complex64::new(angle.cos(), 0.0);
+        let u01 = Complex64::new(-angle.sin(), 0.0) * phase_rot;
+        let u10 = Complex64::new(angle.sin(), 0.0) * phase_rot.conj();
+        let u11 = Complex64::new(angle.cos(), 0.0);
+        let rotate_pair = |c0: Complex64, c1: Complex64| -> (Vec<Vector3>, Vec<Vector3>) {
+            let mut r_out = vec![[0.0; 3]; n_nodes];
+            let mut i_out = vec![[0.0; 3]; n_nodes];
+            for idx in 0..n_nodes {
+                let z0 = Complex64::new(wave_plus_re[idx][2], wave_plus_im[idx][2]);
+                let z1 = Complex64::new(wave_minus_re[idx][2], wave_minus_im[idx][2]);
+                let z = c0 * z0 + c1 * z1;
+                r_out[idx][2] = z.re;
+                i_out[idx][2] = z.im;
+            }
+            (r_out, i_out)
+        };
+        let (rot0_re, rot0_im) = rotate_pair(u00, u10);
+        let (rot1_re, rot1_im) = rotate_pair(u01, u11);
+        let rotated_modes = vec![
+            FourierKQueryModeInput {
+                mode_index: 0,
+                mode_id: "mode-0000".to_string(),
+                frequency_hz: 2.0e9,
+                frequency_imag_hz: 0.0,
+                real: rot0_re,
+                imag: rot0_im,
+            },
+            FourierKQueryModeInput {
+                mode_index: 1,
+                mode_id: "mode-0001".to_string(),
+                frequency_hz: 2.0e9,
+                frequency_imag_hz: 0.0,
+                real: rot1_re,
+                imag: rot1_im,
+            },
+        ];
+        let q_rot = evaluate_exact_fourier_k_query(
+            &nodes,
+            &volumes,
+            &rotated_modes,
+            [k_star, 0.0, 0.0],
+            "z",
+            1.0e5,
+            Some([0.0, 0.0, 0.0]),
+        )
+        .unwrap();
+        assert_eq!(q_plus.clusters.len(), 1);
+        assert_eq!(q_rot.clusters.len(), 1);
+        let w_orig = q_plus.clusters[0].subspace_weight;
+        let w_rot = q_rot.clusters[0].subspace_weight;
+        assert!(
+            (w_orig - w_rot).abs() <= 1e-12 * w_orig.max(1.0),
+            "cluster subspace weight must be unitary-invariant: orig={w_orig} rot={w_rot}"
+        );
+        assert!(
+            (w_orig - 1.0).abs() <= 1e-12,
+            "dimensionless volume-mean Gram subspace weight of unit plane wave must equal 1.0; got {w_orig}"
+        );
+
+        // 4) Audit H4: Non-orthogonal, differently scaled, and rank-deficient bases
+        let (skew0_re, skew0_im) = rotate_pair(Complex64::new(1.0e-6, 0.0), Complex64::new(0.0, 0.0));
+        let (skew1_re, skew1_im) = rotate_pair(Complex64::new(3.0, -1.0), Complex64::new(0.0, 2.0));
+        let non_orth_modes = vec![
+            FourierKQueryModeInput {
+                mode_index: 0,
+                mode_id: "mode-0000".to_string(),
+                frequency_hz: 2.0e9,
+                frequency_imag_hz: 0.0,
+                real: skew0_re.clone(),
+                imag: skew0_im.clone(),
+            },
+            FourierKQueryModeInput {
+                mode_index: 1,
+                mode_id: "mode-0001".to_string(),
+                frequency_hz: 2.0e9,
+                frequency_imag_hz: 0.0,
+                real: skew1_re,
+                imag: skew1_im,
+            },
+        ];
+        let q_skew = evaluate_exact_fourier_k_query(
+            &nodes,
+            &volumes,
+            &non_orth_modes,
+            [k_star, 0.0, 0.0],
+            "z",
+            1.0e5,
+            Some([0.0, 0.0, 0.0]),
+        )
+        .unwrap();
+        assert!(
+            (q_skew.clusters[0].subspace_weight - 1.0).abs() <= 1e-11,
+            "non-orthogonal scaled cluster must preserve subspace weight 1.0; got {}",
+            q_skew.clusters[0].subspace_weight
+        );
+
+        // Collinear duplicate basis must not collapse to 0
+        let (dup_re, dup_im) = rotate_pair(Complex64::new(2.0, -1.0), Complex64::new(0.0, 0.0));
+        let collinear_modes = vec![
+            FourierKQueryModeInput {
+                mode_index: 0,
+                mode_id: "mode-0000".to_string(),
+                frequency_hz: 2.0e9,
+                frequency_imag_hz: 0.0,
+                real: skew0_re,
+                imag: skew0_im,
+            },
+            FourierKQueryModeInput {
+                mode_index: 1,
+                mode_id: "mode-0001".to_string(),
+                frequency_hz: 2.0e9,
+                frequency_imag_hz: 0.0,
+                real: dup_re,
+                imag: dup_im,
+            },
+        ];
+        let q_col = evaluate_exact_fourier_k_query(
+            &nodes,
+            &volumes,
+            &collinear_modes,
+            [k_star, 0.0, 0.0],
+            "z",
+            1.0e5,
+            Some([0.0, 0.0, 0.0]),
+        )
+        .unwrap();
+        assert!(
+            (q_col.clusters[0].subspace_weight - 1.0).abs() <= 1e-11,
+            "rank-deficient collinear cluster must preserve subspace weight 1.0; got {}",
+            q_col.clusters[0].subspace_weight
+        );
+    }
+
+    #[test]
+    fn finite_fourier_thin_film_hann_delta_m_and_region_id_contract() {
+        let mut nodes = Vec::new();
+        for ix in 0..5 {
+            for iy in 0..2 {
+                for iz in 0..2 {
+                    nodes.push([ix as f64 * 10e-9, iy as f64 * 10e-9, iz as f64 * 1.7e-9]);
+                }
+            }
+        }
+        let volumes = vec![1.0e-25; nodes.len()];
+        let mesh = fullmag_ir::MeshIR {
+            mesh_name: "thin_film_hann".to_string(),
+            nodes: nodes.clone(),
+            cells: fullmag_ir::FemConnectivityIR::empty(),
+            element_markers: Vec::new(),
+            facets: fullmag_ir::FemFacetConnectivityIR::empty(),
+            boundary_markers: Vec::new(),
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            per_domain_quality: std::collections::HashMap::new(),
+        };
+        let outputs_hann = vec![OutputIR::EigenSpectrum {
+            quantity: "eigenfrequency".to_string(),
+            scope: None,
+            fourier_projection: Some(fullmag_ir::EigenFourierProjectionIR {
+                k_grid: fullmag_ir::EigenFourierKGridIR::Explicit {
+                    k_vectors_rad_per_m: vec![[0.0, 0.0, 0.0]],
+                },
+                components: vec!["z".to_string()],
+                weighting: "fem_volume".to_string(),
+                include_complex_amplitudes: true,
+                observable: Some("delta_M".to_string()),
+                normalization: Some("v2_volume_weighted_mean".to_string()),
+                window: Some("hann".to_string()),
+                region_id: None,
+                phase_origin_m: None,
+            }),
+        }];
+        assert!(StreamingFourierProjector::from_outputs_with_material(
+            &outputs_hann,
+            &mesh,
+            &volumes,
+            None
+        )
+        .is_err());
+
+        let mut mat = fullmag_ir::MaterialIR::default();
+        mat.saturation_magnetisation = 521_000.0;
+        let mut proj = StreamingFourierProjector::from_outputs_with_material(
+            &outputs_hann,
+            &mesh,
+            &volumes,
+            Some(&mat),
+        )
+        .unwrap()
+        .unwrap();
+        let const_re = vec![[0.0, 0.0, 1.0]; nodes.len()];
+        let const_im = vec![[0.0, 0.0, 0.0]; nodes.len()];
+        proj.project_mode(0, 1.0e9, 0.0, &const_re, &const_im, true);
+        let v2_art = proj.v2_artifact().unwrap();
+        let v2: serde_json::Value = serde_json::from_slice(&v2_art.bytes).unwrap();
+        assert!(v2["total_weight_m3"].as_f64().unwrap() > 0.0);
+        assert_eq!(v2["observable"], "delta_M");
+        assert_eq!(v2["observable_unit"], "A/m");
+        let f0 = v2["modes"][0]["amplitudes_real_by_component"]["z"][0]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (f0 - 521_000.0).abs() < 1e-6,
+            "delta_M must scale constant delta_m=1 by Ms=521000; got {f0}"
+        );
+
+        let outputs_bad_region = vec![OutputIR::EigenSpectrum {
+            quantity: "eigenfrequency".to_string(),
+            scope: None,
+            fourier_projection: Some(fullmag_ir::EigenFourierProjectionIR {
+                k_grid: fullmag_ir::EigenFourierKGridIR::Explicit {
+                    k_vectors_rad_per_m: vec![[0.0, 0.0, 0.0]],
+                },
+                components: vec!["z".to_string()],
+                weighting: "fem_volume".to_string(),
+                include_complex_amplitudes: true,
+                observable: None,
+                normalization: None,
+                window: None,
+                region_id: Some("missing_part".to_string()),
+                phase_origin_m: None,
+            }),
+        }];
+        assert!(StreamingFourierProjector::from_outputs_with_material(
+            &outputs_bad_region,
+            &mesh,
+            &volumes,
+            Some(&mat)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn configured_exact_projection_applies_window_scale_and_component_selection() {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+        let mass = [1.0, 1.0];
+        let projection_weights = [1.0, 3.0];
+        let observable_scale = [2.0, 1.0];
+        let components = vec!["z".to_string()];
+        let projection = FourierKQueryProjection {
+            node_weights_m3: &projection_weights,
+            observable_scale_by_node: &observable_scale,
+            components: &components,
+        };
+        let mode = FourierKQueryModeInput {
+            mode_index: 7,
+            mode_id: "mode-0007".to_string(),
+            frequency_hz: 4.0e9,
+            frequency_imag_hz: -2.0e6,
+            real: vec![[9.0, 8.0, 2.0], [7.0, 6.0, 4.0]],
+            imag: vec![[0.0; 3], [0.0; 3]],
+        };
+        let result = evaluate_exact_fourier_k_query_with_projection(
+            &positions,
+            &mass,
+            &projection,
+            &[mode],
+            [std::f64::consts::PI, 0.0, 0.0],
+            "total",
+            1.0,
+            Some([0.0; 3]),
+        )
+        .unwrap();
+        let candidate = &result.candidates[0];
+        // (1*2*2 + 3*1*4*exp(-i*pi))/4 = -2.
+        assert!((candidate.complex_amplitude.re + 2.0).abs() < 1.0e-12);
+        assert!(candidate.complex_amplitude.im.abs() < 1.0e-12);
+        assert!((candidate.weight - 4.0).abs() < 1.0e-12);
+        assert_eq!(candidate.phase_component.as_deref(), Some("z"));
+        assert!((candidate.phase_alignment_rad.abs() - std::f64::consts::PI).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn exact_phase_uses_first_equal_component_and_keeps_small_finite_amplitudes() {
+        let positions = [[0.0, 0.0, 0.0]];
+        let mass = [1.0];
+        let projection_weights = [1.0];
+        let observable_scale = [1.0];
+        let components = vec!["x".to_string(), "y".to_string()];
+        let projection = FourierKQueryProjection {
+            node_weights_m3: &projection_weights,
+            observable_scale_by_node: &observable_scale,
+            components: &components,
+        };
+        let mode = FourierKQueryModeInput {
+            mode_index: 0,
+            mode_id: "small-circular-mode".to_string(),
+            frequency_hz: 1.0e9,
+            frequency_imag_hz: 0.0,
+            real: vec![[1.0e-20, 0.0, 0.0]],
+            imag: vec![[0.0, 1.0e-20, 0.0]],
+        };
+        let result = evaluate_exact_fourier_k_query_with_projection(
+            &positions,
+            &mass,
+            &projection,
+            &[mode],
+            [0.0; 3],
+            "total",
+            1.0,
+            Some([0.0; 3]),
+        )
+        .unwrap();
+        let candidate = &result.candidates[0];
+        assert_eq!(candidate.phase_component.as_deref(), Some("x"));
+        assert_eq!(candidate.phase_alignment_rad, 0.0);
+        assert_eq!(candidate.complex_amplitude.re, 1.0e-20);
+        assert_eq!(candidate.complex_amplitude.im, 0.0);
+        assert!(candidate.weight > 0.0);
+    }
+
+    #[test]
+    fn mixed_cell_fourier_projection_preserves_legacy_volume_and_regional_observable() {
+        use fullmag_ir::{EigenFourierKGridIR, FemCellTypeIR, FemConnectivityIR, FemObjectSegmentIR};
+
+        // Disconnected reference tet, unit-height prism, and cube with known volumes.
+        let mut mesh = fullmag_ir::MeshIR::default();
+        mesh.nodes = vec![
+            [0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.],
+            [2., 0., 0.], [3., 0., 0.], [2., 1., 0.], [2., 0., 1.], [3., 0., 1.], [2., 1., 1.],
+            [4., 0., 0.], [5., 0., 0.], [5., 1., 0.], [4., 1., 0.],
+            [4., 0., 1.], [5., 0., 1.], [5., 1., 1.], [4., 1., 1.],
+        ];
+        mesh.cells = FemConnectivityIR {
+            types: vec![FemCellTypeIR::Tet4, FemCellTypeIR::Prism6, FemCellTypeIR::Hex8],
+            offsets: vec![0, 4, 10, 18],
+            nodes: (0..18).collect(),
+            global_ordinals: vec![0, 1, 2],
+            mesh_parts: Vec::new(),
+        };
+        mesh.element_markers = vec![1, 2, 3];
+        let region = FemObjectSegmentIR {
+            object_id: "prism-and-cube".into(), geometry_id: None,
+            node_start: 4, node_count: 14, element_start: 1, element_count: 2,
+            boundary_face_start: 0, boundary_face_count: 0,
+        };
+        let regional = region_lumped_volumes(&mesh, std::slice::from_ref(&region), &[], &region.object_id).unwrap();
+        assert_eq!(&regional[..4], &[0.; 4]);
+        assert!(regional[4..10].iter().all(|v| (v - 1.0 / 12.0).abs() < 1e-12));
+        assert!(regional[10..].iter().all(|v| (v - 1.0 / 8.0).abs() < 1e-12));
+        let volumes = MeshTopology::magnetic_lumped_node_volumes(&mesh, |_| true).unwrap();
+        let mut material = fullmag_ir::MaterialIR::default();
+        material.saturation_magnetisation = 5.0;
+        let mut real = vec![[0., 0., 1.]; mesh.nodes.len()];
+        real[..4].fill([0., 0., 3.]);
+        let imag = vec![[0.; 3]; mesh.nodes.len()];
+        for grid in [
+            EigenFourierKGridIR::Line {
+                direction: [1., 0., 0.], k_min_rad_per_m: 0., k_max_rad_per_m: 1., count: 2,
+            },
+            EigenFourierKGridIR::Explicit { k_vectors_rad_per_m: vec![[0.; 3]] },
+        ] {
+            let outputs = [OutputIR::EigenSpectrum {
+                quantity: "eigenfrequency".into(),
+                scope: None,
+                fourier_projection: Some(fullmag_ir::EigenFourierProjectionIR {
+                    k_grid: grid, components: vec!["z".into()], weighting: "fem_volume".into(),
+                    include_complex_amplitudes: true, observable: Some("delta_M".into()),
+                    normalization: Some("v2_volume_weighted_mean".into()), window: Some("uniform".into()),
+                    region_id: Some(region.object_id.clone()), phase_origin_m: None,
+                }),
+            }];
+            let mut projector = StreamingFourierProjector::from_outputs_with_context(
+                &outputs, &mesh, &volumes, Some(&material), std::slice::from_ref(&region), &[], 0,
+            ).unwrap().unwrap();
+            projector.project_mode(0, 1e9, 0., &real, &imag, true);
+            // Legacy integral: 3 * V_tet + V_prism + V_cube = 2.
+            let v1 = projector.modes_v1[0]["amplitudes_real_by_component"]["z"][0].as_f64().unwrap();
+            assert!((v1 - 2.).abs() < 1e-12);
+            // Normalized regional v2: Ms * (V_prism + V_cube) / (V_prism + V_cube).
+            let v2 = projector.modes_v2[0]["amplitudes_real_by_component"]["z"][0].as_f64().unwrap();
+            assert!((v2 - 5.).abs() < 1e-12);
+            assert!((projector.total_v2_weight - 1.5).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn region_projection_excludes_marker_zero_air_but_keeps_nonzero_magnetic_markers() {
+        let mut mesh = fullmag_ir::MeshIR::default();
+        mesh.mesh_name = "magnetic-plus-air-tetrahedra".to_string();
+        mesh.nodes = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0],
+            [11.0, 0.0, 0.0],
+            [10.0, 1.0, 0.0],
+            [10.0, 0.0, 1.0],
+        ];
+        mesh.cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3], [4, 5, 6, 7]]);
+        mesh.element_markers = vec![7, 0];
+        let segment = fullmag_ir::FemObjectSegmentIR {
+            object_id: "whole-domain".to_string(),
+            geometry_id: None,
+            node_start: 0,
+            node_count: 8,
+            element_start: 0,
+            element_count: 2,
+            boundary_face_start: 0,
+            boundary_face_count: 0,
+        };
+        let volumes = region_lumped_volumes(&mesh, &[segment], &[], "whole-domain").unwrap();
+        assert!(volumes[..4].iter().all(|volume| (*volume - 1.0 / 24.0).abs() < 1.0e-12));
+        assert!(volumes[4..].iter().all(|volume| *volume == 0.0));
+        mesh.element_markers = vec![0, 0];
+        let volumes = region_lumped_volumes(
+            &mesh,
+            &[fullmag_ir::FemObjectSegmentIR {
+                object_id: "whole-domain".to_string(),
+                geometry_id: None,
+                node_start: 0,
+                node_count: 8,
+                element_start: 0,
+                element_count: 2,
+                boundary_face_start: 0,
+                boundary_face_count: 0,
+            }],
+            &[],
+            "whole-domain",
+        )
+        .unwrap();
+        assert!(volumes.iter().all(|volume| (*volume - 1.0 / 24.0).abs() < 1.0e-12));
     }
 }
 

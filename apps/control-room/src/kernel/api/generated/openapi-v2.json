@@ -11394,6 +11394,225 @@
           }
         ]
       },
+      "EigenFourierKQueryCandidate": {
+        "properties": {
+          "cluster_id": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cluster_size": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cluster_subspace_weight": {
+            "format": "double",
+            "type": "number"
+          },
+          "complex_amplitude_im": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "complex_amplitude_re": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "field_available": {
+            "type": "boolean"
+          },
+          "frequency_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "frequency_imag_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "mode_id": {
+            "type": "string"
+          },
+          "mode_index": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "phase_alignment_rad": {
+            "format": "double",
+            "type": "number"
+          },
+          "phase_component": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "weight": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "mode_index",
+          "mode_id",
+          "frequency_hz",
+          "frequency_imag_hz",
+          "weight",
+          "phase_alignment_rad",
+          "cluster_id",
+          "cluster_size",
+          "cluster_subspace_weight",
+          "field_available"
+        ],
+        "type": "object"
+      },
+      "EigenFourierKQueryCluster": {
+        "properties": {
+          "center_frequency_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "cluster_id": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mode_indices": {
+            "items": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "subspace_weight": {
+            "format": "double",
+            "type": "number"
+          },
+          "subspace_weight_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "cluster_id",
+          "mode_indices",
+          "mode_ids",
+          "center_frequency_hz",
+          "subspace_weight"
+        ],
+        "type": "object"
+      },
+      "EigenFourierKQueryResponse": {
+        "properties": {
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/EigenFourierKQueryCandidate"
+            },
+            "type": "array"
+          },
+          "cluster_subspace_weight_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clusters": {
+            "items": {
+              "$ref": "#/components/schemas/EigenFourierKQueryCluster"
+            },
+            "type": "array"
+          },
+          "component": {
+            "type": "string"
+          },
+          "exact_evaluation_unavailable_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "generation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "k_distance_rad_per_m": {
+            "format": "double",
+            "type": "number"
+          },
+          "normalization": {
+            "type": "string"
+          },
+          "requested_k_rad_per_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "resolved_k_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resolved_k_rad_per_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sampling_mode": {
+            "type": "string"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "source_artifact_path": {
+            "type": "string"
+          },
+          "source_schema_version": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "status",
+          "source_artifact_path",
+          "source_schema_version",
+          "normalization",
+          "sampling_mode",
+          "requested_k_rad_per_m",
+          "resolved_k_rad_per_m",
+          "resolved_k_index",
+          "k_distance_rad_per_m",
+          "component",
+          "candidates",
+          "clusters"
+        ],
+        "type": "object"
+      },
       "EigenModeResourceRef": {
         "properties": {
           "artifact_revision": {
@@ -22201,6 +22420,16 @@
           "file_name": {
             "type": "string"
           },
+          "limit_consent": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProjectFromScriptLimitConsent"
+              }
+            ]
+          },
           "target_realization": {
             "type": "string"
           }
@@ -23513,6 +23742,225 @@
         "required": [
           "id",
           "surface_selector"
+        ],
+        "type": "object"
+      },
+      "LimitApprovalPhase": {
+        "enum": [
+          "preflight",
+          "publication"
+        ],
+        "type": "string"
+      },
+      "LimitApprovalResource": {
+        "additionalProperties": false,
+        "description": "The public, lease-free view of one approval gate.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "phase": {
+            "$ref": "#/components/schemas/LimitApprovalPhase"
+          },
+          "policy_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "result_preserved": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "$ref": "#/components/schemas/LimitApprovalStatus"
+          },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/LimitWarning"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "phase",
+          "status",
+          "warnings",
+          "policy_revision",
+          "result_preserved"
+        ],
+        "type": "object"
+      },
+      "LimitApprovalStatus": {
+        "enum": [
+          "awaiting_limit_confirmation",
+          "warning",
+          "approved",
+          "cancelled"
+        ],
+        "type": "string"
+      },
+      "LimitCategory": {
+        "enum": [
+          "storage_artifacts",
+          "gpu_memory",
+          "solvers_modal",
+          "import_workspace",
+          "timeouts"
+        ],
+        "type": "string"
+      },
+      "LimitDecisionAction": {
+        "enum": [
+          "continue_once",
+          "raise_and_continue",
+          "cancel"
+        ],
+        "type": "string"
+      },
+      "LimitDecisionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/LimitDecisionAction"
+          },
+          "expected_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "action"
+        ],
+        "type": "object"
+      },
+      "LimitEnforcement": {
+        "enum": [
+          "warn_and_ask",
+          "hard_block",
+          "allow_with_warning"
+        ],
+        "type": "string"
+      },
+      "LimitId": {
+        "enum": [
+          "modal_artifact_bytes",
+          "disk_free_reserve_bytes",
+          "modal_gpu_reservation_bytes",
+          "cudss_peak_vram_bytes",
+          "modal_host_ram_bytes",
+          "saved_modal_fields",
+          "script_import_bytes",
+          "stl_import_bytes",
+          "source_capture_bytes",
+          "operation_elapsed_seconds",
+          "physical_disk_capacity",
+          "physical_gpu_capacity",
+          "physical_ram_capacity",
+          "host_lease_capacity",
+          "modal_bundle_v1_bytes",
+          "modal_manifest_metadata_bytes",
+          "modal_manifest_members",
+          "script_text_parser_bytes",
+          "script_disk_parser_bytes",
+          "stl_parser_bytes",
+          "stl_parser_triangles",
+          "source_capture_parser_bytes",
+          "source_capture_metadata_bytes",
+          "step_profile_receipt_bytes",
+          "local_json_request_bytes",
+          "project_archive_input_bytes",
+          "workspace_archive_bytes",
+          "workspace_archive_files",
+          "output_history_metadata_bytes",
+          "output_history_page_samples",
+          "output_history_pages",
+          "workspace_history_page_entries",
+          "recovery_log_bytes",
+          "python_helper_log_bytes",
+          "python_helper_deadline",
+          "source_capture_deadline",
+          "scene_preparation_wait_deadline"
+        ],
+        "type": "string"
+      },
+      "LimitScope": {
+        "enum": [
+          "workspace",
+          "session",
+          "run_override"
+        ],
+        "type": "string"
+      },
+      "LimitUnit": {
+        "enum": [
+          "bytes",
+          "count",
+          "seconds"
+        ],
+        "type": "string"
+      },
+      "LimitWarning": {
+        "properties": {
+          "available_value": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "enforcement_mode": {
+            "$ref": "#/components/schemas/LimitEnforcement"
+          },
+          "label": {
+            "type": "string"
+          },
+          "limit_id": {
+            "$ref": "#/components/schemas/LimitId"
+          },
+          "required_value": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "setting_value": {
+            "description": "Recommended persisted value, when one setting can satisfy the warning.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "threshold_value": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unit": {
+            "$ref": "#/components/schemas/LimitUnit"
+          }
+        },
+        "required": [
+          "limit_id",
+          "label",
+          "unit",
+          "enforcement_mode",
+          "required_value",
+          "threshold_value",
+          "available_value",
+          "setting_value"
         ],
         "type": "object"
       },
@@ -37708,6 +38156,78 @@
         ],
         "type": "object"
       },
+      "ProjectFromScriptLimitConsent": {
+        "additionalProperties": false,
+        "description": "One-time decision for an exact, preflighted script import. The server\nre-captures the inputs and checks the current workspace policy before it\nconsumes this approval.",
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ProjectFromScriptLimitConsentAction"
+          },
+          "approval_id": {
+            "type": "string"
+          },
+          "expected_policy_revision": {
+            "description": "The policy revision observed after the user's explicit decision. For\n`raise_and_continue`, this is the revision returned by the limits PATCH.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "approval_id",
+          "expected_policy_revision",
+          "action"
+        ],
+        "type": "object"
+      },
+      "ProjectFromScriptLimitConsentAction": {
+        "enum": [
+          "continue_once",
+          "raise_and_continue"
+        ],
+        "type": "string"
+      },
+      "ProjectFromScriptLimitGateResource": {
+        "description": "A preflight result returned with HTTP 409. `approval_id` is present when\nthis exact request has an available one-time decision.",
+        "properties": {
+          "approval_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "code": {
+            "type": "string"
+          },
+          "content_sha256": {
+            "description": "SHA-256 identity of the operation and its exact captured content.",
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "policy_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/LimitWarning"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "approval_id",
+          "policy_revision",
+          "content_sha256",
+          "warnings"
+        ],
+        "type": "object"
+      },
       "ProjectFromScriptRequest": {
         "description": "Turns a Python script into a project. The operation EXECUTES the script in\nthe Python helper (same trust model as a script run), so the request must\ncarry explicit consent.",
         "properties": {
@@ -37718,6 +38238,17 @@
               },
               {
                 "$ref": "#/components/schemas/ProjectFromScriptConsent"
+              }
+            ]
+          },
+          "limit_consent": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProjectFromScriptLimitConsent",
+                "description": "Request-specific consent returned by an over-budget preflight. It is\nbound to the exact script and captured dependency bytes."
               }
             ]
           },
@@ -58982,6 +59513,62 @@
         ],
         "type": "object"
       },
+      "WorkspaceArchivedResult": {
+        "description": "A completed result listed from the local archive index.",
+        "properties": {
+          "archive_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "completed_at": {
+            "type": "string"
+          },
+          "id": {
+            "description": "Archive identity, distinct from a workspace item id or a run id.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "restored_path": {
+            "description": "Result folder relative to the workspace root when already restored.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "source_folder": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "run_id",
+          "name",
+          "source_folder",
+          "completed_at",
+          "archive_bytes"
+        ],
+        "type": "object"
+      },
+      "WorkspaceArchivedResultList": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceArchivedResult"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "entries"
+        ],
+        "type": "object"
+      },
       "WorkspaceEvent": {
         "properties": {
           "actor": {
@@ -59282,6 +59869,218 @@
           "current_stage",
           "stage_layouts",
           "active_workspace_tab_by_stage"
+        ],
+        "type": "object"
+      },
+      "WorkspaceLimit": {
+        "properties": {
+          "allowed_enforcement_modes": {
+            "items": {
+              "$ref": "#/components/schemas/LimitEnforcement"
+            },
+            "type": "array"
+          },
+          "allows_unlimited": {
+            "type": "boolean"
+          },
+          "category": {
+            "$ref": "#/components/schemas/LimitCategory"
+          },
+          "current_value": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "default_enforcement_mode": {
+            "$ref": "#/components/schemas/LimitEnforcement"
+          },
+          "default_value": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "editable": {
+            "type": "boolean"
+          },
+          "enforcement_mode": {
+            "$ref": "#/components/schemas/LimitEnforcement"
+          },
+          "id": {
+            "$ref": "#/components/schemas/LimitId"
+          },
+          "label": {
+            "type": "string"
+          },
+          "max_value": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_value": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "requires_restart": {
+            "type": "boolean"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/LimitScope"
+          },
+          "unit": {
+            "$ref": "#/components/schemas/LimitUnit"
+          }
+        },
+        "required": [
+          "id",
+          "category",
+          "label",
+          "description",
+          "unit",
+          "default_value",
+          "current_value",
+          "min_value",
+          "max_value",
+          "default_enforcement_mode",
+          "enforcement_mode",
+          "allowed_enforcement_modes",
+          "requires_restart",
+          "scope",
+          "editable",
+          "allows_unlimited"
+        ],
+        "type": "object"
+      },
+      "WorkspaceLimitChange": {
+        "oneOf": [
+          {
+            "properties": {
+              "enforcement_mode": {
+                "$ref": "#/components/schemas/LimitEnforcement"
+              },
+              "id": {
+                "$ref": "#/components/schemas/LimitId"
+              },
+              "kind": {
+                "enum": [
+                  "set"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "format": "int64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "value",
+              "enforcement_mode",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "id": {
+                "$ref": "#/components/schemas/LimitId"
+              },
+              "kind": {
+                "enum": [
+                  "reset"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "reset_all"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkspaceLimitsPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "changes": {
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceLimitChange"
+            },
+            "type": "array"
+          },
+          "expected_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "changes"
+        ],
+        "type": "object"
+      },
+      "WorkspaceLimitsResource": {
+        "properties": {
+          "limits": {
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceLimit"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "storage_free_bytes": {
+            "description": "Free bytes on the filesystem of the accepted session store.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "revision",
+          "limits",
+          "storage_free_bytes"
         ],
         "type": "object"
       },
@@ -59761,6 +60560,221 @@
         ]
       }
     },
+    "/v2/analysis/runs/{run_id}/frequency-domain/eigen/fourier-query": {
+      "get": {
+        "operationId": "analysis_get_analysis_runs_run_id_frequency_domain_eigen_fourier_query",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional explicit absolute host directory for standalone/external simulation folders.",
+            "in": "query",
+            "name": "folder_path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional project identifier when resolving a durable project run.",
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kx",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ky",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kz",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "f_min_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "f_max_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "component",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cluster_tol_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "generation_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EigenFourierKQueryResponse"
+                }
+              }
+            },
+            "description": "Run-scoped generation-pinned wavevector k mode candidate ranking"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Run or Fourier spectrum not found"
+          },
+          "409": {
+            "description": "Requested generation_id does not match run generation"
+          }
+        },
+        "summary": "`GET /v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-query`",
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/runs/{run_id}/frequency-domain/eigen/fourier-spectrum.v2": {
+      "get": {
+        "operationId": "analysis_get_analysis_runs_run_id_frequency_domain_eigen_fourier_spectrum_v2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional explicit absolute host directory for standalone/external simulation folders.",
+            "in": "query",
+            "name": "folder_path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional project identifier when resolving a durable project run.",
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FrequencyDomainJsonArtifactResource"
+                }
+              }
+            },
+            "description": "Run-scoped FEM normalized Fourier dispersion spectrum v2 I(k, f)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Run or Fourier spectrum v2 not found"
+          }
+        },
+        "summary": "`GET /v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-spectrum.v2`",
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
     "/v2/analysis/runs/{run_id}/recover-modal-publication": {
       "post": {
         "operationId": "analysis_post_analysis_runs_run_id_recover_modal_publication",
@@ -60037,6 +61051,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectFromScriptLimitGateResource"
+                }
+              }
+            },
+            "description": "Import limit requires a one-time decision, or a hard import budget blocks this request"
           },
           "413": {
             "description": "Script text exceeds 1 MiB"
@@ -66270,6 +67294,123 @@
         ]
       }
     },
+    "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-query": {
+      "get": {
+        "operationId": "analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_query",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "kx",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ky",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kz",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "f_min_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "f_max_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "component",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cluster_tol_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "generation_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EigenFourierKQueryResponse"
+                }
+              }
+            },
+            "description": "Generation-pinned wavevector k mode candidate and cluster ranking"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Requested generation_id does not match active generation"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
     "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1": {
       "get": {
         "operationId": "analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_spectrum_v1",
@@ -66288,6 +67429,50 @@
               }
             },
             "description": "Frequency-domain finite-sample FEM-volume-weighted Fourier dispersion spectrum I(k, f)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v2": {
+      "get": {
+        "operationId": "analysis_get_sessions_current_analysis_frequency_domain_eigen_fourier_spectrum_v2",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FrequencyDomainJsonArtifactResource"
+                }
+              }
+            },
+            "description": "Frequency-domain finite-sample normalized Fourier dispersion spectrum v2 I(k, f)"
           },
           "401": {
             "content": {
@@ -91896,6 +93081,16 @@
           },
           "404": {
             "description": "No active workspace"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectFromScriptLimitGateResource"
+                }
+              }
+            },
+            "description": "STL budget confirmation required or the import scope changed"
           }
         },
         "tags": [
@@ -94622,6 +95817,125 @@
         ]
       }
     },
+    "/v2/sessions/current/workspace/limit-approvals": {
+      "get": {
+        "operationId": "workspace_get_sessions_current_workspace_limit_approvals",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/LimitApprovalResource"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Limit notices for the current accepted run"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active workspace"
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
+    "/v2/sessions/current/workspace/limit-approvals/{id}": {
+      "post": {
+        "operationId": "workspace_post_sessions_current_workspace_limit_approvals_id",
+        "parameters": [
+          {
+            "description": "Exact current-run approval identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LimitDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LimitApprovalResource"
+                }
+              }
+            },
+            "description": "Limit decision persisted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No current accepted run or approval"
+          },
+          "409": {
+            "description": "Approval or policy revision changed, or approval is no longer actionable"
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
     "/v2/sessions/current/workspace/ribbon": {
       "get": {
         "operationId": "workspace_get_sessions_current_workspace_ribbon",
@@ -95031,6 +96345,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectFromScriptLimitGateResource"
+                }
+              }
+            },
+            "description": "Import limit requires a one-time decision, or a hard import budget blocks this request"
           },
           "413": {
             "description": "Script or preview scene exceeds its size bound"
@@ -96160,6 +97484,132 @@
         ]
       }
     },
+    "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/fourier-query": {
+      "get": {
+        "operationId": "analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_query",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kx",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ky",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kz",
+            "required": true,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "f_min_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "f_max_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "component",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cluster_tol_hz",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "generation_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EigenFourierKQueryResponse"
+                }
+              }
+            },
+            "description": "Generation-pinned wavevector k mode candidate and cluster ranking"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Requested generation_id does not match active generation"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
     "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/fourier-spectrum.v1": {
       "get": {
         "operationId": "analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_spectrum_v1",
@@ -96187,6 +97637,59 @@
               }
             },
             "description": "Frequency-domain finite-sample FEM-volume-weighted Fourier dispersion spectrum I(k, f)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/analysis/frequency-domain/eigen/fourier-spectrum.v2": {
+      "get": {
+        "operationId": "analysis_get_sessions_session_id_analysis_frequency_domain_eigen_fourier_spectrum_v2",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FrequencyDomainJsonArtifactResource"
+                }
+              }
+            },
+            "description": "Frequency-domain finite-sample normalized Fourier dispersion spectrum v2 I(k, f)"
           },
           "401": {
             "content": {
@@ -124445,6 +125948,16 @@
           },
           "404": {
             "description": "No active workspace"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectFromScriptLimitGateResource"
+                }
+              }
+            },
+            "description": "STL budget confirmation required or the import scope changed"
           }
         },
         "tags": [
@@ -127594,6 +129107,143 @@
         ]
       }
     },
+    "/v2/sessions/{session_id}/workspace/limit-approvals": {
+      "get": {
+        "operationId": "workspace_get_sessions_session_id_workspace_limit_approvals",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/LimitApprovalResource"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Limit notices for the current accepted run"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active workspace"
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/workspace/limit-approvals/{id}": {
+      "post": {
+        "operationId": "workspace_post_sessions_session_id_workspace_limit_approvals_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exact current-run approval identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LimitDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LimitApprovalResource"
+                }
+              }
+            },
+            "description": "Limit decision persisted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No current accepted run or approval"
+          },
+          "409": {
+            "description": "Approval or policy revision changed, or approval is no longer actionable"
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
     "/v2/sessions/{session_id}/workspace/ribbon": {
       "get": {
         "operationId": "workspace_get_sessions_session_id_workspace_ribbon",
@@ -127951,6 +129601,113 @@
         },
         "tags": [
           "workspace"
+        ]
+      }
+    },
+    "/v2/workspace/archived-results": {
+      "get": {
+        "operationId": "workspace_items_get_workspace_archived_results",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceArchivedResultList"
+                }
+              }
+            },
+            "description": "Indexed archive metadata without restoring data"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The configured WSL archive service is unavailable"
+          }
+        },
+        "tags": [
+          "workspace_items"
+        ]
+      }
+    },
+    "/v2/workspace/archived-results/{id}/restore": {
+      "post": {
+        "operationId": "workspace_items_post_workspace_archived_results_id_restore",
+        "parameters": [
+          {
+            "description": "Opaque archive id from the workspace archive index",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceItem"
+                }
+              }
+            },
+            "description": "Restored result registered as an ordinary workspace item"
+          },
+          "400": {
+            "description": "Invalid archive id"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Archive id is unknown"
+          },
+          "409": {
+            "description": "Archive integrity or workspace registration conflict"
+          },
+          "429": {
+            "description": "An archive restore is already in progress"
+          },
+          "503": {
+            "description": "The archive share or WSL archive service is unavailable"
+          }
+        },
+        "tags": [
+          "workspace_items"
         ]
       }
     },
@@ -128770,6 +130527,98 @@
         },
         "tags": [
           "workspace_items"
+        ]
+      }
+    },
+    "/v2/workspace/limits": {
+      "get": {
+        "operationId": "workspace_get_workspace_limits",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceLimitsResource"
+                }
+              }
+            },
+            "description": "Workspace resource limits and filesystem capacity"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      },
+      "patch": {
+        "operationId": "workspace_patch_workspace_limits",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceLimitsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceLimitsResource"
+                }
+              }
+            },
+            "description": "Workspace policy saved with its current revision"
+          },
+          "400": {
+            "description": "Invalid policy change"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Policy revision changed or workspace database is read-only"
+          }
+        },
+        "tags": [
+          "workspace"
         ]
       }
     },

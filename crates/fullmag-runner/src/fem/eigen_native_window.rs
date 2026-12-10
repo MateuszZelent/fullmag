@@ -36,6 +36,7 @@ use super::eigen_output::{
 };
 use super::eigen_physical_potential::{
     doubled_real_split_to_complex, physical_potential_artifacts_for_profile,
+    physical_potential_artifacts_for_profile_with_p2,
 };
 use super::eigen_policy::{
     native_cpu_modal_window_has_bloch_floquet_payload_path, native_modal_damping_policy,
@@ -119,6 +120,7 @@ pub(super) fn native_modal_window_completeness_policy(
 }
 
 fn physical_potential_artifacts_for_path_selector<F>(
+    mesh: Option<&fullmag_ir::MeshIR>,
     topology: &MeshTopology,
     potential_payloads: &[(&[Complex64], &[Complex64])],
     scalar_class_count: usize,
@@ -150,7 +152,13 @@ where
         return Ok(Vec::new());
     }
 
-    let provenance = provenance()?;
+    let mut provenance = provenance()?;
+    let potential_order = provenance
+        .get("potential_order")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(1);
+    let mut p2_gradient_workspace: Option<native_fem::P2VolumeAverageGradientWorkspace> = None;
+    let mut p2_periodic_map: Option<native_fem::P2PeriodicDofMap> = None;
     let mut artifacts = Vec::new();
     for raw_mode_index in selected {
         let mode_index = raw_mode_index as usize;
@@ -159,18 +167,42 @@ where
         else {
             continue;
         };
-        let reduced = if !phi_vector.is_empty() {
-            if phi_vector.len() != scalar_class_count {
+        let phi_reduced_all = if !phi_vector.is_empty() {
+            if potential_order == 2 && phi_vector.len() > scalar_class_count {
+                phi_vector.to_vec()
+            } else if potential_order >= 2 {
                 return Err(RunError {
                     message: format!(
-                        "native shared-domain phi payload has {} coefficients; expected {} scalar classes",
+                        "native potential order {potential_order} is not exportable as H1(P2), or its phi payload has {} coefficients instead of a complete vector larger than {} scalar classes",
+                        phi_vector.len(), scalar_class_count
+                    ),
+                });
+            } else if phi_vector.len() == scalar_class_count {
+                phi_vector.to_vec()
+            } else {
+                return Err(RunError {
+                    message: format!(
+                        "native shared-domain phi payload has {} coefficients; expected {} scalar classes (potential_order={potential_order})",
                         phi_vector.len(), scalar_class_count
                     ),
                 });
             }
-            phi_vector.to_vec()
         } else if !floquet_potential_real_split.is_empty() {
-            doubled_real_split_to_complex(floquet_potential_real_split, scalar_class_count)?
+            if potential_order == 2
+                && floquet_potential_real_split.len() % 2 == 0
+                && floquet_potential_real_split.len() / 2 > scalar_class_count
+            {
+                doubled_real_split_to_complex(
+                    floquet_potential_real_split,
+                    floquet_potential_real_split.len() / 2,
+                )?
+            } else if potential_order >= 2 {
+                return Err(RunError {
+                    message: "P2 physical potential export requires the full native H1(P2) coefficient vector".to_string(),
+                });
+            } else {
+                doubled_real_split_to_complex(floquet_potential_real_split, scalar_class_count)?
+            }
         } else {
             return Err(RunError {
                 message: format!(
@@ -178,20 +210,127 @@ where
                 ),
             });
         };
+
+        let mut p2_element_fields: Option<Vec<[Complex64; 3]>> = None;
+        let mut p2_coefficients_owned: Option<Vec<Complex64>> = None;
+        let reduced = if potential_order == 2 {
+            let is_identity_open_map = scalar_class_count == topology.n_nodes
+                && topology.periodic_node_pairs.is_empty()
+                && scalar_classes.len() == topology.n_nodes
+                && phases.len() == topology.n_nodes
+                && scalar_classes
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, &cls)| cls as usize == idx)
+                && phases.iter().all(|p| {
+                    p.re.to_bits() == 1.0_f64.to_bits() && p.im.to_bits() == 0.0_f64.to_bits()
+                });
+            if p2_gradient_workspace.is_none() {
+                let source_mesh = mesh.ok_or_else(|| RunError {
+                    message: "P2 physical potential export requires the source mesh for MFEM element-gradient recovery".to_string(),
+                })?;
+                let workspace = native_fem::P2VolumeAverageGradientWorkspace::new(source_mesh)?;
+                if workspace.element_count() != topology.n_elements {
+                    return Err(RunError {
+                        message: format!(
+                            "MFEM P2 recovery workspace element count {} does not match mesh topology element count {}",
+                            workspace.element_count(),
+                            topology.n_elements
+                        ),
+                    });
+                }
+                if !is_identity_open_map {
+                    p2_periodic_map = Some(workspace.periodic_dof_map(
+                        source_mesh,
+                        scalar_classes,
+                        scalar_class_count,
+                    )?);
+                }
+                p2_gradient_workspace = Some(workspace);
+            }
+            let workspace = p2_gradient_workspace
+                .as_mut()
+                .expect("P2 workspace is initialized above");
+            let lifted_full = if is_identity_open_map {
+                if phi_reduced_all.len() != workspace.phi_dof_count() {
+                    return Err(RunError {
+                        message: format!(
+                            "native P2 phi payload length {} does not match MFEM H1(P2) DOF count {}",
+                            phi_reduced_all.len(),
+                            workspace.phi_dof_count()
+                        ),
+                    });
+                }
+                phi_reduced_all.clone()
+            } else {
+                p2_periodic_map
+                    .as_ref()
+                    .expect("periodic P2 DOF map is initialized above")
+                    .lift_reduced(&phi_reduced_all, phases)?
+            };
+            if let Some(object) = provenance.as_object_mut() {
+                object.insert(
+                    "potential_export_projection".to_string(),
+                    serde_json::json!("h1_p2_vertex_nodal_trace"),
+                );
+                object.insert(
+                    "potential_dof_count".to_string(),
+                    serde_json::json!(phi_reduced_all.len()),
+                );
+            }
+            if profile == fullmag_ir::ModalStorageProfileIR::Qualification {
+                let phi_re = lifted_full.iter().map(|value| value.re).collect::<Vec<_>>();
+                let phi_im = lifted_full.iter().map(|value| value.im).collect::<Vec<_>>();
+                let recovered = workspace.evaluate(&phi_re, &phi_im)?;
+                p2_element_fields = Some(
+                    recovered
+                        .into_iter()
+                        .map(|field| {
+                            [
+                                Complex64::new(field[0], field[1]),
+                                Complex64::new(field[2], field[3]),
+                                Complex64::new(field[4], field[5]),
+                            ]
+                        })
+                        .collect(),
+                );
+            }
+            p2_coefficients_owned = Some(lifted_full);
+            phi_reduced_all[..scalar_class_count].to_vec()
+        } else {
+            phi_reduced_all
+        };
         let open_k0_phi_zarr_ref =
             written_bundle.and_then(|bundle| bundle.phi_zarr_ref(sample_index, raw_mode_index as u64));
-        artifacts.extend(physical_potential_artifacts_for_profile(
-            topology,
-            &reduced,
-            scalar_class_count,
-            scalar_classes,
-            phases,
-            sample_index,
-            mode_index,
-            &provenance,
-            profile,
-            open_k0_phi_zarr_ref,
-        )?);
+        if let Some(p2_coefficients) = p2_coefficients_owned.as_deref() {
+            artifacts.extend(physical_potential_artifacts_for_profile_with_p2(
+                topology,
+                &reduced,
+                scalar_class_count,
+                scalar_classes,
+                phases,
+                p2_coefficients,
+                p2_element_fields.as_deref(),
+                sample_index,
+                mode_index,
+                &provenance,
+                profile,
+                open_k0_phi_zarr_ref,
+            )?);
+        } else {
+            artifacts.extend(physical_potential_artifacts_for_profile(
+                topology,
+                &reduced,
+                scalar_class_count,
+                scalar_classes,
+                phases,
+                sample_index,
+                mode_index,
+                &provenance,
+                profile,
+                open_k0_phi_zarr_ref,
+            )?);
+        }
     }
     Ok(artifacts)
 }
@@ -248,6 +387,7 @@ mod path_potential_publication_tests {
         };
         let mut provenance_called = false;
         let artifacts = physical_potential_artifacts_for_path_selector(
+            None,
             &topology,
             &payloads,
             1,
@@ -330,6 +470,7 @@ mod path_potential_publication_tests {
         let empty: [Complex64; 0] = [];
         let payloads = [(phi.as_slice(), empty.as_slice()), (phi.as_slice(), empty.as_slice())];
         let legacy_single_k = physical_potential_artifacts_for_path_selector(
+            None,
             &topology,
             &payloads,
             1,
@@ -460,6 +601,7 @@ mod path_potential_publication_tests {
             )
             .unwrap();
             let pot_artifacts = physical_potential_artifacts_for_path_selector(
+                Some(&plan.mesh),
                 &topology,
                 &payloads,
                 n_nodes,
@@ -548,6 +690,154 @@ mod path_potential_publication_tests {
                 f64::from_le_bytes(b.try_into().unwrap()).to_bits()
             );
         }
+    }
+
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    #[test]
+    fn path_selector_keeps_full_h1_p2_zarr_for_scientific_and_exact_fields_for_qualification() {
+        use fullmag_ir::ModalStorageProfileIR;
+        use sha2::{Digest, Sha256};
+
+        let mesh = fullmag_ir::MeshIR {
+            mesh_name: "selector_p2_prism".to_string(),
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [0.0, 1.0, 1.0],
+            ],
+            cells: fullmag_ir::FemConnectivityIR {
+                types: vec![fullmag_ir::FemCellTypeIR::Prism6],
+                offsets: vec![0, 6],
+                nodes: vec![0, 1, 2, 3, 4, 5],
+                global_ordinals: vec![0],
+                mesh_parts: Vec::new(),
+            },
+            element_markers: vec![1],
+            facets: fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![[0, 1, 2]]),
+            boundary_markers: vec![1],
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            per_domain_quality: std::collections::HashMap::new(),
+        };
+        fullmag_ir::validate_mesh_for_execution(&mesh).unwrap();
+        let topology = MeshTopology::from_ir(&mesh).unwrap();
+        let mut workspace = native_fem::P2VolumeAverageGradientWorkspace::new(&mesh).unwrap();
+        assert_eq!(workspace.element_count(), topology.n_elements);
+        let classes = (0..topology.n_nodes as u32).collect::<Vec<_>>();
+        let phases = vec![Complex64::new(1.0, 0.0); topology.n_nodes];
+        let vertex_trace = (0..topology.n_nodes)
+            .map(|node| Complex64::new(mesh.nodes[node][0], 0.25 * node as f64))
+            .collect::<Vec<_>>();
+        let phi = vertex_trace
+            .iter()
+            .copied()
+            .chain((0..workspace.phi_dof_count() - topology.n_nodes)
+                .map(|dof| Complex64::new(10.0 + dof as f64, -0.5 * dof as f64)))
+            .collect::<Vec<_>>();
+        let phi_bytes = phi
+            .iter()
+            .flat_map(|value| {
+                value
+                    .re
+                    .to_le_bytes()
+                    .into_iter()
+                    .chain(value.im.to_le_bytes())
+            })
+            .collect::<Vec<_>>();
+        let zarr_path =
+            "eigen/coefficients.zarr/sample_0000/mode_0000/phi_reduced_complex/0.0";
+        let zarr_sha = format!("sha256:{:x}", Sha256::digest(&phi_bytes));
+        let mut bundle = WrittenTypedEigenV2Bundle::default();
+        bundle
+            .phi_zarr_refs
+            .insert((0, 0), (zarr_path.to_string(), zarr_sha));
+        let empty: [Complex64; 0] = [];
+        let payloads = [(phi.as_slice(), empty.as_slice())];
+        let provenance = || {
+            Ok(serde_json::json!({
+                "source_mesh_topology_sha256": "sha256:mesh",
+                "operator_input_signature_sha256": "sha256:operator",
+                "phase_constraint_sha256": "sha256:phase",
+                "potential_order": 2,
+            }))
+        };
+
+        let outputs = |profile| {
+            vec![OutputIR::EigenMode {
+                field: "mode".into(),
+                all_modes: true,
+                indices: Vec::new(),
+                branches: Vec::new(),
+                sample_selector: None,
+                profile,
+                legacy_export: false,
+            }]
+        };
+        let scientific = physical_potential_artifacts_for_path_selector(
+            Some(&mesh),
+            &topology,
+            &payloads,
+            topology.n_nodes,
+            &classes,
+            &phases,
+            &outputs(ModalStorageProfileIR::Scientific),
+            None,
+            0,
+            Some(&bundle),
+            provenance,
+        )
+        .unwrap();
+        assert_eq!(scientific.len(), 1);
+        let manifest: serde_json::Value = serde_json::from_slice(&scientific[0].bytes).unwrap();
+        assert_eq!(manifest["potential"]["path"], zarr_path);
+        assert_eq!(manifest["potential"]["basis"], "native_mfem_h1_p2");
+        assert_eq!(
+            manifest["potential"]["dof_layout"],
+            "native_mfem_h1_p2_true_dof_order"
+        );
+        assert_eq!(
+            manifest["demag_field"]["storage"],
+            "on_demand_mfem_h1_p2_volume_average_gradient"
+        );
+
+        let qualification = physical_potential_artifacts_for_path_selector(
+            Some(&mesh),
+            &topology,
+            &payloads,
+            topology.n_nodes,
+            &classes,
+            &phases,
+            &outputs(ModalStorageProfileIR::Qualification),
+            None,
+            0,
+            Some(&bundle),
+            provenance,
+        )
+        .unwrap();
+        assert!(qualification
+            .iter()
+            .any(|artifact| artifact.relative_path.ends_with("demag_element_full.bin")));
+
+        // A P2 provenance record with only the P1 trace must fail closed instead
+        // of silently exporting it as a valid P1 potential.
+        let truncated_payloads = [(vertex_trace.as_slice(), empty.as_slice())];
+        assert!(physical_potential_artifacts_for_path_selector(
+            Some(&mesh),
+            &topology,
+            &truncated_payloads,
+            topology.n_nodes,
+            &classes,
+            &phases,
+            &outputs(ModalStorageProfileIR::Scientific),
+            None,
+            0,
+            Some(&bundle),
+            provenance,
+        )
+        .is_err());
     }
 }
 
@@ -1798,6 +2088,7 @@ pub(super) fn execute_native_modal_window(
             })
             .collect::<Vec<_>>();
         auxiliary_artifacts.extend(physical_potential_artifacts_for_path_selector(
+            Some(&plan.mesh),
             topology,
             &potential_payloads,
             *scalar_class_count,
@@ -1814,6 +2105,15 @@ pub(super) fn execute_native_modal_window(
                             .to_string(),
                     })?;
                 if let Some(object) = potential_provenance.as_object_mut() {
+                    for key in [
+                        "potential_order",
+                        "magnetization_order",
+                        "phi_dof_count",
+                    ] {
+                        if let Some(value) = solver_diagnostics.get(key) {
+                            object.insert(key.to_string(), value.clone());
+                        }
+                    }
                     object.insert(
                         "source_mesh_topology_sha256".to_string(),
                         serde_json::json!(plan.mesh.mixed_topology_fingerprint_v3().map_err(
@@ -3222,6 +3522,30 @@ pub(super) fn native_solver_diagnostics_json_with_expected_digest(
     // enrich it last so native provenance fields cannot be discarded by that
     // normalization step.
     insert_native_poisson_airbox_execution_provenance(object, plan, gpu_attestation)?;
+    if plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::OpenAirboxK0 {
+        object
+            .entry("finite_sample_mode".to_string())
+            .or_insert_with(|| serde_json::json!(true));
+    }
+    if let Some(provenance) = object
+        .get("shared_domain_operator_provenance")
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+    {
+        for key in [
+            "magnetization_order",
+            "potential_order",
+            "q_dof_count",
+            "phi_dof_count",
+            "static_demag_p1_max_transverse_torque_a_per_m",
+            "static_demag_max_transverse_torque_node",
+            "static_demag_max_transverse_torque_xyz",
+        ] {
+            if let Some(value) = provenance.get(key) {
+                object.entry(key.to_string()).or_insert_with(|| value.clone());
+            }
+        }
+    }
     Ok(diagnostics)
 }
 

@@ -7,12 +7,12 @@ use std::{
     sync::Arc,
 };
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use utoipa::{PartialSchema, ToSchema};
+use utoipa::{IntoParams, PartialSchema, ToSchema};
 
 use crate::artifacts::{
     read_json_artifact_value, require_current_live_artifact_dir, try_resolve_artifact_path,
@@ -1253,6 +1253,1273 @@ pub async fn get_frequency_domain_eigen_spectrum_v3(
     .await
 }
 
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct EigenFourierKQueryParams {
+    pub kx: f64,
+    pub ky: f64,
+    pub kz: f64,
+    #[serde(default)]
+    pub f_min_hz: Option<f64>,
+    #[serde(default)]
+    pub f_max_hz: Option<f64>,
+    #[serde(default)]
+    pub component: Option<String>,
+    #[serde(default)]
+    pub cluster_tol_hz: Option<f64>,
+    #[serde(default)]
+    pub generation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EigenFourierKQueryCandidate {
+    pub mode_index: u64,
+    pub mode_id: String,
+    pub frequency_hz: f64,
+    pub frequency_imag_hz: f64,
+    pub weight: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complex_amplitude_re: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complex_amplitude_im: Option<f64>,
+    pub phase_alignment_rad: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase_component: Option<String>,
+    pub cluster_id: usize,
+    pub cluster_size: usize,
+    pub cluster_subspace_weight: f64,
+    pub field_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EigenFourierKQueryCluster {
+    pub cluster_id: usize,
+    pub mode_indices: Vec<u64>,
+    pub mode_ids: Vec<String>,
+    pub center_frequency_hz: f64,
+    pub subspace_weight: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subspace_weight_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EigenFourierKQueryResponse {
+    pub schema_version: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
+    pub source_artifact_path: String,
+    pub source_schema_version: String,
+    pub normalization: String,
+    pub sampling_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact_evaluation_unavailable_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_subspace_weight_kind: Option<String>,
+    pub requested_k_rad_per_m: [f64; 3],
+    pub resolved_k_rad_per_m: [f64; 3],
+    pub resolved_k_index: usize,
+    pub k_distance_rad_per_m: f64,
+    pub component: String,
+    pub candidates: Vec<EigenFourierKQueryCandidate>,
+    pub clusters: Vec<EigenFourierKQueryCluster>,
+}
+
+/// Minimal read interface for a generation-pinned Fourier query. Keeping source
+/// access separate from evaluation lets local captures and CAS-backed sources
+/// share the same numerical path.
+pub(crate) trait FourierKQueryArtifactSource {
+    fn read_json(&self, artifact_path: &str) -> Result<Option<Value>, ApiError>;
+    fn read_bytes(&self, artifact_path: &str) -> Result<Option<Vec<u8>>, ApiError>;
+    fn contains_member(&self, artifact_path: &str) -> Result<bool, ApiError>;
+    fn generation_id(&self) -> Option<&str>;
+    fn ensure_current(&self) -> Result<(), ApiError>;
+}
+
+struct LocalFourierKQueryArtifactSource<'a> {
+    artifact_dir: &'a FsPath,
+    generation: Option<&'a fullmag_runner::artifact_generation::GenerationCapture>,
+}
+
+impl FourierKQueryArtifactSource for LocalFourierKQueryArtifactSource<'_> {
+    fn read_json(&self, artifact_path: &str) -> Result<Option<Value>, ApiError> {
+        Ok(super::results::read_result_artifact_snapshot_in_generation(
+            self.artifact_dir,
+            artifact_path,
+            self.generation,
+        )?
+        .map(|(value, _)| value))
+    }
+
+    fn read_bytes(&self, artifact_path: &str) -> Result<Option<Vec<u8>>, ApiError> {
+        Ok(super::results::read_frequency_domain_field_payload_in_generation(
+            self.artifact_dir,
+            artifact_path,
+            self.generation,
+        )?
+        .map(|(bytes, _)| bytes))
+    }
+
+    fn contains_member(&self, artifact_path: &str) -> Result<bool, ApiError> {
+        if let Some(generation) = self.generation {
+            return Ok(generation
+                .commit
+                .content
+                .members
+                .contains_key(artifact_path));
+        }
+        Ok(try_resolve_artifact_path(self.artifact_dir, artifact_path)?.is_some())
+    }
+
+    fn generation_id(&self) -> Option<&str> {
+        self.generation
+            .map(|generation| generation.commit.generation_id.as_str())
+    }
+
+    fn ensure_current(&self) -> Result<(), ApiError> {
+        super::results::ensure_generation_capture_current(self.artifact_dir, self.generation)
+    }
+}
+
+impl FourierKQueryArtifactSource for crate::modal_artifact_source::ModalArtifactSource {
+    fn read_json(&self, artifact_path: &str) -> Result<Option<Value>, ApiError> {
+        Ok(self
+            .read_member_json(artifact_path, super::results::MAX_RESULT_ARTIFACT_BYTES)?
+            .map(|(value, _)| value))
+    }
+
+    fn read_bytes(&self, artifact_path: &str) -> Result<Option<Vec<u8>>, ApiError> {
+        Ok(self
+            .read_field_payload(artifact_path, None)?
+            .map(|(bytes, _)| bytes))
+    }
+
+    fn contains_member(&self, artifact_path: &str) -> Result<bool, ApiError> {
+        Ok(crate::modal_artifact_source::ModalArtifactSource::contains_member(
+            self,
+            artifact_path,
+        ))
+    }
+
+    fn generation_id(&self) -> Option<&str> {
+        crate::modal_artifact_source::ModalArtifactSource::generation_id(self)
+    }
+
+    fn ensure_current(&self) -> Result<(), ApiError> {
+        crate::modal_artifact_source::ModalArtifactSource::ensure_current(self, None)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FourierKProjectionContext {
+    node_positions_m: Vec<[f64; 3]>,
+    magnetic_node_volumes_m3: Vec<f64>,
+    projection_node_weights_m3: Vec<f64>,
+    observable_scale_by_node: Vec<f64>,
+    components: Vec<String>,
+    phase_origin_m: Option<[f64; 3]>,
+    normalization: String,
+    normalization_scale: f64,
+    topology_fingerprint: String,
+    sample_index: u32,
+}
+
+#[derive(Debug, Clone)]
+struct FourierKModeField {
+    real: Vec<[f64; 3]>,
+    imag: Vec<[f64; 3]>,
+    topology_fingerprint: Option<String>,
+    node_count: Option<usize>,
+}
+
+fn try_load_generation_mesh_volumes(
+    source: &impl FourierKQueryArtifactSource,
+    sample_index: u32,
+) -> Result<Option<(fullmag_ir::MeshIR, String, Vec<f64>)>, ApiError> {
+    let sample_mesh = format!(
+        "eigen/metadata/sample_{sample_index:04}/nonshared_source/source_mesh.json"
+    );
+    let mesh_candidates = [
+        sample_mesh.as_str(),
+        "eigen/source_mesh.json",
+        "fem_mesh.json",
+        "mesh/fem_mesh.json",
+        "mesh.json",
+    ];
+    let mut mesh_val = None;
+    for rel in mesh_candidates {
+        if let Some(val) = source.read_json(rel)? {
+            mesh_val = Some(val);
+            break;
+        }
+    }
+    let Some(val) = mesh_val else {
+        return Ok(None);
+    };
+    let mesh_obj = val.get("mesh").unwrap_or(&val);
+    let mut domain_mesh_mode = val
+        .get("domain_mesh_mode")
+        .or_else(|| mesh_obj.get("domain_mesh_mode"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mesh = match serde_json::from_value::<fullmag_ir::MeshIR>(mesh_obj.clone()) {
+        Ok(mesh) => mesh,
+        Err(_) => {
+            let Ok(payload) = serde_json::from_value::<fullmag_runner::FemMeshPayload>(mesh_obj.clone()) else {
+                return Ok(None);
+            };
+            domain_mesh_mode = domain_mesh_mode.or(payload.domain_mesh_mode.clone());
+            fullmag_ir::MeshIR {
+                mesh_name: payload.mesh_name,
+                nodes: payload.nodes,
+                cells: payload.cells,
+                element_markers: payload.element_markers,
+                facets: payload.facets,
+                boundary_markers: payload.boundary_markers,
+                periodic_boundary_pairs: payload.periodic_boundary_pairs,
+                periodic_node_pairs: payload.periodic_node_pairs,
+                per_domain_quality: std::collections::HashMap::new(),
+            }
+        }
+    };
+    let Ok(topology_fingerprint) = mesh.mixed_topology_fingerprint_v3() else {
+        return Ok(None);
+    };
+    if mesh.nodes.is_empty() || mesh.cells.is_empty() {
+        return Ok(None);
+    }
+    let unmarked_magnetic_mesh = mesh.element_markers.is_empty()
+        && domain_mesh_mode.as_deref() == Some("merged_magnetic_mesh");
+    if mesh.element_markers.len() != mesh.cells.len() && !unmarked_magnetic_mesh {
+        return Ok(None);
+    }
+    let Ok(volumes) = fullmag_runner::MeshTopology::magnetic_lumped_node_volumes(&mesh, |_| true)
+    else {
+        return Ok(None);
+    };
+    if volumes.iter().any(|&v| v > 0.0) {
+        Ok(Some((mesh, topology_fingerprint, volumes)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn generation_mode_field_payload_path(
+    source: &impl FourierKQueryArtifactSource,
+    sample_index: u32,
+    mode_index: u32,
+)
+    -> Result<Option<(String, Option<Value>)>, ApiError> {
+    let mode_path = format!("eigen/modes/sample_{sample_index:04}/mode_{mode_index:04}.json");
+    let metadata = source.read_json(&mode_path)?;
+    if let Some(metadata) = metadata.as_ref() {
+        for field in ["compatibility_binary_payload_path", "zarr_chunk_path"] {
+            if let Some(path) = metadata.get(field).and_then(Value::as_str) {
+                if source.contains_member(path)? {
+                    return Ok(Some((path.to_string(), Some(metadata.clone()))));
+                }
+            }
+        }
+    }
+    let fallback_path = format!(
+        "eigen/mode_fields/sample_{sample_index:04}/mode_{mode_index:04}/vector.bin"
+    );
+    if source.contains_member(&fallback_path)? {
+        return Ok(Some((fallback_path, metadata)));
+    }
+    Ok(None)
+}
+
+fn generation_mode_field_available(
+    source: &impl FourierKQueryArtifactSource,
+    sample_index: u32,
+    mode_index: u32,
+) -> Result<bool, ApiError> {
+    Ok(generation_mode_field_payload_path(source, sample_index, mode_index)?.is_some())
+}
+
+fn mode_field_layout_supported(
+    source: &impl FourierKQueryArtifactSource,
+    payload_path: &str,
+    metadata: Option<&Value>,
+    node_count: usize,
+) -> Result<bool, ApiError> {
+    let Some(metadata) = metadata else {
+        // The canonical compatibility vector path has a stable little-endian
+        // interleaved XYZ complex layout in legacy modal artifacts.
+        return Ok(payload_path.ends_with("/vector.bin"));
+    };
+    for (field, expected) in [
+        ("value_kind", "complex_spatial_vector"),
+        ("component_basis", "global_xyz"),
+        ("payload_encoding", "f64_interleaved_real_imag_xyz"),
+        ("binary_layout", "complex_f64_pairs_little_endian"),
+    ] {
+        if metadata
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|value| value != expected)
+        {
+            return Ok(false);
+        }
+    }
+    if metadata
+        .get("component_count")
+        .and_then(Value::as_u64)
+        .is_some_and(|count| count != 3)
+    {
+        return Ok(false);
+    }
+    let declared_zarr_chunk = metadata
+        .get("zarr_chunk_path")
+        .and_then(Value::as_str)
+        == Some(payload_path);
+    if !declared_zarr_chunk {
+        return Ok(true);
+    }
+    if metadata
+        .get("zarr_dtype")
+        .is_some_and(|dtype| dtype.as_str() != Some("<f8"))
+        || metadata
+            .get("zarr_order")
+            .is_some_and(|order| order.as_str() != Some("C"))
+        || metadata
+            .get("zarr_compressor")
+            .is_some_and(|compressor| !compressor.is_null())
+    {
+        return Ok(false);
+    }
+    let expected_shape = [node_count as u64, 3, 2];
+    for field in ["zarr_shape", "zarr_chunk_shape"] {
+        if let Some(declared_shape) = metadata.get(field) {
+            let Some(shape) = declared_shape.as_array() else {
+                return Ok(false);
+            };
+            if shape.len() != expected_shape.len()
+                || shape
+                    .iter()
+                    .zip(expected_shape)
+                    .any(|(actual, expected)| actual.as_u64() != Some(expected))
+            {
+                return Ok(false);
+            }
+        }
+    }
+    let array_path = metadata
+        .get("zarr_array_path")
+        .and_then(Value::as_str)
+        .or_else(|| payload_path.strip_suffix("/0.0.0"));
+    let Some(array_path) = array_path else {
+        return Ok(false);
+    };
+    let array_metadata_path = format!("{array_path}/.zarray");
+    let Some(array_metadata) = source.read_json(&array_metadata_path)? else {
+        return Ok(false);
+    };
+    let matches_field_shape = |value: &Value| {
+        value.as_array().is_some_and(|shape| {
+            shape.len() == expected_shape.len()
+                && shape
+                    .iter()
+                    .zip(expected_shape)
+                    .all(|(actual, expected)| actual.as_u64() == Some(expected))
+        })
+    };
+    Ok(array_metadata.get("shape").is_some_and(matches_field_shape)
+        && array_metadata.get("chunks").is_none_or(matches_field_shape)
+        && array_metadata.get("filters").is_none_or(|filters| {
+            filters.is_null() || filters.as_array().is_some_and(Vec::is_empty)
+        })
+        && array_metadata.get("dtype").and_then(Value::as_str) == Some("<f8")
+        && array_metadata
+            .get("compressor")
+            .map_or(true, Value::is_null)
+        && array_metadata.get("order").and_then(Value::as_str) == Some("C"))
+}
+
+fn try_load_generation_mode_field(
+    source: &impl FourierKQueryArtifactSource,
+    sample_index: u32,
+    mode_index: u32,
+    n_nodes: usize,
+) -> Result<Option<FourierKModeField>, ApiError> {
+    let Some((payload_path, metadata)) =
+        generation_mode_field_payload_path(source, sample_index, mode_index)?
+    else {
+        return Ok(None);
+    };
+    if !mode_field_layout_supported(
+        source,
+        &payload_path,
+        metadata.as_ref(),
+        n_nodes,
+    )? {
+        return Ok(None);
+    }
+    let Some(bytes) = source.read_bytes(&payload_path)? else {
+        return Err(ApiError::internal(format!(
+            "Fourier mode field member '{payload_path}' disappeared from its captured source"
+        )));
+    };
+    let Some(expected_bytes) = n_nodes.checked_mul(48) else {
+        return Ok(None);
+    };
+    if bytes.len() != expected_bytes {
+        return Ok(None);
+    }
+    let mut real = Vec::with_capacity(n_nodes);
+    let mut imag = Vec::with_capacity(n_nodes);
+    for chunk in bytes.chunks_exact(48) {
+        let rx = f64::from_le_bytes(chunk[0..8].try_into().expect("fixed field chunk"));
+        let ix = f64::from_le_bytes(chunk[8..16].try_into().expect("fixed field chunk"));
+        let ry = f64::from_le_bytes(chunk[16..24].try_into().expect("fixed field chunk"));
+        let iy = f64::from_le_bytes(chunk[24..32].try_into().expect("fixed field chunk"));
+        let rz = f64::from_le_bytes(chunk[32..40].try_into().expect("fixed field chunk"));
+        let iz = f64::from_le_bytes(chunk[40..48].try_into().expect("fixed field chunk"));
+        if ![rx, ix, ry, iy, rz, iz]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            return Ok(None);
+        }
+        real.push([rx, ry, rz]);
+        imag.push([ix, iy, iz]);
+    }
+    let identity = metadata
+        .as_ref()
+        .and_then(|value| value.get("source_mesh_identity"));
+    let node_count = identity
+        .and_then(|value| value.get("node_count"))
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok());
+    let sample_matches = metadata
+        .as_ref()
+        .and_then(|value| value.get("sample_index"))
+        .and_then(Value::as_u64)
+        .map_or(true, |value| value == u64::from(sample_index));
+    if !sample_matches || node_count.is_some_and(|count| count != n_nodes) {
+        return Ok(None);
+    }
+    let topology_fingerprint = identity
+        .and_then(|value| value.get("topology_fingerprint"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok(Some(FourierKModeField {
+        real,
+        imag,
+        topology_fingerprint,
+        node_count,
+    }))
+}
+
+fn fourier_component_labels(value: &Value) -> Vec<String> {
+    let mut labels = value
+        .get("components")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if labels.is_empty() {
+        labels.extend(["x".to_string(), "y".to_string(), "z".to_string()]);
+    }
+    labels
+}
+
+fn fourier_component_axis(label: &str) -> Option<usize> {
+    match label {
+        "x" | "mx" => Some(0),
+        "y" | "my" => Some(1),
+        "z" | "mz" => Some(2),
+        _ => None,
+    }
+}
+
+fn fourier_axis_label(axis: usize) -> &'static str {
+    match axis {
+        0 => "x",
+        1 => "y",
+        _ => "z",
+    }
+}
+
+fn phase_origin_from_value(value: &Value) -> Option<[f64; 3]> {
+    let values = value.get("phase_origin_m")?.as_array()?;
+    if values.len() != 3 {
+        return None;
+    }
+    let origin = [
+        values[0].as_f64()?,
+        values[1].as_f64()?,
+        values[2].as_f64()?,
+    ];
+    origin.iter().all(|coordinate| coordinate.is_finite()).then_some(origin)
+}
+
+fn load_exact_fourier_projection_context(
+    source: &impl FourierKQueryArtifactSource,
+    spectrum: &Value,
+    source_schema_version: &str,
+    sample_index: u32,
+) -> Result<(Option<FourierKProjectionContext>, Option<String>), ApiError> {
+    let components = fourier_component_labels(spectrum);
+
+    if let Some(projection_nodes) = spectrum.get("projection_nodes") {
+        let Some(schema) = projection_nodes.get("schema_version").and_then(Value::as_str) else {
+            return Ok((None, Some("Fourier projection-node metadata has no schema_version".to_string())));
+        };
+        let Some(path) = projection_nodes.get("artifact_path").and_then(Value::as_str) else {
+            return Ok((None, Some("Fourier projection-node metadata has no artifact_path".to_string())));
+        };
+        let Some(encoding) = projection_nodes.get("record_encoding").and_then(Value::as_str) else {
+            return Ok((None, Some("Fourier projection-node metadata has no record_encoding".to_string())));
+        };
+        let node_count = projection_nodes
+            .get("node_count")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok());
+        let Some(node_count) = node_count else {
+            return Ok((None, Some("Fourier projection-node metadata has invalid node_count".to_string())));
+        };
+        let Some(topology_fingerprint) = projection_nodes
+            .get("topology_fingerprint")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            return Ok((None, Some("Fourier projection-node metadata has no topology_fingerprint".to_string())));
+        };
+        if schema != fullmag_runner::FOURIER_PROJECTION_NODES_SCHEMA
+            || source_schema_version != "eigen_fourier_spectrum.v2"
+            || path != fullmag_runner::fourier_projection_nodes_path(sample_index)
+            || encoding != fullmag_runner::FOURIER_PROJECTION_NODES_ENCODING
+        {
+            return Ok((None, Some("Fourier projection-node schema, path, or encoding is unsupported".to_string())));
+        }
+        let normalization = spectrum
+            .get("normalization")
+            .and_then(Value::as_str)
+            .unwrap_or("v2_volume_weighted_mean");
+        let observable = spectrum
+            .get("observable")
+            .and_then(Value::as_str)
+            .unwrap_or("delta_m");
+        let weighting = spectrum
+            .get("weighting")
+            .and_then(Value::as_str)
+            .unwrap_or("fem_volume");
+        let phase_convention = spectrum
+            .get("phase_convention")
+            .and_then(Value::as_str);
+        if normalization != "v2_volume_weighted_mean"
+            || weighting != "fem_volume"
+            || !matches!(observable, "delta_m" | "delta_M")
+            || phase_convention != Some("exp_minus_i_k_dot_r_minus_r0")
+        {
+            return Ok((None, Some("Fourier projection metadata declares unsupported weighting, observable, normalization, or phase convention".to_string())));
+        }
+        let Some(bytes) = source.read_bytes(path)? else {
+            return Err(ApiError::internal(format!(
+                "Fourier spectrum declares projection-node member '{path}', but it is absent from the captured generation"
+            )));
+        };
+        let Some(expected_len) = node_count.checked_mul(fullmag_runner::FOURIER_PROJECTION_NODE_RECORD_BYTES) else {
+            return Ok((None, Some("Fourier projection-node payload size overflows address space".to_string())));
+        };
+        if bytes.len() != expected_len {
+            return Ok((None, Some(format!(
+                "Fourier projection-node payload has {} bytes; expected {expected_len}", bytes.len()
+            ))));
+        }
+        let mut node_positions_m = Vec::with_capacity(node_count);
+        let mut magnetic_node_volumes_m3 = Vec::with_capacity(node_count);
+        let mut projection_node_weights_m3 = Vec::with_capacity(node_count);
+        let mut observable_scale_by_node = Vec::with_capacity(node_count);
+        for (node_index, record) in bytes.chunks_exact(fullmag_runner::FOURIER_PROJECTION_NODE_RECORD_BYTES).enumerate() {
+            let mut values = [0.0; 6];
+            for (index, value) in values.iter_mut().enumerate() {
+                let offset = index * std::mem::size_of::<f64>();
+                *value = f64::from_le_bytes(record[offset..offset + 8].try_into().expect("fixed projection record"));
+            }
+            if values.iter().any(|value| !value.is_finite())
+                || values[3] < 0.0
+                || values[4] < 0.0
+                || values[5] <= 0.0
+            {
+                return Ok((None, Some(format!("Fourier projection-node record {node_index} is invalid"))));
+            }
+            node_positions_m.push([values[0], values[1], values[2]]);
+            magnetic_node_volumes_m3.push(values[3]);
+            projection_node_weights_m3.push(values[4]);
+            observable_scale_by_node.push(values[5]);
+        }
+        let total_weight = projection_node_weights_m3.iter().sum::<f64>();
+        let recorded_weight = spectrum.get("total_weight_m3").and_then(Value::as_f64);
+        if !total_weight.is_finite()
+            || total_weight <= 0.0
+            || recorded_weight.map_or(true, |recorded| {
+                !recorded.is_finite()
+                    || (recorded - total_weight).abs() > 1.0e-10 * recorded.abs().max(total_weight.abs()).max(1.0e-300)
+            })
+        {
+            return Ok((None, Some("Fourier projection-node weights do not match the published total_weight_m3".to_string())));
+        }
+        if !components.iter().any(|component| matches!(component.as_str(), "x" | "mx" | "y" | "my" | "z" | "mz")) {
+            return Ok((None, Some("Fourier spectrum has no supported configured components".to_string())));
+        }
+        let Some(phase_origin_m) = phase_origin_from_value(spectrum) else {
+            return Ok((
+                None,
+                Some("v2 Fourier projection metadata has missing or invalid phase_origin_m".to_string()),
+            ));
+        };
+        return Ok((Some(FourierKProjectionContext {
+            node_positions_m,
+            magnetic_node_volumes_m3,
+            projection_node_weights_m3,
+            observable_scale_by_node,
+            components,
+            phase_origin_m: Some(phase_origin_m),
+            normalization: normalization.to_string(),
+            normalization_scale: 1.0,
+            topology_fingerprint,
+            sample_index,
+        }), None));
+    }
+
+    let legacy_window = spectrum.get("window").and_then(Value::as_str).unwrap_or("uniform");
+    let legacy_observable = spectrum.get("observable").and_then(Value::as_str).unwrap_or("delta_m");
+    let legacy_region = spectrum.get("region_id").and_then(Value::as_str).filter(|value| !value.trim().is_empty());
+    let weighting = spectrum.get("weighting").and_then(Value::as_str).unwrap_or("fem_volume");
+    if legacy_window != "uniform"
+        || legacy_observable != "delta_m"
+        || legacy_region.is_some()
+        || weighting != "fem_volume"
+    {
+        return Ok((None, Some("this generation has no projection-node sidecar and its window, region, observable, or weighting cannot be reconstructed".to_string())));
+    }
+    let Some((mesh, topology_fingerprint, magnetic_node_volumes_m3)) =
+        try_load_generation_mesh_volumes(source, sample_index)?
+    else {
+        return Ok((None, Some("this generation has no verifiable magnetic mesh".to_string())));
+    };
+    let total_volume = magnetic_node_volumes_m3.iter().sum::<f64>();
+    if !total_volume.is_finite() || total_volume <= 0.0 {
+        return Ok((None, Some("legacy magnetic mesh has non-positive total volume".to_string())));
+    }
+    let v1_normalization = source_schema_version == "eigen_fourier_spectrum.v1";
+    let phase_origin_m = if v1_normalization {
+        Some([0.0, 0.0, 0.0])
+    } else {
+        phase_origin_from_value(spectrum)
+    };
+    if !v1_normalization && phase_origin_m.is_none() {
+        return Ok((None, Some("legacy v2 Fourier spectrum has no stored phase_origin_m".to_string())));
+    }
+    Ok((Some(FourierKProjectionContext {
+        node_positions_m: mesh.nodes,
+        projection_node_weights_m3: magnetic_node_volumes_m3.clone(),
+        observable_scale_by_node: vec![1.0; magnetic_node_volumes_m3.len()],
+        magnetic_node_volumes_m3,
+        components,
+        phase_origin_m,
+        normalization: if v1_normalization {
+            "v1_fem_volume".to_string()
+        } else {
+            "v2_volume_weighted_mean".to_string()
+        },
+        normalization_scale: if v1_normalization { total_volume } else { 1.0 },
+        topology_fingerprint,
+        sample_index,
+    }), None))
+}
+
+pub(crate) fn evaluate_fourier_k_query_from_source(
+    source: &impl FourierKQueryArtifactSource,
+    run_id: Option<String>,
+    params: &EigenFourierKQueryParams,
+) -> Result<EigenFourierKQueryResponse, ApiError> {
+    let requested_k = [params.kx, params.ky, params.kz];
+    if !requested_k.iter().all(|v| v.is_finite()) {
+        return Err(ApiError::bad_request(
+            "kx, ky, kz query parameters must all be finite numbers (rad/m)",
+        ));
+    }
+    if let Some(f_min) = params.f_min_hz {
+        if !f_min.is_finite() {
+            return Err(ApiError::bad_request("f_min_hz must be finite"));
+        }
+    }
+    if let Some(f_max) = params.f_max_hz {
+        if !f_max.is_finite() {
+            return Err(ApiError::bad_request("f_max_hz must be finite"));
+        }
+    }
+    if let (Some(f_min), Some(f_max)) = (params.f_min_hz, params.f_max_hz) {
+        if f_min > f_max {
+            return Err(ApiError::bad_request("f_min_hz must be <= f_max_hz"));
+        }
+    }
+    let resolved_gen_id = source.generation_id().map(str::to_string);
+    if let Some(expected_gen) = params
+        .generation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if resolved_gen_id.as_deref() != Some(expected_gen) {
+            return Err(ApiError::conflict_with_code(
+                "generation_mismatch",
+                format!(
+                    "requested generation_id '{expected_gen}' does not match active generation '{:?}'",
+                    resolved_gen_id
+                ),
+            ));
+        }
+    }
+
+    let (source_path, value) = if let Some(v2) = source.read_json("eigen/fourier_spectrum.v2.json")? {
+        ("eigen/fourier_spectrum.v2.json".to_string(), v2)
+    } else if let Some(v1) = source.read_json("eigen/fourier_spectrum.v1.json")? {
+        ("eigen/fourier_spectrum.v1.json".to_string(), v1)
+    } else {
+        return Err(ApiError::not_found(
+            "no eigen/fourier_spectrum.v2.json or v1.json artifact available",
+        ));
+    };
+
+    let source_schema_version = value
+        .get("schema_version")
+        .and_then(Value::as_str)
+        .unwrap_or("eigen_fourier_spectrum.v1")
+        .to_string();
+    let normalization = value
+        .get("normalization")
+        .and_then(Value::as_str)
+        .unwrap_or(if source_schema_version == "eigen_fourier_spectrum.v2" {
+            "v2_volume_weighted_mean"
+        } else {
+            "v1_fem_volume"
+        })
+        .to_string();
+    let grid = value
+        .get("k_vectors_rad_per_m")
+        .ok_or_else(|| ApiError::internal("fourier spectrum missing k_vectors_rad_per_m"))?;
+    let k_vectors = Vec::<[f64; 3]>::deserialize(grid).map_err(|error| {
+        ApiError::internal(format!("invalid Fourier k_vectors_rad_per_m: {error}"))
+    })?;
+    if k_vectors.is_empty() {
+        return Err(ApiError::internal("fourier spectrum has empty k_vectors_rad_per_m"));
+    }
+
+    // Locate nearest k-grid vector
+    let mut best_k_idx = 0_usize;
+    let mut best_dist_sq = f64::INFINITY;
+    for (idx, k) in k_vectors.iter().enumerate() {
+        let dx = k[0] - requested_k[0];
+        let dy = k[1] - requested_k[1];
+        let dz = k[2] - requested_k[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 < best_dist_sq {
+            best_dist_sq = d2;
+            best_k_idx = idx;
+        }
+    }
+    let resolved_k = k_vectors[best_k_idx];
+    let k_dist = best_dist_sq.sqrt();
+    let vector_norm = |k: [f64; 3]| k[0].hypot(k[1]).hypot(k[2]);
+    let k_scale = vector_norm(requested_k).max(vector_norm(resolved_k)).max(1.0);
+    let exact_grid_tolerance = 16.0 * f64::EPSILON * k_scale;
+    let sampling_mode = if k_dist <= exact_grid_tolerance {
+        "exact_grid_sample".to_string()
+    } else {
+        "nearest_grid_sample".to_string()
+    };
+
+    let component = params
+        .component
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("total")
+        .to_lowercase();
+    if !matches!(component.as_str(), "total" | "x" | "y" | "z") {
+        return Err(ApiError::bad_request(format!(
+            "unsupported component '{component}'; expected 'total', 'x', 'y', or 'z'"
+        )));
+    }
+    let cluster_tol_hz = params.cluster_tol_hz.unwrap_or(1.0e6).max(0.0);
+
+    // Resolve the Fourier field sample from the spectrum metadata. The generation
+    // member paths below are checked against this sample, not assumed to be sample 0.
+    let sample_index = match value.get("sample_index").and_then(Value::as_u64) {
+        Some(index) => u32::try_from(index)
+            .map_err(|_| ApiError::internal("Fourier spectrum sample_index exceeds u32 range"))?,
+        None => 0,
+    };
+
+    let modes_arr = value
+        .get("modes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::internal("fourier spectrum missing modes array"))?;
+    let configured_components = fourier_component_labels(&value);
+
+    struct RawModeEntry {
+        mode_index: u64,
+        mode_id: String,
+        frequency_hz: f64,
+        frequency_imag_hz: f64,
+        weight: f64,
+        amp_re: Option<f64>,
+        amp_im: Option<f64>,
+        phase_alignment_rad: f64,
+        phase_component: Option<String>,
+        field_available: bool,
+    }
+
+    let mut raw_modes = Vec::new();
+    for entry in modes_arr {
+        let Some(mode_index) = entry.get("mode_index").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Some(frequency_hz) = entry.get("frequency_hz").and_then(Value::as_f64) else {
+            continue;
+        };
+        if let Some(f_min) = params.f_min_hz {
+            if frequency_hz < f_min {
+                continue;
+            }
+        }
+        if let Some(f_max) = params.f_max_hz {
+            if frequency_hz > f_max {
+                continue;
+            }
+        }
+        let frequency_imag_hz = entry
+            .get("frequency_imag_hz")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let mode_id = entry
+            .get("mode_id")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("mode-{:04}", mode_index));
+        let weight = if component == "total" {
+            entry
+                .get("intensity_total")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.get(best_k_idx))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+        } else {
+            let requested_axis = fourier_component_axis(&component);
+            configured_components
+                .iter()
+                .filter(|label| fourier_component_axis(label) == requested_axis)
+                .filter_map(|label| {
+                    entry
+                        .get("intensity_by_component")
+                        .and_then(|map| map.get(label))
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.get(best_k_idx))
+                        .and_then(Value::as_f64)
+                })
+                .sum()
+        };
+        // Audit M3: For component=="total", select the dominant component (max |F_p|^2)
+        // instead of silently assuming "z"; leave phase_component None if amplitude is zero.
+        let (amp_re, amp_im, chosen_comp) = if component == "total" {
+            let mut best: Option<(f64, f64, f64, &str)> = None;
+            for cand_comp in &configured_components {
+                let r = entry
+                    .get("amplitudes_real_by_component")
+                    .and_then(|map| map.get(cand_comp))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.get(best_k_idx))
+                    .and_then(Value::as_f64);
+                let i = entry
+                    .get("amplitudes_imag_by_component")
+                    .and_then(|map| map.get(cand_comp))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.get(best_k_idx))
+                    .and_then(Value::as_f64);
+                if let (Some(re), Some(im)) = (r, i) {
+                    let pwr = re * re + im * im;
+                    if best.map_or(true, |(b_pwr, _, _, _)| pwr > b_pwr) {
+                        let label = fourier_component_axis(cand_comp)
+                            .map(fourier_axis_label)
+                            .unwrap_or(cand_comp);
+                        best = Some((pwr, re, im, label));
+                    }
+                }
+            }
+            match best {
+                Some((_, re, im, c)) => (Some(re), Some(im), Some(c.to_string())),
+                None => (None, None, None),
+            }
+        } else {
+            let configured_label = configured_components
+                .iter()
+                .find(|label| fourier_component_axis(label) == fourier_component_axis(&component));
+            let r = configured_label
+                .and_then(|label| entry.get("amplitudes_real_by_component").and_then(|map| map.get(label)))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.get(best_k_idx))
+                .and_then(Value::as_f64);
+            let i = configured_label
+                .and_then(|label| entry.get("amplitudes_imag_by_component").and_then(|map| map.get(label)))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.get(best_k_idx))
+                .and_then(Value::as_f64);
+            (r, i, Some(component.clone()))
+        };
+        let (phase_alignment_rad, phase_component) = match (amp_re, amp_im) {
+            (Some(re), Some(im))
+                if re.is_finite() && im.is_finite() && (re != 0.0 || im != 0.0) =>
+            {
+                (-im.atan2(re), chosen_comp)
+            }
+            _ => (0.0, None),
+        };
+        // Audit H6: Strict generation-pinned check (never leak stale unpinned files on disk)
+        let field_available = u32::try_from(mode_index)
+            .ok()
+            .map(|mode_index| generation_mode_field_available(source, sample_index, mode_index))
+            .transpose()?
+            .unwrap_or(false);
+        raw_modes.push(RawModeEntry {
+            mode_index,
+            mode_id,
+            frequency_hz,
+            frequency_imag_hz,
+            weight: if weight.is_finite() && weight >= 0.0 {
+                weight
+            } else {
+                0.0
+            },
+            amp_re,
+            amp_im,
+            phase_alignment_rad,
+            phase_component,
+            field_available,
+        });
+    }
+
+    let (projection_context, mut exact_unavailable_reason) =
+        load_exact_fourier_projection_context(
+            source,
+            &value,
+            &source_schema_version,
+            sample_index,
+        )?;
+    let mut mode_inputs = Vec::new();
+    if let Some(projection) = projection_context.as_ref() {
+        for mode in raw_modes.iter().filter(|mode| mode.field_available) {
+            let Some(mode_index) = u32::try_from(mode.mode_index).ok() else {
+                exact_unavailable_reason = Some(format!(
+                    "mode index {} exceeds the persisted field path range",
+                    mode.mode_index
+                ));
+                continue;
+            };
+            let Some(field) = try_load_generation_mode_field(
+                source,
+                projection.sample_index,
+                mode_index,
+                projection.node_positions_m.len(),
+            )? else {
+                exact_unavailable_reason = Some(format!(
+                    "mode {} has no readable full spatial field matching the projection node count",
+                    mode.mode_index
+                ));
+                continue;
+            };
+            if field.node_count != Some(projection.node_positions_m.len())
+                || field.topology_fingerprint.as_deref()
+                    != Some(projection.topology_fingerprint.as_str())
+            {
+                exact_unavailable_reason = Some(format!(
+                    "mode {} field topology does not match the published Fourier projection geometry",
+                    mode.mode_index
+                ));
+                continue;
+            }
+            mode_inputs.push(fullmag_runner::FourierKQueryModeInput {
+                mode_index: mode_index as usize,
+                mode_id: mode.mode_id.clone(),
+                frequency_hz: mode.frequency_hz,
+                frequency_imag_hz: mode.frequency_imag_hz,
+                real: field.real,
+                imag: field.imag,
+            });
+        }
+    }
+    if raw_modes.is_empty() {
+        exact_unavailable_reason = Some("no modes remain after frequency filtering".to_string());
+    } else if projection_context.is_none() && exact_unavailable_reason.is_none() {
+        exact_unavailable_reason = Some("the generation has no exact Fourier projection geometry".to_string());
+    }
+
+    let all_fields_available = !raw_modes.is_empty() && mode_inputs.len() == raw_modes.len();
+    if all_fields_available {
+        if let Some(projection) = projection_context.as_ref() {
+            let configured_projection = fullmag_runner::FourierKQueryProjection {
+                node_weights_m3: &projection.projection_node_weights_m3,
+                observable_scale_by_node: &projection.observable_scale_by_node,
+                components: &projection.components,
+            };
+            match fullmag_runner::evaluate_exact_fourier_k_query_with_projection(
+                &projection.node_positions_m,
+                &projection.magnetic_node_volumes_m3,
+                &configured_projection,
+                &mode_inputs,
+                requested_k,
+                &component,
+                cluster_tol_hz,
+                projection.phase_origin_m,
+            ) {
+                Ok(exact) => {
+                    let scale = projection.normalization_scale;
+                    let candidates = exact
+                        .candidates
+                        .into_iter()
+                        .map(|candidate| EigenFourierKQueryCandidate {
+                            mode_index: candidate.mode_index as u64,
+                            mode_id: candidate.mode_id,
+                            frequency_hz: candidate.frequency_hz,
+                            frequency_imag_hz: candidate.frequency_imag_hz,
+                            weight: candidate.weight * scale * scale,
+                            complex_amplitude_re: Some(candidate.complex_amplitude.re * scale),
+                            complex_amplitude_im: Some(candidate.complex_amplitude.im * scale),
+                            phase_alignment_rad: candidate.phase_alignment_rad,
+                            phase_component: candidate.phase_component,
+                            cluster_id: candidate.cluster_id,
+                            cluster_size: candidate.cluster_size,
+                            cluster_subspace_weight: candidate.cluster_subspace_weight * scale * scale,
+                            field_available: true,
+                        })
+                        .collect();
+                    let clusters = exact
+                        .clusters
+                        .into_iter()
+                        .map(|cluster| EigenFourierKQueryCluster {
+                            cluster_id: cluster.cluster_id,
+                            mode_indices: cluster
+                                .mode_indices
+                                .into_iter()
+                                .map(|index| index as u64)
+                                .collect(),
+                            mode_ids: cluster.mode_ids,
+                            center_frequency_hz: cluster.center_frequency_hz,
+                            subspace_weight: cluster.subspace_weight * scale * scale,
+                            subspace_weight_kind: Some("gram_mass_metric".to_string()),
+                        })
+                        .collect();
+                    source.ensure_current()?;
+                    return Ok(EigenFourierKQueryResponse {
+                        schema_version: "frequency_domain_eigen_fourier_query.v1".to_string(),
+                        status: "ready".to_string(),
+                        run_id,
+                        generation_id: resolved_gen_id,
+                        source_artifact_path: source_path,
+                        source_schema_version,
+                        normalization: projection.normalization.clone(),
+                        sampling_mode: "exact_from_mode_fields".to_string(),
+                        exact_evaluation_unavailable_reason: None,
+                        cluster_subspace_weight_kind: Some("gram_mass_metric".to_string()),
+                        requested_k_rad_per_m: requested_k,
+                        resolved_k_rad_per_m: requested_k,
+                        resolved_k_index: best_k_idx,
+                        k_distance_rad_per_m: 0.0,
+                        component,
+                        candidates,
+                        clusters,
+                    });
+                }
+                Err(error) => {
+                    exact_unavailable_reason = Some(error.message);
+                }
+            }
+        }
+    } else if exact_unavailable_reason.is_none() {
+        exact_unavailable_reason = Some("not every filtered mode has a matching saved spatial field".to_string());
+    }
+
+    let mut fields_by_mode = mode_inputs
+        .into_iter()
+        .map(|mode| (mode.mode_index as u64, mode))
+        .collect::<BTreeMap<_, _>>();
+
+    // Group near-degenerate modes by frequency within cluster_tol_hz
+    let mut freq_order: Vec<usize> = (0..raw_modes.len()).collect();
+    freq_order.sort_by(|&a, &b| {
+        raw_modes[a]
+            .frequency_hz
+            .total_cmp(&raw_modes[b].frequency_hz)
+            .then_with(|| raw_modes[a].mode_index.cmp(&raw_modes[b].mode_index))
+    });
+    let mut cluster_groups: Vec<Vec<usize>> = Vec::new();
+    for idx in freq_order {
+        if let Some(last) = cluster_groups.last_mut() {
+            let anchor_f = raw_modes[last[0]].frequency_hz;
+            if (raw_modes[idx].frequency_hz - anchor_f).abs() <= cluster_tol_hz {
+                last.push(idx);
+                continue;
+            }
+        }
+        cluster_groups.push(vec![idx]);
+    }
+    let mut mode_cluster = vec![(0_usize, 1_usize, 0.0_f64); raw_modes.len()];
+    let mut clusters = Vec::with_capacity(cluster_groups.len());
+    let mut any_gram_cluster = false;
+    let mut any_fallback_cluster = false;
+    for (cluster_id, group) in cluster_groups.iter().enumerate() {
+        let r = group.len();
+        let center_frequency_hz =
+            group.iter().map(|&idx| raw_modes[idx].frequency_hz).sum::<f64>() / (r as f64);
+        // Compute exact mass-metric Gram subspace weight only when this generation
+        // carries a verified projection geometry and every field in the cluster
+        // matches its topology identity.
+        let mut gram_weight: Option<f64> = None;
+        if r > 1 {
+            if let Some(projection) = projection_context.as_ref() {
+                let cluster_inputs: Vec<_> = group
+                    .iter()
+                    .filter_map(|&idx| fields_by_mode.remove(&raw_modes[idx].mode_index))
+                    .collect();
+                if cluster_inputs.len() == r {
+                    let configured_projection = fullmag_runner::FourierKQueryProjection {
+                        node_weights_m3: &projection.projection_node_weights_m3,
+                        observable_scale_by_node: &projection.observable_scale_by_node,
+                        components: &projection.components,
+                    };
+                    if let Ok(cluster_result) =
+                        fullmag_runner::evaluate_exact_fourier_k_query_with_projection(
+                            &projection.node_positions_m,
+                            &projection.magnetic_node_volumes_m3,
+                            &configured_projection,
+                            &cluster_inputs,
+                            resolved_k,
+                            &component,
+                            f64::INFINITY,
+                            projection.phase_origin_m,
+                        )
+                    {
+                        if let Some(cluster) = cluster_result.clusters.first() {
+                            gram_weight = Some(
+                                cluster.subspace_weight
+                                    * projection.normalization_scale
+                                    * projection.normalization_scale,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let (subspace_weight, weight_kind) = if let Some(gw) = gram_weight {
+            any_gram_cluster = true;
+            (gw, "gram_mass_metric".to_string())
+        } else {
+            if r > 1 {
+                any_fallback_cluster = true;
+            }
+            (
+                group.iter().map(|&idx| raw_modes[idx].weight).sum(),
+                if r == 1 {
+                    "single_mode_intensity".to_string()
+                } else {
+                    "intensity_sum_assuming_orthonormal_basis".to_string()
+                },
+            )
+        };
+        for &idx in group {
+            mode_cluster[idx] = (cluster_id, r, subspace_weight);
+        }
+        clusters.push(EigenFourierKQueryCluster {
+            cluster_id,
+            mode_indices: group.iter().map(|&idx| raw_modes[idx].mode_index).collect(),
+            mode_ids: group.iter().map(|&idx| raw_modes[idx].mode_id.clone()).collect(),
+            center_frequency_hz,
+            subspace_weight,
+            subspace_weight_kind: Some(weight_kind),
+        });
+    }
+    let overall_cluster_weight_kind = if any_gram_cluster && !any_fallback_cluster {
+        "gram_mass_metric"
+    } else if any_gram_cluster && any_fallback_cluster {
+        "mixed_gram_and_intensity_sum"
+    } else if any_fallback_cluster {
+        "intensity_sum_assuming_orthonormal_basis"
+    } else {
+        "single_mode_intensity"
+    };
+
+    let mut candidates: Vec<EigenFourierKQueryCandidate> = raw_modes
+        .into_iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let (cluster_id, cluster_size, cluster_subspace_weight) = mode_cluster[idx];
+            EigenFourierKQueryCandidate {
+                mode_index: m.mode_index,
+                mode_id: m.mode_id,
+                frequency_hz: m.frequency_hz,
+                frequency_imag_hz: m.frequency_imag_hz,
+                weight: m.weight,
+                complex_amplitude_re: m.amp_re,
+                complex_amplitude_im: m.amp_im,
+                phase_alignment_rad: m.phase_alignment_rad,
+                phase_component: m.phase_component,
+                cluster_id,
+                cluster_size,
+                cluster_subspace_weight,
+                field_available: m.field_available,
+            }
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        b.weight
+            .total_cmp(&a.weight)
+            .then_with(|| a.frequency_hz.total_cmp(&b.frequency_hz))
+            .then_with(|| a.mode_index.cmp(&b.mode_index))
+    });
+
+    source.ensure_current()?;
+    Ok(EigenFourierKQueryResponse {
+        schema_version: "frequency_domain_eigen_fourier_query.v1".to_string(),
+        status: "ready".to_string(),
+        run_id,
+        generation_id: resolved_gen_id,
+        source_artifact_path: source_path,
+        source_schema_version,
+        normalization,
+        sampling_mode,
+        exact_evaluation_unavailable_reason: exact_unavailable_reason,
+        cluster_subspace_weight_kind: Some(overall_cluster_weight_kind.to_string()),
+        requested_k_rad_per_m: requested_k,
+        resolved_k_rad_per_m: resolved_k,
+        resolved_k_index: best_k_idx,
+        k_distance_rad_per_m: k_dist,
+        component,
+        candidates,
+        clusters,
+    })
+}
+
+pub(crate) fn evaluate_fourier_k_query_from_artifact(
+    artifact_dir: &FsPath,
+    generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
+    run_id: Option<String>,
+    params: &EigenFourierKQueryParams,
+) -> Result<EigenFourierKQueryResponse, ApiError> {
+    let source = LocalFourierKQueryArtifactSource {
+        artifact_dir,
+        generation,
+    };
+    evaluate_fourier_k_query_from_source(&source, run_id, params)
+}
+
 #[utoipa::path(
     get,
     path = "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1",
@@ -1269,6 +2536,60 @@ pub async fn get_frequency_domain_eigen_fourier_spectrum_v1(
         "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1",
     )
     .await
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v2",
+    responses((status = 200, description = "Frequency-domain finite-sample normalized Fourier dispersion spectrum v2 I(k, f)", body = FrequencyDomainJsonArtifactResource)),
+    tag = "analysis"
+)]
+pub async fn get_frequency_domain_eigen_fourier_spectrum_v2(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<FrequencyDomainJsonArtifactResource>, ApiError> {
+    json_artifact_resource(
+        &state,
+        "frequency_domain_eigen_fourier_spectrum.v2",
+        "eigen/fourier_spectrum.v2.json",
+        "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v2",
+    )
+    .await
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-query",
+    params(EigenFourierKQueryParams),
+    responses(
+        (status = 200, description = "Generation-pinned wavevector k mode candidate and cluster ranking", body = EigenFourierKQueryResponse),
+        (status = 409, description = "Requested generation_id does not match active generation"),
+    ),
+    tag = "analysis"
+)]
+pub async fn query_frequency_domain_eigen_fourier_k(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<EigenFourierKQueryParams>,
+) -> Result<Json<EigenFourierKQueryResponse>, ApiError> {
+    let captured = capture_frequency_domain_artifact_set(
+        &state,
+        &[
+            "eigen/fourier_spectrum.v2.json",
+            "eigen/fourier_spectrum.v1.json",
+        ],
+    )
+    .await?;
+    let (captured, response) = tokio::task::spawn_blocking(move || {
+        let response = evaluate_fourier_k_query_from_source(
+            &captured.source,
+            captured.identity.run_id.clone(),
+            &params,
+        )?;
+        Ok::<_, ApiError>((captured, response))
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("Fourier mode query failed: {error}")))??;
+    validate_current_frequency_domain_artifact_set(&state, &captured).await?;
+    Ok(Json(response))
 }
 
 #[utoipa::path(
@@ -2699,6 +4020,12 @@ pub(crate) fn decode_frequency_domain_artifact_payload(
     } else if artifact_path == "eigen/fourier_spectrum.v1.json" {
         (
             &["eigen_fourier_spectrum.v1" as &str][..],
+            serde_json::from_value::<FrequencyDomainFourierSpectrumArtifactPayload>(value)
+                .map(FrequencyDomainJsonArtifactPayload::FourierSpectrum),
+        )
+    } else if artifact_path == "eigen/fourier_spectrum.v2.json" {
+        (
+            &["eigen_fourier_spectrum.v2" as &str][..],
             serde_json::from_value::<FrequencyDomainFourierSpectrumArtifactPayload>(value)
                 .map(FrequencyDomainJsonArtifactPayload::FourierSpectrum),
         )
@@ -5130,5 +6457,624 @@ mod accepted_response_reader_tests {
         std::fs::write(root.path().join("response/magnetic_response_sweep.v2.json"), b"invalid redundant dense JSON").unwrap();
         let (sweep,_) = read_preferred_response_sweep(root.path(), None).unwrap().unwrap();
         assert_eq!(sweep["schema_version"], "magnetic_response_sweep.v3");
+    }
+}
+
+#[cfg(test)]
+mod fourier_k_query_generation_tests {
+    use super::*;
+
+    fn tetra_mesh(marker: u32) -> fullmag_ir::MeshIR {
+        let mut mesh = fullmag_ir::MeshIR::default();
+        mesh.mesh_name = "fourier-query-tetra".to_string();
+        mesh.nodes = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        mesh.cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]);
+        mesh.element_markers = vec![marker];
+        mesh
+    }
+
+    fn complex_vector_bytes(values: &[[f64; 3]]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(values.len() * 48);
+        for value in values {
+            for component in value {
+                bytes.extend_from_slice(&component.to_le_bytes());
+                bytes.extend_from_slice(&0.0_f64.to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    fn projection_node_bytes(
+        nodes: &[[f64; 3]],
+        mass: &[f64],
+        weights: &[f64],
+        scales: &[f64],
+    ) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(nodes.len() * 48);
+        for index in 0..nodes.len() {
+            for value in [
+                nodes[index][0],
+                nodes[index][1],
+                nodes[index][2],
+                mass[index],
+                weights[index],
+                scales[index],
+            ] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    fn mode_field_members(
+        sample_index: u32,
+        mode_index: u32,
+        topology_fingerprint: &str,
+        field: &[[f64; 3]],
+    ) -> Vec<(String, Vec<u8>)> {
+        let payload_path = format!(
+            "eigen/mode_fields/sample_{sample_index:04}/mode_{mode_index:04}/vector.bin"
+        );
+        let metadata_path = format!(
+            "eigen/modes/sample_{sample_index:04}/mode_{mode_index:04}.json"
+        );
+        let metadata = serde_json::json!({
+            "schema_version": "eigen_mode.v2",
+            "sample_index": sample_index,
+            "raw_mode_index": mode_index,
+            "compatibility_binary_payload_path": payload_path,
+            "source_mesh_identity": {
+                "topology_fingerprint": topology_fingerprint,
+                "indexing": "full_domain_node_order",
+                "node_count": field.len(),
+            },
+        });
+        vec![
+            (metadata_path, serde_json::to_vec(&metadata).unwrap()),
+            (payload_path, complex_vector_bytes(field)),
+        ]
+    }
+
+    #[test]
+    fn malformed_fourier_grid_cannot_shift_intensity_indices() {
+        let root = tempfile::tempdir().unwrap();
+        let spectrum = serde_json::json!({
+            "schema_version": "eigen_fourier_spectrum.v2",
+            "k_vectors_rad_per_m": [[0, 0, 0], [1, 0], [2, 0, 0]],
+            "modes": [{"intensity_total": [1.0, 999.0, 3.0]}],
+        });
+        let generation = super::super::results::write_immutable_result_generation_for_test(
+            root.path(),
+            vec![("eigen/fourier_spectrum.v2.json".into(), serde_json::to_vec(&spectrum).unwrap())],
+            None,
+        );
+        let error = evaluate_fourier_k_query_from_artifact(
+            root.path(), Some(&generation), None, &query_params(2.0, None),
+        ).unwrap_err();
+        assert!(format!("{error:?}").contains("invalid Fourier k_vectors_rad_per_m"));
+    }
+
+    fn query_params(kx: f64, generation_id: Option<String>) -> EigenFourierKQueryParams {
+        EigenFourierKQueryParams {
+            kx,
+            ky: 0.0,
+            kz: 0.0,
+            f_min_hz: None,
+            f_max_hz: None,
+            component: Some("total".to_string()),
+            cluster_tol_hz: None,
+            generation_id,
+        }
+    }
+
+    #[test]
+    fn zarr_mode_field_rejects_invalid_optional_layout_declarations() {
+        let array_path = "eigen/modes.zarr/sample_0000/mode_0000/vector";
+        let chunk_path = format!("{array_path}/0.0.0");
+        let metadata_path = "eigen/modes/sample_0000/mode_0000.json";
+        let metadata = serde_json::json!({
+            "schema_version": "eigen_mode.v2",
+            "value_kind": "complex_spatial_vector",
+            "component_basis": "global_xyz",
+            "payload_encoding": "f64_interleaved_real_imag_xyz",
+            "binary_layout": "complex_f64_pairs_little_endian",
+            "component_count": 3,
+            "zarr_array_path": array_path,
+            "zarr_chunk_path": chunk_path,
+            "zarr_dtype": "<f8",
+            "zarr_shape": [4, 3, 2],
+            "zarr_chunk_shape": [4, 3, 2],
+            "zarr_compressor": null,
+        });
+        let zarray = serde_json::json!({
+            "shape": [4, 3, 2],
+            "chunks": [4, 3, 2],
+            "dtype": "<f8",
+            "compressor": null,
+            "order": "C",
+        });
+        let root = tempfile::tempdir().unwrap();
+        let generation = super::super::results::write_immutable_result_generation_for_test(
+            root.path(),
+            [
+                (metadata_path.to_string(), serde_json::to_vec(&metadata).unwrap()),
+                (
+                    format!("{array_path}/.zarray"),
+                    serde_json::to_vec(&zarray).unwrap(),
+                ),
+            ],
+            None,
+        );
+        let source = LocalFourierKQueryArtifactSource {
+            artifact_dir: root.path(),
+            generation: Some(&generation),
+        };
+        assert!(mode_field_layout_supported(
+            &source,
+            &chunk_path,
+            Some(&metadata),
+            4,
+        )
+        .unwrap());
+        for (field, invalid_value) in [
+            ("zarr_dtype", serde_json::json!(17)),
+            ("zarr_shape", serde_json::json!("4x3x2")),
+            ("zarr_chunk_shape", serde_json::json!([4, 3, 1])),
+            ("zarr_order", serde_json::json!("F")),
+        ] {
+            let mut invalid_metadata = metadata.clone();
+            invalid_metadata[field] = invalid_value;
+            assert!(
+                !mode_field_layout_supported(
+                    &source,
+                    &chunk_path,
+                    Some(&invalid_metadata),
+                    4,
+                )
+                .unwrap(),
+                "invalid {field} declaration must disable exact Fourier reads"
+            );
+        }
+        for (field, invalid_value) in [
+            ("chunks", serde_json::json!([2, 3, 2])),
+            ("filters", serde_json::json!([{"id": "delta", "dtype": "<f8"}])),
+        ] {
+            let mut array = zarray.clone();
+            array[field] = invalid_value;
+            let root = tempfile::tempdir().unwrap();
+            let generation = super::super::results::write_immutable_result_generation_for_test(
+                root.path(),
+                [(format!("{array_path}/.zarray"), serde_json::to_vec(&array).unwrap())],
+                None,
+            );
+            let source = LocalFourierKQueryArtifactSource {
+                artifact_dir: root.path(),
+                generation: Some(&generation),
+            };
+            assert!(
+                !mode_field_layout_supported(&source, &chunk_path, Some(&metadata), 4).unwrap(),
+                "invalid array {field} must disable exact Fourier reads"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_exact_query_reads_sample_scoped_projection_and_field_from_generation() {
+        let mesh = tetra_mesh(17);
+        let topology = mesh.mixed_topology_fingerprint_v3().unwrap();
+        let sample_index = 2_u32;
+        let nodes = mesh.nodes.clone();
+        let projection_weights = [1.0, 3.0, 0.0, 0.0];
+        let observable_scale = [2.0, 1.0, 1.0, 1.0];
+        let magnetic_mass = [1.0 / 24.0; 4];
+        let mode = [[0.0, 0.0, 2.0], [0.0, 0.0, 4.0], [0.0; 3], [0.0; 3]];
+        let projection_path = fullmag_runner::fourier_projection_nodes_path(sample_index);
+        let spectrum = serde_json::json!({
+            "schema_version": "eigen_fourier_spectrum.v2",
+            "sample_index": sample_index,
+            "components": ["z"],
+            "weighting": "fem_volume",
+            "observable": "delta_M",
+            "normalization": "v2_volume_weighted_mean",
+            "phase_convention": "exp_minus_i_k_dot_r_minus_r0",
+            "window": "hann",
+            "region_id": "selected-magnetic-region",
+            "phase_origin_m": [0.0, 0.0, 0.0],
+            "total_weight_m3": 4.0,
+            "k_vectors_rad_per_m": [[0.0, 0.0, 0.0]],
+            "projection_nodes": {
+                "schema_version": fullmag_runner::FOURIER_PROJECTION_NODES_SCHEMA,
+                "artifact_path": projection_path,
+                "record_encoding": fullmag_runner::FOURIER_PROJECTION_NODES_ENCODING,
+                "node_count": nodes.len(),
+                "topology_fingerprint": topology,
+            },
+            "modes": [{
+                "mode_index": 6,
+                "mode_id": "mode-0006",
+                "frequency_hz": 3.0e9,
+                "frequency_imag_hz": -1.0e6,
+                "field_available": true,
+                "intensity_total": [0.125],
+                "intensity_by_component": {"z": [0.125]},
+                "amplitudes_real_by_component": {"z": [0.25]},
+                "amplitudes_imag_by_component": {"z": [0.0]}
+            }]
+        });
+        let mut members = vec![
+            (
+                "eigen/fourier_spectrum.v2.json".to_string(),
+                serde_json::to_vec(&spectrum).unwrap(),
+            ),
+            (
+                projection_path,
+                projection_node_bytes(&nodes, &magnetic_mass, &projection_weights, &observable_scale),
+            ),
+        ];
+        members.extend(mode_field_members(sample_index, 6, &topology, &mode));
+        let root = tempfile::tempdir().unwrap();
+        let generation = super::super::results::write_immutable_result_generation_for_test(
+            root.path(),
+            members.clone(),
+            None,
+        );
+        let response = evaluate_fourier_k_query_from_artifact(
+            root.path(),
+            Some(&generation),
+            Some("run-fourier-v2".to_string()),
+            &query_params(std::f64::consts::PI, Some(generation.commit.generation_id.clone())),
+        )
+        .unwrap();
+        assert_eq!(response.sampling_mode, "exact_from_mode_fields");
+        assert_eq!(response.generation_id.as_deref(), Some(generation.commit.generation_id.as_str()));
+        assert_eq!(response.normalization, "v2_volume_weighted_mean");
+        assert_eq!(response.exact_evaluation_unavailable_reason, None);
+        assert_eq!(response.candidates.len(), 1);
+        assert_eq!(response.candidates[0].mode_index, 6);
+        assert!(response.candidates[0].field_available);
+        assert!((response.candidates[0].complex_amplitude_re.unwrap() + 2.0).abs() < 1.0e-12);
+        assert!((response.candidates[0].weight - 4.0).abs() < 1.0e-12);
+        assert_eq!(response.candidates[0].phase_component.as_deref(), Some("z"));
+
+        for invalid_origin in [None, Some(serde_json::json!([0.0, 0.0]))] {
+            let mut invalid_spectrum = spectrum.clone();
+            if let Some(origin) = invalid_origin {
+                invalid_spectrum["phase_origin_m"] = origin;
+            } else {
+                invalid_spectrum
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("phase_origin_m");
+            }
+            let mut invalid_members = members.clone();
+            invalid_members[0].1 = serde_json::to_vec(&invalid_spectrum).unwrap();
+            let invalid_root = tempfile::tempdir().unwrap();
+            let invalid_generation =
+                super::super::results::write_immutable_result_generation_for_test(
+                    invalid_root.path(),
+                    invalid_members,
+                    None,
+                );
+            let invalid_response = evaluate_fourier_k_query_from_artifact(
+                invalid_root.path(),
+                Some(&invalid_generation),
+                None,
+                &query_params(
+                    std::f64::consts::PI,
+                    Some(invalid_generation.commit.generation_id.clone()),
+                ),
+            )
+            .unwrap();
+            assert_eq!(invalid_response.sampling_mode, "nearest_grid_sample");
+            assert!(invalid_response
+                .exact_evaluation_unavailable_reason
+                .as_deref()
+                .unwrap()
+                .contains("phase_origin_m"));
+        }
+    }
+
+    #[test]
+    fn legacy_exact_query_uses_nonzero_magnetic_markers_and_refuses_topology_mismatch() {
+        for mismatch in [false, true] {
+            let mesh = tetra_mesh(23);
+            let topology = mesh.mixed_topology_fingerprint_v3().unwrap();
+            let field_topology = if mismatch { "sha256:wrong" } else { &topology };
+            let spectrum = serde_json::json!({
+                "schema_version": "eigen_fourier_spectrum.v2",
+                "sample_index": 0,
+                "components": ["z"],
+                "weighting": "fem_volume",
+                "observable": "delta_m",
+                "normalization": "v2_volume_weighted_mean",
+                "window": "uniform",
+                "phase_origin_m": [0.0, 0.0, 0.0],
+                "k_vectors_rad_per_m": [[0.0, 0.0, 0.0]],
+                "modes": [{
+                    "mode_index": 0,
+                    "mode_id": "mode-0000",
+                    "frequency_hz": 2.0e9,
+                    "frequency_imag_hz": 0.0,
+                    "field_available": true,
+                    "intensity_total": [1.0],
+                    "intensity_by_component": {"z": [1.0]},
+                    "amplitudes_real_by_component": {"z": [1.0]},
+                    "amplitudes_imag_by_component": {"z": [0.0]}
+                }]
+            });
+            let mut members = vec![
+                (
+                    "eigen/fourier_spectrum.v2.json".to_string(),
+                    serde_json::to_vec(&spectrum).unwrap(),
+                ),
+                (
+                    "eigen/source_mesh.json".to_string(),
+                    serde_json::to_vec(&mesh).unwrap(),
+                ),
+            ];
+            members.extend(mode_field_members(
+                0,
+                0,
+                field_topology,
+                &[[0.0, 0.0, 1.0]; 4],
+            ));
+            let root = tempfile::tempdir().unwrap();
+            let generation = super::super::results::write_immutable_result_generation_for_test(
+                root.path(),
+                members,
+                None,
+            );
+            let response = evaluate_fourier_k_query_from_artifact(
+                root.path(),
+                Some(&generation),
+                None,
+                &query_params(std::f64::consts::PI, None),
+            )
+            .unwrap();
+            if mismatch {
+                assert_eq!(response.sampling_mode, "nearest_grid_sample");
+                assert!(response.exact_evaluation_unavailable_reason.as_deref().unwrap().contains("topology"));
+            } else {
+                assert_eq!(response.sampling_mode, "exact_from_mode_fields");
+                assert_eq!(response.exact_evaluation_unavailable_reason, None);
+                assert!(response.candidates[0].field_available);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_query_uses_the_magnetic_part_of_a_mixed_mesh() {
+        let mesh = fullmag_ir::MeshIR {
+            mesh_name: "prism-and-air".into(),
+            nodes: vec![
+                [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0],
+                [2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0], [2.0, 0.0, 1.0],
+            ],
+            cells: fullmag_ir::FemConnectivityIR {
+                types: vec![fullmag_ir::FemCellTypeIR::Prism6, fullmag_ir::FemCellTypeIR::Tet4],
+                offsets: vec![0, 6, 10],
+                nodes: (0..10).collect(),
+                global_ordinals: vec![0, 1],
+                mesh_parts: vec![],
+            },
+            element_markers: vec![1, 0],
+            ..Default::default()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let generation = super::super::results::write_immutable_result_generation_for_test(
+            root.path(),
+            [("eigen/source_mesh.json".to_string(), serde_json::to_vec(&mesh).unwrap())],
+            None,
+        );
+        let source = LocalFourierKQueryArtifactSource {
+            artifact_dir: root.path(),
+            generation: Some(&generation),
+        };
+        let (_, fingerprint, weights) = try_load_generation_mesh_volumes(&source, 0)
+            .unwrap()
+            .expect("legacy generation contains a magnetic prism");
+        assert_eq!(fingerprint, mesh.mixed_topology_fingerprint_v3().unwrap());
+        assert_eq!(weights.len(), 10);
+        for weight in &weights[..6] {
+            assert!((*weight - 1.0 / 12.0).abs() < 1.0e-12);
+        }
+        assert!(weights[6..].iter().all(|weight| *weight == 0.0));
+    }
+
+    #[test]
+    fn legacy_exact_query_treats_uniform_zero_markers_as_unpartitioned_magnetic_mesh() {
+        let mesh = tetra_mesh(0);
+        let topology = mesh.mixed_topology_fingerprint_v3().unwrap();
+        let spectrum = serde_json::json!({
+            "schema_version": "eigen_fourier_spectrum.v2",
+            "sample_index": 0,
+            "components": ["z"],
+            "weighting": "fem_volume",
+            "observable": "delta_m",
+            "normalization": "v2_volume_weighted_mean",
+            "window": "uniform",
+            "phase_origin_m": [0.0, 0.0, 0.0],
+            "k_vectors_rad_per_m": [[0.0, 0.0, 0.0]],
+            "modes": [{
+                "mode_index": 0,
+                "mode_id": "mode-0000",
+                "frequency_hz": 2.0e9,
+                "frequency_imag_hz": 0.0,
+                "field_available": true,
+                "intensity_total": [1.0],
+                "intensity_by_component": {"z": [1.0]},
+                "amplitudes_real_by_component": {"z": [1.0]},
+                "amplitudes_imag_by_component": {"z": [0.0]}
+            }]
+        });
+        let mut members = vec![
+            (
+                "eigen/fourier_spectrum.v2.json".to_string(),
+                serde_json::to_vec(&spectrum).unwrap(),
+            ),
+            (
+                "eigen/source_mesh.json".to_string(),
+                serde_json::to_vec(&mesh).unwrap(),
+            ),
+        ];
+        members.extend(mode_field_members(
+            0,
+            0,
+            &topology,
+            &[[0.0, 0.0, 1.0]; 4],
+        ));
+        let root = tempfile::tempdir().unwrap();
+        let generation = super::super::results::write_immutable_result_generation_for_test(
+            root.path(),
+            members,
+            None,
+        );
+        let response = evaluate_fourier_k_query_from_artifact(
+            root.path(),
+            Some(&generation),
+            None,
+            &query_params(0.0, None),
+        )
+        .unwrap();
+        assert_eq!(response.sampling_mode, "exact_from_mode_fields");
+        assert_eq!(response.exact_evaluation_unavailable_reason, None);
+        assert!((response.candidates[0].complex_amplitude_re.unwrap() - 1.0).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn legacy_v1_exact_query_preserves_unnormalized_fem_volume_amplitude() {
+        let mesh = tetra_mesh(9);
+        let topology = mesh.mixed_topology_fingerprint_v3().unwrap();
+        let spectrum = serde_json::json!({
+            "schema_version": "eigen_fourier_spectrum.v1",
+            "weighting": "fem_volume",
+            "components": ["z"],
+            "k_vectors_rad_per_m": [[0.0, 0.0, 0.0]],
+            "modes": [{
+                "mode_index": 0,
+                "mode_id": "mode-0000",
+                "frequency_hz": 1.0e9,
+                "frequency_imag_hz": 0.0,
+                "intensity_total": [1.0],
+                "intensity_by_component": {"z": [1.0]},
+                "amplitudes_real_by_component": {"z": [1.0]},
+                "amplitudes_imag_by_component": {"z": [0.0]}
+            }]
+        });
+        let mut members = vec![
+            (
+                "eigen/fourier_spectrum.v1.json".to_string(),
+                serde_json::to_vec(&spectrum).unwrap(),
+            ),
+            (
+                "eigen/source_mesh.json".to_string(),
+                serde_json::to_vec(&mesh).unwrap(),
+            ),
+        ];
+        members.extend(mode_field_members(
+            0,
+            0,
+            &topology,
+            &[[0.0, 0.0, 1.0]; 4],
+        ));
+        let root = tempfile::tempdir().unwrap();
+        let generation = super::super::results::write_immutable_result_generation_for_test(
+            root.path(),
+            members,
+            None,
+        );
+        let response = evaluate_fourier_k_query_from_artifact(
+            root.path(),
+            Some(&generation),
+            None,
+            &query_params(std::f64::consts::PI, None),
+        )
+        .unwrap();
+        assert_eq!(response.sampling_mode, "exact_from_mode_fields");
+        assert_eq!(response.normalization, "v1_fem_volume");
+        assert!((response.candidates[0].complex_amplitude_re.unwrap() - 1.0 / 12.0).abs() < 1.0e-12);
+        assert!((response.candidates[0].weight - 1.0 / 144.0).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn grid_sampling_requires_machine_precision_match_for_exact_grid_label() {
+        let spectrum = serde_json::json!({
+            "schema_version": "eigen_fourier_spectrum.v2",
+            "components": ["z"],
+            "k_vectors_rad_per_m": [[20_000_000.0, 0.0, 0.0]],
+            "modes": [{
+                "mode_index": 0,
+                "mode_id": "grid-mode",
+                "frequency_hz": 1.0e9,
+                "frequency_imag_hz": 0.0,
+                "intensity_total": [1.0],
+                "intensity_by_component": {"z": [1.0]},
+                "amplitudes_real_by_component": {"z": [1.0]},
+                "amplitudes_imag_by_component": {"z": [0.0]}
+            }]
+        });
+        let root = tempfile::tempdir().unwrap();
+        let generation = super::super::results::write_immutable_result_generation_for_test(
+            root.path(),
+            [(
+                "eigen/fourier_spectrum.v2.json".to_string(),
+                serde_json::to_vec(&spectrum).unwrap(),
+            )],
+            None,
+        );
+        let response = evaluate_fourier_k_query_from_artifact(
+            root.path(),
+            Some(&generation),
+            None,
+            &query_params(20_000_010.0, None),
+        )
+        .unwrap();
+        assert_eq!(response.k_distance_rad_per_m, 10.0);
+        assert_eq!(response.sampling_mode, "nearest_grid_sample");
+    }
+
+    #[test]
+    fn grid_phase_keeps_small_amplitudes_and_ties_on_first_configured_component() {
+        let spectrum = serde_json::json!({
+            "schema_version": "eigen_fourier_spectrum.v2",
+            "components": ["x", "y"],
+            "k_vectors_rad_per_m": [[0.0, 0.0, 0.0]],
+            "modes": [{
+                "mode_index": 0,
+                "mode_id": "small-circular-mode",
+                "frequency_hz": 1.0e9,
+                "frequency_imag_hz": 0.0,
+                "intensity_total": [2.0e-40],
+                "intensity_by_component": {"x": [1.0e-40], "y": [1.0e-40]},
+                "amplitudes_real_by_component": {"x": [1.0e-20], "y": [0.0]},
+                "amplitudes_imag_by_component": {"x": [0.0], "y": [1.0e-20]}
+            }]
+        });
+        let root = tempfile::tempdir().unwrap();
+        let generation = super::super::results::write_immutable_result_generation_for_test(
+            root.path(),
+            [(
+                "eigen/fourier_spectrum.v2.json".to_string(),
+                serde_json::to_vec(&spectrum).unwrap(),
+            )],
+            None,
+        );
+        let response = evaluate_fourier_k_query_from_artifact(
+            root.path(),
+            Some(&generation),
+            None,
+            &query_params(0.0, None),
+        )
+        .unwrap();
+        assert_eq!(response.sampling_mode, "exact_grid_sample");
+        assert_eq!(response.candidates[0].phase_component.as_deref(), Some("x"));
+        assert_eq!(response.candidates[0].phase_alignment_rad, 0.0);
+        assert_eq!(response.candidates[0].complex_amplitude_re, Some(1.0e-20));
     }
 }

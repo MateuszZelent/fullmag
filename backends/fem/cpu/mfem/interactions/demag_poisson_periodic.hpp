@@ -4,6 +4,8 @@
 #include <string>
 
 namespace mfem {
+class FiniteElementSpace;
+class Mesh;
 class Vector;
 } // namespace mfem
 
@@ -35,6 +37,12 @@ bool demag_periodic_poisson_reduction_requested(const Context &ctx);
  * conditions, recover H_demag, compute demag energy, or own non-periodic Hypre
  * solve policy.
  */
+bool initialize_demag_periodic_potential_classes(
+    Context &ctx,
+    const mfem::Mesh &mesh,
+    mfem::FiniteElementSpace &potential_fes,
+    std::string &error);
+
 bool initialize_demag_periodic_poisson_reduction(
     Context &ctx,
     std::string &error);

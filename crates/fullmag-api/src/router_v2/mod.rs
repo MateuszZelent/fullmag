@@ -282,6 +282,14 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             get(handlers::analysis::get_sessionless_run_eigen_fourier_spectrum_v1),
         )
         .route(
+            "/v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-spectrum.v2",
+            get(handlers::analysis::get_sessionless_run_eigen_fourier_spectrum_v2),
+        )
+        .route(
+            "/v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-query",
+            get(handlers::analysis::query_sessionless_run_eigen_fourier_k),
+        )
+        .route(
             "/v2/analysis/runs/:run_id/frequency-domain/eigen/spectrum.v2",
             get(handlers::analysis::get_sessionless_run_eigen_spectrum_v2),
         )
@@ -1262,6 +1270,14 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             patch(handlers::material_library::patch_version),
         )
         .route(
+            "/v2/workspace/archived-results",
+            get(handlers::workspace_archived_results::list_archived_results),
+        )
+        .route(
+            "/v2/workspace/archived-results/:id/restore",
+            post(handlers::workspace_archived_results::restore_archived_result),
+        )
+        .route(
             "/v2/workspace/items",
             get(handlers::workspace_items::list_items).post(handlers::workspace_items::post_item),
         )
@@ -1309,6 +1325,19 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             "/v2/workspace/settings/:key",
             get(handlers::workspace_items::get_setting)
                 .put(handlers::workspace_items::put_setting),
+        )
+        .route(
+            "/v2/workspace/limits",
+            get(handlers::workspace_limits::get_workspace_limits)
+                .patch(handlers::workspace_limits::patch_workspace_limits),
+        )
+        .route(
+            "/v2/sessions/current/workspace/limit-approvals",
+            get(handlers::workspace_limit_approvals::get_limit_approvals),
+        )
+        .route(
+            "/v2/sessions/current/workspace/limit-approvals/:id",
+            post(handlers::workspace_limit_approvals::post_limit_decision),
         )
         .route(
             "/v2/workspace/roots",
@@ -1385,6 +1414,14 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
         .route(
             "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1",
             get(handlers::analysis::get_frequency_domain_eigen_fourier_spectrum_v1),
+        )
+        .route(
+            "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v2",
+            get(handlers::analysis::get_frequency_domain_eigen_fourier_spectrum_v2),
+        )
+        .route(
+            "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-query",
+            get(handlers::analysis::query_frequency_domain_eigen_fourier_k),
         )
         .route(
             "/v2/sessions/current/analysis/frequency-domain/eigen/branches.v2",

@@ -281,9 +281,10 @@ class FdmPbc:
             )
         object.__setattr__(self, "demag", demag)
 
-        if demag == "periodic_airbox_k0" and axes != (True, True, False):
+        if demag == "periodic_airbox_k0" and sum(axes) not in {1, 2}:
             raise ValueError(
-                "FdmPbc.demag='periodic_airbox_k0' requires x/y periodic axes and open z"
+                "FdmPbc.demag='periodic_airbox_k0' requires one or two periodic axes "
+                "and at least one open axis"
             )
 
         if demag != "truncated_images" and self.image_counts is not None:

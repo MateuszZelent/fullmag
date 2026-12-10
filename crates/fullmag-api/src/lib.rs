@@ -10,6 +10,8 @@ mod accepted_fem_preparer;
 mod accepted_fem_preparation_supervisor;
 #[path = "accepted_study_supervisor.rs"]
 mod accepted_study_supervisor;
+#[doc(hidden)]
+pub use accepted_study_supervisor::released_native_failure_matches_catalog;
 #[path = "accepted_worker_execution_receipt.rs"]
 mod accepted_worker_execution_receipt;
 #[path = "accepted_profile_admission.rs"]

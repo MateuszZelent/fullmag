@@ -958,9 +958,9 @@ fn load_durable_projection_with_journal_and_revision(
     let mut terminal_without_outputs = artifact_catalog.is_none()
         && matches!(catalog_lifecycle_status, "failed" | "cancelled")
         && terminal_catalog_without_outputs(&run_catalog.tasks);
-    let prelaunch_failure_candidate = artifact_catalog.is_none()
+    let first_failure_candidate = artifact_catalog.is_none()
         && catalog_lifecycle_status == "failed"
-        && prelaunch_failed_catalog_candidate(&run_catalog.tasks);
+        && failed_first_task_with_unstarted_dependents(&run_catalog.tasks);
     let terminal_status = matches!(
         catalog_lifecycle_status,
         "completed" | "failed" | "cancelled"
@@ -968,7 +968,7 @@ fn load_durable_projection_with_journal_and_revision(
     if artifact_catalog.is_none()
         && terminal_status
         && !terminal_without_outputs
-        && !prelaunch_failure_candidate
+        && !first_failure_candidate
     {
         return Err(ApiError::conflict_with_code(
             "accepted_projection_artifact_catalog_required",
@@ -993,7 +993,7 @@ fn load_durable_projection_with_journal_and_revision(
         });
     if artifact_catalog.is_none()
         && !terminal_without_outputs
-        && !prelaunch_failure_candidate
+        && !first_failure_candidate
         && !outputless_nonterminal_catalog
     {
         return Ok(None);
@@ -1011,7 +1011,7 @@ fn load_durable_projection_with_journal_and_revision(
     }
     // The start gate only remaps waiting_for_compute. When this is a valid
     // terminal no-output run, the RunCatalog lifecycle is the exact status.
-    let status = if terminal_without_outputs || prelaunch_failure_candidate {
+    let status = if terminal_without_outputs || first_failure_candidate {
         catalog_lifecycle_status
     } else {
         accepted_projection_status(&store, &context.run_id, &run_catalog.tasks)?
@@ -1061,12 +1061,12 @@ fn load_durable_projection_with_journal_and_revision(
             && cursor.live_modal_progress_identity.is_none()
             && cursor.live_modal_progress_sequence.is_none()
     });
-    if !prelaunch_failure_candidate
+    if !first_failure_candidate
         && durable_unchanged && previous_journal_pending && !stage_journal_attempted
         && !has_active_task && previous_live_observation_is_empty {
         return Ok(None);
     }
-    if !prelaunch_failure_candidate && durable_unchanged && !previous_journal_pending
+    if !first_failure_candidate && durable_unchanged && !previous_journal_pending
         && !has_active_task && previous_live_observation_is_empty {
         // RunIntent, catalog identities, lifecycle, start gate, and current
         // session binding were freshly checked above. With no active attempt
@@ -1105,22 +1105,23 @@ fn load_durable_projection_with_journal_and_revision(
                 })
         })
         .collect::<Result<std::collections::BTreeMap<_, _>, _>>()?;
-    if prelaunch_failure_candidate {
-        let plan_matches = prelaunch_failed_catalog_matches_accepted_study(
+    if first_failure_candidate {
+        let plan_matches = failed_first_task_matches_accepted_study(
             &specification,
             &accepted,
             &run_catalog,
         )?;
         let first_task = run_catalog.tasks.first().expect("candidate has a failed task");
-        let applied_start_matches = plan_matches
-            && crate::accepted_study_worker::prelaunch_failure_proves_applied_start(
-                &store,
-                &run_catalog,
-                first_task,
-            )
-            .map_err(|error| {
+        let applied_start_matches = plan_matches && (
+            crate::accepted_study_worker::prelaunch_failure_proves_applied_start(
+                &store, &run_catalog, first_task,
+            ).map_err(|error| {
                 ApiError::conflict(format!("validate accepted prelaunch failure proof: {error:#}"))
-            })?;
+            })? || crate::released_native_failure_matches_catalog(&store, &run_catalog, first_task)
+                .map_err(|error| {
+                    ApiError::conflict(format!("validate released native worker failure: {error:#}"))
+                })?
+        );
         if !applied_start_matches {
             return Err(ApiError::conflict_with_code(
                 "accepted_projection_artifact_catalog_required",
@@ -3320,7 +3321,7 @@ fn terminal_catalog_without_outputs(tasks: &[fullmag_session::FmsTaskCatalogEntr
         })
 }
 
-fn prelaunch_failed_catalog_candidate(tasks: &[fullmag_session::FmsTaskCatalogEntry]) -> bool {
+fn failed_first_task_with_unstarted_dependents(tasks: &[fullmag_session::FmsTaskCatalogEntry]) -> bool {
     let Some(first) = tasks.first() else {
         return false;
     };
@@ -3347,7 +3348,7 @@ fn prelaunch_failed_catalog_candidate(tasks: &[fullmag_session::FmsTaskCatalogEn
         })
 }
 
-fn prelaunch_failed_catalog_matches_accepted_study(
+fn failed_first_task_matches_accepted_study(
     specification: &fullmag_application::RunSpecification,
     accepted: &fullmag_runtime_control::AcceptedStudySnapshot,
     catalog: &fullmag_session::FmsRunCatalog,
@@ -5228,6 +5229,8 @@ async fn apply_projection(
         true
     } else { false };
     let previous_status = next.session.status.clone();
+    let previous_fields_await_run =
+        crate::router_v2::handlers::data::quantities::accepted_fields_require_terminal_run(&next);
     let terminal = matches!(projection.status, "completed" | "failed" | "cancelled");
     let mut changed = profile_changed;
 
@@ -5340,6 +5343,12 @@ async fn apply_projection(
     ) {
         changed = true;
     }
+    let next_fields_await_run =
+        crate::router_v2::handlers::data::quantities::accepted_fields_require_terminal_run(&next);
+    if previous_fields_await_run != next_fields_await_run {
+        next.field_catalog_revision = next.field_catalog_revision.wrapping_add(1);
+        changed = true;
+    }
     if let Some(capabilities) = projection
         .accepted_runtime_capabilities
         .as_ref()
@@ -5359,6 +5368,7 @@ async fn apply_projection(
             });
             if !same_plan_registry {
                 next.capabilities = Some(capabilities.clone());
+                next.field_catalog_revision = next.field_catalog_revision.wrapping_add(1);
                 changed = true;
             }
             let resolved_lane = match capabilities.engine_id {
@@ -5884,10 +5894,10 @@ async fn complete_bound_command(
                 record.command.kind.as_str(), "solve" | "run" | "relax" | "resume"
             );
             // A durable cancellation confirms that the run-bound Stop action
-            // succeeded, including a Study cancelled before its first solve.
+            // succeeded. A run that failed first also retires its exact Stop as failed.
             let stops_this_run = targets_this_run
                 && record.command.kind == "stop"
-                && status == "cancelled";
+                && matches!(status, "cancelled" | "failed");
             if (!bound_execution && !bound_stop && !releases_this_run && !stops_this_run)
                 || matches!(
                     record.status,
@@ -5905,7 +5915,7 @@ async fn complete_bound_command(
                 _ => crate::types::CommandLifecycleState::Completed,
             };
             record.completed_at_unix_ms = Some(completed_at);
-            record.completion_status = Some(if stops_this_run {
+            record.completion_status = Some(if stops_this_run && status == "cancelled" {
                 crate::types::CommandCompletionState::Completed
             } else {
                 completion
@@ -8705,6 +8715,41 @@ mod tests {
         let error = load_durable_projection(store.root(), &context, Some(&cursor), &mut None)
             .unwrap_err();
         assert_eq!(error.code.as_deref(), Some("accepted_projection_artifact_catalog_disappeared"));
+    }
+
+    #[tokio::test]
+    async fn failed_run_fails_only_its_bound_stop_command() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let mut snapshot = state.current_live_state.read().await.as_ref().unwrap().clone();
+        let run_id = snapshot.session.run_id.clone();
+        let session_id = snapshot.session.session_id.clone();
+        snapshot.run = Some(serde_json::from_value(json!({
+            "run_id": run_id,
+            "session_id": session_id,
+            "status": "failed",
+            "total_steps": 0,
+            "artifact_dir": ""
+        })).unwrap());
+        for (seq, id, target) in [
+            (1, "stop-current", run_id.as_str()),
+            (2, "stop-other", "another-run"),
+        ] {
+            state.current_command_ledger.lock().await.push_back(serde_json::from_value(json!({
+                "command": {
+                    "seq": seq, "command_id": id, "kind": "stop", "created_at_unix_ms": 1,
+                    "target": {"kind": "run", "run_id": target}
+                },
+                "status": "accepted"
+            })).unwrap());
+        }
+
+        complete_bound_command(&state, &snapshot, None, &[], "failed").await.unwrap();
+
+        let ledger = state.current_command_ledger.lock().await;
+        assert_eq!(ledger[0].status, crate::types::CommandLifecycleState::Failed);
+        assert_eq!(ledger[0].completion_status, Some(crate::types::CommandCompletionState::Failed));
+        assert!(ledger[0].completed_at_unix_ms.is_some_and(|timestamp| timestamp > 0));
+        assert_eq!(ledger[1].status, crate::types::CommandLifecycleState::Accepted);
     }
 
     #[tokio::test]

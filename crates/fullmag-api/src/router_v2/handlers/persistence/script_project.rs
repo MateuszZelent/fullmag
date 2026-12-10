@@ -13,13 +13,14 @@
 //! `fidelity` verdict computed by re-rendering the scene to Python and
 //! comparing the key physics fields of both lowerings.
 
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{extract::State, http::StatusCode, response::{IntoResponse, Response}, Json};
 use chrono::{SecondsFormat, Utc};
 use fullmag_application::{
     CreateProjectRequest, FileProjectRepository, OpaqueDocument, ProjectApplication,
     RawJsonEnvelope,
 };
 use fullmag_authoring::{validate_scene_document_for_authoring, SceneDocument};
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -30,11 +31,18 @@ use super::projects::{encode_current, resource_from_application};
 use crate::error::ApiError;
 use crate::imported_geometry_sources;
 use crate::schemas::projects::{
-    ProjectFromScriptRequest, ProjectFromScriptResource, ProjectFromScriptSource, ProjectScriptImportResource,
-    ScriptFidelityResource, ScriptRoundTripState, PROJECT_ARCHIVE_MAX_BYTES,
+    ProjectFromScriptLimitGateResource, ProjectFromScriptRequest,
+    ProjectFromScriptResource, ProjectFromScriptSource,
+    ProjectScriptImportResource, ScriptFidelityResource, ScriptRoundTripState,
+    PROJECT_ARCHIVE_MAX_BYTES,
     SCRIPT_IMPORT_MAX_BYTES,
 };
 use crate::types::AppState;
+use crate::resource_limits::{LimitId, LimitWarning, LimitsPolicy};
+use crate::router_v2::handlers::workspace_limits::{map_policy_error, workspace_db_path};
+
+#[path = "script_import_limit_approval.rs"]
+pub(crate) mod limit_approval;
 
 pub(crate) const EMBEDDED_SCRIPT_PATH: &str = "project/source/script.py";
 pub(crate) const EMBEDDED_SCRIPT_META_PATH: &str = "project/source/script.json";
@@ -50,6 +58,7 @@ const MAX_STDERR_CHARS: usize = 2000;
     request_body = ProjectFromScriptRequest,
     responses(
         (status = 201, description = "Project created from the script, with the original script embedded and a fidelity verdict", body = ProjectFromScriptResource),
+        (status = 409, description = "Import limit requires a one-time decision, or a hard import budget blocks this request", body = ProjectFromScriptLimitGateResource),
         (status = 400, description = "Missing consent, missing source, invalid name or unsupported script_item_id"),
         (status = 413, description = "Script text exceeds 1 MiB"),
         (status = 422, description = "The helper could not export a scene document from the script; nothing is kept")
@@ -59,8 +68,9 @@ const MAX_STDERR_CHARS: usize = 2000;
 pub async fn from_script(
     State(state): State<Arc<AppState>>,
     Json(mut request): Json<ProjectFromScriptRequest>,
-) -> Result<(StatusCode, Json<ProjectFromScriptResource>), ApiError> {
+) -> Result<Response, ApiError> {
     let source = validate_script_source(&mut request)?;
+    let limit_consent = request.limit_consent.take();
     let origin = request
         .origin
         .map(|value| value.trim().to_string())
@@ -77,19 +87,60 @@ pub async fn from_script(
 
     let repo_root = state.repo_root.clone();
     let workspace_root = state.current_workspace_root.clone();
-    let resource = tokio::task::spawn_blocking(move || {
-        build_project_from_script(
+    let limits_path = workspace_db_path(&state)?;
+    let outcome = tokio::task::spawn_blocking(move || {
+        let script_bytes = source.text.into_bytes();
+        let prepared = prepare_script_import(
             &repo_root,
             &workspace_root,
             &source.name,
-            source.text.into_bytes(),
+            script_bytes,
+        )?;
+        let content_sha256 = import_content_sha256(
+            "project_import",
+            &prepared,
             &project_name,
             &origin,
+        )?;
+        let policy = LimitsPolicy::load(&limits_path).map_err(map_policy_error)?;
+        let warnings = script_import_limit_warnings(
+            &policy,
+            prepared.script_bytes.len(),
+            &prepared.stl_assets,
+        );
+        if let Some(gate) = limit_approval::check_import_limits(
+            &limits_path,
+            &content_sha256,
+            &warnings,
+            &policy,
+            limit_consent,
+        )? {
+            return Ok(ScriptImportOutcome::Gate(gate));
+        }
+
+        build_project_from_prepared(
+            &workspace_root,
+            &project_name,
+            &origin,
+            prepared,
         )
+        .map(ScriptImportOutcome::Created)
     })
     .await
     .map_err(|error| ApiError::internal(format!("script project task failed: {error}")))??;
-    Ok((StatusCode::CREATED, Json(resource)))
+    match outcome {
+        ScriptImportOutcome::Created(resource) => {
+            Ok((StatusCode::CREATED, Json(resource)).into_response())
+        }
+        ScriptImportOutcome::Gate(resource) => {
+            Ok((StatusCode::CONFLICT, Json(resource)).into_response())
+        }
+    }
+}
+
+enum ScriptImportOutcome {
+    Created(ProjectFromScriptResource),
+    Gate(ProjectFromScriptLimitGateResource),
 }
 
 fn validate_script_source(
@@ -143,20 +194,41 @@ fn validate_script_source(
     Ok(source)
 }
 
-/// Evaluate only the authored scene in a request-owned temporary directory.
+pub(crate) enum ScriptPreviewCapture {
+    Scene(SceneDocument),
+    LimitGate(ProjectFromScriptLimitGateResource),
+}
+
+/// Evaluate the authored scene in a request-owned temporary directory and
+/// apply the same one-time script-size decision as project imports.
 pub(crate) async fn capture_script_preview(
     state: &AppState,
     mut request: ProjectFromScriptRequest,
     capture_slot: tokio::sync::OwnedSemaphorePermit,
-) -> Result<SceneDocument, ApiError> {
+) -> Result<ScriptPreviewCapture, ApiError> {
     let source = validate_script_source(&mut request)?;
+    let limit_consent = request.limit_consent.take();
     let repo_root = state.repo_root.clone();
     let workspace_root = state.current_workspace_root.clone();
+    let limits_path = workspace_db_path(state)?;
     tokio::task::spawn_blocking(move || {
         // Keep the slot until Python exits, even if the HTTP request is cancelled.
         let _capture_slot = capture_slot;
         let files = ScriptCaptureFiles::stage(&workspace_root, &source.name, source.text.as_bytes())?;
-        parse_exported_script_scene(export_script_scene(&repo_root, &files)?)
+        let scene = parse_exported_script_scene(export_script_scene(&repo_root, &files)?)?;
+        let content_sha256 = script_preview_content_sha256(&source.name, source.text.as_bytes())?;
+        let policy = LimitsPolicy::load(&limits_path).map_err(map_policy_error)?;
+        let warnings = script_import_limit_warnings(&policy, source.text.len(), &[]);
+        if let Some(gate) = limit_approval::check_import_limits(
+            &limits_path,
+            &content_sha256,
+            &warnings,
+            &policy,
+            limit_consent,
+        )? {
+            return Ok(ScriptPreviewCapture::LimitGate(gate));
+        }
+        Ok(ScriptPreviewCapture::Scene(scene))
     })
     .await
     .map_err(|error| ApiError::internal(format!("script preview task failed: {error}")))?
@@ -356,14 +428,21 @@ fn parse_exported_script_scene(value: Value) -> Result<SceneDocument, ApiError> 
     })
 }
 
-fn build_project_from_script(
+struct PreparedScriptImport {
+    script_name: String,
+    script_bytes: Vec<u8>,
+    scene_value: Value,
+    scene_document: SceneDocument,
+    fidelity: ScriptFidelityResource,
+    stl_assets: Vec<fullmag_application::OpaqueAsset>,
+}
+
+fn prepare_script_import(
     repo_root: &FsPath,
     workspace_root: &FsPath,
     script_name: &str,
     script_bytes: Vec<u8>,
-    project_name: &str,
-    origin: &str,
-) -> Result<ProjectFromScriptResource, ApiError> {
+) -> Result<PreparedScriptImport, ApiError> {
     let files = ScriptCaptureFiles::stage(workspace_root, script_name, &script_bytes)?;
     let private_dir = &files.directory.0;
     let mut scene_value = export_script_scene(repo_root, &files)?;
@@ -399,11 +478,126 @@ fn build_project_from_script(
     )?;
     imported_geometry_sources::patch_scene_asset_fields(&mut scene_value, &scene_document)?;
 
+    Ok(PreparedScriptImport {
+        script_name: script_name.to_string(),
+        script_bytes,
+        scene_value,
+        scene_document,
+        fidelity,
+        stl_assets,
+    })
+}
+
+#[derive(Serialize)]
+struct ScriptImportContentIdentity<'a> {
+    schema: &'static str,
+    operation: &'static str,
+    source_name: &'a str,
+    source_sha256: String,
+    project_name: Option<&'a str>,
+    origin: Option<&'a str>,
+    stl_assets: Vec<ScriptImportAssetIdentity<'a>>,
+}
+
+#[derive(Serialize)]
+struct ScriptImportAssetIdentity<'a> {
+    archive_path: &'a str,
+    size_bytes: usize,
+    sha256: String,
+}
+
+fn import_content_sha256(
+    operation: &'static str,
+    prepared: &PreparedScriptImport,
+    project_name: &str,
+    origin: &str,
+) -> Result<String, ApiError> {
+    let mut stl_assets = prepared
+        .stl_assets
+        .iter()
+        .map(|asset| ScriptImportAssetIdentity {
+            archive_path: asset.path(),
+            size_bytes: asset.bytes().len(),
+            sha256: format!("{:x}", Sha256::digest(asset.bytes())),
+        })
+        .collect::<Vec<_>>();
+    stl_assets.sort_by(|left, right| left.archive_path.cmp(right.archive_path));
+    let identity = ScriptImportContentIdentity {
+        schema: "fullmag.script-import-content.v1",
+        operation,
+        source_name: &prepared.script_name,
+        source_sha256: format!("{:x}", Sha256::digest(&prepared.script_bytes)),
+        project_name: Some(project_name),
+        origin: Some(origin),
+        stl_assets,
+    };
+    let bytes = serde_json::to_vec(&identity).map_err(|error| {
+        ApiError::internal(format!("failed to serialize script import identity: {error}"))
+    })?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn script_preview_content_sha256(source_name: &str, source_bytes: &[u8]) -> Result<String, ApiError> {
+    let identity = ScriptImportContentIdentity {
+        schema: "fullmag.script-import-content.v1",
+        operation: "script_preview",
+        source_name,
+        source_sha256: format!("{:x}", Sha256::digest(source_bytes)),
+        project_name: None,
+        origin: None,
+        stl_assets: Vec::new(),
+    };
+    let bytes = serde_json::to_vec(&identity).map_err(|error| {
+        ApiError::internal(format!("failed to serialize script preview identity: {error}"))
+    })?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn script_import_limit_warnings(
+    policy: &LimitsPolicy,
+    source_bytes: usize,
+    stl_assets: &[fullmag_application::OpaqueAsset],
+) -> Vec<LimitWarning> {
+    let mut warnings = Vec::new();
+    if let Some(warning) = policy.maximum_warning(
+        LimitId::ScriptImportBytes,
+        source_bytes as u64,
+        None,
+    ) {
+        warnings.push(warning);
+    }
+    for asset in stl_assets {
+        if let Some(warning) = policy.maximum_warning(
+            LimitId::StlImportBytes,
+            asset.bytes().len() as u64,
+            None,
+        ) {
+            warnings.push(warning);
+        }
+    }
+    warnings
+}
+
+fn build_project_from_prepared(
+    workspace_root: &FsPath,
+    project_name: &str,
+    origin: &str,
+    prepared: PreparedScriptImport,
+) -> Result<ProjectFromScriptResource, ApiError> {
+    let PreparedScriptImport {
+        script_name,
+        script_bytes,
+        scene_value,
+        scene_document,
+        fidelity,
+        stl_assets,
+    } = prepared;
+
     // 3. Build the project: scene, embedded script, metadata, provenance.
     let sha256 = format!("{:x}", Sha256::digest(&script_bytes));
     let sha12 = &sha256[..12];
     let exported_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-    let script_leaf = script_name.rsplit(['/', '\\']).next().unwrap_or(script_name);
+    let script_leaf = script_name.rsplit(['/', '\\']).next().unwrap_or(&script_name);
 
     let mut application = ProjectApplication::new(FileProjectRepository::new());
     let created = application
@@ -904,6 +1098,19 @@ fn compare_lowered(original: &Value, rendered: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unset_script_and_stl_import_budgets_leave_the_preflight_empty() {
+        let policy = LimitsPolicy::default();
+        let stl = fullmag_application::OpaqueAsset::new(
+            "project/assets/surface.stl",
+            vec![0_u8; 8],
+            None,
+        )
+        .unwrap();
+
+        assert!(script_import_limit_warnings(&policy, 128, &[stl]).is_empty());
+    }
 
     #[test]
     fn comparison_checks_source_cut_and_stage_current_parameters_exactly() {

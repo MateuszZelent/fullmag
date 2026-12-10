@@ -164,8 +164,21 @@ export const ANALYSIS_FREQUENCY_DOMAIN_EIGEN_SPECTRUM_V3_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/frequency-domain/eigen/spectrum.v3",
 );
 
+export const RUN_EIGEN_FOURIER_SPECTRUM_V2_PATH = openApiV2Path(
+  "/v2/analysis/runs/{run_id}/frequency-domain/eigen/fourier-spectrum.v2",
+);
+export const RUN_EIGEN_FOURIER_QUERY_PATH = openApiV2Path(
+  "/v2/analysis/runs/{run_id}/frequency-domain/eigen/fourier-query",
+);
+export const SESSION_EIGEN_FOURIER_QUERY_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-query",
+);
+
 export const ANALYSIS_FREQUENCY_DOMAIN_EIGEN_FOURIER_SPECTRUM_V1_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v1",
+);
+export const ANALYSIS_FREQUENCY_DOMAIN_EIGEN_FOURIER_SPECTRUM_V2_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/frequency-domain/eigen/fourier-spectrum.v2",
 );
 
 export const ANALYSIS_FREQUENCY_DOMAIN_EIGEN_FIELD_SWEEP_PATH = openApiV2Path(
@@ -1368,7 +1381,16 @@ export const WORKSPACE_ITEM_HISTORY_PATH = openApiV2Path(
 export const WORKSPACE_ITEM_FRAMES_PATH = openApiV2Path(
   "/v2/workspace/items/{id}/frames",
 );
+export const WORKSPACE_ARCHIVED_RESULTS_PATH = openApiV2Path(
+  "/v2/workspace/archived-results",
+);
+export const WORKSPACE_ARCHIVED_RESULT_RESTORE_PATH = openApiV2Path(
+  "/v2/workspace/archived-results/{id}/restore",
+);
 export const WORKSPACE_SETTING_PATH = openApiV2Path("/v2/workspace/settings/{key}");
+export const WORKSPACE_LIMITS_PATH = openApiV2Path("/v2/workspace/limits");
+export const SESSION_LIMIT_APPROVALS_PATH = openApiV2Path("/v2/sessions/current/workspace/limit-approvals");
+export const SESSION_LIMIT_APPROVAL_PATH = openApiV2Path("/v2/sessions/current/workspace/limit-approvals/{id}");
 export const WORKSPACE_ROOTS_PATH = openApiV2Path("/v2/workspace/roots");
 export const WORKSPACE_SCAN_PATH = openApiV2Path("/v2/workspace/scan");
 

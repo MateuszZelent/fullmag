@@ -87,6 +87,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Preserve exact source identity
         run: git rev-parse HEAD
+      - name: Validate finite-cross-section periodic airboxes on every axis
+        run: |
+          set -o pipefail
+          test_name=validation::tests::finite_cross_section_periodic_airbox_scene_accepts_each_rank_one_or_two_axis_set
+          cargo test --locked -p fullmag-authoring --lib "$test_name" -- --exact | tee "$RUNNER_TEMP/finite-periodic-axes.log"
+          grep -F "$test_name ... ok" "$RUNNER_TEMP/finite-periodic-axes.log"
       - name: Validate actual scene solver policy round-trip
         run: |
           set -o pipefail

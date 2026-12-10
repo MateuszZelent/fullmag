@@ -1157,6 +1157,12 @@ export type ProjectFromScriptRequest =
   components["schemas"]["ProjectFromScriptRequest"];
 export type ProjectFromScriptResource =
   components["schemas"]["ProjectFromScriptResource"];
+export type ProjectFromScriptLimitConsent =
+  components["schemas"]["ProjectFromScriptLimitConsent"];
+export type ProjectFromScriptLimitConsentAction =
+  components["schemas"]["ProjectFromScriptLimitConsentAction"];
+export type ProjectFromScriptLimitGateResource =
+  components["schemas"]["ProjectFromScriptLimitGateResource"];
 export type ProjectScriptImportResource =
   components["schemas"]["ProjectScriptImportResource"];
 export type ScriptFidelityResource =
@@ -1609,11 +1615,7 @@ export type ExecutionProfileCatalogQuery = NonNullable<paths["/v2/platform/compu
 export type OutputStorageDefaultsRequest = components["schemas"]["OutputStorageDefaultsRequest"];
 export type OutputStorageSettings = components["schemas"]["OutputStorageSettingsSchema"];
 
-/**
- * Request shapes of the workspace database routes. The answers are returned
- * as `unknown` and validated by the start screen's parsers
- * (modules/start/model/workspaceApiTypes.ts) until generated types replace both.
- */
+/** Query shape of the workspace item list, whose legacy response remains runtime-validated. */
 export interface WorkspaceItemsQuery {
   readonly kind?: "all" | "project" | "script" | "result";
   readonly sort?: "last_used" | "name" | "modified" | "use_count";
@@ -1621,6 +1623,10 @@ export interface WorkspaceItemsQuery {
   readonly limit?: number;
   readonly includeMissing?: boolean;
 }
+
+export type WorkspaceArchivedResult = components["schemas"]["WorkspaceArchivedResult"];
+export type WorkspaceArchivedResultList = components["schemas"]["WorkspaceArchivedResultList"];
+export type WorkspaceItem = components["schemas"]["WorkspaceItem"];
 
 export interface WorkspaceRootWire {
   readonly path: string;
@@ -1648,3 +1654,9 @@ export type SceneMaterialResource = components["schemas"]["SceneMaterialResource
 
 export type SavedPlanarQuery = components["schemas"]["SavedPlanarQuery"];
 export type SavedPlanarResource = components["schemas"]["SavedPlanarResource"];
+
+export type WorkspaceLimitsResource = components["schemas"]["WorkspaceLimitsResource"];
+export type WorkspaceLimitsPatch = components["schemas"]["WorkspaceLimitsPatch"];
+export type WorkspaceLimitChange = components["schemas"]["WorkspaceLimitChange"];
+export type LimitApprovalResource = components["schemas"]["LimitApprovalResource"];
+export type LimitDecisionRequest = components["schemas"]["LimitDecisionRequest"];

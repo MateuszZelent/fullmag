@@ -186,6 +186,13 @@ pub fn recover_worker_inbox(
     claim: &fullmag_application::TaskClaim,
 ) -> Result<fullmag_application::WorkerCommandInbox> {
     let _transaction = store.write_transaction()?;
+    read_worker_inbox(store, claim)
+}
+
+fn read_worker_inbox(
+    store: &SessionStore,
+    claim: &fullmag_application::TaskClaim,
+) -> Result<fullmag_application::WorkerCommandInbox> {
     let catalog = store
         .read_run_catalog(claim.run_id.as_str())?
         .context("worker inbox run missing")?;
@@ -512,6 +519,17 @@ pub fn recover_coordinator_readonly(
 ) -> Result<RecoveredCoordinator> {
     recover_coordinator_with_journal(store, claim, ||
         store.read_coordinator_journal_readonly(claim.run_id.as_str(), transaction))
+}
+
+/// Replay the coordinator and its applied commands under the same shared fence.
+pub fn recover_coordinator_with_inbox_readonly(
+    store: &SessionStore,
+    claim: &fullmag_application::TaskClaim,
+    transaction: &fullmag_session::ReadTransaction,
+) -> Result<(RecoveredCoordinator, fullmag_application::WorkerCommandInbox)> {
+    let coordinator = recover_coordinator_readonly(store, claim, transaction)?;
+    let inbox = read_worker_inbox(store, claim)?;
+    Ok((coordinator, inbox))
 }
 
 /// Caller already holds this store handle's native writer.

@@ -77,6 +77,33 @@ export interface SpatialFemSurfaceFieldData {
   readonly frequencyHz?: number;
 }
 
+export function rotateModeVectorPhase(vB: ComplexModeVector, theta: number) {
+  const cosT = Math.cos(theta);
+  const sinT = Math.sin(theta);
+  const lenB = vB.reX.length;
+  const rReX = new Float64Array(lenB);
+  const rImX = new Float64Array(lenB);
+  const rReY = new Float64Array(lenB);
+  const rImY = new Float64Array(lenB);
+  const rReZ = new Float64Array(lenB);
+  const rImZ = new Float64Array(lenB);
+  for (let i = 0; i < lenB; i += 1) {
+    const bxr = vB.reX[i] ?? 0;
+    const bxi = vB.imX[i] ?? 0;
+    const byr = vB.reY[i] ?? 0;
+    const byi = vB.imY[i] ?? 0;
+    const bzr = vB.reZ[i] ?? 0;
+    const bzi = vB.imZ[i] ?? 0;
+    rReX[i] = bxr * cosT - bxi * sinT;
+    rImX[i] = bxr * sinT + bxi * cosT;
+    rReY[i] = byr * cosT - byi * sinT;
+    rImY[i] = byr * sinT + byi * cosT;
+    rReZ[i] = bzr * cosT - bzi * sinT;
+    rImZ[i] = bzr * sinT + bzi * cosT;
+  }
+  return { reX: rReX, imX: rImX, reY: rReY, imY: rImY, reZ: rReZ, imZ: rImZ };
+}
+
 export type SpatialModeFieldData = SpatialRegularGridFieldData | SpatialFemSurfaceFieldData;
 
 export interface AspectViewportBox {
@@ -2011,30 +2038,7 @@ export function computeModeSliceDifference(
     if (normC > 1e-15) {
       const theta = Math.atan2(innerIm, innerRe);
       appliedGlobalPhaseGaugeRad = theta;
-      const cosT = Math.cos(theta);
-      const sinT = Math.sin(theta);
-      const lenB = vB.reX.length;
-      const rReX = new Float64Array(lenB);
-      const rImX = new Float64Array(lenB);
-      const rReY = new Float64Array(lenB);
-      const rImY = new Float64Array(lenB);
-      const rReZ = new Float64Array(lenB);
-      const rImZ = new Float64Array(lenB);
-      for (let i = 0; i < lenB; i += 1) {
-        const bxr = vB.reX[i] ?? 0;
-        const bxi = vB.imX[i] ?? 0;
-        const byr = vB.reY[i] ?? 0;
-        const byi = vB.imY[i] ?? 0;
-        const bzr = vB.reZ[i] ?? 0;
-        const bzi = vB.imZ[i] ?? 0;
-        rReX[i] = bxr * cosT - bxi * sinT;
-        rImX[i] = bxr * sinT + bxi * cosT;
-        rReY[i] = byr * cosT - byi * sinT;
-        rImY[i] = byr * sinT + byi * cosT;
-        rReZ[i] = bzr * cosT - bzi * sinT;
-        rImZ[i] = bzr * sinT + bzi * cosT;
-      }
-      effectiveVectorB = { reX: rReX, imX: rImX, reY: rReY, imY: rImY, reZ: rReZ, imZ: rImZ };
+      effectiveVectorB = rotateModeVectorPhase(vB, theta);
     }
   }
 

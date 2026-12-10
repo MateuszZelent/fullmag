@@ -138,6 +138,13 @@ static void build_recovery_transfer(Context &ctx, DemagRecoveryWorkspace &worksp
     const bool dg0_lumped = ctx.material_fields.runtime &&
         ctx.material_fields.runtime->has_elementwise_ms() &&
         !ctx.exchange.mfem.use_consistent_mass;
+    const bool nodal_ms = !dg0_lumped && !ctx.material_fields.Ms_field.empty();
+    const auto ms_at_node = [&](size_t node) {
+        return scalar_field_value(
+            ctx.material_fields.Ms_field,
+            node,
+            ctx.material_fields.material.saturation_magnetisation);
+    };
     uint64_t bytes = 0, nnz = 0;
     for (int family = 0; family < 2; ++family) {
         for (int component = 0; component < 3; ++component) {
@@ -162,7 +169,8 @@ static void build_recovery_transfer(Context &ctx, DemagRecoveryWorkspace &worksp
                 shape.SetSize(state_dofs.Size());
                 dshape.SetSize(potential_dofs.Size(), 3);
                 const bool center_tetra = potential_fe->GetOrder() == 1 &&
-                    potential_fe->GetGeomType() == mfem::Geometry::TETRAHEDRON;
+                    potential_fe->GetGeomType() == mfem::Geometry::TETRAHEDRON &&
+                    !nodal_ms;
                 const auto &rule = mfem::IntRules.Get(potential_fe->GetGeomType(),
                                                      2 * potential_fe->GetOrder());
                 const int point_count = center_tetra ? 1 : rule.GetNPoints();
@@ -176,20 +184,36 @@ static void build_recovery_transfer(Context &ctx, DemagRecoveryWorkspace &worksp
                     }
                     potential_fe->CalcPhysDShape(*transformation, dshape);
                     if (!center_tetra) state_fe->CalcShape(point, shape);
+                    double ms_q = ms_scale;
+                    if (family == 0 && nodal_ms) {
+                        ms_q = 0.0;
+                        for (int local = 0; local < state_dofs.Size(); ++local) {
+                            const size_t node = static_cast<size_t>(transfer_dof_index(state_dofs[local]));
+                            ms_q += shape[local] * transfer_dof_sign(state_dofs[local]) *
+                                ms_at_node(node);
+                        }
+                    }
                     for (int j = 0; j < state_dofs.Size(); ++j) {
                         const int node = transfer_dof_index(state_dofs[j]);
-                        const double weight = (center_tetra
+                        const double shape_weight = (center_tetra
                             ? jacobian / 6.0 / state_dofs.Size()
-                            : point.weight * jacobian * shape(j)) * ms_scale;
-                        if (!std::isfinite(weight)) {
+                            : point.weight * jacobian * shape(j));
+                        const double denominator_ms = family == 0 && nodal_ms
+                            ? ms_at_node(static_cast<size_t>(node))
+                            : ms_scale;
+                        const double denominator_weight = shape_weight * denominator_ms;
+                        const double numerator_weight = shape_weight *
+                            (family == 0 && nodal_ms ? ms_q : ms_scale);
+                        if (!std::isfinite(denominator_weight) ||
+                            !std::isfinite(numerator_weight)) {
                             throw std::runtime_error("Poisson demag recovery requires finite combined quadrature weights");
                         }
                         if (component == 0) {
-                            (family == 0 ? physical_weight : visual_weight)[static_cast<size_t>(node)] += weight;
+                            (family == 0 ? physical_weight : visual_weight)[static_cast<size_t>(node)] += denominator_weight;
                         }
                         for (int i = 0; i < potential_dofs.Size(); ++i) {
                             cpu_transfer_add(*matrix, node, transfer_dof_index(potential_dofs[i]),
-                                -weight * dshape(i, component) * transfer_dof_sign(potential_dofs[i]));
+                                -numerator_weight * dshape(i, component) * transfer_dof_sign(potential_dofs[i]));
                         }
                     }
                 }
@@ -334,6 +358,13 @@ static bool recover_demag_poisson_field_impl(
     const bool dg0_lumped = ctx.material_fields.runtime &&
         ctx.material_fields.runtime->has_elementwise_ms() &&
         !ctx.exchange.mfem.use_consistent_mass;
+    const bool nodal_ms = !dg0_lumped && !ctx.material_fields.Ms_field.empty();
+    const auto ms_at_node = [&](size_t node) {
+        return scalar_field_value(
+            ctx.material_fields.Ms_field,
+            node,
+            ctx.material_fields.material.saturation_magnetisation);
+    };
 
     auto accumulate_element = [&](int elem,
                                   std::vector<double> &field_accum,
@@ -371,7 +402,8 @@ static bool recover_demag_poisson_field_impl(
         // One CalcPhysDShape call suffices; distribute equally to all 4 nodes
         // weighted by element volume / 4.
         if (potential_fe->GetOrder() == 1 &&
-            potential_fe->GetGeomType() == mfem::Geometry::TETRAHEDRON) {
+            potential_fe->GetGeomType() == mfem::Geometry::TETRAHEDRON &&
+            !nodal_ms) {
             const mfem::IntegrationPoint &ip0 =
                 mfem::Geometries.GetCenter(potential_fe->GetGeomType());
             T->SetIntPoint(&ip0);
@@ -463,6 +495,16 @@ static bool recover_demag_poisson_field_impl(
             }
 
             state_fe->CalcShape(ip, state_shape);
+            double ms_q = phys_ms;
+            if (magnetic_element && nodal_ms) {
+                ms_q = 0.0;
+                for (int local = 0; local < state_ndof; ++local) {
+                    const int gdof = state_dofs[local] >= 0
+                        ? state_dofs[local] : -1 - state_dofs[local];
+                    const double sign = state_dofs[local] >= 0 ? 1.0 : -1.0;
+                    ms_q += sign * state_shape(local) * ms_at_node(static_cast<size_t>(gdof));
+                }
+            }
             for (int i = 0; i < state_ndof; ++i) {
                 const int gdof = state_dofs[i] >= 0
                     ? state_dofs[i] : -1 - state_dofs[i];
@@ -471,6 +513,9 @@ static bool recover_demag_poisson_field_impl(
                 }
                 const double phi_w = state_shape(i) * w;
                 const size_t node = static_cast<size_t>(gdof);
+                const double denominator_ms = nodal_ms
+                    ? ms_at_node(node)
+                    : phys_ms;
                 const double hx = -grad_u[0] * phi_w;
                 const double hy = -grad_u[1] * phi_w;
                 const double hz = -grad_u[2] * phi_w;
@@ -488,10 +533,10 @@ static bool recover_demag_poisson_field_impl(
                         field_accum,
                         weight_accum,
                         node,
-                        hx * phys_ms,
-                        hy * phys_ms,
-                        hz * phys_ms,
-                        phi_w * phys_ms,
+                        hx * ms_q,
+                        hy * ms_q,
+                        hz * ms_q,
+                        phi_w * denominator_ms,
                         atomic_updates);
                 }
             }

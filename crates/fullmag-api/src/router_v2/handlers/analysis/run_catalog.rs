@@ -33,8 +33,9 @@ use crate::modal_artifact_source::{
     MAX_MODAL_MANIFEST_CONTROL_BYTES,
 };
 use crate::router_v2::handlers::analysis::frequency_domain::{
-    decode_frequency_domain_artifact_payload, FrequencyDomainArtifactGenerationStatus,
-    FrequencyDomainJsonArtifactResource,
+    decode_frequency_domain_artifact_payload, evaluate_fourier_k_query_from_source,
+    EigenFourierKQueryParams, EigenFourierKQueryResponse,
+    FrequencyDomainArtifactGenerationStatus, FrequencyDomainJsonArtifactResource,
 };
 use crate::router_v2::handlers::analysis::results::{
     resolve_worker_attempt_analysis_dir, MAX_RESULT_ARTIFACT_BYTES,
@@ -235,6 +236,7 @@ fn inspect_modal_source_summary(source: &ModalArtifactSource) -> ModalSourceSumm
     let mut k_point_count: Option<usize> = None;
 
     for fourier_rel in [
+        "eigen/fourier_spectrum.v2.json",
         "eigen/fourier_spectrum.v1.json",
         "eigen/fourier-spectrum.v1.json",
     ] {
@@ -1394,6 +1396,97 @@ pub async fn get_sessionless_run_eigen_fourier_spectrum_v1(
     .await
 }
 
+/// `GET /v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-spectrum.v2`
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/frequency-domain/eigen/fourier-spectrum.v2",
+    params(("run_id" = String, Path), RunScopedFolderQuery),
+    responses(
+        (status = 200, description = "Run-scoped FEM normalized Fourier dispersion spectrum v2 I(k, f)", body = FrequencyDomainJsonArtifactResource),
+        (status = 404, description = "Run or Fourier spectrum v2 not found"),
+    ),
+    tag = "analysis"
+)]
+pub async fn get_sessionless_run_eigen_fourier_spectrum_v2(
+    State(state): State<Arc<AppState>>,
+    AxumPath(run_id): AxumPath<String>,
+    Query(query): Query<RunScopedFolderQuery>,
+) -> Result<Json<FrequencyDomainJsonArtifactResource>, ApiError> {
+    read_run_scoped_frequency_domain_json(
+        &state,
+        &run_id,
+        &query,
+        "frequency_domain_eigen_fourier_spectrum.v2",
+        &["eigen/fourier_spectrum.v2.json"],
+        "frequency-domain/eigen/fourier-spectrum.v2",
+    )
+    .await
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunScopedFourierKQuery {
+    #[serde(default)]
+    pub folder_path: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub kx: f64,
+    pub ky: f64,
+    pub kz: f64,
+    #[serde(default)]
+    pub f_min_hz: Option<f64>,
+    #[serde(default)]
+    pub f_max_hz: Option<f64>,
+    #[serde(default)]
+    pub component: Option<String>,
+    #[serde(default)]
+    pub cluster_tol_hz: Option<f64>,
+    #[serde(default)]
+    pub generation_id: Option<String>,
+}
+
+/// `GET /v2/analysis/runs/:run_id/frequency-domain/eigen/fourier-query`
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs/{run_id}/frequency-domain/eigen/fourier-query",
+    params(("run_id" = String, Path), RunScopedFolderQuery, EigenFourierKQueryParams),
+    responses(
+        (status = 200, description = "Run-scoped generation-pinned wavevector k mode candidate ranking", body = EigenFourierKQueryResponse),
+        (status = 404, description = "Run or Fourier spectrum not found"),
+        (status = 409, description = "Requested generation_id does not match run generation"),
+    ),
+    tag = "analysis"
+)]
+pub async fn query_sessionless_run_eigen_fourier_k(
+    State(state): State<Arc<AppState>>,
+    AxumPath(run_id): AxumPath<String>,
+    Query(query): Query<RunScopedFourierKQuery>,
+) -> Result<Json<EigenFourierKQueryResponse>, ApiError> {
+    let source = resolve_run_or_folder_modal_source(
+        &state,
+        &run_id,
+        query.folder_path.as_deref(),
+        query.project_id.as_deref(),
+    )
+    .await?;
+    let run_id_owned = run_id.clone();
+    let k_params = EigenFourierKQueryParams {
+        kx: query.kx,
+        ky: query.ky,
+        kz: query.kz,
+        f_min_hz: query.f_min_hz,
+        f_max_hz: query.f_max_hz,
+        component: query.component,
+        cluster_tol_hz: query.cluster_tol_hz,
+        generation_id: query.generation_id,
+    };
+    tokio::task::spawn_blocking(move || -> Result<EigenFourierKQueryResponse, ApiError> {
+        evaluate_fourier_k_query_from_source(&source, Some(run_id_owned), &k_params)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("run-scoped fourier k-query failed: {e}")))?
+    .map(Json)
+}
+
 /// `GET /v2/analysis/runs/:run_id/frequency-domain/eigen/spectrum.v2`
 #[utoipa::path(
     get,
@@ -1732,6 +1825,91 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(not_found_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn run_scoped_fourier_k_query_parses_numeric_query_and_detects_mode_field_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("session-store");
+        let store = SessionStore::open(&store_path).unwrap();
+        seed_run_with_fourier(&store, &store_path, "run-kquery", FmsTaskLifecycle::Succeeded, 2);
+
+        let eigen_dir = store_path
+            .join("runs")
+            .join("run-kquery")
+            .join("worker-attempts")
+            .join("task-eigen-run-kquery")
+            .join("attempt-1")
+            .join("epoch-1")
+            .join("analysis")
+            .join("eigen");
+        // Clear seeded Zarr mode files so only mode 0 has a backed field (via vector.bin)
+        // while mode 1 remains strictly spectrum-only.
+        let _ = std::fs::remove_dir_all(eigen_dir.join("mode_fields.zarr"));
+        let _ = std::fs::remove_file(eigen_dir.join("modes/sample_0000/mode_0001.json"));
+        std::fs::write(
+            eigen_dir.join("spectrum.v2.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": "eigen_spectrum.v2",
+                "samples": [{
+                    "sample_index": 0,
+                    "modes": [
+                        { "index": 0, "mode_field_available": true, "mode_field_id": "analysis:eigen:sample-0000:mode-0000" },
+                        { "index": 1, "mode_field_available": false }
+                    ]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mode_dir = eigen_dir.join("mode_fields/sample_0000/mode_0000");
+        std::fs::create_dir_all(&mode_dir).unwrap();
+        let vector: Vec<u8> = [1.0_f64, 0.0, 0.0, 0.0, 0.0, 0.0]
+            .into_iter()
+            .flat_map(f64::to_le_bytes)
+            .collect();
+        std::fs::write(mode_dir.join("vector.bin"), vector).unwrap();
+        let metadata_dir = eigen_dir.join("modes/sample_0000");
+        std::fs::create_dir_all(&metadata_dir).unwrap();
+        std::fs::write(
+            metadata_dir.join("mode_0000.json"),
+            serde_json::to_vec(&json!({
+                "value_kind": "complex_spatial_vector",
+                "component_basis": "global_xyz",
+                "component_count": 3,
+                "complex_pair_count": 3,
+                "payload_value_count": 6,
+                "compatibility_binary_payload_path": "eigen/mode_fields/sample_0000/mode_0000/vector.bin"
+            })).unwrap(),
+        ).unwrap();
+
+        let mut state = crate::router_v2::tests::test_app_state();
+        Arc::get_mut(&mut state).unwrap().submit_store_root = Some(store_path.clone());
+        let app = build_v2_router().with_state(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/analysis/runs/run-kquery/frequency-domain/eigen/fourier-query?kx=10000000&ky=0&kz=0&component=total")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(body["status"], "ready");
+        assert_eq!(body["run_id"], "run-kquery");
+        let candidates = body["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2);
+        let m0 = candidates.iter().find(|c| c["mode_index"] == 0).unwrap();
+        let m1 = candidates.iter().find(|c| c["mode_index"] == 1).unwrap();
+        assert_eq!(m0["field_available"], true);
+        assert_eq!(m1["field_available"], false);
     }
 
     #[tokio::test]
@@ -2107,6 +2285,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fourier_resp.status(), StatusCode::OK);
+
+        let query_path = format!(
+            "/v2/analysis/runs/{}/frequency-domain/eigen/fourier-query?kx=1000000&ky=0&kz=0&component=x",
+            fixture.run_id
+        );
+        let get_query = |generation: &str| {
+            Request::builder()
+                .uri(format!("{query_path}&generation_id={generation}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = app.clone()
+            .oneshot(get_query(&augmented_commit.generation_id))
+            .await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let query: serde_json::Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), 1024 * 1024).await.unwrap()
+        ).unwrap();
+        assert_eq!(query["generation_id"], augmented_commit.generation_id);
+        assert_eq!(query["resolved_k_index"], 1);
+        assert_eq!(query["candidates"][0]["mode_index"], 1);
+        let stale = app.clone()
+            .oneshot(get_query(&format!("sha256:{}", "0".repeat(64))))
+            .await.unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
 
         let datasets_resp = app
             .clone()

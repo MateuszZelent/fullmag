@@ -5,6 +5,11 @@ import { useCallback, useRef, useSyncExternalStore } from "react";
 import type { ModalWindowCompletenessInfo } from "@/modules/inspector/public";
 import type { PlotExportMode } from "@/shared/export-3d";
 import type {
+  BlochDispersionModePoint,
+  NativeBlochDispersionPayload,
+} from "@/shared/domain/analysis/blochDispersionLoader";
+import type { WavevectorAxisLabel } from "@/shared/domain/analysis/eigenWavevector";
+import type {
   DispersionModelId,
   DispersionPathKind,
   SafBilayerParams,
@@ -40,9 +45,22 @@ export const INITIAL_DISPERSION_WINDOW_DIAGNOSTICS_STATE: DispersionWindowDiagno
 
 export interface SelectedFourierMode {
   readonly modeIndex: number;
+  readonly modeId?: string;
   readonly frequencyGHz: number;
   readonly kCoordRadPerUm: number;
   readonly peakIntensity: number;
+  readonly runId?: string;
+  readonly generationId?: string;
+  readonly fieldAvailable?: boolean;
+  readonly phaseAlignmentRad?: number;
+  readonly requestedKRadPerM?: readonly [number, number, number];
+  readonly samplingMode?: "exact_grid_sample" | "nearest_grid_sample" | "exact_from_mode_fields";
+  readonly axisLabel?: WavevectorAxisLabel;
+  readonly kVectorRadPerM?: readonly [number, number, number];
+  /** Opposite-sign twin peak `-k` (rad/μm) when this `k=0` standing mode has symmetric `±k` spectral weight. */
+  readonly mirrorKCoordRadPerUm?: number | null;
+  /** True when the mode is a symmetric `k=0` standing wave with strong `±k` twin peaks. */
+  readonly isSymmetricStandingWave?: boolean;
 }
 
 export interface DispersionExportDialogState {
@@ -75,6 +93,8 @@ export interface DispersionModuleState {
   readonly selectedPoint: DispersionSelectedPoint | null;
   readonly exportDialog: DispersionExportDialogState | null;
   readonly nativeFourierSpectrum: NativeEigenFourierSpectrumPayload | null;
+  readonly nativeBlochDispersion: NativeBlochDispersionPayload | null;
+  readonly selectedBlochMode: BlochDispersionModePoint | null;
   readonly windowDiagnostics: DispersionWindowDiagnosticsState;
   // Interactive Fourier I(k, f) plot & colorbar controls (shared by plot card + right inspector)
   readonly fourierScale: "log" | "linear";
@@ -127,6 +147,8 @@ export const DEFAULT_DISPERSION_MODULE_STATE: DispersionModuleState = {
   selectedPoint: null,
   exportDialog: null,
   nativeFourierSpectrum: null,
+  nativeBlochDispersion: null,
+  selectedBlochMode: null,
   fourierScale: "log",
   fourierKernel: "gaussian",
   fourierComponent: "total",
@@ -224,7 +246,8 @@ export class DispersionModuleStore {
   } | null {
     if (
       this.syncedSpectrumKey === sourceKey &&
-      this.state.nativeFourierSpectrum !== null
+      (this.state.nativeFourierSpectrum !== null ||
+        this.state.nativeBlochDispersion !== null)
     ) {
       return null;
     }
@@ -246,11 +269,13 @@ export class DispersionModuleStore {
     const requestId = ++this.nextSpectrumRequestId;
     const controller = new AbortController();
     this.activeSpectrumFetch = { key: sourceKey, requestId, controller };
-    if (
-      this.syncedSpectrumKey !== sourceKey &&
-      this.state.nativeFourierSpectrum !== null
-    ) {
-      this.setNativeFourierSpectrum(null);
+    if (this.syncedSpectrumKey !== sourceKey) {
+      if (this.state.nativeFourierSpectrum !== null) {
+        this.setNativeFourierSpectrum(null);
+      }
+      if (this.state.nativeBlochDispersion !== null) {
+        this.setNativeBlochDispersion(null);
+      }
     }
     return { requestId, controller };
   }
@@ -260,6 +285,7 @@ export class DispersionModuleStore {
     sourceKey: string,
     payload: NativeEigenFourierSpectrumPayload | null,
     succeeded: boolean,
+    blochPayload?: NativeBlochDispersionPayload | null,
   ): boolean {
     if (this.activeSpectrumFetch?.requestId !== requestId) {
       return false;
@@ -267,6 +293,9 @@ export class DispersionModuleStore {
     this.activeSpectrumFetch = null;
     this.syncedSpectrumKey = succeeded ? sourceKey : null;
     this.setNativeFourierSpectrum(payload);
+    if (blochPayload !== undefined) {
+      this.setNativeBlochDispersion(blochPayload);
+    }
     return true;
   }
 
@@ -287,13 +316,15 @@ export class DispersionModuleStore {
     this.activeSpectrumFetch = null;
     this.syncedSpectrumKey = null;
     this.setNativeFourierSpectrum(null);
+    this.setNativeBlochDispersion(null);
   }
 
   clearTransientSelection(): void {
     if (
       this.state.selectedPoint === null &&
       this.state.f0GHz === null &&
-      this.state.selectedFourierMode === null
+      this.state.selectedFourierMode === null &&
+      this.state.selectedBlochMode === null
     ) {
       return;
     }
@@ -302,6 +333,7 @@ export class DispersionModuleStore {
       selectedPoint: null,
       f0GHz: null,
       selectedFourierMode: null,
+      selectedBlochMode: null,
     });
   }
 
@@ -315,6 +347,23 @@ export class DispersionModuleStore {
       fourierKMaxRadPerUm: null,
       fourierFMinGHz: null,
       fourierFMaxGHz: null,
+    });
+  }
+
+  setNativeBlochDispersion(payload: NativeBlochDispersionPayload | null): void {
+    if (this.state.nativeBlochDispersion === payload) return;
+    this.commit({
+      ...this.state,
+      nativeBlochDispersion: payload,
+      selectedBlochMode: null,
+    });
+  }
+
+  setSelectedBlochMode(mode: BlochDispersionModePoint | null): void {
+    if (this.state.selectedBlochMode?.id === mode?.id) return;
+    this.commit({
+      ...this.state,
+      selectedBlochMode: mode,
     });
   }
 

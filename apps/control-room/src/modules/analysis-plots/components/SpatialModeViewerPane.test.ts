@@ -26,6 +26,7 @@ import {
   resolveDominantVectorComponent,
   resolveSpatialFieldDataFromPayload,
   sampleModeColorRgb,
+  rotateModeVectorPhase,
   spatialFieldFromDecodedComplex,
   spatialRegularGridFromModeSlice2D,
   spatialRegularGridFromModeVolume3D,
@@ -34,6 +35,18 @@ import {
   type SpatialFemSurfaceFieldData,
   type SpatialRegularGridFieldData,
 } from "./spatialModeViewerModel";
+
+it("rotates the complex eigenmode to the Fourier phase reference without mutating the field", () => {
+  const re = Float64Array.of(0, 3);
+  const im = Float64Array.of(2, 4);
+  const input = { reX: re, reY: re, reZ: re, imX: im, imY: im, imZ: im };
+  const aligned = rotateModeVectorPhase(input, -Math.PI / 2);
+  expect(aligned.reX[0]).toBeCloseTo(2);
+  expect(aligned.imY[0]).toBeCloseTo(0);
+  expect(aligned.reZ[1]).toBeCloseTo(4);
+  expect(aligned.imZ[1]).toBeCloseTo(-3);
+  expect(input.imX[0]).toBe(2);
+});
 
 function createMockCanvas2D(): {
   ctx: Canvas2DRenderSurfaceLike;

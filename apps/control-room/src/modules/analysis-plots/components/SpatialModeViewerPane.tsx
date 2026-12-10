@@ -53,6 +53,7 @@ import {
   type StandaloneField3DGeometry,
 } from "@/modules/viewport-3d/public";
 import { useThemeRevision } from "@/shared/charts/useThemeRevision";
+import { formatBlochWavevector } from "@/shared/domain/analysis/eigenWavevector";
 import {
   captureElementCanvasesPng,
   captureElementCanvasesToCanvas,
@@ -121,6 +122,7 @@ import {
   resolveDominantVectorComponent,
   resolveSpatialFieldDataFromPayload,
   resolveSpatialThemeColors,
+  rotateModeVectorPhase,
   spatialFieldFromDecodedComplex,
   spatialFieldFromDecodedRealVector,
   toComplexMode3DSource,
@@ -279,7 +281,7 @@ function useResolvedSpatialField(
       return `study-result:${savedStudyStageResultPayloadLeaseId(ref.studyStageResult)}`;
     }
     if (!ref.runId || !ref.quantityId) return "";
-    return `${ref.id}|${ref.runId}|${ref.projectId ?? ""}|${ref.stageId ?? ""}|${ref.quantityId}|${ref.folderPath ?? ""}|${ref.snapshotId ?? ""}`;
+    return `${ref.id}|${ref.runId}|${ref.generationId ?? ""}|${ref.projectId ?? ""}|${ref.stageId ?? ""}|${ref.quantityId}|${ref.folderPath ?? ""}|${ref.snapshotId ?? ""}`;
   }, [api, cachedSync, ref]);
 
   useEffect(() => {
@@ -320,6 +322,7 @@ function useResolvedSpatialField(
         const useLiveSessionApi =
           !ref.folderPath &&
           !ref.projectId &&
+          !ref.generationId &&
           isAnalysisComplexField &&
           typeof api?.data?.fields?.vector === "function" &&
           Boolean(liveSessionScopeKey) &&
@@ -350,6 +353,7 @@ function useResolvedSpatialField(
               stageId: ref.stageId,
               snapshotId: isAnalysisComplexField ? undefined : ref.snapshotId,
               component: ref.component,
+              ...(ref.generationId ? { artifactGenerationId: ref.generationId } : {}),
               decode: true,
             },
             api ? { api } : undefined,
@@ -382,6 +386,7 @@ function useResolvedSpatialField(
                   projectId: ref.projectId,
                   stageId: ref.stageId,
                   snapshotId: isAnalysisComplexField ? undefined : ref.snapshotId,
+                  ...(ref.generationId ? { artifactGenerationId: ref.generationId } : {}),
                   decode: true,
                 },
                 api ? { api } : undefined,
@@ -460,14 +465,19 @@ function useResolvedSpatialField(
     };
   }, [activeLiveRunId, api, datasetRegistry, fetchKey, ref]);
 
+  const rawData = cachedSync ?? (fetchKey && fetched.key === fetchKey ? fetched.data : null);
+  const phase = ref?.phaseAlignmentRad ?? 0;
+  const aligned = useMemo(() => rawData && phase !== 0
+    ? { ...rawData, vector: rotateModeVectorPhase(rawData.vector, phase) }
+    : rawData, [rawData, phase]);
   if (cachedSync) {
-    return { data: cachedSync, loading: false, error: null };
+    return { data: aligned, loading: false, error: null };
   }
   if (!fetchKey) {
     return { data: null, loading: false, error: null };
   }
   if (fetched.key === fetchKey) {
-    return { data: fetched.data, loading: fetched.loading, error: fetched.error };
+    return { data: aligned, loading: fetched.loading, error: fetched.error };
   }
   return { data: null, loading: true, error: null };
 }
@@ -1708,6 +1718,12 @@ export function SpatialModeViewerPane({
     primaryResolved.data?.label ??
     (mode === "compare-ab" ? "Mode A vs B" : mode === "3d" ? "Analyze 3D" : "Analyze 2D");
   const freqBadge = formatFrequencyGHz(primaryRef?.frequencyHz ?? primaryResolved.data?.frequencyHz);
+  const kBadge =
+    primaryRef?.wavevectorLabel ??
+    (primaryRef?.kVectorRadPerM ? formatBlochWavevector(primaryRef.kVectorRadPerM) : null);
+  const secondaryKBadge =
+    secondaryRef?.wavevectorLabel ??
+    (secondaryRef?.kVectorRadPerM ? formatBlochWavevector(secondaryRef.kVectorRadPerM) : null);
   const discretizationTag =
     primaryResolved.data?.kind === "fem-surface"
       ? "FEM surface"
@@ -1737,6 +1753,11 @@ export function SpatialModeViewerPane({
             {titleLabel}
           </h3>
           {freqBadge ? <span className="fm-spatial-viewer__meta">{freqBadge}</span> : null}
+          {kBadge ? (
+            <span className="fm-spatial-viewer__meta" data-slot="spatial-viewer-k-badge">
+              {kBadge}
+            </span>
+          ) : null}
           <span className="fm-spatial-viewer__meta">{discretizationTag}</span>
         </div>
 
@@ -2122,6 +2143,7 @@ export function SpatialModeViewerPane({
               <div className="fm-spatial-viewer__compare-label">
                 <span>Mode A: {primaryRef?.label ?? "Primary"}</span>
                 {freqBadge ? <span>{freqBadge}</span> : null}
+                {kBadge ? <span>{kBadge}</span> : null}
               </div>
               <div
                 className={cn(
@@ -2150,6 +2172,7 @@ export function SpatialModeViewerPane({
                     )}
                   </span>
                 ) : null}
+                {secondaryKBadge ? <span>{secondaryKBadge}</span> : null}
               </div>
               {secondarySlice ? (
                 <div

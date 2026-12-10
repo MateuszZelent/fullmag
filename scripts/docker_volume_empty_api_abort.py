@@ -1,4 +1,4 @@
-"""Explicit stop and offline preservation of one empty, ownerless API abort.
+"""Explicit stop and offline preservation of an empty, unadmitted DEV generation.
 
 No owner is invented and no drain is claimed. The only lifecycle action is
 Docker stop of the exact pair admitted by the preview plan.
@@ -6,6 +6,7 @@ Docker stop of the exact pair admitted by the preview plan.
 from __future__ import annotations
 
 import base64
+from enum import Enum
 import hashlib
 import json
 from pathlib import Path
@@ -23,6 +24,39 @@ SHUTDOWN_ERROR = "no pinned runtime service owner was available for authenticate
 ERROR_PREFIX = "API binding did not become ready: "
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 TOKEN = re.compile(r"[0-9a-f]{32}\Z")
+
+
+class StopProfile(Enum):
+    API_ABORT = ("empty-api-abort", "absent")
+    SCHEDULER_TIMEOUT = ("scheduler-timeout", "failed")
+
+    def __init__(self, slug, owner_state):
+        self.phase = "stop-" + slug
+        self.plan_schema = "fullmag." + slug + "-stop-plan.v1"
+        self.archive_schema = "fullmag." + slug + "-fresh-state.v1"
+        self.receipt_key = slug.replace("-", "_")
+        self.owner_state = owner_state
+
+    def observe(self, control, backend, *, stopped=False):
+        if self is StopProfile.SCHEDULER_TIMEOUT:
+            from docker_volume_scheduler_timeout_probe import probe
+            return probe(control, backend, stopped=stopped)
+        return _probe(control, backend, stopped=stopped)
+
+    def verify_transition(self, before, after, image):
+        if self is StopProfile.SCHEDULER_TIMEOUT:
+            from docker_volume_scheduler_timeout_probe import validate_transition as verify
+        else:
+            verify = validate_transition
+        verify(before, after, image)
+
+
+def stop_profile(args):
+    if (getattr(args, "action", None) == "stop-scheduler-timeout-volume"
+            or getattr(args, "scheduler_timeout_stop", None) is not None
+            or getattr(args, "scheduler_timeout_stop_sha256", None) is not None):
+        return StopProfile.SCHEDULER_TIMEOUT
+    return StopProfile.API_ABORT
 
 
 def require(value, message):
@@ -283,12 +317,18 @@ def _development(control, args, selected):
             and previous["inputs"].get("script") is None and previous.get("startup") is None,
             "current development startup script is outside ownerless abort scope")
     sidecar = _read(control, root + "/process-failure.json")
-    process_contract(decode(sidecar))
+    process = decode(sidecar)
+    records = {}
+    if stop_profile(args) is StopProfile.SCHEDULER_TIMEOUT:
+        from docker_volume_scheduler_timeout_stop import development_records
+        records = development_records(control, selected, root, previous, document, process)
+    else:
+        process_contract(process)
     for role in ("backend", "frontend"):
         require(isinstance(previous.get(role + "_started_at"), str) and previous[role + "_started_at"],
                 "development does not pin both service incarnations")
     return previous, document, {"development_terminal_sha256": sha(raw), "compose_raw_sha256": sha(compose_raw),
-                                "process_failure_sha256": sha(sidecar)}
+                                "process_failure_sha256": sha(sidecar), **records}
 
 
 def _snapshot(control, args, selected, previous, document):
@@ -302,13 +342,13 @@ def _snapshot(control, args, selected, previous, document):
     return image, ids, actual
 
 
-def _assert_consumers(control, operation, ids):
+def _assert_consumers(control, operation, ids, phase=PHASE):
     from docker_volume_unclaimed_cancellation import _project_container_ids, _volume_consumer_ids
     # BuildControl itself authenticates labels, image, command, mount, and lease.
     helper = control._assert_live_operation_helper(operation)
     require(control._inspect_operation_helper(operation) == helper, "operation helper incarnation changed")
     require(helper == operation.get("helper_container_id") and isinstance(helper, str) and SHA.fullmatch(helper)
-            and operation["receipt"].get("phase") == PHASE, "new stop phase/helper differs")
+            and operation["receipt"].get("phase") == phase, "new stop phase/helper differs")
     # Activation/run-script and iteration producers use this same operation.lock
     # and active-token protocol. Historical backend script receipts are not leases.
     token = operation["receipt"].get("attempt")
@@ -353,16 +393,37 @@ def _probe(control, backend, *, stopped=False):
 def _plan(control, args, selected, operation):
     previous, document, records = _development(control, args, selected)
     image, ids, actual = _snapshot(control, args, selected, previous, document)
-    _assert_consumers(control, operation, ids)
-    guest = _probe(control, actual["backend"])
+    profile = stop_profile(args)
+    _assert_consumers(control, operation, ids, profile.phase)
+    if profile is StopProfile.SCHEDULER_TIMEOUT:
+        from docker_volume_dev import _retained_startup_enabled
+        require(not _retained_startup_enabled(actual["backend"])
+                and all(row.get("RestartCount") == 0 and row["State"].get("Status") == "running"
+                        and not any(row["State"].get(flag) for flag in ("Dead", "Paused", "Restarting"))
+                        for row in actual.values()), "service restarted, is paused, or enables startup activation")
+    guest = profile.observe(control, actual["backend"])
     require(guest["process_sha256"] == records["process_failure_sha256"], "live failure differs from development sidecar")
-    _assert_consumers(control, operation, ids)
-    body = {"schema": SCHEMA, "scope": _scope(control, args, selected), **records,
+    if profile is StopProfile.SCHEDULER_TIMEOUT:
+        import docker_volume_scheduler_timeout_probe as probe_module
+        import docker_volume_scheduler_timeout_stop as scheduler_stop
+        scheduler_stop.bind_guest(control, records, guest)
+        # Exercise the same read-only mounts and UID that will read the stopped
+        # generation before any process receives a signal.
+        probe_module.preflight_offline(control, actual["backend"], guest)
+        proof_digest = sha(Path(probe_module.__file__).read_bytes())
+        action = "preserve-failed-owner-and-empty-namespace"
+    else:
+        proof_digest = sha(PROBE.encode())
+        action = "preserve-shutdown-unknown-and-empty-namespace"
+    _assert_consumers(control, operation, ids, profile.phase)
+    body = {"schema": profile.plan_schema, "scope": _scope(control, args, selected), **records,
             "image_id": image, "services": {role: service_pin(row) for role, row in actual.items()},
-            "guest": guest, "controller_sha256": sha(Path(__file__).read_bytes()), "probe_sha256": sha(PROBE.encode()),
-            "actions": ["stop-exact-backend-and-frontend", "preserve-shutdown-unknown-and-empty-namespace"],
+            "guest": guest, "controller_sha256": sha(Path(__file__).read_bytes()), "probe_sha256": proof_digest,
+            "actions": ["stop-exact-backend-and-frontend", action],
             "claims": {"native_owner_ever_admitted": False, "drained": False, "solve_replayed": False,
                        "data_deleted": False, "lease_or_reservation_cleared": False}}
+    if profile is StopProfile.SCHEDULER_TIMEOUT:
+        body["development_validator_sha256"] = sha(Path(scheduler_stop.__file__).read_bytes())
     return {**body, "plan_sha256": sha(canonical(body))}, actual, document
 
 
@@ -374,9 +435,16 @@ def stop(args):
             and isinstance(args.config_sha256, str) and SHA.fullmatch(args.config_sha256), "invalid development/config pins")
     apply, preview = getattr(args, "apply", False), getattr(args, "preview", False)
     expected = getattr(args, "expected_plan_sha256", None)
-    require(type(apply) is bool and type(preview) is bool and apply != preview
-            and (isinstance(expected, str) and SHA.fullmatch(expected) if apply else expected is None),
-            "choose preview or explicit apply with exact plan SHA")
+    confirmation = getattr(args, "confirm_stopped", None)
+    if confirmation is not None:
+        require(stop_profile(args) is StopProfile.SCHEDULER_TIMEOUT and not apply and not preview
+                and isinstance(confirmation, str) and TOKEN.fullmatch(confirmation)
+                and isinstance(expected, str) and SHA.fullmatch(expected),
+                "confirmation needs the original scheduler stop attempt and plan SHA")
+    else:
+        require(type(apply) is bool and type(preview) is bool and apply != preview
+                and (isinstance(expected, str) and SHA.fullmatch(expected) if apply else expected is None),
+                "choose preview or explicit apply with exact plan SHA")
     require(type(args.port) is int and 1 <= args.port <= 65535, "invalid frontend port")
     require_host()
     selected, layout = _select_source(Path(args.repo_root).resolve(strict=True), args.source_root)
@@ -386,10 +454,14 @@ def stop(args):
     control = BuildControl(identity, helper)
     require(docker_capture("volume", "inspect", control.volume, allow_failure=True).returncode == 0,
             "selected control volume does not exist")
+    if confirmation is not None:
+        from docker_volume_scheduler_timeout_confirm import confirm_stopped
+        return confirm_stopped(control, args, selected)
     control.prepare()
+    profile = stop_profile(args)
     inputs = {"source_root": str(selected), "attempt": args.attempt, "config_sha256": args.config_sha256,
-              "empty_api_abort": True, "preview_only": preview}
-    with control.operation(PHASE, inputs) as operation:
+              profile.receipt_key: True, "preview_only": preview}
+    with control.operation(profile.phase, inputs) as operation:
         plan, actual, document = _plan(control, args, selected, operation)
         if apply:
             require(plan["plan_sha256"] == expected, "preview plan SHA changed; no stop issued")
@@ -402,8 +474,15 @@ def stop(args):
             fresh_plan, fresh_actual, _ = _plan(control, args, selected, operation)
             require(fresh_plan == plan, "pins changed immediately before Docker stop")
             ids = {role: row["Id"] for role, row in fresh_actual.items()}
+            if profile is StopProfile.SCHEDULER_TIMEOUT:
+                from docker_volume_scheduler_timeout_stop import record_intent
+                record_intent(control, operation, plan, ids)
+                _assert_consumers(control, operation, ids, profile.phase)
             operation["daemon_pending"] = True
-            docker_capture("stop", "--time", "60", ids["backend"], ids["frontend"], timeout=90)
+            # A diagnostic API is still alive after a scheduler timeout. Wait for
+            # its supervisor's normal shutdown; never escalate it to SIGKILL.
+            grace = "-1" if profile is StopProfile.SCHEDULER_TIMEOUT else "60"
+            docker_capture("stop", "--time", grace, ids["backend"], ids["frontend"], timeout=90)
             rows = decode_inspect(docker_capture("inspect", ids["backend"], ids["frontend"]).stdout)
             stopped = {role: rows[identifier] for role, identifier in ids.items()}
             for role, row in stopped.items():
@@ -411,22 +490,23 @@ def stop(args):
                 require(service_pin(row) == plan["services"][role] and state.get("Running") is False
                         and state.get("Pid") == 0 and state.get("OOMKilled") is False and type(state.get("ExitCode")) is int
                         and state["ExitCode"] == (1 if role == "backend" else 0), "stopped incarnation/exit differs")
-            after = _probe(control, stopped["backend"], stopped=True)
-            validate_transition(plan["guest"], after, plan["image_id"])
+            after = profile.observe(control, stopped["backend"], stopped=True)
+            profile.verify_transition(plan["guest"], after, plan["image_id"])
             control.write(operation["root"] + "/after.json", after)
             control.write(operation["root"] + "/stopped-services.json", stopped)
-            operation["receipt"].update(empty_api_abort_stopped=True, after_sha256=sha(canonical(after) + b"\n"),
+            operation["receipt"][profile.receipt_key + "_stopped"] = True
+            operation["receipt"].update(after_sha256=sha(canonical(after) + b"\n"),
                                         stopped_services_sha256=sha(canonical(stopped) + b"\n"))
             operation["daemon_pending"] = False
-        operation["receipt"].update(state="succeeded", stop_applied=apply, owner_state="absent",
+        operation["receipt"].update(state="succeeded", stop_applied=apply, owner_state=profile.owner_state,
                                     process_outcome="shutdown_unknown" if apply else "failed_outcome_retained",
                                     data_deleted=False, solve_replayed=False)
         stop_attempt = operation["receipt"]["attempt"]
-    raw = _read(control, PHASE + "/attempts/" + stop_attempt + "/terminal.json")
+    raw = _read(control, profile.phase + "/attempts/" + stop_attempt + "/terminal.json")
     return {"state": "stopped-confirmed" if apply else "preview-passed", "stop_applied": apply,
             "plan_sha256": plan["plan_sha256"], "stop_attempt": stop_attempt, "stop_terminal_sha256": sha(raw),
             "backend_container_id": actual["backend"]["Id"], "frontend_container_id": actual["frontend"]["Id"],
-            "native_owner": "absent", "process_outcome": "shutdown_unknown" if apply else "failed_outcome_retained"}
+            "native_owner": profile.owner_state, "process_outcome": "shutdown_unknown" if apply else "failed_outcome_retained"}
 
 
 def decode_inspect(raw):
@@ -442,15 +522,26 @@ def decode_inspect(raw):
 
 def fresh_pin(args, *, recreate_services, restart_idle_service=False, stop_after_drain=False,
               resume_recreation_id=None, refresh_frontend_service=False, retire_only=False):
-    token, digest = (getattr(args, key, None) for key in ("empty_api_abort_stop", "empty_api_abort_stop_sha256"))
-    require(bool(token) == bool(digest), "fresh-state needs paired empty-abort stop pins")
+    profile = stop_profile(args)
+    if profile is StopProfile.SCHEDULER_TIMEOUT:
+        require(not any(getattr(args, key, None) for key in (
+            "empty_api_abort_stop", "empty_api_abort_stop_sha256", "prelaunch_failure_stop",
+            "prelaunch_failure_stop_sha256", "prepared_quarantine_sha256", "abandoned_diagnostic_proof",
+            "abandoned_diagnostic_proof_sha256", "pending_recovery_successor", "pending_recovery_successor_sha256",
+            "helper_source_root", "helper_source_commit", "native_contract", "migrate_host_capacity",
+            "readonly_result_archive_request", "readonly_result_archive_request_sha256", "fresh_storage_root",
+            "resume_recreation", "network_subnet", "include_untracked")),
+            "scheduler timeout only permits archiving the stopped generation in place")
+    token, digest = (getattr(args, profile.receipt_key + suffix, None)
+                     for suffix in ("_stop", "_stop_sha256"))
+    require((token is None) == (digest is None), "fresh-state needs paired stop pins")
     if token is None:
         return None
     require(isinstance(token, str) and TOKEN.fullmatch(token) and isinstance(digest, str) and SHA.fullmatch(digest),
             "empty-abort stop identity is malformed")
     require(recreate_services and getattr(args, "fresh_state", False) is True
             and not restart_idle_service and not stop_after_drain and resume_recreation_id is None
-            and not refresh_frontend_service and not retire_only
+            and not refresh_frontend_service and retire_only == (profile is StopProfile.SCHEDULER_TIMEOUT)
             and not any(getattr(args, key, None) for key in (
                 "script", "recovery_authorization", "native_terminal_stop", "native_terminal_stop_sha256",
                 "terminal_observation_stop", "terminal_observation_proof", "terminal_observation_proof_sha256",
@@ -465,19 +556,23 @@ def validate_fresh(control, args, selected, actual, pin):
     token, expected_sha = pin
     require(isinstance(token, str) and TOKEN.fullmatch(token) and isinstance(expected_sha, str) and SHA.fullmatch(expected_sha),
             "fresh receipt pins are malformed")
-    root = PHASE + "/attempts/" + token + "/"
+    profile = stop_profile(args)
+    root = profile.phase + "/attempts/" + token + "/"
     terminal_raw = _read(control, root + "terminal.json")
     stop = decode(terminal_raw)
-    require(sha(terminal_raw) == expected_sha and _read(control, root + "receipt.json") == terminal_raw,
+    receipt_raw = _read(control, root + "receipt.json")
+    confirmed = profile is StopProfile.SCHEDULER_TIMEOUT and stop.get("reconciled_without_signal") is True
+    require(sha(terminal_raw) == expected_sha
+            and (sha(receipt_raw) == stop.get("original_receipt_sha256") if confirmed else receipt_raw == terminal_raw),
             "stop terminal raw SHA/receipt differs")
-    require(stop.get("schema") == "fullmag.docker-build-operation.v1" and stop.get("phase") == PHASE
+    require(stop.get("schema") == "fullmag.docker-build-operation.v1" and stop.get("phase") == profile.phase
             and stop.get("attempt") == token and stop.get("state") == "succeeded"
-            and stop.get("empty_api_abort_stopped") is True and stop.get("stop_applied") is True
-            and stop.get("owner_state") == "absent" and stop.get("process_outcome") == "shutdown_unknown"
+            and stop.get(profile.receipt_key + "_stopped") is True and stop.get("stop_applied") is True
+            and stop.get("owner_state") == profile.owner_state and stop.get("process_outcome") == "shutdown_unknown"
             and stop.get("compose_project") == control.project and stop.get("control_volume") == control.volume
             and stop.get("control_namespace", "") == control.namespace
             and stop.get("namespace_registry_sha256") == control.namespace_registry_sha256
-            and stop.get("inputs", {}).get("empty_api_abort") is True
+            and stop.get("inputs", {}).get(profile.receipt_key) is True
             and stop.get("inputs", {}).get("preview_only") is False
             and stop.get("inputs", {}).get("attempt") == args.attempt
             and stop.get("inputs", {}).get("source_root") == str(selected)
@@ -486,22 +581,46 @@ def validate_fresh(control, args, selected, actual, pin):
             "stop was not this scope's successful explicit empty-abort apply")
     plan = decode(_read(control, root + "plan.json"))
     body = {key: value for key, value in plan.items() if key != "plan_sha256"}
-    require(plan.get("schema") == SCHEMA and plan.get("plan_sha256") == sha(canonical(body)) == stop.get("plan_sha256")
+    require(plan.get("schema") == profile.plan_schema and plan.get("plan_sha256") == sha(canonical(body)) == stop.get("plan_sha256")
             and plan.get("scope") == _scope(control, args, selected), "stop plan digest/scope differs")
     previous, document, records = _development(control, args, selected)
     require(all(plan.get(key) == value for key, value in records.items()), "original development records changed")
+    if profile is StopProfile.SCHEDULER_TIMEOUT:
+        from docker_volume_scheduler_timeout_stop import stop_intent
+        helper = stop.get("helper_container_id")
+        require(isinstance(helper, str) and SHA.fullmatch(helper), "stop has no original helper ID")
+        ids = {role: row["Id"] for role, row in actual.items()}
+        expected = stop_intent(plan["scope"], token, helper, plan["plan_sha256"], plan["image_id"], ids)
+        raw_intent = _read(control, root + "stop-intent.json")
+        require(sha(raw_intent) == stop.get("stop_intent_sha256") and raw_intent == canonical(expected) + b"\n",
+                "stop intent digest, scope, helper or services differ")
+    if confirmed:
+        from docker_volume_scheduler_timeout_confirm import validate_confirmed_archive
+        validate_confirmed_archive(control, root.rstrip("/"), receipt_raw, stop, plan, actual)
+    else:
+        _validate_stopped_evidence(control, root, stop, plan, actual, profile)
+    return {"schema": profile.archive_schema, "stop_attempt": token,
+            "stop_terminal_sha256": expected_sha, "plan_sha256": plan["plan_sha256"],
+            "process_outcome": "shutdown_unknown", "native_owner": profile.owner_state}
+
+
+
+def _validate_stopped_evidence(control, root, stop, plan, actual, profile):
     after_raw, stopped_raw = _read(control, root + "after.json"), _read(control, root + "stopped-services.json")
     require(sha(after_raw) == stop.get("after_sha256") and sha(stopped_raw) == stop.get("stopped_services_sha256"),
             "post-stop proof CAS differs")
     after, stopped = decode(after_raw), decode(stopped_raw)
-    validate_transition(plan["guest"], after, plan["image_id"])
+    profile.verify_transition(plan["guest"], after, plan["image_id"])
     require(set(stopped) == set(actual) == {"backend", "frontend"}, "fresh service set differs")
     for role, now in actual.items():
         require(service_pin(now) == service_pin(stopped[role]) == plan["services"][role]
                 and now.get("State", {}).get("Running") is False and now["State"].get("Pid") == 0
                 and now["State"].get("OOMKilled") is False and type(now["State"].get("ExitCode")) is int
                 and now["State"]["ExitCode"] == (1 if role == "backend" else 0), "fresh service incarnation/exit differs")
-    require(_probe(control, actual["backend"], stopped=True) == after, "current empty ownerless namespace differs from stop")
-    return {"schema": "fullmag.empty-api-abort-fresh-state.v1", "stop_attempt": token,
-            "stop_terminal_sha256": expected_sha, "plan_sha256": plan["plan_sha256"],
-            "process_outcome": "shutdown_unknown", "native_owner": "absent"}
+        if profile is StopProfile.SCHEDULER_TIMEOUT:
+            state = now["State"]
+            require(now.get("RestartCount") == 0 and state.get("Status") == "exited"
+                    and state.get("FinishedAt") == stopped[role]["State"].get("FinishedAt")
+                    and not any(state.get(flag) for flag in ("Dead", "Paused", "Restarting")),
+                    "stopped scheduler service was restarted or changed")
+    require(profile.observe(control, actual["backend"], stopped=True) == after, "current namespace differs from stop")

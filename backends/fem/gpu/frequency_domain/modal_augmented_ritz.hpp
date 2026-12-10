@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/cuda/runtime/cuda_activity_trace.hpp"
+#include "frequency_domain/cudss_memory_observation.hpp"
 
 #include <complex>
 #include <cstddef>
@@ -42,6 +43,7 @@ struct AugmentedRitzDeviceMeasurements {
     std::uint64_t qualified_graph_nodes = 0;
     bool checked_release = false;
     bool memory_sampled = false;
+    CudssSymbolicMemoryObservation cudss_symbolic_memory_observation{};
 };
 
 struct AugmentedRitzBlock {

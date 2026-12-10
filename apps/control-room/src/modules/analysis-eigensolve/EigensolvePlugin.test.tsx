@@ -30,6 +30,8 @@ import {
 import type { KernelApi } from "@/kernel/types";
 import { DEFAULT_PERMALLOY_PARAMS } from "@/shared/domain/analysis/magnonicsPhysics";
 import type { ComplexModeVector } from "@/shared/domain/analysis/modeDiagnostics";
+import { EigenmodeSpectrumCard } from "./components/EigenmodeSpectrumCard";
+import { ModeThumbnailStrip } from "./components/ModeThumbnailStrip";
 import { OverlapMatrixCard } from "./components/OverlapMatrixCard";
 import { eigensolveAnalysisPlugin } from "./eigensolveAnalysisPlugin";
 import { INITIAL_NATIVE_EIGEN_MODES_STATE } from "./eigensolveStore";
@@ -44,6 +46,7 @@ import {
   buildBulkLoadRequestsFromModes,
   buildEigenModeVectorCacheScope,
   buildModalLorentzianEnvelope,
+  buildModeFieldRef,
   buildModeThumbnailPixels,
   computeUniformRfCouplingEta,
   formatEigenNumber,
@@ -2552,6 +2555,274 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
     } finally {
       analysisRunCatalogStore.reset();
       eigensolveModuleStore.reset();
+      dom.restore();
+    }
+  });
+
+  it("enriches k=0 modes with Fourier peak wavevectors, sorts by k, and preserves sampleIndex/kVectorRadPerM in field refs", async () => {
+    const loaded = await loadNativeEigenModesForSource(
+      {
+        kind: "saved-run",
+        id: "run:cofeb-ft-k",
+        runId: "cofeb-ft-k",
+        label: "CoFeB 2300x700 FT",
+        discretization: "fem",
+      },
+      {
+        fetchDatasets: async () =>
+          ({
+            items: [{ dataset_id: "ds-eig", product_kind: "modal_eigen", title: "Modal eigen spectrum" }],
+          }) as never,
+        fetchDatasetItems: async () =>
+          ({
+            items: [
+              {
+                item_id: "sample-0000:mode-0000",
+                item_kind: "eigen_mode",
+                sample_id: "k-sample-0000",
+                sample_index: 0,
+                display_index: 0,
+                mode_index: 0,
+                frequency_hz: 0.95e9,
+                k_rad_per_m: [0, 0, 0],
+                field_ref: { field_id: "analysis:eigen:sample-0000:mode-0000" },
+              },
+              {
+                item_id: "sample-0000:mode-0001",
+                item_kind: "eigen_mode",
+                sample_id: "k-sample-0000",
+                sample_index: 0,
+                display_index: 1,
+                mode_index: 1,
+                frequency_hz: 1.05e9,
+                k_rad_per_m: [0, 0, 0],
+                field_ref: { field_id: "analysis:eigen:sample-0000:mode-0001" },
+              },
+            ],
+          }) as never,
+        fetchFourierSpectrumV1: async () =>
+          ({
+            status: "ready",
+            payload: {
+              schema_version: "eigen_fourier_spectrum.v1",
+              weighting: "fem_volume",
+              components: ["x", "y", "z"],
+              k_vectors_rad_per_m: [
+                [-30e6, 0, 0],
+                [0, 0, 0],
+                [30e6, 0, 0],
+              ],
+              modes: [
+                { mode_index: 0, frequency_hz: 0.95e9, intensity_total: [0.05, 1.0, 0.05] },
+                { mode_index: 1, frequency_hz: 1.05e9, intensity_total: [0.95, 0.02, 0.9] },
+              ],
+            },
+          }) as never,
+      },
+    );
+
+    expect(loaded.modes).toHaveLength(2);
+    expect(loaded.modes[1]!.fourierPeak?.peakKRadPerUm).toBeCloseTo(-30, 5);
+    expect(loaded.modes[1]!.fourierPeak?.isStandingMirrorPair).toBe(true);
+
+    const ctx = resolveEigenSpectrumContext(loaded.modes);
+    expect(ctx.hasFourierProjection).toBe(true);
+    expect(ctx.hasWavevectorData).toBe(true);
+    expect(ctx.shortBadge).toBe("k = 0 · FT k-proj");
+
+    const sortedByK = sortEigenModes(loaded.modes, "wavevector");
+    expect(sortedByK[0]!.modeIndex).toBe(1); // -30 rad/um before 0 rad/um
+    expect(sortedByK[1]!.modeIndex).toBe(0);
+
+    const ftFieldRef = buildModeFieldRef(loaded.modes[1]!, "run:cofeb-ft-k");
+    expect(ftFieldRef.sampleIndex).toBe(0);
+    expect(ftFieldRef.kVectorRadPerM).toEqual([-30e6, 0, 0]);
+    expect(ftFieldRef.kProvenance).toBe("fourier-peak");
+    expect(ftFieldRef.wavevectorLabel).toContain("FT k_x*");
+
+    const blochMode = {
+      ...loaded.modes[1]!,
+      id: "sample-3:mode-0",
+      sampleIndex: 3,
+      sampleId: "k-sample-0003",
+      sampleLabel: "DE",
+      kVectorRadPerM: [0, 12e6, 0] as readonly [number, number, number],
+      fourierPeak: null,
+    };
+    const blochFieldRef = buildModeFieldRef(blochMode, "run:bloch-k");
+    expect(blochFieldRef.sampleIndex).toBe(3);
+    expect(blochFieldRef.kVectorRadPerM).toEqual([0, 12e6, 0]);
+    expect(blochFieldRef.kProvenance).toBe("bloch");
+    expect(blochFieldRef.wavevectorLabel).toContain("k_y = 12.00");
+
+    const contextStore = createAnalysisContextStore({
+      activeSource: {
+        kind: "saved-run",
+        id: "run:bloch-k",
+        runId: "bloch-k",
+        label: "Bloch",
+      },
+    });
+    selectEigenModeIntoContext(blochMode, contextStore);
+    expect(contextStore.get().focus.sampleIndex).toBe(3);
+    expect(contextStore.get().focus.kRadPerM).toEqual([0, 12e6]);
+  });
+
+  it("renders Wavevector k diagnostics and accurate Decay L_dec label for non-zero Bloch k vs Fourier k=0", () => {
+    const dom = installSimulationPreparationTestDom();
+    const originalCreateElement = dom.document.createElement.bind(dom.document);
+    dom.document.createElement = ((tagName: string) => {
+      const el = originalCreateElement(tagName);
+      if (tagName.toLowerCase() === "canvas") {
+        (el as unknown as { getContext?: () => null }).getContext = () => null;
+      }
+      return el;
+    }) as typeof dom.document.createElement;
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const loader = createBoundedModeLruLoader();
+    const registry = createDerivedDatasetRegistry();
+
+    const blochBundle = resolveEigensolveBundle({
+      activeSource: { kind: "saved-run", id: "run:bloch-diag", runId: "bloch-diag", label: "Bloch" },
+      activeDerivedDatasetId: null,
+      registry,
+      loader,
+      sortBy: "frequency",
+      selectedModeId: "sample-1:mode-0",
+      allowClientStiffnessEstimate: false,
+      material: DEFAULT_PERMALLOY_PARAMS,
+      explicitModes: [
+        {
+          id: "sample-0:mode-0",
+          modeIndex: 0,
+          label: "Mode 1",
+          frequencyGHz: 2.0,
+          eta: Number.NaN,
+          veffRatio: Number.NaN,
+          ipr: Number.NaN,
+          ellipticityFactor: 1.4,
+          alphaEff: 0.01,
+          linewidthFwhmGHz: 0.05,
+          qualityFactor: 40,
+          lifetimeNs: 3.0,
+          decayLengthUm: null,
+          sampleIndex: 0,
+          sampleId: "k-0",
+          sampleLabel: "Γ",
+          kVectorRadPerM: [0, 0, 0],
+          discretization: "fem",
+          hasSpatialVector: true,
+        },
+        {
+          id: "sample-1:mode-0",
+          modeIndex: 0,
+          label: "Mode 1",
+          frequencyGHz: 3.1,
+          eta: Number.NaN,
+          veffRatio: Number.NaN,
+          ipr: Number.NaN,
+          ellipticityFactor: 1.5,
+          alphaEff: 0.011,
+          linewidthFwhmGHz: 0.06,
+          qualityFactor: 50,
+          lifetimeNs: 2.8,
+          decayLengthUm: null,
+          sampleIndex: 1,
+          sampleId: "k-1",
+          sampleLabel: "DE",
+          kVectorRadPerM: [0, 10e6, 0],
+          discretization: "fem",
+          hasSpatialVector: true,
+        },
+      ],
+    });
+
+    try {
+      act(() => {
+        root.render(
+          <div>
+            <EigenmodeSpectrumCard bundle={blochBundle} loader={loader} />
+            <ModeThumbnailStrip
+              modes={blochBundle.sortedModes}
+              selectedModeId={blochBundle.selectedMode?.id ?? null}
+              isMultiK
+            />
+            <OverlapMatrixCard bundle={blochBundle} loader={loader} />
+          </div>,
+        );
+      });
+      const text = container.textContent ?? "";
+      expect(text).toContain("Dispersion f(k)");
+      expect(text).toContain("DE · k_y=10.0");
+      expect(text).toContain("Wavevector k:");
+      expect(text).toContain("k_y = 10.00");
+      expect(text).toContain("N/A (no v_g)");
+      expect(text).not.toContain("N/A (k = 0)");
+
+      // Also verify Fourier-projected k=0 run renders FT f(k*) view & FT k_x* diagnostics
+      const ftBundle = resolveEigensolveBundle({
+        activeSource: { kind: "saved-run", id: "run:cofeb-ft", runId: "cofeb-ft", label: "CoFeB" },
+        activeDerivedDatasetId: null,
+        registry,
+        loader,
+        sortBy: "wavevector",
+        selectedModeId: "mode-1",
+        allowClientStiffnessEstimate: false,
+        material: DEFAULT_PERMALLOY_PARAMS,
+        explicitModes: [
+          {
+            id: "mode-1",
+            modeIndex: 1,
+            label: "Mode 2",
+            frequencyGHz: 1.02,
+            eta: Number.NaN,
+            veffRatio: Number.NaN,
+            ipr: Number.NaN,
+            ellipticityFactor: 1.2,
+            alphaEff: 0.006,
+            linewidthFwhmGHz: 0.03,
+            qualityFactor: 34,
+            lifetimeNs: 5.0,
+            decayLengthUm: null,
+            kVectorRadPerM: [0, 0, 0],
+            fourierPeak: {
+              modeIndex: 1,
+              axisLabel: "k_x",
+              axisUnit: [1, 0, 0],
+              peakKRadPerUm: -29.5,
+              peakKVectorRadPerM: [-29.5e6, 0, 0],
+              peakIntensity: 1.0,
+              secondaryPeakKRadPerUm: 29.5,
+              isStandingMirrorPair: true,
+            },
+            discretization: "fem",
+            hasSpatialVector: true,
+          },
+        ],
+      });
+      act(() => {
+        root.render(
+          <div>
+            <EigenmodeSpectrumCard bundle={ftBundle} loader={loader} />
+            <ModeThumbnailStrip
+              modes={ftBundle.sortedModes}
+              selectedModeId={ftBundle.selectedMode?.id ?? null}
+            />
+            <OverlapMatrixCard bundle={ftBundle} loader={loader} />
+          </div>,
+        );
+      });
+      const ftText = container.textContent ?? "";
+      expect(ftText).toContain("k = 0 · FT k-proj");
+      expect(ftText).toContain("FT f(k*)");
+      expect(ftText).toContain("k_x* \u221229.5");
+      expect(ftText).toContain("Wavevector k:");
+      expect(ftText).toContain("FT k_x* = \u221229.5");
+      expect(ftText).toContain("N/A (k = 0)");
+    } finally {
+      act(() => root.unmount());
       dom.restore();
     }
   });

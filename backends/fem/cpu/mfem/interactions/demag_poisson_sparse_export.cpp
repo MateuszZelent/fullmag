@@ -335,14 +335,19 @@ bool export_demag_poisson_sparse_blocks(
         }
 
         if (periodic_reduced) {
-            if (ctx.mesh.periodic_reduced_node.size() != static_cast<size_t>(full_node_count) ||
-                static_cast<uint64_t>(ctx.mesh.periodic_reduced_node_count) != phi_dof_count) {
+            const auto &dof_map = !ctx.poisson_demag.periodic_potential_reduced_dof.empty()
+                ? ctx.poisson_demag.periodic_potential_reduced_dof
+                : ctx.mesh.periodic_reduced_node;
+            const uint64_t reduced_count = !ctx.poisson_demag.periodic_potential_reduced_dof.empty()
+                ? ctx.poisson_demag.periodic_potential_reduced_dof_count
+                : static_cast<uint64_t>(ctx.mesh.periodic_reduced_node_count);
+            if (dof_map.empty() || reduced_count != phi_dof_count) {
                 error = "demag Poisson sparse export periodic reduction map does not match periodic_matrix";
                 return false;
             }
-            for (const uint32_t reduced : ctx.mesh.periodic_reduced_node) {
+            for (const uint32_t reduced : dof_map) {
                 if (static_cast<uint64_t>(reduced) >= phi_dof_count) {
-                    error = "demag Poisson sparse export has out-of-range periodic_reduced_node entry";
+                    error = "demag Poisson sparse export has out-of-range periodic potential DOF entry";
                     return false;
                 }
             }

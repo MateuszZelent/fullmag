@@ -280,6 +280,17 @@ export function extractRunIdFromAnalysisSource(source: AnalysisSource | null): s
   return null;
 }
 
+export function analysisRunMatchesSource(runId: string | undefined, source: AnalysisSource | null): boolean {
+  if (!source) return true;
+  if (source.kind !== "active-study" && source.kind !== "saved-run") return false;
+  if (!runId) return true;
+  if (source.kind === "active-study" && (source.runId === "current" || source.runId === "run:current")) {
+    const current = analysisRunCatalogStore.get().activeSessionRunId;
+    return !current || current === runId || runId === source.runId;
+  }
+  return extractRunIdFromAnalysisSource(source) === runId;
+}
+
 export function formatBytesCompact(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   if (bytes < 1024) return `${Math.round(bytes)} B`;

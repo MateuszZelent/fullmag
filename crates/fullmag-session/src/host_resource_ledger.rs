@@ -59,7 +59,7 @@ use crate::types::{
     PreparationProcessFinalizationDisposition, PreparationResourceLeaseCommitDisposition,
     TaskAdmissionCommitDisposition,
 };
-use crate::writer::Writer;
+use crate::writer::{WriteTransaction, Writer};
 
 pub mod relocation;
 pub mod succeeded_namespace_teardown;
@@ -1126,24 +1126,41 @@ impl HostInventoryOwner {
     pub fn descriptor(&self) -> &HostInventoryOwnerDescriptor {
         &self.descriptor
     }
-}
 
-impl Drop for HostInventoryOwner {
-    fn drop(&mut self) {
-        let writer_guard = loop {
+    /// Synchronously retire the final producer and its writer before acknowledging runtime drain.
+    pub fn release_for_drain(mut self) -> Result<()> {
+        let mut writer = self.unlock_inventory()?;
+        if !writer.finish()? {
+            bail!("host inventory release is still nested in an active ledger writer");
+        }
+        Ok(())
+    }
+
+    fn unlock_inventory(&mut self) -> Result<WriteTransaction> {
+        let lock = self.lock.take().context("host inventory lease is already released")?;
+        let writer = loop {
             match self.writer.acquire() {
-                Ok(guard) => break Some(guard),
+                Ok(guard) => break guard,
                 Err(error) if error.is::<crate::writer::StoreWriterBusy>() => {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 Err(error) => {
-                    tracing::error!(%error, "could not synchronize host inventory owner release");
-                    break None;
+                    return Err(error).context("could not synchronize host inventory owner release");
                 }
             }
         };
-        drop(self.lock.take());
-        drop(writer_guard);
+        lock.unlock().context("could not unlock host inventory owner")?;
+        Ok(writer)
+    }
+}
+
+impl Drop for HostInventoryOwner {
+    fn drop(&mut self) {
+        if self.lock.is_some() {
+            if let Err(error) = self.unlock_inventory() {
+                tracing::error!(%error, "could not release host inventory owner");
+            }
+        }
     }
 }
 
@@ -3139,6 +3156,9 @@ impl HostResourceLedger {
                 .context("host admission requires a published compute-node sample; compute-node snapshot is missing"))?;
         self.validate_v2_snapshot_locked(&snapshot)?;
         let evaluated_at = chrono::Utc::now();
+        let boot_clock = crate::compute_node_snapshot::current_boot_clock_sample();
+        let current_boot_id = boot_clock.as_ref().map(|(boot_id, _)| boot_id.as_str());
+        let current_boot_monotonic_ns = boot_clock.as_ref().map(|(_, ns)| *ns);
         let schema_matches = snapshot.schema_version
             == crate::compute_node_snapshot::COMPUTE_NODE_SNAPSHOT_SCHEMA_V2;
         let node_matches = snapshot.node_id == self.node_id();
@@ -3146,15 +3166,30 @@ impl HostResourceLedger {
         let policy_epoch_matches = snapshot.owner_epoch == self.policy.owner_epoch;
         let host_owner_matches = snapshot.host_owner_id.as_deref() == Some(owner_id);
         let host_owner_epoch_matches = snapshot.host_owner_epoch == Some(owner_epoch);
-        if !schema_matches || !node_matches || !runtime_owner_matches
-            || !policy_epoch_matches || !host_owner_matches || !host_owner_epoch_matches
-            || !snapshot.is_current_at(evaluated_at.clone())?
+        let evaluated_freshness = snapshot.freshness_at_with_boot_clock(
+            evaluated_at.clone(),
+            current_boot_id,
+            current_boot_monotonic_ns,
+        );
+        if !schema_matches
+            || !node_matches
+            || !runtime_owner_matches
+            || !policy_epoch_matches
+            || !host_owner_matches
+            || !host_owner_epoch_matches
+            || !snapshot.is_current_at_with_boot_clock(
+                evaluated_at.clone(),
+                current_boot_id,
+                current_boot_monotonic_ns,
+            )?
         {
             return Err(anyhow::Error::new(ComputeNodeSampleNotCurrent).context(format!(
-                "compute-node sample is not current for admission: collected_at={}, evaluated_at={}, freshness={:?}, schema_matches={}, node_matches={}, runtime_owner_matches={}, policy_epoch_matches={}, host_owner_matches={}, host_owner_epoch_matches={}",
+                "compute-node sample is not current for admission: collected_at={}, evaluated_at={}, freshness={:?}, sample_boot_monotonic_ns={:?}, evaluated_boot_monotonic_ns={:?}, schema_matches={}, node_matches={}, runtime_owner_matches={}, policy_epoch_matches={}, host_owner_matches={}, host_owner_epoch_matches={}",
                 snapshot.sample.collected_at.to_rfc3339(),
                 evaluated_at.to_rfc3339(),
-                snapshot.sample.freshness_at(evaluated_at),
+                evaluated_freshness,
+                snapshot.sample.boot_monotonic_ns,
+                current_boot_monotonic_ns,
                 schema_matches, node_matches, runtime_owner_matches,
                 policy_epoch_matches, host_owner_matches, host_owner_epoch_matches,
             )));
@@ -8726,6 +8761,62 @@ mod tests {
         for expected in ["collected_at=", "evaluated_at=", "freshness=Stale", "schema_matches=true", "node_matches=true", "runtime_owner_matches=true", "policy_epoch_matches=true", "host_owner_matches=true", "host_owner_epoch_matches=true"] {
             assert!(detail.contains(expected), "missing {expected}: {detail}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_boot_monotonic_sample_survives_backward_wall_clock_step_in_admission() {
+        let directory = tempfile::tempdir().unwrap();
+        let policy = policy();
+        let ledger = HostResourceLedger::initialize(directory.path(), policy.clone()).unwrap();
+        let owner = ledger.try_acquire_inventory_owner().unwrap().unwrap();
+        let (boot_id, boot_ns) =
+            crate::compute_node_snapshot::current_boot_clock_sample().expect("linux boot clock");
+        // Simulate an 8-second backward wall-clock jump after sample collection:
+        // collected_at appears 8s in the future relative to Utc::now(), while
+        // the checksummed same-boot CLOCK_BOOTTIME sidecar proves it is fresh.
+        let collected_at = chrono::Utc::now() + chrono::Duration::seconds(8);
+        let mut sample = compute_node_snapshot(&policy, ledger.node_id(), collected_at, 1, 1);
+        sample.schema_version = crate::compute_node_snapshot::COMPUTE_NODE_SNAPSHOT_SCHEMA_V2.into();
+        sample.runtime_owner_id = ledger.owner_id();
+        sample.host_owner_id = Some(owner.descriptor().host_owner_id.clone());
+        sample.host_owner_epoch = Some(owner.descriptor().host_owner_epoch);
+        sample.boot_id = boot_id;
+        sample.sample = sample
+            .sample
+            .with_boot_monotonic_ns(boot_ns.saturating_sub(1_000_000_000));
+        ledger
+            .publish_compute_node_snapshot_with_owner(&owner, &sample)
+            .unwrap();
+        let admitted = ledger
+            .current_compute_node_owner_for_admission()
+            .expect("monotonic same-boot sample must survive backward wall-clock step");
+        assert_eq!(admitted, owner.descriptor().clone());
+
+        // Monotonic staleness (> 30s) must still fail closed even if collected_at looks future/current.
+        let mut stale = sample;
+        stale.sample = stale
+            .sample
+            .with_boot_monotonic_ns(boot_ns.saturating_sub(35_000_000_000));
+        // Publish on a new ledger to avoid monotonicity-advance rejection on the same boot.
+        let stale_dir = tempfile::tempdir().unwrap();
+        let stale_ledger =
+            HostResourceLedger::initialize(stale_dir.path(), policy.clone()).unwrap();
+        let stale_owner = stale_ledger.try_acquire_inventory_owner().unwrap().unwrap();
+        stale.node_id = stale_ledger.node_id();
+        stale.runtime_owner_id = stale_ledger.owner_id();
+        stale.host_owner_id = Some(stale_owner.descriptor().host_owner_id.clone());
+        stale.host_owner_epoch = Some(stale_owner.descriptor().host_owner_epoch);
+        stale_ledger
+            .publish_compute_node_snapshot_with_owner(&stale_owner, &stale)
+            .unwrap();
+        let err = stale_ledger
+            .current_compute_node_owner_for_admission()
+            .unwrap_err();
+        assert!(err
+            .chain()
+            .any(|cause| cause.is::<ComputeNodeSampleNotCurrent>()));
+        assert!(format!("{err:#}").contains("freshness=Stale"));
     }
 
     #[test]

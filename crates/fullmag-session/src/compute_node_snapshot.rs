@@ -185,6 +185,38 @@ impl ComputeNodeSample {
         }
     }
 
+    /// Computes freshness using the boot-relative monotonic clock when both the
+    /// sample and evaluator carry monotonic timestamps from the same boot.
+    ///
+    /// Within one boot, wall-clock NTP/WSL adjustments cannot falsely reject a
+    /// current sample as `FutureTimestamp` or `Stale`. Probe errors and samples
+    /// already published as non-current are preserved fail-closed. Without both
+    /// monotonic readings, falls back to the strict UTC `freshness_at(now)` check.
+    pub fn freshness_at_with_monotonic(
+        &self,
+        now: DateTime<Utc>,
+        current_boot_monotonic_ns: Option<u64>,
+    ) -> SampleFreshness {
+        if let Some(reason) = self.error {
+            return SampleFreshness::Unavailable(reason);
+        }
+        if let (Some(sample_ns), Some(now_ns)) = (self.boot_monotonic_ns, current_boot_monotonic_ns)
+        {
+            if sample_ns > now_ns {
+                return SampleFreshness::Unavailable(UnavailableReason::FutureTimestamp);
+            }
+            let max_age_ns = (COMPUTE_NODE_SAMPLE_STALE_AFTER_SECONDS as u64) * 1_000_000_000;
+            if now_ns - sample_ns > max_age_ns {
+                return SampleFreshness::Stale;
+            }
+            if self.freshness != SampleFreshness::Current {
+                return self.freshness;
+            }
+            return SampleFreshness::Current;
+        }
+        self.freshness_at(now)
+    }
+
     /// Recomputes the stored freshness from the timestamp and source error.
     pub fn refresh_freshness_at(&mut self, now: DateTime<Utc>) {
         self.freshness = self.freshness_at(now);
@@ -734,6 +766,35 @@ impl ComputeNodeSnapshot {
         Ok(self.sample.freshness_at(now) == SampleFreshness::Current)
     }
 
+    /// Recomputes freshness using the boot-relative monotonic clock when the
+    /// sample belongs to `current_boot_id`; otherwise falls back to strict UTC.
+    pub fn freshness_at_with_boot_clock(
+        &self,
+        now: DateTime<Utc>,
+        current_boot_id: Option<&str>,
+        current_boot_monotonic_ns: Option<u64>,
+    ) -> SampleFreshness {
+        let same_boot_monotonic_ns = match (current_boot_id, current_boot_monotonic_ns) {
+            (Some(boot_id), Some(ns)) if self.boot_id == boot_id => Some(ns),
+            _ => None,
+        };
+        self.sample
+            .freshness_at_with_monotonic(now, same_boot_monotonic_ns)
+    }
+
+    /// Validates this snapshot and checks whether it is current using the
+    /// boot-relative monotonic clock when available for the same boot.
+    pub fn is_current_at_with_boot_clock(
+        &self,
+        now: DateTime<Utc>,
+        current_boot_id: Option<&str>,
+        current_boot_monotonic_ns: Option<u64>,
+    ) -> Result<bool> {
+        self.validate()?;
+        Ok(self.freshness_at_with_boot_clock(now, current_boot_id, current_boot_monotonic_ns)
+            == SampleFreshness::Current)
+    }
+
     /// Computes the digest of the canonical durable CPU/GPU inventory.
     ///
     /// Sampled memory, effective capacity, local GPU ordinal, name, VRAM,
@@ -900,6 +961,43 @@ struct CanonicalCapabilities<'a> {
 struct CanonicalGpuCompatibility<'a> {
     uuid: &'a str,
     runtime_compatibility: Option<&'a Vec<String>>,
+}
+
+/// Best-effort reader of the current host `(boot_id, boot_monotonic_ns)` pair
+/// on Linux (`CLOCK_BOOTTIME` + `/proc/sys/kernel/random/boot_id`), matching
+/// `fullmag-runtime-control`'s compute-node probe format (`linux-boot-<uuid>`).
+/// Returns `None` when unsupported or unreadable so callers fall back to UTC.
+#[cfg(target_os = "linux")]
+pub fn current_boot_clock_sample() -> Option<(String, u64)> {
+    let raw_boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let boot_id = raw_boot_id.trim();
+    if boot_id.is_empty()
+        || !boot_id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    {
+        return None;
+    }
+    let mut value = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `value` is a valid, writable timespec for the duration of the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut value) } != 0 {
+        return None;
+    }
+    let seconds = u64::try_from(value.tv_sec).ok()?;
+    let nanoseconds = u64::try_from(value.tv_nsec).ok()?;
+    let boot_monotonic_ns = seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|s| s.checked_add(nanoseconds))?;
+    Some((format!("linux-boot-{boot_id}"), boot_monotonic_ns))
+}
+
+/// Best-effort reader of the current host `(boot_id, boot_monotonic_ns)` pair.
+#[cfg(not(target_os = "linux"))]
+pub fn current_boot_clock_sample() -> Option<(String, u64)> {
+    None
 }
 
 fn canonical_sha256<T: Serialize>(value: &T) -> Result<String> {
@@ -1466,5 +1564,85 @@ mod tests {
         let mut tampered = snapshot.clone();
         tampered.inventory_sha256.replace_range(0..1, "f");
         assert!(tampered.validate().is_err());
+    }
+
+    #[test]
+    fn same_boot_monotonic_clock_survives_wall_clock_jumps_and_still_enforces_staleness() {
+        let at = now();
+        let sample_ns: u64 = 1_000_000_000_000;
+        let mut data = valid_data(at);
+        data.sample = data.sample.with_boot_monotonic_ns(sample_ns);
+        let snapshot = ComputeNodeSnapshot::new(data, at).unwrap();
+        let boot_id = snapshot.boot_id.as_str();
+
+        // Backward NTP/WSL wall-clock jump (-8s): collected_at > evaluated_at,
+        // yet monotonic clock proves only 5s elapsed in the same boot -> Current.
+        assert_eq!(
+            snapshot.freshness_at_with_boot_clock(
+                at - Duration::seconds(8),
+                Some(boot_id),
+                Some(sample_ns + 5_000_000_000),
+            ),
+            SampleFreshness::Current
+        );
+        assert!(snapshot
+            .is_current_at_with_boot_clock(
+                at - Duration::seconds(8),
+                Some(boot_id),
+                Some(sample_ns + 5_000_000_000),
+            )
+            .unwrap());
+
+        // Forward wall-clock jump (+60s) with only 5s monotonic age -> Current.
+        assert_eq!(
+            snapshot.freshness_at_with_boot_clock(
+                at + Duration::seconds(60),
+                Some(boot_id),
+                Some(sample_ns + 5_000_000_000),
+            ),
+            SampleFreshness::Current
+        );
+
+        // True monotonic staleness (> 30s) -> Stale even if wall clock says 0s elapsed.
+        assert_eq!(
+            snapshot.freshness_at_with_boot_clock(
+                at,
+                Some(boot_id),
+                Some(sample_ns + 30_000_000_001),
+            ),
+            SampleFreshness::Stale
+        );
+
+        // True monotonic future timestamp -> Unavailable(FutureTimestamp).
+        assert_eq!(
+            snapshot.freshness_at_with_boot_clock(
+                at + Duration::seconds(5),
+                Some(boot_id),
+                Some(sample_ns - 1),
+            ),
+            SampleFreshness::Unavailable(UnavailableReason::FutureTimestamp)
+        );
+
+        // Different boot_id must NOT trust monotonic ns across reboots; falls back to UTC.
+        assert_eq!(
+            snapshot.freshness_at_with_boot_clock(
+                at - Duration::seconds(8),
+                Some("boot-other"),
+                Some(sample_ns + 5_000_000_000),
+            ),
+            SampleFreshness::Unavailable(UnavailableReason::FutureTimestamp)
+        );
+
+        // Explicitly stale published snapshot remains Stale fail-closed.
+        let mut stale_snapshot = snapshot.clone();
+        stale_snapshot.sample.freshness = SampleFreshness::Stale;
+        assert_eq!(
+            stale_snapshot.freshness_at_with_boot_clock(
+                at,
+                Some(boot_id),
+                Some(sample_ns + 1_000_000_000),
+            ),
+            SampleFreshness::Stale
+        );
     }
 }

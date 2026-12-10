@@ -31,6 +31,8 @@ pub struct AcceptedStudySnapshot {
     pub lowered: StudyExecutionPlan,
     /// Captured execution ID to authored pipeline node ID for compiled scripts.
     pub authored_stage_ids: BTreeMap<String, String>,
+    /// Verified bytes of retained authored source files, excluding the Python runtime.
+    pub captured_source_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -4042,13 +4044,14 @@ pub fn load_accepted_study_snapshot(
     let validated = crate::study_snapshot_cache::get_or_try_insert(key, || {
         validate_accepted_study_inputs(store.cas(), &run, study_ref, catalog_ref)
     })?;
-    let (study, catalog, lowered, authored_stage_ids) = (*validated).clone();
+    let (study, catalog, lowered, authored_stage_ids, captured_source_bytes) = (*validated).clone();
     Ok(AcceptedStudySnapshot {
         run,
         study,
         catalog,
         lowered,
         authored_stage_ids,
+        captured_source_bytes,
     })
 }
 
@@ -4067,7 +4070,7 @@ pub fn load_accepted_study_snapshot_from_run(
         .study_catalog_object_ref
         .as_deref()
         .context("accepted run has no immutable study catalog object")?;
-    let (study, catalog, lowered, authored_stage_ids) =
+    let (study, catalog, lowered, authored_stage_ids, captured_source_bytes) =
         validate_accepted_study_inputs(cas, &run, study_ref, catalog_ref)?;
     Ok(AcceptedStudySnapshot {
         run,
@@ -4075,6 +4078,7 @@ pub fn load_accepted_study_snapshot_from_run(
         catalog,
         lowered,
         authored_stage_ids,
+        captured_source_bytes,
     })
 }
 
@@ -4131,12 +4135,17 @@ fn validate_accepted_study_inputs(
         })?;
     }
     let mut authored_stage_ids = BTreeMap::new();
+    let mut captured_source_bytes = None;
     if study.schema_version==fullmag_authoring::STUDY_PLAN_SCHEMA_VERSION_V4 {
         let asset=specification.immutable_assets.iter().find(|asset|asset.asset_id==fullmag_application::SCRIPT_PIPELINE_SOURCE_ASSET_ID)
             .context("accepted v4 requires captured compiled source asset")?;
         let bytes=cas.get_bounded(&asset.content_sha256,16*1024*1024)?.context("accepted v4 source asset missing")?;
         let source=fullmag_application::validate_accepted_script_pipeline_source(&study,&catalog,&bytes)?;
-        fullmag_application::validate_script_source_assets(specification,&source,|hash,maximum|cas.get_bounded(hash,maximum)?.context("accepted source file missing"))?;
+        captured_source_bytes = Some(fullmag_application::validate_script_source_assets(
+            specification,
+            &source,
+            |hash, maximum| cas.get_bounded(hash, maximum)?.context("accepted source file missing"),
+        )?);
         let executions = source["executions"]
             .as_array()
             .context("validated source executions are missing")?;
@@ -4153,7 +4162,7 @@ fn validate_accepted_study_inputs(
     let lowered = lower_study_plan_with_catalog(&study, &catalog)
         .context("lower immutable study through canonical planner")?;
     validate_requested_execution(specification, &catalog, &lowered)?;
-    Ok((study, catalog, lowered, authored_stage_ids))
+    Ok((study, catalog, lowered, authored_stage_ids, captured_source_bytes))
 }
 
 pub fn validate_requested_execution(
@@ -4591,6 +4600,7 @@ mod accepted_start_preparation_tests {
             catalog,
             lowered,
             authored_stage_ids: BTreeMap::new(),
+            captured_source_bytes: None,
         }
     }
 

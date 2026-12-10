@@ -216,10 +216,16 @@ async fn publish_compute_node_sample(
             let cpu_pinning_blocked = !policy.allowed_cpu_ids.is_empty()
                 && (!snapshot.cpu.topology.is_available()
                     || !snapshot.cpu.os_constraints.allowed_logical_cpu_ids.is_available());
+            let boot_clock =
+                fullmag_session::compute_node_snapshot::current_boot_clock_sample();
             Ok(Some(PublishedComputeNodeSample {
                 owner: inventory_owner,
                 refresh_failure: compute_node_refresh_failure(
-                    snapshot.sample.freshness_at(chrono::Utc::now()),
+                    snapshot.freshness_at_with_boot_clock(
+                        chrono::Utc::now(),
+                        boot_clock.as_ref().map(|(boot_id, _)| boot_id.as_str()),
+                        boot_clock.as_ref().map(|(_, ns)| *ns),
+                    ),
                     &snapshot.gpus,
                     !policy.gpu_vram_bytes_by_uuid.is_empty(),
                     cpu_pinning_blocked,
@@ -878,6 +884,20 @@ async fn join_compute_node_sample(
     // This is the only exit from the control-first branch. Keeping the join
     // explicit makes it impossible to detach the spawn_blocking publisher.
     sample.await
+}
+
+fn terminal_pool_transaction(
+    store: &SessionStore,
+    inventory: Option<Arc<HostInventoryOwner>>,
+) -> Result<fullmag_session::WriteTransaction> {
+    // All sampling futures have joined. Release the host ledger before taking the
+    // session writer so Drained and its reply cannot precede a later ledger write.
+    if let Some(inventory) = inventory {
+        Arc::try_unwrap(inventory)
+            .map_err(|_| anyhow::anyhow!("compute-node sample still holds the host inventory owner"))?
+            .release_for_drain()?;
+    }
+    fullmag_runtime_control::retry_store_writer_busy(|| store.write_transaction())
 }
 
 fn defer_control_result(
@@ -3546,23 +3566,22 @@ fn run_service(path: PathBuf) -> Result<()> {
         let finish = children.finish(&token, Duration::from_secs(config.drain_timeout_seconds));
         // Fence both pool observations and terminal publication against their
         // existing writer/CAS updates; a pair of loose reads is not a snapshot.
-        let _terminal_transaction =
-            match fullmag_runtime_control::retry_store_writer_busy(|| store.write_transaction()) {
-                Ok(transaction) => transaction,
-                Err(error) => {
-                    owner.publish(
-                        RuntimeServiceState::Unknown,
-                        compute,
-                        preparation,
-                        children
-                            .describe()
-                            .into_iter()
-                            .chain(unknown_publishers.iter().cloned())
-                            .collect(),
-                    )?;
-                    return Err(error).context("acquire terminal runtime pool observation fence");
-                }
-            };
+        let _terminal_transaction = match terminal_pool_transaction(&store, inventory_owner) {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                owner.publish(
+                    RuntimeServiceState::Unknown,
+                    compute,
+                    preparation,
+                    children
+                        .describe()
+                        .into_iter()
+                        .chain(unknown_publishers.iter().cloned())
+                        .collect(),
+                )?;
+                return Err(error).context("release host inventory and acquire terminal runtime pool observation fence");
+            }
+        };
 
         let compute_observation = store.read_scheduler_resource_pool(&config.compute_pool_id);
         let prep_observation = store.read_preparation_resource_pool(&config.preparation_pool_id);
@@ -4794,6 +4813,45 @@ mod tests {
             host_execution: None,
         }
     }
+    #[test]
+    fn terminal_pool_fence_requires_durable_host_inventory_release() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = directory.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        let ledger_root = directory.path().join("ledger");
+        let store = SessionStore::open(directory.path().join("store")).unwrap();
+        let policy = HostResourceLedgerPolicy {
+            schema_version: HOST_RESOURCE_LEDGER_POLICY_SCHEMA_V1.into(),
+            host_id: "drain-test-host".into(),
+            topology_sha256: "a".repeat(64),
+            revision: 1,
+            owner_epoch: 1,
+            total_budget: FmsResourceBudget {
+                cpu_millis: 1000,
+                memory_bytes: 4096,
+                gpu_memory_bytes: 0,
+                storage_bytes: 4096,
+            },
+            gpu_vram_bytes_by_uuid: BTreeMap::new(),
+            allowed_cpu_ids: BTreeSet::from([0]),
+        };
+        let ledger = HostResourceLedger::initialize_for_application(&app, &ledger_root, policy).unwrap();
+        let inventory = Arc::new(ledger.try_acquire_inventory_owner().unwrap().unwrap());
+        // A sample retaining the lease must prevent terminal pool publication.
+        assert!(terminal_pool_transaction(&store, Some(Arc::clone(&inventory))).is_err());
+        let terminal = terminal_pool_transaction(&store, Some(inventory)).unwrap();
+        let read_owner = || std::fs::read(ledger_root.join("WRITER.owner.json")).unwrap();
+        let released = read_owner();
+        let header: serde_json::Value = serde_json::from_slice(&released).unwrap();
+        assert_eq!(header["released"], true);
+        let lock = File::open(ledger_root.join("WRITER.lock")).unwrap();
+        lock.try_lock_shared().expect("the terminal fence left a host writer active");
+        drop(lock);
+        drop(terminal);
+        assert_eq!(read_owner(), released, "terminal cleanup reacquired the host writer");
+        assert!(terminal_pool_transaction(&store, None).is_ok());
+    }
+
     #[test]
     fn terminal_pool_fence_rejects_missing_generation_and_membership_changes() {
         let config = config();

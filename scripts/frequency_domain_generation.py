@@ -24,7 +24,7 @@ GENERATION_DIRECTORY = "frequency_domain/generations"
 SCHEMA_V1 = "frequency_domain_artifact_generation.v1"
 SCHEMA_V2 = "frequency_domain_artifact_generation.v2"
 MAX_COMMIT_BYTES = 4 * 1024 * 1024
-DEFAULT_MAX_JSON_BYTES = 4 * 1024 * 1024
+DEFAULT_MAX_JSON_BYTES = 64 * 1024 * 1024
 _HASH_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
 _RESERVED_MEMBER_PATHS = (
     COMMIT_PATH,

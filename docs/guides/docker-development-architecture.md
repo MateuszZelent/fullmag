@@ -583,6 +583,28 @@ i rzeczywiste granice automatycznego sprzątania:
 | Ustawienia, ostatnie projekty i historia grupy | `storage/user-data/<compose-project>/workspace.db`, mount `/user-data` |
 | Przydziały CPU/RAM/GPU grupy | DEV `group-ledger-v1` w `private/ledger` pod `/host-ledger`; release i kwalifikacja zachowują `host-ledger-v1` |
 
+### Otwieranie wyników z archiwum w WSL
+
+Ustaw `FULLMAG_RESULTS_ARCHIVE_ROOT` w lokalnym `.env` głównego checkoutu na
+katalog archiwum na zamontowanym udziale. Indeks `archived-results.json` w
+`FULLMAG_PROJECT_STORAGE_ROOT` pozostaje lokalny. Na Linux/WSL z aktywnym
+`systemd --user` standardowe `just docker-dev` uruchamia czytnik archiwum dla
+wybranej grupy. Backend łączy się z nim przez lokalne gniazdo w `/user-data`.
+Odczyt z udziału odbywa się bezpośrednio na hoście.
+
+W liście **Results** w Control Room pozycje z TrueNAS pochodzą z metadanych
+indeksu. Otwarcie pozycji pobiera jej archiwum i sprawdza jego SHA-256 oraz
+manifest ukończonego wyniku. Dopiero wtedy powstaje katalog w
+`storage/user-data/<compose-project>/archive-restores`, z którego Fullmag
+otwiera wynik. Ponowne otwarcie korzysta ze zweryfikowanej kopii lokalnej.
+Archiwizator wyników pomija `archive-restores` w danych grupy, ponieważ kopie
+z tego katalogu mają już archiwum na udziale.
+
+Po rozłączeniu udziału indeks nadal jest dostępny. Otwarcie wyniku bez kopii
+lokalnej można ponowić po odzyskaniu montowania. `just worktree-close` kończy
+usługę odtwarzania danej grupy. Przywrócone wyniki podlegają zasadom retencji
+danych użytkownika.
+
 ### Granica zapisu i kontrola wzrostu danych technicznych
 
 Launcher powinien tworzyć i przypinać do grupy dokładnie jeden prywatny named
@@ -924,6 +946,65 @@ rzeczywisty stan; nie deklaruje drain. Oddzielna para
 archiwizację tego pustego bootstrapu. Konsument przed operacją i pod jej
 blokadą porównuje raw receipty, plan, kontenery oraz ponowny odczyt pustego
 namespace. Nie przywraca go jako retained runtime i zachowuje stare dane.
+
+### Przekroczenie limitu startu schedulera przed pierwszym Ready
+
+W świeżej grupie DEV scheduler może zakończyć pierwszy start błędem
+`global scheduler startup deadline exceeded before ready`. Gdy zostaje działające
+diagnostyczne API, operator może zachować stan tej generacji i uruchomić nową.
+Polecenia korzystają z kontrolera zawierającego tę procedurę. Parametry
+`--source-root`, `--attempt`, `--config-sha256` i `--port` muszą wskazywać
+ten sam checkout i pierwotną próbę development na każdym etapie.
+
+1. Uruchom `stop-scheduler-timeout-volume --preview` z parametrami próby.
+   Kontroler porównuje błąd gotowości z logiem konkretnego launchera, stan
+   ownera i obu zakończonych procesów schedulera oraz ogrodzenie API. Sprawdza
+   zapis opublikowanego pakietu, techniczne metadane pustego store, prywatny
+   ledger grupy i odczyt tych samych danych z montowań tylko do odczytu.
+2. Przekaż zwrócony SHA do `stop-scheduler-timeout-volume --apply
+   --expected-plan-sha256 <sha>`. Po ponownej weryfikacji pod blokadą grupy
+   tylko zidentyfikowane kontenery backend i frontend otrzymują żądanie
+   łagodnego zatrzymania. Zachowaj `stop_attempt` oraz `stop_terminal_sha256`.
+   Historyczny owner zachowuje stan `failed`, a process-tree zapisuje
+   `shutdown_unknown`. W archiwum pozostaje dowód przekroczenia limitu. Gdy
+   klient utraci odpowiedź po zatrzymaniu obu usług, wywołaj tę samą
+   komendę z `--confirm-stopped <stop_attempt> --expected-plan-sha256 <sha>`.
+   Oryginalny helper może wtedy domknąć swoją operację po ponownej weryfikacji
+   obu zatrzymanych kontenerów i stanu na dysku. Potwierdzenie nie wysyła
+   ponownie sygnału. Po zwolnieniu blokady ta sama komenda może odczytać
+   zapisany wynik i zwrócić jego SHA, jeśli obie usługi nadal odpowiadają
+   zatrzymanym inkarnacjom. Częściowy stop lub inny stan zachowuje blokadę.
+3. Uruchom `recreate-volume --fresh-state --retire-only
+   --scheduler-timeout-stop <stop_attempt>
+   --scheduler-timeout-stop-sha256 <stop_terminal_sha256>`. Kontroler ponownie
+   sprawdza dowody i tożsamość obu zatrzymanych usług. Archiwizuje dotychczasowe
+   runtime-control i prywatny ledger w tym samym wolumenie. Zachowuje hostowy
+   katalog próby i zwalnia grupę do zwykłego startu.
+4. Uruchom wybrany checkout zwykłą receptą `docker-dev` z dotychczasowym
+   dostępem do GPU, katalogiem wyjścia i wymaganym kontraktem natywnym.
+   Pierwszy nowy skrypt można zlecić po potwierdzeniu `Ready`.
+
+#### Przerwana publikacja cache przy kolejnym starcie
+
+Jeśli po potwierdzonej archiwizacji następny start zakończy się błędem
+`write_bytes (timeout=90s)` podczas publikacji `backend-cache.json` lub
+rejestru cache, sprawdź zapis tej próby poleceniem
+`confirm-retired-cache-timeout --preview`. Wskaż ten sam `--source-root`,
+nowy `--attempt`, SHA-256 jego surowego `receipt.json` przez
+`--receipt-sha256` i SHA-256 wcześniejszego surowego
+`runtime-control-archive-terminal.json` przez `--archive-sha256`.
+Czytnik wiąże opublikowany opis cache, poprzedni rejestr, archiwalną parę
+kontenerów i pustą sieć. Potwierdza, że tworzenie usług jeszcze się nie
+rozpoczęło, a pierwotny pomocnik nadal trzyma blokadę grupy. Jeśli Docker
+zgłasza aktywne wywołanie w pomocniku, sprawdź to wywołanie. Po zakończeniu
+okresowego healthchecka można ponowić preview z tymi samymi identyfikatorami.
+
+Wariant `--apply --expected-plan-sha256 <sha>` zapisuje dowód oraz
+terminal `failed-confirmed` dla tej próby. Przed zapisem ponownie porównuje
+pliki, katalogi i tożsamość pomocnika. Pierwotny pomocnik zwalnia własną
+blokadę. Historyczne wskaźniki i bajty rejestru cache pozostają dostępne do
+odczytu. Po utracie odpowiedzi ponowienie tego samego polecenia sprawdza
+utrwalony wynik. Kolejny start wykonaj zwykłą receptą wybranego checkoutu.
 
 ### Zachowane wyniki przed archiwizacją aktywacji
 

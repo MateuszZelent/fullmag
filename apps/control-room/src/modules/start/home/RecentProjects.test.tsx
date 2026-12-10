@@ -14,6 +14,8 @@ import { script } from "../model/__fixtures__/workspaceScripts";
 import { startScreenStore } from "../model/startScreenState";
 import { startSettings } from "../model/startSettings";
 import type { RecentIndexController } from "../model/useRecentIndex";
+import type { WorkspaceArchivedResultsController } from "../model/useWorkspaceArchivedResults";
+import type { ApiWorkspaceArchivedResult } from "../model/workspaceApiTypes";
 import type {
   WorkspaceResultsView,
   WorkspaceScriptsView,
@@ -82,10 +84,27 @@ const readyResults = results({
   ],
 });
 
+const archivedResults = (
+  state: WorkspaceArchivedResultsController["state"],
+): WorkspaceArchivedResultsController => ({
+  state,
+  restore: vi.fn(async () => apiItem({ id: "restored", kind: "result" })),
+});
+
+const archivedEntry: ApiWorkspaceArchivedResult = {
+  id: "archive-entry-1",
+  run_id: "run-0004",
+  name: "propagate-attempt-1",
+  source_folder: "/results/propagate-attempt-1",
+  completed_at: "2026-12-08T15:00:00Z",
+  archive_bytes: 4096,
+};
+
 const props = (over: Partial<RecentProjectsProps> = {}): RecentProjectsProps => ({
   recent: readyRecent,
   scripts: readyScripts,
   results: readyResults,
+  archivedResults: archivedResults({ kind: "unavailable", reason: "archive route is absent" }),
   onAddPath: vi.fn(async () => null),
   browseDisabledReason: null,
   onBrowse: vi.fn(),
@@ -93,6 +112,7 @@ const props = (over: Partial<RecentProjectsProps> = {}): RecentProjectsProps => 
   canOpenScript: false,
   onOpen: vi.fn(),
   onOpenResult: vi.fn(async () => null),
+  onOpenArchivedResult: vi.fn(async () => null),
   ...over,
 });
 /** Server render: the stores answer with their server snapshots (nothing selected, defaults). */
@@ -205,6 +225,68 @@ describe("RecentProjects kinds", () => {
 
     expect(onOpenResult).toHaveBeenCalledWith(expect.objectContaining({ id: "r1", name: "run-0003" }));
     expect(container.textContent).not.toContain("no viewer of its own");
+  });
+
+  it("keeps archive selection read-only and restores only from its Open button", async () => {
+    startSettings.update({ recentKind: "result" });
+    const dom = installSimulationPreparationTestDom();
+    restoreDom = dom.restore;
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    mounted.push(root);
+    let finishOpen: (failure: string | null) => void = () => {};
+    const onOpenArchivedResult = vi.fn(
+      () =>
+        new Promise<string | null>((resolve) => {
+          finishOpen = resolve;
+        }),
+    );
+
+    await act(async () => {
+      root.render(
+        <RecentProjects
+          {...props({
+            archivedResults: archivedResults({ kind: "ready", entries: [archivedEntry] }),
+            onOpenArchivedResult,
+          })}
+        />,
+      );
+    });
+    const row = findElement(
+      container,
+      (element) => element.getAttribute("data-archive-id") === archivedEntry.id &&
+          element.getAttribute("data-kind") === "archived-result",
+      "archived result row",
+    );
+    expect(row.tagName).toBe("LI");
+    expect(row.closest("ul")?.getAttribute("aria-labelledby")).toBe("fm-start-archived-results-title");
+    expect(row.textContent).toContain("TrueNAS");
+    expect(row.textContent).toContain("propagate-attempt-1");
+
+    await act(async () => {
+      row.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    expect(onOpenArchivedResult).not.toHaveBeenCalled();
+
+    const open = findElement(
+      row,
+      (element) => element.getAttribute("data-action") === "restore-archived-result",
+      "archive Open button",
+    );
+    expect(open.tagName).toBe("BUTTON");
+    await act(async () => {
+      open.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(onOpenArchivedResult).toHaveBeenCalledWith(archivedEntry);
+    expect(open.hasAttribute("disabled")).toBe(true);
+    expect(container.textContent).toContain("Restoring…");
+
+    await act(async () => {
+      finishOpen(null);
+      await Promise.resolve();
+    });
   });
 
   it("selects a script by its string id", async () => {

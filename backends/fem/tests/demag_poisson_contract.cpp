@@ -2241,6 +2241,118 @@ void periodic_poisson_remains_explicit_p1_node_class_space() {
     fullmag::fem::context_destroy_poisson(ctx);
 }
 
+void periodic_all_tet_poisson_uses_p2_potential_over_p1_magnetization() {
+    mfem::Mesh mesh = mfem::Mesh::MakeCartesian3D(
+        2, 2, 2, mfem::Element::TETRAHEDRON, 1.0, 1.0, 1.0);
+    for (int elem = 0; elem < mesh.GetNE(); ++elem) {
+        mesh.GetElement(elem)->SetAttribute(elem < mesh.GetNE() / 2 ? 7 : 8);
+    }
+    for (int b = 0; b < mesh.GetNBE(); ++b) {
+        mfem::Array<int> bverts;
+        mesh.GetBdrElementVertices(b, bverts);
+        double mean_x = 0.0;
+        for (int k = 0; k < bverts.Size(); ++k) {
+            mean_x += mesh.GetVertex(bverts[k])[0];
+        }
+        mean_x /= static_cast<double>(bverts.Size());
+        const bool is_x_seam = std::abs(mean_x) < 1.0e-9 || std::abs(mean_x - 1.0) < 1.0e-9;
+        mesh.GetBdrElement(b)->SetAttribute(is_x_seam ? 11 : 9);
+    }
+    mesh.SetAttributes();
+
+    mfem::H1_FECollection state_fec(1, 3);
+    mfem::FiniteElementSpace state_fes(&mesh, &state_fec);
+    fullmag::fem::Context ctx;
+    mixed_poisson_context(ctx, mesh, state_fes, element_mask_for_attribute(mesh, 7));
+
+    const int n_nodes = mesh.GetNV();
+    std::vector<uint32_t> reduced(static_cast<size_t>(n_nodes), 0u);
+    std::vector<uint32_t> reps;
+    std::vector<uint32_t> pairs;
+    std::vector<int> x0_verts;
+    for (int v = 0; v < n_nodes; ++v) {
+        if (std::abs(mesh.GetVertex(v)[0]) < 1.0e-9) {
+            x0_verts.push_back(v);
+        }
+    }
+    std::vector<int> master_of(static_cast<size_t>(n_nodes), -1);
+    for (int v = 0; v < n_nodes; ++v) {
+        const double *c = mesh.GetVertex(v);
+        if (std::abs(c[0] - 1.0) < 1.0e-9) {
+            for (int v0 : x0_verts) {
+                const double *c0 = mesh.GetVertex(v0);
+                if (std::abs(c[1] - c0[1]) < 1.0e-9 && std::abs(c[2] - c0[2]) < 1.0e-9) {
+                    master_of[static_cast<size_t>(v)] = v0;
+                    pairs.push_back(static_cast<uint32_t>(v0));
+                    pairs.push_back(static_cast<uint32_t>(v));
+                    break;
+                }
+            }
+        }
+    }
+    std::vector<uint32_t> class_of(static_cast<size_t>(n_nodes), UINT32_MAX);
+    uint32_t next_cls = 0u;
+    for (int v = 0; v < n_nodes; ++v) {
+        const int m = master_of[static_cast<size_t>(v)] >= 0 ? master_of[static_cast<size_t>(v)] : v;
+        if (class_of[static_cast<size_t>(m)] == UINT32_MAX) {
+            class_of[static_cast<size_t>(m)] = next_cls++;
+            reps.push_back(static_cast<uint32_t>(m));
+        }
+        reduced[static_cast<size_t>(v)] = class_of[static_cast<size_t>(m)];
+    }
+    ctx.mesh.periodic_node_pairs = pairs;
+    ctx.mesh.periodic_reduced_node = reduced;
+    ctx.mesh.periodic_representative_nodes = reps;
+    ctx.mesh.periodic_reduced_node_count = next_cls;
+    ctx.mesh.periodic_boundary_marker_set = {11u};
+
+    std::string error;
+    check_result(fullmag::fem::context_initialize_poisson(ctx, error), error,
+                 "periodic all-tet P2 Poisson workspace initialization");
+    auto &potential_fes =
+        *static_cast<mfem::FiniteElementSpace *>(ctx.poisson_demag.potential_fes);
+    check(state_fes.GetOrder(0) == 1,
+          "periodic all-tet magnetization state space must remain P1");
+    check(potential_fes.GetOrder(0) == 2 && ctx.poisson_demag.potential_order == 2,
+          "periodic all-tet scalar-potential space must resolve to P2");
+    check(ctx.poisson_demag.periodic_potential_reduced_dof.size() ==
+              static_cast<size_t>(potential_fes.GetTrueVSize()),
+          "periodic P2 potential reduced DOF map must cover all P2 DOFs");
+    check(ctx.poisson_demag.periodic_potential_reduced_dof_count > ctx.mesh.periodic_reduced_node_count &&
+              ctx.poisson_demag.periodic_potential_reduced_dof_count <
+                  static_cast<uint64_t>(potential_fes.GetTrueVSize()),
+          "periodic P2 reduced DOF count must include merged periodic edge classes");
+    for (int v = 0; v < n_nodes; ++v) {
+        check(ctx.poisson_demag.periodic_potential_reduced_dof[static_cast<size_t>(v)] ==
+                  reduced[static_cast<size_t>(v)],
+              "periodic P2 golden invariant: vertex classes must occupy [0, vertex_class_count)");
+    }
+
+    std::vector<double> m_xyz(3u * static_cast<size_t>(n_nodes), 0.0);
+    for (int v = 0; v < n_nodes; ++v) {
+        m_xyz[3u * static_cast<size_t>(v) + 2u] = 1.0;
+    }
+    std::vector<double> h_demag;
+    double energy_j = 0.0;
+    check_result(fullmag::fem::context_compute_demag_poisson(
+                     ctx, m_xyz, h_demag, energy_j, false, nullptr, error),
+                 error,
+                 "periodic all-tet P2 Poisson solve");
+    check(h_demag.size() == 3u * static_cast<size_t>(n_nodes) &&
+              std::isfinite(energy_j) && energy_j > 0.0,
+          "periodic all-tet P2 Poisson solve must return positive demag energy");
+    auto *phi_gf = static_cast<mfem::GridFunction *>(ctx.poisson_demag.gf_potential);
+    check(phi_gf != nullptr && phi_gf->Size() == potential_fes.GetTrueVSize(),
+          "periodic all-tet P2 potential grid function must retain full P2 DOFs");
+    for (size_t i = 0; i + 1u < pairs.size(); i += 2u) {
+        const double a = (*phi_gf)[static_cast<int>(pairs[i])];
+        const double b = (*phi_gf)[static_cast<int>(pairs[i + 1u])];
+        check(std::abs(a - b) <= 1.0e-12 * std::max(1.0, std::abs(a)),
+              "periodic all-tet P2 potential must satisfy exact periodicity across seams");
+    }
+    fullmag::fem::context_destroy_poisson(ctx);
+}
+
 void check_poisson_dependency_invalidation(bool reuse_cached_field) {
     mfem::Mesh mesh = mixed_prism_pyramid_tet_poisson_mesh();
     mfem::H1_FECollection state_fec(1, 3);
@@ -2847,6 +2959,31 @@ void mixed_p1_gpu_rhs_and_magnetic_recovery_match_cpu_mfem() {
     std::vector<double> cpu_field;
     double energy = 0.0;
     uint64_t energy_ns = 0;
+    check_result(fullmag::fem::recover_demag_poisson_field_quadrature(
+                     ctx, u_true, cpu_field, energy, m_xyz, &energy_ns, error),
+                 error, "mixed nodal-Ms CPU/MFEM recovery oracle");
+    // On the unit prism the N0-weighted means are <x>=1/4 and <z>=1/3.
+    // For phi=z and Ms=0.8+0.1*x-0.05*z this fixes the node-0 field.
+    mfem::GridFunction linear_potential(&fes);
+    mfem::FunctionCoefficient height([](const mfem::Vector &x) { return x[2]; });
+    linear_potential.ProjectCoefficient(height);
+    mfem::Vector linear_true;
+    linear_potential.GetTrueDofs(linear_true);
+    const auto linear_hz = apply_demag_recovery_csr(nodal_ms_workspace.recovery_z, linear_true);
+    check_near(linear_hz[0], -97.0 / 96.0, 2.0e-12,
+               "GPU nodal-Ms recovery has the analytic moment-weighted prism field");
+    const auto nodal_hx = apply_demag_recovery_csr(nodal_ms_workspace.recovery_x, u_true);
+    const auto nodal_hy = apply_demag_recovery_csr(nodal_ms_workspace.recovery_y, u_true);
+    const auto nodal_hz = apply_demag_recovery_csr(nodal_ms_workspace.recovery_z, u_true);
+    for (size_t node = 0; node < nodal_hx.size(); ++node) {
+        check_near(nodal_hx[node], cpu_field[3u * node], 2.0e-12,
+                   "GPU nodal-Ms recovery Hx matches CPU quadrature");
+        check_near(nodal_hy[node], cpu_field[3u * node + 1u], 2.0e-12,
+                   "GPU nodal-Ms recovery Hy matches CPU quadrature");
+        check_near(nodal_hz[node], cpu_field[3u * node + 2u], 2.0e-12,
+                   "GPU nodal-Ms recovery Hz matches CPU quadrature");
+    }
+    ctx.material_fields.Ms_field.clear();
     check_result(fullmag::fem::recover_demag_poisson_field(
                      ctx, u_true, cpu_field, energy, m_xyz, &energy_ns, error),
                  error, "mixed CPU/MFEM P2-to-P1 field recovery");
@@ -3049,6 +3186,63 @@ void mixed_operator_csr_assembly_matches_row_maps_bytewise() {
         check_result(fullmag::fem::context_initialize_poisson(ctx, error), error,
                      "periodic operator A/B Poisson initialization");
         check_operator_assembly_paths_match(ctx, false, "periodic operator A/B build");
+        fullmag::fem::context_destroy_poisson(ctx);
+    }
+    {
+        // Periodic all-tet H1(P2) CSR assembly must match row-map reference byte-for-byte.
+        mfem::Mesh mesh = refined_all_tet_airbox_operator_mesh();
+        mfem::H1_FECollection state_fec(1, 3);
+        mfem::FiniteElementSpace state_fes(&mesh, &state_fec);
+        fullmag::fem::Context ctx;
+        mixed_poisson_context(ctx, mesh, state_fes, element_mask_for_attribute(mesh, 7));
+        const int n_nodes = state_fes.GetNDofs();
+        ctx.mesh.periodic_reduced_node.resize(static_cast<size_t>(n_nodes));
+        std::vector<int> x0_nodes;
+        std::vector<int> x1_nodes;
+        for (int node = 0; node < n_nodes; ++node) {
+            const double *v = mesh.GetVertex(node);
+            if (std::abs(v[0]) < 1.0e-12) {
+                x0_nodes.push_back(node);
+            } else if (std::abs(v[0] - 1.0) < 1.0e-12) {
+                x1_nodes.push_back(node);
+            }
+        }
+        std::vector<int> partner(static_cast<size_t>(n_nodes), -1);
+        for (int a : x0_nodes) {
+            const double *va = mesh.GetVertex(a);
+            for (int b : x1_nodes) {
+                const double *vb = mesh.GetVertex(b);
+                if (std::abs(va[1] - vb[1]) < 1.0e-12 && std::abs(va[2] - vb[2]) < 1.0e-12) {
+                    partner[static_cast<size_t>(b)] = a;
+                    ctx.mesh.periodic_node_pairs.push_back(static_cast<uint32_t>(a));
+                    ctx.mesh.periodic_node_pairs.push_back(static_cast<uint32_t>(b));
+                    break;
+                }
+            }
+        }
+        uint32_t next_class = 0u;
+        std::vector<uint32_t> class_of(static_cast<size_t>(n_nodes), UINT32_MAX);
+        for (int node = 0; node < n_nodes; ++node) {
+            if (partner[static_cast<size_t>(node)] >= 0) {
+                continue;
+            }
+            class_of[static_cast<size_t>(node)] = next_class++;
+            ctx.mesh.periodic_representative_nodes.push_back(static_cast<uint32_t>(node));
+        }
+        for (int node = 0; node < n_nodes; ++node) {
+            const int rep = partner[static_cast<size_t>(node)] >= 0
+                ? partner[static_cast<size_t>(node)]
+                : node;
+            ctx.mesh.periodic_reduced_node[static_cast<size_t>(node)] =
+                class_of[static_cast<size_t>(rep)];
+        }
+        ctx.mesh.periodic_reduced_node_count = next_class;
+        std::string error;
+        check_result(fullmag::fem::context_initialize_poisson(ctx, error), error,
+                     "periodic all-tet P2 operator A/B Poisson initialization");
+        check(ctx.poisson_demag.potential_order == 2,
+              "periodic all-tet operator A/B fixture must resolve the P2 potential space");
+        check_operator_assembly_paths_match(ctx, true, "periodic all-tet P2 operator A/B build");
         fullmag::fem::context_destroy_poisson(ctx);
     }
 }
@@ -4065,7 +4259,7 @@ void demag_boundary_operator_is_owned_by_poisson_boundary_module() {
         "ctx.poisson_demag.boundary_marker",
         "double robin_reference_radius_for_mesh(",
         "if (!periodic_axis[axis])",
-        "ctx.poisson_demag.robin_effective_beta = c / R_star;",
+        "ctx.poisson_demag.robin_effective_beta = is_local_dipole ? 1.0 : (c / R_star);",
         "A_bc->EliminateRowCol",
     };
     for (const char *symbol : symbols) {
@@ -4142,11 +4336,11 @@ void demag_periodic_reduction_is_owned_by_poisson_periodic_module() {
             std::string::npos,
         "Poisson periodic module must reject reduced-node ids outside the class count");
     check(
-        periodic.find("A.Height() != static_cast<int>(ctx.mesh.n_nodes)") !=
+        periodic.find("A.Height() != static_cast<int>(expected_full_dofs)") !=
                 std::string::npos &&
-            periodic.find("A.Width() != static_cast<int>(ctx.mesh.n_nodes)") !=
+            periodic.find("A.Width() != static_cast<int>(expected_full_dofs)") !=
                 std::string::npos,
-        "Poisson periodic reduction must fail closed before indexing a matrix whose true-DOF dimensions do not match the complete node-class map");
+        "Poisson periodic reduction must fail closed before indexing a matrix whose true-DOF dimensions do not match the periodic potential DOF class map");
     check(
         periodic.find("periodic_workspace->solver.GetNumIterations()") != std::string::npos,
         "Poisson periodic reduced solve must publish actual CG iteration telemetry");
@@ -4588,6 +4782,111 @@ void demag_recovery_parallel_path_avoids_full_per_thread_node_buffers() {
 }
 
 #if FULLMAG_HAS_MFEM_STACK
+void nodal_ms_recovery_matches_lumped_modal_dual_mass() {
+    mfem::Mesh mesh = independent_all_tet_poisson_mesh();
+    mfem::H1_FECollection state_fec(1, 3);
+    mfem::FiniteElementSpace state_fes(&mesh, &state_fec);
+    const size_t node_count = static_cast<size_t>(state_fes.GetNDofs());
+
+    fullmag::fem::Context ctx;
+    ctx.mfem_context.mesh = &mesh;
+    ctx.mfem_context.fes = &state_fes;
+    ctx.mesh.n_nodes = static_cast<uint32_t>(node_count);
+    ctx.mesh.magnetic_element_mask.assign(static_cast<size_t>(mesh.GetNE()), 1u);
+    ctx.mesh.magnetic_node_mask.assign(node_count, 1u);
+    ctx.material_fields.material.saturation_magnetisation = 1.0;
+    ctx.material_fields.Ms_field.resize(node_count);
+    for (size_t node = 0; node < node_count; ++node) {
+        ctx.material_fields.Ms_field[node] = 1.0 + 0.2 * static_cast<double>(node);
+    }
+    ctx.integration_weights.mfem_lumped_mass.assign(node_count, 1.0);
+
+    std::string error;
+    check_result(
+        fullmag::fem::initialize_demag_poisson_recovery_workspace(ctx, state_fes, error),
+        error,
+        "nodal-Ms recovery workspace");
+
+    mfem::GridFunction potential_grid(&state_fes);
+    mfem::FunctionCoefficient potential_function(
+        [](const mfem::Vector &x) { return x[0]; });
+    potential_grid.ProjectCoefficient(potential_function);
+    mfem::Vector potential;
+    potential_grid.GetTrueDofs(potential);
+
+    std::vector<double> expected_numerator(node_count, 0.0);
+    std::vector<double> expected_mass(node_count, 0.0);
+    mfem::Array<int> dofs;
+    mfem::Vector shape;
+    for (int element = 0; element < mesh.GetNE(); ++element) {
+        const mfem::FiniteElement *fe = state_fes.GetFE(element);
+        mfem::ElementTransformation *transformation = mesh.GetElementTransformation(element);
+        state_fes.GetElementDofs(element, dofs);
+        shape.SetSize(dofs.Size());
+        const mfem::IntegrationRule &rule =
+            mfem::IntRules.Get(fe->GetGeomType(), 2);
+        for (int q = 0; q < rule.GetNPoints(); ++q) {
+            const mfem::IntegrationPoint &point = rule.IntPoint(q);
+            transformation->SetIntPoint(&point);
+            fe->CalcShape(point, shape);
+            const double weight = point.weight * transformation->Weight();
+            double ms_q = 0.0;
+            for (int local = 0; local < dofs.Size(); ++local) {
+                const int dof = dofs[local];
+                const size_t node = static_cast<size_t>(dof >= 0 ? dof : -1 - dof);
+                const double sign = dof >= 0 ? 1.0 : -1.0;
+                ms_q += sign * shape(local) * ctx.material_fields.Ms_field[node];
+            }
+            for (int local = 0; local < dofs.Size(); ++local) {
+                const int dof = dofs[local];
+                const size_t node = static_cast<size_t>(dof >= 0 ? dof : -1 - dof);
+                const double sign = dof >= 0 ? 1.0 : -1.0;
+                expected_numerator[node] +=
+                    sign * shape(local) * ms_q * weight;
+                expected_mass[node] += sign * shape(local) * weight;
+            }
+        }
+    }
+
+    std::vector<double> m_xyz(3u * node_count, 0.0);
+    std::vector<double> cached_field, quadrature_field;
+    double cached_energy = 0.0, quadrature_energy = 0.0;
+    check_result(
+        fullmag::fem::recover_demag_poisson_field(
+            ctx, potential, cached_field, cached_energy, m_xyz, nullptr, error),
+        error,
+        "nodal-Ms cached recovery");
+    const auto cached_visual = ctx.demag.h_visual_xyz;
+    check_result(
+        fullmag::fem::recover_demag_poisson_field_quadrature(
+            ctx, potential, quadrature_field, quadrature_energy, m_xyz, nullptr, error),
+        error,
+        "nodal-Ms quadrature recovery");
+
+    for (size_t node = 0; node < node_count; ++node) {
+        const double denominator = ctx.material_fields.Ms_field[node] * expected_mass[node];
+        check(denominator > 0.0, "nodal-Ms projection mass is positive");
+        const double expected_hx = -expected_numerator[node] / denominator;
+        check_near(cached_field[3u * node], expected_hx, 1.0e-12,
+                   "cached H uses interpolated Ms numerator and nodal Ms lumped denominator");
+        check_near(quadrature_field[3u * node], expected_hx, 1.0e-12,
+                   "quadrature H uses interpolated Ms numerator and nodal Ms lumped denominator");
+        check_near(cached_visual[3u * node], -1.0, 1.0e-12,
+                   "visual H remains the unweighted physical gradient");
+        check_near(cached_field[3u * node + 1u], 0.0, 1.0e-12,
+                   "nodal-Ms recovery has no spurious y field");
+        check_near(cached_field[3u * node + 2u], 0.0, 1.0e-12,
+                   "nodal-Ms recovery has no spurious z field");
+    }
+    check_cpu_transfer_vectors(cached_field, quadrature_field, 1.0,
+                               "nodal-Ms cached and quadrature recovery agree");
+    check_near(cached_energy, 0.0, 1.0e-30, "zero magnetization has zero nodal-Ms energy");
+    check_near(quadrature_energy, 0.0, 1.0e-30,
+               "zero magnetization has zero nodal-Ms quadrature energy");
+
+    fullmag::fem::destroy_demag_poisson_recovery_workspace(ctx);
+}
+
 void demag_recovery_uses_negative_scalar_potential_gradient() {
     mfem::Mesh mesh = mfem::Mesh::MakeCartesian3D(
         1, 1, 1, mfem::Element::TETRAHEDRON, 1.0, 1.0, 1.0);
@@ -5311,6 +5610,7 @@ int main(int argc, char **argv) {
     run_contract_case("nonperiodic_all_tet_poisson_uses_p2_potential_over_p1_magnetization", nonperiodic_all_tet_poisson_uses_p2_potential_over_p1_magnetization);
     run_contract_case("mixed_pyramid_nonperiodic_poisson_uses_mfem_compatible_p1_potential", mixed_pyramid_nonperiodic_poisson_uses_mfem_compatible_p1_potential);
     run_contract_case("periodic_poisson_remains_explicit_p1_node_class_space", periodic_poisson_remains_explicit_p1_node_class_space);
+    run_contract_case("periodic_all_tet_poisson_uses_p2_potential_over_p1_magnetization", periodic_all_tet_poisson_uses_p2_potential_over_p1_magnetization);
     run_contract_case("poisson_dependency_key_fails_closed_after_mesh_or_policy_mutation", poisson_dependency_key_fails_closed_after_mesh_or_policy_mutation);
     run_contract_case("nonperiodic_poisson_reuses_setup_owned_workspace_for_repeated_solves", nonperiodic_poisson_reuses_setup_owned_workspace_for_repeated_solves);
     run_contract_case("failed_hypre_setup_does_not_publish_partial_state", failed_hypre_setup_does_not_publish_partial_state);
@@ -5340,6 +5640,7 @@ int main(int argc, char **argv) {
     run_contract_case("demag_recovery_is_owned_by_poisson_recovery_module", demag_recovery_is_owned_by_poisson_recovery_module);
     run_contract_case("demag_recovery_parallel_path_avoids_full_per_thread_node_buffers", demag_recovery_parallel_path_avoids_full_per_thread_node_buffers);
 #if FULLMAG_HAS_MFEM_STACK
+    run_contract_case("nodal_ms_recovery_matches_lumped_modal_dual_mass", nodal_ms_recovery_matches_lumped_modal_dual_mass);
     run_contract_case("demag_recovery_uses_negative_scalar_potential_gradient", demag_recovery_uses_negative_scalar_potential_gradient);
 #endif
     run_contract_case("demag_recovery_finalizes_periodic_field_before_energy", demag_recovery_finalizes_periodic_field_before_energy);

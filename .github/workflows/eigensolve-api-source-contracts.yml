@@ -20,6 +20,13 @@ jobs:
         run: git rev-parse HEAD
       - name: Run complete FMS and typed session document contracts
         run: cargo test --locked -p fullmag-session --lib --no-fail-fast
+      - name: Verify durable ledger writer release before native Drained
+        run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-runtime-service entry::tests::terminal_pool_fence_requires_durable_host_inventory_release -- --exact
+      - name: Verify the terminal Relax handoff and released worker failure proof
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api accepted_relax_equilibrium::tests::only_a_completed_unconverged_budget_stop_is_a_terminal_handoff_error -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::tests::reported_failure_preserves_prior_outputs_and_requires_exact_started_identity -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_projection::tests::prelaunch_failure_without_either_receipt_keeps_artifact_catalog_required -- --exact
       - name: Run session ownership and physical field contracts
         run: cargo test --locked -p fullmag-api --bin fullmag-api session::tests --no-fail-fast
       - name: Preserve dataset source paths and byte revisions
@@ -29,6 +36,16 @@ jobs:
           grep -F "multi_stage_hysteresis_manifests_preserve_resolved_source_paths_and_revisions ... ok" "$RUNNER_TEMP/result-datasets.log"
           grep -F "resolved_hysteresis_source_ref_rejects_parent_components ... ok" "$RUNNER_TEMP/result-datasets.log"
           grep -F "generation_binding_replaces_every_payload_generation_query_without_changing_legacy_keys ... ok" "$RUNNER_TEMP/result-datasets.log"
+      - name: Verify generation-bound Fourier queries and run-scoped field selection
+        run: |
+          cargo test --locked -p fullmag-api --bin fullmag-api fourier_k_query_generation_tests
+          cargo test --locked -p fullmag-api --bin fullmag-api run_scoped_fourier_k_query
+          cargo test --locked -p fullmag-api --bin fullmag-api live_accepted_projection::tests::failed_run_fails_only_its_bound_stop_command -- --exact | tee "$RUNNER_TEMP/failed-run-stop.log"
+          grep -F "failed_run_fails_only_its_bound_stop_command ... ok" "$RUNNER_TEMP/failed-run-stop.log"
+      - name: Verify FEM startup uses enabled modal tasks in the canonical study plan
+        run: cargo test --locked -p fullmag-api --bin fullmag-api fem_modal_startup_follows_enabled_tasks_in_the_canonical_plan
+      - name: Verify finite Fourier projections on tetrahedra, prisms and hexahedra
+        run: cargo test --locked -p fullmag-runner --lib fourier_projection_tests --no-fail-fast
       - name: Run captured artifact generation and field binary contracts
         run: |
           set -o pipefail

@@ -43,7 +43,12 @@ export type FooterStepCounters = {
 };
 
 const ACTIVE_STATES = new Set(["active", "paused", "running"]);
-const PENDING_STATES = new Set(["pending", "queued", "ready", "waiting"]);
+const RUN_ACTIVE_STATES = new Set([
+  "active", "paused", "preparing", "running", "waiting_for_compute",
+]);
+const PENDING_STATES = new Set([
+  "pending", "preparing", "queued", "ready", "waiting", "waiting_for_compute",
+]);
 const SKIPPED_STATES = new Set(["skipped"]);
 const PARTIAL_TERMINAL_STATES = new Set(["cancelled", "canceled", "failed"]);
 const TERMINAL_STATES = new Set([
@@ -120,7 +125,7 @@ function isTerminalRun(
   execution: StageExecutionResource,
 ): boolean {
   const executionState = stateToken(execution.runtime_state);
-  if (ACTIVE_STATES.has(executionState)) return false;
+  if (RUN_ACTIVE_STATES.has(executionState)) return false;
   if (TERMINAL_STATES.has(executionState)) return true;
   return TERMINAL_STATES.has(stateToken(status.solver.state));
 }
@@ -131,8 +136,8 @@ function isRunActive(
 ): boolean {
   const executionState = stateToken(execution.runtime_state);
   if (TERMINAL_STATES.has(executionState)) return false;
-  return ACTIVE_STATES.has(executionState) ||
-    ACTIVE_STATES.has(stateToken(status.solver.state));
+  return RUN_ACTIVE_STATES.has(executionState) ||
+    RUN_ACTIVE_STATES.has(stateToken(status.solver.state));
 }
 
 function resolveHandoff(
@@ -237,7 +242,7 @@ export function resolveFooterStageSelection(
     ? null
     : safeIndex(status.run.stage_index, totalStages);
   const terminal = TERMINAL_STATES.has(stateToken(status.solver.state));
-  if ((!terminal && !ACTIVE_STATES.has(stateToken(status.solver.state))) ||
+  if ((!terminal && !RUN_ACTIVE_STATES.has(stateToken(status.solver.state))) ||
       totalStages === null || totalStages <= 0 || stageIndex === null) return null;
 
   return {
