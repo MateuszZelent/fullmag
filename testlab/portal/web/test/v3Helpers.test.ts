@@ -13,6 +13,8 @@ import {
   groupScenariosByFamily,
   mergeStudyVariantsWithDefaults,
   parseCustomSweepPoints,
+  resolveComparePairSelection,
+  resolveWizardSourceSwitch,
   sampleTrajectoryAtX,
 } from "../src/model/v3Helpers.ts";
 
@@ -235,4 +237,75 @@ it("samples each trajectory at the same physical time without extrapolating", ()
   assert.equal(sampleTrajectoryAtX(later, [20, 30], 2.5), 25);
   assert.equal(sampleTrajectoryAtX(earlier, [10, 20], 2.5), undefined);
   assert.equal(sampleTrajectoryAtX([], [42], 2), undefined);
+});
+
+describe("wizard source switching and side-by-side script comparison helpers", () => {
+  it("preserves translated Fullmag script and MuMax3 source across mx3 <-> python switches", () => {
+    const mx3 = "SetGridsize(32, 32, 1)\nRun(1e-9)\n";
+    const translatedPy = "import fullmag as fm\nstudy = fm.study('from_mx3')\n";
+
+    // Switching to Python after translating must keep the translated script AND keep mx3 intact
+    const toPy = resolveWizardSourceSwitch({
+      nextKind: "fullmag_python",
+      currentMx3Source: mx3,
+      currentStudyPy: translatedPy,
+      defaultPythonStarter: "DEFAULT_PY",
+      defaultMx3Starter: "DEFAULT_MX3",
+    });
+    assert.equal(toPy.sourceKind, "fullmag_python");
+    assert.equal(toPy.studyPy, translatedPy);
+    assert.equal(toPy.mx3Source, mx3);
+    assert.equal(toPy.preservedExistingPython, true);
+    assert.equal(toPy.includeMumax3Oracle, false);
+
+    // Switching back to MuMax3 restores the exact .mx3 script and keeps studyPy intact
+    const backToMx3 = resolveWizardSourceSwitch({
+      nextKind: "mx3",
+      currentMx3Source: toPy.mx3Source,
+      currentStudyPy: toPy.studyPy,
+      defaultPythonStarter: "DEFAULT_PY",
+      defaultMx3Starter: "DEFAULT_MX3",
+    });
+    assert.equal(backToMx3.sourceKind, "mx3");
+    assert.equal(backToMx3.mx3Source, mx3);
+    assert.equal(backToMx3.studyPy, translatedPy);
+    assert.equal(backToMx3.includeMumax3Oracle, true);
+
+    // Switching to Python when studyPy is empty loads defaultPythonStarter without losing mx3
+    const freshToPy = resolveWizardSourceSwitch({
+      nextKind: "fullmag_python",
+      currentMx3Source: mx3,
+      currentStudyPy: "",
+      defaultPythonStarter: "SIMPLE_STARTER_PY",
+      defaultMx3Starter: "DEFAULT_MX3",
+    });
+    assert.equal(freshToPy.studyPy, "SIMPLE_STARTER_PY");
+    assert.equal(freshToPy.mx3Source, mx3);
+    assert.equal(freshToPy.preservedExistingPython, false);
+  });
+
+  it("selects distinct left/right scripts for side-by-side comparison and prefers reference.mx3 on the left", () => {
+    const items = [
+      { key: "reference.mx3", label: "MuMax3 (.mx3)" },
+      { key: "fdm-gpu-fp64", label: "FDM GPU FP64" },
+      { key: "fem-gpu-robin", label: "FEM GPU FP64" },
+    ];
+    const initial = resolveComparePairSelection(items, "", "", "reference.mx3");
+    assert.deepEqual(initial, { leftKey: "reference.mx3", rightKey: "fdm-gpu-fp64" });
+
+    // Choosing same script on both sides automatically picks another distinct script on the right
+    const dedup = resolveComparePairSelection(items, "fdm-gpu-fp64", "fdm-gpu-fp64", "reference.mx3");
+    assert.equal(dedup.leftKey, "fdm-gpu-fp64");
+    assert.notEqual(dedup.rightKey, "fdm-gpu-fp64");
+
+    // Explicit distinct user choice is preserved
+    const custom = resolveComparePairSelection(items, "fdm-gpu-fp64", "fem-gpu-robin", "reference.mx3");
+    assert.deepEqual(custom, { leftKey: "fdm-gpu-fp64", rightKey: "fem-gpu-robin" });
+
+    // Single item degrades gracefully
+    assert.deepEqual(resolveComparePairSelection([items[0]!], "", ""), {
+      leftKey: "reference.mx3",
+      rightKey: "reference.mx3",
+    });
+  });
 });

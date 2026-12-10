@@ -408,6 +408,7 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       assert.equal(regFilesRes.status, 200);
       const regFilesBody = (await regFilesRes.json()) as { files: string[] };
       assert.ok(regFilesBody.files.includes("scenario.py"));
+      assert.ok(regFilesBody.files.includes("observables.py"));
       assert.ok(regFilesBody.files.includes("scenario.yaml"));
 
       const regPyRes = await fetch(
@@ -417,14 +418,23 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       const regPyBody = (await regPyRes.json()) as { file: { content: string } };
       assert.match(regPyBody.file.content, /import fullmag as fm/);
       assert.match(regPyBody.file.content, /study = fm\.study\("regional_exchange_spatial_convergence"\)/);
-      assert.match(regPyBody.file.content, /energy_relative/);
-      assert.match(regPyBody.file.content, /field_relative_l2/);
-      assert.match(regPyBody.file.content, /amplitude_relative/);
       assert.match(regPyBody.file.content, /rod\.add_region\(\s*"right_half",/);
       assert.match(regPyBody.file.content, /right_half\.material\.Ms = MS2/);
       assert.match(regPyBody.file.content, /right_half\.material\.Aex = A2/);
-      assert.match(regPyBody.file.content, /raise RuntimeError\(/);
+      assert.doesNotMatch(regPyBody.file.content, /def compute_observables/);
       assert.doesNotMatch(regPyBody.file.content, /from fullmagvalid_harness import/);
+
+      const regObsRes = await fetch(
+        `${baseUrl}/api/versions/${encodeURIComponent(regBody.scenario.latest_version_id)}/files/observables.py`,
+      );
+      assert.equal(regObsRes.status, 200);
+      const regObsBody = (await regObsRes.json()) as { file: { content: string } };
+      assert.match(regObsBody.file.content, /def compute_observables\(/);
+      assert.match(regObsBody.file.content, /energy_relative/);
+      assert.match(regObsBody.file.content, /field_relative_l2/);
+      assert.match(regObsBody.file.content, /amplitude_relative/);
+      assert.match(regObsBody.file.content, /_fem_quadrature/);
+      assert.match(regObsBody.file.content, /Expected 100 accepted fixed physical RK4 steps at 10 fs/);
 
       // 3. Verify 100% universality for any arbitrary scenario directory (including nested variants/*.py & symlink rejection)
       const customRoot = mkdtempSync(path.join(os.tmpdir(), "fmv-v3-universal-"));

@@ -28,14 +28,26 @@ import type {
 } from "@testlab/contracts";
 import { testlabApi } from "../api/client";
 import { inferEditorLanguageFromFilename } from "../editor/cmLanguages";
-import { formatScientific } from "../model/v3Helpers";
+import { formatScientific, resolveComparePairSelection } from "../model/v3Helpers";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
 import type { StudyLiveScriptDraft } from "./StudyVariantsCampaignTab";
+
+const DEFAULT_ATTACHED_MX3_TEMPLATE = `// Wklej skrypt MuMax3 (.mx3), aby porównać go z Fullmagiem lub kliknąć „Parsuj .mx3 → Fullmag”
+SetGridsize(32, 32, 1)
+SetCellsize(4e-9, 4e-9, 4e-9)
+
+Msat = 800e3
+Aex = 13e-12
+alpha = 0.02
+m = uniform(1, 0, 0.1)
+Run(1e-9)
+`;
 
 export interface StudyDefinitionTabProps {
   readonly scenario: ScenarioDetailRecord;
   readonly version: ScenarioVersionRecord;
   readonly recentRuns: readonly LabRunRecord[];
+  readonly liveDraft?: StudyLiveScriptDraft | null;
   readonly onVersionCreated: (updated: ScenarioDetailRecord, newVersionId: string) => void;
   readonly onDraftScriptsChange?: (draft: StudyLiveScriptDraft) => void;
   readonly onProceedToVariants?: () => void;
@@ -189,26 +201,84 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // Side-by-side .mx3 -> Fullmag translator state
+  // Side-by-side .mx3 -> Fullmag translator & multi-file compare state
   const [editorLayout, setEditorLayout] = useState<"split" | "files">(() =>
-    version.source_kind === "mx3" || (version.package_files ?? []).includes("reference.mx3")
+    version.source_kind === "mx3" ||
+    (version.package_files ?? []).includes("reference.mx3") ||
+    Boolean(props.liveDraft?.versionId === version.version_id && props.liveDraft.mx3Source !== null)
       ? "split"
       : "files",
   );
+  const [leftCompareFile, setLeftCompareFile] = useState<string>("");
+  const [rightCompareFile, setRightCompareFile] = useState<string>("");
   const [translating, setTranslating] = useState(false);
   const [liveTranslation, setLiveTranslation] = useState<Mx3TranslateResponse | null>(null);
+  const [previousEntrypointBeforeTranslate, setPreviousEntrypointBeforeTranslate] = useState<{
+    readonly content: string;
+    readonly wasDirty: boolean;
+  } | null>(null);
 
   const onDraftScriptsChangeRef = useRef(props.onDraftScriptsChange);
   onDraftScriptsChangeRef.current = props.onDraftScriptsChange;
+  const liveDraftRef = useRef(props.liveDraft);
+  liveDraftRef.current = props.liveDraft;
+  const skipDraftHydrateOnReloadRef = useRef(false);
 
   const files = filesState.versionId === version.version_id ? filesState.files : [];
+  const effectiveFiles = Array.from(
+    new Set([
+      ...(fileContents["reference.mx3"] !== undefined && !files.includes("reference.mx3")
+        ? ["reference.mx3"]
+        : []),
+      ...files,
+    ]),
+  );
   const hasMx3File =
     version.source_kind === "mx3" ||
-    files.includes("reference.mx3") ||
+    effectiveFiles.includes("reference.mx3") ||
     fileContents["reference.mx3"] !== undefined;
+  const isDraftAttachedMx3 =
+    fileContents["reference.mx3"] !== undefined && !files.includes("reference.mx3");
+  const canSplitCompare = effectiveFiles.length >= 2 || hasMx3File;
+
+  const compareOptions = effectiveFiles.map((relPath) => ({
+    key: relPath,
+    label:
+      relPath === "reference.mx3"
+        ? "MuMax3 (reference.mx3)"
+        : relPath === version.entrypoint
+          ? `Fullmag (${relPath})`
+          : relPath === "observables.py"
+            ? "Analiza i obserwable (observables.py)"
+            : relPath,
+  }));
+  const preferredLeftFile = effectiveFiles.includes("reference.mx3")
+    ? "reference.mx3"
+    : effectiveFiles.includes(version.entrypoint)
+      ? version.entrypoint
+      : (effectiveFiles[0] ?? "");
+  const defaultRightFile =
+    preferredLeftFile === "reference.mx3" && effectiveFiles.includes(version.entrypoint)
+      ? version.entrypoint
+      : effectiveFiles.includes("observables.py") && preferredLeftFile !== "observables.py"
+        ? "observables.py"
+        : "";
+  const comparePair = resolveComparePairSelection(
+    compareOptions,
+    leftCompareFile,
+    rightCompareFile || defaultRightFile,
+    preferredLeftFile,
+  );
 
   useEffect(() => {
     let cancelled = false;
+    const shouldHydrateDraft = !skipDraftHydrateOnReloadRef.current;
+    skipDraftHydrateOnReloadRef.current = false;
+    const draftForVersion =
+      shouldHydrateDraft && liveDraftRef.current?.versionId === version.version_id
+        ? liveDraftRef.current
+        : null;
+
     loadedFilesRef.current = new Set();
     setFilesState({ versionId: "", files: [] });
     setActiveFile("");
@@ -221,8 +291,13 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     setStatusMessage(null);
     setErrorMessage(null);
     setLiveTranslation(null);
+    setPreviousEntrypointBeforeTranslate(null);
+    setLeftCompareFile("");
+    setRightCompareFile("");
     setEditorLayout(
-      version.source_kind === "mx3" || (version.package_files ?? []).includes("reference.mx3")
+      version.source_kind === "mx3" ||
+        (version.package_files ?? []).includes("reference.mx3") ||
+        Boolean(draftForVersion?.mx3Source !== null && draftForVersion?.mx3Source !== undefined)
         ? "split"
         : "files",
     );
@@ -232,7 +307,9 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       .then(async (list) => {
         if (cancelled) return;
         setFilesState({ versionId: version.version_id, files: list });
-        const hasMx3InPkg = list.includes("reference.mx3");
+        const hasMx3InPkg =
+          list.includes("reference.mx3") ||
+          (draftForVersion?.mx3Source !== null && draftForVersion?.mx3Source !== undefined);
         if (hasMx3InPkg) {
           setEditorLayout("split");
         }
@@ -243,15 +320,17 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           "";
         setActiveFile(preferred);
 
-        // Preload both reference.mx3 and scenario.py in parallel so side-by-side editor is instant.
+        // Preload reference.mx3, entrypoint (scenario.py), and companion observables.py in parallel.
         const preloadPaths = Array.from(
           new Set(
             [
-              hasMx3InPkg ? "reference.mx3" : null,
+              list.includes("reference.mx3") ? "reference.mx3" : null,
               list.includes(version.entrypoint) ? version.entrypoint : null,
+              list.includes("observables.py") ? "observables.py" : null,
             ].filter((p): p is string => Boolean(p)),
           ),
         );
+        const nextMap: Record<string, string> = {};
         if (preloadPaths.length > 0) {
           setLoadingFile(true);
           try {
@@ -262,15 +341,42 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               }),
             );
             if (!cancelled) {
-              const nextMap: Record<string, string> = {};
               for (const [p, content] of loadedPairs) {
                 loadedFilesRef.current.add(`${version.version_id}::${p}`);
                 nextMap[p] = content;
               }
-              setFileContents((prev) => ({ ...prev, ...nextMap }));
             }
           } finally {
             if (!cancelled) setLoadingFile(false);
+          }
+        }
+        if (!cancelled) {
+          const nextDirty: Record<string, boolean> = {};
+          if (draftForVersion) {
+            if (draftForVersion.mx3Source !== null) {
+              nextMap["reference.mx3"] = draftForVersion.mx3Source;
+              loadedFilesRef.current.add(`${version.version_id}::reference.mx3`);
+            }
+            if (draftForVersion.studyPy !== null) {
+              nextMap[version.entrypoint] = draftForVersion.studyPy;
+              loadedFilesRef.current.add(`${version.version_id}::${version.entrypoint}`);
+            }
+            if (draftForVersion.extraFiles) {
+              for (const [relPath, content] of Object.entries(draftForVersion.extraFiles)) {
+                nextMap[relPath] = content;
+                loadedFilesRef.current.add(`${version.version_id}::${relPath}`);
+              }
+            }
+            if (draftForVersion.dirtyFiles) {
+              Object.assign(nextDirty, draftForVersion.dirtyFiles);
+            } else if (draftForVersion.dirty) {
+              if (draftForVersion.studyPy !== null) nextDirty[version.entrypoint] = true;
+              if (draftForVersion.mx3Source !== null) nextDirty["reference.mx3"] = true;
+            }
+          }
+          setFileContents((prev) => ({ ...prev, ...nextMap }));
+          if (Object.keys(nextDirty).length > 0) {
+            setDirtyFiles(nextDirty);
           }
         }
       })
@@ -285,37 +391,65 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     };
   }, [scenario.scenario_id, version.version_id, version.entrypoint, version.manifest.assertions, version.source_kind, version.package_files, reloadTick]);
 
-  // Propagate live edited/translated scripts to Tab 2 (StudyVariantsCampaignTab)
+  // Propagate live edited/translated scripts (including attached reference.mx3 & observables.py) to ScenarioCard / Tab 2
   useEffect(() => {
     if (filesState.versionId !== version.version_id) return;
     const py = fileContents[version.entrypoint];
     const mx3 = fileContents["reference.mx3"];
-    const dirty = Boolean(dirtyFiles[version.entrypoint] || dirtyFiles["reference.mx3"]);
-    if (py !== undefined || mx3 !== undefined) {
+    const extraFiles: Record<string, string> = {};
+    for (const [relPath, content] of Object.entries(fileContents)) {
+      if (relPath !== version.entrypoint && relPath !== "reference.mx3" && relPath !== "scenario.yaml") {
+        extraFiles[relPath] = content;
+      }
+    }
+    const dirty = Object.values(dirtyFiles).some(Boolean);
+    if (py !== undefined || mx3 !== undefined || Object.keys(extraFiles).length > 0) {
       onDraftScriptsChangeRef.current?.({
         versionId: version.version_id,
         mx3Source: mx3 ?? null,
         studyPy: py ?? null,
+        extraFiles,
         dirty,
+        dirtyFiles: { ...dirtyFiles },
       });
     }
   }, [fileContents, dirtyFiles, filesState.versionId, version.version_id, version.entrypoint]);
 
+  // Lazy-load any file selected in single-file tab view or side-by-side compare panes
   useEffect(() => {
-    if (!activeFile) return;
     if (filesState.versionId !== version.version_id) return;
-    if (!filesState.files.includes(activeFile)) return;
-    const cacheKey = `${version.version_id}::${activeFile}`;
-    if (loadedFilesRef.current.has(cacheKey)) return;
+    const requested =
+      editorLayout === "split"
+        ? [comparePair.leftKey, comparePair.rightKey]
+        : [activeFile];
+    const toFetch = Array.from(
+      new Set(
+        requested.filter(
+          (relPath) =>
+            Boolean(relPath) &&
+            filesState.files.includes(relPath) &&
+            !loadedFilesRef.current.has(`${version.version_id}::${relPath}`),
+        ),
+      ),
+    );
+    if (toFetch.length === 0) return;
 
     let cancelled = false;
     setLoadingFile(true);
-    void testlabApi
-      .readVersionFile(version.version_id, activeFile)
-      .then((res) => {
+    void Promise.all(
+      toFetch.map(async (relPath) => {
+        const res = await testlabApi.readVersionFile(version.version_id, relPath);
+        return [relPath, res.content] as const;
+      }),
+    )
+      .then((pairs) => {
         if (!cancelled) {
-          loadedFilesRef.current.add(cacheKey);
-          setFileContents((prev) => ({ ...prev, [activeFile]: res.content }));
+          const patch: Record<string, string> = {};
+          for (const [relPath, content] of pairs) {
+            loadedFilesRef.current.add(`${version.version_id}::${relPath}`);
+            patch[relPath] = content;
+          }
+          setFileContents((prev) => ({ ...prev, ...patch }));
         }
       })
       .catch((err) => {
@@ -329,7 +463,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     return () => {
       cancelled = true;
     };
-  }, [activeFile, filesState.versionId, filesState.files, version.version_id, reloadTick]);
+  }, [activeFile, editorLayout, comparePair.leftKey, comparePair.rightKey, filesState.versionId, filesState.files, version.version_id, reloadTick]);
 
   useEffect(() => {
     const scenarioRuns = props.recentRuns.filter((r) => r.scenario_id === scenario.scenario_id);
@@ -351,6 +485,41 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     handleEditFile(activeFile, nextText);
   };
 
+  const handleAttachMx3 = () => {
+    setErrorMessage(null);
+    setFileContents((prev) => ({
+      ...prev,
+      "reference.mx3": prev["reference.mx3"] ?? DEFAULT_ATTACHED_MX3_TEMPLATE,
+    }));
+    setDirtyFiles((prev) => ({ ...prev, "reference.mx3": true }));
+    setLeftCompareFile("reference.mx3");
+    setRightCompareFile(version.entrypoint);
+    setEditorLayout("split");
+    setStatusMessage(
+      "Dołączono edytor MuMax3 (reference.mx3) obok skryptu Fullmaga. Wklej kod .mx3, aby go porównać lub przetłumaczyć.",
+    );
+  };
+
+  const handleDetachDraftMx3 = () => {
+    if (!isDraftAttachedMx3) return;
+    setFileContents((prev) => {
+      const next = { ...prev };
+      delete next["reference.mx3"];
+      return next;
+    });
+    setDirtyFiles((prev) => {
+      const next = { ...prev };
+      delete next["reference.mx3"];
+      return next;
+    });
+    setLiveTranslation(null);
+    setLeftCompareFile("");
+    setRightCompareFile("");
+    setActiveFile((prev) => (prev === "reference.mx3" ? version.entrypoint : prev));
+    setEditorLayout("files");
+    setStatusMessage(null);
+  };
+
   const handleTranslateMx3 = async () => {
     const mx3 = (fileContents["reference.mx3"] ?? "").trim();
     if (!mx3) {
@@ -362,19 +531,48 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     setStatusMessage(null);
     try {
       const result = await testlabApi.translateMx3(fileContents["reference.mx3"] ?? "");
+      const priorPy = fileContents[version.entrypoint];
+      if (priorPy !== undefined) {
+        setPreviousEntrypointBeforeTranslate({
+          content: priorPy,
+          wasDirty: Boolean(dirtyFiles[version.entrypoint]),
+        });
+      }
       setLiveTranslation(result);
       setFileContents((prev) => ({ ...prev, [version.entrypoint]: result.study_py }));
       setDirtyFiles((prev) => ({ ...prev, [version.entrypoint]: true }));
+      setLeftCompareFile("reference.mx3");
+      setRightCompareFile(version.entrypoint);
+      setEditorLayout("split");
       setStatusMessage(
         `Przetłumaczono reference.mx3 → ${version.entrypoint} (etapów: ${result.stages_detected}${
           result.detected_grid ? `, siatka ${result.detected_grid.join("×")}` : ""
-        }). Przejdź do zakładki „2. Warianty FDM/FEM i start”, aby wygenerować skrypty FDM/FEM i uruchomić kampanię.`,
+        }). Oba skrypty pozostają widoczne obok siebie; możesz też przywrócić poprzedni ${version.entrypoint} lub przejść do zakładki „2. Warianty FDM/FEM i start”.`,
       );
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
       setTranslating(false);
     }
+  };
+
+  const handleUndoTranslation = () => {
+    if (previousEntrypointBeforeTranslate === null) return;
+    setFileContents((prev) => ({
+      ...prev,
+      [version.entrypoint]: previousEntrypointBeforeTranslate.content,
+    }));
+    setDirtyFiles((prev) => {
+      if (previousEntrypointBeforeTranslate.wasDirty) {
+        return { ...prev, [version.entrypoint]: true };
+      }
+      const next = { ...prev };
+      delete next[version.entrypoint];
+      return next;
+    });
+    setPreviousEntrypointBeforeTranslate(null);
+    setLiveTranslation(null);
+    setStatusMessage(`Przywrócono poprzednią zawartość ${version.entrypoint} (reference.mx3 pozostaje bez zmian).`);
   };
 
   const handleApplyExtractedExpects = () => {
@@ -472,6 +670,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       for (const f of allKnownFiles) {
         if (f === "scenario.yaml") continue;
         if (fileContents[f] !== undefined) {
+          if (f === "reference.mx3" && !fileContents[f]!.trim()) continue;
           fullFiles[f] = fileContents[f]!;
         } else {
           const loaded = await testlabApi.readVersionFile(version.version_id, f);
@@ -494,7 +693,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         assertions: builtAssertions,
         entrypoint_source: entrySource,
         package_files: fullFiles,
-        source_kind: fullFiles["reference.mx3"] ? "mx3" : (version.source_kind ?? undefined),
+        source_kind: fullFiles["reference.mx3"]?.trim() ? "mx3" : (version.source_kind ?? undefined),
         study_family: version.study_family ?? null,
         default_variants: version.default_variants,
         fidelity_diagnostics: liveTranslation?.diagnostics ?? version.fidelity_diagnostics,
@@ -556,28 +755,55 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             {hasMx3File ? (
+              <>
+                <button
+                  type="button"
+                  className="fm-button fm-button--primary"
+                  style={{ fontSize: 12, paddingInline: 12 }}
+                  disabled={translating || loadingFile}
+                  onClick={() => void handleTranslateMx3()}
+                  data-testid="def-translate-mx3-btn"
+                >
+                  {translating ? (
+                    <RefreshCw size={13} className="tl-spin" aria-hidden="true" />
+                  ) : (
+                    <Wand2 size={13} aria-hidden="true" />
+                  )}
+                  <span>{translating ? "Parsowanie…" : "Parsuj .mx3 → Fullmag"}</span>
+                </button>
+                {isDraftAttachedMx3 ? (
+                  <button
+                    type="button"
+                    className="fm-button fm-button--ghost"
+                    style={{ fontSize: 12 }}
+                    onClick={handleDetachDraftMx3}
+                    data-testid="def-detach-mx3-btn"
+                  >
+                    <Trash2 size={12} aria-hidden="true" />
+                    <span>Usuń szkic .mx3</span>
+                  </button>
+                ) : null}
+              </>
+            ) : (
               <button
                 type="button"
-                className="fm-button fm-button--primary"
-                style={{ fontSize: 12, paddingInline: 12 }}
-                disabled={translating || loadingFile}
-                onClick={() => void handleTranslateMx3()}
-                data-testid="def-translate-mx3-btn"
+                className="fm-button fm-button--secondary"
+                style={{ fontSize: 12, paddingInline: 11 }}
+                disabled={loadingFile}
+                onClick={handleAttachMx3}
+                data-testid="def-attach-mx3-btn"
               >
-                {translating ? (
-                  <RefreshCw size={13} className="tl-spin" aria-hidden="true" />
-                ) : (
-                  <Wand2 size={13} aria-hidden="true" />
-                )}
-                <span>{translating ? "Parsowanie…" : "Parsuj .mx3 → Fullmag"}</span>
+                <Plus size={13} aria-hidden="true" />
+                <span>Dołącz / porównaj z MuMax3 (.mx3)</span>
               </button>
-            ) : null}
+            )}
             {hasAnyUnsaved ? (
               <button
                 type="button"
                 className="fm-button fm-button--ghost"
                 style={{ fontSize: 12 }}
                 onClick={() => {
+                  skipDraftHydrateOnReloadRef.current = true;
                   setReloadTick((n) => n + 1);
                 }}
               >
@@ -643,16 +869,30 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                     : "Czysta translacja 1:1"}
                 </span>
               </div>
-              {liveTranslation.extracted_expects.length > 0 ? (
-                <button
-                  type="button"
-                  className="fm-button fm-button--secondary"
-                  style={{ fontSize: 11, minHeight: 24, paddingInline: 8 }}
-                  onClick={handleApplyExtractedExpects}
-                >
-                  Zastosuj wykryte expect() ({liveTranslation.extracted_expects.length})
-                </button>
-              ) : null}
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                {previousEntrypointBeforeTranslate !== null ? (
+                  <button
+                    type="button"
+                    className="fm-button fm-button--ghost"
+                    style={{ fontSize: 11, minHeight: 24, paddingInline: 8 }}
+                    onClick={handleUndoTranslation}
+                    data-testid="def-undo-translation-btn"
+                  >
+                    <RotateCcw size={11} aria-hidden="true" />
+                    <span>Przywróć poprzedni {version.entrypoint}</span>
+                  </button>
+                ) : null}
+                {liveTranslation.extracted_expects.length > 0 ? (
+                  <button
+                    type="button"
+                    className="fm-button fm-button--secondary"
+                    style={{ fontSize: 11, minHeight: 24, paddingInline: 8 }}
+                    onClick={handleApplyExtractedExpects}
+                  >
+                    Zastosuj wykryte expect() ({liveTranslation.extracted_expects.length})
+                  </button>
+                ) : null}
+              </div>
             </div>
             {liveTranslation.diagnostics.length > 0 ? (
               <ul className="tl-fidelity-list">
@@ -666,7 +906,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           </div>
         ) : null}
 
-        {/* Layout switch for .mx3 studies: Split side-by-side vs All Package Files */}
+        {/* Layout switch: Side-by-side comparison vs All Package Files */}
         <div
           style={{
             display: "flex",
@@ -677,7 +917,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
             marginBottom: 8,
           }}
         >
-          {hasMx3File ? (
+          {canSplitCompare ? (
             <div className="tl-segmented" role="group" aria-label="Tryb widoku plików">
               <button
                 type="button"
@@ -687,7 +927,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 data-testid="def-layout-split"
               >
                 <Columns2 size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} aria-hidden="true" />
-                Obok siebie (.mx3 ↔ Fullmag)
+                {hasMx3File ? "Obok siebie (.mx3 ↔ Fullmag)" : "Porównaj obok siebie"}
               </button>
               <button
                 type="button"
@@ -697,12 +937,12 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 data-testid="def-layout-files"
               >
                 <Files size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} aria-hidden="true" />
-                Wszystkie pliki pakietu ({files.length})
+                Wszystkie pliki pakietu ({effectiveFiles.length})
               </button>
             </div>
           ) : (
             <div className="tl-variant-script-tabs" role="tablist" aria-label="Pliki pakietu badania" style={{ marginBottom: 0 }}>
-              {files.map((relPath) => (
+              {effectiveFiles.map((relPath) => (
                 <button
                   key={relPath}
                   type="button"
@@ -720,37 +960,91 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           )}
         </div>
 
-        {hasMx3File && editorLayout === "split" ? (
+        {canSplitCompare && editorLayout === "split" ? (
           <div className="tl-split-editor" data-testid="def-split-editor">
             <div className="tl-field">
-              <span className="tl-label">
-                Oryginał MuMax3 (<code>reference.mx3</code>)
-              </span>
+              <div className="tl-split-pane-header">
+                {compareOptions.length > 2 ? (
+                  <select
+                    className="tl-select tl-input--mono"
+                    aria-label="Wybierz plik dla lewego panelu porównania"
+                    value={comparePair.leftKey}
+                    onChange={(e) => setLeftCompareFile(e.target.value)}
+                    data-testid="def-compare-left-select"
+                  >
+                    {compareOptions.map((opt) => (
+                      <option key={opt.key} value={opt.key}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="tl-label" style={{ margin: 0 }}>
+                    {comparePair.leftKey === "reference.mx3" ? (
+                      <>
+                        Oryginał MuMax3 (<code>reference.mx3</code>)
+                      </>
+                    ) : (
+                      <>
+                        Lewy panel (<code>{comparePair.leftKey}</code>)
+                      </>
+                    )}
+                  </span>
+                )}
+              </div>
               <FullmagCodeEditor
-                id="def-mx3-editor"
-                language="mx3"
-                fileLabel="reference.mx3"
-                statusBadge={dirtyFiles["reference.mx3"] ? "zmieniony" : null}
-                ariaLabel="Oryginał MuMax3 (reference.mx3)"
-                value={fileContents["reference.mx3"] ?? ""}
-                onChange={(next) => handleEditFile("reference.mx3", next)}
+                id="def-left-editor"
+                language={inferEditorLanguageFromFilename(comparePair.leftKey)}
+                fileLabel={comparePair.leftKey}
+                statusBadge={dirtyFiles[comparePair.leftKey] ? "zmieniony" : null}
+                readOnly={comparePair.leftKey === "scenario.yaml"}
+                ariaLabel={`Zawartość pliku ${comparePair.leftKey}`}
+                value={fileContents[comparePair.leftKey] ?? ""}
+                onChange={(next) => handleEditFile(comparePair.leftKey, next)}
                 minHeight={360}
                 maxHeight={560}
-                testId="def-mx3-textarea"
+                testId={comparePair.leftKey === "reference.mx3" ? "def-mx3-textarea" : "def-left-editor"}
               />
             </div>
             <div className="tl-field">
-              <span className="tl-label">
-                Skrypt bazowy Fullmag (<code>{version.entrypoint}</code>)
-              </span>
+              <div className="tl-split-pane-header">
+                {compareOptions.length > 2 ? (
+                  <select
+                    className="tl-select tl-input--mono"
+                    aria-label="Wybierz plik dla prawego panelu porównania"
+                    value={comparePair.rightKey}
+                    onChange={(e) => setRightCompareFile(e.target.value)}
+                    data-testid="def-compare-right-select"
+                  >
+                    {compareOptions.map((opt) => (
+                      <option key={opt.key} value={opt.key}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="tl-label" style={{ margin: 0 }}>
+                    {comparePair.rightKey === version.entrypoint ? (
+                      <>
+                        Skrypt bazowy Fullmag (<code>{version.entrypoint}</code>)
+                      </>
+                    ) : (
+                      <>
+                        Prawy panel (<code>{comparePair.rightKey}</code>)
+                      </>
+                    )}
+                  </span>
+                )}
+              </div>
               <FullmagCodeEditor
-                id="def-py-editor"
-                language="python"
-                fileLabel={version.entrypoint}
-                statusBadge={dirtyFiles[version.entrypoint] ? "zmieniony" : null}
-                ariaLabel={`Skrypt bazowy Fullmag (${version.entrypoint})`}
-                value={fileContents[version.entrypoint] ?? ""}
-                onChange={(next) => handleEditFile(version.entrypoint, next)}
+                id="def-right-editor"
+                language={inferEditorLanguageFromFilename(comparePair.rightKey)}
+                fileLabel={comparePair.rightKey}
+                statusBadge={dirtyFiles[comparePair.rightKey] ? "zmieniony" : null}
+                readOnly={comparePair.rightKey === "scenario.yaml"}
+                ariaLabel={`Zawartość pliku ${comparePair.rightKey}`}
+                value={fileContents[comparePair.rightKey] ?? ""}
+                onChange={(next) => handleEditFile(comparePair.rightKey, next)}
                 minHeight={360}
                 maxHeight={560}
                 testId="definition-code-editor"
@@ -759,9 +1053,9 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           </div>
         ) : (
           <>
-            {hasMx3File ? (
+            {canSplitCompare ? (
               <div className="tl-variant-script-tabs" role="tablist" aria-label="Pliki pakietu badania">
-                {files.map((relPath) => (
+                {effectiveFiles.map((relPath) => (
                   <button
                     key={relPath}
                     type="button"

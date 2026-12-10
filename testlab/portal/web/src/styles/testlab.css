@@ -3299,6 +3299,42 @@ dialog.tl-native-dialog::backdrop {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+  align-items: start;
+}
+
+.tl-split-editor .tl-cm-toolbar {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+}
+
+.tl-split-editor .tl-cm-toolbar__left {
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.tl-split-editor .tl-cm-file-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.tl-split-pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 28px;
+  margin-bottom: 6px;
+  flex-wrap: nowrap;
+}
+
+.tl-split-pane-header .tl-select {
+  min-width: 0;
+  flex: 1 1 auto;
+  height: 28px;
+  font-size: 11.5px;
 }
 
 @media (max-width: 1040px) {

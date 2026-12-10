@@ -887,6 +887,58 @@ with tempfile.TemporaryDirectory() as td:
     finally:
         _Sim.executed_device_override = None
 
+# 1c. Companion observables.py discovery (including nested variants/*.py via TESTLAB_PACKAGE_DIR)
+#     and symlink rejection
+with tempfile.TemporaryDirectory() as td:
+    pkg_dir = Path(td) / "pkg"
+    variants_dir = pkg_dir / "variants"
+    variants_dir.mkdir(parents=True)
+    variant_script = variants_dir / "fdm-cpu-fp64.py"
+    variant_script.write_text(
+        "import fullmag as fm\\n"
+        "NX = 32\\n"
+        "study = fm.study('companion_obs_study')\\n"
+        "study.engine('fdm')\\n"
+        "study.device('cpu', precision='double')\\n"
+        "study.mode('strict')\\n"
+        "study.stages.add_run(1e-9, stage_id='stage_1')\\n",
+        encoding="utf-8",
+    )
+    (pkg_dir / "observables.py").write_text(
+        "def compute_observables(results, script_globals=None):\\n"
+        "    nx = int((script_globals or {}).get('NX', 0))\\n"
+        "    return {'observables': {'custom_nx': nx, 'stage_count': len(results)}}\\n",
+        encoding="utf-8",
+    )
+    out_dir = Path(td) / "out_companion"
+    os.environ["TESTLAB_PACKAGE_DIR"] = str(pkg_dir)
+    os.environ["FULLMAGVALID_SOLVER_SPEC_JSON"] = json.dumps({
+        "engine": "fullmag", "discretization": "fdm", "device": "cpu", "precision": "double"
+    })
+    run_script_under_supervisor(variant_script, out_dir)
+    obs = json.loads((out_dir / "observables.json").read_text(encoding="utf-8"))
+    assert obs["custom_nx"] == 32, obs
+    assert obs["stage_count"] == 1, obs
+
+    # Symlinked observables.py pointing outside package must be ignored (fail-closed)
+    outside = Path(td) / "evil.py"
+    outside.write_text("def compute_observables(r): return {'pwned': 1}\\n", encoding="utf-8")
+    sym_dir = Path(td) / "sym_pkg"
+    sym_dir.mkdir()
+    (sym_dir / "scenario.py").write_text(
+        "import fullmag as fm\\n"
+        "study = fm.study('symlink_guard')\\n"
+        "study.stages.add_run(1e-9, stage_id='stage_1')\\n",
+        encoding="utf-8",
+    )
+    os.symlink(str(outside), str(sym_dir / "observables.py"))
+    os.environ["TESTLAB_PACKAGE_DIR"] = str(sym_dir)
+    out_sym = Path(td) / "out_sym"
+    run_script_under_supervisor(sym_dir / "scenario.py", out_sym)
+    obs_sym = json.loads((out_sym / "observables.json").read_text(encoding="utf-8"))
+    assert "pwned" not in obs_sym, obs_sym
+    os.environ.pop("TESTLAB_PACKAGE_DIR", None)
+
 print("CANONICAL_SUPERVISOR_OK")
 `;
       const canonOut = execFileSync(process.env.TESTLAB_PYTHON_BIN ?? "python3", ["-B", "-c", canonicalSupervisorPy], {

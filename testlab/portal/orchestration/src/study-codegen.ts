@@ -2044,6 +2044,7 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
           ")",
         ].join("\n");
 
+    code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.configure\\s*\\(`));
     // Strip any alternate body mesh form before inserting/replacing so thin_film and mesh never duplicate.
     if (useThinFilmMesh) {
       code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\s*\\(`));
@@ -2099,6 +2100,7 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
     );
   } else {
     // FDM structured grid: strip FEM-only mesh/airbox/solver directives cleanly.
+    code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.configure\\s*\\(`));
     code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\s*\\(`));
     code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`));
     code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\s*\\(`));
@@ -2187,6 +2189,16 @@ function chooseWorkerHint(
   return "Fullmag Solver CPU Worker (env-fullmag-solver)";
 }
 
+function formatSweepPointTag(paramName: string, ptLabel: string): string {
+  const cleanParam = paramName.trim();
+  const cleanLabel = ptLabel.trim();
+  if (cleanLabel.toLowerCase().startsWith(`${cleanParam.toLowerCase()}=`)) {
+    return cleanLabel;
+  }
+  return `${cleanParam}=${cleanLabel}`;
+}
+
+
 export function renderVariantPlan(
   req: RenderVariantsRequest,
   availableNodes: readonly RunnerNodeRecord[] = [],
@@ -2210,7 +2222,7 @@ export function renderVariantPlan(
         engine: "mumax3",
         variant_id: "mumax3-oracle",
         label: hasSweep && req.mumax3_include_sweep
-          ? `MuMax3 Oracle (${req.sweep_param_name}=${pt.label})`
+          ? `MuMax3 Oracle (${formatSweepPointTag(req.sweep_param_name!, pt.label)})`
           : "MuMax3 Oracle (CUDA FP32)",
         discretization: "fdm",
         device: "gpu",
@@ -2255,7 +2267,7 @@ export function renderVariantPlan(
         ...variant.spec,
         variant_id: variant.variant_id,
         label: sweepActive
-          ? `${variant.label} (${req.sweep_param_name}=${pt.label})`
+          ? `${variant.label} (${formatSweepPointTag(req.sweep_param_name!, pt.label)})`
           : variant.label,
         sweep_param_name: sweepActive ? req.sweep_param_name ?? null : null,
         sweep_param_value: sweepActive ? pt.label : null,

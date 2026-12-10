@@ -17,6 +17,7 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.scenario = runpy.run_path(str(SCENARIO))
+        cls.observables = runpy.run_path(str(SCENARIO.with_name('observables.py')))
 
     def test_public_dsl_keeps_sharp_materials_and_fixed_physical_damping(self):
         ir = self.scenario["study"].to_ir(stage_index=0, include_geometry_assets=False)
@@ -50,19 +51,19 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
         aex = np.choose(markers, [0, s["A1"], s["A2"]])
 
         def quadrature(nodes, tets):
-            return s["_fem_quadrature"]({
+            return self.observables["_fem_quadrature"]({
                 "nodes": nodes,
                 "cells": {"types": ["tet4"]*len(tets), "offsets": list(range(0, 4*len(tets)+1, 4)),
                           "nodes": np.asarray(tets).ravel().tolist()},
                 "element_markers": markers,
-            }, parts, ms, aex)
+            }, parts, ms, aex, s)
 
         x, weights = quadrature(nodes, tets)
         self.assertEqual(weights[-1], 0)
         np.testing.assert_allclose(weights.sum(), w*w*length, rtol=1e-14, atol=0)
         # Integrate the operator's measured H error on a particular small-volume corner.
         t, k = s["T_END"], s["K"]
-        amp = s["exact_amplitude"](t)
+        amp = self.observables["exact_amplitude"](t, s)
         phase = amp*np.cos(k*x)
         m = np.column_stack((np.cos(phase), np.sin(phase), np.zeros_like(phase)))
         tangent = np.column_stack((-m[:, 1], m[:, 0], np.zeros_like(phase)))
@@ -77,7 +78,7 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
         inverse = np.argsort(permutation)
         xp, wp = quadrature(np.asarray(nodes)[permutation], inverse[np.asarray(tets)])
         np.testing.assert_allclose(wp, weights[permutation], rtol=1e-14, atol=0)
-        fitted, h_err, norm_err = s["_field_errors"](xp, wp, m[permutation], h[permutation], t)
+        fitted, h_err, norm_err = self.observables["_field_errors"](xp, wp, m[permutation], h[permutation], t, s)
         self.assertAlmostEqual(fitted, amp, places=14)
         self.assertAlmostEqual(h_err, expected, places=14)
         self.assertLess(norm_err, 1e-14)
@@ -88,11 +89,11 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
         failed = dict(energy_relative=0.031, field_relative_l2=0.051, amplitude_relative=0.011)
         at_limit = dict(energy_relative=0.03, field_relative_l2=0.05, amplitude_relative=0.01)
         for coarse in (8, 16):
-            self.assertEqual(s["_finest_checks"](coarse, failed), [])
-        checks = s["_finest_checks"](32, failed)
+            self.assertEqual(self.observables["_finest_checks"](coarse, failed), [])
+        checks = self.observables["_finest_checks"](32, failed)
         self.assertEqual(len(checks), 3)
         self.assertTrue(all(not c["passed"] and c["severity"] == "error" for c in checks))
-        self.assertTrue(all(c["passed"] for c in s["_finest_checks"](32, at_limit)))
+        self.assertTrue(all(c["passed"] for c in self.observables["_finest_checks"](32, at_limit)))
 
     def test_frame_identity_is_bound_to_step_units_source_and_mesh(self):
         s = self.scenario
@@ -104,12 +105,12 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
                  "provenance": dict(metadata["execution_provenance"], problem_name="rod",
                                     source_hash="script", build_identity=metadata["build_identity"]),
                  "values": [1., 2., 3.]}
-        np.testing.assert_equal(s["_vectors"](frame, "H_ex", 100, 1e-12, layout, metadata), [[1., 2., 3.]])
+        np.testing.assert_equal(self.observables["_vectors"](frame, "H_ex", 100, 1e-12, layout, metadata), [[1., 2., 3.]])
         for change in ({"step": 99}, {"time": 0.9e-12}, {"unit": "T"}, {"observable": "H_eff"},
                        {"layout": dict(layout, topology_fingerprint="other")},
                        {"provenance": dict(frame["provenance"], source_hash="other")}):
             with self.subTest(change=change), self.assertRaises(ValueError):
-                s["_vectors"](dict(frame, **change), "H_ex", 100, 1e-12, layout, metadata)
+                self.observables["_vectors"](dict(frame, **change), "H_ex", 100, 1e-12, layout, metadata)
 
     def test_fdm_observable_evaluates_measured_exchange_field(self):
         s = self.scenario
@@ -126,7 +127,7 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
                     "pbc": {"axes": ["open", "periodic", "periodic"]}, "execution_provenance": provenance}
         x = (np.arange(n)+0.5)*s["DX"]
         def m_values(t):
-            theta = s["exact_amplitude"](t)*np.cos(s["K"]*x)
+            theta = self.observables["exact_amplitude"](t, s)*np.cos(s["K"]*x)
             return np.column_stack((np.cos(theta), np.sin(theta), np.zeros(n))).tolist()
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -139,12 +140,12 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
             (directory/"step_000100.json").write_text(json.dumps({"observable": "H_ex", "unit": "A/m",
                 "step": 100, "time": s["T_END"], "layout": layout, "provenance": provenance,
                 "component_count": 3, "component_order": "xyz", "values": [0.]*(3*n)}))
-            steps = [SimpleNamespace(step=i, time=i*s["DT"], e_ex=s["exact_energy"](i*s["DT"]))
+            steps = [SimpleNamespace(step=i, time=i*s["DT"], e_ex=self.observables["exact_energy"](i*s["DT"], s))
                      for i in range(101)]
             stage = {"result": SimpleNamespace(output_dir=tmp), "steps": steps}
-            data = s["compute_observables"]([stage])
+            data = self.observables["compute_observables"]([stage], s)
             with self.assertRaisesRegex(ValueError, "provenance"):
-                s["compute_observables"]([dict(stage, provenance={"backend": "fem"})])
+                self.observables["compute_observables"]([dict(stage, provenance={"backend": "fem"})], s)
         self.assertAlmostEqual(data["observables"]["field_relative_l2"], 1.)
         self.assertLess(data["observables"]["amplitude_relative"], 1e-14)
         self.assertLess(data["observables"]["energy_relative"], 1e-14)

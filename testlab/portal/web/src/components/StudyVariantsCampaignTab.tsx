@@ -2,7 +2,9 @@ import {
   AlertTriangle,
   Box,
   CheckCircle2,
+  Columns2,
   Cpu,
+  FileCode2,
   Layers,
   Lock,
   Play,
@@ -31,6 +33,7 @@ import { buildTargetRevisionPayload, type TargetRevisionSelection } from "../mod
 import {
   mergeStudyVariantsWithDefaults,
   parseCustomSweepPoints,
+  resolveComparePairSelection,
 } from "../model/v3Helpers";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
 
@@ -38,7 +41,9 @@ export interface StudyLiveScriptDraft {
   readonly versionId: string;
   readonly mx3Source: string | null;
   readonly studyPy: string | null;
+  readonly extraFiles?: Readonly<Record<string, string>>;
   readonly dirty: boolean;
+  readonly dirtyFiles?: Readonly<Record<string, boolean>>;
 }
 
 export interface StudyVariantsCampaignTabProps {
@@ -140,11 +145,14 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
   const [customParamUnit, setCustomParamUnit] = useState<string>("fs");
   const [customValuesText, setCustomValuesText] = useState<string>("40, 20, 10");
 
-  // Live rendered plan & active script preview tab
+  // Live rendered plan & active script preview / comparison state
   const [renderedPlan, setRenderedPlan] = useState<RenderVariantsResponse | null>(null);
   const [renderingPlan, setRenderingPlan] = useState<boolean>(false);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [activeScriptTab, setActiveScriptTab] = useState<string>("");
+  const [scriptViewMode, setScriptViewMode] = useState<"single" | "compare">("single");
+  const [compareLeftKey, setCompareLeftKey] = useState<string>("");
+  const [compareRightKey, setCompareRightKey] = useState<string>("");
   const [campaignTitle, setCampaignTitle] = useState<string>("");
 
   // Submission / version save state
@@ -174,6 +182,9 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
     setActionError(null);
     setActionNotice(null);
     setActiveScriptTab(merged.find((v) => v.enabled)?.variant_id ?? merged[0]?.variant_id ?? "");
+    setScriptViewMode("single");
+    setCompareLeftKey("");
+    setCompareRightKey("");
   }, [scenario.scenario_id, version.version_id, version.default_variants, version.source_kind, version.package_files]);
 
   // Load planner capabilities once
@@ -375,19 +386,21 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
     );
   };
 
-  // Build script preview tabs: optional MuMax3 Oracle + all enabled FDM/FEM variants
-  const scriptTabs = useMemo(() => {
-    const items: {
-      readonly key: string;
-      readonly label: string;
-      readonly isOracle: boolean;
-      readonly variant: StudyVariantConfigRecord | null;
-    }[] = [];
-    if (hasMx3Source && includeMumax3Oracle) {
+  // Build script preview tabs & side-by-side comparison sources (always exposing reference.mx3 when present)
+  type ScriptSourceEntry = {
+    readonly key: string;
+    readonly label: string;
+    readonly kind: "mx3" | "base_py" | "variant";
+    readonly variant: StudyVariantConfigRecord | null;
+  };
+
+  const scriptTabs = useMemo<ScriptSourceEntry[]>(() => {
+    const items: ScriptSourceEntry[] = [];
+    if (hasMx3Source && effectiveMx3Source.trim().length > 0) {
       items.push({
         key: "__mumax3_oracle__",
-        label: "MuMax3 Oracle (.mx3)",
-        isOracle: true,
+        label: includeMumax3Oracle ? "MuMax3 Oracle (.mx3)" : "Oryginał MuMax3 (.mx3)",
+        kind: "mx3",
         variant: null,
       });
     }
@@ -396,13 +409,28 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
         items.push({
           key: v.variant_id,
           label: v.label,
-          isOracle: false,
+          kind: "variant",
           variant: v,
         });
       }
     }
     return items;
-  }, [hasMx3Source, includeMumax3Oracle, variants]);
+  }, [hasMx3Source, effectiveMx3Source, includeMumax3Oracle, variants]);
+
+  const compareSources = useMemo<ScriptSourceEntry[]>(() => {
+    const items: ScriptSourceEntry[] = [...scriptTabs];
+    if (effectiveStudyPy.trim().length > 0) {
+      // Place base scenario.py after enabled FDM/FEM variants so default comparison pairs
+      // MuMax3 (.mx3) ↔ first generated FDM/FEM variant (or FDM ↔ FEM) right away.
+      items.push({
+        key: "__base_study__",
+        label: `Bazowy Fullmag (${version.entrypoint})`,
+        kind: "base_py",
+        variant: null,
+      });
+    }
+    return items;
+  }, [scriptTabs, effectiveStudyPy, version.entrypoint]);
 
   const effectiveScriptTab = useMemo(() => {
     if (scriptTabs.some((t) => t.key === activeScriptTab)) return activeScriptTab;
@@ -411,18 +439,63 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
 
   const activeTabInfo = scriptTabs.find((t) => t.key === effectiveScriptTab) ?? null;
 
-  const activeRenderedJob = useMemo(() => {
-    if (!renderedPlan || !activeTabInfo) return null;
-    if (activeTabInfo.isOracle) {
+  const preferredCompareLeft =
+    hasMx3Source && effectiveMx3Source.trim().length > 0
+      ? "__mumax3_oracle__"
+      : (variants.find((v) => v.enabled)?.variant_id ?? "__base_study__");
+  const comparePair = resolveComparePairSelection(
+    compareSources,
+    compareLeftKey,
+    compareRightKey,
+    preferredCompareLeft,
+  );
+
+  const findRenderedJobForSource = (entry: ScriptSourceEntry | null) => {
+    if (!renderedPlan || !entry) return null;
+    if (entry.kind === "mx3") {
       return renderedPlan.jobs.find((j) => j.spec.engine === "mumax3") ?? null;
     }
-    return (
-      renderedPlan.jobs.find((j) => j.variant_id === activeTabInfo.variant?.variant_id) ?? null
-    );
-  }, [renderedPlan, activeTabInfo]);
+    if (entry.kind === "variant" && entry.variant) {
+      return renderedPlan.jobs.find((j) => j.variant_id === entry.variant!.variant_id) ?? null;
+    }
+    return null;
+  };
 
   const persistAsNewVersion = async (plan: RenderVariantsResponse): Promise<ScenarioDetailRecord> => {
     const packageFiles: Record<string, string> = {};
+
+    // Preserve companion non-variant package files (e.g. observables.py, fixtures)
+    const liveExtra = hasLiveDraftForVersion ? (props.liveDraft?.extraFiles ?? {}) : {};
+    const preservedPaths = (version.package_files ?? []).filter(
+      (relPath) =>
+        relPath !== "scenario.yaml" &&
+        relPath !== version.entrypoint &&
+        relPath !== "reference.mx3" &&
+        !relPath.startsWith("variants/"),
+    );
+    await Promise.all(
+      preservedPaths.map(async (relPath) => {
+        if (liveExtra[relPath] !== undefined) {
+          packageFiles[relPath] = liveExtra[relPath]!;
+          return;
+        }
+        const loaded = await testlabApi.readVersionFile(version.version_id, relPath).catch(() => null);
+        if (loaded) {
+          packageFiles[relPath] = loaded.content;
+        }
+      }),
+    );
+    for (const [relPath, content] of Object.entries(liveExtra)) {
+      if (
+        relPath !== "scenario.yaml" &&
+        relPath !== version.entrypoint &&
+        relPath !== "reference.mx3" &&
+        !relPath.startsWith("variants/")
+      ) {
+        packageFiles[relPath] = content;
+      }
+    }
+
     if (hasMx3Source && effectiveMx3Source.trim()) {
       packageFiles["reference.mx3"] = effectiveMx3Source;
     }
@@ -450,7 +523,10 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
       assertions: version.manifest.assertions,
       entrypoint_source: effectiveStudyPy || undefined,
       package_files: packageFiles,
-      source_kind: version.source_kind ?? (hasMx3Source ? "mx3" : "fullmag_python"),
+      source_kind:
+        hasMx3Source && effectiveMx3Source.trim()
+          ? "mx3"
+          : (version.source_kind ?? "fullmag_python"),
       study_family: version.study_family ?? null,
       default_variants: variants,
       fidelity_diagnostics: version.fidelity_diagnostics,
@@ -927,19 +1003,146 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <Sparkles size={15} style={{ color: "var(--fm-hue-physics)" }} aria-hidden="true" />
               <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
-                Wygenerowane skrypty dla zaznaczonych solverów (podgląd i edycja FDM / FEM / MuMax3)
+                Wygenerowane skrypty dla zaznaczonych solverów (podgląd, edycja i porównanie)
               </h3>
             </div>
             <p className="tl-surface-card__subtitle" style={{ marginTop: 3 }}>
               Każdy zaznaczony wariant dostaje własny skrypt z konfiguracją urządzenia, precyzji,
-              integratora i (dla FEM) Airbox/Gmsh. Możesz ręcznie zmodyfikować dowolny wariant przed startem.
+              integratora i (dla FEM) Airbox/Gmsh. Możesz porównać dwa skrypty obok siebie (np. MuMax3 ↔ FDM lub FDM ↔ FEM) lub edytować wybrany wariant przed startem.
             </p>
           </div>
+          {compareSources.length >= 2 ? (
+            <div className="tl-segmented" role="group" aria-label="Tryb podglądu skryptów wariantów">
+              <button
+                type="button"
+                className="tl-segmented__btn"
+                aria-pressed={scriptViewMode === "single"}
+                onClick={() => setScriptViewMode("single")}
+                data-testid="study-variants-single-btn"
+              >
+                <FileCode2 size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} aria-hidden="true" />
+                Pojedynczy skrypt
+              </button>
+              <button
+                type="button"
+                className="tl-segmented__btn"
+                aria-pressed={scriptViewMode === "compare"}
+                onClick={() => setScriptViewMode("compare")}
+                data-testid="study-variants-compare-btn"
+              >
+                <Columns2 size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} aria-hidden="true" />
+                Porównaj obok siebie
+              </button>
+            </div>
+          ) : null}
         </div>
 
-        {scriptTabs.length === 0 ? (
+        {scriptTabs.length === 0 && compareSources.length === 0 ? (
           <div className="tl-alert" role="status">
             Zaznacz co najmniej jeden wariant solvera powyżej (FDM, FEM lub MuMax3), aby wygenerować i podejrzeć jego skrypt.
+          </div>
+        ) : scriptViewMode === "compare" && compareSources.length >= 2 ? (
+          <div className="tl-split-editor" data-testid="study-variants-split-editor">
+            {(
+              [
+                {
+                  side: "left" as const,
+                  selectedKey: comparePair.leftKey,
+                  onSelect: setCompareLeftKey,
+                  selectTestId: "study-compare-left-select",
+                  editorTestId: "study-compare-left-editor",
+                  paneLabel: "Lewy skrypt",
+                },
+                {
+                  side: "right" as const,
+                  selectedKey: comparePair.rightKey,
+                  onSelect: setCompareRightKey,
+                  selectTestId: "study-compare-right-select",
+                  editorTestId: "study-compare-right-editor",
+                  paneLabel: "Prawy skrypt",
+                },
+              ] as const
+            ).map((pane) => {
+              const entry =
+                compareSources.find((item) => item.key === pane.selectedKey) ??
+                compareSources[0] ??
+                null;
+              const job = findRenderedJobForSource(entry);
+              return (
+                <div key={pane.side} className="tl-field">
+                  <div className="tl-split-pane-header">
+                    <select
+                      className="tl-select tl-input--mono"
+                      aria-label={`Wybierz ${pane.paneLabel.toLowerCase()} do porównania`}
+                      value={entry?.key ?? ""}
+                      onChange={(e) => pane.onSelect(e.target.value)}
+                      data-testid={pane.selectTestId}
+                    >
+                      {compareSources.map((src) => (
+                        <option key={src.key} value={src.key}>
+                          {src.label}
+                        </option>
+                      ))}
+                    </select>
+                    {entry?.variant?.override_script ? (
+                      <button
+                        type="button"
+                        className="fm-button fm-button--ghost"
+                        style={{ fontSize: 11, paddingInline: 8, minHeight: 24, flex: "none", whiteSpace: "nowrap" }}
+                        onClick={() => setVariantOverrideScript(entry.variant!.variant_id, null)}
+                      >
+                        <RotateCcw size={11} aria-hidden="true" />
+                        <span>Przywróć auto</span>
+                      </button>
+                    ) : entry && entry.kind !== "variant" ? (
+                      <button
+                        type="button"
+                        className="fm-button fm-button--ghost"
+                        style={{ fontSize: 11, paddingInline: 8, minHeight: 24, flex: "none", whiteSpace: "nowrap" }}
+                        onClick={props.onOpenDefinition}
+                      >
+                        <span>Edytuj w zakł. 1</span>
+                      </button>
+                    ) : null}
+                  </div>
+                  {entry?.kind === "mx3" ? (
+                    <FullmagCodeEditor
+                      language="mx3"
+                      fileLabel={job?.script_filename ?? "reference.mx3"}
+                      readOnly
+                      ariaLabel={`${pane.paneLabel}: ${entry.label}`}
+                      value={job?.effective_script ?? effectiveMx3Source}
+                      minHeight={320}
+                      maxHeight={540}
+                      testId={pane.editorTestId}
+                    />
+                  ) : entry?.kind === "base_py" ? (
+                    <FullmagCodeEditor
+                      language="python"
+                      fileLabel={version.entrypoint}
+                      readOnly
+                      ariaLabel={`${pane.paneLabel}: ${entry.label}`}
+                      value={effectiveStudyPy}
+                      minHeight={320}
+                      maxHeight={540}
+                      testId={pane.editorTestId}
+                    />
+                  ) : entry?.variant ? (
+                    <FullmagCodeEditor
+                      language="python"
+                      fileLabel={job?.script_filename ?? `variants/${entry.variant.variant_id}.py`}
+                      statusBadge={entry.variant.override_script ? "Override" : null}
+                      ariaLabel={`${pane.paneLabel}: ${entry.label}`}
+                      value={entry.variant.override_script ?? job?.effective_script ?? effectiveStudyPy}
+                      onChange={(next) => setVariantOverrideScript(entry.variant!.variant_id, next)}
+                      minHeight={320}
+                      maxHeight={540}
+                      testId={pane.editorTestId}
+                    />
+                  ) : null}
+                </div>
+              );
+            })}
           </div>
         ) : (
           <>
@@ -965,90 +1168,93 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
               ))}
             </div>
 
-            {activeTabInfo ? (
-              <div style={{ marginTop: 8 }}>
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    flexWrap: "wrap",
-                    gap: 8,
-                    marginBottom: 6,
-                  }}
-                >
-                  <span style={{ fontSize: 11.5, color: "var(--fm-text-secondary)" }}>
-                    Plik wykonywany przez workera:{" "}
-                    <code className="tl-mono">
-                      {activeRenderedJob?.script_filename ??
-                        (activeTabInfo.isOracle
-                          ? "reference.mx3"
-                          : `variants/${activeTabInfo.variant?.variant_id}.py`)}
-                    </code>{" "}
-                    · Źródło:{" "}
-                    <strong>
-                      {activeTabInfo.isOracle
-                        ? "MuMax3 (.mx3)"
-                        : activeTabInfo.variant?.override_script
-                          ? "Edytowany ręcznie (User Override)"
-                          : "Auto-generowany (live z planera)"}
-                    </strong>
-                  </span>
-                  {activeTabInfo.variant?.override_script ? (
-                    <button
-                      type="button"
-                      className="fm-button fm-button--ghost"
-                      style={{ fontSize: 11, paddingInline: 8, minHeight: 24 }}
-                      onClick={() => setVariantOverrideScript(activeTabInfo.variant!.variant_id, null)}
-                    >
-                      <RotateCcw size={11} aria-hidden="true" />
-                      <span>Przywróć auto-generowany</span>
-                    </button>
-                  ) : null}
-                </div>
+            {activeTabInfo ? (() => {
+              const activeRenderedJob = findRenderedJobForSource(activeTabInfo);
+              return (
+                <div style={{ marginTop: 8 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: 8,
+                      marginBottom: 6,
+                    }}
+                  >
+                    <span style={{ fontSize: 11.5, color: "var(--fm-text-secondary)" }}>
+                      Plik wykonywany przez workera:{" "}
+                      <code className="tl-mono">
+                        {activeRenderedJob?.script_filename ??
+                          (activeTabInfo.kind === "mx3"
+                            ? "reference.mx3"
+                            : `variants/${activeTabInfo.variant?.variant_id}.py`)}
+                      </code>{" "}
+                      · Źródło:{" "}
+                      <strong>
+                        {activeTabInfo.kind === "mx3"
+                          ? "MuMax3 (.mx3)"
+                          : activeTabInfo.variant?.override_script
+                            ? "Edytowany ręcznie (User Override)"
+                            : "Auto-generowany (live z planera)"}
+                      </strong>
+                    </span>
+                    {activeTabInfo.variant?.override_script ? (
+                      <button
+                        type="button"
+                        className="fm-button fm-button--ghost"
+                        style={{ fontSize: 11, paddingInline: 8, minHeight: 24 }}
+                        onClick={() => setVariantOverrideScript(activeTabInfo.variant!.variant_id, null)}
+                      >
+                        <RotateCcw size={11} aria-hidden="true" />
+                        <span>Przywróć auto-generowany</span>
+                      </button>
+                    ) : null}
+                  </div>
 
-                {activeTabInfo.isOracle ? (
-                  <>
+                  {activeTabInfo.kind === "mx3" ? (
+                    <>
+                      <FullmagCodeEditor
+                        language="mx3"
+                        fileLabel={activeRenderedJob?.script_filename ?? "reference.mx3"}
+                        readOnly
+                        ariaLabel="Skrypt referencyjny MuMax3 (.mx3)"
+                        value={activeRenderedJob?.effective_script ?? effectiveMx3Source}
+                        minHeight={300}
+                        maxHeight={520}
+                        testId="study-variant-script-editor"
+                      />
+                      <p style={{ margin: "4px 0 0", fontSize: 11, color: "var(--fm-text-muted)" }}>
+                        Edycja <code>reference.mx3</code> dostępna w zakładce „1. Skrypt i translacja”.
+                      </p>
+                    </>
+                  ) : (
                     <FullmagCodeEditor
-                      language="mx3"
-                      fileLabel={activeRenderedJob?.script_filename ?? "reference.mx3"}
-                      readOnly
-                      ariaLabel="Skrypt referencyjny MuMax3 (.mx3)"
-                      value={activeRenderedJob?.effective_script ?? effectiveMx3Source}
-                      minHeight={300}
-                      maxHeight={520}
+                      language="python"
+                      fileLabel={
+                        activeRenderedJob?.script_filename ??
+                        `variants/${activeTabInfo.variant?.variant_id}.py`
+                      }
+                      statusBadge={activeTabInfo.variant?.override_script ? "Override" : null}
+                      ariaLabel={`Wygenerowany skrypt wariantu ${activeTabInfo.label}`}
+                      value={
+                        activeTabInfo.variant?.override_script ??
+                        activeRenderedJob?.effective_script ??
+                        effectiveStudyPy
+                      }
+                      onChange={(next) => {
+                        if (activeTabInfo.variant) {
+                          setVariantOverrideScript(activeTabInfo.variant.variant_id, next);
+                        }
+                      }}
+                      minHeight={320}
+                      maxHeight={540}
                       testId="study-variant-script-editor"
                     />
-                    <p style={{ margin: "4px 0 0", fontSize: 11, color: "var(--fm-text-muted)" }}>
-                      Edycja <code>reference.mx3</code> dostępna w zakładce „1. Skrypt i translacja”.
-                    </p>
-                  </>
-                ) : (
-                  <FullmagCodeEditor
-                    language="python"
-                    fileLabel={
-                      activeRenderedJob?.script_filename ??
-                      `variants/${activeTabInfo.variant?.variant_id}.py`
-                    }
-                    statusBadge={activeTabInfo.variant?.override_script ? "Override" : null}
-                    ariaLabel={`Wygenerowany skrypt wariantu ${activeTabInfo.label}`}
-                    value={
-                      activeTabInfo.variant?.override_script ??
-                      activeRenderedJob?.effective_script ??
-                      effectiveStudyPy
-                    }
-                    onChange={(next) => {
-                      if (activeTabInfo.variant) {
-                        setVariantOverrideScript(activeTabInfo.variant.variant_id, next);
-                      }
-                    }}
-                    minHeight={320}
-                    maxHeight={540}
-                    testId="study-variant-script-editor"
-                  />
-                )}
-              </div>
-            ) : null}
+                  )}
+                </div>
+              );
+            })() : null}
           </>
         )}
       </div>
