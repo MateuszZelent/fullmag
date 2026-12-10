@@ -686,16 +686,47 @@ fn persist_slot_record(directory: &File, name: &str, bytes: &[u8]) -> Result<()>
     persist_slot_record_with(directory, name, bytes, |file, data| Ok(file.write_all(data)?))
 }
 
-fn persist_slot_record_with(directory: &File, name: &str, bytes: &[u8], write: impl FnOnce(&mut File, &[u8]) -> Result<()>) -> Result<()> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    if bytes.len() > MAX_BYTES { bail!("supervisor recovery evidence exceeds its byte bound"); }
-    // One writer per directory, including callers reopening the same directory in this process.
-    let guard_fd = unsafe { libc::openat(directory.as_raw_fd(), c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-    if guard_fd < 0 { return Err(std::io::Error::last_os_error().into()); }
-    let guard = unsafe { File::from_raw_fd(guard_fd) };
-    if unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("lock supervisor evidence publication");
+struct EvidencePublicationLock(File);
+
+impl EvidencePublicationLock {
+    fn acquire(directory: &File) -> Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        // Reopening the directory gives each publisher its own file description.
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("lock supervisor evidence publication");
+        }
+        Ok(Self(file))
     }
+}
+
+impl Drop for EvidencePublicationLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+
+        // A concurrent fork can still hold a copy before close-on-exec runs.
+        if unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) } != 0 {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(%error, "could not unlock supervisor evidence publication");
+        }
+    }
+}
+
+fn persist_slot_record_with(directory: &File, name: &str, bytes: &[u8], write: impl FnOnce(&mut File, &[u8]) -> Result<()>) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    if bytes.len() > MAX_BYTES { bail!("supervisor recovery evidence exceeds its byte bound"); }
+    let _publication_lock = EvidencePublicationLock::acquire(directory)?;
     match open_relative(directory, name, false) {
         Ok(mut existing) => {
             if read_file(&mut existing, MAX_BYTES)? != bytes {
@@ -1491,6 +1522,19 @@ mod tests {
         assert_eq!(raw.outcome().output.status.code(), Some(7));
         assert_eq!(raw.process_start_token, identity.start_token);
         (root, store, slot, raw)
+    }
+
+    #[test]
+    fn evidence_publication_lock_releases_while_a_descriptor_copy_is_alive() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = open_slot(root.path()).unwrap();
+        let lock = EvidencePublicationLock::acquire(&directory).unwrap();
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(EvidencePublicationLock::acquire(&directory).is_err());
+
+        drop(lock);
+        let _next_publisher = EvidencePublicationLock::acquire(&directory).unwrap();
+        assert!(inherited.metadata().unwrap().is_dir());
     }
 
     #[test]
