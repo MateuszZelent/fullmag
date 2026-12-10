@@ -129,3 +129,51 @@ expect("my", m.average()[1], 0.331, 1e-3)
 `);
   assert.equal(supported.extracted_expects[0]?.comparison_issue, undefined);
 });
+
+function finalMagnetizationAfter(setup: string) {
+  return analyzeMx3Source(`${setup}\nRelax()\nexpect("my", m.average()[1], 0, 1e-3)\n`);
+}
+
+test("MuMax3 zero boundary and anisotropy proofs do not use stale variables", () => {
+  const cases = [
+    ["images := 0\nimages = 1; SetPBC(images,0,0)", "SetPBC"],
+    ["SetPBC(1-(1/2)*2,0,0)", "SetPBC"],
+    ["images := 0\nif 1 < 2 { images = 1 }\nSetPBC(images,0,0)", "SetPBC"],
+    ["anis := 0\nanis = 2e5; Kc1 = anis", "Kc1"],
+    ["Kc1.Set(2e5)", "Kc1"],
+  ] as const;
+  for (const [setup, symbol] of cases) {
+    const result = finalMagnetizationAfter(setup);
+    assert.match(result.extracted_expects[0]?.comparison_issue ?? "", new RegExp(symbol), setup);
+  }
+});
+
+test("MuMax3 command detection respects raw strings and multiline zero PBC", () => {
+  const executable = finalMagnetizationAfter('print(`https://test.invalid`); SetPBC(1,0,0)');
+  assert.match(executable.extracted_expects[0]?.comparison_issue ?? "", /SetPBC/);
+  assert.ok(executable.diagnostics.some((entry) => entry.symbol === "SetPBC" && entry.line === 1));
+
+  const textOnly = finalMagnetizationAfter('print(`notes\nSetPBC(1,0,0)\nRelax()\n`)');
+  assert.equal(textOnly.fidelity_status, "verified");
+  assert.equal(textOnly.extracted_expects[0]?.comparison_issue, undefined);
+
+  const zeroMultiline = finalMagnetizationAfter("SetPBC(\n  0, 0, 0,\n)");
+  assert.equal(zeroMultiline.fidelity_status, "verified");
+  assert.equal(zeroMultiline.extracted_expects[0]?.comparison_issue, undefined);
+});
+
+test("MuMax3 fallback magnetization, regional fields and open DMI prevent numerical comparison", () => {
+  const cases = [
+    ["m = Vortex(1, 1)", /m = Vortex/],
+    ["SetGridsize(8,8,1)\nmask := newVectorMask(8,8,1)\nmask.SetVector(3,3,0,vector(0,0.3,0))\nB_ext.Add(mask,1)", /B_ext/],
+    ["B_ext.SetRegion(0, vector(0, 0.3, 0))", /B_ext/],
+    ["Dind = 3e-3\nOpenBC = true", /OpenBC/],
+  ] as const;
+  for (const [setup, expected] of cases) {
+    const result = finalMagnetizationAfter(setup);
+    assert.equal(result.extracted_expects[0]?.label, "my");
+    assert.match(result.extracted_expects[0]?.comparison_issue ?? "", expected, setup);
+  }
+  const closed = finalMagnetizationAfter("Dind = 3e-3\nOpenBC = false");
+  assert.equal(closed.extracted_expects[0]?.comparison_issue, undefined);
+});
