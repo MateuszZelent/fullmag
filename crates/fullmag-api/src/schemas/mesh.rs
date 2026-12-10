@@ -212,6 +212,23 @@ pub struct MeshSemanticsResource {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MeshAirboxEstimateRequest {
+    /// Committed scene whose magnetic sources and boundary conditions to sample.
+    pub expected_scene_revision: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, ToSchema)]
+pub struct MeshAirboxEstimateResource {
+    pub scene_revision: u64,
+    pub bounds_min_m: [f64; 3],
+    pub bounds_max_m: [f64; 3],
+    pub converged: bool,
+    /// Largest estimated cutoff error divided by its allowed error over sampled regions.
+    pub maximum_ratio: Option<f64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, ToSchema)]
 pub struct MeshUniverseConfigResource {
     pub revision: u64,
     /// User-authored universe mesh policy exactly as committed in the scene.

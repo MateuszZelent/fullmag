@@ -330,6 +330,27 @@
       "evidence_status": "source-check"
     },
     {
+      "id": "airbox-pilot",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py",
+      "symbol": "estimate_automatic_airbox",
+      "responsibility": "Compute provisional bounds from a single pilot without mesh optimization.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "effective-settings",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py",
+      "symbol": "_effective_settings",
+      "responsibility": "Read realized local fields and resolved settings from the selected mesh.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "airbox-preview-api",
+      "path": "crates/fullmag-api/src/router_v2/handlers/meshing/mesh.rs",
+      "symbol": "estimate_mesh_airbox",
+      "responsibility": "Estimate bounds for the current committed scene revision.",
+      "evidence_status": "source-check"
+    },
+    {
       "id": "shared-domain-report",
       "path": "crates/fullmag-api/src/router_v2/handlers/meshing/mesh.rs",
       "symbol": "get_mesh_shared_domain_report",

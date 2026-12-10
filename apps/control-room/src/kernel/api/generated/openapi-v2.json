@@ -27907,6 +27907,62 @@
         ],
         "type": "object"
       },
+      "MeshAirboxEstimateRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_scene_revision": {
+            "description": "Committed scene whose magnetic sources and boundary conditions to sample.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_scene_revision"
+        ],
+        "type": "object"
+      },
+      "MeshAirboxEstimateResource": {
+        "properties": {
+          "bounds_max_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "bounds_min_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "converged": {
+            "type": "boolean"
+          },
+          "maximum_ratio": {
+            "description": "Largest estimated cutoff error divided by its allowed error over sampled regions.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "scene_revision",
+          "bounds_min_m",
+          "bounds_max_m",
+          "converged"
+        ],
+        "type": "object"
+      },
       "MeshAirboxTargetResource": {
         "properties": {
           "growth_rate": {
@@ -83899,6 +83955,72 @@
         ]
       }
     },
+    "/v2/sessions/current/meshing/estimates/airbox": {
+      "post": {
+        "operationId": "meshing_post_sessions_current_meshing_estimates_airbox",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MeshAirboxEstimateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeshAirboxEstimateResource"
+                }
+              }
+            },
+            "description": "Airbox estimate for the committed scene, in metres"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active scene"
+          },
+          "409": {
+            "description": "The requested scene or session changed"
+          },
+          "422": {
+            "description": "The model does not support the FEM airbox pilot"
+          },
+          "429": {
+            "description": "Another airbox estimate is running"
+          }
+        },
+        "tags": [
+          "meshing"
+        ]
+      }
+    },
     "/v2/sessions/current/meshing/mesh/periodic_pairs.v1": {
       "get": {
         "operationId": "meshing_get_sessions_current_meshing_mesh_periodic_pairs_v1",
@@ -115391,6 +115513,81 @@
           },
           "404": {
             "description": "No active workspace or mesh summary"
+          }
+        },
+        "tags": [
+          "meshing"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/meshing/estimates/airbox": {
+      "post": {
+        "operationId": "meshing_post_sessions_session_id_meshing_estimates_airbox",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MeshAirboxEstimateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeshAirboxEstimateResource"
+                }
+              }
+            },
+            "description": "Airbox estimate for the committed scene, in metres"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active scene"
+          },
+          "409": {
+            "description": "The requested scene or session changed"
+          },
+          "422": {
+            "description": "The model does not support the FEM airbox pilot"
+          },
+          "429": {
+            "description": "Another airbox estimate is running"
           }
         },
         "tags": [

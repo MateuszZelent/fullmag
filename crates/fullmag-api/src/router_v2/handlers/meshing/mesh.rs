@@ -25,7 +25,8 @@ use crate::fem_cross_section_image::{
 use crate::fem_slice_overlay::{collect_fem_slice_overlay, FemSliceOverlayInput};
 use crate::field_slice::{resolve_slice_query, FieldSliceQuery, SlicePlane};
 use crate::schemas::mesh::{
-    MeshActiveBuildResource, MeshBuildCancelResponse, MeshBuildDiagnosticsResource,
+    MeshActiveBuildResource, MeshAirboxEstimateRequest, MeshAirboxEstimateResource,
+    MeshBuildCancelResponse, MeshBuildDiagnosticsResource,
     MeshBuildHistoryResource,
     MeshBuildPolicyDiffResource, MeshBuildProvenanceResource, MeshBuildPublishedResourcesResource,
     MeshCapabilitiesResource, MeshCapabilityMatrixResource, MeshFeatureCapabilityResource,
@@ -662,6 +663,101 @@ pub async fn get_mesh_last_successful_build(
     Ok(crate::router_v2::handlers::shared::conditional_json_response(&headers, &etag, &body))
 }
 
+#[derive(Deserialize)]
+struct AirboxPilotResult {
+    bounds_m: [[f64; 3]; 2],
+    converged: bool,
+    maximum_ratio: Option<f64>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/sessions/current/meshing/estimates/airbox",
+    request_body = MeshAirboxEstimateRequest,
+    responses(
+        (status = 200, description = "Airbox estimate for the committed scene, in metres", body = MeshAirboxEstimateResource),
+        (status = 404, description = "No active scene"),
+        (status = 409, description = "The requested scene or session changed"),
+        (status = 422, description = "The model does not support the FEM airbox pilot"),
+        (status = 429, description = "Another airbox estimate is running"),
+    ),
+    tag = "meshing"
+)]
+pub async fn estimate_mesh_airbox(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<MeshAirboxEstimateRequest>,
+) -> Result<Json<MeshAirboxEstimateResource>, ApiError> {
+    // A pilot can build a large temporary mesh. Hold the permit in the blocking
+    // task so a disconnected client cannot start another pilot on top of it.
+    static PILOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let stale = || {
+        ApiError::conflict_with_code(
+            "airbox_estimate_stale",
+            "The scene changed. Estimate the airbox again.",
+        )
+    };
+    let (snapshot, context) = current_snapshot_with_context(&state).await?;
+    let scene = current_scene_document(&snapshot)?;
+    if scene.revision != request.expected_scene_revision {
+        return Err(stale());
+    }
+    let permit = PILOT.try_acquire().map_err(|_| {
+        ApiError::too_many_requests_with_code(
+            "airbox_estimate_busy",
+            "An airbox estimate is already running.",
+        )
+    })?;
+    let scene = scene.clone();
+    drop(snapshot);
+    let repo_root = state.repo_root.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::script::estimate_airbox_for_scene(&repo_root, &scene)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("airbox estimate task failed: {error}")))??;
+
+    let (latest, latest_context) = current_snapshot_with_context(&state).await?;
+    if latest_context != context
+        || current_scene_document(&latest)?.revision != request.expected_scene_revision
+    {
+        return Err(stale());
+    }
+    if output.status.code() == Some(3) {
+        let message = serde_json::from_slice::<Value>(&output.stdout)
+            .ok()
+            .and_then(|error| error.get("message")?.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "This scene does not support airbox estimation.".to_string());
+        return Err(ApiError::unprocessable_with_code(
+            "airbox_estimate_unsupported",
+            message,
+        ));
+    }
+    if !output.status.success() {
+        return Err(ApiError::internal("The FEM airbox pilot failed."));
+    }
+    let pilot: AirboxPilotResult = serde_json::from_slice(&output.stdout)
+        .map_err(|error| ApiError::internal(format!("invalid airbox estimate: {error}")))?;
+    let [low, high] = pilot.bounds_m;
+    if (0..3).any(|axis| high[axis] <= low[axis] || !(high[axis] - low[axis]).is_finite())
+        || pilot
+            .maximum_ratio
+            .is_some_and(|ratio| !ratio.is_finite() || ratio < 0.0)
+        || (pilot.converged && !pilot.maximum_ratio.is_some_and(|ratio| ratio <= 1.0))
+    {
+        return Err(ApiError::internal(
+            "Inconsistent airbox pilot measurements.",
+        ));
+    }
+    Ok(Json(MeshAirboxEstimateResource {
+        scene_revision: request.expected_scene_revision,
+        bounds_min_m: low,
+        bounds_max_m: high,
+        converged: pilot.converged,
+        maximum_ratio: pilot.maximum_ratio,
+    }))
+}
+
 #[utoipa::path(
     get,
     path = "/v2/sessions/current/meshing/policies/universe",
@@ -912,6 +1008,7 @@ pub async fn get_mesh_shared_domain_report(
             .find(|status| status.kind == "automatic_mesh")
         {
             report["automatic_mesh"] = json!(automatic.details);
+            report["source_scene_revision"] = json!(mesh_source_scene_revision(&snapshot));
         }
         if let (Some(target), Ok(Value::Object(fields))) =
             (report.as_object_mut(), serde_json::to_value(build_report))

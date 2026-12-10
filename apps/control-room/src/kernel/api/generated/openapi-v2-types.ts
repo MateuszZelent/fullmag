@@ -3419,6 +3419,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/current/meshing/estimates/airbox": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["meshing_post_sessions_current_meshing_estimates_airbox"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/current/meshing/mesh/periodic_pairs.v1": {
         parameters: {
             query?: never;
@@ -8188,6 +8204,22 @@ export interface paths {
         get: operations["meshing_get_sessions_session_id_meshing_capabilities"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/meshing/estimates/airbox": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["meshing_post_sessions_session_id_meshing_estimates_airbox"];
         delete?: never;
         options?: never;
         head?: never;
@@ -17734,6 +17766,25 @@ export interface components {
             shared_domain_build_report?: null | components["schemas"]["MeshSharedDomainBuildReportResource"];
             /** Format: int64 */
             source_scene_revision?: number | null;
+        };
+        MeshAirboxEstimateRequest: {
+            /**
+             * Format: int64
+             * @description Committed scene whose magnetic sources and boundary conditions to sample.
+             */
+            expected_scene_revision: number;
+        };
+        MeshAirboxEstimateResource: {
+            bounds_max_m: number[];
+            bounds_min_m: number[];
+            converged: boolean;
+            /**
+             * Format: double
+             * @description Largest estimated cutoff error divided by its allowed error over sampled regions.
+             */
+            maximum_ratio?: number | null;
+            /** Format: int64 */
+            scene_revision: number;
         };
         MeshAirboxTargetResource: {
             /** Format: double */
@@ -39787,6 +39838,72 @@ export interface operations {
             };
         };
     };
+    meshing_post_sessions_current_meshing_estimates_airbox: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MeshAirboxEstimateRequest"];
+            };
+        };
+        responses: {
+            /** @description Airbox estimate for the committed scene, in metres */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MeshAirboxEstimateResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No active scene */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The requested scene or session changed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The model does not support the FEM airbox pilot */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Another airbox estimate is running */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     meshing_get_sessions_current_meshing_mesh_periodic_pairs_v1: {
         parameters: {
             query?: never;
@@ -59927,6 +60044,75 @@ export interface operations {
             };
             /** @description No active workspace or mesh summary */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    meshing_post_sessions_session_id_meshing_estimates_airbox: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MeshAirboxEstimateRequest"];
+            };
+        };
+        responses: {
+            /** @description Airbox estimate for the committed scene, in metres */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MeshAirboxEstimateResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No active scene */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The requested scene or session changed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The model does not support the FEM airbox pilot */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Another airbox estimate is running */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -711,6 +711,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             get(handlers::meshing::get_mesh_summary),
         )
         .route(
+            "/v2/sessions/current/meshing/estimates/airbox",
+            post(handlers::meshing::estimate_mesh_airbox),
+        )
+        .route(
             "/v2/sessions/current/meshing/policies/universe",
             get(handlers::meshing::get_mesh_universe_config)
                 .put(handlers::meshing::replace_mesh_universe_config),

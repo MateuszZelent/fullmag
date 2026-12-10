@@ -245,6 +245,19 @@ of 100,000 finite-volume cells, recorded as `extent.max_dofs`. Each box
 records the two grid resolutions and whether this internal limit required
 coarser sampling. Tightening the FEM cap leaves both grids unchanged.
 
+The Inspector's **Estimate airbox size** action evaluates the same boundary
+correction on a temporary pilot of the committed FEM scene. It uses the
+scene's tolerances or their defaults, retains minimum padding and treats the
+current manual box as replaceable. It stops before any automatic local size
+assignment, profile search, final tessellation or solver launch. Only a
+converged result for the same session and scene revision can populate the
+editable box dimensions and centre. Applying this draft keeps the mesh policy.
+
+With full sizing enabled, the preparation report supplies the selected
+parameters and local target ranges for each owner, keyed by stable object ID.
+The smallest local target and the user-imposed lower bound have distinct
+meanings. Editing the scene invalidates the displayed preparation values.
+
 The final mesh receives separate local limits for air and magnetic owners.
 Shared facets receive the strictest incident field. The geometric checks trace
 new normals after meshing so that the measurements follow the actual interfaces.
@@ -346,5 +359,8 @@ set and the selected box. It does not certify a global optimum.
 | `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `_select_grading` | Rank budget-compliant graded meshes and retain their measured errors. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_field_mesh_size.py` | `air_neighbor_growth` | Measure growth across shared air faces on the realized mesh. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `realize_automatic_mesh` | Local controls, candidate selection and evidence. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `estimate_automatic_airbox` | Compute provisional bounds from a single pilot without mesh optimization. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `_effective_settings` | Read realized local fields and resolved settings from the selected mesh. | Source check |
+| `crates/fullmag-api/src/router_v2/handlers/meshing/mesh.rs` | `estimate_mesh_airbox` | Estimate bounds for the current committed scene revision. | Source check |
 | `crates/fullmag-api/src/router_v2/handlers/meshing/mesh.rs` | `get_mesh_shared_domain_report` | Publish automatic sizing evidence with the mesh revision. | Source check |
 | `packages/fullmag-py/tests/test_fem_automatic_mesh_authoring.py` | `test_managed_scene_preserves_automatic_mesh_intent` | Check the managed SceneDocument round trip. | Source check |
