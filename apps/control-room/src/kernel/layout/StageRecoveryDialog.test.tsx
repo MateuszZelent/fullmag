@@ -439,6 +439,57 @@ describe("StageRecoveryDialogHost", () => {
     }
   });
 
+  it.each([
+    ["Resume from step 37", true],
+    ["Restart stage", false],
+  ] as const)("keeps the operator choice explicit for %s", async (label, resume) => {
+    const dom = installSimulationPreparationTestDom();
+    installTimersOnTestWindow();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const pending = deferred<StageRecoveryRetryResource>();
+    const retry = vi.fn((_body: unknown, _options: unknown) => pending.promise);
+    const digest = "a".repeat(64);
+    const resource = recoveryResource(identityA, {
+      ...noticeA,
+      stage_kind: "dynamics",
+      checkpoint_step: 37,
+      checkpoint_time_s: 3.7e-11,
+      checkpoint_sha256: digest,
+    });
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={makeKernel(retry)}>
+            <StageRecoveryDialogHost
+              preparation={null}
+              resource={resource}
+              stageExecution={stageExecution(identityA)}
+            />
+          </KernelContext.Provider>,
+        );
+      });
+      expect(container.textContent).toContain("Step 37");
+      expect(container.textContent).toContain("Earlier samples stay in the previous attempt");
+      expect(retry).not.toHaveBeenCalled();
+      await act(async () => {
+        button(container, label).click();
+        button(container, label).click();
+      });
+      expect(retry).toHaveBeenCalledTimes(1);
+      expect(retry.mock.calls[0]?.[0]).toEqual({
+        run_id: "run-a",
+        failure_id: "failure-a",
+        expected_catalog_revision: 17,
+        ...(resume ? { resume_checkpoint_sha256: digest } : {}),
+      });
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
   it("shows a failed POST inline and leaves the exact failure retryable", async () => {
     const dom = installSimulationPreparationTestDom();
     installTimersOnTestWindow();

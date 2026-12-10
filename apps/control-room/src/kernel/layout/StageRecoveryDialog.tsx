@@ -111,6 +111,19 @@ function StageFailureHeader({ phase }: { readonly phase: StageRecoveryNotice["ph
   );
 }
 
+function verifiedCheckpoint(notice: StageRecoveryNotice | null) {
+  const step = notice?.checkpoint_step;
+  const time = notice?.checkpoint_time_s;
+  const digest = notice?.checkpoint_sha256;
+  if (
+    notice?.phase !== "execution" || !notice.can_retry ||
+    typeof step !== "number" || !Number.isSafeInteger(step) || step < 1 ||
+    typeof time !== "number" || !Number.isFinite(time) || time < 0 ||
+    !digest || !/^[a-f0-9]{64}$/.test(digest)
+  ) return null;
+  return { step, time, digest };
+}
+
 function StageFailureDetails({
   canRetry,
   notice,
@@ -122,6 +135,7 @@ function StageFailureDetails({
 }) {
   const message = stageRecoveryMessage(notice.message);
   const previousId = notice.last_completed_stage_id;
+  const checkpoint = verifiedCheckpoint(notice);
   return (
     <>
       <section aria-labelledby="fm-stage-recovery-error-title">
@@ -142,8 +156,16 @@ function StageFailureDetails({
             value={stageDescription(previousId, notice.last_completed_stage_kind)}
           />
         ) : null}
+        {checkpoint ? (
+          <DetailRow
+            label="Last saved state"
+            value={`Step ${checkpoint.step} at ${checkpoint.time.toExponential(5)} s`}
+          />
+        ) : null}
       </dl>
-      {canRetry && notice.phase === "execution" && previousId ? (
+      {canRetry && checkpoint ? (
+        <p>Resume continues from the saved state. Earlier samples stay in the previous attempt and are excluded from the new results. Restart runs this stage from the beginning.</p>
+      ) : canRetry && notice.phase === "execution" && previousId ? (
         <p>Retry restarts only this stage. Completed stages keep their results.</p>
       ) : null}
       <details className="fm-stage-recovery-dialog__technical">
@@ -236,7 +258,8 @@ function ScopedStageRecoveryDialog({
     return () => window.clearInterval(timer);
   }, [currentRetry, refreshRecovery]);
 
-  const onRetry = async () => {
+  const checkpoint = verifiedCheckpoint(notice);
+  const onRetry = async (resumeDigest?: string) => {
     if (
       !notice?.can_retry || !runId || !scopeKey || !sessionIdentityKey ||
       retryProgress || retryAbortRef.current
@@ -262,6 +285,7 @@ function ScopedStageRecoveryDialog({
           run_id: runId,
           failure_id: notice.failure_id,
           expected_catalog_revision: notice.catalog_revision,
+          ...(resumeDigest ? { resume_checkpoint_sha256: resumeDigest } : {}),
         },
         { priority: "high", sessionScopeKey: scopeKey, signal: controller.signal },
       );
@@ -372,13 +396,24 @@ function ScopedStageRecoveryDialog({
             {notice?.can_retry && runId ? (
               <Button
                 disabled={!canRetry}
-                onClick={onRetry}
+                onClick={() => void onRetry()}
                 size="sm"
                 type="button"
+                variant={checkpoint ? "secondary" : "primary"}
               >
                 {retryProgress
                   ? "Waiting for this stage"
-                  : "Retry failed stage"}
+                  : checkpoint ? "Restart stage" : "Retry failed stage"}
+              </Button>
+            ) : null}
+            {checkpoint && runId && !retryProgress ? (
+              <Button
+                disabled={!canRetry}
+                onClick={() => void onRetry(checkpoint.digest)}
+                size="sm"
+                type="button"
+              >
+                Resume from step {checkpoint.step}
               </Button>
             ) : null}
           </DialogFooter>
