@@ -30,6 +30,7 @@ import {
 import { useVisualizationStateResource } from "@/kernel/visualization/useVisualizationStateResource";
 import { FullmagMark } from "@/shared/brand/FullmagLogo";
 import { Button } from "@/shared/ui/Button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/shared/ui/Dialog";
 import { ComputeGpuPopover } from "@/shared/compute/ComputeGpuPopover";
 import {
   ProjectDocumentStatus,
@@ -56,6 +57,8 @@ import {
   type HeaderQuickAction,
 } from "./appMenuModel";
 import { CommunicationPolicyDialog } from "./CommunicationPolicyDialog";
+import { WorkspaceLimitsSettings } from "./WorkspaceLimitsSettings";
+import { LimitApprovalNotice } from "./LimitApprovalNotice";
 import { DataPreviewDialog } from "./DataPreviewDialog";
 import { MaterialLibraryDialog } from "./MaterialLibraryDialog";
 import { RegistryInspectorDialog } from "./RegistryInspectorDialog";
@@ -481,6 +484,7 @@ function QuickActionButton({
 
 interface AppMenuDialogState {
   communicationOpen: boolean;
+  limitsOpen: boolean;
   dataPreviewOpen: boolean;
   materialLibraryOpen: boolean;
   readinessHelperOpen: boolean;
@@ -490,6 +494,7 @@ interface AppMenuDialogState {
 
 type AppMenuDialogAction =
   | { open: boolean; type: "communication" }
+  | { open: boolean; type: "limits" }
   | { open: boolean; type: "data-preview" }
   | { open: boolean; type: "material-library" }
   | { open: boolean; type: "readiness-helper" }
@@ -498,6 +503,7 @@ type AppMenuDialogAction =
 
 const APP_MENU_DIALOG_INITIAL_STATE: AppMenuDialogState = {
   communicationOpen: false,
+  limitsOpen: false,
   dataPreviewOpen: false,
   materialLibraryOpen: false,
   readinessHelperOpen: false,
@@ -514,6 +520,10 @@ function appMenuDialogReducer(
       return state.communicationOpen === action.open
         ? state
         : { ...state, communicationOpen: action.open };
+    case "limits":
+      return state.limitsOpen === action.open
+        ? state
+        : { ...state, limitsOpen: action.open };
     case "data-preview":
       return state.dataPreviewOpen === action.open
         ? state
@@ -691,6 +701,8 @@ function SessionAppMenuBar() {
     dispatchDialogState({ open, type: "data-preview" });
   const setCommunicationOpen = (open: boolean) =>
     dispatchDialogState({ open, type: "communication" });
+  const setLimitsOpen = (open: boolean) =>
+    dispatchDialogState({ open, type: "limits" });
   const setRegistryOpen = (open: boolean) =>
     dispatchDialogState({ open, type: "registry" });
   const setThreadManagerOpen = (open: boolean) =>
@@ -745,6 +757,10 @@ function SessionAppMenuBar() {
     }
     if (commandId === "tools.data-preview") {
       setDataPreviewOpen(true);
+      return;
+    }
+    if (commandId === "tools.limits-and-budgets") {
+      setLimitsOpen(true);
       return;
     }
     if (commandId === "tools.communication") {
@@ -846,6 +862,16 @@ function SessionAppMenuBar() {
         open={dialogState.dataPreviewOpen}
       />
 
+      <Dialog open={dialogState.limitsOpen} onOpenChange={setLimitsOpen}>
+        <DialogContent className="fm-communication-policy">
+          <DialogHeader>
+            <DialogTitle>Limits &amp; Budgets</DialogTitle>
+            <DialogDescription>Workspace resource policy and current capacity.</DialogDescription>
+          </DialogHeader>
+          {dialogState.limitsOpen ? <WorkspaceLimitsSettings /> : null}
+        </DialogContent>
+      </Dialog>
+
       <CommunicationPolicyDialog
         onOpenChange={setCommunicationOpen}
         open={dialogState.communicationOpen}
@@ -864,6 +890,7 @@ function SessionAppMenuBar() {
       )}
 
       <div className="fm-header__actions">
+        <LimitApprovalNotice />
         <ProjectDocumentStatus />
         {homeOpen ? null : <WorkspaceFullscreenButton />}
       </div>

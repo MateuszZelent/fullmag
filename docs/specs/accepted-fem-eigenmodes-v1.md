@@ -8,6 +8,10 @@
 - **Fizyka i SI:** `docs/physics/0700-frequency-domain-linearized-llg.md`, `docs/physics/0828-fem-frequency-domain-floquet-demag.md`, `docs/physics/0830-fem-poisson-airbox-modal-eigen.md`, `docs/physics/0831-fem-dynamic-pencil-modal-response-and-krylov.md`.
 - **Artefakty i projekcja produktu:** [eigenmode-artifacts-v1.md](eigenmode-artifacts-v1.md), `frequency-domain-artifacts-v2.md`, `frequency-domain-results-product-projection-v1.md`.
 
+Nowsze zasady strumieniowania i publikacji po przekroczeniu progu opisuje
+[ADR 0092](../adr/0092-workspace-limits-and-budget-approvals.md). Poniższa tabela
+dokumentuje pierwszy zakres wykonawczy FEM CPU.
+
 ---
 
 ## Pierwszy kontrakt wykonawczy FEM CPU

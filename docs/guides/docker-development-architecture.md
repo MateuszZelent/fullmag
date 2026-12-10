@@ -583,6 +583,28 @@ i rzeczywiste granice automatycznego sprzątania:
 | Ustawienia, ostatnie projekty i historia grupy | `storage/user-data/<compose-project>/workspace.db`, mount `/user-data` |
 | Przydziały CPU/RAM/GPU grupy | DEV `group-ledger-v1` w `private/ledger` pod `/host-ledger`; release i kwalifikacja zachowują `host-ledger-v1` |
 
+### Otwieranie wyników z archiwum w WSL
+
+Ustaw `FULLMAG_RESULTS_ARCHIVE_ROOT` w lokalnym `.env` głównego checkoutu na
+katalog archiwum na zamontowanym udziale. Indeks `archived-results.json` w
+`FULLMAG_PROJECT_STORAGE_ROOT` pozostaje lokalny. Na Linux/WSL z aktywnym
+`systemd --user` standardowe `just docker-dev` uruchamia czytnik archiwum dla
+wybranej grupy. Backend łączy się z nim przez lokalne gniazdo w `/user-data`.
+Odczyt z udziału odbywa się bezpośrednio na hoście.
+
+W liście **Results** w Control Room pozycje z TrueNAS pochodzą z metadanych
+indeksu. Otwarcie pozycji pobiera jej archiwum i sprawdza jego SHA-256 oraz
+manifest ukończonego wyniku. Dopiero wtedy powstaje katalog w
+`storage/user-data/<compose-project>/archive-restores`, z którego Fullmag
+otwiera wynik. Ponowne otwarcie korzysta ze zweryfikowanej kopii lokalnej.
+Archiwizator wyników pomija `archive-restores` w danych grupy, ponieważ kopie
+z tego katalogu mają już archiwum na udziale.
+
+Po rozłączeniu udziału indeks nadal jest dostępny. Otwarcie wyniku bez kopii
+lokalnej można ponowić po odzyskaniu montowania. `just worktree-close` kończy
+usługę odtwarzania danej grupy. Przywrócone wyniki podlegają zasadom retencji
+danych użytkownika.
+
 ### Granica zapisu i kontrola wzrostu danych technicznych
 
 Launcher powinien tworzyć i przypinać do grupy dokładnie jeden prywatny named

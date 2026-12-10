@@ -2513,6 +2513,21 @@ def up(args: argparse.Namespace) -> None:
         raise _fail(str(error)) from error
 
 
+def _refresh_workspace_archive(repo_root: Path, source_root: Path) -> None:
+    if sys.platform != "linux":
+        return
+    from docker_result_archive import ensure_workspace_archive
+
+    try:
+        repo = repo_root.resolve(strict=True)
+        _, layout = _select_source(repo, source_root, admit_linux_mounts=True)
+        project = _compose_identity(layout)["project_name"]
+        ensure_workspace_archive(
+            repo, Path(str(layout["storage_root"])), _workspace_state_root(layout, project), project
+        )
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        print(f"Fullmag results archive: {error}", file=sys.stderr)
+
 
 def recreate(args: argparse.Namespace) -> None:
     """Recreate one named run, optionally promoting its Compose project."""
@@ -2948,7 +2963,7 @@ def _parser() -> argparse.ArgumentParser:
                                  choices=("fem-demag-poisson", "fem-cuda-activity-trace",
                                           "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
                                           "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
-                                          "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale"),
+                                          "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential"),
                                  help="require an allowlisted native contract before publishing the replacement backend package")
     recreate_volume.add_argument(
         "--helper-source-root", type=Path,
@@ -2993,6 +3008,8 @@ def _parser() -> argparse.ArgumentParser:
     recreate_volume.add_argument("--terminal-observation-proof-sha256", help="SHA-256 of the exact terminal observation proof")
     recreate_volume.add_argument("--scheduler-timeout-stop", help="Fresh archive only: exact pre-Ready scheduler stop attempt")
     recreate_volume.add_argument("--scheduler-timeout-stop-sha256", help="SHA-256 of that exact raw stop terminal receipt")
+    recreate_volume.add_argument("--pending-namespace-read",
+        help="full ID of the original never-started control namespace reader for the pinned fresh retirement")
     recreate_volume.add_argument("--empty-api-abort-stop", help="Fresh-state only: exact successful ownerless API-abort stop attempt")
     recreate_volume.add_argument("--empty-api-abort-stop-sha256", help="SHA-256 of that exact raw stop terminal receipt")
     recreate_volume.add_argument("--native-terminal-stop", help="Fresh-state only: exact native-terminal stop attempt")
@@ -3128,7 +3145,7 @@ def _parser() -> argparse.ArgumentParser:
                              choices=("fem-demag-poisson", "fem-cuda-activity-trace",
                                           "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
                                           "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
-                                          "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale"),
+                                          "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential"),
                              help="qualify the package with this native contract before API startup")
         command.add_argument(
             "--profile", choices=sorted(BUILD_PROFILE_TO_CARGO_PROFILE),
@@ -3259,8 +3276,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             selected = resolve_defaults(args.repo_root, source_root=args.source_root, port=getattr(args, "port", None))
             args.source_root = selected.source_root
             args.port = selected.port
-        if args.action == "build":
-            build(args)
+            launch = build if args.action == "build" else up
+            launch(args)
+            _refresh_workspace_archive(args.repo_root, args.source_root)
         elif args.action == "refresh-frontend-volume":
             from docker_volume_dev import refresh_frontend
             refresh_frontend(args)
@@ -3464,8 +3482,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
             return int(result["exit_code"])
-        elif args.action == "up":
-            up(args)
         elif args.action == "recreate":
             recreate(args)
         elif args.action == "codegen-openapi":

@@ -1,13 +1,18 @@
 #include "cpu/mfem/interactions/oersted/vector_potential.hpp"
+#include "gpu/cuda/interactions/oersted/vector_potential_gpu.hpp"
 
 #include "cpu/mfem/transport/conservative_current_view.hpp"
 #include "cpu/mfem/transport/periodic_charge_potential.hpp"
 
 #include <mfem.hpp>
+#if defined(FULLMAG_HAS_CUDA_RUNTIME) && FULLMAG_HAS_CUDA_RUNTIME
+#include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -911,6 +916,226 @@ void vector_potential_operator_cache_reuses_factorization_and_preserves_parity()
     }
 }
 
+void vector_potential_topology_rejects_a_handle_and_cavity_with_unit_euler_characteristic()
+{
+    using fullmag::fem::oersted::has_trivial_vector_potential_topology;
+    auto mesh = mfem::Mesh::MakeCartesian3D(5, 3, 3, mfem::Element::TETRAHEDRON, 5.0, 3.0, 3.0);
+    require(has_trivial_vector_potential_topology(mesh), "the unperforated airbox must pass");
+    mfem::Vector center(3);
+    for (int element = 0; element < mesh.GetNE(); ++element) {
+        mesh.GetElementCenter(element, center);
+        const int x = static_cast<int>(center[0]), y = static_cast<int>(center[1]);
+        const int z = static_cast<int>(center[2]);
+        const bool through_hole = x == 1 && y == 1;
+        const bool interior_cavity = x == 3 && y == 1 && z == 1;
+        mesh.GetElement(element)->SetAttribute(through_hole || interior_cavity ? 2 : 1);
+    }
+    mesh.SetAttributes();
+    mfem::Array<int> keep(1);
+    keep[0] = 1;
+    auto perforated = mfem::SubMesh::CreateFromDomain(mesh, keep);
+    require(perforated.GetNV() - perforated.GetNEdges() + perforated.GetNFaces() -
+            perforated.GetNE() == 1, "the connected handle/cavity fixture must have Euler characteristic one");
+    require(!has_trivial_vector_potential_topology(perforated),
+        "the canceling handle and cavity require harmonic constraints");
+
+    using fullmag::fem::oersted::GpuVectorPotentialSolver;
+    if (GpuVectorPotentialSolver::available()) {
+        std::string error;
+        require(!GpuVectorPotentialSolver::create(perforated, {}, nullptr, error) &&
+                error.find("topology") != std::string::npos,
+            "GPU setup must reject the same handle/cavity before factorization");
+    }
+}
+
+void vector_potential_gpu_device_resident_parity_and_rollback()
+{
+    using fullmag::fem::oersted::GpuVectorPotentialOptions;
+    using fullmag::fem::oersted::GpuVectorPotentialSolver;
+
+    const bool available = GpuVectorPotentialSolver::available();
+    if (!available) {
+        const char *strict = std::getenv("FULLMAG_OERSTED_REQUIRE_CUDA");
+        require(!strict || std::string(strict) != "1",
+            "the managed OE-F2 CUDA contract requires a visible GPU and cuDSS");
+        return;
+    }
+#if defined(FULLMAG_HAS_CUDA_RUNTIME) && FULLMAG_HAS_CUDA_RUNTIME && \
+    defined(FULLMAG_FEM_CUDSS_ENABLED) && FULLMAG_FEM_CUDSS_ENABLED
+    int device = -1;
+    cudaDeviceProp property{};
+    require(cudaGetDevice(&device) == cudaSuccess &&
+            cudaGetDeviceProperties(&property, device) == cudaSuccess,
+        "reading the OE-F2 CUDA device identity failed");
+    std::cout << "OE-F2 cuDSS device " << property.name << ", sm_"
+              << property.major << property.minor << '\n';
+
+    auto verify_mesh = [](int n_cells, const char *expected_regime) {
+        auto mesh = mfem::Mesh::MakeCartesian3D(
+            n_cells, n_cells, n_cells, mfem::Element::TETRAHEDRON, 1.0, 1.0, 1.0);
+        const auto current_a = make_imported_uniform_current_view(mesh, 1.0, 4.0);
+        const auto current_b = make_imported_uniform_current_view(mesh, 1.0, 10.0);
+
+        VectorPotentialOptions cpu_opts;
+        cpu_opts.relative_tolerance = 1.0e-12;
+        cpu_opts.execution_target = SparseExecutionTarget::Cpu;
+        cpu_opts.cpu_backend = SparseCpuBackendPolicy::Auto;
+        const VectorPotentialResult ref_a = VectorPotentialSolver::Evaluate(*current_a, cpu_opts);
+        const VectorPotentialResult ref_b = VectorPotentialSolver::Evaluate(*current_b, cpu_opts);
+
+        cudaStream_t stream = nullptr;
+        require(cudaStreamCreate(&stream) == cudaSuccess, "cudaStreamCreate failed");
+
+        GpuVectorPotentialOptions gpu_opts;
+        gpu_opts.relative_tolerance = 1.0e-12;
+        std::string error;
+        auto gpu_solver = GpuVectorPotentialSolver::create(mesh, gpu_opts, stream, error);
+        require(gpu_solver != nullptr,
+            "GpuVectorPotentialSolver::create failed: " + error);
+        const auto diag0 = gpu_solver->diagnostics();
+        require(diag0.regime == expected_regime,
+            "unexpected GpuVectorPotentialSolver regime: " + diag0.regime);
+
+        const int rt_len = current_a->field().Size();
+        const int n_nodes = mesh.GetNV();
+        require(rt_len == diag0.rt_dofs && n_nodes == diag0.h1_dofs,
+            "GpuVectorPotentialSolver DOF counts mismatch mesh");
+
+        double *d_j = nullptr;
+        double *d_hx = nullptr;
+        double *d_hy = nullptr;
+        double *d_hz = nullptr;
+        require(cudaMalloc(&d_j, static_cast<size_t>(rt_len) * sizeof(double)) == cudaSuccess &&
+                cudaMalloc(&d_hx, static_cast<size_t>(n_nodes) * sizeof(double)) == cudaSuccess &&
+                cudaMalloc(&d_hy, static_cast<size_t>(n_nodes) * sizeof(double)) == cudaSuccess &&
+                cudaMalloc(&d_hz, static_cast<size_t>(n_nodes) * sizeof(double)) == cudaSuccess,
+            "cudaMalloc failed in OE-F2 GPU parity test");
+
+        require(!gpu_solver->restore_accepted_field_device(d_hx, d_hy, d_hz, n_nodes, stream, error),
+            "restoring before the first accepted snapshot must fail");
+        require(!gpu_solver->evaluate_device(d_j, rt_len, d_hx, d_hy, d_hz, n_nodes, nullptr, error),
+            "evaluating on another stream must fail before queuing work");
+        require(!gpu_solver->save_accepted_field_device(d_hx, nullptr, d_hz, n_nodes, stream, error),
+            "an incomplete snapshot must fail before queuing copies");
+        // Evaluate current A on device
+        require(cudaMemcpy(d_j, current_a->field().HostRead(),
+                           static_cast<size_t>(rt_len) * sizeof(double),
+                           cudaMemcpyHostToDevice) == cudaSuccess,
+            "H2D copy of j_rt0 (A) failed");
+        require(gpu_solver->evaluate_device(d_j, rt_len, d_hx, d_hy, d_hz, n_nodes, stream, error),
+            "evaluate_device(A) failed: " + error);
+        require(gpu_solver->save_accepted_field_device(d_hx, d_hy, d_hz, n_nodes, stream, error),
+            "save_accepted_field_device failed: " + error);
+        require(gpu_solver->diagnostics().device_solve_count == 1u,
+            "evaluating and saving state A must count one solve");
+
+        std::vector<double> hx(static_cast<size_t>(n_nodes));
+        std::vector<double> hy(static_cast<size_t>(n_nodes));
+        std::vector<double> hz(static_cast<size_t>(n_nodes));
+        require(cudaStreamSynchronize(stream) == cudaSuccess &&
+                cudaMemcpy(hx.data(), d_hx, static_cast<size_t>(n_nodes) * sizeof(double),
+                           cudaMemcpyDeviceToHost) == cudaSuccess &&
+                cudaMemcpy(hy.data(), d_hy, static_cast<size_t>(n_nodes) * sizeof(double),
+                           cudaMemcpyDeviceToHost) == cudaSuccess &&
+                cudaMemcpy(hz.data(), d_hz, static_cast<size_t>(n_nodes) * sizeof(double),
+                           cudaMemcpyDeviceToHost) == cudaSuccess,
+            "D2H readback of H_oe (A) failed");
+
+        auto check_parity = [&](const VectorPotentialResult &ref, const char *label) {
+            double max_ref = 0.0;
+            double max_diff = 0.0;
+            for (int i = 0; i < n_nodes; ++i) {
+                const double observed[] = {hx[i], hy[i], hz[i]};
+                for (std::size_t component = 0; component < 3; ++component) {
+                    const double expected = ref.nodal_h_xyz_apm[3u * i + component];
+                    require(std::isfinite(expected) && std::isfinite(observed[component]),
+                        std::string("non-finite OE-F2 parity value for ") + label);
+                    max_ref = std::max(max_ref, std::abs(expected));
+                    max_diff = std::max(max_diff, std::abs(observed[component] - expected));
+                }
+            }
+            require(max_ref > 0.0, std::string("zero OE-F2 reference field for ") + label);
+            const double rel = max_diff / max_ref;
+            require(std::isfinite(rel) && rel <= 1.0e-12,
+                std::string("GPU OE-F2 ") + label + " diverged from CPU: rel=" +
+                    std::to_string(rel));
+            std::cout << "OE-F2 " << expected_regime << ", " << label << ", relative max error="
+                      << rel << '\n';
+        };
+        check_parity(ref_a, "state A");
+
+        // Evaluate current B on device (overwrites d_h_oe)
+        require(cudaMemcpy(d_j, current_b->field().HostRead(),
+                           static_cast<size_t>(rt_len) * sizeof(double),
+                           cudaMemcpyHostToDevice) == cudaSuccess,
+            "H2D copy of j_rt0 (B) failed");
+        require(gpu_solver->evaluate_device(d_j, rt_len, d_hx, d_hy, d_hz, n_nodes, stream, error),
+            "evaluate_device(B) failed: " + error);
+        require(cudaStreamSynchronize(stream) == cudaSuccess &&
+                cudaMemcpy(hx.data(), d_hx, static_cast<size_t>(n_nodes) * sizeof(double),
+                           cudaMemcpyDeviceToHost) == cudaSuccess &&
+                cudaMemcpy(hy.data(), d_hy, static_cast<size_t>(n_nodes) * sizeof(double),
+                           cudaMemcpyDeviceToHost) == cudaSuccess &&
+                cudaMemcpy(hz.data(), d_hz, static_cast<size_t>(n_nodes) * sizeof(double),
+                           cudaMemcpyDeviceToHost) == cudaSuccess,
+            "D2H readback of H_oe (B) failed");
+        check_parity(ref_b, "state B");
+        const auto solves_before_rollback = gpu_solver->diagnostics().device_solve_count;
+        require(solves_before_rollback == 2u, "evaluating state B must count the second solve");
+
+        require(!gpu_solver->restore_accepted_field_device(d_hx, d_hy, d_hz, n_nodes, nullptr, error),
+            "restoring on another stream must fail before queuing copies");
+        // Rollback to accepted state A on device (pure D2D)
+        require(gpu_solver->restore_accepted_field_device(d_hx, d_hy, d_hz, n_nodes, stream, error),
+            "restore_accepted_field_device failed: " + error);
+        require(cudaStreamSynchronize(stream) == cudaSuccess &&
+                cudaMemcpy(hx.data(), d_hx, static_cast<size_t>(n_nodes) * sizeof(double),
+                           cudaMemcpyDeviceToHost) == cudaSuccess &&
+                cudaMemcpy(hy.data(), d_hy, static_cast<size_t>(n_nodes) * sizeof(double),
+                           cudaMemcpyDeviceToHost) == cudaSuccess &&
+                cudaMemcpy(hz.data(), d_hz, static_cast<size_t>(n_nodes) * sizeof(double),
+                           cudaMemcpyDeviceToHost) == cudaSuccess,
+            "D2H readback after rollback failed");
+        check_parity(ref_a, "post-rollback state A");
+
+        require(gpu_solver->diagnostics().device_solve_count == solves_before_rollback,
+            "rollback must restore the accepted field without another solve");
+
+        cudaFree(d_j);
+        cudaFree(d_hx);
+        cudaFree(d_hy);
+        cudaFree(d_hz);
+        gpu_solver.reset();
+        cudaStreamDestroy(stream);
+    };
+
+    // Two disconnected tetrahedra have Euler characteristic 2 and no free
+    // interior edge DOFs. Reject topology even on the trivial-zero path.
+    mfem::Mesh disconnected(3, 8, 2, 0, 3);
+    const double vertices[][3] = {
+        {0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1},
+        {2, 0, 0}, {3, 0, 0}, {2, 1, 0}, {2, 0, 1},
+    };
+    for (const auto &vertex : vertices) {
+        disconnected.AddVertex(vertex);
+    }
+    int first_tet[] = {0, 1, 2, 3};
+    int second_tet[] = {4, 5, 6, 7};
+    disconnected.AddTet(first_tet, 1);
+    disconnected.AddTet(second_tet, 1);
+    disconnected.FinalizeTetMesh(1, 0, true);
+    std::string topology_error;
+    require(!GpuVectorPotentialSolver::create(disconnected, {}, nullptr, topology_error) &&
+            topology_error.find("topology") != std::string::npos,
+        "OE-F2 GPU must reject unsupported topology before a zero-field shortcut");
+
+    verify_mesh(1, "spd_interior_only_cudss");
+    verify_mesh(3, "saddle_point_lu_cudss");
+#else
+    require(!available, "GpuVectorPotentialSolver must report unavailable without CUDA + cuDSS");
+#endif
+}
+
 } // namespace
 
 int main()
@@ -922,6 +1147,8 @@ int main()
         vector_potential_nanometer_scale_equilibration();
         vector_potential_coarse_mesh_zero_interior_h1_and_cap_rejection();
         vector_potential_operator_cache_reuses_factorization_and_preserves_parity();
+        vector_potential_topology_rejects_a_handle_and_cavity_with_unit_euler_characteristic();
+        vector_potential_gpu_device_resident_parity_and_rollback();
         std::cout << "fem mixed vector-potential Oersted contract: PASS\n";
         return 0;
     } catch (const std::exception &error) {

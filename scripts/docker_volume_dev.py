@@ -2191,7 +2191,7 @@ def _native_contracts(values):
                    or value not in {"fem-demag-poisson", "fem-cuda-activity-trace",
                                     "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
                                     "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
-                                    "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale"}
+                                    "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential"}
                    for value in values)
             or len(values) > 1
             or len(set(values)) != len(values)):
@@ -8361,6 +8361,8 @@ def _retained_operation(
     resume_recreation_id=None, refresh_frontend_service=False, retire_only=False,
 ):
     """Resume one exact retained start; a frontend-only recovery never restarts the backend."""
+    from docker_control_namespace_reader import option as namespace_reader_option
+    reader = namespace_reader_option(args, retire_only=retire_only)
     from docker_volume_fenced_idle_stop import options as fenced_idle_options
     fenced_idle_pins = fenced_idle_options(args, stop_only=restart_idle_service and stop_after_drain)
     capture_terminal = getattr(args, "capture_terminal_observation", False)
@@ -8460,7 +8462,8 @@ def _retained_operation(
     identity = _compose_identity(layout)
     from docker_build_control import toolchain_configuration
     configured = toolchain_configuration(selected, identity)
-    control = BuildControl(identity, configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"])
+    helper_image = configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
+    control = BuildControl(identity, helper_image, **({"pending_namespace_read": reader} if reader else {}))
     control.prepare()
     if not re.fullmatch(r"[0-9a-f]{32}", args.attempt):
         raise BuildControlError("Resume requires an exact attempt UUID")
@@ -9429,6 +9432,8 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
         destination_storage = _validate_fresh_storage_root(args, selected, layout, identity)
         recreate_inputs = {"attempt": args.attempt, "config_sha256": args.config_sha256,
                            **operator_probe_record}
+        if reader is not None:
+            recreate_inputs["completed_namespace_reader"] = control.completed_namespace_reader
         if destination_storage is not None:
             recreate_inputs["fresh_storage_root"] = destination_storage
         if prelaunch_failure_pin is not None:

@@ -239,8 +239,14 @@ FrequencyDomainStatus assemble_floquet_bloch_scalar_tangent_source(
         return FrequencyDomainStatus::validation_error;
     }
     *out_result = FloquetBlochScalarTangentSourceResult{};
+    mfem::FiniteElementSpace *phi_space =
+        request.potential_space != nullptr ? request.potential_space : request.scalar_space;
+    if (phi_space->GetMesh() != request.scalar_space->GetMesh()) {
+        return FrequencyDomainStatus::validation_error;
+    }
     const int dof_count = request.scalar_space->GetVSize();
-    if (request.scalar_space->GetMesh()->Dimension() != 3 || dof_count <= 0 ||
+    const int phi_dof_count = phi_space->GetVSize();
+    if (request.scalar_space->GetMesh()->Dimension() != 3 || dof_count <= 0 || phi_dof_count <= 0 ||
         request.tangent_frames == nullptr ||
         request.tangent_frame_count != static_cast<std::uint64_t>(dof_count)) {
         return FrequencyDomainStatus::validation_error;
@@ -337,8 +343,8 @@ FrequencyDomainStatus assemble_floquet_bloch_scalar_tangent_source(
             return FrequencyDomainStatus::validation_error;
         }
         const int output_width = static_cast<int>(2u * output_node_count);
-        auto real = std::make_unique<mfem::SparseMatrix>(dof_count, output_width);
-        auto imaginary = std::make_unique<mfem::SparseMatrix>(dof_count, output_width);
+        auto real = std::make_unique<mfem::SparseMatrix>(phi_dof_count, output_width);
+        auto imaginary = std::make_unique<mfem::SparseMatrix>(phi_dof_count, output_width);
         const bool shifted_envelope =
             request.representation == FloquetBlochScalarRepresentation::shifted_envelope;
         const std::uint32_t inactive = std::numeric_limits<std::uint32_t>::max();
@@ -354,33 +360,41 @@ FrequencyDomainStatus assemble_floquet_bloch_scalar_tangent_source(
                 request.magnetic_element_mask[static_cast<std::size_t>(element)] == 0u) {
                 continue;
             }
-            mfem::Array<int> dofs;
-            request.scalar_space->GetElementDofs(element, dofs);
-            const mfem::FiniteElement *finite_element =
+            mfem::Array<int> mag_dofs;
+            mfem::Array<int> phi_dofs;
+            request.scalar_space->GetElementDofs(element, mag_dofs);
+            phi_space->GetElementDofs(element, phi_dofs);
+            const mfem::FiniteElement *mag_fe =
                 request.scalar_space->GetFE(element);
+            const mfem::FiniteElement *phi_fe =
+                phi_space->GetFE(element);
             mfem::ElementTransformation *transformation =
                 mesh->GetElementTransformation(element);
-            // R-11: Always match the shared-domain positive P1 tet5/prism4
-            // quadrature policy for both uniform and field Ms so non-affine
-            // prism6 meshes are consistent between k=0 and k!=0.
+            // Match the shared-domain positive P1 tet5/prism4 quadrature policy
+            // and raise quadrature order when V_phi is P2.
+            const int max_order = std::max(mag_fe->GetOrder(), phi_fe->GetOrder());
             int quadrature_order = has_saturation_field
-                ? 3 * finite_element->GetOrder()
-                : 2 * finite_element->GetOrder();
-            const int minimum_order = finite_element->GetGeomType() ==
+                ? 2 * max_order + mag_fe->GetOrder()
+                : 2 * max_order;
+            const int minimum_order = mag_fe->GetGeomType() ==
                 mfem::Geometry::TETRAHEDRON ? 5 :
-                (finite_element->GetGeomType() == mfem::Geometry::PRISM ? 4 : 0);
+                (mag_fe->GetGeomType() == mfem::Geometry::PRISM ? 4 : 0);
             if (quadrature_order < minimum_order) {
                 quadrature_order = minimum_order;
             }
             const mfem::IntegrationRule &rule = mfem::IntRules.Get(
-                finite_element->GetGeomType(), quadrature_order);
-            mfem::Vector shape(dofs.Size());
-            mfem::DenseMatrix physical_dshape(dofs.Size(), 3);
+                mag_fe->GetGeomType(), quadrature_order);
+            mfem::Vector mag_shape(mag_dofs.Size());
+            mfem::Vector phi_shape(phi_dofs.Size());
+            mfem::DenseMatrix phi_dshape(phi_dofs.Size(), 3);
             for (int point_index = 0; point_index < rule.GetNPoints(); ++point_index) {
                 const mfem::IntegrationPoint &point = rule.IntPoint(point_index);
                 transformation->SetIntPoint(&point);
-                finite_element->CalcShape(point, shape);
-                finite_element->CalcPhysDShape(*transformation, physical_dshape);
+                mag_fe->CalcShape(point, mag_shape);
+                if (shifted_envelope) {
+                    phi_fe->CalcShape(point, phi_shape);
+                }
+                phi_fe->CalcPhysDShape(*transformation, phi_dshape);
                 const double weight = transformation->Weight() * point.weight;
                 if (!std::isfinite(weight)) {
                     return FrequencyDomainStatus::operator_error;
@@ -390,29 +404,29 @@ FrequencyDomainStatus assemble_floquet_bloch_scalar_tangent_source(
                     saturation_magnetization = 0.0;
                     // Coefficient interpolation uses ALL element DOFs, even
                     // when their tangent amplitudes are inactive or reduced.
-                    for (int local = 0; local < dofs.Size(); ++local) {
-                        const int node = dofs[local] >= 0 ? dofs[local] : -1 - dofs[local];
-                        if (node < 0 || node >= dof_count || !std::isfinite(shape[local])) {
+                    for (int local = 0; local < mag_dofs.Size(); ++local) {
+                        const int node = mag_dofs[local] >= 0 ? mag_dofs[local] : -1 - mag_dofs[local];
+                        if (node < 0 || node >= dof_count || !std::isfinite(mag_shape[local])) {
                             return FrequencyDomainStatus::operator_error;
                         }
-                        saturation_magnetization += shape[local] *
+                        saturation_magnetization += mag_shape[local] *
                             request.saturation_magnetization_field[static_cast<std::size_t>(node)];
                     }
                     if (!std::isfinite(saturation_magnetization)) {
                         return FrequencyDomainStatus::operator_error;
                     }
                 }
-                for (int local_test = 0; local_test < dofs.Size(); ++local_test) {
-                    const int test_node = dofs[local_test] >= 0
-                        ? dofs[local_test] : -1 - dofs[local_test];
-                    const double test_sign = dofs[local_test] >= 0 ? 1.0 : -1.0;
-                    if (test_node < 0 || test_node >= dof_count) {
+                for (int local_test = 0; local_test < phi_dofs.Size(); ++local_test) {
+                    const int test_dof = phi_dofs[local_test] >= 0
+                        ? phi_dofs[local_test] : -1 - phi_dofs[local_test];
+                    const double test_sign = phi_dofs[local_test] >= 0 ? 1.0 : -1.0;
+                    if (test_dof < 0 || test_dof >= phi_dof_count) {
                         return FrequencyDomainStatus::operator_error;
                     }
-                    for (int local_trial = 0; local_trial < dofs.Size(); ++local_trial) {
-                        const int trial_node = dofs[local_trial] >= 0
-                            ? dofs[local_trial] : -1 - dofs[local_trial];
-                        const double trial_sign = dofs[local_trial] >= 0 ? 1.0 : -1.0;
+                    for (int local_trial = 0; local_trial < mag_dofs.Size(); ++local_trial) {
+                        const int trial_node = mag_dofs[local_trial] >= 0
+                            ? mag_dofs[local_trial] : -1 - mag_dofs[local_trial];
+                        const double trial_sign = mag_dofs[local_trial] >= 0 ? 1.0 : -1.0;
                         if (trial_node < 0 || trial_node >= dof_count) {
                             return FrequencyDomainStatus::operator_error;
                         }
@@ -429,8 +443,8 @@ FrequencyDomainStatus assemble_floquet_bloch_scalar_tangent_source(
                         }
 
                         if (!std::isfinite(saturation_magnetization) ||
-                            !std::isfinite(shape[local_test]) ||
-                            !std::isfinite(shape[local_trial])) {
+                            !std::isfinite(mag_shape[local_trial]) ||
+                            (shifted_envelope && !std::isfinite(phi_shape[local_test]))) {
                             return FrequencyDomainStatus::operator_error;
                         }
                         for (std::uint32_t component = 0; component < 2u; ++component) {
@@ -441,21 +455,21 @@ FrequencyDomainStatus assemble_floquet_bloch_scalar_tangent_source(
                             double wavevector_dot_frame = 0.0;
                             for (int axis = 0; axis < 3; ++axis) {
                                 gradient_dot_frame +=
-                                    physical_dshape(local_test, axis) * frame[axis];
+                                    phi_dshape(local_test, axis) * frame[axis];
                                 wavevector_dot_frame += k[axis] * frame[axis];
                             }
                             const double prefactor = weight * test_sign * trial_sign *
-                                saturation_magnetization * shape[local_trial];
+                                saturation_magnetization * mag_shape[local_trial];
                             const int column = static_cast<int>(2u * output_node + component);
                             real->Add(
-                                test_node,
+                                test_dof,
                                 column,
                                 prefactor * gradient_dot_frame);
                             if (shifted_envelope) {
                                 imaginary->Add(
-                                    test_node,
+                                    test_dof,
                                     column,
-                                    prefactor * shape[local_test] * wavevector_dot_frame);
+                                    prefactor * phi_shape[local_test] * wavevector_dot_frame);
                             }
                         }
                     }

@@ -1063,6 +1063,7 @@ function makeKernel(
         }),
       },
       workspace: {
+        archivedResults: async () => ({ entries: [] }),
         item: async () => { throw new Error("the workspace database is not served in this test"); },
         items: async () => { throw new Error("the workspace database is not served in this test"); },
         thumbnailUrl: (id: string) => `/thumbnail/${id}`,

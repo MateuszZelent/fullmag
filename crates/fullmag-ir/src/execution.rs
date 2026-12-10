@@ -337,6 +337,11 @@ pub enum FdmDemagPeriodicityIR {
     PeriodicAirboxK0,
 }
 
+/// Exactly one lateral axis is periodic and Z is open.
+pub const fn is_mixed_lateral_periodicity(periodic: [bool; 3]) -> bool {
+    !periodic[2] && periodic[0] != periodic[1]
+}
+
 impl FdmPeriodicityIR {
     /// Returns `true` if any axis is periodic.
     pub fn has_any_periodic(&self) -> bool {
@@ -405,7 +410,8 @@ impl FdmPeriodicityIR {
 
     /// Resolve image work and padded FFT dimensions with checked arithmetic.
     /// `grid_counts` are the resolved cells, not a requested hint. Open axes
-    /// use the conventional `2N` padding while periodic axes use `N`.
+    /// use `2N` padding while periodic axes use `N`. A single layer with
+    /// mixed lateral periodicity has only the zero Z lag and uses one Z plane.
     pub fn resolve_periodic_images(
         &self,
         grid_counts: [u32; 3],
@@ -418,6 +424,12 @@ impl FdmPeriodicityIR {
         let mut resolved = [0_u32; 3];
         let mut image_terms = 1_u64;
         let mut padded_counts = [0_u64; 3];
+        let compact_z = grid_counts[2] == 1
+            && is_mixed_lateral_periodicity([
+                self.is_periodic(0),
+                self.is_periodic(1),
+                self.is_periodic(2),
+            ]);
         for axis in 0..3 {
             let cells = u64::from(grid_counts[axis]);
             if cells == 0 {
@@ -426,7 +438,7 @@ impl FdmPeriodicityIR {
                 ));
             }
             let periodic = self.is_periodic(axis);
-            let padded = if periodic {
+            let padded = if periodic || (axis == 2 && compact_z) {
                 cells
             } else {
                 cells.checked_mul(2).ok_or_else(|| {
@@ -759,6 +771,35 @@ mod tests {
             resolved.estimated_bytes,
             4 * 6 * 4 * 3 * 4 + (4 / 2 + 1) * 6 * 4 * 12 * 2 * 4
         );
+    }
+
+    #[test]
+    fn mixed_lateral_periodic_workspace_uses_one_open_z_plane() {
+        let mut policy = truncated([32, 32, 0]);
+        for (axes, padded_counts) in [
+            ([AxisBoundary::Periodic, AxisBoundary::Open, AxisBoundary::Open], [3120, 6400, 1]),
+            ([AxisBoundary::Open, AxisBoundary::Periodic, AxisBoundary::Open], [6240, 3200, 1]),
+        ] {
+            policy.axes = axes;
+            let resolved = policy
+                .resolve_periodic_images([3120, 3200, 1], ExecutionPrecision::Double)
+                .expect("checked workspace should resolve")
+                .expect("periodic truncated-images policy should resolve");
+            let [px, py, pz] = padded_counts;
+            assert_eq!(resolved.padded_counts, padded_counts);
+            assert_eq!(resolved.image_terms, 65);
+            assert_eq!(
+                resolved.estimated_bytes,
+                px * py * pz * 3 * 8 + (px / 2 + 1) * py * pz * 12 * 2 * 8
+            );
+        }
+
+        policy.axes = [AxisBoundary::Periodic, AxisBoundary::Periodic, AxisBoundary::Open];
+        let resolved = policy
+            .resolve_periodic_images([6, 5, 1], ExecutionPrecision::Double)
+            .expect("checked workspace should resolve")
+            .expect("periodic truncated-images policy should resolve");
+        assert_eq!(resolved.padded_counts, [6, 5, 2]);
     }
 
     #[test]

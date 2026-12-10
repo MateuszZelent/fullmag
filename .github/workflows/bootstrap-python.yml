@@ -77,6 +77,7 @@ jobs:
 
       - name: Verify optimized regional convergence gate
         run: |
+          python -B -m unittest discover -s scripts -p test_fullmagvalid_regional_exchange.py -v
           python -B -m unittest discover -s scripts/benchmarks -p test_regional_fdm_fem_convergence.py -v
           python -B -m unittest discover -s scripts/benchmarks -p test_fdm_regional_drive_density_abi_checks.py -v
 

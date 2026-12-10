@@ -67,6 +67,20 @@ jobs:
           cargo test --locked -p fullmag-runner --lib antenna_field_solution::closed_loop_identity_v2::affinity_tests
           cargo test --locked -p fullmag-api --bin fullmag-api-accepted-scheduler worker_failure_reason_
 
+      - name: Test workspace resource limits and modal publication
+        env:
+          RUST_MIN_STACK: 8388608
+        run: |
+          set -o pipefail
+          cargo test --locked -p fullmag-api --bin fullmag-api-accepted-worker resource_limits::tests::
+          cargo test --locked -p fullmag-api --bin fullmag-api resource_limits::tests::
+          cargo test --locked -p fullmag-api --bin fullmag-api resource_limit_approval::tests::
+          cargo test --locked -p fullmag-api --bin fullmag-api modal_limits::tests::
+          cargo test --locked -p fullmag-api --bin fullmag-api script_project::limit_approval::tests::
+          cargo test --locked -p fullmag-api --bin fullmag-api stl_upload_budget_approval_binds_original_session_scope_and_bytes
+          cargo test --locked -p fullmag-api --bin fullmag-api approves_streamed_modal_result_over_two_gib_without_losing_cas_members -- --ignored | tee "$RUNNER_TEMP/fullmag-resource-limits-large-result.log"
+          grep -F 'approves_streamed_modal_result_over_two_gib_without_losing_cas_members ... ok' "$RUNNER_TEMP/fullmag-resource-limits-large-result.log"
+
       - name: Run saved generated authoring restart contracts
         run: python -B -m unittest discover -s scripts -p 'test_docker_saved_authoring*.py'
 
@@ -77,6 +91,7 @@ jobs:
         run: |
           python -B -m unittest discover -s scripts -p 'test_docker_volume_empty_api_abort.py'
           python -B -m unittest discover -s scripts -p 'test_docker_volume_scheduler_timeout*.py'
+          python -B -m unittest discover -s scripts -p 'test_docker_control_namespace_reader.py'
           python -B -m unittest discover -s scripts -p 'test_docker_volume_retired_cache_timeout*.py'
 
       - name: Run execution-intent roundtrip contracts
@@ -130,6 +145,7 @@ jobs:
         run: |
           cargo test --locked -p fullmag-plan --lib spin_transport::tests
           cargo test --locked -p fullmag-runner --lib fdm::cpu::spin_transport::tests
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-native --lib native_fem::steady_transport::tests::gpu_rk_source_requires_explicit_one_way_cpu_transport -- --exact
 
       - name: Run MTJ authoring parameter parity (Manifest + Python + Rust)
         run: python3 -B scripts/verify_mtj_authoring_parameter_parity.py --allow-ci-cargo --skip-ui --output "$RUNNER_TEMP/mtj-authoring-parity-rust.json"
@@ -194,6 +210,8 @@ jobs:
         # cargo check type-checks the CUDA Rust path without linking a native
         # library. The actual cuFFT operator is qualified on the managed GPU.
         run: |
+          g++ -std=c++17 backends/fdm/tests/region_owned_abi_contract.cpp -o "$RUNNER_TEMP/fdm-region-owned-abi"
+          "$RUNNER_TEMP/fdm-region-owned-abi"
           cargo test --locked -p fullmag-runner --lib periodic_airbox_provenance
           cargo test --locked -p fullmag-runner --lib cuda_stage_handoff_preserves_reference_and_rejects_changed_state
           FULLMAG_FDM_LIB_DIR=/usr/lib cargo check --locked -p fullmag-runner --features cuda --tests
@@ -386,8 +404,10 @@ jobs:
       - name: Run native modal cancellation completion contract
         run: cargo test -p fullmag-runner native_modal_run_result_completion_matches_status --lib
 
-      - name: Run CPU periodic Newell kernel cache regressions
-        run: cargo test -p fullmag-engine periodic_newell_kernel_cache_tests --lib
+      - name: Run periodic workspace and CPU Newell regressions
+        run: |
+          cargo test --locked -p fullmag-ir --lib periodic_workspace
+          cargo test --locked -p fullmag-engine --lib periodic_newell_kernel_cache_tests
 
       - name: Run the Gruszecki Figure 2a CPU dispersion regression
         run: cargo test --locked -p fullmag-engine --test gruszecki_periodic_dispersion -- --nocapture
@@ -705,11 +725,11 @@ jobs:
           cargo test --locked -p fullmag-engine --lib half_spectrum_3d_matches_direct_dft_and_normalized_round_trip
           cargo test --locked -p fullmag-engine --lib single_layer_workspace_shape_has_a_distinct_lifecycle_key
           cargo test --locked -p fullmag-engine --lib open_single_layer_workspace_matches_legacy_aos_and_soa_oracle
-          cargo test --locked -p fullmag-engine --lib single_layer_specialization_excludes_3d_pbc_and_non_open_demag
+          cargo test --locked -p fullmag-engine --lib workspace_shape_respects_fdm_boundary_and_demag_modes
           cargo test --locked -p fullmag-engine --features parallel --lib single_layer_workspace_shape_has_a_distinct_lifecycle_key
           cargo test --locked -p fullmag-engine --features parallel --lib half_spectrum_3d_matches_direct_dft_and_normalized_round_trip
           cargo test --locked -p fullmag-engine --features parallel --lib open_single_layer_workspace_matches_legacy_aos_and_soa_oracle
-          cargo test --locked -p fullmag-engine --features parallel --lib single_layer_specialization_excludes_3d_pbc_and_non_open_demag
+          cargo test --locked -p fullmag-engine --features parallel --lib workspace_shape_respects_fdm_boundary_and_demag_modes
 
       - name: Run native session writer lease contracts
         run: cargo test -p fullmag-session --lib writer --no-fail-fast

@@ -19,6 +19,7 @@ MANUAL = (
     "fem-positive-mass-contract",
 )
 GATE_WORKFLOWS = {
+    "testlab": "testlab-contracts",
     "abl_live_browser": "abl-live-browser",
     "dispersion_artifact_consumers": "dispersion-artifact-consumers",
     "documentation": "documentation",
@@ -30,6 +31,7 @@ GATE_WORKFLOWS = {
     "shifted_ksp_true_convergence": "shifted-ksp-true-convergence",
 }
 CALL_JOBS = {
+    "testlab": ".github/workflows/testlab-contracts.yml",
     "bootstrap": ".github/workflows/bootstrap.yml",
     "contract_guard": ".github/workflows/contract-guard.yml",
     "abl_live_browser": ".github/workflows/abl-live-browser.yml",

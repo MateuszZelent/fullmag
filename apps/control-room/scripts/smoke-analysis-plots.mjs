@@ -274,8 +274,7 @@ async function verifyResponsiveAnalysisFixtures(page) {
   const widths = [360, 640, 900, 1280];
   for (const width of widths) {
     await page.setViewportSize({ height: 1000, width });
-    await page.waitForTimeout(150);
-    const fixture = await page.evaluate(() => {
+    const measureGeometry = (includeClipped) => {
       const root = document.querySelector(".fm-analysis-plots");
       const required = [
         ["chart title", root?.querySelector(".fm-chart-section__title")],
@@ -296,7 +295,7 @@ async function verifyResponsiveAnalysisFixtures(page) {
       const visible = required.every(fits);
       const controls = root?.querySelector(".fm-analysis-chart-export");
       const chartOwner = root?.querySelector('.fm-analysis-chart-surface[role="img"]');
-      return {
+      const fixture = {
         axisDescription: chartOwner?.getAttribute("aria-label") ?? "",
         clipped: required.filter(([name, node]) => !fits([name, node])).map(([name, node]) => ({
           name,
@@ -309,10 +308,22 @@ async function verifyResponsiveAnalysisFixtures(page) {
         ),
         visible,
       };
-    });
-    if (!fixture.visible || !fixture.rootFitsViewport || !fixture.documentFitsViewport) {
-      throw new Error(`Analysis responsive fixture clips a required scientific control at ${width}px: ${JSON.stringify(fixture)}`);
-    }
+      if (includeClipped || (fixture.visible && fixture.rootFitsViewport && fixture.documentFitsViewport)) {
+        return fixture;
+      }
+      return null;
+    };
+    // ECharts resizes its canvas on an animation frame after the layout observer fires.
+    const ready = await page.waitForFunction(measureGeometry, false, { timeout: timeoutMs })
+      .catch(async (error) => {
+        if (error?.name !== "TimeoutError") throw error;
+        const fixture = await page.evaluate(measureGeometry, true);
+        throw new Error(
+          `Analysis responsive fixture clips a required scientific control at ${width}px: ${JSON.stringify(fixture)}`,
+          { cause: error },
+        );
+      });
+    const fixture = await ready.jsonValue().finally(() => ready.dispose());
     if (!/X axis .+\[.+\]\. Y axes .+\[.+\]\./.test(fixture.axisDescription)) {
       throw new Error(`Analysis chart does not expose axis labels and units at ${width}px: ${fixture.axisDescription}`);
     }

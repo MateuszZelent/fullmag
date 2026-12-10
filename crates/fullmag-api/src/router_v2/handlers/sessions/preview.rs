@@ -7,6 +7,7 @@ use axum::{
     body::Bytes,
     extract::{Path, State},
     http::{header, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use fullmag_authoring::SceneDocument;
@@ -17,7 +18,8 @@ use utoipa::ToSchema;
 
 use crate::{
     schemas::{
-        authoring::SceneResource, projects::ProjectFromScriptRequest,
+        authoring::SceneResource,
+        projects::{ProjectFromScriptLimitGateResource, ProjectFromScriptRequest},
         sessions::SessionSummaryResource,
     },
     types::AppState,
@@ -158,6 +160,7 @@ pub(crate) async fn create_preview(
     request_body = ProjectFromScriptRequest,
     responses(
         (status = 201, description = "Model preview created after explicit consent to evaluate Python", body = SessionSummaryResource),
+        (status = 409, description = "Import limit requires a one-time decision, or a hard import budget blocks this request", body = ProjectFromScriptLimitGateResource),
         (status = 400, description = "Missing consent, source or valid model"),
         (status = 413, description = "Script or preview scene exceeds its size bound"),
         (status = 422, description = "The helper could not export an authored scene"),
@@ -168,15 +171,22 @@ pub(crate) async fn create_preview(
 pub(crate) async fn create_preview_from_script(
     State(state): State<Arc<AppState>>,
     Json(request): Json<ProjectFromScriptRequest>,
-) -> Result<(StatusCode, Json<SessionSummaryResource>), ApiError> {
+) -> Result<Response, ApiError> {
     let capture_slot = state.session_previews.admit_script_capture().await?;
-    let document = crate::router_v2::handlers::persistence::script_project::capture_script_preview(
+    let result = crate::router_v2::handlers::persistence::script_project::capture_script_preview(
         &state,
         request,
         capture_slot,
     )
     .await?;
-    save_preview(&state, document).await
+    match result {
+        crate::router_v2::handlers::persistence::script_project::ScriptPreviewCapture::Scene(document) => {
+            Ok(save_preview(&state, document).await?.into_response())
+        }
+        crate::router_v2::handlers::persistence::script_project::ScriptPreviewCapture::LimitGate(gate) => {
+            Ok((StatusCode::CONFLICT, Json(gate)).into_response())
+        }
+    }
 }
 
 async fn save_preview(

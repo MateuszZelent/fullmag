@@ -2,7 +2,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { scriptEditorStore } from "@/modules/script-editor/public";
 
-import type { ProjectDocumentResource, ProjectFromScriptResource } from "../api/apiTypes";
+import type {
+  ProjectDocumentResource,
+  ProjectFromScriptLimitGateResource,
+  ProjectFromScriptResource,
+} from "../api/apiTypes";
+import { ControlRoomApiError } from "../api/ControlRoomApi";
 
 import {
   ProjectDocumentController,
@@ -66,6 +71,29 @@ function apiFor(
         authoringUpdate: vi.fn(async () => openResponse),
       },
     },
+    workspace: {
+      updateLimits: vi.fn(async () => ({ revision: 1, limits: [], storage_free_bytes: null })),
+    },
+  };
+}
+
+function importLimitChallenge(): ProjectFromScriptLimitGateResource {
+  return {
+    code: "script_import_limit_confirmation_required",
+    message: "Review the import budget.",
+    approval_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    policy_revision: 5,
+    content_sha256: "b".repeat(64),
+    warnings: [{
+      limit_id: "script_import_bytes",
+      label: "Script import budget",
+      unit: "bytes",
+      enforcement_mode: "warn_and_ask",
+      required_value: 512,
+      threshold_value: 256,
+      available_value: null,
+      setting_value: 512,
+    }],
   };
 }
 
@@ -160,6 +188,103 @@ describe("ProjectDocumentController", () => {
         fidelity: { round_trip: "failed", notes: ["materials differ"] },
       });
       expect(listener).toHaveBeenCalled();
+    });
+
+    it("retries once with the exact request approval after explicit consent", async () => {
+      const api = apiFor();
+      const challenge = importLimitChallenge();
+      api.persistence.projects.fromScript
+        .mockRejectedValueOnce(new ControlRoomApiError(
+          challenge.message,
+          409,
+          null,
+          challenge.code,
+          challenge as unknown as Readonly<Record<string, unknown>>,
+        ))
+        .mockResolvedValueOnce(fromScriptResource());
+      const controller = new ProjectDocumentController(api);
+      const confirm = vi.fn(async () => "continue_once" as const);
+
+      await controller.createFromScript(request, undefined, undefined, confirm);
+
+      expect(confirm).toHaveBeenCalledWith(challenge, "script import");
+      expect(api.persistence.projects.fromScript).toHaveBeenNthCalledWith(1, request);
+      expect(api.persistence.projects.fromScript).toHaveBeenNthCalledWith(2, {
+        ...request,
+        limit_consent: {
+          approval_id: challenge.approval_id,
+          expected_policy_revision: challenge.policy_revision,
+          action: "continue_once",
+        },
+      });
+      expect(api.persistence.projects.fromScript).toHaveBeenCalledTimes(2);
+      expect(api.workspace.updateLimits).not.toHaveBeenCalled();
+    });
+
+    it("raises only the recommended import threshold at the challenged revision", async () => {
+      const api = apiFor();
+      const challenge = importLimitChallenge();
+      api.persistence.projects.fromScript
+        .mockRejectedValueOnce(new ControlRoomApiError(
+          challenge.message,
+          409,
+          null,
+          challenge.code,
+          challenge as unknown as Readonly<Record<string, unknown>>,
+        ))
+        .mockResolvedValueOnce(fromScriptResource());
+      api.workspace.updateLimits.mockResolvedValueOnce({ revision: 6, limits: [], storage_free_bytes: null });
+      const controller = new ProjectDocumentController(api);
+
+      await controller.createFromScript(
+        request,
+        undefined,
+        undefined,
+        async () => "raise_and_continue",
+      );
+
+      expect(api.workspace.updateLimits).toHaveBeenCalledWith({
+        expected_revision: 5,
+        changes: [{
+          kind: "set",
+          id: "script_import_bytes",
+          value: 512,
+          enforcement_mode: "warn_and_ask",
+        }],
+      });
+      expect(api.persistence.projects.fromScript).toHaveBeenNthCalledWith(2, {
+        ...request,
+        limit_consent: {
+          approval_id: challenge.approval_id,
+          expected_policy_revision: 6,
+          action: "raise_and_continue",
+        },
+      });
+    });
+
+    it("does not retry the import when the optimistic limit update is stale", async () => {
+      const api = apiFor();
+      const challenge = importLimitChallenge();
+      api.persistence.projects.fromScript.mockRejectedValueOnce(new ControlRoomApiError(
+        challenge.message,
+        409,
+        null,
+        challenge.code,
+        challenge as unknown as Readonly<Record<string, unknown>>,
+      ));
+      api.workspace.updateLimits.mockRejectedValueOnce(new ControlRoomApiError(
+        "Workspace limits changed.",
+        409,
+      ));
+      const controller = new ProjectDocumentController(api);
+
+      await expect(controller.createFromScript(
+        request,
+        undefined,
+        undefined,
+        async () => "raise_and_continue",
+      )).rejects.toThrow("The request was not retried");
+      expect(api.persistence.projects.fromScript).toHaveBeenCalledTimes(1);
     });
 
     it("refuses to call the API without the person's consent", async () => {

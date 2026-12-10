@@ -492,8 +492,13 @@ fn observe_compute_nodes_once(
     };
 
     let now = Utc::now();
-    snapshot.sample.refresh_freshness_at(now.clone());
-    snapshot.validate_at(now.clone())?;
+    let boot_clock = fullmag_session::compute_node_snapshot::current_boot_clock_sample();
+    snapshot.sample.freshness = snapshot.freshness_at_with_boot_clock(
+        now.clone(),
+        boot_clock.as_ref().map(|(boot_id, _)| boot_id.as_str()),
+        boot_clock.as_ref().map(|(_, ns)| *ns),
+    );
+    snapshot.validate()?;
     if snapshot.node_id != ledger.node_id()
         || snapshot.runtime_owner_id != ledger.owner_id()
         || snapshot.owner_epoch != binding.policy.owner_epoch

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 pub const MAX_STL_FILE_BYTES: usize = 128 * 1024 * 1024;
-const MAX_STL_TRIANGLES: usize = 2_000_000;
+pub const MAX_STL_TRIANGLES: usize = 2_000_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedTriangleSurface {
