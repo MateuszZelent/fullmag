@@ -1130,6 +1130,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   const adaptiveRk4Issue = "FixDt=0 wymaga kroku adaptacyjnego. Wygenerowany RK4 Fullmaga obsługuje wyłącznie krok stały.";
   let stepIssue: string | null = null;
   let trajectoryIssue: string | null = null;
+  let omittedPhysicsIssue: string | null = null;
   let hasUnresolvedDmi = false;
   const samplesWithDmi = new Set<number>();
   let tableAutoSaveS: number | null = null;
@@ -1188,12 +1189,40 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     });
   };
 
+  const recordOmittedPhysics = (line: number, symbol: string): void => {
+    const message = `Tłumacz Fullmaga pomija ${symbol} (linia ${line}). ` +
+      "Automatyczne porównanie wymaga równoważnego modelu.";
+    diagnostics.push({ line, construct: "omitted_physics", symbol, message, severity: "unsupported" });
+    omittedPhysicsIssue ??= message;
+  };
+
   for (let i = 0; i < lines.length; i += 1) {
     const lineNo = i + 1;
     const rawLine = lines[i] ?? "";
     const stripped = stripMx3LineComments(rawLine, commentState).trim();
     if (!stripped) continue;
     if (hasUnresolvedDmi || dindVal !== 0 || dbulkVal !== 0) samplesWithDmi.add(lineNo);
+
+    // Detect known model changes even when they share a line with another
+    // statement. Quoted labels and print arguments are not executable code.
+    const unquoted = stripped.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`/g, " ");
+    for (const statement of unquoted.split(/[;{}]/).map((part) => part.trim())) {
+      if (/^SetPBC\s*\(/i.test(statement)) {
+        const inner = extractCallInner(statement, /^SetPBC\s*\(/i);
+        const parts = inner === null ? null : splitTopLevelArgs(inner);
+        if (parts?.length !== 3 || !parts.every((part) => parseSimpleNumberExpr(part, scalarVars) === 0)) {
+          recordOmittedPhysics(lineNo, "SetPBC");
+        }
+      } else {
+        for (const symbol of ["SetGeom", "AddFieldTerm", "AddEdensTerm"]) {
+          if (new RegExp(`^${symbol}\\s*\\(`, "i").test(statement)) recordOmittedPhysics(lineNo, symbol);
+        }
+        const cubic = statement.match(/^Kc([123])\s*(=(?!=)|\+=|-=|\*=|\/=|\+\+|--|\.\s*SetRegion\s*\()(.*)$/i);
+        if (cubic && (cubic[2] !== "=" || parseSimpleNumberExpr(cubic[3]!, scalarVars) !== 0)) {
+          recordOmittedPhysics(lineNo, `Kc${cubic[1]}`);
+        }
+      }
+    }
 
     if (/^SetGridsize\s*\(/i.test(stripped)) {
       const inner = extractCallInner(stripped.replace(/;$/, ""), /^SetGridsize\s*\(/i);
@@ -1562,7 +1591,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     if (unappliedStateChange && sampledAt > unappliedStateChange.line) {
       return { ...expectation, comparison_issue: "Odczyt następuje po zmianie stanu, której nie obejmuje ostatni wynik Fullmaga." };
     }
-    return expectation;
+    return omittedPhysicsIssue ? { ...expectation, comparison_issue: omittedPhysicsIssue } : expectation;
   });
 
   const fmtVec3 = (v: readonly [number, number, number]): string =>

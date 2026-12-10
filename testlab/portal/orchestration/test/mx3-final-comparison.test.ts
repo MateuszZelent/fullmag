@@ -32,3 +32,74 @@ expect("after-reset", m.comp(0).average(), 0, 0.01)
   assert.equal(changedAfterRun.extracted_expects[0]!.comparison_issue, undefined);
   assert.match(changedAfterRun.extracted_expects[1]!.comparison_issue ?? "", /po zmianie stanu/);
 });
+
+test("omitted MuMax3 periodic boundaries retain the expectation but block comparison", () => {
+  const script = (pbc: string) => analyzeMx3Source(`
+SetGridsize(8,8,1)
+SetCellsize(2e-9,2e-9,2e-9)
+${pbc}
+m = uniform(1,0,0)
+Relax()
+expect("my", m.average()[1], 0, 1e-3)
+`);
+  for (const pbc of ["SetPBC(1,0,0)", "SetPBC(images(),0,0)", "print(1); setpbc(1,0,0)"]) {
+    const result = script(pbc);
+    assert.equal(result.fidelity_status, "warning", pbc);
+    assert.ok(result.diagnostics.some((item) => item.symbol === "SetPBC" && item.line === 4), pbc);
+    const [criterion] = result.extracted_expects;
+    assert.equal(criterion?.label, "my");
+    assert.equal(criterion?.observable_key, "my_final");
+    assert.equal(criterion?.expected_value, 0);
+    assert.match(criterion?.comparison_issue ?? "", /SetPBC/);
+  }
+  for (const pbc of ["SetPBC(0,0,0)", '// SetPBC(1,0,0)', 'print("text; SetPBC(1,0,0)")']) {
+    const result = script(pbc);
+    assert.equal(result.fidelity_status, "verified", pbc);
+    assert.equal(result.extracted_expects[0]?.comparison_issue, undefined, pbc);
+  }
+});
+
+test("omitted MuMax3 custom fields and energy cannot validate final magnetization", () => {
+  const result = analyzeMx3Source(`
+Msat = 1100e3
+K := 0.5e6
+u := Normalized(ConstVector(1000,0,0))
+prefactor := Const((2*K)/Msat.Average())
+MyAnis := Mul(prefactor,Mul(Dot(u,m),u))
+AddFieldTerm(MyAnis)
+AddEdensTerm(Mul(Const(-0.5),Dot(MyAnis,M_full)))
+B_ext = vector(0,0,0)
+Relax()
+B_ext = vector(0,0.3,0)
+Relax()
+expect("my", m.average()[1], 0.331, 1e-3)
+`);
+  for (const symbol of ["AddFieldTerm", "AddEdensTerm"]) {
+    assert.ok(result.diagnostics.some((item) => item.symbol === symbol && item.severity === "unsupported"), symbol);
+  }
+  assert.equal(result.extracted_expects[0]?.expected_value, 0.331);
+  assert.match(result.extracted_expects[0]?.comparison_issue ?? "", /AddFieldTerm/);
+});
+
+test("omitted shape and cubic anisotropy also block automatic comparison", () => {
+  for (const [command, symbol] of [
+    ["SetGeom(circle(1e-8))", "SetGeom"],
+    ["Kc1 = 2e5", "Kc1"],
+  ] as const) {
+    const result = analyzeMx3Source(`
+${command}
+Relax()
+expect("my", m.average()[1], 0, 1e-3)
+`);
+    assert.equal(result.fidelity_status, "warning", command);
+    assert.match(result.extracted_expects[0]?.comparison_issue ?? "", new RegExp(symbol));
+  }
+  const supported = analyzeMx3Source(`
+Kc1 = 0
+Relax()
+B_ext = vector(0,0.3,0)
+Relax()
+expect("my", m.average()[1], 0.331, 1e-3)
+`);
+  assert.equal(supported.extracted_expects[0]?.comparison_issue, undefined);
+});
