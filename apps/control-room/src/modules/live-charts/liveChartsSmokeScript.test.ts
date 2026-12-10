@@ -1,6 +1,19 @@
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
+import type { LiveStatusResource, SessionListResource } from "@/kernel/api/apiTypes";
+import {
+  confirmedSessionResourceIdentity,
+  sessionResourceIdentityFromStatus,
+} from "@/kernel/resources/sessionResourceIdentity";
+
+import {
+  installLiveChartsFixtureRoutes,
+  liveChartsSessionCollectionFixture,
+  liveChartsStatusFixture,
+  normalizeSessionFixtureUrl,
+} from "../../../scripts/smoke-live-charts.mjs";
+
 const packageJsonUrl = new URL("../../../package.json", import.meta.url);
 const smokeScriptUrl = new URL(
   "../../../scripts/smoke-live-charts.mjs",
@@ -21,6 +34,51 @@ describe("Live Charts browser smoke contract", () => {
     );
   });
 
+  it("confirms the fixture identity and routes the owned session for every table request", () => {
+    const status = liveChartsStatusFixture() as unknown as LiveStatusResource;
+    const collection = liveChartsSessionCollectionFixture() as SessionListResource;
+    const expectedSession = collection.sessions[0]!;
+    const identity = sessionResourceIdentityFromStatus(status);
+    expect(identity?.sessionId).toBe(expectedSession.session_id);
+    expect(confirmedSessionResourceIdentity(identity, collection, expectedSession.session_id)).toEqual(identity);
+    expect(expectedSession.status).toBe("active");
+
+    const namedRequest = `http://localhost:8081/v2/sessions/${expectedSession.session_id}/data/tables/default/rows.bin?columns=step%2Cmx`;
+    const currentRequest = namedRequest.replace(`/${expectedSession.session_id}/`, "/current/");
+    expect(normalizeSessionFixtureUrl(namedRequest)?.href).toBe(currentRequest);
+    expect(normalizeSessionFixtureUrl(currentRequest)?.href).toBe(currentRequest);
+    expect(normalizeSessionFixtureUrl(namedRequest.replace(expectedSession.session_id, `${expectedSession.session_id}-other`))).toBeNull();
+  });
+
+  it("serves the named domain metadata and an empty solver energy history", async () => {
+    type FixtureResponse = { body: string; status: number };
+    type FixtureRoute = {
+      request: () => { method: () => string; url: () => string };
+      fulfill: (response: FixtureResponse) => unknown;
+    };
+    const routes = new Map<string, (route: FixtureRoute) => Promise<void>>();
+    const page = { route: async (matcher: string, handler: (route: FixtureRoute) => Promise<void>) => routes.set(matcher, handler) };
+    await installLiveChartsFixtureRoutes(page, { includeTimeColumn: true, revision: 1, rowCount: 256 }, { failedRowsResponses: [] });
+
+    const scenario = liveChartsSessionCollectionFixture().sessions[0]!.session_id;
+    const prefix = `/v2/sessions/${scenario}/`;
+    const namedRoute = routes.get(`**${prefix}**`);
+    expect(namedRoute).toBeDefined();
+    const fetchResource = async (resource: string) => {
+      const responses: FixtureResponse[] = [];
+      await namedRoute!({
+        request: () => ({ method: () => "GET", url: () => `http://localhost:8081${prefix}${resource}` }),
+        fulfill: (response) => responses.push(response),
+      });
+      expect(responses[0]?.status).toBe(200);
+      return JSON.parse(responses[0]!.body);
+    };
+    expect(await fetchResource("data/domain/meta")).toMatchObject({ discretization: "fdm", generation_id: "1" });
+    expect(await fetchResource("simulation/solver/energies/history?limit=800")).toEqual({
+      returned_rows: 0, revision: 1, rows: [], total_rows: 0,
+    });
+  });
+
   it("uses exact dimensionless fixture values and all eight visibility states", () => {
     expect(existsSync(smokeScriptUrl)).toBe(true);
     const source = readFileSync(smokeScriptUrl, "utf8");
@@ -33,6 +91,15 @@ describe("Live Charts browser smoke contract", () => {
     expect(source).toContain("verifyVisibilityMatrix");
     expect(source).toContain("verifyCanonicalCsvExport");
     expect(source).toContain("forbidden prefixed dimensionless label");
+  });
+
+  it("checks Studio legend values and the newest full-precision entry from the current panels", () => {
+    const source = readFileSync(smokeScriptUrl, "utf8");
+    expect(source).toContain(".fm-lc-leg-chip");
+    expect(source).toContain('openChartPanel(page, "Entry Log", "Live Charts entry log")');
+    expect(source).toContain('getByRole("button", { name: "Copy TSV", exact: true })');
+    expect(source).toContain("header?.indexOf(quantity)");
+    expect(source).not.toContain('name: "Data Table"');
   });
 
   it("gates revision coalescing, retained canvas, layout, and request budgets", () => {
@@ -50,13 +117,16 @@ describe("Live Charts browser smoke contract", () => {
     expect(source).toContain("resume did not issue exactly one latest payload request");
   });
 
-  it("requires the Live Charts Inspector to open with signal controls", () => {
+  it("uses the current inspector, channel, sample window, and export controls", () => {
     const source = readFileSync(smokeScriptUrl, "utf8");
 
     expect(source).toContain("verifyLiveChartsInspector");
     expect(source).toContain("[data-slot-id='panel-right']");
-    expect(source).toContain('getByRole("checkbox", { name: `Show ${quantity}` })');
-    expect(source).toContain("Live Charts Inspector must expose mx, my, and mz signal controls.");
+    for (const anchor of [
+      'getByRole("tab", { name: /^Series/ })', 'name: `Plot mode for ${quantity}`',
+      'name: "Search data channels"', 'name: "Horizontal axis"', 'name: "Sample window"',
+      'name: "Download CSV + provenance"', 'viewportTab(page, "Analyze")',
+    ]) expect(source).toContain(anchor);
   });
 
   it("scopes local-action budgets to Live Charts data resources", () => {

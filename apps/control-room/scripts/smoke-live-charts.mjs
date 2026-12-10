@@ -1,5 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const workspaceUrl = process.env.CONTROL_ROOM_URL ?? "http://localhost:3100/workspace";
 const apiBase = (
@@ -14,6 +15,7 @@ const artifactRoot = resolve(
     `.fullmag/reports/live-charts-analysis-acceptance/live-charts-${safeTimestamp()}`,
 );
 const useFixture = process.env.CONTROL_ROOM_LIVE_CHARTS_FIXTURE !== "0";
+const studioOnly = process.argv.includes("--studio");
 
 const EXACT_VALUES = Object.freeze({
   mx: 0.97982,
@@ -31,6 +33,11 @@ const LIVE_CHARTS_OWNED_RESOURCE_PATTERNS = Object.freeze([
   /^\/v2\/sessions\/current\/data\/scalars(?:\?|$)/,
   /^\/v2\/sessions\/current\/simulation\/solver\/energies\//,
 ]);
+const FIXTURE_SESSION_ID = "live-charts-fixture";
+const FIXTURE_SESSION_EPOCH = "00000000-0000-4000-8000-000000000021";
+const FIXTURE_REQUEST_SCOPE_EPOCH = "00000000-0000-4000-8000-000000000022";
+const CURRENT_SESSION_PREFIX = "/v2/sessions/current/";
+const FIXTURE_SESSION_PREFIX = `/v2/sessions/${encodeURIComponent(FIXTURE_SESSION_ID)}/`;
 const TABLE_ROWS_RESOURCE = "/v2/sessions/current/data/tables/default/rows";
 const IRRELEVANT_RESOURCE = "/v2/sessions/current/diagnostics/gpu";
 
@@ -49,7 +56,7 @@ async function main() {
   });
   const page = await context.newPage();
   const evidence = createEvidence();
-  const fixture = createFixtureState();
+  const fixture = createFixtureState({ includeTimeColumn: studioOnly });
 
   try {
     await installBrowserInstrumentation(page, "dark");
@@ -59,6 +66,16 @@ async function main() {
     await page.locator("main").first().waitFor({ state: "visible", timeout: timeoutMs });
     await openLiveCharts(page);
     await waitForReadyLiveChart(page);
+    if (studioOnly) {
+      await verifyStudioWorkspace(page);
+      await verifyNoVisibleErrorNotifications(page);
+      if (evidence.consoleErrors.length > 0) {
+        throw new Error(`Live Charts Studio logged errors: ${JSON.stringify(evidence.consoleErrors)}`);
+      }
+      await page.screenshot({ path: resolve(artifactRoot, "live-charts-studio.png") });
+      console.log(`Live Charts Studio browser proof: ${artifactRoot}`);
+      return;
+    }
     await verifyLiveChartsInspector(page);
     await verifyNoVisibleErrorNotifications(page);
 
@@ -99,6 +116,11 @@ async function main() {
     } catch (screenshotError) {
       console.error(`Live Charts failure screenshot unavailable: ${screenshotError instanceof Error ? screenshotError.message : String(screenshotError)}`);
     }
+    console.error(`Live Charts browser diagnostics: ${JSON.stringify({
+      failedResponses: evidence.failedResponses.slice(-20),
+      requests: evidence.requests.slice(-20),
+      consoleErrors: evidence.consoleErrors.slice(-20),
+    })}`);
     throw error;
   } finally {
     await context.close();
@@ -120,7 +142,7 @@ function createFixtureState({ includeTimeColumn = false } = {}) {
 }
 
 async function installBrowserInstrumentation(page, preferredTheme) {
-  await page.addInitScript(({ baseUrl, preferredTheme: theme }) => {
+  await page.addInitScript(({ baseUrl, fixturePaths, preferredTheme: theme, requestScopeEpoch, sessionId }) => {
     localStorage.setItem("fullmag.control-room.theme", theme);
     window.__FULLMAG_CONFIG__ = {
       ...(window.__FULLMAG_CONFIG__ ?? {}),
@@ -279,13 +301,15 @@ async function installBrowserInstrumentation(page, preferredTheme) {
     };
 
     const NativeWebSocket = window.WebSocket;
+    let eventSequence = 0;
     class FixtureWebSocket extends EventTarget {
       static CONNECTING = 0;
       static OPEN = 1;
       static CLOSING = 2;
       static CLOSED = 3;
       constructor(url, protocols) {
-        if (NativeWebSocket && String(url).includes("/_next/webpack-hmr")) {
+        const path = new URL(String(url), window.location.href).pathname;
+        if (NativeWebSocket && !fixturePaths.includes(path)) {
           return new NativeWebSocket(url, protocols);
         }
         super();
@@ -299,6 +323,13 @@ async function installBrowserInstrumentation(page, preferredTheme) {
         queueMicrotask(() => {
           this.readyState = FixtureWebSocket.OPEN;
           this.dispatchEvent(new Event("open"));
+          this.emit({
+            contract_version: "1.0.0",
+            payload: { request_scope_epoch: requestScopeEpoch },
+            seq: eventSequence,
+            session_id: sessionId,
+            type: "hello",
+          });
         });
       }
       close() {
@@ -308,7 +339,9 @@ async function installBrowserInstrumentation(page, preferredTheme) {
       }
       send() {}
       emit(payload) {
-        this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(payload) }));
+        if (this.readyState === FixtureWebSocket.OPEN) {
+          this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(payload) }));
+        }
       }
     }
     window.WebSocket = FixtureWebSocket;
@@ -368,6 +401,7 @@ async function installBrowserInstrumentation(page, preferredTheme) {
       downloads,
       emitResourceRevision(resourceKey, revision) {
         const event = {
+          contract_version: "1.0.0",
           payload: {
             changes: [{
               recommended_fetch: resourceKey,
@@ -376,14 +410,21 @@ async function installBrowserInstrumentation(page, preferredTheme) {
               revision,
             }],
           },
-          seq: revision,
+          seq: ++eventSequence,
+          session_id: sessionId,
           type: "resource.batch_changed",
         };
         for (const socket of sockets) socket.emit(event);
       },
       sockets: () => sockets.length,
     };
-  }, { baseUrl: apiBase, preferredTheme });
+  }, {
+    baseUrl: apiBase,
+    fixturePaths: [CURRENT_SESSION_PREFIX, FIXTURE_SESSION_PREFIX].map((prefix) => `${prefix}events/ws`),
+    preferredTheme,
+    requestScopeEpoch: FIXTURE_REQUEST_SCOPE_EPOCH,
+    sessionId: FIXTURE_SESSION_ID,
+  });
 }
 
 function attachPageEvidence(page, evidence) {
@@ -409,7 +450,7 @@ function attachPageEvidence(page, evidence) {
   });
 }
 
-async function installLiveChartsFixtureRoutes(page, fixture, evidence) {
+export async function installLiveChartsFixtureRoutes(page, fixture, evidence) {
   const columns = fixtureColumns(fixture.includeTimeColumn);
   const sessionCors = {
     "access-control-allow-origin": "*",
@@ -422,28 +463,33 @@ async function installLiveChartsFixtureRoutes(page, fixture, evidence) {
       return;
     }
     await route.fulfill({
-      body: JSON.stringify({
-        schema_version: "1.0.0",
-        sessions: [{
-          current: true,
-          name: "live-charts-fixture",
-          session_id: "live-charts-fixture",
-          status: "ready",
-        }],
-      }),
+      body: JSON.stringify(liveChartsSessionCollectionFixture()),
       contentType: "application/json",
       headers: sessionCors,
       status: 200,
     });
   });
-  await page.route("**/v2/sessions/current/**", async (route) => {
+  const handleSessionFixtureRoute = async (route) => {
     const request = route.request();
-    const url = new URL(request.url());
+    const url = normalizeSessionFixtureUrl(request.url());
+    if (!url) return route.fallback();
     const cors = {
       "access-control-allow-origin": "*",
       "access-control-expose-headers": "x-api-contract-version",
       "x-api-contract-version": "1.0.0",
     };
+    if (request.method() === "OPTIONS") {
+      await route.fulfill({
+        body: "",
+        headers: {
+          ...cors,
+          "access-control-allow-headers": request.headers()["access-control-request-headers"] ?? "content-type",
+          "access-control-allow-methods": "GET, OPTIONS",
+        },
+        status: 204,
+      });
+      return;
+    }
     if (request.method() !== "GET") {
       await route.fulfill({ body: "", headers: cors, status: 204 });
       return;
@@ -482,6 +528,15 @@ async function installLiveChartsFixtureRoutes(page, fixture, evidence) {
     if (url.pathname === "/v2/sessions/current/data/scalars") {
       await route.fulfill({
         body: JSON.stringify(liveChartsScalarWindowFixture(url.searchParams)),
+        contentType: "application/json",
+        headers: cors,
+        status: 200,
+      });
+      return;
+    }
+    if (url.pathname === "/v2/sessions/current/simulation/solver/energies/history") {
+      await route.fulfill({
+        body: JSON.stringify({ returned_rows: 0, revision: fixture.revision, rows: [], total_rows: 0 }),
         contentType: "application/json",
         headers: cors,
         status: 200,
@@ -558,7 +613,9 @@ async function installLiveChartsFixtureRoutes(page, fixture, evidence) {
       return;
     }
     await route.fulfill({ body: "", headers: cors, status: 204 });
-  });
+  };
+  await page.route(`**${CURRENT_SESSION_PREFIX}**`, handleSessionFixtureRoute);
+  await page.route(`**${FIXTURE_SESSION_PREFIX}**`, handleSessionFixtureRoute);
 }
 
 function fixtureColumns(includeTimeColumn) {
@@ -575,7 +632,19 @@ function isLiveChartsOwnedPath(pathname) {
   return LIVE_CHARTS_OWNED_RESOURCE_PATTERNS.some((pattern) => pattern.test(pathname));
 }
 
-function liveChartsStatusFixture() {
+export function liveChartsSessionCollectionFixture() {
+  return {
+    schema_version: "2.0.0",
+    sessions: [{
+      current: true,
+      name: FIXTURE_SESSION_ID,
+      session_id: FIXTURE_SESSION_ID,
+      status: "active",
+    }],
+  };
+}
+
+export function liveChartsStatusFixture() {
   return {
     api_contract_version: "1.0.0",
     capabilities: {
@@ -609,6 +678,12 @@ function liveChartsStatusFixture() {
     },
     domain: { cell_count: 4, discretization: "fdm", generation_id: 1 },
     energies: {},
+    lifecycle: {
+      commandability: "allowed",
+      connectivity: "connected",
+      session_resource: "active",
+      solver: "idle",
+    },
     metrics: { steps_per_second: null, total_steps: 0, uptime_seconds: 0 },
     resources: {
       artifact_revision: 0,
@@ -634,9 +709,11 @@ function liveChartsStatusFixture() {
     run: null,
     runtime_bundle_version: "live-charts-fixture",
     session: {
-      created_at: "0",
-      name: "live-charts-fixture",
-      session_id: "live-charts-fixture",
+      created_at: "2026-10-08T00:00:00.000Z",
+      name: FIXTURE_SESSION_ID,
+      request_scope_epoch: FIXTURE_REQUEST_SCOPE_EPOCH,
+      session_epoch: FIXTURE_SESSION_EPOCH,
+      session_id: FIXTURE_SESSION_ID,
       workspace_root: "/tmp/fullmag-live-charts-fixture",
     },
     solver: { state: "idle" },
@@ -711,7 +788,7 @@ function liveChartsDomainMetaFixture() {
     dimension: 3,
     discretization: "fdm",
     domain_id: "live-charts-domain",
-    generation_id: 1,
+    generation_id: "1",
     grid: {
       origin: [-1, -1, -0.25],
       shape: [2, 2, 1],
@@ -828,14 +905,11 @@ async function openLiveCharts(page) {
 }
 
 async function waitForReadyLiveChart(page) {
-  await page.waitForFunction((requiredSeriesIds) => {
-    const root = document.querySelector(".fm-live-charts");
-    const canvas = root?.querySelector(".fm-analysis-chart-surface canvas");
-    const readings = root?.querySelectorAll(".fm-chart-legend__latest") ?? [];
-    const availableSeriesIds = new Set(Array.from(root?.querySelectorAll(".fm-chart-legend__label") ?? [])
-      .map((node) => node.textContent?.trim()));
-    return canvas instanceof HTMLCanvasElement && canvas.width > 0 && canvas.height > 0 && readings.length >= requiredSeriesIds.length && requiredSeriesIds.every((id) => availableSeriesIds.has(id));
-  }, [...SERIES_IDS], { timeout: timeoutMs });
+  for (const id of SERIES_IDS) await legendButton(page, id).waitFor({ state: "visible", timeout: timeoutMs });
+  await page.waitForFunction(() => {
+    const canvas = document.querySelector(".fm-live-charts .fm-analysis-chart-surface canvas");
+    return canvas instanceof HTMLCanvasElement && canvas.width > 0 && canvas.height > 0;
+  }, undefined, { timeout: timeoutMs });
   await waitForQuietFrames(page);
 }
 
@@ -857,25 +931,23 @@ async function verifyAxisAndRangeRegression(browser) {
     await openLiveCharts(page);
     await waitForReadyLiveChart(page);
 
-    const axisTrigger = page.getByRole("combobox", { name: "Horizontal axis" });
-    await axisTrigger.waitFor({ state: "visible", timeout: timeoutMs });
-    if (await axisTrigger.isDisabled()) throw new Error("Live Charts horizontal-axis selector is disabled with Step and Time columns.");
-    await waitForLiveChartSelectValue(page, "Horizontal axis", "Step");
-    const axisTransitions = ["Step"];
-    await selectLiveChartOption(page, "Horizontal axis", "Time (s)");
-    axisTransitions.push("Time (s)");
-    await verifyOneVisibleCanvas(page);
-    await selectLiveChartOption(page, "Horizontal axis", "Step");
-    axisTransitions.push("Step");
+    const axisTransitions = [];
+    for (const [mode, label] of [["step", "Step"], ["t", "Time (s)"], ["step", "Step"]]) {
+      await selectHorizontalAxis(page, mode);
+      axisTransitions.push(label);
+    }
 
-    await waitForLiveChartSelectValue(page, "Sample window", "Latest samples");
+    const range = page.locator(".fm-live-charts").getByRole("combobox", { name: "Sample window", exact: true });
     const rangeTransitions = ["Latest samples"];
-    await selectLiveChartOption(page, "Sample window", "Last 5,000 samples (decimated)");
-    rangeTransitions.push("Last 5,000 samples (decimated)");
-    await verifyOneVisibleCanvas(page);
-    await selectLiveChartOption(page, "Sample window", "Latest samples");
-    rangeTransitions.push("Latest samples");
-    await verifyOneVisibleCanvas(page);
+    await range.filter({ hasText: "Latest samples" }).waitFor({ timeout: timeoutMs });
+    for (const value of ["Full (5k decimated)", "Latest samples"]) {
+      await range.click();
+      await page.getByRole("option", { name: value, exact: true }).click();
+      await range.filter({ hasText: value }).waitFor({ timeout: timeoutMs });
+      await waitForReadyLiveChart(page);
+      await verifyOneVisibleCanvas(page);
+      rangeTransitions.push(value);
+    }
     await verifyExactScientificValues(page);
     if (evidence.failedResponses.length > 0 || evidence.failedRowsResponses.length > 0 || evidence.consoleErrors.length > 0) {
       throw new Error(`Axis/range fixture evidence failed: ${JSON.stringify({ consoleErrors: evidence.consoleErrors, failedResponses: evidence.failedResponses, failedRowsResponses: evidence.failedRowsResponses })}`);
@@ -892,51 +964,65 @@ async function verifyAxisAndRangeRegression(browser) {
   }
 }
 
-async function selectLiveChartOption(page, label, option) {
-  const trigger = page.getByRole("combobox", { name: label });
-  await trigger.click();
-  const item = page.getByRole("option", { name: option, exact: true });
-  await item.waitFor({ state: "visible", timeout: timeoutMs });
-  await item.click();
-  await waitForLiveChartSelectValue(page, label, option);
-  await waitForQuietFrames(page);
+async function selectHorizontalAxis(page, mode) {
+  const chart = page.locator(".fm-live-charts");
+  const isStep = mode === "step";
+  const label = isStep ? "Step axis" : "Time axis";
+  const axes = chart.getByRole("group", { name: "Horizontal axis", exact: true });
+  await axes.getByRole("button", { name: label, exact: true }).press("Enter");
+  await axes.getByRole("button", { name: label, pressed: true, exact: true }).waitFor({ timeout: timeoutMs });
+  await chart.getByRole("img", { name: isStep ? /X axis Step\b/ : /X axis Time\b/ }).waitFor({ timeout: timeoutMs });
+  await waitForReadyLiveChart(page);
+  await verifyOneVisibleCanvas(page);
 }
 
-async function waitForLiveChartSelectValue(page, label, value) {
-  await page.waitForFunction(({ expectedLabel, expectedValue }) => Array.from(document.querySelectorAll('[role="combobox"]'))
-    .some((node) => node.getAttribute("aria-label") === expectedLabel && (node.textContent ?? "").includes(expectedValue)), { expectedLabel: label, expectedValue: value }, { timeout: timeoutMs });
+async function verifyStudioWorkspace(page) {
+  await verifyOneVisibleCanvas(page);
+  await verifyExactScientificValues(page);
+  const chart = page.locator(".fm-live-charts");
+  const chartCanvas = await chart.locator(".fm-analysis-chart-surface canvas").elementHandle();
+  if (!chartCanvas) throw new Error("Live Charts Studio has no drawing surface.");
+
+  const leftPanel = await openChartPanel(page, "Data Explorer", "Live Charts data explorer");
+  const search = leftPanel.getByRole("searchbox", { name: "Search data channels" });
+  await search.fill("no-fixture-channel-matches-this");
+  await leftPanel.getByText("No matching channels", { exact: true }).waitFor({ timeout: timeoutMs });
+  await verifyExactScientificValues(page);
+  await search.clear();
+  await keyboardInspectPoint(page);
+  if (!await chartCanvas.evaluate((canvas) => canvas.isConnected && canvas.width > 0 && canvas.height > 0)) {
+    throw new Error("Channel filtering or inspection replaced the chart canvas or lost its drawing buffer.");
+  }
+  await chartCanvas.dispose();
+
+  for (const mode of ["t", "step"]) await selectHorizontalAxis(page, mode);
+  const measurementCanvas = await chart.locator(".fm-analysis-chart-surface canvas").elementHandle();
+  if (!measurementCanvas) throw new Error("Step chart has no drawing surface.");
+  await chart.getByRole("button", { name: "Toggle synchronized A/B delta cursors", exact: true }).press("Enter");
+  const measure = await openChartPanel(page, "Measure Δ A/B", "Measure and probe");
+  const sendWindow = measure.getByRole("button", { name: /send .*fft/i });
+  if (!await sendWindow.isDisabled()) throw new Error("FFT accepted solver steps as seconds.");
+  if (!await measurementCanvas.evaluate((canvas) => canvas.isConnected && canvas.width > 0 && canvas.height > 0)) {
+    throw new Error("Opening the measurement tools replaced the canvas or lost its drawing buffer.");
+  }
+  await measurementCanvas.dispose();
+  await verifyOneVisibleCanvas(page);
 }
 
 async function verifyLiveChartsInspector(page) {
-  const rightPanel = page.locator("[data-slot-id='panel-right']");
-  await rightPanel.waitFor({ state: "visible", timeout: timeoutMs });
-  const inspector = rightPanel.locator(".fm-inspector");
-  await inspector.waitFor({ state: "visible", timeout: timeoutMs });
-  const text = await inspector.innerText();
-  for (const marker of ["Live Chart", "Display", "Signals", "mx", "my", "mz"]) {
-    if (!text.includes(marker)) throw new Error(`Live Charts Inspector is missing ${marker}.`);
-  }
-  const signalControls = inspector.getByRole("checkbox");
-  if (await signalControls.count() < SERIES_IDS.length) throw new Error("Live Charts Inspector must expose mx, my, and mz signal controls.");
-  const visibility = await Promise.all(SERIES_IDS.map((quantity) =>
-    inspector.getByRole("checkbox", { name: `Show ${quantity}` }).isVisible(),
-  ));
-  visibility.forEach((isVisible, index) => {
-    if (!isVisible) {
-      throw new Error(`Live Charts Inspector does not expose the ${SERIES_IDS[index]} visibility control.`);
-    }
-  });
+  const inspector = page.locator("[data-slot-id='panel-right'] [data-slot='inspector-root']");
+  const seriesTab = inspector.getByRole("tab", { name: /^Series/ });
+  if (!await seriesTab.isVisible()) await page.getByRole("button", { name: "Chart Inspector", exact: true }).press("Enter");
+  await seriesTab.press("Enter");
   for (const quantity of SERIES_IDS) {
-    const label = `Show ${quantity}`;
-    const signal = inspector.getByRole("checkbox", { name: label, exact: true });
-    const initial = await signal.isChecked();
-    await signal.focus();
-    for (const checked of [!initial, initial]) {
-      await page.keyboard.press("Space");
-      await page.waitForFunction(({ label, checked }) => Array.from(document.querySelectorAll('.fm-inspector input[type="checkbox"]'))
-        .some((input) => input.getAttribute("aria-label") === label && input.checked === checked), { label, checked }, { timeout: timeoutMs });
-      if (!await signal.evaluate((input) => input === document.activeElement)) {
-        throw new Error(`Live Charts Inspector lost keyboard focus after toggling ${quantity}.`);
+    await inspector.getByRole("button", { name: `Remove ${quantity}`, exact: true }).waitFor({ timeout: timeoutMs });
+    const mode = inspector.getByRole("combobox", { name: `Plot mode for ${quantity}`, exact: true });
+    for (const choice of ["Markers", "Line"]) {
+      await mode.press("Enter");
+      await page.getByRole("option", { name: choice, exact: true }).press("Enter");
+      await mode.filter({ hasText: choice }).waitFor({ timeout: timeoutMs });
+      if (!await mode.evaluate((control) => control === document.activeElement)) {
+        throw new Error(`The series inspector lost keyboard focus after changing the plot mode for ${quantity}.`);
       }
     }
   }
@@ -978,49 +1064,38 @@ async function verifyExactScientificValues(page) {
   if (/\bm1\b|\[[yzafpnumkMGT]1\]|\b[yzafpnumkMGT]1\b/.test(rootText)) {
     throw new Error(`forbidden prefixed dimensionless label: ${rootText.slice(0, 1_500)}`);
   }
-  await keyboardInspectPoint(page);
 }
 
 async function verifyTooltipValues(page) {
-  const host = page.locator(".fm-live-charts .fm-analysis-plots__echarts").first();
+  const host = page.locator(".fm-live-charts [data-pane-id='mag'] .fm-analysis-plots__echarts");
   const box = await host.boundingBox();
   if (!box) throw new Error("Live Charts ECharts host has no bounds.");
-  let tooltip = "";
-  for (const xInset of [18, 28, 40, 55, 72, 96, 120]) {
-    for (const yFraction of [0.25, 0.5, 0.75]) {
-      await page.mouse.move(box.x + box.width - xInset, box.y + box.height * yFraction);
-      await page.waitForTimeout(30);
-      tooltip = await host.evaluate((element) =>
-        Array.from(element.querySelectorAll("div"))
-          .map((node) => node.textContent?.trim() ?? "")
-          .find((text) => text.includes("row id:")) ?? "",
-      );
-      if (tooltip.includes("mx") && tooltip.includes("my") && tooltip.includes("mz")) break;
-    }
-    if (tooltip.includes("mx") && tooltip.includes("my") && tooltip.includes("mz")) break;
+  // Hover the last sampled x coordinate using the public chart, including the grid's right margin.
+  let rows = [];
+  for (let inset = 16; inset <= Math.max(32, box.width / 3); inset += 2) {
+    await page.mouse.move(box.x + box.width - inset, box.y + box.height / 2);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    rows = await host.locator(".fm-chart-tooltip:visible strong").evaluateAll((values) => values.map((value) => ({
+      label: value.parentElement?.querySelector("span")?.textContent?.replace(/[^a-z]/gi, "") ?? "",
+      value: value.textContent?.trim() ?? "",
+    })));
+    if (Object.entries(EXACT_VALUES).every(([id, expected]) =>
+      rows.some((row) => row.label === id && numbersEqual(Number(row.value), expected)))) return;
   }
-  if (!tooltip.includes("mx") || !tooltip.includes("my") || !tooltip.includes("mz")) {
-    throw new Error(`Live Charts tooltip could not be inspected: ${tooltip}`);
-  }
-  for (const expected of ["0.97982", "0.10317", "4.4470e-6"]) {
-    if (!tooltip.includes(expected)) throw new Error(`Live Charts tooltip is missing ${expected}: ${tooltip}`);
-  }
-  for (const forbidden of ["m1", "k1", "µ1"]) {
-    if (tooltip.includes(forbidden)) throw new Error(`forbidden prefixed dimensionless label in tooltip: ${tooltip}`);
-  }
+  throw new Error(`Tooltip does not expose the three exact dimensionless readings at the latest sample: ${JSON.stringify(rows)}`);
 }
 
 async function verifyVisibilityMatrix(page, evidence) {
   for (let mask = 0; mask < VISIBILITY_COMBINATIONS; mask += 1) {
     const requestStart = evidence.requests.length;
     await setVisibilityMask(page, mask);
-    await page.waitForFunction(({ expected }) => {
-      const root = document.querySelector(".fm-live-charts");
-      const selected = root?.querySelectorAll(".fm-chart-legend__item[aria-pressed='true']").length ?? 0;
-      const summary = root?.querySelector(".fm-visually-hidden")?.textContent ?? "";
-      const empty = root?.querySelector(".fm-live-charts__empty")?.textContent ?? "";
-      return selected === expected && (expected === 0 ? empty.includes("Select at least one signal") : summary.includes(`${expected} series`));
-    }, { expected: popCount(mask) }, { timeout: timeoutMs });
+    await page.waitForFunction((expected) => {
+      const pane = document.querySelector(".fm-live-charts [data-pane-id='mag']");
+      const selected = pane?.querySelectorAll(".fm-lc-leg-chip[aria-pressed='true']").length;
+      const summary = pane?.querySelector(".fm-analysis-chart-surface .fm-visually-hidden")?.textContent ?? "";
+      return selected === expected && summary.includes(`${expected} series`) &&
+        (expected !== 0 || summary.includes("All selected series are hidden"));
+    }, popCount(mask), { timeout: timeoutMs });
     assertNoRequestsSince(evidence, requestStart, `visibility mask ${mask}`);
   }
   await showAllSignals(page);
@@ -1066,7 +1141,7 @@ async function verifyCanonicalCsvExport(page) {
 }
 
 async function verifyDirectExportFailureRecovery(page) {
-  const controls = page.locator(".fm-live-charts .fm-analysis-chart-export").first();
+  const error = page.locator(".fm-live-charts").getByRole("alert").filter({ hasText: "CSV export failed" });
   const before = await page.evaluate(() => window.__FULLMAG_LIVE_CHARTS_SMOKE__.downloads.length);
   await page.evaluate(() => {
     const smoke = window.__FULLMAG_LIVE_CHARTS_SMOKE__;
@@ -1074,8 +1149,8 @@ async function verifyDirectExportFailureRecovery(page) {
     URL.createObjectURL = () => { throw new Error("Controlled download failure"); };
   });
   try {
-    await controls.getByRole("button", { name: "CSV", exact: true }).click();
-    await controls.getByRole("alert").filter({ hasText: "CSV export failed" }).waitFor();
+    await keyboardExport(page);
+    await error.waitFor({ state: "visible", timeout: timeoutMs });
   } finally {
     await page.evaluate(() => {
       const smoke = window.__FULLMAG_LIVE_CHARTS_SMOKE__;
@@ -1083,8 +1158,8 @@ async function verifyDirectExportFailureRecovery(page) {
       delete smoke.createObjectURLBeforeFailure;
     });
   }
-  await controls.getByRole("button", { name: "CSV", exact: true }).click();
-  await controls.getByRole("alert").waitFor({ state: "hidden" });
+  await keyboardExport(page);
+  await error.waitFor({ state: "hidden", timeout: timeoutMs });
   await page.waitForFunction((count) => window.__FULLMAG_LIVE_CHARTS_SMOKE__.downloads.length > count, before);
 }
 
@@ -1112,28 +1187,37 @@ async function verifyRepeatedPngCommands(page) {
 
 async function verifySignalSearchAndBulkSelection(page, evidence) {
   const requestStart = evidence.requests.length;
-  const search = page.getByRole("searchbox", { name: "Search signals" });
+  const panel = await openChartPanel(page, "Data Explorer", "Live Charts data explorer");
+  const search = panel.getByRole("searchbox", { name: "Search data channels", exact: true });
   await search.fill("mx");
-  await page.waitForFunction(() => document.querySelectorAll(".fm-live-charts .fm-chart-legend__item").length === 1);
-  // Search changes only the catalog, never which curves are selected.
-  await verifyOneVisibleCanvas(page);
+  await panel.locator('[data-channel-id$=":mx"]').waitFor({ state: "visible", timeout: timeoutMs });
+  if (await panel.locator("[data-channel-id]").count() !== 1) throw new Error("Channel search did not isolate mx.");
+  await verifyExactScientificValues(page);
   await search.fill("no-such-signal");
-  await page.getByText("No matching signals", { exact: true }).waitFor();
-  await search.fill("");
-  const signals = page.getByRole("complementary", { name: "Signal selection" });
-  const noneButton = signals.getByRole("button", { name: "None", exact: true });
-  await noneButton.focus();
-  await page.keyboard.press("Enter");
-  await page.getByText("Select at least one signal", { exact: true }).waitFor();
-  const allButton = signals.getByRole("button", { name: "All", exact: true });
-  await allButton.focus();
-  await page.keyboard.press("Enter");
+  await panel.getByText("No matching channels", { exact: true }).waitFor({ timeout: timeoutMs });
+  await search.clear();
+
+  // The pane's chart legend and the explorer expose the same selection; the category chips filter the catalog.
+  for (const pressed of [false, true]) {
+    for (const quantity of SERIES_IDS) {
+      const channel = panel.locator(`[data-channel-id$=":${quantity}"]`).getByRole("button");
+      await channel.press("Enter");
+      await panel.locator(`[data-channel-id$=":${quantity}"]`).getByRole("button", { pressed }).waitFor({ timeout: timeoutMs });
+      if ((await legendButton(page, quantity).getAttribute("aria-pressed")) !== String(pressed)) {
+        throw new Error(`Explorer visibility for ${quantity} did not reach the chart.`);
+      }
+    }
+    if (!pressed) {
+      await page.locator(".fm-live-charts [data-pane-id='mag'] .fm-analysis-chart-surface .fm-visually-hidden")
+        .filter({ hasText: "All selected series are hidden" }).waitFor({ state: "attached", timeout: timeoutMs });
+    }
+  }
   await waitForReadyLiveChart(page);
   await verifyExactScientificValues(page);
-  assertNoRequestsSince(evidence, requestStart, "signal search and bulk visibility");
+  assertNoRequestsSince(evidence, requestStart, "signal search and visibility");
 
   const before = await page.evaluate(() => window.__FULLMAG_LIVE_CHARTS_SMOKE__.downloads.filter((entry) => entry.filename.endsWith(".csv")).length);
-  await page.locator(".fm-live-charts .fm-analysis-chart-export").getByRole("button", { name: "CSV", exact: true }).click();
+  await keyboardExport(page);
   await page.waitForFunction((count) => window.__FULLMAG_LIVE_CHARTS_SMOKE__.downloads.filter((entry) => entry.filename.endsWith(".csv")).length > count, before);
   await waitForQuietFrames(page);
   const after = await page.evaluate(() => window.__FULLMAG_LIVE_CHARTS_SMOKE__.downloads.filter((entry) => entry.filename.endsWith(".csv")).length);
@@ -1182,38 +1266,47 @@ async function keyboardSoloSignal(page) {
   const button = legendButton(page, "my");
   await button.focus();
   await page.keyboard.press("Shift+Enter");
-  const selected = await page.locator(".fm-live-charts .fm-chart-legend__item[aria-pressed='true']").count();
+  const selected = await page.locator(".fm-live-charts [data-pane-id='mag'] .fm-lc-leg-chip[aria-pressed='true']").count();
   if (selected !== 1 || (await button.getAttribute("aria-pressed")) !== "true") {
     throw new Error("Keyboard failed to solo my.");
   }
 }
 
 async function keyboardResetRange(page) {
-  const fit = page.getByRole("button", { name: "Fit", exact: true });
+  const fit = page.locator(".fm-live-charts").getByRole("button", { name: "Fit", exact: true });
   await fit.focus();
   await page.keyboard.press("Enter");
 }
 
+async function openChartPanel(page, label, name) {
+  const panel = page.getByRole("complementary", { name, exact: true });
+  if (!await panel.isVisible()) await page.getByRole("button", { name: label, exact: true }).press("Enter");
+  await panel.waitFor({ state: "visible", timeout: timeoutMs });
+  return panel;
+}
+
 async function keyboardInspectPoint(page) {
-  const button = page.locator(".fm-live-charts .fm-analysis-chart-export").getByRole("button", { name: "Data Table", exact: true }).first();
-  await button.focus();
-  await page.keyboard.press("Enter");
-  const dialog = page.getByRole("dialog");
-  await dialog.waitFor({ state: "visible", timeout: timeoutMs });
-  const text = await dialog.innerText();
+  const panel = await openChartPanel(page, "Entry Log", "Live Charts entry log");
+  await panel.locator("tbody tr[data-newest='true']").waitFor({ state: "visible", timeout: timeoutMs });
+  // The compact table displays two channels. Copy TSV exposes every channel at native precision.
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(page.url()).origin });
+  await page.evaluate(() => navigator.clipboard.writeText(""));
+  await panel.getByRole("button", { name: "Copy TSV", exact: true }).press("Enter");
+  await panel.getByRole("status").filter({ hasText: /Copied [0-9]+ rows \(TSV\)/ }).waitFor({ state: "visible", timeout: timeoutMs });
+  const tsv = await page.evaluate(() => navigator.clipboard.readText());
+  const [header, newest] = tsv.trim().split(/\r?\n/).map((line) => line.split("\t"));
   for (const [quantity, expected] of Object.entries(EXACT_VALUES)) {
-    if (!text.includes(quantity)) throw new Error(`Point inspector table is missing ${quantity}.`);
-    const expectedDisplay = quantity === "mz" ? "4.4470e-6" : String(expected);
-    if (!text.includes(expectedDisplay)) throw new Error(`Point inspector table is missing ${quantity}=${expectedDisplay}.`);
+    const column = header?.indexOf(quantity) ?? -1;
+    if (column < 0 || !numbersEqual(Number(newest?.[column]), expected)) {
+      throw new Error(`Newest entry does not contain ${quantity}=${expected}.`);
+    }
   }
-  await page.keyboard.press("Escape");
-  await dialog.waitFor({ state: "hidden", timeout: timeoutMs });
+  await openChartPanel(page, "Data Explorer", "Live Charts data explorer");
 }
 
 async function keyboardExport(page) {
-  const button = page.locator(".fm-live-charts .fm-analysis-chart-export").getByRole("button", { name: "CSV", exact: true }).first();
-  await button.focus();
-  await page.keyboard.press("Enter");
+  await page.locator(".fm-live-charts").getByRole("button", { name: "Export and analysis handoff", exact: true }).press("Enter");
+  await page.getByRole("menuitem", { name: "Download CSV + provenance", exact: true }).press("Enter");
 }
 
 async function runRevisionStress(page, fixture, evidence) {
@@ -1228,11 +1321,7 @@ async function runRevisionStress(page, fixture, evidence) {
     }
   }, { count: REVISION_STRESS_COUNT, resource: TABLE_ROWS_RESOURCE, startRevision: fixture.revision });
   fixture.revision += REVISION_STRESS_COUNT;
-  await page.waitForFunction((revision) =>
-    Array.from(document.querySelectorAll(".fm-live-charts .fm-chart-section__revision")).some((node) => node.textContent?.includes(String(revision))),
-    fixture.revision,
-    { timeout: timeoutMs },
-  );
+  await waitForTableRevision(page, fixture.revision);
   await waitForQuietFrames(page);
   const observation = await endLiveRevisionObservation(page);
   const requests = rowsRequestsSince(evidence, requestStart);
@@ -1247,6 +1336,11 @@ async function runRevisionStress(page, fixture, evidence) {
     throw new Error(`layout shift exceeded budget: ${JSON.stringify({ after, baseline })}`);
   }
   if (!after.retained) throw new Error("Live Charts canvas was not marked data-retained during refresh.");
+}
+
+async function waitForTableRevision(page, revision) {
+  const panel = await openChartPanel(page, "Data Explorer", "Live Charts data explorer");
+  await panel.getByText(`rev #${revision}`, { exact: true }).waitFor({ state: "visible", timeout: timeoutMs });
 }
 
 async function verifyIrrelevantRevisionBudget(page, fixture, evidence) {
@@ -1280,11 +1374,7 @@ async function keyboardPauseAndFollow(page, fixture, evidence) {
   await followButton.focus();
   await page.keyboard.press("Enter");
   await liveCharts.getByRole("button", { name: "Pause", exact: true }).waitFor({ state: "visible", timeout: timeoutMs });
-  await page.waitForFunction((revision) =>
-    Array.from(document.querySelectorAll(".fm-live-charts .fm-chart-section__revision")).some((node) => node.textContent?.includes(String(revision))),
-    fixture.revision,
-    { timeout: timeoutMs },
-  );
+  await waitForTableRevision(page, fixture.revision);
   await waitForRowsRequestCount(page, evidence, resumeRequestStart, 1);
   const resumeRequests = rowsRequestsSince(evidence, resumeRequestStart);
   if (resumeRequests.length !== 1) {
@@ -1293,7 +1383,7 @@ async function keyboardPauseAndFollow(page, fixture, evidence) {
 }
 
 async function runLifecycleStress(page) {
-  const analysis = viewportTab(page, "Analysis");
+  const analysis = viewportTab(page, "Analyze");
   const live = viewportTab(page, "Live Charts");
   await analysis.click();
   await page.locator("[data-active-module-id='analysis-plots']").waitFor({ state: "attached", timeout: timeoutMs });
@@ -1485,9 +1575,11 @@ async function verifyNoVisibleErrorNotifications(page) {
 async function setTheme(page, theme) {
   const current = await page.locator("html").getAttribute("data-theme");
   if (current === theme) return;
-  const button = page.getByRole("button", { name: `Switch to ${theme} theme` });
-  await button.focus();
-  await page.keyboard.press("Enter");
+  await page.keyboard.press("Control+Shift+P");
+  const palette = page.getByRole("dialog", { name: "Command palette", exact: true });
+  await palette.getByPlaceholder("Search commands").fill("Toggle Theme");
+  await palette.getByRole("option").filter({ hasText: "Toggle Theme" }).press("Enter");
+  await palette.waitFor({ state: "hidden", timeout: timeoutMs });
   await page.waitForFunction((expected) => document.documentElement.dataset.theme === expected, theme, { timeout: timeoutMs });
   await waitForQuietFrames(page);
 }
@@ -1525,8 +1617,8 @@ function validateProof(proof, evidence) {
   if (evidence.consoleErrors.length > 0) failures.push(`Browser errors: ${evidence.consoleErrors.join(" | ")}`);
   if (proof.counters.chartInstances !== 1) failures.push(`final ECharts owners=${proof.counters.chartInstances}`);
   if (proof.visibilityCombinations !== 8) failures.push("Visibility matrix did not cover all eight combinations.");
-  if (!proof.axisRange || proof.axisRange.axes?.join("->") !== "Step->Time (s)->Step" || proof.axisRange.range?.join("->") !== "Latest samples->Last 5,000 samples (decimated)->Latest samples") {
-    failures.push("Axis/range browser regression did not cover Step->Time->Step and Last 5,000 samples (decimated)->Latest samples.");
+  if (!proof.axisRange || proof.axisRange.axes?.join("->") !== "Step->Time (s)->Step" || proof.axisRange.range?.join("->") !== "Latest samples->Full (5k decimated)->Latest samples") {
+    failures.push("Axis/range browser regression did not cover Step->Time->Step and Full (5k decimated)->Latest samples.");
   }
   const idleDelta = proof.idle?.chartDiagnostics?.delta;
   if (!idleDelta || Object.values(idleDelta).some((delta) => delta !== 0)) failures.push(`idle chart diagnostics changed: ${JSON.stringify(idleDelta)}`);
@@ -1535,15 +1627,18 @@ function validateProof(proof, evidence) {
 }
 
 async function legendReadings(page) {
-  return page.locator(".fm-live-charts .fm-chart-legend__item").evaluateAll((buttons) => buttons.map((button) => ({
-    label: button.querySelector(".fm-chart-legend__label")?.textContent?.trim() ?? "",
-    unit: button.querySelector(".fm-chart-legend__unit")?.textContent?.trim() ?? "",
-    value: button.querySelector(".fm-chart-legend__latest")?.textContent?.trim() ?? "",
-  })));
+  return page.locator(".fm-live-charts [data-pane-id='mag'] .fm-lc-leg-chip").evaluateAll((buttons) => buttons.map((button) => {
+    const identity = /^(.*), unit (.*?), latest /.exec(button.getAttribute("aria-label") ?? "");
+    return {
+      label: identity?.[1] ?? "",
+      unit: identity?.[2] ?? "",
+      value: button.querySelector(".fm-lc-leg-val")?.textContent?.trim().replaceAll("−", "-") ?? "",
+    };
+  }));
 }
 
 function legendButton(page, quantity) {
-  return page.locator(".fm-live-charts .fm-chart-legend__item").filter({ has: page.locator(".fm-chart-legend__label", { hasText: new RegExp(`^${quantity}$`) }) }).first();
+  return page.locator(".fm-live-charts [data-pane-id='mag']").getByRole("button", { name: new RegExp(`^${quantity}, unit `) });
 }
 
 async function showAllSignals(page) {
@@ -1659,16 +1754,24 @@ function assertNoRequestsSince(evidence, index, action) {
 }
 
 function viewportTab(page, label) {
-  return page.locator(".fm-viewport-tabs__trigger").filter({ hasText: new RegExp(`^${label}$`) }).first();
+  return page.locator("[data-slot-id='viewport-main']").getByRole("tab", { name: label, exact: true });
 }
 
-function currentSessionPath(url) {
+export function normalizeSessionFixtureUrl(url) {
   try {
     const parsed = new URL(url);
-    return parsed.pathname.startsWith("/v2/sessions/current/") ? `${parsed.pathname}${parsed.search}` : null;
+    if (parsed.pathname.startsWith(FIXTURE_SESSION_PREFIX)) {
+      parsed.pathname = `${CURRENT_SESSION_PREFIX}${parsed.pathname.slice(FIXTURE_SESSION_PREFIX.length)}`;
+    }
+    return parsed.pathname.startsWith(CURRENT_SESSION_PREFIX) ? parsed : null;
   } catch {
     return null;
   }
+}
+
+function currentSessionPath(url) {
+  const parsed = normalizeSessionFixtureUrl(url);
+  return parsed ? `${parsed.pathname}${parsed.search}` : null;
 }
 
 function popCount(value) {
@@ -1702,7 +1805,9 @@ function safeTimestamp() {
   return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
-main().catch((error) => {
-  console.error(`Live Charts smoke failed: ${error.stack ?? error.message}`);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    console.error(`Live Charts smoke failed: ${error.stack ?? error.message}`);
+    process.exitCode = 1;
+  });
+}

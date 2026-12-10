@@ -345,7 +345,7 @@ describe("applyLiveChartSnapToState", () => {
 
     const swapped = applyLiveChartSnapToState(base, "conv", mkSnap("card-swap", "mag"));
     expect(swapped.paneOrder).toEqual(["conv", "energy", "mag", "dt"]);
-    expect(swapped.paneSpans).toEqual({ conv: 2 });
+    expect(swapped.paneSpans).toEqual({ conv: 2, mag: 1 });
 
     const splitState = applyLiveChartSnapToState(base, "mag", mkSnap("split-left"));
     const swappedSplit = applyLiveChartSnapToState(

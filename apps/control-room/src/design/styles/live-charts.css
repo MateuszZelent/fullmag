@@ -735,7 +735,7 @@
 }
 
 .fm-lc-grid[data-mode="grid"] > .fm-lc-pane[data-span="2"] {
-  grid-column: 1 / -1;
+  grid-column: span 2;
 }
 
 .fm-lc-grid[data-mode="single"] {
@@ -1907,7 +1907,11 @@
 }
 
 @container live-charts (max-width: 580px) {
-  .fm-lc-grid[data-mode="grid"],
+  .fm-lc-stage {
+    --fm-lc-stacked-tiles: 1;
+  }
+
+  .fm-lc-grid[data-mode="grid"][data-cols],
   .fm-lc-grid[data-mode="hero"],
   .fm-lc-grid[data-mode="split-left"],
   .fm-lc-grid[data-mode="split-right"] {

@@ -244,6 +244,7 @@ export function LiveChartDeltaStrip({
             title="Send cursor interval [t_A, t_B] to Temporal FFT Analysis"
             type="button"
             variant="ghost"
+            disabled={xUnit !== "s" || (xAxisId !== "t" && xAxisId !== "time") || readout.xA >= readout.xB}
             onClick={() => onSendWindowToFft(readout.xA, readout.xB)}
           >
             <Sparkles aria-hidden="true" data-icon="inline-start" size={12} />

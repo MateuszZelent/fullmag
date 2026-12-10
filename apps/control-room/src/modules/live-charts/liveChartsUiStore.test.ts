@@ -166,13 +166,13 @@ describe("liveChartsUiStore Wave 1 studio state", () => {
     mag = liveChartsUiStore.getSnapshot().panes.mag;
     expect(mag.customSeriesIds).toContain("b_ext");
     expect(mag.twinY).toBe(true);
-    expect(mag.rightSeriesIds).toContain("b_ext");
+    expect(mag.rightSeriesIds).toEqual(["b_ext"]);
 
     // Explicit y2 drop enables Twin Y and assigns series to rightSeriesIds
     liveChartsUiStore.dropChannelOnPane("energy", "mx", "1", ["J"], "y2");
     const energy = liveChartsUiStore.getSnapshot().panes.energy;
     expect(energy.twinY).toBe(true);
-    expect(energy.rightSeriesIds).toContain("mx");
+    expect(energy.rightSeriesIds).toEqual(["mx"]);
 
     // x1 drop switches pane to parametric X-Y mode
     liveChartsUiStore.dropChannelOnPane("mag", "b_ext", "T", ["1"], "x1");
@@ -247,10 +247,6 @@ describe("liveChartsUiStore Wave 1 studio state", () => {
   it("commits snap targets via applySnapCommit and deduplicates published telemetry snapshots", () => {
     liveChartsUiStore.applySnapCommit("conv", {
       kind: "hero-top",
-      tone: "edge",
-      rect: { left: 6, top: 6, width: 988, height: 289 },
-      title: "Pin to Top · Hero 2×1",
-      subtitle: "Full width",
     });
     expect(liveChartsUiStore.getSnapshot().paneOrder[0]).toBe("conv");
     expect(liveChartsUiStore.getSnapshot().paneSpans).toEqual({ conv: 2 });
@@ -421,7 +417,7 @@ describe("shared analysis-charts Wave 1 optional renderer features", () => {
       "ready",
       { kind: "ready", revision: 1 },
       {
-        twinXAxis: { label: "Step", unit: "1", min: 0, max: 500 },
+        twinXAxis: { label: "Step", unit: "1", samples: [{ x: 0, value: 100 }, { x: 1e-9, value: 175 }] },
         referenceLine: { value: 0.5, label: "Switch" },
         gridStyle: "full",
         seriesStyles: {
@@ -436,7 +432,7 @@ describe("shared analysis-charts Wave 1 optional renderer features", () => {
     const xAxes = option.xAxis as Array<Record<string, unknown>>;
     expect(xAxes).toHaveLength(2);
     expect(xAxes[0]).toMatchObject({ splitLine: { show: true } });
-    expect(xAxes[1]).toMatchObject({ position: "top", min: 0, max: 500, name: "Step" });
+    expect(xAxes[1]).toMatchObject({ position: "top", name: "Step" });
 
     const renderedSeries = option.series as Array<Record<string, unknown>>;
     expect(renderedSeries[0]).toMatchObject({

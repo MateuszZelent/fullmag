@@ -32,6 +32,7 @@ export {
   LIVE_CHARTS_QUICK_CHART_PREFIX,
   liveChartsPublishedStore,
   liveChartsUiStore,
+  useLiveChartPaneMeasurement,
   useLiveChartsPublishedSnapshot,
   useLiveChartsUiSelector,
   type LiveChartChannelDropZone,

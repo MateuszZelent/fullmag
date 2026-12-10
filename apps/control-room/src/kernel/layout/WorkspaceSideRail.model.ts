@@ -265,8 +265,7 @@ export function buildRightRailZones(
     input.activeLiveChartsRightTool ?? "inspector";
   const selectionActive =
     !(input.isAnalyze && input.rightAnalyzeToolActive) &&
-    !(isLiveCharts && liveChartsRightToolActive) &&
-    input.inspectorContext === "selection";
+    (isLiveCharts ? !liveChartsRightToolActive : input.inspectorContext === "selection");
 
   const zone1: RightRailZoneItemModel[] = [
     {

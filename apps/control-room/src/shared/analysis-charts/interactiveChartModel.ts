@@ -127,49 +127,69 @@ export function chartSeriesRenderModel(
     if (!colorIndexBySeriesId.has(item.id)) colorIndexBySeriesId.set(item.id, index);
   });
 
+  // Axis dimensions and their transforms follow the visible data, including derived quantities.
+  const axisSeries = series.length ? series : allSeries;
   const hasExplicitAxisAssignment =
     Boolean(options?.seriesAxisMap) ||
     Boolean(options?.twinY) ||
-    allSeries.some(
+    axisSeries.some(
       (item) => (item as ScalarTableChartSeries).yAxisIndex !== undefined,
     );
 
   // Preserve ALL distinct unit families when no explicit Twin Y map is given (never silently drop 3rd unit).
-  const distinctUnits = [...new Set(allSeries.map((item) => item.unit))];
-  const resolveYAxis = (item: ChartSeries): number => {
-    if (hasExplicitAxisAssignment) {
-      const explicit =
-        lookupSeriesOverride(options?.seriesAxisMap, item) ??
-        (item as ScalarTableChartSeries).yAxisIndex;
-      if (explicit === 0 || explicit === 1) return explicit;
-      return Math.min(1, Math.max(0, distinctUnits.indexOf(item.unit)));
-    }
-    const unitIdx = distinctUnits.indexOf(item.unit);
-    return unitIdx >= 0 ? unitIdx : 0;
+  const distinctUnits = [...new Set(axisSeries.map((item) => item.unit))];
+  const requestedAxis = (item: ChartSeries): number => {
+    const explicit = lookupSeriesOverride(options?.seriesAxisMap, item) ??
+      (item as ScalarTableChartSeries).yAxisIndex;
+    return explicit === 0 || explicit === 1 ? explicit : Math.min(1, Math.max(0, distinctUnits.indexOf(item.unit)));
   };
+  const slotUnits: (string | undefined)[] = [undefined, undefined];
+  if (hasExplicitAxisAssignment) {
+    for (const item of axisSeries) {
+      slotUnits[requestedAxis(item)] ??= item.unit;
+    }
+  }
+  const axisById = new Map<string, number>();
+  for (const item of axisSeries) {
+    let index = distinctUnits.indexOf(item.unit);
+    if (hasExplicitAxisAssignment) {
+      const requested = requestedAxis(item);
+      index = slotUnits[requested] === item.unit ? requested : slotUnits.indexOf(item.unit);
+      if (index < 0) {
+        const available = slotUnits.indexOf(undefined);
+        index = available >= 0 ? available : slotUnits.length;
+        slotUnits[index] = item.unit;
+      }
+    }
+    axisById.set(item.id, index);
+  }
+  const resolveYAxis = (item: ChartSeries): number => axisById.get(item.id) ?? 0;
 
   let yAxes: ChartRenderModel["yAxes"];
   if (hasExplicitAxisAssignment) {
-    const axis0Series = allSeries.filter((item) => resolveYAxis(item) === 0);
-    const axis1Series = allSeries.filter((item) => resolveYAxis(item) === 1);
+    const axis0Series = axisSeries.filter((item) => resolveYAxis(item) === 0);
+    const axis1Series = axisSeries.filter((item) => resolveYAxis(item) === 1);
     const hasY2Series = axis1Series.length > 0 || Boolean(options?.twinY);
     const y1Unit = axis0Series[0]?.unit ?? distinctUnits[0] ?? "";
     const y2Unit = axis1Series[0]?.unit ?? axis0Series[0]?.unit ?? distinctUnits[1] ?? "";
     yAxes = [
       {
-        label: options?.y1Label ?? quantityLabelForUnit(y1Unit, axis0Series.length > 0 ? axis0Series : allSeries),
+        label: options?.y1Label ?? quantityLabelForUnit(y1Unit, axis0Series.length > 0 ? axis0Series : axisSeries),
         unit: y1Unit,
         ...(options?.yAxisScales?.[0] ?? options?.yScale ? { scale: options?.yAxisScales?.[0] ?? options?.yScale } : {}),
         ...(options?.y1Domain ? { domain: options.y1Domain } : {}),
       },
       ...(hasY2Series
         ? [{
-            label: options?.y2Label ?? quantityLabelForUnit(y2Unit, axis1Series.length > 0 ? axis1Series : allSeries),
+            label: options?.y2Label ?? quantityLabelForUnit(y2Unit, axis1Series.length > 0 ? axis1Series : axisSeries),
             unit: y2Unit,
             ...(options?.yAxisScales?.[1] ? { scale: options.yAxisScales[1] } : {}),
             ...(options?.y2Domain ? { domain: options.y2Domain } : {}),
           }]
         : []),
+      ...slotUnits.slice(2).map((unit) => ({
+        unit: unit ?? "", label: quantityLabelForUnit(unit ?? "", axisSeries),
+      })),
     ];
   } else {
     yAxes = (distinctUnits.length > 0 ? distinctUnits : [""]).map((unit, idx) => ({
@@ -178,7 +198,7 @@ export function chartSeriesRenderModel(
           ? options.y1Label
           : idx === 1 && options?.y2Label
             ? options.y2Label
-            : quantityLabelForUnit(unit, allSeries),
+            : quantityLabelForUnit(unit, axisSeries),
       unit,
       ...(options?.yAxisScales?.[idx] ?? (idx === 0 ? options?.yScale : undefined)
         ? { scale: options?.yAxisScales?.[idx] ?? (idx === 0 ? options?.yScale : undefined) }
