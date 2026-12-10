@@ -7,6 +7,7 @@ import { installInspectorCommitTrace } from "./lib/inspector-commit-trace.mjs";
 
 import {
   createInspectorRequestBudgetState,
+  inspectorVisualizationMutationTarget,
   recordInspectorRequestBudget,
   resetInspectorDocumentBudget,
 } from "./lib/inspector-request-budget.mjs";
@@ -509,6 +510,7 @@ try {
   }
   if (fixture.materialBoundaryAuditEnabled) {
     const requestStart = fixture.requests.length;
+    const visualizationMutationStart = fixture.visualizationMutationBodies.length;
     try {
       await requireFemStatusBar(page);
 
@@ -554,6 +556,10 @@ try {
           airbox: airboxVisualization ?? null,
           targetedVisualizationPatchCount,
           scopedVisualizationPatchCount: visualizationPatchCount,
+          unattributedPatchKeys: fixture.visualizationMutationBodies
+            .slice(visualizationMutationStart)
+            .filter((patch) => inspectorVisualizationMutationTarget(patch) === null)
+            .map((patch) => Object.keys(patch)),
         })}`,
       );
       const proof = {
@@ -1796,7 +1802,11 @@ async function qualifyVisualizationMutationStability(page, inspector, fixture) {
   try {
     for (const target of targets) {
       await waitForInspectorRequestQuiet(page, fixture);
-      const targetRequestStart = fixture.requests.length;
+      const targetMutationStart = fixture.visualizationMutationBodies.length;
+      const targetMutationCount = () => fixture.visualizationMutationBodies
+        .slice(targetMutationStart)
+        .filter((patch) => inspectorVisualizationMutationTarget(patch) === target.label)
+        .length;
       await selectInspectorNode(page, inspector, target.nodeId, {
         owner: target.label === "Airbox" ? "airbox-visualization" : "object-visualization",
         label: target.label === "Airbox" ? "Airbox" : "Film",
@@ -1854,14 +1864,15 @@ async function qualifyVisualizationMutationStability(page, inspector, fixture) {
           ? page.waitForResponse(
               (response) => response.request().method() === "PATCH" &&
                 normalizeInspectorFixtureSessionPath(new URL(response.url()).pathname) ===
-                  "/v2/sessions/current/visualization/state",
+                  "/v2/sessions/current/visualization/state" &&
+                inspectorVisualizationMutationTarget(response.request().postDataJSON()) === target.label,
               { timeout: 10_000 },
             ).catch(() => null)
           : null;
         if (patchGate) fixture.visualizationPatchBarrier = patchGate.promise;
 
         try {
-          const requestCount = fixture.visualizationMutationBodies.length;
+          const requestCount = targetMutationCount();
           // Exercise one sampled component as well as display-only changes.
           const colorChoices = iteration === 1
             ? [{ label: "Component X", value: "component_x" }, { label: "Component Y", value: "component_y" }]
@@ -1889,11 +1900,11 @@ async function qualifyVisualizationMutationStability(page, inspector, fixture) {
           }
           if (patchGate) {
             await waitForFixtureCondition(
-              () => fixture.visualizationMutationBodies.length > requestCount,
+              () => targetMutationCount() > requestCount,
               "Object: visualization PATCH did not arrive with the response held.",
             );
             assert(
-              fixture.visualizationMutationBodies.length === requestCount + 1,
+              targetMutationCount() === requestCount + 1,
               "Object: expected a single visualization PATCH while the response is held.",
             );
           } else {
@@ -1955,10 +1966,7 @@ async function qualifyVisualizationMutationStability(page, inspector, fixture) {
       observations.push({
         target: target.label,
         interactions: target.iterations,
-        patchCount: fixture.requests
-          .slice(targetRequestStart)
-          .filter((request) => request === "PATCH /v2/sessions/current/visualization/state")
-          .length,
+        patchCount: targetMutationCount(),
       });
     }
     return observations;
@@ -5400,13 +5408,14 @@ async function installInspectorFixtureApi(page, fixture) {
     if (path === "/v2/sessions/current/visualization/state" && request.method() === "PATCH") {
       const patch = request.postDataJSON() ?? {};
       fixture.visualizationMutationBodies.push(patch);
-      const reject = fixture.visualizationPatchRejectOnce;
-      fixture.visualizationPatchRejectOnce = false;
+      const objectMutation = inspectorVisualizationMutationTarget(patch) === "Object";
+      const reject = objectMutation && fixture.visualizationPatchRejectOnce;
+      if (reject) fixture.visualizationPatchRejectOnce = false;
       if (!reject) {
         fixture.visualization = mergeInspectorVisualizationState(fixture.visualization, patch);
         fixture.visualization.revision += 1;
       }
-      if (fixture.visualizationPatchBarrier) {
+      if (objectMutation && fixture.visualizationPatchBarrier) {
         await fixture.visualizationPatchBarrier;
       } else if (fixture.visualizationPatchDelayMs > 0) {
         await new Promise((resolveDelay) => setTimeout(resolveDelay, fixture.visualizationPatchDelayMs));

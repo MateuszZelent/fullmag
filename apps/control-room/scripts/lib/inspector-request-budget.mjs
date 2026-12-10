@@ -42,3 +42,13 @@ function incrementCount(counts, key) {
   counts.set(key, count);
   return count;
 }
+
+// Object overrides are sent as a full list, including in Airbox updates.
+export function inspectorVisualizationMutationTarget(patch) {
+  if (typeof patch?.layers?.airbox?.bounds?.visible === "boolean") return "Airbox";
+  if (Array.isArray(patch?.overrides) && patch.overrides.some((override) =>
+    override?.scope === "object" && override.scope_id === "film" &&
+      typeof override.style?.surface_color_source === "string"
+  )) return "Object";
+  return null;
+}

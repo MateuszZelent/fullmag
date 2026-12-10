@@ -3598,11 +3598,16 @@ fn validate_scene_charge_contract(
         )));
     }
     let expected_engine = if reciprocal { "block_gmres" } else { "cg" };
+    const FEM_CHARGE_OPERATOR: &str = "fem_charge_conforming_h1_p1.transparent.v1";
+    let view_uses_fem = transport.conservative_current_view.is_some()
+        && (scene.study.requested_backend.eq_ignore_ascii_case("fem")
+            || (scene.study.requested_backend.eq_ignore_ascii_case("auto")
+                && solver.operator_version == FEM_CHARGE_OPERATOR));
     let expected_operator = if reciprocal {
         "fdm_coupled_charge_spin_fv_block_gmres.v1"
     } else if terminal_count != 0 || transport.conservative_current_source.is_some()
-        || transport.external_lead_preparation.is_some() || closed_loop {
-        "fem_charge_conforming_h1_p1.transparent.v1"
+        || transport.external_lead_preparation.is_some() || closed_loop || view_uses_fem {
+        FEM_CHARGE_OPERATOR
     } else if transport.structured_current_closure.is_some() {
         "fv_charge_harmonic_source_cut_v1"
     } else {
@@ -6465,6 +6470,20 @@ mod tests {
         }]))
         .unwrap();
         validate_scene_document(&scene).expect("complete external-lead shape must validate");
+
+        let crate::SceneCurrentTransport::Known(transport) = &mut scene.current_transports[0] else {
+            panic!("expected a recognized charge transport");
+        };
+        transport.solver.as_mut().unwrap().operator_version =
+            "fem_charge_conforming_h1_p1.transparent.v1".into();
+        scene.study.requested_backend = "fem".into();
+        validate_scene_document(&scene).expect("explicit FEM uses its H1 operator with external RT0");
+        scene.study.requested_backend = "auto".into();
+        validate_scene_document(&scene).expect("auto retains the declared FEM operator");
+        scene.study.requested_backend = "fdm".into();
+        let error = validate_scene_document(&scene)
+            .expect_err("explicit FDM cannot use the FEM operator");
+        assert!(error.message.contains("unsupported charge engine/version"));
     }
 
     #[test]

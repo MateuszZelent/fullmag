@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   createInspectorRequestBudgetState,
+  inspectorVisualizationMutationTarget,
   recordInspectorRequestBudget,
   resetInspectorDocumentBudget,
 } from "./lib/inspector-request-budget.mjs";
@@ -80,4 +81,25 @@ test("keeps mutation budgets scenario-scoped across document boundaries", () => 
   assert.equal(second.count, 2);
   assert.equal(second.cumulativeCount, 2);
   assert.equal(second.exceeded, true);
+});
+
+
+test("attributes each Inspector action using its payload even with a camera write in the same window", () => {
+  const colorChanges = ["orientation", "component_x", "solid", "orientation"].map(
+    (surface_color_source) => ({
+      overrides: [{ scope: "object", scope_id: "film", style: { surface_color_source } }],
+    }),
+  );
+  const camera = { camera: { projection: "orthographic" } };
+  const airbox = {
+    layers: { airbox: { bounds: { visible: false } } },
+    overrides: colorChanges.at(-1).overrides,
+  };
+  const mutations = [colorChanges[0], camera, ...colorChanges.slice(1), airbox];
+  assert.deepEqual(mutations.map(inspectorVisualizationMutationTarget), [
+    "Object", null, "Object", "Object", "Object", "Airbox",
+  ]);
+  assert.equal(inspectorVisualizationMutationTarget({
+    overrides: [{ scope: "object", scope_id: "different-object", style: { surface_color_source: "solid" } }],
+  }), null);
 });
