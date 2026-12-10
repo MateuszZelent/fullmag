@@ -67,6 +67,24 @@ jobs:
           cargo test --locked -p fullmag-runner --lib antenna_field_solution::closed_loop_identity_v2::affinity_tests
           cargo test --locked -p fullmag-api --bin fullmag-api-accepted-scheduler worker_failure_reason_
 
+      - name: Verify solver crash isolation and accepted step recovery
+        env:
+          RUST_MIN_STACK: 8388608
+        run: |
+          # Exercise every recovery boundary even if an earlier scenario fails.
+          failed=0
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::tests::signaled_solver_exit_stays_failed_until_an_explicit_retry -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor owned_worker_process::linux_cpu_affinity_tests::early_exit_proof_never_admits_a_live_child_or_consumes_its_wait_status -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::tests::started_solver_exit_137_does_not_schedule_automatic_retry -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::accepted_worker_exit_observation::tests::supervisor_loss_proof_requires_the_exact_persisted_cgroup_identity -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::accepted_worker_exit_observation::tests::committed_supervisor_loss_receipt_archives_active_proof_after_restart -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runtime-control --lib worker_cgroup::tests::recovered_tree_rejects_populated_cgroup_and_changed_child_inode -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::tests::durable_retry_decision_is_fenced_and_idempotent -- --exact || failed=1
+          cargo test --locked -p fullmag-runner --lib solver_recovery::tests --no-fail-fast || failed=1
+          cargo test --locked -p fullmag-runner --lib step_recovery --no-fail-fast || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib fdm::cpu::reference::tests::accepted_fdm_step_checkpoint_resumes_exactly_after_process_death -- --exact || failed=1
+          exit "$failed"
+
       - name: Test workspace resource limits and modal publication
         env:
           RUST_MIN_STACK: 8388608
@@ -286,16 +304,6 @@ jobs:
           cargo test -p fullmag-plan --lib preparation::tests::fdm_
           cargo test -p fullmag-api --bin fullmag-api docker_startup::tests
           cargo test --locked -p fullmag-api --bin fullmag-api stage_recovery --no-fail-fast
-          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::tests::signaled_solver_exit_stays_failed_until_an_explicit_retry -- --exact
-          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor owned_worker_process::linux_cpu_affinity_tests::early_exit_proof_never_admits_a_live_child_or_consumes_its_wait_status -- --exact
-          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::tests::started_solver_exit_137_does_not_schedule_automatic_retry -- --exact
-          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::accepted_worker_exit_observation::tests::supervisor_loss_proof_requires_the_exact_persisted_cgroup_identity -- --exact
-          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::accepted_worker_exit_observation::tests::committed_supervisor_loss_receipt_archives_active_proof_after_restart -- --exact
-          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runtime-control --lib worker_cgroup::tests::recovered_tree_rejects_populated_cgroup_and_changed_child_inode -- --exact
-          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::tests::durable_retry_decision_is_fenced_and_idempotent -- --exact
-          cargo test --locked -p fullmag-runner --lib solver_recovery::tests --no-fail-fast
-          cargo test --locked -p fullmag-runner --lib step_recovery --no-fail-fast
-          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib fdm::cpu::reference::tests::accepted_fdm_step_checkpoint_resumes_exactly_after_process_death -- --exact
           cargo test --locked -p fullmag-api --bin fullmag-api accepted_solver_profile:: --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_solver_profile:: --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api live_accepted_projection::operation_profile_projection_tests:: --no-fail-fast
