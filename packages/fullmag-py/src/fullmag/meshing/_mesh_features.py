@@ -28,6 +28,7 @@ class Feature:
     marker: int
     target_element_size_m: float
     kind: str
+    same_body_marker: int | None = None
 
     def __post_init__(self) -> None:
         start = tuple(float(value) for value in self.start_m)
@@ -49,6 +50,12 @@ class Feature:
             raise ValueError("air-gap features must use marker 0")
         if self.kind == "ferromagnet" and marker == 0:
             raise ValueError("ferromagnetic features must use a positive marker")
+        wall = self.same_body_marker
+        if wall is not None:
+            if (self.kind != "air_gap" or isinstance(wall, (bool, np.bool_))
+                    or not isinstance(wall, (int, np.integer)) or wall <= 0):
+                raise ValueError("same-body air clearances require a positive wall marker")
+            object.__setattr__(self, "same_body_marker", int(wall))
         if np.linalg.norm(np.asarray(end) - np.asarray(start)) <= 0.0:
             raise ValueError("feature endpoints must not coincide")
         object.__setattr__(self, "start_m", start)
@@ -574,12 +581,15 @@ def discover_features(
             distance = float(np.linalg.norm(endpoint - point))
             if distance <= epsilon:
                 continue
+            source_marker = target_surfaces[source_id].marker
+            target_marker = target_surfaces[target_id].marker
             feature_records.append((pair, Feature(
                 start_m=tuple(float(value) for value in point),
                 end_m=tuple(float(value) for value in endpoint),
                 marker=0,
                 target_element_size_m=distance / AIR_GAP_CELLS,
                 kind="air_gap",
+                same_body_marker=source_marker if source_marker == target_marker else None,
             )))
         feature_records.sort(key=lambda record: record[0])
         return [feature for _, feature in feature_records]
@@ -826,6 +836,7 @@ def measure_features(
             "feature_index": feature_index,
             "kind": feature.kind,
             "marker": feature.marker,
+            "same_body_marker": feature.same_body_marker,
             "start_m": list(feature.start_m),
             "end_m": list(feature.end_m),
             "feature_length_m": length,

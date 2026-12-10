@@ -333,7 +333,7 @@
       "id": "airbox-pilot",
       "path": "packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py",
       "symbol": "estimate_automatic_airbox",
-      "responsibility": "Estimate bounds and optional initial refinement targets on one pilot.",
+      "responsibility": "Estimate bounds and initial targets on the curvature-checked pilot.",
       "evidence_status": "source-check"
     },
     {

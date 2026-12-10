@@ -302,6 +302,27 @@ The initial size request uses 59% of the geometric chord limit to allow for
 the spread of realized edge lengths and orientations. The measured chord
 limits and field budgets above apply to every candidate.
 
+For opposing air interfaces of the same magnetic body, the pilot retains the
+wall marker separately from the air marker 0. If the sampled clearance $w$
+is smaller than the study's nominal magnetic edge size $h_{\max}$, the
+surface facets can substantially underestimate the aperture. In that case
+one additional pilot limits the curvature factor to 0.60 or the tighter
+authored value. All field sources, probes and normal segments are then
+recomputed. Both pilots use the same screening rule during preview.
+A lost cavity marker interrupts preparation. A gap between separate bodies
+cannot stand in for a missing same-body clearance.
+
+For such a narrow air passage the initial target is $t=0.59 w/(2 N_a)$
+with $N_a=4$. Its transverse footprint uses $b=N_a t$. In the affected
+magnet, $b=\min(\ell, N_m h_*)$, where $\ell$ is the measured normal length,
+$N_m=3$ and $h_*$ is the local thickness/curvature limit, all lengths in
+metres. Elsewhere $b=\ell$. Each axis of the segment box receives a margin
+$1.5 t + 0.65 b \sqrt{1-n_i^2}$ for unit normal $\mathbf n$ and local
+size request $t$. This limits lateral propagation of a small curvature
+target along a long strip. The full normal is still tested for coverage
+and maximum chord. These are sizing heuristics. Finite sampling can miss
+a small defect that the first surface mesh or its sampled normals omit.
+
 When automatic air sizing is enabled, Prepare compares growth hints $g=1.50$
 and $g=1.30$ on the same box, starting from identical local constraints.
 Each profile receives up to two local corrections, independently. A gentler
@@ -395,7 +416,7 @@ set and the selected box. It does not certify a global optimum.
 | `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `_select_grading` | Rank budget-compliant graded meshes and retain their measured errors. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_field_mesh_size.py` | `air_neighbor_growth` | Measure growth across shared air faces on the realized mesh. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `realize_automatic_mesh` | Local controls, candidate selection and evidence. | Source check |
-| `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `estimate_automatic_airbox` | Estimate bounds and optional initial refinement targets on one pilot. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `estimate_automatic_airbox` | Estimate bounds and initial targets on the curvature-checked pilot. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `_effective_settings` | Read realized local fields and resolved settings from the selected mesh. | Source check |
 | `crates/fullmag-api/src/router_v2/handlers/meshing/mesh.rs` | `estimate_mesh_airbox` | Estimate bounds for the current committed scene revision. | Source check |
 | `crates/fullmag-api/src/router_v2/handlers/meshing/mesh.rs` | `get_mesh_shared_domain_report` | Publish automatic sizing evidence with the mesh revision. | Source check |

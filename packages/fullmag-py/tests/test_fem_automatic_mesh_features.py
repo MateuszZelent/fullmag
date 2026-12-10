@@ -86,6 +86,7 @@ def test_air_gap_discovery_finds_opposed_walls_inside_one_concave_body():
     gaps = [feature for feature in features if feature.kind == "air_gap"]
     assert gaps
     assert all(feature.marker == 0 for feature in gaps)
+    assert all(feature.same_body_marker == 1 for feature in gaps)
     assert all(np.isclose(feature.target_element_size_m, 0.05) for feature in gaps)
     assert any(
         np.isclose(abs(feature.end_m[0] - feature.start_m[0]), 0.2)

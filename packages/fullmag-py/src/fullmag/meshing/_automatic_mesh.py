@@ -25,7 +25,8 @@ from ._mesh_features import AIR_GAP_CELLS, MAGNETIC_LAYER_CELLS, discover_featur
 from ._mesh_targets import SharedDomainBuildReport, _resolve_requested_partition_hmaxs
 
 
-ALGORITHM = "fullmag.automatic-fem-mesh.v5"
+ALGORITHM = "fullmag.automatic-fem-mesh.v6"
+CAVITY_PILOT_CURVATURE = 0.60
 GROWTH_PROFILES = (1.50, 1.30, 1.15)
 MAX_PROFILE_ATTEMPTS = 3
 DEFAULT_FIELD_ATOL = 1000.0
@@ -97,17 +98,29 @@ def _probe_cells(mesh, mask, *, near_points=None, count=MAX_FIELD_PROBES):
     return indices[order[ranks]]
 
 
-def _size_for_normal(feature, owner, factor=0.59):
+def _subcell_cavity(feature, hmax):
+    return (feature.same_body_marker is not None
+            and AIR_GAP_CELLS * feature.target_element_size_m < hmax)
+
+
+def _size_for_normal(feature, owner, factor=0.59, *, confined=False):
     # Leave room for variation in Tet4 chords around the requested Gmsh
     # size. Acceptance still uses the full measured gap and thickness limits.
     start, end = np.asarray(feature.start_m), np.asarray(feature.end_m)
     span = np.linalg.norm(end - start)
     direction = (end - start) / span
     target = float(feature.target_element_size_m) * factor
-    # Cover neighboring points on a pilot facet, while restricting the
-    # minimum size to a shallow band outside the measured normal.
+    # A long ray from a small bore can reach the opposite end of the
+    # strip. Bound its transverse influence by the local curvature scale.
+    footprint = span
+    if confined:
+        if feature.kind == "air_gap":
+            target *= 0.5
+            footprint = AIR_GAP_CELLS * target
+        else:
+            footprint = min(span, MAGNETIC_LAYER_CELLS * feature.target_element_size_m)
     tangent_extent = np.sqrt(np.maximum(0.0, 1.0 - direction**2))
-    margin = 1.5 * target + 0.65 * span * tangent_extent
+    margin = 1.5 * target + 0.65 * footprint * tangent_extent
     return LocalSize(owner, np.minimum(start, end) - margin,
                      np.maximum(start, end) + margin, target, feature.kind)
 
@@ -289,7 +302,7 @@ def _discover(mesh, air_markers, body_markers):
 
 
 def _feature_namespace(features):
-    return {(feature.kind, feature.marker) for feature in features}
+    return {(feature.kind, feature.same_body_marker or feature.marker) for feature in features}
 
 
 def _geometry_report(report):
@@ -436,7 +449,7 @@ def _pilot_proposal(sizes, *, features, selected_bodies, object_ids, targets, un
 def estimate_automatic_airbox(geometries, hints, *, universe, workflow, source_inputs,
                               materials, object_ids, build, per_object_recipes=None,
                               include_mesh_proposal=False):
-    """Run one bounded pilot, optionally sampling initial local targets."""
+    """Estimate bounds on a screened pilot, optionally sampling initial local targets."""
     settings = _pilot_workflow(workflow, include_mesh_proposal)
     proposal = dict(universe or {})
     proposal.pop("size", None)
@@ -526,10 +539,14 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
         raise ValueError("automatic FEM mesh requires positive clearance on all open faces")
     far = float(base.get("airbox_hmax") or max(hints.hmax, np.max(span) / 5))
     pilot_universe = _universe(base, pilot_low, pilot_high, far, automatic_air=False)
-    pilot, rows, pilot_report = build(pilot_universe, workflow)
-    if pilot_report.degraded or np.any(pilot.cell_types != "tet4"):
-        raise ValueError("automatic mesh preparation requires the conforming OCC Tet4 route")
-    marker_by_name = {item["geometry_name"]: item["marker"] for item in rows}
+
+    def build_pilot(box):
+        mesh, rows, report = build(box, workflow)
+        if report.degraded or np.any(mesh.cell_types != "tet4"):
+            raise ValueError("automatic mesh preparation requires the conforming OCC Tet4 route")
+        return mesh, {item["geometry_name"]: item["marker"] for item in rows}
+
+    pilot, marker_by_name = build_pilot(pilot_universe)
     name_by_marker = {marker: name for name, marker in marker_by_name.items()}
     name_by_id = {object_id: name for name, object_id in object_ids.items()}
     selected_bodies = set()
@@ -539,7 +556,29 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
         selected_bodies.add(name_by_id[object_id])
     air_markers = set(marker_by_name.values()) if do_air else set()
     body_markers = {marker_by_name[name] for name in selected_bodies}
-    features = _discover(pilot, air_markers, body_markers)
+
+    def inspect_pilot(mesh):
+        # For body-only sizing, use the air rays to detect concavity without
+        # applying any of their size requests to the manual air domain.
+        observed = _discover(mesh, air_markers or body_markers, body_markers)
+        return observed, {f.same_body_marker for f in observed if _subcell_cavity(f, hints.hmax)}
+
+    features, cavity_markers = inspect_pilot(pilot)
+    screen_tetrahedra = int(pilot.n_elements)
+    curvature = pilot_universe.get("airbox_curvature_factor")
+    if cavity_markers and (curvature is None or curvature > CAVITY_PILOT_CURVATURE):
+        curvature = CAVITY_PILOT_CURVATURE
+        pilot, refined_markers = build_pilot({**pilot_universe, "airbox_curvature_factor": curvature})
+        if refined_markers != marker_by_name:
+            raise ValueError("curvature pilot changed magnetic marker identities")
+        features, refined_cavities = inspect_pilot(pilot)
+        # Better faceting can move a measured aperture above hmax. Losing
+        # its wall identity altogether makes the pilot unreliable.
+        if not cavity_markers.issubset({f.same_body_marker for f in features}):
+            raise ValueError("curvature pilot lost a sampled same-body clearance")
+        cavity_markers = refined_cavities
+    if not do_air:
+        features = [f for f in features if f.kind == "ferromagnet"]
     sampled_names = materials if do_air else sorted(selected_bodies)
     samples = list(_samples(pilot, marker_by_name, sampled_names, source_inputs, materials))
     air_sizes = []
@@ -591,8 +630,13 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
             pilot, reference, field_anchors, resolution_atol, resolution_rtol,
         )
 
-    sizes = [_size_for_normal(f, AIR_OWNER if f.kind == "air_gap" else name_by_marker[f.marker])
-             for f in features]
+    def normal_size(feature, factor=0.59):
+        if feature.kind == "air_gap":
+            return _size_for_normal(feature, AIR_OWNER, factor, confined=_subcell_cavity(feature, hints.hmax))
+        return _size_for_normal(feature, name_by_marker[feature.marker], factor,
+                                confined=feature.marker in cavity_markers)
+
+    sizes = [normal_size(feature) for feature in features]
     body_sizes, body_report = _body_sizes(pilot, samples, selected_bodies, float(hints.hmax))
     sizes.extend(body_sizes)
     sizes.extend(air_sizes)
@@ -645,10 +689,7 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
             )
         for row in failed:
             feature = final_features[row["feature_index"]]
-            corrections.append(_size_for_normal(
-                feature, AIR_OWNER if feature.kind == "air_gap" else name_by_marker[feature.marker],
-                factor=0.56 / (1.3 ** refinement),
-            ))
+            corrections.append(normal_size(feature, factor=0.56 / (1.3 ** refinement)))
         return measurements, field, corrections
 
     rates = _growth_rates(base, automatic_air=do_air)
@@ -671,6 +712,11 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
         "geometry": _geometry_report(best.measurements),
         "texture_pilot": body_report,
         "pilot_tetrahedra": int(pilot.n_elements),
+        "cavity_screen": {
+            "initial_tetrahedra": screen_tetrahedra,
+            "subcell_body_markers": sorted(cavity_markers),
+            "pilot_curvature_factor": curvature,
+        },
         "potential_order": 2 if do_air else None,
         "max_potential_dofs": budget,
         "effective_settings": _effective_settings(
