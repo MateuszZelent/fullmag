@@ -65,7 +65,7 @@ jobs:
       - name: Install Python package
         run: |
           python -m pip install 'pytest>=9,<10'
-          python -m pip install -e 'packages/fullmag-py[meshing,figures]'
+          python -m pip install -e 'packages/fullmag-py[meshing,figures]' 'gmsh==4.15.2'
 
       - name: Verify sampled FFT, PSD and linewidth contracts
         run: >-
@@ -103,7 +103,12 @@ jobs:
       - name: Run FEM airbox sizing and exact-layer mesh regressions
         run: |
           python -c "import gmsh"
-          python -m pytest -q scripts/test_box_layered_airbox_mesh.py packages/fullmag-py/tests/test_fem_automatic_airbox_estimate.py
+          python -m pytest -q \
+            scripts/test_box_layered_airbox_mesh.py \
+            packages/fullmag-py/tests/test_fem_automatic_airbox_estimate.py \
+            packages/fullmag-py/tests/test_fem_automatic_box_reference.py \
+            packages/fullmag-py/tests/test_fem_automatic_mesh_authoring.py \
+            packages/fullmag-py/tests/test_fem_automatic_thin_film.py
 
       - name: Run Göbel 2019 bimeron reproducibility contracts
         run: >-
