@@ -328,8 +328,15 @@ bool finite_angle_nonlinear_macrospin_continues_through_fold()
     char error[512]{};
     const ConservativeOrbitStatus mismatch_status = correct_conservative_orbit_palc(
         problem, previous, mismatched_anchor, step, &rejected, error, sizeof(error));
-    passed &= check(mismatch_status == ConservativeOrbitStatus::invalid_input,
+    passed &= check(mismatch_status == ConservativeOrbitStatus::invalid_input &&
+                        !rejected.retryable_palc_failure,
                     "PALC must reject an anchor with a different physics fingerprint");
+
+    const auto excessive_step = correct_conservative_orbit_palc(
+        problem, previous, current, 1.0e4, &rejected, error, sizeof(error));
+    passed &= check(excessive_step == ConservativeOrbitStatus::nonlinear_solve_failed &&
+                        rejected.retryable_palc_failure && !rejected.certified,
+                    "an out-of-domain frequency predictor must permit a shorter PALC step");
 
     ConservativeOrbitResult after_fold{};
     error[0] = '\0';

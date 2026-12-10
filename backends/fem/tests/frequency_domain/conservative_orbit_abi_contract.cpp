@@ -146,6 +146,34 @@ void solve_finite_cone_on_native_mesh() {
               backend.get(), FULLMAG_FEM_OBSERVABLE_M, copied.data(), copied.size()) == FULLMAG_FEM_OK,
           "Failed to read the accepted magnetization after orbit computation");
     check(copied == reference, "The orbit solver altered the accepted magnetization");
+
+    fullmag_fem_stage_transport_callback_v1 torque{};
+    torque.abi_version = FULLMAG_FEM_STAGE_TRANSPORT_CALLBACK_ABI_VERSION;
+    torque.struct_size = sizeof(torque);
+    torque.evaluate = [](void *, const double *, uint64_t, double, uint64_t,
+                         double *, uint64_t, uint64_t *, char *, uint64_t) { return 1; };
+    check(fullmag_fem_backend_set_stage_transport_callback_v1(backend.get(), &torque) == FULLMAG_FEM_OK,
+          fullmag_fem_backend_last_error(backend.get()));
+    check(fullmag_fem_backend_solve_conservative_orbit_v1(
+              backend.get(), &request, out.data(), out.size(), &result) == FULLMAG_FEM_ERR_UNAVAILABLE,
+          "An active transport torque must not be omitted from an accepted conservative orbit");
+    check(fullmag_fem_backend_set_stage_transport_callback_v1(backend.get(), nullptr) == FULLMAG_FEM_OK,
+          fullmag_fem_backend_last_error(backend.get()));
+
+    const auto accepted_samples = out;
+    int polls = 0;
+    check(fullmag_fem_backend_set_interrupt_poll(
+              backend.get(), [](void *count) { return ++*static_cast<int *>(count) >= 2 ? 1 : 0; },
+              &polls) == FULLMAG_FEM_OK, "Failed to register an interrupt callback");
+    check(fullmag_fem_backend_solve_conservative_orbit_v1(
+              backend.get(), &request, out.data(), out.size(), &result) == FULLMAG_FEM_ERR_INTERRUPTED,
+          "An interrupted orbit must use the native cancelled status");
+    check(out == accepted_samples, "An interrupted orbit must not write new phase samples");
+    check(fullmag_fem_backend_set_interrupt_poll(backend.get(), nullptr, nullptr) == FULLMAG_FEM_OK,
+          "Failed to clear the interrupt callback");
+    check(fullmag_fem_backend_solve_conservative_orbit_v1(
+              backend.get(), &request, out.data(), out.size(), &result) == FULLMAG_FEM_OK,
+          fullmag_fem_backend_last_error(backend.get()));
 }
 
 } // namespace

@@ -710,7 +710,7 @@ bool validate_palc_anchors(
     return true;
 }
 
-bool configure_palc(
+ConservativeOrbitStatus configure_palc(
     ResidualWorkspace &workspace,
     const ConservativeOrbitResult &previous,
     const ConservativeOrbitResult &current,
@@ -721,7 +721,7 @@ bool configure_palc(
     if (!std::isfinite(arclength_step) || arclength_step <= 0.0) {
         write_message(error, error_capacity,
                       "PALC arclength step must be positive and finite");
-        return false;
+        return ConservativeOrbitStatus::invalid_input;
     }
     const std::size_t coefficient_count = workspace.state_count - 2u;
     std::vector<double> aligned_previous;
@@ -731,7 +731,7 @@ bool configure_palc(
             workspace.normalized_weights, aligned_previous)) {
         write_message(error, error_capacity,
                       "failed to phase-align the two PALC orbit anchors");
-        return false;
+        return ConservativeOrbitStatus::invalid_input;
     }
     const double previous_projected_action = projected_action_normalized(
         aligned_previous.data(), workspace.problem.harmonics,
@@ -753,7 +753,7 @@ bool configure_palc(
         current_action_error > workspace.problem.residual_rtol) {
         write_message(error, error_capacity,
                       "PALC anchor dense action does not match its projected Fourier action");
-        return false;
+        return ConservativeOrbitStatus::invalid_input;
     }
 
     workspace.q_seed_coefficients = current.q_coefficients_aos;
@@ -764,7 +764,7 @@ bool configure_palc(
             workspace.q_seed, workspace.q_seed_derivative)) {
         write_message(error, error_capacity,
                       "current PALC anchor has non-finite Fourier coordinates");
-        return false;
+        return ConservativeOrbitStatus::invalid_input;
     }
     workspace.phase_speed = phase_speed_from_coefficients(
         workspace.q_seed_coefficients.data(), workspace.problem.harmonics,
@@ -775,7 +775,7 @@ bool configure_palc(
         workspace.target_action_normalized <= 0.0) {
         write_message(error, error_capacity,
                       "PALC current anchor must be nonstationary with positive action");
-        return false;
+        return ConservativeOrbitStatus::invalid_input;
     }
 
     const double frequency_scale = workspace.problem.frequency_seed_rad_s;
@@ -801,7 +801,7 @@ bool configure_palc(
     if (!std::isfinite(secant_norm_sq) || secant_norm_sq <= 1.0e-24) {
         write_message(error, error_capacity,
                       "PALC anchors do not define a nonstationary oriented branch tangent");
-        return false;
+        return ConservativeOrbitStatus::invalid_input;
     }
     const double inverse_norm = 1.0 / std::sqrt(secant_norm_sq);
     for (double &component : workspace.palc_tangent_q) {
@@ -824,10 +824,10 @@ bool configure_palc(
         !std::isfinite(workspace.palc_predictor_action)) {
         write_message(error, error_capacity,
                       "PALC predictor is non-finite or has nonpositive frequency");
-        return false;
+        return ConservativeOrbitStatus::nonlinear_solve_failed;
     }
     workspace.palc_mode = true;
-    return true;
+    return ConservativeOrbitStatus::success;
 }
 
 double palc_hyperplane_residual(
@@ -1537,11 +1537,17 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
             return ConservativeOrbitStatus::invalid_input;
         }
         ResidualWorkspace workspace(resolved);
-        if (continuation != nullptr && !configure_palc(
+        if (continuation != nullptr) {
+            const auto configuration = configure_palc(
                 workspace, *continuation->previous_anchor,
                 *continuation->current_anchor, continuation->arclength_step,
-                error_message, error_capacity)) {
-            return ConservativeOrbitStatus::invalid_input;
+                error_message, error_capacity);
+            if (configuration != ConservativeOrbitStatus::success) {
+                if (configuration == ConservativeOrbitStatus::nonlinear_solve_failed) {
+                    mark_retryable_palc_failure();
+                }
+                return configuration;
+            }
         }
         if (workspace.state_count != state_count ||
             !std::isfinite(workspace.phase_speed) || workspace.phase_speed <= 1.0e-12 ||
@@ -1662,10 +1668,7 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
                     static_cast<long long>(diagnostics.iterations));
             }
             (void)error_handler.pop();
-            if (!std::isfinite(projected_error) ||
-                projected_error > projected_tolerance) {
-                mark_retryable_palc_failure();
-            }
+            mark_retryable_palc_failure();
             return ConservativeOrbitStatus::nonlinear_solve_failed;
         }
 
@@ -1681,6 +1684,7 @@ static ConservativeOrbitStatus solve_conservative_orbit_impl(
             write_message(error_message, error_capacity,
                           "solved angular frequency is non-finite or nonpositive");
             (void)error_handler.pop();
+            mark_retryable_palc_failure();
             return ConservativeOrbitStatus::nonlinear_solve_failed;
         }
         out_result->q_coefficients_aos.assign(state.begin(), state.begin() +

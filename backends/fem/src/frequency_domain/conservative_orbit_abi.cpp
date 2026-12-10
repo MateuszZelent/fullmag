@@ -10,6 +10,7 @@ void fullmag_fem_set_handle_error(fullmag_fem_backend *handle, const std::string
 #if FULLMAG_HAS_MFEM_STACK && FULLMAG_FEM_WITH_SLEPC
 #include "cpu/frequency_domain/nonlinear/conservative_orbit.hpp"
 #include "cpu/frequency_domain/nonlinear/fem_orbit_field.hpp"
+#include "cpu/mfem/runtime/interrupt.hpp"
 
 #include <algorithm>
 #include <array>
@@ -87,6 +88,11 @@ int fullmag_fem_backend_solve_conservative_orbit_v1(
             fullmag_fem_set_handle_error(handle, "Conservative FEM orbit mesh/frame lengths do not match");
             return FULLMAG_FEM_ERR_INVALID;
         }
+        ctx.interrupt.step_interrupted = false;
+        if (poll_interrupt(ctx)) {
+            fullmag_fem_set_handle_error(handle, "Conservative FEM orbit interrupted");
+            return FULLMAG_FEM_ERR_INTERRUPTED;
+        }
         nonlinear::FemOrbitField field(ctx);
         std::string field_error;
         if (!field.prepare(field_error)) {
@@ -126,6 +132,10 @@ int fullmag_fem_backend_solve_conservative_orbit_v1(
         fd::ConservativeOrbitResult result{};
         std::array<char, 1024> error{};
         const auto status = fd::solve_conservative_orbit(problem, &result, error.data(), error.size());
+        if (ctx.interrupt.step_interrupted || poll_interrupt(ctx)) {
+            fullmag_fem_set_handle_error(handle, "Conservative FEM orbit interrupted");
+            return FULLMAG_FEM_ERR_INTERRUPTED;
+        }
         if (status != fd::ConservativeOrbitStatus::success) {
             fullmag_fem_set_handle_error(handle, error[0] == '\0' ? "Conservative FEM orbit solve failed" : error.data());
             return status == fd::ConservativeOrbitStatus::invalid_input

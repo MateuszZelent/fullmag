@@ -32,7 +32,8 @@ bool FemOrbitField::prepare(std::string &error) {
         ctx.stt.slonczewski_enabled || ctx.sot.enabled || ctx.thermal_brown.temperature != 0.0 ||
         ctx.oersted.has_cylinder || ctx.oersted.has_explicit_field ||
         ctx.oersted.has_scaled_basis_field || ctx.oersted.has_stage_callback ||
-        ctx.tunnel_transport.enabled || ctx.tier2_spin_transport.enabled ||
+        ctx.stage_transport.has_stage_callback || ctx.tunnel_transport.enabled ||
+        ctx.tier2_spin_transport.enabled ||
         ctx.magnetoelastic.enabled || ctx.cpu_mechanics != nullptr || ctx.gpu_mechanics != nullptr) {
         error = "Conservative FEM orbit requires static magnetic fields and disabled transport and magnetomechanics";
         return false;
