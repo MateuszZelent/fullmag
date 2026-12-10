@@ -201,11 +201,11 @@ bool context_preflight_single_grid_workspace(
     constexpr uint64_t h_oe_static_vector_fields = 1;
     vector_field_count += h_oe_static_vector_fields;
 
-    // Base solver fields, scalar energy density, and both four-slot snapshot
-    // pools are mandatory setup-owned device storage.
-    constexpr uint64_t snapshot_vector_fields =
+    // Scientific field snapshots are always reserved. Live-preview slots are
+    // setup-owned when the caller enables them.
+    const uint64_t snapshot_vector_fields =
         kFdmAsyncFieldSnapshotPoolCapacity +
-        kFdmAsyncPreviewSnapshotPoolCapacity;
+        (ctx.enable_async_preview_pool ? kFdmAsyncPreviewSnapshotPoolCapacity : 0);
     const uint64_t scalar_component_count =
         3 * (vector_field_count + snapshot_vector_fields) + 1;
     if (!add_product(scalar_component_count, component_bytes)) return false;
@@ -3655,7 +3655,7 @@ bool context_alloc_device(Context &ctx) {
     cudaMemset(ctx.energy_density, 0, bytes);
 
     if (!initialize_async_field_snapshot_pool(ctx)) return false;
-    if (!initialize_async_preview_snapshot_pool(ctx)) {
+    if (ctx.enable_async_preview_pool && !initialize_async_preview_snapshot_pool(ctx)) {
         destroy_async_field_snapshot_pool(ctx);
         return false;
     }
@@ -8515,6 +8515,10 @@ AsyncPreviewSnapshot *context_begin_async_preview_snapshot(
     uint32_t z_origin,
     uint32_t z_stride)
 {
+    if (!ctx.enable_async_preview_pool) {
+        ctx.last_error = "asynchronous preview pool disabled at CUDA FDM setup";
+        return nullptr;
+    }
     if (preview_nx == 0 || preview_ny == 0 || preview_nz == 0 || z_stride == 0 || z_origin >= ctx.nz) {
         ctx.last_error = "invalid preview snapshot dimensions";
         return nullptr;

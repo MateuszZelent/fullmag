@@ -62,6 +62,9 @@ struct VectorPotentialResult {
     std::string boundary_gauge_variant;
 };
 
+/// Certify the bounded conforming airbox before assembling an OE-F2 operator.
+bool has_trivial_vector_potential_topology(const mfem::Mesh &mesh);
+
 class VectorPotentialSolver {
 public:
     static constexpr const char *operator_version =

@@ -2166,6 +2166,22 @@ class ScientificGateTests(unittest.TestCase):
                     places=6,
                 )
 
+    def test_gpu_comsol_source_requires_device_evidence(self):
+        manifest = {"validation": {
+            "dispersion_frequency_source": gate.NUMERIC_FREQUENCY_SOURCE,
+            "dynamic_demag_operator_source": "numeric_modal_solver",
+        }}
+        for model in ("floquet_airbox_gpu_augmented_cudss", "k0_poisson_airbox_gpu_augmented_cudss"):
+            gpu = {"solver_model": model, "production_native_solver_available": True,
+                   "execution_lane": "production_gpu", "fallback_used": False,
+                   "device_residency_verified": True}
+            for overrides, valid in (({}, True), ({"execution_lane": "production_cpu"}, False),
+                                     ({"fallback_used": True}, False), ({"device_residency_verified": None}, False)):
+                with self.subTest(model=model, overrides=overrides):
+                    reasons = []
+                    gate._validate_numeric_source(manifest, {**gpu, **overrides}, "c1", reasons)
+                    self.assertEqual(not reasons, valid, reasons)
+
     def test_comparison_label_cannot_override_missing_native_execution(self):
         for changes in ({"production_native_solver_available": False}, {"validation_only": True}):
             with self.subTest(changes=changes):

@@ -103,17 +103,28 @@ a doubled grid along a remaining open in-plane axis. Fold the
 images directly into centred lags and fill the reflected lags by
 tensor parity. Intermediate tensor storage has the shape of the
 padded convolution and is independent of the number of replicas.
-The standard XY workspace has shape $(N_x,N_y,2)$.
+The doubly periodic XY workspace has shape $(N_x,N_y,2)$.
+For a single cell through open Z and exactly one periodic lateral
+axis, the only physical Z lag is zero. The former doubled kernel and
+padded magnetization both have a zero-valued second plane. Using one
+plane preserves the convolution on the film, the finite replica sum,
+the near-field integrals, the distant-pair approximation, and the SI
+field units. The resolved FFT shape and the byte estimate record one
+Z plane for this case. Replan a stored resolved two-plane execution
+plan for this geometry before replaying it on the new runtime.
 
 (single-layer-dipolar-implementation-mapping)=
 #### CPU and CUDA
 
 The CPU reference and native single-grid CUDA FDM use the same
-host tensor sums. The dedicated centred XY CUDA path and the
-standard CPU workspace both pad the one-layer transform to two
-planes in Z. The CUDA precision and admission policies still
-apply. The shared XY builder reports unsupported cell geometry
-before FFT planning.
+host tensor sums. The dedicated centred XY CUDA path and the CPU
+workspace both use two planes for the doubly periodic layout. In the
+mixed lateral case, the explicit single Z plane selects the existing
+two-dimensional CUDA transform. CPU checks compare the convolution
+against the doubled layout for both orientations. The CUDA parity
+check verifies the device FFT shape, field and energy. The CUDA
+precision and admission policies still apply. The shared XY builder
+reports unsupported cell geometry before FFT planning.
 
 ### 3.2 FEM and hybrid
 
@@ -218,5 +229,8 @@ truncated-image realizations require a separate geometry audit.
 | crates/fullmag-engine/src/fdm/cpu/fft.rs | one_layer_xy_periodic_images_report_unsupported_cpu_geometry | Check that invalid geometry returns an error from a CPU field observation. |
 | crates/fullmag-fdm-demag/src/newell.rs | point_dipole_pair_tensor | Evaluate the distant equal-cell tensor with its point-dipole limit. |
 | crates/fullmag-engine/src/fdm/cpu/fft.rs | one_layer_periodic_images_preserve_demag_tensor_at_long_lags | Check the distant diagonal and off-diagonal tensor terms. |
+| crates/fullmag-ir/src/execution.rs | mixed_lateral_periodic_workspace_uses_one_open_z_plane | Check the resolved one-plane layout and workspace bytes for a single periodic lateral axis. |
+| crates/fullmag-engine/src/fdm/cpu/fft.rs | mixed_single_layer_convolution_matches_legacy_zero_padding | Compare CPU demagnetization from the one-plane and doubled layouts for both lateral orientations. |
+| crates/fullmag-runner/src/fdm/gpu/cuda/native.rs | native_fdm_periodic_truncated_demag_matches_cpu_reference_when_cuda_is_available | Require device FFT shape, field and energy parity with CPU for the supported lateral layouts. |
 | packages/fullmag-py/src/fullmag/model/problem.py | class FdmPbc | Normalize axes and author the finite truncated image count. |
 | crates/fullmag-ir/src/execution.rs | resolve_periodic_images | Resolve explicit/default replica counts for the solver. |

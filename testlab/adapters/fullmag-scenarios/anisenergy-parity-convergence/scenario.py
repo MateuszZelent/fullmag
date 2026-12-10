@@ -14,7 +14,7 @@ DT = 20.0e-15
 
 study = fm.study("anisenergy_parity_convergence")
 study.engine("fdm")
-study.device("gpu", precision="double")
+study.device("auto", precision="double")
 study.mode("strict")
 
 study.universe(

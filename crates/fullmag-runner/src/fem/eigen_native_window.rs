@@ -4125,6 +4125,14 @@ fn insert_native_poisson_airbox_hardened_contract(
         {
             Some(q.max(phi).max(gauge))
         }
+        (Some(q), Some(phi), None)
+            if floquet_gpu
+                && [q, phi]
+                    .iter()
+                    .all(|value| value.is_finite() && *value >= 0.0) =>
+        {
+            Some(q.max(phi))
+        }
         _ => None,
     };
     let certification_tolerance = diagnostics_number(diagnostics, "residual_tolerance")

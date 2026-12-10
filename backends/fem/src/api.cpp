@@ -4852,6 +4852,23 @@ FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_with_mtj_extension
     return fullmag_fem_modal_eigen_solve_impl(request, false, nullptr, mtj_extension);
 }
 
+int fullmag_fem_modal_gpu_path_cache_begin_v1(void)
+{
+#if FULLMAG_HAS_MFEM_STACK && FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_FEM_WITH_SLEPC && FULLMAG_FEM_CUDSS_SHIFT_ENABLED
+    return fullmag::fem::frequency_domain::begin_modal_gpu_path_cache()
+        ? FULLMAG_FEM_OK : FULLMAG_FEM_ERR_INVALID;
+#else
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+#endif
+}
+
+void fullmag_fem_modal_gpu_path_cache_end_v1(void)
+{
+#if FULLMAG_HAS_MFEM_STACK && FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_FEM_WITH_SLEPC && FULLMAG_FEM_CUDSS_SHIFT_ENABLED
+    fullmag::fem::frequency_domain::end_modal_gpu_path_cache();
+#endif
+}
+
 int fullmag_fem_modal_eigen_solve_v20_with_runtime_scope(
     const FullmagFemModalEigenRequest *request,
     FullmagFemFrequencyDomainResultV20 *out_result,
@@ -6801,6 +6818,28 @@ int fullmag_fem_backend_set_stage_oersted_callback_v1(
     std::string error;
     if (!fullmag::fem::configure_oersted_stage_callback(
             handle->context, callback, error)) {
+        fullmag_fem_set_handle_error(handle, error);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    handle->last_error.clear();
+    fullmag_fem_clear_global_error();
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_set_oersted_scaled_field_v1(
+    fullmag_fem_backend *handle,
+    const double *basis_h_xyz,
+    uint64_t basis_h_len,
+    const fullmag_fem_sot_envelope_desc *envelope)
+{
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_set_oersted_scaled_field_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::string error;
+    if (!fullmag::fem::configure_oersted_scaled_field(
+            handle->context, basis_h_xyz, basis_h_len, envelope, error)) {
         fullmag_fem_set_handle_error(handle, error);
         return FULLMAG_FEM_ERR_INVALID;
     }

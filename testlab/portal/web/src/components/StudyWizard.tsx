@@ -101,7 +101,7 @@ D = ALPHA * GAMMA / (1.0 + ALPHA * ALPHA) * 2.0 * A1 / (MU0 * MS1)
 
 study = fm.study("regional_exchange_spatial_convergence")
 study.engine("fdm")
-study.device("gpu", precision="double")
+study.device("auto", precision="double")
 study.mode("strict")
 
 study.universe(
@@ -122,11 +122,11 @@ rod.m = fm.init.SampledMagnetization(
 )
 
 right_half = rod.add_region(
+    "right_half",
     fm.Box(L / 2.0, W, W).translate((L / 4.0, 0.0, 0.0)),
-    name="right_half",
 )
-right_half.Ms = MS2
-right_half.Aex = A2
+right_half.material.Ms = MS2
+right_half.material.Aex = A2
 
 study.exchange()
 study.disable_demag()
@@ -158,44 +158,75 @@ def compute_observables(results: list[dict]) -> dict:
     energy_relative = abs(energies[-1] - e_exact) / abs(e_exact)
 
     m_raw = list(getattr(res, "final_magnetization", ()) or ())
-    n_pts = max(len(m_raw), 1)
+    m_vecs = [(float(v[0]), float(v[1]), float(v[2])) for v in m_raw]
+    if len(m_vecs) < 2:
+        raise RuntimeError(
+            "Fullmag result missing final_magnetization field vectors "
+            f"(got {len(m_vecs)}, expected >= 2); cannot evaluate spatial field or amplitude error."
+        )
+
+    n_pts = len(m_vecs)
     sample_dx = L / n_pts
     xs = [(i + 0.5) * sample_dx for i in range(n_pts)]
-    m_vecs = [(float(v[0]), float(v[1]), float(v[2])) for v in m_raw]
 
-    amplitude_relative = 0.0
-    field_relative_l2 = 0.0
-    norm_error = 0.0
-    if len(m_vecs) >= 2:
-        norm_error = max(abs(sqrt(v[0] ** 2 + v[1] ** 2 + v[2] ** 2) - 1.0) for v in m_vecs)
-        num = sum(cos(K * x) * atan2(m[1], m[0]) for x, m in zip(xs, m_vecs))
-        den = sum(cos(K * x) ** 2 for x in xs)
-        amp_final = num / max(den, 1.0e-30)
-        amplitude_relative = abs(amp_final - a_exact) / abs(a_exact)
+    norm_error = max(abs(sqrt(v[0] ** 2 + v[1] ** 2 + v[2] ** 2) - 1.0) for v in m_vecs)
+    num = sum(cos(K * x) * atan2(m[1], m[0]) for x, m in zip(xs, m_vecs))
+    den = sum(cos(K * x) ** 2 for x in xs)
+    amp_final = num / max(den, 1.0e-30)
+    amplitude_relative = abs(amp_final - a_exact) / abs(a_exact)
 
-        a_vals = [A1 if x < L / 2.0 else A2 for x in xs]
-        ms_vals = [MS1 if x < L / 2.0 else MS2 for x in xs]
-        faces = [2.0 * a_vals[i] * a_vals[i + 1] / (a_vals[i] + a_vals[i + 1]) for i in range(len(xs) - 1)]
-        pref_exact = 2.0 * A1 / (MU0 * MS1)
-        err_num, err_den = 0.0, 0.0
-        for i, (x, m) in enumerate(zip(xs, m_vecs)):
-            acc = [0.0, 0.0, 0.0]
-            if i > 0:
-                for c in range(3):
-                    acc[c] += faces[i - 1] * (m_vecs[i - 1][c] - m[c])
-            if i + 1 < len(xs):
-                for c in range(3):
-                    acc[c] += faces[i] * (m_vecs[i + 1][c] - m[c])
-            scale = 2.0 / (sample_dx * sample_dx * MU0 * ms_vals[i])
-            hs = (scale * acc[0], scale * acc[1], scale * acc[2])
-            ck, sk = cos(K * x), sin(K * x)
-            th = a_exact * ck
-            ct, st_v = cos(th), sin(th)
-            c1, c2 = -a_exact * K * K * ck, -a_exact * a_exact * K * K * sk * sk
-            he = (pref_exact * (-c1 * st_v + c2 * ct), pref_exact * (c1 * ct + c2 * st_v), 0.0)
-            err_num += sum((hs[c] - he[c]) ** 2 for c in range(3))
-            err_den += sum(he[c] ** 2 for c in range(3))
-        field_relative_l2 = sqrt(err_num / max(err_den, 1.0e-30))
+    a_vals = [A1 if x < L / 2.0 else A2 for x in xs]
+    ms_vals = [MS1 if x < L / 2.0 else MS2 for x in xs]
+    faces = [2.0 * a_vals[i] * a_vals[i + 1] / (a_vals[i] + a_vals[i + 1]) for i in range(len(xs) - 1)]
+    pref_exact = 2.0 * A1 / (MU0 * MS1)
+    err_num, err_den = 0.0, 0.0
+    for i, (x, m) in enumerate(zip(xs, m_vecs)):
+        acc = [0.0, 0.0, 0.0]
+        if i > 0:
+            for c in range(3):
+                acc[c] += faces[i - 1] * (m_vecs[i - 1][c] - m[c])
+        if i + 1 < len(xs):
+            for c in range(3):
+                acc[c] += faces[i] * (m_vecs[i + 1][c] - m[c])
+        scale = 2.0 / (sample_dx * sample_dx * MU0 * ms_vals[i])
+        hs = (scale * acc[0], scale * acc[1], scale * acc[2])
+        ck, sk = cos(K * x), sin(K * x)
+        th = a_exact * ck
+        ct, st_v = cos(th), sin(th)
+        c1, c2 = -a_exact * K * K * ck, -a_exact * a_exact * K * K * sk * sk
+        he = (pref_exact * (-c1 * st_v + c2 * ct), pref_exact * (c1 * ct + c2 * st_v), 0.0)
+        err_num += sum((hs[c] - he[c]) ** 2 for c in range(3))
+        err_den += sum(he[c] ** 2 for c in range(3))
+    field_relative_l2 = sqrt(err_num / max(err_den, 1.0e-30))
+
+    monotonic_ok = all(e2 <= e1 + 1.0e-10 * abs(e1) for e1, e2 in zip(energies, energies[1:]))
+    diffusivity_match = abs((A2 / MS2) - (A1 / MS1)) / (A1 / MS1) <= 1.0e-12
+    fidelity_checks = [
+        {
+            "check_id": "regional_diffusivity_invariance",
+            "label": "Two-region diffusivity match A1/Ms1 == A2/Ms2 across x=L/2",
+            "expected": A1 / MS1,
+            "observed": A2 / MS2,
+            "passed": diffusivity_match,
+            "severity": "error",
+        },
+        {
+            "check_id": "energy_monotonic_decay",
+            "label": "Pure-damping exchange energy monotonically non-increasing",
+            "expected": True,
+            "observed": monotonic_ok,
+            "passed": monotonic_ok,
+            "severity": "error",
+        },
+        {
+            "check_id": "magnetization_norm",
+            "label": "Unit magnetization norm constraint | ||m|| - 1 | <= 1e-10",
+            "expected": 1.0e-10,
+            "observed": norm_error,
+            "passed": norm_error <= 1.0e-10,
+            "severity": "error",
+        },
+    ]
 
     return {
         "observables": {
@@ -203,6 +234,7 @@ def compute_observables(results: list[dict]) -> dict:
             "field_relative_l2": field_relative_l2,
             "amplitude_relative": amplitude_relative,
             "nx": NX,
+            "h_nm": DX * 1.0e9,
             "dx_nm": DX * 1.0e9,
             "e_ex_final": energies[-1],
             "e_ex_exact_final": e_exact,
@@ -217,6 +249,7 @@ def compute_observables(results: list[dict]) -> dict:
                 "e_ex_exact": {"unit": "J", "values": [exact_energy(t) for t in times]},
             },
         },
+        "fidelity_checks": fidelity_checks,
     }
 `;
 
@@ -582,6 +615,7 @@ export function StudyWizard(props: StudyWizardProps) {
       const atolNum = Number(expectedAtol);
       const rtolNum = Number(expectedRtol);
       const hasFem = variants.some((v) => v.enabled && v.spec.discretization === "fem");
+      const hasGpu = variants.some((v) => v.enabled && v.spec.device === "gpu");
 
       const created = await testlabApi.createScenarioDraft({
         scenario_id: cleanId,
@@ -589,7 +623,7 @@ export function StudyWizard(props: StudyWizardProps) {
         goal: goal.trim() || "Badanie fizyczne FullMagValid v3",
         mode: "solver_headless",
         target: "fullmag-solver",
-        profile: "fullmag-solver-cpu",
+        profile: hasGpu ? "fullmag-solver-gpu" : "fullmag-solver-cpu",
         timeout_s: 600,
         test_level: "physics_validation",
         purposes: ["parity", "convergence", "regression"],

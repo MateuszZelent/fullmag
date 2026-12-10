@@ -4151,7 +4151,7 @@ pub(super) fn eigen_path_solver_diagnostics(
     diagnostics
 }
 
-fn homogeneous_floquet_gpu_cudss_sample_identity<'a>(
+pub(super) fn homogeneous_floquet_gpu_cudss_sample_identity<'a>(
     plan: &FemEigenPlanIR,
     result: &'a crate::eigen::PathSolveResult,
 ) -> Option<&'a serde_json::Value> {
@@ -4174,11 +4174,9 @@ fn homogeneous_floquet_gpu_cudss_sample_identity<'a>(
         }
         None => false,
     };
-    if result.solver_model != crate::eigen::EigenSolverModel::ProductionGpuModalDeviceKrylov
-        || !result
-            .samples
-            .iter()
-            .all(|sample| sample.solver_model == result.solver_model)
+    if !result.samples.iter().all(|sample| {
+        sample.solver_model == crate::eigen::EigenSolverModel::ProductionGpuModalDeviceKrylov
+    })
         || !plan.enable_demag
         || !plan.operator.include_demag
         || !plan_has_nonzero_k

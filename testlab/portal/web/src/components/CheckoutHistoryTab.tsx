@@ -33,6 +33,10 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
     scenarioId: props.scenarioId,
     metric: "",
   });
+  const [gpuSelection, setGpuSelection] = useState<{ scenarioId: string; gpuUuid: string }>({
+    scenarioId: props.scenarioId,
+    gpuUuid: "",
+  });
   const [commitSelection, setCommitSelection] = useState<{
     scenarioId: string;
     commitA: string;
@@ -54,6 +58,8 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
 
   const activeMetric =
     metricSelection.scenarioId === props.scenarioId ? metricSelection.metric : "";
+  const activeGpuUuid =
+    gpuSelection.scenarioId === props.scenarioId ? gpuSelection.gpuUuid : "";
   const commitA =
     commitSelection.scenarioId === props.scenarioId ? commitSelection.commitA : "";
   const commitB =
@@ -113,6 +119,7 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
       .getStudyCheckoutTrends(props.scenarioId, {
         metric: activeMetric || undefined,
         limitCommits: 30,
+        gpuUuid: activeGpuUuid || undefined,
       })
       .then((data) => {
         if (cancelled) return;
@@ -154,7 +161,7 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
     return () => {
       cancelled = true;
     };
-  }, [props.scenarioId, activeMetric, props.refreshNonce, manualRefreshTick]);
+  }, [props.scenarioId, activeMetric, activeGpuUuid, props.refreshNonce, manualRefreshTick]);
 
   const orderedCommits = useMemo(() => {
     if (!trends) return [];
@@ -349,6 +356,26 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
             </h3>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            {trends && (trends.available_gpus?.length ?? 0) > 0 ? (
+              <label className="tl-inline-control">
+                <span>Karta GPU:</span>
+                <select
+                  className="tl-select tl-input--mono"
+                  value={activeGpuUuid}
+                  onChange={(e) =>
+                    setGpuSelection({ scenarioId: props.scenarioId, gpuUuid: e.target.value })
+                  }
+                  data-testid="trends-gpu-filter"
+                >
+                  <option value="">Wszystkie karty ({trends.available_gpus?.length ?? 0})</option>
+                  {(trends.available_gpus ?? []).map((g) => (
+                    <option key={g.gpu_uuid} value={g.gpu_uuid}>
+                      {g.gpu_model ?? "GPU"} ({g.gpu_uuid})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
             {trends && trends.available_metrics.length > 0 ? (
               <label className="tl-inline-control">
                 <span>Obserwabla:</span>
@@ -531,6 +558,7 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
                   <th scope="col" style={{ width: 28 }} />
                   <th scope="col">Commit / Ref</th>
                   <th scope="col">Solver</th>
+                  <th scope="col">Host / GPU</th>
                   <th scope="col">Próby (n)</th>
                   <th scope="col">Mediana [{trends.unit}]</th>
                   <th scope="col">Rozrzut [min .. max] / σ</th>
@@ -543,6 +571,9 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
                   s.points.map((pt) => {
                     const rowKey = `${s.series_key}::${pt.commit_sha}`;
                     const isOpen = expandedKey === rowKey;
+                    const hostNodes = Array.from(
+                      new Set(pt.runs.map((r) => r.host_node_id).filter((h): h is string => Boolean(h))),
+                    );
                     return [
                       <tr
                         key={rowKey}
@@ -566,6 +597,16 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
                           ) : null}
                         </td>
                         <td>{s.label}</td>
+                        <td style={{ fontSize: 11 }}>
+                          <div>{hostNodes.join(", ") || "—"}</div>
+                          <div className="tl-mono" style={{ fontSize: 10, color: "var(--fm-text-muted)" }}>
+                            {pt.gpu_labels.length > 0
+                              ? `${pt.gpu_labels.join(", ")}${pt.gpu_uuids && pt.gpu_uuids.length > 0 ? ` · ${pt.gpu_uuids.join(", ")}` : ""}`
+                              : pt.gpu_uuids && pt.gpu_uuids.length > 0
+                                ? pt.gpu_uuids.join(", ")
+                                : "CPU"}
+                          </div>
+                        </td>
                         <td className="tl-mono">{pt.run_count}</td>
                         <td className="tl-mono" style={{ fontWeight: 600 }}>
                           {formatScientific(pt.median_value, 4)}
@@ -585,12 +626,23 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
                       ...(isOpen
                         ? [
                             <tr key={`${rowKey}-details`} className="tl-expanded-subrow">
-                              <td colSpan={8}>
+                              <td colSpan={9}>
                                 <div className="tl-subrow-box">
                                   {pt.runs.map((r) => (
                                     <div key={r.lab_run_id} className="tl-subrow-item">
                                       <span className="tl-mono">{r.lab_run_id}</span>
+                                      <span className="tl-pill tl-pill--mono" title={`SHA: ${pt.commit_sha}`}>
+                                        {pt.short_sha}
+                                      </span>
                                       <span className="tl-pill tl-pill--mono">{r.version_id}</span>
+                                      <span className="tl-mono" style={{ fontSize: 11 }}>
+                                        host: <strong>{r.host_node_id ?? "—"}</strong>
+                                      </span>
+                                      {r.gpu_model || r.gpu_uuid ? (
+                                        <span className="tl-mono" style={{ fontSize: 11 }} title={r.gpu_uuid ?? undefined}>
+                                          GPU: {r.gpu_model ?? "CUDA"} ({r.gpu_uuid ?? "—"})
+                                        </span>
+                                      ) : null}
                                       <span className="tl-mono">
                                         wartość: <strong>{formatScientific(r.actual_value, 5)}</strong>
                                       </span>
@@ -599,7 +651,10 @@ export function CheckoutHistoryTab(props: CheckoutHistoryTabProps) {
                                           |Δ|={formatScientific(r.abs_error, 3)}
                                         </span>
                                       ) : null}
-                                      <span className="tl-mono">{formatDurationMs(r.duration_ms)}</span>
+                                      <span className="tl-mono">
+                                        {formatDurationMs(r.duration_ms)}
+                                        {r.vram_peak_bytes ? ` · ${formatBytes(r.vram_peak_bytes)}` : ""}
+                                      </span>
                                       <span
                                         className={`tl-pill ${
                                           r.verdict === "passed"

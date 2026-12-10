@@ -37,6 +37,8 @@ pub(crate) fn preflight_transport_plans(
         .mfem_device_string
         .as_deref()
         .is_some_and(|device| device != "cpu")
+        && (crate::solver_runtime::selection::all_in_gpu_fem_env_requested()
+            || !plan.spin_transport_plans.iter().all(crate::fem::engine::explicit_cpu_oersted_basis))
     {
         return Err(RunError {
             message: "FEM M1 steady transport resolved CPU but the enclosing plan requests a non-CPU MFEM device; refusing hidden fallback before provenance".into(),
