@@ -59,6 +59,32 @@ expect("my", m.average()[1], 0, 1e-3)
   }
 });
 
+test("omitted MuMax3 combined mesh blocks comparison even with zero periodic replicas", () => {
+  const script = (mesh: string) => analyzeMx3Source(`
+${mesh}
+m = uniform(1,0,0)
+Relax()
+expect("my", m.average()[1], 0, 1e-3)
+`);
+  for (const mesh of [
+    "SetMesh(8,8,1,2e-9,2e-9,2e-9,0,0,0)",
+    "print(1); setmesh(8,8,1,2e-9,2e-9,2e-9,1,0,0)",
+  ]) {
+    const result = script(mesh);
+    assert.equal(result.fidelity_status, "warning", mesh);
+    assert.ok(result.diagnostics.some((item) => item.symbol === "SetMesh" && item.line === 2), mesh);
+    const [criterion] = result.extracted_expects;
+    assert.equal(criterion?.label, "my");
+    assert.equal(criterion?.expected_value, 0);
+    assert.match(criterion?.comparison_issue ?? "", /SetMesh/);
+  }
+  for (const text of ['// SetMesh(8,8,1,2e-9,2e-9,2e-9,0,0,0)', 'print("text; SetMesh(1,1,1,1,1,1,0,0,0)")']) {
+    const result = script(text);
+    assert.equal(result.fidelity_status, "verified", text);
+    assert.equal(result.extracted_expects[0]?.comparison_issue, undefined, text);
+  }
+});
+
 test("omitted MuMax3 custom fields and energy cannot validate final magnetization", () => {
   const result = analyzeMx3Source(`
 Msat = 1100e3

@@ -1214,7 +1214,8 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
           recordOmittedPhysics(lineNo, "SetPBC");
         }
       } else {
-        for (const symbol of ["SetGeom", "AddFieldTerm", "AddEdensTerm"]) {
+        // SetMesh also replaces the grid and cell dimensions when all replicas are zero.
+        for (const symbol of ["SetMesh", "SetGeom", "AddFieldTerm", "AddEdensTerm"]) {
           if (new RegExp(`^${symbol}\\s*\\(`, "i").test(statement)) recordOmittedPhysics(lineNo, symbol);
         }
         const cubic = statement.match(/^Kc([123])\s*(=(?!=)|\+=|-=|\*=|\/=|\+\+|--|\.\s*SetRegion\s*\()(.*)$/i);
