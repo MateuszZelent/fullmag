@@ -9,7 +9,8 @@ permissions:
 jobs:
   python-contracts:
     timeout-minutes: 35
-    runs-on: ubuntu-latest
+    # The Ubuntu 26.04 runner image 20261207.23.1 lacks the Ubuntu apt sources for Gmsh.
+    runs-on: ubuntu-24.04
     env:
       FULLMAG_GMSH_THREADS: '1'
     steps:
@@ -248,7 +249,8 @@ jobs:
 
   storage-lifecycle:
     timeout-minutes: 25
-    runs-on: ubuntu-latest
+    # Keep both libglu1-mesa installations on the same Ubuntu LTS image.
+    runs-on: ubuntu-24.04
     env:
       FULLMAG_GMSH_THREADS: '1'
     steps:
