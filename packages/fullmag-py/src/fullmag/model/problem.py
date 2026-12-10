@@ -1695,7 +1695,7 @@ def build_geometry_assets_for_request(
                         list(geometries), discretization.fem, universe=study_universe,
                         workflow=mesh_workflow, source_inputs=_automatic_mesh_inputs,
                         materials=body_material_fields or {}, object_ids=geometry_object_ids or {},
-                        build=build_shared_domain,
+                        build=build_shared_domain, per_object_recipes=per_object_recipes,
                     )
                 if shared_cache_path is not None:
                     from fullmag.meshing.persistence import save_mesh_artifact
