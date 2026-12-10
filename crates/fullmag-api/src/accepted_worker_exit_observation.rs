@@ -1863,6 +1863,20 @@ mod tests {
         let mut cleanup: CleanupObservation = serde_json::from_slice(&fs::read(&cleanup_path).unwrap()).unwrap();
         cleanup.raw_sha256 = fullmag_session::hex_sha256(&bytes);
         fs::write(&cleanup_path, serde_json::to_vec(&cleanup).unwrap()).unwrap();
+        assert!(
+            read_slot_observation_for_scope(&slot.path, false).is_err(),
+            "historical proof still requires agreement with the pre-wait identity"
+        );
+
+        let identity_path = slot.path.join(WORKER_IDENTITY_FILE);
+        let mut identity: WorkerProcessIdentity =
+            serde_json::from_slice(&fs::read(&identity_path).unwrap()).unwrap();
+        identity.boot_id.clone_from(&raw.boot_id);
+        identity.pid_namespace.clone_from(&raw.pid_namespace);
+        identity.cgroup_namespace.clone_from(&raw.cgroup_namespace);
+        identity.mount_namespace.clone_from(&raw.mount_namespace);
+        fs::write(&identity_path, serde_json::to_vec(&identity).unwrap()).unwrap();
+
         assert!(read_slot_observation(&slot.path).is_err(), "unknown pending exit cannot cross namespaces");
         let archived = read_slot_observation_for_scope(&slot.path, false).unwrap();
         archived.validate_receipt(&receipt).unwrap();
