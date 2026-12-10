@@ -707,7 +707,7 @@ function parseMx3UniformInit(
   return [x, y, z];
 }
 
-function stripMx3LineComments(rawLine: string, state: { inBlock: boolean }): string {
+function stripMx3LineComments(rawLine: string, state: { inBlock: boolean; inRaw: boolean }): string {
   let out = "";
   let quote: string | null = null;
   for (let i = 0; i < rawLine.length; i += 1) {
@@ -730,6 +730,18 @@ function stripMx3LineComments(rawLine: string, state: { inBlock: boolean }): str
       if (ch === quote) quote = null;
       continue;
     }
+    if (state.inRaw || ch === "`") {
+      const end = rawLine.indexOf("`", state.inRaw ? i : i + 1);
+      if (end === -1) {
+        state.inRaw = true;
+        out += " ";
+        break;
+      }
+      out += state.inRaw ? " " : rawLine.slice(i, end + 1);
+      state.inRaw = false;
+      i = end;
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       quote = ch;
       out += ch;
@@ -740,12 +752,40 @@ function stripMx3LineComments(rawLine: string, state: { inBlock: boolean }): str
     }
     if (ch === "/" && next === "*") {
       state.inBlock = true;
+      out += " ";
       i += 1;
       continue;
     }
     out += ch;
   }
   return out;
+}
+
+// Keep the line of each command while reading arguments that span lines.
+function* mx3PhysicsStatements(lines: readonly string[]): Generator<{ line: number; statement: string }> {
+  let statement = "";
+  let line = 0;
+  let depth = 0;
+  for (const [index, rawLine] of lines.entries()) {
+    const code = rawLine.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`/g, " ");
+    for (const ch of code + "\n") {
+      if (depth === 0 && ";{}\n".includes(ch)) {
+        if (line > 0) yield { line, statement: statement.trim() };
+        statement = "";
+        line = 0;
+        continue;
+      }
+      if (line === 0 && ch.trim()) line = index + 1;
+      if (ch === "(" || ch === "[") depth += 1;
+      if (ch === ")" || ch === "]") depth = Math.max(0, depth - 1);
+      if (line > 0) statement += ch;
+    }
+  }
+  if (line > 0) yield { line, statement: statement.trim() };
+}
+
+function isMx3LiteralZero(expr: string): boolean {
+  return /^[+-]?\s*(?:0+(?:\.0*)?|\.0+)(?:[eE][+-]?\d+)?$/.test(unwrapOuterParens(expr));
 }
 
 function unwrapOuterParens(expr: string): string {
@@ -1130,6 +1170,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   const adaptiveRk4Issue = "FixDt=0 wymaga kroku adaptacyjnego. Wygenerowany RK4 Fullmaga obsługuje wyłącznie krok stały.";
   let stepIssue: string | null = null;
   let trajectoryIssue: string | null = null;
+  let omittedPhysicsIssue: string | null = null;
   let hasUnresolvedDmi = false;
   const samplesWithDmi = new Set<number>();
   let tableAutoSaveS: number | null = null;
@@ -1150,7 +1191,8 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     extractedExpects.push(item);
     expectSampledAt.set(item, sampledAt);
   };
-  const commentState = { inBlock: false };
+  const commentState = { inBlock: false, inRaw: false };
+  const executableLines = lines.map((line) => stripMx3LineComments(line, commentState));
 
   interface StagePlan {
     readonly kind: "run" | "relax" | "minimize";
@@ -1177,21 +1219,48 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     fallbackNote: string,
   ): void => {
     const safeSnippet = sanitizeCommentText(rawExpr).slice(0, 80);
-    diagnostics.push({
-      line,
-      construct,
-      symbol,
-      message:
-        `Nieobslugiwane lub nienumeryczne wyrazenie '${symbol} = ${safeSnippet}' (linia ${line}). ` +
-        `Zastosowano bezpieczna wartosc domyslna (${fallbackNote}) zamiast interpolacji surowego kodu.`,
-      severity: "unsupported",
-    });
+    const message = `Nieobslugiwane lub nienumeryczne wyrazenie '${symbol} = ${safeSnippet}' (linia ${line}). ` +
+      `Zastosowano bezpieczna wartosc domyslna (${fallbackNote}) zamiast interpolacji surowego kodu.`;
+    diagnostics.push({ line, construct, symbol, message, severity: "unsupported" });
+    omittedPhysicsIssue ??= message;
   };
 
-  for (let i = 0; i < lines.length; i += 1) {
+  const recordOmittedPhysics = (line: number, symbol: string): void => {
+    const message = `Tłumacz Fullmaga pomija ${symbol} (linia ${line}). ` +
+      "Automatyczne porównanie wymaga równoważnego modelu.";
+    diagnostics.push({ line, construct: "omitted_physics", symbol, message, severity: "unsupported" });
+    omittedPhysicsIssue ??= message;
+  };
+
+  for (const { line, statement } of mx3PhysicsStatements(executableLines)) {
+    if (/^SetPBC\s*\(/i.test(statement)) {
+      const inner = extractCallInner(statement, /^SetPBC\s*\(/i);
+      const parts = inner === null ? null : splitTopLevelArgs(inner.replace(/,\s*$/, ""));
+      // A mutable script variable may have changed in a block or on the same line.
+      if (parts?.length !== 3 || !parts.every(isMx3LiteralZero)) {
+        recordOmittedPhysics(line, "SetPBC");
+      }
+      continue;
+    }
+    // SetMesh replaces the grid and cell dimensions even without periodic replicas.
+    for (const symbol of ["SetMesh", "SetGeom", "AddFieldTerm", "AddEdensTerm"]) {
+      if (new RegExp(`^${symbol}\\s*\\(`, "i").test(statement)) recordOmittedPhysics(line, symbol);
+    }
+    const cubic = statement.match(/^Kc([123])\s*(=(?!=)|\+=|-=|\*=|\/=|\+\+|--|\.\s*(?:Set|SetRegion)\s*\()([\s\S]*)$/i);
+    if (cubic && (cubic[2] !== "=" || !isMx3LiteralZero(cubic[3]!))) {
+      recordOmittedPhysics(line, `Kc${cubic[1]}`);
+    }
+    const regionalField = statement.match(/^B_ext\s*\.\s*(Add|SetRegion)\s*\(/i);
+    if (regionalField) recordOmittedPhysics(line, `B_ext.${regionalField[1]}`);
+    const openBoundary = statement.match(/^OpenBC\s*=(?!=)\s*([\s\S]*)$/i);
+    if (openBoundary && openBoundary[1]?.trim().toLowerCase() !== "false") {
+      recordOmittedPhysics(line, "OpenBC");
+    }
+  }
+
+  for (const [i, executable] of executableLines.entries()) {
     const lineNo = i + 1;
-    const rawLine = lines[i] ?? "";
-    const stripped = stripMx3LineComments(rawLine, commentState).trim();
+    const stripped = executable.trim();
     if (!stripped) continue;
     if (hasUnresolvedDmi || dindVal !== 0 || dbulkVal !== 0) samplesWithDmi.add(lineNo);
 
@@ -1545,6 +1614,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       ? stages
       : [{ kind: "run", durationS: 1e-9, alpha: initialAlpha, fixDt: fixDtVal, stepIssue, resetM: null, bExt: null, line: 1 }];
 
+  diagnostics.sort((left, right) => left.line - right.line);
   const lastStage = stages.at(-1);
   const unappliedStateChange = lastStage && diagnostics.find((diagnostic) =>
     diagnostic.line > lastStage.line &&
@@ -1562,7 +1632,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     if (unappliedStateChange && sampledAt > unappliedStateChange.line) {
       return { ...expectation, comparison_issue: "Odczyt następuje po zmianie stanu, której nie obejmuje ostatni wynik Fullmaga." };
     }
-    return expectation;
+    return omittedPhysicsIssue ? { ...expectation, comparison_issue: omittedPhysicsIssue } : expectation;
   });
 
   const fmtVec3 = (v: readonly [number, number, number]): string =>

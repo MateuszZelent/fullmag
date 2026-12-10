@@ -83,3 +83,16 @@ test("source to editable criteria keeps the earlier stage for review and commits
   const saved = criteria.buildNumericAssertionsFromWizardCriteria(rows, "solve");
   assert.deepEqual(saved.map(item => [item.actual.field, item.expected_value, item.source_line]), [["mx_final", 0.3, 4]]);
 });
+
+test("omitted physics keeps the detected observation visible but saves only manual criteria", () => {
+  const { extracted_expects: observations } = analyzeMx3Source([
+    "SetPBC(1,0,0)",
+    "Relax()",
+    'expect("my", m.average()[1], 0, 0.001)',
+  ].join("\n"));
+  const manual = { id: "m", metricKey: "mx_final", expectedValue: "1", atol: "0", rtol: "0", unit: "1" };
+  assert.deepEqual(observations.map(row => row.label), ["my"]);
+  assert.deepEqual(criteria.buildNumericAssertionsFromMx3Expects(observations, "solve"), []);
+  assert.deepEqual(criteria.replaceWizardMx3Criteria([manual], observations), [manual]);
+  assert.match(criteria.mx3ComparisonIssue(observations[0]!) ?? "", /SetPBC/);
+});

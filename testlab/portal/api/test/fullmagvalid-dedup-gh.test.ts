@@ -172,7 +172,8 @@ describe("FullMagValid cross-developer deduplication & GitHub Issues automation 
           content_base64: Buffer.from(JSON.stringify({ unit: "T", kzz: kzzValue })).toString("base64"),
         }),
       });
-      await fetch(`${base}/api/workers/attempts/${assignment.attempt_id}/complete`, {
+      const targetExecutionId = `fullmag-run-${assignment.attempt_id}`;
+      const completed = await fetch(`${base}/api/workers/attempts/${assignment.attempt_id}/complete`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${WORKER_TOKEN}` },
         body: JSON.stringify({
@@ -182,7 +183,7 @@ describe("FullMagValid cross-developer deduplication & GitHub Issues automation 
           status: "completed",
           verify_artifacts: true,
           solver_completed: true,
-          target_execution_id: `fullmag-run-${Date.now()}`,
+          target_execution_id: targetExecutionId,
           resolved_profile: "fullmag-solver-cpu",
           resolved_lane: "fdm_cpu",
           build_identity: {
@@ -193,7 +194,7 @@ describe("FullMagValid cross-developer deduplication & GitHub Issues automation 
           },
           solver_duration_ms: 50,
           telemetry: {
-            target_execution_id: `fullmag-run-${Date.now()}`,
+            target_execution_id: targetExecutionId,
             requested_profile: "fullmag-solver-cpu",
             resolved_profile: "fullmag-solver-cpu",
             telemetry_profile_version: "telemetry/v1-cpu",
@@ -213,6 +214,7 @@ describe("FullMagValid cross-developer deduplication & GitHub Issues automation 
           },
         }),
       });
+      assert.equal(completed.status, 200, await completed.text());
       return enq;
     };
 
