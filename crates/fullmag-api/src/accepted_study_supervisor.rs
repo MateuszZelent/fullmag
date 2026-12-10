@@ -5253,8 +5253,15 @@ accepted worker failed: execute accepted worker Start: controlled failure\n";
             SessionStore::open_existing(fixture.store.root()).unwrap(),
             fixture.claim.clone(),
         );
-        inbox.receive(&start, |_| Ok(())).unwrap();
-        inbox.confirm_applied(&start).unwrap();
+        assert_eq!(
+            inbox.receive(&start, |_| Ok(())).unwrap(),
+            fullmag_application::ProtocolDisposition::Accepted,
+        );
+        let persisted = fullmag_runtime_control::recover_worker_inbox(&fixture.store, &fixture.claim)
+            .unwrap()
+            .checkpoint();
+        assert_eq!(persisted.applied, vec![start]);
+        assert!(persisted.pending.is_none());
         let mut coordinator =
             fullmag_application::DurableWorkerCoordinator::new(recovered.coordinator);
         commit_worker_event(
