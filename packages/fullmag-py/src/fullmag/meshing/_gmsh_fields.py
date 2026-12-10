@@ -1869,12 +1869,21 @@ def _configure_mesh_size_fields(
             span = trans * hscale
             ramp = f"({distance_expr}) / {_math_number(span)}"
 
-            expr = _geometric_size_profile_expression(
-                size_min=vin * hscale,
-                size_max=vout * hscale,
-                ramp=ramp,
-                growth_rate=float(params.get("GrowthRate", 1.2)),
-            )
+            if config.get("automatic") is True and params.get("LinearDistance") is True:
+                # Match the padded layered Box size ramp. Interpolating the
+                # logarithm of h would spread sub-nm requests far into the air.
+                expr = (
+                    f"Min({_math_number(vout * hscale)}, "
+                    f"{_math_number(vin * hscale)} + "
+                    f"{_math_number((vout - vin) / trans)} * ({distance_expr}))"
+                )
+            else:
+                expr = _geometric_size_profile_expression(
+                    size_min=vin * hscale,
+                    size_max=vout * hscale,
+                    ramp=ramp,
+                    growth_rate=float(params.get("GrowthRate", 1.2)),
+                )
             fid = _add_component_restricted_matheval_field(
                 gmsh,
                 geometry_name=geometry_name,

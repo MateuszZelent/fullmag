@@ -139,6 +139,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
     scenario.versions.find((v) => v.version_id === props.selectedVersionId) ??
     scenario.latest_version;
   const [copiedYaml, setCopiedYaml] = useState(false);
+  const [oracleRefresh, setOracleRefresh] = useState<{ versionId: string; sequence: number } | null>(null);
   const [showDiff, setShowDiff] = useState(false);
   const [diff, setDiff] = useState<ScenarioVersionDiffRecord | null>(null);
   const [criteriaApproved, setCriteriaApproved] = useState(false);
@@ -763,6 +764,10 @@ export function ScenarioCard(props: ScenarioCardProps) {
       ) : effectiveSubTab === "definition" ? (
         <StudyDefinitionTab
           key={version.version_id}
+          oracleRefresh={oracleRefresh?.versionId === version.version_id ? oracleRefresh.sequence : 0}
+          onOracleCalibrationStarted={(versionId) => setOracleRefresh((previous) => ({
+            versionId, sequence: (previous?.sequence ?? 0) + 1,
+          }))}
           scenario={scenario}
           version={version}
           recentRuns={props.recentRuns ?? []}

@@ -15,7 +15,7 @@ import { designCheckUrl } from "./lib/design-browser-env.mjs";
 //     -v $PWD/apps/control-room/scripts:/state/development/workspace/apps/control-room/scripts:ro \
 //     -v <run-dir>:/out -e CONTROL_ROOM_URL=http://127.0.0.1:8080/workspace \
 //     -e CONTROL_ROOM_DESIGN_REPORT_DIR=/out -w /state/development/workspace/apps/control-room \
-//     mcr.microsoft.com/playwright:v1.65.1-noble node scripts/check-design-acceptance-browser.mjs
+//     mcr.microsoft.com/playwright:v1.65.2-noble node scripts/check-design-acceptance-browser.mjs
 const url = designCheckUrl();
 const objectName = process.env.CONTROL_ROOM_DESIGN_OBJECT ?? "mixed_p1_box_prism";
 const output = process.env.CONTROL_ROOM_DESIGN_REPORT_DIR;

@@ -12,7 +12,7 @@ import { liveChartsWorkspaceStore } from "@/kernel/workspace/liveChartsWorkspace
 import { useLiveChartsWorkspaceSelector } from "@/kernel/workspace/useLiveChartsWorkspace";
 import {
   DEFAULT_LIVE_CHART_PANE_TRANSFORMS, DEFAULT_LIVE_CHART_REFERENCE_LINE, getPaneUiState,
-  isBuiltinLiveChartPaneKey, liveChartsUiStore, useLiveChartsPublishedSnapshot, useLiveChartsUiSelector,
+  isBuiltinLiveChartPaneKey, liveChartsUiStore, useLiveChartPaneMeasurement, useLiveChartsPublishedSnapshot, useLiveChartsUiSelector,
   type LiveChartPaneKey, type LiveChartPaneUiState, type LiveChartSignalBrowserItem,
   type LiveChartWindowId, type LiveChartsPublishedSnapshot, type LiveChartsUiState,
 } from "@/modules/live-charts/public";
@@ -27,7 +27,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/shar
 
 import { InspectorTemplate, StatePill, type InspectorSpec, type SymbolInfo } from "../../template";
 import {
-  InspectorPhysicsSymbol, formatPhysicalScalar, formatPhysicalTimeValue,
+  InspectorPhysicsSymbol, formatPhysicalTimeValue,
   formatScaledPhysicalY, inferAxisUnit, inferSeriesUnit, rangePreferenceFromMode,
 } from "./chartInspectorShared";
 
@@ -187,83 +187,33 @@ function buildPanePythonSnippet(paneId: LiveChartWindowId, paneUi: LiveChartPane
   const ref = paneUi.referenceLine ?? DEFAULT_LIVE_CHART_REFERENCE_LINE;
   const xAxis = effectiveXAxisMode === "param" && paneUi.xParamSeriesId ? paneUi.xParamSeriesId : effectiveXAxisMode;
   return [
-    `# Live Chart Pane: ${title}`,
-    `pane = study.live_charts.pane(${JSON.stringify(paneId)})`,
-    `pane.series = [${activeSeries.map((s) => JSON.stringify(s.columnKey || s.id)).join(", ")}]`,
-    `pane.x_axis = ${JSON.stringify(xAxis)}`,
-    `pane.twin_x = ${paneUi.twinX ? "True" : "False"}`,
-    `pane.twin_y = ${paneUi.twinY ? "True" : "False"}`,
-    `pane.y_scale = ${JSON.stringify(paneUi.yScale)}`,
-    paneUi.twinX && paneUi.x2Mode ? `pane.x2_axis = ${JSON.stringify(paneUi.x2Mode)}` : null,
-    !paneUi.y1Auto && paneUi.y1Domain ? `pane.y1_domain = (${paneUi.y1Domain[0]}, ${paneUi.y1Domain[1]})` : null,
-    paneUi.twinY && !paneUi.y2Auto && paneUi.y2Domain ? `pane.y2_domain = (${paneUi.y2Domain[0]}, ${paneUi.y2Domain[1]})` : null,
-    paneUi.displayUnitOverride ? `pane.display_unit = ${JSON.stringify(paneUi.displayUnitOverride)}` : null,
-    tr.baselineDelta ? "pane.baseline_delta = True" : null,
-    tr.derivative ? "pane.derivative = True" : null,
-    tr.normalize ? "pane.normalize = True" : null,
-    tr.emaWindow > 0 ? `pane.ema_window = ${tr.emaWindow}` : null,
-    ref.enabled ? `pane.reference_line = (${ref.value}, ${JSON.stringify(ref.label || "Threshold")})` : null,
-    (paneUi.gridStyle ?? "subtle") !== "subtle" ? `pane.grid_style = ${JSON.stringify(paneUi.gridStyle)}` : null,
-    (paneUi.legendPosition ?? "header") !== "header" ? `pane.legend_position = ${JSON.stringify(paneUi.legendPosition)}` : null,
+    "pane_settings = {",
+    `    "id": ${JSON.stringify(paneId)},`,
+    `    "title": ${JSON.stringify(title)},`,
+    `    "series": [${activeSeries.map((s) => JSON.stringify(s.columnKey || s.id)).join(", ")}],`,
+    `    "x_axis": ${JSON.stringify(xAxis)},`,
+    `    "twin_x": ${paneUi.twinX ? "True" : "False"},`,
+    `    "twin_y": ${paneUi.twinY ? "True" : "False"},`,
+    `    "right_series": ${JSON.stringify(paneUi.rightSeriesIds)},`,
+    `    "y_scale": ${JSON.stringify(paneUi.yScale)},`,
+    paneUi.twinX && paneUi.x2Mode ? `    "x2_axis": ${JSON.stringify(paneUi.x2Mode)},` : null,
+    !paneUi.y1Auto && paneUi.y1Domain ? `    "y1_domain": (${paneUi.y1Domain[0]}, ${paneUi.y1Domain[1]}),` : null,
+    paneUi.twinY && !paneUi.y2Auto && paneUi.y2Domain ? `    "y2_domain": (${paneUi.y2Domain[0]}, ${paneUi.y2Domain[1]}),` : null,
+    paneUi.displayUnitOverride ? `    "display_unit": ${JSON.stringify(paneUi.displayUnitOverride)},` : null,
+    tr.baselineDelta ? '    "baseline_delta": True,' : null,
+    tr.derivative ? '    "derivative": True,' : null,
+    tr.normalize ? '    "normalize": True,' : null,
+    tr.emaWindow > 0 ? `    "ema_window": ${tr.emaWindow},` : null,
+    ref.enabled ? `    "reference_line": (${ref.value}, ${JSON.stringify(ref.label || "Threshold")}),` : null,
+    (paneUi.gridStyle ?? "subtle") !== "subtle" ? `    "grid_style": ${JSON.stringify(paneUi.gridStyle)},` : null,
+    (paneUi.legendPosition ?? "header") !== "header" ? `    "legend_position": ${JSON.stringify(paneUi.legendPosition)},` : null,
+    "}",
   ].filter((line): line is string => line !== null).join("\n");
 }
 
 function nextCycleColor(current: ChartColorName): ChartColorName {
   const idx = SHADCN_CHART_COLOR_NAMES.indexOf(current);
   return SHADCN_CHART_COLOR_NAMES[idx >= 0 ? (idx + 1) % SHADCN_CHART_COLOR_NAMES.length : 0] ?? "blue";
-}
-
-function computeSeriesDeltaStats(
-  item: ResolvedPaneSeriesItem, published: LiveChartsPublishedSnapshot, fracLo: number, fracHi: number,
-): { dy: number | null; min: number | null; max: number | null } {
-  const spark = published.sparklinesBySeriesId[item.id];
-  const values: number[] = [];
-  if (spark && spark.length >= 2) {
-    for (let i = 0; i < spark.length; i += 1) values.push(spark[i]!);
-  } else if (published.recentRows.length >= 2) {
-    for (let i = published.recentRows.length - 1; i >= 0; i -= 1) {
-      const row = published.recentRows[i];
-      const v = row?.values[item.id] ?? row?.values[item.columnKey];
-      if (typeof v === "number" && Number.isFinite(v)) values.push(v);
-    }
-  }
-  if (values.length < 2) return { dy: null, min: null, max: null };
-  const last = values.length - 1;
-  const iStart = Math.max(0, Math.min(last, Math.round(fracLo * last)));
-  const iEnd = Math.max(iStart, Math.min(last, Math.round(fracHi * last)));
-  let lo = Number.POSITIVE_INFINITY;
-  let hi = Number.NEGATIVE_INFINITY;
-  for (let i = iStart; i <= iEnd; i += 1) {
-    const v = values[i]!;
-    if (!Number.isFinite(v)) continue;
-    if (v < lo) lo = v;
-    if (v > hi) hi = v;
-  }
-  const vStart = values[iStart]!;
-  const vEnd = values[iEnd]!;
-  return {
-    dy: Number.isFinite(vStart) && Number.isFinite(vEnd) ? vEnd - vStart : null,
-    min: Number.isFinite(lo) ? lo : null,
-    max: Number.isFinite(hi) ? hi : null,
-  };
-}
-
-function resolveActiveXWindow(published: LiveChartsPublishedSnapshot, xDomain: readonly [number, number] | null): readonly [number, number] | null {
-  if (xDomain) return xDomain;
-  if (published.tMaxSI !== null && Number.isFinite(published.tMaxSI) && published.tMaxSI > 0) {
-    let minT = 0;
-    for (const row of published.recentRows) {
-      if (row.tSI !== null && Number.isFinite(row.tSI) && row.tSI < minT) minT = row.tSI;
-    }
-    return [minT, published.tMaxSI];
-  }
-  let lo = Number.POSITIVE_INFINITY;
-  let hi = Number.NEGATIVE_INFINITY;
-  for (const row of published.recentRows) {
-    const val = row.tSI ?? row.step;
-    if (val !== null && Number.isFinite(val)) { if (val < lo) lo = val; if (val > hi) hi = val; }
-  }
-  return Number.isFinite(lo) && Number.isFinite(hi) && hi > lo ? [lo, hi] : null;
 }
 
 function ToolPanelFrame({
@@ -382,34 +332,43 @@ function LiveChartsMeasurePanel({ activeSeries, paneTitle, published, uiState }:
     const xUnit = inferAxisUnit(published.xAxisId);
     if (workspacePoint) {
       const m = published.items.find((i) => i.id === workspacePoint.seriesId);
-      return { explicit: true, seriesKey: m?.columnKey ?? workspacePoint.seriesId, sampleBadge: `Point #${workspacePoint.pointIndex}`, xSI: workspacePoint.x, xUnit, ySI: workspacePoint.y, yUnit: m?.unit ?? inferSeriesUnit(workspacePoint.seriesId) };
+      return {
+        explicit: true, seriesKey: m?.columnKey ?? workspacePoint.seriesId,
+        sampleBadge: `Point #${workspacePoint.pointIndex}`, xSI: workspacePoint.x,
+        xUnit: workspacePoint.xUnit ?? xUnit, ySI: workspacePoint.y,
+        yUnit: workspacePoint.unit ?? m?.unit ?? inferSeriesUnit(workspacePoint.seriesId),
+      };
     }
+    const pane = getPaneUiState(uiState, uiState.selectedPaneId);
+    if (pane.xAxisMode === "param" || pane.displayUnitOverride || pane.transforms?.derivative ||
+        pane.transforms?.normalize || pane.transforms?.baselineDelta || pane.transforms?.emaWindow) return null;
     const row = published.recentRows[0];
     const primary = activeSeries[0];
     if (row && primary) {
       const yVal = row.values[primary.id] ?? row.values[primary.columnKey];
-      const xVal = xUnit === "s" ? row.tSI : (row.step ?? row.tSI);
+      const xVal = xUnit === "s" ? row.tSI : published.xAxisId === "step" ? row.step : null;
       if (typeof yVal === "number" && Number.isFinite(yVal) && typeof xVal === "number" && Number.isFinite(xVal)) {
         return { explicit: false, seriesKey: primary.columnKey, xSI: xVal, xUnit, ySI: yVal, yUnit: primary.unit, sampleBadge: row.step !== null ? `Step #${row.step}` : "Latest sample" };
       }
     }
     return null;
-  }, [activeSeries, published.items, published.recentRows, published.xAxisId, workspacePoint]);
+  }, [activeSeries, published.items, published.recentRows, published.xAxisId, uiState, workspacePoint]);
 
-  const xWindow = useMemo(() => resolveActiveXWindow(published, uiState.xDomain), [published, uiState.xDomain]);
-  const fracLo = Math.min(uiState.cursorAFrac, uiState.cursorBFrac);
-  const fracHi = Math.max(uiState.cursorAFrac, uiState.cursorBFrac);
-  const isTime = inferAxisUnit(published.xAxisId) === "s";
-  const tA = xWindow ? xWindow[0] + fracLo * (xWindow[1] - xWindow[0]) : null;
-  const tB = xWindow ? xWindow[0] + fracHi * (xWindow[1] - xWindow[0]) : null;
+  const latestMeasurement = useLiveChartPaneMeasurement();
+  const measurement = uiState.deltaEnabled && latestMeasurement?.paneId === uiState.selectedPaneId
+    ? latestMeasurement : null;
+  const isTime = measurement?.xUnit === "s" && (measurement.xAxisId === "t" || measurement.xAxisId === "time");
+  const tA = measurement?.a ?? null;
+  const tB = measurement?.b ?? null;
   const dt = tA !== null && tB !== null ? tB - tA : null;
-  const fmtCoord = (v: number | null) => v === null || !Number.isFinite(v) ? "—" : isTime ? `${formatPhysicalTimeValue(v, "ns")} ns` : formatPhysicalScalar(v);
-  const seriesStats = useMemo(() => activeSeries.map((item) => ({ item, stats: computeSeriesDeltaStats(item, published, fracLo, fracHi) })), [activeSeries, fracHi, fracLo, published]);
-  const canSendFft = Boolean(published.onSendWindowToFft && tA !== null && tB !== null && tB > tA);
+  const fmtCoord = (v: number | null) => v === null || !Number.isFinite(v) ? "—" : isTime ? `${formatPhysicalTimeValue(v, "ns")} ns` : formatScaledPhysicalY(v, measurement?.xUnit ?? "1");
+  const seriesStats = activeSeries.map((item) => ({ item, stats: measurement?.bySeriesId[item.id] }));
+  const canSendFft = Boolean(isTime && published.onSendWindowToFft && tA !== null && tB !== null && tB > tA);
 
   const handleCopyProbe = () => {
     if (!probe) return;
-    const xTxt = probe.xUnit === "s" ? `t=${probe.xSI} s` : `${published.xAxisId}=${probe.xSI}`;
+    const axisName = probe.explicit ? "x" : published.xAxisId;
+    const xTxt = `${axisName}=${probe.xSI}${probe.xUnit && probe.xUnit !== "1" ? ` ${probe.xUnit}` : ""}`;
     const yUnit = probe.yUnit && probe.yUnit !== "1" ? ` ${probe.yUnit}` : "";
     navigator.clipboard?.writeText(`${xTxt}, ${probe.seriesKey}=${probe.ySI}${yUnit}`).catch(() => undefined);
     setCopiedProbe(true);
@@ -427,8 +386,8 @@ function LiveChartsMeasurePanel({ activeSeries, paneTitle, published, uiState }:
           <>
             <div className="fm-live-studio-metric-grid fm-live-studio-metric-grid--two">
               <div className="fm-live-studio-metric">
-                <span className="fm-live-studio-metric__label">{probe.xUnit === "s" ? "Time t" : `Axis (${published.xAxisId})`}</span>
-                <span className="fm-live-studio-metric__value font-mono">{probe.xUnit === "s" ? `${formatPhysicalTimeValue(probe.xSI, "ns")} ns` : formatPhysicalScalar(probe.xSI)}</span>
+                <span className="fm-live-studio-metric__label">{probe.explicit ? "X" : probe.xUnit === "s" ? "Time t" : `Axis (${published.xAxisId})`}</span>
+                <span className="fm-live-studio-metric__value font-mono">{probe.xUnit === "s" ? `${formatPhysicalTimeValue(probe.xSI, "ns")} ns` : formatScaledPhysicalY(probe.xSI, probe.xUnit)}</span>
               </div>
               <div className="fm-live-studio-metric">
                 <span className="fm-live-studio-metric__label"><InspectorPhysicsSymbol quantity={probe.seriesKey} /></span>
@@ -457,7 +416,7 @@ function LiveChartsMeasurePanel({ activeSeries, paneTitle, published, uiState }:
           <Switch aria-label="Enable synchronized delta A/B cursors" checked={uiState.deltaEnabled} onCheckedChange={() => liveChartsUiStore.toggleDeltaEnabled()} />
         </div>
         <div className="fm-live-studio-metric-grid fm-live-studio-metric-grid--three">
-          {([["ta", <>t<sub>A</sub></>, fmtCoord(tA), false], ["tb", <>t<sub>B</sub></>, fmtCoord(tB), false], ["dt", <>Δt</>, fmtCoord(dt), true]] as const).map(([id, label, value, raised]) => (
+          {([["ta", <>{isTime ? "t" : "x"}<sub>A</sub></>, fmtCoord(tA), false], ["tb", <>{isTime ? "t" : "x"}<sub>B</sub></>, fmtCoord(tB), false], ["dt", isTime ? "Δt" : "Δx", fmtCoord(dt), true]] as const).map(([id, label, value, raised]) => (
             <div key={id} className={raised ? "fm-live-studio-metric fm-live-studio-metric--raised" : "fm-live-studio-metric"}>
               <span className="fm-live-studio-metric__label"><span className="fm-sym">{label}</span></span>
               <span className="fm-live-studio-metric__value font-mono">{value}</span>
@@ -482,16 +441,16 @@ function LiveChartsMeasurePanel({ activeSeries, paneTitle, published, uiState }:
               {seriesStats.map(({ item, stats }) => (
                 <tr key={item.id}>
                   <td><InspectorPhysicsSymbol quantity={item.columnKey || item.id} /></td>
-                  <td className="font-mono" data-align="right">{stats.dy !== null ? formatScaledPhysicalY(stats.dy, item.unit || "1") : "—"}</td>
+                  <td className="font-mono" data-align="right">{stats && stats.dy !== null ? formatScaledPhysicalY(stats.dy, stats.unit || "1") : "—"}</td>
                   <td className="font-mono fm-live-studio-table__muted" data-align="right">
-                    {stats.min !== null && stats.max !== null ? `${formatPhysicalScalar(stats.min)}..${formatPhysicalScalar(stats.max)}` : "—"}
+                    {stats && stats.min !== null && stats.max !== null ? `${formatScaledPhysicalY(stats.min, stats.unit)}..${formatScaledPhysicalY(stats.max, stats.unit)}` : "—"}
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
         ) : <p className="fm-live-studio-empty">No active series on this pane.</p>}
-        <Button className="fm-live-studio-full-btn" disabled={!canSendFft} disabledReason={!canSendFft ? "FFT handoff requires an active time-domain window with cursor A < B." : undefined} size="sm" type="button" variant="primary" onClick={() => tA !== null && tB !== null && tB > tA && published.onSendWindowToFft?.(tA, tB)}>
+        <Button className="fm-live-studio-full-btn" disabled={!canSendFft} disabledReason={!canSendFft ? "FFT handoff requires an active time-domain window with cursor A < B." : undefined} size="sm" type="button" variant="primary" onClick={() => canSendFft && tA !== null && tB !== null && published.onSendWindowToFft?.(tA, tB)}>
           <span>Send [A, B] to FFT</span>
           <ArrowRight aria-hidden="true" data-icon="inline-end" size={14} />
         </Button>
@@ -500,15 +459,15 @@ function LiveChartsMeasurePanel({ activeSeries, paneTitle, published, uiState }:
   );
 }
 
-function LiveChartsExportPanel({ paneTitle, published }: { paneTitle: string; published: LiveChartsPublishedSnapshot }) {
+function LiveChartsExportPanel({ published }: { published: LiveChartsPublishedSnapshot }) {
   const [lastExportLabel, setLastExportLabel] = useState<string | null>(null);
   const [copiedProvenance, setCopiedProvenance] = useState(false);
   const disabled = published.onExport === null;
   const reason = disabled ? "Export requires an active Live Charts data stream." : undefined;
   const exportActions = [
-    { format: "csv" as const, label: "CSV + Provenance", icon: FileSpreadsheet, wide: false },
-    { format: "tsv" as const, label: "TSV", icon: FileSpreadsheet, wide: false },
-    { format: "png" as const, label: "PNG Figure (2×)", icon: Image, wide: true },
+    { format: "csv" as const, label: "CSV data", icon: FileSpreadsheet, wide: false },
+    { format: "tsv" as const, label: "TSV data", icon: FileSpreadsheet, wide: false },
+    { format: "png" as const, label: "PNG visible charts", icon: Image, wide: true },
   ];
   const rows = [
     ["table_id", published.tableId || "default"],
@@ -527,9 +486,10 @@ function LiveChartsExportPanel({ paneTitle, published }: { paneTitle: string; pu
   };
 
   return (
-    <ToolPanelFrame ariaLabel="Export and provenance" icon={Download} isFollowing={published.isFollowing} mode="export" subtitle={paneTitle} title="Export & Provenance">
+    <ToolPanelFrame ariaLabel="Export and provenance" icon={Download} isFollowing={published.isFollowing} mode="export" subtitle="Live Charts" title="Export & Provenance">
       <section aria-label="Export formats" className="fm-live-studio-card">
         <h3 className="fm-live-studio-card__title">Export data &amp; figure</h3>
+        <p className="fm-live-studio-card__meta">CSV and TSV contain sampled source values. PNG captures the visible charts.</p>
         <div className="fm-live-studio-export-grid">
           {exportActions.map(({ format, icon: ActionIcon, label, wide }) => (
             <Button key={format} className={wide ? "fm-live-studio-export-grid__wide" : undefined} disabled={disabled} disabledReason={reason} size="sm" type="button" variant="secondary" onClick={() => { published.onExport?.(format); setLastExportLabel(label); }}>
@@ -585,8 +545,8 @@ export function LiveChartsStudioInspector() {
       if (item.isBuiltinBucket) liveChartsUiStore.toggleOverviewSeries(item.id);
       return;
     }
-    liveChartsUiStore.updatePaneById(selectedPaneId, () => ({ customSeriesIds: activeSeries.filter((e) => e.id !== item.id).map((e) => e.id) }));
-  }, [activeSeries, paneUi.customSeriesIds, selectedPaneId]);
+    liveChartsUiStore.removeCustomPaneSeries(selectedPaneId, item.id, item.columnKey);
+  }, [paneUi.customSeriesIds, selectedPaneId]);
 
   const channelOptions = useMemo(() => {
     const seen = new Set<string>();
@@ -804,7 +764,7 @@ export function LiveChartsStudioInspector() {
         summary: (d) => { const n = [d.baselineDelta, d.derivative, d.normalize, d.emaWindow !== "0"].filter(Boolean).length; return n > 0 ? `${n} active` : "Raw SI"; },
         rows: [
           { key: "baselineDelta", type: "switch", label: "Baseline Δ", symbol: <>y − y<sub>0</sub></> },
-          { key: "derivative", type: "switch", label: "Derivative", symbol: <>dy/dt</> },
+          { key: "derivative", type: "switch", label: "Derivative", symbol: <>dy/dx</> },
           { key: "normalize", type: "switch", label: "Normalize", symbol: <>y / |y|<sub>max</sub></> },
           { key: "emaWindow", type: "segmented", label: "EMA smoothing", options: [{ value: "0", label: "Off" }, { value: "5", label: "5" }, { value: "15", label: "15" }, { value: "31", label: "31" }] },
         ],
@@ -827,7 +787,7 @@ export function LiveChartsStudioInspector() {
           render: () => (
             <div className="fm-live-studio-python">
               <div className="fm-live-studio-python__header">
-                <span className="fm-live-studio-python__title">Canonical FullMag Python</span>
+                <span className="fm-live-studio-python__title">Pane display settings (Python)</span>
                 <Button size="sm" type="button" variant="secondary" onClick={handleCopyPython}>
                   {copiedPython ? <Check aria-hidden="true" data-icon="inline-start" size={13} /> : <Copy aria-hidden="true" data-icon="inline-start" size={13} />}
                   {copiedPython ? "Copied" : "Copy"}
@@ -848,7 +808,7 @@ export function LiveChartsStudioInspector() {
   ]);
 
   if (uiState.rightTool === "measure") return <LiveChartsMeasurePanel activeSeries={activeSeries} paneTitle={paneTitle} published={published} uiState={uiState} />;
-  if (uiState.rightTool === "export") return <LiveChartsExportPanel paneTitle={paneTitle} published={published} />;
+  if (uiState.rightTool === "export") return <LiveChartsExportPanel published={published} />;
 
   return (
     <InspectorTemplate

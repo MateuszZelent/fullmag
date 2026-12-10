@@ -290,6 +290,24 @@
       "latex": "E_{\\mathrm{ex},K}",
       "meaning": "cell exchange energy",
       "si_unit": "\\mathrm J"
+    },
+    {
+      "id": "face-coordinates",
+      "latex": "u,v,d",
+      "meaning": "two tangential source offsets and the signed normal probe offset at a charged rectangle",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "source-distance",
+      "latex": "r",
+      "meaning": "Euclidean source to probe distance",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "face-primitive",
+      "latex": "F(u,v,d)",
+      "meaning": "corner primitive for the integral of the Coulomb kernel over a rectangle",
+      "si_unit": "\\mathrm m"
     }
   ],
   "sources": [
@@ -488,6 +506,27 @@
       "symbol": "test_managed_scene_preserves_automatic_mesh_intent",
       "responsibility": "Check the managed SceneDocument round trip.",
       "evidence_status": "source-check"
+    },
+    {
+      "id": "box-reference",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_box_reference.py",
+      "symbol": "class UniformBoxReference",
+      "responsibility": "Compute the prescribed potential and field of an isolated rectangular film.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "box-reference-tests",
+      "path": "packages/fullmag-py/tests/test_fem_automatic_box_reference.py",
+      "symbol": "test_box_reference_thin_cofeb_potential_and_field",
+      "responsibility": "Check the closed form against independently integrated rectangular surface charges.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "thin-film-policy",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py",
+      "symbol": "_layered_box_workflow",
+      "responsibility": "Resolve the in-plane size and exact thickness layer count of a thin Box.",
+      "evidence_status": "source-check"
     }
   ],
   "equations": [
@@ -633,6 +672,18 @@
         "texture-check",
         "preparation"
       ]
+    },
+    {
+      "id": "eq-fem-auto-rectangular-face",
+      "symbols": [
+        "face-coordinates",
+        "source-distance",
+        "face-primitive"
+      ],
+      "sources": [
+        "box-reference",
+        "box-reference-tests"
+      ]
     }
   ],
   "public_api": {
@@ -686,6 +737,26 @@
         "meaning": "Select the body for local sizing",
         "backend_support": "FEM CPU/GPU",
         "problem_ir": "automatic.body_object_ids"
+      },
+      {
+        "python": "study.airbox.auto.force",
+        "type": "bool",
+        "default": "False",
+        "si_unit": "1",
+        "validation": "Boolean, true requires enabled=True",
+        "meaning": "Recompute air size limits and grading",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "automatic.airbox.force"
+      },
+      {
+        "python": "body.mesh.auto.force",
+        "type": "bool",
+        "default": "False",
+        "si_unit": "1",
+        "validation": "Boolean, true requires enabled=True",
+        "meaning": "Recompute this body's size limits and grading",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "automatic.forced_body_object_ids"
       }
     ]
   }

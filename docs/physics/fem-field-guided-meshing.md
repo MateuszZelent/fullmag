@@ -129,6 +129,9 @@ E_{\mathrm{ex},K}=\int_K A_\mathrm{ex}|\nabla\mathbf m|^2\,\mathrm dV.
 | $\mu_0$ | vacuum permeability | $\mathrm{N\,A^{-2}}$ |
 | $K_{u1}$ | first uniaxial anisotropy constant | $\mathrm{J\,m^{-3}}$ |
 | $E_{\mathrm{ex},K}$ | cell exchange energy | $\mathrm J$ |
+| $u,v,d$ | two tangential source offsets and the signed normal probe offset at a charged rectangle | $\mathrm m$ |
+| $r$ | Euclidean source to probe distance | $\mathrm m$ |
+| $F(u,v,d)$ | corner primitive for the integral of the Coulomb kernel over a rectangle | $\mathrm m$ |
 
 (fem-auto-assumptions-and-validity)=
 ## Assumptions and validity
@@ -193,7 +196,25 @@ sets a lower bound for candidate clearance.
 | `study.airbox.auto.field_atol` | float or None | None (1000 A/m at Prepare) | $\mathrm{A\,m^{-1}}$ | Finite, strictly positive, enabled request | Set the absolute field tolerance | FEM CPU/GPU | `automatic.airbox.field_atol` |
 | `study.airbox.auto.field_rtol` | float or None | None (0.02 at Prepare) | $1$ | Finite, nonnegative, enabled request | Set the relative field tolerance | FEM CPU/GPU | `automatic.airbox.field_rtol` |
 | `study.airbox.auto.max_dofs` | int or None | None (no authored cap) | $1$ | Positive safe integer up to 2**53 - 1, enabled request | Limit FEM potential DOF | FEM CPU/GPU | `automatic.airbox.max_dofs` |
+| `study.airbox.auto.force` | bool | False | $1$ | Boolean, true requires enabled=True | Recompute air size limits and grading | FEM CPU/GPU | `automatic.airbox.force` |
+| `body.mesh.auto.force` | bool | False | $1$ | Boolean, true requires enabled=True | Recompute this body's size limits and grading | FEM CPU/GPU | `automatic.forced_body_object_ids` |
 | `body.mesh.auto.enabled` | bool | required | $1$ | Boolean on a magnetic body in the active study context | Select the body for local sizing | FEM CPU/GPU | `automatic.body_object_ids` |
+
+Both automatic handles accept `force=True`. The default keeps authored
+size and grading limits. Forced sizing replaces the length and grading
+targets in the selected air or magnetic partition before generating the
+pilot. For a layered tetrahedral Box, forced sizing also selects the
+normal layer count from the geometric criterion. A manually approved Universe, the requested field tolerances and
+potential DOF cap, geometric topology, and the prescribed initial
+magnetization still define the problem. Size fields owned by a forced
+partition are regenerated. Shared size fields remain active when a partition
+still uses manual sizing constraints.
+
+The optional true flag is serialized as `automatic.airbox.force`; forced
+body IDs are stored in `automatic.forced_body_object_ids`, a subset of
+`automatic.body_object_ids`. An omitted flag or list preserves the
+constrained behavior. The preparation report records both force selections
+alongside effective size and grading settings.
 
 (fem-auto-problem-ir)=
 ## ProblemIR
@@ -425,6 +446,53 @@ measures shared-face ratios. The existing shared-domain report returns
 the evidence under `automatic_mesh`. Geometry-only Build Mesh uses its own
 authoring path. [Mesh policy](../adr/0027-canonical-fem-mesh-policy-and-quality-evidence.md) · [Geometry-only Mesh Build](../adr/0074-geometry-only-mesh-build.md)
 
+(fem-auto-thin-film)=
+## A layered tetrahedral film
+
+For a single isolated Box authored as a tetrahedral thin film with the
+thickness along $z$, the automatic body policy measures three or more
+exact layer intervals along the normal. It uses the authored number of
+layers as a lower bound. The normal chord criterion remains $t/N_m$,
+where $t$ is the film thickness in metres and $N_m=3$. A requested
+in-plane minimum remains a hard constraint. The material and texture
+indicators set an independent in-plane target for the extruded plane mesh.
+The provisional and final meshes use the same conforming layered Tet4 route
+and preserve body and air markers.
+
+For a uniform initial magnetization in the Box, the volume term in
+{eq}`eq-fem-auto-open-field` vanishes. The reference integrates the Coulomb
+kernel on the six rectangular faces with constant charge density
+$\sigma=\mathbf M\cdot\mathbf n$, in $\mathrm{A\,m^{-1}}$. In local face
+coordinates, $u,v$ are the in-plane source distances relative to the
+evaluation point and $d$ is its signed normal distance. All three are in
+metres. A primitive for the surface integral of $1/r$ is
+
+```{math}
+:label: eq-fem-auto-rectangular-face
+r=\sqrt{u^2+v^2+d^2},\qquad
+F(u,v,d)=u\,\operatorname{asinh}\frac{v}{\sqrt{u^2+d^2}}
++v\,\operatorname{asinh}\frac{u}{\sqrt{v^2+d^2}}
+-|d|\operatorname{atan2}(uv,|d|r).
+```
+
+The rectangular integral is the alternating sum of the four corner
+values of $F$, in metres. The code evaluates $\mathbf H_\infty$ using
+the differentiated primitive and applies the same boundary and interpolation
+tolerances as for a tetrahedral source. Face potentials are finite at edges
+and vertices. The field indicator compares vectors at interior quadrature
+points. The reference cost is independent of the number of magnetic
+tetrahedra. Dimension-only estimation can evaluate bounds without a
+tetrahedral pilot. The full mesh optimizer runs the unchanged field
+interpolation check on air tetrahedra. It uses a linear distance ramp for
+local air refinements and inserts interior air points from cells that fail
+the interpolation check, preserving the magnetic layer planes. The grading
+search measures the refined candidates at the pilot probe locations.
+Read out the chosen Box, layer count, in-plane size and reference
+method from the preparation report. Restarting from old node-ordered values
+after re-meshing requires a new relaxation or a separately verified transfer
+of magnetization to the new mesh. Native FEM CPU and FEM GPU consume the same
+geometry preparation and keep their own solver execution contracts.
+
 (fem-auto-validation)=
 ## Validation
 
@@ -452,6 +520,17 @@ and field checks, and P2 cost. Native CPU–GPU comparison then requires an
 accepted step and resolved-device evidence on each device, followed by
 comparison of the stored `H_demag` vectors at matching physical points,
 including points inside the hole.
+
+The [finite CoFeB example](../../examples/airbox_auto_qualification/cofeb_thin_film_gpu.py)
+uses $2300\times700\times1.7$ nm, uniform magnetization along $y$, and an
+in-plane minimum of 6 nm. With Gmsh 4.15.2, preparation selects a
+$2875\times1275\times576.7$ nm Robin domain and a 9.38 nm in-plane target
+with three thickness intervals. All nine normal chords met the geometry
+criterion. The 615,072-element candidate has 828,765 P2 potential degrees of
+freedom, with a maximum sampled air interpolation error-to-tolerance ratio
+of 0.950. The estimated RMS boundary truncation error is 92.1 A/m at a limit
+of 326.4 A/m. These measurements cover mesh preparation for the prescribed
+texture.
 
 | Planned case | Inputs | Measures |
 |---|---|---|
@@ -491,6 +570,8 @@ set and the selected box. It does not certify a global optimum.
 | `packages/fullmag-py/src/fullmag/world.py` | `class GeometryMeshHandle` | Magnetic body sizing authoring intent. | Source check |
 | `crates/fullmag-ir/src/mesh_policy.rs` | `FemAutomaticMeshIR` | Typed automatic intent and stable ordering. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_magnetostatic_reference.py` | `class MagnetostaticReference` | Potential and vector field of the prescribed magnetic source. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_box_reference.py` | `class UniformBoxReference` | Rectangular surface reference for a uniform film. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `_layered_box_workflow` | In-plane and thickness policy for an isolated Box. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_airbox_extent.py` | `choose_airbox` | Boundary conditions and finite-volume fit. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_airbox_extent.py` | `_solve_harmonic` | Assemble all outer face contributions in the harmonic correction. | Source check |
 | `packages/fullmag-py/tests/test_fem_automatic_airbox_kernel.py` | `test_all_boundary_faces_contribute_at_edges_and_corners` | Compare the correction with the affine solution for both boundary conditions. | Source check |

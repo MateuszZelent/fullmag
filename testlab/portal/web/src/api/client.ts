@@ -18,6 +18,7 @@ import type {
   HubUpdateStatusSnapshot,
   LabRunRecord,
   Mx3TranslateResponse,
+  OracleReferenceResponse,
   PipelineRunRecord,
   PlannerCapabilityCell,
   PortalStatusSnapshot,
@@ -876,6 +877,16 @@ export const testlabApi = {
       body: JSON.stringify(req),
     });
     return res.plan;
+  },
+
+  async getStudyOracleReference(
+    scenarioId: string,
+    versionId?: string | null,
+  ): Promise<OracleReferenceResponse> {
+    const qs = versionId ? `?version_id=${encodeURIComponent(versionId)}` : "";
+    return apiRequest<OracleReferenceResponse>(
+      `/api/studies/${encodeURIComponent(scenarioId)}/oracle-reference${qs}`,
+    );
   },
 
   async createStudyCampaign(

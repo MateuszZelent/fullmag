@@ -41,20 +41,25 @@ from docker_backend_volume_cache import _safe_project_id as cache_project_id_for
 from bootstrap_docker_toolchain import CONTROL_ROOT, CONTROL_VOLUME_SCHEMA
 
 
-PLAYWRIGHT_VERSION = "1.65.1"
+PLAYWRIGHT_VERSION = "1.65.2"
 DEFAULT_BROWSER_IMAGE = (
-    "mcr.microsoft.com/playwright:v1.65.1-noble@"
-    "sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579"
+    f"mcr.microsoft.com/playwright:v{PLAYWRIGHT_VERSION}-noble@"
+    "sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5"
 )
 # The index pin is the default. Child manifest pins are accepted only for the
 # same official immutable image when the selected Docker platform requires one.
 BROWSER_IMAGE_DIGESTS_BY_VERSION = {
     PLAYWRIGHT_VERSION: frozenset({
+        "d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5",
+        "3f936b2fe433744e8e63bb238a2659b9eb1fdd201d7aa65e4c43f2a84726f97c",
+        "84e34788d938177a099ac64088e9419d3c470800a50c0c2ff1244e67136fb17a",
+    }),
+    # Previous pins are needed only to authenticate retained QA attempts.
+    "1.65.1": frozenset({
         "1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579",
         "766137e2d9caad4744187e53cdc89320ba6f2eb57cff097374020944b44dd0a9",
         "56be08aca06bf736a928da2e3235a3b63ef71ee97313beb18c6019fea791aba4",
     }),
-    # Previous pins are needed only to authenticate retained QA attempts.
     "1.62.1": frozenset({
         "dcc5531e97840b9b5e794f2814476b21571c5124a3fca2267d73041f56e7580e",
         "c091b21d9fae78c76e85cd4356431e9b018402f172a214fc7d7a5e9a7e29d8ac",

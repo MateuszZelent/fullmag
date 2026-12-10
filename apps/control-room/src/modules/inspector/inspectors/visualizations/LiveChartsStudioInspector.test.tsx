@@ -764,7 +764,7 @@ describe("LiveChartsStudioInspector & InspectorContexts integration", () => {
       expect(getPaneUiState(liveChartsUiStore.getSnapshot(), "mag").transforms?.baselineDelta).toBe(true);
       expect(getPaneUiState(liveChartsUiStore.getSnapshot(), "mag").transforms?.emaWindow).toBe(15);
 
-      // Switch to Python tab: verify canonical snippet reflects overrides
+      // The Python tab copies standalone display settings.
       const pythonTab = findElement(
         container,
         (el) => el.getAttribute("role") === "tab" && Boolean(el.textContent?.includes("Python")),
@@ -772,9 +772,10 @@ describe("LiveChartsStudioInspector & InspectorContexts integration", () => {
       await act(async () => {
         pythonTab!.click();
       });
-      expect(container.textContent).toContain('pane = study.live_charts.pane("mag")');
-      expect(container.textContent).toContain("pane.baseline_delta = True");
-      expect(container.textContent).toContain("pane.ema_window = 15");
+      expect(container.textContent).toContain('pane_settings = {');
+      expect(container.textContent).toContain('"id": "mag"');
+      expect(container.textContent).toContain('"baseline_delta": True');
+      expect(container.textContent).toContain('"ema_window": 15');
 
       // Slot 8 CommitBar: Reset display restores defaults
       const resetBtn = findElement(
@@ -902,9 +903,7 @@ describe("LiveChartsStudioInspector & InspectorContexts integration", () => {
       expect(container.textContent).toContain("Measure Δ A/B & Probe");
       expect(container.textContent).toContain("Point #42");
       expect(container.textContent).toContain("3.5 ns");
-      expect(container.textContent).toContain("2 ns");
-      expect(container.textContent).toContain("8 ns");
-      expect(container.textContent).toContain("6 ns");
+      expect(container.textContent).not.toContain("8 ns");
 
       const deltaSwitch = findElement(
         container,
@@ -914,6 +913,16 @@ describe("LiveChartsStudioInspector & InspectorContexts integration", () => {
         deltaSwitch!.click();
       });
       expect(liveChartsUiStore.getSnapshot().deltaEnabled).toBe(true);
+
+      await act(async () => {
+        liveChartsUiStore.publishPaneMeasurement({
+          paneId: "mag", xAxisId: "t", xUnit: "s", a: 2e-9, b: 8e-9,
+          bySeriesId: { "data.table:default:t:mz": { unit: "1", dy: -0.5, min: -0.4, max: 0.1 } },
+        });
+      });
+      expect(container.textContent).toContain("2 ns");
+      expect(container.textContent).toContain("8 ns");
+      expect(container.textContent).toContain("6 ns");
 
       const fftBtn = findElement(
         container,
@@ -927,6 +936,23 @@ describe("LiveChartsStudioInspector & InspectorContexts integration", () => {
       const [fromArg, toArg] = onSendWindowToFft.mock.calls[0] as [number, number];
       expect(fromArg).toBeCloseTo(2e-9, 15);
       expect(toArg).toBeCloseTo(8e-9, 15);
+      await act(async () => {
+        liveChartsWorkspaceStore.setSelectedPoint({
+          pointIndex: 43, revision: 412, seriesId: "data.table:default:t:mz",
+          x: 1.5, xUnit: "T", y: 1.2, unit: "J/s",
+        });
+      });
+      expect(container.textContent).toContain("1.5\u2009T");
+      expect(container.textContent).toContain("J/s");
+      for (const [xAxisId, xUnit, a, b] of [["step", "1", 2, 8], ["t", "s", 8e-9, 2e-9]] as const) {
+        await act(async () => {
+          liveChartsUiStore.publishPaneMeasurement({ paneId: "mag", xAxisId, xUnit, a, b, bySeriesId: {} });
+        });
+        const current = findElement(container, (el) => el.tagName === "BUTTON" && el.textContent?.includes("Send [A, B] to FFT") === true, "FFT handoff");
+        expect(current).not.toBeNull();
+        await act(async () => { current!.click(); });
+        expect(onSendWindowToFft).toHaveBeenCalledTimes(1);
+      }
     } finally {
       await act(async () => root.unmount());
       dom.restore();
@@ -954,9 +980,9 @@ describe("LiveChartsStudioInspector & InspectorContexts integration", () => {
       expect(container.textContent).toContain("#412");
 
       for (const [label, expectedFormat] of [
-        ["CSV + Provenance", "csv"],
-        ["TSV", "tsv"],
-        ["PNG Figure (2×)", "png"],
+        ["CSV data", "csv"],
+        ["TSV data", "tsv"],
+        ["PNG visible charts", "png"],
       ] as const) {
         const btn = findElement(
           container,

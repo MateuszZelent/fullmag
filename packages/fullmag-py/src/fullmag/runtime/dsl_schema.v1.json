@@ -1176,9 +1176,19 @@
           "meaning": "Enable or disable this feature or stage.",
           "name": "enabled",
           "required": true
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": false,
+          "default_repr": "False",
+          "kind": "keyword_only",
+          "meaning": "Force parameter for GeometryMeshHandle.auto (bool).",
+          "name": "force",
+          "required": false
         }
       ],
-      "summary": "Request local FEM sizing of this magnet during study preparation.",
+      "summary": "Request local FEM sizing, optionally replacing authored size limits.",
       "surface": [
         "study",
         "flat",
@@ -42988,6 +42998,16 @@
           "required": true
         },
         {
+          "annotation": "bool",
+          "control": "switch",
+          "default": false,
+          "default_repr": "False",
+          "kind": "keyword_only",
+          "meaning": "Force parameter for study.airbox.auto (bool).",
+          "name": "force",
+          "required": false
+        },
+        {
           "annotation": "float | None",
           "control": "number",
           "default_repr": "None",
@@ -51117,7 +51137,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:1963",
+      "description": "Enum choices from fullmag/model/problem.py:1970",
       "id": "BackendTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -51173,7 +51193,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2157",
+      "description": "Enum choices from fullmag/model/problem.py:2164",
       "id": "DeviceTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -51203,7 +51223,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:1957",
+      "description": "Enum choices from fullmag/model/problem.py:1964",
       "id": "ExecutionMode",
       "labels": {
         "extended": "Extended",
@@ -51217,7 +51237,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:1970",
+      "description": "Enum choices from fullmag/model/problem.py:1977",
       "id": "ExecutionPrecision",
       "labels": {
         "double": "Double (FP64)",
@@ -51245,7 +51265,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:1975",
+      "description": "Enum choices from fullmag/model/problem.py:1982",
       "id": "FdmPrecisionPolicy",
       "labels": {
         "full_double": "Full Double (FP64)",
@@ -52444,6 +52464,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "e7980588d5aa1e7fc20006ba67435e67ae45aa401ec5a88820393fb101836e82",
+  "schema_sha256": "1b06df4f9e43e1952993046c1e15e01bb5777332713ba6e87205939ef4996d62",
   "schema_version": "dsl_schema.v1"
 }

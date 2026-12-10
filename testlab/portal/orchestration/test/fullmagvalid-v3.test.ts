@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -2380,4 +2381,493 @@ test("analyzeMx3Source and generateVariantScript emit default FEM automesh (stud
     }).supported,
     false,
   );
+});
+
+test("MuMax3 oracle reference supports recalibration with stale numeric.close, baseline.field lookup, standalone cache parity, and fail-closed campaign guard", () => {
+  const { store, dir } = createTempStore();
+  try {
+    const mx3Body = "SetGridsize(8, 8, 1)\nSetCellsize(4e-9, 4e-9, 4e-9)\nRelax()\n";
+    const scenario = store.createScenarioDraft({
+      scenario_id: "mx3-oracle-recal-parity",
+      title: "MuMax3 Oracle Recalibration & Standalone Parity",
+      goal: "Verify MuMax3 oracle caching on stale numeric.close, baseline.field lookup, standalone parity, and campaign guard.",
+      mode: "solver_headless",
+      target: "fullmag-solver",
+      profile: "fullmag-solver-cpu",
+      source_kind: "mx3",
+      study_family: "relaxation",
+      evidence_tier: "legacy_compat",
+      entrypoint_source: "print('fullmag relax')\n",
+      package_files: {
+        "reference.mx3": mx3Body,
+        "variants/alternative.mx3": "Relax()\n",
+      },
+      steps: [{ step_id: "s1", action: "Run relaxation" }],
+      assertions: [
+        { assertion_id: "solver_ok", step_id: "s1", kind: "solver.completed" },
+        // Stale frozen numeric.close from an earlier .mx3 revision that MuMax3 no longer matches:
+        {
+          assertion_id: "stale_frozen",
+          step_id: "s1",
+          kind: "numeric.close",
+          actual: { artifact: "observables.json", field: "stale_metric" },
+          reference: { field: "stale_metric", source: "mumax3_oracle" },
+          expected_value: 0.0,
+          atol: 1e-4,
+          rtol: 0,
+          unit: "1",
+        },
+        // Dynamic parity against MuMax3 OVF average with distinct baseline.field:
+        {
+          assertion_id: "mx_parity",
+          step_id: "s1",
+          kind: "parity.close",
+          actual: { artifact: "observables.json", field: "mx_final" },
+          baseline: { source: "oracle_mumax3", field: "ovf_mx_final" },
+          atol: 1e-3,
+          rtol: 0,
+          unit: "1",
+        },
+      ],
+    });
+
+    // 1. Fail-closed: disabling MuMax3 Oracle when parity.close (oracle_mumax3) exists MUST throw
+    assert.throws(
+      () =>
+        store.createComparisonCampaign(scenario.scenario_id, {
+          title: "Illegal No-Oracle Campaign",
+          include_mumax3_oracle: false,
+          variants: [
+            {
+              variant_id: "fdm-cpu-fp64",
+              label: "FDM CPU FP64",
+              enabled: true,
+              spec: { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double" },
+            },
+          ],
+        }),
+      /MuMax3 Oracle|parity\.close/i,
+    );
+
+    // 2. Omitting include_mumax3_oracle auto-enables MuMax3 Oracle
+    const refBefore = store.getScenarioOracleReference(scenario.scenario_id);
+    assert.equal(refBefore.found, false);
+    assert.ok(refBefore.script_sha256 && refBefore.script_sha256.length === 64);
+
+    const alternateSource = "Relax()\n";
+    const otherScript = store.enqueueRun({
+      scenario_id: scenario.scenario_id, environment_id: "env-mumax3-oracle", requested_profile: "mumax3-cuda-fp32",
+      requested_solver_spec: {
+        engine: "mumax3", discretization: "fdm", device: "gpu", precision: "single",
+        script_path: "variants/alternative.mx3", effective_script_sha256: createHash("sha256").update(alternateSource).digest("hex"),
+      },
+    });
+    assert.equal(store.getScenarioOracleReference(scenario.scenario_id).inflight_run, null);
+    store.cancelRun(otherScript.run.lab_run_id);
+
+    const camp = store.createComparisonCampaign(scenario.scenario_id, {
+      title: "Auto-Oracle Recalibration Campaign",
+      target_commit: "a".repeat(40),
+      variants: [
+        {
+          variant_id: "fdm-cpu-fp64",
+          label: "FDM CPU FP64",
+          enabled: true,
+          spec: { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double" },
+        },
+      ],
+    });
+    assert.equal(camp.run_ids.length, 2);
+
+    // 3. Complete Fullmag FIRST -> waits on BASELINE_PENDING for mx_parity
+    const fmAssign = store.claimNextAttempt({
+      worker_id: "w-fm-recal",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu"],
+      environment_ids: ["env-fullmag-solver"],
+    });
+    assert.ok(fmAssign);
+    store.uploadAttemptArtifact(fmAssign.attempt_id, {
+      worker_id: "w-fm-recal",
+      lease_token: fmAssign.lease_token,
+      lease_generation: fmAssign.lease_generation,
+      relative_path: "observables.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(
+        JSON.stringify({ stale_metric: 0.0, mx_final: 0.7498 }),
+        "utf8",
+      ).toString("base64"),
+    });
+    const fmPending = store.completeAttempt(fmAssign.attempt_id, {
+      worker_id: "w-fm-recal",
+      lease_token: fmAssign.lease_token,
+      lease_generation: fmAssign.lease_generation,
+      status: "completed",
+      resolved_profile: "fullmag-fdm-cpu-fp64",
+      executed_commit_sha: "a".repeat(40),
+      target_execution_id: "fm-recal-1",
+      solver_completed: true,
+      solver_duration_ms: 200,
+      telemetry: {
+        target_execution_id: "fm-recal-1",
+        requested_profile: "fullmag-fdm-cpu-fp64",
+        resolved_profile: "fullmag-fdm-cpu-fp64",
+        telemetry_profile_version: "telemetry/v1",
+        telemetry_complete: true,
+        missing_required_metrics: [],
+        cpu_time_s: 0.2,
+        cpu_avg_pct: 50,
+        cpu_peak_pct: 80,
+        ram_peak_bytes: 64 * 1024 * 1024,
+        gpu_device_id: null,
+        gpu_driver_version: null,
+        gpu_avg_util_pct: null,
+        gpu_peak_util_pct: null,
+        vram_peak_bytes: null,
+        gpu_devices: [],
+        telemetry_jsonl_path: null,
+        telemetry_jsonl_sha256: null,
+      },
+      resolved_solver_spec: {
+        engine: "fullmag",
+        discretization: "fdm",
+        device: "cpu",
+        precision: "double",
+      },
+      fidelity_status: "verified",
+    });
+    assert.equal(fmPending.verdict, "incomplete");
+
+    // 4. Complete MuMax3 Oracle: lacks stale_metric (so its overall verdict isn't passed),
+    //    AND provides ovf_mx_final (distinct from actual.field 'mx_final') + ovf_summary.json.
+    //    Must STILL record oracle_result_cache, appear in getScenarioOracleReference, and unblock sibling Fullmag run!
+    const mxAssign = store.claimNextAttempt({
+      worker_id: "w-mx-recal",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "gpu", "mumax3"],
+      environment_ids: ["env-mumax3-oracle"],
+    });
+    assert.ok(mxAssign);
+    store.uploadAttemptArtifact(mxAssign.attempt_id, {
+      worker_id: "w-mx-recal",
+      lease_token: mxAssign.lease_token,
+      lease_generation: mxAssign.lease_generation,
+      relative_path: "observables.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(
+        JSON.stringify({ ovf_mx_final: 0.75, mx_final: 0.75, m_norm_final: 0.75 }),
+        "utf8",
+      ).toString("base64"),
+    });
+    store.uploadAttemptArtifact(mxAssign.attempt_id, {
+      worker_id: "w-mx-recal",
+      lease_token: mxAssign.lease_token,
+      lease_generation: mxAssign.lease_generation,
+      relative_path: "ovf_summary.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(
+        JSON.stringify({
+          file: "final_m.ovf",
+          sha256: "f".repeat(64),
+          format: "Binary 4",
+          valuedim: 3,
+          grid_nodes: [8, 8, 1],
+          cell_size_m: [4e-9, 4e-9, 4e-9],
+          total_cells: 64,
+          active_cells: 64,
+          active_fraction: 1,
+          ovf_masked_geometry: false,
+          ovf_mx_final: 0.75,
+          ovf_my_final: 0,
+          ovf_mz_final: 0,
+          ovf_m_norm_final: 0.75,
+          ovf_grid_mx_final: 0.75,
+          ovf_grid_my_final: 0,
+          ovf_grid_mz_final: 0,
+          ovf_m_rms_x: 0.75,
+          ovf_m_rms_y: 0,
+          ovf_m_rms_z: 0,
+          ovf_m_norm_max_err: 0,
+        }),
+        "utf8",
+      ).toString("base64"),
+    });
+    store.completeAttempt(mxAssign.attempt_id, {
+      worker_id: "w-mx-recal",
+      lease_token: mxAssign.lease_token,
+      lease_generation: mxAssign.lease_generation,
+      status: "completed",
+      resolved_profile: "mumax3-cuda-fp32",
+      target_execution_id: "mx-recal-1",
+      solver_completed: true,
+      solver_duration_ms: 150,
+      telemetry: {
+        target_execution_id: "mx-recal-1",
+        requested_profile: "mumax3-cuda-fp32",
+        resolved_profile: "mumax3-cuda-fp32",
+        telemetry_profile_version: "telemetry/v1",
+        telemetry_complete: true,
+        missing_required_metrics: [],
+        cpu_time_s: 0.15,
+        cpu_avg_pct: 40,
+        cpu_peak_pct: 70,
+        ram_peak_bytes: 64 * 1024 * 1024,
+        gpu_device_id: "GPU-1",
+        gpu_driver_version: "560.35",
+        gpu_avg_util_pct: 60,
+        gpu_peak_util_pct: 80,
+        vram_peak_bytes: 128 * 1024 * 1024,
+        gpu_devices: [],
+        telemetry_jsonl_path: null,
+        telemetry_jsonl_sha256: null,
+      },
+      resolved_solver_spec: {
+        engine: "mumax3",
+        discretization: "fdm",
+        device: "gpu",
+        precision: "single",
+        oracle_version: "mumax 3.10",
+        script_sha256: refBefore.script_sha256!,
+      },
+      fidelity_status: "verified",
+    });
+
+    // Sibling Fullmag run MUST now be retroactively promoted to passed!
+    const fmAfter = store.getRun(fmPending.lab_run_id);
+    assert.equal(fmAfter?.verdict, "passed");
+
+    // getScenarioOracleReference MUST expose the observables and ovf_summary
+    const refAfter = store.getScenarioOracleReference(scenario.scenario_id);
+    assert.equal(refAfter.found, true);
+    assert.equal(refAfter.observables.ovf_mx_final, 0.75);
+    const artifact = store.readAttemptArtifactFile(mxAssign.attempt_id, "observables.json");
+    assert.ok(artifact);
+    assert.deepEqual(refAfter.observable_artifact, { path: "observables.json", sha256: artifact.record.sha256 });
+    assert.equal(refAfter.attempt_id, mxAssign.attempt_id);
+    assert.deepEqual(refAfter.observables, JSON.parse(artifact.content.toString("utf8")));
+    assert.equal(refAfter.ovf_summary?.file, "final_m.ovf");
+    assert.equal(refAfter.ovf_summary?.sha256, "f".repeat(64));
+
+    // 5. Standalone enqueueRun (campaignId === null) MUST evaluate parity.close against cached MuMax3 Oracle!
+    const standalone = store.enqueueRun({
+      scenario_id: scenario.scenario_id,
+      environment_id: "env-fullmag-solver",
+      requested_profile: "fullmag-fdm-cpu-fp64",
+      target_commit: "b".repeat(40),
+      requested_solver_spec: {
+        engine: "fullmag",
+        discretization: "fdm",
+        device: "cpu",
+        precision: "double",
+      },
+    });
+    const standaloneAssign = store.claimNextAttempt({
+      worker_id: "w-fm-standalone",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu"],
+      environment_ids: ["env-fullmag-solver"],
+    });
+    assert.ok(standaloneAssign);
+    store.uploadAttemptArtifact(standaloneAssign.attempt_id, {
+      worker_id: "w-fm-standalone",
+      lease_token: standaloneAssign.lease_token,
+      lease_generation: standaloneAssign.lease_generation,
+      relative_path: "observables.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(
+        JSON.stringify({ stale_metric: 0.0, mx_final: 0.7502 }),
+        "utf8",
+      ).toString("base64"),
+    });
+    const standaloneDone = store.completeAttempt(standaloneAssign.attempt_id, {
+      worker_id: "w-fm-standalone",
+      lease_token: standaloneAssign.lease_token,
+      lease_generation: standaloneAssign.lease_generation,
+      status: "completed",
+      resolved_profile: "fullmag-fdm-cpu-fp64",
+      executed_commit_sha: "b".repeat(40),
+      target_execution_id: "fm-standalone-1",
+      solver_completed: true,
+      solver_duration_ms: 120,
+      telemetry: {
+        target_execution_id: "fm-standalone-1",
+        requested_profile: "fullmag-fdm-cpu-fp64",
+        resolved_profile: "fullmag-fdm-cpu-fp64",
+        telemetry_profile_version: "telemetry/v1",
+        telemetry_complete: true,
+        missing_required_metrics: [],
+        cpu_time_s: 0.12,
+        cpu_avg_pct: 40,
+        cpu_peak_pct: 70,
+        ram_peak_bytes: 64 * 1024 * 1024,
+        gpu_device_id: null,
+        gpu_driver_version: null,
+        gpu_avg_util_pct: null,
+        gpu_peak_util_pct: null,
+        vram_peak_bytes: null,
+        gpu_devices: [],
+        telemetry_jsonl_path: null,
+        telemetry_jsonl_sha256: null,
+      },
+      resolved_solver_spec: {
+        engine: "fullmag",
+        discretization: "fdm",
+        device: "cpu",
+        precision: "double",
+      },
+      fidelity_status: "verified",
+    });
+    assert.equal(standaloneDone.lab_run_id, standalone.run.lab_run_id);
+    assert.equal(standaloneDone.verdict, "passed");
+
+    // A replacement row with stale bytes must not outrank a usable older attempt.
+    const cacheDb = new DatabaseSync(path.join(dir, "testlab.sqlite"));
+    try {
+      cacheDb.prepare(
+        `INSERT INTO oracle_result_cache (oracle_cache_key, script_sha256, oracle_version, gpu_arch, lab_run_id,
+           attempt_id, observables_json, series_json, created_at)
+         SELECT 'stale-import', script_sha256, oracle_version, gpu_arch, lab_run_id, attempt_id,
+           '{"ovf_mx_final":9}', NULL, '2099-01-01T00:00:00Z' FROM oracle_result_cache WHERE attempt_id = ?`,
+      ).run(mxAssign.attempt_id);
+      const older = store.getScenarioOracleReference(scenario.scenario_id);
+      assert.equal(older.observables.ovf_mx_final, 0.75);
+      assert.deepEqual(older.observable_artifact, refAfter.observable_artifact);
+    } finally {
+      cacheDb.close();
+    }
+
+    const oracleRule = store.getVersion(scenario.latest_version_id)?.manifest.assertions.find(rule => rule.kind === "parity.close");
+    assert.ok(oracleRule);
+    const preview = () => store.evaluateDraftCriteria(scenario.scenario_id, {
+      lab_run_id: standaloneDone.lab_run_id, assertions: [oracleRule],
+    });
+    assert.equal(preview().would_pass, true);
+
+    // Only the durable bytes of this attempt certify the materialized values.
+    const observationPath = path.join(dir, "artifacts", "attempts", mxAssign.attempt_id, "observables.json");
+    writeFileSync(observationPath, Buffer.from('{"ovf_mx_final":0.74}'));
+    assert.equal(store.getScenarioOracleReference(scenario.scenario_id).found, false);
+    assert.equal(preview().would_pass, false);
+    const freshCalibration = store.createComparisonCampaign(scenario.scenario_id, {
+      title: "Rerun after storage mismatch", include_mumax3_oracle: true, variants: [],
+    });
+    assert.ok(!freshCalibration.run_ids.includes(mxAssign.lab_run_id));
+    rmSync(observationPath);
+    assert.equal(store.getScenarioOracleReference(scenario.scenario_id).found, false);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("oracle parity requires the terminal proof and the actual baseline observable", () => {
+  for (const kind of ["missing-proof", "failed-proof", "missing-field", "energy"] as const) {
+    const { store, dir } = createTempStore();
+    try {
+      const draft = {
+        scenario_id: `oracle-${kind}`, title: "Terminal oracle ownership",
+        goal: "Use the same qualified observation in live and deferred comparisons.",
+        mode: "solver_headless", target: "fullmag-solver", profile: "fullmag-solver-cpu",
+        source_kind: "mx3", study_family: "relaxation", evidence_tier: "legacy_compat",
+        entrypoint_source: "print('fullmag')\n", package_files: { "reference.mx3": "Relax()\n" },
+        steps: [{ step_id: "s1", action: "Run relaxation" }],
+        assertions: [
+          { assertion_id: "done", step_id: "s1", kind: "solver.completed" },
+          { assertion_id: "mx", step_id: "s1", kind: "parity.close",
+            actual: { artifact: "observables.json", field: "mx_final" },
+            baseline: { source: "oracle_mumax3", field: "ovf_mx_final" },
+            atol: 1e-3, rtol: 0, unit: "1" },
+        ],
+      } as const;
+      const scenario = store.createScenarioDraft(draft);
+      const campaignInput = {
+        title: "Terminal oracle ownership", target_commit: "a".repeat(40),
+        variants: [{ variant_id: "fdm", label: "FDM", enabled: true,
+          spec: { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double" } }],
+      } as const;
+      const campaign = store.createComparisonCampaign(scenario.scenario_id, campaignInput);
+      const finish = (oracle: boolean, omitEnergy = false) => {
+        const profile = oracle ? "mumax3-cuda-fp32" : "fullmag-fdm-cpu-fp64";
+        const id = oracle ? "mx-execution" : "fm-execution";
+        const assignment = store.claimNextAttempt({
+          worker_id: id, worker_type: "runner-solver",
+          capabilities: oracle ? ["python3", "gpu", "mumax3"] : ["python3", "cpu"],
+          environment_ids: [oracle ? "env-mumax3-oracle" : "env-fullmag-solver"],
+        });
+        assert.ok(assignment);
+        const lease = { worker_id: id, lease_token: assignment.lease_token,
+          lease_generation: assignment.lease_generation };
+        const observation = oracle && kind !== "missing-field"
+          ? { mx_final: 0.75, ovf_mx_final: 0.75 } : { mx_final: 0.75 };
+        const measurements = omitEnergy ? observation : { ...observation, e_total_final: -3e-18 };
+        const historical = oracle && kind === "energy" && !omitEnergy;
+        store.uploadAttemptArtifact(assignment.attempt_id, {
+          ...lease, relative_path: historical ? "output/observables.json" : "observables.json",
+          content_type: "application/json",
+          content_base64: Buffer.from(JSON.stringify(historical ? { observables: measurements } : measurements)).toString("base64"),
+        });
+        return store.completeAttempt(assignment.attempt_id, {
+          ...lease, status: "completed", resolved_profile: profile, target_execution_id: id,
+          ...(!oracle || kind !== "missing-proof" ? { solver_completed: !oracle || kind !== "failed-proof" } : {}),
+          ...(oracle ? {} : { executed_commit_sha: "a".repeat(40) }),
+          resolved_solver_spec: oracle
+            ? { engine: "mumax3", discretization: "fdm", device: "gpu", precision: "single", oracle_version: omitEnergy ? "3.11" : "3.10" }
+            : { engine: "fullmag", discretization: "fdm", device: "cpu", precision: "double" },
+          fidelity_status: "verified", solver_duration_ms: 100,
+          telemetry: {
+            requested_profile: profile, resolved_profile: profile, target_execution_id: id,
+            telemetry_profile_version: "telemetry/v1", telemetry_complete: true, missing_required_metrics: [],
+            cpu_time_s: 0.1, cpu_avg_pct: 50, cpu_peak_pct: 80, ram_peak_bytes: 4096,
+            gpu_device_id: oracle ? "GPU-1" : null, gpu_driver_version: oracle ? "560" : null,
+            gpu_avg_util_pct: oracle ? 60 : null, gpu_peak_util_pct: oracle ? 80 : null,
+            vram_peak_bytes: oracle ? 4096 : null, gpu_devices: [],
+            telemetry_jsonl_path: null, telemetry_jsonl_sha256: null,
+          },
+        });
+      };
+      // Exercise both the direct lookup and late-oracle re-evaluation.
+      if (kind === "failed-proof") finish(true);
+      const fullmag = finish(false);
+      if (kind !== "failed-proof") finish(true);
+      assert.ok(campaign.run_ids.includes(fullmag.lab_run_id));
+      if (kind === "energy") {
+        const originalOracle = store.getScenarioOracleReference(scenario.scenario_id).lab_run_id;
+        assert.ok(originalOracle);
+        store.createComparisonCampaign(scenario.scenario_id, {
+          ...campaignInput, title: "Different capture", variants: [], include_mumax3_oracle: true, mumax3_force_rerun: true,
+        });
+        const partial = finish(true, true);
+        assert.equal(store.getScenarioOracleReference(scenario.scenario_id).lab_run_id, partial.lab_run_id);
+        const version = store.createScenarioVersion(scenario.scenario_id, {
+          ...draft, assertions: [draft.assertions[0], {
+            ...draft.assertions[1], assertion_id: "energy", actual: { artifact: "observables.json", field: "e_total_final" },
+            baseline: { source: "oracle_mumax3", field: "e_total_final" }, unit: "J", atol: 1e-24,
+          }],
+        });
+        const usingOlder = store.createComparisonCampaign(scenario.scenario_id, { ...campaignInput, version_id: version.version_id });
+        assert.ok(usingOlder.run_ids.includes(originalOracle));
+        assert.ok(!usingOlder.run_ids.includes(partial.lab_run_id));
+        const energy = finish(false);
+        assert.equal(energy.verdict, "passed");
+        const comparison = energy.attempts.at(-1)?.evidence.find(item => item.assertion_id === "energy");
+        assert.equal((comparison?.expected as { unit?: string } | null)?.unit, "J");
+        continue;
+      }
+      assert.equal(store.getRun(fullmag.lab_run_id)?.verdict, "incomplete", kind);
+      const ref = store.getScenarioOracleReference(scenario.scenario_id);
+      assert.equal(ref.found, kind === "missing-field", kind);
+      if (kind === "missing-field") {
+        assert.equal(ref.observables.ovf_mx_final, undefined);
+        const replacement = store.createComparisonCampaign(scenario.scenario_id, {
+          ...campaignInput, title: "Recalibrate missing observable", variants: [], include_mumax3_oracle: true,
+        });
+        assert.ok(ref.lab_run_id);
+        assert.ok(!replacement.run_ids.includes(ref.lab_run_id));
+        assert.equal(store.getScenarioOracleReference(scenario.scenario_id).inflight_run?.lab_run_id, replacement.run_ids[0]);
+      }
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });

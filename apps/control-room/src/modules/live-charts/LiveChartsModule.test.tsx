@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { EventBus } from "@/kernel/events/EventBus";
 import type { KernelEventMap } from "@/kernel/events/eventTypes";
 import { LayoutController } from "@/kernel/layout/LayoutController";
+import { liveChartsWorkspaceStore } from "@/kernel/workspace/liveChartsWorkspace";
 import { SelectionController } from "@/kernel/selection/SelectionController";
 import { resolveInspectorPanel } from "@/modules/inspector/inspectorRegistry";
 
@@ -178,9 +179,27 @@ describe("LiveChartsModule", () => {
     expect(panelHtml).toContain("7.41");
     expect(panelHtml).toContain("-0.1842");
     expect(panelHtml).toContain("2. Precession");
+    expect(liveChartsWorkspaceStore.getSnapshot().selectedPoint).toMatchObject({
+      x: 7.41e-9,
+      xUnit: "s",
+      y: -0.1842,
+      unit: "1",
+    });
+
+    interactions.onPointSelected("mx", 1, 7, {
+      xSI: 7.41e-9,
+      xUnit: "T",
+      ySI: -0.1842,
+      unit: "A/m",
+    });
+    expect(liveChartsWorkspaceStore.getSnapshot().selectedPoint).toMatchObject({
+      xUnit: "T",
+      unit: "A/m",
+    });
 
     // LC-10: Missing physical values must NEVER parse pointIndex into ySI.
     interactions.onPointSelected("mx", 42, 8);
+    expect(liveChartsWorkspaceStore.getSnapshot().selectedPoint).toBeNull();
     const noValueHtml = renderToStaticMarkup(<Panel selection={selection.get()} />);
     expect(noValueHtml).toContain("Selected Point");
     expect(noValueHtml).not.toContain("(42, 42)");

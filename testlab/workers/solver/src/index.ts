@@ -1087,7 +1087,19 @@ export function createSolverRunnerLoop(options: {
   });
 }
 
-export { Mumax3OracleAdapter, parseExpectOutputs, parseMumax3TableTxt } from "./mumax3-oracle.js";
+export {
+  buildSafeFinalStateEpilogue,
+  Mumax3OracleAdapter,
+  parseExpectOutputs,
+  parseFmvScalarOutputs,
+  parseMumax3TableTxt,
+} from "./mumax3-oracle.js";
+export {
+  findFinalMagnetizationOvf,
+  parseOvf2Buffer,
+  toOvfSummaryRecord,
+  type ParsedOvf2Summary,
+} from "./ovf-parser.js";
 
 export const SOLVER_WORKER_DEFAULTS = {
   worker_type: "runner-solver" as const,

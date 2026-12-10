@@ -17,16 +17,16 @@ import {
 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import type {
-  ComparisonCampaignRecord,
-  FemAirboxConfig,
-  LlgIntegratorChoice,
-  PlannerCapabilityCell,
-  ProvisionerCheckoutInfo,
-  RenderVariantsResponse,
-  ScenarioDetailRecord,
-  ScenarioVersionRecord,
-  StudyVariantConfigRecord,
+import {
+  type ComparisonCampaignRecord,
+  type FemAirboxConfig,
+  type LlgIntegratorChoice,
+  type PlannerCapabilityCell,
+  type ProvisionerCheckoutInfo,
+  type RenderVariantsResponse,
+  type ScenarioDetailRecord,
+  type ScenarioVersionRecord,
+  type StudyVariantConfigRecord,
 } from "@testlab/contracts";
 import { testlabApi } from "../api/client";
 import { buildTargetRevisionPayload, type TargetRevisionSelection } from "../model/v2Helpers";
@@ -37,7 +37,7 @@ import {
   parseCustomSweepPoints,
   resolveComparePairSelection,
 } from "../model/v3Helpers";
-import { definitionAssertionsForVersion, type StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
+import { definitionAssertionsForVersion, definitionRequiresOracle, type StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
 
 export interface StudyVariantsCampaignTabProps {
@@ -110,7 +110,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
     initialStudyAirbox(mergeStudyVariantsWithDefaults(version.default_variants)),
   );
   const [integrator, setIntegrator] = useState<LlgIntegratorChoice>("rk4");
-  const [includeMumax3Oracle, setIncludeMumax3Oracle] = useState<boolean>(
+  const [requestedMumax3Oracle, setIncludeMumax3Oracle] = useState<boolean>(
     () =>
       version.source_kind === "mx3" || (version.package_files ?? []).includes("reference.mx3"),
   );
@@ -140,6 +140,9 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   const planReqSeqRef = useRef(0);
+
+  const requiresOracleParity = definitionRequiresOracle(version.version_id, version.manifest.assertions, props.liveDraft);
+  const includeMumax3Oracle = requestedMumax3Oracle || requiresOracleParity;
 
   // Reset form state whenever scenario/version changes
   useEffect(() => {
@@ -264,6 +267,9 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
 
   const buildRenderRequest = useCallback(() => {
     if (airboxIssue) throw new Error(airboxIssue);
+    if (requiresOracleParity && !effectiveMx3Source.trim()) {
+      throw new Error("Kryteria MuMax3 Oracle wymagają niepustego skryptu reference.mx3 w Definicji.");
+    }
     return {
       study_py: effectiveStudyPy,
       reference_mx3: hasMx3Source ? effectiveMx3Source : null,
@@ -277,6 +283,7 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
     };
   }, [
     airboxIssue,
+    requiresOracleParity,
     effectiveStudyPy,
     effectiveMx3Source,
     hasMx3Source,
@@ -730,13 +737,18 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
                   type="checkbox"
                   name="include_mumax3_oracle"
                   checked={includeMumax3Oracle}
+                  disabled={requiresOracleParity}
                   onChange={(e) => setIncludeMumax3Oracle(e.target.checked)}
                   data-testid="study-opt-mumax3-oracle"
                 />
                 <span>
-                  <strong>Uruchom referencję w MuMax3 (.mx3)</strong>
+                  <strong>
+                    Uruchom referencję w MuMax3 (.mx3)
+                    {requiresOracleParity ? " (wymagane przez kryteria MuMax3 Oracle)" : ""}
+                  </strong>
                   <small>
-                    Uruchamia <code>reference.mx3</code> w MuMax3 CUDA FP32 i normalizuje <code>table.txt</code> jako wzorzec porównawczy.
+                    Uruchamia <code>reference.mx3</code> w MuMax3 CUDA FP32 i automatycznie odczytuje{" "}
+                    <code>.ovf</code>, <code>table.txt</code> oraz energie jako wartości oczekiwane.
                   </small>
                 </span>
               </label>

@@ -648,6 +648,14 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
           numAssertion.reference.source.trim().length > 0
             ? numAssertion.reference.source.trim()
             : undefined;
+        const rawOracleRunId: unknown = numAssertion.reference?.oracle_run_id;
+        const rawOracleArtifactPath: unknown = numAssertion.reference?.oracle_artifact_path;
+        const rawOracleArtifactSha: unknown = numAssertion.reference?.oracle_artifact_sha256;
+        const oracleRunId = typeof rawOracleRunId === "string" ? rawOracleRunId.trim() : undefined;
+        const oracleArtifactPath = typeof rawOracleArtifactPath === "string"
+          ? rawOracleArtifactPath.trim() : undefined;
+        const oracleArtifactSha = typeof rawOracleArtifactSha === "string"
+          ? rawOracleArtifactSha.trim().toLowerCase() : undefined;
         const unit = typeof numAssertion.unit === "string" ? numAssertion.unit.trim() : "";
         const rawAtol = (numAssertion as { atol?: unknown }).atol;
         const rawRtol = (numAssertion as { rtol?: unknown }).rtol;
@@ -680,6 +688,33 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
             field: `${prefix}.reference.sha256`,
             code: "INVALID_REFERENCE_SHA256",
             message: "reference.sha256 musi być 64-znakowym skrótem SHA-256.",
+          });
+        }
+        if (rawOracleRunId !== undefined && (!oracleRunId || Array.from(oracleRunId).length > 120)) {
+          errors.push({
+            field: `${prefix}.reference.oracle_run_id`,
+            code: "INVALID_ORACLE_RUN_ID",
+            message: "reference.oracle_run_id musi zawierać od 1 do 120 znaków.",
+          });
+        }
+        if (
+          rawOracleArtifactPath !== undefined &&
+          (!oracleArtifactPath || Array.from(oracleArtifactPath).length > 260 || !isSafeRelativePath(oracleArtifactPath))
+        ) {
+          errors.push({
+            field: `${prefix}.reference.oracle_artifact_path`,
+            code: "INVALID_ORACLE_ARTIFACT_PATH",
+            message: "reference.oracle_artifact_path musi być bezpieczną ścieżką względną o długości do 260 znaków.",
+          });
+        }
+        if (
+          rawOracleArtifactSha !== undefined &&
+          (oracleArtifactSha === undefined || !SHA256_RE.test(oracleArtifactSha))
+        ) {
+          errors.push({
+            field: `${prefix}.reference.oracle_artifact_sha256`,
+            code: "INVALID_ORACLE_ARTIFACT_SHA256",
+            message: "reference.oracle_artifact_sha256 musi być 64-znakowym skrótem SHA-256.",
           });
         }
         if (!unit) {
@@ -729,6 +764,9 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
             ...(refSha ? { sha256: refSha } : {}),
             field: refField,
             ...(refSource ? { source: refSource } : {}),
+            ...(oracleRunId ? { oracle_run_id: oracleRunId } : {}),
+            ...(oracleArtifactPath ? { oracle_artifact_path: oracleArtifactPath } : {}),
+            ...(oracleArtifactSha ? { oracle_artifact_sha256: oracleArtifactSha } : {}),
           },
           ...(expectedValue !== undefined ? { expected_value: expectedValue } : {}),
           ...(norm ? { norm } : {}),
@@ -949,4 +987,11 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
     manifest_yaml,
     layout,
   };
+}
+
+export function hasOracleParityAssertions(assertions: readonly ScenarioAssertion[]): boolean {
+  return assertions.some(
+    (assertion) =>
+      assertion.kind === "parity.close" && assertion.baseline.source === "oracle_mumax3",
+  );
 }

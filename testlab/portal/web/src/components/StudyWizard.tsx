@@ -37,8 +37,9 @@ import type {
 import { testlabApi } from "../api/client";
 import { buildTargetRevisionPayload, type TargetRevisionSelection } from "../model/v2Helpers";
 import {
+  appendWizardOraclePreset,
   autoAirboxIssue,
-  buildNumericAssertionsFromWizardCriteria,
+  buildAssertionsFromWizardCriteria,
   createFemPreviewRequest,
   createDefaultStudyVariants,
   DEFAULT_STUDY_AIRBOX,
@@ -583,6 +584,8 @@ export function StudyWizard(props: StudyWizardProps) {
   // Expected assertion criteria (supports multiple expect() / expectv() entries)
   const [criteria, setCriteria] = useState<WizardCriterionDraft[]>([]);
 
+  const showCriterionSource = sourceKind === "mx3" || criteria.some((row) => row.mode === "oracle_mumax3");
+
   // Step 2: Translation state
   const [translation, setTranslation] = useState<Mx3TranslateResponse | null>(null);
   const [translating, setTranslating] = useState(false);
@@ -914,17 +917,21 @@ export function StudyWizard(props: StudyWizardProps) {
         effectiveCriteria = replaceWizardMx3Criteria(criteria, tr.extracted_expects);
       }
 
-      const numericAssertions = buildNumericAssertionsFromWizardCriteria(effectiveCriteria, "run_study", ["solver_ok"]);
+      const numericAssertions = buildAssertionsFromWizardCriteria(effectiveCriteria, "run_study", ["solver_ok"], sourceKind);
       if (numericAssertions.length === 0) {
-        throw new Error("Dodaj co najmniej jedno porównywalne kryterium liczbowe w kroku Źródło.");
+        throw new Error("Dodaj co najmniej jedno porównywalne kryterium liczbowe lub wzorzec MuMax3 Oracle w kroku Źródło.");
       }
+      const needsOracleByCriteria =
+        sourceKind === "mx3" && effectiveCriteria.some((c) => c.mode === "oracle_mumax3");
+      const effectiveIncludeOracle =
+        sourceKind === "mx3" && (includeMumax3Oracle || needsOracleByCriteria);
       const sw = SWEEP_PRESETS[sweepPreset];
       const plan = await testlabApi.renderStudyVariants({
         study_py: effectiveStudyPy,
         reference_mx3: sourceKind === "mx3" ? mx3Source : null,
         variants,
-        include_mumax3_oracle: sourceKind === "mx3" && includeMumax3Oracle,
-        mumax3_include_sweep: sourceKind === "mx3" && includeMumax3Oracle && mumax3IncludeSweep,
+        include_mumax3_oracle: effectiveIncludeOracle,
+        mumax3_include_sweep: effectiveIncludeOracle && mumax3IncludeSweep,
         mumax3_force_rerun: mumax3ForceRerun,
         sweep_param_name: sw.paramName,
         sweep_param_unit: sw.unit,
@@ -998,11 +1005,11 @@ export function StudyWizard(props: StudyWizardProps) {
           target_commit: rev.target_commit,
           target_node_id: rev.target_node_id,
           force_rerun: rev.force_rerun,
-          include_mumax3_oracle: sourceKind === "mx3" && includeMumax3Oracle,
-          mumax3_include_sweep: sourceKind === "mx3" && includeMumax3Oracle && mumax3IncludeSweep,
+          include_mumax3_oracle: effectiveIncludeOracle,
+          mumax3_include_sweep: effectiveIncludeOracle && mumax3IncludeSweep,
           mumax3_force_rerun: mumax3ForceRerun,
           baseline_mode:
-            sourceKind === "mx3" && includeMumax3Oracle ? "oracle_mumax3" : "baseline_variant",
+            effectiveIncludeOracle ? "oracle_mumax3" : "baseline_variant",
           variants,
           sweep_param_name: sw.paramName,
           sweep_param_unit: sw.unit,
@@ -1206,15 +1213,20 @@ export function StudyWizard(props: StudyWizardProps) {
                   <label className="tl-check-card">
                     <input
                       type="checkbox"
-                      checked={includeMumax3Oracle}
+                      checked={includeMumax3Oracle || criteria.some((c) => c.mode === "oracle_mumax3")}
+                      disabled={criteria.some((c) => c.mode === "oracle_mumax3")}
                       onChange={(e) => setIncludeMumax3Oracle(e.target.checked)}
                       data-testid="wizard-opt-mumax3-oracle"
                     />
                     <span>
-                      <strong>Uruchom referencyjną symulację w MuMax3</strong>
+                      <strong>
+                        Uruchom referencyjną symulację w MuMax3
+                        {criteria.some((c) => c.mode === "oracle_mumax3") ? " (wymagane przez kryteria)" : ""}
+                      </strong>
                       <small>
-                        Uruchamia skrypt <code>reference.mx3</code> bezpośrednio w MuMax3 (CUDA FP32),
-                        normalizuje <code>table.txt</code> i ustawia jako baseline parytetu.
+                        Uruchamia <code>reference.mx3</code> w MuMax3 (CUDA FP32), automatycznie
+                        odczytuje końcowe <code>.ovf</code>, <code>table.txt</code> i energie jako
+                        wartości oczekiwane dla Fullmaga.
                       </small>
                     </span>
                   </label>
@@ -1430,19 +1442,51 @@ export function StudyWizard(props: StudyWizardProps) {
               >
                 <span style={{ fontSize: 11.5, color: "var(--fm-text-secondary)" }}>
                   {sourceKind === "mx3"
-                    ? "W kroku 2 zobaczysz wszystkie wykryte oczekiwania z reference.mx3. Porównywalne wartości uzupełnią poniższą tabelę."
+                    ? "Możesz wpisać stałe wartości, pobrać je z expect() w kroku 2 albo zaznaczyć, że wartości końcowe ma wyznaczyć MuMax3 Oracle (z .ovf / table.txt)."
                     : "Wszystkie poniższe kryteria zostaną zapisane jako asercje numeric.close w pakiecie badania."}
                 </span>
-                <button
-                  type="button"
-                  className="fm-button fm-button--secondary"
-                  style={{ fontSize: 11.5, minHeight: 26, paddingInline: 9 }}
-                  onClick={addCriterion}
-                  data-testid="wizard-add-criterion-btn"
-                >
-                  <Plus size={12} aria-hidden="true" />
-                  <span>Dodaj kryterium</span>
-                </button>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  {sourceKind === "mx3" ? (
+                    <>
+                      <button
+                        type="button"
+                        className="fm-button fm-button--secondary"
+                        style={{ fontSize: 11.5, minHeight: 26, paddingInline: 9 }}
+                        onClick={() => {
+                          setIncludeMumax3Oracle(true);
+                          setCriteria((prev) => appendWizardOraclePreset(prev, "m_average", mx3Source));
+                        }}
+                        data-testid="wizard-preset-oracle-m-avg-btn"
+                      >
+                        <Plus size={12} aria-hidden="true" />
+                        <span>m.average() z MuMax3</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="fm-button fm-button--secondary"
+                        style={{ fontSize: 11.5, minHeight: 26, paddingInline: 9 }}
+                        onClick={() => {
+                          setIncludeMumax3Oracle(true);
+                          setCriteria((prev) => appendWizardOraclePreset(prev, "energies", mx3Source));
+                        }}
+                        data-testid="wizard-preset-oracle-energies-btn"
+                      >
+                        <Plus size={12} aria-hidden="true" />
+                        <span>Energie z MuMax3</span>
+                      </button>
+                    </>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="fm-button fm-button--secondary"
+                    style={{ fontSize: 11.5, minHeight: 26, paddingInline: 9 }}
+                    onClick={addCriterion}
+                    data-testid="wizard-add-criterion-btn"
+                  >
+                    <Plus size={12} aria-hidden="true" />
+                    <span>Dodaj kryterium</span>
+                  </button>
+                </div>
               </div>
               {criteria.length === 0 ? (
                 <p style={{ margin: 0, fontSize: 11.5, color: "var(--fm-text-muted)" }}>
@@ -1453,6 +1497,7 @@ export function StudyWizard(props: StudyWizardProps) {
                   <table className="tl-table">
                     <thead>
                       <tr>
+                        {showCriterionSource ? <th scope="col">Źródło wzorca</th> : null}
                         <th scope="col">Obserwabla (pole)</th>
                         <th scope="col">Wartość oczekiwana</th>
                         <th scope="col">atol</th>
@@ -1464,6 +1509,30 @@ export function StudyWizard(props: StudyWizardProps) {
                     <tbody>
                       {criteria.map((row, idx) => (
                         <tr key={`${row.id}-${idx}`} data-testid={`wizard-criterion-row-${idx}`}>
+                          {showCriterionSource ? (
+                            <td style={{ width: 136 }}>
+                              <select
+                                aria-label={`Źródło kryterium ${idx + 1}`}
+                                className="tl-select"
+                                style={{ height: 28, fontSize: 11.5 }}
+                                value={row.mode ?? "fixed"}
+                                onChange={(e) => {
+                                  const nextMode = e.target.value as "fixed" | "oracle_mumax3";
+                                  if (nextMode === "oracle_mumax3") {
+                                    setIncludeMumax3Oracle(true);
+                                  }
+                                  updateCriterion(idx, {
+                                    mode: nextMode,
+                                    ...(nextMode === "oracle_mumax3" ? { expectedValue: "" } : {}),
+                                  });
+                                }}
+                                data-testid={`wizard-criterion-mode-${idx}`}
+                              >
+                                <option value="fixed">Stała wartość</option>
+                                <option value="oracle_mumax3" disabled={sourceKind !== "mx3"}>MuMax3 Oracle</option>
+                              </select>
+                            </td>
+                          ) : null}
                           <td>
                             <input
                               aria-label={`Obserwabla kryterium ${idx + 1}`}
@@ -1476,7 +1545,7 @@ export function StudyWizard(props: StudyWizardProps) {
                                 })
                               }
                             />
-                            {wizardCriterionIssue(row) ? <div className="tl-field-help">{wizardCriterionIssue(row)}</div> : null}
+                            {wizardCriterionIssue(row, sourceKind) ? <div className="tl-field-help">{wizardCriterionIssue(row, sourceKind)}</div> : null}
                             {row.sourceLine ? (
                               <div style={{ fontSize: 10.5, color: "var(--fm-text-muted)", marginTop: 2 }}>
                                 <code>reference.mx3:{row.sourceLine}</code>
@@ -1485,13 +1554,19 @@ export function StudyWizard(props: StudyWizardProps) {
                             ) : null}
                           </td>
                           <td style={{ width: 130 }}>
-                            <input
-                              aria-label={`Wartość oczekiwana kryterium ${idx + 1}`}
-                              className="tl-input tl-input--mono"
-                              style={{ height: 28, fontSize: 11.5 }}
-                              value={row.expectedValue}
-                              onChange={(e) => updateCriterion(idx, { expectedValue: e.target.value })}
-                            />
+                            {row.mode === "oracle_mumax3" ? (
+                              <span className="tl-pill tl-pill--solver" style={{ fontSize: 10.5 }}>
+                                Z MuMax3 (.ovf)
+                              </span>
+                            ) : (
+                              <input
+                                aria-label={`Wartość oczekiwana kryterium ${idx + 1}`}
+                                className="tl-input tl-input--mono"
+                                style={{ height: 28, fontSize: 11.5 }}
+                                value={row.expectedValue}
+                                onChange={(e) => updateCriterion(idx, { expectedValue: e.target.value })}
+                              />
+                            )}
                           </td>
                           <td style={{ width: 100 }}>
                             <input
@@ -1624,7 +1699,7 @@ export function StudyWizard(props: StudyWizardProps) {
                       <code>reference.mx3</code> (<code>expect</code> / <code>expectv</code>)
                     </strong>
                     <span className="tl-pill">
-                      Aktywne z .mx3: {criteria.filter(row => row.sourceLine != null && !wizardCriterionIssue(row)).length}
+                      Aktywne z .mx3: {criteria.filter(row => row.sourceLine != null && !wizardCriterionIssue(row, sourceKind)).length}
                     </span>
                   </div>
                   <button
@@ -1659,7 +1734,7 @@ export function StudyWizard(props: StudyWizardProps) {
                           </td>
                           <td className="tl-mono" style={{ fontSize: 11 }}>
                             {row.sourceLabel ?? row.id}
-                            {wizardCriterionIssue(row) ? <div className="tl-field-help">{wizardCriterionIssue(row)}</div> : null}
+                            {wizardCriterionIssue(row, sourceKind) ? <div className="tl-field-help">{wizardCriterionIssue(row, sourceKind)}</div> : null}
                           </td>
                           <td>
                             <input
@@ -1671,6 +1746,7 @@ export function StudyWizard(props: StudyWizardProps) {
                             />
                           </td>
                           <td style={{ width: 120 }}>
+                            {row.mode === "oracle_mumax3" ? <span>MuMax3 Oracle</span> : (
                             <input
                               aria-label={`Wartość oczekiwana kroku translacji ${idx + 1}`}
                               className="tl-input tl-input--mono"
@@ -1678,6 +1754,7 @@ export function StudyWizard(props: StudyWizardProps) {
                               value={row.expectedValue}
                               onChange={(e) => updateCriterion(idx, { expectedValue: e.target.value })}
                             />
+                            )}
                           </td>
                           <td style={{ width: 96 }}>
                             <input
@@ -2315,7 +2392,7 @@ export function StudyWizard(props: StudyWizardProps) {
               <div className="tl-fact-tile">
                 <span className="tl-fact-tile__label">Dystrybucja na workery</span>
                 <span className="tl-fact-tile__value">
-                  {renderedPlan?.worker_summary.length ?? 0} grup(y) · {criteria.filter((row) => !wizardCriterionIssue(row)).length} kryt.
+                  {renderedPlan?.worker_summary.length ?? 0} grup(y) · {criteria.filter((row) => !wizardCriterionIssue(row, sourceKind)).length} kryt.
                 </span>
               </div>
             </div>

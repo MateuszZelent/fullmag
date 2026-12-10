@@ -21,7 +21,7 @@ import { resetLiveChartsWorkspaceForTests } from "@/kernel/workspace/liveChartsW
 
 import { LiveChartSurface } from "./components/LiveChartSurface";
 import { useLiveTableData } from "./hooks/useLiveTableData";
-import { resetLiveChartsUiStoreForTests } from "./liveChartsUiStore";
+import { liveChartsPublishedStore, resetLiveChartsUiStoreForTests } from "./liveChartsUiStore";
 import { useLiveChartsController } from "./useLiveChartsController";
 
 function MountedLiveChartSurface() {
@@ -179,7 +179,7 @@ describe("LiveChartsModule resource flow", () => {
             scalars: { window: scalarWindow },
             tables: {
               columns: vi.fn(async () => columns),
-              detail: vi.fn(async () => ({ revision: 1 })),
+              detail: vi.fn(async () => ({ revision: 9, total_rows: 99, table_id: "default" })),
               list: vi.fn(async () => ({
                 revision: 1,
                 tables: [{ table_id: "default" }],
@@ -227,6 +227,10 @@ describe("LiveChartsModule resource flow", () => {
       expect(container.textContent).toContain("0.97982");
       expect(container.textContent).toContain("0.10317");
       expect(container.textContent).toContain("4.4470e-6");
+      expect(liveChartsPublishedStore.getSnapshot()).toMatchObject({
+        tableRevision: 1,
+        totalRows: 1,
+      });
       await act(async () => {
         resourceInvalidations.invalidatePrefix(defaultTableRowsResourcePrefix, 2);
         resourceInvalidations.invalidatePrefix(defaultTableRowsResourcePrefix, 3);
@@ -267,6 +271,10 @@ describe("LiveChartsModule resource flow", () => {
       expect(scalarWindow).toHaveBeenCalledTimes(scalarCalls);
       expect(stageExecution).toHaveBeenCalledTimes(stageCalls);
       expect(container.textContent).toContain("0.97982");
+      expect(liveChartsPublishedStore.getSnapshot()).toMatchObject({
+        tableRevision: 1,
+        totalRows: 1,
+      });
       await act(async () => {
         liveChartPreferencesStore.updateDescriptor("magnetization", () => ({
           liveMode: "following",

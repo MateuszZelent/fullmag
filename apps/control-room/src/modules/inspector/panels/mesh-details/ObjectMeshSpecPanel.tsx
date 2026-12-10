@@ -257,7 +257,7 @@ export function ObjectMeshInspectorSpecPanel({
   );
   const automaticBodyReport = useMemo(
     () => automaticBodyActive
-      ? automaticBodyDraftPatch(preparedAutomaticMesh?.settings, objectId)
+      ? automaticBodyDraftPatch(preparedAutomaticMesh, objectId)
       : null,
     [automaticBodyActive, objectId, preparedAutomaticMesh],
   );
@@ -759,7 +759,7 @@ export function ObjectMeshInspectorSpecPanel({
       manualLabel: string,
     ) => {
       if (!automaticBodyActive) return manualLabel;
-      return automaticBodyReport && Object.hasOwn(automaticBodyReport, field)
+      return automaticBodyReport && Object.hasOwn(automaticBodyReport, field) && automaticBodyReport[field] !== ""
         ? preparedLabel
         : automaticLabel;
     };

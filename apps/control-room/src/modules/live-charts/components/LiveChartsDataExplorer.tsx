@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState, type CSSProperties, type DragEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
 import {
   ChevronRight,
   Columns2,
@@ -18,6 +18,10 @@ import {
 } from "lucide-react";
 
 import type { ChartColorName } from "@/shared/analysis-charts/fullmagChartTokens";
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator,
+  DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger,
+} from "@/shared/ui/DropdownMenu";
 import { cn } from "@/shared/utils/className";
 
 import {
@@ -38,6 +42,13 @@ import {
   type LiveChartsStudioPreset,
   type LiveChartWindowId,
 } from "../liveChartsUiStore";
+
+import {
+  canApplyLiveChartSnapPlacement,
+  type LiveChartSnapGeometry,
+  type LiveChartSnapPlacement,
+} from "./liveChartsSnapLayout";
+import { findLiveChartSnapStage, readLiveChartSnapGeometry } from "./liveChartsSnapStage";
 
 export interface LiveChartsDataExplorerProps {
   className?: string;
@@ -93,6 +104,20 @@ const PRIORITY_ENTRY_COLUMNS: readonly string[] = [
   "dt",
 ];
 
+// The two half-screen placements already have buttons in this panel.
+const WINDOW_PLACEMENTS = [
+  ["fullscreen", "Full screen"],
+  ["hero-top", "Full width at top"], ["hero-bottom", "Full width at bottom"],
+  ["corner-tl", "Top left"], ["corner-tr", "Top right"],
+  ["corner-bl", "Bottom left"], ["corner-br", "Bottom right"],
+] as const;
+
+const RELATIVE_WINDOW_PLACEMENTS = [
+  ["card-left", "Place to the left"], ["card-right", "Place to the right"],
+  ["card-top", "Place above"], ["card-bottom", "Place below"],
+  ["card-swap", "Swap positions"],
+] as const;
+
 const WORKSPACE_PRESETS: readonly {
   readonly id: LiveChartsStudioPreset;
   readonly label: string;
@@ -129,7 +154,8 @@ function formatRowsLabel(totalRows: number | null): string {
 }
 
 function formatDecimationPill(decimation: string | null): string {
-  if (!decimation || decimation === "none") return "Raw";
+  if (!decimation) return "—";
+  if (decimation === "none") return "Raw";
   if (decimation === "minmax_lttb") return "MinMax LTTB";
   return decimation;
 }
@@ -353,12 +379,83 @@ function buildRecentRowsTsv(
   return [header, ...lines].join("\n");
 }
 
+function WindowArrangementMenu({ paneId, title }: { paneId: LiveChartWindowId; title: string }) {
+  const arrangeTrigger = useRef<HTMLButtonElement>(null);
+  const [arrangeStage, setArrangeStage] = useState<HTMLElement | null>(null);
+  const [snapGeometry, setSnapGeometry] = useState<LiveChartSnapGeometry | null>(null);
+  const arrangeState = useLiveChartsUiSelector((state) => arrangeStage ? state : null);
+  const changeArrangeOpen = (open: boolean) => {
+    const stage = open ? findLiveChartSnapStage(arrangeTrigger.current) : null;
+    setArrangeStage(stage);
+    setSnapGeometry(readLiveChartSnapGeometry(stage));
+  };
+  useEffect(() => {
+    if (!arrangeStage) return;
+    const update = () => setSnapGeometry(readLiveChartSnapGeometry(arrangeStage));
+    const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
+    resize?.observe(arrangeStage);
+    const windows = new MutationObserver(update);
+    windows.observe(arrangeStage, { attributes: true, attributeFilter: ["data-snap-windows"] });
+    return () => { resize?.disconnect(); windows.disconnect(); };
+  }, [arrangeStage]);
+
+  const allowed = (placement: LiveChartSnapPlacement) =>
+    !!arrangeState && canApplyLiveChartSnapPlacement(arrangeState, paneId, placement, snapGeometry);
+  const placementItem = (placement: LiveChartSnapPlacement, label: string) => (
+    <DropdownMenuItem
+      key={placement.kind}
+      disabled={!allowed(placement)}
+      onSelect={() => {
+        const geometry = readLiveChartSnapGeometry(findLiveChartSnapStage(arrangeTrigger.current));
+        if (canApplyLiveChartSnapPlacement(liveChartsUiStore.getSnapshot(), paneId, placement, geometry)) {
+          liveChartsUiStore.applySnapCommit(paneId, placement);
+        }
+      }}
+    >
+      {label}
+    </DropdownMenuItem>
+  );
+
+  const targets = arrangeState
+    ? arrangeState.visiblePaneIds.filter((id) => id !== paneId).map((id) => ({
+        id, title: paneTitleForWindowId(id, getPaneUiState(arrangeState, id)),
+      }))
+    : [];
+  return (
+    <DropdownMenu onOpenChange={changeArrangeOpen}>
+      <DropdownMenuTrigger asChild>
+        <button
+          ref={arrangeTrigger}
+          className="fm-lc-explorer__tile-btn rounded-[var(--fm-radius-section)] border border-[var(--fm-border-subtle)] bg-[var(--fm-field-bg)] px-2.5 py-2 text-xs font-medium text-[var(--fm-text-secondary)]"
+          type="button"
+        >
+          Arrange {title}
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start">
+        {WINDOW_PLACEMENTS.map(([kind, label]) => placementItem({ kind }, label))}
+        {targets.length > 0 ? <DropdownMenuSeparator /> : null}
+        {targets.map(({ id: targetId, title: targetTitle }) => (
+          <DropdownMenuSub key={targetId}>
+            <DropdownMenuSubTrigger disabled={!allowed({ kind: "card-swap", targetId })}>
+              Relative to {targetTitle}
+            </DropdownMenuSubTrigger>
+            <DropdownMenuSubContent>
+              {RELATIVE_WINDOW_PLACEMENTS.map(([kind, label]) => placementItem({ kind, targetId }, label))}
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
 /**
  * LiveChartsDataExplorer — Dedicated left-drawer panel for Live Charts Studio.
  * Switches cleanly between:
  * - `explorer`: Telemetry card, searchable/filterable draggable channels with 44×16 SVG sparklines, and clickable Study Stages
  * - `windows`: Window visibility, 1×1 / 2×1 span, custom window management, macOS-style split tiling, and workspace presets
- * - `entries`: Compact tabular-nums log of the latest 24 recorded scalar rows with TSV clipboard export
+ * - `entries`: Compact tabular-nums log of up to 24 samples from the displayed window with TSV clipboard export
  */
 export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProps) {
   const published = useLiveChartsPublishedSnapshot();
@@ -443,14 +540,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
     const isCurrentlyOn = activePaneItemIdSet.has(item.id);
     if (isCurrentlyOn) {
       if (!isBuiltinLiveChartPaneKey(selectedPaneId)) {
-        liveChartsUiStore.updatePaneById(selectedPaneId, (current) => ({
-          customSeriesIds: (current.customSeriesIds ?? []).filter(
-            (id) => id !== item.id && id !== item.columnKey,
-          ),
-          rightSeriesIds: current.rightSeriesIds.filter(
-            (id) => id !== item.id && id !== item.columnKey,
-          ),
-        }));
+        liveChartsUiStore.removeCustomPaneSeries(selectedPaneId, item.id, item.columnKey);
         return;
       }
 
@@ -773,6 +863,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
                 <span>Split Right 50%</span>
               </button>
             </div>
+            <WindowArrangementMenu paneId={selectedPaneId} title={activePaneTitle} />
           </div>
 
           <div className="flex flex-col gap-1.5">
@@ -835,7 +926,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
 
         <div className="flex flex-none items-center justify-between gap-2 px-3 py-2 text-[11px] text-[var(--fm-text-muted)]">
           <span className="tabular-nums">
-            Last {published.recentRows.length} rows (newest first)
+            {published.recentRows.length} window samples (newest first)
           </span>
           <button
             className="fm-lc-explorer__action-btn inline-flex items-center gap-1 rounded-[var(--fm-radius-pill)] border border-[var(--fm-border-subtle)] bg-[var(--fm-field-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--fm-text-primary)] cursor-pointer hover:bg-[var(--fm-raised-bg)] disabled:cursor-not-allowed disabled:opacity-50"
@@ -862,11 +953,11 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
 
         {published.recentRows.length === 0 ? (
           <div className="flex flex-1 items-center justify-center px-4 text-center text-xs text-[var(--fm-text-muted)]">
-            No recorded entries yet. Scalar rows appear here as samples arrive.
+            No samples in the displayed window.
           </div>
         ) : (
           <div
-            aria-label="Recent recorded table rows"
+            aria-label="Samples in the displayed window"
             className="fm-lc-explorer__table-wrap min-h-0 flex-1 overflow-auto overscroll-contain px-2 pb-2"
             role="region"
             tabIndex={0}
@@ -1035,9 +1126,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
             </div>
             <div className="rounded-[var(--fm-radius-field)] border border-[var(--fm-border-subtle)] bg-[var(--fm-field-bg)] px-2 py-1.5">
               <div className="text-[10px] text-[var(--fm-text-muted)]">
-                <span className="fm-live-charts__sym">
-                  t<sub>max</sub>
-                </span>
+                Window end
               </div>
               <div
                 className="text-xs font-semibold text-[var(--fm-text-primary)]"

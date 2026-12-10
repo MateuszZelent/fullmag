@@ -18,6 +18,7 @@ export interface LiveChartAxesPopoverProps {
   allowTwinY: boolean;
   defaultRightKeys?: readonly string[];
   xAxisId: string;
+  xDomain: readonly [number, number] | null;
   xExtent: readonly [number, number] | null;
   y1CurrentBounds: readonly [number, number] | null;
   y2CurrentBounds: readonly [number, number] | null;
@@ -42,13 +43,13 @@ export function LiveChartAxesPopover({
   paneKey,
   paneTitle,
   xAxisId,
+  xDomain,
   xExtent,
   y1CurrentBounds,
   y2CurrentBounds,
 }: LiveChartAxesPopoverProps) {
   const [open, setOpen] = useState(false);
   const paneUi = useLiveChartsUiSelector((state) => state.panes[paneKey]);
-  const xDomain = useLiveChartsUiSelector((state) => state.xDomain);
 
   const [xMinDraft, setXMinDraft] = useState("");
   const [xMaxDraft, setXMaxDraft] = useState("");
@@ -84,7 +85,6 @@ export function LiveChartAxesPopover({
       Number.isFinite(nx1) &&
       nx1 > nx0
     ) {
-      liveChartsUiStore.setXDomain([nx0, nx1]);
       onApplyXRange?.(nx0, nx1);
     }
 
@@ -148,7 +148,6 @@ export function LiveChartAxesPopover({
               className="fm-lc-mini-pill"
               type="button"
               onClick={() => {
-                liveChartsUiStore.setXDomain(null);
                 onResetXRange?.();
                 setXMinDraft(formatInputNum(xExtent?.[0]));
                 setXMaxDraft(formatInputNum(xExtent?.[1]));

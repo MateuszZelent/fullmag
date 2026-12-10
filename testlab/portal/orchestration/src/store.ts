@@ -17,6 +17,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import {
   expectedEntrypointForMode,
+  hasOracleParityAssertions,
   isEvidenceTier,
   isExecutionAdapter,
   isExecutionLane,
@@ -81,6 +82,8 @@ import {
   type LabRunRecord,
   type LiveFrameRecord,
   type NumericCloseAssertion,
+  type OracleReferenceResponse,
+  type OvfSummaryRecord,
   type PackageBundleRecord,
   type ParityCloseAssertion,
   type PhysicsVerdictKind,
@@ -426,6 +429,59 @@ const INVERSE_GRID_SWEEP_PARAMS: ReadonlySet<string> = new Set([
 function isInverseGridSweepParam(paramName: string): boolean {
   const normalized = paramName.trim().toLowerCase().replace(/[^a-z0-9_]/g, "");
   return INVERSE_GRID_SWEEP_PARAMS.has(normalized);
+}
+
+// Cache, calibration and live campaign comparisons must apply the same proof to
+// the exact attempt that owns the observations, including after a run is retried.
+const eligibleOracleAttemptSql = `
+  a.solver_engine = 'mumax3' AND a.status = 'completed'
+  AND (a.execution_status = 'completed' OR (a.execution_status IS NULL AND a.verdict = 'passed'))
+  AND (a.fidelity_status IS NULL OR a.fidelity_status != 'diverged')
+  AND NOT EXISTS (
+    SELECT 1 FROM attempt_evidence failed
+    WHERE failed.attempt_id = a.attempt_id AND failed.kind = 'solver.completed' AND failed.passed = 0
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM scenario_versions v, json_each(v.manifest_json, '$.assertions') required
+    WHERE v.version_id = a.version_id AND json_extract(required.value, '$.kind') = 'solver.completed'
+      AND NOT EXISTS (
+        SELECT 1 FROM attempt_evidence proof
+        WHERE proof.attempt_id = a.attempt_id AND proof.kind = 'solver.completed' AND proof.passed = 1
+          AND proof.assertion_id = json_extract(required.value, '$.assertion_id')
+      )
+  )`;
+
+function parseOraclePayload(json: string): Record<string, unknown> | null {
+  const payload = parseJsonObjectSafe<Record<string, unknown>>(json);
+  const wrapped = payload?.observables;
+  return wrapped && typeof wrapped === "object" && !Array.isArray(wrapped)
+    ? { ...wrapped, ...payload } : payload;
+}
+
+function scalarOracleObservations(payload: Record<string, unknown>): Record<string, number> {
+  const keys = new Set(Object.keys(payload));
+  for (const nested of [payload.fields, payload.values]) {
+    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+      for (const key of Object.keys(nested)) keys.add(key);
+    }
+  }
+  const observations: Record<string, number> = {};
+  for (const key of keys) {
+    const field = extractNumericPayloadField(payload, key);
+    if (typeof field?.value === "number" && Number.isFinite(field.value)) observations[key] = field.value;
+  }
+  return observations;
+}
+
+interface OracleCacheRow {
+  lab_run_id: string;
+  attempt_id: string;
+  oracle_version: string;
+  gpu_arch: string;
+  observables_json: string;
+  created_at: string;
+  status: string;
+  verdict: string | null;
 }
 
 function parseJsonObjectSafe<T>(raw: unknown): T | null {
@@ -3099,18 +3155,10 @@ export class TestLabStore {
           }
         }
         if (oracleScriptSha) {
-          const oracleHit = this.db
-            .prepare(
-              `SELECT c.lab_run_id
-                 FROM oracle_result_cache c
-                 JOIN lab_runs r ON r.lab_run_id = c.lab_run_id
-                WHERE c.script_sha256 = ?
-                  AND r.status = 'completed'
-                  AND r.verdict = 'passed'
-                  AND (r.fidelity_status IS NULL OR r.fidelity_status != 'diverged')
-                ORDER BY c.created_at DESC LIMIT 1`,
-            )
-            .get(oracleScriptSha) as { lab_run_id: string } | undefined;
+          const baselineFields = version.manifest.assertions
+            .filter((rule): rule is ParityCloseAssertion => rule.kind === "parity.close" && rule.baseline.source === "oracle_mumax3")
+            .map(rule => rule.baseline.field);
+          const oracleHit = this.lookupOracleCache(oracleScriptSha, baselineFields);
           if (oracleHit) {
             return {
               labRunId: oracleHit.lab_run_id,
@@ -5127,16 +5175,8 @@ export class TestLabStore {
               } catch {
                 actualJson = null;
               }
-              const extractedActual = actualJson
-                ? extractNumericPayloadField(actualJson, parityAssertion.actual.field, parityAssertion.unit)
-                : null;
-              if (!extractedActual) {
-                portalIncompleteReasons.push(
-                  `MISSING_ACTUAL_FIELD:${parityAssertion.assertion_id}:${parityAssertion.actual.field}`,
-                );
-                continue;
-              }
-              // Compare against completed baseline run in the same campaign (searching campaign.run_ids so cache-hit oracles are included).
+              // Determine whether this run IS the baseline BEFORE extracting fields so baseline runs
+              // resolve `baseline.field` cleanly even when it differs from `actual.field`.
               const campId =
                 typeof attempt.campaign_id === "string" && attempt.campaign_id.trim()
                   ? attempt.campaign_id.trim()
@@ -5155,6 +5195,22 @@ export class TestLabStore {
                 requestedSpec: attemptReqSpec,
                 campaignBaselineRunId: membership?.baselineRunId ?? null,
               });
+              const targetField = isCurrentBaseline
+                ? parityAssertion.baseline.field
+                : parityAssertion.actual.field;
+              const targetValue = actualJson
+                ? extractNumericPayloadField(actualJson, targetField, parityAssertion.unit)
+                : null;
+              const observedField = !targetValue && isCurrentBaseline ? parityAssertion.actual.field : targetField;
+              const extractedActual = targetValue ?? (actualJson && observedField !== targetField
+                ? extractNumericPayloadField(actualJson, observedField, parityAssertion.unit)
+                : null);
+              if (!extractedActual) {
+                portalIncompleteReasons.push(
+                  `MISSING_ACTUAL_FIELD:${parityAssertion.assertion_id}:${targetField}`,
+                );
+                continue;
+              }
               const defaultBaselineLabel =
                 parityAssertion.baseline.variant_id ?? parityAssertion.baseline.source;
               const currentSweepValue =
@@ -5185,7 +5241,7 @@ export class TestLabStore {
                   observed: {
                     value: extractedActual.value,
                     unit: extractedActual.unit ?? parityAssertion.unit,
-                    field: parityAssertion.actual.field,
+                    field: observedField,
                   },
                   deviation: { note: "BASELINE_RECORDED" },
                   passed: true,
@@ -5194,6 +5250,7 @@ export class TestLabStore {
               } else {
                 const baselineMatch = this.findParityBaselineMetricInternal({
                   campaignId: campId,
+                  versionId: String(attempt.version_id),
                   currentLabRunId: String(attempt.lab_run_id),
                   assertion: parityAssertion,
                   sweepParamValue: currentSweepValue,
@@ -6331,13 +6388,13 @@ export class TestLabStore {
         now,
       });
 
-      // Populate independent MuMax3 oracle cache ONLY when MuMax3 completed, passed, and did not diverge in fidelity.
-      if (
-        attempt.solver_engine === "mumax3" &&
-        threePart.executionStatus === "completed" &&
-        finalVerdict === "passed" &&
-        threePart.fidelityStatus !== "diverged"
-      ) {
+      // Populate independent MuMax3 oracle cache when MuMax3 completed cleanly without fidelity divergence
+      // (even during recalibration when stale frozen or Fullmag-only numeric.close assertions exist).
+      const isOracleBaselineEligible = attempt.solver_engine === "mumax3" && Boolean(
+        this.db.prepare(`SELECT 1 FROM run_attempts a WHERE a.attempt_id = ? AND ${eligibleOracleAttemptSql}`).get(attemptId),
+      );
+
+      if (isOracleBaselineEligible) {
         this.recordOracleCacheInternal({
           attemptId,
           labRunId: String(attempt.lab_run_id),
@@ -6349,12 +6406,12 @@ export class TestLabStore {
         });
       }
 
-      // If this completed run passed cleanly without fidelity divergence, re-evaluate any sibling
-      // completed attempts in campaigns referencing this run that were waiting on BASELINE_PENDING parity checks.
+      // If this completed run passed cleanly without fidelity divergence (or is an eligible MuMax3 oracle baseline),
+      // re-evaluate any sibling completed attempts in campaigns referencing this run waiting on BASELINE_PENDING parity checks.
       const reevaluatedRunIds =
         req.status === "completed" &&
-        finalVerdict === "passed" &&
-        threePart.fidelityStatus !== "diverged"
+        threePart.fidelityStatus !== "diverged" &&
+        (finalVerdict === "passed" || isOracleBaselineEligible)
           ? this.reevaluatePendingParityForCampaignsInternal(String(attempt.lab_run_id), now)
           : [];
 
@@ -10965,6 +11022,38 @@ export class TestLabStore {
     }
   }
 
+  private lookupOracleCache(scriptSha: string, requiredFields: readonly string[] = [], excludeRunId: string | null = null) {
+    const rows = this.db.prepare(
+      `SELECT c.lab_run_id, c.attempt_id, c.oracle_version, c.gpu_arch, c.observables_json, c.created_at, a.status, a.verdict
+         FROM oracle_result_cache c
+         JOIN run_attempts a ON a.attempt_id = c.attempt_id AND a.lab_run_id = c.lab_run_id
+        WHERE c.script_sha256 = ? AND (? IS NULL OR c.lab_run_id != ?)
+          AND TRIM(c.observables_json) NOT IN ('{}', '')
+          AND ${eligibleOracleAttemptSql}
+        ORDER BY c.created_at DESC, c.attempt_id DESC`,
+    ).iterate(scriptSha, excludeRunId, excludeRunId);
+    for (const raw of rows) {
+      const row = raw as unknown as OracleCacheRow;
+      const file = this.readOracleObservables(row.attempt_id, row.observables_json);
+      if (!file) continue;
+      const payload = parseOraclePayload(row.observables_json);
+      if (!payload) continue;
+      const observables = scalarOracleObservations(payload);
+      if (!Object.keys(observables).length || !requiredFields.every(key => Object.hasOwn(observables, key))) continue;
+      return { ...row, payload, observables, artifact: { path: file.record.relative_path, sha256: file.record.sha256 } };
+    }
+    return null;
+  }
+
+  private readOracleObservables(attemptId: string, cachedBytes?: string) {
+    for (const relativePath of ["observables.json", "output/observables.json"]) {
+      const file = this.readAttemptArtifactFile(attemptId, relativePath);
+      if (file?.record.producer === "worker" && sha256Buffer(file.content) === file.record.sha256 &&
+          (cachedBytes === undefined || file.content.toString("utf8") === cachedBytes)) return file;
+    }
+    return null;
+  }
+
   private recordOracleCacheInternal(params: {
     attemptId: string;
     labRunId: string;
@@ -10991,24 +11080,42 @@ export class TestLabStore {
 
     const oracleVersion = params.resolvedSpec?.oracle_version ?? "mumax3-unknown";
     const gpuArch = params.resolvedSpec?.gpu_name ?? "cuda-unknown";
+
+    const observablesFile = this.readOracleObservables(params.attemptId);
+    if (!observablesFile) return;
+    const observablesJson = observablesFile.content.toString("utf8");
+    let seriesJson: string | null = null;
+    let captureVersion = "v1";
+    for (const art of params.uploadedArtifacts) {
+      const lower = art.relative_path.toLowerCase();
+      if (lower === "series.json" || lower === "output/series.json") {
+        const file = this.readAttemptArtifactFile(params.attemptId, art.relative_path);
+        if (file) seriesJson = file.content.toString("utf8");
+      } else if (lower === "oracle_execution.json" || lower === "output/oracle_execution.json") {
+        const file = this.readAttemptArtifactFile(params.attemptId, art.relative_path);
+        if (file) {
+          const parsedExec = parseJsonObjectSafe<{ oracle_capture_version?: string }>(
+            file.content.toString("utf8"),
+          );
+          if (parsedExec?.oracle_capture_version) {
+            captureVersion = parsedExec.oracle_capture_version;
+          }
+        }
+      }
+    }
+
+    // Never poison oracle_result_cache with an empty observables payload.
+    const parsedObs = parseOraclePayload(observablesJson);
+    if (!parsedObs || !Object.keys(scalarOracleObservations(parsedObs)).length) {
+      return;
+    }
+
     const cacheKey = sha256Json({
       script_sha256: scriptSha,
       oracle_version: oracleVersion,
       gpu_arch: gpuArch,
+      capture_version: captureVersion,
     });
-
-    let observablesJson = "{}";
-    let seriesJson: string | null = null;
-    for (const art of params.uploadedArtifacts) {
-      const lower = art.relative_path.toLowerCase();
-      if (lower.endsWith("observables.json")) {
-        const file = this.readAttemptArtifactFile(params.attemptId, art.relative_path);
-        if (file) observablesJson = file.content.toString("utf8");
-      } else if (lower.endsWith("series.json")) {
-        const file = this.readAttemptArtifactFile(params.attemptId, art.relative_path);
-        if (file) seriesJson = file.content.toString("utf8");
-      }
-    }
 
     this.db
       .prepare(
@@ -11145,6 +11252,7 @@ export class TestLabStore {
 
   private findParityBaselineMetricInternal(params: {
     readonly campaignId: string | null;
+    readonly versionId?: string | null;
     readonly currentLabRunId: string;
     readonly assertion: ParityCloseAssertion;
     readonly sweepParamValue: string | null;
@@ -11155,7 +11263,31 @@ export class TestLabStore {
     readonly label: string;
     readonly baselineRunId: string;
   } | null {
-    if (!params.campaignId) return null;
+    if (!params.campaignId) {
+      // Standalone runs (verifyVersion, schedules, suites, rerunImpactedScenarios):
+      // resolve oracle_mumax3 parity cleanly against oracle_result_cache matching reference.mx3 SHA-256.
+      if (params.assertion.baseline.source !== "oracle_mumax3" || !params.versionId) {
+        return null;
+      }
+      const refMx3 = this.readVersionPackageFile(params.versionId, "reference.mx3");
+      if (!refMx3) return null;
+      const cacheRow = this.lookupOracleCache(refMx3.sha256, [params.assertion.baseline.field], params.currentLabRunId);
+      if (!cacheRow) return null;
+      const extracted = extractNumericPayloadField(
+        cacheRow.payload,
+        params.assertion.baseline.field,
+        params.assertion.unit,
+      );
+      if (!extracted || typeof extracted.value !== "number" || !Number.isFinite(extracted.value)) {
+        return null;
+      }
+      return {
+        value: extracted.value,
+        unit: extracted.unit ?? params.assertion.unit,
+        label: `MuMax3 Oracle (${cacheRow.oracle_version})`,
+        baselineRunId: cacheRow.lab_run_id,
+      };
+    }
     const membership = this.getCampaignMembershipInternal(params.campaignId);
     const candidateRunIds = membership.runIds.filter((id) => id !== params.currentLabRunId);
     if (candidateRunIds.length === 0) return null;
@@ -11163,19 +11295,21 @@ export class TestLabStore {
     const placeholders = candidateRunIds.map(() => "?").join(",");
     const rows = this.db
       .prepare(
-        `SELECT m.lab_run_id, m.actual_value, m.unit, m.variant_label, m.solver_engine, m.sweep_param_numeric,
+        `SELECT m.lab_run_id, m.attempt_id, m.actual_value, m.unit, m.variant_label, m.solver_engine, m.sweep_param_numeric,
                 r.requested_solver_spec_json, r.sweep_param_value, r.status, r.verdict, r.fidelity_status
            FROM attempt_numeric_metrics m
            JOIN lab_runs r ON r.lab_run_id = m.lab_run_id
+           JOIN run_attempts a ON a.attempt_id = m.attempt_id AND a.lab_run_id = r.lab_run_id
           WHERE m.lab_run_id IN (${placeholders})
             AND m.metric_key = ?
             AND r.status = 'completed'
-            AND r.verdict = 'passed'
+            AND ((r.solver_engine IS NOT 'mumax3' AND r.verdict = 'passed') OR (${eligibleOracleAttemptSql}))
             AND (r.fidelity_status IS NULL OR r.fidelity_status != 'diverged')
           ORDER BY m.created_at ASC`,
       )
       .all(...candidateRunIds, params.assertion.baseline.field) as Array<{
       lab_run_id: string;
+      attempt_id: string;
       actual_value: number;
       unit: string;
       variant_label: string;
@@ -11264,9 +11398,21 @@ export class TestLabStore {
     }
 
     if (!chosen) return null;
+    let value = Number(chosen.actual_value);
+    let unit = chosen.unit || params.assertion.unit;
+    if (baselineSource === "oracle_mumax3" && chosen.solver_engine === "mumax3") {
+      // The trends index assigns "1" to bare scalars. Resolve the measurement
+      // from its owning attempt using the same unit contract as standalone parity.
+      const file = this.readOracleObservables(chosen.attempt_id);
+      const observations = file && parseOraclePayload(file.content.toString("utf8"));
+      const metric = observations && extractNumericPayloadField(observations, params.assertion.baseline.field, params.assertion.unit);
+      if (!metric || typeof metric.value !== "number" || !Number.isFinite(metric.value)) return null;
+      value = metric.value;
+      unit = metric.unit ?? params.assertion.unit;
+    }
     return {
-      value: Number(chosen.actual_value),
-      unit: chosen.unit || params.assertion.unit,
+      value,
+      unit,
       label: chosen.variant_label || targetVariantId || baselineSource,
       baselineRunId: chosen.lab_run_id,
     };
@@ -12078,12 +12224,29 @@ export class TestLabStore {
       ? this.readVersionPackageFile(version.version_id, "reference.mx3")
       : null;
 
+    const requiresMumaxOracle = hasOracleParityAssertions(version.manifest.assertions);
+    if (requiresMumaxOracle) {
+      if (!refMx3File) {
+        throw new ValidationError(
+          "Scenariusz zawiera kryteria parity.close (oracle_mumax3), ale pakiet nie zawiera pliku reference.mx3.",
+        );
+      }
+      if (input.include_mumax3_oracle === false) {
+        throw new ValidationError(
+          "Scenariusz zawiera kryteria parity.close (oracle_mumax3) — wyłączenie MuMax3 Oracle zablokowałoby ocenę wariantów (BASELINE_PENDING).",
+        );
+      }
+    }
+    const effectiveIncludeMumaxOracle = requiresMumaxOracle
+      ? (input.include_mumax3_oracle ?? true)
+      : Boolean(input.include_mumax3_oracle);
+
     const plan = renderVariantPlan(
       {
         study_py: studyPyFile?.content ?? "",
         reference_mx3: refMx3File?.content ?? null,
         variants,
-        include_mumax3_oracle: input.include_mumax3_oracle,
+        include_mumax3_oracle: effectiveIncludeMumaxOracle,
         mumax3_include_sweep: input.mumax3_include_sweep,
         mumax3_force_rerun: input.mumax3_force_rerun,
         sweep_param_name: input.sweep_param_name ?? null,
@@ -12114,7 +12277,7 @@ export class TestLabStore {
         : "operator";
     const baselineMode: ComparisonCampaignRecord["baseline_mode"] =
       input.baseline_mode ??
-      (input.include_mumax3_oracle ? "oracle_mumax3" : "baseline_variant");
+      (effectiveIncludeMumaxOracle ? "oracle_mumax3" : "baseline_variant");
     const requestPayloadHash = sha256Json({
       scenario_id: scenario.scenario_id,
       version_id: version.version_id,
@@ -12127,7 +12290,7 @@ export class TestLabStore {
       target_dirty: targetDirty,
       provision_mode: input.provision_mode ?? null,
       force_rerun: Boolean(input.force_rerun),
-      include_mumax3_oracle: Boolean(input.include_mumax3_oracle),
+      include_mumax3_oracle: effectiveIncludeMumaxOracle,
       mumax3_include_sweep: Boolean(input.mumax3_include_sweep),
       mumax3_force_rerun: Boolean(input.mumax3_force_rerun),
       baseline_mode: baselineMode,
@@ -13338,6 +13501,7 @@ export class TestLabStore {
         }
         const baselineMatch = this.findParityBaselineMetricInternal({
           campaignId: effectiveCampaignId,
+          versionId: run.version_id,
           currentLabRunId: run.lab_run_id,
           assertion: parityAssertion,
           sweepParamValue: runSweepValue,
@@ -13363,6 +13527,122 @@ export class TestLabStore {
       scenario_id: scenarioId,
       would_pass: evalResult.wouldPass,
       results: evalResult.results,
+    };
+  }
+
+  getScenarioOracleReference(
+    scenarioId: string,
+    versionId?: string | null,
+  ): OracleReferenceResponse {
+    const scenario = this.getScenario(scenarioId);
+    if (!scenario) {
+      throw new NotFoundError(`Scenariusz '${scenarioId}' nie istnieje.`);
+    }
+    const targetVersionId = versionId?.trim() || scenario.latest_version_id;
+    const version = this.getVersion(targetVersionId);
+    if (!version || version.scenario_id !== scenario.scenario_id) {
+      throw new NotFoundError(
+        `Wersja '${targetVersionId}' nie należy do scenariusza '${scenarioId}'.`,
+      );
+    }
+
+    const refMx3 = this.readVersionPackageFile(version.version_id, "reference.mx3");
+    if (!refMx3) {
+      return {
+        scenario_id: scenario.scenario_id,
+        version_id: version.version_id,
+        script_sha256: null,
+        found: false,
+        lab_run_id: null,
+        attempt_id: null,
+        status: null,
+        verdict: null,
+        oracle_version: null,
+        gpu_model: null,
+        created_at: null,
+        observables: {},
+        observable_artifact: null,
+        ovf_summary: null,
+        inflight_run: null,
+      };
+    }
+
+    const scriptSha = refMx3.sha256;
+    const inflightRow = this.db
+      .prepare(
+        `SELECT r.lab_run_id, r.status,
+                (SELECT a.attempt_id FROM run_attempts a WHERE a.lab_run_id = r.lab_run_id ORDER BY a.attempt_number DESC LIMIT 1) AS attempt_id
+           FROM lab_runs r
+          WHERE r.scenario_id = ?
+            AND r.solver_engine = 'mumax3'
+            AND r.status IN ('queued', 'running')
+            AND (json_extract(r.requested_solver_spec_json, '$.effective_script_sha256') = ?
+              OR (r.version_id = ? AND json_extract(r.requested_solver_spec_json, '$.effective_script_sha256') IS NULL
+                  AND COALESCE(json_extract(r.requested_solver_spec_json, '$.script_path'), 'reference.mx3') = 'reference.mx3'))
+          ORDER BY r.created_at DESC LIMIT 1`,
+      )
+      .get(scenario.scenario_id, scriptSha, version.version_id) as
+      | { lab_run_id: string; status: string; attempt_id: string | null }
+      | undefined;
+
+    const inflightRun = inflightRow
+      ? {
+          lab_run_id: String(inflightRow.lab_run_id),
+          attempt_id: inflightRow.attempt_id ? String(inflightRow.attempt_id) : null,
+          status: String(inflightRow.status),
+        }
+      : null;
+
+    const cacheRow = this.lookupOracleCache(scriptSha);
+
+    if (!cacheRow) {
+      return {
+        scenario_id: scenario.scenario_id,
+        version_id: version.version_id,
+        script_sha256: scriptSha,
+        found: false,
+        lab_run_id: null,
+        attempt_id: null,
+        status: null,
+        verdict: null,
+        oracle_version: null,
+        gpu_model: null,
+        created_at: null,
+        observables: {},
+        observable_artifact: null,
+        ovf_summary: null,
+        inflight_run: inflightRun,
+      };
+    }
+
+    let ovfSummary: OvfSummaryRecord | null = null;
+    const ovfFile = this.readAttemptArtifactFile(cacheRow.attempt_id, "ovf_summary.json");
+    if (ovfFile) {
+      const parsedOvf = parseJsonObjectSafe<OvfSummaryRecord>(ovfFile.content.toString("utf8"));
+      if (parsedOvf && typeof parsedOvf.sha256 === "string" && Array.isArray(parsedOvf.grid_nodes)) {
+        ovfSummary = parsedOvf;
+      }
+    }
+
+    return {
+      scenario_id: scenario.scenario_id,
+      version_id: version.version_id,
+      script_sha256: scriptSha,
+      found: true,
+      lab_run_id: String(cacheRow.lab_run_id),
+      attempt_id: String(cacheRow.attempt_id),
+      status: String(cacheRow.status),
+      verdict: cacheRow.verdict === null ? null : String(cacheRow.verdict),
+      oracle_version: cacheRow.oracle_version ? String(cacheRow.oracle_version) : null,
+      gpu_model:
+        cacheRow.gpu_arch && cacheRow.gpu_arch !== "cuda-unknown"
+          ? String(cacheRow.gpu_arch)
+          : null,
+      created_at: String(cacheRow.created_at),
+      observables: cacheRow.observables,
+      observable_artifact: cacheRow.artifact,
+      ovf_summary: ovfSummary,
+      inflight_run: inflightRun,
     };
   }
 

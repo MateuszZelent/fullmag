@@ -8,7 +8,7 @@ import type { ChartColorName } from "@/shared/analysis-charts/fullmagChartTokens
 
 import {
   applyLiveChartSnapToState,
-  type LiveChartSnapTarget,
+  type LiveChartSnapPlacement,
 } from "./components/liveChartsSnapLayout";
 
 export type LiveChartsViewTab =
@@ -150,6 +150,20 @@ export interface LiveChartsPublishedSnapshot {
   onFit: (() => void) | null;
   onToggleFollow: (() => void) | null;
   onSendWindowToFft: ((fromSI: number, toSI: number) => void) | null;
+}
+
+export interface LiveChartPaneMeasurement {
+  paneId: LiveChartWindowId;
+  xAxisId: string;
+  xUnit: string;
+  a: number;
+  b: number;
+  bySeriesId: Readonly<Record<string, {
+    unit: string;
+    dy: number | null;
+    min: number | null;
+    max: number | null;
+  }>>;
 }
 
 export interface LiveChartsUiState {
@@ -403,10 +417,12 @@ export const liveChartsPublishedStore = new LiveChartsPublishedStore();
 class LiveChartsUiStore {
   private readonly listeners = new Set<StoreListener>();
   private state: LiveChartsUiState = createInitialState();
+  private paneMeasurement: LiveChartPaneMeasurement | null = null;
   private nextCustomPaneSeq = 5;
   private dtVisibilityToggled = false;
 
   getSnapshot = (): LiveChartsUiState => this.state;
+  getPaneMeasurement = (): LiveChartPaneMeasurement | null => this.paneMeasurement;
   getServerSnapshot = (): LiveChartsUiState => SERVER_SNAPSHOT;
   getPublishedSnapshot = (): LiveChartsPublishedSnapshot =>
     liveChartsPublishedStore.getSnapshot();
@@ -556,6 +572,29 @@ class LiveChartsUiStore {
     return id;
   }
 
+  private editableSeriesIds(
+    id: LiveChartWindowId,
+    pane: LiveChartPaneUiState,
+    renderedSeriesIds?: readonly string[],
+  ): readonly string[] {
+    const builtin = isBuiltinLiveChartPaneKey(id);
+    if (!builtin && pane.customSeriesIds !== undefined) return pane.customSeriesIds;
+    const sourceKey = builtin ? id : pane.sourcePaneKey;
+    const inherited = renderedSeriesIds ?? this.getPublishedSnapshot().items
+      .filter((item) => item.paneKey === sourceKey)
+      .map((item) => item.id);
+    return [...new Set([...inherited, ...(pane.customSeriesIds ?? [])])];
+  }
+
+  removeCustomPaneSeries(id: LiveChartWindowId, seriesId: string, columnKey: string): void {
+    if (isBuiltinLiveChartPaneKey(id) || !this.state.customPanes[id]) return;
+    const keep = (entry: string) => entry !== seriesId && entry !== columnKey;
+    this.updatePaneById(id, (pane) => ({
+      customSeriesIds: this.editableSeriesIds(id, pane).filter(keep),
+      rightSeriesIds: pane.rightSeriesIds.filter(keep),
+    }));
+  }
+
   duplicatePane(id: LiveChartWindowId): LiveChartWindowId | null {
     const hasPane = isBuiltinLiveChartPaneKey(id)
       ? Boolean(this.state.panes[id])
@@ -572,13 +611,17 @@ class LiveChartsUiStore {
         clonedStyles[key] = { ...value };
       }
     }
+    let customSeriesIds = source.customSeriesIds;
+    if (isBuiltinLiveChartPaneKey(id)) {
+      customSeriesIds = source.customSeriesIds?.length
+        ? this.editableSeriesIds(id, source)
+        : undefined;
+    }
     const copy: LiveChartPaneUiState = {
       ...source,
       title: `${baseTitle} (Copy)`,
       rightSeriesIds: [...source.rightSeriesIds],
-      ...(source.customSeriesIds
-        ? { customSeriesIds: [...source.customSeriesIds] }
-        : {}),
+      customSeriesIds: customSeriesIds && [...customSeriesIds],
       ...(isBuiltinLiveChartPaneKey(id)
         ? { sourcePaneKey: id }
         : source.sourcePaneKey
@@ -751,6 +794,17 @@ class LiveChartsUiStore {
     });
   }
 
+  publishPaneMeasurement(measurement: LiveChartPaneMeasurement): () => void {
+    this.paneMeasurement = measurement;
+    this.notify();
+    return () => {
+      if (this.paneMeasurement === measurement) {
+        this.paneMeasurement = null;
+        this.notify();
+      }
+    };
+  }
+
   setDeltaCursors(cursorAFrac: number, cursorBFrac: number): void {
     const clampedA = clampFrac(cursorAFrac);
     const clampedB = clampFrac(cursorBFrac);
@@ -873,6 +927,7 @@ class LiveChartsUiStore {
     seriesUnit: string,
     existingUnits: readonly string[],
     zone: LiveChartChannelDropZone,
+    renderedSeriesIds?: readonly string[],
   ): void {
     const paneExists = isBuiltinLiveChartPaneKey(paneId)
       ? Boolean(this.state.panes[paneId])
@@ -881,9 +936,15 @@ class LiveChartsUiStore {
 
     const current = getPaneUiState(this.state, paneId);
     let patch: Partial<LiveChartPaneUiState> = {};
+    const appendYSeries = () => {
+      const ids = isBuiltinLiveChartPaneKey(paneId)
+        ? current.customSeriesIds ?? []
+        : this.editableSeriesIds(paneId, current, renderedSeriesIds);
+      return appendUnique(ids, seriesId);
+    };
 
     if (zone === "y1") {
-      const nextCustomSeriesIds = appendUnique(current.customSeriesIds ?? [], seriesId);
+      const nextCustomSeriesIds = appendYSeries();
       const unitMismatch =
         existingUnits.length > 0 &&
         seriesUnit.length > 0 &&
@@ -892,7 +953,7 @@ class LiveChartsUiStore {
         patch = {
           customSeriesIds: nextCustomSeriesIds,
           twinY: true,
-          rightSeriesIds: appendUnique(current.rightSeriesIds, seriesId),
+          rightSeriesIds: appendUnique(current.twinY ? current.rightSeriesIds : [], seriesId),
         };
       } else {
         patch = {
@@ -902,9 +963,9 @@ class LiveChartsUiStore {
       }
     } else if (zone === "y2") {
       patch = {
-        customSeriesIds: appendUnique(current.customSeriesIds ?? [], seriesId),
+        customSeriesIds: appendYSeries(),
         twinY: true,
-        rightSeriesIds: appendUnique(current.rightSeriesIds, seriesId),
+        rightSeriesIds: appendUnique(current.twinY ? current.rightSeriesIds : [], seriesId),
       };
     } else if (zone === "x1") {
       patch = {
@@ -946,7 +1007,7 @@ class LiveChartsUiStore {
     }
   }
 
-  applySnapCommit(draggedId: LiveChartWindowId, snap: LiveChartSnapTarget): void {
+  applySnapCommit(draggedId: LiveChartWindowId, snap: LiveChartSnapPlacement): void {
     const next = applyLiveChartSnapToState(this.state, draggedId, snap);
     if (next === this.state) return;
     this.commit(next);
@@ -1130,6 +1191,7 @@ class LiveChartsUiStore {
 
   reset(): void {
     this.nextCustomPaneSeq = 5;
+    this.paneMeasurement = null;
     this.dtVisibilityToggled = false;
     this.commit(createInitialState());
     liveChartsPublishedStore.clear();
@@ -1137,6 +1199,10 @@ class LiveChartsUiStore {
 
   private commit(next: LiveChartsUiState): void {
     this.state = next;
+    this.notify();
+  }
+
+  private notify(): void {
     for (const listener of this.listeners) listener();
   }
 }
@@ -1334,6 +1400,10 @@ export function useLiveChartsUiSelector<T>(
     () => selector(liveChartsUiStore.getSnapshot()),
     () => selector(liveChartsUiStore.getServerSnapshot()),
   );
+}
+
+export function useLiveChartPaneMeasurement(): LiveChartPaneMeasurement | null {
+  return useSyncExternalStore(liveChartsUiStore.subscribe, liveChartsUiStore.getPaneMeasurement, () => null);
 }
 
 export function useLiveChartsPublishedSnapshot(): LiveChartsPublishedSnapshot {

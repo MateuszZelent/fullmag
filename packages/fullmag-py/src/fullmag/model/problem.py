@@ -1259,6 +1259,13 @@ def build_geometry_assets_for_request(
 
         authored_regions = list(object_regions or [])
 
+        if _automatic_mesh_inputs is not None and per_object_recipes:
+            from fullmag.meshing._automatic_mesh import resolve_automatic_mesh_recipes
+
+            per_object_recipes = resolve_automatic_mesh_recipes(
+                per_object_recipes, mesh_workflow, geometry_object_ids or {},
+            )
+
         def build_shared_domain(universe, workflow):
             return realize_fem_domain_mesh_asset_from_components_with_report(
                 list(geometries),
@@ -1696,7 +1703,7 @@ def build_geometry_assets_for_request(
                         list(geometries), discretization.fem, universe=study_universe,
                         workflow=mesh_workflow, source_inputs=_automatic_mesh_inputs,
                         materials=body_material_fields or {}, object_ids=geometry_object_ids or {},
-                        build=build_shared_domain,
+                        build=build_shared_domain, per_object_recipes=per_object_recipes,
                     )
                 if shared_cache_path is not None:
                     from fullmag.meshing.persistence import save_mesh_artifact

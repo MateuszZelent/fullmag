@@ -32,6 +32,7 @@ import { LiveChartDeltaStrip } from "./LiveChartDeltaStrip";
 import { LiveChartMinimapBrush } from "./LiveChartMinimapBrush";
 import { LiveChartPaneCard } from "./LiveChartPaneCard";
 import { LiveChartSnapOverlay } from "./LiveChartSnapOverlay";
+import { readLiveChartSnapGeometry } from "./liveChartsSnapStage";
 import { LiveChartStageRibbon } from "./LiveChartStageRibbon";
 import {
   buildOverviewPaneSlices,
@@ -220,38 +221,23 @@ export function LiveChartSurface({
     viewTab === "overview" &&
     overviewCandidateSeries.length > 0;
 
-  const overviewSlices = useMemo(
-    () =>
-      inOverviewMode
-        ? buildOverviewPaneSlices({
-            allSeries: overviewCandidateSeries,
-            customPanes,
-            focusedPaneId,
-            focusedWindowId,
-            hiddenSeriesIds: overviewHiddenSeriesIds,
-            layoutMode,
-            paneOrder,
-            paneSpans,
-            panes,
-            visiblePaneIds,
-            xAxisLabel,
-          })
-        : [],
-    [
-      customPanes,
-      focusedPaneId,
-      focusedWindowId,
-      inOverviewMode,
-      layoutMode,
-      overviewCandidateSeries,
-      overviewHiddenSeriesIds,
-      paneOrder,
-      paneSpans,
-      panes,
-      visiblePaneIds,
-      xAxisLabel,
-    ],
-  );
+  const { overviewSlices, snapWindows } = useMemo(() => {
+    if (!inOverviewMode) return { overviewSlices: [], snapWindows: undefined };
+    const input = {
+      allSeries: overviewCandidateSeries, customPanes, focusedPaneId, focusedWindowId,
+      hiddenSeriesIds: overviewHiddenSeriesIds, layoutMode, paneOrder, paneSpans, panes, visiblePaneIds, xAxisLabel,
+    };
+    const overviewSlices = buildOverviewPaneSlices(input);
+    // Snap exits focus mode. Both pointer and keyboard need the resulting overview's actual panes.
+    const windows = effectiveFocusedId ? buildOverviewPaneSlices({
+      ...input, focusedPaneId: null, focusedWindowId: null,
+      visiblePaneIds: [...visiblePaneIds, effectiveFocusedId],
+    }) : overviewSlices;
+    return { overviewSlices, snapWindows: JSON.stringify(windows.map((pane) => pane.windowId)) };
+  }, [
+    customPanes, effectiveFocusedId, focusedPaneId, focusedWindowId, inOverviewMode, layoutMode,
+    overviewCandidateSeries, overviewHiddenSeriesIds, paneOrder, paneSpans, panes, visiblePaneIds, xAxisLabel,
+  ]);
   const useOverviewMode = inOverviewMode && overviewSlices.length > 0;
   const allOverviewWindowsHidden = inOverviewMode && overviewSlices.length === 0;
 
@@ -467,6 +453,8 @@ export function LiveChartSurface({
   ): LiveChartSnapTarget | null => {
     const stageEl = stageRef.current;
     if (!stageEl) return null;
+    const geometry = readLiveChartSnapGeometry(stageEl);
+    if (!geometry) return null;
     const sr = stageEl.getBoundingClientRect();
     const cardEls = stageEl.querySelectorAll<HTMLElement>("[data-pane-id]");
     const cardRects: LiveChartSnapCardRect[] = [];
@@ -498,6 +486,7 @@ export function LiveChartSurface({
       },
       cardRects,
       draggingPaneId: draggedId,
+      layout: { state: liveChartsUiStore.getSnapshot(), ...geometry },
     });
   };
 
@@ -537,9 +526,7 @@ export function LiveChartSurface({
     const draggedId = liveChartsUiStore.getSnapshot().draggingPaneId;
     if (!draggedId) return;
     event.preventDefault();
-    const snap =
-      computeStageSnapTarget(event.clientX, event.clientY, draggedId) ??
-      activeSnapRef.current;
+    const snap = computeStageSnapTarget(event.clientX, event.clientY, draggedId);
     clearSnapPreview();
     liveChartsUiStore.setDraggingPaneId(null);
     if (snap) {
@@ -684,6 +671,7 @@ export function LiveChartSurface({
         ref={stageRef}
         className="fm-lc-stage"
         data-dnd-mode={dndMode}
+        data-snap-windows={snapWindows}
         data-testid="live-chart-stage"
         onDragLeave={handleStageDragLeave}
         onDragOver={handleStageDragOver}
