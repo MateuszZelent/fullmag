@@ -2575,6 +2575,247 @@
         ],
         "type": "object"
       },
+      "AnalysisRunCapabilities": {
+        "properties": {
+          "has_eigenmodes": {
+            "type": "boolean"
+          },
+          "has_fourier_spectrum": {
+            "type": "boolean"
+          },
+          "has_hysteresis": {
+            "type": "boolean"
+          },
+          "has_response": {
+            "type": "boolean"
+          },
+          "has_tables": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "has_fourier_spectrum",
+          "has_eigenmodes",
+          "has_response",
+          "has_hysteresis",
+          "has_tables"
+        ],
+        "type": "object"
+      },
+      "AnalysisRunCatalogItem": {
+        "properties": {
+          "accepted_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "backend": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "can_delete": {
+            "type": "boolean"
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/AnalysisRunCapabilities"
+          },
+          "delete_blocked_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failure_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "is_active_session_run": {
+            "type": "boolean"
+          },
+          "k_point_count": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "lifecycle": {
+            "type": "string"
+          },
+          "mode_count": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "parameter_summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "precision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recovered_generation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recovery_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "saved_mode_count": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "saved_mode_indices": {
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "saved_mode_indices_by_sample": {
+            "additionalProperties": {
+              "items": {
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "description": "Backed raw magnetization indices for each sample. An empty map records spectrum-only output.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stage_kinds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "tasks": {
+            "items": {
+              "$ref": "#/components/schemas/AnalysisRunTaskSummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "run_id",
+          "label",
+          "lifecycle",
+          "is_active_session_run",
+          "can_delete",
+          "capabilities",
+          "tasks"
+        ],
+        "type": "object"
+      },
+      "AnalysisRunCatalogResponse": {
+        "properties": {
+          "active_session_run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/AnalysisRunCatalogItem"
+            },
+            "type": "array"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "total_runs": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "total_runs",
+          "runs"
+        ],
+        "type": "object"
+      },
+      "AnalysisRunTaskSummary": {
+        "properties": {
+          "artifact_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lifecycle": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "lifecycle",
+          "artifact_count"
+        ],
+        "type": "object"
+      },
       "AnalyticReferenceModelCollectionResource": {
         "properties": {
           "models": {
@@ -60265,6 +60506,57 @@
         },
         "tags": [
           "platform"
+        ]
+      }
+    },
+    "/v2/analysis/runs": {
+      "get": {
+        "operationId": "analysis_get_analysis_runs",
+        "parameters": [
+          {
+            "description": "Optional live session ID of the requesting Control Room tab.\nWhen provided, `active_session_run_id` and `is_active_session_run`\nresolve against that session rather than the default live slot.",
+            "in": "query",
+            "name": "session_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalysisRunCatalogResponse"
+                }
+              }
+            },
+            "description": "Catalog of all calculation runs available for Analyze modules"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "summary": "`GET /v2/analysis/runs` — list all durable runs in the SessionStore (newest\nfirst) with their capabilities, lifecycle, mode/k-point counts, active\nsession binding, session/problem names, and safe-deletion eligibility.",
+        "tags": [
+          "analysis"
         ]
       }
     },

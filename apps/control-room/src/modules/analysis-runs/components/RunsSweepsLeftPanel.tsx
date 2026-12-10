@@ -86,6 +86,43 @@ export function RunsSweepsLeftPanel({
   );
   const activeSource = useAnalysisContextSelector((s) => s.activeSource, { store });
   const pinnedCompareSources = useAnalysisContextSelector((s) => s.pinnedCompareSources, { store });
+  const activeSessionId = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeActiveSessionId
+          ? kernelApi.subscribeActiveSessionId(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getActiveSessionId?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
+  const activeSessionScopeKey = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        kernelApi?.subscribeSessionScope
+          ? kernelApi.subscribeSessionScope(() => cb())
+          : () => {},
+      [kernelApi],
+    ),
+    useCallback(() => kernelApi?.getSessionScopeKey?.() ?? null, [kernelApi]),
+    useCallback(() => null, []),
+  );
+  const projectDocument = kernel?.projectDocument;
+  const activeProjectId = useSyncExternalStore(
+    useCallback(
+      (cb) =>
+        projectDocument?.subscribe
+          ? projectDocument.subscribe(() => cb())
+          : () => {},
+      [projectDocument],
+    ),
+    useCallback(() => {
+      const snap = projectDocument?.getSnapshot?.();
+      return snap && snap.state === "ready" ? snap.resource.project_id : null;
+    }, [projectDocument]),
+    useCallback(() => null, []),
+  );
 
   const customShelfEntries = useSyncExternalStore(
     useCallback((cb) => runsShelfRegistry.subscribe(cb), []),
@@ -137,9 +174,7 @@ export function RunsSweepsLeftPanel({
         }
       }
 
-      const projectSnap = kernel?.projectDocument?.getSnapshot?.();
-      const projectId =
-        projectSnap && projectSnap.state === "ready" ? projectSnap.resource.project_id : null;
+      const projectId = activeProjectId;
       if (projectId && kernel?.api?.persistence?.projects?.listRuns) {
         try {
           const list = await kernel.api.persistence.projects.listRuns(
@@ -155,7 +190,12 @@ export function RunsSweepsLeftPanel({
           }
         } catch {
           // Project runs optional in empty-session mode.
+          if (!cancelled) {
+            setProjectRuns(null);
+          }
         }
+      } else if (!cancelled) {
+        setProjectRuns(null);
       }
 
       try {
@@ -176,7 +216,7 @@ export function RunsSweepsLeftPanel({
       cancelled = true;
       controller.abort();
     };
-  }, [client, kernel]);
+  }, [activeProjectId, activeSessionId, activeSessionScopeKey, client, kernel]);
 
   // Inspect active source datasets for the collapsed Provenance accordion.
   useEffect(() => {
@@ -208,7 +248,7 @@ export function RunsSweepsLeftPanel({
       combined.push(...initialEntries);
     }
     combined.push(...customShelfEntries);
-    if (projectRuns) {
+    if (projectRuns && (!activeProjectId || projectRuns.projectId === activeProjectId)) {
       combined.push(...buildEntriesFromProjectRuns(projectRuns.projectId, projectRuns.runs));
     }
     if (workspaceItems.length > 0) {
@@ -216,7 +256,7 @@ export function RunsSweepsLeftPanel({
     }
     combined.push(...trajectoryEntries);
     return combined;
-  }, [activeSource, customShelfEntries, initialEntries, projectRuns, trajectoryEntries, workspaceItems]);
+  }, [activeProjectId, activeSource, customShelfEntries, initialEntries, projectRuns, trajectoryEntries, workspaceItems]);
 
   const shelfItems = useMemo(
     () => groupAndFilterRunsShelf(allEntries, { search, filter }),
@@ -233,7 +273,11 @@ export function RunsSweepsLeftPanel({
     [workspaceItems],
   );
 
-  const derivedOwnerKey = buildDerivedDatasetOwnerKey({ api: kernelApi });
+  const derivedOwnerKey = buildDerivedDatasetOwnerKey({
+    api: kernelApi,
+    sessionId: activeSessionId,
+    sessionScopeKey: activeSessionScopeKey,
+  });
   const derivedForActive = useMemo(
     () => (activeSource ? derivedRegistry.listForSource(activeSource.id, derivedOwnerKey) : []),
     [activeSource, derivedOwnerKey, derivedRegistry],

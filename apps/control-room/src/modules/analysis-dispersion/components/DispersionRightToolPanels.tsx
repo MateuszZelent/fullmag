@@ -72,6 +72,7 @@ import {
 import {
   buildFourierColormapGradient,
   FOURIER_COLORMAP_SPECS,
+  getSavedModeAvailabilityForActiveRun,
   jumpToFourierModeVisualization,
 } from "../fourierColormap";
 import { derivedDatasetRegistry } from "@/kernel/analysis";
@@ -98,7 +99,9 @@ const FREQ_BIN_OPTIONS: readonly { label: string; value: "200" | "400" | "600" |
  */
 function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const analysisContext = useAnalysisContextStore();
+  const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
+  useAnalysisRunCatalogSelector((s) => s.revision);
 
   const payload = useDispersionSelector((s) => s.nativeFourierSpectrum);
   const scale = useDispersionSelector((s) => s.fourierScale);
@@ -130,6 +133,21 @@ function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
     return opts;
   }, [payload?.components]);
 
+  const savedModeAvailability = getSavedModeAvailabilityForActiveRun(activeSource);
+  const catalogModeSaved = selectedMode
+    ? savedModeAvailability.isModeSaved(selectedMode.modeIndex)
+    : null;
+  const effectiveModeSaved =
+    selectedMode?.fieldAvailable !== undefined
+      ? selectedMode.fieldAvailable
+      : catalogModeSaved;
+  const selectedModeSpectrumOnly = selectedMode !== null && effectiveModeSaved === false;
+  const spectrumOnlyReason =
+    selectedMode?.fieldAvailable === false
+      ? "Only the spectrum was saved for this mode."
+      : savedModeAvailability.summaryLabel === "none"
+        ? "No 3D spatial vector fields were saved at this sample."
+        : `3D spatial vector fields saved for modes ${savedModeAvailability.summaryLabel}. Higher/other modes have full spectral I(k, f) data.`;
   const colormapLabel =
     FOURIER_COLORMAP_SPECS.find((c) => c.id === colormap)?.label ?? colormap;
   const hasCustomAxes =
@@ -482,40 +500,43 @@ function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
           <div style={{ color: "var(--fm-text-secondary)", fontVariantNumeric: "tabular-nums" }}>
             Peak k = {formatScientificNumber(selectedMode.kCoordRadPerUm, 2, "rad/μm")}
           </div>
-          {selectedMode.fieldAvailable === false ? (
+          {selectedModeSpectrumOnly ? (
             <div style={{ color: "var(--fm-warning-text)", fontSize: "var(--fm-font-size-2xs)" }}>
-              Only the spectrum was saved for this mode.
+              {spectrumOnlyReason}
             </div>
           ) : null}
           <div style={RESPONSIVE_TWO_COL_GRID}>
             <Button
-              disabled={selectedMode.fieldAvailable === false}
+              disabled={selectedModeSpectrumOnly}
               onClick={() =>
                 jumpToFourierModeVisualization(selectedMode, "split-2d", analysisContext)
               }
               size="sm"
+              title={selectedModeSpectrumOnly ? spectrumOnlyReason : undefined}
               variant="primary"
             >
               <Layers aria-hidden="true" size={12} />
               <span>View +2D</span>
             </Button>
             <Button
-              disabled={selectedMode.fieldAvailable === false}
+              disabled={selectedModeSpectrumOnly}
               onClick={() =>
                 jumpToFourierModeVisualization(selectedMode, "split-3d", analysisContext)
               }
               size="sm"
+              title={selectedModeSpectrumOnly ? spectrumOnlyReason : undefined}
               variant="secondary"
             >
               <Box aria-hidden="true" size={12} />
               <span>View +3D</span>
             </Button>
             <Button
-              disabled={selectedMode.fieldAvailable === false}
+              disabled={selectedModeSpectrumOnly}
               onClick={() =>
                 jumpToFourierModeVisualization(selectedMode, "pin-b", analysisContext)
               }
               size="sm"
+              title={selectedModeSpectrumOnly ? spectrumOnlyReason : undefined}
               variant="secondary"
             >
               <Columns2 aria-hidden="true" size={12} />
@@ -586,7 +607,7 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const [syncingStudy, setSyncingStudy] = useState(false);
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
-    findCatalogRunForSource(s.runs, activeSource),
+    findCatalogRunForSource(s.runs, activeSource, s),
   );
   const nativeFourierSpectrum = useDispersionSelector((s) => s.nativeFourierSpectrum);
   const modalCatalogRun = isModalCatalogRun(activeCatalogRun) ? activeCatalogRun : null;
