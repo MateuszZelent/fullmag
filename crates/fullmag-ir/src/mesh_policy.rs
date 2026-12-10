@@ -254,6 +254,8 @@ pub struct MeshQualityPolicyIR {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FemAutomaticAirboxIR {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_atol: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,6 +271,8 @@ pub struct FemAutomaticMeshIR {
     pub airbox: Option<FemAutomaticAirboxIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body_object_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forced_body_object_ids: Vec<String>,
 }
 
 impl FemAutomaticMeshIR {
@@ -284,6 +288,16 @@ impl FemAutomaticMeshIR {
                     invalid,
                     format!("/automatic/body_object_ids/{index}"),
                     "object IDs must be nonempty and unique",
+                ));
+            }
+        }
+        let mut forced_ids = BTreeSet::new();
+        for (index, id) in self.forced_body_object_ids.iter().enumerate() {
+            if !ids.contains(id.as_str()) || !forced_ids.insert(id.as_str()) {
+                return Err(error(
+                    invalid,
+                    format!("/automatic/forced_body_object_ids/{index}"),
+                    "forced object IDs must be unique and selected for automatic meshing",
                 ));
             }
         }
@@ -1114,6 +1128,7 @@ impl FemMeshPolicyIR {
         }
         if let Some(automatic) = &mut canonical.automatic {
             automatic.body_object_ids.sort_unstable();
+            automatic.forced_body_object_ids.sort_unstable();
             if let Some(airbox) = &mut automatic.airbox {
                 normalize_optional_signed_zero(&mut airbox.field_rtol);
             }

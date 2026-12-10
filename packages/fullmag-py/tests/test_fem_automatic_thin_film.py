@@ -12,7 +12,7 @@ from fullmag.meshing._gmsh_airbox import _MIXED_SHARED_GMSH_VERSION
 NM = 1e-9
 
 
-def _cofeb(*, size_nm=(2300., 700., 1.7), min_xy_nm=6., auto_air=True, device="cpu"):
+def _cofeb(*, size_nm=(2300., 700., 1.7), min_xy_nm=6., auto_air=True, device="cpu", force=False):
     fm.reset()
     study = fm.study("cofeb_thin_film_auto")
     study.engine("fem")
@@ -21,7 +21,12 @@ def _cofeb(*, size_nm=(2300., 700., 1.7), min_xy_nm=6., auto_air=True, device="c
         study.universe(mode="auto")
     else:
         study.universe(mode="manual", size=(330 * NM, 170 * NM, 100 * NM))
-    study.universe.mesh(maximum_element_size=450 * NM, growth_rate=2.2, grading="geometric")
+    study.universe.mesh(
+        maximum_element_size=450 * NM,
+        minimum_element_size=80 * NM if force and auto_air else None,
+        growth_rate=1.08 if force and auto_air else 2.2,
+        grading="geometric",
+    )
     film = study.geometry(
         fm.Box(size=tuple(length * NM for length in size_nm)), name="cofeb", object_id="cofeb",
     )
@@ -35,13 +40,13 @@ def _cofeb(*, size_nm=(2300., 700., 1.7), min_xy_nm=6., auto_air=True, device="c
         minimum_element_size=min_xy_nm * NM,
         maximum_element_size=14 * NM,
         interface_maximum_element_size=14 * NM,
-        layers=1, order=1, topology="tetrahedral",
+        layers=7 if force else 1, order=1, topology="tetrahedral",
     )
-    film.mesh.auto(True)
+    film.mesh.auto(True, force=force)
     study.exchange()
     study.demag(realization="poisson_robin")
     if auto_air:
-        study.airbox.auto(True, field_atol=1000., field_rtol=.02)
+        study.airbox.auto(True, force=force, field_atol=1000., field_rtol=.02)
     study.stages.add_relax(dt=1e-15, max_steps=1, stage_id="thin_film_probe")
     return study.to_problem()
 
@@ -74,12 +79,15 @@ def test_cofeb_automatic_xy_target_respects_explicit_minimum_before_meshing(monk
         fm.reset()
 
 
-def test_small_layered_box_prepare_keeps_three_thickness_intervals(monkeypatch):
+@pytest.mark.parametrize("force,min_xy_nm", [(False, 6.), (True, 14.)])
+def test_small_layered_box_prepare_keeps_three_thickness_intervals(monkeypatch, force, min_xy_nm):
     gmsh = pytest.importorskip("gmsh")
     if gmsh.__version__ != _MIXED_SHARED_GMSH_VERSION:
         pytest.skip(f"Requires qualified Gmsh {_MIXED_SHARED_GMSH_VERSION}")
     monkeypatch.setenv("FULLMAG_FEM_MESH_CACHE_DIR", "")
-    problem = _cofeb(size_nm=(230., 70., 1.7), auto_air=False, device="gpu")
+    problem = _cofeb(
+        size_nm=(230., 70., 1.7), min_xy_nm=min_xy_nm, auto_air=False, device="gpu", force=force,
+    )
     try:
         ir = problem.to_ir(include_geometry_assets=True)
     finally:
@@ -92,6 +100,10 @@ def test_small_layered_box_prepare_keeps_three_thickness_intervals(monkeypatch):
     assert math.isclose(auto["thin_film"]["in_plane_maximum_element_size_m"], 9.378167215027252e-9)
     assert auto["status"] == "measured"
     assert auto["extent"] is None
+    assert auto["force"] == {"airbox": False, "body_object_ids": ["cofeb"] if force else []}
+    assert auto["effective_settings"]["bodies"]["cofeb"]["minimum_element_size"] == (
+        None if force else min_xy_nm * NM
+    )
     assert auto["geometry"]["feature_count"] == 9
     assert auto["geometry"]["passed_features"] == 9
     assert auto["geometry"]["maximum_normalized_chord"] <= 1.+1e-8
@@ -107,12 +119,13 @@ def test_small_layered_box_prepare_keeps_three_thickness_intervals(monkeypatch):
     assert np.ptp(z_nm, axis=1).max() <= 1.7 / 3. + 1e-6
 
 
-def test_layered_preview_reports_disabled_curvature_and_resolved_in_plane_target(monkeypatch):
+@pytest.mark.parametrize("force,min_xy_nm", [(False, 6.), (True, 14.)])
+def test_layered_preview_reports_disabled_curvature_and_resolved_in_plane_target(monkeypatch, force, min_xy_nm):
     gmsh = pytest.importorskip("gmsh")
     if gmsh.__version__ != _MIXED_SHARED_GMSH_VERSION:
         pytest.skip(f"Requires qualified Gmsh {_MIXED_SHARED_GMSH_VERSION}")
     monkeypatch.setenv("FULLMAG_FEM_MESH_CACHE_DIR", "")
-    problem = _cofeb(size_nm=(230., 70., 1.7))
+    problem = _cofeb(size_nm=(230., 70., 1.7), min_xy_nm=min_xy_nm, force=force)
     try:
         estimate = problem.to_ir(
             include_geometry_assets=True, _airbox_estimate_only=True, _airbox_mesh_proposal=True,
@@ -121,6 +134,8 @@ def test_layered_preview_reports_disabled_curvature_and_resolved_in_plane_target
         fm.reset()
     proposal = estimate["mesh_proposal"]
     assert proposal["curvature_factor"] == 0.0
-    assert proposal["growth_rates"] == [2.2]
+    assert proposal["growth_rates"] == ([2.2, 1.5, 1.3, 1.15] if force else [2.2])
+    if force:
+        assert math.isclose(proposal["far_element_size_m"], 46.0 * NM)
     assert proposal["layer_cells"] == 3
     assert math.isclose(proposal["body_targets"][0]["maximum_element_size_m"], 9.378167215027252e-9)

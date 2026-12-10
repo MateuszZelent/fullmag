@@ -1258,6 +1258,13 @@ def build_geometry_assets_for_request(
 
         authored_regions = list(object_regions or [])
 
+        if _automatic_mesh_inputs is not None and per_object_recipes:
+            from fullmag.meshing._automatic_mesh import resolve_automatic_mesh_recipes
+
+            per_object_recipes = resolve_automatic_mesh_recipes(
+                per_object_recipes, mesh_workflow, geometry_object_ids or {},
+            )
+
         def build_shared_domain(universe, workflow):
             return realize_fem_domain_mesh_asset_from_components_with_report(
                 list(geometries),

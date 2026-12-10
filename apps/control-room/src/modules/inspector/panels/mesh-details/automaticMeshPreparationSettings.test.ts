@@ -305,6 +305,21 @@ describe("automatic mesh toggle scene patch", () => {
     });
   });
 
+  it("removes the disabled body from the forced sizing subset", () => {
+    const patch = buildAutomaticMeshToggleMergePatch({
+      bodyId: "body-a",
+      enabled: false,
+      scene: {
+        ...automaticScene,
+        study: { automatic_mesh: { body_object_ids: ["body-a", "body-b"], forced_body_object_ids: ["body-a"] } },
+      },
+      prepared: null,
+    });
+    expect(patch).toEqual({
+      study: { automatic_mesh: { body_object_ids: ["body-b"], forced_body_object_ids: null } },
+    });
+  });
+
   it("copies the complete existing mirror when only one mirror is present", () => {
     const scene = {
       revision: 7,

@@ -848,10 +848,12 @@ def _automatic_mesh_statements(
         statements.append(CallStmt(
             callee="study.airbox.auto", args=(True,), kwargs=tuple(airbox.items()), meta=meta,
         ))
+    forced = set(automatic.get("forced_body_object_ids", ()))
     for object_id in automatic.get("body_object_ids", ()):
         statements.append(CallStmt(
             callee=f"study.objects.mesh.by_id({_py_repr(object_id)}).auto",
             args=(True,),
+            kwargs=(('force', True),) if object_id in forced else (),
             meta=meta,
         ))
     return statements

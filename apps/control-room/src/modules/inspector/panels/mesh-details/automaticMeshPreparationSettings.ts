@@ -204,9 +204,14 @@ function automaticMeshIntentPatch(
         ? [...new Set([...bodyIds, bodyId])]
         : bodyIds.filter((id) => id !== bodyId))
     : bodyIds;
+  const forcedBodyIds = Array.isArray(existing.forced_body_object_ids)
+    ? existing.forced_body_object_ids.filter((id): id is string => typeof id === "string")
+    : [];
+  const selectedBodyIds = new Set(nextBodyIds);
+  const nextForcedBodyIds = forcedBodyIds.filter(id => selectedBodyIds.has(id));
   const existingAirbox = asRecord(existing.airbox);
   const otherKeys = Object.keys(existing).filter(
-    (key) => key !== "airbox" && key !== "body_object_ids",
+    key => key !== "airbox" && key !== "body_object_ids" && key !== "forced_body_object_ids",
   );
   const airboxRemains = bodyId ? existingAirbox !== null : enabled;
   if (!airboxRemains && nextBodyIds.length === 0 && otherKeys.length === 0) return null;
@@ -214,6 +219,9 @@ function automaticMeshIntentPatch(
   const patch: JsonRecord = {};
   if (bodyId) {
     patch.body_object_ids = nextBodyIds.length ? nextBodyIds : null;
+    if (nextForcedBodyIds.length !== forcedBodyIds.length) {
+      patch.forced_body_object_ids = nextForcedBodyIds.length ? nextForcedBodyIds : null;
+    }
   } else {
     patch.airbox = enabled ? (existingAirbox ?? {}) : null;
     if (nextBodyIds.length) patch.body_object_ids = nextBodyIds;

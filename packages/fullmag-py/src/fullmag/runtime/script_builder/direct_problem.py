@@ -4530,8 +4530,9 @@ def materialize_loaded_problem(
             airbox = automatic.get("airbox")
             if isinstance(airbox, Mapping):
                 study.airbox.auto(True, **dict(airbox))
+            forced = set(automatic.get("forced_body_object_ids", ()))
             for object_id in automatic.get("body_object_ids", ()):
-                study.objects.mesh.by_id(object_id).auto(True)
+                study.objects.mesh.by_id(object_id).auto(True, force=object_id in forced)
         if (
             validated_persisted_mesh is not None
             and resolved_pinned_mesh_path is not None

@@ -737,6 +737,26 @@
         "meaning": "Select the body for local sizing",
         "backend_support": "FEM CPU/GPU",
         "problem_ir": "automatic.body_object_ids"
+      },
+      {
+        "python": "study.airbox.auto.force",
+        "type": "bool",
+        "default": "False",
+        "si_unit": "1",
+        "validation": "Boolean, true requires enabled=True",
+        "meaning": "Recompute air size limits and grading",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "automatic.airbox.force"
+      },
+      {
+        "python": "body.mesh.auto.force",
+        "type": "bool",
+        "default": "False",
+        "si_unit": "1",
+        "validation": "Boolean, true requires enabled=True",
+        "meaning": "Recompute this body's size limits and grading",
+        "backend_support": "FEM CPU/GPU",
+        "problem_ir": "automatic.forced_body_object_ids"
       }
     ]
   }

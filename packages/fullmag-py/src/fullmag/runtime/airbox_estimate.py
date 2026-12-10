@@ -97,8 +97,10 @@ def estimate_airbox_from_scene(
         raise ValueError("SceneDocument.study.automatic_mesh.airbox must be an object")
 
     study["automatic_mesh"] = {"airbox": airbox_options}
-    if include_mesh_proposal and automatic.get("body_object_ids"):
-        study["automatic_mesh"]["body_object_ids"] = automatic["body_object_ids"]
+    if include_mesh_proposal:
+        for key in ("body_object_ids", "forced_body_object_ids"):
+            if automatic.get(key):
+                study["automatic_mesh"][key] = automatic[key]
     if "universe_mesh" in study:
         study["universe_mesh"] = _without_manual_dimensions(study["universe_mesh"], include_mesh_proposal)
     scene["study"] = study

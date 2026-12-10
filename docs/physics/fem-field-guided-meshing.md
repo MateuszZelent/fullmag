@@ -196,7 +196,23 @@ sets a lower bound for candidate clearance.
 | `study.airbox.auto.field_atol` | float or None | None (1000 A/m at Prepare) | $\mathrm{A\,m^{-1}}$ | Finite, strictly positive, enabled request | Set the absolute field tolerance | FEM CPU/GPU | `automatic.airbox.field_atol` |
 | `study.airbox.auto.field_rtol` | float or None | None (0.02 at Prepare) | $1$ | Finite, nonnegative, enabled request | Set the relative field tolerance | FEM CPU/GPU | `automatic.airbox.field_rtol` |
 | `study.airbox.auto.max_dofs` | int or None | None (no authored cap) | $1$ | Positive safe integer up to 2**53 - 1, enabled request | Limit FEM potential DOF | FEM CPU/GPU | `automatic.airbox.max_dofs` |
+| `study.airbox.auto.force` | bool | False | $1$ | Boolean, true requires enabled=True | Recompute air size limits and grading | FEM CPU/GPU | `automatic.airbox.force` |
+| `body.mesh.auto.force` | bool | False | $1$ | Boolean, true requires enabled=True | Recompute this body's size limits and grading | FEM CPU/GPU | `automatic.forced_body_object_ids` |
 | `body.mesh.auto.enabled` | bool | required | $1$ | Boolean on a magnetic body in the active study context | Select the body for local sizing | FEM CPU/GPU | `automatic.body_object_ids` |
+
+Both automatic handles accept `force=True`. The default keeps authored
+size and grading limits. Forced sizing replaces the length and grading
+targets in the selected air or magnetic partition before generating the
+pilot. For a layered tetrahedral Box, forced sizing also selects the
+normal layer count from the geometric criterion. A manually approved Universe, the requested field tolerances and
+potential DOF cap, geometric topology, and the prescribed initial
+magnetization still define the problem.
+
+The optional true flag is serialized as `automatic.airbox.force`; forced
+body IDs are stored in `automatic.forced_body_object_ids`, a subset of
+`automatic.body_object_ids`. An omitted flag or list preserves the
+constrained behavior. The preparation report records both force selections
+alongside effective size and grading settings.
 
 (fem-auto-problem-ir)=
 ## ProblemIR

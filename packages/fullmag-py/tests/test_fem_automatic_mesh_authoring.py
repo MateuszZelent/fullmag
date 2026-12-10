@@ -56,6 +56,27 @@ def test_script_and_scene_roundtrip(tmp_path):
         assert load(path)[1] == expected
 
 
+def test_force_mesh_intent_roundtrips_with_its_existing_budget(tmp_path):
+    from fullmag.runtime.script_builder.direct_problem import materialize_loaded_problem
+
+    path = tmp_path / "force.py"
+    path.write_text(SCRIPT.replace("airbox.auto(True,", "airbox.auto(True, force=True,")
+                    .replace("body.mesh.auto(True)", "body.mesh.auto(True, force=True)"))
+    loaded, expected = load(path)
+    assert expected == {
+        "airbox": {"force": True, "field_atol": 2000, "field_rtol": 0.01, "max_dofs": 100000},
+        "body_object_ids": ["layer-a"],
+        "forced_body_object_ids": ["layer-a"],
+    }
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+    assert scene["study"]["automatic_mesh"] == expected
+    direct = materialize_loaded_problem(scene, source_root=tmp_path, lightweight_assets=True)
+    assert direct.problem.runtime_metadata["mesh_workflow"]["automatic"] == expected
+    for exported in (render_loaded_problem_as_script(loaded), render_scene_document_as_script(scene)):
+        path.write_text(exported)
+        assert load(path)[1] == expected
+
+
 def test_curved_body_sizing_keeps_registration_separate_from_shape_parameters(tmp_path):
     path = tmp_path / "ellipsoid.py"
     path.write_text(SCRIPT.replace("fm.Box((20e-9, 20e-9, 5e-9))", "fm.Ellipsoid(10e-9, 8e-9, 3e-9)"))
@@ -143,6 +164,7 @@ def test_disable_removes_only_the_selected_policy():
     body = study.geometry(fm.Box((20e-9, 20e-9, 5e-9)), name="film")
     body.mesh(maximum_element_size=2e-9)
     study.airbox.auto(True)
+    body.mesh.auto(True, force=True)
     body.mesh.auto(True)
     study.airbox.auto(False)
     assert world._collect_mesh_workflow_metadata()["automatic"] == {"body_object_ids": ["film"]}
@@ -159,3 +181,31 @@ def test_invalid_airbox_tolerance(kwargs):
     fm.reset()
     with pytest.raises(ValueError):
         fm.study().airbox.auto(True, **kwargs)
+
+def test_forced_sizing_keeps_authored_limits_for_unselected_partitions():
+    from fullmag.meshing._automatic_mesh import _resolve_forced_sizing
+
+    forced = fm.Box(size=(100e-9, 80e-9, 60e-9), name="forced")
+    sibling = fm.Box(size=(100e-9, 80e-9, 60e-9), name="sibling")
+    workflow = {
+        "automatic": {"body_object_ids": ["one"], "forced_body_object_ids": ["one"]},
+        "mesh_options": {"hmin": 4e-9},
+        "per_geometry": [
+            {"geometry": "forced", "hmin": 14e-9, "hmax": 14e-9, "maximum_element_growth_rate": 1.08},
+            {"geometry": "sibling", "hmin": 5e-9, "hmax": 6e-9},
+        ],
+    }
+    universe = {"size": (300e-9, 200e-9, 200e-9), "airbox_hmin": 8e-9, "airbox_growth_rate": 1.5}
+    material = {"Aex": 15e-12, "Ms": 521e3, "Ku1": 164_814.}
+    resolved_universe, resolved = _resolve_forced_sizing(
+        [forced, sibling], universe, workflow, {"forced": material}, {"forced": "one", "sibling": "two"},
+    )
+    assert resolved_universe == universe
+    first, second = resolved["per_geometry"]
+    assert first["hmax"] < 14e-9
+    assert "hmin" not in first
+    assert "maximum_element_growth_rate" not in first
+    assert second["hmin"] == second["minimum_element_size"] == 5e-9
+    assert second["hmax"] == 6e-9
+    assert workflow["mesh_options"]["hmin"] == 4e-9
+    assert workflow["per_geometry"][0]["hmin"] == 14e-9

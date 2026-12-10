@@ -9760,3 +9760,25 @@ fn eigenmodes_o8_fourier_projection_roundtrip_validation_and_k_grid_expansion() 
     assert!(errs.iter().any(|e| e.contains("unsupported")));
     assert!(errs.iter().any(|e| e.contains("weighting")));
 }
+
+#[test]
+fn automatic_mesh_force_is_optional_and_forced_bodies_are_selected() {
+    use fullmag_ir::FemAutomaticMeshIR;
+    use serde_json::json;
+
+    let legacy = json!({"airbox": {}, "body_object_ids": ["film"]});
+    let constrained: FemAutomaticMeshIR = serde_json::from_value(legacy.clone()).unwrap();
+    constrained.validate().unwrap();
+    assert_eq!(serde_json::to_value(constrained).unwrap(), legacy);
+
+    let input = json!({
+        "airbox": {"force": true, "max_dofs": 100000},
+        "body_object_ids": ["film", "spacer"],
+        "forced_body_object_ids": ["film"],
+    });
+    let mut automatic: FemAutomaticMeshIR = serde_json::from_value(input.clone()).unwrap();
+    automatic.validate().unwrap();
+    assert_eq!(serde_json::to_value(&automatic).unwrap(), input);
+    automatic.forced_body_object_ids.push("unknown".into());
+    assert!(automatic.validate().is_err());
+}
