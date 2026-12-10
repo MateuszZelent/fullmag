@@ -2905,8 +2905,8 @@ impl FmsWorkerTreeDrainProof {
         if self.schema_version != FMS_WORKER_TREE_DRAIN_PROOF_SCHEMA {
             bail!("unsupported worker tree-drain proof schema `{}`", self.schema_version);
         }
+        validate_prefixed_sha256(&self.store_id, "worker tree-drain proof store_id")?;
         for (value, field) in [
-            (self.store_id.as_str(), "store_id"),
             (self.run_id.as_str(), "run_id"),
             (self.task_id.as_str(), "task_id"),
             (self.attempt_id.as_str(), "attempt_id"),

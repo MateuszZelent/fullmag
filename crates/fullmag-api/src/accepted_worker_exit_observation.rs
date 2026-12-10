@@ -1626,6 +1626,11 @@ mod tests {
             false,
         )
         .unwrap();
+        for invalid_store_id in ["different-store", "sha256:too-short"] {
+            let mut invalid = proof.clone();
+            invalid.store_id = invalid_store_id.into();
+            assert!(invalid.validate().is_err());
+        }
         proof.cgroup_inode = proof.cgroup_inode.saturating_add(1);
         assert!(
             tree_proof_matches_identity(
