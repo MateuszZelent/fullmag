@@ -50,14 +50,14 @@ const COLUMN_ALIAS: Record<string, { key: string; unit: string }> = {
   my: { key: "my", unit: "1" },
   mz: { key: "mz", unit: "1" },
   e_total: { key: "e_total", unit: "J" },
-  e_exch: { key: "e_ex", unit: "J" },
+  e_exch: { key: "e_exch", unit: "J" },
   e_demag: { key: "e_demag", unit: "J" },
   e_zeeman: { key: "e_ext", unit: "J" },
   e_anis: { key: "e_anis", unit: "J" },
   e_dmi: { key: "e_dmi", unit: "J" },
 };
 
-export function parseMumax3TableTxt(raw: string): ParsedMumaxTable | null {
+export function parseMumax3TableTxt(raw: string, mx3Source?: string): ParsedMumaxTable | null {
   const lines = raw
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -130,6 +130,17 @@ export function parseMumax3TableTxt(raw: string): ParsedMumaxTable | null {
     channels[k] = { unit: units[k] ?? "1", values: vals };
   }
 
+  // Keep the original table fields. In MuMax3 E_exch includes DMI as well as exchange.
+  if (channels.e_anis?.unit === "J" && !channels.e_ani) {
+    channels.e_ani = channels.e_anis;
+  }
+  if (channels.e_exch?.unit === "J" && !channels.e_ex && mx3Source !== undefined) {
+    const source = mx3Source.replace(/^\s*(?:Dind|Dbulk)\s*=\s*[+-]?0(?:\.0*)?(?:e[+-]?\d+)?\s*;?\s*(?:\/\/[^\n]*)?$/gim, "");
+    if (!/\b(?:(?:ext_(?:Inter|Scale))?D(?:ind|bulk)|Include|TableAddAs|TableAddVar)\b/i.test(source)) {
+      channels.e_ex = channels.e_exch;
+    }
+  }
+
   return {
     xLabel: xKey === "time_s" ? "t" : xKey,
     xUnit: units[xKey] ?? "s",
@@ -182,107 +193,51 @@ function findTableTxtRecursive(
   return null;
 }
 
-function resolveCanonicalExpectAlias(rawName: string): string | null {
-  const norm = rawName.trim().toLowerCase().replace(/\s+/g, "");
-  switch (norm) {
-    case "m[0]":
-    case "m_0":
-    case "mx":
-      return "mx_final";
-    case "m[1]":
-    case "m_1":
-    case "my":
-      return "my_final";
-    case "m[2]":
-    case "m_2":
-    case "mz":
-      return "mz_final";
-    case "e_total":
-      return "e_total_final";
-    case "e_anis":
-    case "e_ani":
-      return "e_ani_final";
-    case "e_exch":
-    case "e_ex":
-      return "e_ex_final";
-    case "e_demag":
-      return "e_demag_final";
-    case "e_zeeman":
-    case "e_ext":
-      return "e_ext_final";
-    default:
-      return null;
-  }
-}
+// Go's float formatting includes NaN and signed Inf. Match the fixed suffix so
+// a free-form MuMax3 label can itself contain colons, brackets or Unicode.
+const MUMAX_NUMBER = "[+-]?(?:(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?|Inf(?:inity)?|NaN)";
+const EXPECT_FAILURE = new RegExp(
+  "^\\s*//\\s*(.*?)\\s*:\\s*have:\\s*(" + MUMAX_NUMBER + ")\\s+want:\\s*(" + MUMAX_NUMBER
+    + ")\\s*(?:±|\\+/-)\\s*(" + MUMAX_NUMBER + ")\\s*$", "i",
+);
+const EXPECT_RESULT = new RegExp(
+  "^\\s*//\\s*(.*?)\\s*:\\s*(" + MUMAX_NUMBER + ")\\s+(OK|FAIL|PASS)\\s*$", "i",
+);
+const EXPECT_VERBOSE = new RegExp(
+  "^\\s*(?://\\s*)?expectv?\\s+(.*?)\\s*:\\s*(" + MUMAX_NUMBER
+    + ")\\s*\\(want\\s+[^)]*\\)\\s*:?\\s*(OK|FAIL|PASS)\\s*$", "i",
+);
+const PHYSICAL_CHANNEL = /^(?:m[xyz]|m_norm|time_s|e_(?:total|anis?|ex(?:ch)?|demag|dmi|zeeman|ext))$/i;
 
 export function parseExpectOutputs(stdoutText: string): {
   readonly checks: FidelityCheckRecord[];
   readonly observables: Record<string, number>;
 } {
   const checks: FidelityCheckRecord[] = [];
-  const observables: Record<string, number> = {};
-  const lines = stdoutText.split(/\r?\n/);
-  let idx = 0;
-
-  const recordObservable = (rawName: string, key: string, val: number): void => {
-    if (!Number.isFinite(val)) return;
-    observables[key] = val;
-    const alias = resolveCanonicalExpectAlias(rawName);
-    if (alias) {
-      observables[alias] = val;
+  const observables: Record<string, number> = Object.create(null);
+  for (const line of stdoutText.split(/\r?\n/)) {
+    const failure = EXPECT_FAILURE.exec(line);
+    const match = failure ?? EXPECT_VERBOSE.exec(line) ?? EXPECT_RESULT.exec(line);
+    if (!match) continue;
+    const idx = checks.length + 1;
+    const name = match[1]!.trim() || "expect_" + idx;
+    const value = Number(match[2]);
+    if (Number.isFinite(value)) {
+      observables["expect:" + name] = value;
+      // Preserve existing manually authored criteria, while reserving table channels.
+      const legacy = name.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
+      if (legacy && !/_final$/i.test(legacy) && !PHYSICAL_CHANNEL.test(legacy)) {
+        observables[legacy] = value;
+      }
     }
-  };
-
-  for (const line of lines) {
-    // 1. Real MuMax3 3.10 failure format (`external_solvers/3/engine/util.go:65`):
-    //    `//m[0] :  have:  0.50  want:  0.59 ± 0.001`
-    const failMatch = line.match(
-      /^\s*\/\/\s*([^:\r\n]{1,80}?)\s*:\s*have:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|NaN)\s+want:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|NaN)\s*(?:±|\+\/-)\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*$/i,
-    );
-    if (failMatch) {
-      idx += 1;
-      const rawName = (failMatch[1] ?? `expect_${idx}`).trim();
-      const key = rawName.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_|_$/g, "") || `expect_${idx}`;
-      const val = Number(failMatch[2]);
-      const wantStr = failMatch[3]!.trim();
-      const tolStr = failMatch[4]!.trim();
-      recordObservable(rawName, key, val);
-      checks.push({
-        check_id: `mumax3_expect_${idx}`,
-        label: `MuMax3 expect(${rawName})`,
-        expected: `${wantStr} ± ${tolStr}`,
-        observed: Number.isFinite(val) ? val : failMatch[2]!.trim(),
-        passed: false,
-        severity: "error",
-      });
-      continue;
-    }
-
-    // 2. Real MuMax3 3.10 pass output (`//energy_ratio_R : 3.4916e-07 OK`, `//m[0] : 0.59293 OK`,
-    //    `//edge canting : 0.12 OK`) and verbose expect output (`//expect dE0/dE1 : 5.78e-7 (want 0 +/- 1e-6): OK`).
-    const m =
-      line.match(
-        /expectv?\s+([^:\r\n]+?)\s*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(?:\([^)]*\))?.*?(OK|FAIL|PASS)/i,
-      ) ??
-      line.match(
-        /^\s*\/\/\s*([A-Za-z0-9_][A-Za-z0-9_./+\-[\] ]{0,79}?)\s*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(?:\([^)]*\))?\s*:?\s*(OK|FAIL|PASS)\s*$/i,
-      );
-    if (m) {
-      idx += 1;
-      const rawName = (m[1] ?? `expect_${idx}`).trim();
-      const key = rawName.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_|_$/g, "") || `expect_${idx}`;
-      const val = Number(m[2]);
-      const passed = (m[3] ?? "").toUpperCase() !== "FAIL";
-      recordObservable(rawName, key, val);
-      checks.push({
-        check_id: `mumax3_expect_${idx}`,
-        label: `MuMax3 expect(${rawName})`,
-        expected: "within MuMax3 expect tolerance",
-        observed: Number.isFinite(val) ? val : m[2],
-        passed,
-        severity: "error",
-      });
-    }
+    checks.push({
+      check_id: "mumax3_expect_" + idx,
+      label: "MuMax3 expect(" + name + ")",
+      expected: failure ? failure[3] + " ± " + failure[4] : "within MuMax3 expect tolerance",
+      observed: Number.isFinite(value) ? value : match[2]!,
+      passed: !failure && match[3]!.toUpperCase() !== "FAIL" && Number.isFinite(value),
+      severity: "error",
+    });
   }
   return { checks, observables };
 }
@@ -644,7 +599,7 @@ export class Mumax3OracleAdapter {
     let parsedSeries: ParsedMumaxTable | null = null;
     if (tablePath && existsSync(tablePath)) {
       const tableText = readFileSync(tablePath, "utf8");
-      parsedSeries = parseMumax3TableTxt(tableText);
+      parsedSeries = parseMumax3TableTxt(tableText, mx3Bytes.toString("utf8"));
       if (parsedSeries) {
         for (const [k, ch] of Object.entries(parsedSeries.channels)) {
           const last = ch.values[ch.values.length - 1];
@@ -664,7 +619,7 @@ export class Mumax3OracleAdapter {
 
     const expectRes = parseExpectOutputs(`${stdoutText}\n${stderrText}`);
     for (const [k, v] of Object.entries(expectRes.observables)) {
-      observables[k] = v;
+      if (!Object.hasOwn(observables, k)) observables[k] = v;
     }
 
     writeFileSync(

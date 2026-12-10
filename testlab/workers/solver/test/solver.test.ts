@@ -398,6 +398,8 @@ cat > "$OUT_DIR/table.txt" <<'EOF'
 EOF
 echo "//expect dE0/dE1 : 5.78e-7 (want 0 +/- 1e-6): OK"
 echo "//energy_ratio_R : 3.4916015629784036e-07 OK"
+echo "//mx_final : 229 OK"
+echo "//mx : 2e-18 OK"
 sleep 0.08
 exit 0
 `,
@@ -551,6 +553,10 @@ save_study_results(
       );
       assert.equal(mxObsRes.status, 200);
       const mxObs = (await mxObsRes.json()) as Record<string, number>;
+      assert.equal(mxObs.mx_final, 0.01);
+      assert.equal(mxObs.mx, 0.01);
+      assert.equal(mxObs["expect:mx_final"], 229);
+      assert.equal(mxObs["expect:mx"], 2e-18);
       assert.ok(Math.abs((mxObs.dE0_dE1 ?? 0) - 5.78e-7) < 1e-12);
       assert.ok(Math.abs((mxObs.energy_ratio_R ?? 0) - 3.4916015629784036e-7) < 1e-14);
 
@@ -1545,7 +1551,7 @@ out_dir = Path(os.environ["TESTLAB_OUTPUT_DIR"])
     assert.deepEqual(provMod.parseNvidiaSmiGpuList(csv, "none"), []);
   });
 
-  it("parseExpectOutputs handles MuMax3 3.10 expect(), expectv() brackets, spaced labels, canonical aliases, and real failure lines", () => {
+  it("parseExpectOutputs handles MuMax3 3.10 expect(), expectv() brackets, spaced labels, named observations, and real failure lines", () => {
     const stdout = [
       "//GPU info: NVIDIA GeForce RTX 4090 (24564MB)",
       "//energy_ratio_R : 3.4916e-07 OK",
@@ -1573,15 +1579,15 @@ out_dir = Path(os.environ["TESTLAB_OUTPUT_DIR"])
     assert.equal(failCheck.observed, 0.5);
     assert.equal(failCheck.expected, "0.59 ± 0.001");
 
-    // Canonical observable aliases populated alongside sanitized raw keys
+    // A printed expectation name is user-defined and does not establish a final physical channel.
     assert.equal(parsed.observables.energy_ratio_R, 3.4916e-7);
     assert.equal(parsed.observables.m_0, 0.5);
-    assert.equal(parsed.observables.mx_final, 0.5);
+    assert.equal(parsed.observables.mx_final, undefined);
     assert.equal(parsed.observables.m_1, 0.63278);
-    assert.equal(parsed.observables.my_final, 0.63278);
+    assert.equal(parsed.observables.my_final, undefined);
     assert.equal(parsed.observables.m_2, -0.08152);
-    assert.equal(parsed.observables.mz_final, -0.08152);
+    assert.equal(parsed.observables.mz_final, undefined);
     assert.equal(parsed.observables.edge_canting, 0.1234);
-    assert.equal(parsed.observables.e_total_final, -1.25e-18);
+    assert.equal(parsed.observables.e_total_final, undefined);
   });
 });
