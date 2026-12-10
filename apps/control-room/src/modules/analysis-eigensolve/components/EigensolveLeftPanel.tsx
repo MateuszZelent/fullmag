@@ -30,12 +30,12 @@ import {
   useEigensolveApiScope,
   useEigensolveSelector,
 } from "../eigensolveStore";
-import { useEigensolveSessionSync } from "../useEigensolveSessionSync";
+import { useEigenmodeListNavigation } from "../useEigenmodeListNavigation";
 
 const SORT_OPTIONS: readonly { label: string; accessibleLabel: string; value: EigenModeSortKey }[] = [
   { label: "f", accessibleLabel: "Sort by frequency f", value: "frequency" },
   { label: "k", accessibleLabel: "Sort by wavevector k", value: "wavevector" },
-  { label: "η", accessibleLabel: "Sort by RF coupling efficiency eta", value: "eta" },
+  { label: "η", accessibleLabel: "Sort by source-reported modal weight eta", value: "eta" },
   { label: "Vₑ", accessibleLabel: "Sort by effective mode volume ratio V_eff/V", value: "veff" },
   { label: "αₑ", accessibleLabel: "Sort by effective damping alpha_eff", value: "alpha_eff" },
 ];
@@ -43,13 +43,12 @@ const SORT_OPTIONS: readonly { label: string; accessibleLabel: string; value: Ei
 const SORT_STATUS_LABELS: Readonly<Record<EigenModeSortKey, string>> = {
   frequency: "frequency, low to high",
   wavevector: "wavevector k, low to high",
-  eta: "RF coupling efficiency, high to low",
+  eta: "source-reported modal weight, high to low",
   veff: "effective mode volume, low to high",
   alpha_eff: "effective damping, low to high",
 };
 
 export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element {
-  useEigensolveSessionSync();
   const kernel = useContext(KernelContext);
   const kernelApi = kernel?.api;
   const analysisContext = useAnalysisContextStore();
@@ -138,6 +137,20 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
         (m) => (m.sampleId ?? `sample-${m.sampleIndex ?? 0}`) === activeKSampleFilter,
       )
     : bundle.sortedModes;
+  const {
+    page: modePage,
+    pageModes,
+    rovingFocusModeId,
+    setRovingModeId,
+    registerModeButton,
+    onModeKeyDown,
+    requestPage,
+  } = useEigenmodeListNavigation(
+    visibleModes,
+    selectedModeId,
+    100,
+    JSON.stringify([scopedSourceKey, sortBy, activeKSampleFilter]),
+  );
   const activeKPointLabel = activeKSampleFilter
     ? kPoints.find((pt) => pt.sampleId === activeKSampleFilter)?.label ?? null
     : null;
@@ -160,6 +173,7 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
     >
       <AnalyzeCalculationRunsShelf
         moduleId="analysis.eigensolve"
+        syncCatalog={false}
         title="Eigensolve Runs"
       />
 
@@ -255,7 +269,26 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
         {sortAnnouncement}
       </p>
 
-      <div style={{ display: "flex", flexDirection: "column", gap: 4, fontVariantNumeric: "tabular-nums" }}>
+      {nativeStatus === "loading" && (scopedNativeModes?.length ?? 0) > 0 ? (
+        <p role="status" style={{ margin: 0, fontSize: "var(--fm-font-size-xs)" }}>
+          Refreshing mode data; the previous complete list remains available.
+        </p>
+      ) : null}
+      {nativeStatus === "error" && nativeError && (scopedNativeModes?.length ?? 0) > 0 ? (
+        <p
+          role="alert"
+          style={{ margin: 0, fontSize: "var(--fm-font-size-xs)", color: "var(--fm-danger-text)" }}
+        >
+          Mode data refresh failed; showing the previous complete list. {nativeError}
+        </p>
+      ) : null}
+
+      <div
+        role="group"
+        aria-label="Eigenmode list"
+        aria-busy={nativeStatus === "loading"}
+        style={{ display: "flex", flexDirection: "column", gap: 4, fontVariantNumeric: "tabular-nums" }}
+      >
         {visibleModes.length === 0 ? (
           <p
             style={{
@@ -273,7 +306,7 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
                   : "No eigenmode dataset loaded for the current source."}
           </p>
         ) : (
-          visibleModes.map((mode) => {
+          pageModes.map((mode, pageIndex) => {
             const active = bundle.selectedMode?.id === mode.id;
             const kCompact = bundle.spectrumContext.hasWavevectorData
               ? formatModeWavevectorBadge({
@@ -297,11 +330,15 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
             return (
               <Button
                 key={mode.id}
+                ref={(element) => registerModeButton(mode.id, element)}
                 size="sm"
                 variant={active ? "primary" : "ghost"}
+                tabIndex={mode.id === rovingFocusModeId ? 0 : -1}
                 aria-pressed={active}
                 title={kFull ? `${mode.label} · ${formatEigenNumber(mode.frequencyGHz, 3, "GHz")} · ${kFull}` : undefined}
+                onKeyDown={(event) => onModeKeyDown(event, pageIndex)}
                 onClick={() => {
+                  setRovingModeId(mode.id);
                   eigensolveModuleStore.setSelectedModeForOwner(scopedSourceKey, mode.id);
                   selectEigenModeIntoContext(mode, analysisContext);
                 }}
@@ -351,6 +388,34 @@ export function EigensolveLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
           })
         )}
       </div>
+      {modePage.pageCount > 1 ? (
+        <div
+          aria-label="Eigenmode list pages"
+          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+        >
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label="Previous eigenmode page"
+            disabled={modePage.pageIndex === 0}
+            onClick={() => requestPage(modePage.pageIndex - 1)}
+          >
+            Previous
+          </Button>
+          <span role="status" style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)" }}>
+            Modes {modePage.start + 1}–{modePage.end} of {visibleModes.length}
+          </span>
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label="Next eigenmode page"
+            disabled={modePage.pageIndex >= modePage.pageCount - 1}
+            onClick={() => requestPage(modePage.pageIndex + 1)}
+          >
+            Next
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }

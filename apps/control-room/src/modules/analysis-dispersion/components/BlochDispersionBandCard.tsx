@@ -56,15 +56,21 @@ export function BlochDispersionBandCard({
       const samplePosByIndex = new Map<number, number>();
       payload.samples.forEach((s, idx) => samplePosByIndex.set(s.sampleIndex, idx));
 
-      const series = branches.map(({ label, modes }, idx) => {
+      const series = branches.map(({ label, modes, tracked }, idx) => {
         const color = palette.series[idx % palette.series.length] ?? palette.accent;
+        const pointAtSample = new Map(modes.map((mode) => [mode.sampleIndex, mode]));
+        const points = tracked
+          ? payload.samples.map((sample) => pointAtSample.get(sample.sampleIndex) ?? null)
+          : modes;
         return {
           name: label,
-          type: "line" as const,
+          type: tracked ? "line" as const : "scatter" as const,
           symbol: "circle",
-          lineStyle: { width: 1.75, color },
+          connectNulls: false,
+          lineStyle: { width: tracked ? 1.75 : 0, color },
           itemStyle: { color },
-          data: modes.map((m) => {
+          data: points.map((m) => {
+            if (!m) return null;
             const isSel = m.id === selectedId;
             const xVal = useCategoryAxis
               ? (samplePosByIndex.get(m.sampleIndex) ?? 0)
@@ -160,12 +166,15 @@ export function BlochDispersionBandCard({
   const handlePointSelect = useCallback(
     (params: ScientificEChartPointSelectParams) => {
       const branch = branches[params.seriesIndex];
-      const mode = branch?.modes[params.dataIndex];
+      const sampleIndex = payload.samples[params.dataIndex]?.sampleIndex;
+      const mode = branch?.tracked
+        ? branch.modes.find((point) => point.sampleIndex === sampleIndex)
+        : branch?.modes[params.dataIndex];
       if (!mode) return;
       dispersionModuleStore.setSelectedBlochMode(mode);
       syncBlochModeFieldSelection(mode, analysisContext);
     },
-    [analysisContext, branches],
+    [analysisContext, branches, payload.samples],
   );
 
   const activeKFull = activeMode
@@ -321,13 +330,14 @@ export function BlochDispersionBandCard({
         style={{ fontVariantNumeric: "tabular-nums", justifyContent: "space-between" }}
       >
         <span>
-          Branches: <strong>{payload.branchCount}</strong> · {payload.axisLabel} ∈ [
+          {payload.branchTracking === "tracked" ? "Tracked branches" : "Tracked branch IDs"}: <strong>{payload.branchCount}</strong>
+          {payload.branchTracking && payload.branchTracking !== "tracked" ? " · untracked points are not connected" : ""} · {payload.axisLabel} ∈ [
           {formatScientificNumber(payload.kMinRadPerUm, 1)},{" "}
           {formatScientificNumber(payload.kMaxRadPerUm, 1)}] · f ∈ [
           {formatScientificNumber(payload.fMinGHz, 2)},{" "}
           {formatScientificNumber(payload.fMaxGHz, 2)}] GHz
         </span>
-        <span>Click any (k, f) Bloch mode to inspect its propagating 2D/3D spatial profile</span>
+        <span>{payload.branchTracking === "tracked" ? "Click any (k, f) Bloch mode to inspect its propagating 2D/3D spatial profile" : "Click an isolated (k, f) point; no physical branch tracking is recorded"}</span>
       </footer>
     </section>
   );

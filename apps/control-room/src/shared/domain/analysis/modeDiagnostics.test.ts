@@ -317,6 +317,34 @@ describe("modeDiagnostics", () => {
     expect(femSlice.vector.reX[centerIdx]).toBeCloseTo(1.0, 3);
   });
 
+  function preservesZeroGilbertDampingWithoutManufacturingPositiveLinewidth() {
+    const circular = makeUniformMode(8, 1, 0, 0, 1);
+    const metrics = computeGlobalModeMetrics({
+      vector: circular,
+      frequencyGHz: 10.0,
+      alpha: 0,
+      m0Dir: [0, 0, 1],
+    });
+
+    expect(metrics.alphaEff).toBe(0);
+    expect(metrics.linewidthFwhmGHz).toBe(0);
+    expect(metrics.qualityFactor).toBe(Number.POSITIVE_INFINITY);
+    expect(metrics.lifetimeNs).toBe(Number.POSITIVE_INFINITY);
+
+    const zeroFrequency = computeGlobalModeMetrics({
+      vector: circular,
+      frequencyGHz: 0,
+      alpha: 0.01,
+      m0Dir: [0, 0, 1],
+    });
+    expect(zeroFrequency.linewidthFwhmGHz).toBe(0);
+  }
+
+  it(
+    "preserves zero Gilbert damping without manufacturing a positive linewidth",
+    preservesZeroGilbertDampingWithoutManufacturingPositiveLinewidth,
+  );
+
   it("handles lossless Im(f)=0, singular symplectic norm, incompatible overlap spaces, and shared phasor sign", () => {
     // 1. Explicit lossless Im(f) === 0 must produce alphaEff = 0, tau = Infinity (NOT alpha * E_nu)
     const circ = makeUniformMode(8, 1, 0, 0, 1);

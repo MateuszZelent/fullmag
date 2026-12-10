@@ -12,6 +12,7 @@ import {
 } from "three";
 
 import {
+  resolveStandaloneFieldRange,
   resolveStandaloneArrowCapacity,
   syncStandaloneVectorArrowInstances,
   type StandaloneVectorArrowSample,
@@ -23,6 +24,31 @@ const standaloneViewportSource = readFileSync(
 ).replace(/\r\n/g, "\n");
 
 describe("StandaloneFieldViewport3D instanced vector arrows", () => {
+  it("scopes keyboard orbit and zoom to the field canvas and removes the listener", () => {
+    const start = standaloneViewportSource.indexOf("function FittedCameraAndOrbit");
+    const end = standaloneViewportSource.indexOf("function FdmVoxelFieldLayer", start);
+    const controls = standaloneViewportSource.slice(start, end);
+    expect(controls).toContain('canvas.setAttribute("tabindex", "0")');
+    expect(controls).toContain('canvas.addEventListener("keydown", onKeyDown)');
+    expect(controls).toContain('canvas.removeEventListener("keydown", onKeyDown)');
+    expect(controls).toMatch(/dragViewCubeCamera\([\s\S]*?"object",/);
+    expect(controls).toContain("controls.update()");
+  });
+
+  it("keeps the selected range policy separate from an applied phase/phasor envelope", () => {
+    const values = Float32Array.of(-1, 4);
+    expect(
+      resolveStandaloneFieldRange(values, "auto", null, null, { min: -3, max: 3 }),
+    ).toEqual({ min: -3, max: 3 });
+    expect(
+      resolveStandaloneFieldRange(values, "symmetric", null, null, { min: -3, max: 3 }),
+    ).toEqual({ min: -3, max: 3 });
+    expect(
+      resolveStandaloneFieldRange(values, "manual", -2, 2, { min: -3, max: 3 }),
+    ).toEqual({ min: -2, max: 2 });
+    expect(resolveStandaloneFieldRange(values, "auto", null, null)).toEqual({ min: -1, max: 4 });
+  });
+
   it("keeps instanced arrow capacity stable across phasor animation count fluctuations", () => {
     const budget = 1200;
     const baseline = resolveStandaloneArrowCapacity(1200, budget);

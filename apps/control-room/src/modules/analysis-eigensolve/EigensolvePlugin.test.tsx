@@ -33,7 +33,10 @@ import type { ComplexModeVector } from "@/shared/domain/analysis/modeDiagnostics
 import { EigenmodeSpectrumCard } from "./components/EigenmodeSpectrumCard";
 import { ModeThumbnailStrip } from "./components/ModeThumbnailStrip";
 import { OverlapMatrixCard } from "./components/OverlapMatrixCard";
-import { eigensolveAnalysisPlugin } from "./eigensolveAnalysisPlugin";
+import {
+  EigensolveSyncController,
+  eigensolveAnalysisPlugin,
+} from "./eigensolveAnalysisPlugin";
 import { INITIAL_NATIVE_EIGEN_MODES_STATE } from "./eigensolveStore";
 import {
   buildModeVectorCacheKey,
@@ -45,10 +48,8 @@ import {
 import {
   buildBulkLoadRequestsFromModes,
   buildEigenModeVectorCacheScope,
-  buildModalLorentzianEnvelope,
   buildModeFieldRef,
   buildModeThumbnailPixels,
-  computeUniformRfCouplingEta,
   formatEigenNumber,
   generateEigensolvePythonSnippet,
   loadNativeEigenModesForSource,
@@ -473,8 +474,8 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
     expect(manifestModes[0]!.imaginaryFrequencyGHz).toBeCloseTo(0.098, 6);
     expect(manifestModes[0]!.alphaEff).toBeCloseTo(0.01, 5);
 
-    // Run-scoped eigenmode field_ref routes on quantityId = field_id ("analysis:eigen:...")
-    // and never passes snapshotId (which is reserved for hysteresis snapshots).
+    // Run-scoped eigenmode field_ref routes on its field id while preserving an explicit
+    // canonical snapshot whenever the published field reference supplies one.
     const eigenItemModes = parseNativeEigenModesPayload(
       {
         items: [
@@ -602,6 +603,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
       await act(async () => {
         root.render(
           <KernelContext.Provider value={{ api: remoteApi } as unknown as KernelApi}>
+            <EigensolveSyncController />
             <CenterWorkspace
               moduleId="analysis.eigensolve"
               splitMode="split-2d"
@@ -1708,6 +1710,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
               } as unknown as KernelApi
             }
           >
+            <EigensolveSyncController />
             <CenterWorkspace
               store={store}
               datasetRegistry={derived}
@@ -1929,6 +1932,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
             }
           >
             <LeftPanel store={store} datasetRegistry={derived} isActive={true} />
+            <EigensolveSyncController />
             <CenterWorkspace store={store} datasetRegistry={derived} isActive={true} />
           </KernelContext.Provider>,
         );
@@ -1964,6 +1968,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
             }
           >
             <LeftPanel store={store} datasetRegistry={derived} isActive={true} />
+            <EigensolveSyncController />
             <CenterWorkspace store={store} datasetRegistry={derived} isActive={true} />
           </KernelContext.Provider>,
         );
@@ -2113,6 +2118,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
               } as unknown as KernelApi
             }
           >
+            <EigensolveSyncController />
             <CenterWorkspace store={store} datasetRegistry={derived} isActive={true} />
           </KernelContext.Provider>,
         );
@@ -2156,34 +2162,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
     }
   });
 
-  it("classifies k=0 (FMR) vs multi-k Dispersion, enriches spectrum.v3 metadata, and computes airbox-safe uniform FMR coupling eta", async () => {
-    const nMag = 8;
-    const nAir = 20;
-    const nTot = nMag + nAir;
-    const uniformVec: ComplexModeVector = {
-      reX: new Float64Array(nTot),
-      imX: new Float64Array(nTot),
-      reY: new Float64Array(nTot),
-      imY: new Float64Array(nTot),
-      reZ: new Float64Array(nTot),
-      imZ: new Float64Array(nTot),
-    };
-    const oddVec: ComplexModeVector = {
-      reX: new Float64Array(nTot),
-      imX: new Float64Array(nTot),
-      reY: new Float64Array(nTot),
-      imY: new Float64Array(nTot),
-      reZ: new Float64Array(nTot),
-      imZ: new Float64Array(nTot),
-    };
-    for (let i = 0; i < nMag; i += 1) {
-      uniformVec.reY[i] = 1;
-      uniformVec.imZ[i] = 0.5;
-      oddVec.reY[i] = i < nMag / 2 ? 1 : -1;
-    }
-    expect(computeUniformRfCouplingEta(uniformVec)).toBeCloseTo(1.0, 6);
-    expect(computeUniformRfCouplingEta(oddVec)).toBeCloseTo(0.0, 6);
-
+  it("classifies k=0 and multi-k dispersion and enriches spectrum.v3 metadata", async () => {
     const loaded = await loadNativeEigenModesForSource(
       {
         kind: "active-study",
@@ -2290,19 +2269,65 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
     expect(dispCtx.kind).toBe("dispersion");
     expect(dispCtx.shortBadge).toBe("Dispersion f(k)");
 
-    const env = buildModalLorentzianEnvelope(
-      [
-        { ...loaded.modes[0]!, eta: 0.05 },
-        { ...loaded.modes[1]!, eta: 0.92 },
-      ],
-      0.008,
-    );
-    expect(env).not.toBeNull();
-    let bestIdx = 0;
-    for (let i = 1; i < env!.chiImag.length; i += 1) {
-      if (env!.chiImag[i]! > env!.chiImag[bestIdx]!) bestIdx = i;
-    }
-    expect(env!.freqsGHz[bestIdx]!).toBeCloseTo(8.86, 1);
+  });
+
+  it("uses the requested run's V2 spectrum and Fourier peaks when its live V3 belongs to a different run", async () => {
+    const source = {
+      kind: "active-study", id: "active-study:current", runId: "current",
+      sessionId: "s-A", status: "completed", label: "Current",
+    } as const;
+    const spectrum = (version: 2 | 3, owner: string) => ({
+      status: "ready", run_id: owner, session_id: "s-A", generation_id: "g-A", stage_id: "eig",
+      artifact_path: `eigen/spectrum.v${version}.json`, resource_key: "eigen-spectrum",
+      schema_version: `frequency_domain_eigen_spectrum.v${version}`,
+      payload: {
+        schema_version: `eigen_spectrum.v${version}`, sample_count: 2, mode_count: 1,
+        samples: [0, 1].map((sample) => ({
+          sample_id: `k-${sample}`, sample_index: sample, label: sample ? "X" : "Γ",
+          k_vector: [sample * 2e7, 0, 0],
+          modes: [{
+            mode_id: `sample-${sample}/mode-0`, raw_mode_index: 0, branch_id: 17,
+            frequency_hz: (1 + sample) * 1e9, residual_relative_l2: 1e-8,
+            mode_field_available: sample === 1,
+            mode_field_id: sample ? "analysis:eigen:sample-0001:mode-0000" : null,
+            component_participation: { status: "unavailable", global: null },
+          }],
+        })),
+      },
+    });
+    const loadV2 = vi.fn(async () => spectrum(2, "run-A"));
+    const fourier = {
+      status: "ready", run_id: "run-A", session_id: "s-A", generation_id: "g-A",
+      schema_version: "frequency_domain_eigen_fourier_spectrum.v1",
+      artifact_path: "eigen/fourier_spectrum.v1.json", resource_key: "fourier",
+      payload: {
+        schema_version: "eigen_fourier_spectrum.v1", sample_index: 0, weighting: "fem_volume",
+        k_vectors_rad_per_m: [[0, 0, 0], [1e6, 0, 0]],
+        modes: [{ mode_index: 0, frequency_hz: 1e9, intensity_total: [0, 2] }],
+      },
+    };
+    const deps = {
+      fetchDatasets: async () => ({ run_id: "run-A", items: [] }) as never,
+      fetchSpectrumV3: async () => spectrum(3, "run-B") as never,
+      fetchSpectrumV2: loadV2,
+      fetchFourierSpectrumV1: vi.fn(async () => fourier),
+    };
+    const loaded = await loadNativeEigenModesForSource(source, deps);
+    expect(loadV2).toHaveBeenCalledWith("run-A", undefined, undefined);
+    expect(deps.fetchFourierSpectrumV1).toHaveBeenCalledWith("run-A", undefined, undefined);
+    expect(loaded.modes.map((m) => [m.runId, m.stageId, m.sampleLabel, m.kVectorRadPerM, m.branchId, m.hasSpatialVector]))
+      .toEqual([["run-A", "eig", "Γ", [0, 0, 0], "17", false], ["run-A", "eig", "X", [2e7, 0, 0], "17", true]]);
+    expect(loaded.modes[0]!.fourierPeak?.peakKRadPerUm).toBe(1);
+    expect(loaded.modes[1]!.fourierPeak).toBeUndefined();
+
+    const noRunV2 = vi.fn(async () => spectrum(2, "run-A"));
+    const fromV3 = await loadNativeEigenModesForSource(source, {
+      ...deps, fetchSpectrumV3: async () => spectrum(3, "run-A") as never, fetchSpectrumV2: noRunV2,
+      fetchFourierSpectrumV1: async () => ({ ...fourier, generation_id: "outdated" }),
+    });
+    expect(noRunV2).not.toHaveBeenCalled();
+    expect(fromV3.modes).toHaveLength(2);
+    expect(fromV3.modes.every((mode) => mode.fourierPeak === undefined)).toBe(true);
   });
 
   it("does not deadlock under React StrictMode with sibling Eigensolve panels mounted and falls back to run-scoped fourier-spectrum.v1 when datasets are empty", async () => {
@@ -2416,6 +2441,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
                 } as unknown as KernelApi
               }
             >
+              <EigensolveSyncController />
               <LeftPanel store={store} datasetRegistry={derived} isActive={true} />
               <CenterWorkspace store={store} datasetRegistry={derived} isActive={true} />
             </KernelContext.Provider>
@@ -2510,6 +2536,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
               } as unknown as KernelApi
             }
           >
+            <EigensolveSyncController />
             <CenterWorkspace store={store} datasetRegistry={derived} isActive={true} />
           </KernelContext.Provider>,
         );

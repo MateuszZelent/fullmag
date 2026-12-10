@@ -73,9 +73,11 @@ import {
   buildFourierColormapGradient,
   FOURIER_COLORMAP_SPECS,
   getSavedModeAvailabilityForActiveRun,
+  resolveFourierModeFieldAvailability,
   jumpToFourierModeVisualization,
 } from "../fourierColormap";
 import { derivedDatasetRegistry } from "@/kernel/analysis";
+import { useScopedDispersionSpectra } from "../useDispersionSessionSync";
 
 const RESPONSIVE_TWO_COL_GRID = {
   display: "grid",
@@ -103,7 +105,7 @@ function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
   useAnalysisRunCatalogSelector((s) => s.revision);
 
-  const payload = useDispersionSelector((s) => s.nativeFourierSpectrum);
+  const { nativeFourierSpectrum: payload, selectedMode } = useScopedDispersionSpectra();
   const scale = useDispersionSelector((s) => s.fourierScale);
   const kernel = useDispersionSelector((s) => s.fourierKernel);
   const component = useDispersionSelector((s) => s.fourierComponent);
@@ -119,11 +121,10 @@ function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const kMax = useDispersionSelector((s) => s.fourierKMaxRadPerUm);
   const fMin = useDispersionSelector((s) => s.fourierFMinGHz);
   const fMax = useDispersionSelector((s) => s.fourierFMaxGHz);
-  const showOverlay = useDispersionSelector((s) => s.fourierShowOverlay);
+  const showHeatmap = useDispersionSelector((s) => s.fourierShowHeatmap);
   const showPeaks = useDispersionSelector((s) => s.fourierShowPeaks);
   const showGrid = useDispersionSelector((s) => s.fourierShowGrid);
   const showK0Line = useDispersionSelector((s) => s.fourierShowK0Line);
-  const selectedMode = useDispersionSelector((s) => s.selectedFourierMode);
 
   const componentOptions = useMemo(() => {
     const opts: { label: string; value: string }[] = [{ label: "Total", value: "total" }];
@@ -134,20 +135,13 @@ function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   }, [payload?.components]);
 
   const savedModeAvailability = getSavedModeAvailabilityForActiveRun(activeSource);
-  const catalogModeSaved = selectedMode
-    ? savedModeAvailability.isModeSaved(selectedMode.modeIndex)
+  const selectedModeAvailability = selectedMode
+    ? resolveFourierModeFieldAvailability(selectedMode, savedModeAvailability)
     : null;
-  const effectiveModeSaved =
-    selectedMode?.fieldAvailable !== undefined
-      ? selectedMode.fieldAvailable
-      : catalogModeSaved;
-  const selectedModeSpectrumOnly = selectedMode !== null && effectiveModeSaved === false;
-  const spectrumOnlyReason =
-    selectedMode?.fieldAvailable === false
-      ? "Only the spectrum was saved for this mode."
-      : savedModeAvailability.summaryLabel === "none"
-        ? "No 3D spatial vector fields were saved at this sample."
-        : `3D spatial vector fields saved for modes ${savedModeAvailability.summaryLabel}. Higher/other modes have full spectral I(k, f) data.`;
+  const selectedModeSpectrumOnly = selectedMode !== null && selectedModeAvailability !== true;
+  const spectrumOnlyReason = selectedModeAvailability === false
+    ? "Only the spectrum was saved for this mode."
+    : "Saved spatial field availability is unknown.";
   const colormapLabel =
     FOURIER_COLORMAP_SPECS.find((c) => c.id === colormap)?.label ?? colormap;
   const hasCustomAxes =
@@ -369,13 +363,19 @@ function DispersionPlotToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
           </Button>
 
           <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "var(--fm-font-size-xs)" }}>
-            <span>Analytic KS overlay</span>
+            <span>Analytical model</span>
             <Switch
-              checked={showOverlay && analyticOverlayEnabled}
-              onCheckedChange={(v) => {
-                dispersionModuleStore.patchState({ fourierShowOverlay: v });
-                analysisContext.setAnalyticOverlayEnabled(v);
-              }}
+              checked={analyticOverlayEnabled}
+              onCheckedChange={(v) => analysisContext.setAnalyticOverlayEnabled(v)}
+              aria-label="Toggle analytical model"
+            />
+          </label>
+          <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "var(--fm-font-size-xs)" }}>
+            <span>Fourier heatmap</span>
+            <Switch
+              checked={showHeatmap}
+              onCheckedChange={(value) => dispersionModuleStore.patchState({ fourierShowHeatmap: value })}
+              aria-label="Toggle Fourier heatmap"
             />
           </label>
           <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "var(--fm-font-size-xs)" }}>
@@ -609,7 +609,7 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
     findCatalogRunForSource(s.runs, activeSource, s),
   );
-  const nativeFourierSpectrum = useDispersionSelector((s) => s.nativeFourierSpectrum);
+  const { nativeFourierSpectrum } = useScopedDispersionSpectra();
   const modalCatalogRun = isModalCatalogRun(activeCatalogRun) ? activeCatalogRun : null;
   const publicationUiState = deriveModalPublicationUiState(
     modalCatalogRun,
@@ -752,7 +752,8 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             ))}
           </select>
         </label>
-        {kernel && typeof kernel.api?.model?.scene === "function" ? (
+        {kernel && (!activeSource || activeSource.kind === "active-study") &&
+          typeof kernel.api?.model?.scene === "function" ? (
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--fm-space-2)", flexWrap: "wrap" }}>
             <Button
               type="button"
@@ -764,6 +765,7 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
                 void kernel.api.model
                   .scene()
                   .then((scene) => {
+                    if (analysisContext.get().activeSource !== activeSource) return;
                     const extracted = extractDispersionMaterialFromScene(scene);
                     if (extracted) {
                       setPresetSelection("");
@@ -802,7 +804,7 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
       </div>
 
       <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "var(--fm-font-size-xs)" }}>
-        <span>Show ANALYTIC MODEL overlay</span>
+        <span>Show analytical model</span>
         <Switch
           checked={analyticOverlayEnabled}
           onCheckedChange={(checked) => analysisContext.setAnalyticOverlayEnabled(checked)}
@@ -924,6 +926,16 @@ function DispersionKsToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
           <NumericDraftInput
             value={material.Ku_perp_kJpm3}
             onCommit={(v) => commitNum("Ku_perp_kJpm3", v)}
+          />
+        </label>
+        <label style={{ display: "grid", gap: 4, minWidth: 0 }}>
+          <span>In-plane reference azimuth (deg)</span>
+          <NumericDraftInput
+            value={material.referenceAzimuthDeg ?? null}
+            onCommit={(value) => {
+              setPresetSelection("");
+              dispersionModuleStore.patchMaterial({ referenceAzimuthDeg: value });
+            }}
           />
         </label>
         {modelMeta.supportsObliqueTilt && (

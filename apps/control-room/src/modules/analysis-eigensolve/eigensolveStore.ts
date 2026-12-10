@@ -245,6 +245,34 @@ export class EigensolveModuleStore {
     this.commit({ ...this.state, ...patch });
   }
 
+  startNativeModesLoad(sourceId: string, publicationKey: string | null): void {
+    const previous = this.state.nativeModes;
+    this.commit({
+      ...this.state,
+      nativeModes: {
+        sourceId,
+        publicationKey,
+        status: "loading",
+        modes: previous.sourceId === sourceId ? previous.modes : [],
+        error: null,
+      },
+    });
+  }
+
+  failNativeModesLoad(sourceId: string, publicationKey: string | null, error: string): void {
+    const previous = this.state.nativeModes;
+    this.commit({
+      ...this.state,
+      nativeModes: {
+        sourceId,
+        publicationKey,
+        status: "error",
+        modes: previous.sourceId === sourceId ? previous.modes : [],
+        error,
+      },
+    });
+  }
+
   startBulkLoadTransfer(ownerScopeKey: string | null): {
     readonly transferId: number;
     readonly controller: AbortController;

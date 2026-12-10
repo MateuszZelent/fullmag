@@ -14,6 +14,7 @@ import {
   isExplicitNonLiveSourceForBackend,
   isRunResultsAvailable,
   isStaleSessionBoundSavedRunSource,
+  useAnalysisRunCatalogSync,
 } from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
 import { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
@@ -143,6 +144,67 @@ describe("AnalyzeCalculationRunsShelf", () => {
     expect(findCatalogRunForSource([{ ...a, is_active_session_run: true }, liveB], alias)).toBe(liveB);
     expect(findCatalogRunForSource([liveB], alias, { activeSessionId: "other", activeSessionRunId: b.run_id })).toBeNull();
     expect(findCatalogRunForSource([liveB], { ...active, runId: "missing" })).toBeNull();
+  });
+
+  it("refreshes the catalog on result invalidation with the shelf unmounted", async () => {
+    const catalogStore = new AnalysisRunCatalogStore();
+    catalogStore.setRunsForTesting(MOCK_RUNS, "run-live-newer");
+    const refresh = vi.spyOn(catalogStore, "refresh").mockResolvedValue(MOCK_RUNS);
+    const listeners = new Set<() => void>();
+    const resources = {
+      subscribe: (_key: string, callback: () => void) => {
+        listeners.add(callback);
+        return () => listeners.delete(callback);
+      },
+    };
+    function Controller() {
+      useAnalysisRunCatalogSync("analysis.eigensolve", catalogStore);
+      return null;
+    }
+    const api = { getBaseUrl: () => "https://catalog.example" };
+    mount(
+      <KernelContext.Provider value={{ api, resources, analysisContext: new AnalysisContextStore() } as never}>
+        <Controller />
+      </KernelContext.Provider>,
+    );
+
+    const invalidate = listeners.values().next().value;
+    expect(invalidate).toBeTypeOf("function");
+    await act(async () => invalidate!());
+    expect(refresh).toHaveBeenCalledWith(
+      api, expect.objectContaining({ moduleId: "analysis.eigensolve" }),
+    );
+  });
+
+  it("discards a late catalog response from a previous scope on the same backend", async () => {
+    const catalogStore = new AnalysisRunCatalogStore();
+    let scope = "A";
+    const pending = new Map<string, (response: Response) => void>();
+    const fetchImpl = vi.fn(async () => {
+      const currentScope = scope;
+      return new Promise<Response>((resolve) => pending.set(currentScope, resolve));
+    });
+    const api = {
+      getBaseUrl: () => "https://catalog.example",
+      getExpectedApiInstance: () => null,
+      getSessionScopeKey: () => scope,
+      getFetchImpl: () => fetchImpl,
+    };
+    const first = catalogStore.refresh(api);
+    await vi.waitFor(() => expect(pending.has("A")).toBe(true));
+    scope = "B";
+    const second = catalogStore.refresh(api);
+    await vi.waitFor(() => expect(pending.has("B")).toBe(true));
+    const reply = (runId: string) => new Response(JSON.stringify({
+      runs: [{ ...MOCK_RUNS[0], run_id: runId }], active_session_run_id: runId,
+    }));
+    pending.get("B")!(reply("run-B"));
+    await second;
+    pending.get("A")!(reply("run-A"));
+    await first;
+
+    expect(catalogStore.get().activeSessionRunId).toBe("run-B");
+    expect(catalogStore.get().runs[0]?.run_id).toBe("run-B");
   });
 
   it("numbers compatible runs chronologically (#1 oldest, #2 newer) and switches active source on click", () => {

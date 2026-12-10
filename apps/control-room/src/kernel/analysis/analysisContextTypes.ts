@@ -171,6 +171,8 @@ export interface ActiveResultFieldRef {
   readonly datasetRevision?: string;
   readonly quantityId?: string;
   readonly fieldId?: string;
+  readonly fieldQuantityId?: string;
+  readonly fieldResourceKey?: string;
   readonly fieldRevision?: string;
   readonly meshIdentity?: string | null;
   readonly sampleIndex?: number;
@@ -416,6 +418,8 @@ export interface AnalyzeModulePlugin {
   readonly LeftPanel: ComponentType<AnalyzeModulePanelProps>;
   readonly CenterWorkspace: ComponentType<AnalyzeModuleWorkspaceProps>;
   readonly RightToolPanels: readonly AnalyzeRightToolPanelDescriptor[];
+  /** Side-effect-only synchronization that must remain mounted across Analyze layout changes. */
+  readonly SyncController?: ComponentType;
   readonly spatialCapabilities: AnalyzeSpatialCapabilities;
   readonly commands: readonly CommandContribution[];
 }

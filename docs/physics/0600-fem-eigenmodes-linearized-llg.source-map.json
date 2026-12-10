@@ -657,6 +657,18 @@
       "path": "backends/fem/cpu/frequency_domain/modal/floquet_modal_solver.cpp",
       "symbol": "emit_floquet_factor_phase_marker",
       "responsibility": "Opt-in text phase boundaries around existing live/fresh setup calls; no PETSc queries or acceptance changes."
+    },
+    {
+      "id": "source-tracking-bloch-envelope-unwind",
+      "path": "crates/fullmag-runner/src/fem/eigen_path_artifacts.rs",
+      "symbol": "eigen_path_mode_tracking_vector",
+      "responsibility": "For Floquet path samples, multiply the selected stored physical mode values by exp(+i k dot r) before branch overlap comparison, recovering the periodic envelope under the canonical exp(-i k dot r) field convention."
+    },
+    {
+      "id": "source-tracking-bloch-envelope-regression",
+      "path": "crates/fullmag-runner/src/fem/eigen_path_artifacts.rs",
+      "symbol": "tracking_unwinds_spatial_bloch_phase_in_selected_node_order",
+      "responsibility": "Check that a synthetic exp(-i k dot r) physical field returns the known periodic envelope in selected-node order; a source fixture, not runtime or physical qualification."
     }
   ],
   "public_api": {

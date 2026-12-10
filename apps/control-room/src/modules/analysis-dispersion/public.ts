@@ -16,7 +16,6 @@ export {
   type DispersionMaterialConfig,
   type DispersionSelectedPoint,
   type DispersionUiRegime,
-  type HandleDispersionPointPickResult,
   type Projected2DPoint,
   type ProjectedDispersion3DScene,
   type ProjectedSurfaceQuad,

@@ -1,6 +1,6 @@
 "use client";
 
-import { useContext, useEffect, useRef } from "react";
+import { useContext, useEffect } from "react";
 
 import {
   extractRunIdFromAnalysisSource,
@@ -13,6 +13,7 @@ import { KernelContext } from "@/kernel/KernelContext";
 import { fetchModalWindowCompletenessForSource } from "@/modules/inspector/public";
 import { extractScenePhysicsMaterialPatch } from "@/shared/domain/analysis/sceneMaterialSync";
 import {
+  findEigenModeForFieldRef,
   loadNativeEigenModesForSource,
   selectEigenModeIntoContext,
 } from "./eigensolveModel";
@@ -52,8 +53,8 @@ export function useEigensolveSessionSync(
   const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
     findCatalogRunForSource(s.runs, activeSource, s),
   );
+  const activeRunHasEigenmodes = activeCatalogRun?.capabilities.has_eigenmodes ?? false;
   const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
-  const lastSyncedActiveFieldRefId = useRef<string | null>(null);
 
   const { apiBaseUrl, pinnedSourceId, diagSourceKey } =
     resolveEigensolveSourceKeys({
@@ -67,10 +68,11 @@ export function useEigensolveSessionSync(
     });
   const activeRunPublicationKey = activeCatalogRun
     ? [
+        ...(activeSource?.kind === "active-study" ? [`catalog=${catalogRevision}`] : []),
         activeCatalogRun.lifecycle ?? "",
         activeCatalogRun.recovery_status ?? "",
         activeCatalogRun.recovered_generation_id ?? "",
-        activeCatalogRun.capabilities.has_eigenmodes ? "1" : "0",
+        activeRunHasEigenmodes ? "1" : "0",
         activeCatalogRun.capabilities.has_fourier_spectrum ? "1" : "0",
         activeCatalogRun.mode_count ?? "",
         activeCatalogRun.saved_mode_count ?? "",
@@ -80,6 +82,10 @@ export function useEigensolveSessionSync(
     pinnedSourceId && activeRunPublicationKey
       ? `${pinnedSourceId}::pub=${activeRunPublicationKey}`
       : pinnedSourceId;
+
+  useEffect(() => {
+    eigensolveModuleStore.bindSelectionOwner(pinnedSourceId);
+  }, [pinnedSourceId]);
 
   // Sync scene physics parameters (Ms, H0, alpha, D_int, Aex, d_nm) into the
   // right-hand Mode & Stiffness panel instead of keeping Permalloy defaults.
@@ -145,11 +151,8 @@ export function useEigensolveSessionSync(
     syncMaterial,
   ]);
 
-  // Load native eigen_spectrum manifest/items whenever a saved-run or active-study is active,
-  // even when the user opens directly into 2D or 3D without mounting Charts.
-  // Request lifecycle is owned by `eigensolveModuleStore.beginNativeModesFetch` so React
-  // Strict Mode double-effects or sibling panel unmounts never abort a shared load into a
-  // stuck `"loading"` state.
+  // The Analyze controller owns the request across all dock layouts. Cleanup
+  // aborts only its own request and leaves a new source free to load.
   useEffect(() => {
     if (!activeSource || (activeSource.kind !== "saved-run" && activeSource.kind !== "active-study")) {
       eigensolveModuleStore.clearNativeModes();
@@ -171,7 +174,10 @@ export function useEigensolveSessionSync(
     const { requestId, controller } = fetchHandle;
 
     const isCurrentScope = (): boolean => {
-      if ((analysisContext.get().activeSource?.id ?? null) !== activeSource.id) {
+      const snapshot = analysisContext.get();
+      if (snapshot.activeSource?.id !== activeSource.id ||
+          (snapshot.focus?.datasetId ?? null) !== focusDatasetId ||
+          (snapshot.focus?.stageId ?? null) !== focusStageId) {
         return false;
       }
       if (
@@ -208,6 +214,11 @@ export function useEigensolveSessionSync(
           eigensolveModuleStore.discardNativeModesFetch(requestId);
           return;
         }
+        if (loaded.modes.length === 0 && activeRunHasEigenmodes) {
+          throw new Error(
+            "The run catalog declares eigenmodes, but no complete eigenmode dataset is currently published.",
+          );
+        }
         const applied = eigensolveModuleStore.finishNativeModesFetch(requestId, {
           sourceId: pinnedSourceId,
           publicationKey: activeRunPublicationKey,
@@ -219,34 +230,20 @@ export function useEigensolveSessionSync(
         // Auto-select the first mode with a saved spatial vector when no spatial ref
         // is active yet so switching to 2D/3D immediately shows a real mode profile.
         const activeRef = analysisContext.get().activeResultFieldRef;
-        if (
-          loaded.modes.length > 0 &&
-          (!activeRef || activeRef.sourceId !== activeSource.id)
-        ) {
+        const matched = activeRef?.sourceId === activeSource.id
+          ? findEigenModeForFieldRef(loaded.modes, activeRef)
+          : undefined;
+        if (matched) {
+          eigensolveModuleStore.setSelectedModeForOwner(pinnedSourceId, matched.id);
+          if (matched.datasetRevision && activeRef?.datasetRevision &&
+              matched.datasetRevision !== activeRef.datasetRevision) {
+            selectEigenModeIntoContext(matched, analysisContext, activeSource.id);
+          }
+        } else if (loaded.modes.length > 0) {
           const initialMode =
             loaded.modes.find((m) => m.hasSpatialVector) ?? loaded.modes[0]!;
-          eigensolveModuleStore.bindSelectionOwner(pinnedSourceId);
-          eigensolveModuleStore.patchState({ selectedModeId: initialMode.id });
+          eigensolveModuleStore.setSelectedModeForOwner(pinnedSourceId, initialMode.id);
           selectEigenModeIntoContext(initialMode, analysisContext, activeSource.id);
-        } else if (
-          loaded.modes.length > 0 &&
-          activeRef &&
-          activeRef.sourceKind === "eigen-mode" &&
-          activeRef.sourceId === activeSource.id
-        ) {
-          const matched =
-            (activeRef.modeId ? loaded.modes.find((m) => m.id === activeRef.modeId) : undefined) ??
-            (activeRef.modeIndex != null
-              ? loaded.modes.find(
-                  (m) =>
-                    m.modeIndex === activeRef.modeIndex &&
-                    (activeRef.sampleIndex == null || (m.sampleIndex ?? 0) === activeRef.sampleIndex),
-                )
-              : undefined);
-          if (matched) {
-            lastSyncedActiveFieldRefId.current = activeRef.id;
-            eigensolveModuleStore.setSelectedModeForOwner(pinnedSourceId, matched.id);
-          }
         }
       })
       .catch((err) => {
@@ -265,7 +262,12 @@ export function useEigensolveSessionSync(
           error: message,
         });
       });
+    return () => {
+      controller.abort();
+      eigensolveModuleStore.discardNativeModesFetch(requestId);
+    };
   }, [
+    activeRunHasEigenmodes,
     activeRunPublicationKey,
     activeSessionId,
     activeSessionScopeKey,
@@ -290,26 +292,12 @@ export function useEigensolveSessionSync(
     ) {
       return;
     }
-    if (lastSyncedActiveFieldRefId.current === activeResultFieldRef.id) {
-      return;
+    const state = eigensolveModuleStore.get();
+    if (state.nativeModes.sourceId !== pinnedSourceId) return;
+    const matched = findEigenModeForFieldRef(state.nativeModes.modes, activeResultFieldRef);
+    if (matched && state.selectedModeId !== matched.id) {
+      eigensolveModuleStore.setSelectedModeForOwner(pinnedSourceId, matched.id);
     }
-    const nativeModes = eigensolveModuleStore.get().nativeModes.modes;
-    if (nativeModes.length === 0) return;
-    const matched =
-      (activeResultFieldRef.modeId
-        ? nativeModes.find((m) => m.id === activeResultFieldRef.modeId)
-        : undefined) ??
-      (activeResultFieldRef.modeIndex != null
-        ? nativeModes.find(
-            (m) =>
-              m.modeIndex === activeResultFieldRef.modeIndex &&
-              (activeResultFieldRef.sampleIndex == null ||
-                (m.sampleIndex ?? 0) === activeResultFieldRef.sampleIndex),
-          )
-        : undefined);
-    if (!matched) return;
-    lastSyncedActiveFieldRefId.current = activeResultFieldRef.id;
-    eigensolveModuleStore.setSelectedModeForOwner(pinnedSourceId, matched.id);
   }, [activeResultFieldRef, activeSource, pinnedSourceId]);
 
   useEffect(() => {

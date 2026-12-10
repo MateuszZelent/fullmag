@@ -51,6 +51,7 @@ export interface SelectedFourierMode {
   readonly peakIntensity: number;
   readonly runId?: string;
   readonly generationId?: string;
+  readonly stageId?: string;
   readonly fieldAvailable?: boolean;
   readonly phaseAlignmentRad?: number;
   readonly requestedKRadPerM?: readonly [number, number, number];
@@ -59,6 +60,7 @@ export interface SelectedFourierMode {
   readonly kVectorRadPerM?: readonly [number, number, number];
   /** Opposite-sign twin peak `-k` (rad/μm) when this `k=0` standing mode has symmetric `±k` spectral weight. */
   readonly mirrorKCoordRadPerUm?: number | null;
+  readonly mirrorKVectorRadPerM?: readonly [number, number, number] | null;
   /** True when the mode is a symmetric `k=0` standing wave with strong `±k` twin peaks. */
   readonly isSymmetricStandingWave?: boolean;
 }
@@ -80,6 +82,13 @@ export interface DispersionModuleState {
   readonly userEditedMaterial: boolean;
   readonly syncedStudySummary: string | null;
   readonly showBaseIfcs: boolean;
+  readonly showSimulationPoints3D: boolean;
+  readonly fitSimulationPoints3D: boolean;
+  readonly showCutHeatmap: boolean;
+  readonly showCutPoints: boolean;
+  readonly showCutLines: boolean;
+  readonly showIfcHeatmap: boolean;
+  readonly showIfcContours: boolean;
   readonly showVgArrows: boolean;
   readonly showSignedVg: boolean;
   readonly showCaustics: boolean;
@@ -93,6 +102,7 @@ export interface DispersionModuleState {
   readonly selectedPoint: DispersionSelectedPoint | null;
   readonly exportDialog: DispersionExportDialogState | null;
   readonly nativeFourierSpectrum: NativeEigenFourierSpectrumPayload | null;
+  readonly nativeSourceKey: string | null;
   readonly nativeBlochDispersion: NativeBlochDispersionPayload | null;
   readonly selectedBlochMode: BlochDispersionModePoint | null;
   readonly windowDiagnostics: DispersionWindowDiagnosticsState;
@@ -112,7 +122,7 @@ export interface DispersionModuleState {
   readonly fourierKMaxRadPerUm: number | null;
   readonly fourierFMinGHz: number | null;
   readonly fourierFMaxGHz: number | null;
-  readonly fourierShowOverlay: boolean;
+  readonly fourierShowHeatmap: boolean;
   readonly fourierShowPeaks: boolean;
   readonly fourierShowGrid: boolean;
   readonly fourierShowK0Line: boolean;
@@ -134,6 +144,13 @@ export const DEFAULT_DISPERSION_MODULE_STATE: DispersionModuleState = {
   userEditedMaterial: false,
   syncedStudySummary: null,
   showBaseIfcs: true,
+  showSimulationPoints3D: true,
+  fitSimulationPoints3D: true,
+  showCutHeatmap: true,
+  showCutPoints: true,
+  showCutLines: true,
+  showIfcHeatmap: true,
+  showIfcContours: true,
   showVgArrows: true,
   showSignedVg: true,
   showCaustics: true,
@@ -147,6 +164,7 @@ export const DEFAULT_DISPERSION_MODULE_STATE: DispersionModuleState = {
   selectedPoint: null,
   exportDialog: null,
   nativeFourierSpectrum: null,
+  nativeSourceKey: null,
   nativeBlochDispersion: null,
   selectedBlochMode: null,
   fourierScale: "log",
@@ -164,7 +182,7 @@ export const DEFAULT_DISPERSION_MODULE_STATE: DispersionModuleState = {
   fourierKMaxRadPerUm: null,
   fourierFMinGHz: null,
   fourierFMaxGHz: null,
-  fourierShowOverlay: true,
+  fourierShowHeatmap: true,
   fourierShowPeaks: true,
   fourierShowGrid: true,
   fourierShowK0Line: true,
@@ -269,14 +287,6 @@ export class DispersionModuleStore {
     const requestId = ++this.nextSpectrumRequestId;
     const controller = new AbortController();
     this.activeSpectrumFetch = { key: sourceKey, requestId, controller };
-    if (this.syncedSpectrumKey !== sourceKey) {
-      if (this.state.nativeFourierSpectrum !== null) {
-        this.setNativeFourierSpectrum(null);
-      }
-      if (this.state.nativeBlochDispersion !== null) {
-        this.setNativeBlochDispersion(null);
-      }
-    }
     return { requestId, controller };
   }
 
@@ -287,7 +297,7 @@ export class DispersionModuleStore {
     succeeded: boolean,
     blochPayload?: NativeBlochDispersionPayload | null,
   ): boolean {
-    if (this.activeSpectrumFetch?.requestId !== requestId) {
+    if (this.activeSpectrumFetch?.requestId !== requestId || this.activeSpectrumFetch.key !== sourceKey) {
       return false;
     }
     this.activeSpectrumFetch = null;
@@ -319,34 +329,47 @@ export class DispersionModuleStore {
     this.setNativeBlochDispersion(null);
   }
 
-  clearTransientSelection(): void {
-    if (
-      this.state.selectedPoint === null &&
-      this.state.f0GHz === null &&
-      this.state.selectedFourierMode === null &&
-      this.state.selectedBlochMode === null
-    ) {
-      return;
-    }
+  setNativeSourceKey(sourceKey: string | null): void {
+    if (this.state.nativeSourceKey === sourceKey) return;
     this.commit({
       ...this.state,
+      nativeSourceKey: sourceKey,
+      nativeFourierSpectrum: null,
+      nativeBlochDispersion: null,
       selectedPoint: null,
       f0GHz: null,
       selectedFourierMode: null,
       selectedBlochMode: null,
-    });
-  }
-
-  setNativeFourierSpectrum(payload: NativeEigenFourierSpectrumPayload | null): void {
-    if (this.state.nativeFourierSpectrum === payload) return;
-    this.commit({
-      ...this.state,
-      nativeFourierSpectrum: payload,
-      selectedFourierMode: null,
       fourierKMinRadPerUm: null,
       fourierKMaxRadPerUm: null,
       fourierFMinGHz: null,
       fourierFMaxGHz: null,
+    });
+  }
+
+  setNativeFourierSpectrum(payload: NativeEigenFourierSpectrumPayload | null): void {
+    const previous = this.state.nativeFourierSpectrum;
+    if (previous === payload) return;
+    if (payload?.artifactRevision && payload.artifactRevision === previous?.artifactRevision &&
+        payload.generationId === previous?.generationId) return;
+    const samePublication = payload !== null && previous !== null &&
+      payload.runId === previous.runId && payload.generationId === previous.generationId;
+    const selected = this.state.selectedFourierMode;
+    const selectedStillPresent = samePublication && selected !== null && payload.modes.some(
+      (mode) => mode.modeIndex === selected.modeIndex &&
+        (selected.modeId === undefined || mode.modeId === selected.modeId) &&
+        Math.abs(mode.frequencyGHz - selected.frequencyGHz) <= 1e-8,
+    );
+    this.commit({
+      ...this.state,
+      nativeFourierSpectrum: payload,
+      selectedFourierMode: selectedStillPresent ? selected : null,
+      ...(!samePublication ? {
+        fourierKMinRadPerUm: null,
+        fourierKMaxRadPerUm: null,
+        fourierFMinGHz: null,
+        fourierFMaxGHz: null,
+      } : {}),
     });
   }
 
@@ -355,7 +378,11 @@ export class DispersionModuleStore {
     this.commit({
       ...this.state,
       nativeBlochDispersion: payload,
-      selectedBlochMode: null,
+      selectedBlochMode: payload?.modes.find(
+        (mode) => mode.id === this.state.selectedBlochMode?.id &&
+          mode.runId === this.state.selectedBlochMode.runId &&
+          mode.stageId === this.state.selectedBlochMode.stageId,
+      ) ?? null,
     });
   }
 
@@ -414,6 +441,8 @@ export class DispersionModuleStore {
       ...this.state,
       uiRegime: nextRegime,
       showPssw: nextShowPssw,
+      userEditedMaterial: true,
+      syncedStudySummary: null,
       f0GHz: null,
       selectedPoint: null,
       material: {
@@ -545,6 +574,16 @@ export class DispersionModuleStore {
       material: nextMaterial,
     });
     return true;
+  }
+
+  resetSyncedMaterial(): void {
+    if (this.state.syncedStudySummary === null || this.state.userEditedMaterial) return;
+    this.commit({
+      ...this.state,
+      syncedStudySummary: null,
+      material: DEFAULT_DISPERSION_MODULE_STATE.material,
+      uiRegime: DEFAULT_DISPERSION_MODULE_STATE.uiRegime,
+    });
   }
 
   patchSaf(patch: Partial<SafBilayerParams>): void {

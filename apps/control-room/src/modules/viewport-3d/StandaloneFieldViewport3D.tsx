@@ -86,6 +86,7 @@ import {
   resolveViewport3DCanvasDpr,
   resolveViewport3DCanvasGlOptions,
 } from "./viewport3dVisualProfile";
+import { dragViewCubeCamera } from "./orientation/cameraOrientation";
 
 export type StandaloneField3DGeometry =
   | {
@@ -125,6 +126,8 @@ export interface StandaloneFieldViewport3DProps {
   readonly rangeMode: "auto" | "symmetric" | "manual";
   readonly rangeMin?: number | null;
   readonly rangeMax?: number | null;
+  /** Resolved render envelope; rangeMode remains the selected policy shown in the legend. */
+  readonly rangeOverride?: { readonly min: number; readonly max: number } | null;
   readonly rasterOpacity: number;
   /** When true, vertex/voxel opacity scales linearly with local mode amplitude (0 => transparent). */
   readonly amplitudeAlpha?: boolean;
@@ -164,11 +167,12 @@ interface ComputedRange {
   readonly max: number;
 }
 
-function resolveFieldRange(
+export function resolveStandaloneFieldRange(
   values: Float32Array,
   rangeMode: "auto" | "symmetric" | "manual",
   rangeMin: number | null,
   rangeMax: number | null,
+  rangeOverride: { readonly min: number; readonly max: number } | null = null,
 ): ComputedRange {
   if (
     rangeMode === "manual" &&
@@ -179,6 +183,15 @@ function resolveFieldRange(
     rangeMax > rangeMin
   ) {
     return { min: rangeMin, max: rangeMax };
+  }
+  if (
+    rangeMode !== "manual" &&
+    rangeOverride &&
+    Number.isFinite(rangeOverride.min) &&
+    Number.isFinite(rangeOverride.max) &&
+    rangeOverride.max > rangeOverride.min
+  ) {
+    return { min: rangeOverride.min, max: rangeOverride.max };
   }
   let min = Number.POSITIVE_INFINITY;
   let max = Number.NEGATIVE_INFINITY;
@@ -307,6 +320,13 @@ function StandaloneSceneRenderPass() {
   return null;
 }
 
+const FIELD_ORBIT_KEY_DIRECTION: Partial<Record<string, readonly [number, number]>> = {
+  ArrowLeft: [-1, 0],
+  ArrowRight: [1, 0],
+  ArrowUp: [0, -1],
+  ArrowDown: [0, 1],
+};
+
 function FittedCameraAndOrbit({
   bounds,
   resetNonce,
@@ -345,6 +365,47 @@ function FittedCameraAndOrbit({
     }
     invalidate();
   }, [bounds.center, distance, fitSignature, getThree, invalidate]);
+
+  useEffect(() => {
+    const canvas = getThree().gl.domElement;
+    const previousTabIndex = canvas.getAttribute("tabindex");
+    const previousLabel = canvas.getAttribute("aria-label");
+    canvas.setAttribute("tabindex", "0");
+    canvas.setAttribute("aria-label", "3D field viewport. Arrow keys orbit, plus and minus zoom.");
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented) return;
+      const controls = controlsRef.current;
+      if (!controls) return;
+      const { camera } = getThree();
+      const direction = FIELD_ORBIT_KEY_DIRECTION[event.key];
+      if (direction) {
+        const orbit = dragViewCubeCamera(
+          { position: camera.position.toArray(), target: controls.target.toArray(), up: camera.up.toArray() },
+          direction[0], direction[1], event.shiftKey ? 0.18 : 0.08, "object",
+        );
+        camera.position.set(...orbit.position);
+        camera.up.set(...orbit.up);
+      } else if (event.key === "+" || event.key === "=" || event.key === "-") {
+        const scale = event.key === "-" ? 1.12 : 1 / 1.12;
+        const radius = camera.position.distanceTo(controls.target);
+        const zoomRadius = Math.max(distance / 20, Math.min(distance * 30, radius * scale));
+        if (radius > 0) camera.position.lerp(controls.target, 1 - zoomRadius / radius);
+      } else {
+        return;
+      }
+      event.preventDefault();
+      controls.update();
+      invalidate();
+    };
+    canvas.addEventListener("keydown", onKeyDown);
+    return () => {
+      canvas.removeEventListener("keydown", onKeyDown);
+      if (previousTabIndex === null) canvas.removeAttribute("tabindex");
+      else canvas.setAttribute("tabindex", previousTabIndex);
+      if (previousLabel === null) canvas.removeAttribute("aria-label");
+      else canvas.setAttribute("aria-label", previousLabel);
+    };
+  }, [distance, getThree, invalidate]);
 
   return (
     <>
@@ -1267,6 +1328,7 @@ export function StandaloneFieldViewport3D({
   rangeMode,
   rangeMin = null,
   rangeMax = null,
+  rangeOverride = null,
   rasterOpacity,
   amplitudeAlpha = false,
   showColor,
@@ -1388,8 +1450,15 @@ export function StandaloneFieldViewport3D({
     [geometry],
   );
   const range = useMemo(
-    () => resolveFieldRange(geometry.scalarValues, rangeMode, rangeMin, rangeMax),
-    [geometry.scalarValues, rangeMax, rangeMin, rangeMode],
+    () =>
+      resolveStandaloneFieldRange(
+        geometry.scalarValues,
+        rangeMode,
+        rangeMin,
+        rangeMax,
+        rangeOverride,
+      ),
+    [geometry.scalarValues, rangeMax, rangeMin, rangeMode, rangeOverride],
   );
   const useDirectionColor =
     Boolean(geometry.vectorValues) &&

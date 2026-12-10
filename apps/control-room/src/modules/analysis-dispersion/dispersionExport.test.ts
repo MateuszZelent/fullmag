@@ -67,6 +67,62 @@ function createSpyCanvasContext() {
   return { ctx, ops };
 }
 
+describe("Dispersion layer visibility", () => {
+  const simulatedPoint = {
+    kCoordRadPerUm: 40,
+    kxRadPerUm: 40,
+    kzRadPerUm: 0,
+    kyRadPerUm: -5,
+    freqGHz: 4.5,
+    intensity: 1,
+  };
+  const options = { showPssw: false, showBaseIfcs: true, f0GHz: 15, selectedPoint: null };
+  const camera = { azimuthDeg: -38, elevationDeg: 28, zoom: 1 };
+
+  it("draws and exports simulation points when the model is hidden", () => {
+    const bundle = {
+      ...makeAnalyticBundle(false),
+      analyticVisible: false,
+      simulated1DPoints: [simulatedPoint],
+    };
+    const scene = buildDispersion3DScene(bundle, 400, 300, camera, options);
+    expect(scene.domain.firstAxis).toBe("k_x");
+    expect(scene.domain.kMin).toBeLessThan(40);
+    expect(scene.domain.kMax).toBeGreaterThan(40);
+    expect(scene.clipped1DPointCount).toBe(0);
+    expect(scene.overlaid1DPoints).toHaveLength(1);
+    expect(scene.quads).toHaveLength(0);
+    expect(scene.baseIfcSegments).toHaveLength(0);
+
+    const targets = buildDispersion3DExportTargets(bundle, {
+      coordinateMode: "physical",
+      includeSecondaryBranch: false,
+      includeF0Plane: true,
+      includeWireframe: false,
+      includeSimulatedPoints: true,
+      f0GHz: 15,
+    });
+    expect(targets.map((target) => target.id)).toEqual(["dispersion-1d-sim-points"]);
+  });
+
+  it("can fit high-k simulation points while keeping the reference and can hide points independently", () => {
+    const bundle = {
+      ...makeAnalyticBundle(false),
+      material: { ...DEFAULT_DISPERSION_MATERIAL, referenceAzimuthDeg: 0 },
+      simulated1DPoints: [simulatedPoint],
+    };
+    const clipped = buildDispersion3DScene(bundle, 400, 300, camera, options);
+    expect(clipped.clipped1DPointCount).toBe(1);
+    const fitted = buildDispersion3DScene(bundle, 400, 300, camera, { ...options, fitSimulatedPoints: true });
+    expect(fitted.domain.kMax).toBe(40);
+    expect(fitted.quads).not.toHaveLength(0);
+    expect(fitted.overlaid1DPoints).toHaveLength(1);
+    const noPoints = buildDispersion3DScene(bundle, 400, 300, camera, { ...options, showSimulatedPoints: false });
+    expect(noPoints.quads).not.toHaveLength(0);
+    expect(noPoints.overlaid1DPoints).toHaveLength(0);
+  });
+});
+
 describe("dispersionExport (3D model GLB/glTF/VTU/VTU.zip + 2D PNG)", () => {
   useNodeBlobFileReader();
 
@@ -269,8 +325,8 @@ describe("dispersionExport (3D model GLB/glTF/VTU/VTU.zip + 2D PNG)", () => {
     const hudNode = (parsed.nodes ?? []).find((n) => n.name === "fullmag_plot_axes_hud");
     expect(hudNode?.extras?.fullmag).toMatchObject({
       role: "plot_annotations_hud",
-      x_axis: "k_z (BV, rad/μm)",
-      y_axis: "k_y (DE, rad/μm)",
+      x_axis: "k_z (rad/μm)",
+      y_axis: "k_y (rad/μm)",
       z_axis: "f (GHz)",
     });
 

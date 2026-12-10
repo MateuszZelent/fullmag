@@ -11,7 +11,7 @@ import {
 } from "react";
 import { Box, Camera, Download, RotateCcw } from "lucide-react";
 
-import { useAnalysisContextStore } from "@/kernel/analysis";
+import { useAnalysisContextSelector, useAnalysisContextStore } from "@/kernel/analysis";
 import { resolveScientificChartPalette } from "@/shared/charts/ScientificEChart";
 import { useThemeRevision } from "@/shared/charts/useThemeRevision";
 import {
@@ -47,6 +47,7 @@ import {
 } from "../dispersionExport";
 import {
   buildDispersion3DScene,
+  projectDispersion3DSimulatedPoint,
   formatScientificNumber,
   handleDispersionPointPick,
   type DispersionUiRegime,
@@ -105,6 +106,9 @@ export function Dispersion3DCanvas({
   });
 
   const uiRegime = useDispersionSelector((s) => s.uiRegime);
+  const analyticOverlayEnabled = useAnalysisContextSelector((s) => s.analyticOverlayEnabled);
+  const showSimulationPoints = useDispersionSelector((s) => s.showSimulationPoints3D);
+  const fitSimulationPoints = useDispersionSelector((s) => s.fitSimulationPoints3D);
   const showPssw = useDispersionSelector((s) => s.showPssw);
   const showBaseIfcs = useDispersionSelector((s) => s.showBaseIfcs);
   const azimuthDeg = useDispersionSelector((s) => s.azimuthDeg);
@@ -124,9 +128,9 @@ export function Dispersion3DCanvas({
     if (!host || typeof ResizeObserver !== "function") return;
     const observer = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
-      if (!rect) return;
-      const w = Math.max(240, Math.round(rect.width));
-      const h = Math.max(220, Math.round(rect.height));
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+      const w = Math.round(rect.width);
+      const h = Math.round(rect.height);
       setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
     });
     observer.observe(host);
@@ -137,6 +141,7 @@ export function Dispersion3DCanvas({
     const canvas = canvasRef.current;
     if (!canvas) return;
     const handleWheel = (event: WheelEvent) => {
+      if (!event.altKey) return;
       event.preventDefault();
       const curZoom = dispersionModuleStore.get().zoom;
       const factor = event.deltaY > 0 ? 0.9 : 1 / 0.9;
@@ -159,9 +164,13 @@ export function Dispersion3DCanvas({
         size.w,
         size.h,
         camera,
-        { showPssw, showBaseIfcs, f0GHz, selectedPoint },
+        {
+          showPssw, showBaseIfcs, f0GHz, selectedPoint,
+          showSimulatedPoints: showSimulationPoints,
+          fitSimulatedPoints: fitSimulationPoints,
+        },
       ),
-    [bundle, camera, f0GHz, selectedPoint, showBaseIfcs, showPssw, size.h, size.w],
+    [bundle, camera, f0GHz, fitSimulationPoints, selectedPoint, showBaseIfcs, showPssw, showSimulationPoints, size.h, size.w],
   );
 
   useEffect(() => {
@@ -193,8 +202,10 @@ export function Dispersion3DCanvas({
         includeSecondaryBranch: showPssw,
         includeF0Plane: true,
         material,
+        displayDomain: scene.domain,
+        pointCount: scene.overlaid1DPoints.length,
       }),
-    [bundle, material, showPssw],
+    [bundle, material, scene.domain, scene.overlaid1DPoints.length, showPssw],
   );
 
   const pngExportConfig = useMemo<Plot3DExportDialogPngConfig>(
@@ -211,13 +222,15 @@ export function Dispersion3DCanvas({
           showBaseIfcs,
           f0GHz,
           selectedPoint,
+          showSimulatedPoints: showSimulationPoints,
+          fitSimulatedPoints: fitSimulationPoints,
           thetaHDeg,
           themeAnchor: canvasRef.current,
           pngOptions,
         });
       },
     }),
-    [bundle, camera, f0GHz, selectedPoint, showBaseIfcs, showPssw, size.h, size.w, thetaHDeg],
+    [bundle, camera, f0GHz, fitSimulationPoints, selectedPoint, showBaseIfcs, showPssw, showSimulationPoints, size.h, size.w, thetaHDeg],
   );
 
   const model3DExportConfig = useMemo<Plot3DExportDialogModel3DConfig>(
@@ -259,7 +272,8 @@ export function Dispersion3DCanvas({
         {
           id: "f0Plane",
           label: `Include f₀ slicing plane (${formatScientificNumber(f0GHz, 2, "GHz")})`,
-          defaultChecked: true,
+          disabled: !scene.domain.showSurface,
+          defaultChecked: scene.domain.showSurface,
           description: "Add a translucent horizontal reference plane at the active iso-frequency f₀.",
         },
         ...(bundle.simulated1DPoints.length > 0
@@ -267,9 +281,8 @@ export function Dispersion3DCanvas({
               {
                 id: "simulatedPoints",
                 label: "Include simulated 1D ridge markers",
-                defaultChecked: true,
-                description:
-                  "Embed in-bounds simulated 1D dispersion peak markers directly on the 3D surface.",
+                defaultChecked: showSimulationPoints,
+                description: "Embed the projected simulation points as markers.",
               },
             ]
           : []),
@@ -290,6 +303,7 @@ export function Dispersion3DCanvas({
           includeF0Plane: Boolean(req.toggles.f0Plane),
           includeWireframe: Boolean(req.toggles.wireframe),
           includeSimulatedPoints: Boolean(req.toggles.simulatedPoints),
+          fitSimulatedPoints: fitSimulationPoints,
           includeAxesAndHud: req.toggles.axesAndHud !== false,
           labelTheme: req.toggles.darkLabels ? "dark" : "light",
           f0GHz,
@@ -298,7 +312,7 @@ export function Dispersion3DCanvas({
         });
       },
     }),
-    [bundle, f0GHz, material, meshSummary, showPssw],
+    [bundle, f0GHz, fitSimulationPoints, material, meshSummary, scene.domain.showSurface, showPssw, showSimulationPoints],
   );
 
   const onPointerDown = (event: PointerEvent<HTMLCanvasElement>) => {
@@ -350,30 +364,54 @@ export function Dispersion3DCanvas({
     const px = rect.width > 0 ? ((event.clientX - rect.left) / rect.width) * size.w : 0;
     const py = rect.height > 0 ? ((event.clientY - rect.top) / rect.height) * size.h : 0;
 
-    let bestDistSq = Number.POSITIVE_INFINITY;
-    let bestKz = 0;
-    let bestKy = 0;
-    for (const quad of scene.quads) {
-      if (quad.isPssw) continue;
-      const cx =
-        0.25 * (quad.pts[0].x + quad.pts[1].x + quad.pts[2].x + quad.pts[3].x);
-      const cy =
-        0.25 * (quad.pts[0].y + quad.pts[1].y + quad.pts[2].y + quad.pts[3].y);
-      const dSq = (cx - px) * (cx - px) + (cy - py) * (cy - py);
-      if (dSq < bestDistSq) {
-        bestDistSq = dSq;
-        bestKz = quad.kzCenter;
-        bestKy = quad.kyCenter;
+    let closestPoint: (typeof scene.overlaid1DPoints)[number] | undefined;
+    let closestPointDistSq = 9 ** 2;
+    for (const point of scene.overlaid1DPoints) {
+      const distanceSq = (point.pt.x - px) ** 2 + (point.pt.y - py) ** 2;
+      if (distanceSq < closestPointDistSq) {
+        closestPoint = point;
+        closestPointDistSq = distanceSq;
       }
     }
+    if (closestPoint) {
+      const sample = closestPoint.source;
+      const [kz, ky] = projectDispersion3DSimulatedPoint(sample, scene.domain);
+      const picked = handleDispersionPointPick(kz, ky, bundle, analysisContext, {
+        frequencyGHz: sample.freqGHz,
+        fromSimulation: true,
+        physicalKInPlaneRadPerM: sample.kxRadPerUm !== undefined
+          ? [sample.kxRadPerUm * 1e6, sample.kyRadPerUm * 1e6]
+          : undefined,
+      });
+      dispersionModuleStore.setSelectedPoint(picked.selectedPoint);
+      return;
+    }
 
-    const picked = handleDispersionPointPick(bestKz, bestKy, bundle, analysisContext);
+    // Test the front-most rendered quad first, including the secondary branch.
+    const quad = scene.quads.findLast(({ pts }) => {
+      let positive = false;
+      let negative = false;
+      for (let i = 0; i < pts.length; i++) {
+        const a = pts[i]!;
+        const b = pts[(i + 1) % pts.length]!;
+        const cross = (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x);
+        positive ||= cross > 0;
+        negative ||= cross < 0;
+        if (positive && negative) return false;
+      }
+      return positive || negative;
+    });
+    if (!quad) return;
+    const picked = handleDispersionPointPick(
+      quad.kzCenter, quad.kyCenter, bundle, analysisContext,
+      { frequencyGHz: quad.freqCenterGHz, fromSimulation: bundle.hasSimulated2DGrid },
+    );
     dispersionModuleStore.setSelectedPoint(picked.selectedPoint);
   };
 
   const fRangeMin = bundle.fMinGHz;
   const fRangeMax = Math.max(bundle.fMinGHz + 0.1, bundle.fMaxGHz);
-  const kAxisLabelPair = bundle.isAnalyticModel ? "k_z, k_y" : "k_x, k_y";
+  const kAxisLabelPair = `${scene.domain.firstAxis}, k_y`;
 
   return (
     <section
@@ -402,6 +440,40 @@ export function Dispersion3DCanvas({
             value={uiRegime}
             onValueChange={(next) => dispersionModuleStore.setUiRegime(next)}
           />
+          {bundle.isAnalyticModel && (
+            <Button
+              type="button"
+              size="sm"
+              variant={analyticOverlayEnabled ? "secondary" : "ghost"}
+              aria-pressed={analyticOverlayEnabled}
+              onClick={() => analysisContext.setAnalyticOverlayEnabled(!analyticOverlayEnabled)}
+            >
+              Analytical model
+            </Button>
+          )}
+          {bundle.simulated1DPoints.length > 0 && (
+            <Button
+              type="button"
+              size="sm"
+              variant={showSimulationPoints ? "secondary" : "ghost"}
+              aria-pressed={showSimulationPoints}
+              onClick={() => dispersionModuleStore.patchState({ showSimulationPoints3D: !showSimulationPoints })}
+            >
+              Simulation points
+            </Button>
+          )}
+          {showSimulationPoints && bundle.simulated1DPoints.length > 0 && scene.domain.showSurface && (
+            <Button
+              type="button"
+              size="sm"
+              variant={fitSimulationPoints ? "secondary" : "ghost"}
+              aria-pressed={fitSimulationPoints}
+              onClick={() => dispersionModuleStore.patchState({ fitSimulationPoints3D: !fitSimulationPoints })}
+            >
+              Fit points
+            </Button>
+          )}
+          {scene.domain.showSurface && !bundle.hasSimulated2DGrid && (
           <label style={{ display: "inline-flex", alignItems: "center", gap: "var(--fm-space-1)", fontSize: "var(--fm-font-size-xs)" }}>
             <Switch
               checked={showPssw}
@@ -410,6 +482,7 @@ export function Dispersion3DCanvas({
             />
             <span style={{ whiteSpace: "nowrap" }}>{bundle.secondaryBranchLabel}</span>
           </label>
+          )}
           <Button
             type="button"
             size="sm"
@@ -443,6 +516,7 @@ export function Dispersion3DCanvas({
                 Export PNG (2D)…
               </DropdownMenuItem>
               <DropdownMenuItem
+                disabled={!scene.domain.showSurface && bundle.simulated1DPoints.length === 0}
                 onSelect={() => dispersionModuleStore.openExportDialog("3d", "3d")}
               >
                 <Box aria-hidden="true" size={13} />
@@ -470,7 +544,6 @@ export function Dispersion3DCanvas({
             style={{
               position: "relative",
               height: "clamp(250px, 38vh, 360px)",
-              minHeight: 240,
               flex: "0 0 auto",
               minInlineSize: 0,
               overflow: "hidden",
@@ -527,16 +600,12 @@ export function Dispersion3DCanvas({
                 } else if (event.key === "Home" || event.key === "0") {
                   event.preventDefault();
                   dispersionModuleStore.patchState({ azimuthDeg: -38, elevationDeg: 28, zoom: 1.0 });
-                } else if (event.key === "Enter" || event.key === " ") {
-                  event.preventDefault();
-                  const picked = handleDispersionPointPick(0, 0, bundle, analysisContext);
-                  dispersionModuleStore.setSelectedPoint(picked.selectedPoint);
                 } else if (event.key === "Escape") {
                   event.preventDefault();
                   dispersionModuleStore.setSelectedPoint(null);
                 }
               }}
-              aria-label="Interactive 3D dispersion surface canvas (use Arrow keys to orbit, +/- to zoom, Enter to pick k=0, Home to reset)"
+              aria-label="Interactive 3D dispersion surface canvas (use Arrow keys to orbit, +/- to zoom, Home to reset, Alt+wheel to zoom)"
             />
           </div>
         </ContextMenuTrigger>
@@ -563,6 +632,7 @@ export function Dispersion3DCanvas({
           fontVariantNumeric: "tabular-nums",
         }}
       >
+        {scene.domain.showSurface && (
         <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)", flex: "1 1 220px", minInlineSize: 0 }}>
           <span
             style={{
@@ -584,7 +654,6 @@ export function Dispersion3DCanvas({
               const v = vals[0];
               if (v !== undefined) {
                 dispersionModuleStore.patchState({ f0GHz: v });
-                analysisContext.patchFocus({ frequencyHz: v * 1e9 });
               }
             }}
             valueText={(v) => formatScientificNumber(v, 2, "GHz")}
@@ -593,19 +662,27 @@ export function Dispersion3DCanvas({
             {formatScientificNumber(f0GHz, 2, "GHz")}
           </span>
         </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-3)" }}>
-          <span>
-            <em style={{ fontFamily: "var(--fm-font-symbol)" }}>f</em>(0) ={" "}
-            {formatScientificNumber(bundle.fKittelGHz, 2, "GHz")}
-          </span>
+        )}
+        <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-3)", flexWrap: "wrap" }}>
+          {bundle.analyticVisible && bundle.isAnalyticModel && (
+            <span>Model f(0) = {formatScientificNumber(bundle.fKittelGHz, 2, "GHz")}</span>
+          )}
+          {scene.clipped1DPointCount > 0 && (
+            <span>{scene.clipped1DPointCount} points outside view</span>
+          )}
+          {showSimulationPoints && bundle.simulated1DPoints.some((p) => p.kxRadPerUm !== undefined) && (
+            <span>
+              {scene.domain.referenceAzimuthDeg != null
+                ? `In-plane reference at ${formatScientificNumber(scene.domain.referenceAzimuthDeg, 1, "°")}`
+                : `Points projected onto ${kAxisLabelPair}`}
+            </span>
+          )}
           {selectedPoint && (
             <span>
               <em style={{ fontFamily: "var(--fm-font-symbol)" }}>k</em>* = (
               {formatScientificNumber(selectedPoint.kzRadPerUm, 2)},{" "}
-              {formatScientificNumber(selectedPoint.kyRadPerUm, 2)}) rad/μm · |
-              <em style={{ fontFamily: "var(--fm-font-symbol)" }}>v</em>_g| ={" "}
-              {formatScientificNumber(selectedPoint.grad.vgMagKmPerS, 2, "km/s")}
+              {formatScientificNumber(selectedPoint.kyRadPerUm, 2)}) rad/μm ·{" "}
+              {formatScientificNumber(selectedPoint.freqGHz, 3, "GHz")}
             </span>
           )}
         </div>

@@ -21,11 +21,14 @@ import {
 
 import {
   buildDispersion3DScene,
+  projectDispersion3DSimulatedPoint,
+  resolveDispersion3DDisplayDomain,
   formatScientificNumber,
   projectNormalized3D,
   scientificSurfaceHsl,
   type Dispersion1DSimulatedPoint,
   type Dispersion3DCamera,
+  type Dispersion3DDisplayDomain,
   type DispersionMaterialConfig,
   type DispersionSelectedPoint,
   type Projected2DPoint,
@@ -51,6 +54,7 @@ export interface Dispersion3DExportMeshOptions {
   readonly includeF0Plane: boolean;
   readonly includeWireframe: boolean;
   readonly includeSimulatedPoints?: boolean;
+  readonly fitSimulatedPoints?: boolean;
   readonly f0GHz: number;
 }
 
@@ -78,7 +82,7 @@ const SIM_POINT_RGB: readonly [number, number, number] = [0.96, 0.68, 0.42];
 
 function buildSimulatedPointOctahedraTarget(
   points: readonly Dispersion1DSimulatedPoint[],
-  bundle: ResolvedDispersionBundle,
+  domain: Dispersion3DDisplayDomain,
   bounds: {
     readonly kzMin: number;
     readonly kzSpan: number;
@@ -89,7 +93,6 @@ function buildSimulatedPointOctahedraTarget(
   },
   coordinateMode: Dispersion3DCoordinateMode,
 ): Export3DSurfaceGeometryTargetInput | null {
-  const fPad = bounds.fSpan * 0.18;
   const rx = coordinateMode === "physical" ? bounds.kzSpan * 0.014 : 0.028;
   const ry = coordinateMode === "physical" ? bounds.kySpan * 0.014 : 0.028;
   const rz = coordinateMode === "physical" ? bounds.fSpan * 0.018 : 0.026;
@@ -97,27 +100,15 @@ function buildSimulatedPointOctahedraTarget(
   const positions: number[] = [];
   const indices: number[] = [];
   for (const pt of points) {
-    const kz =
-      bundle.isAnalyticModel &&
-      bundle.path1D.pathKind === "de" &&
-      Math.abs(pt.kyRadPerUm) < 1e-9 &&
-      Math.abs(pt.kCoordRadPerUm) > 1e-9
-        ? 0
-        : pt.kzRadPerUm;
-    const ky =
-      bundle.isAnalyticModel &&
-      bundle.path1D.pathKind === "de" &&
-      Math.abs(pt.kyRadPerUm) < 1e-9 &&
-      Math.abs(pt.kCoordRadPerUm) > 1e-9
-        ? pt.kCoordRadPerUm
-        : pt.kyRadPerUm;
+    const [kz, ky] = projectDispersion3DSimulatedPoint(pt, domain);
+    if (![kz, ky, pt.freqGHz].every(Number.isFinite)) continue;
     if (
       kz < bounds.kzMin - 1e-6 ||
       kz > bounds.kzMin + bounds.kzSpan + 1e-6 ||
       ky < bounds.kyMin - 1e-6 ||
       ky > bounds.kyMin + bounds.kySpan + 1e-6 ||
-      pt.freqGHz < bounds.fMin - fPad ||
-      pt.freqGHz > bounds.fMin + bounds.fSpan + fPad
+      pt.freqGHz < bounds.fMin ||
+      pt.freqGHz > bounds.fMin + bounds.fSpan
     ) {
       continue;
     }
@@ -273,26 +264,33 @@ export function summarizeDispersion3DMesh(
     readonly includeSecondaryBranch: boolean;
     readonly includeF0Plane: boolean;
     readonly material?: DispersionMaterialConfig;
+    readonly displayDomain?: Dispersion3DDisplayDomain;
+    readonly pointCount?: number;
   },
 ): Dispersion3DMeshSummary {
   const grid = bundle.surfaceGrid;
-  const baseVerts = grid.nKz * grid.nKy;
-  const baseTris = Math.max(0, grid.nKz - 1) * Math.max(0, grid.nKy - 1) * 2;
+  const domain = options.displayDomain ?? resolveDispersion3DDisplayDomain(bundle, {
+    showPssw: options.includeSecondaryBranch,
+    showSimulatedPoints: false,
+  });
+  const pointCount = options.pointCount ?? 0;
+  const baseVerts = domain.showSurface ? grid.nKz * grid.nKy : 0;
+  const baseTris = domain.showSurface ? Math.max(0, grid.nKz - 1) * Math.max(0, grid.nKy - 1) * 2 : 0;
   const hasSecondaryBranch = Boolean(
-    grid.psswFreqGHz && grid.psswFreqGHz.length === baseVerts,
+    domain.showSurface && grid.psswFreqGHz && grid.psswFreqGHz.length === baseVerts,
   );
   const secondaryActive = hasSecondaryBranch && options.includeSecondaryBranch;
-  const vertexCount =
-    baseVerts + (secondaryActive ? baseVerts : 0) + (options.includeF0Plane ? 4 : 0);
-  const triangleCount =
-    baseTris + (secondaryActive ? baseTris : 0) + (options.includeF0Plane ? 2 : 0);
+  const includeF0Plane = domain.showSurface && options.includeF0Plane;
+  const vertexCount = baseVerts + (secondaryActive ? baseVerts : 0) + (includeF0Plane ? 4 : 0) + pointCount * 6;
+  const triangleCount = baseTris + (secondaryActive ? baseTris : 0) + (includeF0Plane ? 2 : 0) + pointCount * 8;
+  const geometryLabel = domain.showSurface ? `${grid.nKz}×${grid.nKy} grid` : `${pointCount} simulation points`;
 
   return {
     vertexCount,
     triangleCount,
     hasSecondaryBranch,
     suggestedFilenameStem: suggestedDispersionFilenameStem(bundle, "3d", options.material),
-    summaryMeta: `${grid.nKz}×${grid.nKy} grid · ${vertexCount.toLocaleString()} vertices · ${triangleCount.toLocaleString()} triangles · f ∈ [${bundle.fMinGHz.toFixed(2)}, ${bundle.fMaxGHz.toFixed(2)}] GHz`,
+    summaryMeta: `${geometryLabel} · ${vertexCount.toLocaleString()} vertices · ${triangleCount.toLocaleString()} triangles · f ∈ [${domain.fMin.toFixed(2)}, ${domain.fMax.toFixed(2)}] GHz`,
   };
 }
 
@@ -308,34 +306,34 @@ export function buildDispersion3DExportTargets(
   const grid = bundle.surfaceGrid;
   const nKz = grid.nKz;
   const nKy = grid.nKy;
-  const kzSpan = Math.max(1e-6, grid.kzMaxRadPerUm - grid.kzMinRadPerUm);
-  const kySpan = Math.max(1e-6, grid.kyMaxRadPerUm - grid.kyMinRadPerUm);
-  const fMin = grid.fMinGHz;
-  const fSpan = Math.max(0.1, grid.fMaxGHz - grid.fMinGHz);
+  const domain = getDispersion3DExportDomain(bundle, options);
+  const fMin = domain.fMin;
+  const fSpan = domain.fMax - fMin;
   const bounds = {
-    kzMin: grid.kzMinRadPerUm,
-    kzSpan,
-    kyMin: grid.kyMinRadPerUm,
-    kySpan,
+    kzMin: domain.kMin,
+    kzSpan: domain.kMax - domain.kMin,
+    kyMin: domain.kyMin,
+    kySpan: domain.kyMax - domain.kyMin,
     fMin,
     fSpan,
   };
 
-  const primaryMesh = triangulateSurfaceGrid(
-    grid.kzAxisRadPerUm,
-    grid.kyAxisRadPerUm,
-    grid.freqGHz,
-    nKz,
-    nKy,
-    bounds,
-    options.coordinateMode,
-  );
+  const targets: Export3DSurfaceGeometryTargetInput[] = [];
+  if (domain.showSurface) {
+    const primaryMesh = triangulateSurfaceGrid(
+      grid.kzAxisRadPerUm,
+      grid.kyAxisRadPerUm,
+      grid.freqGHz,
+      nKz,
+      nKy,
+      bounds,
+      options.coordinateMode,
+    );
 
-  const targets: Export3DSurfaceGeometryTargetInput[] = [
-    {
+    targets.push({
       kind: "surface_geometry",
       id: "dispersion-primary",
-      name: "dispersion_f_kz_ky",
+      name: domain.firstAxis === "k_x" ? "dispersion_f_kx_ky" : "dispersion_f_kz_ky",
       positionsM: primaryMesh.positions,
       indices: primaryMesh.indices,
       field: {
@@ -349,16 +347,16 @@ export function buildDispersion3DExportTargets(
       appearance: {
         colorMode: "scalar",
         colorPalette: "turbo",
-        colorRange: { min: fMin, max: grid.fMaxGHz },
+        colorRange: { min: fMin, max: domain.fMax },
         includeSurface: true,
         includeWireframe: options.includeWireframe,
         opacity: 1,
       },
-    },
-  ];
+    });
+  }
 
   if (
-    options.includeSecondaryBranch &&
+    domain.showSurface && options.includeSecondaryBranch &&
     grid.psswFreqGHz &&
     grid.psswFreqGHz.length === nKz * nKy
   ) {
@@ -388,7 +386,7 @@ export function buildDispersion3DExportTargets(
       appearance: {
         colorMode: "scalar",
         colorPalette: "turbo",
-        colorRange: { min: fMin, max: grid.fMaxGHz },
+        colorRange: { min: fMin, max: domain.fMax },
         includeSurface: true,
         includeWireframe: options.includeWireframe,
         opacity: 0.58,
@@ -396,15 +394,15 @@ export function buildDispersion3DExportTargets(
     });
   }
 
-  if (options.includeF0Plane && Number.isFinite(options.f0GHz)) {
+  if (domain.showSurface && options.includeF0Plane && Number.isFinite(options.f0GHz)) {
     const zVal =
       options.coordinateMode === "physical"
         ? options.f0GHz
         : ((options.f0GHz - fMin) / fSpan) * 1.45 - 0.55;
-    const x0 = options.coordinateMode === "physical" ? grid.kzMinRadPerUm : -1;
-    const x1 = options.coordinateMode === "physical" ? grid.kzMaxRadPerUm : 1;
-    const y0 = options.coordinateMode === "physical" ? grid.kyMinRadPerUm : -1;
-    const y1 = options.coordinateMode === "physical" ? grid.kyMaxRadPerUm : 1;
+    const x0 = options.coordinateMode === "physical" ? domain.kMin : -1;
+    const x1 = options.coordinateMode === "physical" ? domain.kMax : 1;
+    const y0 = options.coordinateMode === "physical" ? domain.kyMin : -1;
+    const y1 = options.coordinateMode === "physical" ? domain.kyMax : 1;
     targets.push({
       kind: "surface_geometry",
       id: "dispersion-f0-plane",
@@ -429,7 +427,7 @@ export function buildDispersion3DExportTargets(
   if (options.includeSimulatedPoints && bundle.simulated1DPoints.length > 0) {
     const simTarget = buildSimulatedPointOctahedraTarget(
       bundle.simulated1DPoints,
-      bundle,
+      domain,
       bounds,
       options.coordinateMode,
     );
@@ -441,31 +439,33 @@ export function buildDispersion3DExportTargets(
   return targets;
 }
 
+function getDispersion3DExportDomain(
+  bundle: ResolvedDispersionBundle,
+  options: Dispersion3DExportMeshOptions,
+): Dispersion3DDisplayDomain {
+  return resolveDispersion3DDisplayDomain(bundle, {
+    showPssw: options.includeSecondaryBranch,
+    showSimulatedPoints: options.includeSimulatedPoints ?? false,
+    fitSimulatedPoints: options.fitSimulatedPoints,
+  });
+}
+
 function buildDispersion3DPlotAnnotations(
   bundle: ResolvedDispersionBundle,
   request: Dispersion3DExportRequest,
 ): Export3DPlotAnnotations {
-  const grid = bundle.surfaceGrid;
+  const domain = getDispersion3DExportDomain(bundle, request);
   const mat = request.material ?? bundle.material;
-  const isOop = bundle.physicsRegime === "oop_fvmsw" || mat.theta_H_deg >= 89.5;
-  const xLabel = !bundle.isAnalyticModel
-    ? "k_x (rad/μm)"
-    : isOop
-      ? "k_z (OOP, rad/μm)"
-      : "k_z (BV, rad/μm)";
-  const yLabel = !bundle.isAnalyticModel
-    ? "k_y (rad/μm)"
-    : isOop
-      ? "k_y (OOP, rad/μm)"
-      : "k_y (DE, rad/μm)";
+  const xLabel = `${domain.firstAxis} (rad/μm)`;
+  const yLabel = "k_y (rad/μm)";
 
   const boxMin: readonly [number, number, number] =
     request.coordinateMode === "physical"
-      ? [grid.kzMinRadPerUm, grid.kyMinRadPerUm, grid.fMinGHz]
+      ? [domain.kMin, domain.kyMin, domain.fMin]
       : [-1, -1, -0.55];
   const boxMax: readonly [number, number, number] =
     request.coordinateMode === "physical"
-      ? [grid.kzMaxRadPerUm, grid.kyMaxRadPerUm, grid.fMaxGHz]
+      ? [domain.kMax, domain.kyMax, domain.fMax]
       : [1, 1, 0.9];
 
   const subtitleParts = [
@@ -483,26 +483,26 @@ function buildDispersion3DPlotAnnotations(
     boxMax,
     xAxis: {
       label: xLabel,
-      domainRange: [grid.kzMinRadPerUm, grid.kzMaxRadPerUm],
+      domainRange: [domain.kMin, domain.kMax],
     },
     yAxis: {
       label: yLabel,
-      domainRange: [grid.kyMinRadPerUm, grid.kyMaxRadPerUm],
+      domainRange: [domain.kyMin, domain.kyMax],
     },
     zAxis: {
       label: "f (GHz)",
-      domainRange: [grid.fMinGHz, grid.fMaxGHz],
+      domainRange: [domain.fMin, domain.fMax],
     },
     colorbar: {
       title: "f (GHz)",
-      min: grid.fMinGHz,
-      max: grid.fMaxGHz,
+      min: domain.fMin,
+      max: domain.fMax,
       unit: "GHz",
       palette: "turbo",
       highlightValue: request.f0GHz,
     },
-    headerTitle: `${bundle.modelMeta.shortName} · f(${bundle.isAnalyticModel ? "k_z, k_y" : "k_x, k_y"})`,
-    headerSubtitle: subtitleParts.join(" · "),
+    headerTitle: `f(${domain.firstAxis}, k_y) · ${bundle.provenanceBadge}`,
+    headerSubtitle: domain.showSurface && bundle.isAnalyticModel ? subtitleParts.join(" · ") : "",
     labelTheme: request.labelTheme ?? "light",
   };
 }
@@ -512,7 +512,7 @@ export async function buildDispersion3DExportResult(
   request: Dispersion3DExportRequest,
 ): Promise<Export3DResult> {
   const targets = buildDispersion3DExportTargets(bundle, request);
-  const grid = bundle.surfaceGrid;
+  const domain = getDispersion3DExportDomain(bundle, request);
   const wantPlotAnnotations =
     Boolean(request.includeAxesAndHud) &&
     (request.format === "glb" || request.format === "gltf");
@@ -525,7 +525,7 @@ export async function buildDispersion3DExportResult(
       materialStyle: "unlit",
       colorMode: "scalar",
       colorPalette: "turbo",
-      colorRange: { min: grid.fMinGHz, max: grid.fMaxGHz },
+      colorRange: { min: domain.fMin, max: domain.fMax },
       includeSurface: true,
       includeWireframe: request.includeWireframe,
       plotAnnotations: wantPlotAnnotations
@@ -539,18 +539,20 @@ export async function buildDispersion3DExportResult(
         axes:
           request.coordinateMode === "physical"
             ? {
-                x: bundle.isAnalyticModel ? "k_z [rad/um]" : "k_x [rad/um]",
+                x: `${domain.firstAxis} [rad/um]`,
                 y: "k_y [rad/um]",
                 z: "f [GHz]",
               }
             : {
-                x: bundle.isAnalyticModel ? "normalized k_z [-1,1]" : "normalized k_x [-1,1]",
+                x: `normalized ${domain.firstAxis} [-1,1]`,
                 y: "normalized k_y [-1,1]",
                 z: "normalized f [-0.55,0.90]",
               },
-        kz_range_rad_per_um: [grid.kzMinRadPerUm, grid.kzMaxRadPerUm],
-        ky_range_rad_per_um: [grid.kyMinRadPerUm, grid.kyMaxRadPerUm],
-        frequency_range_ghz: [grid.fMinGHz, grid.fMaxGHz],
+        first_axis_range_rad_per_um: [domain.kMin, domain.kMax],
+        ...(domain.firstAxis === "k_z" ? { kz_range_rad_per_um: [domain.kMin, domain.kMax] } : {}),
+        reference_azimuth_deg: domain.referenceAzimuthDeg,
+        ky_range_rad_per_um: [domain.kyMin, domain.kyMax],
+        frequency_range_ghz: [domain.fMin, domain.fMax],
         f0_ghz: request.f0GHz,
         ...(request.material
           ? {
@@ -673,12 +675,12 @@ export function renderDispersion3DToContext(
     ctx.fillRect(0, 0, width, height);
   }
 
-  if (!bundle.analyticVisible && bundle.isAnalyticModel) {
+  if (scene.quads.length === 0 && scene.overlaid1DPoints.length === 0) {
     ctx.fillStyle = palette.textMuted;
     ctx.font = `12px ${palette.fontFamily}`;
     ctx.textAlign = "center";
     ctx.fillText(
-      "ANALYTIC MODEL overlay hidden — toggle visibility or load a 2D dispersion dataset",
+      "No visible dispersion layer",
       width * 0.5,
       height * 0.5,
     );
@@ -821,17 +823,8 @@ export function renderDispersion3DToContext(
 
   // 7. Color-coded 3D Axes, Arrowheads, Numeric Tick Marks & Axis Titles (in front of surface)
   if (options.includeAnnotations) {
-    const isOop = bundle.physicsRegime === "oop_fvmsw" || options.thetaHDeg >= 89.5;
-    const axis1Label = !bundle.isAnalyticModel
-      ? "k_x (rad/μm)"
-      : isOop
-        ? "k_z (OOP, rad/μm)"
-        : "k_z (BV, rad/μm)";
-    const axis2Label = !bundle.isAnalyticModel
-      ? "k_y (rad/μm)"
-      : isOop
-        ? "k_y (OOP, rad/μm)"
-        : "k_y (DE, rad/μm)";
+    const axis1Label = `${scene.domain.firstAxis} (rad/μm)`;
+    const axis2Label = "k_y (rad/μm)";
 
     const drawAxisWithTicks = (
       axis: ProjectedDispersion3DScene["cage"]["kzAxis"],
@@ -897,11 +890,13 @@ export function renderDispersion3DToContext(
       mat.waveguideWidthNm != null && mat.waveguideWidthNm > 0
         ? ` · w=${Math.round(mat.waveguideWidthNm)} nm`
         : "";
-    const line1 = `${bundle.modelMeta.shortName} · d=${formatScientificNumber(mat.d_nm, 1)} nm · μ₀H₀=${formatScientificNumber(mat.H0_mT, 0)} mT${wgSuffix}`;
+    const line1 = scene.domain.showSurface && bundle.isAnalyticModel
+      ? `${bundle.modelMeta.shortName} model · d=${formatScientificNumber(mat.d_nm, 1)} nm · μ₀H₀=${formatScientificNumber(mat.H0_mT, 0)} mT${wgSuffix}`
+      : bundle.provenanceBadge;
     const line2 =
       scene.clipped1DPointCount > 0
-        ? `Az ${Math.round(options.camera.azimuthDeg)}° · El ${Math.round(options.camera.elevationDeg)}° · ${scene.clipped1DPointCount} sim pts outside k-box (use Exchange)`
-        : `Az ${Math.round(options.camera.azimuthDeg)}° · El ${Math.round(options.camera.elevationDeg)}° · k_z ∈ [${formatScientificNumber(bundle.surfaceGrid.kzMinRadPerUm, 0)}, ${formatScientificNumber(bundle.surfaceGrid.kzMaxRadPerUm, 0)}] rad/μm`;
+        ? `Az ${Math.round(options.camera.azimuthDeg)}° · El ${Math.round(options.camera.elevationDeg)}° · ${scene.clipped1DPointCount} points outside view`
+        : `Az ${Math.round(options.camera.azimuthDeg)}° · El ${Math.round(options.camera.elevationDeg)}° · ${scene.domain.firstAxis} ∈ [${formatScientificNumber(scene.domain.kMin, 0)}, ${formatScientificNumber(scene.domain.kMax, 0)}] rad/μm`;
 
     ctx.save();
     ctx.font = `600 10px ${palette.fontFamily}`;
@@ -940,7 +935,7 @@ export function renderDispersion3DToContext(
       {
         end: tp(0.96, 0, 0),
         color: axisXColor,
-        tag: bundle.isAnalyticModel ? "k_z" : "k_x",
+        tag: scene.domain.firstAxis,
       },
       { end: tp(0, 0.96, 0), color: axisYColor, tag: "k_y" },
       { end: tp(0, 0, 0.96), color: axisZColor, tag: "f" },
@@ -969,7 +964,7 @@ export function renderDispersion3DToContext(
   }
 
   // 8. 3D Slab & H_0 Field Gizmo Inset (top-right corner)
-  if (options.includeGizmo) {
+  if (options.includeGizmo && scene.domain.showSurface && bundle.isAnalyticModel) {
     const gizmoSize = 68;
     const gx = width - gizmoSize - 10;
     const gy = 10;
@@ -1020,7 +1015,7 @@ export function renderDispersion3DToContext(
   }
 
   // 9. Frequency Colorbar Legend HUD (bottom-right, visible in both live 3D view & PNG export)
-  if (options.includeColorbar && options.includeAnnotations) {
+  if (scene.domain.showSurface && options.includeColorbar && options.includeAnnotations) {
     const barW = Math.min(164, Math.max(96, width * 0.26));
     const barH = 9;
     const boxPad = 8;
@@ -1050,8 +1045,8 @@ export function renderDispersion3DToContext(
     ctx.strokeRect(bx + boxPad, barTop, barW, barH);
 
     // Active f0 slice marker on colorbar
-    const fSpan = Math.max(1e-6, bundle.fMaxGHz - bundle.fMinGHz);
-    const f0Frac = Math.max(0, Math.min(1, (bundle.defaultF0GHz - bundle.fMinGHz) / fSpan));
+    const fSpan = Math.max(1e-6, scene.domain.fMax - scene.domain.fMin);
+    const f0Frac = Math.max(0, Math.min(1, (bundle.defaultF0GHz - scene.domain.fMin) / fSpan));
     const f0X = bx + boxPad + f0Frac * barW;
     ctx.strokeStyle = accentMauve;
     ctx.lineWidth = 2;
@@ -1064,15 +1059,15 @@ export function renderDispersion3DToContext(
     ctx.font = `9px ${palette.monoFontFamily}`;
     ctx.textBaseline = "top";
     ctx.textAlign = "left";
-    ctx.fillText(formatScientificNumber(bundle.fMinGHz, 1), bx + boxPad, barTop + barH + 3);
+    ctx.fillText(formatScientificNumber(scene.domain.fMin, 1), bx + boxPad, barTop + barH + 3);
     ctx.textAlign = "center";
     ctx.fillText(
-      formatScientificNumber(0.5 * (bundle.fMinGHz + bundle.fMaxGHz), 1),
+      formatScientificNumber(0.5 * (scene.domain.fMin + scene.domain.fMax), 1),
       bx + boxPad + barW * 0.5,
       barTop + barH + 3,
     );
     ctx.textAlign = "right";
-    ctx.fillText(formatScientificNumber(bundle.fMaxGHz, 1), bx + boxPad + barW, barTop + barH + 3);
+    ctx.fillText(formatScientificNumber(scene.domain.fMax, 1), bx + boxPad + barW, barTop + barH + 3);
   }
 
   ctx.restore();
@@ -1087,6 +1082,8 @@ export async function renderDispersion3DPngBlob(params: {
   readonly showBaseIfcs: boolean;
   readonly f0GHz: number;
   readonly selectedPoint: DispersionSelectedPoint | null;
+  readonly showSimulatedPoints?: boolean;
+  readonly fitSimulatedPoints?: boolean;
   readonly thetaHDeg: number;
   readonly themeAnchor: HTMLElement | null;
   readonly pngOptions: Pick<
@@ -1122,6 +1119,8 @@ export async function renderDispersion3DPngBlob(params: {
       showBaseIfcs: params.showBaseIfcs,
       f0GHz: params.f0GHz,
       selectedPoint: params.selectedPoint,
+      showSimulatedPoints: params.showSimulatedPoints,
+      fitSimulatedPoints: params.fitSimulatedPoints,
     },
   );
   renderDispersion3DToContext(
@@ -1153,6 +1152,8 @@ export async function exportDispersion3DPngFile(params: {
   readonly showBaseIfcs: boolean;
   readonly f0GHz: number;
   readonly selectedPoint: DispersionSelectedPoint | null;
+  readonly showSimulatedPoints?: boolean;
+  readonly fitSimulatedPoints?: boolean;
   readonly thetaHDeg: number;
   readonly themeAnchor: HTMLElement | null;
   readonly pngOptions: PlotPngExportOptions;
@@ -1169,6 +1170,8 @@ export async function exportDispersion3DPngFile(params: {
 
 export interface Ifc2DRenderOptions {
   readonly background: PlotPngBackground;
+  readonly showHeatmap?: boolean;
+  readonly showContours?: boolean;
   readonly showVgArrows: boolean;
   readonly showCaustics: boolean;
   readonly showDmiGhost: boolean;
@@ -1229,7 +1232,7 @@ export function renderIfc2DToContext(
   ctx.clip();
 
   if (
-    bundle.simulatedIfcSliceValues &&
+    options.showHeatmap !== false && bundle.simulatedIfcSliceValues &&
     bundle.simulatedIfcSliceValues.length === grid.nKz * grid.nKy &&
     grid.nKz >= 2 &&
     grid.nKy >= 2
@@ -1265,7 +1268,7 @@ export function renderIfc2DToContext(
   ctx.stroke();
   ctx.setLineDash([]);
 
-  for (const contour of bundle.contours) {
+  for (const contour of options.showContours === false ? [] : bundle.contours) {
     ctx.beginPath();
     ctx.strokeStyle = palette.borderControl;
     ctx.globalAlpha = 0.45;
@@ -1291,14 +1294,16 @@ export function renderIfc2DToContext(
     ctx.setLineDash([]);
   }
 
-  ctx.beginPath();
-  ctx.strokeStyle = accentMauve;
-  ctx.lineWidth = 2.1;
-  for (const seg of bundle.activeF0Contour.segments) {
-    ctx.moveTo(toCanvasX(seg.a[0]), toCanvasY(seg.a[1]));
-    ctx.lineTo(toCanvasX(seg.b[0]), toCanvasY(seg.b[1]));
+  if (options.showContours !== false) {
+    ctx.beginPath();
+    ctx.strokeStyle = accentMauve;
+    ctx.lineWidth = 2.1;
+    for (const seg of bundle.activeF0Contour.segments) {
+      ctx.moveTo(toCanvasX(seg.a[0]), toCanvasY(seg.a[1]));
+      ctx.lineTo(toCanvasX(seg.b[0]), toCanvasY(seg.b[1]));
+    }
+    ctx.stroke();
   }
-  ctx.stroke();
 
   if (options.showVgArrows && bundle.activeF0Contour.segments.length > 0) {
     const segs = bundle.activeF0Contour.segments;
@@ -1425,6 +1430,8 @@ export async function exportIfc2DPngFile(params: {
   readonly bundle: ResolvedDispersionBundle;
   readonly cssWidth: number;
   readonly cssHeight: number;
+  readonly showHeatmap?: boolean;
+  readonly showContours?: boolean;
   readonly showVgArrows: boolean;
   readonly showCaustics: boolean;
   readonly showDmiGhost: boolean;
@@ -1452,6 +1459,8 @@ export async function exportIfc2DPngFile(params: {
   const palette = resolveScientificChartPalette(params.themeAnchor);
   renderIfc2DToContext(ctx, params.bundle, params.cssWidth, params.cssHeight, palette, {
     background: params.pngOptions.background,
+    showHeatmap: params.showHeatmap,
+    showContours: params.showContours,
     showVgArrows: params.showVgArrows,
     showCaustics: params.showCaustics,
     showDmiGhost: params.showDmiGhost,

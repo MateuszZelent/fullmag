@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { groupBlochDispersionBands, parseNativeBlochDispersionPayload } from "./blochDispersionLoader";
+import {
+  groupBlochDispersionBands,
+  loadNativeBlochDispersionForSource,
+  parseNativeBlochDispersionPayload,
+} from "./blochDispersionLoader";
 import {
   computeBlochPathCoordinatesRadPerUm,
   extractFourierModePeaksFromPayload,
@@ -138,6 +142,14 @@ describe("eigenWavevector domain helpers", () => {
     expect(collinear.isCollinear).toBe(true);
     expect(collinear.axisLabel).toBe("k_x (rad/μm)");
     expect(collinear.coordsRadPerUm).toEqual([-10, 0, 15]);
+    const negativeX = computeBlochPathCoordinatesRadPerUm([[1e6, 0, 0], [0, 0, 0]]);
+    expect(negativeX.directionUnit).toEqual([1, 0, 0]);
+
+    const barelyBent = computeBlochPathCoordinatesRadPerUm([
+      [0, 0, 0], [1e6, 0, 0], [2e6, 1e4, 0],
+    ]);
+    expect(barelyBent.isCollinear).toBe(false);
+    expect(barelyBent.coordinatesKind).toBe("path_arclength");
 
     const bent = computeBlochPathCoordinatesRadPerUm([
       [0, 0, 0],
@@ -148,6 +160,15 @@ describe("eigenWavevector domain helpers", () => {
     expect(bent.isCollinear).toBe(false);
     expect(bent.axisLabel).toBe("k-path s (rad/μm)");
     expect(bent.coordsRadPerUm).toEqual([0, 3, 6, 9]);
+
+    const retraced = computeBlochPathCoordinatesRadPerUm(
+      [[0, 0, 0], [1e6, 0, 0], [0, 0, 0]],
+      { preserveTraversal: true },
+    );
+    expect(retraced.isCollinear).toBe(true);
+    expect(retraced.coordinatesKind).toBe("path_arclength");
+    expect(retraced.axisLabel).toBe("k-path s (rad/μm)");
+    expect(retraced.coordsRadPerUm).toEqual([0, 1, 2]);
   });
 
   it("preserves per-sample field indices and tracked branches across a crossing", () => {
@@ -172,8 +193,103 @@ describe("eigenWavevector domain helpers", () => {
         modes: [{ raw_mode_index: 35, frequency_hz: 3e9, mode_field_available: true }],
       })),
     });
-    expect(native?.branchCount).toBe(1);
+    expect(native?.branchCount).toBe(0);
+    expect(native?.branchTracking).toBe("untracked");
     expect(native?.modes[1]?.quantityId).toBe("analysis:eigen:sample-0001:mode-0035");
+  });
+
+
+  it("refuses an unscoped run with multiple eigensolve datasets", async () => {
+    let itemPageCalls = 0;
+    const payload = await loadNativeBlochDispersionForSource(
+      {
+        kind: "saved-run",
+        id: "run:ambiguous-bloch",
+        runId: "ambiguous-bloch",
+        label: "Ambiguous Bloch run",
+      },
+      {
+        fetchDatasets: async () => ({
+          run_id: "ambiguous-bloch",
+          items: ["stage-a", "stage-b"].map((stageId) => ({
+            dataset_id: `dataset-${stageId}`,
+            run_id: "ambiguous-bloch",
+            stage_id: stageId,
+            product_kind: "modal_eigen",
+          })),
+        } as never),
+        fetchDatasetItems: async () => {
+          itemPageCalls += 1;
+          return null as never;
+        },
+      },
+    );
+    expect(payload).toBeNull();
+    expect(itemPageCalls).toBe(0);
+  });
+
+  it("loads all scoped Bloch dataset pages beyond 4000 items when legacy pages omit counts", async () => {
+    const itemCount = 4001;
+    let pageCalls = 0;
+    const payload = await loadNativeBlochDispersionForSource(
+      {
+        kind: "saved-run",
+        id: "run:long-bloch",
+        runId: "long-bloch",
+        folderPath: "/results/long-bloch",
+        projectId: "project-long-bloch",
+        label: "Long Bloch run",
+        discretization: "fem",
+      },
+      {
+        datasetId: "bloch-dataset",
+        stageId: "bloch-stage",
+        fetchDatasets: async () => ({
+          run_id: "long-bloch",
+          items: [{
+            dataset_id: "bloch-dataset",
+            run_id: "long-bloch",
+            stage_id: "bloch-stage",
+            product_kind: "modal_eigen",
+          }, {
+            dataset_id: "other-dataset",
+            run_id: "long-bloch",
+            stage_id: "other-stage",
+            product_kind: "modal_eigen",
+          }],
+        } as never),
+        fetchDatasetItems: async (_runId, _datasetId, query) => {
+          pageCalls += 1;
+          const start = query?.cursor ? Number(query.cursor) : 0;
+          const end = Math.min(itemCount, start + 200);
+          const items = Array.from({ length: end - start }, (_, offset) => {
+            const sampleIndex = start + offset;
+            return {
+              item_id: `item-${sampleIndex}`,
+              sample_id: `sample-${sampleIndex}`,
+              sample_index: sampleIndex,
+              mode_index: 0,
+              k_vector: [sampleIndex * 1e3, 0, 0],
+              frequency_hz: 1e9 + sampleIndex,
+            };
+          });
+          return {
+            run_id: "long-bloch",
+            dataset_id: "bloch-dataset",
+            items,
+            ...(end < itemCount ? { next_cursor: String(end) } : {}),
+          } as never;
+        },
+      },
+    );
+    expect(pageCalls).toBe(21);
+    expect(payload?.modes).toHaveLength(itemCount);
+    expect(payload).toMatchObject({
+      datasetId: "bloch-dataset",
+      stageId: "bloch-stage",
+      branchCount: 0,
+      branchTracking: "untracked",
+    });
   });
 
   it("parses multi-k Bloch dispersion payloads and returns null for single-k k=0 FMR runs", () => {
@@ -234,4 +350,72 @@ describe("eigenWavevector domain helpers", () => {
     expect(multiK!.modes[1]!.kVectorRadPerM).toEqual([0, 5e6, 0]);
     expect(multiK!.modes[1]!.quantityId).toBe("analysis:eigen:sample-0001:mode-0000");
   });
+  it("decodes v2 Fourier spectra and retains exact full-vector mirror identity", () => {
+    const v2 = {
+      schema_version: "eigen_fourier_spectrum.v2",
+      weighting: "fem_volume",
+      normalization: "v2_volume_weighted_mean",
+      phase_convention: "exp_minus_i_k_dot_r_minus_r0",
+      k_vectors_rad_per_m: [[-10e6, 20e6, 0], [10e6, 20e6, 0]],
+      modes: [{ mode_index: 2, intensity_total: [0.1, 1.0] }],
+    };
+    const extracted = extractFourierModePeaksFromPayload(v2);
+    expect(extracted?.axisLabel).toBe("k_x");
+    expect(extracted?.coordinatesKind).toBe("signed_projection");
+    const peak = extracted!.peaksByModeIndex.get(2)!;
+    expect(peak.peakKVectorRadPerM).toEqual([10e6, 20e6, 0]);
+    // Same scalar x projection with a transverse offset is not the physical vector -k.
+    expect(peak.isStandingMirrorPair).toBe(false);
+    expect(peak.secondaryPeakKVectorRadPerM).toBeNull();
+  });
+
+  it("uses affine-line displacement to classify a signed k projection", () => {
+    const offsetLine = computeBlochPathCoordinatesRadPerUm([
+      [7e6, 5e6, 0],
+      [10e6, 5e6, 0],
+      [15e6, 5e6, 0],
+    ]);
+    expect(offsetLine.isCollinear).toBe(true);
+    expect(offsetLine.coordinatesKind).toBe("signed_projection");
+    expect(offsetLine.axisLabel).toBe("k_x (rad/μm)");
+    expect(offsetLine.coordsRadPerUm).toEqual([7, 10, 15]);
+    expect(offsetLine.directionUnit).toEqual([1, 0, 0]);
+    expect(offsetLine.originRadPerM).toEqual([7e6, 5e6, 0]);
+  });
+
+  it("does not infer branch identity from repeated local mode indices", () => {
+    const parsed = parseNativeBlochDispersionPayload({
+      items: [0, 1].map((sample) => ({
+        sample_id: `sample-${sample}`,
+        sample_index: sample,
+        k_vector: [sample * 1e6, 0, 0],
+        mode_index: 0,
+        frequency_hz: (1 + sample) * 1e9,
+        field_ref: {},
+      })),
+    });
+    expect(parsed?.branchTracking).toBe("untracked");
+    expect(parsed?.branchCount).toBe(0);
+    expect(parsed?.modes.every((mode) => mode.branchId === undefined && !mode.hasSpatialVector)).toBe(true);
+    const bands = groupBlochDispersionBands(parsed!.modes);
+    expect(bands).toHaveLength(1);
+    expect(bands[0]?.tracked).toBe(false);
+    expect(bands[0]?.modes).toHaveLength(2);
+  });
+
+  it("rejects inconsistent sample identities and a repeated single-k dataset", () => {
+    expect(parseNativeBlochDispersionPayload({
+      items: [
+        { sample_id: "same", sample_index: 0, k_vector: [0, 0, 0], mode_index: 0, frequency_hz: 1e9 },
+        { sample_id: "same", sample_index: 1, k_vector: [1e6, 0, 0], mode_index: 0, frequency_hz: 1.1e9 },
+      ],
+    })).toBeNull();
+    expect(parseNativeBlochDispersionPayload({
+      items: [
+        { sample_id: "k0", sample_index: 0, k_vector: [1e6, 0, 0], mode_index: 0, frequency_hz: 1e9 },
+        { sample_id: "k1", sample_index: 1, k_vector: [1e6, 0, 0], mode_index: 0, frequency_hz: 1.1e9 },
+      ],
+    })).toBeNull();
+  });
+
 });

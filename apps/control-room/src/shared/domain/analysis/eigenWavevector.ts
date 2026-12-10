@@ -13,16 +13,20 @@ export const EIGEN_ZERO_K_TOL_RAD_PER_M = 1e-12;
 
 export type EigenWavevectorProvenance = "bloch" | "fourier-peak";
 
-export type WavevectorAxisLabel = "k_x" | "k_y" | "k_z" | "k";
+export type WavevectorAxisLabel = "k_x" | "k_y" | "k_z" | "k" | "k-path s";
+export type WavevectorCoordinateKind = "signed_projection" | "path_arclength";
 
 export interface FourierModePeakSummary {
   readonly modeIndex: number;
   readonly axisLabel: WavevectorAxisLabel;
-  readonly axisUnit: readonly [number, number, number];
-  /** Signed projected wavevector at maximum Fourier power (rad/um). */
+  readonly axisUnit: readonly [number, number, number] | null;
+  readonly coordinatesKind?: WavevectorCoordinateKind;
+  /** Coordinate at maximum Fourier power: signed k projection or path arclength (rad/um). */
   readonly peakKRadPerUm: number;
   /** Full 3D wavevector at maximum Fourier power (rad/m). */
   readonly peakKVectorRadPerM: readonly [number, number, number];
+  /** Exact sampled wavevector of the opposite-k partner when present (rad/m). */
+  readonly secondaryPeakKVectorRadPerM?: readonly [number, number, number] | null;
   readonly peakIntensity: number;
   /** Opposite-sign mirror peak coordinate (rad/um) when significant for standing waves. */
   readonly secondaryPeakKRadPerUm: number | null;
@@ -32,7 +36,8 @@ export interface FourierModePeakSummary {
 
 export interface ExtractedFourierModePeaks {
   readonly axisLabel: WavevectorAxisLabel;
-  readonly axisUnit: readonly [number, number, number];
+  readonly axisUnit: readonly [number, number, number] | null;
+  readonly coordinatesKind: WavevectorCoordinateKind;
   readonly kMinRadPerUm: number;
   readonly kMaxRadPerUm: number;
   readonly kPointCount: number;
@@ -83,17 +88,19 @@ export function extractFourierModePeaksFromPayload(
 ): ExtractedFourierModePeaks | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
-  if (obj.schema_version !== "eigen_fourier_spectrum.v1") return null;
+  if (
+    obj.schema_version !== "eigen_fourier_spectrum.v1" &&
+    obj.schema_version !== "eigen_fourier_spectrum.v2"
+  ) return null;
   const rawK = obj.k_vectors_rad_per_m;
   const rawModes = obj.modes;
-  if (!Array.isArray(rawK) || rawK.length < 2 || !Array.isArray(rawModes) || rawModes.length === 0) {
+  if (!Array.isArray(rawK) || rawK.length === 0 || !Array.isArray(rawModes) || rawModes.length === 0) {
     return null;
   }
 
   const kVectors: [number, number, number][] = [];
-  for (let i = 0; i < rawK.length; i += 1) {
-    const entry = rawK[i];
-    if (!Array.isArray(entry) || entry.length < 3) return null;
+  for (const entry of rawK) {
+    if (!Array.isArray(entry) || entry.length !== 3) return null;
     const kx = Number(entry[0]);
     const ky = Number(entry[1]);
     const kz = Number(entry[2]);
@@ -101,22 +108,16 @@ export function extractFourierModePeaksFromPayload(
     kVectors.push([kx, ky, kz]);
   }
 
-  const firstK = kVectors[0]!;
-  const lastK = kVectors[kVectors.length - 1]!;
-  const { axisLabel, axisUnit } = classifyWavevectorAxis(
-    lastK[0] - firstK[0],
-    lastK[1] - firstK[1],
-    lastK[2] - firstK[2],
-  );
-  const [ux, uy, uz] = axisUnit;
-
-  const kAxisRadPerUm: number[] = new Array(kVectors.length);
+  const path = computeBlochPathCoordinatesRadPerUm(kVectors);
+  const axisLabel: WavevectorAxisLabel =
+    path.coordinatesKind === "path_arclength" ? "k-path s" :
+      path.axisLabel.startsWith("k_x") ? "k_x" :
+        path.axisLabel.startsWith("k_y") ? "k_y" :
+          path.axisLabel.startsWith("k_z") ? "k_z" : "k";
+  const kAxisRadPerUm = path.coordsRadPerUm;
   let kMinRadPerUm = Number.POSITIVE_INFINITY;
   let kMaxRadPerUm = Number.NEGATIVE_INFINITY;
-  for (let j = 0; j < kVectors.length; j += 1) {
-    const kv = kVectors[j]!;
-    const coord = (kv[0] * ux + kv[1] * uy + kv[2] * uz) * 1e-6;
-    kAxisRadPerUm[j] = coord;
+  for (const coord of kAxisRadPerUm) {
     if (coord < kMinRadPerUm) kMinRadPerUm = coord;
     if (coord > kMaxRadPerUm) kMaxRadPerUm = coord;
   }
@@ -129,8 +130,8 @@ export function extractFourierModePeaksFromPayload(
     const total = rec.intensity_total;
     if (!Array.isArray(total) || total.length !== kVectors.length) continue;
 
-    const modeIndex = Number.isFinite(Number(rec.mode_index))
-      ? Math.trunc(Number(rec.mode_index))
+    const modeIndex = Number.isSafeInteger(Number(rec.mode_index)) && Number(rec.mode_index) >= 0
+      ? Number(rec.mode_index)
       : i;
 
     let bestIdx = 0;
@@ -148,25 +149,37 @@ export function extractFourierModePeaksFromPayload(
     const peakKRadPerUm = kAxisRadPerUm[bestIdx] ?? 0;
     const peakKVectorRadPerM = kVectors[bestIdx]!;
 
-    // Detect mirror opposite-sign standing-wave peak when primary peak is away from k = 0.
+    // A mirror is a sampled vector near the exact physical opposite -k, not merely
+    // any strong point with a negative scalar coordinate.
     let secondaryPeakKRadPerUm: number | null = null;
+    let secondaryPeakKVectorRadPerM: readonly [number, number, number] | null = null;
     let isStandingMirrorPair = false;
-    if (Math.abs(peakKRadPerUm) > 0.25) {
-      const wantNegative = peakKRadPerUm > 0;
+    const peakNorm = Math.hypot(...peakKVectorRadPerM);
+    if (path.coordinatesKind === "signed_projection" && peakNorm > 0) {
+      const oppositeTolerance = Math.max(1e-6, peakNorm * 1e-6);
       let oppIdx = -1;
       let oppVal = -1;
+      let oppDistance = Number.POSITIVE_INFINITY;
       for (let j = 0; j < kVectors.length; j += 1) {
-        const coord = kAxisRadPerUm[j]!;
-        if ((wantNegative && coord >= -0.25) || (!wantNegative && coord <= 0.25)) continue;
-        const v = Number(total[j]);
-        const clean = Number.isFinite(v) && v > 0 ? v : 0;
-        if (clean > oppVal) {
+        if (j === bestIdx) continue;
+        const candidate = kVectors[j]!;
+        const distance = Math.hypot(
+          candidate[0] + peakKVectorRadPerM[0],
+          candidate[1] + peakKVectorRadPerM[1],
+          candidate[2] + peakKVectorRadPerM[2],
+        );
+        if (distance > oppositeTolerance) continue;
+        const value = Number(total[j]);
+        const clean = Number.isFinite(value) && value > 0 ? value : 0;
+        if (clean > oppVal || (clean === oppVal && distance < oppDistance)) {
           oppVal = clean;
           oppIdx = j;
+          oppDistance = distance;
         }
       }
       if (oppIdx >= 0 && oppVal >= bestVal * 0.5) {
         secondaryPeakKRadPerUm = kAxisRadPerUm[oppIdx] ?? null;
+        secondaryPeakKVectorRadPerM = kVectors[oppIdx]!;
         isStandingMirrorPair = true;
       }
     }
@@ -174,9 +187,11 @@ export function extractFourierModePeaksFromPayload(
     peaksByModeIndex.set(modeIndex, {
       modeIndex,
       axisLabel,
-      axisUnit,
+      axisUnit: path.directionUnit,
+      coordinatesKind: path.coordinatesKind,
       peakKRadPerUm,
       peakKVectorRadPerM,
+      secondaryPeakKVectorRadPerM,
       peakIntensity: bestVal,
       secondaryPeakKRadPerUm,
       isStandingMirrorPair,
@@ -186,7 +201,8 @@ export function extractFourierModePeaksFromPayload(
   if (peaksByModeIndex.size === 0) return null;
   return {
     axisLabel,
-    axisUnit,
+    axisUnit: path.directionUnit,
+    coordinatesKind: path.coordinatesKind,
     kMinRadPerUm,
     kMaxRadPerUm,
     kPointCount: kVectors.length,
@@ -260,7 +276,7 @@ export function formatBlochWavevector(
 }
 
 export function formatFourierPeakWavevector(
-  peak: Pick<FourierModePeakSummary, "axisLabel" | "peakKRadPerUm" | "secondaryPeakKRadPerUm" | "isStandingMirrorPair">,
+  peak: Pick<FourierModePeakSummary, "axisLabel" | "peakKRadPerUm" | "secondaryPeakKRadPerUm" | "isStandingMirrorPair"> & { readonly coordinatesKind?: WavevectorCoordinateKind },
   options: {
     readonly compact?: boolean;
     readonly decimals?: number;
@@ -269,10 +285,11 @@ export function formatFourierPeakWavevector(
 ): string {
   const { compact = false, decimals = 1, includeK0Context = false } = options;
   const valStr = formatSignedWavevectorScalar(peak.peakKRadPerUm, decimals);
+  const coordLabel = peak.coordinatesKind === "path_arclength" ? "s" : `${peak.axisLabel}*`;
   if (compact) {
-    return `${peak.axisLabel}* ${valStr}`;
+    return `${coordLabel} ${valStr}`;
   }
-  const base = `FT ${peak.axisLabel}* = ${valStr}${THIN_SPACE}rad/μm`;
+  const base = `FT ${coordLabel} = ${valStr}${THIN_SPACE}rad/μm`;
   const mirrorNote =
     includeK0Context && peak.isStandingMirrorPair && peak.secondaryPeakKRadPerUm != null
       ? ` (mirror ${formatSignedWavevectorScalar(peak.secondaryPeakKRadPerUm, decimals)})`
@@ -346,81 +363,136 @@ export function getModeWavevectorSortKey(input: {
 }
 
 /**
- * Computes a 1D plotting coordinate (rad/um) for a sequence of Bloch wavevectors:
- * - If collinear along a single direction, returns signed coordinate along that line.
- * - If multi-segment (e.g. Γ -> BV -> Γ -> DE), returns cumulative path arc length `s`.
+ * Computes a 1D plotting coordinate (rad/um) for sampled wavevectors.
+ * Fourier grids use signed projections for collinear, unordered samples; ordered Bloch
+ * paths can set `preserveTraversal` so a retraced segment gets cumulative arclength `s`.
+ * Geometrically non-collinear paths always use cumulative arclength.
  */
-export function computeBlochPathCoordinatesRadPerUm(
-  kVectors: readonly (readonly [number, number, number])[],
-): {
+export interface WavevectorPathCoordinates {
   readonly axisLabel: string;
   readonly isCollinear: boolean;
+  readonly coordinatesKind: WavevectorCoordinateKind;
   readonly coordsRadPerUm: readonly number[];
-} {
-  if (kVectors.length === 0) {
-    return { axisLabel: "k (rad/μm)", isCollinear: true, coordsRadPerUm: [] };
-  }
-  if (kVectors.length === 1) {
-    const kv = kVectors[0]!;
-    const mag = Math.hypot(kv[0], kv[1], kv[2]) * 1e-6;
-    return { axisLabel: "k (rad/μm)", isCollinear: true, coordsRadPerUm: [mag] };
-  }
+  readonly directionUnit: readonly [number, number, number] | null;
+  readonly originRadPerM: readonly [number, number, number] | null;
+}
 
-  // Check collinearity via first non-zero displacement vector
+export function computeBlochPathCoordinatesRadPerUm(
+  kVectors: readonly (readonly [number, number, number])[],
+  options: { readonly preserveTraversal?: boolean } = {},
+): WavevectorPathCoordinates {
+  if (kVectors.length === 0) {
+    return {
+      axisLabel: "k (rad/μm)",
+      isCollinear: true,
+      coordinatesKind: "path_arclength",
+      coordsRadPerUm: [],
+      directionUnit: null,
+      originRadPerM: null,
+    };
+  }
+  const origin = kVectors[0]!;
   let dirX = 0;
   let dirY = 0;
   let dirZ = 0;
+  let directionFound = false;
   for (let i = 1; i < kVectors.length; i += 1) {
-    const dx = kVectors[i]![0] - kVectors[0]![0];
-    const dy = kVectors[i]![1] - kVectors[0]![1];
-    const dz = kVectors[i]![2] - kVectors[0]![2];
-    const n = Math.hypot(dx, dy, dz);
-    if (n > EIGEN_ZERO_K_TOL_RAD_PER_M) {
-      dirX = dx / n;
-      dirY = dy / n;
-      dirZ = dz / n;
+    const dx = kVectors[i]![0] - origin[0];
+    const dy = kVectors[i]![1] - origin[1];
+    const dz = kVectors[i]![2] - origin[2];
+    const norm = Math.hypot(dx, dy, dz);
+    if (norm > EIGEN_ZERO_K_TOL_RAD_PER_M) {
+      dirX = dx / norm;
+      dirY = dy / norm;
+      dirZ = dz / norm;
+      directionFound = true;
       break;
     }
   }
 
-  const hasDir = Math.hypot(dirX, dirY, dirZ) > 0.5;
-  let collinear = hasDir;
-  if (hasDir) {
-    // Canonicalize positive axis direction when aligned with +x/+y/+z
-    if (Math.abs(dirX) >= 0.98 && dirX < 0) {
-      dirX = -dirX;
-      dirY = -dirY;
-      dirZ = -dirZ;
-    } else if (Math.abs(dirY) >= 0.98 && dirY < 0) {
-      dirX = -dirX;
-      dirY = -dirY;
-      dirZ = -dirZ;
-    } else if (Math.abs(dirZ) >= 0.98 && dirZ < 0) {
-      dirX = -dirX;
-      dirY = -dirY;
-      dirZ = -dirZ;
-    }
+  // A single repeated nonzero k point still has a radial direction, but no signed
+  // sweep. Use arclength semantics for that degenerate grid rather than inventing -k.
+  if (!directionFound && Math.hypot(origin[0], origin[1], origin[2]) > EIGEN_ZERO_K_TOL_RAD_PER_M) {
+    const norm = Math.hypot(origin[0], origin[1], origin[2]);
+    dirX = origin[0] / norm;
+    dirY = origin[1] / norm;
+    dirZ = origin[2] / norm;
+    directionFound = true;
+  }
 
-    for (let i = 0; i < kVectors.length; i += 1) {
-      const kv = kVectors[i]!;
-      const norm = Math.hypot(kv[0], kv[1], kv[2]);
-      if (norm <= EIGEN_ZERO_K_TOL_RAD_PER_M) continue;
-      const proj = kv[0] * dirX + kv[1] * dirY + kv[2] * dirZ;
-      const perp = Math.hypot(kv[0] - proj * dirX, kv[1] - proj * dirY, kv[2] - proj * dirZ);
-      if (perp > norm * 0.02 + 1e-6) {
+  if (directionFound) {
+    // Canonicalize signed coordinates for coordinate-aligned axes.
+    if (Math.abs(dirX) >= 0.98 && dirX < 0) {
+      dirX = -dirX; dirY = -dirY; dirZ = -dirZ;
+    } else if (Math.abs(dirY) >= 0.98 && dirY < 0) {
+      dirX = -dirX; dirY = -dirY; dirZ = -dirZ;
+    } else if (Math.abs(dirZ) >= 0.98 && dirZ < 0) {
+      dirX = -dirX; dirY = -dirY; dirZ = -dirZ;
+    }
+  }
+
+  let collinear = directionFound;
+  if (directionFound) {
+    let pathScale = 0;
+    for (const kv of kVectors) {
+      pathScale = Math.max(pathScale, Math.hypot(kv[0] - origin[0], kv[1] - origin[1], kv[2] - origin[2]));
+    }
+    for (const kv of kVectors) {
+      const dx = kv[0] - origin[0];
+      const dy = kv[1] - origin[1];
+      const dz = kv[2] - origin[2];
+      const projection = dx * dirX + dy * dirY + dz * dirZ;
+      const perpendicular = Math.hypot(
+        dx - projection * dirX,
+        dy - projection * dirY,
+        dz - projection * dirZ,
+      );
+      // Keep genuine small-angle curvature as a path; 2% would collapse distinct k vectors.
+      if (perpendicular > Math.max(1e-6, Math.max(pathScale, 1) * 1e-8)) {
         collinear = false;
         break;
       }
     }
+  } else {
+    collinear = true;
   }
 
-  if (collinear) {
-    const { axisLabel } = classifyWavevectorAxis(dirX, dirY, dirZ);
-    const coords = kVectors.map((kv) => (kv[0] * dirX + kv[1] * dirY + kv[2] * dirZ) * 1e-6);
+  const rawDirection = directionFound ? [dirX, dirY, dirZ] : null;
+  const directionUnit = rawDirection
+    ? rawDirection.map((value) => value === 0 ? 0 : value) as [number, number, number]
+    : null;
+  let turnsBack = false;
+  if (options.preserveTraversal && collinear && directionUnit) {
+    let previousStepSign = 0;
+    let pathScale = 1;
+    for (const kv of kVectors) {
+      pathScale = Math.max(pathScale, Math.hypot(kv[0] - origin[0], kv[1] - origin[1], kv[2] - origin[2]));
+    }
+    const stepTolerance = Math.max(1e-6, pathScale * 1e-12);
+    for (let i = 1; i < kVectors.length; i += 1) {
+      const previous = kVectors[i - 1]!;
+      const current = kVectors[i]!;
+      const step = (current[0] - previous[0]) * directionUnit[0] +
+        (current[1] - previous[1]) * directionUnit[1] +
+        (current[2] - previous[2]) * directionUnit[2];
+      if (Math.abs(step) <= stepTolerance) continue;
+      const stepSign = Math.sign(step);
+      if (previousStepSign !== 0 && stepSign !== previousStepSign) {
+        turnsBack = true;
+        break;
+      }
+      previousStepSign = stepSign;
+    }
+  }
+  if (collinear && directionUnit && !turnsBack) {
+    const { axisLabel } = classifyWavevectorAxis(directionUnit[0], directionUnit[1], directionUnit[2]);
     return {
       axisLabel: `${axisLabel} (rad/μm)`,
       isCollinear: true,
-      coordsRadPerUm: coords,
+      coordinatesKind: "signed_projection",
+      coordsRadPerUm: kVectors.map((kv) => (kv[0] * directionUnit[0] + kv[1] * directionUnit[1] + kv[2] * directionUnit[2]) * 1e-6),
+      directionUnit,
+      originRadPerM: origin,
     };
   }
 
@@ -434,7 +506,10 @@ export function computeBlochPathCoordinatesRadPerUm(
   }
   return {
     axisLabel: "k-path s (rad/μm)",
-    isCollinear: false,
+    isCollinear: collinear,
+    coordinatesKind: "path_arclength",
     coordsRadPerUm: coords,
+    directionUnit: null,
+    originRadPerM: origin,
   };
 }

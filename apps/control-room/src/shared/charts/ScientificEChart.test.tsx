@@ -187,7 +187,9 @@ describe("ScientificEChart", () => {
 
     await act(async () => root.unmount());
 
-    expect(instance.off).toHaveBeenCalledTimes(1);
+    expect(instance.off).toHaveBeenCalledTimes(2);
+    expect(instance.off).toHaveBeenCalledWith("click", expect.any(Function));
+    expect(instance.off).toHaveBeenCalledWith("legendselectchanged", expect.any(Function));
     expect(instance.dispose).toHaveBeenCalledTimes(1);
     expect(resizeDisconnect).toHaveBeenCalledTimes(1);
     expect(themeDisconnect).toHaveBeenCalledTimes(1);
@@ -196,5 +198,83 @@ describe("ScientificEChart", () => {
 
     setIntervalSpy.mockRestore();
     dom.restore();
+  });
+
+  it("retains uncontrolled legend visibility by series name across option regeneration and honors explicit selection", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const previousGetComputedStyle = globalThis.getComputedStyle;
+    globalThis.getComputedStyle = (() => ({
+      getPropertyValue: () => "",
+    })) as unknown as typeof getComputedStyle;
+
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const makeOption = (legend: unknown) => ({
+      legend,
+      series: [
+        { name: "Mode A", type: "line", data: [[0, 0], [1, 1]] },
+        { name: "Mode B", type: "line", data: [[0, 1], [1, 0]] },
+        { name: "Mode C", type: "line", data: [[0, 0.5], [1, 0.5]] },
+      ],
+    });
+    const renderOption = async (option: ReturnType<typeof makeOption>) => {
+      await act(async () => {
+        root.render(
+          <ScientificEChart
+            ariaLabel="Eigenmode spectrum"
+            optionBuilder={() => option}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
+    try {
+      await renderOption(makeOption({}));
+      const instance = echartsMock.init.mock.results[0]?.value;
+      expect(instance).toBeDefined();
+
+      await act(async () => {
+        instance.trigger("legendselectchanged", {
+          name: "Mode A",
+          selected: { "Mode A": false, "Mode B": true },
+        });
+      });
+      await renderOption(makeOption({}));
+
+      const retainedOption = instance.setOption.mock.calls.at(-1)?.[0] as {
+        legend?: { selected?: Record<string, boolean> };
+      };
+      expect(retainedOption.legend?.selected).toEqual({ "Mode A": false, "Mode B": true });
+
+      const controlledOption = makeOption({
+        selected: { "Mode A": true, "Mode B": false, "Mode C": true },
+      });
+      await renderOption(controlledOption);
+      const explicitlySelected = instance.setOption.mock.calls.at(-1)?.[0] as {
+        legend?: { selected?: Record<string, boolean> };
+      };
+      expect(explicitlySelected.legend?.selected).toEqual({
+        "Mode A": true,
+        "Mode B": false,
+        "Mode C": true,
+      });
+
+      await renderOption(makeOption({}));
+      const afterControlledOption = instance.setOption.mock.calls.at(-1)?.[0] as {
+        legend?: { selected?: Record<string, boolean> };
+      };
+      expect(afterControlledOption.legend?.selected).toEqual({
+        "Mode A": true,
+        "Mode B": false,
+        "Mode C": true,
+      });
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.getComputedStyle = previousGetComputedStyle;
+      dom.restore();
+    }
   });
 });

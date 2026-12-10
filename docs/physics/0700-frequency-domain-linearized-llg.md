@@ -68,6 +68,32 @@ Both products use:
 - manifest `analysis_family = "magnetic_frequency_domain"`,
 - explicit `study_product = "modal_eigen"` or `study_product = "driven_response"`.
 
+### Modal weights, linewidths and driven response
+
+The eigensolve view displays $\eta_\nu$ from the source artifact and marks missing
+weights as unavailable. Calibrated coupling or absorption requires the applied
+RF polarization, a magnetic-domain measure that excludes airbox nodes, a
+detection functional, and response normalization.
+
+A solver-reported FWHM is retained as reported. When it is absent, the UI maps
+a complex eigenfrequency to $2|\operatorname{Im} f_\nu|$, an effective
+modal damping value to $2\alpha_{\mathrm{eff},\nu}\operatorname{Re}f_\nu$,
+or a Gilbert-model estimate to $2\alpha E_\nu\operatorname{Re}f_\nu$.
+Zero Gilbert damping gives zero estimated linewidth. The last estimate uses
+material damping $\alpha$ and the computed modal ellipticity factor $E_\nu$.
+The FWHM label identifies the method or solver report used for each value. A
+run that ignores damping and reports no complex eigenfrequency has no derived
+linewidth.
+
+When every mode has a reported $\eta_\nu$ and every contributing mode has a
+positive linewidth, the Control Room may display the unitless shape defined by
+Eq. {eq}`eq-0700-qualitative-modal-envelope`.
+
+Here $\mathcal{M}_+$ is the set of modes with positive reported weight and
+$\mathcal{F}$ is the plotted frequency grid. The curve is normalized to its own
+sampled maximum. To calculate susceptibility or absorbed power, use
+`driven_response` with an explicit drive, detection functional and normalization.
+
 ## COMSOL parity requirements
 
 `docs/comsol/Manual_for_Micromagnetics_Module.pdf` is not a Fullmag semantic
@@ -504,6 +530,25 @@ L q = \lambda B_\alpha q, \qquad \lambda=\mathrm{i}\omega.
 \exp(-\mathrm{i}\,k\cdot\Delta\mathbf r).
 ```
 
+```{math}
+:label: eq-0700-modal-width-provenance
+\begin{aligned}
+\Delta f_{\nu,\mathrm{FWHM}} &= 2|\operatorname{Im}f_\nu| &&\text{(complex eigenfrequency)},\\
+&= 2\alpha_{\mathrm{eff},\nu}\operatorname{Re}f_\nu &&\text{(effective damping)},\\
+\alpha_{\mathrm{eff},\nu} &= \alpha E_\nu. &&\text{(Gilbert-model estimate)}
+\end{aligned}
+```
+
+```{math}
+:label: eq-0700-qualitative-modal-envelope
+\mathcal{E}_{\mathrm{rel}}(f) =
+\frac{\displaystyle\sum_{\nu\in\mathcal{M}_+}
+\eta_\nu\frac{\Gamma_\nu^2}{(f-f_\nu)^2+\Gamma_\nu^2}}
+{\displaystyle\max_{f'\in\mathcal{F}}\sum_{\nu\in\mathcal{M}_+}
+\eta_\nu\frac{\Gamma_\nu^2}{(f'-f_\nu)^2+\Gamma_\nu^2}},
+\qquad \Gamma_\nu=\frac{\Delta f_{\nu,\mathrm{FWHM}}}{2}.
+```
+
 (symbols-and-si-units)=
 | Token | Meaning | SI unit |
 |---|---|---|
@@ -515,6 +560,21 @@ L q = \lambda B_\alpha q, \qquad \lambda=\mathrm{i}\omega.
 | $k$ | Bloch wave vector | $\mathrm{rad\,m^{-1}}$ |
 | $\lambda$ | modal eigenvalue | $\mathrm{s^{-1}}$ |
 | $\Delta\mathbf r$ | pair translation | $\mathrm{m}$ |
+| $\nu$ | mode index | $1$ |
+| $\alpha$ | material Gilbert damping parameter | $1$ |
+| $E_\nu$ | Verba-Korber modal ellipticity factor used by the Gilbert estimate | $1$ |
+| $\alpha_{\mathrm{eff},\nu}$ | effective modal damping | $1$ |
+| $\operatorname{Re}f_\nu$ | real part of the complex modal frequency | $\mathrm{Hz}$ |
+| $\operatorname{Im}f_\nu$ | imaginary part of the complex modal frequency | $\mathrm{Hz}$ |
+| $\eta_\nu$ | source-reported dimensionless modal weight | $1$ |
+| $f$ | frequency on the qualitative display grid | $\mathrm{Hz}$ |
+| $f_\nu$ | resonance frequency of mode $\nu$ | $\mathrm{Hz}$ |
+| $f'$ | frequency used when normalizing the displayed curve | $\mathrm{Hz}$ |
+| $\Delta f_{\nu,\mathrm{FWHM}}$ | modal full width at half maximum with recorded provenance | $\mathrm{Hz}$ |
+| $\Gamma_\nu$ | half-width used by the illustrative modal shape | $\mathrm{Hz}$ |
+| $\mathcal{M}_+$ | set of modes with positive reported $\eta_\nu$ | $1$ |
+| $\mathcal{F}$ | finite set of sampled frequencies in the displayed curve | $\mathrm{Hz}$ |
+| $\mathcal{E}_{\mathrm{rel}}$ | maximum-normalized illustrative modal envelope | $1$ |
 
 (assumptions-and-validity)=
 The linearization assumes a supplied or accepted equilibrium with normalized
@@ -570,7 +630,10 @@ Source checks cover phase serialization, operator units, and forced-versus-
 modal product separation. Runtime acceptance additionally requires non-empty
 response rows, residuals, phase certificates, demag sign checks, and mesh and
 airbox convergence for any nonzero-k claim. These checks are distinct from an
-analytic comparison curve.
+analytic comparison curve. The eigensolve UI regression checks that missing
+weights remain unavailable, partial coverage does not render as zero, and the
+illustrative envelope requires complete weights and provenance-tagged positive
+linewidths.
 
 (limitations)=
 Nonzero-k dynamic demagnetization is source-visible on the FEM CPU
@@ -588,5 +651,11 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 |---|---|---|
 | `packages/fullmag-py/src/fullmag/model/study.py` | `class FrequencyResponse` | Validate public driven-response parameters. |
 | `packages/fullmag-py/src/fullmag/world.py` | `frequency_response_stage` | Lower stage-first authoring to the frequency-response IR. |
+| `apps/control-room/src/shared/domain/analysis/modeDiagnostics.ts` | `computeGlobalModeMetrics` | Derive the complex-frequency width or estimate modal damping and FWHM from Gilbert damping and ellipticity; preserve zero damping exactly. |
+| `apps/control-room/src/modules/analysis-eigensolve/eigensolveModel.ts` | `parseSingleNativeModeRecord` | Preserve source-reported widths or map complex-frequency/effective-damping widths while recording provenance. |
+| `apps/control-room/src/shared/domain/analysis/modeDiagnostics.test.ts` | `preservesZeroGilbertDampingWithoutManufacturingPositiveLinewidth` | Verify exact zero damping yields zero derived FWHM and no artificial positive width. |
+| `apps/control-room/src/modules/analysis-eigensolve/eigensolveModel.ts` | `buildQualitativeFmrEnvelope` | Build only a complete, maximum-normalized modal shape with positive provenance-tagged linewidths; this is not a response solver. |
+| `apps/control-room/src/modules/analysis-eigensolve/components/EigenmodeSpectrumCard.tsx` | `EigenmodeSpectrumCard` | Show source-reported modal weights and their coverage/response limitation. |
+| `apps/control-room/src/modules/analysis-eigensolve/FmrProvenance.test.ts` | `it` | Regress source-only η, partial coverage, linewidth provenance, and qualitative-envelope admission. |
 | `backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp` | `apply_Aomega` | Apply the phase-aware forced dynamic pencil. |
 | `crates/fullmag-runner/src/frequency_response.rs` | `try_execute_fem_frequency_response_native_production_cpu` | Dispatch the native FEM CPU response lane. |

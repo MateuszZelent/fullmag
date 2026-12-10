@@ -139,11 +139,25 @@ export function buildFourierColormapGradient(colormap: FourierColormapId): strin
   return `linear-gradient(to right, ${stops.join(", ")})`;
 }
 
+export function resolveFourierModeFieldAvailability(
+  mode: SelectedFourierMode,
+  availability: ReturnType<typeof getSavedModeAvailabilityForActiveRun>,
+): boolean | null {
+  const saved = availability.isModeSaved(mode.modeIndex, 0);
+  if (mode.fieldAvailable === false || saved === false) return false;
+  return mode.fieldAvailable ?? saved;
+}
+
 export function buildCanonicalEigenModeFieldRef(
   mode: SelectedFourierMode,
   activeSource: AnalysisSource | null,
   existingRef?: ActiveResultFieldRef | null,
-): ActiveResultFieldRef {
+  allowSpectrumOnly = false,
+): ActiveResultFieldRef | null {
+  if (!mode.kVectorRadPerM?.every(Number.isFinite)) return null;
+  const availability = getSavedModeAvailabilityForActiveRun(activeSource);
+  const fieldAvailable = resolveFourierModeFieldAvailability(mode, availability);
+  if (!allowSpectrumOnly && fieldAvailable !== true) return null;
   const catalog = analysisRunCatalogStore.get();
   const sessionRuns = catalog.activeSessionId
     ? filterRunsForSession(catalog.runs, catalog.activeSessionId)
@@ -163,19 +177,13 @@ export function buildCanonicalEigenModeFieldRef(
       ? activeSource.discretization
       : "fem";
   const padded = String(Math.max(0, Math.round(mode.modeIndex))).padStart(4, "0");
-  const availability = getSavedModeAvailabilityForActiveRun(activeSource);
-  const modeFieldSaved =
-    mode.fieldAvailable !== undefined
-      ? mode.fieldAvailable
-      : availability.isModeSaved(mode.modeIndex);
   const quantityId =
-    modeFieldSaved !== false
+    fieldAvailable === true
       ? `analysis:eigen:sample-0000:mode-${padded}`
       : undefined;
   const modeId = mode.modeId ?? `mode-${mode.modeIndex}`;
   const displayNumber = mode.modeIndex + 1;
-  const kVectorRadPerM: readonly [number, number, number] =
-    mode.kVectorRadPerM ?? [mode.kCoordRadPerUm * 1e6, 0, 0];
+  const kVectorRadPerM = mode.kVectorRadPerM;
   const axisLabel = mode.axisLabel ?? "k_x";
   const isSymmetricStanding =
     Boolean(mode.isSymmetricStandingWave) && Math.abs(mode.kCoordRadPerUm) > 0.25;
@@ -194,6 +202,7 @@ export function buildCanonicalEigenModeFieldRef(
     label: `Mode ${displayNumber} (${mode.frequencyGHz.toFixed(2)} GHz)`,
     runId,
     ...(mode.generationId ? { generationId: mode.generationId } : {}),
+    ...(mode.stageId ? { stageId: mode.stageId } : {}),
     ...(folderPath ? { folderPath } : {}),
     ...(projectId ? { projectId } : {}),
     ...(quantityId ? { quantityId } : {}),
@@ -238,12 +247,20 @@ export function syncFourierModeFieldSelection(
   ) {
     return null;
   }
-  if (mode.fieldAvailable === false) return null;
+  if (resolveFourierModeFieldAvailability(mode, getSavedModeAvailabilityForActiveRun(state.activeSource)) !== true ||
+      !mode.kVectorRadPerM) {
+    analysisContext.setAnalyticOnlyNotice(
+      true,
+      "No saved spatial field for this Fourier mode.",
+    );
+    return null;
+  }
   const ref = buildCanonicalEigenModeFieldRef(
     mode,
     state.activeSource,
     state.activeResultFieldRef,
   );
+  if (!ref) return null;
   const kVec = ref.kVectorRadPerM;
 
   analysisContext.setAnalyticOnlyNotice(false);
@@ -270,7 +287,27 @@ export function jumpToFourierModeVisualization(
     mode,
     state.activeSource,
     state.activeResultFieldRef,
+    target === "eigensolve",
   );
+  if (!ref || mode.fieldAvailable !== true) {
+    analysisContext.setAnalyticOnlyNotice(
+      true,
+      "No saved spatial field for this Fourier mode.",
+    );
+    if (target === "eigensolve") {
+      if (ref) analysisContext.setActiveResultFieldRef(ref);
+      const kVec = mode.kVectorRadPerM;
+      analysisContext.patchFocus({
+        modeId: mode.modeId ?? `mode-${mode.modeIndex}`,
+        sampleIndex: 0,
+        frequencyHz: mode.frequencyGHz * 1e9,
+        ...(kVec ? { kRadPerM: [kVec[0], kVec[1]] as readonly [number, number] } : {}),
+      });
+      analysisContext.setActiveModuleId("analysis.eigensolve");
+      analysisContext.setViewSurface("charts");
+    }
+    return null;
+  }
   const kVec = ref.kVectorRadPerM;
 
   analysisContext.setAnalyticOnlyNotice(false);
@@ -281,13 +318,6 @@ export function jumpToFourierModeVisualization(
     ...(kVec ? { kRadPerM: [kVec[0], kVec[1]] as readonly [number, number] } : {}),
   });
 
-  if (mode.fieldAvailable === false) {
-    if (target === "eigensolve") {
-      analysisContext.setActiveModuleId("analysis.eigensolve");
-      analysisContext.setViewSurface("charts");
-    }
-    return null;
-  }
 
   if (target === "pin-b") {
     if (!state.activeResultFieldRef) {
@@ -344,11 +374,9 @@ export function buildCanonicalBlochModeFieldRef(
     mode.projectId ?? (activeSource?.kind === "saved-run" ? activeSource.projectId : undefined);
   const paddedSample = String(Math.max(0, Math.round(mode.sampleIndex))).padStart(4, "0");
   const paddedMode = String(Math.max(0, Math.round(mode.modeIndex))).padStart(4, "0");
-  const quantityId =
-    mode.quantityId ??
-    (mode.hasSpatialVector
-      ? `analysis:eigen:sample-${paddedSample}:mode-${paddedMode}`
-      : undefined);
+  const quantityId = mode.hasSpatialVector
+    ? mode.quantityId ?? `analysis:eigen:sample-${paddedSample}:mode-${paddedMode}`
+    : undefined;
   const wavevectorLabel = formatBlochWavevector(mode.kVectorRadPerM, {
     sampleLabel: mode.sampleLabel,
     compact: false,
@@ -365,8 +393,12 @@ export function buildCanonicalBlochModeFieldRef(
     ...(folderPath ? { folderPath } : {}),
     ...(projectId ? { projectId } : {}),
     ...(mode.stageId ? { stageId: mode.stageId } : {}),
+    ...(mode.datasetId ? { datasetId: mode.datasetId } : {}),
+    ...(mode.datasetRevision ? { datasetRevision: mode.datasetRevision } : {}),
     ...(quantityId ? { quantityId } : {}),
-    ...(mode.snapshotId ? { snapshotId: mode.snapshotId } : {}),
+    ...(mode.hasSpatialVector && mode.snapshotId ? { snapshotId: mode.snapshotId } : {}),
+    ...(mode.hasSpatialVector && mode.fieldResourceKey ? { fieldResourceKey: mode.fieldResourceKey } : {}),
+    ...(mode.hasSpatialVector && mode.fieldRevision ? { fieldRevision: mode.fieldRevision } : {}),
     sampleIndex: mode.sampleIndex,
     modeIndex: mode.modeIndex,
     modeId: mode.id,
@@ -430,6 +462,7 @@ export function jumpToBlochModeVisualization(
   });
 
   if (!mode.hasSpatialVector) {
+    analysisContext.setActiveResultFieldRef(ref);
     analysisContext.setActiveModuleId("analysis.eigensolve");
     analysisContext.setViewSurface("charts");
     return null;

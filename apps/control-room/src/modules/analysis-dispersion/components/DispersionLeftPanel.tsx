@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useContext, useEffect, useState, useSyncExternalStore, type JSX } from "react";
+import { useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore, type JSX } from "react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
@@ -16,14 +16,13 @@ import { deriveModalPublicationUiState, isModalCatalogRun } from "@/modules/insp
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import {
-  buildFourierDispersionHeatmap,
+  getDefaultFourierDispersionHeatmap,
   resolveDispersionBundle,
 } from "../dispersionModel";
 import { useDispersionSelector } from "../dispersionStore";
-import { useDispersionSessionSync } from "../useDispersionSessionSync";
+import { useScopedDispersionSpectra } from "../useDispersionSessionSync";
 
 export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Element {
-  useDispersionSessionSync();
   const kernel = useContext(KernelContext);
   const kernelApi = kernel?.api;
   const analysisContext = useAnalysisContextStore();
@@ -52,14 +51,15 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
   const f0GHz = useDispersionSelector((s) => s.f0GHz);
   const pathKind = useDispersionSelector((s) => s.pathKind);
   const angleDeg = useDispersionSelector((s) => s.angleDeg);
-  const nativeFourierSpectrum = useDispersionSelector((s) => s.nativeFourierSpectrum);
-  const nativeBlochDispersion = useDispersionSelector((s) => s.nativeBlochDispersion);
-  const nativeFourierGrid = nativeFourierSpectrum
-    ? buildFourierDispersionHeatmap(nativeFourierSpectrum)
-    : null;
+  const { nativeFourierSpectrum, nativeBlochDispersion } = useScopedDispersionSpectra();
+  const nativeFourierGrid = useMemo(
+    () => nativeFourierSpectrum ? getDefaultFourierDispersionHeatmap(nativeFourierSpectrum) : null,
+    [nativeFourierSpectrum],
+  );
   const nativeBlochPoints = nativeBlochDispersion
     ? nativeBlochDispersion.modes.map((m) => ({
         kCoordRadPerUm: m.kCoordRadPerUm,
+        kxRadPerUm: m.kVectorRadPerM[0] * 1e-6,
         kzRadPerUm: m.kVectorRadPerM[2] * 1e-6,
         kyRadPerUm: m.kVectorRadPerM[1] * 1e-6,
         freqGHz: m.frequencyGHz,
@@ -134,6 +134,7 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
 
       <AnalyzeCalculationRunsShelf
         moduleId="analysis.dispersion"
+        syncCatalog={false}
         title="Dispersion Runs"
       />
 
@@ -167,7 +168,7 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
             </span>
           </div>
         ) : null}
-        {!nativeFourierSpectrum && nativeBlochDispersion ? (
+        {nativeBlochDispersion ? (
           <div
             style={{
               display: "flex",
@@ -185,7 +186,7 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
               <Badge variant="accent">{nativeBlochDispersion.modes.length} modes</Badge>
             </div>
             <span style={{ color: "var(--fm-text-muted)" }}>
-              Bloch / Floquet KPath · {nativeBlochDispersion.samples.length} k-pts · {nativeBlochDispersion.branchCount} branches
+              Bloch / Floquet KPath · {nativeBlochDispersion.samples.length} k-pts · {nativeBlochDispersion.branchCount > 0 ? `${nativeBlochDispersion.branchCount} tracked branches` : "Untracked points"}
             </span>
           </div>
         ) : null}
@@ -200,9 +201,9 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
                 color: "var(--fm-text-muted)",
               }}
             >
-              No 2D/1D dispersion datasets registered yet — displaying{" "}
-              <strong>{bundle.modelMeta.shortName}</strong>{" "}
-              <strong>{analyticBadgeOverride ?? "ANALYTIC MODEL"}</strong>.
+              {bundle.analyticVisible
+                ? `No loaded simulation dispersion. Showing ${bundle.modelMeta.shortName} reference.`
+                : "No loaded simulation dispersion."}
             </div>
           )
         ) : (

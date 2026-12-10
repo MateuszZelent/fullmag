@@ -45,6 +45,7 @@ import {
   type DerivedDatasetRegistry,
 } from "@/kernel/analysis";
 import type { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
+import { resolveSpatialModeFieldRequestIdentity, spatialModeFieldFetchKey } from "./spatialModeFieldIdentity";
 import { StandalonePlanarFieldViewer } from "@/modules/field-map/public";
 import {
   captureStandaloneViewport3DCanvas,
@@ -121,6 +122,7 @@ import {
   renderSpatialMode2DToCanvas,
   resolveDominantVectorComponent,
   resolveSpatialFieldDataFromPayload,
+  resolveSpatialModeViewerRangeProps,
   resolveSpatialThemeColors,
   rotateModeVectorPhase,
   spatialFieldFromDecodedComplex,
@@ -275,14 +277,19 @@ function useResolvedSpatialField(
     return resolveSpatialFieldDataFromPayload(null, ref);
   }, [datasetRegistry, explicitData, ref]);
 
+  const fieldRequest = useMemo(
+    () => (ref ? resolveSpatialModeFieldRequestIdentity(ref) : null),
+    [ref],
+  );
+
   const fetchKey = useMemo(() => {
     if (!ref || cachedSync) return "";
     if (ref.studyStageResult && hasStudyResultProjectsApi(api)) {
       return `study-result:${savedStudyStageResultPayloadLeaseId(ref.studyStageResult)}`;
     }
-    if (!ref.runId || !ref.quantityId) return "";
-    return `${ref.id}|${ref.runId}|${ref.generationId ?? ""}|${ref.projectId ?? ""}|${ref.stageId ?? ""}|${ref.quantityId}|${ref.folderPath ?? ""}|${ref.snapshotId ?? ""}`;
-  }, [api, cachedSync, ref]);
+    if (!ref.runId || !fieldRequest?.quantityId) return "";
+    return spatialModeFieldFetchKey(ref, fieldRequest);
+  }, [api, cachedSync, fieldRequest, ref]);
 
   useEffect(() => {
     if (!fetchKey || !ref) return;
@@ -309,11 +316,8 @@ function useResolvedSpatialField(
           });
           return;
         }
-        if (!ref.runId || !ref.quantityId) return;
-        const isAnalysisComplexField =
-          ref.sourceKind === "eigen-mode" ||
-          ref.quantityId.startsWith("analysis:eigen:") ||
-          ref.quantityId.startsWith("analysis:frequency-response:");
+        if (!ref.runId || !fieldRequest?.quantityId) return;
+        const isAnalysisComplexField = fieldRequest.isComplex;
         const liveSessionScopeKey = api?.getSessionScopeKey?.() ?? null;
         const isTargetActiveLiveRun =
           ref.runId === "current" ||
@@ -330,11 +334,15 @@ function useResolvedSpatialField(
         let decoded = null;
         if (useLiveSessionApi && api) {
           const liveVec = await api.data.fields.vector(
-            ref.quantityId,
+            fieldRequest.quantityId,
             {
-              component: "full",
-              scope_kind: "full",
-              view: "complex",
+              component: fieldRequest.component ?? "full",
+              scope_kind: fieldRequest.scopeKind,
+              ...(fieldRequest.scopeId ? { scope_id: fieldRequest.scopeId } : {}),
+              ...(fieldRequest.snapshotId ? { snapshot_id: fieldRequest.snapshotId } : {}),
+              ...(fieldRequest.stageId ? { stage_id: fieldRequest.stageId } : {}),
+              ...(fieldRequest.phaseRad != null ? { phase_rad: fieldRequest.phaseRad } : {}),
+              ...(fieldRequest.view ? { view: fieldRequest.view } : {}),
             },
             {
               sessionScopeKey: liveSessionScopeKey ?? undefined,
@@ -346,13 +354,16 @@ function useResolvedSpatialField(
           const fieldResp = await fetchRunScopedVectorField(
             {
               runId: ref.runId,
-              quantityId: ref.quantityId,
-              ...(isAnalysisComplexField ? { view: "complex" } : {}),
+              quantityId: fieldRequest.quantityId,
+              ...(fieldRequest.view ? { view: fieldRequest.view } : {}),
               folderPath: ref.folderPath,
               projectId: ref.projectId,
-              stageId: ref.stageId,
-              snapshotId: isAnalysisComplexField ? undefined : ref.snapshotId,
-              component: ref.component,
+              stageId: fieldRequest.stageId,
+              snapshotId: fieldRequest.snapshotId,
+              component: fieldRequest.component,
+              scopeKind: fieldRequest.scopeKind,
+              scopeId: fieldRequest.scopeId,
+              phaseRad: fieldRequest.phaseRad,
               ...(ref.generationId ? { artifactGenerationId: ref.generationId } : {}),
               decode: true,
             },
@@ -381,11 +392,13 @@ function useResolvedSpatialField(
               const meshResp = await fetchRunScopedMesh(
                 {
                   runId: ref.runId,
-                  quantityId: ref.quantityId,
+                  quantityId: fieldRequest.quantityId,
                   folderPath: ref.folderPath,
                   projectId: ref.projectId,
-                  stageId: ref.stageId,
-                  snapshotId: isAnalysisComplexField ? undefined : ref.snapshotId,
+                  stageId: fieldRequest.stageId,
+                  snapshotId: fieldRequest.snapshotId,
+                  scopeKind: fieldRequest.scopeKind,
+                  scopeId: fieldRequest.scopeId,
                   ...(ref.generationId ? { artifactGenerationId: ref.generationId } : {}),
                   decode: true,
                 },
@@ -463,7 +476,7 @@ function useResolvedSpatialField(
       active = false;
       controller.abort();
     };
-  }, [activeLiveRunId, api, datasetRegistry, fetchKey, ref]);
+  }, [activeLiveRunId, api, datasetRegistry, fetchKey, fieldRequest, ref]);
 
   const rawData = cachedSync ?? (fetchKey && fetched.key === fetchKey ? fetched.data : null);
   const phase = ref?.phaseAlignmentRad ?? 0;
@@ -868,53 +881,37 @@ export function SpatialModeViewerPane({
   // Lock a phase-invariant symmetric envelope [-M, +M] in Phasor mode (and [-pi, +pi] in Phase mode)
   // when rangeMode is not manual so standing waves breathe smoothly through zero instead of rescaling
   // every animation frame.
-  const viewerRangeProps = useMemo<{
-    readonly rangeMode: "auto" | "symmetric" | "manual";
-    readonly rangeMin: number | null;
-    readonly rangeMax: number | null;
-  }>(() => {
-    if (spatialViz.rangeMode === "manual") {
-      return {
-        rangeMode: "manual",
-        rangeMin: spatialViz.rangeMin,
-        rangeMax: spatialViz.rangeMax,
-      };
-    }
-    if (effectiveRepresentation === "phase") {
-      return { rangeMode: "manual", rangeMin: -Math.PI, rangeMax: Math.PI };
-    }
-    if (effectiveRepresentation === "phasor") {
-      const envelope =
-        mode === "3d"
-          ? (geometry3DBundle?.phasorEnvelopeMax ?? 0)
-          : (planar2DInputs?.phasorEnvelopeMax ?? 0);
-      if (Number.isFinite(envelope) && envelope > 1e-30) {
-        return { rangeMode: "manual", rangeMin: -envelope, rangeMax: envelope };
-      }
-    }
-    return {
-      rangeMode: spatialViz.rangeMode,
-      rangeMin: spatialViz.rangeMin,
-      rangeMax: spatialViz.rangeMax,
-    };
-  }, [
-    effectiveRepresentation,
-    geometry3DBundle?.phasorEnvelopeMax,
-    mode,
-    planar2DInputs?.phasorEnvelopeMax,
-    spatialViz.rangeMax,
-    spatialViz.rangeMin,
-    spatialViz.rangeMode,
-  ]);
+  const viewerRangeProps = useMemo(
+    () =>
+      resolveSpatialModeViewerRangeProps({
+        representation: effectiveRepresentation,
+        selectedMode: spatialViz.rangeMode,
+        selectedMin: spatialViz.rangeMin,
+        selectedMax: spatialViz.rangeMax,
+        phasorEnvelopeMax:
+          mode === "3d"
+            ? (geometry3DBundle?.phasorEnvelopeMax ?? null)
+            : (planar2DInputs?.phasorEnvelopeMax ?? null),
+      }),
+    [
+      effectiveRepresentation,
+      geometry3DBundle?.phasorEnvelopeMax,
+      mode,
+      planar2DInputs?.phasorEnvelopeMax,
+      spatialViz.rangeMax,
+      spatialViz.rangeMin,
+      spatialViz.rangeMode,
+    ],
+  );
 
   const [chordZeroCrossings, setChordZeroCrossings] = useState<number>(0);
 
-  const compareDiffIncompatibility = useMemo<string | null>(() => {
+  const compareDifference = useMemo(() => {
     if (mode !== "compare-ab" || !primarySlice || !secondarySlice) return null;
     const m0Dir = primaryResolved.data?.m0Dir ?? [0, 0, 1];
     const alignGlobalPhase =
       primaryRef?.sourceKind === "eigen-mode" && secondaryRef?.sourceKind === "eigen-mode";
-    const diff = computeModeSliceDifference(
+    return computeModeSliceDifference(
       primarySlice,
       secondarySlice,
       effectiveRepresentation,
@@ -929,9 +926,6 @@ export function SpatialModeViewerPane({
         alignGlobalPhase,
       },
     );
-    return diff.compatible
-      ? null
-      : (diff.incompatibilityReason ?? "Slices are physically incompatible for subtraction.");
   }, [
     effectiveComponent,
     effectiveRepresentation,
@@ -2202,14 +2196,19 @@ export function SpatialModeViewerPane({
 
             <div className="fm-spatial-viewer__compare-cell fm-spatial-viewer__compare-cell--diff">
               <div className="fm-spatial-viewer__compare-label">
-                <span>Diff (A − B)</span>
-                {isSquareNanodisk ? <span>1:1 disk</span> : null}
+                <span>Slice difference (A − B)</span>
+                {compareDifference?.compatible ? (
+                  <span>
+                    {compareDifference.overlapCellCount} shared cells · nearest-neighbor sampling
+                    {compareDifference.appliedGlobalPhaseGaugeRad != null ? " · global phase aligned" : ""}
+                  </span>
+                ) : null}
               </div>
               {secondarySlice ? (
-                compareDiffIncompatibility ? (
+                compareDifference?.compatible === false ? (
                   <AnalyzeStateNotice
                     compact
-                    message={compareDiffIncompatibility}
+                    message={compareDifference.incompatibilityReason ?? "Slices are physically incompatible for subtraction."}
                     state="partial"
                     title="Incompatible for A − B"
                   />
@@ -2261,6 +2260,7 @@ export function SpatialModeViewerPane({
                 rangeMax={viewerRangeProps.rangeMax}
                 rangeMin={viewerRangeProps.rangeMin}
                 rangeMode={viewerRangeProps.rangeMode}
+                rangeOverride={viewerRangeProps.rangeOverride}
                 rasterOpacity={spatialViz.rasterOpacity}
                 resolution={planar2DInputs.resolution}
                 sampleIdentity={planar2DInputs.sampleIdentity}
@@ -2453,6 +2453,7 @@ export function SpatialModeViewerPane({
                   rangeMax={viewerRangeProps.rangeMax}
                   rangeMin={viewerRangeProps.rangeMin}
                   rangeMode={viewerRangeProps.rangeMode}
+                  rangeOverride={viewerRangeProps.rangeOverride}
                   rasterOpacity={spatialViz.rasterOpacity}
                   renderMode={spatialViz.renderMode3D}
                   showArrows={showArrows}

@@ -56,6 +56,8 @@ export {
   type AnalyzeCalculationRunsShelfProps,
 } from "./AnalyzeCalculationRunsShelf";
 
+export { useAnalysisRunCatalogSync } from "./useAnalysisRunCatalogSync";
+
 export {
   AnalysisRunCatalogStore,
   analysisRunCatalogStore,

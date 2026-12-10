@@ -235,6 +235,108 @@ export interface ScientificEChartProps {
   onPointSelect?: (params: ScientificEChartPointSelectParams) => void;
 }
 
+type LegendSelection = Record<string, boolean>;
+type OptionRecord = Record<string, unknown>;
+
+function asOptionRecord(value: unknown): OptionRecord | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as OptionRecord)
+    : null;
+}
+
+function getLegendEntries(option: EChartsOption): readonly OptionRecord[] {
+  const record = asOptionRecord(option);
+  const legend = record?.legend;
+  if (Array.isArray(legend)) {
+    return legend.flatMap((entry) => {
+      const item = asOptionRecord(entry);
+      return item ? [item] : [];
+    });
+  }
+  const item = asOptionRecord(legend);
+  return item ? [item] : [];
+}
+
+function readOptionName(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  const record = asOptionRecord(value);
+  return typeof record?.name === "string" ? record.name : null;
+}
+
+function getLegendNames(legend: OptionRecord, series: unknown): readonly string[] {
+  const legendData = legend.data;
+  const seriesEntries = Array.isArray(series) ? series : series == null ? [] : [series];
+  const names = Array.isArray(legendData)
+    ? legendData.map(readOptionName)
+    : seriesEntries.map(readOptionName);
+  return [...new Set(names.filter((name): name is string => name !== null))];
+}
+
+function updateRetainedLegendSelection(
+  option: EChartsOption,
+  selection: LegendSelection,
+): void {
+  const record = asOptionRecord(option);
+  const series = record?.series;
+  for (const legend of getLegendEntries(option)) {
+    const selected = asOptionRecord(legend.selected);
+    if (!selected) continue;
+    for (const name of getLegendNames(legend, series)) {
+      const value = selected[name];
+      if (typeof value === "boolean") selection[name] = value;
+    }
+    for (const [name, value] of Object.entries(selected)) {
+      if (typeof value === "boolean") selection[name] = value;
+    }
+  }
+}
+
+function getUncontrolledLegendNames(option: EChartsOption): Set<string> {
+  const record = asOptionRecord(option);
+  const series = record?.series;
+  const controlled = new Set<string>();
+  const uncontrolled = new Set<string>();
+  for (const legend of getLegendEntries(option)) {
+    const names = getLegendNames(legend, series);
+    const target = Object.prototype.hasOwnProperty.call(legend, "selected")
+      ? controlled
+      : uncontrolled;
+    for (const name of names) target.add(name);
+  }
+  for (const name of controlled) uncontrolled.delete(name);
+  return uncontrolled;
+}
+
+function applyRetainedLegendSelection(
+  option: EChartsOption,
+  selection: Readonly<LegendSelection>,
+): EChartsOption {
+  const record = asOptionRecord(option);
+  if (!record || !record.legend) return option;
+  const series = record.series;
+  let changed = false;
+  const applyToLegend = (rawLegend: unknown): unknown => {
+    const legend = asOptionRecord(rawLegend);
+    if (!legend || Object.prototype.hasOwnProperty.call(legend, "selected")) {
+      return rawLegend;
+    }
+    const selected: LegendSelection = {};
+    for (const name of getLegendNames(legend, series)) {
+      const value = selection[name];
+      if (typeof value === "boolean") selected[name] = value;
+    }
+    if (Object.keys(selected).length === 0) return rawLegend;
+    changed = true;
+    return { ...legend, selected };
+  };
+  const nextLegend = Array.isArray(record.legend)
+    ? record.legend.map(applyToLegend)
+    : applyToLegend(record.legend);
+  if (!changed) return option;
+  // Keep the source option immutable; optionBuilder may reuse its objects.
+  return { ...record, legend: nextLegend } as unknown as EChartsOption;
+}
+
 /**
  * Reusable `<canvas>` ECharts host for scientific inspector charts.
  * Contract:
@@ -255,6 +357,8 @@ export function ScientificEChart({
   const instanceRef = useRef<ECharts | null>(null);
   const optionBuilderRef = useRef(optionBuilder);
   const onPointSelectRef = useRef(onPointSelect);
+  const legendSelectionRef = useRef<LegendSelection>({});
+  const uncontrolledLegendNamesRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     optionBuilderRef.current = optionBuilder;
@@ -276,7 +380,12 @@ export function ScientificEChart({
     const applyCurrentOption = (chart: ECharts) => {
       const palette = resolveScientificChartPalette(host);
       const option = optionBuilderRef.current(palette);
-      chart.setOption(option, { notMerge: true, lazyUpdate: true });
+      updateRetainedLegendSelection(option, legendSelectionRef.current);
+      uncontrolledLegendNamesRef.current = getUncontrolledLegendNames(option);
+      chart.setOption(
+        applyRetainedLegendSelection(option, legendSelectionRef.current),
+        { notMerge: true, lazyUpdate: true },
+      );
     };
 
     const handleClick = (rawEvent: unknown) => {
@@ -303,6 +412,16 @@ export function ScientificEChart({
       }
     };
 
+    const handleLegendSelectionChanged = (rawEvent: unknown) => {
+      const event = asOptionRecord(rawEvent);
+      const selected = asOptionRecord(event?.selected);
+      if (!selected) return;
+      for (const name of uncontrolledLegendNamesRef.current) {
+        const value = selected[name];
+        if (typeof value === "boolean") legendSelectionRef.current[name] = value;
+      }
+    };
+
     void import("echarts").then((echarts) => {
       if (cancelled) return;
       const chart = echarts.init(host, undefined, {
@@ -310,6 +429,7 @@ export function ScientificEChart({
       }) as ECharts;
       instanceRef.current = chart;
       chart.on("click", handleClick);
+      chart.on("legendselectchanged", handleLegendSelectionChanged);
       applyCurrentOption(chart);
 
       if (typeof ResizeObserver === "function") {
@@ -351,6 +471,7 @@ export function ScientificEChart({
       const chart = instanceRef.current;
       if (chart) {
         chart.off("click", handleClick);
+        chart.off("legendselectchanged", handleLegendSelectionChanged);
         chart.dispose();
         instanceRef.current = null;
       }
@@ -362,7 +483,13 @@ export function ScientificEChart({
     const host = canvasHostRef.current;
     if (!chart || !host) return;
     const palette = resolveScientificChartPalette(host);
-    chart.setOption(optionBuilder(palette), { notMerge: true, lazyUpdate: true });
+    const option = optionBuilder(palette);
+    updateRetainedLegendSelection(option, legendSelectionRef.current);
+    uncontrolledLegendNamesRef.current = getUncontrolledLegendNames(option);
+    chart.setOption(
+      applyRetainedLegendSelection(option, legendSelectionRef.current),
+      { notMerge: true, lazyUpdate: true },
+    );
   }, [optionBuilder]);
 
   const resolvedHeight = typeof height === "number" ? `${height}px` : height;

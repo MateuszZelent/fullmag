@@ -699,6 +699,7 @@ export interface RunScopedFrequencyDomainResource {
   content_digest?: string | null;
   artifact_set_id?: string | null;
   run_id?: string | null;
+  stage_id?: string | null;
 }
 
 export interface TrajectoryRequestOptions {

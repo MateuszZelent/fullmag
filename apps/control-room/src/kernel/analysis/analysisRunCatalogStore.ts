@@ -377,11 +377,13 @@ export class AnalysisRunCatalogStore {
         ? options.sessionId
         : (api.getActiveSessionId?.() ?? null),
     );
-    const scopeKey = `${baseUrl}::${activeSessionId ?? ""}`;
+    const sessionScopeKey = api.getSessionScopeKey?.() ?? null;
+    const scopeKey = JSON.stringify([baseUrl, activeSessionId, sessionScopeKey]);
     if (
       !options?.force &&
       this.inFlightRefresh &&
-      this.inFlightScopeKey === scopeKey
+      this.inFlightScopeKey === scopeKey &&
+      !this.activeRefreshController?.signal.aborted
     ) {
       return this.inFlightRefresh;
     }
@@ -401,7 +403,10 @@ export class AnalysisRunCatalogStore {
     }
 
     const isCurrentRequest = (): boolean => {
-      if (this.refreshSeq !== requestId || controller.signal.aborted) {
+      if (
+        this.refreshSeq !== requestId || controller.signal.aborted ||
+        (api.getSessionScopeKey?.() ?? null) !== sessionScopeKey
+      ) {
         return false;
       }
       if (typeof api.getActiveSessionId === "function") {
@@ -495,6 +500,7 @@ export class AnalysisRunCatalogStore {
         if (this.inFlightRefresh === promise) {
           this.inFlightRefresh = null;
           this.inFlightScopeKey = null;
+          if (this.state.loading) this.commit({ loading: false });
         }
       });
 

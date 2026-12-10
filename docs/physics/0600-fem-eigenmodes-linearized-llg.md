@@ -468,6 +468,12 @@ point therefore leaves `overlap_prev` empty for a subspace edge and keeps the
 subspace decision in the internal confidence/diagnostic path until the V2
 artifact extension defines explicit principal-angle fields.
 
+Analyze displays pairwise overlaps in the selected mode basis. For a degenerate
+group, use principal angles to assess continuity of the subspace. The A/B
+slice difference samples the occupied intersection by nearest neighbor and
+can align a global complex phase. A cross-grid finite-element norm requires a
+common basis and its mass weights.
+
 The tracker forms candidate groups from numerical complex-frequency proximity,
 not a physical degeneracy classification.  With real and imaginary
 frequencies in Hz, the current private policy is
@@ -502,11 +508,12 @@ or different last sample causes the candidate to be rejected and leaves
 ordinary overlap matching or branch restart in control.
 
 The present implementation is scoped to right eigenvectors in a common FEM
-coordinate basis.  It is phase-invariant and can transport a rotated basis,
-but it does not yet remove a known Bloch envelope phase before comparison and
-does not claim a left/right biorthogonal metric for strongly non-Hermitian
-damped pencils.  Those cases require explicit phase-frame and left/right
-fields in a later versioned contract.
+coordinate basis. The stored physical mode field for a Floquet sample is the
+periodic envelope multiplied by $e^{-i\mathbf{k}\cdot\mathbf{r}}$. Before branch
+overlap comparison, the path adapter multiplies the selected nodal field by
+$e^{+i\mathbf{k}\cdot\mathbf{r}}$ to recover the periodic envelope on the common
+mesh. A biorthogonal comparison for a strongly non-Hermitian damped pencil
+requires its left and right eigenvectors. [Periodic and Floquet Boundary Conditions](0710-periodic-and-floquet-boundary-conditions.md)
 
 The numerical owner is
 `crates/fullmag-runner/src/eigen/tracking_subspace.rs::mass_weighted_subspace_transport`;
@@ -532,6 +539,12 @@ operator-input and phase hashes derive from their actual plan/state preimages.
 The test completion record is not evidence of an executed relaxation solver.
 
 ## Artifact contract
+
+On a saved Fourier grid, mode ranking uses the recorded power for the chosen
+component at the resolved grid sample. Nearby frequencies form groups with
+summed modal powers. The sum is invariant under a change of basis within a
+group when the basis is orthonormal in the projection metric. An exact
+field-based subspace projection uses the Gram metric of the mode vectors.
 
 The runner writes:
 
@@ -949,6 +962,8 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | `crates/fullmag-cli/src/orchestrator.rs` | `accepted_relax_handoff_for_eigen_stage` | Resolve the accepted Relax-stage handoff; direct runner calls without it fail closed. |
 | `crates/fullmag-runner/src/fem/eigen_tests.rs` | `relaxed_path_source_fixture_handoff_is_reused_for_each_nonzero_k_sample_without_per_sample_relaxation` | Source-fixture regression for one reused handoff across nonzero k samples; not physical or runtime qualification. |
 | `scripts/verify_fem_frequency_domain_eigen_artifacts.py` | `p00_demag_factor` | Stable analytic P00 reference. |
+| `crates/fullmag-runner/src/fem/eigen_path_artifacts.rs` | `eigen_path_mode_tracking_vector` | Unwind the known Floquet spatial phase on selected nodes before common-mesh branch comparison. |
+| `crates/fullmag-runner/src/fem/eigen_path_artifacts.rs` | `tracking_unwinds_spatial_bloch_phase_in_selected_node_order` | Check recovery of the periodic envelope in selected-node order on a synthetic fixture. |
 | `crates/fullmag-runner/src/eigen/tracking_subspace.rs` | `frequencies_are_degenerate` | Apply the private absolute-plus-relative complex-frequency grouping bound. |
 | `crates/fullmag-runner/src/eigen/tracking.rs` | `frequency_clusters_use_anchored_complex_distance_and_additive_tolerance` | Regress anchored grouping, complex distance, and additive/relative tolerance boundaries; does not qualify physical degeneracy. |
 

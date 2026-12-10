@@ -8,6 +8,7 @@ import { resolveScientificChartPalette } from "@/shared/charts/ScientificEChart"
 import { useThemeRevision } from "@/shared/charts/useThemeRevision";
 import { formatModeWavevectorBadge } from "@/shared/domain/analysis/eigenWavevector";
 import { Badge } from "@/shared/ui/Badge";
+import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import {
   buildModeThumbnailPixels,
@@ -17,6 +18,7 @@ import {
   type EigenModeSortKey,
 } from "../eigensolveModel";
 import { eigensolveModuleStore, useEigensolveSelector } from "../eigensolveStore";
+import { useEigenmodeListNavigation } from "../useEigenmodeListNavigation";
 
 export interface ModeThumbnailStripProps {
   readonly modes: readonly EigenModeEntry[];
@@ -117,6 +119,15 @@ export function ModeThumbnailStrip({
   const detectedMultiK =
     isMultiK ||
     new Set(modes.map((m) => m.sampleId ?? `sample-${m.sampleIndex ?? 0}`)).size > 1;
+  const {
+    page: pageWindow,
+    pageModes,
+    rovingFocusModeId,
+    setRovingModeId,
+    registerModeButton,
+    onModeKeyDown,
+    requestPage,
+  } = useEigenmodeListNavigation(modes, selectedModeId, 40, JSON.stringify([ownerScopeKey, sortBy]));
 
   return (
     <section
@@ -144,7 +155,7 @@ export function ModeThumbnailStrip({
       </header>
 
       <div
-        role="listbox"
+        role="group"
         aria-label="Eigenmodes"
         style={{
           display: "flex",
@@ -161,7 +172,7 @@ export function ModeThumbnailStrip({
             No eigenmode spectrum loaded yet. Open an eigensolve stage or saved FEM/FDM eigenmode run to inspect mode thumbnails.
           </div>
         ) : (
-          modes.map((mode) => {
+          pageModes.map((mode, pageIndex) => {
             const isSelected = mode.id === selectedModeId;
             const kCompact = formatModeWavevectorBadge({
               kVectorRadPerM: mode.kVectorRadPerM,
@@ -174,9 +185,13 @@ export function ModeThumbnailStrip({
               <button
                 key={mode.id}
                 type="button"
-                role="option"
-                aria-selected={isSelected}
+                ref={(element) => registerModeButton(mode.id, element)}
+                tabIndex={mode.id === rovingFocusModeId ? 0 : -1}
+                aria-pressed={isSelected}
+                aria-label={`${mode.label}, ${formatEigenNumber(mode.frequencyGHz, 2, "GHz")}`}
+                onKeyDown={(event) => onModeKeyDown(event, pageIndex)}
                 onClick={() => {
+                  setRovingModeId(mode.id);
                   eigensolveModuleStore.setSelectedModeForOwner(ownerScopeKey, mode.id);
                   selectEigenModeIntoContext(mode, analysisContext);
                 }}
@@ -244,6 +259,34 @@ export function ModeThumbnailStrip({
           })
         )}
       </div>
+      {pageWindow.pageCount > 1 ? (
+        <div
+          aria-label="Thumbnail pages"
+          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+        >
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label="Previous thumbnail page"
+            disabled={pageWindow.pageIndex === 0}
+            onClick={() => requestPage(pageWindow.pageIndex - 1)}
+          >
+            Previous
+          </Button>
+          <span role="status" style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)" }}>
+            Modes {pageWindow.start + 1}–{pageWindow.end} of {modes.length}
+          </span>
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label="Next thumbnail page"
+            disabled={pageWindow.pageIndex >= pageWindow.pageCount - 1}
+            onClick={() => requestPage(pageWindow.pageIndex + 1)}
+          >
+            Next
+          </Button>
+        </div>
+      ) : null}
     </section>
   );
 }
