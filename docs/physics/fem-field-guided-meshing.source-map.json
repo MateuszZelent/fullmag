@@ -196,6 +196,12 @@
       "si_unit": "\\mathrm m"
     },
     {
+      "id": "growth-hint",
+      "latex": "g",
+      "meaning": "growth hint of a spatial size ramp",
+      "si_unit": "1"
+    },
+    {
       "id": "geometric-lengths",
       "latex": "w,t,R,\\delta",
       "meaning": "air clearance, magnetic thickness, curvature radius and sagitta allowance",
@@ -300,6 +306,20 @@
       "path": "packages/fullmag-py/src/fullmag/meshing/_field_mesh_size.py",
       "symbol": "texture_error_on_tetrahedra",
       "responsibility": "Magnetic texture and exchange indicators.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "grading-profile",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py",
+      "symbol": "_select_grading",
+      "responsibility": "Rank budget-compliant graded meshes and retain their measured errors.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "realized-growth",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_field_mesh_size.py",
+      "symbol": "air_neighbor_growth",
+      "responsibility": "Measure growth across shared air faces on the realized mesh.",
       "evidence_status": "source-check"
     },
     {

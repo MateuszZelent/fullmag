@@ -4,6 +4,9 @@ from itertools import combinations
 
 import numpy as np
 
+from ._gmsh_types import _MIXED_CELL_LOCAL_FACETS
+from ._mixed_face_incidence import build_mixed_face_incidence
+
 _TET_EDGES = np.asarray(list(combinations(range(4), 2)))
 _QUADRATURE = np.full((4, 4), (5.0 - np.sqrt(5.0)) / 20.0)
 np.fill_diagonal(_QUADRATURE, (5.0 + 3.0 * np.sqrt(5.0)) / 20.0)
@@ -70,3 +73,36 @@ def potential_dofs(mesh):
     edges = np.sort(tets[:, _TET_EDGES].reshape(-1, 2), axis=1).astype(np.int64)
     encoded = edges[:, 0] * np.int64(mesh.n_nodes) + edges[:, 1]
     return int(mesh.n_nodes + len(np.unique(encoded)))
+
+
+def air_neighbor_growth(mesh):
+    """Summarize adjacent_size_growth.v1 on full air/air faces of a Tet4 mesh."""
+    air = mesh.element_markers == 0
+    tets = mesh.cell_nodes.reshape(-1, 4)[air]
+    incidence = build_mixed_face_incidence(
+        node_count=mesh.n_nodes,
+        cell_types=mesh.cell_types[air],
+        cell_offsets=np.arange(len(tets) + 1, dtype=np.int64) * 4,
+        cell_nodes=tets.ravel(),
+        local_facets=_MIXED_CELL_LOCAL_FACETS,
+        facet_offsets=np.zeros(1, dtype=np.int64),
+        facet_nodes=np.empty(0, dtype=np.int32),
+    )
+    if np.any(incidence.cell_owner_counts > 2):
+        raise ValueError("non-manifold air mesh in automatic grading")
+    starts = incidence.offsets[:-1][incidence.cell_owner_counts == 2]
+    if not len(starts):
+        return {"pairs": 0, "p50": None, "p95": None, "maximum": None}
+
+    longest = np.zeros(len(tets))
+    for i, j in _TET_EDGES:
+        edge = mesh.nodes[tets[:, i]] - mesh.nodes[tets[:, j]]
+        np.maximum(longest, np.linalg.norm(edge, axis=1), out=longest)
+    if not np.all(np.isfinite(longest) & (longest > 0)):
+        raise ValueError("invalid air tetrahedron edge length in automatic grading")
+    left = longest[incidence.members[starts]]
+    right = longest[incidence.members[starts + 1]]
+    ratios = np.maximum(left, right) / np.minimum(left, right)
+    median, p95 = np.percentile(ratios, [50, 95])
+    return {"pairs": int(len(ratios)), "p50": float(median), "p95": float(p95),
+            "maximum": float(ratios.max())}

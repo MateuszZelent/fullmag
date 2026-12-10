@@ -113,6 +113,7 @@ E_{\mathrm{ex},K}=\int_K A_\mathrm{ex}|\nabla\mathbf m|^2\,\mathrm dV.
 | $a_H$ | absolute field tolerance | $\mathrm{A\,m^{-1}}$ |
 | $r_H$ | relative field tolerance | $1$ |
 | $h_\perp,h_\parallel$ | normal and tangential element chords | $\mathrm m$ |
+| $g$ | growth hint of a spatial size ramp | $1$ |
 | $w,t,R,\delta$ | air clearance, magnetic thickness, curvature radius and sagitta allowance | $\mathrm m$ |
 | $\ell_\mathrm{ex}$ | exchange length | $\mathrm m$ |
 | $\Delta$ | uniaxial wall length scale | $\mathrm m$ |
@@ -223,7 +224,7 @@ the preparation input identity. The build report carries the same revision as th
 published mesh.
 
 Validation errors cover options with `False`, incompatible mesh size floors,
-an infeasible initial DOF cap and unsupported combinations. Preparation fails
+a DOF cap exceeded by every profile and unsupported combinations. Preparation fails
 for a fixed box without positive clearance. An exceeded target on a
 budget-compliant mesh returns status `tolerance_unmet` with its diagnostics.
 
@@ -239,10 +240,34 @@ selects the first box meeting the reported cutoff budget.
 The final mesh receives separate local limits for air and magnetic owners.
 Shared facets receive the strictest incident field. The geometric checks trace
 new normals after meshing so that the measurements follow the actual interfaces.
-Field checks map fixed pilot anchors to nearby air cells. Up to three realized
-candidates are considered. If a later candidate exceeds a supplied DOF cap,
-preparation retains the best earlier budget-compliant candidate. The native FEM
-solver then uses its resolved CPU or GPU realization and a P2 Poisson potential.
+Field checks map the same pilot anchors to nearby air cells for every trial.
+The initial size request uses 59% of the geometric chord limit to allow for
+the spread of realized edge lengths and orientations. The measured chord
+limits and field budgets above apply to every candidate.
+
+When automatic air sizing is enabled, Prepare compares growth hints $g=1.50$
+and $g=1.30$ on the same box, starting from identical local constraints.
+Each profile receives up to two local corrections, independently. A gentler
+$g=1.15$ is a rescue profile if neither passes and the preceding profiles fit
+the budget. An explicit `study.universe.mesh(growth_rate=...)` fixes the
+airbox hint. Body-only preparation preserves the authored air settings.
+A profile stops at its first pass, at excessive P2 cost or when an authored
+minimum size blocks a further correction. A conflict in the shared initial
+size requirements is a validation error.
+
+The selection order among passing meshes is the number of P2 vertices plus
+edges, then three times the number of distinct magnetic P1 nodes, then trial
+order. These counts precede solver constraints. The same mesh must meet both
+geometric and interpolation criteria, and the chosen box must pass the cutoff
+check for a final `measured` status. A shortage of acceptable meshes retains
+the best in-budget trial with `tolerance_unmet`. If every mesh exceeds the
+budget, preparation fails. The native FEM solver uses the selected topology
+and its resolved CPU or GPU realization with a P2 Poisson potential.
+
+For each evaluated mesh the report records the hint, costs and the median,
+95th percentile and maximum ratio of longest edges of air tetrahedra sharing
+a complete face. This diagnostic uses the `adjacent_size_growth.v1` size
+definition. It describes the resulting grid independently of the ramp hint.
 
 (fem-auto-implementation-mapping)=
 ## Implementation mapping
@@ -251,8 +276,9 @@ solver then uses its resolved CPU or GPU realization and a P2 Poisson potential.
 `choose_airbox` computes and compares cutoff estimates. `discover_features`
 and `measure_features` keep the geometric checks independent of field size.
 The interpolation and exchange indicators request local size reductions.
-`realize_automatic_mesh` combines those requests with authored floors, mesh
-grading and the candidate budget. The existing shared-domain report returns
+`realize_automatic_mesh` combines those requests with authored floors.
+`_select_grading` compares complete candidates and `air_neighbor_growth`
+measures shared-face ratios. The existing shared-domain report returns
 the evidence under `automatic_mesh`. Geometry-only Build Mesh uses its own
 authoring path. [Mesh policy](../adr/0027-canonical-fem-mesh-policy-and-quality-evidence.md) · [Geometry-only Mesh Build](../adr/0074-geometry-only-mesh-build.md)
 
@@ -286,7 +312,8 @@ operators and imported or frozen meshes require their own preparation and
 qualification. The measured normal span describes the realized tetrahedra.
 Continuous CAD deviation certification and a strict bound on actual growth
 across every element face require separate evidence. The growth parameter
-controls the spatial size ramp and its default is 1.30.
+controls the spatial size ramp. The search minimizes cost within the tested
+set and the selected box. It does not certify a global optimum.
 
 (fem-auto-scientific-bibliography)=
 ## Scientific bibliography
@@ -308,6 +335,8 @@ controls the spatial size ramp and its default is 1.30.
 | `packages/fullmag-py/src/fullmag/meshing/_mesh_features.py` | `measure_features` | Material-aware tetrahedron intersections and coverage. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_field_mesh_size.py` | `field_error_on_tetrahedra` | Vector error of quadratic potential interpolation. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_field_mesh_size.py` | `texture_error_on_tetrahedra` | Magnetic texture and exchange indicators. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `_select_grading` | Rank budget-compliant graded meshes and retain their measured errors. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_field_mesh_size.py` | `air_neighbor_growth` | Measure growth across shared air faces on the realized mesh. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `realize_automatic_mesh` | Local controls, candidate selection and evidence. | Source check |
 | `crates/fullmag-api/src/router_v2/handlers/meshing/mesh.rs` | `get_mesh_shared_domain_report` | Publish automatic sizing evidence with the mesh revision. | Source check |
 | `packages/fullmag-py/tests/test_fem_automatic_mesh_authoring.py` | `test_managed_scene_preserves_automatic_mesh_intent` | Check the managed SceneDocument round trip. | Source check |

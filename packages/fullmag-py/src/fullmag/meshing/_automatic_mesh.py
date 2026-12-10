@@ -12,12 +12,21 @@ from fullmag._progress import emit_progress_event
 from fullmag.model.domain_frame import geometry_bounds
 from fullmag.runtime.initial_state import prepare_initial_magnetization
 
-from ._field_mesh_size import field_error_on_tetrahedra, potential_dofs, texture_error_on_tetrahedra
+from ._field_mesh_size import (
+    air_neighbor_growth,
+    field_error_on_tetrahedra,
+    potential_dofs,
+    texture_error_on_tetrahedra,
+)
 from ._gmsh_occ import AUTOMATIC_AIR_OWNER as AIR_OWNER, is_occ_compatible
+from ._gmsh_types import MeshData
 from ._mesh_features import discover_features, measure_features
+from ._mesh_targets import SharedDomainBuildReport
 
 
-ALGORITHM = "fullmag.automatic-fem-mesh.v1"
+ALGORITHM = "fullmag.automatic-fem-mesh.v2"
+GROWTH_PROFILES = (1.50, 1.30, 1.15)
+MAX_PROFILE_ATTEMPTS = 3
 DEFAULT_FIELD_ATOL = 1000.0
 DEFAULT_FIELD_RTOL = 0.02
 MAX_GEOMETRY_PROBES = 96
@@ -45,11 +54,8 @@ def _universe(base, low, high, far, *, automatic_air):
         **base, "size": (high - low).tolist(), "center": (0.5 * (low + high)).tolist(),
         "mode": "manual", "airbox_hmax": float(far),
     }
-    if automatic_air:
-        if result.get("airbox_growth_rate") is None:
-            result["airbox_growth_rate"] = 1.3
-        if result.get("airbox_curvature_factor") is None:
-            result["airbox_curvature_factor"] = 0.15
+    if automatic_air and result.get("airbox_curvature_factor") is None:
+        result["airbox_curvature_factor"] = 0.15
     return result
 
 
@@ -89,9 +95,9 @@ def _probe_cells(mesh, mask, *, near_points=None, count=MAX_FIELD_PROBES):
     return indices[order[ranks]]
 
 
-def _size_for_normal(feature, owner, factor=None):
-    if factor is None:
-        factor = 0.64 if feature.kind == "air_gap" else 0.69
+def _size_for_normal(feature, owner, factor=0.59):
+    # Leave room for variation in Tet4 chords around the requested Gmsh
+    # size. Acceptance still uses the full measured gap and thickness limits.
     start, end = np.asarray(feature.start_m), np.asarray(feature.end_m)
     span = np.linalg.norm(end - start)
     direction = (end - start) / span
@@ -113,6 +119,8 @@ def _air_field_sizes(mesh, reference, anchors, atol, rtol):
     errors, rms = field_error_on_tetrahedra(reference, sampled_vertices)
     budget = 0.5 * (atol + rtol * rms)
     ratios = errors / budget
+    if not np.all(np.isfinite(ratios)):
+        raise ValueError("non-finite field interpolation error in automatic grading")
     sizes = []
     for vertices, ratio in zip(sampled_vertices, ratios, strict=True):
         if ratio > 1.0:
@@ -163,23 +171,37 @@ def _body_sizes(mesh, samples, selection, hmax):
     return targets, report
 
 
+class _MeshFloorConflict(ValueError):
+    """A local size request would violate an authored minimum."""
+
+
 def _local_descriptors(sizes, universe, workflow, far, owner_name_by_id):
     options = workflow.get("mesh_options") or {}
     floors = {}
+    owner_growth = {}
     global_floor = options.get("minimum_element_size") or options.get("hmin")
     for entry in workflow.get("per_geometry") or []:
+        owner = owner_name_by_id.get(entry["geometry"], entry["geometry"])
         floor = entry.get("minimum_element_size") or entry.get("hmin")
-        if floor is not None:
-            owner = owner_name_by_id.get(entry["geometry"], entry["geometry"])
-            # Older mesh entries use the user-visible name without the _geom suffix.
-            floors[owner] = float(floor)
-            floors[f"{owner}_geom"] = float(floor)
-    growth = float(universe.get("airbox_growth_rate") or 1.3)
+        rate = entry.get("maximum_element_growth_rate") or entry.get("growth_rate")
+        # Older mesh entries use the user-visible name without the _geom suffix.
+        for name in (owner, f"{owner}_geom"):
+            if floor is not None:
+                floors[name] = float(floor)
+            if rate is not None:
+                owner_growth[name] = float(rate)
+    air_growth = float(universe.get("airbox_growth_rate") or 1.3)
+    body_growth = options.get("maximum_element_growth_rate") or options.get("growth_rate") or air_growth
     descriptors = []
     for size in sizes:
-        limit = universe.get("airbox_hmin") if size.owner == AIR_OWNER else floors.get(size.owner, global_floor)
+        if size.owner == AIR_OWNER:
+            limit = universe.get("airbox_hmin")
+            growth = air_growth
+        else:
+            limit = floors.get(size.owner, global_floor)
+            growth = owner_growth.get(size.owner, float(body_growth))
         if limit is not None and float(limit) > size.target_m:
-            raise ValueError(
+            raise _MeshFloorConflict(
                 f"automatic mesh floor conflict on {size.owner!r} ({size.reason}): "
                 f"needed {size.target_m:.3e} m but minimum is {float(limit):.3e} m"
             )
@@ -218,6 +240,89 @@ def _geometry_report(report):
         for item in report["features"]
     ]
     return result
+
+
+@dataclass(frozen=True)
+class _GradedMesh:
+    attempt: int
+    mesh: MeshData
+    rows: list[dict]
+    mesh_report: SharedDomainBuildReport
+    measurements: dict
+
+
+def _growth_rates(universe, *, automatic_air):
+    authored = universe.get("airbox_growth_rate")
+    if authored is not None or not automatic_air:
+        return (authored,)
+    return GROWTH_PROFILES
+
+
+def _select_grading(initial_sizes, *, rates, budget, build, assess):
+    """Compare meshes with a common pilot and independent local correction histories."""
+    best = None
+    best_score = None
+    history = []
+    for growth in rates:
+        # Reserve the slowest ramp for unresolved targets. It propagates
+        # small sizes farther, which is costly on a budget-limited mesh.
+        if len(rates) > 1 and growth == GROWTH_PROFILES[-1]:
+            if any(row["status"] in {"passed", "budget_exceeded"} for row in history):
+                break
+        sizes = list(initial_sizes)
+        for refinement in range(MAX_PROFILE_ATTEMPTS):
+            attempt = len(history) + 1
+            emit_progress_event({
+                "kind": "mesh_build_phase", "phase": "automatic_mesh",
+                "message": f"Building automatic FEM mesh, attempt {attempt}",
+            })
+            entry = {"attempt": attempt, "growth_rate": growth, "refinement": refinement}
+            history.append(entry)
+            try:
+                mesh, rows, mesh_report = build(growth, sizes)
+            except _MeshFloorConflict as error:
+                # The common pilot requests are mandatory. A later optional
+                # refinement must not discard an already admissible mesh.
+                if refinement == 0:
+                    raise
+                entry.update({"status": "floor_conflict", "reason": str(error)})
+                break
+            dofs = potential_dofs(mesh)
+            entry.update({"tetrahedra": int(mesh.n_elements), "potential_dofs": dofs})
+            if budget is not None and dofs > budget:
+                entry["status"] = "budget_exceeded"
+                break
+
+            geometry, field, corrections = assess(mesh, refinement)
+            failures = geometry["failed_features"] + len(geometry["missing_scopes"])
+            field_ratio = field["maximum_ratio"] if field is not None else 0.0
+            passed = geometry["pass"] and field_ratio <= 1.0
+            magnetic_cells = mesh.cell_nodes.reshape(-1, 4)[mesh.element_markers != 0]
+            magnetic_dofs = 3 * int(np.unique(magnetic_cells).size)
+            entry.update({
+                "status": "passed" if passed else "refinement_required",
+                "geometry_failures": failures, "field": field,
+                "geometry_probes": geometry["feature_count"],
+                "maximum_normalized_chord": geometry["maximum_normalized_chord"],
+                "magnetic_p1_dofs": magnetic_dofs,
+                "air_neighbor_growth": air_neighbor_growth(mesh),
+            })
+            # The error terms only rank unresolved meshes. Among passes,
+            # minimize actual P2 cost, then magnetic P1 cost and trial order.
+            score = (not passed, failures, max(1.0, field_ratio), dofs, magnetic_dofs, attempt)
+            if best_score is None or score < best_score:
+                best = _GradedMesh(attempt, mesh, rows, mesh_report, geometry)
+                best_score = score
+            if passed or not corrections:
+                break
+            sizes.extend(corrections)
+
+    if best is None:
+        minimum = min(row["potential_dofs"] for row in history)
+        raise ValueError(
+            f"automatic mesh needs {minimum} potential DOF, above the requested budget {budget}"
+        )
+    return best, history
 
 
 def realize_automatic_mesh(geometries, hints, *, universe, workflow, source_inputs,
@@ -277,7 +382,6 @@ def realize_automatic_mesh(geometries, hints, *, universe, workflow, source_inpu
 
     reference = None
     extent_report = None
-    field_report = None
     resolution_atol = DEFAULT_FIELD_ATOL
     resolution_rtol = DEFAULT_FIELD_RTOL
     field_anchors = None
@@ -317,87 +421,81 @@ def realize_automatic_mesh(geometries, hints, *, universe, workflow, source_inpu
         field_anchors = pilot.nodes[pilot.cell_nodes.reshape(-1, 4)[pilot_cells]].mean(axis=1)
         if gaps:
             field_anchors = np.concatenate((field_anchors, probes["gaps"]))
-        air_sizes, field_report = _air_field_sizes(
+        air_sizes, _ = _air_field_sizes(
             pilot, reference, field_anchors, resolution_atol, resolution_rtol,
         )
         sizes.extend(air_sizes)
 
     final_universe = _universe(base, *bounds, far, automatic_air=do_air)
-    mesh = pilot
-    mesh_report = pilot_report
-    history = []
-    best = None
-    for attempt in range(3):
-        emit_progress_event({"kind": "mesh_build_phase", "phase": "automatic_mesh",
-                             "message": f"Building automatic FEM mesh, attempt {attempt+1}"})
-        descriptors = _local_descriptors(sizes, final_universe, workflow, max(far, hints.hmax), name_by_id)
-        authored_options = workflow.get("mesh_options") or {}
+    authored_options = workflow.get("mesh_options") or {}
+
+    def build_candidate(growth, local_sizes):
+        candidate = dict(final_universe)
+        if growth is not None:
+            candidate["airbox_growth_rate"] = growth
+        descriptors = _local_descriptors(
+            local_sizes, candidate, workflow, max(far, hints.hmax), name_by_id,
+        )
         prepared_options = {
             "algorithm_3d": 10, "optimize": "Netgen", "optimize_iterations": 2,
             **authored_options,
             "size_fields": list(authored_options.get("size_fields") or []) + descriptors,
         }
-        mesh, rows, mesh_report = build(final_universe, {**workflow, "mesh_options": prepared_options})
+        mesh, rows, mesh_report = build(candidate, {**workflow, "mesh_options": prepared_options})
         if mesh_report.degraded or np.any(mesh.cell_types != "tet4"):
             raise ValueError("automatic mesh attempt did not produce the conforming OCC Tet4 route")
         if {item["geometry_name"]: item["marker"] for item in rows} != marker_by_name:
             raise ValueError("automatic mesh changed the marker identities of its pilot")
-        dofs = potential_dofs(mesh)
-        if budget is not None and dofs > budget:
-            history.append({"attempt": attempt+1, "tetrahedra": int(mesh.n_elements),
-                            "potential_dofs": dofs, "status": "budget_exceeded"})
-            if best is None:
-                raise ValueError(f"automatic mesh needs {dofs} potential DOF, above the requested budget {budget}")
-            break
-        # Pilot normals drive the requests. Measure newly traced normals on
-        # the realized interfaces, whose position can move with CAD faceting.
+        return mesh, rows, mesh_report
+
+    def assess_candidate(mesh, refinement):
+        # Measure newly traced normals on the realized interfaces, whose
+        # position can move with CAD faceting. Keep the field anchors fixed.
         final_features = _discover(mesh, air_markers, body_markers)
         missing_scopes = sorted(_feature_namespace(features) - _feature_namespace(final_features))
-        final_measurements = measure_features(mesh, final_features)
-        failed = [row for row in final_measurements["features"] if not row["pass"]]
-        final_measurements["missing_scopes"] = missing_scopes
-        final_measurements["pass"] = not (failed or missing_scopes)
-        field_corrections = []
+        measurements = measure_features(mesh, final_features)
+        failed = [row for row in measurements["features"] if not row["pass"]]
+        measurements["missing_scopes"] = missing_scopes
+        measurements["pass"] = not (failed or missing_scopes)
+        corrections = []
+        field = None
         if reference is not None:
-            field_corrections, field_report = _air_field_sizes(
+            corrections, field = _air_field_sizes(
                 mesh, reference, field_anchors, resolution_atol, resolution_rtol,
             )
-        geometry_failures = len(failed) + len(missing_scopes)
-        field_ratio = field_report["maximum_ratio"] if field_report is not None else 0.0
-        score = (geometry_failures, max(1.0, field_ratio), dofs)
-        history.append({"attempt": attempt+1, "tetrahedra": int(mesh.n_elements),
-                        "potential_dofs": dofs, "geometry_failures": geometry_failures,
-                        "field": field_report})
-        if best is None or score < best[0]:
-            best = (score, mesh, rows, mesh_report, final_measurements, attempt+1, bool(field_corrections))
-        if geometry_failures == 0 and not field_corrections:
-            break
         for row in failed:
             feature = final_features[row["feature_index"]]
-            sizes.append(_size_for_normal(
+            corrections.append(_size_for_normal(
                 feature, AIR_OWNER if feature.kind == "air_gap" else name_by_marker[feature.marker],
-                factor=0.56 / (1.3 ** attempt),
+                factor=0.56 / (1.3 ** refinement),
             ))
-        sizes.extend(field_corrections)
+        return measurements, field, corrections
 
-    assert best is not None
-    score, mesh, rows, mesh_report, final_measurements, selected_attempt, field_unmet = best
+    rates = _growth_rates(base, automatic_air=do_air)
+    best, history = _select_grading(
+        sizes, rates=rates, budget=budget, build=build_candidate, assess=assess_candidate,
+    )
+    selected = history[best.attempt - 1]
     report = {
         "schema_version": ALGORITHM,
         "bounds_m": [point.tolist() for point in bounds],
         "far_element_size_m": far,
-        "growth_rate": final_universe.get("airbox_growth_rate", 1.3),
+        "growth_rate": selected["growth_rate"],
+        "growth_rate_source": (
+            "authored" if base.get("airbox_growth_rate") is not None
+            else "automatic" if do_air else "default"
+        ),
         "extent": extent_report,
-        "geometry": _geometry_report(final_measurements),
+        "geometry": _geometry_report(best.measurements),
         "texture_pilot": body_report,
         "pilot_tetrahedra": int(pilot.n_elements),
         "potential_order": 2 if do_air else None,
         "attempts": history,
-        "selected_attempt": selected_attempt,
+        "selected_attempt": best.attempt,
         "seconds": monotonic() - started,
         "sample_state": "prescribed_initial_magnetization",
         "status": (
-            "tolerance_unmet" if score[0] or field_unmet or
+            "tolerance_unmet" if selected["status"] != "passed" or
             (extent_report is not None and not extent_report["converged"]) else "measured"
         ),
     }
@@ -405,7 +503,7 @@ def realize_automatic_mesh(geometries, hints, *, universe, workflow, source_inpu
         "kind": "automatic_fem_mesh_summary", "status": report["status"],
         "message": f"Automatic FEM mesh: {report['status']}",
     })
-    result = mesh_report.to_dict()
+    result = best.mesh_report.to_dict()
     result["operation_statuses"].append({
         "kind": "automatic_mesh",
         "scope": "global",
@@ -413,4 +511,4 @@ def realize_automatic_mesh(geometries, hints, *, universe, workflow, source_inpu
         "status": "applied" if report["status"] == "measured" else "degraded",
         "details": report,
     })
-    return mesh, rows, result
+    return best.mesh, best.rows, result
