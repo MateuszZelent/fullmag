@@ -396,4 +396,59 @@ describe("wizard source switching and side-by-side script comparison helpers", (
       ],
     );
   });
+
+  it("defaults FEM Poisson variants to automatic airbox/mesh sizing (automesh) and preserves explicit manual mode", () => {
+    const defaults = createDefaultStudyVariants();
+    const femGpu = defaults.find((v) => v.variant_id === "fem-gpu-robin")!;
+    const femCpu = defaults.find((v) => v.variant_id === "fem-cpu-robin")!;
+    assert.equal(femGpu.spec.fem_airbox?.mode, "auto");
+    assert.equal(femCpu.spec.fem_airbox?.mode, "auto");
+
+    // Legacy saved FEM variant without explicit `mode` defaults to `auto`
+    const legacyMerged = mergeStudyVariantsWithDefaults([
+      {
+        variant_id: "fem-gpu-robin",
+        label: "Legacy FEM GPU",
+        enabled: true,
+        spec: {
+          engine: "fullmag",
+          discretization: "fem",
+          device: "gpu",
+          precision: "double",
+          fem_demag: "poisson_robin",
+          fem_airbox: {
+            padding_factor: 3,
+            boundary: "poisson_robin",
+            hmax_nm: 6,
+            growth_rate: 1.3,
+          },
+        },
+      },
+    ]);
+    assert.equal(legacyMerged.find((v) => v.variant_id === "fem-gpu-robin")?.spec.fem_airbox?.mode, "auto");
+
+    // Explicit `manual` mode is preserved on merge
+    const manualMerged = mergeStudyVariantsWithDefaults([
+      {
+        variant_id: "fem-gpu-robin",
+        label: "Manual FEM GPU",
+        enabled: true,
+        spec: {
+          engine: "fullmag",
+          discretization: "fem",
+          device: "gpu",
+          precision: "double",
+          fem_demag: "poisson_robin",
+          fem_airbox: {
+            mode: "manual",
+            padding_factor: 4,
+            boundary: "poisson_robin",
+            hmax_nm: 6,
+            growth_rate: 1.25,
+          },
+        },
+      },
+    ]);
+    assert.equal(manualMerged.find((v) => v.variant_id === "fem-gpu-robin")?.spec.fem_airbox?.mode, "manual");
+  });
 });

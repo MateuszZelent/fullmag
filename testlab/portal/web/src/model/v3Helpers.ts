@@ -79,7 +79,7 @@ export function createDefaultStudyVariants(): StudyVariantConfigRecord[] {
     },
     {
       variant_id: "fem-gpu-robin",
-      label: "FEM GPU FP64 (Poisson-Robin + Airbox)",
+      label: "FEM GPU FP64 (Poisson-Robin + Automesh)",
       enabled: false,
       spec: {
         engine: "fullmag",
@@ -89,18 +89,22 @@ export function createDefaultStudyVariants(): StudyVariantConfigRecord[] {
         execution_mode: "strict",
         fem_demag: "poisson_robin",
         fem_airbox: {
+          mode: "auto",
           padding_factor: 3.0,
           boundary: "poisson_robin",
           hmax_nm: 8.0,
           hmin_nm: 2.0,
           growth_rate: 1.35,
+          field_atol: null,
+          field_rtol: null,
+          max_dofs: null,
         },
         integrator: "rk4",
       },
     },
     {
       variant_id: "fem-cpu-robin",
-      label: "FEM CPU FP64 (Poisson-Robin + Airbox)",
+      label: "FEM CPU FP64 (Poisson-Robin + Automesh)",
       enabled: false,
       spec: {
         engine: "fullmag",
@@ -110,11 +114,15 @@ export function createDefaultStudyVariants(): StudyVariantConfigRecord[] {
         execution_mode: "strict",
         fem_demag: "poisson_robin",
         fem_airbox: {
+          mode: "auto",
           padding_factor: 3.0,
           boundary: "poisson_robin",
           hmax_nm: 8.0,
           hmin_nm: 2.0,
           growth_rate: 1.35,
+          field_atol: null,
+          field_rtol: null,
+          max_dofs: null,
         },
         integrator: "rk4",
       },
@@ -175,12 +183,23 @@ export function mergeStudyVariantsWithDefaults(
     }
     sigMatch.used = true;
     const match = sigMatch.saved;
+    const mergedAirbox =
+      match.spec.fem_airbox && base.spec.fem_airbox
+        ? {
+            ...base.spec.fem_airbox,
+            ...match.spec.fem_airbox,
+            mode: match.spec.fem_airbox.mode ?? "auto",
+          }
+        : match.spec.fem_airbox !== undefined
+          ? match.spec.fem_airbox
+          : base.spec.fem_airbox;
     return {
       ...base,
       ...match,
       spec: {
         ...base.spec,
         ...match.spec,
+        fem_airbox: mergedAirbox,
       },
     };
   });

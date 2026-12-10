@@ -89,17 +89,25 @@ const PRESET_SWEEPS: Record<
 };
 
 const DEFAULT_AIRBOX: FemAirboxConfig = {
+  mode: "auto",
   padding_factor: 3.0,
   boundary: "poisson_robin",
   hmax_nm: 8.0,
   hmin_nm: 2.0,
   growth_rate: 1.35,
+  field_atol: null,
+  field_rtol: null,
+  max_dofs: null,
 };
 
 function extractInitialAirbox(variants: readonly StudyVariantConfigRecord[]): FemAirboxConfig {
   const withAirbox = variants.find((v) => v.spec.fem_airbox);
   if (withAirbox?.spec.fem_airbox) {
-    return { ...DEFAULT_AIRBOX, ...withAirbox.spec.fem_airbox };
+    return {
+      ...DEFAULT_AIRBOX,
+      ...withAirbox.spec.fem_airbox,
+      mode: withAirbox.spec.fem_airbox.mode ?? "auto",
+    };
   }
   return { ...DEFAULT_AIRBOX };
 }
@@ -855,77 +863,206 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
             <legend className="tl-fieldset__legend">
               Konfiguracja FEM Airbox i siatki Gmsh (aktualizuje wygenerowany skrypt FEM na żywo)
             </legend>
-            <div className="tl-form-grid tl-form-grid--5">
-              <div className="tl-field">
-                <label className="tl-label" htmlFor="st-ab-bound">Warunek brzegowy</label>
-                <select
-                  id="st-ab-bound"
-                  name="airbox_boundary"
-                  className="tl-select"
-                  value={airbox.boundary}
-                  onChange={(e) =>
-                    updateAirbox({ boundary: e.target.value as FemAirboxConfig["boundary"] })
-                  }
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: 8,
+                marginBottom: 10,
+              }}
+            >
+              <div className="tl-segmented" role="group" aria-label="Tryb FEM Airbox i siatki">
+                <button
+                  type="button"
+                  className="tl-segmented__btn"
+                  aria-pressed={(airbox.mode ?? "auto") === "auto"}
+                  onClick={() => updateAirbox({ mode: "auto" })}
+                  data-testid="study-airbox-mode-auto"
                 >
-                  <option value="poisson_robin">Poisson-Robin (MFEM)</option>
-                  <option value="poisson_dirichlet">Poisson-Dirichlet (MFEM)</option>
-                </select>
+                  Automatyczny (automesh — zalecany)
+                </button>
+                <button
+                  type="button"
+                  className="tl-segmented__btn"
+                  aria-pressed={airbox.mode === "manual"}
+                  onClick={() => updateAirbox({ mode: "manual" })}
+                  data-testid="study-airbox-mode-manual"
+                >
+                  Ręczny (manual padding / Gmsh)
+                </button>
               </div>
-              <div className="tl-field">
-                <label className="tl-label" htmlFor="st-ab-pad">Airbox padding (× rozmiar)</label>
-                <input
-                  id="st-ab-pad"
-                  name="airbox_padding"
-                  type="number"
-                  step="any"
-                  min="1.5"
-                  max="10"
-                  className="tl-input tl-input--mono"
-                  value={airbox.padding_factor}
-                  onChange={(e) => updateAirbox({ padding_factor: Number(e.target.value) || 3 })}
-                />
-              </div>
-              <div className="tl-field">
-                <label className="tl-label" htmlFor="st-ab-hmax">Gmsh h_max (nm)</label>
-                <input
-                  id="st-ab-hmax"
-                  name="airbox_hmax_nm"
-                  type="number"
-                  step="any"
-                  min="0.5"
-                  className="tl-input tl-input--mono"
-                  value={airbox.hmax_nm}
-                  onChange={(e) => updateAirbox({ hmax_nm: Number(e.target.value) || 8 })}
-                />
-              </div>
-              <div className="tl-field">
-                <label className="tl-label" htmlFor="st-ab-hmin">Gmsh h_min (nm)</label>
-                <input
-                  id="st-ab-hmin"
-                  name="airbox_hmin_nm"
-                  type="number"
-                  step="any"
-                  min="0.2"
-                  className="tl-input tl-input--mono"
-                  value={airbox.hmin_nm ?? 2}
-                  onChange={(e) => updateAirbox({ hmin_nm: Number(e.target.value) || 2 })}
-                />
-              </div>
-              <div className="tl-field">
-                <label className="tl-label" htmlFor="st-ab-grow">Growth rate</label>
-                <input
-                  id="st-ab-grow"
-                  name="airbox_growth_rate"
-                  type="number"
-                  step="any"
-                  min="1.05"
-                  max="2.5"
-                  className="tl-input tl-input--mono"
-                  value={airbox.growth_rate}
-                  onChange={(e) => updateAirbox({ growth_rate: Number(e.target.value) || 1.35 })}
-                />
-              </div>
+              <span style={{ fontSize: 11.5, color: "var(--fm-text-secondary)" }}>
+                {(airbox.mode ?? "auto") === "auto"
+                  ? "Fullmag automatycznie dobiera rozmiar Airboxa (study.airbox.auto(True)) oraz siatkę obiektu (body.mesh.auto(True))."
+                  : "Ręczne wymiary Airboxa (padding × rozmiar obiektu) oraz jawna gradacja Gmsh."}
+              </span>
             </div>
+            {(airbox.mode ?? "auto") === "auto" ? (
+              <div className="tl-form-grid tl-form-grid--5">
+                <div className="tl-field">
+                  <label className="tl-label" htmlFor="st-ab-bound">Warunek brzegowy</label>
+                  <select
+                    id="st-ab-bound"
+                    name="airbox_boundary"
+                    className="tl-select"
+                    value={airbox.boundary}
+                    onChange={(e) =>
+                      updateAirbox({ boundary: e.target.value as FemAirboxConfig["boundary"] })
+                    }
+                  >
+                    <option value="poisson_robin">Poisson-Robin (MFEM)</option>
+                    <option value="poisson_dirichlet">Poisson-Dirichlet (MFEM)</option>
+                  </select>
+                </div>
+                <div className="tl-field">
+                  <label className="tl-label" htmlFor="st-ab-hmax">Limit pilota h_max (nm)</label>
+                  <input
+                    id="st-ab-hmax"
+                    name="airbox_hmax_nm"
+                    type="number"
+                    step="any"
+                    min="0.5"
+                    className="tl-input tl-input--mono"
+                    value={airbox.hmax_nm}
+                    onChange={(e) => updateAirbox({ hmax_nm: Number(e.target.value) || 8 })}
+                  />
+                </div>
+                <div className="tl-field">
+                  <label className="tl-label" htmlFor="st-ab-atol">field_atol (A/m, opc.)</label>
+                  <input
+                    id="st-ab-atol"
+                    name="airbox_field_atol"
+                    type="number"
+                    step="any"
+                    min="1"
+                    placeholder="domyślnie 1000"
+                    className="tl-input tl-input--mono"
+                    value={airbox.field_atol ?? ""}
+                    onChange={(e) => {
+                      const raw = e.target.value.trim();
+                      const num = Number(raw);
+                      updateAirbox({
+                        field_atol: raw && Number.isFinite(num) && num > 0 ? num : null,
+                      });
+                    }}
+                  />
+                </div>
+                <div className="tl-field">
+                  <label className="tl-label" htmlFor="st-ab-rtol">field_rtol (opc.)</label>
+                  <input
+                    id="st-ab-rtol"
+                    name="airbox_field_rtol"
+                    type="number"
+                    step="any"
+                    min="0"
+                    placeholder="domyślnie 0.02"
+                    className="tl-input tl-input--mono"
+                    value={airbox.field_rtol ?? ""}
+                    onChange={(e) => {
+                      const raw = e.target.value.trim();
+                      const num = Number(raw);
+                      updateAirbox({
+                        field_rtol: raw && Number.isFinite(num) && num >= 0 ? num : null,
+                      });
+                    }}
+                  />
+                </div>
+                <div className="tl-field">
+                  <label className="tl-label" htmlFor="st-ab-dofs">max_dofs (opc.)</label>
+                  <input
+                    id="st-ab-dofs"
+                    name="airbox_max_dofs"
+                    type="number"
+                    step="1000"
+                    min="1000"
+                    placeholder="bez limitu"
+                    className="tl-input tl-input--mono"
+                    value={airbox.max_dofs ?? ""}
+                    onChange={(e) => {
+                      const raw = e.target.value.trim();
+                      const num = Math.floor(Number(raw));
+                      updateAirbox({
+                        max_dofs: raw && Number.isFinite(num) && num > 0 ? num : null,
+                      });
+                    }}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="tl-form-grid tl-form-grid--5">
+                <div className="tl-field">
+                  <label className="tl-label" htmlFor="st-ab-bound">Warunek brzegowy</label>
+                  <select
+                    id="st-ab-bound"
+                    name="airbox_boundary"
+                    className="tl-select"
+                    value={airbox.boundary}
+                    onChange={(e) =>
+                      updateAirbox({ boundary: e.target.value as FemAirboxConfig["boundary"] })
+                    }
+                  >
+                    <option value="poisson_robin">Poisson-Robin (MFEM)</option>
+                    <option value="poisson_dirichlet">Poisson-Dirichlet (MFEM)</option>
+                  </select>
+                </div>
+                <div className="tl-field">
+                  <label className="tl-label" htmlFor="st-ab-pad">Airbox padding (× rozmiar)</label>
+                  <input
+                    id="st-ab-pad"
+                    name="airbox_padding"
+                    type="number"
+                    step="any"
+                    min="1.5"
+                    max="10"
+                    className="tl-input tl-input--mono"
+                    value={airbox.padding_factor}
+                    onChange={(e) => updateAirbox({ padding_factor: Number(e.target.value) || 3 })}
+                  />
+                </div>
+                <div className="tl-field">
+                  <label className="tl-label" htmlFor="st-ab-hmax">Gmsh h_max (nm)</label>
+                  <input
+                    id="st-ab-hmax"
+                    name="airbox_hmax_nm"
+                    type="number"
+                    step="any"
+                    min="0.5"
+                    className="tl-input tl-input--mono"
+                    value={airbox.hmax_nm}
+                    onChange={(e) => updateAirbox({ hmax_nm: Number(e.target.value) || 8 })}
+                  />
+                </div>
+                <div className="tl-field">
+                  <label className="tl-label" htmlFor="st-ab-hmin">Gmsh h_min (nm)</label>
+                  <input
+                    id="st-ab-hmin"
+                    name="airbox_hmin_nm"
+                    type="number"
+                    step="any"
+                    min="0.2"
+                    className="tl-input tl-input--mono"
+                    value={airbox.hmin_nm ?? 2}
+                    onChange={(e) => updateAirbox({ hmin_nm: Number(e.target.value) || 2 })}
+                  />
+                </div>
+                <div className="tl-field">
+                  <label className="tl-label" htmlFor="st-ab-grow">Growth rate</label>
+                  <input
+                    id="st-ab-grow"
+                    name="airbox_growth_rate"
+                    type="number"
+                    step="any"
+                    min="1.05"
+                    max="2.5"
+                    className="tl-input tl-input--mono"
+                    value={airbox.growth_rate}
+                    onChange={(e) => updateAirbox({ growth_rate: Number(e.target.value) || 1.35 })}
+                  />
+                </div>
+              </div>
+            )}
           </fieldset>
         ) : null}
 

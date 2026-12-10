@@ -65,6 +65,7 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       const trBody = (await trRes.json()) as {
         translation: {
           study_py: string;
+          fem_study_py?: string;
           diagnostics: Array<{ symbol: string; line: number }>;
           fidelity_status: string;
         };
@@ -72,8 +73,12 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       assert.equal(trBody.translation.fidelity_status, "warning");
       assert.equal(trBody.translation.diagnostics.length, 2);
       assert.match(trBody.translation.study_py, /FIDELITY FIX/);
+      assert.ok(trBody.translation.fem_study_py, "expected fem_study_py from /api/studies/translate-mx3");
+      assert.match(trBody.translation.fem_study_py!, /study\.engine\("fem"\)/);
+      assert.match(trBody.translation.fem_study_py!, /study\.airbox\.auto\(True\)/);
+      assert.match(trBody.translation.fem_study_py!, /film\.mesh\.auto\(True\)/);
 
-      // 3. Variant plan preview (FDM + FEM Airbox + MuMax3 Oracle)
+      // 3. Variant plan preview (FDM + FEM Automesh + MuMax3 Oracle)
       const renderRes = await fetch(`${baseUrl}/api/studies/render-variants`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -116,8 +121,10 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       assert.equal(renderBody.plan.total_simulations, 3); // 1 MuMax3 + 2 FEM sweep points
       assert.equal(renderBody.plan.runnable_simulations, 3);
       assert.match(renderBody.plan.jobs[1]!.effective_script, /study\.engine\("fem"\)/);
-      assert.match(renderBody.plan.jobs[1]!.effective_script, /study\.universe\.mesh\(/);
-      assert.match(renderBody.plan.jobs[1]!.effective_script, /study\.build_domain_mesh\(\)/);
+      assert.match(renderBody.plan.jobs[1]!.effective_script, /study\.universe\(mode="auto"\)/);
+      assert.match(renderBody.plan.jobs[1]!.effective_script, /film\.mesh\.auto\(True\)/);
+      assert.match(renderBody.plan.jobs[1]!.effective_script, /study\.airbox\.auto\(True\)/);
+      assert.doesNotMatch(renderBody.plan.jobs[1]!.effective_script, /study\.build_domain_mesh\(/);
 
       // 4. Create multi-file study & verify file listing + path traversal defense
       const createRes = await fetch(`${baseUrl}/api/scenarios`, {

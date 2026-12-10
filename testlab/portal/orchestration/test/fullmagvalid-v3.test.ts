@@ -127,6 +127,7 @@ test("analyzeMx3Source detects mid-stage m reset and alpha mutation and emits FE
     precision: "double",
     fem_demag: "poisson_robin",
     fem_airbox: {
+      mode: "manual",
       padding_factor: 4,
       boundary: "poisson_robin",
       hmax_nm: 5,
@@ -208,7 +209,7 @@ test("analyzeMx3Source detects mid-stage m reset and alpha mutation and emits FE
     device: "gpu",
     precision: "double",
     fem_demag: "poisson_robin",
-    fem_airbox: { padding_factor: 4, boundary: "poisson_robin", hmax_nm: 6, hmin_nm: 2, growth_rate: 1.3 },
+    fem_airbox: { mode: "manual", padding_factor: 4, boundary: "poisson_robin", hmax_nm: 6, hmin_nm: 2, growth_rate: 1.3 },
   });
   assert.match(symFem, /size=\(4(?:\.0+)?e-7, 2(?:\.0+)?e-7, 5(?:\.0+)?e-8\)/);
   assert.doesNotMatch(symFem, /3\.0 \* L/);
@@ -2192,4 +2193,136 @@ expectv("m", m.average(), wantM, TOL)
   assert.equal(byLabel("m[1]").expected_value, -0.00343465);
   assert.equal(byLabel("m[2]").expected_value, -0.015030215);
   assert.equal(byLabel("m[2]").tolerance, 1e-5);
+});
+
+test("analyzeMx3Source and generateVariantScript emit default FEM automesh (study.airbox.auto + body.mesh.auto) and strip it cleanly for FDM/manual/PBC/no-demag", () => {
+  const mx3WithDemag = [
+    "SetGridsize(32, 32, 1)",
+    "SetCellsize(4e-9, 4e-9, 4e-9)",
+    "Msat = 800e3",
+    "Aex = 13e-12",
+    "alpha = 0.02",
+    "m = uniform(1, 0, 0.1)",
+    "Run(1e-9)",
+  ].join("\n");
+
+  // 1. analyzeMx3Source emits both FDM study_py and default FEM automesh fem_study_py
+  const translated = analyzeMx3Source(mx3WithDemag);
+  assert.match(translated.study_py, /study\.engine\("fdm"\)/);
+  assert.doesNotMatch(translated.study_py, /airbox\.auto|mesh\.auto/);
+  assert.ok(translated.fem_study_py, "expected fem_study_py alongside FDM study_py");
+  assert.match(translated.fem_study_py!, /study\.engine\("fem"\)/);
+  assert.match(translated.fem_study_py!, /study\.universe\(mode="auto"\)/);
+  assert.match(translated.fem_study_py!, /algorithm_3d=10/);
+  assert.match(translated.fem_study_py!, /optimize="Netgen"/);
+  assert.match(translated.fem_study_py!, /film\.mesh\.auto\(True\)/);
+  assert.match(translated.fem_study_py!, /study\.demag\(realization="poisson_robin"\)/);
+  assert.match(translated.fem_study_py!, /study\.fem_demag_solver\(/);
+  assert.match(translated.fem_study_py!, /study\.airbox\.auto\(True\)/);
+  // Automatic FEM meshing must NOT call study.build_domain_mesh(), which requires manual study.universe.mesh(maximum_element_size=...).
+  assert.doesNotMatch(translated.fem_study_py!, /study\.build_domain_mesh\(/);
+  assert.doesNotMatch(translated.fem_study_py!, /study\.universe\.mesh\(/);
+  assert.doesNotMatch(translated.fem_study_py!, /study\.cell\(/);
+
+  // 2. Explicit automesh tolerances propagate cleanly to study.airbox.auto(...)
+  const tunedFem = generateVariantScript(translated.study_py, {
+    engine: "fullmag",
+    discretization: "fem",
+    device: "gpu",
+    precision: "double",
+    fem_demag: "poisson_dirichlet",
+    fem_airbox: {
+      mode: "auto",
+      padding_factor: 3,
+      boundary: "poisson_dirichlet",
+      hmax_nm: 6,
+      hmin_nm: 2,
+      growth_rate: 1.35,
+      field_atol: 3000,
+      field_rtol: 0.04,
+      max_dofs: 480000,
+    },
+  });
+  assert.match(tunedFem, /study\.demag\(realization="poisson_dirichlet"\)/);
+  assert.match(tunedFem, /study\.airbox\.auto\(True, field_atol=3000, field_rtol=0\.04, max_dofs=480000\)/);
+  assert.match(tunedFem, /film\.mesh\.auto\(True\)/);
+
+  // 3. Switching back from FEM automesh script to FDM or Fredkin-Koehler or Manual strips auto calls cleanly
+  const backToFdm = generateVariantScript(tunedFem, {
+    engine: "fullmag",
+    discretization: "fdm",
+    device: "cpu",
+    precision: "double",
+  });
+  assert.match(backToFdm, /study\.engine\("fdm"\)/);
+  assert.doesNotMatch(backToFdm, /airbox\.auto|mesh\.auto|build_domain_mesh|fem_demag_solver/);
+
+  const toFk = generateVariantScript(tunedFem, {
+    engine: "fullmag",
+    discretization: "fem",
+    device: "cpu",
+    precision: "double",
+    fem_demag: "fredkin_koehler",
+    fem_airbox: null,
+  });
+  assert.match(toFk, /study\.demag\(realization="fredkin_koehler"\)/);
+  assert.doesNotMatch(toFk, /airbox\.auto|mesh\.auto|study\.universe\(/);
+
+  // 4. Disabled demag (.mx3 EnableDemag = false) MUST NOT emit study.airbox.auto(True)
+  const noDemagRes = analyzeMx3Source(`EnableDemag = false\n${mx3WithDemag}`);
+  assert.ok(noDemagRes.fem_study_py);
+  assert.match(noDemagRes.fem_study_py!, /study\.disable_demag\(\)/);
+  assert.doesNotMatch(noDemagRes.fem_study_py!, /study\.airbox\.auto\(|study\.fem_demag_solver\(/);
+
+  // 5. Periodic PBC study MUST NOT emit study.airbox.auto(True) (qualified for isolated open geometries only)
+  const pbcPy = translated.study_py.replace(
+    'study.cell(4e-9, 4e-9, 4e-9)',
+    'study.cell(4e-9, 4e-9, 4e-9)\nstudy.pbc(x=True, y=True, z=False, demag="open")',
+  );
+  const pbcFem = generateVariantScript(pbcPy, {
+    engine: "fullmag",
+    discretization: "fem",
+    device: "gpu",
+    precision: "double",
+    fem_demag: "poisson_robin",
+  });
+  assert.doesNotMatch(pbcFem, /study\.airbox\.auto\(|film\.mesh\.auto\(/);
+
+  // 6. Legality checks validate automesh tolerances fail-closed
+  assert.equal(
+    checkSolverSpecLegality({
+      engine: "fullmag",
+      discretization: "fem",
+      device: "gpu",
+      precision: "double",
+      fem_demag: "poisson_robin",
+      fem_airbox: {
+        mode: "auto",
+        padding_factor: 3,
+        boundary: "poisson_robin",
+        hmax_nm: 8,
+        growth_rate: 1.35,
+        field_atol: 0,
+      },
+    }).supported,
+    false,
+  );
+  assert.equal(
+    checkSolverSpecLegality({
+      engine: "fullmag",
+      discretization: "fem",
+      device: "gpu",
+      precision: "double",
+      fem_demag: "poisson_robin",
+      fem_airbox: {
+        mode: "auto",
+        padding_factor: 3,
+        boundary: "poisson_robin",
+        hmax_nm: 8,
+        growth_rate: 1.35,
+        max_dofs: -10,
+      },
+    }).supported,
+    false,
+  );
 });
