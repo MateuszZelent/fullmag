@@ -28,7 +28,11 @@ import type {
 } from "@testlab/contracts";
 import { testlabApi } from "../api/client";
 import { inferEditorLanguageFromFilename } from "../editor/cmLanguages";
-import { formatScientific, resolveComparePairSelection } from "../model/v3Helpers";
+import {
+  buildNumericAssertionsFromMx3Expects,
+  formatScientific,
+  resolveComparePairSelection,
+} from "../model/v3Helpers";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
 import type { StudyLiveScriptDraft } from "./StudyVariantsCampaignTab";
 
@@ -216,6 +220,8 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const [previousEntrypointBeforeTranslate, setPreviousEntrypointBeforeTranslate] = useState<{
     readonly content: string;
     readonly wasDirty: boolean;
+    readonly assertionRows: readonly EditableAssertionRow[];
+    readonly assertionsWereDirty: boolean;
   } | null>(null);
 
   const onDraftScriptsChangeRef = useRef(props.onDraftScriptsChange);
@@ -520,6 +526,25 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     setStatusMessage(null);
   };
 
+  const mergeExtractedExpectsIntoRows = (expects: Mx3TranslateResponse["extracted_expects"]): number => {
+    if (expects.length === 0) return 0;
+    const stepId = version.manifest.steps[0]?.step_id ?? "run_study";
+    const newAssertions = buildNumericAssertionsFromMx3Expects(expects, stepId);
+    setAssertionRows((prev) => {
+      const nonMatching = prev.filter(
+        (r) =>
+          !newAssertions.some(
+            (na) =>
+              na.assertion_id === r.assertion_id ||
+              (r.kind === "numeric.close" && r.field === na.actual.field && r.sourceLine !== ""),
+          ),
+      );
+      return [...nonMatching, ...toEditableRows(newAssertions)];
+    });
+    setAssertionsDirty(true);
+    return newAssertions.length;
+  };
+
   const handleTranslateMx3 = async () => {
     const mx3 = (fileContents["reference.mx3"] ?? "").trim();
     if (!mx3) {
@@ -536,17 +561,27 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         setPreviousEntrypointBeforeTranslate({
           content: priorPy,
           wasDirty: Boolean(dirtyFiles[version.entrypoint]),
+          assertionRows: [...assertionRows],
+          assertionsWereDirty: assertionsDirty,
         });
       }
       setLiveTranslation(result);
       setFileContents((prev) => ({ ...prev, [version.entrypoint]: result.study_py }));
       setDirtyFiles((prev) => ({ ...prev, [version.entrypoint]: true }));
+      const autoAppliedCount =
+        result.extracted_expects.length > 0
+          ? mergeExtractedExpectsIntoRows(result.extracted_expects)
+          : 0;
       setLeftCompareFile("reference.mx3");
       setRightCompareFile(version.entrypoint);
       setEditorLayout("split");
       setStatusMessage(
         `Przetłumaczono reference.mx3 → ${version.entrypoint} (etapów: ${result.stages_detected}${
           result.detected_grid ? `, siatka ${result.detected_grid.join("×")}` : ""
+        }${
+          autoAppliedCount > 0
+            ? `, automatycznie załadowano ${autoAppliedCount} kryteriów z expect()/expectv()`
+            : ""
         }). Oba skrypty pozostają widoczne obok siebie; możesz też przywrócić poprzedni ${version.entrypoint} lub przejść do zakładki „2. Warianty FDM/FEM i start”.`,
       );
     } catch (err) {
@@ -570,38 +605,21 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       delete next[version.entrypoint];
       return next;
     });
+    setAssertionRows([...previousEntrypointBeforeTranslate.assertionRows]);
+    setAssertionsDirty(previousEntrypointBeforeTranslate.assertionsWereDirty);
     setPreviousEntrypointBeforeTranslate(null);
     setLiveTranslation(null);
-    setStatusMessage(`Przywrócono poprzednią zawartość ${version.entrypoint} (reference.mx3 pozostaje bez zmian).`);
+    setStatusMessage(
+      `Przywrócono poprzednią zawartość ${version.entrypoint} oraz tabelę kryteriów (reference.mx3 pozostaje bez zmian).`,
+    );
   };
 
   const handleApplyExtractedExpects = () => {
     if (!liveTranslation || liveTranslation.extracted_expects.length === 0) return;
-    const stepId = version.manifest.steps[0]?.step_id ?? "run_study";
-    const newAssertions: NumericCloseAssertion[] = liveTranslation.extracted_expects.map((ex, i) => {
-      const cleanKey = ex.label.replace(/[^a-zA-Z0-9_]/g, "_").replace(/^_+/, "") || `expect_${i + 1}`;
-      return {
-        assertion_id: cleanKey,
-        step_id: stepId,
-        kind: "numeric.close",
-        actual: { artifact: "observables.json", field: cleanKey },
-        reference: { field: cleanKey },
-        expected_value: ex.expected_value ?? 0,
-        atol: ex.tolerance ?? 1e-6,
-        rtol: 0,
-        unit: "1",
-        source_line: ex.line,
-        description: `Wykryto z reference.mx3:${ex.line} expect("${ex.label}", ${ex.actual_expr})`,
-      };
-    });
-    setAssertionRows((prev) => {
-      const nonMatching = prev.filter(
-        (r) => !newAssertions.some((na) => na.assertion_id === r.assertion_id),
-      );
-      return [...nonMatching, ...toEditableRows(newAssertions)];
-    });
-    setAssertionsDirty(true);
-    setStatusMessage(`Zaktualizowano tabelę kryteriów na podstawie ${newAssertions.length} wywołań expect() z reference.mx3.`);
+    const count = mergeExtractedExpectsIntoRows(liveTranslation.extracted_expects);
+    setStatusMessage(
+      `Zaktualizowano tabelę kryteriów na podstawie ${count} wykrytych wywołań expect()/expectv() z reference.mx3.`,
+    );
   };
 
   const handleUpdateAssertion = (idx: number, patch: Partial<EditableAssertionRow>) => {
@@ -868,6 +886,11 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                     ? `Uwagi wierności: ${liveTranslation.diagnostics.length}`
                     : "Czysta translacja 1:1"}
                 </span>
+                {liveTranslation.extracted_expects.length > 0 ? (
+                  <span className="tl-pill tl-pill--ok" data-testid="def-extracted-expects-pill">
+                    Wykryto i załadowano {liveTranslation.extracted_expects.length} kryteriów expect/expectv
+                  </span>
+                ) : null}
               </div>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                 {previousEntrypointBeforeTranslate !== null ? (
@@ -888,12 +911,31 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                     className="fm-button fm-button--secondary"
                     style={{ fontSize: 11, minHeight: 24, paddingInline: 8 }}
                     onClick={handleApplyExtractedExpects}
+                    data-testid="def-reapply-expects-btn"
                   >
-                    Zastosuj wykryte expect() ({liveTranslation.extracted_expects.length})
+                    Ponownie zastosuj expect/expectv ({liveTranslation.extracted_expects.length})
                   </button>
                 ) : null}
               </div>
             </div>
+            {liveTranslation.extracted_expects.length > 0 ? (
+              <div
+                style={{
+                  marginTop: 6,
+                  fontSize: 11,
+                  fontFamily: "var(--fm-font-mono)",
+                  color: "var(--fm-text-secondary)",
+                }}
+              >
+                {liveTranslation.extracted_expects.map((ex, idx) => (
+                  <span key={`${ex.line}-${ex.label}-${idx}`} style={{ marginRight: 10, display: "inline-block" }}>
+                    L{ex.line}: <strong>{ex.label}</strong> → <code>{ex.observable_key ?? ex.label}</code> ={" "}
+                    {ex.expected_value ?? "?"} ± {ex.tolerance ?? "?"}
+                    {ex.unit && ex.unit !== "1" ? ` ${ex.unit}` : ""}
+                  </span>
+                ))}
+              </div>
+            ) : null}
             {liveTranslation.diagnostics.length > 0 ? (
               <ul className="tl-fidelity-list">
                 {liveTranslation.diagnostics.map((d, i) => (

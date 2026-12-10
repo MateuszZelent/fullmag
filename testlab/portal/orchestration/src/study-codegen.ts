@@ -484,7 +484,10 @@ export function canonicalSolverSpecHash(
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 24);
 }
 
-function parseSimpleNumberExpr(expr: string): number | null {
+function parseSimpleNumberExpr(
+  expr: string,
+  vars?: ReadonlyMap<string, number>,
+): number | null {
   const input = expr.trim();
   if (!input || input.length > 256) return null;
 
@@ -510,13 +513,27 @@ function parseSimpleNumberExpr(expr: string): number | null {
       pos += numMatch[0].length;
       continue;
     }
-    const piMatch = rest.match(/^pi\b/i);
-    if (piMatch) {
-      tokens.push({ kind: "num", value: Math.PI });
-      pos += piMatch[0].length;
-      continue;
+    const identMatch = rest.match(/^[A-Za-z_][A-Za-z0-9_]*/);
+    if (identMatch) {
+      const ident = identMatch[0];
+      const lower = ident.toLowerCase();
+      let resolved: number | undefined;
+      if (lower === "pi") {
+        resolved = Math.PI;
+      } else if (lower === "mu0") {
+        resolved = 4 * Math.PI * 1e-7;
+      } else if (vars) {
+        resolved = vars.get(ident) ?? vars.get(lower);
+      }
+      if (resolved !== undefined && Number.isFinite(resolved)) {
+        tokens.push({ kind: "num", value: resolved });
+        pos += ident.length;
+        continue;
+      }
+      // Fail-closed: reject any unknown identifier.
+      return null;
     }
-    // Fail-closed: reject any identifier, quote, semicolon, or non-numeric construct.
+    // Fail-closed: reject any quote, semicolon, or non-numeric construct.
     return null;
   }
   if (tokens.length === 0) return null;
@@ -602,23 +619,48 @@ function parseSimpleNumberExpr(expr: string): number | null {
 
 function splitTopLevelArgs(inner: string): string[] | null {
   const args: string[] = [];
-  let depth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let quote: string | null = null;
   let start = 0;
   for (let i = 0; i < inner.length; i += 1) {
     const ch = inner[i]!;
-    if (ch === "(") {
-      depth += 1;
+    if (quote !== null) {
+      if (ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      parenDepth += 1;
     } else if (ch === ")") {
-      depth -= 1;
-      if (depth < 0) return null;
-    } else if (ch === "," && depth === 0) {
+      parenDepth -= 1;
+      if (parenDepth < 0) return null;
+    } else if (ch === "[") {
+      bracketDepth += 1;
+    } else if (ch === "]") {
+      bracketDepth -= 1;
+      if (bracketDepth < 0) return null;
+    } else if (ch === "," && parenDepth === 0 && bracketDepth === 0) {
       args.push(inner.slice(start, i).trim());
       start = i + 1;
     }
   }
-  if (depth !== 0) return null;
+  if (quote !== null || parenDepth !== 0 || bracketDepth !== 0) return null;
   args.push(inner.slice(start).trim());
   return args;
+}
+
+function unquoteMx3String(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length < 2) return null;
+  const q = trimmed[0];
+  if ((q !== '"' && q !== "'") || trimmed[trimmed.length - 1] !== q) return null;
+  return trimmed.slice(1, -1).replace(/\\(["'\\])/g, "$1").trim();
 }
 
 function extractCallInner(expr: string, prefixPattern: RegExp): string | null {
@@ -628,29 +670,195 @@ function extractCallInner(expr: string, prefixPattern: RegExp): string | null {
   return trimmed.slice(match[0].length, -1);
 }
 
-function parseMx3Vector3(expr: string): [number, number, number] | null {
-  const inner = extractCallInner(expr, /^(?:vector\s*)?\(/i);
+function parseMx3Vector3(
+  expr: string,
+  vars?: ReadonlyMap<string, number>,
+  vectorVars?: ReadonlyMap<string, [number, number, number]>,
+): [number, number, number] | null {
+  const trimmed = expr.trim();
+  if (vectorVars && /^[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed)) {
+    const bound = vectorVars.get(trimmed) ?? vectorVars.get(trimmed.toLowerCase());
+    if (bound) return [bound[0], bound[1], bound[2]];
+  }
+  const inner = extractCallInner(trimmed, /^(?:vector\s*)?\(/i);
   if (inner === null) return null;
   const parts = splitTopLevelArgs(inner);
   if (!parts || parts.length !== 3) return null;
-  const x = parseSimpleNumberExpr(parts[0]!);
-  const y = parseSimpleNumberExpr(parts[1]!);
-  const z = parseSimpleNumberExpr(parts[2]!);
+  const x = parseSimpleNumberExpr(parts[0]!, vars);
+  const y = parseSimpleNumberExpr(parts[1]!, vars);
+  const z = parseSimpleNumberExpr(parts[2]!, vars);
   if (x === null || y === null || z === null) return null;
   return [x, y, z];
 }
 
-function parseMx3UniformInit(expr: string): [number, number, number] | null {
+function parseMx3UniformInit(
+  expr: string,
+  vars?: ReadonlyMap<string, number>,
+): [number, number, number] | null {
   const inner = extractCallInner(expr, /^uniform\s*\(/i);
   if (inner === null) return null;
   const parts = splitTopLevelArgs(inner);
   if (!parts || parts.length !== 3) return null;
-  const x = parseSimpleNumberExpr(parts[0]!);
-  const y = parseSimpleNumberExpr(parts[1]!);
-  const z = parseSimpleNumberExpr(parts[2]!);
+  const x = parseSimpleNumberExpr(parts[0]!, vars);
+  const y = parseSimpleNumberExpr(parts[1]!, vars);
+  const z = parseSimpleNumberExpr(parts[2]!, vars);
   if (x === null || y === null || z === null) return null;
   if (x === 0 && y === 0 && z === 0) return null;
   return [x, y, z];
+}
+
+function stripMx3LineComments(rawLine: string, state: { inBlock: boolean }): string {
+  let out = "";
+  let quote: string | null = null;
+  for (let i = 0; i < rawLine.length; i += 1) {
+    const ch = rawLine[i]!;
+    const next = i + 1 < rawLine.length ? rawLine[i + 1] : "";
+    if (state.inBlock) {
+      if (ch === "*" && next === "/") {
+        state.inBlock = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (quote !== null) {
+      out += ch;
+      if (ch === "\\" && i + 1 < rawLine.length) {
+        out += rawLine[i + 1]!;
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      break;
+    }
+    if (ch === "/" && next === "*") {
+      state.inBlock = true;
+      i += 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function unwrapOuterParens(expr: string): string {
+  let current = expr.trim();
+  while (current.startsWith("(") && current.endsWith(")")) {
+    let depth = 0;
+    let wrapsWhole = true;
+    for (let i = 0; i < current.length; i += 1) {
+      const ch = current[i]!;
+      if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0 && i < current.length - 1) {
+          wrapsWhole = false;
+          break;
+        }
+      }
+    }
+    if (!wrapsWhole || depth !== 0) break;
+    current = current.slice(1, -1).trim();
+  }
+  return current;
+}
+
+function inferFullmagObservableFromMx3Expect(
+  rawLabel: string,
+  actualExpr: string,
+  component: "x" | "y" | "z" | null,
+  exprAliases: ReadonlyMap<string, string>,
+): { readonly observable_key: string; readonly unit: string } {
+  // Expand simple 1-level alias expressions such as `m1 := m.average(); expect("mx", m1[0], ...)`.
+  let expandedActual = unwrapOuterParens(actualExpr);
+  const aliasIndexMatch = expandedActual.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*(\[\s*[012]\s*\])?$/);
+  if (aliasIndexMatch) {
+    const aliasName = aliasIndexMatch[1]!.toLowerCase();
+    const boundExpr = exprAliases.get(aliasName);
+    if (boundExpr) {
+      expandedActual = aliasIndexMatch[2]
+        ? `${unwrapOuterParens(boundExpr)}${aliasIndexMatch[2]}`
+        : unwrapOuterParens(boundExpr);
+    }
+  }
+
+  const normActual = expandedActual.replace(/\s+/g, "").toLowerCase();
+  const normLabel = rawLabel.trim().toLowerCase();
+  const cleanLabel =
+    rawLabel
+      .trim()
+      .replace(/[^a-zA-Z0-9_]+/g, "_")
+      .replace(/^_+|_+$/g, "") || "expect";
+
+  if (component !== null) {
+    if (
+      normActual === "m" ||
+      normActual === "m.average()" ||
+      normLabel === "m" ||
+      normLabel === "<m>"
+    ) {
+      return { observable_key: `m${component}_final`, unit: "1" };
+    }
+    const base = cleanLabel.replace(/_[012]$/, "");
+    let unit = "1";
+    if (/^b(?:_|ext|demag|eff|anis|exch)/i.test(base) || /^b(?:_|ext|demag|eff)/i.test(normActual)) {
+      unit = "T";
+    } else if (/^h(?:_|eff|demag|exch)/i.test(base)) {
+      unit = "A/m";
+    }
+    return { observable_key: `${base}_${component}`, unit };
+  }
+
+  // Direct magnetization component average: m.Comp(0).Average(), m.average()[0], m[0]
+  const mCompMatch =
+    normActual.match(/^m(?:\.average\(\))?\[([012])\]$/) ??
+    normActual.match(/^m\.comp\(([012])\)\.average\(\)$/);
+  if (mCompMatch) {
+    const axis = mCompMatch[1] === "0" ? "x" : mCompMatch[1] === "1" ? "y" : "z";
+    return { observable_key: `m${axis}_final`, unit: "1" };
+  }
+  const hasArithmeticOp = /[/*+-]/.test(normActual);
+  if (!hasArithmeticOp && (normLabel === "mx" || normLabel === "my" || normLabel === "mz")) {
+    return { observable_key: `${normLabel}_final`, unit: "1" };
+  }
+
+  // Direct scalar energy readout (never match dimensionless ratios such as volume*avg/E_demag.Get())
+  if (/^e_total(?:\.get\(\))?$/.test(normActual)) {
+    return { observable_key: "e_total_final", unit: "J" };
+  }
+  if (/^e_anis(?:\.get\(\))?$/.test(normActual)) {
+    return { observable_key: "e_ani_final", unit: "J" };
+  }
+  if (/^e_exch(?:\.get\(\))?$/.test(normActual)) {
+    return { observable_key: "e_ex_final", unit: "J" };
+  }
+  if (/^e_demag(?:\.get\(\))?$/.test(normActual)) {
+    return { observable_key: "e_demag_final", unit: "J" };
+  }
+  if (/^e_zeeman(?:\.get\(\))?$/.test(normActual)) {
+    return { observable_key: "e_ext_final", unit: "J" };
+  }
+
+  if (normLabel === "energy_ratio_r" || /^(?:abs\()?de0\/de1\)?$/.test(normActual)) {
+    return { observable_key: "energy_ratio_R", unit: "1" };
+  }
+
+  let unit = "1";
+  if (!normActual.includes("/")) {
+    if (/^b(?:_|ext|demag|eff)/i.test(normActual) || /^b(?:_|ext|demag|eff)/i.test(cleanLabel)) {
+      unit = "T";
+    } else if (/^e_(?:total|anis|exch|demag|zeeman|dmi)/i.test(normActual)) {
+      unit = "J";
+    }
+  }
+  return { observable_key: cleanLabel, unit };
 }
 
 function parseSiNumberWithOptionalUnit(raw: string): number | null {
@@ -955,6 +1163,13 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
 
   const diagnostics: ImporterDiagnosticItem[] = [];
   const extractedExpects: Mx3ExpectExpression[] = [];
+  const scalarVars = new Map<string, number>([
+    ["pi", Math.PI],
+    ["mu0", 4 * Math.PI * 1e-7],
+  ]);
+  const vectorVars = new Map<string, [number, number, number]>();
+  const exprAliases = new Map<string, string>();
+  const commentState = { inBlock: false };
 
   interface StagePlan {
     readonly kind: "run" | "relax" | "minimize";
@@ -993,16 +1208,16 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   for (let i = 0; i < lines.length; i += 1) {
     const lineNo = i + 1;
     const rawLine = lines[i] ?? "";
-    const stripped = rawLine.replace(/\/\/.*$/, "").trim();
+    const stripped = stripMx3LineComments(rawLine, commentState).trim();
     if (!stripped) continue;
 
     if (/^SetGridsize\s*\(/i.test(stripped)) {
       const inner = extractCallInner(stripped.replace(/;$/, ""), /^SetGridsize\s*\(/i);
       const parts = inner !== null ? splitTopLevelArgs(inner) : null;
       if (parts && parts.length === 3) {
-        const nx = parseSimpleNumberExpr(parts[0]!);
-        const ny = parseSimpleNumberExpr(parts[1]!);
-        const nz = parseSimpleNumberExpr(parts[2]!);
+        const nx = parseSimpleNumberExpr(parts[0]!, scalarVars);
+        const ny = parseSimpleNumberExpr(parts[1]!, scalarVars);
+        const nz = parseSimpleNumberExpr(parts[2]!, scalarVars);
         if (nx !== null && ny !== null && nz !== null && nx > 0 && ny > 0 && nz > 0) {
           grid = [Math.round(nx), Math.round(ny), Math.round(nz)];
         } else {
@@ -1018,9 +1233,9 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       const inner = extractCallInner(stripped.replace(/;$/, ""), /^SetCellsize\s*\(/i);
       const parts = inner !== null ? splitTopLevelArgs(inner) : null;
       if (parts && parts.length === 3) {
-        const dx = parseSimpleNumberExpr(parts[0]!);
-        const dy = parseSimpleNumberExpr(parts[1]!);
-        const dz = parseSimpleNumberExpr(parts[2]!);
+        const dx = parseSimpleNumberExpr(parts[0]!, scalarVars);
+        const dy = parseSimpleNumberExpr(parts[1]!, scalarVars);
+        const dz = parseSimpleNumberExpr(parts[2]!, scalarVars);
         if (dx !== null && dy !== null && dz !== null && dx > 0 && dy > 0 && dz > 0) {
           cell = [dx, dy, dz];
         } else {
@@ -1034,46 +1249,57 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
 
     if (/^TableAutoSave\s*\(/i.test(stripped)) {
       const inner = extractCallInner(stripped.replace(/;$/, ""), /^TableAutoSave\s*\(/i);
-      const parsed = inner !== null ? parseSimpleNumberExpr(inner) : null;
+      const parsed = inner !== null ? parseSimpleNumberExpr(inner, scalarVars) : null;
       if (parsed !== null && parsed > 0) {
         tableAutoSaveS = parsed;
       }
       continue;
     }
 
-    const assignMatch = stripped.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$/);
+    const assignMatch = stripped.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*(:?=)\s*(.+)$/);
     if (assignMatch) {
       const lhs = assignMatch[1] ?? "";
-      const rhs = (assignMatch[2] ?? "").replace(/;$/, "").trim();
-      if (lhs === "Msat") {
-        const parsed = parseSimpleNumberExpr(rhs);
+      const op = assignMatch[2] ?? "=";
+      const lhsLower = lhs.toLowerCase();
+      const rhs = (assignMatch[3] ?? "").replace(/;$/, "").trim();
+      if (op === "=" && lhsLower === "msat") {
+        const parsed = parseSimpleNumberExpr(rhs, scalarVars);
         if (parsed !== null && parsed >= 0) {
           msatVal = parsed;
+          scalarVars.set(lhsLower, parsed);
         } else {
           recordUnsupportedExpr(lineNo, "Msat", "unsupported_numeric_expression", rhs, `${msatVal}`);
         }
-      } else if (lhs === "Aex") {
-        const parsed = parseSimpleNumberExpr(rhs);
+      } else if (op === "=" && lhsLower === "aex") {
+        const parsed = parseSimpleNumberExpr(rhs, scalarVars);
         if (parsed !== null && parsed >= 0) {
           aexVal = parsed;
+          scalarVars.set(lhsLower, parsed);
         } else {
           recordUnsupportedExpr(lineNo, "Aex", "unsupported_numeric_expression", rhs, `${aexVal}`);
         }
-      } else if (lhs === "Ku1") {
-        const parsed = parseSimpleNumberExpr(rhs);
+      } else if (op === "=" && lhsLower === "ku1") {
+        const parsed = parseSimpleNumberExpr(rhs, scalarVars);
         if (parsed !== null) {
           ku1Val = parsed;
+          scalarVars.set(lhsLower, parsed);
         } else {
           recordUnsupportedExpr(lineNo, "Ku1", "unsupported_numeric_expression", rhs, `${ku1Val}`);
         }
-      } else if (lhs === "Dind") {
-        const parsed = parseSimpleNumberExpr(rhs);
-        if (parsed !== null) dindVal = parsed;
-      } else if (lhs === "Dbulk") {
-        const parsed = parseSimpleNumberExpr(rhs);
-        if (parsed !== null) dbulkVal = parsed;
-      } else if (lhs === "B_ext") {
-        const parsedVec = parseMx3Vector3(rhs);
+      } else if (op === "=" && lhsLower === "dind") {
+        const parsed = parseSimpleNumberExpr(rhs, scalarVars);
+        if (parsed !== null) {
+          dindVal = parsed;
+          scalarVars.set(lhsLower, parsed);
+        }
+      } else if (op === "=" && lhsLower === "dbulk") {
+        const parsed = parseSimpleNumberExpr(rhs, scalarVars);
+        if (parsed !== null) {
+          dbulkVal = parsed;
+          scalarVars.set(lhsLower, parsed);
+        }
+      } else if (op === "=" && lhsLower === "b_ext") {
+        const parsedVec = parseMx3Vector3(rhs, scalarVars, vectorVars);
         if (parsedVec === null) {
           recordUnsupportedExpr(lineNo, "B_ext", "unsupported_vector_expression", rhs, "(0, 0, 0)");
         } else if (!seenStage) {
@@ -1090,14 +1316,14 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
             severity: "unsupported",
           });
         }
-      } else if (lhs === "anisU") {
-        const parsedVec = parseMx3Vector3(rhs);
+      } else if (op === "=" && lhsLower === "anisu") {
+        const parsedVec = parseMx3Vector3(rhs, scalarVars, vectorVars);
         if (parsedVec !== null && (parsedVec[0] !== 0 || parsedVec[1] !== 0 || parsedVec[2] !== 0)) {
           anisUVal = parsedVec;
         } else {
           recordUnsupportedExpr(lineNo, "anisU", "unsupported_vector_expression", rhs, "(0, 0, 1)");
         }
-      } else if (lhs === "EnableDemag") {
+      } else if (op === "=" && lhsLower === "enabledemag") {
         const lower = rhs.toLowerCase();
         if (lower === "true" || lower === "1") {
           enableDemag = true;
@@ -1106,19 +1332,24 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
         } else {
           recordUnsupportedExpr(lineNo, "EnableDemag", "unsupported_boolean_expression", rhs, String(enableDemag));
         }
-      } else if (lhs === "FixDt") {
-        const parsed = parseSimpleNumberExpr(rhs);
+      } else if (op === "=" && lhsLower === "fixdt") {
+        const parsed = parseSimpleNumberExpr(rhs, scalarVars);
         if (parsed !== null && parsed > 0) {
           fixDtVal = parsed;
+          scalarVars.set(lhsLower, parsed);
+        } else if (parsed === 0) {
+          fixDtVal = null;
+          scalarVars.set(lhsLower, 0);
         } else {
           recordUnsupportedExpr(lineNo, "FixDt", "unsupported_numeric_expression", rhs, "None");
         }
-      } else if (lhs === "alpha") {
-        const parsed = parseSimpleNumberExpr(rhs);
+      } else if (op === "=" && lhsLower === "alpha") {
+        const parsed = parseSimpleNumberExpr(rhs, scalarVars);
         if (parsed === null || parsed < 0) {
           recordUnsupportedExpr(lineNo, "alpha", "unsupported_numeric_expression", rhs, `${currentAlpha}`);
         } else {
           currentAlpha = parsed;
+          scalarVars.set(lhsLower, parsed);
           if (!seenStage) {
             initialAlpha = parsed;
           } else {
@@ -1133,8 +1364,8 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
             });
           }
         }
-      } else if (lhs === "m") {
-        const parsedVec = parseMx3UniformInit(rhs);
+      } else if (op === "=" && lhsLower === "m") {
+        const parsedVec = parseMx3UniformInit(rhs, scalarVars);
         if (parsedVec === null) {
           recordUnsupportedExpr(lineNo, "m", "unsupported_initial_magnetization", rhs, "uniform(1, 0, 0)");
         } else if (!seenStage) {
@@ -1151,6 +1382,19 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
             severity: "unsupported",
           });
         }
+      } else {
+        // User-defined constant, vector variable, or expression alias (e.g. `TOL := 1e-5`, `N := 64`, `m1 := m.average()`).
+        const numVal = parseSimpleNumberExpr(rhs, scalarVars);
+        if (numVal !== null) {
+          scalarVars.set(lhsLower, numVal);
+        } else {
+          const vecVal = parseMx3Vector3(rhs, scalarVars, vectorVars);
+          if (vecVal !== null) {
+            vectorVars.set(lhsLower, vecVal);
+          } else {
+            exprAliases.set(lhsLower, rhs);
+          }
+        }
       }
       continue;
     }
@@ -1158,7 +1402,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     if (/^Run\s*\(/i.test(stripped)) {
       seenStage = true;
       const inner = extractCallInner(stripped.replace(/;$/, ""), /^Run\s*\(/i);
-      const parsedDur = inner !== null ? parseSimpleNumberExpr(inner) : null;
+      const parsedDur = inner !== null ? parseSimpleNumberExpr(inner, scalarVars) : null;
       let durationS = 1e-9;
       if (parsedDur !== null && parsedDur > 0) {
         durationS = parsedDur;
@@ -1208,17 +1452,56 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       continue;
     }
 
-    const expectMatch = stripped.match(
-      /^expect\s*\(\s*"([^"]+)"\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*([^)]+)\)/i,
-    );
-    if (expectMatch) {
-      extractedExpects.push({
-        line: lineNo,
-        label: (expectMatch[1] ?? "expect").trim(),
-        actual_expr: (expectMatch[2] ?? "").trim(),
-        expected_value: parseSimpleNumberExpr(expectMatch[3] ?? ""),
-        tolerance: parseSimpleNumberExpr(expectMatch[4] ?? ""),
-      });
+    if (/^expectv\s*\(/i.test(stripped)) {
+      const inner = extractCallInner(stripped.replace(/;$/, ""), /^expectv\s*\(/i);
+      const parts = inner !== null ? splitTopLevelArgs(inner) : null;
+      if (parts && parts.length === 4) {
+        const rawLabel = unquoteMx3String(parts[0]!) ?? parts[0]!.trim();
+        const actualExpr = parts[1]!.trim();
+        const wantVec = parseMx3Vector3(parts[2]!, scalarVars, vectorVars);
+        const tol = parseSimpleNumberExpr(parts[3]!, scalarVars);
+        const components: readonly ("x" | "y" | "z")[] = ["x", "y", "z"];
+        for (let c = 0; c < 3; c += 1) {
+          const comp = components[c]!;
+          const mapped = inferFullmagObservableFromMx3Expect(rawLabel, actualExpr, comp, exprAliases);
+          extractedExpects.push({
+            line: lineNo,
+            label: `${rawLabel || "expectv"}[${c}]`,
+            actual_expr: `${actualExpr}[${c}]`,
+            expected_value: wantVec ? wantVec[c]! : null,
+            tolerance: tol,
+            kind: "vector_component",
+            component: comp,
+            observable_key: mapped.observable_key,
+            unit: mapped.unit,
+          });
+        }
+      }
+      continue;
+    }
+
+    if (/^expect\s*\(/i.test(stripped)) {
+      const inner = extractCallInner(stripped.replace(/;$/, ""), /^expect\s*\(/i);
+      const parts = inner !== null ? splitTopLevelArgs(inner) : null;
+      if (parts && parts.length === 4) {
+        const rawLabel = unquoteMx3String(parts[0]!) ?? parts[0]!.trim();
+        const actualExpr = parts[1]!.trim();
+        const expectedVal = parseSimpleNumberExpr(parts[2]!, scalarVars);
+        const tol = parseSimpleNumberExpr(parts[3]!, scalarVars);
+        const mapped = inferFullmagObservableFromMx3Expect(rawLabel, actualExpr, null, exprAliases);
+        extractedExpects.push({
+          line: lineNo,
+          label: rawLabel || "expect",
+          actual_expr: actualExpr,
+          expected_value: expectedVal,
+          tolerance: tol,
+          kind: "scalar",
+          component: null,
+          observable_key: mapped.observable_key,
+          unit: mapped.unit,
+        });
+      }
+      continue;
     }
   }
 
@@ -1295,10 +1578,23 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   outLines.push(`study.solver(${solverArgs.join(", ")})`);
 
   const saveEvery = tableAutoSaveS ?? 20.0e-12;
+  const expectKeys = new Set(extractedExpects.map((e) => e.observable_key).filter(Boolean));
   outLines.push("");
   outLines.push(`study.save("E_total", every=${formatScaledNumber(saveEvery)})`);
-  if (ku1Val !== 0.0) {
+  if (ku1Val !== 0.0 || expectKeys.has("e_ani_final")) {
     outLines.push(`study.save("E_ani", every=${formatScaledNumber(saveEvery)})`);
+  }
+  if (expectKeys.has("e_ex_final")) {
+    outLines.push(`study.save("E_ex", every=${formatScaledNumber(saveEvery)})`);
+  }
+  if (enableDemag && expectKeys.has("e_demag_final")) {
+    outLines.push(`study.save("E_demag", every=${formatScaledNumber(saveEvery)})`);
+  }
+  if (
+    expectKeys.has("e_ext_final") &&
+    (initialBExt !== null || effectiveStages.some((st) => st.bExt !== null))
+  ) {
+    outLines.push(`study.save("E_ext", every=${formatScaledNumber(saveEvery)})`);
   }
   outLines.push(`study.save("m", every=${formatScaledNumber(saveEvery)})`);
 

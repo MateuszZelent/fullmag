@@ -1087,7 +1087,7 @@ export function createSolverRunnerLoop(options: {
   });
 }
 
-export { Mumax3OracleAdapter, parseMumax3TableTxt } from "./mumax3-oracle.js";
+export { Mumax3OracleAdapter, parseExpectOutputs, parseMumax3TableTxt } from "./mumax3-oracle.js";
 
 export const SOLVER_WORKER_DEFAULTS = {
   worker_type: "runner-solver" as const,

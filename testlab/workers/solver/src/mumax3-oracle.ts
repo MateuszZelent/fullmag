@@ -182,7 +182,40 @@ function findTableTxtRecursive(
   return null;
 }
 
-function parseExpectOutputs(stdoutText: string): {
+function resolveCanonicalExpectAlias(rawName: string): string | null {
+  const norm = rawName.trim().toLowerCase().replace(/\s+/g, "");
+  switch (norm) {
+    case "m[0]":
+    case "m_0":
+    case "mx":
+      return "mx_final";
+    case "m[1]":
+    case "m_1":
+    case "my":
+      return "my_final";
+    case "m[2]":
+    case "m_2":
+    case "mz":
+      return "mz_final";
+    case "e_total":
+      return "e_total_final";
+    case "e_anis":
+    case "e_ani":
+      return "e_ani_final";
+    case "e_exch":
+    case "e_ex":
+      return "e_ex_final";
+    case "e_demag":
+      return "e_demag_final";
+    case "e_zeeman":
+    case "e_ext":
+      return "e_ext_final";
+    default:
+      return null;
+  }
+}
+
+export function parseExpectOutputs(stdoutText: string): {
   readonly checks: FidelityCheckRecord[];
   readonly observables: Record<string, number>;
 } {
@@ -190,15 +223,49 @@ function parseExpectOutputs(stdoutText: string): {
   const observables: Record<string, number> = {};
   const lines = stdoutText.split(/\r?\n/);
   let idx = 0;
+
+  const recordObservable = (rawName: string, key: string, val: number): void => {
+    if (!Number.isFinite(val)) return;
+    observables[key] = val;
+    const alias = resolveCanonicalExpectAlias(rawName);
+    if (alias) {
+      observables[alias] = val;
+    }
+  };
+
   for (const line of lines) {
-    // Matches both real MuMax3 3.10 output (`//energy_ratio_R : 3.4916e-07 OK`)
-    // and verbose expect output (`//expect dE0/dE1 : 5.78e-7 (want 0 +/- 1e-6): OK`).
+    // 1. Real MuMax3 3.10 failure format (`external_solvers/3/engine/util.go:65`):
+    //    `//m[0] :  have:  0.50  want:  0.59 ± 0.001`
+    const failMatch = line.match(
+      /^\s*\/\/\s*([^:\r\n]{1,80}?)\s*:\s*have:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|NaN)\s+want:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|NaN)\s*(?:±|\+\/-)\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*$/i,
+    );
+    if (failMatch) {
+      idx += 1;
+      const rawName = (failMatch[1] ?? `expect_${idx}`).trim();
+      const key = rawName.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_|_$/g, "") || `expect_${idx}`;
+      const val = Number(failMatch[2]);
+      const wantStr = failMatch[3]!.trim();
+      const tolStr = failMatch[4]!.trim();
+      recordObservable(rawName, key, val);
+      checks.push({
+        check_id: `mumax3_expect_${idx}`,
+        label: `MuMax3 expect(${rawName})`,
+        expected: `${wantStr} ± ${tolStr}`,
+        observed: Number.isFinite(val) ? val : failMatch[2]!.trim(),
+        passed: false,
+        severity: "error",
+      });
+      continue;
+    }
+
+    // 2. Real MuMax3 3.10 pass output (`//energy_ratio_R : 3.4916e-07 OK`, `//m[0] : 0.59293 OK`,
+    //    `//edge canting : 0.12 OK`) and verbose expect output (`//expect dE0/dE1 : 5.78e-7 (want 0 +/- 1e-6): OK`).
     const m =
       line.match(
-        /expect\s+([^:]+):\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(?:\([^)]*\))?.*?(OK|FAIL|PASS)/i,
+        /expectv?\s+([^:\r\n]+?)\s*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(?:\([^)]*\))?.*?(OK|FAIL|PASS)/i,
       ) ??
       line.match(
-        /^\s*\/\/\s*([A-Za-z_][A-Za-z0-9_./+-]{0,63})\s*:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(?:\([^)]*\))?\s*:?\s*(OK|FAIL|PASS)\s*$/i,
+        /^\s*\/\/\s*([A-Za-z0-9_][A-Za-z0-9_./+\-[\] ]{0,79}?)\s*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(?:\([^)]*\))?\s*:?\s*(OK|FAIL|PASS)\s*$/i,
       );
     if (m) {
       idx += 1;
@@ -206,9 +273,7 @@ function parseExpectOutputs(stdoutText: string): {
       const key = rawName.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_|_$/g, "") || `expect_${idx}`;
       const val = Number(m[2]);
       const passed = (m[3] ?? "").toUpperCase() !== "FAIL";
-      if (Number.isFinite(val)) {
-        observables[key] = val;
-      }
+      recordObservable(rawName, key, val);
       checks.push({
         check_id: `mumax3_expect_${idx}`,
         label: `MuMax3 expect(${rawName})`,

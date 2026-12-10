@@ -760,6 +760,8 @@ def execute_captured_study(
     e_total_vals: list[float | None] = []
     e_ani_vals: list[float | None] = []
     e_ex_vals: list[float | None] = []
+    e_demag_vals: list[float | None] = []
+    e_ext_vals: list[float | None] = []
     mx_vals: list[float | None] = []
     my_vals: list[float | None] = []
     mz_vals: list[float | None] = []
@@ -899,12 +901,16 @@ def execute_captured_study(
             et = _extract_attr_float(st, "e_total", "E_total")
             ea = _extract_attr_float(st, "e_ani", "E_ani", "e_anis")
             ex = _extract_attr_float(st, "e_ex", "E_ex", "e_exch")
+            ed = _extract_attr_float(st, "e_demag", "E_demag")
+            ez = _extract_attr_float(st, "e_ext", "E_ext", "e_zeeman", "E_zeeman")
             mx = _extract_attr_float(st, "mx")
             my = _extract_attr_float(st, "my")
             mz = _extract_attr_float(st, "mz")
             e_total_vals.append(et)
             e_ani_vals.append(ea)
             e_ex_vals.append(ex)
+            e_demag_vals.append(ed)
+            e_ext_vals.append(ez)
             mx_vals.append(mx)
             my_vals.append(my)
             mz_vals.append(mz)
@@ -932,6 +938,8 @@ def execute_captured_study(
         ("e_total_final", ("e_total", "E_total")),
         ("e_ani_final", ("e_ani", "E_ani", "e_anis")),
         ("e_ex_final", ("e_ex", "E_ex", "e_exch")),
+        ("e_demag_final", ("e_demag", "E_demag")),
+        ("e_ext_final", ("e_ext", "E_ext", "e_zeeman", "E_zeeman")),
     ):
         val = _extract_attr_float(final_step, *attr_names)
         if val is not None:
@@ -986,6 +994,8 @@ def execute_captured_study(
         ("e_total", "J", e_total_vals),
         ("e_ani", "J", e_ani_vals),
         ("e_ex", "J", e_ex_vals),
+        ("e_demag", "J", e_demag_vals),
+        ("e_ext", "J", e_ext_vals),
         ("mx", "1", mx_vals),
         ("my", "1", my_vals),
         ("mz", "1", mz_vals),

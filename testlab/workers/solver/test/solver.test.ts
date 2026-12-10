@@ -12,7 +12,11 @@ import { TestLabStore } from "@testlab/orchestration";
 import type { CertifiedAttemptResult, LabRunRecord, TelemetrySampleRow } from "@testlab/contracts";
 import { parseNvidiaSmiGpuList } from "@testlab/worker-common";
 
-import { createSolverRunnerLoop, ProcessSolverTargetAdapter } from "../dist/index.js";
+import {
+  createSolverRunnerLoop,
+  parseExpectOutputs,
+  ProcessSolverTargetAdapter,
+} from "../dist/index.js";
 
 it("attributes a runtime solver's binary to its executed stages even when a different checkout is ready", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "testlab-solver-identity-"));
@@ -1539,5 +1543,45 @@ out_dir = Path(os.environ["TESTLAB_OUTPUT_DIR"])
       ["GPU-bbbb-2222"],
     );
     assert.deepEqual(provMod.parseNvidiaSmiGpuList(csv, "none"), []);
+  });
+
+  it("parseExpectOutputs handles MuMax3 3.10 expect(), expectv() brackets, spaced labels, canonical aliases, and real failure lines", () => {
+    const stdout = [
+      "//GPU info: NVIDIA GeForce RTX 4090 (24564MB)",
+      "//energy_ratio_R : 3.4916e-07 OK",
+      "//m[0] : 0.59293 OK",
+      "//m[1] : 0.63278 OK",
+      "//m[2] : -0.08152 OK",
+      "//edge canting : 0.1234 OK",
+      "//m[0] :  have:  0.50  want:  0.59 ± 0.001",
+      "//E_total : -1.25e-18 OK",
+    ].join("\n");
+
+    const parsed = parseExpectOutputs(stdout);
+    assert.equal(parsed.checks.length, 7);
+    assert.equal(parsed.checks[0]!.label, "MuMax3 expect(energy_ratio_R)");
+    assert.equal(parsed.checks[0]!.passed, true);
+    assert.equal(parsed.checks[1]!.label, "MuMax3 expect(m[0])");
+    assert.equal(parsed.checks[1]!.passed, true);
+    assert.equal(parsed.checks[4]!.label, "MuMax3 expect(edge canting)");
+    assert.equal(parsed.checks[4]!.passed, true);
+
+    // Real MuMax3 failure format (`have: ... want: ... ± ...`) MUST set passed=false
+    const failCheck = parsed.checks[5]!;
+    assert.equal(failCheck.label, "MuMax3 expect(m[0])");
+    assert.equal(failCheck.passed, false);
+    assert.equal(failCheck.observed, 0.5);
+    assert.equal(failCheck.expected, "0.59 ± 0.001");
+
+    // Canonical observable aliases populated alongside sanitized raw keys
+    assert.equal(parsed.observables.energy_ratio_R, 3.4916e-7);
+    assert.equal(parsed.observables.m_0, 0.5);
+    assert.equal(parsed.observables.mx_final, 0.5);
+    assert.equal(parsed.observables.m_1, 0.63278);
+    assert.equal(parsed.observables.my_final, 0.63278);
+    assert.equal(parsed.observables.m_2, -0.08152);
+    assert.equal(parsed.observables.mz_final, -0.08152);
+    assert.equal(parsed.observables.edge_canting, 0.1234);
+    assert.equal(parsed.observables.e_total_final, -1.25e-18);
   });
 });

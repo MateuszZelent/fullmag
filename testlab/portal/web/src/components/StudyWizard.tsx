@@ -12,11 +12,13 @@ import {
   Layers,
   Lock,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   Save,
   Server,
   Sparkles,
+  Trash2,
   Wand2,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -35,10 +37,13 @@ import type {
 import { testlabApi } from "../api/client";
 import { buildTargetRevisionPayload, type TargetRevisionSelection } from "../model/v2Helpers";
 import {
+  buildNumericAssertionsFromWizardCriteria,
   createDefaultStudyVariants,
   getWizardSteps,
+  mx3ExpectsToWizardCriteria,
   resolveComparePairSelection,
   resolveWizardSourceSwitch,
+  type WizardCriterionDraft,
 } from "../model/v3Helpers";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
 
@@ -517,6 +522,50 @@ const SWEEP_PRESETS: Record<
   },
 };
 
+const DEFAULT_ANISENERGY_CRITERIA: readonly WizardCriterionDraft[] = [
+  {
+    id: "energy_ratio_R",
+    metricKey: "energy_ratio_R",
+    expectedValue: "0",
+    atol: "1e-6",
+    rtol: "0",
+    unit: "1",
+    sourceLine: 75,
+    sourceLabel: "energy_ratio_R",
+    description: 'Wykryto z reference.mx3:75 expect("energy_ratio_R", dE0/dE1)',
+  },
+];
+
+const DEFAULT_REGIONAL_EXCHANGE_CRITERIA: readonly WizardCriterionDraft[] = [
+  {
+    id: "energy_relative",
+    metricKey: "energy_relative",
+    expectedValue: "0",
+    atol: "0.03",
+    rtol: "0",
+    unit: "1",
+    description: "Względny błąd energii wymiennej względem rozwiązania analitycznego <= 0.03",
+  },
+  {
+    id: "field_relative_l2",
+    metricKey: "field_relative_l2",
+    expectedValue: "0",
+    atol: "0.05",
+    rtol: "0",
+    unit: "1",
+    description: "Względny błąd L2 pola wymiennego H_ex względem rozwiązania analitycznego <= 0.05",
+  },
+  {
+    id: "amplitude_relative",
+    metricKey: "amplitude_relative",
+    expectedValue: "0",
+    atol: "0.01",
+    rtol: "0",
+    unit: "1",
+    description: "Względny błąd amplitudy fali spinowej względem rozwiązania analitycznego <= 0.01",
+  },
+];
+
 export function StudyWizard(props: StudyWizardProps) {
   const [sourceKind, setSourceKind] = useState<StudySourceKind>("mx3");
   const [stepIdx, setStepIdx] = useState(0);
@@ -536,12 +585,10 @@ export function StudyWizard(props: StudyWizardProps) {
   const [mumax3IncludeSweep, setMumax3IncludeSweep] = useState(false);
   const [mumax3ForceRerun, setMumax3ForceRerun] = useState(false);
 
-  // Expected assertion criteria
-  const [expectedMetricKey, setExpectedMetricKey] = useState("energy_ratio_R");
-  const [expectedValue, setExpectedValue] = useState("0");
-  const [expectedAtol, setExpectedAtol] = useState("1e-6");
-  const [expectedRtol, setExpectedRtol] = useState("0");
-  const [expectedUnit, setExpectedUnit] = useState("1");
+  // Expected assertion criteria (supports multiple expect() / expectv() entries)
+  const [criteria, setCriteria] = useState<WizardCriterionDraft[]>(() => [
+    ...DEFAULT_ANISENERGY_CRITERIA,
+  ]);
 
   // Step 2: Translation state
   const [translation, setTranslation] = useState<Mx3TranslateResponse | null>(null);
@@ -624,10 +671,7 @@ export function StudyWizard(props: StudyWizardProps) {
       setTranslation(tr);
       setStudyPy(tr.study_py);
       if (tr.extracted_expects.length > 0) {
-        const ex = tr.extracted_expects[0]!;
-        setExpectedMetricKey(ex.label.replace(/[^a-zA-Z0-9_]+/g, "_"));
-        if (ex.expected_value !== null) setExpectedValue(String(ex.expected_value));
-        if (ex.tolerance !== null) setExpectedAtol(String(ex.tolerance));
+        setCriteria(mx3ExpectsToWizardCriteria(tr.extracted_expects));
       }
       return tr;
     } catch (err) {
@@ -726,11 +770,7 @@ export function StudyWizard(props: StudyWizardProps) {
       setObservablesPy("");
       setIncludeMumax3Oracle(true);
       setSweepPreset("dt_fs");
-      setExpectedMetricKey("energy_ratio_R");
-      setExpectedValue("0");
-      setExpectedAtol("1e-6");
-      setExpectedRtol("0");
-      setExpectedUnit("1");
+      setCriteria([...DEFAULT_ANISENERGY_CRITERIA]);
       setTranslation(null);
     } else {
       setSourceKind("fullmag_python");
@@ -744,11 +784,7 @@ export function StudyWizard(props: StudyWizardProps) {
       setObservablesPy(PRESET_REGIONAL_EXCHANGE_OBSERVABLES_PY);
       setIncludeMumax3Oracle(false);
       setSweepPreset("nx_spatial");
-      setExpectedMetricKey("energy_relative");
-      setExpectedValue("0");
-      setExpectedAtol("0.03");
-      setExpectedRtol("0");
-      setExpectedUnit("1");
+      setCriteria([...DEFAULT_REGIONAL_EXCHANGE_CRITERIA]);
       setTranslation(null);
       setVariants((prev) =>
         prev.map((v) =>
@@ -799,6 +835,30 @@ export function StudyWizard(props: StudyWizardProps) {
     );
   };
 
+  const updateCriterion = (index: number, patch: Partial<WizardCriterionDraft>) => {
+    setCriteria((prev) =>
+      prev.map((row, i) => (i === index ? { ...row, ...patch } : row)),
+    );
+  };
+
+  const addCriterion = () => {
+    setCriteria((prev) => [
+      ...prev,
+      {
+        id: `metric_${prev.length + 1}`,
+        metricKey: "mz_final",
+        expectedValue: "0",
+        atol: "1e-4",
+        rtol: "0",
+        unit: "1",
+      },
+    ]);
+  };
+
+  const removeCriterion = (index: number) => {
+    setCriteria((prev) => prev.filter((_, i) => i !== index));
+  };
+
   const handleFinish = async (launchCampaign: boolean) => {
     setSubmitting(true);
     setSubmitError(null);
@@ -810,6 +870,7 @@ export function StudyWizard(props: StudyWizardProps) {
 
       let effectiveStudyPy = studyPy;
       let effectiveDiagnostics = translation?.diagnostics ?? [];
+      let effectiveCriteria = criteria;
       if (sourceKind === "mx3" && !translation) {
         const tr = await runMx3Translation();
         if (!tr) {
@@ -819,6 +880,9 @@ export function StudyWizard(props: StudyWizardProps) {
         }
         effectiveStudyPy = tr.study_py;
         effectiveDiagnostics = tr.diagnostics;
+        if (tr.extracted_expects.length > 0) {
+          effectiveCriteria = mx3ExpectsToWizardCriteria(tr.extracted_expects);
+        }
       }
 
       const sw = SWEEP_PRESETS[sweepPreset];
@@ -848,9 +912,10 @@ export function StudyWizard(props: StudyWizardProps) {
         }
       }
 
-      const expNum = Number(expectedValue);
-      const atolNum = Number(expectedAtol);
-      const rtolNum = Number(expectedRtol);
+      const numericAssertions = buildNumericAssertionsFromWizardCriteria(
+        effectiveCriteria,
+        "run_study",
+      );
       const hasFem = variants.some((v) => v.enabled && v.spec.discretization === "fem");
       const hasGpu = variants.some((v) => v.enabled && v.spec.device === "gpu");
 
@@ -886,23 +951,7 @@ export function StudyWizard(props: StudyWizardProps) {
             kind: "solver.completed",
             description: "Wykonanie solvera zakończone zgodnie z żądaną specyfikacją bez cichego fallbacku.",
           },
-          {
-            assertion_id: expectedMetricKey.trim() || "primary_metric",
-            step_id: "run_study",
-            kind: "numeric.close",
-            actual: {
-              artifact: "observables.json",
-              field: expectedMetricKey.trim() || "energy_ratio_R",
-            },
-            reference: {
-              field: expectedMetricKey.trim() || "energy_ratio_R",
-            },
-            expected_value: Number.isFinite(expNum) ? expNum : 0,
-            atol: Number.isFinite(atolNum) && atolNum >= 0 ? atolNum : 1e-6,
-            rtol: Number.isFinite(rtolNum) && rtolNum >= 0 ? rtolNum : 0,
-            unit: expectedUnit.trim() || "1",
-            description: `Oczekiwana wartość ${expectedMetricKey} = ${expectedValue} ± ${expectedAtol}`,
-          },
+          ...numericAssertions,
         ],
       });
 
@@ -1340,55 +1389,129 @@ export function StudyWizard(props: StudyWizardProps) {
               )}
             </div>
 
-            <fieldset className="tl-fieldset" style={{ marginTop: 12 }}>
-              <legend className="tl-fieldset__legend">Główne oczekiwane kryterium liczbowe</legend>
-              <div className="tl-form-grid tl-form-grid--5">
-                <div className="tl-field">
-                  <label className="tl-label" htmlFor="wiz-mkey">Obserwabla (pole)</label>
-                  <input
-                    id="wiz-mkey"
-                    className="tl-input tl-input--mono"
-                    value={expectedMetricKey}
-                    onChange={(e) => setExpectedMetricKey(e.target.value)}
-                  />
-                </div>
-                <div className="tl-field">
-                  <label className="tl-label" htmlFor="wiz-mexp">Wartość oczekiwana</label>
-                  <input
-                    id="wiz-mexp"
-                    className="tl-input tl-input--mono"
-                    value={expectedValue}
-                    onChange={(e) => setExpectedValue(e.target.value)}
-                  />
-                </div>
-                <div className="tl-field">
-                  <label className="tl-label" htmlFor="wiz-matol">atol</label>
-                  <input
-                    id="wiz-matol"
-                    className="tl-input tl-input--mono"
-                    value={expectedAtol}
-                    onChange={(e) => setExpectedAtol(e.target.value)}
-                  />
-                </div>
-                <div className="tl-field">
-                  <label className="tl-label" htmlFor="wiz-mrtol">rtol</label>
-                  <input
-                    id="wiz-mrtol"
-                    className="tl-input tl-input--mono"
-                    value={expectedRtol}
-                    onChange={(e) => setExpectedRtol(e.target.value)}
-                  />
-                </div>
-                <div className="tl-field">
-                  <label className="tl-label" htmlFor="wiz-munit">Jednostka SI</label>
-                  <input
-                    id="wiz-munit"
-                    className="tl-input tl-input--mono"
-                    value={expectedUnit}
-                    onChange={(e) => setExpectedUnit(e.target.value)}
-                  />
-                </div>
+            <fieldset className="tl-fieldset" style={{ marginTop: 12 }} data-testid="wizard-criteria-fieldset">
+              <legend className="tl-fieldset__legend">
+                Oczekiwane kryteria liczbowe ({criteria.length})
+              </legend>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 8,
+                  marginBottom: 8,
+                }}
+              >
+                <span style={{ fontSize: 11.5, color: "var(--fm-text-secondary)" }}>
+                  {sourceKind === "mx3"
+                    ? "Wywołania expect() oraz expectv() z reference.mx3 zostaną automatycznie wykryte i załadowane w kroku 2 (translacja)."
+                    : "Wszystkie poniższe kryteria zostaną zapisane jako asercje numeric.close w pakiecie badania."}
+                </span>
+                <button
+                  type="button"
+                  className="fm-button fm-button--secondary"
+                  style={{ fontSize: 11.5, minHeight: 26, paddingInline: 9 }}
+                  onClick={addCriterion}
+                  data-testid="wizard-add-criterion-btn"
+                >
+                  <Plus size={12} aria-hidden="true" />
+                  <span>Dodaj kryterium</span>
+                </button>
               </div>
+              {criteria.length === 0 ? (
+                <p style={{ margin: 0, fontSize: 11.5, color: "var(--fm-text-muted)" }}>
+                  Brak kryteriów liczbowych — badanie sprawdzi wyłącznie poprawne zakończenie solvera (<code>solver.completed</code>).
+                </p>
+              ) : (
+                <div className="tl-table-scroll" tabIndex={0} role="region" aria-label="Kryteria liczbowe badania">
+                  <table className="tl-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Obserwabla (pole)</th>
+                        <th scope="col">Wartość oczekiwana</th>
+                        <th scope="col">atol</th>
+                        <th scope="col">rtol</th>
+                        <th scope="col">Jedn. SI</th>
+                        <th scope="col" aria-label="Akcje" />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {criteria.map((row, idx) => (
+                        <tr key={`${row.id}-${idx}`} data-testid={`wizard-criterion-row-${idx}`}>
+                          <td>
+                            <input
+                              aria-label={`Obserwabla kryterium ${idx + 1}`}
+                              className="tl-input tl-input--mono"
+                              style={{ height: 28, fontSize: 11.5 }}
+                              value={row.metricKey}
+                              onChange={(e) =>
+                                updateCriterion(idx, {
+                                  metricKey: e.target.value,
+                                  id: e.target.value.trim() || row.id,
+                                })
+                              }
+                            />
+                            {row.sourceLine ? (
+                              <div style={{ fontSize: 10.5, color: "var(--fm-text-muted)", marginTop: 2 }}>
+                                <code>reference.mx3:{row.sourceLine}</code>
+                                {row.sourceLabel ? ` · ${row.sourceLabel}` : ""}
+                              </div>
+                            ) : null}
+                          </td>
+                          <td style={{ width: 130 }}>
+                            <input
+                              aria-label={`Wartość oczekiwana kryterium ${idx + 1}`}
+                              className="tl-input tl-input--mono"
+                              style={{ height: 28, fontSize: 11.5 }}
+                              value={row.expectedValue}
+                              onChange={(e) => updateCriterion(idx, { expectedValue: e.target.value })}
+                            />
+                          </td>
+                          <td style={{ width: 100 }}>
+                            <input
+                              aria-label={`atol kryterium ${idx + 1}`}
+                              className="tl-input tl-input--mono"
+                              style={{ height: 28, fontSize: 11.5 }}
+                              value={row.atol}
+                              onChange={(e) => updateCriterion(idx, { atol: e.target.value })}
+                            />
+                          </td>
+                          <td style={{ width: 88 }}>
+                            <input
+                              aria-label={`rtol kryterium ${idx + 1}`}
+                              className="tl-input tl-input--mono"
+                              style={{ height: 28, fontSize: 11.5 }}
+                              value={row.rtol}
+                              onChange={(e) => updateCriterion(idx, { rtol: e.target.value })}
+                            />
+                          </td>
+                          <td style={{ width: 72 }}>
+                            <input
+                              aria-label={`Jednostka kryterium ${idx + 1}`}
+                              className="tl-input tl-input--mono"
+                              style={{ height: 28, fontSize: 11.5 }}
+                              value={row.unit}
+                              onChange={(e) => updateCriterion(idx, { unit: e.target.value })}
+                            />
+                          </td>
+                          <td style={{ width: 36 }}>
+                            <button
+                              type="button"
+                              className="fm-button fm-button--ghost"
+                              style={{ padding: 4, minHeight: 24 }}
+                              aria-label={`Usuń kryterium ${row.metricKey || idx + 1}`}
+                              onClick={() => removeCriterion(idx)}
+                            >
+                              <Trash2 size={12} aria-hidden="true" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </fieldset>
           </div>
         ) : null}
@@ -1450,6 +1573,113 @@ export function StudyWizard(props: StudyWizardProps) {
                     </li>
                   ))}
                 </ul>
+              </div>
+            ) : null}
+
+            {translation && translation.extracted_expects.length > 0 ? (
+              <div
+                className="tl-fidelity-banner"
+                style={{ marginBottom: 10 }}
+                data-testid="wizard-extracted-expects"
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                    marginBottom: 6,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <CheckCircle2 size={14} style={{ color: "var(--fm-ok, #a6e3a1)" }} aria-hidden="true" />
+                    <strong>
+                      Wykryto {translation.extracted_expects.length} oczekiwań w{" "}
+                      <code>reference.mx3</code> (<code>expect</code> / <code>expectv</code>)
+                    </strong>
+                    <span className="tl-pill tl-pill--ok">
+                      Automatycznie załadowano ({criteria.length} aktywnych)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="fm-button fm-button--ghost"
+                    style={{ fontSize: 11, minHeight: 24, paddingInline: 8 }}
+                    onClick={() => setCriteria(mx3ExpectsToWizardCriteria(translation.extracted_expects))}
+                  >
+                    <RotateCcw size={11} aria-hidden="true" />
+                    <span>Przywróć wszystkie z .mx3</span>
+                  </button>
+                </div>
+                <div className="tl-table-scroll" tabIndex={0} role="region" aria-label="Wykryte kryteria referencyjne z MuMax3">
+                  <table className="tl-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Linia</th>
+                        <th scope="col">Wywołanie .mx3</th>
+                        <th scope="col">Obserwabla Fullmag</th>
+                        <th scope="col">Wartość oczekiwana</th>
+                        <th scope="col">Tolerancja (atol)</th>
+                        <th scope="col">Jedn.</th>
+                        <th scope="col" aria-label="Akcje" />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {criteria.map((row, idx) => (
+                        <tr key={`${row.id}-${idx}`}>
+                          <td className="tl-mono">
+                            {row.sourceLine ? `L${row.sourceLine}` : "—"}
+                          </td>
+                          <td className="tl-mono" style={{ fontSize: 11 }}>
+                            {row.sourceLabel ?? row.id}
+                          </td>
+                          <td>
+                            <input
+                              aria-label={`Obserwabla kroku translacji ${idx + 1}`}
+                              className="tl-input tl-input--mono"
+                              style={{ height: 26, fontSize: 11.5 }}
+                              value={row.metricKey}
+                              onChange={(e) => updateCriterion(idx, { metricKey: e.target.value })}
+                            />
+                          </td>
+                          <td style={{ width: 120 }}>
+                            <input
+                              aria-label={`Wartość oczekiwana kroku translacji ${idx + 1}`}
+                              className="tl-input tl-input--mono"
+                              style={{ height: 26, fontSize: 11.5 }}
+                              value={row.expectedValue}
+                              onChange={(e) => updateCriterion(idx, { expectedValue: e.target.value })}
+                            />
+                          </td>
+                          <td style={{ width: 96 }}>
+                            <input
+                              aria-label={`Tolerancja kroku translacji ${idx + 1}`}
+                              className="tl-input tl-input--mono"
+                              style={{ height: 26, fontSize: 11.5 }}
+                              value={row.atol}
+                              onChange={(e) => updateCriterion(idx, { atol: e.target.value })}
+                            />
+                          </td>
+                          <td className="tl-mono" style={{ width: 56 }}>
+                            {row.unit}
+                          </td>
+                          <td style={{ width: 32 }}>
+                            <button
+                              type="button"
+                              className="fm-button fm-button--ghost"
+                              style={{ padding: 3, minHeight: 22 }}
+                              aria-label={`Usuń wykryte kryterium ${row.metricKey}`}
+                              onClick={() => removeCriterion(idx)}
+                            >
+                              <Trash2 size={11} aria-hidden="true" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             ) : null}
 
@@ -1901,7 +2131,7 @@ export function StudyWizard(props: StudyWizardProps) {
               <div className="tl-fact-tile">
                 <span className="tl-fact-tile__label">Dystrybucja na workery</span>
                 <span className="tl-fact-tile__value">
-                  {renderedPlan?.worker_summary.length ?? 0} grup(y)
+                  {renderedPlan?.worker_summary.length ?? 0} grup(y) · {criteria.filter((c) => c.metricKey.trim()).length} kryt.
                 </span>
               </div>
             </div>
