@@ -17,8 +17,14 @@ import {
   isSafeRelativePath,
   type FidelityCheckRecord,
   type FidelityStatusKind,
+  type OvfSummaryRecord,
   type ResolvedSolverSpec,
 } from "@testlab/contracts";
+import {
+  findFinalMagnetizationOvf,
+  parseOvf2Buffer,
+  toOvfSummaryRecord,
+} from "./ovf-parser.js";
 import {
   isRealGpuUuid,
   ProcessTelemetryCollector,
@@ -208,6 +214,125 @@ const EXPECT_VERBOSE = new RegExp(
     + ")\\s*\\(want\\s+[^)]*\\)\\s*:?\\s*(OK|FAIL|PASS)\\s*$", "i",
 );
 const PHYSICAL_CHANNEL = /^(?:m[xyz]|m_norm|time_s|e_(?:total|anis?|ex(?:ch)?|demag|dmi|zeeman|ext))$/i;
+
+const MUMAX_ORACLE_CAPTURE_VERSION = "ovf_epilogue_v2";
+const MAX_OVF_UPLOAD_BYTES = 16 * 1024 * 1024;
+
+function isMx3SourceWithoutActiveDmi(mx3Source: string | undefined): boolean {
+  if (mx3Source === undefined) return false;
+  const source = mx3Source.replace(
+    /^\s*(?:Dind|Dbulk)\s*=\s*[+-]?0(?:\.0*)?(?:e[+-]?\d+)?\s*;?\s*(?:\/\/[^\n]*)?$/gim,
+    "",
+  );
+  return !/\b(?:(?:ext_(?:Inter|Scale))?D(?:ind|bulk)|Include|TableAddAs|TableAddVar)\b/i.test(
+    source,
+  );
+}
+
+function stripMx3CommentsForEpilogue(mx3Source: string): string {
+  // Remove /* ... */ block comments and // line comments while preserving newlines.
+  const withoutBlocks = mx3Source.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
+  return withoutBlocks.replace(/\/\/[^\n]*/g, "");
+}
+
+export function buildSafeFinalStateEpilogue(mx3Source: string): {
+  readonly script: string;
+  readonly appendedLines: readonly string[];
+} {
+  const cleaned = stripMx3CommentsForEpilogue(mx3Source);
+  const hasSimulationSetup =
+    /\b(?:SetGridsize|SetMesh|Run|Relax|Minimize|Steps)\s*\(/i.test(cleaned);
+  if (!hasSimulationSetup) {
+    return { script: mx3Source, appendedLines: [] };
+  }
+
+  const evolutionRe = /\b(?:Run|Relax|Minimize|Steps)\s*\(/gi;
+  let lastEvolutionEnd = 0;
+  let m: RegExpExecArray | null;
+  while ((m = evolutionRe.exec(cleaned)) !== null) {
+    lastEvolutionEnd = m.index + m[0].length;
+  }
+
+  const tail = cleaned.slice(lastEvolutionEnd);
+  const hasFinalTableSave = /\bTableSave\s*\(/i.test(tail);
+  const hasFinalMSave =
+    /\bSave\s*\(\s*m\s*\)/i.test(tail) || /\bSaveAs\s*\(\s*m\s*,/i.test(tail);
+
+  const appendedLines: string[] = [];
+  if (!hasFinalTableSave) {
+    appendedLines.push("TableSave()");
+  }
+  if (!hasFinalMSave) {
+    appendedLines.push('SaveAs(m, "__fmv_final_m")');
+  }
+  appendedLines.push(
+    'print("__FMV_SCALAR__:e_total=", E_total.Get())',
+    'print("__FMV_SCALAR__:e_exch=", E_exch.Get())',
+    'print("__FMV_SCALAR__:e_demag=", E_demag.Get())',
+    'print("__FMV_SCALAR__:e_anis=", E_anis.Get())',
+    'print("__FMV_SCALAR__:e_ext=", E_Zeeman.Get())',
+  );
+
+  const base = mx3Source.endsWith("\n") ? mx3Source : `${mx3Source}\n`;
+  const script = [
+    base,
+    "// --- FullMagValid non-destructive final-state capture epilogue ---",
+    ...appendedLines,
+    "",
+  ].join("\n");
+  return { script, appendedLines };
+}
+
+const FMV_SCALAR_LINE_RE = new RegExp(
+  "^\\s*(?://\\s*)?__FMV_SCALAR__:([a-z0-9_]+)\\s*=\\s*(" + MUMAX_NUMBER + ")\\s*$",
+  "i",
+);
+
+export function parseFmvScalarOutputs(
+  stdoutText: string,
+  mx3Source?: string,
+): Record<string, number> {
+  const out: Record<string, number> = Object.create(null);
+  const allowPureExchangeAlias = isMx3SourceWithoutActiveDmi(mx3Source);
+  for (const line of stdoutText.split(/\r?\n/)) {
+    const match = FMV_SCALAR_LINE_RE.exec(line);
+    if (!match) continue;
+    const key = match[1]!.toLowerCase();
+    const val = Number(match[2]);
+    if (!Number.isFinite(val)) continue;
+    switch (key) {
+      case "e_total":
+        out.e_total_final = val;
+        out.e_total = val;
+        break;
+      case "e_exch":
+        out.e_exch_final = val;
+        out.e_exch = val;
+        if (allowPureExchangeAlias) {
+          out.e_ex_final = val;
+          out.e_ex = val;
+        }
+        break;
+      case "e_demag":
+        out.e_demag_final = val;
+        out.e_demag = val;
+        break;
+      case "e_anis":
+        out.e_ani_final = val;
+        out.e_ani = val;
+        out.e_anis_final = val;
+        out.e_anis = val;
+        break;
+      case "e_ext":
+        out.e_ext_final = val;
+        out.e_ext = val;
+        break;
+      default:
+        break;
+    }
+  }
+  return out;
+}
 
 export function parseExpectOutputs(stdoutText: string): {
   readonly checks: FidelityCheckRecord[];
@@ -401,12 +526,16 @@ export class Mumax3OracleAdapter {
       summary: `Uruchamianie MuMax3 Oracle (${candidateRel})...`,
     });
 
-    // Copy .mx3 into outputDir so MuMax3 writes *.out/ cleanly inside outputDir
+    // Copy .mx3 into outputDir (with safe non-destructive final-state capture epilogue on working copy only)
     const runMx3Name = "study_oracle.mx3";
     const runMx3Path = path.join(ctx.outputDir, runMx3Name);
     const mumaxOutDir = path.join(ctx.outputDir, "study_oracle.out");
     mkdirSync(ctx.outputDir, { recursive: true });
-    writeFileSync(runMx3Path, mx3Bytes);
+    const rawMx3Text = mx3Bytes.toString("utf8");
+    const epilogue = buildSafeFinalStateEpilogue(rawMx3Text);
+    const executedBytes = Buffer.from(epilogue.script, "utf8");
+    const executedScriptSha256 = createHash("sha256").update(executedBytes).digest("hex");
+    writeFileSync(runMx3Path, executedBytes);
 
     const allocatedGpu = assignment.allocated_gpu ?? null;
     const realGpuUuid = isRealGpuUuid(allocatedGpu?.uuid) ? allocatedGpu!.uuid.trim() : null;
@@ -593,13 +722,13 @@ export class Mumax3OracleAdapter {
     const stdoutText = Buffer.concat(stdoutChunks).toString("utf8");
     const stderrText = Buffer.concat(stderrChunks).toString("utf8");
 
-    // Parse table.txt and expect() outputs into canonical series.json + observables.json
+    // Parse table.txt, final magnetization .ovf, __FMV_SCALAR__ energies, and expect() outputs
     const observables: Record<string, number> = {};
     const tablePath = findTableTxtRecursive(ctx.outputDir);
     let parsedSeries: ParsedMumaxTable | null = null;
     if (tablePath && existsSync(tablePath)) {
       const tableText = readFileSync(tablePath, "utf8");
-      parsedSeries = parseMumax3TableTxt(tableText, mx3Bytes.toString("utf8"));
+      parsedSeries = parseMumax3TableTxt(tableText, rawMx3Text);
       if (parsedSeries) {
         for (const [k, ch] of Object.entries(parsedSeries.channels)) {
           const last = ch.values[ch.values.length - 1];
@@ -617,7 +746,103 @@ export class Mumax3OracleAdapter {
       await ctx.uploadArtifact("table.txt", Buffer.from(tableText, "utf8"), "text/plain; charset=utf-8", "worker");
     }
 
-    const expectRes = parseExpectOutputs(`${stdoutText}\n${stderrText}`);
+    const fidelityChecks: FidelityCheckRecord[] = [];
+    let ovfSummaryRecord: OvfSummaryRecord | null = null;
+    let ovfFileToUpload: string | null = null;
+    const ovfPath = findFinalMagnetizationOvf(ctx.outputDir);
+    if (ovfPath && existsSync(ovfPath)) {
+      try {
+        const ovfBuf = readFileSync(ovfPath);
+        const parsedOvf = parseOvf2Buffer(ovfBuf);
+        const canUploadOvf = ovfBuf.length <= MAX_OVF_UPLOAD_BYTES;
+        ovfSummaryRecord = toOvfSummaryRecord(parsedOvf, {
+          file: canUploadOvf ? "final_m.ovf" : path.basename(ovfPath),
+          sourcePath: path.relative(ctx.outputDir, ovfPath).replace(/\\/g, "/"),
+          ovfUploaded: canUploadOvf,
+          ovfUploadSkippedReason: canUploadOvf
+            ? null
+            : `OVF size ${ovfBuf.length} bytes exceeds ${MAX_OVF_UPLOAD_BYTES} byte upload cap`,
+        });
+        if (canUploadOvf) {
+          ovfFileToUpload = ovfPath;
+        }
+        observables.ovf_mx_final = parsedOvf.ovf_mx_final;
+        observables.ovf_my_final = parsedOvf.ovf_my_final;
+        observables.ovf_mz_final = parsedOvf.ovf_mz_final;
+        observables.ovf_m_norm_final = parsedOvf.ovf_m_norm_final;
+        observables.ovf_grid_mx_final = parsedOvf.ovf_grid_mx_final;
+        observables.ovf_grid_my_final = parsedOvf.ovf_grid_my_final;
+        observables.ovf_grid_mz_final = parsedOvf.ovf_grid_mz_final;
+        observables.ovf_active_cells = parsedOvf.active_cells;
+        observables.ovf_total_cells = parsedOvf.total_cells;
+        observables.ovf_active_fraction = parsedOvf.active_fraction;
+        observables.ovf_m_rms_x = parsedOvf.ovf_m_rms_x;
+        observables.ovf_m_rms_y = parsedOvf.ovf_m_rms_y;
+        observables.ovf_m_rms_z = parsedOvf.ovf_m_rms_z;
+        observables.ovf_m_norm_max_err = parsedOvf.ovf_m_norm_max_err;
+
+        if (parsedOvf.ovf_masked_geometry) {
+          // Preserve MuMax3 full-grid table.txt averages separately and align canonical mx_final/my_final/mz_final
+          // with active magnetic cells so masked SetGeom comparisons match Fullmag magnetic-domain averages.
+          if (typeof observables.mx_final === "number") observables.table_mx_final = observables.mx_final;
+          if (typeof observables.my_final === "number") observables.table_my_final = observables.my_final;
+          if (typeof observables.mz_final === "number") observables.table_mz_final = observables.mz_final;
+          if (typeof observables.m_norm_final === "number") {
+            observables.table_m_norm_final = observables.m_norm_final;
+          }
+          observables.mx_final = parsedOvf.ovf_mx_final;
+          observables.my_final = parsedOvf.ovf_my_final;
+          observables.mz_final = parsedOvf.ovf_mz_final;
+          observables.m_norm_final = parsedOvf.ovf_m_norm_final;
+          observables.mx = parsedOvf.ovf_mx_final;
+          observables.my = parsedOvf.ovf_my_final;
+          observables.mz = parsedOvf.ovf_mz_final;
+          observables.m_norm = parsedOvf.ovf_m_norm_final;
+        } else {
+          if (!Object.hasOwn(observables, "mx_final")) {
+            observables.mx_final = parsedOvf.ovf_mx_final;
+            observables.mx = parsedOvf.ovf_mx_final;
+          }
+          if (!Object.hasOwn(observables, "my_final")) {
+            observables.my_final = parsedOvf.ovf_my_final;
+            observables.my = parsedOvf.ovf_my_final;
+          }
+          if (!Object.hasOwn(observables, "mz_final")) {
+            observables.mz_final = parsedOvf.ovf_mz_final;
+            observables.mz = parsedOvf.ovf_mz_final;
+          }
+          if (!Object.hasOwn(observables, "m_norm_final")) {
+            observables.m_norm_final = parsedOvf.ovf_m_norm_final;
+            observables.m_norm = parsedOvf.ovf_m_norm_final;
+          }
+        }
+        writeFileSync(
+          path.join(ctx.outputDir, "ovf_summary.json"),
+          JSON.stringify(ovfSummaryRecord, null, 2) + "\n",
+          "utf8",
+        );
+      } catch (ovfErr) {
+        const msg = ovfErr instanceof Error ? ovfErr.message : String(ovfErr);
+        ctx.appendLog("execution", `OSTRZEŻENIE OVF (${path.basename(ovfPath)}): ${msg}`, "stderr");
+        fidelityChecks.push({
+          check_id: "mumax3_ovf_parse",
+          label: `Odczyt OVF (${path.basename(ovfPath)})`,
+          expected: "valid OVF 2.0 magnetization file",
+          observed: msg,
+          passed: false,
+          severity: "warning",
+        });
+      }
+    }
+
+    const combinedOutput = `${stdoutText}\n${stderrText}`;
+    const fmvScalars = parseFmvScalarOutputs(combinedOutput, rawMx3Text);
+    for (const [k, v] of Object.entries(fmvScalars)) {
+      if (!Object.hasOwn(observables, k)) observables[k] = v;
+    }
+
+    const expectRes = parseExpectOutputs(combinedOutput);
+    fidelityChecks.push(...expectRes.checks);
     for (const [k, v] of Object.entries(expectRes.observables)) {
       if (!Object.hasOwn(observables, k)) observables[k] = v;
     }
@@ -668,8 +893,12 @@ export class Mumax3OracleAdapter {
       confirmed_gpu_uuid: confirmedGpuUuid,
       confirmed_gpu_model: confirmedGpuModel,
       fidelity_status: fidelityStatus,
-      fidelity_checks: expectRes.checks,
+      fidelity_checks: fidelityChecks,
       script_sha256: scriptSha256,
+      executed_script_sha256: executedScriptSha256,
+      oracle_capture_version: MUMAX_ORACLE_CAPTURE_VERSION,
+      auto_capture_epilogue: epilogue.appendedLines,
+      ovf_summary: ovfSummaryRecord,
     };
     writeFileSync(
       path.join(ctx.outputDir, "oracle_execution.json"),
@@ -689,6 +918,22 @@ export class Mumax3OracleAdapter {
     await ctx.uploadFile("oracle_execution.json", path.join(ctx.outputDir, "oracle_execution.json"), "application/json; charset=utf-8", "worker");
     if (parsedSeries) {
       await ctx.uploadFile("series.json", path.join(ctx.outputDir, "series.json"), "application/json; charset=utf-8", "worker");
+    }
+    if (ovfSummaryRecord) {
+      await ctx.uploadFile(
+        "ovf_summary.json",
+        path.join(ctx.outputDir, "ovf_summary.json"),
+        "application/json; charset=utf-8",
+        "worker",
+      );
+    }
+    if (ovfFileToUpload) {
+      await ctx.uploadFile(
+        "final_m.ovf",
+        ovfFileToUpload,
+        "application/octet-stream",
+        "worker",
+      );
     }
 
     await ctx.updateStage("execution", cancelled ? "cancelled" : ok ? "completed" : "failed", {
@@ -713,7 +958,7 @@ export class Mumax3OracleAdapter {
       resolvedLane: "fdm_gpu",
       resolvedSolverSpec: resolvedSpec,
       fidelityStatus,
-      fidelityChecks: expectRes.checks,
+      fidelityChecks,
       targetExecutionId,
       executionNodeId,
       confirmedGpuUuid,
