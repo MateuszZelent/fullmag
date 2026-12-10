@@ -21,11 +21,14 @@ from ._field_mesh_size import (
 )
 from ._gmsh_occ import AUTOMATIC_AIR_OWNER as AIR_OWNER, is_occ_compatible
 from ._gmsh_types import MeshData
-from ._mesh_features import AIR_GAP_CELLS, MAGNETIC_LAYER_CELLS, discover_features, measure_features
+from ._mesh_features import (
+    AIR_GAP_CELLS, MAGNETIC_LAYER_CELLS, discover_features, measure_features,
+    retrace_same_body_clearances,
+)
 from ._mesh_targets import SharedDomainBuildReport, _resolve_requested_partition_hmaxs
 
 
-ALGORITHM = "fullmag.automatic-fem-mesh.v6"
+ALGORITHM = "fullmag.automatic-fem-mesh.v8"
 CAVITY_PILOT_CURVATURE = 0.60
 GROWTH_PROFILES = (1.50, 1.30, 1.15)
 MAX_PROFILE_ATTEMPTS = 3
@@ -37,12 +40,20 @@ MAX_ESTIMATE_NOMINAL_CELLS = 1_000_000
 
 
 @dataclass(frozen=True)
+class _NormalCylinder:
+    axis: np.ndarray
+    radius_m: float
+    height_m: float
+
+
+@dataclass(frozen=True)
 class LocalSize:
     owner: str
     minimum_m: np.ndarray
     maximum_m: np.ndarray
     target_m: float
     reason: str
+    cylinder: _NormalCylinder | None = None
 
 
 def _bounds(geometries):
@@ -112,15 +123,20 @@ def _size_for_normal(feature, owner, factor=0.59, *, confined=False):
     target = float(feature.target_element_size_m) * factor
     # A long ray from a small bore can reach the opposite end of the
     # strip. Bound its transverse influence by the local curvature scale.
-    footprint = span
+    tangent_extent = np.sqrt(np.maximum(0.0, 1.0 - direction**2))
     if confined:
         if feature.kind == "air_gap":
             target *= 0.5
             footprint = AIR_GAP_CELLS * target
         else:
             footprint = min(span, MAGNETIC_LAYER_CELLS * feature.target_element_size_m)
-    tangent_extent = np.sqrt(np.maximum(0.0, 1.0 - direction**2))
-    margin = 1.5 * target + 0.65 * footprint * tangent_extent
+        radius = 1.5 * target + 0.65 * footprint
+        height = span + 3.0 * target
+        center = 0.5 * (start + end)
+        extent = 0.5 * height * np.abs(direction) + radius * tangent_extent
+        return LocalSize(owner, center - extent, center + extent, target, feature.kind,
+                         _NormalCylinder(direction, radius, height))
+    margin = 1.5 * target + 0.65 * span * tangent_extent
     return LocalSize(owner, np.minimum(start, end) - margin,
                      np.maximum(start, end) + margin, target, feature.kind)
 
@@ -227,17 +243,21 @@ def _local_descriptors(sizes, universe, workflow, far, owner_name_by_id):
                 f"needed {size.target_m:.3e} m but minimum is {float(limit):.3e} m"
             )
         center = 0.5 * (size.minimum_m + size.maximum_m)
-        width = np.maximum(size.maximum_m - size.minimum_m, size.target_m)
         # Use a continuous ramp long enough to moderate the near/far transition.
         transition = max(3.0 * size.target_m, (far - size.target_m) / (growth - 1.0))
-        descriptors.append({
-            "kind": "ComponentRestrictedGradedBox", "automatic": True,
-            "params": {
-                "GeometryName": size.owner, "VIn": size.target_m, "VOut": max(far, size.target_m),
-                "Center": center.tolist(), "Size": width.tolist(),
-                "TransitionDistance": transition, "GrowthRate": growth, "Source": size.reason,
-            },
-        })
+        params = {
+            "GeometryName": size.owner, "VIn": size.target_m, "VOut": max(far, size.target_m),
+            "Center": center.tolist(), "TransitionDistance": transition,
+            "GrowthRate": growth, "Source": size.reason,
+        }
+        if size.cylinder is None:
+            kind = "ComponentRestrictedGradedBox"
+            params["Size"] = np.maximum(size.maximum_m - size.minimum_m, size.target_m).tolist()
+        else:
+            kind = "ComponentRestrictedGradedCylinder"
+            params.update(Axis=size.cylinder.axis.tolist(), Radius=size.cylinder.radius_m,
+                          Height=size.cylinder.height_m)
+        descriptors.append({"kind": kind, "automatic": True, "params": params})
     return descriptors
 
 
@@ -248,7 +268,8 @@ def _effective_settings(report, geometries, universe, workflow, object_ids, sele
     air = _study_universe_airbox_options(geometries, universe)
     by_owner = defaultdict(list)
     for field in report.size_fields_realized:
-        if field["kind"] == "ComponentRestrictedGradedBox" and field["status"] == "applied":
+        if (field["kind"] in {"ComponentRestrictedGradedBox", "ComponentRestrictedGradedCylinder"}
+                and field["status"] == "applied"):
             params = field["params"]
             by_owner[params["GeometryName"]].append(field)
 
@@ -368,7 +389,8 @@ def _select_grading(initial_sizes, *, rates, budget, build, assess):
                 break
 
             geometry, field, corrections = assess(mesh, refinement)
-            failures = geometry["failed_features"] + len(geometry["missing_scopes"])
+            failures = (geometry["failed_features"] + len(geometry["missing_scopes"])
+                        + len(geometry.get("missing_clearances", ())))
             field_ratio = field["maximum_ratio"] if field is not None else 0.0
             passed = geometry["pass"] and field_ratio <= 1.0
             magnetic_cells = mesh.cell_nodes.reshape(-1, 4)[mesh.element_markers != 0]
@@ -571,12 +593,18 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
         pilot, refined_markers = build_pilot({**pilot_universe, "airbox_curvature_factor": curvature})
         if refined_markers != marker_by_name:
             raise ValueError("curvature pilot changed magnetic marker identities")
-        features, refined_cavities = inspect_pilot(pilot)
-        # Better faceting can move a measured aperture above hmax. Losing
-        # its wall identity altogether makes the pilot unreliable.
-        if not cavity_markers.issubset({f.same_body_marker for f in features}):
-            raise ValueError("curvature pilot lost a sampled same-body clearance")
-        cavity_markers = refined_cavities
+        previous = [f for f in features if f.same_body_marker is not None]
+        features, _ = inspect_pilot(pilot)
+        retraced, missing = retrace_same_body_clearances(pilot, previous)
+        if missing:
+            first = missing[0]
+            raise ValueError(
+                f"curvature pilot lost a sampled same-body clearance on marker {first.same_body_marker} "
+                f"at {first.start_m} to {first.end_m}"
+            )
+        features = list(dict.fromkeys([*features, *retraced]))
+        cavity_markers = {f.same_body_marker for f in features if _subcell_cavity(f, hints.hmax)}
+    clearance_anchors = [f for f in features if f.same_body_marker is not None]
     if not do_air:
         features = [f for f in features if f.kind == "ferromagnet"]
     sampled_names = materials if do_air else sorted(selected_bodies)
@@ -676,11 +704,18 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
         # Measure newly traced normals on the realized interfaces, whose
         # position can move with CAD faceting. Keep the field anchors fixed.
         final_features = _discover(mesh, air_markers, body_markers)
+        retraced, missing = retrace_same_body_clearances(mesh, clearance_anchors)
+        if do_air:
+            final_features = list(dict.fromkeys([*final_features, *retraced]))
         missing_scopes = sorted(_feature_namespace(features) - _feature_namespace(final_features))
         measurements = measure_features(mesh, final_features)
         failed = [row for row in measurements["features"] if not row["pass"]]
         measurements["missing_scopes"] = missing_scopes
-        measurements["pass"] = not (failed or missing_scopes)
+        measurements["missing_clearances"] = [
+            {"same_body_marker": f.same_body_marker, "start_m": list(f.start_m), "end_m": list(f.end_m)}
+            for f in missing
+        ]
+        measurements["pass"] = not (failed or missing_scopes or missing)
         corrections = []
         field = None
         if reference is not None:

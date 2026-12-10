@@ -208,6 +208,54 @@
       "si_unit": "\\mathrm m"
     },
     {
+      "id": "edge-screen",
+      "latex": "h_{\\max}",
+      "meaning": "nominal magnetic edge size used to screen narrow clearances",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "normal-counts",
+      "latex": "N_a,N_m",
+      "meaning": "target cell counts across an air clearance and magnetic thickness",
+      "si_unit": "1"
+    },
+    {
+      "id": "magnetic-chord",
+      "latex": "h_*",
+      "meaning": "magnetic chord target limited by thickness and curvature",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "normal-targets",
+      "latex": "h_{\\mathrm{air}},h_{\\mathrm{mag}},h_{\\mathrm{loc}}",
+      "meaning": "initial air target, initial magnetic target and target for the current segment",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "normal-lengths",
+      "latex": "\\ell,b",
+      "meaning": "normal segment length and transverse footprint scale",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "normal-cylinder-dimensions",
+      "latex": "r_c,L_c",
+      "meaning": "radius and full height of the cylindrical sizing region",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "normal-box-margin",
+      "latex": "d_i",
+      "meaning": "margin of an axis-aligned sizing box along axis $i$",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "normal-axis",
+      "latex": "i,n_i",
+      "meaning": "Cartesian axis index and component of the unit segment direction along that axis",
+      "si_unit": "1"
+    },
+    {
       "id": "exchange-length",
       "latex": "\\ell_\\mathrm{ex}",
       "meaning": "exchange length",
@@ -281,6 +329,20 @@
       "evidence_status": "source-check"
     },
     {
+      "id": "harmonic-grid",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_airbox_extent.py",
+      "symbol": "_solve_harmonic",
+      "responsibility": "Assemble all outer face contributions in the harmonic correction.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "harmonic-boundary-test",
+      "path": "packages/fullmag-py/tests/test_fem_automatic_airbox_kernel.py",
+      "symbol": "test_all_boundary_faces_contribute_at_edges_and_corners",
+      "responsibility": "Compare the correction with the affine solution for both boundary conditions.",
+      "evidence_status": "source-check"
+    },
+    {
       "id": "geometry",
       "path": "packages/fullmag-py/src/fullmag/meshing/_mesh_features.py",
       "symbol": "discover_features",
@@ -292,6 +354,27 @@
       "path": "packages/fullmag-py/src/fullmag/meshing/_mesh_features.py",
       "symbol": "measure_features",
       "responsibility": "Material-aware tetrahedron intersections and coverage.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "clearance-retrace",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_mesh_features.py",
+      "symbol": "retrace_same_body_clearances",
+      "responsibility": "Retrace the same opening on its original probe line and check both wall markers.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "clearance-identity-test",
+      "path": "packages/fullmag-py/tests/test_fem_automatic_mesh_features.py",
+      "symbol": "test_retrace_distinguishes_two_bores_on_one_body_and_detects_a_foreign_wall",
+      "responsibility": "Detect a lost opening among two in the same body and a change of wall material.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "manual-air-test",
+      "path": "packages/fullmag-py/tests/test_fem_automatic_mesh_features.py",
+      "symbol": "test_body_automatic_sizing_checks_bores_without_refining_or_measuring_manual_air",
+      "responsibility": "Check clearance identity during body-only sizing with manual air controls.",
       "evidence_status": "source-check"
     },
     {
@@ -313,6 +396,48 @@
       "path": "packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py",
       "symbol": "_select_grading",
       "responsibility": "Rank budget-compliant graded meshes and retain their measured errors.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "normal-sizing",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py",
+      "symbol": "_size_for_normal",
+      "responsibility": "Convert a measured normal chord into the local size and refinement dimensions.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "normal-descriptors",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py",
+      "symbol": "_local_descriptors",
+      "responsibility": "Set the field shape and growth hint for its owner.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "gmsh-size-fields",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py",
+      "symbol": "_configure_mesh_size_fields",
+      "responsibility": "Apply the graded cylinder and box profiles to their Gmsh volumes.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "normal-rotation-test",
+      "path": "packages/fullmag-py/tests/test_fem_automatic_mesh_features.py",
+      "symbol": "test_confined_bore_sizing_preserves_radius_for_a_rotated_magnetic_normal",
+      "responsibility": "Check the cylinder axis, dimensions and growth hint after rotating a magnetic normal.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "normal-target-test",
+      "path": "packages/fullmag-py/tests/test_fem_automatic_airbox_estimate.py",
+      "symbol": "test_bore_normal_retains_its_full_length_but_localizes_the_curvature_limit",
+      "responsibility": "Check the magnetic target and transverse extent along a bore normal.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "cavity-target-test",
+      "path": "packages/fullmag-py/tests/test_fem_automatic_airbox_estimate.py",
+      "symbol": "test_mesh_proposal_rechecks_only_subcell_cavities_before_grading",
+      "responsibility": "Check pilot selection and the initial air target.",
       "evidence_status": "source-check"
     },
     {
@@ -403,7 +528,9 @@
         "reference-radius"
       ],
       "sources": [
-        "extent"
+        "extent",
+        "harmonic-grid",
+        "harmonic-boundary-test"
       ]
     },
     {
@@ -434,7 +561,57 @@
       ],
       "sources": [
         "geometry",
-        "normal-check"
+        "normal-check",
+        "clearance-retrace",
+        "clearance-identity-test",
+        "manual-air-test"
+      ]
+    },
+    {
+      "id": "eq-fem-auto-normal-target",
+      "symbols": [
+        "geometric-lengths",
+        "edge-screen",
+        "normal-counts",
+        "magnetic-chord",
+        "normal-targets"
+      ],
+      "sources": [
+        "geometry",
+        "normal-sizing",
+        "cavity-target-test",
+        "normal-target-test"
+      ]
+    },
+    {
+      "id": "eq-fem-auto-normal-cylinder",
+      "symbols": [
+        "normal-lengths",
+        "normal-cylinder-dimensions",
+        "normal-counts",
+        "magnetic-chord",
+        "normal-targets"
+      ],
+      "sources": [
+        "normal-sizing",
+        "normal-descriptors",
+        "gmsh-size-fields",
+        "normal-rotation-test",
+        "normal-target-test"
+      ]
+    },
+    {
+      "id": "eq-fem-auto-normal-box",
+      "symbols": [
+        "normal-lengths",
+        "normal-box-margin",
+        "normal-targets",
+        "normal-axis"
+      ],
+      "sources": [
+        "normal-sizing",
+        "normal-descriptors",
+        "gmsh-size-fields"
       ]
     },
     {
