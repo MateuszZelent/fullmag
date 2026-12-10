@@ -354,7 +354,7 @@ export function LiveChartSurface({
     acknowledgeExportFailure(onRequestedExportFailed, onRequestedExportHandled);
   };
 
-  const gridMode: "hero" | "stack" | "grid" | "single" = isSpecialStudyView
+  const gridMode: "hero" | "stack" | "grid" | "split-left" | "split-right" | "single" = isSpecialStudyView
     ? "single"
     : useOverviewMode
       ? focusedPaneId || overviewSlices.length === 1

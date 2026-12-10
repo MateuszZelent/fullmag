@@ -2,7 +2,14 @@
 
 import { useSyncExternalStore } from "react";
 
+import type { ChartRangePreference } from "@/kernel/workspace/liveChartPreferences";
 import type { ChartLegendItem } from "@/shared/analysis-charts/ChartLegend";
+import type { ChartColorName } from "@/shared/analysis-charts/fullmagChartTokens";
+
+import {
+  applyLiveChartSnapToState,
+  type LiveChartSnapTarget,
+} from "./components/liveChartsSnapLayout";
 
 export type LiveChartsViewTab =
   | "overview"
@@ -13,7 +20,12 @@ export type LiveChartsViewTab =
   | "hysteresis"
   | "fmr";
 
-export type LiveChartsLayoutMode = "hero" | "stack" | "grid";
+export type LiveChartsLayoutMode =
+  | "hero"
+  | "stack"
+  | "grid"
+  | "split-left"
+  | "split-right";
 
 export type LiveChartPaneKey =
   | "mag"
@@ -22,6 +34,40 @@ export type LiveChartPaneKey =
   | "dt"
   | "hysteresis"
   | "fmr";
+
+export type LiveChartWindowId = LiveChartPaneKey | `custom:${string}`;
+
+export type LiveChartsGridCols = 1 | 2 | 3;
+
+export type LiveChartsToolMode = "select" | "zoom" | "delta";
+
+export type LiveChartsLeftTab = "explorer" | "windows" | "entries";
+
+export type LiveChartsRightTool = "inspector" | "measure" | "export";
+
+export type LiveChartChannelDropZone = "y1" | "y2" | "x1" | "x2";
+
+export type LiveChartsStudioPreset = "hero" | "phase" | "all4";
+
+export interface LiveChartSeriesStyleOverride {
+  colorName?: ChartColorName;
+  mode?: "line" | "area" | "markers";
+  dash?: "solid" | "dash" | "dot";
+  width?: number;
+}
+
+export interface LiveChartPaneTransforms {
+  baselineDelta: boolean;
+  derivative: boolean;
+  normalize: boolean;
+  emaWindow: 0 | 5 | 15 | 31;
+}
+
+export interface LiveChartReferenceLine {
+  enabled: boolean;
+  value: number;
+  label: string;
+}
 
 export interface LiveChartPaneUiState {
   twinY: boolean;
@@ -32,6 +78,19 @@ export interface LiveChartPaneUiState {
   y2Auto: boolean;
   y2Domain: readonly [number, number] | null;
   displayUnitOverride: string | null;
+  title?: string;
+  customSeriesIds?: readonly string[];
+  /** Preserves built-in bucket identity when duplicating a built-in pane into a custom window. */
+  sourcePaneKey?: LiveChartPaneKey;
+  xAxisMode?: "t" | "step" | "param";
+  xParamSeriesId?: string | null;
+  twinX?: boolean;
+  x2Mode?: "step" | string;
+  seriesStyles?: Readonly<Record<string, LiveChartSeriesStyleOverride>>;
+  transforms?: LiveChartPaneTransforms;
+  referenceLine?: LiveChartReferenceLine;
+  gridStyle?: "subtle" | "full" | "none";
+  legendPosition?: "header" | "hidden";
 }
 
 export interface LiveChartStageTimelineItem {
@@ -52,6 +111,17 @@ export interface LiveChartSignalBrowserItem extends ChartLegendItem {
   paneKey: LiveChartPaneKey | "other";
 }
 
+export interface LiveChartRecentRow {
+  step: number | null;
+  tSI: number | null;
+  values: Readonly<Record<string, number>>;
+}
+
+export interface LiveChartXAxisOption {
+  id: string;
+  label: string;
+}
+
 export interface LiveChartsPublishedSnapshot {
   mounted: boolean;
   descriptorId: string;
@@ -65,12 +135,28 @@ export interface LiveChartsPublishedSnapshot {
   onResetSeries: (() => void) | null;
   onSelectStageRange?: ((fromSI: number, toSI: number) => void) | null;
   onResetStageRange?: (() => void) | null;
+  totalRows: number | null;
+  tableId: string;
+  tableRevision: string | number | null;
+  decimation: string | null;
+  tMaxSI: number | null;
+  sparklinesBySeriesId: Readonly<Record<string, readonly number[]>>;
+  recentRows: readonly LiveChartRecentRow[];
+  xAxisOptions: readonly LiveChartXAxisOption[];
+  rangeMode: string;
+  onXAxisChange: ((id: string) => void) | null;
+  onRangeChange: ((range: ChartRangePreference) => void) | null;
+  onExport: ((format: "csv" | "tsv" | "png") => void) | null;
+  onFit: (() => void) | null;
+  onToggleFollow: (() => void) | null;
+  onSendWindowToFft: ((fromSI: number, toSI: number) => void) | null;
 }
 
 export interface LiveChartsUiState {
   viewTab: LiveChartsViewTab;
   layoutMode: LiveChartsLayoutMode;
   focusedPaneId: LiveChartPaneKey | null;
+  focusedWindowId: LiveChartWindowId | null;
   deltaEnabled: boolean;
   cursorAFrac: number;
   cursorBFrac: number;
@@ -81,72 +167,117 @@ export interface LiveChartsUiState {
   xDomain: readonly [number, number] | null;
   overviewHiddenSeriesIds: readonly string[];
   panes: Readonly<Record<LiveChartPaneKey, LiveChartPaneUiState>>;
+  selectedPaneId: LiveChartWindowId;
+  paneOrder: readonly LiveChartWindowId[];
+  visiblePaneIds: readonly LiveChartWindowId[];
+  paneSpans: Readonly<Record<string, 1 | 2>>;
+  gridCols: LiveChartsGridCols;
+  splitPrimaryPaneId: LiveChartWindowId | null;
+  toolMode: LiveChartsToolMode;
+  leftTab: LiveChartsLeftTab;
+  rightTool: LiveChartsRightTool;
+  rightToolActive: boolean;
+  leftDrawerMode: "live-charts" | "explorer";
+  customPanes: Readonly<Record<string, LiveChartPaneUiState>>;
+  draggingChannelId: string | null;
+  draggingPaneId: LiveChartWindowId | null;
 }
 
 export const LIVE_CHARTS_QUICK_CHART_PREFIX = "live-charts:";
 
+export const DEFAULT_LIVE_CHART_PANE_TRANSFORMS: Readonly<LiveChartPaneTransforms> =
+  Object.freeze({
+    baselineDelta: false,
+    derivative: false,
+    normalize: false,
+    emaWindow: 0,
+  });
+
+export const DEFAULT_LIVE_CHART_REFERENCE_LINE: Readonly<LiveChartReferenceLine> =
+  Object.freeze({
+    enabled: false,
+    value: 0,
+    label: "Threshold",
+  });
+
+const BUILTIN_PANE_KEYS: readonly LiveChartPaneKey[] = [
+  "mag",
+  "energy",
+  "conv",
+  "dt",
+  "hysteresis",
+  "fmr",
+];
+
+const BUILTIN_PANE_KEY_SET: ReadonlySet<string> = new Set<string>(BUILTIN_PANE_KEYS);
+
+const DEFAULT_OVERVIEW_PANE_ORDER: readonly LiveChartWindowId[] = [
+  "mag",
+  "energy",
+  "conv",
+  "dt",
+];
+
+const DEFAULT_VISIBLE_PANE_IDS: readonly LiveChartWindowId[] = [
+  "mag",
+  "energy",
+  "conv",
+];
+
+export function isBuiltinLiveChartPaneKey(
+  id: LiveChartWindowId | string,
+): id is LiveChartPaneKey {
+  return BUILTIN_PANE_KEY_SET.has(id);
+}
+
+function createBasePaneState(
+  overrides: Partial<LiveChartPaneUiState> = {},
+): LiveChartPaneUiState {
+  return {
+    twinY: false,
+    rightSeriesIds: [],
+    yScale: "linear",
+    y1Auto: true,
+    y1Domain: null,
+    y2Auto: true,
+    y2Domain: null,
+    displayUnitOverride: null,
+    xAxisMode: "t",
+    xParamSeriesId: null,
+    twinX: false,
+    x2Mode: "step",
+    seriesStyles: {},
+    transforms: { ...DEFAULT_LIVE_CHART_PANE_TRANSFORMS },
+    referenceLine: { ...DEFAULT_LIVE_CHART_REFERENCE_LINE },
+    gridStyle: "subtle",
+    legendPosition: "header",
+    ...overrides,
+  };
+}
+
 function createInitialPanes(): Record<LiveChartPaneKey, LiveChartPaneUiState> {
   return {
-    mag: {
-      twinY: false,
+    mag: createBasePaneState({
+      title: "Magnetization",
       rightSeriesIds: ["mx", "my"],
-      yScale: "linear",
-      y1Auto: true,
-      y1Domain: null,
-      y2Auto: true,
-      y2Domain: null,
-      displayUnitOverride: null,
-    },
-    energy: {
-      twinY: false,
+    }),
+    energy: createBasePaneState({
+      title: "Energies",
       rightSeriesIds: ["e_total", "total"],
-      yScale: "linear",
-      y1Auto: true,
-      y1Domain: null,
-      y2Auto: true,
-      y2Domain: null,
-      displayUnitOverride: null,
-    },
-    conv: {
-      twinY: false,
-      rightSeriesIds: [],
+    }),
+    conv: createBasePaneState({
+      title: "Convergence",
       yScale: "log",
-      y1Auto: true,
-      y1Domain: null,
-      y2Auto: true,
-      y2Domain: null,
-      displayUnitOverride: null,
-    },
-    dt: {
-      twinY: false,
-      rightSeriesIds: [],
-      yScale: "linear",
-      y1Auto: true,
-      y1Domain: null,
-      y2Auto: true,
-      y2Domain: null,
-      displayUnitOverride: null,
-    },
-    hysteresis: {
-      twinY: false,
-      rightSeriesIds: [],
-      yScale: "linear",
-      y1Auto: true,
-      y1Domain: null,
-      y2Auto: true,
-      y2Domain: null,
-      displayUnitOverride: null,
-    },
-    fmr: {
-      twinY: false,
-      rightSeriesIds: [],
-      yScale: "linear",
-      y1Auto: true,
-      y1Domain: null,
-      y2Auto: true,
-      y2Domain: null,
-      displayUnitOverride: null,
-    },
+    }),
+    dt: createBasePaneState({
+      title: "Adaptive Step",
+    }),
+    hysteresis: createBasePaneState({
+      title: "Hysteresis Sweep",
+    }),
+    fmr: createBasePaneState({
+      title: "FMR Absorption Spectrum",
+    }),
   };
 }
 
@@ -161,6 +292,23 @@ const EMPTY_PUBLISHED: LiveChartsPublishedSnapshot = {
   stages: [],
   onSeriesChange: null,
   onResetSeries: null,
+  onSelectStageRange: null,
+  onResetStageRange: null,
+  totalRows: null,
+  tableId: "default",
+  tableRevision: null,
+  decimation: null,
+  tMaxSI: null,
+  sparklinesBySeriesId: {},
+  recentRows: [],
+  xAxisOptions: [],
+  rangeMode: "follow",
+  onXAxisChange: null,
+  onRangeChange: null,
+  onExport: null,
+  onFit: null,
+  onToggleFollow: null,
+  onSendWindowToFft: null,
 };
 
 function createInitialState(): LiveChartsUiState {
@@ -168,6 +316,7 @@ function createInitialState(): LiveChartsUiState {
     viewTab: "overview",
     layoutMode: "hero",
     focusedPaneId: null,
+    focusedWindowId: null,
     deltaEnabled: false,
     cursorAFrac: 0.25,
     cursorBFrac: 0.65,
@@ -178,15 +327,47 @@ function createInitialState(): LiveChartsUiState {
     xDomain: null,
     overviewHiddenSeriesIds: [],
     panes: createInitialPanes(),
+    selectedPaneId: "mag",
+    paneOrder: [...DEFAULT_OVERVIEW_PANE_ORDER],
+    visiblePaneIds: [...DEFAULT_VISIBLE_PANE_IDS],
+    paneSpans: { mag: 2 },
+    gridCols: 2,
+    splitPrimaryPaneId: null,
+    toolMode: "select",
+    leftTab: "explorer",
+    rightTool: "inspector",
+    rightToolActive: true,
+    leftDrawerMode: "live-charts",
+    customPanes: {},
+    draggingChannelId: null,
+    draggingPaneId: null,
   };
 }
 
 const SERVER_SNAPSHOT: LiveChartsUiState = createInitialState();
 
+const FALLBACK_CUSTOM_PANE_STATE: LiveChartPaneUiState = createBasePaneState({
+  title: "Custom Chart",
+  customSeriesIds: [],
+});
+
+/**
+ * Retrieve the LiveChartPaneUiState for either a built-in LiveChartPaneKey or a custom window ID.
+ */
+export function getPaneUiState(
+  state: LiveChartsUiState,
+  id: LiveChartWindowId,
+): LiveChartPaneUiState {
+  if (isBuiltinLiveChartPaneKey(id)) {
+    return state.panes[id];
+  }
+  return state.customPanes[id] ?? FALLBACK_CUSTOM_PANE_STATE;
+}
+
 type StoreListener = () => void;
 
 /**
- * Dedicated store for LiveChartsModule -> LiveChartSignalBrowser metadata publishing.
+ * Dedicated store for LiveChartsModule -> Left Explorer / Right Inspector metadata publishing.
  * Kept isolated from LiveChartsUiStore listeners so publishing snapshots never triggers
  * re-renders in chart panes or toolbar controls.
  */
@@ -222,6 +403,8 @@ export const liveChartsPublishedStore = new LiveChartsPublishedStore();
 class LiveChartsUiStore {
   private readonly listeners = new Set<StoreListener>();
   private state: LiveChartsUiState = createInitialState();
+  private nextCustomPaneSeq = 5;
+  private dtVisibilityToggled = false;
 
   getSnapshot = (): LiveChartsUiState => this.state;
   getServerSnapshot = (): LiveChartsUiState => SERVER_SNAPSHOT;
@@ -236,26 +419,336 @@ class LiveChartsUiStore {
   };
 
   setViewTab(viewTab: LiveChartsViewTab): void {
-    if (this.state.viewTab === viewTab && this.state.focusedPaneId === null) return;
-    this.commit({ ...this.state, viewTab, focusedPaneId: null });
+    if (
+      this.state.viewTab === viewTab &&
+      this.state.focusedPaneId === null &&
+      this.state.focusedWindowId === null
+    ) {
+      return;
+    }
+    this.commit({
+      ...this.state,
+      viewTab,
+      focusedPaneId: null,
+      focusedWindowId: null,
+    });
   }
 
   setLayoutMode(layoutMode: LiveChartsLayoutMode): void {
+    let nextVisible = this.state.visiblePaneIds;
+    if (!this.dtVisibilityToggled && this.state.paneOrder.includes("dt")) {
+      if (layoutMode === "grid" && !nextVisible.includes("dt")) {
+        nextVisible = orderedVisibleIds(this.state.paneOrder, [...nextVisible, "dt"]);
+      } else if (
+        (layoutMode === "hero" || layoutMode === "stack") &&
+        nextVisible.includes("dt")
+      ) {
+        nextVisible = nextVisible.filter((id) => id !== "dt");
+      }
+    }
+
+    const isSplit = layoutMode === "split-left" || layoutMode === "split-right";
+    const nextSplitPrimary = isSplit
+      ? (this.state.splitPrimaryPaneId ?? this.state.selectedPaneId)
+      : null;
+    const nextGridCols: LiveChartsGridCols =
+      layoutMode === "stack"
+        ? 1
+        : layoutMode === "grid" && this.state.gridCols === 1
+          ? 2
+          : this.state.gridCols;
+
     this.commit({
       ...this.state,
       layoutMode,
+      gridCols: nextGridCols,
+      splitPrimaryPaneId: nextSplitPrimary,
+      visiblePaneIds: nextVisible,
       focusedPaneId: null,
+      focusedWindowId: null,
       viewTab: this.state.viewTab === "overview" ? this.state.viewTab : "overview",
     });
   }
 
-  toggleFocusedPane(paneKey: LiveChartPaneKey): void {
-    const next = this.state.focusedPaneId === paneKey ? null : paneKey;
-    this.commit({ ...this.state, focusedPaneId: next });
+  toggleFocusedPane(paneId: LiveChartWindowId): void {
+    const currentlyFocused = this.state.focusedWindowId ?? this.state.focusedPaneId;
+    const nextWindow = currentlyFocused === paneId ? null : paneId;
+    const nextBuiltin =
+      nextWindow !== null && isBuiltinLiveChartPaneKey(nextWindow) ? nextWindow : null;
+    this.commit({
+      ...this.state,
+      focusedPaneId: nextBuiltin,
+      focusedWindowId: nextWindow,
+      selectedPaneId: nextWindow ?? this.state.selectedPaneId,
+    });
+  }
+
+  selectPane(id: LiveChartWindowId): void {
+    if (this.state.selectedPaneId === id) return;
+    this.commit({ ...this.state, selectedPaneId: id });
+  }
+
+  togglePaneVisible(id: LiveChartWindowId): void {
+    if (id === "dt") {
+      this.dtVisibilityToggled = true;
+    }
+    const exists = this.state.visiblePaneIds.includes(id);
+    const nextVisible = exists
+      ? this.state.visiblePaneIds.filter((entry) => entry !== id)
+      : orderedVisibleIds(this.state.paneOrder, [...this.state.visiblePaneIds, id]);
+
+    const clearedFocus =
+      exists && (this.state.focusedWindowId === id || this.state.focusedPaneId === id);
+    const nextSelected =
+      exists && this.state.selectedPaneId === id
+        ? (nextVisible[0] ?? this.state.paneOrder[0] ?? "mag")
+        : this.state.selectedPaneId;
+    const nextSplitPrimary =
+      exists && this.state.splitPrimaryPaneId === id
+        ? (nextVisible[0] ?? null)
+        : this.state.splitPrimaryPaneId;
+
+    this.commit({
+      ...this.state,
+      visiblePaneIds: nextVisible,
+      selectedPaneId: nextSelected,
+      splitPrimaryPaneId: nextSplitPrimary,
+      ...(clearedFocus ? { focusedPaneId: null, focusedWindowId: null } : {}),
+    });
+  }
+
+  setPaneSpan(id: LiveChartWindowId, span: 1 | 2): void {
+    const nextSpans: Record<string, 1 | 2> = { ...this.state.paneSpans, [id]: span };
+    const nextLayout: LiveChartsLayoutMode =
+      this.state.layoutMode === "split-left" || this.state.layoutMode === "split-right"
+        ? "grid"
+        : this.state.layoutMode;
+    this.commit({
+      ...this.state,
+      layoutMode: nextLayout,
+      splitPrimaryPaneId: nextLayout === "grid" ? null : this.state.splitPrimaryPaneId,
+      paneSpans: nextSpans,
+    });
+  }
+
+  addCustomPane(seriesIds: readonly string[], title?: string): LiveChartWindowId {
+    const seq = this.nextCustomPaneSeq++;
+    const id: LiveChartWindowId = `custom:p${seq}`;
+    const uniqueSeriesIds = [...new Set(seriesIds)];
+    const trimmedTitle = title?.trim();
+    const paneState = createBasePaneState({
+      title: trimmedTitle && trimmedTitle.length > 0 ? trimmedTitle : `Custom Chart P${seq}`,
+      customSeriesIds: uniqueSeriesIds,
+    });
+    const nextOrder = [...this.state.paneOrder, id];
+    const nextVisible = orderedVisibleIds(nextOrder, [...this.state.visiblePaneIds, id]);
+    this.commit({
+      ...this.state,
+      viewTab: "overview",
+      customPanes: { ...this.state.customPanes, [id]: paneState },
+      paneOrder: nextOrder,
+      visiblePaneIds: nextVisible,
+      paneSpans: { ...this.state.paneSpans, [id]: 1 },
+      selectedPaneId: id,
+      focusedPaneId: null,
+      focusedWindowId: null,
+    });
+    return id;
+  }
+
+  duplicatePane(id: LiveChartWindowId): LiveChartWindowId | null {
+    const hasPane = isBuiltinLiveChartPaneKey(id)
+      ? Boolean(this.state.panes[id])
+      : Boolean(this.state.customPanes[id]);
+    if (!hasPane) return null;
+
+    const source = getPaneUiState(this.state, id);
+    const seq = this.nextCustomPaneSeq++;
+    const nextId: LiveChartWindowId = `custom:p${seq}`;
+    const baseTitle = source.title?.trim() || id;
+    const clonedStyles: Record<string, LiveChartSeriesStyleOverride> = {};
+    if (source.seriesStyles) {
+      for (const [key, value] of Object.entries(source.seriesStyles)) {
+        clonedStyles[key] = { ...value };
+      }
+    }
+    const copy: LiveChartPaneUiState = {
+      ...source,
+      title: `${baseTitle} (Copy)`,
+      rightSeriesIds: [...source.rightSeriesIds],
+      ...(source.customSeriesIds
+        ? { customSeriesIds: [...source.customSeriesIds] }
+        : {}),
+      ...(isBuiltinLiveChartPaneKey(id)
+        ? { sourcePaneKey: id }
+        : source.sourcePaneKey
+          ? { sourcePaneKey: source.sourcePaneKey }
+          : {}),
+      y1Domain: source.y1Domain ? [source.y1Domain[0], source.y1Domain[1]] : null,
+      y2Domain: source.y2Domain ? [source.y2Domain[0], source.y2Domain[1]] : null,
+      seriesStyles: clonedStyles,
+      transforms: source.transforms
+        ? { ...source.transforms }
+        : { ...DEFAULT_LIVE_CHART_PANE_TRANSFORMS },
+      referenceLine: source.referenceLine
+        ? { ...source.referenceLine }
+        : { ...DEFAULT_LIVE_CHART_REFERENCE_LINE },
+    };
+
+    const nextOrder = [...this.state.paneOrder, nextId];
+    const nextVisible = orderedVisibleIds(nextOrder, [...this.state.visiblePaneIds, nextId]);
+    const sourceSpan = this.state.paneSpans[id] ?? 1;
+
+    this.commit({
+      ...this.state,
+      viewTab: "overview",
+      customPanes: { ...this.state.customPanes, [nextId]: copy },
+      paneOrder: nextOrder,
+      visiblePaneIds: nextVisible,
+      paneSpans: { ...this.state.paneSpans, [nextId]: sourceSpan },
+      selectedPaneId: nextId,
+      focusedPaneId: null,
+      focusedWindowId: null,
+    });
+    return nextId;
+  }
+
+  removeCustomPane(id: LiveChartWindowId): void {
+    if (isBuiltinLiveChartPaneKey(id)) return;
+    if (!(id in this.state.customPanes)) return;
+
+    const nextCustomPanes: Record<string, LiveChartPaneUiState> = {
+      ...this.state.customPanes,
+    };
+    delete nextCustomPanes[id];
+
+    const nextOrder = this.state.paneOrder.filter((entry) => entry !== id);
+    const nextVisible = this.state.visiblePaneIds.filter((entry) => entry !== id);
+    const nextSpans: Record<string, 1 | 2> = { ...this.state.paneSpans };
+    delete nextSpans[id];
+
+    const nextSelected =
+      this.state.selectedPaneId === id
+        ? (nextVisible[0] ?? nextOrder[0] ?? "mag")
+        : this.state.selectedPaneId;
+    const nextSplitPrimary =
+      this.state.splitPrimaryPaneId === id ? (nextVisible[0] ?? null) : this.state.splitPrimaryPaneId;
+    const nextFocusedWindow =
+      this.state.focusedWindowId === id ? null : this.state.focusedWindowId;
+
+    this.commit({
+      ...this.state,
+      customPanes: nextCustomPanes,
+      paneOrder: nextOrder,
+      visiblePaneIds: nextVisible,
+      paneSpans: nextSpans,
+      selectedPaneId: nextSelected,
+      splitPrimaryPaneId: nextSplitPrimary,
+      focusedWindowId: nextFocusedWindow,
+    });
+  }
+
+  setGridCols(cols: LiveChartsGridCols): void {
+    let nextVisible = this.state.visiblePaneIds;
+    if (
+      !this.dtVisibilityToggled &&
+      cols >= 2 &&
+      this.state.paneOrder.includes("dt") &&
+      !nextVisible.includes("dt")
+    ) {
+      nextVisible = orderedVisibleIds(this.state.paneOrder, [...nextVisible, "dt"]);
+    }
+    this.commit({
+      ...this.state,
+      viewTab: "overview",
+      layoutMode: "grid",
+      gridCols: cols,
+      splitPrimaryPaneId: null,
+      focusedPaneId: null,
+      focusedWindowId: null,
+      visiblePaneIds: nextVisible,
+    });
+  }
+
+  setSplitLayout(side: "left" | "right", primaryPaneId?: LiveChartWindowId): void {
+    const primary = primaryPaneId ?? this.state.selectedPaneId;
+    const layoutMode: LiveChartsLayoutMode =
+      side === "left" ? "split-left" : "split-right";
+    const visibleSet = new Set(this.state.visiblePaneIds);
+    visibleSet.add(primary);
+    if (visibleSet.size < 2) {
+      for (const candidate of this.state.paneOrder) {
+        visibleSet.add(candidate);
+        if (visibleSet.size >= 2) break;
+      }
+    }
+    const nextVisible = orderedVisibleIds(this.state.paneOrder, [...visibleSet]);
+    this.commit({
+      ...this.state,
+      viewTab: "overview",
+      layoutMode,
+      splitPrimaryPaneId: primary,
+      selectedPaneId: primary,
+      focusedPaneId: null,
+      focusedWindowId: null,
+      visiblePaneIds: nextVisible,
+    });
+  }
+
+  setToolMode(toolMode: LiveChartsToolMode): void {
+    const nextDeltaEnabled = toolMode === "delta" ? true : this.state.deltaEnabled;
+    if (
+      this.state.toolMode === toolMode &&
+      this.state.deltaEnabled === nextDeltaEnabled
+    ) {
+      return;
+    }
+    this.commit({
+      ...this.state,
+      toolMode,
+      deltaEnabled: nextDeltaEnabled,
+    });
+  }
+
+  setLeftTab(leftTab: LiveChartsLeftTab): void {
+    if (this.state.leftTab === leftTab) return;
+    this.commit({ ...this.state, leftTab });
+  }
+
+  setRightTool(rightTool: LiveChartsRightTool): void {
+    if (this.state.rightTool === rightTool && this.state.rightToolActive) return;
+    this.commit({ ...this.state, rightTool, rightToolActive: true });
+  }
+
+  setRightToolActive(rightToolActive: boolean): void {
+    if (this.state.rightToolActive === rightToolActive) return;
+    this.commit({ ...this.state, rightToolActive });
+  }
+
+  setLeftDrawerMode(leftDrawerMode: "live-charts" | "explorer"): void {
+    if (this.state.leftDrawerMode === leftDrawerMode) return;
+    this.commit({ ...this.state, leftDrawerMode });
+  }
+
+  setDraggingChannelId(draggingChannelId: string | null): void {
+    if (this.state.draggingChannelId === draggingChannelId) return;
+    this.commit({ ...this.state, draggingChannelId });
+  }
+
+  setDraggingPaneId(draggingPaneId: LiveChartWindowId | null): void {
+    if (this.state.draggingPaneId === draggingPaneId) return;
+    this.commit({ ...this.state, draggingPaneId });
   }
 
   toggleDeltaEnabled(): void {
-    this.commit({ ...this.state, deltaEnabled: !this.state.deltaEnabled });
+    const nextDelta = !this.state.deltaEnabled;
+    const nextToolMode: LiveChartsToolMode =
+      !nextDelta && this.state.toolMode === "delta" ? "select" : this.state.toolMode;
+    this.commit({
+      ...this.state,
+      deltaEnabled: nextDelta,
+      toolMode: nextToolMode,
+    });
   }
 
   setDeltaCursors(cursorAFrac: number, cursorBFrac: number): void {
@@ -330,19 +823,251 @@ class LiveChartsUiStore {
     paneKey: LiveChartPaneKey,
     updater: (current: LiveChartPaneUiState) => Partial<LiveChartPaneUiState>,
   ): void {
-    const current = this.state.panes[paneKey];
+    this.updatePaneById(paneKey, updater);
+  }
+
+  updatePaneById(
+    id: LiveChartWindowId,
+    updater: (current: LiveChartPaneUiState) => Partial<LiveChartPaneUiState>,
+  ): void {
+    if (isBuiltinLiveChartPaneKey(id)) {
+      const current = this.state.panes[id];
+      const patch = updater(current);
+      const nextPane = mergePanePatch(current, patch);
+      this.commit({
+        ...this.state,
+        panes: { ...this.state.panes, [id]: nextPane },
+      });
+      return;
+    }
+
+    const current = this.state.customPanes[id];
+    if (!current) return;
     const patch = updater(current);
-    const nextPane: LiveChartPaneUiState = {
-      ...current,
-      ...patch,
-      y1Domain:
-        patch.y1Domain !== undefined ? normalizeDomain(patch.y1Domain) : current.y1Domain,
-      y2Domain:
-        patch.y2Domain !== undefined ? normalizeDomain(patch.y2Domain) : current.y2Domain,
+    const nextPane = mergePanePatch(current, patch);
+    this.commit({
+      ...this.state,
+      customPanes: { ...this.state.customPanes, [id]: nextPane },
+    });
+  }
+
+  setPaneSeriesStyle(
+    paneId: LiveChartWindowId,
+    seriesKey: string,
+    patch: Partial<LiveChartSeriesStyleOverride>,
+  ): void {
+    this.updatePaneById(paneId, (current) => {
+      const prevStyle = current.seriesStyles?.[seriesKey] ?? {};
+      return {
+        seriesStyles: {
+          ...(current.seriesStyles ?? {}),
+          [seriesKey]: { ...prevStyle, ...patch },
+        },
+      };
+    });
+  }
+
+  dropChannelOnPane(
+    paneId: LiveChartWindowId,
+    seriesId: string,
+    seriesUnit: string,
+    existingUnits: readonly string[],
+    zone: LiveChartChannelDropZone,
+  ): void {
+    const paneExists = isBuiltinLiveChartPaneKey(paneId)
+      ? Boolean(this.state.panes[paneId])
+      : Boolean(this.state.customPanes[paneId]);
+    if (!paneExists) return;
+
+    const current = getPaneUiState(this.state, paneId);
+    let patch: Partial<LiveChartPaneUiState> = {};
+
+    if (zone === "y1") {
+      const nextCustomSeriesIds = appendUnique(current.customSeriesIds ?? [], seriesId);
+      const unitMismatch =
+        existingUnits.length > 0 &&
+        seriesUnit.length > 0 &&
+        !existingUnits.includes(seriesUnit);
+      if (unitMismatch) {
+        patch = {
+          customSeriesIds: nextCustomSeriesIds,
+          twinY: true,
+          rightSeriesIds: appendUnique(current.rightSeriesIds, seriesId),
+        };
+      } else {
+        patch = {
+          customSeriesIds: nextCustomSeriesIds,
+          rightSeriesIds: current.rightSeriesIds.filter((entry) => entry !== seriesId),
+        };
+      }
+    } else if (zone === "y2") {
+      patch = {
+        customSeriesIds: appendUnique(current.customSeriesIds ?? [], seriesId),
+        twinY: true,
+        rightSeriesIds: appendUnique(current.rightSeriesIds, seriesId),
+      };
+    } else if (zone === "x1") {
+      patch = {
+        xAxisMode: "param",
+        xParamSeriesId: seriesId,
+      };
+    } else if (zone === "x2") {
+      patch = {
+        twinX: true,
+        x2Mode: seriesId,
+      };
+    }
+
+    const nextPane = mergePanePatch(current, patch);
+    const nextHidden =
+      zone === "y1" || zone === "y2"
+        ? this.state.overviewHiddenSeriesIds.filter((entry) => entry !== seriesId)
+        : this.state.overviewHiddenSeriesIds;
+    const nextVisible = this.state.visiblePaneIds.includes(paneId)
+      ? this.state.visiblePaneIds
+      : orderedVisibleIds(this.state.paneOrder, [...this.state.visiblePaneIds, paneId]);
+
+    if (isBuiltinLiveChartPaneKey(paneId)) {
+      this.commit({
+        ...this.state,
+        selectedPaneId: paneId,
+        visiblePaneIds: nextVisible,
+        overviewHiddenSeriesIds: nextHidden,
+        panes: { ...this.state.panes, [paneId]: nextPane },
+      });
+    } else {
+      this.commit({
+        ...this.state,
+        selectedPaneId: paneId,
+        visiblePaneIds: nextVisible,
+        overviewHiddenSeriesIds: nextHidden,
+        customPanes: { ...this.state.customPanes, [paneId]: nextPane },
+      });
+    }
+  }
+
+  applySnapCommit(draggedId: LiveChartWindowId, snap: LiveChartSnapTarget): void {
+    const next = applyLiveChartSnapToState(this.state, draggedId, snap);
+    if (next === this.state) return;
+    this.commit(next);
+  }
+
+  resetPaneDefaults(id: LiveChartWindowId): void {
+    if (isBuiltinLiveChartPaneKey(id)) {
+      const defaults = createInitialPanes()[id];
+      const current = this.state.panes[id];
+      this.commit({
+        ...this.state,
+        panes: {
+          ...this.state.panes,
+          [id]: {
+            ...defaults,
+            title: current.title ?? defaults.title,
+          },
+        },
+      });
+      return;
+    }
+
+    const current = this.state.customPanes[id];
+    if (!current) return;
+    this.commit({
+      ...this.state,
+      customPanes: {
+        ...this.state.customPanes,
+        [id]: createBasePaneState({
+          title: current.title,
+          customSeriesIds: current.customSeriesIds
+            ? [...current.customSeriesIds]
+            : undefined,
+          sourcePaneKey: current.sourcePaneKey,
+        }),
+      },
+    });
+  }
+
+  applyStudioPreset(preset: LiveChartsStudioPreset): void {
+    if (preset === "hero") {
+      this.dtVisibilityToggled = false;
+      const resetPanes: Record<LiveChartPaneKey, LiveChartPaneUiState> = {
+        ...this.state.panes,
+        mag: { ...this.state.panes.mag, xAxisMode: "t" },
+        energy: { ...this.state.panes.energy, xAxisMode: "t" },
+        conv: { ...this.state.panes.conv, xAxisMode: "t" },
+        dt: { ...this.state.panes.dt, xAxisMode: "t" },
+      };
+      this.commit({
+        ...this.state,
+        viewTab: "overview",
+        layoutMode: "hero",
+        gridCols: 2,
+        focusedPaneId: null,
+        focusedWindowId: null,
+        splitPrimaryPaneId: null,
+        paneOrder: [...DEFAULT_OVERVIEW_PANE_ORDER, ...Object.keys(this.state.customPanes) as LiveChartWindowId[]],
+        visiblePaneIds: [...DEFAULT_VISIBLE_PANE_IDS],
+        paneSpans: { mag: 2 },
+        selectedPaneId: "mag",
+        panes: resetPanes,
+      });
+      return;
+    }
+
+    if (preset === "phase") {
+      this.dtVisibilityToggled = true;
+      const magCurrent = this.state.panes.mag;
+      const energyCurrent = this.state.panes.energy;
+      this.commit({
+        ...this.state,
+        viewTab: "overview",
+        layoutMode: "grid",
+        gridCols: 2,
+        focusedPaneId: null,
+        focusedWindowId: null,
+        splitPrimaryPaneId: null,
+        visiblePaneIds: ["mag", "energy"],
+        paneSpans: { mag: 1, energy: 1 },
+        selectedPaneId: "mag",
+        panes: {
+          ...this.state.panes,
+          mag: {
+            ...magCurrent,
+            xAxisMode: "param",
+          },
+          energy: {
+            ...energyCurrent,
+            transforms: {
+              ...(energyCurrent.transforms ?? DEFAULT_LIVE_CHART_PANE_TRANSFORMS),
+              baselineDelta: true,
+            },
+          },
+        },
+      });
+      return;
+    }
+
+    // preset === "all4"
+    this.dtVisibilityToggled = false;
+    const allOrder = this.state.paneOrder;
+    const resetPanes: Record<LiveChartPaneKey, LiveChartPaneUiState> = {
+      ...this.state.panes,
+      mag: { ...this.state.panes.mag, xAxisMode: "t" },
+      energy: { ...this.state.panes.energy, xAxisMode: "t" },
+      conv: { ...this.state.panes.conv, xAxisMode: "t" },
+      dt: { ...this.state.panes.dt, xAxisMode: "t" },
     };
     this.commit({
       ...this.state,
-      panes: { ...this.state.panes, [paneKey]: nextPane },
+      viewTab: "overview",
+      layoutMode: "grid",
+      gridCols: 2,
+      focusedPaneId: null,
+      focusedWindowId: null,
+      splitPrimaryPaneId: null,
+      visiblePaneIds: [...allOrder],
+      paneSpans: {},
+      selectedPaneId: allOrder.includes("conv") ? "conv" : (allOrder[0] ?? "mag"),
+      panes: resetPanes,
     });
   }
 
@@ -376,11 +1101,22 @@ class LiveChartsUiStore {
       hysteresis: { ...this.state.panes.hysteresis, y1Auto: true, y1Domain: null, y2Auto: true, y2Domain: null },
       fmr: { ...this.state.panes.fmr, y1Auto: true, y1Domain: null, y2Auto: true, y2Domain: null },
     };
+    const resetCustomPanes: Record<string, LiveChartPaneUiState> = {};
+    for (const [id, pane] of Object.entries(this.state.customPanes)) {
+      resetCustomPanes[id] = {
+        ...pane,
+        y1Auto: true,
+        y1Domain: null,
+        y2Auto: true,
+        y2Domain: null,
+      };
+    }
     this.commit({
       ...this.state,
       stageFilterId: "all",
       xDomain: null,
       panes: resetPanes,
+      customPanes: resetCustomPanes,
     });
   }
 
@@ -393,6 +1129,8 @@ class LiveChartsUiStore {
   }
 
   reset(): void {
+    this.nextCustomPaneSeq = 5;
+    this.dtVisibilityToggled = false;
     this.commit(createInitialState());
     liveChartsPublishedStore.clear();
   }
@@ -401,6 +1139,40 @@ class LiveChartsUiStore {
     this.state = next;
     for (const listener of this.listeners) listener();
   }
+}
+
+function mergePanePatch(
+  current: LiveChartPaneUiState,
+  patch: Partial<LiveChartPaneUiState>,
+): LiveChartPaneUiState {
+  return {
+    ...current,
+    ...patch,
+    y1Domain:
+      patch.y1Domain !== undefined ? normalizeDomain(patch.y1Domain) : current.y1Domain,
+    y2Domain:
+      patch.y2Domain !== undefined ? normalizeDomain(patch.y2Domain) : current.y2Domain,
+  };
+}
+
+function appendUnique(list: readonly string[], item: string): readonly string[] {
+  return list.includes(item) ? list : [...list, item];
+}
+
+function orderedVisibleIds(
+  paneOrder: readonly LiveChartWindowId[],
+  visibleIds: readonly LiveChartWindowId[],
+): readonly LiveChartWindowId[] {
+  const visibleSet = new Set(visibleIds);
+  const ordered = paneOrder.filter((id) => visibleSet.has(id));
+  const orderedSet = new Set(ordered);
+  for (const id of visibleIds) {
+    if (!orderedSet.has(id)) {
+      orderedSet.add(id);
+      ordered.push(id);
+    }
+  }
+  return ordered;
 }
 
 function clampFrac(value: number): number {
@@ -435,6 +1207,63 @@ function stringArraysEqual(left: readonly string[], right: readonly string[]): b
   return true;
 }
 
+function numberArraysEqual(left: readonly number[], right: readonly number[]): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function sparklinesEqual(
+  left: Readonly<Record<string, readonly number[]>>,
+  right: Readonly<Record<string, readonly number[]>>,
+): boolean {
+  if (left === right) return true;
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    const a = left[key];
+    const b = right[key];
+    if (!a || !b || !numberArraysEqual(a, b)) return false;
+  }
+  return true;
+}
+
+function recentRowsEqual(
+  left: readonly LiveChartRecentRow[],
+  right: readonly LiveChartRecentRow[],
+): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i]!;
+    const b = right[i]!;
+    if (a.step !== b.step || a.tSI !== b.tSI) return false;
+    const aKeys = Object.keys(a.values);
+    const bKeys = Object.keys(b.values);
+    if (aKeys.length !== bKeys.length) return false;
+    for (const k of aKeys) {
+      if (a.values[k] !== b.values[k]) return false;
+    }
+  }
+  return true;
+}
+
+function xAxisOptionsEqual(
+  left: readonly LiveChartXAxisOption[],
+  right: readonly LiveChartXAxisOption[],
+): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i]!.id !== right[i]!.id || left[i]!.label !== right[i]!.label) return false;
+  }
+  return true;
+}
+
 function publishedSnapshotsEqual(
   left: LiveChartsPublishedSnapshot,
   right: LiveChartsPublishedSnapshot,
@@ -446,7 +1275,22 @@ function publishedSnapshotsEqual(
     left.xAxisId !== right.xAxisId ||
     left.isFollowing !== right.isFollowing ||
     left.pausedNewCount !== right.pausedNewCount ||
+    left.totalRows !== right.totalRows ||
+    left.tableId !== right.tableId ||
+    left.tableRevision !== right.tableRevision ||
+    left.decimation !== right.decimation ||
+    left.tMaxSI !== right.tMaxSI ||
+    left.rangeMode !== right.rangeMode ||
+    (left.onXAxisChange === null) !== (right.onXAxisChange === null) ||
+    (left.onRangeChange === null) !== (right.onRangeChange === null) ||
+    (left.onExport === null) !== (right.onExport === null) ||
+    (left.onFit === null) !== (right.onFit === null) ||
+    (left.onToggleFollow === null) !== (right.onToggleFollow === null) ||
+    (left.onSendWindowToFft === null) !== (right.onSendWindowToFft === null) ||
     !stringArraysEqual(left.selectedSeriesIds, right.selectedSeriesIds) ||
+    !xAxisOptionsEqual(left.xAxisOptions, right.xAxisOptions) ||
+    !sparklinesEqual(left.sparklinesBySeriesId, right.sparklinesBySeriesId) ||
+    !recentRowsEqual(left.recentRows, right.recentRows) ||
     left.items.length !== right.items.length ||
     left.stages.length !== right.stages.length
   ) {
