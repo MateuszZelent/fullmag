@@ -648,6 +648,7 @@ export interface AnalysisRunCatalogItem {
   run_id: string;
   project_id?: string | null;
   session_id?: string | null;
+  session_name?: string | null;
   label: string;
   accepted_at?: string | null;
   lifecycle: string;
@@ -664,6 +665,8 @@ export interface AnalysisRunCatalogItem {
   capabilities: AnalysisRunCapabilities;
   mode_count?: number | null;
   saved_mode_count?: number | null;
+  saved_mode_indices?: readonly number[] | null;
+  saved_mode_indices_by_sample?: Readonly<Record<string, readonly number[]>> | null;
   k_point_count?: number | null;
   parameter_summary?: string | null;
   tasks: AnalysisRunTaskSummary[];
@@ -703,6 +706,8 @@ export interface TrajectoryRequestOptions {
   signal?: AbortSignal;
   /** Optional `x-fullmag-session-scope` precondition header for this request. */
   sessionScopeKey?: string | null;
+  /** Optional explicit live session ID for run-catalog active-session scoping. */
+  sessionId?: string | null;
   /** Optional local signal input used when `fallbackToLocal` triggers. */
   localInput?: LocalTrajectorySignalInput;
 }
@@ -1604,8 +1609,19 @@ export function createTrajectoryPostprocessingClient(
     async listAnalysisRuns(
       reqOptions?: TrajectoryRequestOptions,
     ): Promise<AnalysisRunCatalogResponse> {
+      const rawSessionId =
+        reqOptions?.sessionId !== undefined
+          ? reqOptions.sessionId
+          : (options.api?.getActiveSessionId?.() ?? null);
+      const sessionId =
+        typeof rawSessionId === "string" &&
+        rawSessionId.trim().length > 0 &&
+        rawSessionId.trim() !== "current"
+          ? rawSessionId.trim()
+          : undefined;
       return transport.requestJson<AnalysisRunCatalogResponse>(ANALYSIS_SESSIONLESS_PATHS.runsBase, {
         method: "GET",
+        ...(sessionId ? { query: { session_id: sessionId } } : {}),
         signal: reqOptions?.signal,
       });
     },

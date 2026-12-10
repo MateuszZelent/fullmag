@@ -1,4 +1,4 @@
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 
@@ -2269,6 +2269,319 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
     expect(dispCtx.kind).toBe("dispersion");
     expect(dispCtx.shortBadge).toBe("Dispersion f(k)");
 
+  });
+
+  it("uses the requested run's V2 spectrum and Fourier peaks when its live V3 belongs to a different run", async () => {
+    const source = {
+      kind: "active-study", id: "active-study:current", runId: "current",
+      sessionId: "s-A", status: "completed", label: "Current",
+    } as const;
+    const spectrum = (version: 2 | 3, owner: string) => ({
+      status: "ready", run_id: owner, session_id: "s-A", generation_id: "g-A", stage_id: "eig",
+      artifact_path: `eigen/spectrum.v${version}.json`, resource_key: "eigen-spectrum",
+      schema_version: `frequency_domain_eigen_spectrum.v${version}`,
+      payload: {
+        schema_version: `eigen_spectrum.v${version}`, sample_count: 2, mode_count: 1,
+        samples: [0, 1].map((sample) => ({
+          sample_id: `k-${sample}`, sample_index: sample, label: sample ? "X" : "Γ",
+          k_vector: [sample * 2e7, 0, 0],
+          modes: [{
+            mode_id: `sample-${sample}/mode-0`, raw_mode_index: 0, branch_id: 17,
+            frequency_hz: (1 + sample) * 1e9, residual_relative_l2: 1e-8,
+            mode_field_available: sample === 1,
+            mode_field_id: sample ? "analysis:eigen:sample-0001:mode-0000" : null,
+            component_participation: { status: "unavailable", global: null },
+          }],
+        })),
+      },
+    });
+    const loadV2 = vi.fn(async () => spectrum(2, "run-A"));
+    const fourier = {
+      status: "ready", run_id: "run-A", session_id: "s-A", generation_id: "g-A",
+      schema_version: "frequency_domain_eigen_fourier_spectrum.v1",
+      artifact_path: "eigen/fourier_spectrum.v1.json", resource_key: "fourier",
+      payload: {
+        schema_version: "eigen_fourier_spectrum.v1", sample_index: 0, weighting: "fem_volume",
+        k_vectors_rad_per_m: [[0, 0, 0], [1e6, 0, 0]],
+        modes: [{ mode_index: 0, frequency_hz: 1e9, intensity_total: [0, 2] }],
+      },
+    };
+    const deps = {
+      fetchDatasets: async () => ({ run_id: "run-A", items: [] }) as never,
+      fetchSpectrumV3: async () => spectrum(3, "run-B") as never,
+      fetchSpectrumV2: loadV2,
+      fetchFourierSpectrumV1: vi.fn(async () => fourier),
+    };
+    const loaded = await loadNativeEigenModesForSource(source, deps);
+    expect(loadV2).toHaveBeenCalledWith("run-A", undefined, undefined);
+    expect(deps.fetchFourierSpectrumV1).toHaveBeenCalledWith("run-A", undefined, undefined);
+    expect(loaded.modes.map((m) => [m.runId, m.stageId, m.sampleLabel, m.kVectorRadPerM, m.branchId, m.hasSpatialVector]))
+      .toEqual([["run-A", "eig", "Γ", [0, 0, 0], "17", false], ["run-A", "eig", "X", [2e7, 0, 0], "17", true]]);
+    expect(loaded.modes[0]!.fourierPeak?.peakKRadPerUm).toBe(1);
+    expect(loaded.modes[1]!.fourierPeak).toBeUndefined();
+
+    const noRunV2 = vi.fn(async () => spectrum(2, "run-A"));
+    const fromV3 = await loadNativeEigenModesForSource(source, {
+      ...deps, fetchSpectrumV3: async () => spectrum(3, "run-A") as never, fetchSpectrumV2: noRunV2,
+      fetchFourierSpectrumV1: async () => ({ ...fourier, generation_id: "outdated" }),
+    });
+    expect(noRunV2).not.toHaveBeenCalled();
+    expect(fromV3.modes).toHaveLength(2);
+    expect(fromV3.modes.every((mode) => mode.fourierPeak === undefined)).toBe(true);
+  });
+
+  it("does not deadlock under React StrictMode with sibling Eigensolve panels mounted and falls back to run-scoped fourier-spectrum.v1 when datasets are empty", async () => {
+    const dom = installSimulationPreparationTestDom();
+    eigensolveModuleStore.reset();
+    analysisRunCatalogStore.reset();
+
+    const api = new ControlRoomApi({
+      baseUrl: "https://eigen-strict.example/api",
+      expectedApiInstance: null,
+      sessionId: "S-2holes",
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/datasets") && !url.includes("/items")) {
+          return new Response(
+            JSON.stringify({
+              schema_version: "analysis_result_dataset_catalog.v1",
+              run_id: "run-2holes-160",
+              items: [],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/frequency-domain/eigen/fourier-spectrum.v1")) {
+          return new Response(
+            JSON.stringify({
+              schema_version: "frequency_domain_eigen_fourier_spectrum.v1",
+              status: "ready",
+              artifact_path: "eigen/fourier_spectrum.v1.json",
+              resource_key: "frequency-domain/eigen/fourier-spectrum.v1",
+              payload: {
+                schema_version: "eigen_fourier_spectrum.v1",
+                weighting: "fem_volume",
+                components: ["x", "y", "z"],
+                k_vectors_rad_per_m: [[0, 0, 0]],
+                modes: [
+                  { mode_index: 0, frequency_hz: 0.40e9, intensity_total: [1.0] },
+                  { mode_index: 1, frequency_hz: 0.58e9, intensity_total: [0.8] },
+                  { mode_index: 2, frequency_hz: 0.72e9, intensity_total: [0.6] },
+                ],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      },
+    });
+
+    const store = createAnalysisContextStore();
+    const derived = createDerivedDatasetRegistry();
+    const catalogRun: AnalysisRunCatalogItem = {
+      run_id: "run-2holes-160",
+      session_id: "S-2holes",
+      session_name: "cofeb_2300x700_2holes_h16",
+      label: "Run 2holes",
+      lifecycle: "succeeded",
+      is_active_session_run: true,
+      can_delete: true,
+      mode_count: 3,
+      saved_mode_count: 2,
+      saved_mode_indices: [0, 1],
+      saved_mode_indices_by_sample: { "0": [0], "2": [1] },
+      capabilities: {
+        has_fourier_spectrum: true,
+        has_eigenmodes: true,
+        has_response: false,
+        has_hysteresis: false,
+        has_tables: true,
+      },
+      tasks: [],
+    };
+    analysisRunCatalogStore.setRunsForTesting([catalogRun], "run-2holes-160", "S-2holes");
+    store.setActiveSource({
+      kind: "saved-run",
+      id: "saved-run:run-2holes-160",
+      runId: "run-2holes-160",
+      sessionId: "S-2holes",
+      label: "Eigensolve #1",
+      discretization: "fem",
+    });
+
+    const host = dom.document.createElement("div");
+    dom.document.body.appendChild(host);
+    const root = createRoot(host);
+    const LeftPanel = eigensolveAnalysisPlugin.LeftPanel;
+    const CenterWorkspace = eigensolveAnalysisPlugin.CenterWorkspace;
+
+    try {
+      await act(async () => {
+        root.render(
+          <StrictMode>
+            <KernelContext.Provider
+              value={
+                {
+                  api,
+                  analysisContext: store,
+                  derivedDatasets: derived,
+                  commands: {
+                    execute: vi.fn(),
+                    subscribe: () => () => undefined,
+                    getSessionScopeKey: () => null,
+                  },
+                  session: { activeSessionId: "S-2holes" },
+                  project: null,
+                } as unknown as KernelApi
+              }
+            >
+              <LeftPanel store={store} datasetRegistry={derived} isActive={true} />
+              <CenterWorkspace store={store} datasetRegistry={derived} isActive={true} />
+            </KernelContext.Provider>
+          </StrictMode>,
+        );
+      });
+      for (let i = 0; i < 6; i += 1) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 10));
+        });
+      }
+
+      const nativeState = eigensolveModuleStore.get().nativeModes;
+      expect(nativeState.status).toBe("ready");
+      expect(nativeState.modes).toHaveLength(3);
+      expect(nativeState.modes[0]!.hasSpatialVector).toBe(true);
+      expect(nativeState.modes[0]!.quantityId).toBe("analysis:eigen:sample-0000:mode-0000");
+      expect(nativeState.modes[1]!.hasSpatialVector).toBe(false);
+      expect(nativeState.modes[2]!.hasSpatialVector).toBe(false);
+      expect(host.textContent).not.toContain("No eigenmode dataset loaded for the current source.");
+      expect(host.textContent).toContain("0.40");
+      expect(host.textContent).toContain("0.72");
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      analysisRunCatalogStore.reset();
+      eigensolveModuleStore.reset();
+      dom.restore();
+    }
+  });
+
+  it("discards in-flight Run A eigenmodes after panel unmount and source switch to Run B without poisoning activeResultFieldRef", async () => {
+    const dom = installSimulationPreparationTestDom();
+    eigensolveModuleStore.reset();
+    analysisRunCatalogStore.reset();
+
+    let releaseRunA!: (res: Response) => void;
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:13009",
+      sessionId: "S-1",
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/v2/analysis/runs/run-A/datasets")) {
+          return new Promise<Response>((resolve) => {
+            releaseRunA = resolve;
+          });
+        }
+        return new Response(JSON.stringify({ items: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    const store = createAnalysisContextStore();
+    const derived = createDerivedDatasetRegistry();
+    store.setActiveSource({
+      kind: "saved-run",
+      id: "saved-run:run-A",
+      runId: "run-A",
+      sessionId: "S-1",
+      label: "Run A",
+      discretization: "fem",
+    });
+
+    const host = dom.document.createElement("div");
+    dom.document.body.appendChild(host);
+    const root = createRoot(host);
+    const CenterWorkspace = eigensolveAnalysisPlugin.CenterWorkspace;
+
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider
+            value={
+              {
+                api,
+                analysisContext: store,
+                derivedDatasets: derived,
+                commands: {
+                  execute: vi.fn(),
+                  subscribe: () => () => undefined,
+                  getSessionScopeKey: () => null,
+                },
+                session: { activeSessionId: "S-1" },
+                project: null,
+              } as unknown as KernelApi
+            }
+          >
+            <CenterWorkspace store={store} datasetRegistry={derived} isActive={true} />
+          </KernelContext.Provider>,
+        );
+      });
+
+      expect(typeof releaseRunA).toBe("function");
+
+      // Unmount all Eigensolve panels, then switch activeSource to Run B before Run A settles.
+      await act(async () => {
+        root.unmount();
+      });
+      store.setActiveSource({
+        kind: "saved-run",
+        id: "saved-run:run-B",
+        runId: "run-B",
+        sessionId: "S-1",
+        label: "Run B",
+        discretization: "fem",
+      });
+
+      releaseRunA(
+        new Response(
+          JSON.stringify({
+            run_id: "run-A",
+            items: [
+              {
+                dataset_id: "eigen_spectrum",
+                product_kind: "eigen_spectrum",
+                title: "Eigenmodes A",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+      for (let i = 0; i < 6; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      // Run A MUST NOT bind any mode or field ref onto Run B's context.
+      expect(store.get().activeResultFieldRef).toBeNull();
+      expect(eigensolveModuleStore.get().nativeModes.modes).toHaveLength(0);
+    } finally {
+      analysisRunCatalogStore.reset();
+      eigensolveModuleStore.reset();
+      dom.restore();
+    }
   });
 
   it("enriches k=0 modes with Fourier peak wavevectors, sorts by k, and preserves sampleIndex/kVectorRadPerM in field refs", async () => {

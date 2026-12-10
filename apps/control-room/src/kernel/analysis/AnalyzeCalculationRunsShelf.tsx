@@ -10,7 +10,15 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import {
   useAnalysisContextSelector,
@@ -21,10 +29,13 @@ import {
   analysisRunCatalogStore,
   buildModuleRunDisplayLabels,
   catalogItemToAnalysisSource,
-  extractRunIdFromAnalysisSource,
+  findCatalogRunForSource,
+  filterRunsForSession,
   formatBytesCompact,
   isRunCompatibleWithModule,
+  isRunOwnedBySession,
   isRunRecovered,
+  normalizeConcreteSessionId,
   useAnalysisRunCatalogSelector,
   type AnalysisRunCatalogStore,
 } from "./analysisRunCatalogStore";
@@ -110,6 +121,10 @@ export function AnalyzeCalculationRunsShelf({
   );
 
   const runs = useAnalysisRunCatalogSelector((s) => s.runs, catalogStore);
+  const catalogSessionId = useAnalysisRunCatalogSelector(
+    (s) => s.activeSessionId,
+    catalogStore,
+  );
   const loading = useAnalysisRunCatalogSelector((s) => s.loading, catalogStore);
   const error = useAnalysisRunCatalogSelector((s) => s.error, catalogStore);
   const deletingRunId = useAnalysisRunCatalogSelector(
@@ -121,7 +136,31 @@ export function AnalyzeCalculationRunsShelf({
     catalogStore,
   );
 
+  const apiActiveSessionId = useSyncExternalStore(
+    useCallback(
+      (onChange) =>
+        api?.subscribeActiveSessionId
+          ? api.subscribeActiveSessionId(() => onChange())
+          : () => {},
+      [api],
+    ),
+    useCallback(
+      () => normalizeConcreteSessionId(api?.getActiveSessionId?.() ?? null),
+      [api],
+    ),
+    useCallback(() => null, []),
+  );
+  const effectiveSessionId = apiActiveSessionId ?? catalogSessionId;
+
   const [showAllRuns, setShowAllRuns] = useState(moduleId === "analysis.runs");
+  const [showAllSessions, setShowAllSessions] = useState(false);
+  const [prevSessionId, setPrevSessionId] = useState<string | null>(effectiveSessionId);
+  if (effectiveSessionId !== prevSessionId) {
+    setPrevSessionId(effectiveSessionId);
+    if (showAllSessions) {
+      setShowAllSessions(false);
+    }
+  }
   const [confirmRun, setConfirmRun] = useState<{
     readonly run: AnalysisRunCatalogItem;
     readonly label: string;
@@ -152,38 +191,52 @@ export function AnalyzeCalculationRunsShelf({
     }
   }, [confirmRun]);
 
+  const sessionScopedRuns = useMemo(
+    () =>
+      effectiveSessionId
+        ? filterRunsForSession(runs, effectiveSessionId)
+        : runs,
+    [effectiveSessionId, runs],
+  );
+
+  const otherSessionRunCount = Math.max(0, runs.length - sessionScopedRuns.length);
+
+  const sessionPoolRuns = useMemo(() => {
+    if (!effectiveSessionId || showAllSessions) {
+      return runs;
+    }
+    return sessionScopedRuns;
+  }, [effectiveSessionId, runs, sessionScopedRuns, showAllSessions]);
+
   const labelsByRunId = useMemo(
-    () => buildModuleRunDisplayLabels(runs, moduleId),
-    [moduleId, runs],
+    () => buildModuleRunDisplayLabels(sessionPoolRuns, moduleId),
+    [moduleId, sessionPoolRuns],
   );
 
   const compatibleRuns = useMemo(
-    () => runs.filter((run) => isRunCompatibleWithModule(run, moduleId)),
-    [moduleId, runs],
+    () => sessionPoolRuns.filter((run) => isRunCompatibleWithModule(run, moduleId)),
+    [moduleId, sessionPoolRuns],
   );
 
   const visibleRuns = useMemo(() => {
     if (showAllRuns || moduleId === "analysis.runs" || compatibleRuns.length === 0) {
-      return runs;
+      return sessionPoolRuns;
     }
     return compatibleRuns;
-  }, [compatibleRuns, moduleId, runs, showAllRuns]);
+  }, [compatibleRuns, moduleId, sessionPoolRuns, showAllRuns]);
 
-  const activeRunId = useMemo(() => {
-    const extracted = extractRunIdFromAnalysisSource(activeSource);
-    if (extracted) return extracted;
-    const activeItem = runs.find((r) => r.is_active_session_run);
-    return activeItem?.run_id ?? null;
-  }, [activeSource, runs]);
-
-  const pinnedRunIds = useMemo(() => {
-    const ids = new Set<string>();
+  const selectedRun = useAnalysisRunCatalogSelector(
+    (s) => findCatalogRunForSource(s.runs, activeSource, s),
+    catalogStore,
+  );
+  const pinnedSourcesByRun = useMemo(() => {
+    const matches = new Map<AnalysisRunCatalogItem, string>();
     for (const pinned of pinnedCompareSources) {
-      const id = extractRunIdFromAnalysisSource(pinned);
-      if (id) ids.add(id);
+      const match = findCatalogRunForSource(runs, pinned);
+      if (match) matches.set(match, pinned.id);
     }
-    return ids;
-  }, [pinnedCompareSources]);
+    return matches;
+  }, [pinnedCompareSources, runs]);
 
   const handleRefresh = useCallback(() => {
     if (!api) return;
@@ -206,11 +259,9 @@ export function AnalyzeCalculationRunsShelf({
 
   const handleTogglePin = useCallback(
     (run: AnalysisRunCatalogItem) => {
-      const existing = pinnedCompareSources.find(
-        (pinned) => extractRunIdFromAnalysisSource(pinned) === run.run_id,
-      );
+      const existing = pinnedSourcesByRun.get(run);
       if (existing) {
-        contextStore.unpinCompareSource(existing.id);
+        contextStore.unpinCompareSource(existing);
         return;
       }
       const displayLabel = labelsByRunId.get(run.run_id) ?? run.label;
@@ -219,7 +270,7 @@ export function AnalyzeCalculationRunsShelf({
       const source = catalogItemToAnalysisSource(run, displayLabel, baseUrl);
       contextStore.pinCompareSource(source);
     },
-    [api, contextStore, labelsByRunId, pinnedCompareSources],
+    [api, contextStore, labelsByRunId, pinnedSourcesByRun],
   );
 
   const handleConfirmDelete = useCallback(async () => {
@@ -237,7 +288,7 @@ export function AnalyzeCalculationRunsShelf({
     }
   }, [api, catalogStore, confirmRun, contextStore, moduleId, onDeletedRun]);
 
-  const hiddenCount = Math.max(0, runs.length - compatibleRuns.length);
+  const hiddenCount = Math.max(0, sessionPoolRuns.length - compatibleRuns.length);
 
   return (
     <section
@@ -252,6 +303,21 @@ export function AnalyzeCalculationRunsShelf({
         </div>
 
         <div className="fm-runs-shelf__header-actions">
+          {effectiveSessionId && otherSessionRunCount > 0 ? (
+            <button
+              aria-pressed={showAllSessions}
+              className="fm-runs-shelf__filter-btn"
+              onClick={() => setShowAllSessions((v) => !v)}
+              title={
+                showAllSessions
+                  ? "Show only calculation runs belonging to this session"
+                  : `Show calculation runs from all open/saved sessions (${runs.length} total, ${otherSessionRunCount} from other sessions)`
+              }
+              type="button"
+            >
+              {showAllSessions ? "This session" : `All sessions (${runs.length})`}
+            </button>
+          ) : null}
           {moduleId !== "analysis.runs" && hiddenCount > 0 ? (
             <button
               aria-pressed={showAllRuns}
@@ -260,11 +326,11 @@ export function AnalyzeCalculationRunsShelf({
               title={
                 showAllRuns
                   ? "Show only runs with results for this module"
-                  : `Show all ${runs.length} session runs (including ${hiddenCount} other/failed)`
+                  : `Show all ${sessionPoolRuns.length} runs in scope (including ${hiddenCount} other/failed)`
               }
               type="button"
             >
-              {showAllRuns ? "Compatible" : `All (${runs.length})`}
+              {showAllRuns ? "Compatible" : `All (${sessionPoolRuns.length})`}
             </button>
           ) : null}
           <Button
@@ -307,18 +373,38 @@ export function AnalyzeCalculationRunsShelf({
           <span>Loading calculations…</span>
         </div>
       ) : visibleRuns.length === 0 ? (
-        <div className="fm-runs-shelf__empty">
-          <span>No calculation runs recorded yet.</span>
+        <div className="fm-runs-shelf__empty fm-runs-shelf__empty--stacked">
+          <span>
+            {effectiveSessionId && otherSessionRunCount > 0 && !showAllSessions
+              ? "No calculation runs recorded for this session yet."
+              : "No calculation runs recorded yet."}
+          </span>
+          {effectiveSessionId && otherSessionRunCount > 0 && !showAllSessions ? (
+            <button
+              className="fm-runs-shelf__filter-btn"
+              onClick={() => setShowAllSessions(true)}
+              type="button"
+            >
+              Show runs from all sessions ({runs.length})
+            </button>
+          ) : null}
         </div>
       ) : (
         <ul className="fm-runs-shelf__list" role="list">
           {visibleRuns.map((run) => {
             const displayLabel = labelsByRunId.get(run.run_id) ?? run.label;
-            const isSelected = activeRunId === run.run_id;
-            const isPinned = pinnedRunIds.has(run.run_id);
+            const isSelected = selectedRun === run;
+            const isPinned = pinnedSourcesByRun.has(run);
             const isDeleting = deletingRunId === run.run_id;
             const timeStr = formatShortTimestamp(run.accepted_at);
             const shortId = run.run_id.replace(/^run-live-/, "").slice(0, 8);
+            const belongsToOtherSession =
+              Boolean(effectiveSessionId) && !isRunOwnedBySession(run, effectiveSessionId);
+            const sessionDisplayName =
+              run.session_name?.trim() ||
+              (belongsToOtherSession && run.session_id
+                ? run.session_id.replace(/^session-/, "").slice(0, 10)
+                : null);
 
             return (
               <li
@@ -333,6 +419,11 @@ export function AnalyzeCalculationRunsShelf({
                   aria-current={isSelected ? "true" : undefined}
                   className="fm-runs-shelf__select-btn"
                   onClick={() => handleSelectRun(run)}
+                  title={
+                    sessionDisplayName
+                      ? `${displayLabel} — ${sessionDisplayName} (${shortId})`
+                      : `${displayLabel} (${shortId})`
+                  }
                   type="button"
                 >
                   <div className="fm-runs-shelf__row-top">
@@ -356,6 +447,16 @@ export function AnalyzeCalculationRunsShelf({
                       )}
                     </span>
                   </div>
+                  {sessionDisplayName && (showAllSessions || belongsToOtherSession || !effectiveSessionId) ? (
+                    <span
+                      className={cn(
+                        "fm-runs-shelf__session-tag",
+                        belongsToOtherSession && "fm-runs-shelf__session-tag--other",
+                      )}
+                    >
+                      {belongsToOtherSession ? `Other session · ${sessionDisplayName}` : sessionDisplayName}
+                    </span>
+                  ) : null}
                   {run.parameter_summary ? (
                     <span className="fm-runs-shelf__summary">{run.parameter_summary}</span>
                   ) : null}

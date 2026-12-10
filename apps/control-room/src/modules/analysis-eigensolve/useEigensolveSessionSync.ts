@@ -19,14 +19,12 @@ import {
 } from "./eigensolveModel";
 import {
   eigensolveModuleStore,
-  INITIAL_NATIVE_EIGEN_MODES_STATE,
   INITIAL_WINDOW_DIAGNOSTICS_STATE,
   resolveEigensolveSourceKeys,
   useEigensolveApiScope,
 } from "./eigensolveStore";
 
 let lastSyncedMaterialSourceKey: string | null = null;
-let inFlightModesRequest: { readonly key: string } | null = null;
 
 export interface UseEigensolveSessionSyncOptions {
   /** Whether to sync live scene material parameters (Ms, H0, alpha, D_int) from `/model/scene`. */
@@ -53,7 +51,7 @@ export function useEigensolveSessionSync(
   const focusStageId = useAnalysisContextSelector((s) => s.focus?.stageId ?? null);
   const catalogRevision = useAnalysisRunCatalogSelector((s) => s.revision);
   const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
-    findCatalogRunForSource(s.runs, activeSource),
+    findCatalogRunForSource(s.runs, activeSource, s),
   );
   const activeRunHasEigenmodes = activeCatalogRun?.capabilities.has_eigenmodes ?? false;
   const { activeSessionId, activeSessionScopeKey } = useEigensolveApiScope(kernelApi);
@@ -107,6 +105,19 @@ export function useEigensolveSessionSync(
       .scene({ signal: controller.signal })
       .then((scene) => {
         if (!alive || controller.signal.aborted) return;
+        if ((analysisContext.get().activeSource?.id ?? null) !== activeSourceId) return;
+        if (
+          typeof kernelApi.getActiveSessionId === "function" &&
+          (kernelApi.getActiveSessionId() ?? null) !== activeSessionId
+        ) {
+          return;
+        }
+        if (
+          typeof kernelApi.getSessionScopeKey === "function" &&
+          (kernelApi.getSessionScopeKey() ?? null) !== activeSessionScopeKey
+        ) {
+          return;
+        }
         lastSyncedMaterialSourceKey = materialKey;
         const patch = extractScenePhysicsMaterialPatch(scene);
         if (patch) {
@@ -129,13 +140,25 @@ export function useEigensolveSessionSync(
       alive = false;
       controller.abort();
     };
-  }, [activeSessionScopeKey, activeSource?.kind, activeSourceId, apiBaseUrl, kernelApi, syncMaterial]);
+  }, [
+    activeSessionId,
+    activeSessionScopeKey,
+    activeSource?.kind,
+    activeSourceId,
+    analysisContext,
+    apiBaseUrl,
+    kernelApi,
+    syncMaterial,
+  ]);
 
   // Load native eigen_spectrum manifest/items whenever a saved-run or active-study is active,
   // even when the user opens directly into 2D or 3D without mounting Charts.
+  // Request lifecycle is owned by `eigensolveModuleStore.beginNativeModesFetch` so React
+  // Strict Mode double-effects or sibling panel unmounts never abort a shared load into a
+  // stuck `"loading"` state.
   useEffect(() => {
     if (!activeSource || (activeSource.kind !== "saved-run" && activeSource.kind !== "active-study")) {
-      eigensolveModuleStore.patchState({ nativeModes: INITIAL_NATIVE_EIGEN_MODES_STATE });
+      eigensolveModuleStore.clearNativeModes();
       return;
     }
 
@@ -143,22 +166,37 @@ export function useEigensolveSessionSync(
       return;
     }
 
-    const current = eigensolveModuleStore.get().nativeModes;
-    if (
-      (current.sourceId === pinnedSourceId &&
-        (current.publicationKey ?? null) === activeRunPublicationKey &&
-        current.status === "ready") ||
-      inFlightModesRequest?.key === modesFetchKey
-    ) {
+    const fetchHandle = eigensolveModuleStore.beginNativeModesFetch(
+      modesFetchKey,
+      pinnedSourceId,
+      activeRunPublicationKey,
+    );
+    if (!fetchHandle) {
       return;
     }
+    const { requestId, controller } = fetchHandle;
 
-    const controller = new AbortController();
-    let alive = true;
-    const request = { key: modesFetchKey };
-    inFlightModesRequest = request;
-
-    eigensolveModuleStore.startNativeModesLoad(pinnedSourceId, activeRunPublicationKey);
+    const isCurrentScope = (): boolean => {
+      const snapshot = analysisContext.get();
+      if (snapshot.activeSource?.id !== activeSource.id ||
+          (snapshot.focus?.datasetId ?? null) !== focusDatasetId ||
+          (snapshot.focus?.stageId ?? null) !== focusStageId) {
+        return false;
+      }
+      if (
+        typeof kernelApi?.getActiveSessionId === "function" &&
+        (kernelApi.getActiveSessionId() ?? null) !== activeSessionId
+      ) {
+        return false;
+      }
+      if (
+        typeof kernelApi?.getSessionScopeKey === "function" &&
+        (kernelApi.getSessionScopeKey() ?? null) !== activeSessionScopeKey
+      ) {
+        return false;
+      }
+      return true;
+    };
 
     void loadNativeEigenModesForSource(
       activeSource,
@@ -174,22 +212,26 @@ export function useEigensolveSessionSync(
       controller.signal,
     )
       .then((loaded) => {
-        if (!alive || controller.signal.aborted) return;
+        if (controller.signal.aborted) return;
+        if (!isCurrentScope()) {
+          eigensolveModuleStore.discardNativeModesFetch(requestId);
+          return;
+        }
         if (loaded.modes.length === 0 && activeRunHasEigenmodes) {
           throw new Error(
             "The run catalog declares eigenmodes, but no complete eigenmode dataset is currently published.",
           );
         }
-        eigensolveModuleStore.patchState({
-          nativeModes: {
-            sourceId: pinnedSourceId,
-            publicationKey: activeRunPublicationKey,
-            status: "ready",
-            modes: loaded.modes,
-            error: null,
-          },
+        const applied = eigensolveModuleStore.finishNativeModesFetch(requestId, {
+          sourceId: pinnedSourceId,
+          publicationKey: activeRunPublicationKey,
+          status: "ready",
+          modes: loaded.modes,
+          error: null,
         });
-        // Keep a selection synced by Dispersion when it still belongs to this dataset.
+        if (!applied || !isCurrentScope()) return;
+        // Auto-select the first mode with a saved spatial vector when no spatial ref
+        // is active yet so switching to 2D/3D immediately shows a real mode profile.
         const activeRef = analysisContext.get().activeResultFieldRef;
         const matched = activeRef?.sourceId === activeSource.id
           ? findEigenModeForFieldRef(loaded.modes, activeRef)
@@ -198,37 +240,35 @@ export function useEigensolveSessionSync(
           eigensolveModuleStore.setSelectedModeForOwner(pinnedSourceId, matched.id);
           if (matched.datasetRevision && activeRef?.datasetRevision &&
               matched.datasetRevision !== activeRef.datasetRevision) {
-            selectEigenModeIntoContext(matched, analysisContext);
+            selectEigenModeIntoContext(matched, analysisContext, activeSource.id);
           }
         } else if (loaded.modes.length > 0) {
           const initialMode =
             loaded.modes.find((m) => m.hasSpatialVector) ?? loaded.modes[0]!;
           eigensolveModuleStore.setSelectedModeForOwner(pinnedSourceId, initialMode.id);
-          selectEigenModeIntoContext(initialMode, analysisContext);
+          selectEigenModeIntoContext(initialMode, analysisContext, activeSource.id);
         }
       })
       .catch((err) => {
-        if (!alive || controller.signal.aborted) return;
+        if (controller.signal.aborted) return;
+        if (!isCurrentScope()) {
+          eigensolveModuleStore.discardNativeModesFetch(requestId);
+          return;
+        }
         const message =
           err instanceof Error ? err.message : "Failed to load eigenmode spectrum manifest.";
-        eigensolveModuleStore.failNativeModesLoad(
-          pinnedSourceId,
-          activeRunPublicationKey,
-          message,
-        );
-      })
-      .finally(() => {
-        if (inFlightModesRequest === request) inFlightModesRequest = null;
+        eigensolveModuleStore.finishNativeModesFetch(requestId, {
+          sourceId: pinnedSourceId,
+          publicationKey: activeRunPublicationKey,
+          status: "error",
+          modes: [],
+          error: message,
+        });
       });
-
-    return () => {
-      alive = false;
-      controller.abort();
-      if (inFlightModesRequest === request) inFlightModesRequest = null;
-    };
   }, [
     activeRunHasEigenmodes,
     activeRunPublicationKey,
+    activeSessionId,
     activeSessionScopeKey,
     activeSource,
     analysisContext,

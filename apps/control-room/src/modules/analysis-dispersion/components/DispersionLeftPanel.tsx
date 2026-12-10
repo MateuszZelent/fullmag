@@ -91,7 +91,7 @@ export function DispersionLeftPanel(_props: AnalyzeModulePanelProps): JSX.Elemen
   });
 
   const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
-    findCatalogRunForSource(s.runs, activeSource),
+    findCatalogRunForSource(s.runs, activeSource, s),
   );
   const modalCatalogRun = isModalCatalogRun(activeCatalogRun) ? activeCatalogRun : null;
   const publicationUiState = deriveModalPublicationUiState(

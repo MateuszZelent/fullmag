@@ -5,6 +5,7 @@ import { useCallback, useContext, useEffect, useSyncExternalStore } from "react"
 import {
   findCatalogRunForSource,
   useAnalysisContextSelector,
+  useAnalysisContextStore,
   useAnalysisRunCatalogSelector,
   useAnalysisRunCatalogSync,
 } from "@/kernel/analysis";
@@ -55,7 +56,7 @@ function useDispersionSourceScope() {
     activeSource?.kind === "saved-run" ? activeSource.projectId : undefined;
   const catalogRevision = useAnalysisRunCatalogSelector((s) => s.revision);
   const activeCatalogRun = useAnalysisRunCatalogSelector((s) =>
-    findCatalogRunForSource(s.runs, activeSource),
+    findCatalogRunForSource(s.runs, activeSource, s),
   );
   const activeSessionScopeKey = useSyncExternalStore(
     useCallback(
@@ -75,7 +76,8 @@ function useDispersionSourceScope() {
     activeSourceProjectId,
   ]);
   const sourceKey = kernelApi ? JSON.stringify([
-    materialSourceKey, stageId, datasetId, activeCatalogRun?.recovered_generation_id,
+    materialSourceKey, stageId, datasetId, activeCatalogRun?.lifecycle,
+    activeCatalogRun?.recovered_generation_id,
   ]) : null;
 
   return {
@@ -112,6 +114,7 @@ export function DispersionSyncController(): null {
 }
 
 export function useDispersionSessionSync(): void {
+  const analysisContext = useAnalysisContextStore();
   const {
     kernelApi, apiBaseUrl, activeSource, activeSourceKind,
     activeSourceFolderPath, activeSourceProjectId, activeSessionScopeKey, catalogSessionRun,
@@ -120,66 +123,84 @@ export function useDispersionSessionSync(): void {
   } = useDispersionSourceScope();
 
   useEffect(() => {
-    dispersionModuleStore.setNativeSourceKey(sourceKey);
-    if (!kernelApi || !sourceKey) {
-      activeSyncedMaterialKey = null;
-      dispersionModuleStore.resetSyncedMaterial();
-      return;
-    }
-    const controller = new AbortController();
-    const isCurrent = () =>
-      !controller.signal.aborted && dispersionModuleStore.get().nativeSourceKey === sourceKey;
     if (activeSyncedMaterialKey !== materialSourceKey) {
       dispersionModuleStore.resetSyncedMaterial();
     }
+    if (!kernelApi) {
+      activeSyncedMaterialKey = null;
+      return;
+    }
+    if (activeSyncedMaterialKey === materialSourceKey) return;
+    if (activeSourceKind && activeSourceKind !== "active-study") return;
+    if (explicitRunId && catalogSessionRun && explicitRunId !== catalogSessionRun) return;
+    if (typeof kernelApi.model?.scene !== "function") return;
+    if (dispersionModuleStore.get().userEditedMaterial) return;
+    const controller = new AbortController();
+    void kernelApi.model
+      .scene({ signal: controller.signal })
+      .then((scene) => {
+        if (controller.signal.aborted ||
+            analysisContext.get().activeSource?.id !== activeSource?.id ||
+            (kernelApi.getSessionScopeKey?.() ?? null) !== activeSessionScopeKey ||
+            dispersionModuleStore.get().userEditedMaterial) return;
+        activeSyncedMaterialKey = materialSourceKey;
+        const sceneDoc =
+          scene && typeof scene === "object" && "scene_document" in scene &&
+          (scene as Record<string, unknown>).scene_document &&
+          typeof (scene as Record<string, unknown>).scene_document === "object"
+            ? (scene as Record<string, unknown>).scene_document
+            : scene;
+        const fromDispersion = extractDispersionMaterialFromScene(sceneDoc);
+        const fromPhysics = extractScenePhysicsMaterialPatch(scene);
+        const mergedPatch: Partial<DispersionMaterialConfig> = {
+          ...(fromDispersion?.patch ?? {}),
+          ...(fromPhysics ?? {}),
+        };
+        if (Object.keys(mergedPatch).length > 0) {
+          const summary =
+            fromDispersion?.summary ||
+            [
+              mergedPatch.Ms != null ? `${Math.round(mergedPatch.Ms / 1e3)} kA/m` : null,
+              mergedPatch.Aex != null ? `${Number((mergedPatch.Aex * 1e12).toFixed(2))} pJ/m` : null,
+              mergedPatch.H0_mT != null ? `${Number(mergedPatch.H0_mT.toFixed(1))} mT` : null,
+              mergedPatch.d_nm != null ? `d=${Number(mergedPatch.d_nm.toFixed(1))} nm` : null,
+            ]
+              .filter(Boolean)
+              .join(" · ");
+          dispersionModuleStore.syncMaterialFromStudy(
+            { model: "ks_diagonal", ...mergedPatch },
+            summary || "Active study",
+            false,
+          );
+        }
+      })
+      .catch(() => {
+        // Keep existing analytic parameters when scene endpoint is unavailable.
+      });
+    return () => controller.abort();
+  }, [activeSessionScopeKey, activeSource?.id, activeSourceKind, analysisContext,
+    catalogSessionRun, explicitRunId, kernelApi, materialSourceKey]);
 
-    const syncSceneMaterial = () => {
-      if (activeSyncedMaterialKey === materialSourceKey) return;
-      if (activeSourceKind && activeSourceKind !== "active-study") return;
-      if (explicitRunId && catalogSessionRun && explicitRunId !== catalogSessionRun) return;
-      if (typeof kernelApi.model?.scene !== "function") return;
-      if (dispersionModuleStore.get().userEditedMaterial) return;
-      void kernelApi.model
-        .scene({ signal: controller.signal })
-        .then((scene) => {
-          if (!isCurrent()) return;
-          activeSyncedMaterialKey = materialSourceKey;
-          const sceneDoc =
-            scene && typeof scene === "object" && "scene_document" in scene &&
-            (scene as Record<string, unknown>).scene_document &&
-            typeof (scene as Record<string, unknown>).scene_document === "object"
-              ? (scene as Record<string, unknown>).scene_document
-              : scene;
-          const fromDispersion = extractDispersionMaterialFromScene(sceneDoc);
-          const fromPhysics = extractScenePhysicsMaterialPatch(scene);
-          const mergedPatch: Partial<DispersionMaterialConfig> = {
-            ...(fromDispersion?.patch ?? {}),
-            ...(fromPhysics ?? {}),
-          };
-          if (Object.keys(mergedPatch).length > 0) {
-            const summary =
-              fromDispersion?.summary ||
-              [
-                mergedPatch.Ms != null ? `${Math.round(mergedPatch.Ms / 1e3)} kA/m` : null,
-                mergedPatch.Aex != null ? `${Number((mergedPatch.Aex * 1e12).toFixed(2))} pJ/m` : null,
-                mergedPatch.H0_mT != null ? `${Number(mergedPatch.H0_mT.toFixed(1))} mT` : null,
-                mergedPatch.d_nm != null ? `d=${Number(mergedPatch.d_nm.toFixed(1))} nm` : null,
-              ]
-                .filter(Boolean)
-                .join(" · ");
-            dispersionModuleStore.syncMaterialFromStudy(
-              { model: "ks_diagonal", ...mergedPatch },
-              summary || "Active study",
-              false,
-            );
-          }
-        })
-        .catch(() => {
-          // Keep existing analytic parameters when scene endpoint is unavailable.
-        });
+  useEffect(() => {
+    dispersionModuleStore.setNativeSourceKey(sourceKey);
+    if (!kernelApi || !sourceKey) {
+      dispersionModuleStore.clearFourierSpectrumSync();
+      return;
+    }
+    const fetchKey = JSON.stringify([sourceKey, catalogRevision]);
+    const fetchHandle = dispersionModuleStore.beginFourierSpectrumFetch(fetchKey);
+    if (!fetchHandle) return;
+    const { requestId, controller } = fetchHandle;
+    const isCurrent = () => {
+      const current = analysisContext.get();
+      const currentStage = current.focus?.stageId ??
+        (current.activeSource?.kind === "active-study" ? current.activeSource.stageId : undefined);
+      return !controller.signal.aborted &&
+        dispersionModuleStore.get().nativeSourceKey === sourceKey &&
+        current.activeSource?.id === activeSource?.id &&
+        current.focus?.datasetId === datasetId && currentStage === stageId &&
+        (kernelApi.getSessionScopeKey?.() ?? null) === activeSessionScopeKey;
     };
-
-    syncSceneMaterial();
 
     const loadFourierSpectrum = async () => {
       if (activeSourceKind && activeSourceKind !== "saved-run" && activeSourceKind !== "active-study") return null;
@@ -256,7 +277,9 @@ export function useDispersionSessionSync(): void {
         return null;
       }
       return loadNativeBlochDispersionForSource(
-        activeSource,
+        activeSource.kind === "active-study" && !explicitRunId && requestedRun
+          ? { ...activeSource, runId: requestedRun }
+          : activeSource,
         {
           stageId,
           datasetId,
@@ -270,49 +293,52 @@ export function useDispersionSessionSync(): void {
       );
     };
 
-    void loadFourierSpectrum()
-      .then((resource) => {
-        if (!isCurrent() || resource?.status !== "ready") return;
-        const previous = dispersionModuleStore.get().nativeFourierSpectrum;
-        if (resource.revision && previous?.artifactRevision === resource.revision &&
-            previous.generationId === (resource.generation_id ?? undefined) &&
-            previous.stageId === (resource.stage_id ?? undefined)) return;
-        const parsed = parseNativeFourierSpectrumPayload(resource.payload, {
-          runId: resource.run_id ?? requestedRun ?? undefined,
-          generationId: resource.generation_id ?? undefined,
+    void Promise.all([
+      loadFourierSpectrum().catch(() => null),
+      loadBlochDispersion().catch(() => null),
+    ]).then(([resource, bloch]) => {
+      if (!isCurrent()) {
+        dispersionModuleStore.discardFourierSpectrumFetch(requestId);
+        return;
+      }
+      const reported = resource as {
+        readonly revision?: string | null;
+        readonly stage_id?: string | null;
+      } & NonNullable<typeof resource> | null;
+      let fourier = null;
+      if (reported?.status === "ready" &&
+          (!requestedRun || !reported.run_id || reported.run_id === requestedRun) &&
+          (!stageId || reported.stage_id === stageId)) {
+        const parsed = parseNativeFourierSpectrumPayload(reported.payload, {
+          runId: reported.run_id ?? requestedRun ?? undefined,
+          generationId: reported.generation_id ?? undefined,
         });
-        if (!parsed) return;
-        if (requestedRun && parsed.runId !== requestedRun) return;
-        if (resource.run_id && parsed.runId !== resource.run_id) return;
-        if (resource.generation_id && parsed.generationId !== resource.generation_id) return;
-        if (stageId && resource.stage_id !== stageId) return;
-        dispersionModuleStore.setNativeFourierSpectrum({
-          ...parsed,
-          artifactRevision: resource.revision ?? undefined,
-          stageId: resource.stage_id ?? undefined,
-        });
-      })
-      .catch(() => undefined);
-
-    void loadBlochDispersion()
-      .then((payload) => {
-        if (isCurrent() && payload) dispersionModuleStore.setNativeBlochDispersion(payload);
-      })
-      .catch(() => undefined);
-
-    return () => controller.abort();
+        if (parsed && (!requestedRun || parsed.runId === requestedRun) &&
+            (!reported.generation_id || parsed.generationId === reported.generation_id)) {
+          const previous = dispersionModuleStore.get().nativeFourierSpectrum;
+          fourier = reported.revision && previous?.artifactRevision === reported.revision &&
+            previous.generationId === parsed.generationId &&
+            previous.stageId === (reported.stage_id ?? undefined)
+            ? previous
+            : { ...parsed, artifactRevision: reported.revision ?? undefined, stageId: reported.stage_id ?? undefined };
+        }
+      }
+      dispersionModuleStore.finishFourierSpectrumFetch(requestId, fetchKey, fourier, Boolean(fourier || bloch), bloch);
+    }).catch(() => {
+      dispersionModuleStore.discardFourierSpectrumFetch(requestId);
+    });
   }, [
     activeSessionScopeKey,
     activeSource,
     activeSourceFolderPath,
     activeSourceKind,
     activeSourceProjectId,
+    analysisContext,
     catalogRevision,
     catalogSessionRun,
     datasetId,
     explicitRunId,
     kernelApi,
-    materialSourceKey,
     requestedRun,
     sourceKey,
     stageId,

@@ -65,16 +65,25 @@ export {
   buildModuleRunDisplayLabels,
   catalogItemToAnalysisSource,
   extractRunIdFromAnalysisSource,
+  filterRunsForSession,
   findCatalogRunForSource,
   findDefaultRunForModule,
   formatBytesCompact,
   getModuleRunLabelPrefix,
   isRunCompatibleWithModule,
+  isRunOwnedBySession,
   isRunRecovered,
   isRunResultsAvailable,
+  normalizeConcreteSessionId,
   useAnalysisRunCatalogSelector,
   type AnalysisRunCatalogState,
 } from "./analysisRunCatalogStore";
+
+export {
+  formatSavedModeRangeSummary,
+  getSavedModeAvailabilityForActiveRun,
+  getSavedModeCountForActiveRun,
+} from "./savedModeAvailability";
 
 export {
   ANALYZE_SPATIAL_INSPECTOR_TOOL_ID,
@@ -88,6 +97,7 @@ export {
   extractActiveStudySourceIdentity,
   isExplicitNonLiveSourceForBackend,
   isStaleActiveStudySource,
+  isStaleSessionBoundSavedRunSource,
   MAX_PINNED_COMPARE_SOURCES,
   useAnalysisContextSelector,
   useAnalysisContextStore,

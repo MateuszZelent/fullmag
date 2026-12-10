@@ -123,6 +123,7 @@ import {
   createOpenAnalyzeForSourceCommand,
   isExplicitNonLiveSourceForBackend,
   isStaleActiveStudySource,
+  isStaleSessionBoundSavedRunSource,
 } from "./analysis";
 import { ANALYSIS_FIELD_OVERLAY_COMMANDS } from "./visualization/analysisFieldOverlayCommandContributions";
 import { POSTPROCESSING_DEFINITION_COMMANDS } from "./analysis-modules/postprocessingCommandContributions";
@@ -1510,7 +1511,12 @@ export function KernelProvider({
         sessionScopeKey: effectiveScopeKey,
         confirmedNoSession: options.confirmedNoSession,
       });
-      if (options.transition || staleActiveStudy) {
+      const staleSessionSavedRun = isStaleSessionBoundSavedRunSource(activeSource, {
+        apiBaseUrl,
+        sessionId: activeSessionId,
+        confirmedNoSession: options.confirmedNoSession,
+      });
+      if (options.transition || staleActiveStudy || staleSessionSavedRun) {
         kernel.analysisContext?.reset();
       }
     };
@@ -1565,8 +1571,11 @@ export function KernelProvider({
         previousSessionId !== null && previousSessionId !== nextSessionId;
       const staleForNextSession =
         nextSessionId !== null &&
-        activeSource?.kind === "active-study" &&
-        activeSource.sessionId !== nextSessionId;
+        ((activeSource?.kind === "active-study" && activeSource.sessionId !== nextSessionId) ||
+          isStaleSessionBoundSavedRunSource(activeSource, {
+            apiBaseUrl: kernel.api.getBaseUrl(),
+            sessionId: nextSessionId,
+          }));
       if (previousSessionId !== nextSessionId) {
         lastConfirmedScopeKey = kernel.api.getSessionScopeKey();
       }

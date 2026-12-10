@@ -196,6 +196,13 @@ export class DispersionModuleStore {
   private state: DispersionModuleState;
   private readonly initialState: DispersionModuleState;
   private readonly listeners = new Set<Listener>();
+  private activeSpectrumFetch: {
+    readonly key: string;
+    readonly requestId: number;
+    readonly controller: AbortController;
+  } | null = null;
+  private syncedSpectrumKey: string | null = null;
+  private nextSpectrumRequestId = 0;
 
   constructor(initialPatch?: Partial<DispersionModuleState>) {
     const mergedMaterial: DispersionMaterialConfig = {
@@ -226,6 +233,14 @@ export class DispersionModuleStore {
   }
 
   reset(): void {
+    if (
+      this.activeSpectrumFetch &&
+      !this.activeSpectrumFetch.controller.signal.aborted
+    ) {
+      this.activeSpectrumFetch.controller.abort("Dispersion store reset");
+    }
+    this.activeSpectrumFetch = null;
+    this.syncedSpectrumKey = null;
     this.commit({
       ...this.initialState,
       material: {
@@ -233,6 +248,85 @@ export class DispersionModuleStore {
         saf: { ...this.initialState.material.saf },
       },
     });
+  }
+
+  /**
+   * Coordinates native Fourier spectrum loading across `DispersionLeftPanel` and
+   * `DispersionCenterWorkspace` so sibling panel unmounts or React Strict Mode
+   * double-effects never abort an active load and strand the workspace on the
+   * analytic fallback model.
+   */
+  beginFourierSpectrumFetch(
+    sourceKey: string,
+  ): {
+    readonly requestId: number;
+    readonly controller: AbortController;
+  } | null {
+    if (
+      this.syncedSpectrumKey === sourceKey &&
+      (this.state.nativeFourierSpectrum !== null ||
+        this.state.nativeBlochDispersion !== null)
+    ) {
+      return null;
+    }
+    if (
+      this.activeSpectrumFetch &&
+      this.activeSpectrumFetch.key === sourceKey &&
+      !this.activeSpectrumFetch.controller.signal.aborted
+    ) {
+      return null;
+    }
+    if (
+      this.activeSpectrumFetch &&
+      !this.activeSpectrumFetch.controller.signal.aborted
+    ) {
+      this.activeSpectrumFetch.controller.abort(
+        "Superseded by newer Dispersion Fourier spectrum request",
+      );
+    }
+    const requestId = ++this.nextSpectrumRequestId;
+    const controller = new AbortController();
+    this.activeSpectrumFetch = { key: sourceKey, requestId, controller };
+    return { requestId, controller };
+  }
+
+  finishFourierSpectrumFetch(
+    requestId: number,
+    sourceKey: string,
+    payload: NativeEigenFourierSpectrumPayload | null,
+    succeeded: boolean,
+    blochPayload?: NativeBlochDispersionPayload | null,
+  ): boolean {
+    if (this.activeSpectrumFetch?.requestId !== requestId || this.activeSpectrumFetch.key !== sourceKey) {
+      return false;
+    }
+    this.activeSpectrumFetch = null;
+    this.syncedSpectrumKey = succeeded ? sourceKey : null;
+    this.setNativeFourierSpectrum(payload);
+    if (blochPayload !== undefined) {
+      this.setNativeBlochDispersion(blochPayload);
+    }
+    return true;
+  }
+
+  discardFourierSpectrumFetch(requestId: number): void {
+    if (this.activeSpectrumFetch?.requestId !== requestId) {
+      return;
+    }
+    this.activeSpectrumFetch = null;
+  }
+
+  clearFourierSpectrumSync(): void {
+    if (
+      this.activeSpectrumFetch &&
+      !this.activeSpectrumFetch.controller.signal.aborted
+    ) {
+      this.activeSpectrumFetch.controller.abort("Dispersion API cleared");
+    }
+    this.activeSpectrumFetch = null;
+    this.syncedSpectrumKey = null;
+    this.setNativeFourierSpectrum(null);
+    this.setNativeBlochDispersion(null);
   }
 
   setNativeSourceKey(sourceKey: string | null): void {

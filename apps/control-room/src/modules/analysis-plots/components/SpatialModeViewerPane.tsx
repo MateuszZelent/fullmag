@@ -2110,7 +2110,17 @@ export function SpatialModeViewerPane({
             state="loading"
           />
         ) : primaryResolved.error ? (
-          <AnalyzeStateNotice compact message={primaryResolved.error} state="error" />
+          primaryRef?.sourceKind === "eigen-mode" &&
+          (primaryResolved.error.includes("mode_field_not_saved") ||
+            primaryResolved.error.includes("spectrum-only")) ? (
+            <AnalyzeStateNotice
+              compact
+              message={`Spatial mode field was not saved for ${primaryRef.label} (spectrum-only mode). Select a mode with a saved 3D spatial profile or include its index in study.save("mode", indices=...).`}
+              state="missing"
+            />
+          ) : (
+            <AnalyzeStateNotice compact message={primaryResolved.error} state="error" />
+          )
         ) : !primaryResolved.data ? (
           <AnalyzeStateNotice
             compact

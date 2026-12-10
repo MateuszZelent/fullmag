@@ -24,6 +24,7 @@ import {
 import {
   useAnalysisContextSelector,
   useAnalysisContextStore,
+  useAnalysisRunCatalogSelector,
 } from "@/kernel/analysis";
 import {
   classifyWavevectorAxis,
@@ -55,6 +56,8 @@ import {
   type SelectedFourierMode,
 } from "../dispersionStore";
 import {
+  getSavedModeAvailabilityForActiveRun,
+  resolveFourierModeFieldAvailability,
   jumpToFourierModeVisualization,
   sampleFourierLut,
   syncFourierModeFieldSelection,
@@ -145,6 +148,7 @@ export function FourierDispersionSpectrumCard({
   const analysisContext = useAnalysisContextStore();
   const api = useContext(KernelContext)?.api;
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
+  useAnalysisRunCatalogSelector((s) => s.revision);
   const kProjectionCount = payload.kVectorsRadPerM.length;
 
   const scale = useDispersionSelector((s) => s.fourierScale);
@@ -938,6 +942,15 @@ export function FourierDispersionSpectrumCard({
     );
   }, [effectiveComponent, grid.modePeaks]);
 
+  const savedModeAvailability = getSavedModeAvailabilityForActiveRun(activeSource);
+  const selectedModeSaved = selectedMode
+    ? resolveFourierModeFieldAvailability(selectedMode, savedModeAvailability)
+    : null;
+  const spectrumOnlyDisabled = selectedModeSaved !== true;
+  const spectrumOnlyReason = selectedModeSaved === false
+    ? "Only the spectrum was saved for this mode."
+    : "Saved spatial field availability is unknown.";
+
   const handleExportData = () => {
     const data = {
       schemaVersion: "fullmag.fourier-plot-export.v1",
@@ -1346,11 +1359,19 @@ export function FourierDispersionSpectrumCard({
             {selectedMode.isSymmetricStandingWave ? (
               <Badge variant="secondary">Standing mode (±k twin)</Badge>
             ) : null}
-            {selectedMode.fieldAvailable === false ? (
-              <Badge variant="warning">Spectrum only (3D field unavailable)</Badge>
-            ) : selectedMode.fieldAvailable === true ? (
+            {selectedModeSaved === false ? (
+              <Badge variant="warning">
+                {selectedMode.fieldAvailable === false
+                  ? "Spectrum only (3D field unavailable)"
+                  : savedModeAvailability.summaryLabel === "none"
+                    ? "Spectrum only (no 3D fields at this sample)"
+                    : `Spectrum only (3D saved: ${savedModeAvailability.summaryLabel})`}
+              </Badge>
+            ) : selectedModeSaved === true ? (
               <Badge variant="success">3D Field Ready</Badge>
-            ) : <Badge variant="secondary">Field availability unknown</Badge>}
+            ) : (
+              <Badge variant="secondary">3D field availability unknown</Badge>
+            )}
             {kRanking ? (
               <Badge variant="secondary">
                 {selectedMode.samplingMode === "exact_from_mode_fields" ? "Exact k from mode fields"
@@ -1369,36 +1390,48 @@ export function FourierDispersionSpectrumCard({
             }}
           >
             <Button
-              disabled={selectedMode.fieldAvailable !== true}
+              disabled={spectrumOnlyDisabled}
               onClick={() =>
                 jumpToFourierModeVisualization(selectedMode, "split-2d", analysisContext)
               }
               size="sm"
-              title="Open selected mode in 2D split beside dispersion"
+              title={
+                spectrumOnlyDisabled
+                  ? spectrumOnlyReason
+                  : "Open selected mode in 2D split beside dispersion"
+              }
               variant="primary"
             >
               <Layers aria-hidden="true" size={12} />
               <span>+2D</span>
             </Button>
             <Button
-              disabled={selectedMode.fieldAvailable !== true}
+              disabled={spectrumOnlyDisabled}
               onClick={() =>
                 jumpToFourierModeVisualization(selectedMode, "split-3d", analysisContext)
               }
               size="sm"
-              title="Open selected mode in 3D split beside dispersion"
+              title={
+                spectrumOnlyDisabled
+                  ? spectrumOnlyReason
+                  : "Open selected mode in 3D split beside dispersion"
+              }
               variant="secondary"
             >
               <Box aria-hidden="true" size={12} />
               <span>+3D</span>
             </Button>
             <Button
-              disabled={selectedMode.fieldAvailable !== true}
+              disabled={spectrumOnlyDisabled}
               onClick={() =>
                 jumpToFourierModeVisualization(selectedMode, "pin-b", analysisContext)
               }
               size="sm"
-              title="Pin as Mode B for side-by-side A/B comparison"
+              title={
+                spectrumOnlyDisabled
+                  ? spectrumOnlyReason
+                  : "Pin as Mode B for side-by-side A/B comparison"
+              }
               variant="secondary"
             >
               <Columns2 aria-hidden="true" size={12} />

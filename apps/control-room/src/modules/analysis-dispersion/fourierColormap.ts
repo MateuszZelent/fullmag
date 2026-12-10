@@ -5,7 +5,13 @@ import type {
   AnalysisContextStore,
   AnalysisSource,
 } from "@/kernel/analysis";
-import { analysisRunCatalogStore, analysisRunMatchesSource, extractRunIdFromAnalysisSource } from "@/kernel/analysis";
+import {
+  analysisRunCatalogStore,
+  analysisRunMatchesSource,
+  extractRunIdFromAnalysisSource,
+  filterRunsForSession,
+  getSavedModeAvailabilityForActiveRun,
+} from "@/kernel/analysis";
 import type { BlochDispersionModePoint } from "@/shared/domain/analysis/blochDispersionLoader";
 import {
   formatBlochWavevector,
@@ -133,20 +139,34 @@ export function buildFourierColormapGradient(colormap: FourierColormapId): strin
   return `linear-gradient(to right, ${stops.join(", ")})`;
 }
 
+export function resolveFourierModeFieldAvailability(
+  mode: SelectedFourierMode,
+  availability: ReturnType<typeof getSavedModeAvailabilityForActiveRun>,
+): boolean | null {
+  const saved = availability.isModeSaved(mode.modeIndex, 0);
+  if (mode.fieldAvailable === false || saved === false) return false;
+  return mode.fieldAvailable ?? saved;
+}
+
 export function buildCanonicalEigenModeFieldRef(
   mode: SelectedFourierMode,
   activeSource: AnalysisSource | null,
   existingRef?: ActiveResultFieldRef | null,
   allowSpectrumOnly = false,
 ): ActiveResultFieldRef | null {
-  if ((!allowSpectrumOnly && mode.fieldAvailable !== true) || !mode.kVectorRadPerM ||
-      !mode.kVectorRadPerM.every(Number.isFinite)) return null;
+  if (!mode.kVectorRadPerM?.every(Number.isFinite)) return null;
+  const availability = getSavedModeAvailabilityForActiveRun(activeSource);
+  const fieldAvailable = resolveFourierModeFieldAvailability(mode, availability);
+  if (!allowSpectrumOnly && fieldAvailable !== true) return null;
   const catalog = analysisRunCatalogStore.get();
+  const sessionRuns = catalog.activeSessionId
+    ? filterRunsForSession(catalog.runs, catalog.activeSessionId)
+    : catalog.runs;
   const runId =
     mode.runId ??
     extractRunIdFromAnalysisSource(activeSource) ??
     catalog.activeSessionRunId ??
-    catalog.runs[0]?.run_id ??
+    sessionRuns[0]?.run_id ??
     "current";
   const folderPath = activeSource?.kind === "saved-run" ? activeSource.folderPath : undefined;
   const projectId = activeSource?.kind === "saved-run" ? activeSource.projectId : undefined;
@@ -157,7 +177,10 @@ export function buildCanonicalEigenModeFieldRef(
       ? activeSource.discretization
       : "fem";
   const padded = String(Math.max(0, Math.round(mode.modeIndex))).padStart(4, "0");
-  const quantityId = `analysis:eigen:sample-0000:mode-${padded}`;
+  const quantityId =
+    fieldAvailable === true
+      ? `analysis:eigen:sample-0000:mode-${padded}`
+      : undefined;
   const modeId = mode.modeId ?? `mode-${mode.modeIndex}`;
   const displayNumber = mode.modeIndex + 1;
   const kVectorRadPerM = mode.kVectorRadPerM;
@@ -182,7 +205,7 @@ export function buildCanonicalEigenModeFieldRef(
     ...(mode.stageId ? { stageId: mode.stageId } : {}),
     ...(folderPath ? { folderPath } : {}),
     ...(projectId ? { projectId } : {}),
-    ...(mode.fieldAvailable === true ? { quantityId } : {}),
+    ...(quantityId ? { quantityId } : {}),
     sampleIndex: 0,
     modeIndex: mode.modeIndex,
     modeId,
@@ -224,7 +247,8 @@ export function syncFourierModeFieldSelection(
   ) {
     return null;
   }
-  if (mode.fieldAvailable !== true || !mode.kVectorRadPerM) {
+  if (resolveFourierModeFieldAvailability(mode, getSavedModeAvailabilityForActiveRun(state.activeSource)) !== true ||
+      !mode.kVectorRadPerM) {
     analysisContext.setAnalyticOnlyNotice(
       true,
       "No saved spatial field for this Fourier mode.",
@@ -319,6 +343,12 @@ export function jumpToFourierModeVisualization(
   return ref;
 }
 
+export {
+  formatSavedModeRangeSummary,
+  getSavedModeAvailabilityForActiveRun,
+  getSavedModeCountForActiveRun,
+} from "@/kernel/analysis";
+
 export function buildCanonicalBlochModeFieldRef(
   mode: BlochDispersionModePoint,
   activeSource: AnalysisSource | null,
@@ -329,11 +359,14 @@ export function buildCanonicalBlochModeFieldRef(
       ((mode.folderPath && mode.folderPath !== activeSource.folderPath) ||
        (mode.projectId && mode.projectId !== activeSource.projectId))) return null;
   const catalog = analysisRunCatalogStore.get();
+  const sessionRuns = catalog.activeSessionId
+    ? filterRunsForSession(catalog.runs, catalog.activeSessionId)
+    : catalog.runs;
   const runId =
     mode.runId ??
     extractRunIdFromAnalysisSource(activeSource) ??
     catalog.activeSessionRunId ??
-    catalog.runs[0]?.run_id ??
+    sessionRuns[0]?.run_id ??
     "current";
   const folderPath =
     mode.folderPath ?? (activeSource?.kind === "saved-run" ? activeSource.folderPath : undefined);
