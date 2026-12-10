@@ -56,6 +56,21 @@ def test_script_and_scene_roundtrip(tmp_path):
         assert load(path)[1] == expected
 
 
+def test_curved_body_sizing_keeps_registration_separate_from_shape_parameters(tmp_path):
+    path = tmp_path / "ellipsoid.py"
+    path.write_text(SCRIPT.replace("fm.Box((20e-9, 20e-9, 5e-9))", "fm.Ellipsoid(10e-9, 8e-9, 3e-9)"))
+    loaded, expected = load(path)
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+    geometry = scene["objects"][0]["geometry"]
+    assert geometry["geometry_name"] == "film_geom"
+    assert geometry["geometry_params"] == {"rx": 10e-9, "ry": 8e-9, "rz": 3e-9}
+    scene["objects"][0]["name"] = "renamed film"
+    path.write_text(render_scene_document_as_script(scene))
+    reloaded, intent = load(path)
+    assert intent == expected
+    assert reloaded.problem.magnets[0].geometry.geometry_name == "film_geom"
+
+
 def test_managed_scene_preserves_automatic_mesh_intent(tmp_path):
     path = tmp_path / "study.py"
     path.write_text(SCRIPT)
