@@ -47,7 +47,9 @@ export function AirboxExtentControl({ automatic, context, scene, sessionScopeKey
           onApply={copyDimensions}
         />
       )}
-      {pendingEdits && <p role="status">Apply or revert your changes before estimating again.</p>}
+      <div role="status" aria-atomic="true" className={pendingEdits ? undefined : "sr-only"}>
+        {pendingEdits && "Apply or revert your changes before estimating again."}
+      </div>
     </div>
   );
 }

@@ -126,6 +126,62 @@ function MeshTargets({ proposal }: { proposal: Proposal }) {
   );
 }
 
+function PilotResults({ state, mesh, current, previous, extent, valid }: {
+  state: ReturnType<typeof useAirboxEstimate>["state"];
+  mesh: boolean;
+  current: UniverseExtent | null;
+  previous?: UniverseExtent | null;
+  extent: UniverseExtent | null;
+  valid: boolean;
+}) {
+  const result = state?.status === "ready" ? state.result : null;
+  const pending = state?.status === "pending";
+  return (
+    <>
+      <div role="status" aria-atomic="true" className={pending ? "flex items-center gap-2 py-4 text-fm-sm" : "sr-only"}>
+        {pending && <>
+          <LoaderCircle className="size-4 motion-safe:animate-spin" aria-hidden="true" />
+          {mesh ? "Sampling the field, gaps and layer thickness…" : "Estimating the boundary field…"}
+        </>}
+        {valid && extent && <>
+          Size {extent.size.map(formatLengthSmart).join(" × ")}. Center {extent.center.map(formatLengthSmart).join(", ")}.
+        </>}
+      </div>
+      {state?.status === "error" && <p role="alert">{state.message}</p>}
+      {result && extent && <>
+        <ExtentComparison current={current} previous={previous} proposed={extent} />
+        {result.maximum_ratio != null && (
+          <div className="grid gap-1 text-fm-sm">
+            <div className="flex justify-between gap-2">
+              <span>Estimated boundary error</span>
+              <strong className="tabular-nums">{Number((result.maximum_ratio * 100).toFixed(2))}% of tolerance</strong>
+            </div>
+            <progress
+              aria-label="Boundary tolerance used"
+              className="h-1.5 w-full accent-fm-accent"
+              max={1}
+              value={Math.min(1, Math.max(0, result.maximum_ratio))}
+            />
+          </div>
+        )}
+        {result.mesh_proposal && <MeshTargets proposal={result.mesh_proposal} />}
+      </>}
+      {result && !valid && (
+        <p role="alert">No valid box met the boundary tolerance. Review the model and padding.</p>
+      )}
+    </>
+  );
+}
+
+function proposalForReview(state: ReturnType<typeof useAirboxEstimate>["state"], current: UniverseExtent | null) {
+  if (state?.status !== "ready") return { extent: null, valid: false, needsApproval: false };
+  const { bounds_min_m, bounds_max_m, converged, maximum_ratio } = state.result;
+  const extent = extentFromBounds([bounds_min_m, bounds_max_m]);
+  const valid = Boolean(converged && extent && maximum_ratio != null && maximum_ratio >= 0 && maximum_ratio <= 1);
+  const needsApproval = valid && extent !== null && !sameUniverseExtent(current, extent);
+  return { extent, valid, needsApproval };
+}
+
 export function AirboxSizingDialog({
   mode, sessionScopeKey, revision, current, previous, disabled, saving, error, onApply, onUseDimensions,
 }: AirboxSizingDialogProps) {
@@ -133,12 +189,9 @@ export function AirboxSizingDialog({
   const { state, request, dismiss } = useAirboxEstimate(sessionScopeKey, revision, mesh);
   const [accepted, setAccepted] = useState(false);
   const opener = useRef<HTMLButtonElement>(null);
-  const result = state?.status === "ready" ? state.result : null;
-  const extent = result && extentFromBounds([result.bounds_min_m, result.bounds_max_m]);
-  const valid = result?.converged && extent && result.maximum_ratio != null &&
-    result.maximum_ratio >= 0 && result.maximum_ratio <= 1;
-  const needsApproval = extent && !sameUniverseExtent(current, extent);
-  const blocked = Boolean(disabled || saving || !valid || (needsApproval && !accepted));
+  const { extent, valid, needsApproval } = proposalForReview(state, current);
+  const locked = disabled || saving;
+  const blocked = locked || !valid || (needsApproval && !accepted);
 
   function open() {
     setAccepted(false);
@@ -158,7 +211,7 @@ export function AirboxSizingDialog({
         size="sm"
         aria-haspopup="dialog"
         onClick={open}
-        disabled={disabled || saving || state !== null || !sessionScopeKey || revision === null}
+        disabled={locked || state !== null || !sessionScopeKey || revision === null}
       >
         <Calculator data-icon="inline-start" aria-hidden="true" />
         {mesh ? "Preview automatic mesh" : "Estimate airbox size"}
@@ -174,35 +227,10 @@ export function AirboxSizingDialog({
             </DialogDescription>
           </DialogHeader>
           <div className="fm-dialog__body">
-            {state?.status === "pending" && (
-              <div role="status" className="flex items-center gap-2 py-4 text-fm-sm">
-                <LoaderCircle className="size-4 motion-safe:animate-spin" aria-hidden="true" />
-                {mesh ? "Sampling the field, gaps and layer thickness…" : "Estimating the boundary field…"}
-              </div>
-            )}
-            {state?.status === "error" && <p role="alert">{state.message}</p>}
-            {result && extent && <>
-              <ExtentComparison current={current} previous={previous} proposed={extent} />
-              {result.maximum_ratio != null && (
-                <div role="status" className="grid gap-1 text-fm-sm">
-                  <div className="flex justify-between gap-2">
-                    <span>Estimated boundary error</span>
-                    <strong className="tabular-nums">{Number((result.maximum_ratio * 100).toFixed(2))}% of tolerance</strong>
-                  </div>
-                  <progress
-                    aria-label="Boundary tolerance used"
-                    className="h-1.5 w-full accent-fm-accent"
-                    max={1}
-                    value={Math.min(1, Math.max(0, result.maximum_ratio))}
-                  />
-                </div>
-              )}
-              {result.mesh_proposal && <MeshTargets proposal={result.mesh_proposal} />}
-            </>}
-            {result && !valid && (
-              <p role="alert">No valid box met the boundary tolerance. Review the model and padding.</p>
-            )}
-            {valid && needsApproval && (
+            <PilotResults
+              state={state} mesh={mesh} current={current} previous={previous} extent={extent} valid={valid}
+            />
+            {needsApproval && (
               <label className="flex cursor-pointer items-start gap-2 border-t border-fm-subtle pt-3 text-fm-sm">
                 <Checkbox checked={accepted} disabled={saving}
                   onChange={event => setAccepted(event.currentTarget.checked)} />
