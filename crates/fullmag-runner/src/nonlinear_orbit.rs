@@ -89,12 +89,19 @@ pub(crate) fn run_nonlinear_dispersion(
         &serde_json::to_value(&fem.mesh).map_err(|e| err(e.to_string()))?,
     )
     .map_err(|e| err(e.to_string()))?;
+    let resolved_plan = serde_json::to_value(&fem).map_err(|error| err(error.to_string()))?;
+    let physics_sha256 = fullmag_ir::canonical_ir_json_sha256(&resolved_plan)
+        .map_err(|error| err(error.to_string()))?;
+    let plan_descriptor = "resolved_fem_orbit_plan.json";
     let provenance = json!({
         "schema_version": "fullmag.nonlinear_spin_wave_orbit.v1",
+        "method": "hbm_s2",
         "parameters": orbit,
         "wavevector_rad_per_m": [0.0, 0.0, 0.0],
         "mesh_name": fem.mesh_name,
         "resolved_mesh_sha256": mesh_sha256,
+        "resolved_physics_sha256": physics_sha256,
+        "resolved_plan_descriptor": plan_descriptor,
         "active_stage_id": fem.time_stage.active_stage_id,
         "node_count": reference.len(),
         "requested_device": requested,
@@ -117,11 +124,11 @@ pub(crate) fn run_nonlinear_dispersion(
         reference,
         solved.samples,
         phase_count,
-        period_s,
+        Some(period_s),
         certificate.relative_llg_residual,
         orbit.llg_residual_rtol,
         provenance,
-        None,
+        (plan_descriptor, resolved_plan),
     )
 }
 
@@ -212,11 +219,11 @@ fn run_waveguide_dispersion(
         plan.reference_m_xyz.clone(),
         solved.samples,
         orbit.output_phase_count as usize,
-        period_s,
+        None,
         certificate.relative_llg_residual,
         orbit.llg_residual_rtol,
         provenance,
-        Some(geometry),
+        ("waveguide_section.json", geometry),
     )
 }
 
@@ -226,11 +233,11 @@ fn publish_orbit(
     reference: Vec<[f64; 3]>,
     samples: Vec<[f64; 3]>,
     phase_count: usize,
-    period_s: f64,
+    physical_time_period_s: Option<f64>,
     residual: f64,
     tolerance: f64,
     provenance: serde_json::Value,
-    waveguide_geometry: Option<serde_json::Value>,
+    descriptor: (&str, serde_json::Value),
 ) -> Result<RunResult, RunError> {
     use crate::autosave_storage::{
         AutosaveSampleKind, AutosaveTargetWriter, ContinuousIndexEntry, StageManifest,
@@ -269,12 +276,11 @@ fn publish_orbit(
     };
     let mut writer = ZarrAutosaveWriter::new(output_dir);
     writer.begin_stage(&manifest).map_err(err)?;
-    let traveling_wave = waveguide_geometry.is_some();
-    if let Some(geometry) = waveguide_geometry {
-        let path = writer.store_path(target).join("waveguide_section.json");
-        let body = serde_json::to_vec(&geometry).map_err(|error| err(error.to_string()))?;
-        std::fs::write(path, body).map_err(|error| err(error.to_string()))?;
-    }
+    let (descriptor_name, descriptor_value) = descriptor;
+    let descriptor_path = writer.store_path(target).join(descriptor_name);
+    let descriptor_bytes =
+        serde_json::to_vec(&descriptor_value).map_err(|error| err(error.to_string()))?;
+    std::fs::write(descriptor_path, descriptor_bytes).map_err(|error| err(error.to_string()))?;
     let mut flattened = Vec::with_capacity(reference.len() * 3);
     for (p, frame) in samples.chunks_exact(reference.len()).enumerate() {
         let ordinal = p as u64;
@@ -284,14 +290,13 @@ fn publish_orbit(
             stage_id: manifest.stage_id.clone(),
             stage_sample_index: ordinal,
             sample_kind: AutosaveSampleKind::Field,
-            coordinate: if traveling_wave {
-                StageSampleCoordinate::OrbitalPhase {
-                    phase_rad: (p as f64 / phase_count as f64) * std::f64::consts::TAU,
-                }
-            } else {
-                StageSampleCoordinate::PhysicalTime {
+            coordinate: match physical_time_period_s {
+                Some(period_s) => StageSampleCoordinate::PhysicalTime {
                     time_s: (p as f64 / phase_count as f64) * period_s,
-                }
+                },
+                None => StageSampleCoordinate::OrbitalPhase {
+                    phase_rad: (p as f64 / phase_count as f64) * std::f64::consts::TAU,
+                },
             },
             payload_ref: format!("stages/stage_0000_orbit/fields/m/{p}"),
         };

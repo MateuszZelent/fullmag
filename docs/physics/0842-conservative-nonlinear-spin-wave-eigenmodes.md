@@ -182,7 +182,7 @@ Funkcja referencyjna przyjmuje pole jako wywołanie Pythona i działa lokalnie. 
 (round-trip-and-failure-semantics)=
 ## Semantyka wykonania i błędów
 
-Requested intent określa model zachowawczy, działanie i rozdzielczość fazową. Resolved execution etapu to FP64 FEM CPU. Planer odrzuca m.in. wymaganie GPU, aktywne tłumienie i momenty prądowe. Zarr zapisuje pełne pole magnetyzacji dla punktów jednego okresu wraz z certyfikatem. Referencja działa jako lokalna funkcja CPU. Validation errors obejmują niezgodność kształtów i jednostkowej normy, złą częstotliwość początkową lub niepoprawne harmoniczne. Unsupported combinations w tej funkcji obejmują niekonserwatywne pola RF i momenty prądowe. Brak zbieżności albo opuszczenie mapy zgłaszane jest jako `OrbitConvergenceError`.
+Requested intent określa model zachowawczy, działanie i rozdzielczość fazową. Resolved execution etapu to FP64 FEM CPU. Planer odrzuca m.in. wymaganie GPU, aktywne tłumienie i momenty prądowe. Zarr zapisuje pełne pole magnetyzacji dla punktów jednego okresu wraz z certyfikatem. Dla HBM zapis zawiera zrealizowany plan pola FEM w `resolved_fem_orbit_plan.json` oraz jego skrót SHA-256 w manifeście. Referencja działa jako lokalna funkcja CPU. Validation errors obejmują niezgodność kształtów i jednostkowej normy, złą częstotliwość początkową lub niepoprawne harmoniczne. Unsupported combinations w tej funkcji obejmują niekonserwatywne pola RF i momenty prądowe. Brak zbieżności albo opuszczenie mapy zgłaszane jest jako `OrbitConvergenceError`.
 
 (validation)=
 ## Weryfikacja
