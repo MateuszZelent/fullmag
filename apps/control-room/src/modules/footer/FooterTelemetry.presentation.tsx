@@ -1,4 +1,4 @@
-import { type FooterTelemetryStatus, type FooterScalarAttemptReference, resolveFooterSolverStatus, resolveFooterAntennaStage, resolveFooterEigensolveStage, resolveFooterMeanTimestep, resolveFooterScalarResourceSample, resolveFooterActiveStageMethod, resolveFooterRuntimeRelaxationAlgorithm, scalarSampleNumber, isFooterLlgRuntimeStageMethod, scalarSampleMagnetization, type FooterAntennaStage, type FooterEigensolveStage, validStageTimestamp, type FooterRelaxationAlgorithm } from "./FooterTelemetry.model";
+import { type FooterTelemetryStatus, type FooterScalarAttemptReference, resolveFooterSolverStatus, resolveFooterAntennaStage, resolveFooterEigensolveStage, resolveFooterMeanTimestep, resolveFooterScalarResourceSample, resolveFooterAcceptedMagnetizationFallback, resolveFooterActiveStageMethod, resolveFooterRuntimeRelaxationAlgorithm, scalarSampleNumber, isFooterLlgRuntimeStageMethod, scalarSampleMagnetization, type FooterAntennaStage, type FooterEigensolveStage, validStageTimestamp, type FooterRelaxationAlgorithm } from "./FooterTelemetry.model";
 import type { FrequencyDomainSweepProgressResource, ObjectMetricsResource, RunPerformanceResource, ScalarWindowResource, SolverStatusResource, StageExecutionResource } from "@/kernel/api/apiTypes";
 import type { ResourceResult } from "@/kernel/resources/resourceTypes";
 import { formatRuntimeStateLabel, formatRuntimeUserSolvePhaseLabel, isRuntimeStateActive, isRuntimeStateWaitingForCompute, resolveEffectiveRuntimeState, type RuntimeUserSolvePhase } from "@/kernel/runtime/runtimeStateDisplay";
@@ -61,6 +61,7 @@ export function buildFooterTelemetryModel(
     performanceStatus?: ResourceResult<RunPerformanceResource>["status"];
     performanceRefreshFailed?: boolean;
     currentRunStatus?: string | null;
+    acceptedScalarWindow?: ScalarWindowResource | null;
     scalarHistory?: ScalarWindowResource | null;
     runtimeIntegrator?: string | null;
     stageProgressAvailable?: boolean;
@@ -275,8 +276,16 @@ export function buildFooterTelemetryModel(
   const scalarMagnetization = scalarSampleMagnetization(liveRow);
   // The footer's magnetization is the same global table observable as Analysis.
   // A selected object's metric is intentionally not a fallback: object scope
-  // must never silently replace the global ferromagnetic average.
-  const magnetization = scalarMagnetization;
+  // must never silently replace the global ferromagnetic average. During
+  // multi-stage handoffs or non-scalar stages (e.g. eigensolve after relax),
+  // retain the latest accepted global sample pinned to the same run & epoch.
+  const fallbackMagnetization = scalarMagnetization
+    ? null
+    : resolveFooterAcceptedMagnetizationFallback(
+        status,
+        runtimePhase?.acceptedScalarWindow ?? scalarWindow,
+      );
+  const magnetization = scalarMagnetization ?? fallbackMagnetization;
   const magnetizationMagnitude = magnetization
     ? Math.hypot(magnetization.mx, magnetization.my, magnetization.mz)
     : null;
@@ -291,7 +300,8 @@ export function buildFooterTelemetryModel(
   const liveSampleSource = scalarSample
     ? scalarSample === liveSampleForStatus ? "Live scalar sample" : "Accepted scalar observation"
     : null;
-  const magnetizationSource = liveSampleSource ?? "No global sample";
+  const magnetizationSource = liveSampleSource
+    ?? (fallbackMagnetization ? "Last accepted stage observation" : "No global sample");
   const objectEnergySource = objectMetrics?.has_solver_sample === true
     ? objectMetrics.source === "solver_per_object" ? `Object: ${objectMetrics.object_id}`
       : objectMetrics.source === "solver_energy_only" || objectMetrics.source === "solver_spatial_object"

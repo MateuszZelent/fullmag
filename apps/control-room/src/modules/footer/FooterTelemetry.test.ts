@@ -2129,4 +2129,59 @@ describe("FooterTelemetry", () => {
     expect(metricVal(completedModel, "eigensolve-elapsed")).toBe("45.000 s");
     expect(metricVal(completedModel, "eigensolve-results")).toBe("Modes published");
   });
+
+  it("retains accepted global magnetization during multi-stage handoff when current_observation is absent", () => {
+    const telemetryStatus = selectFooterTelemetryStatus({
+      data: {
+        ...status,
+        solver: { ...status.solver, state: "waiting_for_compute" },
+      },
+      error: null,
+      refetch: () => {},
+      revision: 1,
+      status: "ready",
+    });
+    const acceptedScalarWindow: ScalarWindowResource = {
+      columns: ["step", "time", "mx", "my", "mz", "e_total"],
+      current_observation: null,
+      observation_frames: [
+        {
+          domain_generation_id: "mesh-1",
+          observation_frame_id: "frame-393",
+          session_epoch: telemetryStatus.sessionEpoch,
+          source_step: 393,
+          source_time_seconds: 0,
+          topology_revision: "3",
+        },
+      ],
+      returned_rows: 1,
+      revision: 57,
+      rows: [[393, 0, 0.040101, 0.990781, 0.047242, -2.86e-17]],
+      series: {
+        attempt_id: "attempt-1",
+        case_id: "default",
+        ownership_epoch: 1,
+        run_id: telemetryStatus.run!.run_id,
+        step_id: "relax",
+        task_id: "task-1",
+      },
+      total_rows: 55,
+    };
+    const model = buildFooterTelemetryModel(
+      telemetryStatus,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      { acceptedScalarWindow, stageHandoff: true },
+    );
+    const byId = Object.fromEntries(model.metrics.map((metric) => [metric.id, metric]));
+    expect(byId["avg-mx"]?.value).toBe("0.040101");
+    expect(byId["avg-my"]?.value).toBe("0.990781");
+    expect(byId["avg-mz"]?.value).toBe("0.047242");
+    expect(byId["avg-mx"]?.subdetail).toBe("Last accepted stage observation");
+  });
 });

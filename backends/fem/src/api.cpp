@@ -491,18 +491,28 @@ bool apply_device_demag_tangent_with_potential_f64(
     full_phi.SetSize(static_cast<int>(node_count));
     const double *reduced_phi = fullmag::fem::audited_host_read(*workspace->x_par);
     if (ctx.mesh.periodic_reduced_node.size() == static_cast<std::size_t>(node_count) &&
-        ctx.mesh.periodic_reduced_node_count == workspace->rhs.rows) {
+        ((!ctx.poisson_demag.periodic_potential_reduced_dof.empty() &&
+          ctx.poisson_demag.periodic_potential_reduced_dof_count == workspace->rhs.rows) ||
+         ctx.mesh.periodic_reduced_node_count == workspace->rhs.rows)) {
         for (uint64_t node = 0; node < node_count; ++node) {
             const uint32_t reduced = ctx.mesh.periodic_reduced_node[static_cast<std::size_t>(node)];
-            if (reduced >= ctx.mesh.periodic_reduced_node_count) {
+            if (reduced >= workspace->rhs.rows) {
                 error = "device demag tangent-with-potential periodic scalar-potential lift map is invalid";
                 return false;
             }
             full_phi[static_cast<int>(node)] = reduced_phi[static_cast<int>(reduced)];
         }
-    } else if (workspace->rhs.rows == node_count) {
+        phi_source = full_phi.HostRead();
+    } else if (workspace->rhs.rows == static_cast<uint64_t>(gf_potential->Size()) &&
+               workspace->rhs.rows >= node_count) {
         for (uint64_t node = 0; node < node_count; ++node) {
             full_phi[static_cast<int>(node)] = reduced_phi[static_cast<int>(node)];
+        }
+        if (workspace->rhs.rows == node_count) {
+            gf_potential->SetFromTrueDofs(full_phi);
+            phi_source = fullmag::fem::audited_host_read(*gf_potential);
+        } else {
+            phi_source = full_phi.HostRead();
         }
     } else {
         error = "device demag tangent-with-potential cannot lift scalar potential: "
@@ -511,15 +521,6 @@ bool apply_device_demag_tangent_with_potential_f64(
             " mesh_nodes=" + std::to_string(node_count);
         return false;
     }
-    gf_potential->SetFromTrueDofs(full_phi);
-    if (gf_potential->Size() != static_cast<int>(out_phi_len)) {
-        error = "device demag tangent-with-potential recovered scalar-potential size mismatch: "
-            "grid_function_size=" + std::to_string(gf_potential->Size()) +
-            " out_phi_len=" + std::to_string(out_phi_len) +
-            " mesh_nodes=" + std::to_string(node_count);
-        return false;
-    }
-    phi_source = fullmag::fem::audited_host_read(*gf_potential);
 #else
     error = "device demag tangent-with-potential phi recovery requires MFEM MPI true-DOF support";
     return false;
@@ -4851,6 +4852,23 @@ FullmagFemFrequencyDomainResult fullmag_fem_modal_eigen_solve_with_mtj_extension
     return fullmag_fem_modal_eigen_solve_impl(request, false, nullptr, mtj_extension);
 }
 
+int fullmag_fem_modal_gpu_path_cache_begin_v1(void)
+{
+#if FULLMAG_HAS_MFEM_STACK && FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_FEM_WITH_SLEPC && FULLMAG_FEM_CUDSS_SHIFT_ENABLED
+    return fullmag::fem::frequency_domain::begin_modal_gpu_path_cache()
+        ? FULLMAG_FEM_OK : FULLMAG_FEM_ERR_INVALID;
+#else
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+#endif
+}
+
+void fullmag_fem_modal_gpu_path_cache_end_v1(void)
+{
+#if FULLMAG_HAS_MFEM_STACK && FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_FEM_WITH_SLEPC && FULLMAG_FEM_CUDSS_SHIFT_ENABLED
+    fullmag::fem::frequency_domain::end_modal_gpu_path_cache();
+#endif
+}
+
 int fullmag_fem_modal_eigen_solve_v20_with_runtime_scope(
     const FullmagFemModalEigenRequest *request,
     FullmagFemFrequencyDomainResultV20 *out_result,
@@ -6800,6 +6818,28 @@ int fullmag_fem_backend_set_stage_oersted_callback_v1(
     std::string error;
     if (!fullmag::fem::configure_oersted_stage_callback(
             handle->context, callback, error)) {
+        fullmag_fem_set_handle_error(handle, error);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    handle->last_error.clear();
+    fullmag_fem_clear_global_error();
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_set_oersted_scaled_field_v1(
+    fullmag_fem_backend *handle,
+    const double *basis_h_xyz,
+    uint64_t basis_h_len,
+    const fullmag_fem_sot_envelope_desc *envelope)
+{
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_set_oersted_scaled_field_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::string error;
+    if (!fullmag::fem::configure_oersted_scaled_field(
+            handle->context, basis_h_xyz, basis_h_len, envelope, error)) {
         fullmag_fem_set_handle_error(handle, error);
         return FULLMAG_FEM_ERR_INVALID;
     }

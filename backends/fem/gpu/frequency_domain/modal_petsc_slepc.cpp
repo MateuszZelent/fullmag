@@ -1,4 +1,5 @@
 #include "frequency_domain/modal_gpu_krylov.hpp"
+#include "frequency_domain/cudss_memory_observation.hpp"
 #include "fullmag_fem_mtj_eigen.h"
 #if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
 #include "gpu/frequency_domain/modal_augmented_pencil.hpp"
@@ -78,6 +79,7 @@ extern "C" PetscErrorCode PetscObjectGetId(PetscObject, PetscObjectId *);
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -129,19 +131,19 @@ bool is_non_hermitian_gpu_problem(
 
 bool destroy_cached_gpu_context_locked() noexcept;
 #if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
-gpu::AugmentedModalGpuSession *&cached_cudss_modal_session() noexcept
+// A serial KPath lends its cache to its per-sample native scopes. Concurrent
+// paths run on different threads and never borrow each other's GPU resources.
+thread_local std::optional<std::unique_ptr<gpu::AugmentedModalGpuSession>> path_cudss_session;
+
+std::unique_ptr<gpu::AugmentedModalGpuSession> &cached_cudss_modal_session() noexcept
 {
-    static gpu::AugmentedModalGpuSession *session = nullptr;
-    return session;
+    static std::unique_ptr<gpu::AugmentedModalGpuSession> unscoped_session;
+    return path_cudss_session ? *path_cudss_session : unscoped_session;
 }
 
 void release_cached_cudss_modal_session_locked() noexcept
 {
-    gpu::AugmentedModalGpuSession *session = cached_cudss_modal_session();
-    if (session != nullptr) {
-        delete session;
-        cached_cudss_modal_session() = nullptr;
-    }
+    cached_cudss_modal_session().reset();
 }
 #endif
 #if PETSC_VERSION_LT(3, 13, 0)
@@ -3638,6 +3640,37 @@ bool validate_problem(
     return true;
 }
 
+void write_cudss_symbolic_memory_observation_json(
+    const CudssSymbolicMemoryObservation &observation,
+    char *buffer,
+    std::size_t capacity) noexcept
+{
+    if (buffer == nullptr || capacity == 0) {
+        return;
+    }
+    if (!observation.available) {
+        std::snprintf(buffer, capacity, "null");
+        return;
+    }
+    const int written = std::snprintf(
+        buffer,
+        capacity,
+        "{\"schema_version\":\"cudss_symbolic_memory_observation.v1\","
+        "\"estimated_peak_device_bytes\":%llu,"
+        "\"effective_hard_capacity_bytes\":%llu,"
+        "\"device_free_bytes_at_analysis\":%llu,"
+        "\"device_hard_reserve_bytes\":%llu,"
+        "\"device_total_bytes_at_analysis\":%llu}",
+        static_cast<unsigned long long>(observation.estimated_peak_device_bytes),
+        static_cast<unsigned long long>(observation.effective_hard_capacity_bytes),
+        static_cast<unsigned long long>(observation.device_free_bytes_at_analysis),
+        static_cast<unsigned long long>(observation.device_hard_reserve_bytes),
+        static_cast<unsigned long long>(observation.device_total_bytes_at_analysis));
+    if (written < 0 || static_cast<std::size_t>(written) >= capacity) {
+        std::snprintf(buffer, capacity, "null");
+    }
+}
+
 void write_success_diagnostics(
     const PoissonAirboxEigenBlockProblem &problem,
     const PoissonAirboxModalEigenResult &result,
@@ -3706,6 +3739,11 @@ void write_success_diagnostics(
         : string_equals(poisson_pc_type, "jacobi")
             ? "cg_cuda_jacobi"
             : "cg_hypre_boomeramg";
+    char cudss_memory_json[512]{};
+    write_cudss_symbolic_memory_observation_json(
+        result.cudss_symbolic_memory_observation,
+        cudss_memory_json,
+        sizeof(cudss_memory_json));
     std::snprintf(
         out->diagnostics_json,
         sizeof(out->diagnostics_json),
@@ -3717,6 +3755,7 @@ void write_success_diagnostics(
         "\"solver_adapter\":\"k0_poisson_airbox_gpu_petsc_slepc\","
         "\"cudss_matrix_type\":\"%s\","
         "\"cudss_matrix_view\":\"%s\","
+        "\"cudss_symbolic_memory_observation\":%s,"
         "\"non_hermitian\":%s,"
         "\"execution_lane\":\"%s\","
         "\"q_dof_count\":%llu,"
@@ -3852,6 +3891,7 @@ void write_success_diagnostics(
         complete ? "true" : "false",
         cudss_matrix_type_str,
         cudss_matrix_view_str,
+        cudss_memory_json,
         is_non_hermitian_gpu_problem(problem) ? "true" : "false",
         execution_lane,
         static_cast<unsigned long long>(result.q_dof_count),
@@ -4023,6 +4063,7 @@ FrequencyDomainStatus solve_gpu_frequency_window_locked(
         std::string hypre_failure_reason{};
         std::uint32_t cudss_matrix_type_code = FULLMAG_FEM_CUDSS_MTYPE_NONE;
         std::uint32_t cudss_matrix_view_code = FULLMAG_FEM_CUDSS_MVIEW_NONE;
+        CudssSymbolicMemoryObservation cudss_symbolic_memory_observation{};
     } totals{};
     constexpr std::uint32_t base_subwindow_count = 16u;
     constexpr std::uint32_t refinement_partition_count = 32u;
@@ -4144,6 +4185,13 @@ FrequencyDomainStatus solve_gpu_frequency_window_locked(
         if (result.cudss_matrix_type_code != FULLMAG_FEM_CUDSS_MTYPE_NONE) {
             totals.cudss_matrix_type_code = result.cudss_matrix_type_code;
             totals.cudss_matrix_view_code = result.cudss_matrix_view_code;
+        }
+        const auto &memory_observation = result.cudss_symbolic_memory_observation;
+        if (memory_observation.available &&
+            (!totals.cudss_symbolic_memory_observation.available ||
+             memory_observation.estimated_peak_device_bytes >
+                 totals.cudss_symbolic_memory_observation.estimated_peak_device_bytes)) {
+            totals.cudss_symbolic_memory_observation = memory_observation;
         }
         if (result.hypre_device_policy_observed) {
             totals.hypre_policy_observed = true;
@@ -4888,6 +4936,8 @@ FrequencyDomainStatus solve_gpu_frequency_window_locked(
         aggregate.cudss_matrix_type_code = totals.cudss_matrix_type_code;
         aggregate.cudss_matrix_view_code = totals.cudss_matrix_view_code;
     }
+    aggregate.cudss_symbolic_memory_observation =
+        totals.cudss_symbolic_memory_observation;
     aggregate.device_residency_verified =
         totals.device_residency_observed && totals.device_residency_verified;
     aggregate.persistent_context_verified = totals.persistent_context_verified;
@@ -5120,6 +5170,22 @@ FrequencyDomainStatus solve_gpu_frequency_window_locked(
 
 } // namespace
 
+#if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
+bool begin_modal_gpu_path_cache() noexcept
+{
+    if (path_cudss_session) return false;
+    path_cudss_session.emplace();
+    return true;
+}
+
+void end_modal_gpu_path_cache() noexcept
+{
+    const std::lock_guard<std::mutex> lock(
+        fullmag::fem::runtime::petsc_slepc_process_mutex());
+    path_cudss_session.reset();
+}
+#endif
+
 bool begin_modal_gpu_native_scope_v1(
     const std::uint8_t *session_context_sha256,
     std::uint64_t *token) noexcept
@@ -5184,7 +5250,9 @@ bool finish_modal_gpu_native_scope_v1(
         const std::lock_guard<std::mutex> lock(
             fullmag::fem::runtime::petsc_slepc_process_mutex());
 #if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
-        release_cached_cudss_modal_session_locked();
+        if (!path_cudss_session) {
+            release_cached_cudss_modal_session_locked();
+        }
 #endif
         GpuPersistentContext *cached = cached_gpu_context();
         if (cached != nullptr && cached->stage_owner_token == token) {
@@ -5325,14 +5393,14 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        auto *&session = cached_cudss_modal_session();
+        auto &session = cached_cudss_modal_session();
         if (session == nullptr) {
             auto created = gpu::AugmentedModalGpuSession::create(&failure);
             if (!created) {
                 return report_failure(FrequencyDomainStatus::operator_error,
                     failure != nullptr ? failure : "cudss_session_init_failed");
             }
-            session = created.release();
+            session = std::move(created);
         }
         const auto setup_begin = fullmag::fem::cuda_trace::host_activity_timestamp_ns();
         const auto solve_begin = std::chrono::steady_clock::now();
@@ -5529,11 +5597,19 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
                     std::abs(mode.frequency_hz / problem.expected_reference_frequency_hz - 1.0);
             }
         }
+        result->cudss_symbolic_memory_observation = {};
         evidence.eps_iteration_count = 0u;
         for (const auto &shift : solved->subsolves) {
             evidence.eps_iteration_count += static_cast<std::uint64_t>(
                 shift.completed_sweeps > 0 ? shift.completed_sweeps
                                            : static_cast<int>(problem.max_outer_iterations));
+            const auto &memory_observation = shift.measurements.cudss_symbolic_memory_observation;
+            if (memory_observation.available &&
+                (!result->cudss_symbolic_memory_observation.available ||
+                 memory_observation.estimated_peak_device_bytes >
+                     result->cudss_symbolic_memory_observation.estimated_peak_device_bytes)) {
+                result->cudss_symbolic_memory_observation = memory_observation;
+            }
         }
         evidence.operator_apply_count = evidence.eps_iteration_count;
         result->status = FrequencyDomainStatus::ok;
@@ -5541,6 +5617,11 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
         result->cudss_matrix_view_code = FULLMAG_FEM_CUDSS_MVIEW_LOWER;
         const char *spectrum_completeness = !is_window ? "selected_only" :
             result->window_complete ? "certified_window" : "incomplete_window";
+        char cudss_memory_json[512]{};
+        write_cudss_symbolic_memory_observation_json(
+            result->cudss_symbolic_memory_observation,
+            cudss_memory_json,
+            sizeof(cudss_memory_json));
         char gauge_err_json[48]{};
         if (floquet != nullptr) {
             std::snprintf(gauge_err_json, sizeof(gauge_err_json), "null");
@@ -5551,6 +5632,7 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
             "{\"schema_version\":\"frequency_domain_modal_diagnostics.v1\",\"study_product\":\"modal_eigen\","
             "\"status\":\"ok\",\"complete\":true,\"execution_lane\":\"production_gpu\","
             "\"cudss_matrix_type\":\"CUDSS_MTYPE_HERMITIAN\",\"cudss_matrix_view\":\"CUDSS_MVIEW_LOWER\","
+            "\"cudss_symbolic_memory_observation\":%s,"
             "\"solver_adapter\":\"%s\",\"engine_id\":\"native_fem.frequency_domain.%s.v1\","
             "\"solve_succeeded\":true,\"fields_available\":%s,"
             "\"spectrum_completeness\":\"%s\",\"window_complete\":%s,"
@@ -5573,7 +5655,7 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
             "\"device_residency_verified\":%s,"
             "\"gpu_device_resident_modal_eigensolver\":%s,\"persistent_solver_context\":%s,"
             "\"scalable_selected_spectrum\":true,\"host_ritz_extraction\":false}",
-            adapter, adapter,
+            cudss_memory_json, adapter, adapter,
             result->positive_frequency_branch_found ? "true" : "false",
             spectrum_completeness, result->window_complete ? "true" : "false",
             safe_cstr(problem.demag_kind),
@@ -6274,6 +6356,12 @@ FrequencyDomainStatus solve_gpu_single_shift_locked(
             static_cast<std::uint32_t>(std::max<PetscInt>(0, converged));
         out_result->cudss_matrix_type_code = solver.cudss_matrix_type_code;
         out_result->cudss_matrix_view_code = solver.cudss_matrix_view_code;
+#if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
+        if (solver.non_hermitian_cudss_shift != nullptr) {
+            out_result->cudss_symbolic_memory_observation =
+                solver.non_hermitian_cudss_shift->symbolic_memory_observation();
+        }
+#endif
         PetscInt shift_linear_iterations = 0;
         if (st_ksp != nullptr &&
             KSPGetTotalIterations(st_ksp, &shift_linear_iterations) == PETSC_SUCCESS) {

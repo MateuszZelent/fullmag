@@ -2889,6 +2889,8 @@ async function qualifyMagneticTextureMutationStability(page, inspector, fixture)
   );
   assert(mutationRequests.length <= 14,
     `Magnetic texture request budget exceeded: ${JSON.stringify(mutationRequests)}.`);
+  assert(!mutationRequests.includes("GET /v2/sessions/current/workspace/limit-approvals"),
+    "Editing Magnetic Texture refreshed budget approvals for the existing idle run.");
   assert(!mutationRequests.some((entry) => entry.includes("/data/fields/m/samples/vector")),
     "Viewport requested magnetization vectors while the applied initial state was pending.");
   const transactionMutationCount = mutationRequests.filter(
@@ -5702,6 +5704,7 @@ async function installInspectorFixtureApi(page, fixture) {
       sessions: [{ current: true, name: "Inspector routing smoke", session_id: "inspector-routing-smoke", status: "active" }],
     });
     if (path === "/v2/sessions/current/status") return fulfillJson(route, inspectorSessionStatus(fixture));
+    if (path === "/v2/sessions/current/workspace/limit-approvals") return fulfillJson(route, []);
     if (path === "/v2/sessions/current/data/quantities") return fulfillJson(route, {
       quantities: [{
         capability_state: "supported",

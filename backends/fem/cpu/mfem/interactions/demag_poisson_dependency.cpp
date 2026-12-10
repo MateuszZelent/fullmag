@@ -206,6 +206,8 @@ std::uint64_t hash_periodic_data(const Context &ctx)
     hash_vector(state, ctx.mesh.periodic_node_pairs);
     hash_vector(state, ctx.mesh.periodic_reduced_node);
     hash_vector(state, ctx.mesh.periodic_representative_nodes);
+    hash_scalar(state, ctx.poisson_demag.periodic_potential_reduced_dof_count);
+    hash_vector(state, ctx.poisson_demag.periodic_potential_reduced_dof);
     std::vector<std::uint32_t> boundary_markers(
         ctx.mesh.periodic_boundary_marker_set.begin(),
         ctx.mesh.periodic_boundary_marker_set.end());

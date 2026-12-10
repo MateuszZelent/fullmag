@@ -1,3 +1,5 @@
+import type { LimitApprovalResource, LimitDecisionRequest, WorkspaceLimitsPatch, WorkspaceLimitsResource } from "./apiTypes";
+import { SESSION_LIMIT_APPROVALS_PATH, SESSION_LIMIT_APPROVAL_PATH } from "./apiPaths";
 import type { MaterialLibraryResource, MaterialLibraryMutationResource, MaterialLibraryWriteRequest, MaterialLibraryUpdateRequest, MaterialLibraryDeleteRequest, MaterialLibraryDeleteResource, SceneMaterialSource } from "./apiTypes";
 import type { MaterialVersionMutationResource, MaterialVersionPublishRequest, MaterialVersionUpdateRequest } from "./apiTypes";
 import {
@@ -295,6 +297,8 @@ import {
   PLATFORM_HEALTH_PATH,
   PLATFORM_INSTANCES_PATH,
   PLATFORM_RUNTIME_SERVICE_PATH,
+  WORKSPACE_ARCHIVED_RESULTS_PATH,
+  WORKSPACE_ARCHIVED_RESULT_RESTORE_PATH,
   WORKSPACE_ITEMS_PATH,
   WORKSPACE_ITEM_FORGET_PATH,
   WORKSPACE_ITEM_FRAMES_PATH,
@@ -302,6 +306,7 @@ import {
   WORKSPACE_ITEM_PATH,
   WORKSPACE_ITEM_PIN_PATH,
   WORKSPACE_ROOTS_PATH,
+  WORKSPACE_LIMITS_PATH,
   WORKSPACE_SETTING_PATH,
   WORKSPACE_SCAN_PATH,
   workspaceItemArchiveUrl,
@@ -1886,6 +1891,16 @@ export class ControlRoomApi {
    * them (modules/start/model/workspaceApiTypes.ts) until generated types exist.
    */
   readonly workspace = {
+    limitApprovals: (options?: RequestOptions) =>
+      this.requestJson<LimitApprovalResource[]>(SESSION_LIMIT_APPROVALS_PATH, options),
+    decideLimit: (id: string, input: LimitDecisionRequest, options?: RequestOptions) =>
+      this.postJson<LimitApprovalResource, LimitDecisionRequest>(
+        SESSION_LIMIT_APPROVAL_PATH, input, options, { path: { id } },
+      ),
+    limits: (options?: RequestOptions) =>
+      this.requestJson<WorkspaceLimitsResource>(WORKSPACE_LIMITS_PATH, options),
+    updateLimits: (input: WorkspaceLimitsPatch, options?: RequestOptions) =>
+      this.patchJson<WorkspaceLimitsResource, WorkspaceLimitsPatch>(WORKSPACE_LIMITS_PATH, input, options),
     listMaterials: (options?: RequestOptions) =>
       this.requestJson<MaterialLibraryResource>(WORKSPACE_MATERIAL_LIBRARY_PATH, options),
     publishMaterialVersion: (input: MaterialVersionPublishRequest, options?: RequestOptions) =>
@@ -1915,6 +1930,16 @@ export class ControlRoomApi {
       this.requestJson<unknown>(WORKSPACE_ITEMS_PATH, options, {
         query: workspaceQueryParams(query),
       }),
+    archivedResults: (options?: RequestOptions) =>
+      this.requestJson<components["schemas"]["WorkspaceArchivedResultList"]>(
+        WORKSPACE_ARCHIVED_RESULTS_PATH,
+        options,
+      ),
+    restoreArchivedResult: (id: string, options?: RequestOptions) =>
+      this.postJson<
+        components["schemas"]["WorkspaceItem"],
+        Record<string, never>
+      >(WORKSPACE_ARCHIVED_RESULT_RESTORE_PATH, {}, options, { path: { id } }),
     item: (id: string, options?: RequestOptions) =>
       this.requestJson<unknown>(WORKSPACE_ITEM_PATH, options, { path: { id } }),
     history: (id: string, limit?: number, options?: RequestOptions) =>

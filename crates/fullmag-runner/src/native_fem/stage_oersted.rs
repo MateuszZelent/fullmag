@@ -223,6 +223,99 @@ impl StageOerstedProvider {
         )
     }
 
+    /// Compute the CPU unit-current field once before uploading it for GPU RK.
+    pub(crate) fn materialize_separable_gpu_basis(
+        &mut self,
+        expected_len: usize,
+    ) -> Result<Option<(Vec<f64>, Option<TimeEnvelopeIR>)>, RunError> {
+        if self.coupled_evaluator.is_some() {
+            return Ok(None);
+        }
+        let unit_field = self.separable_basis(expected_len)
+            .map_err(|message| RunError { message })?.unit_field.clone();
+        Ok(Some((unit_field, self.time_envelope.clone())))
+    }
+
+    fn separable_basis(&mut self, out_len: usize) -> Result<&SeparableH0Cache, String> {
+        if self.separable_cache.is_none() {
+            let mut unit_view = self.view_template.as_ref().ok_or_else(||
+                "stage Oersted basis requires a conservative current view".to_string()
+            )?.clone();
+            apply_stage_envelope_to_closure(&mut unit_view.closure, 1.0)?;
+            unit_view.identity.evaluated_envelope_multiplier = 1.0;
+            unit_view.identity.evaluation_time_s = 0.0;
+            unit_view.identity.stage_identity = 0;
+
+            let result = solve_native_fem_steady_transport_rt0(
+                &self.request_template,
+                &unit_view,
+                self.method,
+                self.target_points.as_deref(),
+            )
+            .map_err(|error| error.message)?;
+            let raw_unit_field = result
+                .oersted_h_xyz_apm
+                .ok_or_else(|| "stage Oersted solve published no H_oe field".to_string())?;
+            let unit_field = if let Some(indices) = self.magnetic_node_indices.as_ref() {
+                let expected_compact = indices.len() * 3;
+                if raw_unit_field.len() != expected_compact
+                    || raw_unit_field.iter().any(|value| !value.is_finite())
+                {
+                    return Err(
+                        "stage Oersted compact magnetic-node solve returned an invalid H_oe field"
+                            .into(),
+                    );
+                }
+                let mut scattered = vec![0.0; out_len];
+                for (pos, &node_idx) in indices.iter().enumerate() {
+                    let dst = node_idx * 3;
+                    let src = pos * 3;
+                    if dst + 3 > out_len {
+                        return Err(
+                            "stage Oersted magnetic-node index exceeds output field length"
+                                .into(),
+                        );
+                    }
+                    scattered[dst..dst + 3].copy_from_slice(&raw_unit_field[src..src + 3]);
+                }
+                scattered
+            } else {
+                if raw_unit_field.len() != out_len
+                    || raw_unit_field.iter().any(|value| !value.is_finite())
+                {
+                    return Err("stage Oersted solve returned an invalid H_oe field".into());
+                }
+                raw_unit_field
+            };
+            let digest = result
+                .oersted_source_view_identity_digest
+                .unwrap_or(result.view_identity_digest);
+            if digest.is_empty() {
+                return Err(
+                    "stage Oersted solve published no source-view identity digest".into(),
+                );
+            }
+            let unit_field_sha256 = sha256_f64_slice(&unit_field);
+            self.separable_cache = Some(SeparableH0Cache {
+                unit_field,
+                unit_field_sha256,
+                source_view_identity_digest: digest,
+            });
+            self.separable_solve_count = self.separable_solve_count.saturating_add(1);
+        } else {
+            self.separable_hit_count = self.separable_hit_count.saturating_add(1);
+        }
+
+        let cache = self
+            .separable_cache
+            .as_ref()
+            .expect("separable H0 cache initialized above");
+        if cache.unit_field.len() != out_len {
+            return Err("stage Oersted cached H0 length differs from output length".into());
+        }
+        Ok(cache)
+    }
+
     fn materialize_observation(
         &self,
         record: &StageOerstedObservationRecord,
@@ -407,82 +500,7 @@ impl StageOerstedProvider {
                 // scale H(t) = I(t)*H0 directly into out_h_xyz_apm in O(N_nodes)
                 // without cloning MeshIR, re-importing mfem::Mesh, re-solving FEM,
                 // or hashing SHA-256 on every RK stage.
-                if self.separable_cache.is_none() {
-                    let mut unit_view = view_ref.clone();
-                    apply_stage_envelope_to_closure(&mut unit_view.closure, 1.0)?;
-                    unit_view.identity.evaluated_envelope_multiplier = 1.0;
-                    unit_view.identity.evaluation_time_s = 0.0;
-                    unit_view.identity.stage_identity = 0;
-
-                    let result = solve_native_fem_steady_transport_rt0(
-                        &self.request_template,
-                        &unit_view,
-                        self.method,
-                        self.target_points.as_deref(),
-                    )
-                    .map_err(|error| error.message)?;
-                    let raw_unit_field = result
-                        .oersted_h_xyz_apm
-                        .ok_or_else(|| "stage Oersted solve published no H_oe field".to_string())?;
-                    let unit_field = if let Some(indices) = self.magnetic_node_indices.as_ref() {
-                        let expected_compact = indices.len() * 3;
-                        if raw_unit_field.len() != expected_compact
-                            || raw_unit_field.iter().any(|value| !value.is_finite())
-                        {
-                            return Err(
-                                "stage Oersted compact magnetic-node solve returned an invalid H_oe field"
-                                    .into(),
-                            );
-                        }
-                        let mut scattered = vec![0.0; out_len];
-                        for (pos, &node_idx) in indices.iter().enumerate() {
-                            let dst = node_idx * 3;
-                            let src = pos * 3;
-                            if dst + 3 > out_len {
-                                return Err(
-                                    "stage Oersted magnetic-node index exceeds output field length"
-                                        .into(),
-                                );
-                            }
-                            scattered[dst] = raw_unit_field[src];
-                            scattered[dst + 1] = raw_unit_field[src + 1];
-                            scattered[dst + 2] = raw_unit_field[src + 2];
-                        }
-                        scattered
-                    } else {
-                        if raw_unit_field.len() != out_len
-                            || raw_unit_field.iter().any(|value| !value.is_finite())
-                        {
-                            return Err("stage Oersted solve returned an invalid H_oe field".into());
-                        }
-                        raw_unit_field
-                    };
-                    let digest = result
-                        .oersted_source_view_identity_digest
-                        .unwrap_or(result.view_identity_digest);
-                    if digest.is_empty() {
-                        return Err(
-                            "stage Oersted solve published no source-view identity digest".into(),
-                        );
-                    }
-                    let unit_field_sha256 = sha256_f64_slice(&unit_field);
-                    self.separable_cache = Some(SeparableH0Cache {
-                        unit_field,
-                        unit_field_sha256,
-                        source_view_identity_digest: digest,
-                    });
-                    self.separable_solve_count = self.separable_solve_count.saturating_add(1);
-                } else {
-                    self.separable_hit_count = self.separable_hit_count.saturating_add(1);
-                }
-
-                let cache = self
-                    .separable_cache
-                    .as_ref()
-                    .expect("separable H0 cache initialized above");
-                if cache.unit_field.len() != out_len {
-                    return Err("stage Oersted cached H0 length differs from output length".into());
-                }
+                let cache = self.separable_basis(out_len)?;
                 let out_slice = unsafe { std::slice::from_raw_parts_mut(out_h_xyz_apm, out_len) };
                 let field_sha256 = if envelope_multiplier == 1.0 {
                     out_slice.copy_from_slice(&cache.unit_field);

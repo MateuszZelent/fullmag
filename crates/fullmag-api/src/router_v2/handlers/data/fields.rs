@@ -6807,6 +6807,44 @@ fn response_field_data_plane_metadata_from_point_artifact(
     })
 }
 
+fn is_cartesian_eigen_vector(data: &ResponseFieldDataPlaneMetadata) -> bool {
+    data.component_count == Some(3)
+        && matches!(data.component_basis.as_deref(), Some("global_xyz" | "global_cartesian_xyz"))
+}
+
+fn eigen_magnetization_paths(sample: u32, mode: u32) -> [String; 4] {
+    let pair = format!("sample_{sample:04}/mode_{mode:04}");
+    [
+        format!("eigen/mode_fields.zarr/{pair}/vector_xyz_complex/0.0.0"),
+        format!("eigen/mode_fields/{pair}/vector.bin"),
+        format!("eigen/mode_fields/{pair}.zarr/0.0.0"),
+        format!("eigen/mode_fields/{pair}.field.zarr/0.0.0"),
+    ]
+}
+
+/// The catalog and the field reader use the same metadata and payload selection. Inventory only
+/// checks the vector's backed byte length; the data-plane read verifies its digest and contents.
+pub(crate) fn has_stored_eigen_magnetization(
+    source: &crate::modal_artifact_source::ModalArtifactSource,
+    sample: u32,
+    mode: u32,
+) -> bool {
+    let path = format!("eigen/modes/sample_{sample:04}/mode_{mode:04}.json");
+    if !source.member_byte_length(&path).is_some_and(|size| {
+        size <= crate::modal_artifact_source::MAX_MODAL_MANIFEST_CONTROL_BYTES
+    }) {
+        return false;
+    }
+    let Ok(data) = eigen_mode_data_plane_metadata_from_mode_artifact_in_source(source, sample, mode) else {
+        return false;
+    };
+    let Some(mesh) = data.source_mesh_identity.as_ref() else { return false };
+    let Some(values) = mesh.node_count.checked_mul(6).filter(|count| *count > 0) else { return false };
+    is_cartesian_eigen_vector(&data) && mesh.indexing == "full_domain_node_order"
+        && data.payload_value_count == Some(values)
+        && values.checked_mul(8).is_some_and(|length| source.stored_member_length(&data.payload_path) == Some(length))
+}
+
 fn eigen_mode_data_plane_metadata_from_mode_artifact_in_source(
     source: &crate::modal_artifact_source::ModalArtifactSource,
     sample_index: u32,
@@ -6817,13 +6855,31 @@ fn eigen_mode_data_plane_metadata_from_mode_artifact_in_source(
         &relative_path,
         crate::router_v2::handlers::analysis::results::MAX_RESULT_ARTIFACT_BYTES,
     )? else {
-        return Err(ApiError::internal(format!(
-            "eigen mode field payload is present but metadata '{}' is missing",
-            relative_path
+        if eigen_magnetization_paths(sample_index, mode_index).iter().any(|path| source.contains_member(path)) {
+            return Err(ApiError::internal(format!(
+                "eigen mode field payload is present but metadata '{}' is missing",
+                relative_path
+            )));
+        }
+        return Err(ApiError::not_found(format!(
+            "mode_field_not_saved: eigen mode sample_{sample_index:04}/mode_{mode_index:04} is spectrum-only (3D spatial field was not saved for this mode)"
         )));
     };
+    if mode.get("sample_index").is_some_and(|value| value.as_u64() != Some(u64::from(sample_index)))
+        || mode.get("raw_mode_index").or_else(|| mode.get("mode_index"))
+            .is_some_and(|value| value.as_u64() != Some(u64::from(mode_index)))
+    {
+        return Err(ApiError::conflict(format!("eigen mode metadata identity differs from {relative_path}")));
+    }
+    let paths = eigen_magnetization_paths(sample_index, mode_index);
+    if !paths.iter().any(|path| source.contains_member(path))
+        && (mode.get("mode_field_available").and_then(serde_json::Value::as_bool) == Some(false)
+            || mode.get("potential_payload_path").is_some())
+    {
+        return Err(ApiError::not_found(format!("mode_field_not_saved: no Cartesian eigenmode vector for {relative_path}")));
+    }
     parse_eigen_mode_data_plane_metadata_from_json(mode, sample_index, mode_index, &relative_path, |path| {
-        Ok(source.contains_member(path))
+        Ok(paths.iter().any(|vector| vector == path) && source.contains_member(path))
     })
 }
 
@@ -7302,12 +7358,7 @@ fn analysis_eigen_mode_vector_response_with_source(
         ))
     })?;
     validate_eigen_mode_source_mesh_identity(snapshot, &relative_path, source_mesh_identity)?;
-    if metadata.component_count != Some(3)
-        || !matches!(
-            metadata.component_basis.as_deref(),
-            Some("global_xyz" | "global_cartesian_xyz")
-        )
-    {
+    if !is_cartesian_eigen_vector(&metadata) {
         return Err(ApiError::unprocessable(format!(
             "mode_field_basis_unsupported: eigen mode field '{}' must publish a three-component global Cartesian basis",
             relative_path
@@ -8029,12 +8080,7 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh_and_sour
             &relative_path,
             source_mesh_identity,
         )?;
-        if metadata.component_count != Some(3)
-            || !matches!(
-                metadata.component_basis.as_deref(),
-                Some("global_xyz" | "global_cartesian_xyz")
-            )
-        {
+        if !is_cartesian_eigen_vector(&metadata) {
             return Err(ApiError::unprocessable(format!(
                 "mode_field_basis_unsupported: eigen mode field '{relative_path}' must publish a three-component global Cartesian basis"
             )));
@@ -13395,6 +13441,62 @@ mod tests {
             err.message.contains("exceeds byte limit"),
             "oversized metadata.json must fail byte ceiling check before reading CAS: {}",
             err.message
+        );
+    }
+
+    #[test]
+    fn eigen_mode_metadata_returns_404_for_spectrum_only_mode_and_500_for_orphaned_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("eigen")).unwrap();
+        let source = crate::modal_artifact_source::ModalArtifactSource::from_local_root(
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+
+        // 1. Spectrum-only mode (no metadata JSON and no Zarr/binary field payload) -> 404 Not Found.
+        let err_404 =
+            super::eigen_mode_data_plane_metadata_from_mode_artifact_in_source(&source, 0, 4)
+                .err()
+                .expect("spectrum-only mode must return 404, not 500");
+        assert_eq!(err_404.status, axum::http::StatusCode::NOT_FOUND);
+        assert!(
+            err_404.message.contains("mode_field_not_saved"),
+            "expected mode_field_not_saved message, got: {}",
+            err_404.message
+        );
+
+        // A scalar potential certificate is valid without a saved magnetization vector.
+        let mode = dir.path().join("eigen/modes/sample_0000/mode_0004.json");
+        std::fs::create_dir_all(mode.parent().unwrap()).unwrap();
+        std::fs::write(&mode, br#"{"potential_payload_path":"eigen/mode_fields/sample_0000/mode_0004/potential_real_split.bin"}"#).unwrap();
+        let scalar_only = super::eigen_mode_data_plane_metadata_from_mode_artifact_in_source(&source, 0, 4)
+            .err().expect("pure potential does not publish m");
+        assert_eq!(scalar_only.status, axum::http::StatusCode::NOT_FOUND);
+
+        // 2. Orphaned Zarr payload present without its metadata JSON -> 500 Internal Server Error.
+        let zarr_chunk_dir = dir
+            .path()
+            .join("eigen/mode_fields.zarr/sample_0000/mode_0005/vector_xyz_complex");
+        std::fs::create_dir_all(&zarr_chunk_dir).unwrap();
+        std::fs::write(zarr_chunk_dir.join("0.0.0"), vec![0u8; 48]).unwrap();
+        let source_with_orphan = crate::modal_artifact_source::ModalArtifactSource::from_local_root(
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let err_500 = super::eigen_mode_data_plane_metadata_from_mode_artifact_in_source(
+            &source_with_orphan,
+            0,
+            5,
+        )
+        .err()
+        .expect("orphaned payload without metadata must remain 500 integrity error");
+        assert_eq!(err_500.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            err_500
+                .message
+                .contains("eigen mode field payload is present but metadata"),
+            "unexpected error message: {}",
+            err_500.message
         );
     }
 }

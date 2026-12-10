@@ -39,6 +39,24 @@ struct OerstedRuntimeState {
     double materialized_time_s = 0.0;
     double materialized_scale = 0.0;
 
+    /* Optional separable time-envelope basis field (GPU/CPU OE-F2 and
+     * solved-current Oersted): H_oe(t) = I(t) * h_basis_per_ampere_xyz. */
+    bool has_scaled_basis_field = false;
+    uint32_t scaled_envelope_kind = FULLMAG_FEM_TIME_CONSTANT;
+    uint32_t scaled_envelope_time_origin = FULLMAG_FEM_TIME_ABSOLUTE;
+    double scaled_envelope_value = 1.0;
+    double scaled_envelope_amplitude = 1.0;
+    double scaled_envelope_frequency_hz = 0.0;
+    double scaled_envelope_phase_rad = 0.0;
+    double scaled_envelope_offset = 0.0;
+    double scaled_envelope_t_on_s = 0.0;
+    double scaled_envelope_t_off_s = 0.0;
+    double scaled_envelope_center_s = 0.0;
+    double scaled_envelope_bandwidth_hz = 0.0;
+    std::vector<double> scaled_envelope_point_times_s;
+    std::vector<double> scaled_envelope_point_values;
+    uint64_t scaled_basis_revision = 0;
+
     /* Optional append-only native CPU RK stage provider.  This is interaction
        state, not a second solver policy: the callback owns transport/cache
        physics while this module owns stage identity and publication. */
@@ -95,6 +113,18 @@ bool rollback_oersted_stage_attempt(Context &ctx, std::string &error);
 bool configure_oersted_stage_callback(
     Context &ctx,
     const fullmag_fem_stage_oersted_callback_v1 *callback,
+    std::string &error);
+
+double evaluate_oersted_scaled_envelope(
+    const OerstedRuntimeState &oersted,
+    double evaluation_time_s,
+    double stage_start_time_s);
+
+bool configure_oersted_scaled_field(
+    Context &ctx,
+    const double *basis_h_xyz,
+    uint64_t basis_h_len,
+    const fullmag_fem_sot_envelope_desc *envelope,
     std::string &error);
 
 /*

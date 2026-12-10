@@ -97,6 +97,12 @@ export class EigensolveModuleStore {
     readonly controller: AbortController;
   } | null = null;
   private nextBulkTransferId = 0;
+  private activeNativeModesFetch: {
+    readonly key: string;
+    readonly requestId: number;
+    readonly controller: AbortController;
+  } | null = null;
+  private nextNativeModesRequestId = 0;
 
   constructor(initialPatch?: Partial<EigensolveModuleState>) {
     this.initialState = {
@@ -126,10 +132,113 @@ export class EigensolveModuleStore {
       this.activeBulkTransfer.controller.abort("Eigensolve store reset");
     }
     this.activeBulkTransfer = null;
+    if (
+      this.activeNativeModesFetch &&
+      !this.activeNativeModesFetch.controller.signal.aborted
+    ) {
+      this.activeNativeModesFetch.controller.abort("Eigensolve store reset");
+    }
+    this.activeNativeModesFetch = null;
     this.commit({
       ...this.initialState,
       material: { ...this.initialState.material },
     });
+  }
+
+  /**
+   * Coordinates native eigenmode spectrum loading across all mounted Eigensolve panels
+   * (`LeftPanel`, `CenterWorkspace`, `RightToolPanels`) without React Strict Mode or
+   * sibling panel unmount aborts deadlocking `nativeModes.status === "loading"`.
+   */
+  beginNativeModesFetch(
+    fetchKey: string,
+    pinnedSourceId: string,
+    publicationKey: string | null,
+  ): {
+    readonly requestId: number;
+    readonly controller: AbortController;
+  } | null {
+    const current = this.state.nativeModes;
+    if (
+      current.sourceId === pinnedSourceId &&
+      (current.publicationKey ?? null) === publicationKey &&
+      current.status === "ready"
+    ) {
+      return null;
+    }
+    if (
+      this.activeNativeModesFetch &&
+      this.activeNativeModesFetch.key === fetchKey &&
+      !this.activeNativeModesFetch.controller.signal.aborted
+    ) {
+      return null;
+    }
+    if (
+      this.activeNativeModesFetch &&
+      !this.activeNativeModesFetch.controller.signal.aborted
+    ) {
+      this.activeNativeModesFetch.controller.abort(
+        "Superseded by newer Eigensolve spectrum request",
+      );
+    }
+    const requestId = ++this.nextNativeModesRequestId;
+    const controller = new AbortController();
+    this.activeNativeModesFetch = { key: fetchKey, requestId, controller };
+    this.commit({
+      ...this.state,
+      nativeModes: {
+        sourceId: pinnedSourceId,
+        publicationKey,
+        status: "loading",
+        modes: [],
+        error: null,
+      },
+    });
+    return { requestId, controller };
+  }
+
+  finishNativeModesFetch(
+    requestId: number,
+    nextState: NativeEigenModesLoadState,
+  ): boolean {
+    if (this.activeNativeModesFetch?.requestId !== requestId) {
+      return false;
+    }
+    this.activeNativeModesFetch = null;
+    this.commit({
+      ...this.state,
+      nativeModes: nextState,
+    });
+    return true;
+  }
+
+  discardNativeModesFetch(requestId: number): void {
+    if (this.activeNativeModesFetch?.requestId !== requestId) {
+      return;
+    }
+    this.activeNativeModesFetch = null;
+    if (this.state.nativeModes.status === "loading") {
+      this.commit({
+        ...this.state,
+        nativeModes: INITIAL_NATIVE_EIGEN_MODES_STATE,
+      });
+    }
+  }
+
+  clearNativeModes(): void {
+    if (
+      this.activeNativeModesFetch &&
+      !this.activeNativeModesFetch.controller.signal.aborted
+    ) {
+      this.activeNativeModesFetch.controller.abort("Eigensolve source cleared");
+    }
+    this.activeNativeModesFetch = null;
+    if (this.state.nativeModes !== INITIAL_NATIVE_EIGEN_MODES_STATE) {
+      this.commit({
+        ...this.state,
+        nativeModes: INITIAL_NATIVE_EIGEN_MODES_STATE,
+      });
+    }
   }
 
   patchState(patch: Partial<EigensolveModuleState>): void {

@@ -4151,7 +4151,7 @@ pub(super) fn eigen_path_solver_diagnostics(
     diagnostics
 }
 
-fn homogeneous_floquet_gpu_cudss_sample_identity<'a>(
+pub(super) fn homogeneous_floquet_gpu_cudss_sample_identity<'a>(
     plan: &FemEigenPlanIR,
     result: &'a crate::eigen::PathSolveResult,
 ) -> Option<&'a serde_json::Value> {
@@ -4174,11 +4174,9 @@ fn homogeneous_floquet_gpu_cudss_sample_identity<'a>(
         }
         None => false,
     };
-    if result.solver_model != crate::eigen::EigenSolverModel::ProductionGpuModalDeviceKrylov
-        || !result
-            .samples
-            .iter()
-            .all(|sample| sample.solver_model == result.solver_model)
+    if !result.samples.iter().all(|sample| {
+        sample.solver_model == crate::eigen::EigenSolverModel::ProductionGpuModalDeviceKrylov
+    })
         || !plan.enable_demag
         || !plan.operator.include_demag
         || !plan_has_nonzero_k
@@ -4989,49 +4987,79 @@ pub(super) fn materialize_selected_path_physical_potential_artifacts_for_profile
             None
         };
         let (reduced, p2_coefficients, p2_element_fields) = if potential_order == 2 {
-            if split_representation {
-                return Err(RunError {
-                    message: format!(
-                        "deferred H1(P2) physical potential cannot use doubled-real-split payload in {mode_path}"
-                    ),
-                });
-            }
-            if scalar_class_count != topology_ref.n_nodes
-                || !topology_ref.periodic_node_pairs.is_empty()
-                || scalar_classes_ref.len() != topology_ref.n_nodes
-                || phases.len() != topology_ref.n_nodes
-                || !scalar_classes_ref
+            let phi_reduced_all = if split_representation {
+                if decoded_phi.len() % 2 != 0 || decoded_phi.len() / 2 <= scalar_class_count {
+                    return Err(RunError {
+                        message: format!(
+                            "deferred H1(P2) doubled-real-split payload has invalid length {} in {mode_path}",
+                            decoded_phi.len()
+                        ),
+                    });
+                }
+                super::super::eigen_physical_potential::doubled_real_split_to_complex(
+                    &decoded_phi,
+                    decoded_phi.len() / 2,
+                )?
+            } else {
+                decoded_phi
+            };
+            let is_identity_open_map = scalar_class_count == topology_ref.n_nodes
+                && topology_ref.periodic_node_pairs.is_empty()
+                && scalar_classes_ref.len() == topology_ref.n_nodes
+                && phases.len() == topology_ref.n_nodes
+                && scalar_classes_ref
                     .iter()
                     .enumerate()
                     .all(|(index, &class)| class as usize == index)
-                || !phases.iter().all(|phase| {
+                && phases.iter().all(|phase| {
                     phase.re.to_bits() == 1.0_f64.to_bits()
                         && phase.im.to_bits() == 0.0_f64.to_bits()
-                })
-            {
-                return Err(RunError {
-                    message: format!(
-                        "deferred H1(P2) potential requires the identity open-airbox scalar map in {mode_path}"
-                    ),
                 });
-            }
             let mut workspace =
                 crate::native_fem::P2VolumeAverageGradientWorkspace::new(&plan.mesh)?;
-            if workspace.element_count() != topology_ref.n_elements
-                || decoded_phi.len() != workspace.phi_dof_count()
-                || declared_phi_dof_count != 0
-                    && decoded_phi.len() as u64 != declared_phi_dof_count
-            {
+            if workspace.element_count() != topology_ref.n_elements {
                 return Err(RunError {
                     message: format!(
-                        "deferred H1(P2) potential has {} coefficients; expected {} MFEM true DOFs for {mode_path}",
-                        decoded_phi.len(), workspace.phi_dof_count()
+                        "deferred H1(P2) workspace element count {} does not match mesh element count {} for {mode_path}",
+                        workspace.element_count(),
+                        topology_ref.n_elements
                     ),
                 });
             }
+            let lifted_full = if is_identity_open_map {
+                if phi_reduced_all.len() != workspace.phi_dof_count()
+                    || (declared_phi_dof_count != 0
+                        && phi_reduced_all.len() as u64 != declared_phi_dof_count)
+                {
+                    return Err(RunError {
+                        message: format!(
+                            "deferred H1(P2) potential has {} coefficients; expected {} MFEM true DOFs for {mode_path}",
+                            phi_reduced_all.len(), workspace.phi_dof_count()
+                        ),
+                    });
+                }
+                phi_reduced_all.clone()
+            } else {
+                let periodic_map = workspace.periodic_dof_map(
+                    &plan.mesh,
+                    scalar_classes_ref,
+                    scalar_class_count,
+                )?;
+                if declared_phi_dof_count != 0
+                    && phi_reduced_all.len() as u64 != declared_phi_dof_count
+                {
+                    return Err(RunError {
+                        message: format!(
+                            "deferred periodic H1(P2) potential has {} coefficients; declared {} for {mode_path}",
+                            phi_reduced_all.len(), declared_phi_dof_count
+                        ),
+                    });
+                }
+                periodic_map.lift_reduced(&phi_reduced_all, &phases)?
+            };
             let fields = if profile == ModalStorageProfileIR::Qualification {
-                let phi_re = decoded_phi.iter().map(|value| value.re).collect::<Vec<_>>();
-                let phi_im = decoded_phi.iter().map(|value| value.im).collect::<Vec<_>>();
+                let phi_re = lifted_full.iter().map(|value| value.re).collect::<Vec<_>>();
+                let phi_im = lifted_full.iter().map(|value| value.im).collect::<Vec<_>>();
                 Some(
                     workspace
                         .evaluate(&phi_re, &phi_im)?
@@ -5048,8 +5076,8 @@ pub(super) fn materialize_selected_path_physical_potential_artifacts_for_profile
             } else {
                 None
             };
-            let trace = decoded_phi[..topology_ref.n_nodes].to_vec();
-            (trace, Some(decoded_phi), fields)
+            let trace = phi_reduced_all[..scalar_class_count].to_vec();
+            (trace, Some(lifted_full), fields)
         } else if potential_order == 1 {
             let reduced = if split_representation {
                 super::super::eigen_physical_potential::doubled_real_split_to_complex(

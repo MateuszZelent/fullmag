@@ -9,12 +9,20 @@
 
 #include "context.hpp"
 #include "core/demag_linear_solve_validation.hpp"
+#include "cpu/mfem/interactions/periodic_potential_classes.hpp"
 #include "fem_common.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #if FULLMAG_HAS_MFEM_STACK
 #include <mfem.hpp>
@@ -90,23 +98,133 @@ mfem::SparseMatrix *reduce_sparse_matrix_by_periodic_classes(
     const mfem::SparseMatrix &A,
     const Context &ctx)
 {
-    const int nred = static_cast<int>(ctx.mesh.periodic_reduced_node_count);
-    auto *R = new mfem::SparseMatrix(nred, nred);
+    const auto &dof_map = ctx.poisson_demag.periodic_potential_reduced_dof;
+    const int nred = static_cast<int>(ctx.poisson_demag.periodic_potential_reduced_dof_count);
+    const int full_rows = A.Height();
+    if (nred <= 0) {
+        return new mfem::SparseMatrix(nred, nred);
+    }
 
-    mfem::Array<int> cols;
-    mfem::Vector vals;
-    for (int i = 0; i < A.Height(); ++i) {
-        const int ri = static_cast<int>(
-            ctx.mesh.periodic_reduced_node[static_cast<size_t>(i)]);
-        A.GetRow(i, cols, vals);
-        for (int k = 0; k < cols.Size(); ++k) {
-            const int rj = static_cast<int>(
-                ctx.mesh.periodic_reduced_node[static_cast<size_t>(cols[k])]);
-            R->Add(ri, rj, vals[k]);
+    const size_t red_count = static_cast<size_t>(nred);
+    std::vector<uint64_t> offsets(red_count + 1u, 0u);
+    const bool finalized = A.Finalized() && A.GetI() != nullptr && A.GetJ() != nullptr && A.GetData() != nullptr;
+    if (finalized) {
+        const int *ai = A.GetI();
+        for (int i = 0; i < full_rows; ++i) {
+            const size_t ri = static_cast<size_t>(dof_map[static_cast<size_t>(i)]);
+            offsets[ri + 1u] += static_cast<uint64_t>(ai[i + 1] - ai[i]);
+        }
+    } else {
+        mfem::Array<int> cols;
+        mfem::Vector vals;
+        for (int i = 0; i < full_rows; ++i) {
+            const size_t ri = static_cast<size_t>(dof_map[static_cast<size_t>(i)]);
+            A.GetRow(i, cols, vals);
+            offsets[ri + 1u] += static_cast<uint64_t>(cols.Size());
         }
     }
-    R->Finalize();
-    return R;
+    for (size_t r = 1; r <= red_count; ++r) {
+        offsets[r] += offsets[r - 1u];
+    }
+
+    struct ColVal {
+        int col;
+        double val;
+    };
+    std::vector<ColVal> buckets(static_cast<size_t>(offsets.back()));
+    {
+        std::vector<uint64_t> cursor(offsets.begin(), offsets.end() - 1);
+        if (finalized) {
+            const int *ai = A.GetI();
+            const int *aj = A.GetJ();
+            const double *ad = A.GetData();
+            for (int i = 0; i < full_rows; ++i) {
+                const size_t ri = static_cast<size_t>(dof_map[static_cast<size_t>(i)]);
+                uint64_t &dst = cursor[ri];
+                for (int k = ai[i]; k < ai[i + 1]; ++k) {
+                    buckets[static_cast<size_t>(dst++)] = ColVal{
+                        static_cast<int>(dof_map[static_cast<size_t>(aj[k])]),
+                        ad[k],
+                    };
+                }
+            }
+        } else {
+            mfem::Array<int> cols;
+            mfem::Vector vals;
+            for (int i = 0; i < full_rows; ++i) {
+                const size_t ri = static_cast<size_t>(dof_map[static_cast<size_t>(i)]);
+                A.GetRow(i, cols, vals);
+                uint64_t &dst = cursor[ri];
+                for (int k = 0; k < cols.Size(); ++k) {
+                    buckets[static_cast<size_t>(dst++)] = ColVal{
+                        static_cast<int>(dof_map[static_cast<size_t>(cols[k])]),
+                        vals[k],
+                    };
+                }
+            }
+        }
+    }
+
+    std::vector<int> row_nnz(red_count, 0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 256) num_threads(std::min(omp_get_max_threads(), 8)) if (buckets.size() >= 250000u)
+#endif
+    for (ptrdiff_t r_idx = 0; r_idx < static_cast<ptrdiff_t>(red_count); ++r_idx) {
+        const size_t r = static_cast<size_t>(r_idx);
+        const uint64_t begin = offsets[r];
+        const uint64_t end = offsets[r + 1u];
+        if (begin == end) {
+            continue;
+        }
+        std::stable_sort(
+            buckets.data() + begin,
+            buckets.data() + end,
+            [](const ColVal &a, const ColVal &b) { return a.col < b.col; });
+        uint64_t write = begin;
+        uint64_t read = begin;
+        while (read < end) {
+            const int col = buckets[static_cast<size_t>(read)].col;
+            double sum = 0.0;
+            while (read < end && buckets[static_cast<size_t>(read)].col == col) {
+                sum += buckets[static_cast<size_t>(read++)].val;
+            }
+            if (sum != 0.0 || col == static_cast<int>(r)) {
+                buckets[static_cast<size_t>(write++)] = ColVal{col, sum};
+            }
+        }
+        row_nnz[r] = static_cast<int>(write - begin);
+    }
+
+    std::unique_ptr<int[]> I(new int[red_count + 1u]);
+    I[0] = 0;
+    uint64_t total_nnz = 0;
+    for (size_t r = 0; r < red_count; ++r) {
+        total_nnz += static_cast<uint64_t>(row_nnz[r]);
+        if (total_nnz > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+            throw std::overflow_error("periodic reduced Poisson matrix exceeds MFEM int nnz range");
+        }
+        I[r + 1u] = static_cast<int>(total_nnz);
+    }
+    std::unique_ptr<int[]> J(new int[static_cast<size_t>(total_nnz)]);
+    std::unique_ptr<double[]> data(new double[static_cast<size_t>(total_nnz)]);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 256) num_threads(std::min(omp_get_max_threads(), 8)) if (total_nnz >= 250000u)
+#endif
+    for (ptrdiff_t r_idx = 0; r_idx < static_cast<ptrdiff_t>(red_count); ++r_idx) {
+        const size_t r = static_cast<size_t>(r_idx);
+        const int count = row_nnz[r];
+        if (count <= 0) {
+            continue;
+        }
+        const uint64_t src_base = offsets[r];
+        const int dst_base = I[r];
+        for (int k = 0; k < count; ++k) {
+            const auto &entry = buckets[static_cast<size_t>(src_base + static_cast<uint64_t>(k))];
+            J[dst_base + k] = entry.col;
+            data[dst_base + k] = entry.val;
+        }
+    }
+    return new mfem::SparseMatrix(I.release(), J.release(), data.release(), nred, nred, true, true, true);
 }
 
 void reduce_vector_by_periodic_classes(
@@ -114,11 +232,13 @@ void reduce_vector_by_periodic_classes(
     const mfem::Vector &full,
     mfem::Vector &reduced)
 {
-    reduced.SetSize(static_cast<int>(ctx.mesh.periodic_reduced_node_count));
+    const auto &dof_map = ctx.poisson_demag.periodic_potential_reduced_dof;
+    const size_t full_dofs = dof_map.size();
+    reduced.SetSize(static_cast<int>(ctx.poisson_demag.periodic_potential_reduced_dof_count));
     reduced = 0.0;
-    for (uint32_t node = 0; node < ctx.mesh.n_nodes; ++node) {
-        const uint32_t r = ctx.mesh.periodic_reduced_node[static_cast<size_t>(node)];
-        reduced[static_cast<int>(r)] += full[static_cast<int>(node)];
+    for (size_t dof = 0; dof < full_dofs; ++dof) {
+        const uint32_t r = dof_map[dof];
+        reduced[static_cast<int>(r)] += full[static_cast<int>(dof)];
     }
 }
 
@@ -127,14 +247,56 @@ void lift_vector_by_periodic_classes(
     const mfem::Vector &reduced,
     mfem::Vector &full)
 {
-    full.SetSize(static_cast<int>(ctx.mesh.n_nodes));
-    for (uint32_t node = 0; node < ctx.mesh.n_nodes; ++node) {
-        const uint32_t r = ctx.mesh.periodic_reduced_node[static_cast<size_t>(node)];
-        full[static_cast<int>(node)] = reduced[static_cast<int>(r)];
+    const auto &dof_map = ctx.poisson_demag.periodic_potential_reduced_dof;
+    const size_t full_dofs = dof_map.size();
+    full.SetSize(static_cast<int>(full_dofs));
+    for (size_t dof = 0; dof < full_dofs; ++dof) {
+        const uint32_t r = dof_map[dof];
+        full[static_cast<int>(dof)] = reduced[static_cast<int>(r)];
     }
 }
 
 } // namespace
+
+bool initialize_demag_periodic_potential_classes(
+    Context &ctx,
+    const mfem::Mesh &mesh,
+    mfem::FiniteElementSpace &potential_fes,
+    std::string &error)
+{
+    ctx.poisson_demag.periodic_potential_reduced_dof.clear();
+    ctx.poisson_demag.periodic_potential_reduced_dof_count = 0;
+    if (!demag_periodic_poisson_reduction_requested(ctx)) {
+        return true;
+    }
+    std::vector<std::array<double, 3>> vertex_translations;
+    if (!build_periodic_vertex_translations_from_mesh(
+            mesh,
+            ctx.mesh.periodic_reduced_node.data(),
+            ctx.mesh.periodic_reduced_node_count,
+            ctx.mesh.periodic_node_pairs.empty() ? nullptr : ctx.mesh.periodic_node_pairs.data(),
+            ctx.mesh.periodic_node_pairs.size(),
+            vertex_translations,
+            error)) {
+        return false;
+    }
+    std::vector<std::array<double, 3>> dof_translations;
+    if (!build_periodic_potential_dof_classes(
+            mesh,
+            potential_fes,
+            ctx.mesh.periodic_reduced_node.data(),
+            ctx.mesh.periodic_reduced_node_count,
+            vertex_translations,
+            ctx.poisson_demag.periodic_potential_reduced_dof,
+            dof_translations,
+            ctx.poisson_demag.periodic_potential_reduced_dof_count,
+            error)) {
+        ctx.poisson_demag.periodic_potential_reduced_dof.clear();
+        ctx.poisson_demag.periodic_potential_reduced_dof_count = 0;
+        return false;
+    }
+    return true;
+}
 
 bool initialize_demag_periodic_poisson_reduction(
     Context &ctx,
@@ -151,12 +313,23 @@ bool initialize_demag_periodic_poisson_reduction(
         return false;
     }
     const mfem::SparseMatrix &A = *A_full;
-    if (A.Height() != static_cast<int>(ctx.mesh.n_nodes) ||
-        A.Width() != static_cast<int>(ctx.mesh.n_nodes)) {
+    if (ctx.poisson_demag.periodic_potential_reduced_dof.empty() &&
+        ctx.mesh.periodic_reduced_node.size() == static_cast<size_t>(ctx.mesh.n_nodes) &&
+        A.Height() == static_cast<int>(ctx.mesh.n_nodes) &&
+        A.Width() == static_cast<int>(ctx.mesh.n_nodes)) {
+        ctx.poisson_demag.periodic_potential_reduced_dof = ctx.mesh.periodic_reduced_node;
+        ctx.poisson_demag.periodic_potential_reduced_dof_count =
+            ctx.mesh.periodic_reduced_node_count;
+    }
+    const size_t expected_full_dofs = ctx.poisson_demag.periodic_potential_reduced_dof.size();
+    const uint64_t reduced_dof_count = ctx.poisson_demag.periodic_potential_reduced_dof_count;
+    if (expected_full_dofs == 0u || reduced_dof_count == 0u ||
+        A.Height() != static_cast<int>(expected_full_dofs) ||
+        A.Width() != static_cast<int>(expected_full_dofs)) {
         error = "Periodic Poisson operator dimensions (" +
             std::to_string(A.Height()) + "x" + std::to_string(A.Width()) +
-            ") do not match the complete periodic node-class map (" +
-            std::to_string(ctx.mesh.n_nodes) + " nodes)";
+            ") do not match the periodic potential DOF class map (" +
+            std::to_string(expected_full_dofs) + " DOFs)";
         return false;
     }
 
@@ -164,9 +337,9 @@ bool initialize_demag_periodic_poisson_reduction(
         ctx.poisson_demag.periodic_matrix =
             reduce_sparse_matrix_by_periodic_classes(A, ctx);
         ctx.poisson_demag.periodic_rhs =
-            new mfem::Vector(static_cast<int>(ctx.mesh.periodic_reduced_node_count));
+            new mfem::Vector(static_cast<int>(reduced_dof_count));
         auto *periodic_solution =
-            new mfem::Vector(static_cast<int>(ctx.mesh.periodic_reduced_node_count));
+            new mfem::Vector(static_cast<int>(reduced_dof_count));
         *periodic_solution = 0.0;
         ctx.poisson_demag.periodic_solution = periodic_solution;
         ctx.poisson_demag.periodic_workspace =
@@ -193,6 +366,8 @@ void destroy_demag_periodic_poisson_reduction(Context &ctx)
     ctx.poisson_demag.periodic_rhs = nullptr;
     delete static_cast<mfem::Vector *>(ctx.poisson_demag.periodic_solution);
     ctx.poisson_demag.periodic_solution = nullptr;
+    ctx.poisson_demag.periodic_potential_reduced_dof.clear();
+    ctx.poisson_demag.periodic_potential_reduced_dof_count = 0;
     ctx.poisson_demag.periodic_reduced_ready = false;
 }
 
@@ -221,13 +396,13 @@ bool solve_demag_periodic_poisson_reduced(
     reduce_vector_by_periodic_classes(ctx, rhs, *rhs_p);
     // Eliminated (essential) rows of P^T A P carry the prescribed value 0;
     // the device path zeroes the same reduced classes.
+    const auto &dof_map = ctx.poisson_demag.periodic_potential_reduced_dof;
     for (const int tdof : ctx.poisson_demag.ess_tdof_list) {
-        if (tdof < 0 || tdof >= static_cast<int>(ctx.mesh.n_nodes)) {
+        if (tdof < 0 || static_cast<size_t>(tdof) >= dof_map.size()) {
             error = "Periodic Poisson essential potential DOF is out of range";
             return false;
         }
-        (*rhs_p)[static_cast<int>(
-            ctx.mesh.periodic_reduced_node[static_cast<size_t>(tdof)])] = 0.0;
+        (*rhs_p)[static_cast<int>(dof_map[static_cast<size_t>(tdof)])] = 0.0;
     }
 
     const double rel_tol = ctx.demag.solver.relative_tolerance > 0.0

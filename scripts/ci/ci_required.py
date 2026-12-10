@@ -23,6 +23,7 @@ PATH_GATE_IDS = (
     "pypi_build",
     "scoped_mesh_fields",
     "shifted_ksp_true_convergence",
+    "testlab",
 )
 ALL_GATE_IDS = ("bootstrap", *ALWAYS_GATES, *PATH_GATE_IDS)
 CI_TRIGGER_PATHS = {

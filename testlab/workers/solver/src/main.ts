@@ -24,11 +24,22 @@ const environmentIds = envIdsRaw
   .map((v) => v.trim())
   .filter((v) => v.length > 0);
 
+const maxConcurrencyRaw = Number(
+  process.env.FULLMAGVALID_MAX_CONCURRENCY ?? process.env.TESTLAB_MAX_CONCURRENCY ?? "",
+);
+const maxConcurrency =
+  Number.isFinite(maxConcurrencyRaw) && maxConcurrencyRaw >= 1
+    ? Math.floor(maxConcurrencyRaw)
+    : undefined;
+const nodeId = process.env.FULLMAGVALID_NODE_ID?.trim() || undefined;
+
 const loop = createSolverRunnerLoop({
   baseUrl: portalUrl,
   workerId,
   workerToken,
+  nodeId,
   environmentIds: environmentIds.length > 0 ? environmentIds : undefined,
+  maxConcurrency,
   pollIntervalMs: Number.isFinite(pollIntervalMs) ? pollIntervalMs : 1200,
 });
 

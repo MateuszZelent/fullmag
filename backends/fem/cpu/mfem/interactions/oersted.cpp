@@ -8,6 +8,7 @@
 #include "cpu/mfem/interactions/oersted.hpp"
 
 #include "context.hpp"
+#include "gpu/cuda/state/gpu_state.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -73,10 +74,13 @@ const std::vector<double> &materialize_oersted_field(
     Context &ctx,
     double evaluation_time_s)
 {
-    if (!ctx.oersted.has_cylinder) {
+    if (!ctx.oersted.has_cylinder && !ctx.oersted.has_scaled_basis_field) {
         return ctx.oersted.h_xyz;
     }
-    const double scale = oersted_current_scale(ctx, evaluation_time_s);
+    const double scale = ctx.oersted.has_scaled_basis_field
+        ? evaluate_oersted_scaled_envelope(
+              ctx.oersted, evaluation_time_s, ctx.zeeman.stage_start_time_s)
+        : oersted_current_scale(ctx, evaluation_time_s);
     const size_t expected_size = ctx.oersted.h_basis_per_ampere_xyz.size();
     if (ctx.oersted.materialized_valid &&
         ctx.oersted.h_xyz.size() == expected_size &&
@@ -334,6 +338,253 @@ bool configure_oersted_stage_callback(
     ctx.oersted.materialized_time_s = 0.0;
     ctx.oersted.materialized_scale = 0.0;
     ctx.stepper.workspace.fsal_valid = false;
+    return true;
+}
+
+double evaluate_oersted_scaled_envelope(
+    const OerstedRuntimeState &oersted,
+    double evaluation_time_s,
+    double stage_start_time_s)
+{
+    const double time_s = oersted.scaled_envelope_time_origin == FULLMAG_FEM_TIME_STAGE_LOCAL
+        ? evaluation_time_s - stage_start_time_s
+        : evaluation_time_s;
+    switch (oersted.scaled_envelope_kind) {
+    case FULLMAG_FEM_TIME_CONSTANT:
+        return oersted.scaled_envelope_value;
+    case FULLMAG_FEM_TIME_SINUSOIDAL:
+        return oersted.scaled_envelope_offset + oersted.scaled_envelope_amplitude * std::sin(
+            2.0 * M_PI * oersted.scaled_envelope_frequency_hz * time_s +
+            oersted.scaled_envelope_phase_rad);
+    case FULLMAG_FEM_TIME_PULSE:
+        return time_s >= oersted.scaled_envelope_t_on_s && time_s < oersted.scaled_envelope_t_off_s
+            ? oersted.scaled_envelope_amplitude
+            : 0.0;
+    case FULLMAG_FEM_TIME_PIECEWISE_LINEAR: {
+        if (oersted.scaled_envelope_point_times_s.empty()) {
+            return 0.0;
+        }
+        if (time_s <= oersted.scaled_envelope_point_times_s.front()) {
+            return oersted.scaled_envelope_point_values.front();
+        }
+        if (time_s >= oersted.scaled_envelope_point_times_s.back()) {
+            return oersted.scaled_envelope_point_values.back();
+        }
+        const auto upper = std::upper_bound(
+            oersted.scaled_envelope_point_times_s.begin(),
+            oersted.scaled_envelope_point_times_s.end(),
+            time_s);
+        const size_t upper_index = static_cast<size_t>(
+            upper - oersted.scaled_envelope_point_times_s.begin());
+        const size_t lower_index = upper_index - 1u;
+        const double u = (time_s - oersted.scaled_envelope_point_times_s[lower_index]) /
+            (oersted.scaled_envelope_point_times_s[upper_index] -
+             oersted.scaled_envelope_point_times_s[lower_index]);
+        return oersted.scaled_envelope_point_values[lower_index] + u *
+            (oersted.scaled_envelope_point_values[upper_index] -
+             oersted.scaled_envelope_point_values[lower_index]);
+    }
+    case FULLMAG_FEM_TIME_SINC_PULSE: {
+        const double x = oersted.scaled_envelope_bandwidth_hz *
+            (time_s - oersted.scaled_envelope_center_s);
+        const double ax = std::abs(x);
+        const double sinc = ax <= 1.0e-4
+            ? (1.0 - ((M_PI * x) * (M_PI * x)) / 6.0 +
+               (((M_PI * x) * (M_PI * x)) * ((M_PI * x) * (M_PI * x))) / 120.0)
+            : (std::sin(M_PI * x) / (M_PI * x));
+        return oersted.scaled_envelope_offset + oersted.scaled_envelope_amplitude * sinc;
+    }
+    default:
+        return 0.0;
+    }
+}
+
+bool configure_oersted_scaled_field(
+    Context &ctx,
+    const double *basis_h_xyz,
+    uint64_t basis_h_len,
+    const fullmag_fem_sot_envelope_desc *envelope,
+    std::string &error)
+{
+    if (basis_h_xyz == nullptr) {
+        ctx.oersted.has_scaled_basis_field = false;
+        ctx.oersted.scaled_envelope_kind = FULLMAG_FEM_TIME_CONSTANT;
+        ctx.oersted.scaled_envelope_time_origin = FULLMAG_FEM_TIME_ABSOLUTE;
+        ctx.oersted.scaled_envelope_value = 1.0;
+        ctx.oersted.scaled_envelope_point_times_s.clear();
+        ctx.oersted.scaled_envelope_point_values.clear();
+        if (!ctx.oersted.has_cylinder) {
+            ctx.oersted.h_basis_per_ampere_xyz.clear();
+            if (!ctx.oersted.has_explicit_field) {
+                ctx.oersted.h_xyz.clear();
+            }
+        }
+        ctx.oersted.materialized_valid = false;
+        ctx.oersted.scaled_basis_revision += 1;
+        ctx.stepper.workspace.fsal_valid = false;
+        ctx.gpu_state.device.rk.fsal_valid = false;
+        ctx.gpu_state.device.rk.endpoint_valid = false;
+        return true;
+    }
+    if (ctx.oersted.has_cylinder) {
+        error = "scaled Oersted basis field cannot be combined with analytical cylinder";
+        return false;
+    }
+    const uint64_t expected_len = static_cast<uint64_t>(ctx.mesh.n_nodes) * 3ull;
+    if (basis_h_len != expected_len || expected_len == 0u) {
+        error = "scaled Oersted basis field length must equal 3 * n_nodes";
+        return false;
+    }
+    for (uint64_t i = 0; i < basis_h_len; ++i) {
+        if (!std::isfinite(basis_h_xyz[i])) {
+            error = "scaled Oersted basis field contains a non-finite value";
+            return false;
+        }
+    }
+
+    uint32_t kind = FULLMAG_FEM_TIME_CONSTANT;
+    uint32_t time_origin = FULLMAG_FEM_TIME_ABSOLUTE;
+    double value = 1.0;
+    double amplitude = 1.0;
+    double frequency_hz = 0.0;
+    double phase_rad = 0.0;
+    double offset = 0.0;
+    double t_on_s = 0.0;
+    double t_off_s = 0.0;
+    double center_s = 0.0;
+    double bandwidth_hz = 0.0;
+    std::vector<double> point_times;
+    std::vector<double> point_values;
+
+    if (envelope != nullptr) {
+        if (envelope->abi_version != FULLMAG_FEM_SOT_ENVELOPE_ABI_VERSION ||
+            envelope->struct_size < sizeof(fullmag_fem_sot_envelope_desc)) {
+            error = "scaled Oersted envelope ABI version or struct_size is invalid";
+            return false;
+        }
+        if (envelope->time_origin != FULLMAG_FEM_TIME_STAGE_LOCAL &&
+            envelope->time_origin != FULLMAG_FEM_TIME_ABSOLUTE) {
+            error = "scaled Oersted envelope time_origin is invalid";
+            return false;
+        }
+        kind = envelope->kind;
+        time_origin = envelope->time_origin;
+        switch (kind) {
+        case FULLMAG_FEM_TIME_CONSTANT:
+            if (!std::isfinite(envelope->amplitude)) {
+                error = "scaled Oersted constant envelope value must be finite";
+                return false;
+            }
+            value = envelope->amplitude;
+            break;
+        case FULLMAG_FEM_TIME_SINUSOIDAL:
+            if (!std::isfinite(envelope->amplitude) ||
+                !std::isfinite(envelope->frequency_hz) ||
+                !std::isfinite(envelope->phase_rad) ||
+                !std::isfinite(envelope->offset) ||
+                !(envelope->frequency_hz >= 0.0)) {
+                error = "scaled Oersted sinusoidal envelope parameters are invalid";
+                return false;
+            }
+            amplitude = envelope->amplitude;
+            frequency_hz = envelope->frequency_hz;
+            phase_rad = envelope->phase_rad;
+            offset = envelope->offset;
+            break;
+        case FULLMAG_FEM_TIME_PULSE:
+            if (!std::isfinite(envelope->amplitude) ||
+                !std::isfinite(envelope->t_on_s) ||
+                !std::isfinite(envelope->t_off_s) ||
+                !(envelope->t_off_s > envelope->t_on_s)) {
+                error = "scaled Oersted pulse envelope parameters are invalid";
+                return false;
+            }
+            amplitude = envelope->amplitude;
+            t_on_s = envelope->t_on_s;
+            t_off_s = envelope->t_off_s;
+            break;
+        case FULLMAG_FEM_TIME_PIECEWISE_LINEAR:
+            if (envelope->point_count == 0u || envelope->points == nullptr) {
+                error = "scaled Oersted piecewise-linear envelope requires at least one point";
+                return false;
+            }
+            point_times.reserve(static_cast<size_t>(envelope->point_count));
+            point_values.reserve(static_cast<size_t>(envelope->point_count));
+            for (uint64_t i = 0; i < envelope->point_count; ++i) {
+                const auto &pt = envelope->points[i];
+                if (!std::isfinite(pt.time_s) || !std::isfinite(pt.value)) {
+                    error = "scaled Oersted piecewise-linear envelope points must be finite";
+                    return false;
+                }
+                if (i > 0 && !(pt.time_s > envelope->points[i - 1].time_s)) {
+                    error = "scaled Oersted piecewise-linear envelope point times must strictly increase";
+                    return false;
+                }
+                point_times.push_back(pt.time_s);
+                point_values.push_back(pt.value);
+            }
+            break;
+        case FULLMAG_FEM_TIME_SINC_PULSE:
+            if (!std::isfinite(envelope->amplitude) ||
+                !std::isfinite(envelope->center_s) ||
+                !std::isfinite(envelope->bandwidth_hz) ||
+                !std::isfinite(envelope->offset) ||
+                !(envelope->bandwidth_hz > 0.0)) {
+                error = "scaled Oersted sinc envelope parameters are invalid";
+                return false;
+            }
+            amplitude = envelope->amplitude;
+            center_s = envelope->center_s;
+            bandwidth_hz = envelope->bandwidth_hz;
+            offset = envelope->offset;
+            break;
+        default:
+            error = "scaled Oersted envelope kind is unsupported";
+            return false;
+        }
+    }
+
+    ctx.oersted.has_scaled_basis_field = true;
+    ctx.oersted.has_explicit_field = false;
+    ctx.oersted.scaled_envelope_kind = kind;
+    ctx.oersted.scaled_envelope_time_origin = time_origin;
+    ctx.oersted.scaled_envelope_value = value;
+    ctx.oersted.scaled_envelope_amplitude = amplitude;
+    ctx.oersted.scaled_envelope_frequency_hz = frequency_hz;
+    ctx.oersted.scaled_envelope_phase_rad = phase_rad;
+    ctx.oersted.scaled_envelope_offset = offset;
+    ctx.oersted.scaled_envelope_t_on_s = t_on_s;
+    ctx.oersted.scaled_envelope_t_off_s = t_off_s;
+    ctx.oersted.scaled_envelope_center_s = center_s;
+    ctx.oersted.scaled_envelope_bandwidth_hz = bandwidth_hz;
+    ctx.oersted.scaled_envelope_point_times_s = std::move(point_times);
+    ctx.oersted.scaled_envelope_point_values = std::move(point_values);
+    ctx.oersted.h_basis_per_ampere_xyz.assign(
+        basis_h_xyz, basis_h_xyz + static_cast<size_t>(basis_h_len));
+    ctx.oersted.materialized_valid = false;
+    materialize_oersted_field(ctx, ctx.state.current_time);
+    ctx.oersted.scaled_basis_revision += 1;
+    ctx.stepper.workspace.fsal_valid = false;
+    ctx.gpu_state.device.rk.fsal_valid = false;
+    ctx.gpu_state.device.rk.endpoint_valid = false;
+
+    if (ctx.gpu_state.device.lifecycle.allocated) {
+        if (!gpu_state_upload_local_vector_fields_aos(
+                ctx.gpu_state.device,
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr,
+                ctx.oersted.h_basis_per_ampere_xyz.data(),
+                ctx.oersted.h_xyz.data(),
+                nullptr,
+                nullptr,
+                basis_h_len,
+                ctx.transfer_audit.audit,
+                error)) {
+            return false;
+        }
+    }
     return true;
 }
 

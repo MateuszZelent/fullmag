@@ -66,7 +66,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, response, code, message, headers, new_url):
         return None
 
-def get(path, expected_api=None, expected_scope=None, *, payload=None, maximum=MAX_BYTES):
+def get(path, expected_api=None, expected_scope=None, *, payload=None, maximum=MAX_BYTES, response_type=dict):
     headers = {"Accept": "application/json", "Host": "localhost"}
     if expected_api:
         headers["x-fullmag-api-instance"] = expected_api
@@ -92,9 +92,38 @@ def get(path, expected_api=None, expected_scope=None, *, payload=None, maximum=M
         if len(raw) > maximum:
             raise RuntimeError("response_too_large")
     value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
-    if not isinstance(value, dict):
+    if not isinstance(value, response_type):
         raise RuntimeError("response_shape")
     return api_id, value
+
+def approval_log_entries(approvals):
+    entries = []
+    for approval in approvals[:16]:
+        if not isinstance(approval, dict) or approval.get("status") not in {"awaiting_limit_confirmation", "warning"}:
+            continue
+        approval_id = approval.get("id")
+        warnings = approval.get("warnings")
+        if not isinstance(approval_id, str) or not re.fullmatch(r"approval-[0-9a-f]{32}", approval_id) or not isinstance(warnings, list):
+            continue
+        awaiting = approval["status"] == "awaiting_limit_confirmation"
+        for warning in warnings[:16]:
+            if not isinstance(warning, dict) or warning.get("unit") not in {"bytes", "count", "seconds"}:
+                continue
+            label = " ".join(str(warning.get("label", "")).split())[:160]
+            required = warning.get("required_value")
+            threshold = warning.get("threshold_value")
+            available = warning.get("available_value")
+            if not label or type(required) is not int or type(threshold) is not int:
+                continue
+            unit = warning["unit"]
+            message = f"{label}: required {required} {unit}, threshold {threshold} {unit}"
+            if type(available) is int:
+                message += f", available {available} {unit}"
+            message += f". Approval {approval_id}. Settings > Limits & Budgets."
+            if awaiting:
+                message += " Review the approval in Control Room or adjust the policy there. For unattended runs, select Warn only before launching."
+            entries.append({"level": "WARN", "source": "resource_limits", "message": message})
+    return entries
 
 def emit(state, **fields):
     result = {"schema": SCHEMA, "state": state, **fields}
@@ -169,6 +198,15 @@ try:
                         for entry in page if isinstance(entry, dict)]
             except (OSError, ValueError, RuntimeError):
                 logs_unavailable = True
+        if mode == "run":
+            try:
+                _, approvals = get("/v2/sessions/current/workspace/limit-approvals",
+                                   expected_api, active_scope_header, response_type=list)
+                logs.extend(approval_log_entries(approvals))
+            except (OSError, ValueError, RuntimeError):
+                # Older API packages and temporary warning unavailability
+                # must not change the result of observing the exact run.
+                pass
         api_after, after = get(status_path, expected_api, active_scope_header)
         session_after = after.get("session")
         run_after = after.get("run")

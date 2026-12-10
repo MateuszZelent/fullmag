@@ -9,6 +9,7 @@
  */
 
 import {
+  getSavedModeAvailabilityForActiveRun,
   buildDerivedDatasetOwnerKey,
   mapProductKindToDatasetKind,
   type ActiveResultFieldRef,
@@ -54,9 +55,11 @@ import {
   fetchRunScopedDatasetItems,
   fetchRunScopedDatasetManifest,
   fetchRunScopedDatasets,
+  fetchRunScopedEigenSpectrumV2,
   fetchRunScopedFourierSpectrumV1,
   type ControlRoomApiTargetLike,
   type RunScopedDatasetsQuery,
+  type RunScopedFrequencyDomainResource,
   type TrajectoryPostprocessingClient,
   type TrajectoryPostprocessingClientOptions,
 } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
@@ -677,9 +680,14 @@ export function buildModeFieldRef(
 export function selectEigenModeIntoContext(
   mode: EigenModeEntry,
   store: AnalysisContextStore,
+  expectedSourceId?: string,
 ): ActiveResultFieldRef {
-  const sourceId = store.get().activeSource?.id ?? mode.runId ?? "eigensolve";
+  const currentSourceId = store.get().activeSource?.id;
+  const sourceId = expectedSourceId ?? currentSourceId ?? mode.runId ?? "eigensolve";
   const ref = buildModeFieldRef(mode, sourceId);
+  if (expectedSourceId !== undefined && currentSourceId !== expectedSourceId) {
+    return ref;
+  }
   const kVec = ref.kVectorRadPerM;
   store.setActiveResultFieldRef(ref);
   store.patchFocus({
@@ -1029,9 +1037,11 @@ function parseSingleNativeModeRecord(
       ? raw.modeIndex
       : typeof raw.raw_mode_index === "number"
         ? raw.raw_mode_index
-        : typeof raw.display_index === "number"
-          ? raw.display_index
-          : idx;
+        : typeof raw.mode_index === "number"
+          ? raw.mode_index
+          : typeof raw.display_index === "number"
+            ? raw.display_index
+            : idx;
 
   const id =
     typeof raw.id === "string" && raw.id.length > 0
@@ -1283,6 +1293,11 @@ export interface NativeEigenModeLoaderDeps {
   readonly fetchSpectrumV3?: (
     signal?: AbortSignal,
   ) => Promise<FrequencyDomainJsonArtifactResource | null>;
+  readonly fetchSpectrumV2?: (
+    runId: string,
+    query?: RunScopedDatasetsQuery,
+    signal?: AbortSignal,
+  ) => Promise<RunScopedFrequencyDomainResource | null>;
   readonly fetchFourierSpectrumV1?: (
     signal?: AbortSignal,
   ) => Promise<{ readonly status?: string; readonly payload?: unknown } | null>;
@@ -1464,7 +1479,119 @@ export async function loadNativeEigenModesForSource(
             { signal: sig },
           ));
 
-  const catalog = await listDatasets(runId, query, signal);
+  const loadSpectrumV2 =
+    deps.fetchSpectrumV2 ??
+    (deps.fetchDatasets || runId === "current" || runId === "run:current"
+      ? null
+      : (rid: string, q?: RunScopedDatasetsQuery, sig?: AbortSignal) =>
+          fetchRunScopedEigenSpectrumV2(
+            rid,
+            q,
+            deps.client ?? { sessionless: true, ...deps.clientOptions },
+            { signal: sig },
+          ));
+  const loadFourierSpectrumV1 =
+    deps.fetchFourierSpectrumV1 ??
+    (deps.fetchDatasets
+      ? null
+      : async (
+          sig?: AbortSignal,
+        ): Promise<{ readonly status?: string; readonly payload?: unknown } | null> => {
+          const isSavedScoped =
+            source.kind === "saved-run" &&
+            runId !== "current" &&
+            runId !== "run:current";
+          if (isSavedScoped) {
+            return fetchRunScopedFourierSpectrumV1(
+              runId,
+              query,
+              deps.client ?? { sessionless: true, ...deps.clientOptions },
+              { signal: sig },
+            );
+          }
+          if (typeof liveFourierSpectrumV1Fn === "function") {
+            try {
+              const liveRes = await liveFourierSpectrumV1Fn({
+                sessionScopeKey,
+                signal: sig,
+              });
+              if (liveRes?.status === "ready" && liveRes.payload) {
+                return liveRes;
+              }
+            } catch {
+              // Fall through to run-scoped lookup when live route returns 404.
+            }
+          }
+          if (runId !== "current" && runId !== "run:current") {
+            return fetchRunScopedFourierSpectrumV1(
+              runId,
+              query,
+              deps.client ?? { sessionless: true, ...deps.clientOptions },
+              { signal: sig },
+            );
+          }
+          return null;
+        });
+
+  const tryFallbackRunScopedSpectrum = async (): Promise<{
+    readonly datasetId: string | null;
+    readonly modes: EigenModeEntry[];
+  } | null> => {
+    const parseCtx: NativeEigenModeParseContext = {
+      runId,
+      ...(folderPath ? { folderPath } : {}),
+      discretization: source.discretization ?? "fem",
+    };
+
+    if (loadSpectrumV2) {
+      const specV2 = await loadSpectrumV2(runId, query, signal).catch(() => null);
+      if (specV2?.status === "ready" && specV2.payload) {
+        const parsed = parseNativeEigenModesPayload(specV2.payload, parseCtx);
+        if (parsed.length > 0) {
+          return { datasetId: `${runId}:eigen-spectrum.v2`, modes: parsed };
+        }
+      }
+    }
+
+    if (loadFourierSpectrumV1) {
+      const fourierV1 = await loadFourierSpectrumV1(signal).catch(() => null);
+      if (fourierV1?.status === "ready" && fourierV1.payload) {
+        const parsed = parseNativeEigenModesPayload(fourierV1.payload, parseCtx);
+        if (parsed.length > 0) {
+          const availability = getSavedModeAvailabilityForActiveRun(source);
+          const modesWithFieldAvailability = parsed.map((mode) => {
+            const sample = mode.sampleIndex ?? 0;
+            const saved = availability.isModeSaved(mode.modeIndex, sample);
+            if (saved === null) return mode;
+            if (!saved) return { ...mode, hasSpatialVector: false, quantityId: undefined };
+            const samplePart = String(sample).padStart(4, "0");
+            const modePart = String(mode.modeIndex).padStart(4, "0");
+            return {
+              ...mode,
+              hasSpatialVector: true,
+              quantityId: mode.quantityId ?? `analysis:eigen:sample-${samplePart}:mode-${modePart}`,
+            };
+          });
+          return {
+            datasetId: `${runId}:eigen-fourier-spectrum.v1`,
+            modes: modesWithFieldAvailability,
+          };
+        }
+      }
+    }
+
+    return null;
+  };
+
+  let catalog: AnalysisResultDatasetCatalogResource | null = null;
+  let primaryCatalogError: unknown = null;
+  try {
+    catalog = await listDatasets(runId, query, signal);
+  } catch (err: unknown) {
+    if (signal?.aborted) throw err;
+    primaryCatalogError = err;
+  }
+
   const datasets = Array.isArray(catalog?.items) ? catalog.items : [];
   const eigenDatasets = datasets.filter(
     (ds) =>
@@ -1479,6 +1606,13 @@ export async function loadNativeEigenModesForSource(
     eigenDatasets[0];
 
   if (!eigenDataset) {
+    const fallback = await tryFallbackRunScopedSpectrum();
+    if (fallback) {
+      return fallback;
+    }
+    if (primaryCatalogError) {
+      throw primaryCatalogError;
+    }
     return { datasetId: null, modes: [] };
   }
 
@@ -1527,54 +1661,15 @@ export async function loadNativeEigenModesForSource(
     (source.kind === "active-study" && typeof liveSpectrumV3Fn === "function"
       ? (sig?: AbortSignal) => liveSpectrumV3Fn({ sessionScopeKey, signal: sig })
       : null);
-  const loadFourierSpectrumV1 =
-    deps.fetchFourierSpectrumV1 ??
-    (deps.fetchDatasets
-      ? null
-      : async (
-          sig?: AbortSignal,
-        ): Promise<{ readonly status?: string; readonly payload?: unknown } | null> => {
-          const isSavedScoped =
-            source.kind === "saved-run" &&
-            runId !== "current" &&
-            runId !== "run:current";
-          if (isSavedScoped) {
-            return fetchRunScopedFourierSpectrumV1(
-              runId,
-              query,
-              deps.client ?? { sessionless: true, ...deps.clientOptions },
-              { signal: sig },
-            );
-          }
-          if (typeof liveFourierSpectrumV1Fn === "function") {
-            try {
-              const liveRes = await liveFourierSpectrumV1Fn({
-                sessionScopeKey,
-                signal: sig,
-              });
-              if (liveRes?.status === "ready" && liveRes.payload) {
-                return liveRes;
-              }
-            } catch {
-              // Fall through to run-scoped lookup when live route returns 404.
-            }
-          }
-          if (runId !== "current" && runId !== "run:current") {
-            return fetchRunScopedFourierSpectrumV1(
-              runId,
-              query,
-              deps.client ?? { sessionless: true, ...deps.clientOptions },
-              { signal: sig },
-            );
-          }
-          return null;
-        });
 
-  const [manifest, spectrumV3, fourierSpectrumV1] = await Promise.all([
+  const [manifest, spectrumV3, runScopedSpectrumV2, fourierSpectrumV1] = await Promise.all([
     loadManifest
       ? loadManifest(runId, eigenDataset.dataset_id, query, signal).catch(() => null)
       : Promise.resolve(null),
     loadSpectrumV3 ? loadSpectrumV3(signal).catch(() => null) : Promise.resolve(null),
+    !loadSpectrumV3 && loadSpectrumV2
+      ? loadSpectrumV2(runId, query, signal).catch(() => null)
+      : Promise.resolve(null),
     loadFourierSpectrumV1 ? loadFourierSpectrumV1(signal).catch(() => null) : Promise.resolve(null),
   ]);
   const fourierPeaks =
@@ -1593,7 +1688,43 @@ export async function loadNativeEigenModesForSource(
     stageId: resolvedStageId,
     discretization: source.discretization ?? "fem",
   });
-  const modes = enrichModesWithManifestAndSpectrum(rawModes, manifest, spectrumV3, fourierPeaks);
+  if (rawModes.length === 0) {
+    if (runScopedSpectrumV2?.status === "ready" && runScopedSpectrumV2.payload) {
+      const fromV2 = parseNativeEigenModesPayload(runScopedSpectrumV2.payload, {
+        runId,
+        ...(folderPath ? { folderPath } : {}),
+        stageId: resolvedStageId,
+        discretization: source.discretization ?? "fem",
+      });
+      if (fromV2.length > 0) {
+        return {
+          datasetId: eigenDataset.dataset_id,
+          modes: enrichModesWithManifestAndSpectrum(fromV2, manifest, spectrumV3, fourierPeaks),
+        };
+      }
+    }
+    const fallback = await tryFallbackRunScopedSpectrum();
+    if (fallback) {
+      return fallback;
+    }
+  }
+  const enrichmentResource =
+    spectrumV3 ??
+    (runScopedSpectrumV2?.status === "ready" && runScopedSpectrumV2.payload
+      ? ({
+          schema_version: runScopedSpectrumV2.schema_version,
+          status: runScopedSpectrumV2.status,
+          artifact_path: runScopedSpectrumV2.artifact_path,
+          resource_key: runScopedSpectrumV2.resource_key,
+          payload: runScopedSpectrumV2.payload,
+        } as FrequencyDomainJsonArtifactResource)
+      : null);
+  const modes = enrichModesWithManifestAndSpectrum(
+    rawModes,
+    manifest,
+    enrichmentResource,
+    fourierPeaks,
+  );
   return { datasetId: eigenDataset.dataset_id, modes };
 }
 

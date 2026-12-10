@@ -652,11 +652,14 @@ void incompatible_version_and_size_fail_before_backend_allocation() {
     check(ingestion == nullptr, "oversized descriptor must not allocate a plan owner");
 
 #if FULLMAG_FDM_CONTRACT_HAS_CUDA
-    fullmag_fdm_backend *handle =
-        reinterpret_cast<fullmag_fdm_backend *>(static_cast<std::uintptr_t>(0x1));
-    status = fullmag_fdm_backend_create_time_policy_v2_checked(&plan, &handle);
-    check(status == FULLMAG_FDM_ERR_ABI, "backend checked constructor must preserve ABI error");
-    check(handle == nullptr, "ABI rejection must happen before backend allocation");
+    for (auto create : {fullmag_fdm_backend_create_time_policy_v2_checked,
+                        fullmag_fdm_backend_create_time_policy_v2_without_async_preview_checked}) {
+        fullmag_fdm_backend *handle =
+            reinterpret_cast<fullmag_fdm_backend *>(static_cast<std::uintptr_t>(0x1));
+        status = create(&plan, &handle);
+        check(status == FULLMAG_FDM_ERR_ABI, "backend checked constructor must preserve ABI error");
+        check(handle == nullptr, "ABI rejection must happen before backend allocation");
+    }
 #endif
 }
 

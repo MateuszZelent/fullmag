@@ -1552,6 +1552,12 @@ int fullmag_fdm_backend_create_time_policy_v2_checked(
     const fullmag_fdm_plan_desc_v2 *plan,
     fullmag_fdm_backend **out_handle);
 
+/* Same single-grid plan without the asynchronous live-preview pool.
+ * Full field snapshots and synchronous preview reads remain available. */
+int fullmag_fdm_backend_create_time_policy_v2_without_async_preview_checked(
+    const fullmag_fdm_plan_desc_v2 *plan,
+    fullmag_fdm_backend **out_handle);
+
 /**
  * Create a backend handle from the v2 executable FDM plan descriptor.
  *

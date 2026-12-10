@@ -638,6 +638,12 @@ impl CasStore {
         copy_verified_file(&path, hash, expected_length, writer)
     }
 
+    /// Inspect the file length for availability summaries without reading or hashing its payload.
+    pub fn stored_file_length(&self, hash: &str) -> Option<u64> {
+        let metadata = fs::symlink_metadata(self.object_path(hash).ok()?).ok()?;
+        metadata.is_file().then(|| metadata.len())
+    }
+
     /// Check whether an object exists without reading it.
     pub fn contains(&self, hash: &str) -> bool {
         self.object_path(hash)

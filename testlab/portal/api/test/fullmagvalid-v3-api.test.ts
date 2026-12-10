@@ -376,6 +376,7 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       const anisPyBody = (await anisPyRes.json()) as { file: { content: string } };
       assert.match(anisPyBody.file.content, /import fullmag as fm/);
       assert.match(anisPyBody.file.content, /study = fm\.study\("anisenergy_parity_convergence"\)/);
+      assert.match(anisPyBody.file.content, /study\.device\("auto", precision="double"\)/);
       assert.match(anisPyBody.file.content, /film\.alpha = 1\.0/);
       assert.match(anisPyBody.file.content, /film\.alpha = 0\.0/);
       assert.match(anisPyBody.file.content, /study\.stages\.add_run\(/);
@@ -417,7 +418,9 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       const regPyBody = (await regPyRes.json()) as { file: { content: string } };
       assert.match(regPyBody.file.content, /import fullmag as fm/);
       assert.match(regPyBody.file.content, /study = fm\.study\("regional_exchange_spatial_convergence"\)/);
-      assert.match(regPyBody.file.content, /rod\.add_region\(/);
+      assert.match(regPyBody.file.content, /rod\.add_region\(\s*"right_half",/);
+      assert.match(regPyBody.file.content, /right_half\.material\.Ms = MS2/);
+      assert.match(regPyBody.file.content, /right_half\.material\.Aex = A2/);
       assert.doesNotMatch(regPyBody.file.content, /def compute_observables/);
       assert.doesNotMatch(regPyBody.file.content, /from fullmagvalid_harness import/);
 
@@ -430,6 +433,8 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       assert.match(regObsBody.file.content, /energy_relative/);
       assert.match(regObsBody.file.content, /field_relative_l2/);
       assert.match(regObsBody.file.content, /amplitude_relative/);
+      assert.match(regObsBody.file.content, /_fem_quadrature/);
+      assert.match(regObsBody.file.content, /Expected 100 accepted fixed physical RK4 steps at 10 fs/);
 
       // 3. Verify 100% universality for any arbitrary scenario directory (including nested variants/*.py & symlink rejection)
       const customRoot = mkdtempSync(path.join(os.tmpdir(), "fmv-v3-universal-"));

@@ -6,12 +6,17 @@ import { confirmedSessionResourceIdentity, sessionRequestScopeKey, sessionResour
 import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
 import type { CommandContext } from "../commands/commandTypes";
 import type { ProjectArchiveSource } from "./ProjectDocumentController";
+import type { ScriptImportLimitConfirmation } from "./ImportLimitConsent";
 import type { KernelApi } from "../types";
 import { createProjectAuthoringSessionBinding } from "./ProjectAuthoringSessionBinding";
 import { cloneBoundedProjectJsonObject } from "./ProjectDocumentValidation";
 
 /** Import never replaces another workspace, even after a stale Home render. */
-export async function createAndActivateScriptProject(kernel: KernelApi, request: ProjectFromScriptRequest) {
+export async function createAndActivateScriptProject(
+  kernel: KernelApi,
+  request: ProjectFromScriptRequest,
+  confirmImportLimits?: ScriptImportLimitConfirmation,
+) {
   const controller = kernel.projectDocument;
   if (!controller) throw new Error("Project document lifecycle is unavailable.");
   if (controller.getSnapshot().resource?.dirty) throw new Error("Save or close the current project before importing a script.");
@@ -39,7 +44,7 @@ export async function createAndActivateScriptProject(kernel: KernelApi, request:
     assertCurrent();
     registry.clear();
     kernel.authoringHistory?.clear();
-  } });
+  } }, confirmImportLimits);
   } finally {
     guard.release();
   }

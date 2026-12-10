@@ -633,8 +633,18 @@ export function ScenarioHistoryTab(props: ScenarioHistoryTabProps) {
                           )}
                           <div style={{ fontSize: 10, color: "var(--fm-text-muted)" }}>
                             {item.requested_by}
-                            {item.machine_id ? ` · ${item.machine_id}` : ""}
+                            {item.host_node_id || item.machine_id
+                              ? ` · ${item.host_node_id ?? item.machine_id}`
+                              : ""}
                           </div>
+                          {item.gpu_model || item.gpu_uuid ? (
+                            <div
+                              style={{ fontSize: 10, color: "var(--fm-text-muted)", fontFamily: "var(--fm-font-mono)" }}
+                              title={item.gpu_uuid ?? undefined}
+                            >
+                              {item.gpu_model ?? "GPU"} ({item.gpu_uuid ?? "—"})
+                            </div>
+                          ) : null}
                         </td>
                         <td>
                           <span className={`tl-pill ${verdictPillClass(item.verdict)}`}>

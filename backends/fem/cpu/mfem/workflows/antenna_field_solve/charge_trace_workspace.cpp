@@ -57,6 +57,26 @@ private:
     mfem::Coefficient &source_;
 };
 
+// Strictly host-resident CSR matvec so ChargeTraceWorkspace::Impl::solve stays
+// immune to an active CUDA mfem::Device (and avoids lazy device-flag mutation
+// on the shared const matrix_).
+void host_sparse_mult(const mfem::SparseMatrix &matrix, const mfem::Vector &x, mfem::Vector &y)
+{
+    const int rows = matrix.Height();
+    const int *row_ptr = matrix.HostReadI();
+    const int *col_idx = matrix.HostReadJ();
+    const double *values = matrix.HostReadData();
+    const double *xp = x.HostRead();
+    double *yp = y.HostWrite();
+    for (int row = 0; row < rows; ++row) {
+        double sum = 0.0;
+        for (int entry = row_ptr[row]; entry < row_ptr[row + 1]; ++entry) {
+            sum += values[entry] * xp[col_idx[entry]];
+        }
+        yp[row] = sum;
+    }
+}
+
 } // namespace
 
 class ChargeTraceWorkspace::Impl {
@@ -409,6 +429,7 @@ std::shared_ptr<const ChargeTraceSolution> ChargeTraceWorkspace::Impl::solve(
     const int free_count = free_count_;
     const auto &matrix = *matrix_;
     mfem::Vector potential(count);
+    potential.UseDevice(false);
     for (int dof = 0; dof < count; ++dof) {
         const auto fixed_value = fixed.find(trace.full_to_reduced[static_cast<std::size_t>(dof)]);
         potential[dof] = trace.lift_v[static_cast<std::size_t>(dof)] +
@@ -416,8 +437,11 @@ std::shared_ptr<const ChargeTraceSolution> ChargeTraceWorkspace::Impl::solve(
         if (!std::isfinite(potential[dof])) throw std::invalid_argument("charge trace base potential overflow");
     }
     mfem::Vector action(count);
-    matrix.Mult(potential, action);
+    action.UseDevice(false);
+    host_sparse_mult(matrix, potential, action);
     mfem::Vector rhs(free_count), solution(free_count);
+    rhs.UseDevice(false);
+    solution.UseDevice(false);
     rhs = 0.0;
     solution = 0.0;
     // Diagnostics only: solver internal norm is not the independent component norm.
@@ -456,7 +480,7 @@ std::shared_ptr<const ChargeTraceSolution> ChargeTraceWorkspace::Impl::solve(
             const int max_correction_sweeps = std::min(8, request.maximum_iterations);
             while (cg_correction_solves < max_correction_sweeps &&
                    cg_iterations < request.maximum_iterations) {
-                matrix.Mult(potential, action);
+                host_sparse_mult(matrix, potential, action);
                 std::vector<long double> reactions(static_cast<std::size_t>(trace.reduced_size), 0.0L);
                 bool finite = true;
                 for (int dof = 0; dof < count; ++dof) {
@@ -466,6 +490,8 @@ std::shared_ptr<const ChargeTraceSolution> ChargeTraceWorkspace::Impl::solve(
                 }
                 std::map<int, std::pair<long double, long double>> norms_by_component;
                 mfem::Vector correction_rhs(free_count), correction(free_count);
+                correction_rhs.UseDevice(false);
+                correction.UseDevice(false);
                 for (int reduced = 0; reduced < trace.reduced_size; ++reduced) {
                     const int index = free_index[static_cast<std::size_t>(reduced)];
                     if (index < 0) continue;
@@ -537,7 +563,7 @@ std::shared_ptr<const ChargeTraceSolution> ChargeTraceWorkspace::Impl::solve(
             throw std::runtime_error("charge trace solution lost a component gauge");
         }
     }
-    matrix.Mult(potential, action);
+    host_sparse_mult(matrix, potential, action);
     std::vector<long double> quotient_reactions(static_cast<std::size_t>(trace.reduced_size), 0.0L);
     for (int dof = 0; dof < count; ++dof) {
         if (!std::isfinite(potential[dof]) || !std::isfinite(action[dof])) {

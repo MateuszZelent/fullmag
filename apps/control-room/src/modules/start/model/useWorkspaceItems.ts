@@ -155,6 +155,11 @@ function useFocusRefetch(refetch: () => void, enabled: boolean): void {
   }, [enabled]);
 }
 
+/** Shares the workspace list's focus and visibility refresh policy with related resources. */
+export function useWorkspaceFocusRefetch(refetch: () => void, enabled: boolean): void {
+  useFocusRefetch(refetch, enabled);
+}
+
 export interface WorkspaceItemsController {
   readonly state: WorkspaceApiListState;
   /** Result of the last action, for an aria-live region. */

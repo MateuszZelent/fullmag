@@ -9304,6 +9304,44 @@ mod tests {
     }
 
     #[test]
+    fn oersted_binding_does_not_make_cpu_charge_or_spin_transport_a_gpu_solver() {
+        let (mesh, segments, parts) = fem_mesh_fixture();
+        let mut problem = fem_problem();
+        problem.backend_policy.requested_backend = BackendTarget::Fem;
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".into(),
+            serde_json::json!({"device": "gpu"}),
+        );
+        problem.energy_terms.push(EnergyTermIR::OerstedField {
+            id: Some("oersted:charge".into()),
+            model: OerstedFieldModelIR::FromCurrentSolution,
+            source: "charge".into(),
+            realization: None,
+        });
+        let CurrentModuleIR::CurrentTransport { definition: Some(charge), .. } =
+            &mut problem.current_modules[0] else { panic!("charge fixture") };
+        charge.conservative_current_view = Some(cube_closed_current_view(&mesh));
+        for assignment in &mut problem.spin_transport_modules[0].materials {
+            assignment.material.polarization_p = 0.0;
+            assignment.material.theta_sh = 0.0;
+        }
+        let resolve_spin = |p: &ProblemIR| {
+            resolve_m1_fem_spin_transport(p, &mesh, &segments, &parts, &[[0.0, 0.0, 1.0]; 8], 8.0e5, 2.211e5)
+        };
+        problem.spin_transport_modules[0].requested_execution.device = ExecutionDevice::Cpu;
+        let split = resolve_spin(&problem).expect("explicit CPU source in a GPU RK study");
+        assert_eq!(split[0].requested_execution.device, ExecutionDevice::Cpu);
+        assert_eq!(split[0].resolved_device, ExecutionDevice::Cpu);
+        problem.spin_transport_modules[0].requested_execution.device = ExecutionDevice::Gpu;
+        let spin_error = resolve_spin(&problem).expect_err("no GPU conforming charge/spin solver");
+        assert!(spin_error.reasons.iter().any(|reason| reason.contains("requested GPU")));
+        problem.spin_transport_modules.clear();
+        let charge_error = resolve_fem_charge_only_transport(&problem, &mesh, &segments, &parts, false)
+            .expect_err("standalone charge follows the requested GPU study device");
+        assert!(charge_error.reasons.iter().any(|reason| reason.contains("requested GPU")));
+    }
+
+    #[test]
     fn fem_gpu_transport_request_fails_closed_without_cpu_rebinding() {
         let (mesh, segments, parts) = fem_mesh_fixture();
         let mut problem = fem_problem();
