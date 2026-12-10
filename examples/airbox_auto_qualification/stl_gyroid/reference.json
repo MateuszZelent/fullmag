@@ -1,0 +1,246 @@
+{
+  "23": {
+    "sha256": "6c0d4258eb0cdc2515b746dde097424cff7156ddc3de8fb56edbede7c86fe981",
+    "measurements": {
+      "wall_all": {
+        "count": 219,
+        "min_nm": 0.9975815811100375,
+        "base_nm": 1.173672324900641,
+        "target_nm": 0.7609635969815274,
+        "curvature": 191,
+        "wrong_segments": 1,
+        "wrong_centers": 0,
+        "wrong_samples": 4
+      },
+      "wall_candidate": {
+        "count": 218,
+        "min_nm": 2.233540519104553,
+        "base_nm": 1.1737881557996357,
+        "target_nm": 0.7614407134891202,
+        "curvature": 190,
+        "wrong_segments": 0,
+        "wrong_centers": 0,
+        "wrong_samples": 0
+      },
+      "wall_review": {
+        "count": 1,
+        "min_nm": 0.9975815811100375,
+        "base_nm": 0.3325271937033458,
+        "target_nm": 0.24343136783695113,
+        "curvature": 1,
+        "wrong_segments": 1,
+        "wrong_centers": 0,
+        "wrong_samples": 4
+      },
+      "channel_all": {
+        "count": 85,
+        "min_nm": 0.014603433800961477,
+        "base_nm": 3.6712976892052454,
+        "target_nm": 3.6712976892052454,
+        "curvature": 0,
+        "wrong_segments": 7,
+        "wrong_centers": 7,
+        "wrong_samples": 63
+      },
+      "channel_candidate": {
+        "count": 78,
+        "min_nm": 7.295384640195303,
+        "base_nm": 3.695781697356221,
+        "target_nm": 3.695781697356221,
+        "curvature": 0,
+        "wrong_segments": 0,
+        "wrong_centers": 0,
+        "wrong_samples": 0
+      },
+      "channel_review": {
+        "count": 7,
+        "min_nm": 0.014603433800961477,
+        "base_nm": 0.01829350884548699,
+        "target_nm": 0.01829350884548699,
+        "curvature": 0,
+        "wrong_segments": 7,
+        "wrong_centers": 7,
+        "wrong_samples": 63
+      }
+    },
+    "invalid_input_tests": {
+      "missing_face": "Every edge must have exactly two faces",
+      "local_flip": "STL shell has inconsistent face winding",
+      "duplicate_face": "Every edge must have exactly two faces"
+    }
+  },
+  "35": {
+    "sha256": "fac75f73a20e52d5262dd23400459dd202305ea4a262adf2a04bb52bb5db6383",
+    "measurements": {
+      "wall_all": {
+        "count": 177,
+        "min_nm": 2.9929840669908536,
+        "base_nm": 1.1577769461264962,
+        "target_nm": 0.7917600651057335,
+        "curvature": 143,
+        "wrong_segments": 0,
+        "wrong_centers": 0,
+        "wrong_samples": 0
+      },
+      "wall_candidate": {
+        "count": 177,
+        "min_nm": 2.9929840669908536,
+        "base_nm": 1.1577769461264962,
+        "target_nm": 0.7917600651057335,
+        "curvature": 143,
+        "wrong_segments": 0,
+        "wrong_centers": 0,
+        "wrong_samples": 0
+      },
+      "channel_all": {
+        "count": 60,
+        "min_nm": 13.89194070575747,
+        "base_nm": 3.7433764729962125,
+        "target_nm": 3.7433764729962125,
+        "curvature": 0,
+        "wrong_segments": 0,
+        "wrong_centers": 0,
+        "wrong_samples": 0
+      },
+      "channel_candidate": {
+        "count": 60,
+        "min_nm": 13.89194070575747,
+        "base_nm": 3.7433764729962125,
+        "target_nm": 3.7433764729962125,
+        "curvature": 0,
+        "wrong_segments": 0,
+        "wrong_centers": 0,
+        "wrong_samples": 0
+      }
+    },
+    "validation": {
+      "wall_all": {
+        "count": 246,
+        "min_nm": 2.999203782163202,
+        "base_nm": 1.1451995752263702,
+        "target_nm": 0.8954157725001308,
+        "curvature": 191,
+        "wrong_segments": 0,
+        "wrong_centers": 0,
+        "wrong_samples": 0
+      },
+      "wall_candidate": {
+        "count": 246,
+        "min_nm": 2.999203782163202,
+        "base_nm": 1.1451995752263702,
+        "target_nm": 0.8954157725001308,
+        "curvature": 191,
+        "wrong_segments": 0,
+        "wrong_centers": 0,
+        "wrong_samples": 0
+      },
+      "channel_all": {
+        "count": 95,
+        "min_nm": 14.164367860711943,
+        "base_nm": 3.738053132728298,
+        "target_nm": 3.738053132728298,
+        "curvature": 0,
+        "wrong_segments": 0,
+        "wrong_centers": 0,
+        "wrong_samples": 0
+      },
+      "channel_candidate": {
+        "count": 95,
+        "min_nm": 14.164367860711943,
+        "base_nm": 3.738053132728298,
+        "target_nm": 3.738053132728298,
+        "curvature": 0,
+        "wrong_segments": 0,
+        "wrong_centers": 0,
+        "wrong_samples": 0
+      }
+    }
+  },
+  "47": {
+    "sha256": "f1055a7352983899d6248a03c59ff0e76ccc155fdd0c292160d344b599573786",
+    "measurements": {
+      "wall_all": {
+        "count": 179,
+        "min_nm": 2.982091499191141,
+        "base_nm": 1.1445518260625278,
+        "target_nm": 0.9224581082757065,
+        "curvature": 135,
+        "wrong_segments": 0,
+        "wrong_centers": 0,
+        "wrong_samples": 0
+      },
+      "wall_candidate": {
+        "count": 179,
+        "min_nm": 2.982091499191141,
+        "base_nm": 1.1445518260625278,
+        "target_nm": 0.9224581082757065,
+        "curvature": 135,
+        "wrong_segments": 0,
+        "wrong_centers": 0,
+        "wrong_samples": 0
+      },
+      "channel_all": {
+        "count": 73,
+        "min_nm": 14.17648796825214,
+        "base_nm": 3.7364683843065656,
+        "target_nm": 3.7364683843065656,
+        "curvature": 0,
+        "wrong_segments": 0,
+        "wrong_centers": 0,
+        "wrong_samples": 0
+      },
+      "channel_candidate": {
+        "count": 73,
+        "min_nm": 14.17648796825214,
+        "base_nm": 3.7364683843065656,
+        "target_nm": 3.7364683843065656,
+        "curvature": 0,
+        "wrong_segments": 0,
+        "wrong_centers": 0,
+        "wrong_samples": 0
+      }
+    },
+    "validation": {
+      "wall_all": {
+        "count": 251,
+        "min_nm": 3.005753354387066,
+        "base_nm": 1.1280851853308413,
+        "target_nm": 0.9180431830431561,
+        "curvature": 177,
+        "wrong_segments": 0,
+        "wrong_centers": 0,
+        "wrong_samples": 0
+      },
+      "wall_candidate": {
+        "count": 251,
+        "min_nm": 3.005753354387066,
+        "base_nm": 1.1280851853308413,
+        "target_nm": 0.9180431830431561,
+        "curvature": 177,
+        "wrong_segments": 0,
+        "wrong_centers": 0,
+        "wrong_samples": 0
+      },
+      "channel_all": {
+        "count": 93,
+        "min_nm": 14.223507238504984,
+        "base_nm": 3.7207491145797884,
+        "target_nm": 3.7207491145797884,
+        "curvature": 0,
+        "wrong_segments": 0,
+        "wrong_centers": 0,
+        "wrong_samples": 0
+      },
+      "channel_candidate": {
+        "count": 93,
+        "min_nm": 14.223507238504984,
+        "base_nm": 3.7207491145797884,
+        "target_nm": 3.7207491145797884,
+        "curvature": 0,
+        "wrong_segments": 0,
+        "wrong_centers": 0,
+        "wrong_samples": 0
+      }
+    }
+  }
+}

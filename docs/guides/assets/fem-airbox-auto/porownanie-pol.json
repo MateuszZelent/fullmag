@@ -1,0 +1,53 @@
+{
+  "bilayer": {
+    "run_ids": [
+      "run-live-a6add3fa358df2e2f9d20ff3d62cbc68b118add59da2e5031536437213d01af2",
+      "run-live-6137b4c265afc93d19e1f232fb3617a038f894d66be27644e3191d3555f5a613"
+    ],
+    "clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "topology": "sha256:fea65c4caa79d475dd8dc3fbfac167bb38ad25f602ecc5387dfb973e200e23a9",
+    "total_nodes": 13720,
+    "magnetic_active_nodes": 6491,
+    "max_abs_delta_all_nodes_Apm": 3.2152248323117814e-06,
+    "max_abs_delta_active_nodes_Apm": 3.2152248323117814e-06,
+    "rms_delta_active_nodes_Apm": 2.8528181757524347e-07
+  },
+  "curved_shells": {
+    "run_ids": [
+      "run-live-4b6139efa042a921b03a1fd91c883f500bb826b830c2556ab7aaf9f6053094c7",
+      "run-live-3fa809513e2aa5e847c0e737a3d121d009168ce8c7e6991e6b3e9ad9ae56640e"
+    ],
+    "clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "topology": "sha256:807017b49139bd9131b7fc32f432177a9bf6dd66faa2250af97775346385f682",
+    "total_nodes": 40198,
+    "magnetic_active_nodes": 16997,
+    "max_abs_delta_all_nodes_Apm": 4.577798042511265e-06,
+    "max_abs_delta_active_nodes_Apm": 4.577798042511265e-06,
+    "rms_delta_active_nodes_Apm": 3.506701639566868e-07
+  },
+  "perforated": {
+    "run_ids": [
+      "run-live-6f133d14e23133e8ec14b41e4f9454035241c85f550f43bb9e904c0776666201",
+      "run-live-54f2af6100caa7dfc88a5770465dfc0381e4931b4a0aca9fbca75552545e264e"
+    ],
+    "clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "topology": "sha256:e1924518d410e4186ccc5f3d9aacb86cef4438a02bf27e7b1aa15248e3b34110",
+    "total_nodes": 42404,
+    "magnetic_active_nodes": 30734,
+    "max_abs_delta_all_nodes_Apm": 6.711671944721675e-06,
+    "max_abs_delta_active_nodes_Apm": 6.711671944721675e-06,
+    "rms_delta_active_nodes_Apm": 3.794755902410275e-07
+  }
+}

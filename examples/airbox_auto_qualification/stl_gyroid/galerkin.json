@@ -1,0 +1,250 @@
+{
+  "sha256": "f1055a7352983899d6248a03c59ff0e76ccc155fdd0c292160d344b599573786",
+  "manufactured_max_error": 3.108624468950438e-14,
+  "variants": {
+    "7": {
+      "80": {
+        "wall": {
+          "correction_rms_Apm": 1858.5986449886987,
+          "difference_to_FV_Apm": 5.215548398502329,
+          "from_120_rms_Apm": 1333.123412690761
+        },
+        "channel": {
+          "correction_rms_Apm": 1821.8464153840098,
+          "difference_to_FV_Apm": 5.044167031810829,
+          "from_120_rms_Apm": 1296.597445423027
+        },
+        "control_wall": {
+          "correction_rms_Apm": 1814.6789408718423,
+          "difference_to_FV_Apm": 4.994513893596397,
+          "from_120_rms_Apm": 1290.2688812056447
+        },
+        "control_channel": {
+          "correction_rms_Apm": 1793.3626901659416,
+          "difference_to_FV_Apm": 4.460273603429123,
+          "from_120_rms_Apm": 1269.0094968004391
+        }
+      },
+      "120": {
+        "wall": {
+          "correction_rms_Apm": 526.5392769848603,
+          "difference_to_FV_Apm": 3.32683151632704,
+          "from_120_rms_Apm": 0.0
+        },
+        "channel": {
+          "correction_rms_Apm": 525.5825104830777,
+          "difference_to_FV_Apm": 4.048157700381234,
+          "from_120_rms_Apm": 0.0
+        },
+        "control_wall": {
+          "correction_rms_Apm": 524.6271076987002,
+          "difference_to_FV_Apm": 4.214295669090816,
+          "from_120_rms_Apm": 0.0
+        },
+        "control_channel": {
+          "correction_rms_Apm": 524.4154442860566,
+          "difference_to_FV_Apm": 4.482867663747109,
+          "from_120_rms_Apm": 0.0
+        }
+      },
+      "160": {
+        "wall": {
+          "correction_rms_Apm": 220.5864228008004,
+          "difference_to_FV_Apm": 1.939791673745435,
+          "from_120_rms_Apm": 306.007531280565
+        },
+        "channel": {
+          "correction_rms_Apm": 221.22389686382323,
+          "difference_to_FV_Apm": 2.340870896754205,
+          "from_120_rms_Apm": 304.3737012620468
+        },
+        "control_wall": {
+          "correction_rms_Apm": 220.93301745253808,
+          "difference_to_FV_Apm": 2.317368851395112,
+          "from_120_rms_Apm": 303.70681084489155
+        },
+        "control_channel": {
+          "correction_rms_Apm": 221.33534082696696,
+          "difference_to_FV_Apm": 2.662896600734891,
+          "from_120_rms_Apm": 303.08384907355116
+        }
+      },
+      "200": {
+        "wall": {
+          "correction_rms_Apm": 112.94757448942134,
+          "difference_to_FV_Apm": 1.1602658513918986,
+          "from_120_rms_Apm": 413.632270089509
+        },
+        "channel": {
+          "correction_rms_Apm": 113.3350328226677,
+          "difference_to_FV_Apm": 1.3922298995542997,
+          "from_120_rms_Apm": 412.25949241695355
+        },
+        "control_wall": {
+          "correction_rms_Apm": 113.22870099181206,
+          "difference_to_FV_Apm": 1.3687906045268998,
+          "from_120_rms_Apm": 411.4092365021604
+        },
+        "control_channel": {
+          "correction_rms_Apm": 113.44133011584343,
+          "difference_to_FV_Apm": 1.5636135443978278,
+          "from_120_rms_Apm": 410.9772687981743
+        }
+      },
+      "240": {
+        "wall": {
+          "correction_rms_Apm": 65.43901555704227,
+          "difference_to_FV_Apm": 0.752644345685262,
+          "from_120_rms_Apm": 461.12786582028076
+        },
+        "channel": {
+          "correction_rms_Apm": 65.63952680843244,
+          "difference_to_FV_Apm": 0.8800258216632705,
+          "from_120_rms_Apm": 459.95161854636854
+        },
+        "control_wall": {
+          "correction_rms_Apm": 65.59441605325456,
+          "difference_to_FV_Apm": 0.8693576542105724,
+          "from_120_rms_Apm": 459.0407497167654
+        },
+        "control_channel": {
+          "correction_rms_Apm": 65.69841946930511,
+          "difference_to_FV_Apm": 0.9695619581023317,
+          "from_120_rms_Apm": 458.7193334497119
+        }
+      }
+    },
+    "13": {
+      "80": {
+        "wall": {
+          "correction_rms_Apm": 1860.262156479085,
+          "difference_to_FV_Apm": 1.1364748030645628,
+          "difference_to_p7_Apm": 5.330256628572223,
+          "from_120_rms_Apm": 1335.0107436101837
+        },
+        "channel": {
+          "correction_rms_Apm": 1821.7321641221906,
+          "difference_to_FV_Apm": 1.2951799995266355,
+          "difference_to_p7_Apm": 4.695311502218319,
+          "from_120_rms_Apm": 1298.586348033302
+        },
+        "control_wall": {
+          "correction_rms_Apm": 1815.1635045319895,
+          "difference_to_FV_Apm": 1.157729469050553,
+          "difference_to_p7_Apm": 5.117143236823,
+          "from_120_rms_Apm": 1292.6448660899196
+        },
+        "control_channel": {
+          "correction_rms_Apm": 1791.8410173678676,
+          "difference_to_FV_Apm": 1.2588630203096587,
+          "difference_to_p7_Apm": 3.8042418687050774,
+          "from_120_rms_Apm": 1271.0775745508884
+        }
+      },
+      "120": {
+        "wall": {
+          "correction_rms_Apm": 526.3647472097933,
+          "difference_to_FV_Apm": 0.41480118502754565,
+          "difference_to_p7_Apm": 3.360634763976288,
+          "from_120_rms_Apm": 0.0
+        },
+        "channel": {
+          "correction_rms_Apm": 523.4923986948601,
+          "difference_to_FV_Apm": 0.5018021715656157,
+          "difference_to_p7_Apm": 3.7640307119142515,
+          "from_120_rms_Apm": 0.0
+        },
+        "control_wall": {
+          "correction_rms_Apm": 522.765530636359,
+          "difference_to_FV_Apm": 0.47473064367250295,
+          "difference_to_p7_Apm": 4.011778067484293,
+          "from_120_rms_Apm": 0.0
+        },
+        "control_channel": {
+          "correction_rms_Apm": 520.8319895276651,
+          "difference_to_FV_Apm": 0.5131020039021074,
+          "difference_to_p7_Apm": 4.030568304128572,
+          "from_120_rms_Apm": 0.0
+        }
+      },
+      "160": {
+        "wall": {
+          "correction_rms_Apm": 219.75141206824858,
+          "difference_to_FV_Apm": 0.20479204216791783,
+          "difference_to_p7_Apm": 1.8595046094803398,
+          "from_120_rms_Apm": 306.66552789841097
+        },
+        "channel": {
+          "correction_rms_Apm": 219.4963251664438,
+          "difference_to_FV_Apm": 0.22506657409877073,
+          "difference_to_p7_Apm": 2.1626624405036394,
+          "from_120_rms_Apm": 304.0104678902787
+        },
+        "control_wall": {
+          "correction_rms_Apm": 219.28217357300875,
+          "difference_to_FV_Apm": 0.22138376489605296,
+          "difference_to_p7_Apm": 2.151015734122467,
+          "from_120_rms_Apm": 303.49511511165474
+        },
+        "control_channel": {
+          "correction_rms_Apm": 218.9794388862331,
+          "difference_to_FV_Apm": 0.23058395299036644,
+          "difference_to_p7_Apm": 2.4414684180560964,
+          "from_120_rms_Apm": 301.85566747724914
+        }
+      },
+      "200": {
+        "wall": {
+          "correction_rms_Apm": 112.17641278487226,
+          "difference_to_FV_Apm": 0.11325098610386146,
+          "difference_to_p7_Apm": 1.0859732898064058,
+          "from_120_rms_Apm": 414.226281340134
+        },
+        "channel": {
+          "correction_rms_Apm": 112.16825363925496,
+          "difference_to_FV_Apm": 0.1194088543760932,
+          "difference_to_p7_Apm": 1.2848435439426362,
+          "from_120_rms_Apm": 411.3349554951675
+        },
+        "control_wall": {
+          "correction_rms_Apm": 112.08995131231035,
+          "difference_to_FV_Apm": 0.11685969296584728,
+          "difference_to_p7_Apm": 1.2651048061652663,
+          "from_120_rms_Apm": 410.68457309271076
+        },
+        "control_channel": {
+          "correction_rms_Apm": 112.01629792385185,
+          "difference_to_FV_Apm": 0.12012519336205847,
+          "difference_to_p7_Apm": 1.4454158641805812,
+          "from_120_rms_Apm": 408.81809564395945
+        }
+      },
+      "240": {
+        "wall": {
+          "correction_rms_Apm": 64.84779428392754,
+          "difference_to_FV_Apm": 0.06680789845985875,
+          "difference_to_p7_Apm": 0.6965941447232243,
+          "from_120_rms_Apm": 461.5423334264749
+        },
+        "channel": {
+          "correction_rms_Apm": 64.86185751355016,
+          "difference_to_FV_Apm": 0.06904351547495789,
+          "difference_to_p7_Apm": 0.8148609552346444,
+          "from_120_rms_Apm": 458.63794275758517
+        },
+        "control_wall": {
+          "correction_rms_Apm": 64.82848028243495,
+          "difference_to_FV_Apm": 0.06914195010713062,
+          "difference_to_p7_Apm": 0.8040489083799336,
+          "from_120_rms_Apm": 457.9432676352688
+        },
+        "control_channel": {
+          "correction_rms_Apm": 64.80456125681916,
+          "difference_to_FV_Apm": 0.07030326569983573,
+          "difference_to_p7_Apm": 0.8998879811435293,
+          "from_120_rms_Apm": 456.0290978383224
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,496 @@
+[
+  {
+    "run_id": "run-live-336e9c02c5b6095c7769e711c94481d22ab811b1e30bc04c0304f4ca7d825bdf-1",
+    "solver_run_id": "run-live-336e9c02c5b6095c7769e711c94481d22ab811b1e30bc04c0304f4ca7d825bdf",
+    "folder": "solver/run-live-336e9c02c5b6095c7769e711c94481d22ab811b1e30bc04c0304f4ca7d825bdf/",
+    "script": "native/airbox_bilayer_cpu.py",
+    "native_zarr_prefix": "native/airbox_bilayer_cpu.zarr/run-live-336e9c02c5b6095c7769e711c94481d22ab811b1e30bc04c0304f4ca7d825bdf/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/01-FEM-CPU-GPU-13-przebiegow.tar.gz",
+    "topology": "sha256:fea65c4caa79d475dd8dc3fbfac167bb38ad25f602ecc5387dfb973e200e23a9",
+    "nodes": 13720,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-ad3c96997d796499d1d3be089a7821084a6d37006947347be09196fd520f2953.f64le",
+      "H_ex": "accepted-observable-H_ex-4ad5d385fa8734a153a64317d811af4fb9d828f9b0b127af7737d9d3ef0b68e4.f64le",
+      "H_demag": "accepted-observable-H_demag-04a8cfa63be38fc8bab2070ec852876dc803a503e8a4a3ebd63bc9948540c309.f64le",
+      "H_eff": "accepted-observable-H_eff-a418f69ffbaf60b87aca6f299b8dfd3a811bb97bfc88dfab2c4fe822eb917759.f64le",
+      "torque": "accepted-observable-torque-4aed48c1265a37a37f0dafe9db524c4d6be5033c65930fd3cd450085a0ade9fa.f64le",
+      "eden_ex": "accepted-observable-eden_ex-391dd7094724d2e69aee805ad3e36dc281555b8cb4ec05b6bb42cee6842983f2.f64le",
+      "eden_demag": "accepted-observable-eden_demag-551923ded2b7b7e37acde413ed86b6264f985f740ac45ec393bf2f99bb0fcde0.f64le",
+      "eden_total": "accepted-observable-eden_total-bf3e72f59c8bc1e3a94e9d88998dbd865f03342d39a004224c016197c5189243.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": false
+  },
+  {
+    "run_id": "run-live-d78679389667b369858eb86728054a8b5b1a5cb507400ee4d05b08b44b8656d9-1",
+    "solver_run_id": "run-live-d78679389667b369858eb86728054a8b5b1a5cb507400ee4d05b08b44b8656d9",
+    "folder": "solver/run-live-d78679389667b369858eb86728054a8b5b1a5cb507400ee4d05b08b44b8656d9/",
+    "script": "native/airbox_bilayer_cpu.py",
+    "native_zarr_prefix": "native/airbox_bilayer_cpu.zarr/run-live-d78679389667b369858eb86728054a8b5b1a5cb507400ee4d05b08b44b8656d9/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/01-FEM-CPU-GPU-13-przebiegow.tar.gz",
+    "topology": "sha256:fea65c4caa79d475dd8dc3fbfac167bb38ad25f602ecc5387dfb973e200e23a9",
+    "nodes": 13720,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-261c402331b045f771c987d488b5ad424e1b833e652f20e2278766cbcdab943c.f64le",
+      "H_ex": "accepted-observable-H_ex-f7604d25b62799d7c70e879d821c92ee4d6d9a6b4b0f74bf40bda56658dff250.f64le",
+      "H_demag": "accepted-observable-H_demag-137b0772e6e6221e6e1975e633a8481214dd7a57aea41b57bc55a15c9f41c12e.f64le",
+      "H_eff": "accepted-observable-H_eff-1d89d06f6f2e339a5cfb5ffae4bbc9bce791d298e85c2321bec6f96b321b35fc.f64le",
+      "torque": "accepted-observable-torque-7dfc8f5ceccbe03f9550693c8c9448b64cd8622b57333bb69d3f531bb40ca899.f64le",
+      "eden_ex": "accepted-observable-eden_ex-3a7c566314295014ee4a1aec69212370dba5454be1666ecaaee1e08a37c676de.f64le",
+      "eden_demag": "accepted-observable-eden_demag-18d2f8c58f671443f40dcd97258fddc8282d1e7edeba7ba8bcdd60016d7a6f36.f64le",
+      "eden_total": "accepted-observable-eden_total-6df94e15b0e678473b0ac9d381ee253d888952a90d55d8ac49503590d944c41c.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": false
+  },
+  {
+    "run_id": "run-live-e2670c22afe8c56664ad83d9d59a4d9da3813e94285165b7405334a98e6b00b9-1",
+    "solver_run_id": "run-live-e2670c22afe8c56664ad83d9d59a4d9da3813e94285165b7405334a98e6b00b9",
+    "folder": "solver/run-live-e2670c22afe8c56664ad83d9d59a4d9da3813e94285165b7405334a98e6b00b9/",
+    "script": "native/airbox_bilayer_cpu.py",
+    "native_zarr_prefix": "native/airbox_bilayer_cpu.zarr/run-live-e2670c22afe8c56664ad83d9d59a4d9da3813e94285165b7405334a98e6b00b9/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/01-FEM-CPU-GPU-13-przebiegow.tar.gz",
+    "topology": "sha256:ecd7bc1caee896e325e043b0d259ed16c13836c0c5de568a5a7bfe0038b95e9e",
+    "nodes": 15782,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-05db0dd766d9756f539f0b7650192520b62411aa613bf7cfe9973d4ce3f03ea6.f64le",
+      "H_ex": "accepted-observable-H_ex-b163acefe0cf75caa06c015ec808ca33b3d0471961f1615bbddbc63515b2a2c9.f64le",
+      "H_demag": "accepted-observable-H_demag-f59de14083ec807552d2f2a7f5c449113ab98d8b4bb133a389dccee707c7b719.f64le",
+      "H_eff": "accepted-observable-H_eff-f9e022b7a328d8c211f0d452695f0694a4c4a8a2fe5f0c46842b10e91cb9cd34.f64le",
+      "torque": "accepted-observable-torque-cc0fdc967c73dca096ee1408b33587b68c3e24633f48d80925c7613a75ff9cdb.f64le",
+      "eden_ex": "accepted-observable-eden_ex-bd70b6db44c1990bccf827a9211028d933612dc142047d35901987d80307b47e.f64le",
+      "eden_demag": "accepted-observable-eden_demag-90e819415863b546f6842d8eb81089e02113584beb765b9083d44d2d1ea70733.f64le",
+      "eden_total": "accepted-observable-eden_total-c7708c646e2f109116f722e89e155b9311dd2d0efe35b6f683d413478ffc774a.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": false
+  },
+  {
+    "run_id": "run-live-fc1ef122f40d93d990cf4803db1f334246b54b9efd5b2ae34f7b2b6658b88505-1",
+    "solver_run_id": "run-live-fc1ef122f40d93d990cf4803db1f334246b54b9efd5b2ae34f7b2b6658b88505",
+    "folder": "solver/run-live-fc1ef122f40d93d990cf4803db1f334246b54b9efd5b2ae34f7b2b6658b88505/",
+    "script": "native/airbox_bilayer_cpu.py",
+    "native_zarr_prefix": "native/airbox_bilayer_cpu.zarr/run-live-fc1ef122f40d93d990cf4803db1f334246b54b9efd5b2ae34f7b2b6658b88505/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/01-FEM-CPU-GPU-13-przebiegow.tar.gz",
+    "topology": "sha256:fea65c4caa79d475dd8dc3fbfac167bb38ad25f602ecc5387dfb973e200e23a9",
+    "nodes": 13720,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-83e3772c0ffe0bfe913990cbf9bf761f7a9b31f45bb598290290177491c282eb.f64le",
+      "H_ex": "accepted-observable-H_ex-4cf93d96fd1e61c0be1571d55c14efbab41cd8c63e514326978a87f7cdccc696.f64le",
+      "H_demag": "accepted-observable-H_demag-898f789a4378d1c1725ba4352df08ba6319132e80c20cf93ac29b9310593e29c.f64le",
+      "H_eff": "accepted-observable-H_eff-b8f12140f24bdf58458cdac2ed1da99d7dab99587c4f56804472918dc6de4b7b.f64le",
+      "torque": "accepted-observable-torque-15abc9ef8bb34531b812443891c00425ce9d00a912354b8cfc3c1acbc44c99fd.f64le",
+      "eden_ex": "accepted-observable-eden_ex-88a7e6c0d86a855834b1c8ea4099eb65ff734fdec9b0b4051030af3e01ea9911.f64le",
+      "eden_demag": "accepted-observable-eden_demag-564929100abdb48514072785a9c517197feac9f9d5441430a6d417ad4547b232.f64le",
+      "eden_total": "accepted-observable-eden_total-4889cba135a005ff6aeb747c13fe6ae4f077b2a6bf63d6c4ab10f9372c044349.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": false
+  },
+  {
+    "run_id": "run-live-647fab5ee021292e7c85e32f331e167cf381d031a929d8efb1f815f384dbee15-1",
+    "solver_run_id": "run-live-647fab5ee021292e7c85e32f331e167cf381d031a929d8efb1f815f384dbee15",
+    "folder": "solver/run-live-647fab5ee021292e7c85e32f331e167cf381d031a929d8efb1f815f384dbee15/",
+    "script": "native/airbox_bilayer_gpu.py",
+    "native_zarr_prefix": "native/airbox_bilayer_gpu.zarr/run-live-647fab5ee021292e7c85e32f331e167cf381d031a929d8efb1f815f384dbee15/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/01-FEM-CPU-GPU-13-przebiegow.tar.gz",
+    "topology": "sha256:ecd7bc1caee896e325e043b0d259ed16c13836c0c5de568a5a7bfe0038b95e9e",
+    "nodes": 15782,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-97363c33a263f50aa778d3bc82756d5f280e8dfb7af7648d48bf2c9f008dfc83.f64le",
+      "H_ex": "accepted-observable-H_ex-2616e66d4b83fbdcbe5e399d576f30ce60deab956f196e7c78ea27b6d288dc01.f64le",
+      "H_demag": "accepted-observable-H_demag-c3bc51fdd10753a23458ae869c851069462304b7f2ad038cb1d16cebfaabf372.f64le",
+      "H_eff": "accepted-observable-H_eff-35f74006aecf313eee05b10d77bf2c1e9767bfaaa854ba7e82e5ffe500dec9f1.f64le",
+      "torque": "accepted-observable-torque-3071f421bc5d23b01c6d846f70c797998a05a296d580b5694fbb0071f7dbae3e.f64le",
+      "eden_ex": "accepted-observable-eden_ex-6ac0fa2fccd9e5ee0d834ea1f8ba183d4d3db3656d8ce266e5bb5cf309124731.f64le",
+      "eden_demag": "accepted-observable-eden_demag-6a30e62dcf1e85ab39c75e0cc263ff15565ed2ffc6303c8e42b3c2def045a379.f64le",
+      "eden_total": "accepted-observable-eden_total-035665beaed1d6f19ac1e21fb25be2c75bfcecc86c31e14dbd02778dd81505be.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": false
+  },
+  {
+    "run_id": "run-live-a559fc2a002a0956a5f5b6fa25311ead61b5faf7c0e6dea8ee746759a1df31f2-1",
+    "solver_run_id": "run-live-a559fc2a002a0956a5f5b6fa25311ead61b5faf7c0e6dea8ee746759a1df31f2",
+    "folder": "solver/run-live-a559fc2a002a0956a5f5b6fa25311ead61b5faf7c0e6dea8ee746759a1df31f2/",
+    "script": "native/airbox_bilayer_gpu.py",
+    "native_zarr_prefix": "native/airbox_bilayer_gpu.zarr/run-live-a559fc2a002a0956a5f5b6fa25311ead61b5faf7c0e6dea8ee746759a1df31f2/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/01-FEM-CPU-GPU-13-przebiegow.tar.gz",
+    "topology": "sha256:fea65c4caa79d475dd8dc3fbfac167bb38ad25f602ecc5387dfb973e200e23a9",
+    "nodes": 13720,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-2f1594001b10812476cc4d7812cdb746e39386612fec4bf0d1f6988866e730ce.f64le",
+      "H_ex": "accepted-observable-H_ex-48df35d9bfea82e1fd7d526b408ea8e13d1532e6e001667937a68eaf03bed71b.f64le",
+      "H_demag": "accepted-observable-H_demag-0bb681b29a7ea669925f4c34a62dc872a227a5f1407505a5ce00bc6a71ca9406.f64le",
+      "H_eff": "accepted-observable-H_eff-c6638ee0093407e1f538a817a78d5c739dd22b58b88199af3b19a999d22dc829.f64le",
+      "torque": "accepted-observable-torque-caea88e0047b13dafef648b38e25baff97c145de1d98c760f0ebf7a6aa90a4e2.f64le",
+      "eden_ex": "accepted-observable-eden_ex-c29af55c931faa005fbaa3f334ea372c8faccdf770697cdeaad588cee38fb9ca.f64le",
+      "eden_demag": "accepted-observable-eden_demag-79bdcb21964a2d5400a676020e01b077767a0facee87aeb75aad4e221556253d.f64le",
+      "eden_total": "accepted-observable-eden_total-638085c197677985060f9e360ec7c02796d13ac3e4c9be68719217a5df41d071.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": false
+  },
+  {
+    "run_id": "run-live-d2842211b55c8b64ccc2e3cc539eb0201302d4840b0347f80256c2dbe2333c7c-1",
+    "solver_run_id": "run-live-d2842211b55c8b64ccc2e3cc539eb0201302d4840b0347f80256c2dbe2333c7c",
+    "folder": "solver/run-live-d2842211b55c8b64ccc2e3cc539eb0201302d4840b0347f80256c2dbe2333c7c/",
+    "script": "native/airbox_bilayer_gpu.py",
+    "native_zarr_prefix": "native/airbox_bilayer_gpu.zarr/run-live-d2842211b55c8b64ccc2e3cc539eb0201302d4840b0347f80256c2dbe2333c7c/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/01-FEM-CPU-GPU-13-przebiegow.tar.gz",
+    "topology": "sha256:fea65c4caa79d475dd8dc3fbfac167bb38ad25f602ecc5387dfb973e200e23a9",
+    "nodes": 13720,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-807d5e160979715098cb386e39a724b47263db3791836083bcf1d3888aa446d9.f64le",
+      "H_ex": "accepted-observable-H_ex-82f44d8a28aea1d50d6f3f2b70cbcfe8e884c1bd18a1cb1bb579bcd6db56a670.f64le",
+      "H_demag": "accepted-observable-H_demag-470467cfe5ab1e3d940ba6ac0f9e9f4e1616dab92590b95e5b4c9e90cb76f59c.f64le",
+      "H_eff": "accepted-observable-H_eff-4fa304b722e2487ef8d936e221d8a085fd5cdbf80876ee2d17502839d39b1fd8.f64le",
+      "torque": "accepted-observable-torque-959a7e4d8f176e00d0073c3e3a80ebe4e6aceda571336c1a894ed6f4f0aacca1.f64le",
+      "eden_ex": "accepted-observable-eden_ex-7f5f63c39876239f643af170c403f8611792d66f37e833461a7cd5f4c07cf33b.f64le",
+      "eden_demag": "accepted-observable-eden_demag-0173b524e02ef3d022e90b152a2f338e59d5eb2477f19541e2193d1c08a26a47.f64le",
+      "eden_total": "accepted-observable-eden_total-9babf5634472fd5acd68dd30b65f940bec733e31a29a126af13d06dbe71d46ab.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": false
+  },
+  {
+    "run_id": "run-live-37a578a8c48be8a5fc498acb02776201be56342327798de91d1c3504da86936e-1",
+    "solver_run_id": "run-live-37a578a8c48be8a5fc498acb02776201be56342327798de91d1c3504da86936e",
+    "folder": "solver/run-live-37a578a8c48be8a5fc498acb02776201be56342327798de91d1c3504da86936e/",
+    "script": "native/airbox_curved_shells_cpu.py",
+    "native_zarr_prefix": "native/airbox_curved_shells_cpu.zarr/run-live-37a578a8c48be8a5fc498acb02776201be56342327798de91d1c3504da86936e/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/01-FEM-CPU-GPU-13-przebiegow.tar.gz",
+    "topology": "sha256:f3de3f1ab20a89ee291ebcb850717930759ee553ee03e14116ca389a0883e343",
+    "nodes": 46328,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-b8fdc7ba83baeb69f4d78adef7bddb9f9aa4b9521ac63951133c42cca785a3e2.f64le",
+      "H_ex": "accepted-observable-H_ex-5c6585f8962ac27f22747ba1ca07183e8f3b2a0df8ac6a76dc3f85eecc99d0f4.f64le",
+      "H_demag": "accepted-observable-H_demag-59d5185bbd4b4437c8958b9f84e7067065c36964fc86afc7aa3c7420cdc64ee9.f64le",
+      "H_eff": "accepted-observable-H_eff-35851679acea672b6b2aac700ed1473ef490e12f2ddce2f837ae5fea0ea848eb.f64le",
+      "torque": "accepted-observable-torque-799bcf6ed073e3d7b2930814d553fc8d2ba732e6207d90a7d49453bb0acefc7b.f64le",
+      "eden_ex": "accepted-observable-eden_ex-39a40c9c400e1aa60e5bade25715ca1f2dc371097741d3e95672be1124702339.f64le",
+      "eden_demag": "accepted-observable-eden_demag-4a0fb9c9318f99ea7e4c832ad409553c2a306ca75aed0ab31d5f9802d59b7a98.f64le",
+      "eden_total": "accepted-observable-eden_total-4f6c215df1b9a6c8c1834aa7b770e3723d21e5237526dd00d6703c9cee508e59.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": true
+  },
+  {
+    "run_id": "run-live-c0e6f2a31543bd3de0d0df725a10906d2cfc206b1d7ac57bd98db7ead0d95f35-1",
+    "solver_run_id": "run-live-c0e6f2a31543bd3de0d0df725a10906d2cfc206b1d7ac57bd98db7ead0d95f35",
+    "folder": "solver/run-live-c0e6f2a31543bd3de0d0df725a10906d2cfc206b1d7ac57bd98db7ead0d95f35/",
+    "script": "native/airbox_curved_shells_cpu.py",
+    "native_zarr_prefix": "native/airbox_curved_shells_cpu.zarr/run-live-c0e6f2a31543bd3de0d0df725a10906d2cfc206b1d7ac57bd98db7ead0d95f35/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/01-FEM-CPU-GPU-13-przebiegow.tar.gz",
+    "topology": "sha256:807017b49139bd9131b7fc32f432177a9bf6dd66faa2250af97775346385f682",
+    "nodes": 40198,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-aa9dd14ff74635e6c20ce62f9370376f2f5a31486aab32a0281721a62f3f3a26.f64le",
+      "H_ex": "accepted-observable-H_ex-615278ebc88dcef9a353bce4477a8e4aa4255059cdf9742f4cdb4ece74b8181e.f64le",
+      "H_demag": "accepted-observable-H_demag-3227af93cc4c48e35093d7747b1bb234365d4db0196a4cc0db73f188cf4d3f27.f64le",
+      "H_eff": "accepted-observable-H_eff-3ac1e33e73928c63a4dd84ae3fc305552d57d7bd5c3a1177b14dd284b76612fe.f64le",
+      "torque": "accepted-observable-torque-88ba7db94f6c5d310e81094f5a87329eac0d261e1e9285bc3d8d4127254f3cb2.f64le",
+      "eden_ex": "accepted-observable-eden_ex-d9ce4905583dbc8fc16127f60558e864e21ba047df8060c47d1936b2e335afd7.f64le",
+      "eden_demag": "accepted-observable-eden_demag-f7aa97a592d85e142156ad6aeaf8486f443b19adfc7d5562b1817ea554f65200.f64le",
+      "eden_total": "accepted-observable-eden_total-69cee9dd3373e88bc12e87e3c043a917d9649e047de7113dae906e70bd6bb9d2.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": true
+  },
+  {
+    "run_id": "run-live-f93cc4019511a8902fc581688b2f64000c4dfdf74a5a58dd408d2e357e27ce65-1",
+    "solver_run_id": "run-live-f93cc4019511a8902fc581688b2f64000c4dfdf74a5a58dd408d2e357e27ce65",
+    "folder": "solver/run-live-f93cc4019511a8902fc581688b2f64000c4dfdf74a5a58dd408d2e357e27ce65/",
+    "script": "native/airbox_curved_shells_cpu.py",
+    "native_zarr_prefix": "native/airbox_curved_shells_cpu.zarr/run-live-f93cc4019511a8902fc581688b2f64000c4dfdf74a5a58dd408d2e357e27ce65/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/01-FEM-CPU-GPU-13-przebiegow.tar.gz",
+    "topology": "sha256:807017b49139bd9131b7fc32f432177a9bf6dd66faa2250af97775346385f682",
+    "nodes": 40198,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-f376d8ce4111f6423138e30810ede3af4fac8d8349d9253806d79e41e82b4762.f64le",
+      "H_ex": "accepted-observable-H_ex-ac9deb1b082817d3a862cf1f10f692b397db922deb7dc844a397d8a8b387cf99.f64le",
+      "H_demag": "accepted-observable-H_demag-c68c840b77e20dd062a0ff2712986624f9b0997da1a466e376d9122906d17ea8.f64le",
+      "H_eff": "accepted-observable-H_eff-4889408d3bed51a0eef7eb1424e302bb17056dfd487d6e1bde118c0681929c0b.f64le",
+      "torque": "accepted-observable-torque-64e15e8737f7503cb259ef8b511ace833130c385a093a8b6a5107bd5fbf36423.f64le",
+      "eden_ex": "accepted-observable-eden_ex-a4037f3032cad50804895dd605f17fdc3188ef4a247668aede4918a9347aae88.f64le",
+      "eden_demag": "accepted-observable-eden_demag-c3a03f8395212dd3f21f12b77adcb7b521939244f7f89f469b8f7b6921265d50.f64le",
+      "eden_total": "accepted-observable-eden_total-748e87a55f263246ff1b6764b93f47f7157c2980ac0a061bd2239a8c9be95853.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": true
+  },
+  {
+    "run_id": "run-live-56567836dd8a35e7cb73f6e5196f47ef4a884ea4db579c948b5321310fa51ea6-1",
+    "solver_run_id": "run-live-56567836dd8a35e7cb73f6e5196f47ef4a884ea4db579c948b5321310fa51ea6",
+    "folder": "solver/run-live-56567836dd8a35e7cb73f6e5196f47ef4a884ea4db579c948b5321310fa51ea6/",
+    "script": "native/airbox_curved_shells_gpu.py",
+    "native_zarr_prefix": "native/airbox_curved_shells_gpu.zarr/run-live-56567836dd8a35e7cb73f6e5196f47ef4a884ea4db579c948b5321310fa51ea6/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/01-FEM-CPU-GPU-13-przebiegow.tar.gz",
+    "topology": "sha256:807017b49139bd9131b7fc32f432177a9bf6dd66faa2250af97775346385f682",
+    "nodes": 40198,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-945fa946870b97784642e9643c5b7c128642e50fb5df38ca9cc9bd872e310199.f64le",
+      "H_ex": "accepted-observable-H_ex-dc59dfa580298153368c483f9639725808f397c70a3282aef9a81b939200a5f5.f64le",
+      "H_demag": "accepted-observable-H_demag-2d625db2ace8941fc1e40cac5af929caabb1b0e3de73257c2326261378727ea9.f64le",
+      "H_eff": "accepted-observable-H_eff-017d03e0209ac8b034cbd5f0fbfe9390b27f045aadc118f5266a6b3d626feefe.f64le",
+      "torque": "accepted-observable-torque-9ddbe28ab296c4262794096ed248b5b99732f6642d71f4b75cbcc9d2c447e1f3.f64le",
+      "eden_ex": "accepted-observable-eden_ex-894be081c12b5c925710957e775e05cd90e8b33b86a833db5cdd5dee3ea67930.f64le",
+      "eden_demag": "accepted-observable-eden_demag-c64c7767b989a0015bb5ba9d4dbb469656e70dcba7cf08d39e3b622ac0fd6f4f.f64le",
+      "eden_total": "accepted-observable-eden_total-4af610724734035aa46dc8338dc65174096aa646b89df3b70b6517fa43277550.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": true
+  },
+  {
+    "run_id": "run-live-bd0eb48426e067ac886a15611034907c11083bcc417b655ee92468051c04eada-1",
+    "solver_run_id": "run-live-bd0eb48426e067ac886a15611034907c11083bcc417b655ee92468051c04eada",
+    "folder": "solver/run-live-bd0eb48426e067ac886a15611034907c11083bcc417b655ee92468051c04eada/",
+    "script": "native/airbox_curved_shells_gpu.py",
+    "native_zarr_prefix": "native/airbox_curved_shells_gpu.zarr/run-live-bd0eb48426e067ac886a15611034907c11083bcc417b655ee92468051c04eada/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/01-FEM-CPU-GPU-13-przebiegow.tar.gz",
+    "topology": "sha256:f3de3f1ab20a89ee291ebcb850717930759ee553ee03e14116ca389a0883e343",
+    "nodes": 46328,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-c37ab16d67236f877f26235137fc4c527c5d8dbe9d02c6e782ab8f60a9a13c7e.f64le",
+      "H_ex": "accepted-observable-H_ex-00fa5fd9ae4479cbbed39b92be3523ae26b70fde81d64482233a400c94f58bea.f64le",
+      "H_demag": "accepted-observable-H_demag-c67926943ec15dfff11692277c5fe4ff876965b30c5e28052e6abcd8b216218b.f64le",
+      "H_eff": "accepted-observable-H_eff-5680bd348ad054f5c29021e2ef172d97903b6f16fc63b9a15d64d9b2b01cb5fa.f64le",
+      "torque": "accepted-observable-torque-a05ad9a50ed4d0af755a0c460add77ab878167a0beba8437086b4122f3d2db6f.f64le",
+      "eden_ex": "accepted-observable-eden_ex-6ff1d93c62a9ce4ebb103688458f113b14fcab0abf6a3c509372e479ee65a152.f64le",
+      "eden_demag": "accepted-observable-eden_demag-1da4ce8004c9295e8cd4f48603751535f05994a7d171c069903ad8b8b7566c18.f64le",
+      "eden_total": "accepted-observable-eden_total-e0f9a486ee1ff74d8e475b4e7cc40f873a68239a8cc1f8f66bd10291969df02b.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": true
+  },
+  {
+    "run_id": "run-live-e16ad36dd27ff7c8f67603a7cfd847c4d6a643051d4e5812e1dde7f7c09c404d-1",
+    "solver_run_id": "run-live-e16ad36dd27ff7c8f67603a7cfd847c4d6a643051d4e5812e1dde7f7c09c404d",
+    "folder": "solver/run-live-e16ad36dd27ff7c8f67603a7cfd847c4d6a643051d4e5812e1dde7f7c09c404d/",
+    "script": "native/airbox_curved_shells_gpu.py",
+    "native_zarr_prefix": "native/airbox_curved_shells_gpu.zarr/run-live-e16ad36dd27ff7c8f67603a7cfd847c4d6a643051d4e5812e1dde7f7c09c404d/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/01-FEM-CPU-GPU-13-przebiegow.tar.gz",
+    "topology": "sha256:807017b49139bd9131b7fc32f432177a9bf6dd66faa2250af97775346385f682",
+    "nodes": 40198,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-94e7aed174b394019e2707e4ea921d235eeeada67b9e32b1a3cc79dd70ab8e3c.f64le",
+      "H_ex": "accepted-observable-H_ex-6d1dfcb3d353e5e71a7cfc350c486e2eb047c337f2f4e5b7f02045e601701a68.f64le",
+      "H_demag": "accepted-observable-H_demag-db67fa277d8e4cf0e26092fd4c81d2b37cfe42bd549ede9cbbe2b1742808b1fe.f64le",
+      "H_eff": "accepted-observable-H_eff-6775f3af015bc93c518f15eb72bca2a0458e8d466d598ec20a94b15230a3e3ad.f64le",
+      "torque": "accepted-observable-torque-6e4447c35360beabc7ae92d9ecbf6ecee34acf5f562636e9e5c62b483c23c2e5.f64le",
+      "eden_ex": "accepted-observable-eden_ex-04ba5a9393935687237e7797c246fac0c25aba9ee6d187c93dfcb9c2b2d56e4a.f64le",
+      "eden_demag": "accepted-observable-eden_demag-650659cd07878878e2bfe8b44d6b80467f29e00917ca3210b0374a72d8db730c.f64le",
+      "eden_total": "accepted-observable-eden_total-b75b6136f5693232d0ed5a81d636c10c70526d6646c8465a7b7eb02193c4b3f0.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": true
+  },
+  {
+    "run_id": "run-live-a6add3fa358df2e2f9d20ff3d62cbc68b118add59da2e5031536437213d01af2-1",
+    "solver_run_id": "run-live-a6add3fa358df2e2f9d20ff3d62cbc68b118add59da2e5031536437213d01af2",
+    "folder": "solver/run-live-a6add3fa358df2e2f9d20ff3d62cbc68b118add59da2e5031536437213d01af2/",
+    "script": "native/airbox_bilayer_cpu.py",
+    "native_zarr_prefix": "native/airbox_bilayer_cpu.zarr/run-live-a6add3fa358df2e2f9d20ff3d62cbc68b118add59da2e5031536437213d01af2/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/09-FEM-bilayer-cpu.tar.gz",
+    "topology": "sha256:fea65c4caa79d475dd8dc3fbfac167bb38ad25f602ecc5387dfb973e200e23a9",
+    "nodes": 13720,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-8b5b7befb757fb43feac1d0f4e6fead6fb5d5d4f4ab72b6dfa1eb227906333d2.f64le",
+      "H_ex": "accepted-observable-H_ex-5ff21c5f28b7e83d4251c811579bf7837142373c14ad49fd79297bfc61b5d879.f64le",
+      "H_demag": "accepted-observable-H_demag-cb2dd364bdfa35fd234e6ce31b1e825f1f3deabec9b3568190ea8adad5d34a41.f64le",
+      "H_eff": "accepted-observable-H_eff-6d821b6fb42cf452a35c5d83708f1592670c0771d1fd72b1b660f98b43720a03.f64le",
+      "torque": "accepted-observable-torque-d3b55d39c929a02d0560f8607371d69835ca3adda70e6d197360de3e0d50228e.f64le",
+      "eden_ex": "accepted-observable-eden_ex-9defb9ed4f5902a913855213d7aebf5a25a41ab289b8e2dac10653f10b17493b.f64le",
+      "eden_demag": "accepted-observable-eden_demag-f22b884b24f5c5136cd03ff07b5858f4779b52cd7010bcdae60116f7e5ddbe43.f64le",
+      "eden_total": "accepted-observable-eden_total-81f05f4c1e601cf54439b519ffd06d019dd2a177bf88ea5c26c01bab433b4e42.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": false
+  },
+  {
+    "run_id": "run-live-6137b4c265afc93d19e1f232fb3617a038f894d66be27644e3191d3555f5a613-1",
+    "solver_run_id": "run-live-6137b4c265afc93d19e1f232fb3617a038f894d66be27644e3191d3555f5a613",
+    "folder": "solver/run-live-6137b4c265afc93d19e1f232fb3617a038f894d66be27644e3191d3555f5a613/",
+    "script": "native/airbox_bilayer_gpu.py",
+    "native_zarr_prefix": "native/airbox_bilayer_gpu.zarr/run-live-6137b4c265afc93d19e1f232fb3617a038f894d66be27644e3191d3555f5a613/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/10-FEM-bilayer-gpu.tar.gz",
+    "topology": "sha256:fea65c4caa79d475dd8dc3fbfac167bb38ad25f602ecc5387dfb973e200e23a9",
+    "nodes": 13720,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-7a6071e3d50f6cfcc8022dbe318d3718fdd8cae58cff5dd90f0df9041e334525.f64le",
+      "H_ex": "accepted-observable-H_ex-c218622450ba22060cfcc23f32624d478f5192605f5f9c99b5464d6340fb649a.f64le",
+      "H_demag": "accepted-observable-H_demag-d865754a5e7ca4546f3bcb0fb43f78086029a5ea9fdeb4215a7927bb2740f9cf.f64le",
+      "H_eff": "accepted-observable-H_eff-abac352ae66402082a43e2515c005e3a30eed18125c60cdc14951bef5c48a0e5.f64le",
+      "torque": "accepted-observable-torque-20fbcafcfd0fabf44120080017df99e984aa9e8709bf15cbb6190e5e3506041c.f64le",
+      "eden_ex": "accepted-observable-eden_ex-cbdd1839fcccf083d62dddddcb5cb666d004c4e12b1370edd24ff46443bd8b2e.f64le",
+      "eden_demag": "accepted-observable-eden_demag-2897eb7814d58d78d2b1fb5d2b29cbc0aaa4e4c09248e19238a5d508870e0fb5.f64le",
+      "eden_total": "accepted-observable-eden_total-9379ac72f521632ae51a79e3cfd402d4d795232cc61ba9f5c68e488b5fe3b2e8.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": false
+  },
+  {
+    "run_id": "run-live-4b6139efa042a921b03a1fd91c883f500bb826b830c2556ab7aaf9f6053094c7-1",
+    "solver_run_id": "run-live-4b6139efa042a921b03a1fd91c883f500bb826b830c2556ab7aaf9f6053094c7",
+    "folder": "solver/run-live-4b6139efa042a921b03a1fd91c883f500bb826b830c2556ab7aaf9f6053094c7/",
+    "script": "native/airbox_curved_shells_cpu.py",
+    "native_zarr_prefix": "native/airbox_curved_shells_cpu.zarr/run-live-4b6139efa042a921b03a1fd91c883f500bb826b830c2556ab7aaf9f6053094c7/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/11-FEM-curved-shells-cpu.tar.gz",
+    "topology": "sha256:807017b49139bd9131b7fc32f432177a9bf6dd66faa2250af97775346385f682",
+    "nodes": 40198,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-f8f3a4692c74dd96b192ad67887752c8af55dc0d16d21a1d16a63b2e66420923.f64le",
+      "H_ex": "accepted-observable-H_ex-0227c39f3bb1ce647361b2f7db5a3d4c00cdb7971b24f99a910020ebc32dd67b.f64le",
+      "H_demag": "accepted-observable-H_demag-8b3ee26070c13dee566108af4bea906f42f0800216804e7039fac2222645576d.f64le",
+      "H_eff": "accepted-observable-H_eff-6bd8ea74bea32a05d5af820c7cd3fed7e43a492ea0bcd8ffd272a50df86018ff.f64le",
+      "torque": "accepted-observable-torque-e1d46eb3acab13d155d56cc35018445fc3e8dd8dc83c11945bd54f5e76754d00.f64le",
+      "eden_ex": "accepted-observable-eden_ex-4db37c47660da4ba1057e8602e50fe7cece9e6322eb6dcc3272de2595ad19609.f64le",
+      "eden_demag": "accepted-observable-eden_demag-e9b4a532c5bbf8e230d38a858ba5c14d86218130a9cc49880c4738809defb074.f64le",
+      "eden_total": "accepted-observable-eden_total-7dec259bc09342de23999539656558db992d1555ed37e3015799d56e9e367633.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": true
+  },
+  {
+    "run_id": "run-live-3fa809513e2aa5e847c0e737a3d121d009168ce8c7e6991e6b3e9ad9ae56640e-1",
+    "solver_run_id": "run-live-3fa809513e2aa5e847c0e737a3d121d009168ce8c7e6991e6b3e9ad9ae56640e",
+    "folder": "solver/run-live-3fa809513e2aa5e847c0e737a3d121d009168ce8c7e6991e6b3e9ad9ae56640e/",
+    "script": "native/airbox_curved_shells_gpu.py",
+    "native_zarr_prefix": "native/airbox_curved_shells_gpu.zarr/run-live-3fa809513e2aa5e847c0e737a3d121d009168ce8c7e6991e6b3e9ad9ae56640e/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/12-FEM-curved-shells-gpu.tar.gz",
+    "topology": "sha256:807017b49139bd9131b7fc32f432177a9bf6dd66faa2250af97775346385f682",
+    "nodes": 40198,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-39abe38630b9a858d42ffe65b6f2fca78d9df717ece880b05116e0d41ce9cb65.f64le",
+      "H_ex": "accepted-observable-H_ex-40d521b2913d18747a8a6467733bec495145403c1c30efdfa78485cf45d47e0c.f64le",
+      "H_demag": "accepted-observable-H_demag-fd24ba6047ed381262f9639d2831b33195e9e16dca281d98906d4646d7c5e07c.f64le",
+      "H_eff": "accepted-observable-H_eff-23ddb44e3af7d642acd6f9f8779dbe133c2fa33c76ef7674d179c41d2efd8679.f64le",
+      "torque": "accepted-observable-torque-5271ce2b3a4b03a2daa1e9c17daab2a9e43346bd840bd3b6311bec24d3d29e51.f64le",
+      "eden_ex": "accepted-observable-eden_ex-8b2a56c0f5b7bed100d39a9603c800fc14411bb6d529bf0089e1d378bd302547.f64le",
+      "eden_demag": "accepted-observable-eden_demag-5e7f9713a5e7601a0dcf033479961a0712c45bf8b2006680b30cf4bd3d51fd55.f64le",
+      "eden_total": "accepted-observable-eden_total-8ea4dee9ff2811dfefaddd353f56121a1d4422c86d455e552fb15263a68af926.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": true
+  },
+  {
+    "run_id": "run-live-6f133d14e23133e8ec14b41e4f9454035241c85f550f43bb9e904c0776666201-1",
+    "solver_run_id": "run-live-6f133d14e23133e8ec14b41e4f9454035241c85f550f43bb9e904c0776666201",
+    "folder": "solver/run-live-6f133d14e23133e8ec14b41e4f9454035241c85f550f43bb9e904c0776666201/",
+    "script": "native/airbox_perforated_cpu.py",
+    "native_zarr_prefix": "native/airbox_perforated_cpu.zarr/run-live-6f133d14e23133e8ec14b41e4f9454035241c85f550f43bb9e904c0776666201/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/13-FEM-perforated-cpu.tar.gz",
+    "topology": "sha256:e1924518d410e4186ccc5f3d9aacb86cef4438a02bf27e7b1aa15248e3b34110",
+    "nodes": 42404,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-525e680cdc287f90a330f60b4c800664029a1b189333ea159fd48227bf68f52a.f64le",
+      "H_ex": "accepted-observable-H_ex-326babd33efd3d8a3a6252f5f6c87a904fd54a3171177a336ae6145d3c215786.f64le",
+      "H_demag": "accepted-observable-H_demag-1f8031b3fb41fdf3c30a23554ed9860fef173ad7ecc09988aef28ae5f860ee5f.f64le",
+      "H_eff": "accepted-observable-H_eff-1317ef150ae4275737c2a661ed6cd4b0b74c38b4275e299c1cf4edc40683a793.f64le",
+      "torque": "accepted-observable-torque-8c69cd848d93c0f73e97ac49327dee613f2fa333718e2033005994b6d25f55c4.f64le",
+      "eden_ex": "accepted-observable-eden_ex-446a68ea359dc4241fbffc41d53398d73c8391fb572c211329bdd31694f26d05.f64le",
+      "eden_demag": "accepted-observable-eden_demag-7bdf72ff3d2e2a1f158b26dda96d03afd6a017576a7f648b81458200b18e3406.f64le",
+      "eden_total": "accepted-observable-eden_total-3fe46ef15ada90c8381971c793a828ce2abb07d5295574ab9c911b64a6f28fa4.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": true
+  },
+  {
+    "run_id": "run-live-54f2af6100caa7dfc88a5770465dfc0381e4931b4a0aca9fbca75552545e264e-1",
+    "solver_run_id": "run-live-54f2af6100caa7dfc88a5770465dfc0381e4931b4a0aca9fbca75552545e264e",
+    "folder": "solver/run-live-54f2af6100caa7dfc88a5770465dfc0381e4931b4a0aca9fbca75552545e264e/",
+    "script": "native/airbox_perforated_gpu.py",
+    "native_zarr_prefix": "native/airbox_perforated_gpu.zarr/run-live-54f2af6100caa7dfc88a5770465dfc0381e4931b4a0aca9fbca75552545e264e/airbox_probe_step-attempt-1",
+    "native_archive": "2026-12-10/PR725-FEM-airbox/14-FEM-perforated-gpu.tar.gz",
+    "topology": "sha256:e1924518d410e4186ccc5f3d9aacb86cef4438a02bf27e7b1aa15248e3b34110",
+    "nodes": 42404,
+    "source_clock": {
+      "accepted_step": 1,
+      "time_seconds": 1e-17,
+      "dt_seconds": 1e-17
+    },
+    "observables": {
+      "m": "accepted-observable-m-01ddb4aece71069faad66966dd01347ebc81f3a165b3e694d093dc0a4ae95121.f64le",
+      "H_ex": "accepted-observable-H_ex-21a7ab9ef08e8d7e448e60cfc62a01f1e432281c1910f4c393b7ce0e4e5638f1.f64le",
+      "H_demag": "accepted-observable-H_demag-297a57da47d2275b810d3a7284e7ce8bb96512241c4de24b3c3bd3baa11a8919.f64le",
+      "H_eff": "accepted-observable-H_eff-0d696ed5ab5a46daae1948a4819cdb36ffaaf91a3640ed1bd38d1a76fb84f008.f64le",
+      "torque": "accepted-observable-torque-1ae4180998c4d8a10f66342f3106ced88b672db178c5b6d5bec5b42393c0e99e.f64le",
+      "eden_ex": "accepted-observable-eden_ex-716f93c3e20eee014cbd4f1599ded4112332e4b67df72812947aaa0760bbc723.f64le",
+      "eden_demag": "accepted-observable-eden_demag-88fb7f44dca087948cc18e8e470e137c1eaf3833d8991aa9f1e25f26001b0878.f64le",
+      "eden_total": "accepted-observable-eden_total-a7685ad90fc947647a9ba14a07ebd37fa7439b63e9228fcfa1de760fc89352b4.f64le"
+    },
+    "sidecar_mask_from_canonical_layout": true
+  }
+]
