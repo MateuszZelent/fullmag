@@ -15,7 +15,26 @@ from docker_volume_reconcile import (
 )
 
 
-def validate_restart(receipt, previous, drain, *, token, project, volume, source):
+def _verified_resume(control, previous, inputs, source):
+    """Authenticate the immutable resume chain without promoting the failed development."""
+    from docker_volume_offline_reconcile import _control_json, _load_authenticated_development
+
+    require(control is not None, "Failed development requires a verified resume")
+    parent = inputs.get("attempt")
+    require(isinstance(parent, str) and TOKEN.fullmatch(parent), "Invalid development attempt")
+    _, _, image, pins, attempt = _load_authenticated_development(
+        control, development_attempt=parent, selected=Path(source), identity=control.identity,
+        config_sha256=inputs.get("config_sha256"),
+    )
+    require(attempt is not None and image == inputs.get("image_id")
+            and pins["development/attempts/" + parent + "/terminal.json"] == digest(canonical(previous) + b"\n"),
+            "Restart development or image differs from verified resume")
+    resume, raw = _control_json(control, "resume/attempts/" + attempt + "/terminal.json")
+    require(digest(raw) == pins["resume/verified.json"], "Resume changed during restart validation")
+    return resume, pins["resume/verified.json"]
+
+
+def validate_restart(receipt, previous, drain, *, token, project, volume, source, control=None):
     inputs = receipt.get("inputs", {})
     require(receipt.get("schema") == "fullmag.docker-build-operation.v1"
             and receipt.get("phase") == "iteration"
@@ -28,11 +47,15 @@ def validate_restart(receipt, previous, drain, *, token, project, volume, source
             and not receipt.get("api_quiescence_intent_sha256")
             and inputs.get("source_root") == source,
             "Only a pinned, ordinary idle restart can be closed")
-    require(previous.get("state") == "succeeded"
+    resume_sha = None
+    baseline = previous
+    if previous.get("state") == "failed-confirmed":
+        baseline, resume_sha = _verified_resume(control, previous, inputs, source)
+    require(baseline.get("state") == "succeeded"
             and previous.get("attempt") == inputs.get("attempt")
             and previous.get("compose_project") == project
             and previous.get("control_volume") == volume
-            and previous.get("config_sha256") == inputs.get("config_sha256")
+            and baseline.get("config_sha256") == inputs.get("config_sha256")
             and previous.get("state_root") == receipt.get("state_root")
             and previous.get("ledger_profile") == "group-ledger-v1",
             "Original successful Linux development receipt differs")
@@ -40,9 +63,11 @@ def validate_restart(receipt, previous, drain, *, token, project, volume, source
         identifier = receipt.get(service + "_container", "")
         started = receipt.get(service + "_started_at")
         original_start = previous.get(service + "_started_at")
+        verified_start = baseline.get(service + "_started_at")
         require(SHA.fullmatch(identifier) and previous.get(service + "_container") == identifier
+                and baseline.get(service + "_container") == identifier
                 and isinstance(started, str) and isinstance(original_start, str)
-                and started > original_start,
+                and isinstance(verified_start, str) and started > verified_start >= original_start,
                 "Both restarted service incarnations must be durably pinned")
     process = drain.get("process_receipt", {})
     # The native runtime writes sorted compact JSON with ASCII escapes and a trailing newline.
@@ -54,6 +79,7 @@ def validate_restart(receipt, previous, drain, *, token, project, volume, source
             and process.get("state") == "drained" and process.get("api_exit_code") in (0, -15)
             and process.get("terminal_service_owner", {}).get("state") == "drained",
             "Original graceful native drain proof is incomplete")
+    return resume_sha
 
 
 def observe(control, selected, layout, token, receipt_sha, *, observer=None):
@@ -71,8 +97,8 @@ def observe(control, selected, layout, token, receipt_sha, *, observer=None):
     parent_root = f"development/attempts/{parent}"
     previous_raw = control.read_bytes(parent_root + "/terminal.json")
     drain_raw = control.read_bytes(root + "/backend-drain.json")
-    validate_restart(receipt, json.loads(previous_raw), json.loads(drain_raw), token=token,
-                     project=control.project, volume=control.volume, source=str(selected))
+    resume_sha = validate_restart(receipt, json.loads(previous_raw), json.loads(drain_raw), token=token,
+                                  project=control.project, volume=control.volume, source=str(selected), control=control)
     document_raw = control.read_bytes(root + "/compose.json")
     document = json.loads(document_raw)
     require(document.get("name") == control.project and set(document.get("services", {})) == {"backend", "frontend"}
@@ -114,6 +140,7 @@ def observe(control, selected, layout, token, receipt_sha, *, observer=None):
     return raw, receipt, {
         "schema": SCHEMA, "attempt": token, "receipt_sha256": receipt_sha, "helper_id": helper,
         "compose_sha256": digest(document_raw), "development_terminal_sha256": digest(previous_raw),
+        **({"verified_resume_sha256": resume_sha} if resume_sha else {}),
         "previous_native_drain_sha256": digest(drain_raw),
         "verified_sha256": None if verified is None else digest(verified),
         "containers": {name: {"id": entry["Id"], "started_at": entry["State"]["StartedAt"],

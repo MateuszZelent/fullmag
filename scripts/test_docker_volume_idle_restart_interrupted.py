@@ -3,7 +3,7 @@ import hashlib
 import json
 import unittest
 
-from docker_build_control import BuildControlError
+from docker_build_control import BuildControlError, canonical
 from docker_volume_idle_restart_interrupted import SCHEMA, validate_restart
 from docker_volume_reconcile import commit_script
 
@@ -54,6 +54,51 @@ class InterruptedIdleRestartTests(unittest.TestCase):
             drain["process_receipt"][field] = value
             with self.subTest(field=field), self.assertRaises(BuildControlError):
                 validate_restart(self.receipt, self.previous, drain, **self.scope)
+
+    def test_failed_development_requires_the_exact_successful_resume_chain(self):
+        from test_docker_volume_offline_reconcile import MemoryControl
+
+        document = {"name": "project"}
+        config = hashlib.sha256(canonical(document)).hexdigest()
+        image = "sha256:" + "e" * 64
+        inputs = {"source_root": "/source", "source_worktree_id": "task", "image_id": image}
+        parent = {**self.previous, "phase": "development", "state": "failed-confirmed",
+                  "schema": self.receipt["schema"], "inputs": inputs, "backend_volumes": {"build": "control"},
+                  "frontend_volume": "control"}
+        del parent["config_sha256"]
+        self.receipt["inputs"].update(config_sha256=config, image_id=image)
+        resume = {**parent, "phase": "resume", "state": "succeeded", "config_sha256": config,
+                  "inputs": self.receipt["inputs"], "attempt": "3" * 32,
+                  "backend_started_at": "2026-11-23T18:01:30Z"}
+        dev_root = "development/attempts/" + parent["attempt"]
+        resume_root = "resume/attempts/" + resume["attempt"]
+        parent_raw = canonical(parent) + b"\n"
+        resume_raw = canonical(resume) + b"\n"
+        records = {dev_root + "/compose.json": canonical(document) + b"\n",
+                   "development/current.json": parent_raw, dev_root + "/receipt.json": parent_raw,
+                   dev_root + "/terminal.json": parent_raw, "resume/verified.json": resume_raw,
+                   resume_root + "/receipt.json": resume_raw, resume_root + "/terminal.json": resume_raw}
+        control = MemoryControl(records)
+        control.project, control.volume, control.identity = "project", "control", {"worktree_id": "task"}
+
+        def validate():
+            return validate_restart(self.receipt, parent, self.drain, control=control, **self.scope)
+
+        self.assertEqual(validate(), hashlib.sha256(resume_raw).hexdigest())
+        for path in records:
+            with self.subTest(path=path), self.assertRaises(BuildControlError):
+                control.records = {**records, path: records[path] + b" "}
+                if path.endswith("compose.json"):
+                    control.records[path] = canonical({**document, "changed": True})
+                validate()
+        for change in ({"state": "failed-confirmed"}, {"backend_container": "f" * 64},
+                       {"frontend_started_at": "2026-11-23T18:00:59Z"},
+                       {"backend_started_at": self.receipt["backend_started_at"]},
+                       {"inputs": {**resume["inputs"], "attempt": "4" * 32}}):
+            with self.subTest(change=change), self.assertRaises(BuildControlError):
+                altered = canonical({**resume, **change}) + b"\n"
+                control.records = {k: altered if k.startswith("resume/") else v for k, v in records.items()}
+                validate()
 
     def test_interruption_may_publish_failure_but_cannot_replace_verified_success(self):
         class Control:

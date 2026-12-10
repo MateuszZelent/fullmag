@@ -1283,6 +1283,10 @@ nadal czeka na terminal po zapisaniu `LOGGED`, użyj
 inkarnacje kontenerów oraz tożsamość magazynu sesji. Wykonanie wymaga
 `--apply --expected-plan-sha256` z wyniku podglądu. Zapisuje nieukończoną
 próbę pod blokadą obserwatora i zachowuje poprzedni zweryfikowany receipt.
+Jeżeli pierwszy build zakończył się błędem, wymagane jest potwierdzone
+wznowienie dla tych samych źródeł, obrazu, usług, wolumenów i konfiguracji.
+Podgląd i wykonanie sprawdzają zgodność zapisów i wiążą dowód z SHA-256
+zakończonego wznowienia. Pierwsza próba zachowuje status błędu.
 Oryginalny pomocnik zwalnia blokadę po odczycie terminala. Operacja nie
 uruchamia ponownie kontenerów ani obliczeń.
 
