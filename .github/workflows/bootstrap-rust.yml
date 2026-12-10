@@ -9,7 +9,7 @@ permissions:
 jobs:
   rust-contracts:
     timeout-minutes: 75
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v7
