@@ -297,6 +297,8 @@ import {
   PLATFORM_HEALTH_PATH,
   PLATFORM_INSTANCES_PATH,
   PLATFORM_RUNTIME_SERVICE_PATH,
+  WORKSPACE_ARCHIVED_RESULTS_PATH,
+  WORKSPACE_ARCHIVED_RESULT_RESTORE_PATH,
   WORKSPACE_ITEMS_PATH,
   WORKSPACE_ITEM_FORGET_PATH,
   WORKSPACE_ITEM_FRAMES_PATH,
@@ -1928,6 +1930,16 @@ export class ControlRoomApi {
       this.requestJson<unknown>(WORKSPACE_ITEMS_PATH, options, {
         query: workspaceQueryParams(query),
       }),
+    archivedResults: (options?: RequestOptions) =>
+      this.requestJson<components["schemas"]["WorkspaceArchivedResultList"]>(
+        WORKSPACE_ARCHIVED_RESULTS_PATH,
+        options,
+      ),
+    restoreArchivedResult: (id: string, options?: RequestOptions) =>
+      this.postJson<
+        components["schemas"]["WorkspaceItem"],
+        Record<string, never>
+      >(WORKSPACE_ARCHIVED_RESULT_RESTORE_PATH, {}, options, { path: { id } }),
     item: (id: string, options?: RequestOptions) =>
       this.requestJson<unknown>(WORKSPACE_ITEM_PATH, options, { path: { id } }),
     history: (id: string, limit?: number, options?: RequestOptions) =>

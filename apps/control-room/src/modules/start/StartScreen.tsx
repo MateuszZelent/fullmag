@@ -1,15 +1,17 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { ANALYZE_VIEWPORT_MODULE_ID } from "@/kernel/analysis";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { analyzeSessionTabs } from "@/kernel/layout/analyzeSessionTabs";
 import { homeView } from "@/kernel/layout/homeView";
 import { instanceTabs, useEmbeddedInstanceTab } from "@/kernel/layout/instanceTabs";
+import { workspaceViewGeneration } from "@/kernel/layout/localViewGeneration";
 import { remoteBackends } from "@/kernel/remote/remoteBackends";
 import { useInstanceDiscovery } from "@/kernel/resources/instanceDiscoveryResources";
 import { useProjectDocumentSnapshot } from "@/kernel/persistence/ProjectDocumentStatus";
+import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import type { ProjectFromScriptLimitGateResource } from "@/kernel/api/apiTypes";
 import { SESSIONS_PATH } from "@/kernel/api/apiPaths";
 import type { ScriptImportLimitDecision } from "@/kernel/persistence/ImportLimitConsent";
@@ -34,7 +36,7 @@ import {
 import { HomeSection } from "./home/HomeSection";
 import { LAUNCH_TILES } from "./home/LaunchTiles.model";
 import { ProjectInspector } from "./inspector/ProjectInspector";
-import type { ApiWorkspaceItem } from "./model/workspaceApiTypes";
+import type { ApiWorkspaceArchivedResult, ApiWorkspaceItem } from "./model/workspaceApiTypes";
 import { readProjectArchiveAtPath } from "./model/recentIndexHost";
 import { scriptSaveAvailable, type ScriptSaver } from "./model/scriptOpen";
 import {
@@ -47,6 +49,7 @@ import { useExecutionAvailability } from "./model/executionAvailability";
 import { useComputeProbe } from "./model/useComputeProbe";
 import { useRecentIndex } from "./model/useRecentIndex";
 import { useWorkspaceItemDetail, useWorkspaceItems } from "./model/useWorkspaceItems";
+import { useWorkspaceArchivedResults } from "./model/useWorkspaceArchivedResults";
 import { useWorkspaceScripts } from "./model/useWorkspaceScripts";
 import { useWorkspaceSource } from "./model/useWorkspaceSource";
 import { workspaceHostAvailable } from "./model/workspaceHost";
@@ -169,6 +172,13 @@ export function StartScreen({ kernel }: ModuleProps) {
     startScreenStore.getSnapshot,
     startScreenStore.getServerSnapshot,
   );
+  const homeViewOpen = useSyncExternalStore(homeView.subscribe, homeView.isOpen, () => false);
+  const archivedResults = useWorkspaceArchivedResults(section === "home", homeViewOpen);
+  const apiScope = kernel.api.resourceCacheScope;
+  const currentApiScope = useRef(apiScope);
+  useLayoutEffect(() => {
+    currentApiScope.current = apiScope;
+  }, [apiScope]);
   // Home lies over the workspace while sessions are open; list all live
   // sessions on this backend so each simulation stays reachable (including
   // sessions created concurrently or by a Python script).
@@ -452,18 +462,22 @@ export function StartScreen({ kernel }: ModuleProps) {
     return failure;
   };
 
-  const openSavedPlayback = async (item: ApiWorkspaceItem): Promise<string | null> => {
+  const openSavedPlayback = async (
+    item: ApiWorkspaceItem,
+    archive?: { runId: string; discretization: "fdm" | "fem" },
+  ): Promise<string | null> => {
     analyzeSessionTabs.openNew({
       mode: "standalone-folder",
       title: item.name,
       initialAnalysisState: {
         activeSource: {
           kind: "saved-run",
-          id: `saved-run:workspace-item:${item.id}`,
-          runId: item.id,
+          id: archive ? `saved-run:${item.path}` : `saved-run:workspace-item:${item.id}`,
+          runId: archive?.runId ?? item.id,
           workspaceItemId: item.id,
           folderPath: item.path,
           label: item.name,
+          ...(archive ? { discretization: archive.discretization } : {}),
         },
         activeModuleId: "analysis.runs",
       },
@@ -471,6 +485,46 @@ export function StartScreen({ kernel }: ModuleProps) {
     kernel.layout.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
     kernel.layout.setFocusedSlot("viewport-main");
     return null;
+  };
+
+  const openArchivedResult = async (
+    entry: ApiWorkspaceArchivedResult,
+  ): Promise<string | null> => {
+    const scope = currentApiScope.current;
+    const intent = startScreenStore.getSnapshot();
+    const viewGeneration = workspaceViewGeneration.current();
+    const homeViewOpen = homeView.isOpen();
+    const intentIsCurrent = () =>
+      currentApiScope.current === scope &&
+      intent.section === "home" &&
+      startScreenStore.getSnapshot() === intent &&
+      homeView.isOpen() === homeViewOpen &&
+      workspaceViewGeneration.current() === viewGeneration;
+    const restoredNotice = "The result was restored. Open it from Home → Results.";
+    try {
+      const item = await archivedResults.restore(entry.id);
+      if (!intentIsCurrent()) return restoredNotice;
+      let discretization: "fdm" | "fem";
+      try {
+        const playback = await kernel.api.workspace.playback(item.id);
+        discretization = playback.fem_mesh ? "fem" : "fdm";
+      } catch (error) {
+        if (!intentIsCurrent()) return restoredNotice;
+        startScreenStore.setSelectedResult(item.id);
+        if (error instanceof ControlRoomApiError && (
+          error.code === "saved_playback_unsupported" ||
+          error.code === "saved_playback_missing" ||
+          error.code === "saved_playback_invalid"
+        )) return null;
+        const message = error instanceof Error ? error.message : String(error);
+        return `The result was restored. Playback could not load: ${message}`;
+      }
+      if (!intentIsCurrent()) return restoredNotice;
+      return openSavedPlayback(item, { runId: entry.run_id, discretization });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return `Could not restore ${entry.name}: ${message}`;
+    }
   };
 
   const selectedScript =
@@ -648,6 +702,7 @@ export function StartScreen({ kernel }: ModuleProps) {
               recent={recent}
               scripts={scripts}
               results={results}
+              archivedResults={archivedResults}
               onAddPath={addByPath}
               canOpenScript={desktop}
               onOpenScript={() => runCommand("start.open-script")}
@@ -655,6 +710,7 @@ export function StartScreen({ kernel }: ModuleProps) {
               compute={compute}
               onOpenRecent={openRecent}
               onOpenResult={openSavedPlayback}
+              onOpenArchivedResult={openArchivedResult}
               onResumeContinue={resumeContinue}
               onDiscardContinue={discardContinue}
               onRunCommand={runCommand}

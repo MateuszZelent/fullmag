@@ -1270,6 +1270,14 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             patch(handlers::material_library::patch_version),
         )
         .route(
+            "/v2/workspace/archived-results",
+            get(handlers::workspace_archived_results::list_archived_results),
+        )
+        .route(
+            "/v2/workspace/archived-results/:id/restore",
+            post(handlers::workspace_archived_results::restore_archived_result),
+        )
+        .route(
             "/v2/workspace/items",
             get(handlers::workspace_items::list_items).post(handlers::workspace_items::post_item),
         )

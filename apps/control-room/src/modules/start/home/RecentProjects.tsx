@@ -34,8 +34,9 @@ import { startScreenStore, type SelectionActionKind } from "../model/startScreen
 import { startSettings } from "../model/startSettings";
 import type { RecentEntry, RecentFilter } from "../model/types";
 import type { RecentIndexController } from "../model/useRecentIndex";
+import type { WorkspaceArchivedResultsController } from "../model/useWorkspaceArchivedResults";
 import type { WorkspaceItemId } from "../model/workspaceItems";
-import type { ApiWorkspaceItem } from "../model/workspaceApiTypes";
+import type { ApiWorkspaceArchivedResult, ApiWorkspaceItem } from "../model/workspaceApiTypes";
 import {
   addPathOutcome,
   type WorkspaceResultsView,
@@ -45,6 +46,7 @@ import { SectionHeader } from "../ui/SectionHeader";
 
 import { ProjectCard } from "./ProjectCard";
 import { ProjectRow } from "./ProjectRow";
+import { ArchivedResultRow } from "./ArchivedResultRow";
 import { rowDomId } from "./ProjectRow.model";
 import { VIRTUALISE_ABOVE, buildListItems, type RecentListItem } from "./recentListModel";
 import { ResultRow } from "./ResultRow";
@@ -91,7 +93,7 @@ const PLACEHOLDER: Readonly<Record<KindFilter, string>> = {
   all: "Filter by name, path or tag",
   project: "Filter by name, path or tag",
   script: "Filter by name or path",
-  result: "Filter by name or path",
+  result: "Filter by name, run ID or path",
 };
 
 /** Neither a backend serving the workspace database nor a desktop host answered. */
@@ -119,6 +121,7 @@ export interface RecentProjectsProps {
   readonly recent: RecentIndexController;
   readonly scripts: WorkspaceScriptsView;
   readonly results: WorkspaceResultsView;
+  readonly archivedResults: WorkspaceArchivedResultsController;
   /**
    * Adds one existing absolute path to the workspace database (the browser has
    * no file picker). Null when no backend serves the database; the button is
@@ -137,6 +140,8 @@ export interface RecentProjectsProps {
   readonly onOpen: (entry: RecentEntry) => Promise<string | null>;
   /** Opens one saved result folder in read-only playback. */
   readonly onOpenResult: (item: ApiWorkspaceItem) => Promise<string | null>;
+  /** Restores one archive and opens the returned workspace result item. */
+  readonly onOpenArchivedResult: (entry: ApiWorkspaceArchivedResult) => Promise<string | null>;
   readonly searchRef?: Ref<HTMLInputElement>;
 }
 
@@ -144,6 +149,7 @@ export function RecentProjects({
   recent,
   scripts,
   results,
+  archivedResults,
   onAddPath,
   browseDisabledReason,
   onBrowse,
@@ -152,6 +158,7 @@ export function RecentProjects({
   scriptFlowNotice = null,
   onOpen,
   onOpenResult,
+  onOpenArchivedResult,
   searchRef,
 }: RecentProjectsProps) {
   const {
@@ -181,6 +188,7 @@ export function RecentProjects({
   // scripts to switch to: the list is the project list, as it always was.
   const scriptsUnavailable = scriptsState.kind === "unavailable";
   const resultsState = results.state;
+  const archivedState = archivedResults.state;
   const resultsOffered = resultsState.kind !== "unavailable";
   const kind: KindFilter = scriptsUnavailable
     ? "project"
@@ -204,6 +212,8 @@ export function RecentProjects({
   const [addPath, setAddPath] = useState("");
   const [addBusy, setAddBusy] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
+  const [openingArchivedId, setOpeningArchivedId] = useState<string | null>(null);
+  const openingArchivedIdRef = useRef<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -219,6 +229,7 @@ export function RecentProjects({
   const needProjects = kind === "all" || kind === "project";
   const needScripts = kind === "all" || kind === "script";
   const needResults = (kind === "all" || kind === "result") && resultsOffered;
+  const needArchivedResults = (kind === "all" || kind === "result") && resultsOffered;
   const entries = useMemo(
     () => (state.kind === "ready" ? state.index.entries : []),
     [state],
@@ -231,6 +242,33 @@ export function RecentProjects({
     () => (resultsState.kind === "ready" ? resultsState.items : []),
     [resultsState],
   );
+  const archivedItems = useMemo(
+    () => (archivedState.kind === "ready" ? archivedState.entries : []),
+    [archivedState],
+  );
+  const filteredArchivedItems = useMemo(() => {
+    const search = query.trim().toLocaleLowerCase("en-US");
+    if (effectiveFilter !== "all" || !needArchivedResults) return [];
+    const collator = new Intl.Collator("en-US", { numeric: true, sensitivity: "accent" });
+    return archivedItems
+      .filter((entry) =>
+        search === "" ||
+        `${entry.name} ${entry.run_id} ${entry.source_folder} ${entry.restored_path ?? ""}`
+          .toLocaleLowerCase("en-US")
+          .includes(search),
+      )
+      .sort((a, b) => {
+        if (sort === "name") return collator.compare(a.name, b.name);
+        if (sort === "size") {
+          return b.archive_bytes - a.archive_bytes || collator.compare(a.name, b.name);
+        }
+        const left = Date.parse(a.completed_at);
+        const right = Date.parse(b.completed_at);
+        const byCompletion =
+          Number.isFinite(left) && Number.isFinite(right) ? right - left : 0;
+        return byCompletion || collator.compare(a.name, b.name);
+      });
+  }, [archivedItems, effectiveFilter, needArchivedResults, query, sort]);
   const rows = useMemo(
     () =>
       buildRows({
@@ -338,6 +376,28 @@ export function RecentProjects({
       if (failure) setNotice({ tone: "warning", text: failure });
     },
     [onOpenResult, selectable],
+  );
+
+  const activateArchivedResult = useCallback(
+    async (entry: ApiWorkspaceArchivedResult) => {
+      if (openingArchivedIdRef.current !== null) return;
+      openingArchivedIdRef.current = entry.id;
+      setOpeningArchivedId(entry.id);
+      setNotice(null);
+      try {
+        const failure = await onOpenArchivedResult(entry);
+        if (failure) setNotice({ tone: "warning", text: failure });
+      } catch (error) {
+        setNotice({
+          tone: "warning",
+          text: error instanceof Error ? error.message : "Unable to restore the archived result.",
+        });
+      } finally {
+        openingArchivedIdRef.current = null;
+        setOpeningArchivedId(null);
+      }
+    },
+    [onOpenArchivedResult],
   );
 
   const submitAddPath = useCallback(async () => {
@@ -544,7 +604,10 @@ export function RecentProjects({
   // Controls show once any source has answered; the kind switch must stay
   // reachable when one source is empty and the other is not.
   const showControls =
-    state.kind === "ready" || scriptsState.kind === "ready" || resultsState.kind === "ready";
+    state.kind === "ready" ||
+    scriptsState.kind === "ready" ||
+    resultsState.kind === "ready" ||
+    (needArchivedResults && (archivedState.kind === "ready" || archivedState.kind === "error"));
   const loading =
     kind === "result"
       ? resultsState.kind === "loading"
@@ -554,23 +617,35 @@ export function RecentProjects({
   const projectsAnswered = needProjects && (state.kind === "ready" || state.kind === "empty");
   const scriptsAnswered = needScripts && scriptsState.kind === "ready";
   const resultsAnswered = needResults && resultsState.kind === "ready";
+  const archivedAnswered = needArchivedResults && archivedState.kind !== "loading";
+  const archivedLoading = needArchivedResults && archivedState.kind === "loading";
+  const visibleCount = selectable.length + filteredArchivedItems.length;
   const showEmpty =
-    !loading && rows.length === 0 && (projectsAnswered || scriptsAnswered || resultsAnswered);
+    !loading &&
+    !archivedLoading &&
+    visibleCount === 0 &&
+    (projectsAnswered || scriptsAnswered || resultsAnswered || archivedAnswered);
   const total =
     (needProjects ? entries.length : 0) +
     (needScripts ? scriptItems.length : 0) +
-    (needResults ? resultItems.length : 0);
+    (needResults ? resultItems.length : 0) +
+    (needArchivedResults ? archivedItems.length : 0);
   const outcome = scriptsState.kind === "ready" && needScripts ? scriptsState.outcome : null;
   const shownNotice: Notice | null =
-    notice ?? (scriptFlowNotice ? { tone: "warning", text: scriptFlowNotice } : null);
+    notice ??
+    (scriptFlowNotice
+      ? { tone: "warning", text: scriptFlowNotice }
+      : archivedState.kind === "error" && needArchivedResults
+        ? { tone: "warning", text: `The TrueNAS archive index could not be read: ${archivedState.message}` }
+        : null);
 
   const footNote = (() => {
     if (browseDisabledReason !== null) return browseDisabledReason;
     if (kind === "project" && state.kind === "unavailable") {
       return UNAVAILABLE_NOTE;
     }
-    if (showControls && (projectsAnswered || scriptsAnswered || resultsAnswered)) {
-      return `${selectable.length} of ${total} ${noun.plural}`;
+    if (showControls && (projectsAnswered || scriptsAnswered || resultsAnswered || archivedAnswered)) {
+      return `${visibleCount} of ${total} ${noun.plural}`;
     }
     return "";
   })();
@@ -742,6 +817,11 @@ export function RecentProjects({
       ) : null}
 
       {loading ? <SkeletonRows label={`Loading ${noun.title.toLowerCase()}`} /> : null}
+      {archivedLoading ? (
+        <p aria-busy="true" className="fm-start-list-empty">
+          Loading archived results…
+        </p>
+      ) : null}
 
       {needProjects && state.kind === "error" ? (
         <div className="fm-start-notice fm-start-notice--warning" role="alert">
@@ -839,6 +919,37 @@ export function RecentProjects({
           ) : (
             items.map((item) => renderItem(item))
           )}
+        </div>
+      ) : null}
+
+      {filteredArchivedItems.length > 0 ? (
+        <>
+          <div className="fm-start-group" id="fm-start-archived-results-title">
+            Archived results
+            <span className="fm-start-group__count">{filteredArchivedItems.length}</span>
+          </div>
+          <ul
+            aria-labelledby="fm-start-archived-results-title"
+            className="fm-start-list fm-start-list--archived"
+          >
+            {filteredArchivedItems.map((entry) => (
+              <ArchivedResultRow
+                busy={openingArchivedId === entry.id}
+                disabled={openingArchivedId !== null}
+                entry={entry}
+                key={entry.id}
+                onOpen={(item) => void activateArchivedResult(item)}
+              />
+            ))}
+          </ul>
+        </>
+      ) : null}
+
+      {openingArchivedId ? (
+        <div aria-live="polite" className="fm-start-visually-hidden" role="status">
+          Restoring{" "}
+          {archivedItems.find((entry) => entry.id === openingArchivedId)?.name ?? "archived result"} from
+          {" "}TrueNAS archive…
         </div>
       ) : null}
 

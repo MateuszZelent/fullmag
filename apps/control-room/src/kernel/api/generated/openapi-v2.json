@@ -59272,6 +59272,62 @@
         ],
         "type": "object"
       },
+      "WorkspaceArchivedResult": {
+        "description": "A completed result listed from the local archive index.",
+        "properties": {
+          "archive_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "completed_at": {
+            "type": "string"
+          },
+          "id": {
+            "description": "Archive identity, distinct from a workspace item id or a run id.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "restored_path": {
+            "description": "Result folder relative to the workspace root when already restored.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "source_folder": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "run_id",
+          "name",
+          "source_folder",
+          "completed_at",
+          "archive_bytes"
+        ],
+        "type": "object"
+      },
+      "WorkspaceArchivedResultList": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceArchivedResult"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "entries"
+        ],
+        "type": "object"
+      },
       "WorkspaceEvent": {
         "properties": {
           "actor": {
@@ -129253,6 +129309,113 @@
         },
         "tags": [
           "workspace"
+        ]
+      }
+    },
+    "/v2/workspace/archived-results": {
+      "get": {
+        "operationId": "workspace_items_get_workspace_archived_results",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceArchivedResultList"
+                }
+              }
+            },
+            "description": "Indexed archive metadata without restoring data"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The configured WSL archive service is unavailable"
+          }
+        },
+        "tags": [
+          "workspace_items"
+        ]
+      }
+    },
+    "/v2/workspace/archived-results/{id}/restore": {
+      "post": {
+        "operationId": "workspace_items_post_workspace_archived_results_id_restore",
+        "parameters": [
+          {
+            "description": "Opaque archive id from the workspace archive index",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceItem"
+                }
+              }
+            },
+            "description": "Restored result registered as an ordinary workspace item"
+          },
+          "400": {
+            "description": "Invalid archive id"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Archive id is unknown"
+          },
+          "409": {
+            "description": "Archive integrity or workspace registration conflict"
+          },
+          "429": {
+            "description": "An archive restore is already in progress"
+          },
+          "503": {
+            "description": "The archive share or WSL archive service is unavailable"
+          }
+        },
+        "tags": [
+          "workspace_items"
         ]
       }
     },

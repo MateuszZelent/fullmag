@@ -926,6 +926,28 @@
   }
 }
 
+.fm-start-list--archived {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.fm-start-row--archived-result {
+  grid-template-columns:
+    var(--fm-start-thumb-w) minmax(0, 1fr) auto var(--fm-start-col-size)
+    var(--fm-start-col-opened) auto;
+}
+
+.fm-start-badge--archive {
+  flex: none;
+  border-color: color-mix(in srgb, var(--fm-accent) 42%, transparent);
+  background: color-mix(in srgb, var(--fm-accent) 9%, transparent);
+  color: var(--fm-text-primary);
+  font-size: var(--fm-font-size-2xs);
+  letter-spacing: 0;
+  text-transform: none;
+}
+
 .fm-start-list-empty {
   margin: 0 0 var(--fm-space-3);
   color: var(--fm-start-meta);
