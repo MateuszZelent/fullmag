@@ -534,7 +534,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             .and_then(|control| control.stop.max_steps)
             .is_some_and(|limit| step >= limit)
     };
-    let has_gpu_continuation = |step, time, stage_completed| {
+    let has_gpu_continuation = |step: u64, time: f64, stage_completed: bool| {
         time < until_seconds && !at_physical_end(time) && !at_step_limit(step) && !stage_completed
     };
     let mut backend_completion = None;

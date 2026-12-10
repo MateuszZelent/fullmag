@@ -2089,6 +2089,7 @@ void write_antenna_mixed_cpu(const std::filesystem::path &output, bool periodic)
 int main(int argc, char **argv)
 {
     if (argc == 2 && std::string(argv[1]) == "accepted-control-cpu") {
+        qualify_accepted_state_restore();
         qualify_accepted_control();
         std::puts("PASS: fem_accepted_control_checkpoint_cpu");
         return 0;
