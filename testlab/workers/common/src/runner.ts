@@ -311,8 +311,10 @@ export class WorkerRunnerLoop {
         }
         resolve();
       };
+      // Keep the idle poll timer referenced so standalone worker processes (`await loop.start()`)
+      // stay alive between polls under Node 24+ instead of exiting with code 13 (unsettled top-level await).
+      // `stop()` invokes `done()` which calls `clearTimeout(timer)` immediately for clean shutdown.
       const timer = setTimeout(done, pollMs);
-      timer.unref();
       this.wakeWaiter = done;
       if (this.activeAssignments.size > 0) {
         for (const task of this.activeAssignments.values()) {

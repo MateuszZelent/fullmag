@@ -1590,4 +1590,57 @@ out_dir = Path(os.environ["TESTLAB_OUTPUT_DIR"])
     assert.equal(parsed.observables.edge_canting, 0.1234);
     assert.equal(parsed.observables.e_total_final, undefined);
   });
+
+  it("standalone runner-solver process (main.js top-level await) stays alive across idle polls and exits 0 on SIGTERM", async () => {
+    const portal = await startPortal("keepalive-worker-token", "runner-solver-keepalive-test");
+    const { spawn } = await import("node:child_process");
+    const mainJs = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist/main.js");
+    try {
+      const child = spawn(process.execPath, [mainJs], {
+        env: {
+          ...process.env,
+          FULLMAGVALID_HUB_URL: portal.baseUrl,
+          FULLMAGVALID_WORKER_ID: "runner-solver-keepalive-test",
+          FULLMAGVALID_WORKER_TOKEN: "keepalive-worker-token",
+          FULLMAGVALID_POLL_INTERVAL_MS: "150",
+          CUDA_VISIBLE_DEVICES: "",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+      });
+
+      let exitedEarly = false;
+      const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+        child.once("exit", (code, signal) => resolve({ code, signal }));
+      });
+      exitPromise.then(() => {
+        exitedEarly = true;
+      });
+
+      // Wait ~900 ms (~6 idle poll cycles at 150 ms) — must stay alive without exiting code 13.
+      await new Promise((r) => setTimeout(r, 900));
+      assert.equal(
+        exitedEarly,
+        false,
+        `Worker exited prematurely during idle polling! stdout=${stdout} stderr=${stderr}`,
+      );
+      assert.match(stdout, /"event":"testlab\.worker\.started"/);
+      assert.doesNotMatch(stderr, /unsettled top-level await/i);
+
+      child.kill("SIGTERM");
+      const { code } = await exitPromise;
+      assert.equal(code, 0, `Expected clean exit code 0 on SIGTERM, got ${code}; stderr=${stderr}`);
+      assert.doesNotMatch(stderr, /unsettled top-level await/i);
+    } finally {
+      await portal.stop();
+    }
+  });
 });
