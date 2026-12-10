@@ -548,6 +548,7 @@ export function AirboxMeshParametersInspectorSpecPanel({
           title: "FEM preparation",
           rows: [{
             type: "custom" as const,
+            label: automaticSizingActive ? "Automatic airbox sizing" : "Manual mesh sizing",
             wide: true,
             render: (context: InspectorActionContext<AirboxMeshParamsDraft>) => (
               <AutomaticMeshPreparationControl

@@ -156,27 +156,26 @@ export function AutomaticMeshPreparationControl({
         </div>
       ) : (
         <>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span>{checked ? "Automatic airbox sizing" : "Manual mesh sizing"}</span>
+          <div className="flex flex-wrap items-center gap-2">
+            <AirboxSizingDialog
+              key={JSON.stringify([sessionScopeKey, revision])}
+              mode="mesh"
+              sessionScopeKey={sessionScopeKey}
+              revision={revision}
+              current={currentUniverseExtent(scene, prepared)}
+              previous={extentFromBounds(previous?.bounds_m)}
+              disabled={disabled}
+              saving={busy}
+              error={error}
+              onApply={extent => update(true, extent)}
+              onUseDimensions={checked ? undefined : onUseDimensions}
+            />
             {checked && (
               <Button type="button" variant="ghost" size="sm" disabled={locked} onClick={() => void update(false)}>
                 Edit manually
               </Button>
             )}
           </div>
-          <AirboxSizingDialog
-            key={JSON.stringify([sessionScopeKey, revision])}
-            mode="mesh"
-            sessionScopeKey={sessionScopeKey}
-            revision={revision}
-            current={currentUniverseExtent(scene, prepared)}
-            previous={extentFromBounds(previous?.bounds_m)}
-            disabled={disabled}
-            saving={busy}
-            error={error}
-            onApply={extent => update(true, extent)}
-            onUseDimensions={checked ? undefined : onUseDimensions}
-          />
           {checked && <ResolvedAutomaticMeshSettings prepared={prepared} />}
         </>
       )}

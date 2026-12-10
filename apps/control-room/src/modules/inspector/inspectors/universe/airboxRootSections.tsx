@@ -94,6 +94,7 @@ export function buildAirboxRootSpecSections({
       rows: [
         {
           type: "custom",
+          label: automatic ? "Automatic airbox sizing" : "Manual mesh sizing",
           wide: true,
           showWhen: () => effectiveLane === "fem",
           render: (context) => (
