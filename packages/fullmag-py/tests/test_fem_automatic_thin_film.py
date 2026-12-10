@@ -12,7 +12,7 @@ from fullmag.meshing._gmsh_airbox import _MIXED_SHARED_GMSH_VERSION
 NM = 1e-9
 
 
-def _cofeb(*, size_nm=(2300., 700., 1.7), min_xy_nm=6., auto_air=True, device="cpu", force=False):
+def _cofeb(*, size_nm=(2300., 700., 1.7), min_xy_nm=6., auto_air=True, device="cpu", force=False, layers=None, max_xy_nm=14.):
     fm.reset()
     study = fm.study("cofeb_thin_film_auto")
     study.engine("fem")
@@ -38,9 +38,9 @@ def _cofeb(*, size_nm=(2300., 700., 1.7), min_xy_nm=6., auto_air=True, device="c
     film.m = fm.init.UniformMagnetization((0., 1., 0.))
     film.mesh.thin_film(
         minimum_element_size=min_xy_nm * NM,
-        maximum_element_size=14 * NM,
+        maximum_element_size=max_xy_nm * NM,
         interface_maximum_element_size=14 * NM,
-        layers=7 if force else 1, order=1, topology="tetrahedral",
+        layers=layers if layers is not None else (7 if force else 1), order=1, topology="tetrahedral",
     )
     film.mesh.auto(True, force=force)
     study.exchange()
@@ -75,6 +75,54 @@ def test_cofeb_automatic_xy_target_respects_explicit_minimum_before_meshing(monk
     try:
         with pytest.raises(ValueError, match="thin-film in-plane mesh floor conflict"):
             problem.to_ir(include_geometry_assets=True)
+    finally:
+        fm.reset()
+
+
+def test_mesh_estimate_screens_requested_thin_film_layers_before_gmsh(monkeypatch):
+    def no_mesh(*args, **kwargs):
+        pytest.fail("The layered pilot exceeds its nominal cell budget before Gmsh starts")
+
+    monkeypatch.setattr(asset_pipeline, "realize_fem_domain_mesh_asset_from_components_with_report", no_mesh)
+    problem = _cofeb(size_nm=(230., 70., 1.7), layers=10000)
+    try:
+        with pytest.raises(ValueError, match="airbox estimate pilot budget was exceeded"):
+            problem.to_ir(include_geometry_assets=True, _airbox_estimate_only=True, _airbox_mesh_proposal=True)
+    finally:
+        fm.reset()
+
+
+@pytest.mark.parametrize("estimate", [False, True])
+def test_forced_layered_pilot_padding_uses_recomputed_body_size(monkeypatch, estimate):
+    class PilotObserved(Exception):
+        pass
+
+    def observe_pilot(*args, study_universe, mesh_workflow, **kwargs):
+        # The 230 nm film has a newly selected XY target below 10 nm and 46 nm far air.
+        np.testing.assert_allclose(np.asarray(study_universe["size"]) / NM, [299., 139., 70.7])
+        assert mesh_workflow["mesh_options"]["through_thickness_elements"] == 3
+        raise PilotObserved
+
+    monkeypatch.setattr(asset_pipeline, "realize_fem_domain_mesh_asset_from_components_with_report", observe_pilot)
+    problem = _cofeb(size_nm=(230., 70., 1.7), min_xy_nm=14., max_xy_nm=100000., force=True, layers=10000)
+    try:
+        with pytest.raises(PilotObserved):
+            problem.to_ir(include_geometry_assets=True, _airbox_estimate_only=estimate, _airbox_mesh_proposal=estimate)
+    finally:
+        fm.reset()
+
+
+@pytest.mark.parametrize("size_nm", [(1.7, 70., 230.), (230., 1.7, 70.)])
+@pytest.mark.parametrize("estimate", [False, True])
+def test_automatic_thin_film_requires_the_recognized_layer_normal(size_nm, estimate, monkeypatch):
+    def no_mesh(*args, **kwargs):
+        pytest.fail("A perpendicular layer normal must be rejected before starting Gmsh")
+
+    monkeypatch.setattr(asset_pipeline, "realize_fem_domain_mesh_asset_from_components_with_report", no_mesh)
+    problem = _cofeb(size_nm=size_nm)
+    try:
+        with pytest.raises(ValueError, match="requires the film thickness along z"):
+            problem.to_ir(include_geometry_assets=True, _airbox_estimate_only=estimate)
     finally:
         fm.reset()
 
