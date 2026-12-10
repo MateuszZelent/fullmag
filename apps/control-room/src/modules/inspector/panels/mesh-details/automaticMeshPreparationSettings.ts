@@ -60,10 +60,14 @@ export function automaticMeshTargetsMet(
   return !selected || selected.status === "passed";
 }
 
+function hasForcedAirbox(prepared: FreshAutomaticMeshSettings | null): boolean {
+  return asRecord(prepared?.automaticMesh.force)?.airbox === true;
+}
+
 export function automaticAirboxDraftPatch(
-  settings: unknown,
+  prepared: FreshAutomaticMeshSettings | null,
 ): JsonRecord {
-  const airbox = asRecord(asRecord(settings)?.airbox);
+  const airbox = asRecord(prepared?.settings.airbox);
   const patch: JsonRecord = {
     hasAirboxHmax: false,
     hasGrowthRate: false,
@@ -77,12 +81,12 @@ export function automaticAirboxDraftPatch(
     patch.hasAirboxHmax = true;
     patch.airboxHmaxM = hmax;
   }
-  // A null resolved hmin means no global hmin limit. Leave an authored hmin
-  // untouched: automatic sizing never removes that explicit floor.
   const hmin = finiteNumber(airbox.airbox_hmin);
   if (hmin !== null) {
     patch.hasAirboxHmin = true;
     patch.airboxHminM = hmin;
+  } else if (hasForcedAirbox(prepared) && airbox.airbox_hmin === null) {
+    patch.hasAirboxHmin = false;
   }
   const growth = finiteNumber(airbox.airbox_growth_rate);
   if (growth !== null) {
@@ -110,15 +114,24 @@ export function automaticAirboxDraftPatch(
 }
 
 export function automaticBodyDraftPatch(
-  settings: unknown,
+  prepared: FreshAutomaticMeshSettings | null,
   bodyId: string,
 ): JsonRecord | null {
-  const allSettings = asRecord(settings);
+  const allSettings = prepared?.settings;
   const bodies = asRecord(allSettings?.bodies);
   const body = asRecord(bodies?.[bodyId]);
   if (!body) return null;
 
   const patch: JsonRecord = {};
+  const forcedIds = asRecord(prepared?.automaticMesh.force)?.body_object_ids;
+  if (Array.isArray(forcedIds) && forcedIds.includes(bodyId)) {
+    if (body.minimum_element_size === null) patch.minimumElementSize = null;
+    // Forced sizing releases these authored controls. Keep any value the report actually supplies below.
+    patch.curvatureFactor = "";
+    patch.sizeFromCurvature = "";
+    patch.narrowRegions = "";
+    patch.narrowRegionResolution = "";
+  }
   for (const [source, target] of [
     ["maximum_element_size", "maximumElementSize"],
     ["minimum_element_size", "minimumElementSize"],
@@ -229,22 +242,32 @@ function automaticMeshIntentPatch(
   return patch;
 }
 
-function resolvedAirboxPolicyPatch(settings: unknown): JsonRecord {
-  const airbox = asRecord(asRecord(settings)?.airbox);
+function resolvedAirboxPolicyPatch(prepared: FreshAutomaticMeshSettings, config: JsonRecord): JsonRecord {
+  const airbox = asRecord(prepared.settings.airbox);
   if (!airbox) return {};
+  const forced = hasForcedAirbox(prepared);
   const patch: JsonRecord = {};
-  for (const key of [
-    "airbox_hmax",
-    "airbox_hmin",
-    "airbox_growth_rate",
-    "airbox_grading",
-    "airbox_curvature_factor",
-    "airbox_narrow_region_resolution",
-  ]) {
+  const aliases = {
+    airbox_hmax: ["maximum_element_size", "hmax"],
+    airbox_hmin: ["minimum_element_size", "hmin"],
+    airbox_growth_rate: ["growth_rate", "maximum_element_growth_rate"],
+    airbox_grading: ["grading"],
+    airbox_curvature_factor: ["curvature_factor"],
+    airbox_narrow_region_resolution: ["narrow_region_resolution"],
+  };
+  for (const [key, otherKeys] of Object.entries(aliases)) {
     const value = airbox[key];
     if (typeof value === "number" && Number.isFinite(value)) patch[key] = value;
     else if (key === "airbox_grading" && ["auto", "geometric", "linear"].includes(String(value))) {
       patch[key] = value;
+    } else if (forced && value === null) patch[key] = null;
+    else continue;
+
+    if (forced) {
+      // Merge-patch must remove authored aliases so they cannot restore an ignored limit.
+      for (const alias of otherKeys) {
+        if (Object.hasOwn(config, alias)) patch[alias] = null;
+      }
     }
   }
   return patch;
@@ -367,7 +390,7 @@ export function buildAutomaticMeshToggleMergePatch({
     mode: "manual",
     size: extent.size,
     center: extent.center,
-    ...resolvedAirboxPolicyPatch(prepared.settings),
+    ...resolvedAirboxPolicyPatch(prepared, config),
   };
   patch.universe = mirrorPatch;
   studyPatch.universe_mesh = mirrorPatch;
