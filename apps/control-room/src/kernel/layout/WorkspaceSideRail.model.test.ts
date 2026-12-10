@@ -181,7 +181,7 @@ describe("WorkspaceSideRail.model Live Charts contextual zones", () => {
       liveChartsRightToolActive: false,
       activeLiveChartsRightTool: "measure",
       sessionMode: "live-session",
-      inspectorContext: "selection",
+      inspectorContext: "view",
       rightAnalyzeToolActive: false,
       inspectorTabs: [
         { id: "geometry", label: "Geometry" },

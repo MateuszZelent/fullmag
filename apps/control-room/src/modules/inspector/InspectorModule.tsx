@@ -219,8 +219,8 @@ function TopLevelGuardedInspector() {
   const effectiveContext: InspectorContextMode =
     isAnalyze && rightAnalyzeToolActive
       ? "analyze-tool"
-      : isLiveCharts && liveChartsRightToolActive
-        ? "live-chart-tool"
+      : isLiveCharts
+        ? (liveChartsRightToolActive ? "live-chart-tool" : "selection")
         : liveContext;
 
   const handleContextChange = useCallback((next: InspectorContextMode) => {
