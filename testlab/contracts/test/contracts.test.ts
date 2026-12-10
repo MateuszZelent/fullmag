@@ -12,6 +12,8 @@ import {
   validateScenarioDraftInput,
 } from "../dist/index.js";
 
+import type { NumericCloseAssertion } from "../dist/index.js";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 describe("validateModeAndScope", () => {
@@ -542,5 +544,37 @@ describe("validateScenarioDraftInput", () => {
     assert.equal(badProv.ok, false);
     assert.ok(badProv.errors.some((e) => e.code === "INVALID_ORACLE_ARTIFACT_PATH"));
     assert.ok(badProv.errors.some((e) => e.code === "INVALID_ORACLE_ARTIFACT_SHA256"));
+  });
+
+  it("rejects malformed or oversized oracle provenance before writing a scenario", () => {
+    const cases = [
+      ["oracle_run_id", null, "INVALID_ORACLE_RUN_ID"],
+      ["oracle_run_id", "r".repeat(121), "INVALID_ORACLE_RUN_ID"],
+      ["oracle_artifact_path", 42, "INVALID_ORACLE_ARTIFACT_PATH"],
+      ["oracle_artifact_path", "", "INVALID_ORACLE_ARTIFACT_PATH"],
+      ["oracle_artifact_path", "x".repeat(257) + ".ovf", "INVALID_ORACLE_ARTIFACT_PATH"],
+      ["oracle_artifact_sha256", {}, "INVALID_ORACLE_ARTIFACT_SHA256"],
+      ["oracle_artifact_sha256", " ", "INVALID_ORACLE_ARTIFACT_SHA256"],
+    ] as const;
+    for (const [field, value, code] of cases) {
+      const result = validateScenarioDraftInput({
+        scenario_id: "mx3-oracle-invalid-prov",
+        title: "Invalid Oracle provenance",
+        goal: "Reject invalid metadata before persisting a frozen result.",
+        mode: "solver_headless",
+        steps: [{ step_id: "s1", action: "Run study." }],
+        assertions: [
+          { assertion_id: "solver", step_id: "s1", kind: "solver.completed" },
+          {
+            assertion_id: "frozen", step_id: "s1", kind: "numeric.close",
+            actual: { artifact: "observables.json", field: "mx_final" },
+            reference: { field: "mx_final", [field]: value } as NumericCloseAssertion["reference"],
+            expected_value: 0.5, unit: "1", atol: 1e-3, rtol: 0,
+          },
+        ],
+      });
+      assert.equal(result.ok, false, `accepted ${field}=${JSON.stringify(value)}`);
+      assert.ok(result.errors.some((error) => error.code === code));
+    }
   });
 });
