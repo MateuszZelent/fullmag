@@ -23,41 +23,32 @@ export function AirboxExtentControl({ automatic, context, scene, sessionScopeKey
   const { state, request } = useAirboxEstimate(sessionScopeKey, revision);
   const busy = state?.status === "pending";
 
-  function estimateFeedback() {
-    if (pendingEdits) return <p role="status">Apply or revert your changes before estimating again.</p>;
-    if (busy) return <p role="status">Estimating the boundary field…</p>;
-    if (state?.status === "error") return <p role="alert">{state.message}</p>;
-    if (state?.status !== "ready") return null;
+  const result = !pendingEdits && state?.status === "ready" ? state.result : null;
+  const low = result && asTuple3(result.bounds_min_m);
+  const high = result && asTuple3(result.bounds_max_m);
+  const size = low && high && asTuple3(high.map((value, axis) => value - low[axis]));
+  const center = size && low && asTuple3(size.map((value, axis) => low[axis] + value / 2));
+  const dimensions = result?.converged && size && center && size.every((value) => value > 0)
+    ? { size, center }
+    : null;
+  let error: string | null = null;
+  if (!pendingEdits && state?.status === "error") error = state.message;
+  if (result && !dimensions) {
+    error = "No tested box met the boundary tolerance. Review the model and padding.";
+  }
 
-    const { result } = state;
-    const low = asTuple3(result.bounds_min_m);
-    const high = asTuple3(result.bounds_max_m);
-    const size = low && high && asTuple3(high.map((value, axis) => value - low[axis]));
-    const center = size && low && asTuple3(size.map((value, axis) => low[axis] + value / 2));
-    if (!result.converged || !size || !center || size.some((value) => value <= 0)) {
-      return <p role="alert">No tested box met the boundary tolerance. Review the model and padding.</p>;
-    }
+  function estimateStatus() {
+    if (pendingEdits) return <p>Apply or revert your changes before estimating again.</p>;
+    if (busy) return <p>Estimating the boundary field…</p>;
+    if (!dimensions) return null;
     return (
-      <div className="space-y-2">
-        <div role="status">
-          <p>Size {size.map(formatLengthSmart).join(" × ")}</p>
-          <p>Center {formatTupleSmart(center)}</p>
-        </div>
-        <Button
-          type="button"
-          size="sm"
-          onClick={() => patchDraft({
-            extentMode: "manual",
-            manualSizeM: size,
-            hasManualCenter: true,
-            manualCenterM: center,
-          })}
-        >
-          Use dimensions
-        </Button>
-      </div>
+      <>
+        <p>Size {dimensions.size.map(formatLengthSmart).join(" × ")}</p>
+        <p>Center {formatTupleSmart(dimensions.center)}</p>
+      </>
     );
   }
+  const status = estimateStatus();
 
   return (
     <div className="space-y-2">
@@ -78,7 +69,24 @@ export function AirboxExtentControl({ automatic, context, scene, sessionScopeKey
             <Calculator data-icon="inline-start" aria-hidden="true" />
             Estimate airbox size
           </Button>
-          {estimateFeedback()}
+          <div className={status ? undefined : "sr-only"} role="status" aria-atomic="true">
+            {status}
+          </div>
+          {error && <p role="alert">{error}</p>}
+          {dimensions && (
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => patchDraft({
+                extentMode: "manual",
+                manualSizeM: dimensions.size,
+                hasManualCenter: true,
+                manualCenterM: dimensions.center,
+              })}
+            >
+              Use dimensions
+            </Button>
+          )}
         </>
       )}
     </div>

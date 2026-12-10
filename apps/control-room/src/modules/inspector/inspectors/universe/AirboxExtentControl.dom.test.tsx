@@ -68,8 +68,12 @@ describe("FEM airbox estimate", () => {
 
   it("previews a box and copies only its dimensions into the editable draft on request", async () => {
     await render();
+    const status = dom.container.querySelector('[role="status"]');
+    expect(status?.textContent).toBe("");
     expect(estimateAirbox).not.toHaveBeenCalled();
     await act(async () => { button("Estimate airbox size")!.click(); });
+    expect(dom.container.querySelector('[role="status"]')).toBe(status);
+    expect(status?.textContent).toContain("16 nm × 8 nm × 4 nm");
     expect(estimateAirbox).toHaveBeenCalledWith(
       { expected_scene_revision: 7 }, { sessionScopeKey: "first", signal: expect.anything() },
     );
