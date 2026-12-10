@@ -13,6 +13,7 @@ use super::eigen_types::AcceptedEquilibriumCriterion;
 use crate::types::ExecutedRun;
 use crate::types::RunError;
 use crate::types::FEM_LINEARIZATION_FIELD_ABSOLUTE_TOLERANCE_A_PER_M;
+use crate::types::FEM_LINEARIZATION_FIELD_RELATIVE_TOLERANCE;
 use fullmag_engine::fem::FemLlgProblem;
 use fullmag_engine::fem::MeshTopology;
 use fullmag_engine::EffectiveFieldObservables;
@@ -117,6 +118,54 @@ fn exchange_field_handoff_tolerance(scale_a_per_m: f64) -> Option<f64> {
         FIELD_HANDOFF_ABS_TOL_A_PER_M
     };
     Some(absolute_tolerance + FIELD_HANDOFF_REL_TOL * scale_a_per_m.max(1.0))
+}
+
+/// Computes the infinity norm `||(2 A_ex / (mu0 Ms)) M^{-1} |K_ex|||_inf` [A/m]
+/// over magnetic nodes to bound floating-point cancellation when summing
+/// `K_ex * m` through different sparse assembly/FMA orders (e.g. CUDA CSR vs
+/// Rust reference) on thin-film tetrahedral meshes (`1/h_z^2` stiffness scale).
+fn max_exchange_operator_row_scale_a_per_m(
+    topology: &MeshTopology,
+    a_ex: f64,
+    ms: f64,
+) -> f64 {
+    if !a_ex.is_finite() || a_ex <= 0.0 || !ms.is_finite() || ms <= 0.0 {
+        return 0.0;
+    }
+    let mu0 = 4.0e-7 * std::f64::consts::PI;
+    let prefactor = 2.0 * a_ex / (mu0 * ms);
+    let csr = &topology.magnetic_stiffness_csr;
+    let mut max_row = 0.0_f64;
+    for (row, &vol) in topology.magnetic_node_volumes.iter().enumerate() {
+        if !vol.is_finite() || vol <= 0.0 || row + 1 >= csr.row_ptr.len() {
+            continue;
+        }
+        let start = csr.row_ptr[row];
+        let end = csr.row_ptr[row + 1].min(csr.values.len());
+        if start > end {
+            continue;
+        }
+        let row_l1: f64 = csr.values[start..end].iter().map(|v| v.abs()).sum();
+        let row_scale = prefactor * (row_l1 / vol);
+        if row_scale.is_finite() {
+            max_row = max_row.max(row_scale);
+        }
+    }
+    max_row
+}
+
+fn exchange_field_handoff_tolerance_with_operator_scale(
+    scale_a_per_m: f64,
+    operator_scale_a_per_m: f64,
+) -> Option<f64> {
+    let base = exchange_field_handoff_tolerance(scale_a_per_m)?;
+    if !operator_scale_a_per_m.is_finite() || operator_scale_a_per_m < 0.0 {
+        return None;
+    }
+    let stiffness_roundoff = 64.0 * f64::EPSILON * operator_scale_a_per_m;
+    let certified_cap = FEM_LINEARIZATION_FIELD_ABSOLUTE_TOLERANCE_A_PER_M
+        + FEM_LINEARIZATION_FIELD_RELATIVE_TOLERANCE * scale_a_per_m.max(1.0);
+    Some(base.max(stiffness_roundoff.min(certified_cap)))
 }
 use fullmag_ir::EquilibriumSourceIR;
 use fullmag_ir::FemEigenPlanIR;
@@ -714,6 +763,11 @@ fn materialize_equilibrium_uncached(
     })?;
     let is_mixed_topology = topology.is_mixed_topology();
     let magnetic_node_volumes = topology.magnetic_node_volumes.clone();
+    let exchange_operator_row_scale = max_exchange_operator_row_scale_a_per_m(
+        &topology,
+        plan.material.exchange_stiffness,
+        plan.material.saturation_magnetisation,
+    );
     validate_tangent_frame_transport_support(plan, &topology, &equilibrium_guess)?;
     let material = MaterialParameters::new(
         plan.material.saturation_magnetisation,
@@ -909,7 +963,7 @@ fn materialize_equilibrium_uncached(
             |label: &str,
              accepted: &[Vector3],
              recomputed: &[Vector3],
-             tolerance_for_scale: fn(f64) -> Option<f64>| {
+             tolerance_for_scale: &dyn Fn(f64) -> Option<f64>| {
                 let difference = max_vector_field_difference(accepted, recomputed).ok_or_else(|| {
                     RunError {
                         message: format!(
@@ -947,7 +1001,12 @@ fn materialize_equilibrium_uncached(
                 "h_ex0",
                 &handoff.certified_fields.h_ex_a_per_m,
                 &observables.exchange_field,
-                exchange_field_handoff_tolerance,
+                &|scale| {
+                    exchange_field_handoff_tolerance_with_operator_scale(
+                        scale,
+                        exchange_operator_row_scale,
+                    )
+                },
             )?;
         }
         let has_uniaxial_observable =
@@ -996,7 +1055,7 @@ fn materialize_equilibrium_uncached(
                 "h_anisotropy0",
                 accepted,
                 &recomputed,
-                field_handoff_tolerance,
+                &field_handoff_tolerance,
             )?;
         }
         if let Some(accepted) = &handoff.certified_fields.h_cubic_anisotropy_a_per_m {
@@ -1016,7 +1075,7 @@ fn materialize_equilibrium_uncached(
                 "h_cubic_anisotropy0",
                 accepted,
                 &recomputed,
-                field_handoff_tolerance,
+                &field_handoff_tolerance,
             )?;
         }
         let h_ext_difference = max_vector_field_difference_on_magnetic_nodes(
@@ -1072,13 +1131,18 @@ fn materialize_equilibrium_uncached(
                 "h_demag0",
                 &handoff.certified_fields.h_demag_a_per_m,
                 &observables.demag_field,
-                field_handoff_tolerance,
+                &field_handoff_tolerance,
             )?;
             require_recomputed_match(
                 "h_eff0",
                 &handoff.certified_fields.h_eff_a_per_m,
                 &observables.effective_field,
-                field_handoff_tolerance,
+                &|scale| {
+                    exchange_field_handoff_tolerance_with_operator_scale(
+                        scale,
+                        exchange_operator_row_scale,
+                    )
+                },
             )?;
         }
         observables.magnetization = state.magnetization().to_vec();
@@ -1589,11 +1653,15 @@ fn load_equilibrium_artifact(path: &str, expected_len: usize) -> Result<Vec<Vect
 #[cfg(test)]
 mod magnetic_field_replay_tests {
     use super::{
-        exchange_field_handoff_tolerance, field_handoff_tolerance,
-        max_vector_field_amplitude, max_vector_field_difference_on_magnetic_nodes,
-        FIELD_HANDOFF_ABS_TOL_A_PER_M, FIELD_HANDOFF_REL_TOL,
+        exchange_field_handoff_tolerance, exchange_field_handoff_tolerance_with_operator_scale,
+        field_handoff_tolerance, max_vector_field_amplitude,
+        max_vector_field_difference_on_magnetic_nodes, FIELD_HANDOFF_ABS_TOL_A_PER_M,
+        FIELD_HANDOFF_REL_TOL,
     };
-    use crate::types::FEM_LINEARIZATION_FIELD_ABSOLUTE_TOLERANCE_A_PER_M;
+    use crate::types::{
+        FEM_LINEARIZATION_FIELD_ABSOLUTE_TOLERANCE_A_PER_M,
+        FEM_LINEARIZATION_FIELD_RELATIVE_TOLERANCE,
+    };
 
     #[test]
     fn near_zero_exchange_uses_roundoff_floor_without_loosening_resolved_fields() {
@@ -1619,6 +1687,31 @@ mod magnetic_field_replay_tests {
         assert!(6.0e-7 <= resolved_tolerance);
         assert!(6.3e-7 > resolved_tolerance);
         assert_eq!(FEM_LINEARIZATION_FIELD_ABSOLUTE_TOLERANCE_A_PER_M, 1.0e-6);
+    }
+
+    #[test]
+    fn thin_film_exchange_operator_cancellation_floor_respects_certified_cap() {
+        // 1.7 nm CoFeB thin film with 90-degree hole corners:
+        // ||(2 A_ex / (mu0 Ms)) M^{-1} |K_ex|||_inf ~ 3.2e10 A/m -> 1 ULP GPU/CPU
+        // FMA cancellation difference ~ 3.663e-6 A/m at physical scale 1.544e5 A/m.
+        let field_scale = 1.544e5_f64;
+        let thin_film_op_scale = 3.2e10_f64;
+        let tol = exchange_field_handoff_tolerance_with_operator_scale(
+            field_scale,
+            thin_film_op_scale,
+        )
+        .unwrap();
+        let certified_cap = FEM_LINEARIZATION_FIELD_ABSOLUTE_TOLERANCE_A_PER_M
+            + FEM_LINEARIZATION_FIELD_RELATIVE_TOLERANCE * field_scale;
+        assert!(3.663e-6 <= tol, "1-ULP stiffness cancellation must pass: {tol:.3e}");
+        assert!(tol <= certified_cap, "tolerance must never exceed certified cap");
+        assert!(1.0e-2 > tol, "real physical mismatch must still be rejected");
+
+        // Zero operator scale falls back exactly to base tolerance.
+        assert_eq!(
+            exchange_field_handoff_tolerance_with_operator_scale(field_scale, 0.0).unwrap(),
+            exchange_field_handoff_tolerance(field_scale).unwrap()
+        );
     }
 
     #[test]

@@ -48,6 +48,7 @@ bool has_any_field_or_direct_torque_term(const Context &ctx)
         || ctx.anisotropy.cubic_enabled
         || ctx.oersted.has_cylinder
         || ctx.oersted.has_explicit_field
+        || ctx.oersted.has_scaled_basis_field
         || ctx.oersted.has_stage_callback
         || ctx.stage_transport.has_stage_callback
         || ctx.tunnel_transport.enabled

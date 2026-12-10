@@ -1935,6 +1935,7 @@ mod accepted_start_tests {
             catalog,
             lowered,
             authored_stage_ids: Default::default(),
+            captured_source_bytes: None,
         };
         if prepared {
             for step in &accepted.lowered.steps {

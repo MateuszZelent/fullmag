@@ -7,8 +7,8 @@
 //! between, compare, and safely delete multiple calculation runs stored in the
 //! session store without being restricted to `/v2/sessions/current`.
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::{
@@ -22,7 +22,7 @@ use fullmag_session::{
     StoreWriterBusy,
 };
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 
 use crate::accepted_study_worker::recovered_modal_publication::{
     recover_modal_publication, RecoverModalPublicationRequest, RecoverModalPublicationResponse,
@@ -59,6 +59,16 @@ pub struct AnalysisRunTaskSummary {
     pub artifact_count: usize,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ListAnalysisRunsQuery {
+    /// Optional live session ID of the requesting Control Room tab.
+    /// When provided, `active_session_run_id` and `is_active_session_run`
+    /// resolve against that session rather than the default live slot.
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AnalysisRunCatalogItem {
     pub run_id: String,
@@ -66,6 +76,8 @@ pub struct AnalysisRunCatalogItem {
     pub project_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accepted_at: Option<String>,
@@ -85,6 +97,11 @@ pub struct AnalysisRunCatalogItem {
     pub mode_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_mode_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_mode_indices: Option<Vec<usize>>,
+    /// Backed raw magnetization indices for each sample. An empty map records spectrum-only output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_mode_indices_by_sample: Option<BTreeMap<String, Vec<u32>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub k_point_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -167,39 +184,47 @@ fn aggregate_run_lifecycle(tasks: &[fullmag_session::FmsTaskCatalogEntry]) -> &'
     "unknown"
 }
 
-fn inspect_analysis_dir_summary(
-    analysis_dir: &Path,
-) -> (
-    AnalysisRunCapabilities,
-    Option<usize>,
-    Option<usize>,
-    Option<usize>,
-) {
+struct ModalSourceSummary {
+    capabilities: AnalysisRunCapabilities,
+    mode_count: Option<usize>,
+    saved_mode_count: Option<usize>,
+    saved_mode_indices: Option<Vec<usize>>,
+    saved_mode_indices_by_sample: Option<BTreeMap<String, Vec<u32>>>,
+    k_point_count: Option<usize>,
+}
+
+fn empty_modal_source_summary() -> ModalSourceSummary {
+    ModalSourceSummary {
+        capabilities: AnalysisRunCapabilities {
+            has_fourier_spectrum: false,
+            has_eigenmodes: false,
+            has_response: false,
+            has_hysteresis: false,
+            has_tables: false,
+        },
+        mode_count: None,
+        saved_mode_count: None,
+        saved_mode_indices: None,
+        saved_mode_indices_by_sample: None,
+        k_point_count: None,
+    }
+}
+
+fn mode_metadata_coordinates(path: &str) -> Option<(u32, u32)> {
+    let (sample, mode) = path.strip_prefix("eigen/modes/sample_")?.split_once("/mode_")?;
+    let sample = sample.parse::<u32>().ok()?;
+    let mode = mode.strip_suffix(".json")?.parse::<u32>().ok()?;
+    (path == format!("eigen/modes/sample_{sample:04}/mode_{mode:04}.json")).then_some((sample, mode))
+}
+
+fn inspect_analysis_dir_summary(analysis_dir: &Path) -> ModalSourceSummary {
     let Ok(source) = ModalArtifactSource::from_local_root(analysis_dir.to_path_buf()) else {
-        return (
-            AnalysisRunCapabilities {
-                has_fourier_spectrum: false,
-                has_eigenmodes: false,
-                has_response: false,
-                has_hysteresis: false,
-                has_tables: false,
-            },
-            None,
-            None,
-            None,
-        );
+        return empty_modal_source_summary();
     };
     inspect_modal_source_summary(&source)
 }
 
-fn inspect_modal_source_summary(
-    source: &ModalArtifactSource,
-) -> (
-    AnalysisRunCapabilities,
-    Option<usize>,
-    Option<usize>,
-    Option<usize>,
-) {
+fn inspect_modal_source_summary(source: &ModalArtifactSource) -> ModalSourceSummary {
     let mut caps = AnalysisRunCapabilities {
         has_fourier_spectrum: false,
         has_eigenmodes: false,
@@ -208,7 +233,6 @@ fn inspect_modal_source_summary(
         has_tables: false,
     };
     let mut mode_count: Option<usize> = None;
-    let mut saved_mode_count: Option<usize> = None;
     let mut k_point_count: Option<usize> = None;
 
     for fourier_rel in [
@@ -234,7 +258,7 @@ fn inspect_modal_source_summary(
         }
     }
 
-    for spec_rel in ["eigen/spectrum.v2.json", "eigen/spectrum.v3.json"] {
+    for spec_rel in ["eigen/spectrum.v3.json", "eigen/spectrum.v2.json"] {
         if let Ok(Some((spec_val, _))) =
             source.read_member_json(spec_rel, MAX_MODAL_MANIFEST_CONTROL_BYTES)
         {
@@ -258,49 +282,6 @@ fn inspect_modal_source_summary(
                     }
                 }
             }
-            break;
-        }
-    }
-
-    if let Ok(Some((sel_val, _))) = source.read_member_json(
-        "eigen/mode_output_selection.v1.json",
-        MAX_MODAL_MANIFEST_CONTROL_BYTES,
-    ) {
-        if let Some(indices) = sel_val
-            .get("saved_mode_indices")
-            .or_else(|| sel_val.get("selected_indices"))
-            .or_else(|| sel_val.get("indices"))
-            .and_then(serde_json::Value::as_array)
-        {
-            saved_mode_count = Some(indices.len());
-        }
-    }
-
-    if saved_mode_count.is_none() && source.cas_manifest().is_some() {
-        let mut unique_saved_modes = std::collections::BTreeSet::new();
-        for path in source
-            .list_member_paths_under("eigen/modes/")
-            .into_iter()
-            .chain(source.list_member_paths_under("eigen/mode_fields/"))
-        {
-            let parts: Vec<&str> = path.split('/').collect();
-            if parts.len() >= 4
-                && parts[2].starts_with("sample_")
-                && parts[3].starts_with("mode_")
-                && (path.ends_with(".json")
-                    || path.contains(".field.zarr/")
-                    || path.contains(".zarr/")
-                    || path.ends_with("/vector.bin"))
-            {
-                let stem = parts[3]
-                    .trim_end_matches(".json")
-                    .trim_end_matches(".field.zarr")
-                    .trim_end_matches(".zarr");
-                unique_saved_modes.insert((parts[2].to_string(), stem.to_string()));
-            }
-        }
-        if !unique_saved_modes.is_empty() {
-            saved_mode_count = Some(unique_saved_modes.len());
         }
     }
 
@@ -329,6 +310,41 @@ fn inspect_modal_source_summary(
         }
     }
 
+    include_non_modal_capabilities(&mut caps, source);
+
+    let metadata = source.list_member_paths_under("eigen/modes/");
+    let observed = caps.has_eigenmodes || !metadata.is_empty()
+        || source.contains_member("eigen/mode_output_selection.v1.json")
+        || !source.list_member_paths_under("eigen/mode_fields/").is_empty()
+        || !source.list_member_paths_under("eigen/mode_fields.zarr/").is_empty();
+    let saved_mode_indices_by_sample = observed.then(|| {
+        let mut pairs = BTreeMap::<String, Vec<u32>>::new();
+        for (sample, mode) in metadata.iter().filter_map(|path| mode_metadata_coordinates(path)) {
+            if crate::router_v2::handlers::data::fields::has_stored_eigen_magnetization(source, sample, mode) {
+                pairs.entry(sample.to_string()).or_default().push(mode);
+            }
+        }
+        for indices in pairs.values_mut() {
+            indices.sort_unstable();
+        }
+        pairs
+    });
+    let saved_mode_count = saved_mode_indices_by_sample.as_ref().map(|samples| samples.values().map(Vec::len).sum());
+    let saved_mode_indices = saved_mode_indices_by_sample.as_ref().map(|samples| {
+        samples.values().flatten().map(|index| *index as usize).collect::<BTreeSet<_>>().into_iter().collect()
+    });
+
+    ModalSourceSummary {
+        capabilities: caps,
+        mode_count,
+        saved_mode_count,
+        saved_mode_indices,
+        saved_mode_indices_by_sample,
+        k_point_count,
+    }
+}
+
+fn include_non_modal_capabilities(caps: &mut AnalysisRunCapabilities, source: &ModalArtifactSource) {
     for rel in [
         "response/magnetic_response_sweep.v3.json",
         "response/magnetic_response_sweep.v2.json",
@@ -351,8 +367,6 @@ fn inspect_modal_source_summary(
             caps.has_tables = true;
         }
     }
-
-    (caps, mode_count, saved_mode_count, k_point_count)
 }
 
 fn extract_run_failure_reason(
@@ -489,22 +503,19 @@ fn build_parameter_summary(
     }
 }
 
-/// `GET /v2/analysis/runs` — list all durable runs in the SessionStore (newest
-/// first) with their capabilities, lifecycle, mode/k-point counts, active
-/// session binding, and safe-deletion eligibility.
-#[utoipa::path(
-    get,
-    path = "/v2/analysis/runs",
-    responses(
-        (status = 200, description = "Catalog of all calculation runs available for Analyze modules", body = AnalysisRunCatalogResponse),
-    ),
-    tag = "analysis"
-)]
-fn extract_run_stage_kinds(
+#[derive(Debug, Deserialize)]
+struct ProjectDefinitionNameOnly {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+fn extract_run_stage_kinds_and_project_name(
     store: &SessionStore,
     intent: &fullmag_session::FmsRunIntent,
-) -> Vec<String> {
+    need_project_name: bool,
+) -> (Vec<String>, Option<String>) {
     let mut kinds = Vec::new();
+    let mut project_name: Option<String> = None;
     if intent.study_object_ref.is_some() {
         if let Ok(specification) = serde_json::from_value::<fullmag_application::RunSpecification>(
             intent.specification.clone(),
@@ -514,6 +525,16 @@ fn extract_run_stage_kinds(
                 &specification.run_id,
                 &specification.snapshot.project_id,
             ) {
+                if need_project_name {
+                    if let Ok(def) = serde_json::from_slice::<ProjectDefinitionNameOnly>(
+                        &accepted.run.definition_bytes,
+                    ) {
+                        project_name = def
+                            .name
+                            .map(|n| n.trim().to_string())
+                            .filter(|n| !n.is_empty());
+                    }
+                }
                 for step in &accepted.lowered.steps {
                     if let fullmag_authoring::StudyStepKind::Primitive { stage_kind } = &step.kind {
                         if let Ok(serde_json::Value::String(label)) =
@@ -541,71 +562,161 @@ fn extract_run_stage_kinds(
             }
         }
     }
-    kinds
+    (kinds, project_name)
 }
 
+#[derive(Debug, Clone)]
+struct LiveSessionRunSnapshot {
+    session_id: String,
+    run_id: Option<String>,
+    is_running: bool,
+    artifact_dir: Option<PathBuf>,
+    problem_name: Option<String>,
+    stage_kinds: Vec<String>,
+}
+
+fn summarize_live_session_snapshot(
+    snapshot: &crate::types::SessionStateResponse,
+) -> LiveSessionRunSnapshot {
+    let run_id = snapshot
+        .run
+        .as_ref()
+        .map(|r| r.run_id.clone())
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| {
+            let sid_run = snapshot.session.run_id.trim();
+            (!sid_run.is_empty()).then(|| sid_run.to_string())
+        });
+    let status_code = crate::session::effective_runtime_status_code(snapshot);
+    let is_running = matches!(
+        status_code.as_str(),
+        "running" | "preparing" | "starting" | "stopping"
+    );
+    let artifact_dir = crate::session::current_artifact_dir(snapshot);
+    let problem_name = (!snapshot.session.problem_name.trim().is_empty())
+        .then(|| snapshot.session.problem_name.trim().to_string());
+    let mut stage_kinds = Vec::new();
+    if let Some(exec) = snapshot.stage_execution.as_ref() {
+        for stage in &exec.stages {
+            if let Some(kind) = stage.kind.as_deref() {
+                let normalized = kind.trim().to_ascii_lowercase();
+                if !normalized.is_empty() && !stage_kinds.contains(&normalized) {
+                    stage_kinds.push(normalized);
+                }
+            }
+        }
+    }
+    LiveSessionRunSnapshot {
+        session_id: snapshot.session.session_id.clone(),
+        run_id,
+        is_running,
+        artifact_dir,
+        problem_name,
+        stage_kinds,
+    }
+}
+
+/// `GET /v2/analysis/runs` — list all durable runs in the SessionStore (newest
+/// first) with their capabilities, lifecycle, mode/k-point counts, active
+/// session binding, session/problem names, and safe-deletion eligibility.
+#[utoipa::path(
+    get,
+    path = "/v2/analysis/runs",
+    params(ListAnalysisRunsQuery),
+    responses(
+        (status = 200, description = "Catalog of all calculation runs available for Analyze modules", body = AnalysisRunCatalogResponse),
+    ),
+    tag = "analysis"
+)]
 pub async fn list_analysis_runs(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<ListAnalysisRunsQuery>,
 ) -> Result<Json<AnalysisRunCatalogResponse>, ApiError> {
+    let requested_session_id = query
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != "current")
+        .map(ToOwned::to_owned);
+
+    let mut session_snapshots: HashMap<String, LiveSessionRunSnapshot> = HashMap::new();
+    let mut session_names_by_id: HashMap<String, String> = HashMap::new();
+    let mut active_in_any_session: HashSet<String> = HashSet::new();
+
+    for (sid, ctx) in state.all_live_sessions() {
+        if let Some(snapshot) = ctx.current_live_state.read().await.as_ref() {
+            let summary = summarize_live_session_snapshot(snapshot);
+            if summary.is_running {
+                if let Some(run_id) = summary.run_id.as_ref() {
+                    active_in_any_session.insert(run_id.clone());
+                }
+            }
+            if let Some(name) = summary.problem_name.as_ref() {
+                session_names_by_id.insert(sid.clone(), name.clone());
+                if !summary.session_id.is_empty() {
+                    session_names_by_id.insert(summary.session_id.clone(), name.clone());
+                }
+            }
+            if !summary.session_id.is_empty() && summary.session_id != sid {
+                session_snapshots.insert(summary.session_id.clone(), summary.clone());
+            }
+            session_snapshots.insert(sid, summary);
+        }
+    }
+
+    let default_live_summary = {
+        let guard = state.current_live_state.read().await;
+        guard.as_ref().map(summarize_live_session_snapshot)
+    };
+    if let Some(summary) = default_live_summary.as_ref() {
+        if summary.is_running {
+            if let Some(run_id) = summary.run_id.as_ref() {
+                active_in_any_session.insert(run_id.clone());
+            }
+        }
+        if let Some(name) = summary.problem_name.as_ref() {
+            if !summary.session_id.is_empty() {
+                session_names_by_id
+                    .entry(summary.session_id.clone())
+                    .or_insert_with(|| name.clone());
+            }
+        }
+        if !summary.session_id.is_empty() {
+            session_snapshots
+                .entry(summary.session_id.clone())
+                .or_insert_with(|| summary.clone());
+        }
+    }
+
+    let selected_live = match requested_session_id.as_deref() {
+        Some(target_sid) => session_snapshots.get(target_sid).cloned(),
+        None => default_live_summary,
+    };
+
     let (
         active_session_run_id,
         active_run_is_running,
         active_live_artifact_dir,
         active_session_name,
         active_live_stage_kinds,
-    ) = {
-        let guard = state.current_live_state.read().await;
-        if let Some(snapshot) = guard.as_ref() {
-            let run_id = snapshot
-                .run
-                .as_ref()
-                .map(|r| r.run_id.clone())
-                .filter(|id| !id.trim().is_empty());
-            let status_code = crate::session::effective_runtime_status_code(snapshot);
-            let is_running = matches!(
-                status_code.as_str(),
-                "running" | "preparing" | "starting" | "stopping"
-            );
-            let dir = crate::session::current_artifact_dir(snapshot);
-            let name = (!snapshot.session.problem_name.trim().is_empty())
-                .then(|| snapshot.session.problem_name.clone());
-            let mut stage_kinds = Vec::new();
-            if let Some(exec) = snapshot.stage_execution.as_ref() {
-                for stage in &exec.stages {
-                    if let Some(kind) = stage.kind.as_deref() {
-                        let normalized = kind.trim().to_ascii_lowercase();
-                        if !normalized.is_empty() && !stage_kinds.contains(&normalized) {
-                            stage_kinds.push(normalized);
-                        }
-                    }
-                }
-            }
-            (run_id, is_running, dir, name, stage_kinds)
-        } else {
-            (None, false, None, None, Vec::new())
-        }
-    };
-
-    let active_in_any_session: HashSet<String> = {
-        let mut set = HashSet::new();
-        for (_, ctx) in state.all_live_sessions() {
-            if let Some(snapshot) = ctx.current_live_state.read().await.as_ref() {
-                let status_code = crate::session::effective_runtime_status_code(snapshot);
-                if matches!(
-                    status_code.as_str(),
-                    "running" | "preparing" | "starting" | "stopping"
-                ) {
-                    if let Some(run) = snapshot.run.as_ref() {
-                        set.insert(run.run_id.clone());
-                    }
-                }
-            }
-        }
-        set
+        active_live_session_id,
+    ) = if let Some(summary) = selected_live {
+        (
+            summary.run_id,
+            summary.is_running,
+            summary.artifact_dir,
+            summary.problem_name,
+            summary.stage_kinds,
+            (!summary.session_id.is_empty()).then_some(summary.session_id),
+        )
+    } else {
+        (None, false, None, None, Vec::new(), requested_session_id)
     };
 
     let store_root = state.submit_store_root.clone();
     let active_run_clone = active_session_run_id.clone();
+    let selected_session = active_live_session_id.clone();
+    let active_session_name_for_task = active_session_name.clone();
 
     let mut runs = tokio::task::spawn_blocking(move || -> Result<Vec<AnalysisRunCatalogItem>, ApiError> {
         let Some(store_root) = store_root.filter(|p| p.is_dir()) else {
@@ -646,6 +757,19 @@ pub async fn list_analysis_runs(
                 .and_then(|lw| lw.get("session_id"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string);
+            let spec_session_name = intent
+                .specification
+                .pointer("/parameters/live_workspace/problem_name")
+                .or_else(|| intent.specification.pointer("/snapshot/problem_name"))
+                .or_else(|| intent.specification.pointer("/snapshot/name"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let live_session_name = session_id
+                .as_deref()
+                .and_then(|sid| session_names_by_id.get(sid))
+                .cloned();
             let req_exec = intent.specification.get("requested_execution");
             let backend = req_exec
                 .and_then(|r| r.get("backend"))
@@ -695,48 +819,65 @@ pub async fn list_analysis_runs(
                         Some(run_dir.clone())
                     }
                 });
-            let (mut capabilities, mode_count, saved_mode_count, k_point_count) =
-                if let Some(resolved) = cas_resolved.as_ref() {
-                    let (mut cas_caps, mc, smc, kpc) =
-                        inspect_modal_source_summary(&resolved.source);
-                    if let Some(local_dir) = analysis_dir.as_deref().filter(|p| p.is_dir()) {
-                        let (local_caps, _, _, _) = inspect_analysis_dir_summary(local_dir);
-                        cas_caps.has_response |= local_caps.has_response;
-                        cas_caps.has_hysteresis |= local_caps.has_hysteresis;
-                        cas_caps.has_tables |= local_caps.has_tables;
+            let ModalSourceSummary {
+                mut capabilities,
+                mode_count,
+                saved_mode_count,
+                saved_mode_indices,
+                saved_mode_indices_by_sample,
+                k_point_count,
+            } = if let Some(resolved) = cas_resolved.as_ref() {
+                let mut cas_summary = inspect_modal_source_summary(&resolved.source);
+                if let Some(local_dir) = analysis_dir.as_deref().filter(|p| p.is_dir()) {
+                    if let Ok(local) = ModalArtifactSource::from_local_root(local_dir.to_path_buf()) {
+                        include_non_modal_capabilities(&mut cas_summary.capabilities, &local);
                     }
-                    (cas_caps, mc, smc, kpc)
-                } else {
-                    analysis_dir
-                        .as_deref()
-                        .map(inspect_analysis_dir_summary)
-                        .unwrap_or((
-                            AnalysisRunCapabilities {
-                                has_fourier_spectrum: false,
-                                has_eigenmodes: false,
-                                has_response: false,
-                                has_hysteresis: false,
-                                has_tables: false,
-                            },
-                            None,
-                            None,
-                            None,
-                        ))
-                };
+                }
+                cas_summary
+            } else {
+                analysis_dir
+                    .as_deref()
+                    .map(inspect_analysis_dir_summary)
+                    .unwrap_or_else(empty_modal_source_summary)
+            };
             if !capabilities.has_tables && detect_run_tables_on_disk(&run_dir) {
                 capabilities.has_tables = true;
             }
-            let stage_kinds = extract_run_stage_kinds(&store, &intent);
 
-            let is_active_session_run = active_run_clone.as_deref() == Some(run_id.as_str());
-            let actively_computing = matches!(lifecycle.as_str(), "running" | "preparing" | "stopping")
-                || active_in_any_session.contains(&run_id)
+            let is_active_session_run = active_run_clone.as_deref() == Some(run_id.as_str())
+                && !matches!((&session_id, &selected_session), (Some(owner), Some(selected)) if owner != selected);
+            let mut session_name = live_session_name.or(spec_session_name).or_else(|| {
+                if is_active_session_run {
+                    active_session_name_for_task.clone()
+                } else {
+                    None
+                }
+            });
+            let (stage_kinds, def_project_name) =
+                extract_run_stage_kinds_and_project_name(&store, &intent, session_name.is_none());
+            if session_name.is_none() {
+                session_name = def_project_name;
+            }
+
+            let lifecycle_computing = matches!(
+                lifecycle.as_str(),
+                "running" | "preparing" | "stopping"
+            );
+            let session_actively_computing = active_in_any_session.contains(&run_id)
                 || (is_active_session_run && active_run_is_running);
 
-            let (can_delete, delete_blocked_reason) = if actively_computing {
+            let (can_delete, delete_blocked_reason) = if lifecycle_computing {
                 (
                     false,
                     Some(format!("Run is currently {lifecycle}; stop or wait before deleting.")),
+                )
+            } else if session_actively_computing {
+                (
+                    false,
+                    Some(
+                        "Run is currently active in a running session; stop or wait before deleting."
+                            .to_string(),
+                    ),
                 )
             } else {
                 (true, None)
@@ -749,8 +890,9 @@ pub async fn list_analysis_runs(
                 .take(8)
                 .collect::<String>();
             let label = if is_active_session_run {
-                active_session_name
+                session_name
                     .clone()
+                    .or_else(|| active_session_name_for_task.clone())
                     .unwrap_or_else(|| format!("Run {short_id}"))
             } else {
                 format!("Run {short_id}")
@@ -767,6 +909,7 @@ pub async fn list_analysis_runs(
                 run_id,
                 project_id,
                 session_id,
+                session_name,
                 label,
                 accepted_at: Some(intent.accepted_at.to_rfc3339()),
                 lifecycle,
@@ -779,6 +922,8 @@ pub async fn list_analysis_runs(
                 capabilities,
                 mode_count,
                 saved_mode_count,
+                saved_mode_indices,
+                saved_mode_indices_by_sample,
                 k_point_count,
                 parameter_summary,
                 recovery_status,
@@ -797,15 +942,26 @@ pub async fn list_analysis_runs(
     if let Some(active_id) = active_session_run_id.as_ref() {
         if !runs.iter().any(|r| &r.run_id == active_id) {
             if let Some(dir) = active_live_artifact_dir.as_deref() {
-                let (capabilities, mode_count, saved_mode_count, k_point_count) =
-                    inspect_analysis_dir_summary(dir);
+                let ModalSourceSummary {
+                    capabilities,
+                    mode_count,
+                    saved_mode_count,
+                    saved_mode_indices,
+                    saved_mode_indices_by_sample,
+                    k_point_count,
+                } = inspect_analysis_dir_summary(dir);
                 runs.insert(
                     0,
                     AnalysisRunCatalogItem {
                         run_id: active_id.clone(),
                         project_id: None,
-                        session_id: None,
-                        label: format!("Active Run ({})", &active_id[..active_id.len().min(12)]),
+                        session_id: active_live_session_id,
+                        session_name: active_session_name.clone(),
+                        label: active_session_name
+                            .clone()
+                            .unwrap_or_else(|| {
+                                format!("Active Run ({})", &active_id[..active_id.len().min(12)])
+                            }),
                         accepted_at: None,
                         lifecycle: if active_run_is_running {
                             "running".to_string()
@@ -823,6 +979,8 @@ pub async fn list_analysis_runs(
                         capabilities,
                         mode_count,
                         saved_mode_count,
+                        saved_mode_indices,
+                        saved_mode_indices_by_sample,
                         k_point_count,
                         parameter_summary: build_parameter_summary(
                             None,
@@ -1457,6 +1615,25 @@ mod tests {
 
     use crate::router_v2::build_v2_router;
 
+    fn write_cartesian_mode(dir: &Path, sample: u32, mode: u32, length: usize) -> PathBuf {
+        let metadata = dir.join(format!("eigen/modes/sample_{sample:04}/mode_{mode:04}.json"));
+        let chunk = format!("eigen/mode_fields.zarr/sample_{sample:04}/mode_{mode:04}/vector_xyz_complex/0.0.0");
+        let bytes = serde_json::to_vec(&json!({
+            "sample_index": sample, "raw_mode_index": mode, "component_count": 3,
+            "complex_pair_count": 3, "payload_value_count": 6,
+            "component_basis": "global_xyz", "zarr_chunk_path": chunk,
+            "source_mesh_identity": {"topology_fingerprint": "fixture", "indexing": "full_domain_node_order", "node_count": 1},
+            "available_views": ["complex", "real", "imag", "phase", "abs", "phase_rotated_real"],
+            "default_view": "complex", "default_phase_rad": 0.0
+        })).unwrap();
+        let payload = dir.join(chunk);
+        std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(payload.parent().unwrap()).unwrap();
+        std::fs::write(&metadata, bytes).unwrap();
+        std::fs::write(payload, vec![0u8; length]).unwrap();
+        metadata
+    }
+
     fn seed_run_with_fourier(
         store: &SessionStore,
         store_path: &Path,
@@ -1536,6 +1713,9 @@ mod tests {
             serde_json::to_vec(&json!({ "saved_mode_indices": [0, 1] })).unwrap(),
         )
         .unwrap();
+        for mode in [0, 1] {
+            write_cartesian_mode(eigen_dir.parent().unwrap(), 0, mode, 48);
+        }
     }
 
     #[tokio::test]
@@ -1663,6 +1843,10 @@ mod tests {
             .join("epoch-1")
             .join("analysis")
             .join("eigen");
+        // Clear seeded Zarr mode files so only mode 0 has a backed field (via vector.bin)
+        // while mode 1 remains strictly spectrum-only.
+        let _ = std::fs::remove_dir_all(eigen_dir.join("mode_fields.zarr"));
+        let _ = std::fs::remove_file(eigen_dir.join("modes/sample_0000/mode_0001.json"));
         std::fs::write(
             eigen_dir.join("spectrum.v2.json"),
             serde_json::to_vec(&json!({
@@ -2082,6 +2266,7 @@ mod tests {
         assert!(item.capabilities.has_fourier_spectrum);
         assert_eq!(item.mode_count, Some(2));
         assert_eq!(item.saved_mode_count, Some(1));
+        assert_eq!(item.saved_mode_indices_by_sample, Some(BTreeMap::from([("0".into(), vec![0])])));
         assert_eq!(item.k_point_count, Some(2));
 
         // 2. Run-scoped Fourier spectrum, datasets, and FMVP v5 / FMMT v2 endpoints serve from CAS.
@@ -2461,7 +2646,7 @@ mod tests {
         .unwrap();
 
         let source = ModalArtifactSource::from_local_root(dir.path().to_path_buf()).unwrap();
-        let (caps, _, _, _) = inspect_modal_source_summary(&source);
+        let caps = inspect_modal_source_summary(&source).capabilities;
         assert!(caps.has_response);
         assert!(
             !caps.has_eigenmodes,
@@ -2574,4 +2759,262 @@ mod tests {
             "driven response sweep must not be shadowed by CAS modal manifest"
         );
     }
+
+    #[tokio::test]
+    async fn list_analysis_runs_resolves_multi_session_active_run_and_session_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("session-store");
+        let store = SessionStore::open(&store_path).unwrap();
+
+        let seed_session_run = |run_id: &str, session_id: &str, project_id: &str| {
+            let intent = FmsRunIntent::new(
+                run_id,
+                format!("intent-{run_id}"),
+                json!({
+                    "run_id": run_id,
+                    "snapshot": { "project_id": project_id },
+                    "parameters": {
+                        "live_workspace": { "session_id": session_id }
+                    },
+                    "requested_execution": { "backend": "fem", "device": "gpu", "precision": "double" }
+                }),
+            );
+            store.commit_run_intent(&intent).unwrap();
+            let catalog = FmsRunCatalog {
+                schema_version: FMS_RUN_CATALOG_SCHEMA.into(),
+                run_id: run_id.into(),
+                revision: 1,
+                updated_at: chrono::Utc::now(),
+                tasks: vec![FmsTaskCatalogEntry {
+                    task_id: format!("task-{run_id}"),
+                    input_fingerprint: "b".repeat(64),
+                    lifecycle: FmsTaskLifecycle::Succeeded,
+                    readiness: FmsTaskReadiness::Ready,
+                    observation: None,
+                    attempt_id: Some("attempt-1".into()),
+                    ownership_epoch: Some(1),
+                    resolved_input_fingerprint: None,
+                    artifact_ids: Vec::new(),
+                    resource_id: None,
+                    coordinator_watermark: None,
+                    coordinator_genesis: None,
+                }],
+            };
+            store.commit_run_catalog(&catalog).unwrap();
+        };
+
+        seed_session_run("run-live-1hole", "session-1hole", "proj-1hole");
+        seed_session_run("run-live-2holes", "session-2holes", "proj-2holes");
+
+        let template_state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let template_snapshot = template_state
+            .current_live_state
+            .read()
+            .await
+            .clone()
+            .expect("template live snapshot");
+
+        let make_session_ctx = |session_id: &str, problem_name: &str, run_id: &str| {
+            let ctx = Arc::new(crate::types::LiveSessionContext::new(16, 1));
+            let mut snap = template_snapshot.clone();
+            snap.session.session_id = session_id.to_string();
+            snap.session.problem_name = problem_name.to_string();
+            snap.session.run_id = run_id.to_string();
+            if let Some(run) = snap.run.as_mut() {
+                run.run_id = run_id.to_string();
+            }
+            ctx.current_live_state.try_write().unwrap().replace(snap);
+            ctx
+        };
+
+        let mut state = crate::router_v2::tests::test_app_state();
+        Arc::get_mut(&mut state).unwrap().submit_store_root = Some(store_path.clone());
+        {
+            let mut sessions = state.live_sessions.write().unwrap();
+            sessions.insert(
+                "session-1hole".to_string(),
+                make_session_ctx("session-1hole", "cofeb_2300x700_1hole_h16", "run-live-1hole"),
+            );
+            sessions.insert(
+                "session-2holes".to_string(),
+                make_session_ctx("session-2holes", "cofeb_2300x700_2holes_h16", "run-live-2holes"),
+            );
+            sessions.insert(
+                "session-copy".to_string(),
+                make_session_ctx("session-copy", "external-copy", "run-live-2holes"),
+            );
+        }
+        let app = build_v2_router().with_state(state);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v2/analysis/runs?session_id=session-2holes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let catalog: AnalysisRunCatalogResponse =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+
+        assert_eq!(
+            catalog.active_session_run_id.as_deref(),
+            Some("run-live-2holes"),
+            "active_session_run_id must resolve to the queried session"
+        );
+        let run_2h = catalog
+            .runs
+            .iter()
+            .find(|r| r.run_id == "run-live-2holes")
+            .unwrap();
+        let run_1h = catalog
+            .runs
+            .iter()
+            .find(|r| r.run_id == "run-live-1hole")
+            .unwrap();
+        assert!(run_2h.is_active_session_run);
+        assert_eq!(
+            run_2h.session_name.as_deref(),
+            Some("cofeb_2300x700_2holes_h16")
+        );
+        assert!(!run_1h.is_active_session_run);
+        assert_eq!(
+            run_1h.session_name.as_deref(),
+            Some("cofeb_2300x700_1hole_h16")
+        );
+
+        let copy = app
+            .oneshot(Request::builder()
+                .uri("/v2/analysis/runs?session_id=session-copy")
+                .body(Body::empty()).unwrap())
+            .await.unwrap();
+        assert_eq!(copy.status(), StatusCode::OK);
+        let copy: AnalysisRunCatalogResponse =
+            serde_json::from_slice(&to_bytes(copy.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        assert_eq!(copy.active_session_run_id.as_deref(), Some("run-live-2holes"));
+        let original = copy.runs.iter().find(|r| r.session_id.as_deref() == Some("session-2holes")).unwrap();
+        assert!(!original.is_active_session_run);
+    }
+
+    #[test]
+    fn mode_availability_requires_backed_cartesian_data_at_the_same_sample_and_mode() {
+        // 1. Real runner `eigen_mode_output_selection.v1` using `"payloads"` array.
+        let dir1 = tempfile::tempdir().unwrap();
+        let eigen1 = dir1.path().join("eigen");
+        std::fs::create_dir_all(&eigen1).unwrap();
+        std::fs::write(
+            eigen1.join("mode_output_selection.v1.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": "eigen_mode_output_selection.v1",
+                "payload_semantics": "full_complex_delta_m",
+                "payloads": [
+                    { "field": "mode", "sample_index": 0, "raw_mode_index": 0 },
+                    { "field": "mode_complex", "sample_index": 0, "raw_mode_index": 0 },
+                    { "field": "mode", "sample_index": 0, "raw_mode_index": 3 }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let summary1 = inspect_analysis_dir_summary(dir1.path());
+        assert_eq!(summary1.saved_mode_count, Some(0));
+        assert_eq!(summary1.saved_mode_indices_by_sample, Some(BTreeMap::new()));
+
+        // 2. Spectrum v3 fallback when `mode_output_selection.v1.json` is absent.
+        let dir2 = tempfile::tempdir().unwrap();
+        let eigen2 = dir2.path().join("eigen");
+        std::fs::create_dir_all(&eigen2).unwrap();
+        std::fs::write(
+            eigen2.join("spectrum.v3.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": "eigen_spectrum.v3",
+                "samples": [{
+                    "sample_id": "sample-0000",
+                    "sample_index": 0,
+                    "modes": [
+                        { "raw_mode_index": 0, "frequency_hz": 4.0e8, "mode_field_available": true },
+                        { "raw_mode_index": 1, "frequency_hz": 5.0e8, "mode_field_available": false },
+                        { "raw_mode_index": 2, "frequency_hz": 6.0e8, "mode_field_available": false }
+                    ]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let summary2 = inspect_analysis_dir_summary(dir2.path());
+        assert_eq!(summary2.mode_count, Some(3));
+        assert_eq!(summary2.saved_mode_count, Some(0));
+        assert_eq!(summary2.saved_mode_indices_by_sample, Some(BTreeMap::new()));
+
+        // 3. Local `eigen/mode_fields.zarr/` fallback requires BOTH metadata and a real vector chunk
+        //    (matching `fields.rs` — `.zgroup` alone or an orphaned chunk without metadata must NOT
+        //    report 3D field readiness).
+        let dir3 = tempfile::tempdir().unwrap();
+        let zarr_mode0 = dir3
+            .path()
+            .join("eigen/mode_fields.zarr/sample_0000/mode_0000/vector_xyz_complex");
+        std::fs::create_dir_all(&zarr_mode0).unwrap();
+        std::fs::write(
+            dir3.path().join("eigen/mode_fields.zarr/sample_0000/mode_0000/.zgroup"),
+            b"{}",
+        )
+        .unwrap();
+        std::fs::write(zarr_mode0.join("0.0.0"), vec![0u8; 48]).unwrap();
+        let incomplete_summary = inspect_analysis_dir_summary(dir3.path());
+        assert_eq!(incomplete_summary.saved_mode_count, Some(0));
+        assert_eq!(incomplete_summary.saved_mode_indices, Some(vec![]));
+
+        let mode_meta_dir = dir3.path().join("eigen/modes/sample_0000");
+        std::fs::create_dir_all(&mode_meta_dir).unwrap();
+        std::fs::write(mode_meta_dir.join("mode_0000.json"), b"{}").unwrap();
+        assert_eq!(inspect_analysis_dir_summary(dir3.path()).saved_mode_count, Some(0));
+        write_cartesian_mode(dir3.path(), 0, 0, 48);
+        write_cartesian_mode(dir3.path(), 2, 0, 48);
+        write_cartesian_mode(dir3.path(), 2, 3, 48);
+        write_cartesian_mode(dir3.path(), 1, 3, 16); // truncated Cartesian vector
+        let potential = write_cartesian_mode(dir3.path(), 3, 0, 48);
+        let mut mode: serde_json::Value = serde_json::from_slice(&std::fs::read(&potential).unwrap()).unwrap();
+        let path = "eigen/mode_fields/sample_0003/mode_0000/potential_real_split.bin";
+        let old = mode["zarr_chunk_path"].as_str().unwrap();
+        std::fs::create_dir_all(dir3.path().join(path).parent().unwrap()).unwrap();
+        std::fs::rename(dir3.path().join(old), dir3.path().join(path)).unwrap();
+        mode["zarr_chunk_path"] = json!(path);
+        std::fs::write(potential, serde_json::to_vec(&mode).unwrap()).unwrap();
+        let complete_summary = inspect_analysis_dir_summary(dir3.path());
+        assert_eq!(complete_summary.saved_mode_count, Some(3));
+        assert_eq!(complete_summary.saved_mode_indices, Some(vec![0, 3]));
+        assert_eq!(complete_summary.saved_mode_indices_by_sample,
+            Some(BTreeMap::from([("0".into(), vec![0]), ("2".into(), vec![0, 3])])));
+        let document = crate::openapi_v2::openapi_json();
+        let properties = &document["components"]["schemas"]["AnalysisRunCatalogItem"]["properties"];
+        assert_eq!(properties["saved_mode_indices_by_sample"]["propertyNames"]["type"], "string");
+    }
+
+    #[test]
+    fn immutable_catalog_requires_the_declared_magnetization_file_at_its_captured_length() {
+        use fullmag_runner::artifact_generation::publish_immutable;
+        use fullmag_session::frequency_domain_artifact_generation::GENERATION_DIRECTORY;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        write_cartesian_mode(fixture.path(), 2, 3, 48);
+        let metadata = "eigen/modes/sample_0002/mode_0003.json";
+        let chunk = "eigen/mode_fields.zarr/sample_0002/mode_0003/vector_xyz_complex/0.0.0";
+        let members: Vec<_> = [metadata, chunk].into_iter().map(|p| {
+            (p.to_string(), std::fs::read(fixture.path().join(p)).unwrap())
+        }).collect();
+        let commit = publish_immutable(root.path(), None, members).unwrap();
+        let source = ModalArtifactSource::from_local_root(root.path().to_path_buf()).unwrap();
+        assert_eq!(inspect_modal_source_summary(&source).saved_mode_count, Some(1));
+        let physical = root.path().join(GENERATION_DIRECTORY)
+            .join(commit.generation_id.strip_prefix("sha256:").unwrap()).join(chunk);
+        std::fs::write(physical, [0; 8]).unwrap();
+        assert!(source.contains_member(chunk));
+        assert_eq!(inspect_modal_source_summary(&source).saved_mode_indices_by_sample, Some(BTreeMap::new()));
+    }
+
 }

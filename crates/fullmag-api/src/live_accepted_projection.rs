@@ -5229,6 +5229,8 @@ async fn apply_projection(
         true
     } else { false };
     let previous_status = next.session.status.clone();
+    let previous_fields_await_run =
+        crate::router_v2::handlers::data::quantities::accepted_fields_require_terminal_run(&next);
     let terminal = matches!(projection.status, "completed" | "failed" | "cancelled");
     let mut changed = profile_changed;
 
@@ -5341,6 +5343,12 @@ async fn apply_projection(
     ) {
         changed = true;
     }
+    let next_fields_await_run =
+        crate::router_v2::handlers::data::quantities::accepted_fields_require_terminal_run(&next);
+    if previous_fields_await_run != next_fields_await_run {
+        next.field_catalog_revision = next.field_catalog_revision.wrapping_add(1);
+        changed = true;
+    }
     if let Some(capabilities) = projection
         .accepted_runtime_capabilities
         .as_ref()
@@ -5360,6 +5368,7 @@ async fn apply_projection(
             });
             if !same_plan_registry {
                 next.capabilities = Some(capabilities.clone());
+                next.field_catalog_revision = next.field_catalog_revision.wrapping_add(1);
                 changed = true;
             }
             let resolved_lane = match capabilities.engine_id {

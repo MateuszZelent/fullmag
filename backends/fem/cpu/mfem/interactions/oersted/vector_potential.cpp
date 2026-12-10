@@ -82,9 +82,35 @@ void require(bool condition, const std::string &message)
     }
 }
 
-int euler_characteristic(const mfem::Mesh &mesh)
+// Negative entries hold component sizes. Volume cells join across faces and
+// boundary faces join across edges, so a shared vertex cannot connect shells.
+int component_root(std::vector<int> &parents, int node)
 {
-    return mesh.GetNV() - mesh.GetNEdges() + mesh.GetNFaces() - mesh.GetNE();
+    int root = node;
+    while (parents[root] >= 0) {
+        root = parents[root];
+    }
+    while (node != root) {
+        const int next = parents[node];
+        parents[node] = root;
+        node = next;
+    }
+    return root;
+}
+
+bool join_components(std::vector<int> &parents, int left, int right)
+{
+    left = component_root(parents, left);
+    right = component_root(parents, right);
+    if (left == right) {
+        return false;
+    }
+    if (parents[left] > parents[right]) {
+        std::swap(left, right);
+    }
+    parents[left] += parents[right];
+    parents[right] = left;
+    return true;
 }
 
 void validate_options(
@@ -113,8 +139,6 @@ void validate_options(
         "OE-F2 source view and airbox must use the same mesh");
     require(mesh.Dimension() == 3,
         "OE-F2 exact-sequence baseline requires a three-dimensional mesh");
-    require(euler_characteristic(mesh) == 1,
-        "OE-F2 topology certificate rejected a nontrivial harmonic domain");
     require(source.field().FESpace() != nullptr &&
             source.field().FESpace()->FEColl() != nullptr &&
             source.field().FESpace()->FEColl()->Name() ==
@@ -358,6 +382,72 @@ mfem::SparseMatrix build_boundary_identity_csr(
         true,
         true,
         true);
+}
+
+// Strictly host-resident CSR matvecs so CPU/hybrid OE-F2 assembly, residual
+// verification, and exact-sequence checks stay immune to an active CUDA
+// mfem::Device (avoiding stale host/device Memory<T> buffers).
+void host_sparse_mult(
+    const mfem::SparseMatrix &matrix,
+    const mfem::Vector &x,
+    mfem::Vector &y)
+{
+    const int rows = matrix.Height();
+    const int *row_ptr = matrix.HostReadI();
+    const int *col_idx = matrix.HostReadJ();
+    const double *values = matrix.HostReadData();
+    const double *xp = x.HostRead();
+    y.SetSize(rows);
+    double *yp = y.HostWrite();
+    for (int r = 0; r < rows; ++r) {
+        double sum = 0.0;
+        for (int p = row_ptr[r]; p < row_ptr[r + 1]; ++p) {
+            sum += values[p] * xp[col_idx[p]];
+        }
+        yp[r] = sum;
+    }
+}
+
+void host_sparse_add_mult(
+    const mfem::SparseMatrix &matrix,
+    const mfem::Vector &x,
+    mfem::Vector &y)
+{
+    const int rows = matrix.Height();
+    const int *row_ptr = matrix.HostReadI();
+    const int *col_idx = matrix.HostReadJ();
+    const double *values = matrix.HostReadData();
+    const double *xp = x.HostRead();
+    double *yp = y.HostReadWrite();
+    for (int r = 0; r < rows; ++r) {
+        double sum = yp[r];
+        for (int p = row_ptr[r]; p < row_ptr[r + 1]; ++p) {
+            sum += values[p] * xp[col_idx[p]];
+        }
+        yp[r] = sum;
+    }
+}
+
+void host_sparse_mult_transpose(
+    const mfem::SparseMatrix &matrix,
+    const mfem::Vector &x,
+    mfem::Vector &y)
+{
+    const int rows = matrix.Height();
+    const int cols = matrix.Width();
+    const int *row_ptr = matrix.HostReadI();
+    const int *col_idx = matrix.HostReadJ();
+    const double *values = matrix.HostReadData();
+    const double *xp = x.HostRead();
+    y.SetSize(cols);
+    double *yp = y.HostWrite();
+    std::fill(yp, yp + cols, 0.0);
+    for (int r = 0; r < rows; ++r) {
+        const double xr = xp[r];
+        for (int p = row_ptr[r]; p < row_ptr[r + 1]; ++p) {
+            yp[col_idx[p]] += values[p] * xr;
+        }
+    }
 }
 
 // Compute r = b - A_block * x in extended precision (long double) in O(nnz).
@@ -991,10 +1081,14 @@ void solve_cached_hypre_saddle(
     const int h1_dofs = static_cast<int>(essential_h1_mask.size());
 
     mfem::Vector rhs_block(nd_dofs + h1_dofs);
-    rhs_block = 0.0;
-    for (int dof = 0; dof < nd_dofs; ++dof) {
-        if (!essential_nd_mask[static_cast<std::size_t>(dof)]) {
-            rhs_block[dof] = current_load[dof];
+    {
+        const double *load_p = current_load.HostRead();
+        double *rhs_p = rhs_block.HostWrite();
+        std::fill(rhs_p, rhs_p + nd_dofs + h1_dofs, 0.0);
+        for (int dof = 0; dof < nd_dofs; ++dof) {
+            if (!essential_nd_mask[static_cast<std::size_t>(dof)]) {
+                rhs_p[dof] = load_p[dof];
+            }
         }
     }
 
@@ -1007,13 +1101,18 @@ void solve_cached_hypre_saddle(
 
     a_dofs.SetSize(nd_dofs);
     p_dofs.SetSize(h1_dofs);
-    for (int dof = 0; dof < nd_dofs; ++dof) {
-        a_dofs[dof] = essential_nd_mask[static_cast<std::size_t>(dof)] ? 0.0 : sol_block[dof];
-    }
-    for (int dof = 0; dof < h1_dofs; ++dof) {
-        p_dofs[dof] = essential_h1_mask[static_cast<std::size_t>(dof)]
-            ? 0.0
-            : (state.beta * sol_block[nd_dofs + dof]);
+    {
+        const double *sol_p = sol_block.HostRead();
+        double *ap = a_dofs.HostWrite();
+        double *pp = p_dofs.HostWrite();
+        for (int dof = 0; dof < nd_dofs; ++dof) {
+            ap[dof] = essential_nd_mask[static_cast<std::size_t>(dof)] ? 0.0 : sol_p[dof];
+        }
+        for (int dof = 0; dof < h1_dofs; ++dof) {
+            pp[dof] = essential_h1_mask[static_cast<std::size_t>(dof)]
+                ? 0.0
+                : (state.beta * sol_p[nd_dofs + dof]);
+        }
     }
 
     outcome.resolved_solver = "hypre_ams_boomeramg_minres";
@@ -1170,10 +1269,14 @@ void solve_cached_serial_saddle(
     const int h1_dofs = static_cast<int>(essential_h1_mask.size());
 
     mfem::Vector rhs_block(nd_dofs + h1_dofs);
-    rhs_block = 0.0;
-    for (int dof = 0; dof < nd_dofs; ++dof) {
-        if (!essential_nd_mask[static_cast<std::size_t>(dof)]) {
-            rhs_block[dof] = current_load[dof];
+    {
+        const double *load_p = current_load.HostRead();
+        double *rhs_p = rhs_block.HostWrite();
+        std::fill(rhs_p, rhs_p + nd_dofs + h1_dofs, 0.0);
+        for (int dof = 0; dof < nd_dofs; ++dof) {
+            if (!essential_nd_mask[static_cast<std::size_t>(dof)]) {
+                rhs_p[dof] = load_p[dof];
+            }
         }
     }
 
@@ -1187,13 +1290,18 @@ void solve_cached_serial_saddle(
 
     a_dofs.SetSize(nd_dofs);
     p_dofs.SetSize(h1_dofs);
-    for (int dof = 0; dof < nd_dofs; ++dof) {
-        a_dofs[dof] = essential_nd_mask[static_cast<std::size_t>(dof)] ? 0.0 : sol_block[dof];
-    }
-    for (int dof = 0; dof < h1_dofs; ++dof) {
-        p_dofs[dof] = essential_h1_mask[static_cast<std::size_t>(dof)]
-            ? 0.0
-            : (state.beta * sol_block[nd_dofs + dof]);
+    {
+        const double *sol_p = sol_block.HostRead();
+        double *ap = a_dofs.HostWrite();
+        double *pp = p_dofs.HostWrite();
+        for (int dof = 0; dof < nd_dofs; ++dof) {
+            ap[dof] = essential_nd_mask[static_cast<std::size_t>(dof)] ? 0.0 : sol_p[dof];
+        }
+        for (int dof = 0; dof < h1_dofs; ++dof) {
+            pp[dof] = essential_h1_mask[static_cast<std::size_t>(dof)]
+                ? 0.0
+                : (state.beta * sol_p[nd_dofs + dof]);
+        }
     }
 
     outcome.resolved_solver = "mfem_block_gs_minres";
@@ -1250,12 +1358,17 @@ bool solve_cached_direct_saddle(
     const int n_h1_int = static_cast<int>(h1_int_to_full.size());
 
     mfem::Vector rhs_int(n_nd_int + n_h1_int);
+    rhs_int.UseDevice(false);
     rhs_int = 0.0;
-    for (int i = 0; i < n_nd_int; ++i) {
-        rhs_int[i] = current_load[nd_int_to_full[static_cast<std::size_t>(i)]];
+    {
+        const double *load_p = current_load.HostRead();
+        for (int i = 0; i < n_nd_int; ++i) {
+            rhs_int[i] = load_p[nd_int_to_full[static_cast<std::size_t>(i)]];
+        }
     }
 
     mfem::Vector sol_int(n_nd_int + n_h1_int);
+    sol_int.UseDevice(false);
     const auto stats = solver.solve(rhs_int, sol_int, 0.0);
     if (!stats.converged) {
         if (allow_failure_return) {
@@ -1270,15 +1383,19 @@ bool solve_cached_direct_saddle(
     }
 
     a_dofs.SetSize(nd_dofs);
-    a_dofs = 0.0;
-    for (int i = 0; i < n_nd_int; ++i) {
-        a_dofs[nd_int_to_full[static_cast<std::size_t>(i)]] = sol_int[i];
-    }
-
     p_dofs.SetSize(h1_dofs);
-    p_dofs = 0.0;
-    for (int j = 0; j < n_h1_int; ++j) {
-        p_dofs[h1_int_to_full[static_cast<std::size_t>(j)]] = beta * sol_int[n_nd_int + j];
+    {
+        const double *sol_p = sol_int.HostRead();
+        double *ap = a_dofs.HostWrite();
+        double *pp = p_dofs.HostWrite();
+        std::fill(ap, ap + nd_dofs, 0.0);
+        std::fill(pp, pp + h1_dofs, 0.0);
+        for (int i = 0; i < n_nd_int; ++i) {
+            ap[nd_int_to_full[static_cast<std::size_t>(i)]] = sol_p[i];
+        }
+        for (int j = 0; j < n_h1_int; ++j) {
+            pp[h1_int_to_full[static_cast<std::size_t>(j)]] = beta * sol_p[n_nd_int + j];
+        }
     }
 
     outcome.resolved_solver = stats.resolved_solver;
@@ -1599,6 +1716,8 @@ std::shared_ptr<CachedVpEntry> build_cached_vp_entry(
     entry->owned_mesh = std::make_unique<mfem::Mesh>(input_mesh);
     entry->bounds = bounds;
     mfem::Mesh &mesh = *entry->owned_mesh;
+    require(has_trivial_vector_potential_topology(mesh),
+        "OE-F2 topology certificate requires one connected domain with a closed spherical boundary");
 
     entry->nd_fec = std::make_unique<mfem::ND_FECollection>(1, 3);
     entry->h1_fec = std::make_unique<mfem::H1_FECollection>(1, 3);
@@ -1859,7 +1978,12 @@ std::vector<double> project_compatible_h_to_nodes_cached(
     mfem::GridFunction rt_h(entry.rt_space.get());
     require(rt_h.Size() == compatible_h.Size(),
         "OE-F2 compatible H coefficient count does not match RT0 space");
-    rt_h = compatible_h;
+    rt_h.UseDevice(false);
+    {
+        const double *src_h = compatible_h.HostRead();
+        double *dst_h = rt_h.HostWrite();
+        std::copy(src_h, src_h + compatible_h.Size(), dst_h);
+    }
 
     mfem::FiniteElementSpace &scalar_space = *entry.scalar_h1_space;
     const int scalar_dofs = scalar_space.GetVSize();
@@ -1870,12 +1994,15 @@ std::vector<double> project_compatible_h_to_nodes_cached(
     std::array<mfem::Vector, 3> rhs_components;
     for (int c = 0; c < 3; ++c) {
         rhs_components[static_cast<std::size_t>(c)].SetSize(scalar_dofs);
+        rhs_components[static_cast<std::size_t>(c)].UseDevice(false);
         rhs_components[static_cast<std::size_t>(c)] = 0.0;
     }
 
     mfem::Array<int> element_dofs;
     mfem::Vector shape;
     mfem::Vector h_value(3);
+    shape.UseDevice(false);
+    h_value.UseDevice(false);
     for (int element = 0; element < mesh.GetNE(); ++element) {
         const mfem::FiniteElement *fe = scalar_space.GetFE(element);
         mfem::ElementTransformation *tr = mesh.GetElementTransformation(element);
@@ -1908,6 +2035,8 @@ std::vector<double> project_compatible_h_to_nodes_cached(
 
     mfem::Vector solution(scalar_dofs);
     mfem::Vector residual(scalar_dofs);
+    solution.UseDevice(false);
+    residual.UseDevice(false);
     std::vector<double> nodal(static_cast<std::size_t>(scalar_dofs) * 3u, 0.0);
     maximum_residual = 0.0;
     for (int component = 0; component < 3; ++component) {
@@ -1922,8 +2051,13 @@ std::vector<double> project_compatible_h_to_nodes_cached(
                     << ") did not converge: rel_res=" << stats.independent_relative_residual;
             throw std::invalid_argument(message.str());
         }
-        entry.mass_form->Mult(solution, residual);
-        residual -= rhs;
+        host_sparse_mult(entry.mass_form->SpMat(), solution, residual);
+        const double *rhs_p = rhs.HostRead();
+        const double *sol_p = solution.HostRead();
+        double *res_p = residual.HostReadWrite();
+        for (int i = 0; i < scalar_dofs; ++i) {
+            res_p[i] -= rhs_p[i];
+        }
         const double scaled_res_norm = residual.Norml2();
         const double scaled_rhs_norm = rhs.Norml2();
         const double unscaled_res_norm = scaled_res_norm * vol_scale;
@@ -1942,7 +2076,7 @@ std::vector<double> project_compatible_h_to_nodes_cached(
         maximum_residual = std::max(maximum_residual, unscaled_res_norm / residual_scale);
         for (int node = 0; node < scalar_dofs; ++node) {
             nodal[static_cast<std::size_t>(node) * 3u +
-                static_cast<std::size_t>(component)] = solution[node];
+                static_cast<std::size_t>(component)] = sol_p[node];
         }
     }
     for (double value : nodal) {
@@ -1953,6 +2087,67 @@ std::vector<double> project_compatible_h_to_nodes_cached(
 }
 
 } // namespace
+
+bool has_trivial_vector_potential_topology(const mfem::Mesh &mesh)
+{
+    if (mesh.Dimension() != 3 || mesh.SpaceDimension() != 3 || mesh.Nonconforming() ||
+        mesh.GetNE() == 0 || static_cast<int64_t>(mesh.GetNV()) - mesh.GetNEdges() +
+            mesh.GetNFaces() - mesh.GetNE() != 1) {
+        return false;
+    }
+
+    std::vector<int> cells(mesh.GetNE(), -1);
+    std::vector<int> surface(mesh.GetNFaces(), -1);
+    // Each boundary edge has exactly two incident boundary faces. Store the
+    // first face until paired (-2); -1 denotes an edge outside the boundary.
+    std::vector<int> edge_face(mesh.GetNEdges(), -1);
+    std::vector<bool> boundary_vertex(mesh.GetNV());
+    mfem::Array<int> edges, orientations, vertices;
+    int cell_components = mesh.GetNE();
+    int boundary_components = 0;
+    int64_t boundary_faces = 0, boundary_edges = 0, boundary_vertices = 0;
+    for (int face = 0; face < mesh.GetNFaces(); ++face) {
+        int first, second;
+        mesh.GetFaceElements(face, &first, &second);
+        if (second >= 0) {
+            if (join_components(cells, first, second)) {
+                --cell_components;
+            }
+            continue;
+        }
+        ++boundary_components;
+        ++boundary_faces;
+        mesh.GetFaceVertices(face, vertices);
+        for (int vertex : vertices) {
+            if (!boundary_vertex[vertex]) {
+                boundary_vertex[vertex] = true;
+                ++boundary_vertices;
+            }
+        }
+        mesh.GetFaceEdges(face, edges, orientations);
+        for (int edge : edges) {
+            int &incident = edge_face[edge];
+            if (incident == -2) {
+                return false;
+            }
+            if (incident == -1) {
+                incident = face;
+                ++boundary_edges;
+            } else {
+                if (join_components(surface, incident, face)) {
+                    --boundary_components;
+                }
+                incident = -2;
+            }
+        }
+    }
+
+    // A connected closed boundary of Euler characteristic two bounds a ball
+    // for the conforming polyhedral domains embedded in R^3 accepted here.
+    return cell_components == 1 && boundary_components == 1 &&
+        boundary_vertices - boundary_edges + boundary_faces == 2 &&
+        std::none_of(edge_face.begin(), edge_face.end(), [](int face) { return face >= 0; });
+}
 
 VectorPotentialResult VectorPotentialSolver::Evaluate(
     const fullmag::fem::transport::ConservativeCurrentView &source,
@@ -1995,6 +2190,8 @@ VectorPotentialResult VectorPotentialSolver::Evaluate(
 
     mfem::Vector a_dofs(nd_dofs);
     mfem::Vector p_dofs(h1_dofs);
+    a_dofs.UseDevice(false);
+    p_dofs.UseDevice(false);
     a_dofs = 0.0;
     p_dofs = 0.0;
     LinearSolveOutcome linear_outcome{};
@@ -2009,11 +2206,16 @@ VectorPotentialResult VectorPotentialSolver::Evaluate(
     case CachedSolverRegime::SpdInteriorOnly: {
         const auto start = SteadyClock::now();
         mfem::Vector f_scaled(n_nd_int);
-        for (int i = 0; i < n_nd_int; ++i) {
-            f_scaled[i] = entry->spd_alpha_a *
-                current_load[entry->nd_int_to_full[static_cast<std::size_t>(i)]];
+        f_scaled.UseDevice(false);
+        {
+            const double *load_p = current_load.HostRead();
+            for (int i = 0; i < n_nd_int; ++i) {
+                f_scaled[i] = entry->spd_alpha_a *
+                    load_p[entry->nd_int_to_full[static_cast<std::size_t>(i)]];
+            }
         }
         mfem::Vector a_int(n_nd_int);
+        a_int.UseDevice(false);
         const auto stats = entry->spd_solver->solve(f_scaled, a_int, 0.0);
         if (!stats.converged) {
             std::ostringstream message;
@@ -2023,8 +2225,12 @@ VectorPotentialResult VectorPotentialSolver::Evaluate(
                     << ") did not converge: rel_res=" << stats.independent_relative_residual;
             throw std::runtime_error(message.str());
         }
-        for (int i = 0; i < n_nd_int; ++i) {
-            a_dofs[entry->nd_int_to_full[static_cast<std::size_t>(i)]] = a_int[i];
+        {
+            const double *a_int_p = a_int.HostRead();
+            double *a_full_p = a_dofs.HostReadWrite();
+            for (int i = 0; i < n_nd_int; ++i) {
+                a_full_p[entry->nd_int_to_full[static_cast<std::size_t>(i)]] = a_int_p[i];
+            }
         }
         linear_outcome.resolved_solver = stats.resolved_solver;
         linear_outcome.iterations = stats.iterations;
@@ -2097,51 +2303,64 @@ VectorPotentialResult VectorPotentialSolver::Evaluate(
         break;
     }
 
+    const double *a_host = a_dofs.HostRead();
+    const double *p_host = p_dofs.HostRead();
     for (int index = 0; index < nd_dofs; ++index) {
-        require(std::isfinite(a_dofs[index]),
+        require(std::isfinite(a_host[index]),
             "OE-F2 mixed solve produced a non-finite A coefficient");
     }
     for (int index = 0; index < h1_dofs; ++index) {
-        require(std::isfinite(p_dofs[index]),
+        require(std::isfinite(p_host[index]),
             "OE-F2 mixed solve produced a non-finite gauge coefficient");
     }
 
     // Recompute the physical weak-form residual blocks in O(nnz) using the
     // unmodified curl and gradient matrices so diagnostics stay tied to the
     // actual weak form rather than algebraic boundary-condition rows.
+    const double *load_host = current_load.HostRead();
     mfem::Vector first_block(nd_dofs);
-    curl_matrix.Mult(a_dofs, first_block);
-    gradient_matrix.AddMult(p_dofs, first_block);
-    first_block -= current_load;
-    for (int row = 0; row < nd_dofs; ++row) {
-        if (entry->essential_nd_mask[static_cast<std::size_t>(row)]) {
-            first_block[row] = 0.0;
+    first_block.UseDevice(false);
+    host_sparse_mult(curl_matrix, a_dofs, first_block);
+    host_sparse_add_mult(gradient_matrix, p_dofs, first_block);
+    {
+        double *fb = first_block.HostReadWrite();
+        for (int row = 0; row < nd_dofs; ++row) {
+            fb[row] = entry->essential_nd_mask[static_cast<std::size_t>(row)]
+                ? 0.0
+                : (fb[row] - load_host[row]);
         }
     }
 
     mfem::Vector constraint_block(h1_dofs);
-    gradient_matrix.MultTranspose(a_dofs, constraint_block);
-    for (int row = 0; row < h1_dofs; ++row) {
-        if (entry->essential_h1_mask[static_cast<std::size_t>(row)]) {
-            constraint_block[row] = 0.0;
+    constraint_block.UseDevice(false);
+    host_sparse_mult_transpose(gradient_matrix, a_dofs, constraint_block);
+    {
+        double *cb = constraint_block.HostReadWrite();
+        for (int row = 0; row < h1_dofs; ++row) {
+            if (entry->essential_h1_mask[static_cast<std::size_t>(row)]) {
+                cb[row] = 0.0;
+            }
         }
     }
 
     mfem::Vector compatible_b(entry->rt_space->GetVSize());
-    entry->curl_to_rt->Mult(a_dofs, compatible_b);
+    compatible_b.UseDevice(false);
+    host_sparse_mult(entry->curl_to_rt->SpMat(), a_dofs, compatible_b);
 
     mfem::Vector divergence_values(entry->l2_space->GetVSize());
-    entry->divergence->Mult(compatible_b, divergence_values);
+    divergence_values.UseDevice(false);
+    host_sparse_mult(entry->divergence->SpMat(), compatible_b, divergence_values);
 
+    const double *cb_host = compatible_b.HostRead();
     VectorPotentialResult result;
-    result.a_dofs_t_m.assign(a_dofs.GetData(), a_dofs.GetData() + nd_dofs);
-    result.gauge_dofs_apm.assign(p_dofs.GetData(), p_dofs.GetData() + h1_dofs);
-    result.compatible_b_dofs_t.assign(compatible_b.GetData(),
-        compatible_b.GetData() + compatible_b.Size());
+    result.a_dofs_t_m.assign(a_host, a_host + nd_dofs);
+    result.gauge_dofs_apm.assign(p_host, p_host + h1_dofs);
+    result.compatible_b_dofs_t.assign(cb_host, cb_host + compatible_b.Size());
     result.compatible_h_dofs_apm.resize(static_cast<std::size_t>(compatible_b.Size()));
     mfem::Vector compatible_h(compatible_b.Size());
+    compatible_h.UseDevice(false);
     for (int index = 0; index < compatible_b.Size(); ++index) {
-        const double h_val = compatible_b[index] / options.mu0_si;
+        const double h_val = cb_host[index] / options.mu0_si;
         result.compatible_h_dofs_apm[static_cast<std::size_t>(index)] = h_val;
         compatible_h[index] = h_val;
     }

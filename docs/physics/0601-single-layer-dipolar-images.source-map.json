@@ -205,6 +205,24 @@
       "responsibility": "Check the distant diagonal and off-diagonal tensor terms."
     },
     {
+      "id": "mixed-one-plane-plan-test",
+      "path": "crates/fullmag-ir/src/execution.rs",
+      "symbol": "mixed_lateral_periodic_workspace_uses_one_open_z_plane",
+      "responsibility": "Check the resolved one-plane layout and workspace bytes for a single periodic lateral axis."
+    },
+    {
+      "id": "mixed-one-plane-cpu-test",
+      "path": "crates/fullmag-engine/src/fdm/cpu/fft.rs",
+      "symbol": "mixed_single_layer_convolution_matches_legacy_zero_padding",
+      "responsibility": "Compare CPU demagnetization from the one-plane and doubled layouts for both lateral orientations."
+    },
+    {
+      "id": "mixed-one-plane-cuda-test",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs",
+      "symbol": "native_fdm_periodic_truncated_demag_matches_cpu_reference_when_cuda_is_available",
+      "responsibility": "Require device FFT shape, field and energy parity with CPU for the supported lateral layouts."
+    },
+    {
       "id": "python-pbc",
       "path": "packages/fullmag-py/src/fullmag/model/problem.py",
       "symbol": "class FdmPbc",

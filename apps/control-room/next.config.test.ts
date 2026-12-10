@@ -32,7 +32,9 @@ import {
 describe("control-room Next dev proxy config", () => {
   it("forwards complete large STL and project bodies within the admitted API limit", () => {
     const backend = readFileSync(new URL("../../crates/fullmag-api/src/main.rs", import.meta.url), "utf8");
-    const limit = /LOCAL_BRIDGE_BODY_LIMIT_BYTES[^=]*=\s*(\d+)\s*\*\s*1024\s*\*\s*1024/.exec(backend);
+    const registry = readFileSync(new URL("../../crates/fullmag-api/src/resource_limits.rs", import.meta.url), "utf8");
+    expect(backend).toMatch(/LOCAL_BRIDGE_BODY_LIMIT_BYTES[^=]*=\s*resource_limits::JSON_REQUEST_MAX_BYTES/);
+    const limit = /JSON_REQUEST_MAX_BYTES[^=]*=\s*(\d+)\s*\*\s*MIB/.exec(registry);
     expect(limit).not.toBeNull();
     const backendBytes = Number(limit![1]) * 1024 * 1024;
     expect(CONTROL_ROOM_JSON_BODY_LIMIT_BYTES).toBe(backendBytes);
@@ -45,16 +47,21 @@ describe("control-room Next dev proxy config", () => {
   it("keeps proxy waiting compatible with the synchronous command phase owners", () => {
     const script = readFileSync(new URL("../../crates/fullmag-api/src/script.rs", import.meta.url), "utf8");
     const preparation = readFileSync(new URL("../../crates/fullmag-api/src/live_scene_preparation.rs", import.meta.url), "utf8");
-    const duration = (source: string, name: string, unit: string) => {
-      const match = new RegExp("const " + name + "[^;]*from_" + unit + "\\((\\d+)\\)").exec(source);
-      expect(match, name).not.toBeNull();
-      return Number(match![1]);
+    const registry = readFileSync(new URL("../../crates/fullmag-api/src/resource_limits.rs", import.meta.url), "utf8");
+    const seconds = (source: string, consumer: string, constant: string) => {
+      const use = new RegExp(`const ${consumer}[^;]*from_secs\\(crate::resource_limits::${constant}\\)`);
+      expect(source).toMatch(use);
+      const value = new RegExp(`const ${constant}: u64 = (\\d+);`).exec(registry);
+      expect(value, constant).not.toBeNull();
+      return Number(value![1]);
     };
-    const phaseBudget =
-      (duration(script, "BOUNDED_PYTHON_HELPER_TIMEOUT", "secs") +
-       duration(script, "BOUNDED_SOURCE_CAPTURE_TIMEOUT", "secs") +
-       duration(preparation, "ACCEPTED_LIVE_PREPARATION_WAIT_TIMEOUT", "secs")) * 1000 +
-      duration(preparation, "ACCEPTED_LIVE_PREPARATION_POLL_INTERVAL", "millis");
+    const poll = /const ACCEPTED_LIVE_PREPARATION_POLL_INTERVAL[^;]*from_millis\((\d+)\)/.exec(preparation);
+    expect(poll).not.toBeNull();
+    const phaseBudget = (
+      seconds(script, "BOUNDED_PYTHON_HELPER_TIMEOUT", "PYTHON_HELPER_TIMEOUT_SECONDS") +
+      seconds(script, "BOUNDED_SOURCE_CAPTURE_TIMEOUT", "SOURCE_CAPTURE_TIMEOUT_SECONDS") +
+      seconds(preparation, "ACCEPTED_LIVE_PREPARATION_WAIT_TIMEOUT", "SCENE_PREPARATION_WAIT_SECONDS")
+    ) * 1000 + Number(poll![1]);
     expect(CONTROL_ROOM_SYNC_COMMAND_PROXY_TIMEOUT_MS).toBe(phaseBudget);
     expect(nextConfig.experimental?.proxyTimeout).toBe(phaseBudget);
     expect(Number.isFinite(phaseBudget)).toBe(true);

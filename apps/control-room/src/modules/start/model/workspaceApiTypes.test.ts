@@ -12,6 +12,7 @@ import {
   parseApiItemDetailAnswer,
   parseApiRoots,
   parseApiScanReport,
+  parseApiWorkspaceArchivedResultList,
   parseApiWorkspaceItem,
   parseApiWorkspaceList,
 } from "./workspaceApiTypes";
@@ -114,6 +115,55 @@ describe("parseApiWorkspaceList", () => {
     for (const state of ["ready", "created", "migrated", "quarantined", "read_only_newer_schema"]) {
       expect(parseApiWorkspaceList({ items: [], outcome: { state } }).outcome.state).toBe(state);
     }
+  });
+});
+
+describe("parseApiWorkspaceArchivedResultList", () => {
+  it("keeps archive identity separate from workspace item identity", () => {
+    expect(
+      parseApiWorkspaceArchivedResultList({
+        entries: [
+          {
+            id: "archive-1",
+            run_id: "run-0004",
+            name: "propagate-attempt-1",
+            source_folder: "/results/propagate-attempt-1",
+            completed_at: "2026-12-08T15:00:00Z",
+            archive_bytes: 4096,
+            restored_path: "archive-restores/archive-1/propagate-attempt-1",
+          },
+        ],
+      }),
+    ).toEqual({
+      entries: [
+        {
+          id: "archive-1",
+          run_id: "run-0004",
+          name: "propagate-attempt-1",
+          source_folder: "/results/propagate-attempt-1",
+          completed_at: "2026-12-08T15:00:00Z",
+          archive_bytes: 4096,
+          restored_path: "archive-restores/archive-1/propagate-attempt-1",
+        },
+      ],
+    });
+  });
+
+  it("rejects malformed or duplicate archive identities", () => {
+    expect(() => parseApiWorkspaceArchivedResultList({ entries: [{ id: "broken" }] })).toThrow(
+      WorkspaceHostError,
+    );
+    const entry = {
+      id: "archive-1",
+      run_id: "run-0004",
+      name: "run",
+      source_folder: "/results/run",
+      completed_at: "2026-12-08T15:00:00Z",
+      archive_bytes: 4096,
+    };
+    expect(() => parseApiWorkspaceArchivedResultList({ entries: [entry, entry] })).toThrow(
+      WorkspaceHostError,
+    );
   });
 });
 

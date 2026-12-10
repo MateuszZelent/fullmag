@@ -274,8 +274,11 @@ int copy_gpu_poisson_demag_phi_f64(
 
     const auto &mesh = ctx.mesh;
     if (mesh.periodic_reduced_node.size() == static_cast<size_t>(out_len) &&
-        mesh.periodic_reduced_node_count == rows) {
-        // Periodic lane: node-class-reduced P1 potential, lifted to mesh nodes.
+        ((!ctx.poisson_demag.periodic_potential_reduced_dof.empty() &&
+          ctx.poisson_demag.periodic_potential_reduced_dof_count == rows) ||
+         mesh.periodic_reduced_node_count == rows)) {
+        // Periodic P1 or P2 lane: by the golden invariant, vertex classes occupy
+        // [0, mesh.periodic_reduced_node_count) inside reduced potential true_dofs.
         for (uint64_t node = 0; node < out_len; ++node) {
             const uint32_t reduced = mesh.periodic_reduced_node[static_cast<size_t>(node)];
             if (reduced >= rows) {

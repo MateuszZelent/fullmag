@@ -120,6 +120,16 @@ H_oe(x,t)=a(t)H_oe0(x),
 so the base maps may be cached. Magnetization-dependent conductivity, iSHE, or
 nonseparable electrodes require refresh under the selected coupling policy.
 
+W sprzężeniu jednokierunkowym autor może jawnie wybrać
+`TransportExecution(device="cpu")` oraz `study.device("gpu")`.
+Solver CPU wyznacza zachowawczy prąd RT0 i pole jednostkowe
+$\mathbf H_{\mathrm{oe},0}$ w A/m. Integrator GPU otrzymuje bazę raz
+i mnoży ją przez bezwymiarową amplitudę $a(t)$ w każdym stadium RK.
+Provenance modułu transportu zapisuje `fem_cpu_native`. Oddzielny operator
+`GpuVectorPotentialSolver` przyjmuje gotowe współczynniki RT0 w pamięci CUDA.
+Pełna ścieżka wytwarzania prądu RT0 na GPU pozostaje otwarta. Jawne żądanie
+transportu GPU dla tego modułu oraz tryb `all_in_gpu` kończą się błędem.
+
 The one-way steady FEM `closed_geometry` slice has an explicit, narrower cache
 policy, `steady_source_invariant.v1`. It may reuse an immutable RT0/OE-F1 view
 only when the complete source identity is unchanged: source and conductivity
@@ -252,6 +262,14 @@ native CPU Heun step, an adaptive RK23 rejection/rollback/retry and three-step
 callback trajectories for Heun, RK4, RK23 and RK45. ABM3 is not a supported
 native FEM integrator and fails closed. Public Python-fixture execution,
 device-resident execution and production qualification remain separate gates.
+
+For a completed GPU RK run with explicitly requested one-way CPU transport,
+`transport_modules[].stage_coupling` records `fem_gpu_scaled_oersted_basis.v1`.
+Charge, the RT0 reconstruction and the unit field are computed on CPU. The host
+samples the scalar envelope at each RK stage time and the CUDA kernel scales
+the uploaded nodal field. The transport module therefore retains
+`resolved_device=cpu`. A CPU run using the callback records
+`fem_stage_oersted_callback.v1`.
 
 The native CPU path exposes an append-only stage-provider hook outside the
 legacy plan ABI. Its evaluator receives the exact `m_stage`, `t_stage`, and a
@@ -1619,7 +1637,12 @@ Both variants require a topology certificate. The planner either supplies a
 versioned basis and constraints for the relevant harmonic fields or rejects a
 domain whose discrete de Rham cohomology is nontrivial. A scalar gauge alone
 does not remove harmonic null modes on a multiply connected airbox/conductor
-complex.
+complex. Dla zgodnej siatki objętościowej osadzonej w $\mathbb{R}^3$
+obie realizacje OE-F2 wymagają jednej składowej elementów połączonych ścianami
+i jednej zamkniętej składowej brzegu połączonej krawędziami. Każda krawędź
+brzegowa należy do dwóch ścian. Charakterystyki Eulera objętości i brzegu
+muszą wynosić odpowiednio 1 i 2. Test obejmuje również bryłę z tunelem i
+wewnętrzną wnęką, dla której charakterystyka objętości nadal wynosi 1.
 
 The baseline outer condition `n x A=0` is only a finite-airbox truncation, not
 an exact open boundary. Qualification requires at least three geometrically
@@ -1641,9 +1664,9 @@ weak Ampere/current residual and compatible RT0 divergence are measured before
 projection; differentiating the nodal display/LLG field is not a Maxwell or
 gauge residual.
 Matrix caching is allowed only for unchanged geometry and `mu0`. The CPU target
-uses MFEM plus block solver/AMS. A future device target would require
-device-owned hypre/libCEED operators and state, but this publication makes no
-GPU executable claim. Assembly, BC, solve, projection, and telemetry have
+uses MFEM plus block solver/AMS. A native CUDA/cuDSS operator consumes an
+already resident RT0 vector. Qualification of the complete GPU current source
+requires a device-owned charge solve, current reconstruction and source certificate. Assembly, BC, solve, projection, and telemetry have
 separate owners; `mfem_bridge.cpp` is an adapter. Any later strict GPU target
 must have no CPU vector-potential solve or hidden transfer fallback.
 
@@ -2497,16 +2520,26 @@ error, or enlarge the budget because a fixture is near a cancellation point.
 
 ### 5.3 Regression and quantitative gates
 
-Tests cover OE-F2 preconditioner-scaled first-block and `B^T a` constraint
-residuals, weak Ampere/current residual, compatible RT0 curl and incidence
-divergence before nodal projection, FFT layout/normalization, singleton axes,
-unsupported PBC rejection,
+Qualification requires tests for OE-F2 preconditioner-scaled first-block
+and `B^T a` constraint residuals, weak Ampere/current residual, compatible RT0
+curl and incidence divergence before nodal projection, FFT layout/normalization,
+singleton axes, unsupported PBC rejection,
 closure rejection, conductor/magnet masks, sine/pulse/PWL/sinc timing, FSAL,
 rejected-step rollback, final refresh, M2 diagnostic exclusion from `E_total`,
 strict-GPU zero hot-loop transfers, quantity/RHS identity, normalized authoring
 round-trip, and browser author/run/inspect smoke. Continuum studies use at least
 three spatial resolutions and three time steps; observed temporal order must be
 at least nominal minus `0.25` in the asymptotic range.
+
+The native OE-F2 contract compares the GPU field with the CPU reference for
+two input currents and the restored first state in both the SPD and saddle
+regimes. It uploads each input, synchronizes the stream and reads back the
+fields for comparison. Strict-GPU qualification still requires a separate
+CUDA activity trace of evaluation, snapshot and rollback, including cuDSS
+calls. The measurement window must exclude fixture uploads, readbacks and
+waits. It must show kernel and snapshot/restore D2D activity, complete transfer
+and host-synchronization coverage, zero H2D/D2H bytes and zero host
+synchronizations. GPU RK stage scaling requires a trace of its own stage loop.
 
 ### 5.4 Publiczne powiązanie FDM CPU/FP64 M1
 
@@ -2679,7 +2712,7 @@ evidence that the approximation is accurate.
 | `packages/fullmag-py/src/fullmag/model/spin_transport.py` | `class DriftDiffusionSpinTorque` | explicit transport-to-LLG torque binding and angular-rate contract |
 | `packages/fullmag-py/src/fullmag/model/energy.py` | `class OerstedCylinder` | stable authored identity for the analytic cylinder Oersted term |
 | `packages/fullmag-py/src/fullmag/model/energy.py` | `class OerstedField` | stable authored identity and binding to a named solved-current source |
-| `packages/fullmag-py/src/fullmag/runtime/script_builder.py` | `_render_oersted_entry` | canonical Python export preserving the explicit Oersted identity |
+| `packages/fullmag-py/src/fullmag/runtime/script_builder/domains/transport_spin.py` | `_render_oersted_entry` | canonical Python export preserving the explicit Oersted identity |
 | `crates/fullmag-ir/src/validation.rs` | `validate_oersted_energy_terms` | reject present-but-empty IDs while retaining read compatibility for historical ID-less IR |
 | `crates/fullmag-authoring/src/validation.rs` | `validate_scene_conservative_current_view` | SceneDocument/API shape validation for closed_geometry and complete external_lead descriptors; full public runtime qualification remains open |
 | `apps/control-room/src/modules/inspector/panels/TransportAuthoringInspectorModel.ts` | `buildCurrentTransport` | Control Room descriptor JSON round-trip without dropping closure parameters |
@@ -2702,7 +2735,7 @@ evidence that the approximation is accurate.
 | `crates/fullmag-runner/src/time_envelope.rs` | `evaluate_time_envelope` | shared exact-stage evaluation of source envelopes; unresolved tabulated artifacts fail closed |
 | `crates/fullmag-runner/src/fdm/cpu/spin_transport.rs` | `source_envelope_multiplier` | FDM CPU one-way source scaling and accepted multiplier provenance |
 | `packages/fullmag-py/src/fullmag/world.py` | `spin_transport` | flat/study registration of canonical spin transport into ProblemIR |
-| `packages/fullmag-py/src/fullmag/runtime/script_builder.py` | `_render_spin_transports` | canonical Python export of spin transport and torque parameters |
+| `packages/fullmag-py/src/fullmag/runtime/script_builder/domains/transport_spin.py` | `_render_spin_transports` | canonical Python export of spin transport and torque parameters |
 | `packages/fullmag-py/src/fullmag/runtime/scene_document.py` | `_canonical_spin_transports` | preserve validated spin-transport payload across UI scene round-trip |
 | `packages/fullmag-py/tests/test_spin_transport_runtime_roundtrip.py` | `test_canonical_fem_spin_transport_and_torque_round_trip_through_flat_script` | Python, SceneDocument and flat-script regression |
 | `packages/fullmag-py/tests/test_external_lead_roundtrip.py` | `ExternalLeadRoundTripTests` | typed external-lead serialization, script/SceneDocument round-trip and invalid-input rejection |
@@ -2710,6 +2743,7 @@ evidence that the approximation is accurate.
 | `examples/fem_external_lead_oersted_public.py` | `cube_parts` | bounded public Python fixture for an imported tet4 device joined to two volumetric external leads and a dynamic Oersted LLG stage |
 | `scripts/validate_fem_external_lead_oersted_runtime.py` | `validate_runtime_log` | fail-closed public-runtime artifact gate for strict FEM CPU/double provenance, external-lead callback commits/digests and finite changed magnetization |
 | `scripts/test_validate_fem_external_lead_oersted_runtime.py` | `test_accepts_complete_external_lead_callback_artifacts` | synthetic positive and negative tests for missing callback, uncommitted observation, execution mismatch and unchanged state |
+| `crates/fullmag-runner/src/native_fem/steady_transport/provenance.rs` | `record_fem_oersted_stage_execution` | Record the stage realization of a completed native run alongside the transport device. |
 | `crates/fullmag-runner/src/fem/relax/finalize.rs` | `stage_transport_telemetry` | persist reciprocal stage-transport callback telemetry artifact |
 | `crates/fullmag-runner/src/fem/relax/finalize.rs` | `finalize_native_fem_relaxation` | append-only callback provenance artifact with accepted/last stage observation and field digest |
 | `backends/fem/tests/steady_transport_rt0_contract.cpp` | `main` | managed RT0/OE-F1 contract |
@@ -2717,7 +2751,13 @@ evidence that the approximation is accurate.
 | `backends/fem/tests/steady_transport_contract.cpp` | `main` | managed transport contract |
 | `backends/fem/tests/conservative_current_view_contract.cpp` | `main` | OE-T0 contract |
 | `backends/fem/tests/oersted_direct_tetra_contract.cpp` | `main` | OE-F1 contract |
-| `backends/fem/tests/oersted_vector_potential_contract.cpp` | `main` | OE-F2 contract |
+| `crates/fullmag-runner/src/fem/engine.rs` | `explicit_cpu_oersted_basis` | jawna realizacja CPU dla źródła RT0 zasilającego RK na GPU |
+| `backends/fem/gpu/cuda/integrators/rk/rk_oersted_field.cu` | `gpu_rk_prepare_oersted_heff_term` | skaluje pole jednostkowe dla czasu stadium RK |
+| `backends/fem/gpu/cuda/interactions/oersted/vector_potential_gpu.cu` | `csr_spmv_3comp_kernel` | trzy prawe strony rzutu pola na węzły po rozwiązaniu RT0 na GPU |
+| `backends/fem/cpu/mfem/interactions/oersted/vector_potential.cpp` | `has_trivial_vector_potential_topology` | wspólny certyfikat topologii obszaru OE-F2 dla CPU i GPU |
+| `backends/fem/tests/oersted_vector_potential_contract.cpp` | `main` | OE-F2 contract (including stream-ordered GPU cuDSS `GpuVectorPotentialSolver` CPU/GPU parity and D2D rollback) |
+| `backends/fem/gpu/cuda/interactions/oersted/vector_potential_gpu.cu` | `GpuVectorPotentialSolver` | stream-ordered device-resident OE-F2 H_0(curl) x H^1_0 cuDSS LU/SPD solver writing into device SoA `H_oe` |
+| `native/include/fullmag_fem.h` | `fullmag_fem_backend_set_oersted_scaled_field_v1` | sets the unit Oersted field and scalar envelope for `H_oe(t) = I(t) H_0` |
 | `backends/fem/tests/rk_explicit_contract.cpp` | `main` | managed reciprocal FEM M2 torque/RK stage contract |
 
 (scientific-bibliography)=

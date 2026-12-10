@@ -1049,6 +1049,12 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               capabilities?: string[];
               gpu_available?: boolean;
               gpu_label?: string | null;
+              gpu_devices?: Array<{
+                uuid: string;
+                model: string;
+                index?: number | null;
+                vram_total_mb?: number | null;
+              }>;
             }>(req);
             const nodeId = body.node_id?.trim() || body.hostname?.trim() || "default-node";
             const node = store.upsertRunnerNode({
@@ -1060,8 +1066,14 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               capabilities: Array.isArray(body.capabilities) ? body.capabilities : [],
               gpu_available: Boolean(body.gpu_available),
               gpu_label: body.gpu_label ?? null,
+              gpu_devices: Array.isArray(body.gpu_devices) ? body.gpu_devices : undefined,
             });
-            sendJson(res, 200, { ok: true, node_id: node.node_id, checkouts_count: node.checkouts.length });
+            sendJson(res, 200, {
+              ok: true,
+              node_id: node.node_id,
+              checkouts_count: node.checkouts.length,
+              gpu_count: node.gpu_devices?.length ?? 0,
+            });
             return;
           }
 
@@ -1809,6 +1821,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
             const trends = store.getStudyCheckoutTrends({
               scenarioId,
               metricKey: url.searchParams.get("metric"),
+              gpuUuid: url.searchParams.get("gpu_uuid"),
               limitCommits: Number.isFinite(limitParam) ? limitParam : 30,
             });
             sendJson(res, 200, { trends });

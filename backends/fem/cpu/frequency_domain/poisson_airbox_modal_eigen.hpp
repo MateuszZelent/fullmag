@@ -1,5 +1,6 @@
 #pragma once
 
+#include "frequency_domain/cudss_memory_observation.hpp"
 #include "frequency_domain/modal_eigen_request.hpp"
 #include "frequency_domain/modal_eigen_result.hpp"
 
@@ -610,6 +611,7 @@ struct PoissonAirboxModalEigenResult {
     bool reference_frequency_certified = false;
     std::uint32_t cudss_matrix_type_code = 0;
     std::uint32_t cudss_matrix_view_code = 0;
+    CudssSymbolicMemoryObservation cudss_symbolic_memory_observation{};
 
     struct AcceptedMode {
         std::uint32_t eigenpair_index = 0;

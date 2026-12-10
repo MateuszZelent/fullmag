@@ -1897,6 +1897,30 @@ fn execute_cuda_fdm_impl(
         && terminal.is_none()
         && outputs.is_empty()
         && artifact_writer.is_none();
+    // Reused interactive contexts retain their preview capacity. A standalone
+    // run with the explicitly disabled cadence and no display selector still
+    // uses the same science-output pipeline and can publish progress.
+    let enable_async_preview_pool = persistent_eligible
+        || !live.as_ref().is_some_and(|consumer| {
+            consumer.display_selection.is_none()
+                && consumer.field_cadence.every_n() == u64::MAX
+                && !consumer.initial_snapshot
+        });
+    let create_backend = || {
+        if use_adaptive_batch {
+            NativeFdmBackend::create_for_adaptive_batch_with_policy(
+                plan,
+                observation_policy.native,
+                enable_async_preview_pool,
+            )
+        } else {
+            NativeFdmBackend::create_with_stats_policy(
+                plan,
+                observation_policy.native,
+                enable_async_preview_pool,
+            )
+        }
+    };
     let persistent_key = persistent_eligible.then(|| {
         CudaFdmSessionKey::from_plan(
             requested_backend,
@@ -1937,14 +1961,7 @@ fn execute_cuda_fdm_impl(
         } else {
             session.clear();
             configured_vortex_key = None;
-            let backend = if use_adaptive_batch {
-                NativeFdmBackend::create_for_adaptive_batch_with_policy(
-                    plan,
-                    observation_policy.native,
-                )?
-            } else {
-                NativeFdmBackend::create_with_stats_policy(plan, observation_policy.native)?
-            };
+            let backend = create_backend()?;
             session.stats.create_count += 1;
             session.stats.magnetization_upload_count += 1;
             backend
@@ -1953,14 +1970,7 @@ fn execute_cuda_fdm_impl(
         if let Some(session) = persistent_session.as_deref_mut() {
             session.clear();
         }
-        if use_adaptive_batch {
-            NativeFdmBackend::create_for_adaptive_batch_with_policy(
-                plan,
-                observation_policy.native,
-            )?
-        } else {
-            NativeFdmBackend::create_with_stats_policy(plan, observation_policy.native)?
-        }
+        create_backend()?
     };
     let track_vortex_during_run = crate::fdm::multilayer::outputs_request_vortex_core(outputs)
         || artifact_writer
@@ -2177,13 +2187,18 @@ fn execute_cuda_fdm_impl(
         &mut steps,
         &mut artifacts,
     )?;
-    let mut live_observations = live.as_ref().map(|_| {
-        if gpu_transport.is_some() && direct_minimizer_control(plan.relaxation.as_ref()).is_none() {
-            FdmLiveObservationScheduler::new_with_gpu_m1_transport(plan, plan.grid.cells)
-        } else {
-            FdmLiveObservationScheduler::new(plan, plan.grid.cells)
-        }
-    });
+    let mut live_observations = live
+        .as_ref()
+        .filter(|_| enable_async_preview_pool)
+        .map(|_| {
+            if gpu_transport.is_some()
+                && direct_minimizer_control(plan.relaxation.as_ref()).is_none()
+            {
+                FdmLiveObservationScheduler::new_with_gpu_m1_transport(plan, plan.grid.cells)
+            } else {
+                FdmLiveObservationScheduler::new(plan, plan.grid.cells)
+            }
+        });
     // The accepted observer does not consume continuation checkpoints. The
     // stage handoff is published once, after the terminal sample is drained.
     let mut final_frozen_checkpoint = if terminal.is_none() {

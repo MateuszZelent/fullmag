@@ -187,8 +187,15 @@ class WorktreeLifecycleTests(unittest.TestCase):
 
         # Apply reclaims only merged + orphaned; preserves running, dirty, unmerged, user-data, shared volumes, and bankcook.
         docker_ops.clear()
-        with patch.object(lifecycle, "_docker", side_effect=fake_docker):
+        with (
+            patch.object(lifecycle, "_docker", side_effect=fake_docker),
+            patch.object(lifecycle, "_list_group_containers", return_value=[]) as after_container_removal,
+            patch("docker_result_archive.stop_workspace_archive") as stop_archive,
+        ):
             applied = lifecycle.gc_worktrees(self.main, apply=True)
+        expected_archive_groups = {merged_proj, orphan_proj}
+        self.assertEqual({call.args[0] for call in after_container_removal.call_args_list}, expected_archive_groups)
+        self.assertEqual({call.args[0] for call in stop_archive.call_args_list}, expected_archive_groups)
         self.assertFalse(applied["dry_run"])
         self.assertFalse(wt_merged.exists())
         self.assertFalse(merged_ephem.exists())

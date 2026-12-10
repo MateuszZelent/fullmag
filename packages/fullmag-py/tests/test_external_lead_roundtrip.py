@@ -5,6 +5,7 @@ import io
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import fullmag as fm
 from fullmag.runtime import script_builder
@@ -157,6 +158,14 @@ class ExternalLeadRoundTripTests(unittest.TestCase):
         self.assertEqual(closure["kind"], "external_lead")
         self.assertEqual(closure["lead_mesh"]["cells"]["types"], ["tet4"] * 12)
         self.assertEqual(len(closure["interface_pairs"]), 4)
+
+    def test_gpu_external_lead_example_requests_cpu_transport_and_gpu_llg(self) -> None:
+        example = Path(__file__).resolve().parents[3] / "examples" / "fem_external_lead_oersted_public.py"
+        with patch.dict("os.environ", {"FULLMAG_OERSTED_DEVICE": "gpu"}):
+            loaded = fm.load_problem_from_script(example, lightweight_assets=False)
+        ir = loaded.problem.to_ir(script_source=loaded.script_source, source_root=example.parent)
+        self.assertEqual(ir["problem_meta"]["runtime_metadata"]["runtime_selection"]["device"], "gpu")
+        self.assertEqual(ir["spin_transport_modules"][0]["requested_execution"]["device"], "cpu")
 
     def test_external_lead_is_typed_and_serializes_complete_mesh_contract(self) -> None:
         view = _view()

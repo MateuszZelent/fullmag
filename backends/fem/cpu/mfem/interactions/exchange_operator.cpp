@@ -18,12 +18,17 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace fullmag::fem {
 
@@ -196,38 +201,169 @@ mfem::SparseMatrix *reduce_sparse_matrix_by_periodic_classes(
         throw std::runtime_error("periodic exchange mass reduction has incompatible dimensions");
     }
 
-    auto *reduced = new mfem::SparseMatrix(n_reduced, n_reduced);
-    mfem::Array<int> columns;
-    mfem::Vector values;
-    for (int row = 0; row < matrix.Height(); ++row) {
-        const int reduced_row = static_cast<int>(
-            ctx.mesh.periodic_reduced_node[static_cast<size_t>(row)]);
-        if (reduced_row < 0 || reduced_row >= n_reduced) {
-            delete reduced;
-            throw std::runtime_error("periodic exchange mass map contains an invalid row class");
+    const size_t red_count = static_cast<size_t>(n_reduced);
+    std::vector<uint64_t> offsets(red_count + 1u, 0u);
+    const bool finalized =
+        matrix.Finalized() && matrix.GetI() != nullptr && matrix.GetJ() != nullptr && matrix.GetData() != nullptr;
+    if (finalized) {
+        const int *mi = matrix.GetI();
+        const int *mj = matrix.GetJ();
+        for (int row = 0; row < matrix.Height(); ++row) {
+            const int reduced_row = static_cast<int>(
+                ctx.mesh.periodic_reduced_node[static_cast<size_t>(row)]);
+            if (reduced_row < 0 || reduced_row >= n_reduced) {
+                throw std::runtime_error("periodic exchange mass map contains an invalid row class");
+            }
+            for (int entry = mi[row]; entry < mi[row + 1]; ++entry) {
+                const int column = mj[entry];
+                if (column < 0 || column >= matrix.Width()) {
+                    throw std::runtime_error(
+                        "periodic exchange mass matrix contains an invalid column");
+                }
+                const int reduced_column = static_cast<int>(
+                    ctx.mesh.periodic_reduced_node[static_cast<size_t>(column)]);
+                if (reduced_column < 0 || reduced_column >= n_reduced) {
+                    throw std::runtime_error(
+                        "periodic exchange mass map contains an invalid column class");
+                }
+            }
+            offsets[static_cast<size_t>(reduced_row) + 1u] +=
+                static_cast<uint64_t>(mi[row + 1] - mi[row]);
         }
-        matrix.GetRow(row, columns, values);
-        for (int entry = 0; entry < columns.Size(); ++entry) {
-            const int column = columns[entry];
-            if (column < 0 || column >= matrix.Width()) {
-                delete reduced;
-                throw std::runtime_error(
-                    "periodic exchange mass matrix contains an invalid column");
+    } else {
+        mfem::Array<int> columns;
+        mfem::Vector values;
+        for (int row = 0; row < matrix.Height(); ++row) {
+            const int reduced_row = static_cast<int>(
+                ctx.mesh.periodic_reduced_node[static_cast<size_t>(row)]);
+            if (reduced_row < 0 || reduced_row >= n_reduced) {
+                throw std::runtime_error("periodic exchange mass map contains an invalid row class");
             }
-            const int reduced_column = static_cast<int>(
-                ctx.mesh.periodic_reduced_node[static_cast<size_t>(column)]);
-            if (reduced_column < 0 || reduced_column >= n_reduced) {
-                delete reduced;
-                throw std::runtime_error(
-                    "periodic exchange mass map contains an invalid column class");
+            matrix.GetRow(row, columns, values);
+            for (int entry = 0; entry < columns.Size(); ++entry) {
+                const int column = columns[entry];
+                if (column < 0 || column >= matrix.Width()) {
+                    throw std::runtime_error(
+                        "periodic exchange mass matrix contains an invalid column");
+                }
+                const int reduced_column = static_cast<int>(
+                    ctx.mesh.periodic_reduced_node[static_cast<size_t>(column)]);
+                if (reduced_column < 0 || reduced_column >= n_reduced) {
+                    throw std::runtime_error(
+                        "periodic exchange mass map contains an invalid column class");
+                }
             }
-            reduced->Add(reduced_row, reduced_column, values[entry]);
+            offsets[static_cast<size_t>(reduced_row) + 1u] += static_cast<uint64_t>(columns.Size());
         }
     }
-    reduced->Finalize();
-    auto *regularized = regularize_sparse_matrix_zero_rows(*reduced);
-    delete reduced;
-    return regularized;
+    for (size_t r = 1; r <= red_count; ++r) {
+        offsets[r] += offsets[r - 1u];
+    }
+
+    struct ColVal {
+        int col;
+        double val;
+    };
+    std::vector<ColVal> buckets(static_cast<size_t>(offsets.back()));
+    {
+        std::vector<uint64_t> cursor(offsets.begin(), offsets.end() - 1);
+        if (finalized) {
+            const int *mi = matrix.GetI();
+            const int *mj = matrix.GetJ();
+            const double *md = matrix.GetData();
+            for (int row = 0; row < matrix.Height(); ++row) {
+                const size_t reduced_row = static_cast<size_t>(
+                    ctx.mesh.periodic_reduced_node[static_cast<size_t>(row)]);
+                uint64_t &dst = cursor[reduced_row];
+                for (int entry = mi[row]; entry < mi[row + 1]; ++entry) {
+                    buckets[static_cast<size_t>(dst++)] = ColVal{
+                        static_cast<int>(
+                            ctx.mesh.periodic_reduced_node[static_cast<size_t>(mj[entry])]),
+                        md[entry],
+                    };
+                }
+            }
+        } else {
+            mfem::Array<int> columns;
+            mfem::Vector values;
+            for (int row = 0; row < matrix.Height(); ++row) {
+                const size_t reduced_row = static_cast<size_t>(
+                    ctx.mesh.periodic_reduced_node[static_cast<size_t>(row)]);
+                matrix.GetRow(row, columns, values);
+                uint64_t &dst = cursor[reduced_row];
+                for (int entry = 0; entry < columns.Size(); ++entry) {
+                    buckets[static_cast<size_t>(dst++)] = ColVal{
+                        static_cast<int>(
+                            ctx.mesh.periodic_reduced_node[static_cast<size_t>(columns[entry])]),
+                        values[entry],
+                    };
+                }
+            }
+        }
+    }
+
+    std::vector<int> row_nnz(red_count, 0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 256) num_threads(std::min(omp_get_max_threads(), 8)) if (buckets.size() >= 250000u)
+#endif
+    for (ptrdiff_t r_idx = 0; r_idx < static_cast<ptrdiff_t>(red_count); ++r_idx) {
+        const size_t r = static_cast<size_t>(r_idx);
+        const uint64_t begin = offsets[r];
+        const uint64_t end = offsets[r + 1u];
+        if (begin == end) {
+            continue;
+        }
+        std::stable_sort(
+            buckets.data() + begin,
+            buckets.data() + end,
+            [](const ColVal &a, const ColVal &b) { return a.col < b.col; });
+        uint64_t write = begin;
+        uint64_t read = begin;
+        while (read < end) {
+            const int col = buckets[static_cast<size_t>(read)].col;
+            double sum = 0.0;
+            while (read < end && buckets[static_cast<size_t>(read)].col == col) {
+                sum += buckets[static_cast<size_t>(read++)].val;
+            }
+            if (sum != 0.0 || col == static_cast<int>(r)) {
+                buckets[static_cast<size_t>(write++)] = ColVal{col, sum};
+            }
+        }
+        row_nnz[r] = static_cast<int>(write - begin);
+    }
+
+    std::unique_ptr<int[]> I(new int[red_count + 1u]);
+    I[0] = 0;
+    uint64_t total_nnz = 0;
+    for (size_t r = 0; r < red_count; ++r) {
+        total_nnz += static_cast<uint64_t>(row_nnz[r]);
+        if (total_nnz > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+            throw std::overflow_error("periodic exchange mass matrix exceeds MFEM int nnz range");
+        }
+        I[r + 1u] = static_cast<int>(total_nnz);
+    }
+    std::unique_ptr<int[]> J(new int[static_cast<size_t>(total_nnz)]);
+    std::unique_ptr<double[]> data(new double[static_cast<size_t>(total_nnz)]);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 256) num_threads(std::min(omp_get_max_threads(), 8)) if (total_nnz >= 250000u)
+#endif
+    for (ptrdiff_t r_idx = 0; r_idx < static_cast<ptrdiff_t>(red_count); ++r_idx) {
+        const size_t r = static_cast<size_t>(r_idx);
+        const int count = row_nnz[r];
+        if (count <= 0) {
+            continue;
+        }
+        const uint64_t src_base = offsets[r];
+        const int dst_base = I[r];
+        for (int k = 0; k < count; ++k) {
+            const auto &entry = buckets[static_cast<size_t>(src_base + static_cast<uint64_t>(k))];
+            J[dst_base + k] = entry.col;
+            data[dst_base + k] = entry.val;
+        }
+    }
+    std::unique_ptr<mfem::SparseMatrix> reduced(
+        new mfem::SparseMatrix(I.release(), J.release(), data.release(), n_reduced, n_reduced, true, true, true));
+    return regularize_sparse_matrix_zero_rows(*reduced);
 }
 
 mfem::SparseMatrix *regularize_sparse_matrix_zero_rows(

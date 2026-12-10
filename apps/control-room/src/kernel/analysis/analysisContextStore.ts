@@ -614,6 +614,10 @@ export function extractActiveStudySourceIdentity(
  * Returns true when `source` is an explicit disk/project source (`saved-run`,
  * `standalone-file`, or `folder-batch`) that is independent of ephemeral live-session
  * state and belongs to `backendBaseUrl` (when `apiBaseUrl` is stamped).
+ *
+ * Live-workspace runs stamped with a `sessionId` (and no explicit host `folderPath`
+ * or `workspaceItemId`) remain bound to their live session so switching between open
+ * session tabs never bleeds one model's run into another session tab.
  */
 export function isExplicitNonLiveSourceForBackend(
   source: AnalysisSource | null,
@@ -624,6 +628,12 @@ export function isExplicitNonLiveSourceForBackend(
     return true;
   }
   if (source.kind === "saved-run") {
+    const hasExplicitExternalPath = Boolean(
+      source.folderPath?.trim() || source.workspaceItemId?.trim(),
+    );
+    if (!hasExplicitExternalPath && source.sessionId?.trim()) {
+      return false;
+    }
     const sourceBase = source.apiBaseUrl
       ? (normalizeControlRoomApiBase(source.apiBaseUrl) ?? source.apiBaseUrl.trim())
       : null;
@@ -640,6 +650,49 @@ export function isExplicitNonLiveSourceForBackend(
     );
   }
   return false;
+}
+
+/**
+ * Returns true when `source` is a live-session-bound `saved-run` (produced by a live
+ * workspace session without an explicit external host folder/workspace item) whose
+ * `sessionId` disagrees with the active live session.
+ */
+export function isStaleSessionBoundSavedRunSource(
+  source: AnalysisSource | null,
+  liveScope: {
+    readonly apiBaseUrl?: string | null;
+    readonly sessionId?: string | null;
+    readonly confirmedNoSession?: boolean;
+  },
+): boolean {
+  if (!source || source.kind !== "saved-run") {
+    return false;
+  }
+  if (source.folderPath?.trim() || source.workspaceItemId?.trim()) {
+    return false;
+  }
+  const sourceSessionId = source.sessionId?.trim() || null;
+  if (!sourceSessionId || sourceSessionId === "current") {
+    return false;
+  }
+  const sourceBase = source.apiBaseUrl
+    ? (normalizeControlRoomApiBase(source.apiBaseUrl) ?? source.apiBaseUrl.trim())
+    : null;
+  const normalizedLiveBase = liveScope.apiBaseUrl
+    ? (normalizeControlRoomApiBase(liveScope.apiBaseUrl) ?? liveScope.apiBaseUrl.trim())
+    : null;
+  if (sourceBase && normalizedLiveBase && sourceBase !== normalizedLiveBase) {
+    return false;
+  }
+  if (liveScope.confirmedNoSession) {
+    return true;
+  }
+  const normalizedLiveSessionId = liveScope.sessionId?.trim() || null;
+  return Boolean(
+    normalizedLiveSessionId &&
+      normalizedLiveSessionId !== "current" &&
+      sourceSessionId !== normalizedLiveSessionId,
+  );
 }
 
 /**

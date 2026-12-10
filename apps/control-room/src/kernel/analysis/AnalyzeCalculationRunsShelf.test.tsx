@@ -9,10 +9,14 @@ import {
   AnalyzeCalculationRunsShelf,
   buildModuleRunDisplayLabels,
   catalogItemToAnalysisSource,
+  findCatalogRunForSource,
   findDefaultRunForModule,
+  isExplicitNonLiveSourceForBackend,
   isRunResultsAvailable,
+  isStaleSessionBoundSavedRunSource,
 } from "@/kernel/analysis";
 import { KernelContext } from "@/kernel/KernelContext";
+import { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import type { AnalysisRunCatalogItem } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -119,6 +123,28 @@ afterEach(() => {
 });
 
 describe("AnalyzeCalculationRunsShelf", () => {
+  it("binds catalog evidence and pins to the source with the same project and session", () => {
+    const a = { ...MOCK_RUNS[0]!, is_active_session_run: false };
+    const b = { ...a, project_id: "proj-2", session_id: "sess-2" };
+    const sourceA = catalogItemToAnalysisSource(a, "A");
+    const sourceB = catalogItemToAnalysisSource(b, "B");
+    if (sourceB.kind !== "saved-run") throw new Error("expected saved catalog source");
+    expect(sourceA.id).not.toBe(sourceB.id);
+    expect(findCatalogRunForSource([a, b], sourceB)).toBe(b);
+    expect(findCatalogRunForSource([a], sourceB)).toBeNull();
+    expect(findCatalogRunForSource([a, b], { ...sourceB, projectId: undefined })).toBe(b);
+    expect(findCatalogRunForSource([a, b], { ...sourceB, projectId: undefined, sessionId: undefined })).toBeNull();
+    expect(findCatalogRunForSource([a, b], { ...sourceB, folderPath: "/external/run" })).toBeNull();
+
+    const liveB = { ...b, is_active_session_run: true };
+    const active = catalogItemToAnalysisSource(liveB, "Live B");
+    if (active.kind !== "active-study") throw new Error("expected active catalog source");
+    const alias = { ...active, runId: "current" };
+    expect(findCatalogRunForSource([{ ...a, is_active_session_run: true }, liveB], alias)).toBe(liveB);
+    expect(findCatalogRunForSource([liveB], alias, { activeSessionId: "other", activeSessionRunId: b.run_id })).toBeNull();
+    expect(findCatalogRunForSource([liveB], { ...active, runId: "missing" })).toBeNull();
+  });
+
   it("numbers compatible runs chronologically (#1 oldest, #2 newer) and switches active source on click", () => {
     const labels = buildModuleRunDisplayLabels(MOCK_RUNS, "analysis.dispersion");
     expect(labels.get("run-live-older")).toBe("Dispersion #1");
@@ -469,5 +495,285 @@ describe("AnalyzeCalculationRunsShelf", () => {
     });
 
     expect(refreshSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("scopes runs to the active session by default, labels cross-session runs when All sessions is toggled, and isolates session-bound saved runs on tab switch", () => {
+    const multiSessionRuns: readonly AnalysisRunCatalogItem[] = [
+      {
+        ...MOCK_RUNS[0]!,
+        run_id: "run-live-9efb2bf3",
+        session_id: "session-2holes",
+        session_name: "cofeb_2300x700_2holes_h16",
+        is_active_session_run: true,
+      },
+      {
+        ...MOCK_RUNS[1]!,
+        run_id: "run-live-10198a04",
+        session_id: "session-1hole",
+        session_name: "cofeb_2300x700_1hole_h16",
+        is_active_session_run: false,
+      },
+    ];
+
+    expect(
+      findDefaultRunForModule(multiSessionRuns, "analysis.dispersion", "session-2holes")?.run_id,
+    ).toBe("run-live-9efb2bf3");
+    expect(
+      findDefaultRunForModule(multiSessionRuns, "analysis.dispersion", "session-1hole")?.run_id,
+    ).toBe("run-live-10198a04");
+    expect(
+      findDefaultRunForModule(multiSessionRuns, "analysis.dispersion", "session-empty"),
+    ).toBeNull();
+
+    const oneHoleSource = catalogItemToAnalysisSource(
+      multiSessionRuns[1]!,
+      "Dispersion #1",
+      "http://127.0.0.1:13009",
+    );
+    expect(oneHoleSource.kind).toBe("saved-run");
+    expect(isExplicitNonLiveSourceForBackend(oneHoleSource, "http://127.0.0.1:13009")).toBe(false);
+    expect(
+      isStaleSessionBoundSavedRunSource(oneHoleSource, {
+        apiBaseUrl: "http://127.0.0.1:13009",
+        sessionId: "session-2holes",
+      }),
+    ).toBe(true);
+    expect(
+      isStaleSessionBoundSavedRunSource(oneHoleSource, {
+        apiBaseUrl: "http://127.0.0.1:13009",
+        sessionId: "session-1hole",
+      }),
+    ).toBe(false);
+    // Explicit external disk folders remain non-live and preserved across tab switches.
+    expect(
+      isExplicitNonLiveSourceForBackend(
+        {
+          kind: "saved-run",
+          id: "saved-run:disk-1",
+          runId: "disk-1",
+          folderPath: "/tmp/external-run",
+          label: "External disk run",
+        },
+        "http://127.0.0.1:13009",
+      ),
+    ).toBe(true);
+
+    const contextStore = new AnalysisContextStore();
+    const catalogStore = new AnalysisRunCatalogStore();
+    catalogStore.setRunsForTesting(multiSessionRuns, "run-live-9efb2bf3", "session-2holes");
+    const mockApi = {
+      getBaseUrl: () => "http://127.0.0.1:13009",
+      getActiveSessionId: () => "session-2holes",
+      subscribeActiveSessionId: () => () => {},
+    };
+
+    const host = mount(
+      <KernelContext.Provider value={{ analysisContext: contextStore, api: mockApi } as never}>
+        <AnalyzeCalculationRunsShelf
+          catalogStore={catalogStore}
+          moduleId="analysis.dispersion"
+          title="Dispersion Runs"
+        />
+      </KernelContext.Provider>,
+    );
+
+    // By default in the 2-hole session tab, ONLY the 2-hole run is shown.
+    expect(host.querySelector('[data-run-id="run-live-9efb2bf3"]')).toBeTruthy();
+    expect(host.querySelector('[data-run-id="run-live-10198a04"]')).toBeNull();
+
+    const allSessionsBtn = Array.from(host.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("All sessions (2)"),
+    );
+    expect(allSessionsBtn).toBeTruthy();
+
+    act(() => {
+      allSessionsBtn!.click();
+    });
+
+    // Once toggled, both runs appear and the 1-hole run is clearly tagged with its session name.
+    expect(host.querySelector('[data-run-id="run-live-9efb2bf3"]')).toBeTruthy();
+    const oneHoleRow = host.querySelector('[data-run-id="run-live-10198a04"]');
+    expect(oneHoleRow).toBeTruthy();
+    expect(oneHoleRow?.textContent).toContain("Other session · cofeb_2300x700_1hole_h16");
+  });
+
+  it("refreshes without self-aborting on session switch and discards stale responses from previous sessions", async () => {
+    const runA: AnalysisRunCatalogItem = {
+      ...MOCK_RUNS[0]!,
+      run_id: "run-sess-a",
+      session_id: "session-a",
+      session_name: "cofeb_1hole",
+      label: "cofeb_1hole",
+      is_active_session_run: true,
+    };
+    const runB: AnalysisRunCatalogItem = {
+      ...MOCK_RUNS[0]!,
+      run_id: "run-sess-b",
+      session_id: "session-b",
+      session_name: "cofeb_2holes",
+      label: "cofeb_2holes",
+      is_active_session_run: true,
+    };
+
+    // Part 1 (Finding 1): switching session A -> B in AnalyzeCalculationRunsShelf MUST NOT
+    // self-abort the B fetch before it resolves.
+    const requestedUrls: string[] = [];
+    const abortedSignals: boolean[] = [];
+    const pendingFetches: Array<{
+      readonly url: string;
+      readonly signal?: AbortSignal;
+      readonly resolve: (resp: Response) => void;
+    }> = [];
+
+    const mockFetchImpl: typeof fetch = (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      const signal = init?.signal ?? undefined;
+      return new Promise<Response>((resolve, reject) => {
+        if (signal?.aborted) {
+          abortedSignals.push(true);
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        signal?.addEventListener(
+          "abort",
+          () => {
+            abortedSignals.push(true);
+            reject(new DOMException("Aborted", "AbortError"));
+          },
+          { once: true },
+        );
+        pendingFetches.push({ url, signal, resolve });
+      });
+    };
+
+    const contextStore = new AnalysisContextStore();
+    const catalogStore = new AnalysisRunCatalogStore();
+    catalogStore.setRunsForTesting([runA], "run-sess-a", "session-a");
+
+    const realApi = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:13009",
+      sessionId: "session-a",
+      fetchImpl: mockFetchImpl,
+    });
+
+    const host = mount(
+      <KernelContext.Provider value={{ analysisContext: contextStore, api: realApi } as never}>
+        <AnalyzeCalculationRunsShelf
+          catalogStore={catalogStore}
+          moduleId="analysis.dispersion"
+          title="Dispersion Runs"
+        />
+      </KernelContext.Provider>,
+    );
+
+    expect(host.querySelector('[data-run-id="run-sess-a"]')).toBeTruthy();
+    expect(requestedUrls).toHaveLength(0);
+
+    // Switch session tab A -> B
+    await act(async () => {
+      realApi.setActiveSessionId("session-b");
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    expect(requestedUrls).toEqual([
+      "http://127.0.0.1:13009/v2/analysis/runs?session_id=session-b",
+    ]);
+    expect(pendingFetches).toHaveLength(1);
+    expect(pendingFetches[0]!.signal?.aborted).toBe(false);
+    expect(abortedSignals).toHaveLength(0);
+
+    // Resolve B response -> shelf updates cleanly to B's run.
+    await act(async () => {
+      pendingFetches[0]!.resolve(
+        new Response(
+          JSON.stringify({
+            schema_version: "1",
+            total_runs: 2,
+            active_session_run_id: "run-sess-b",
+            runs: [
+              { ...runA, is_active_session_run: false },
+              runB,
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    expect(catalogStore.get().activeSessionId).toBe("session-b");
+    expect(catalogStore.get().activeSessionRunId).toBe("run-sess-b");
+    expect(host.querySelector('[data-run-id="run-sess-b"]')).toBeTruthy();
+
+    // Part 2 (Finding 2): out-of-order delayed response from session A settling AFTER
+    // switching to session B MUST NOT overwrite catalog or auto-select run A into B.
+    const raceStore = new AnalysisRunCatalogStore();
+    const raceContext = new AnalysisContextStore();
+    pendingFetches.length = 0;
+
+    const raceApi = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:13009",
+      sessionId: "session-a",
+      fetchImpl: mockFetchImpl,
+    });
+
+    const pA = raceStore.refresh(raceApi, {
+      force: true,
+      contextStore: raceContext,
+      moduleId: "analysis.dispersion",
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(pendingFetches).toHaveLength(1);
+    const reqA = pendingFetches[0]!;
+
+    // Switch to session B BEFORE A's response resolves.
+    raceApi.setActiveSessionId("session-b");
+    const pB = raceStore.refresh(raceApi, {
+      force: true,
+      contextStore: raceContext,
+      moduleId: "analysis.dispersion",
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(pendingFetches).toHaveLength(2);
+    const reqB = pendingFetches[1]!;
+
+    // Stale A response arrives first (or resolves despite abort race).
+    reqA.resolve(
+      new Response(
+        JSON.stringify({
+          schema_version: "1",
+          total_runs: 1,
+          active_session_run_id: "run-sess-a",
+          runs: [runA],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    await pA;
+
+    expect(raceContext.get().activeSource).toBeNull();
+    expect(raceStore.get().activeSessionRunId).toBeNull();
+
+    // Now B response arrives and commits cleanly.
+    reqB.resolve(
+      new Response(
+        JSON.stringify({
+          schema_version: "1",
+          total_runs: 2,
+          active_session_run_id: "run-sess-b",
+          runs: [
+            { ...runA, is_active_session_run: false },
+            runB,
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    await pB;
+
+    expect(raceStore.get().activeSessionId).toBe("session-b");
+    expect(raceStore.get().activeSessionRunId).toBe("run-sess-b");
+    expect(raceContext.get().activeSource?.id).toBe("active-study:session-b:run-sess-b");
   });
 });

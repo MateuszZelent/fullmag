@@ -1115,6 +1115,7 @@ struct Context {
     std::string last_error;
 
     std::shared_ptr<AsyncFieldSnapshotPool> async_field_snapshot_pool;
+    bool enable_async_preview_pool = true;
     std::shared_ptr<AsyncPreviewSnapshotPool> async_preview_snapshot_pool;
 
     // Native FDM ABI v2 multilayer staging. These buffers are uploaded and

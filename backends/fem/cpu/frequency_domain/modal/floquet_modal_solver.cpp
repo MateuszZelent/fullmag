@@ -1081,23 +1081,25 @@ FloquetFullDescriptorDiagnostics certify_floquet_full_descriptor(
     const mfem::SparseMatrix &q_c_imag = blocks.tangent_constraint->imag();
     const mfem::SparseMatrix &source_real = blocks.tangent_source->real();
     const mfem::SparseMatrix &source_imag = blocks.tangent_source->imag();
+    const std::uint64_t full_phi_count =
+        p_real.Height() > 0 ? static_cast<std::uint64_t>(p_real.Height()) : 0u;
     if (assembly->floquet_full_a_qq.row_count != full_q_count ||
         assembly->floquet_full_a_qq.column_count != full_q_count ||
         assembly->floquet_full_b_qq.row_count != full_q_count ||
         assembly->floquet_full_b_qq.column_count != full_q_count ||
+        full_phi_count < node_count ||
         p_real.Height() != p_imag.Height() || p_real.Width() != p_imag.Width() ||
-        p_real.Height() != static_cast<int>(node_count) ||
-        p_real.Width() != static_cast<int>(node_count) ||
+        p_real.Width() != static_cast<int>(full_phi_count) ||
         phi_c_real.Height() != phi_c_imag.Height() ||
         phi_c_real.Width() != phi_c_imag.Width() ||
-        phi_c_real.Height() != static_cast<int>(node_count) ||
+        phi_c_real.Height() != static_cast<int>(full_phi_count) ||
         phi_c_real.Width() != static_cast<int>(phi_reduced.size()) ||
         q_c_real.Height() != q_c_imag.Height() || q_c_real.Width() != q_c_imag.Width() ||
         q_c_real.Height() != static_cast<int>(full_q_count) ||
         q_c_real.Width() != static_cast<int>(q_reduced.size()) ||
         source_real.Height() != source_imag.Height() ||
         source_real.Width() != source_imag.Width() ||
-        source_real.Height() != static_cast<int>(node_count) ||
+        source_real.Height() != static_cast<int>(full_phi_count) ||
         source_real.Width() != static_cast<int>(full_q_count) ||
         q_reduced.size() != operator_view.q_complex_dof_count ||
         phi_reduced.size() != operator_view.phi_dof_count ||
@@ -1134,9 +1136,9 @@ FloquetFullDescriptorDiagnostics certify_floquet_full_descriptor(
     const std::vector<Complex> source_adjoint_phi = mfem_complex_adjoint_matvec(
         *blocks.tangent_source,
         phi_full);
-    if (q_full.size() != full_q_count || phi_full.size() != node_count ||
+    if (q_full.size() != full_q_count || phi_full.size() != full_phi_count ||
         a_qq_q.size() != full_q_count || b_q.size() != full_q_count ||
-        p_phi.size() != node_count || source_q.size() != node_count ||
+        p_phi.size() != full_phi_count || source_q.size() != full_phi_count ||
         source_adjoint_phi.size() != full_q_count) {
         diagnostics.magnetic_relative_residual = std::numeric_limits<double>::infinity();
         diagnostics.potential_relative_residual = std::numeric_limits<double>::infinity();
@@ -1152,7 +1154,7 @@ FloquetFullDescriptorDiagnostics certify_floquet_full_descriptor(
         magnetic_residual_full[index] =
             a_qq_q[index] + magnetic_feedback[index] - lambda * b_q[index];
     }
-    std::vector<Complex> potential_residual_full(node_count, Complex{});
+    std::vector<Complex> potential_residual_full(full_phi_count, Complex{});
     for (std::size_t index = 0u; index < potential_residual_full.size(); ++index) {
         potential_residual_full[index] = p_phi[index] - source_q[index];
     }

@@ -1,0 +1,24 @@
+name: TestLab contracts
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    name: TestLab ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [portal, solver]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build and run the TestLab test target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: docker build --target test --progress=plain -f "testlab/deploy/Dockerfile.$TARGET" testlab

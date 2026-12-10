@@ -19,6 +19,10 @@ FULLMAG_FEM_API int fullmag_fem_modal_eigen_solve_v20_with_runtime_identity(
     FullmagFemFrequencyDomainResultV20 *out_result,
     const uint8_t *runtime_manifest_sha256);
 
+/* The calling thread owns the cache across its synchronous k-point loop. */
+FULLMAG_FEM_API int fullmag_fem_modal_gpu_path_cache_begin_v1(void);
+FULLMAG_FEM_API void fullmag_fem_modal_gpu_path_cache_end_v1(void);
+
 /* Internal runner handoff for one explicitly owned native GPU stage. */
 FULLMAG_FEM_API int fullmag_fem_modal_eigen_solve_v20_with_runtime_scope(
     const FullmagFemModalEigenRequest *request,
@@ -58,6 +62,8 @@ struct ModalGpuNativeScopeReportV1 {
     std::uint64_t subsolve_count = 0u;
 };
 
+bool begin_modal_gpu_path_cache() noexcept;
+void end_modal_gpu_path_cache() noexcept;
 bool begin_modal_gpu_native_scope_v1(
     const std::uint8_t *session_context_sha256,
     std::uint64_t *token) noexcept;

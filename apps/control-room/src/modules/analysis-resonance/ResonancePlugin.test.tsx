@@ -19,6 +19,7 @@ import {
   computeFieldMapColumnBoundsPx,
   computeLockInDerivative,
   DEFAULT_RESONANCE_MATERIAL,
+  extractAntennaModesFromEigenPayload,
   extractRidgeFromMatrix,
   formatResonanceNumber,
   generateResonancePythonSnippet,
@@ -863,5 +864,78 @@ describe("analysis-resonance plugin (FMR, Virtual Antenna, Kittel & Gilbert Deci
     expect(bundle.isAnalyticSpectrum).toBe(false);
     expect(bundle.spectrumBadge).toBe("SIMULATED");
     expect(bundle.spectrum.freqsGHz).toEqual([1.0, 1.5, 2.0]);
+  });
+
+  it("extracts simulated antenna modes from spectrum.v2 samples[].modes[] and dataset items[] payloads", () => {
+    const spectrumV2Modes = extractAntennaModesFromEigenPayload({
+      samples: [
+        {
+          sample_index: 0,
+          k_vec: [0, 0, 0],
+          modes: [
+            { raw_mode_index: 0, frequency_ghz: 5.42, linewidth_ghz: 0.12 },
+            { mode_index: 1, frequency_real_hz: 7.15e9, frequency_imag_hz: 0.045e9 },
+          ],
+        },
+      ],
+    });
+    expect(spectrumV2Modes).toHaveLength(2);
+    expect(spectrumV2Modes[0]?.id).toBe(0);
+    expect(spectrumV2Modes[0]?.frequencyGHz).toBeCloseTo(5.42, 4);
+    expect(spectrumV2Modes[0]?.fwhmGHz).toBeCloseTo(0.12, 4);
+    expect(spectrumV2Modes[1]?.id).toBe(1);
+    expect(spectrumV2Modes[1]?.frequencyGHz).toBeCloseTo(7.15, 4);
+    expect(spectrumV2Modes[1]?.fwhmGHz).toBeCloseTo(0.09, 4);
+
+    const datasetItemModes = extractAntennaModesFromEigenPayload({
+      items: [
+        {
+          item_kind: "eigen_mode",
+          mode_index: 3,
+          frequency_hz: 9.25e9,
+          linewidth_hz: 1.5e8,
+          effective_damping: 0.008,
+        },
+        {
+          item_kind: "metadata_only",
+          mode_index: 99,
+          frequency_hz: 1.0e9,
+        },
+      ],
+    });
+    expect(datasetItemModes).toHaveLength(1);
+    expect(datasetItemModes[0]?.id).toBe(3);
+    expect(datasetItemModes[0]?.frequencyGHz).toBeCloseTo(9.25, 4);
+    expect(datasetItemModes[0]?.fwhmGHz).toBeCloseTo(0.15, 4);
+    expect(datasetItemModes[0]?.alphaEff).toBeCloseTo(0.008, 5);
+
+    // Multi-sample field sweep MUST select a single sample (never sum resonances from
+    // distinct bias fields onto one single-field FMR susceptibility spectrum).
+    const multiSamplePayload = {
+      samples: [
+        {
+          sample_index: 0,
+          bias_field_t: 0.05,
+          modes: [{ raw_mode_index: 0, frequency_ghz: 5.1 }],
+        },
+        {
+          sample_index: 1,
+          bias_field_t: 0.15,
+          modes: [
+            { raw_mode_index: 0, frequency_ghz: 11.4 },
+            { raw_mode_index: 1, frequency_ghz: 13.2 },
+          ],
+        },
+      ],
+    };
+    const nearestTo150mT = extractAntennaModesFromEigenPayload(multiSamplePayload, {
+      targetFieldT: 0.15,
+    });
+    expect(nearestTo150mT).toHaveLength(2);
+    expect(nearestTo150mT.map((m) => m.frequencyGHz)).toEqual([11.4, 13.2]);
+
+    const defaultSample0 = extractAntennaModesFromEigenPayload(multiSamplePayload);
+    expect(defaultSample0).toHaveLength(1);
+    expect(defaultSample0[0]?.frequencyGHz).toBeCloseTo(5.1, 4);
   });
 });

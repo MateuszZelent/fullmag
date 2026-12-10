@@ -824,18 +824,121 @@ function isSyntheticResonancePayload(payload: unknown): boolean {
  * or native solver modal manifest payload, preserving `spatialField` when available so
  * Virtual Antenna / mu-BLS re-weighting integrates true spatial eigenvectors.
  */
+export interface ExtractAntennaModesOptions {
+  /** Explicit sample index to extract from multi-sample `spectrum.v2` payloads. */
+  readonly sampleIndex?: number;
+  /** Target bias field in Tesla used to pick the closest sample from a field-sweep `spectrum.v2`. */
+  readonly targetFieldT?: number;
+}
+
+function extractSampleBiasFieldT(sample: Record<string, unknown>): number | null {
+  for (const key of [
+    "bias_field_t",
+    "field_t",
+    "b_ext_t",
+    "h0_t",
+    "magnetic_field_t",
+    "external_field_t",
+  ]) {
+    const val = sample[key];
+    if (typeof val === "number" && Number.isFinite(val)) {
+      return val;
+    }
+  }
+  const params = sample.parameters;
+  if (params && typeof params === "object") {
+    const p = params as Record<string, unknown>;
+    for (const key of ["bias_field_t", "field_t", "b_ext_t", "h0_t", "B_ext", "H0"]) {
+      const val = p[key];
+      if (typeof val === "number" && Number.isFinite(val)) {
+        return val;
+      }
+    }
+  }
+  return null;
+}
+
 export function extractAntennaModesFromEigenPayload(
   payload: unknown,
+  options?: ExtractAntennaModesOptions,
 ): AntennaCouplingModeInput[] {
   if (!payload || typeof payload !== "object") return [];
   const rec = payload as Record<string, unknown>;
-  const rawList = Array.isArray(rec.modes)
-    ? rec.modes
-    : Array.isArray(rec.eigenmodes)
-      ? rec.eigenmodes
-      : Array.isArray(payload)
-        ? payload
-        : [];
+  const rawList: unknown[] = [];
+  if (Array.isArray(rec.modes)) {
+    rawList.push(...rec.modes);
+  } else if (Array.isArray(rec.eigenmodes)) {
+    rawList.push(...rec.eigenmodes);
+  } else if (Array.isArray(rec.items)) {
+    // Keep only items belonging to a single sample so multi-sample field sweeps
+    // are never collapsed into a single-field FMR susceptibility curve.
+    const eigenItems: Record<string, unknown>[] = [];
+    for (const item of rec.items) {
+      if (!item || typeof item !== "object") continue;
+      const it = item as Record<string, unknown>;
+      if (it.item_kind && it.item_kind !== "eigen_mode") continue;
+      eigenItems.push(it);
+    }
+    const targetSampleId =
+      options?.sampleIndex !== undefined
+        ? eigenItems.find(
+            (it) =>
+              it.sample_index === options.sampleIndex ||
+              it.sample_id === `sample-${String(options.sampleIndex).padStart(4, "0")}`,
+          )?.sample_id ?? null
+        : (eigenItems.find((it) => typeof it.sample_id === "string")?.sample_id ?? null);
+    for (const it of eigenItems) {
+      if (targetSampleId && typeof it.sample_id === "string" && it.sample_id !== targetSampleId) {
+        continue;
+      }
+      if (
+        options?.sampleIndex !== undefined &&
+        typeof it.sample_index === "number" &&
+        it.sample_index !== options.sampleIndex
+      ) {
+        continue;
+      }
+      rawList.push(it);
+    }
+  } else if (Array.isArray(rec.samples)) {
+    const validSamples = rec.samples.filter(
+      (sample): sample is Record<string, unknown> =>
+        Boolean(sample && typeof sample === "object" && Array.isArray((sample as Record<string, unknown>).modes)),
+    );
+    if (validSamples.length > 0) {
+      let chosen: Record<string, unknown> | undefined;
+      if (options?.sampleIndex !== undefined) {
+        chosen =
+          validSamples.find((s) => s.sample_index === options.sampleIndex) ??
+          validSamples[options.sampleIndex];
+      } else if (
+        options?.targetFieldT !== undefined &&
+        Number.isFinite(options.targetFieldT)
+      ) {
+        let bestDelta = Number.POSITIVE_INFINITY;
+        for (const s of validSamples) {
+          const f = extractSampleBiasFieldT(s);
+          if (f !== null) {
+            const delta = Math.abs(f - options.targetFieldT);
+            if (delta < bestDelta) {
+              bestDelta = delta;
+              chosen = s;
+            }
+          }
+        }
+      }
+      if (!chosen) {
+        chosen =
+          validSamples.find((s) => s.sample_index === 0) ?? validSamples[0];
+      }
+      const sampleModes = chosen?.modes;
+      if (Array.isArray(sampleModes)) {
+        rawList.push(...sampleModes);
+      }
+    }
+  } else if (Array.isArray(payload)) {
+    rawList.push(...payload);
+  }
   const out: AntennaCouplingModeInput[] = [];
   for (let i = 0; i < rawList.length; i++) {
     const item = rawList[i];
@@ -864,9 +967,11 @@ export function extractAntennaModesFromEigenPayload(
         ? m.fwhmGHz
         : typeof m.linewidth_ghz === "number" && Number.isFinite(m.linewidth_ghz) && m.linewidth_ghz > 0
           ? m.linewidth_ghz
-          : Number.isFinite(imagGHz) && Math.abs(imagGHz) > 0
-            ? 2 * Math.abs(imagGHz)
-            : undefined;
+          : typeof m.linewidth_hz === "number" && Number.isFinite(m.linewidth_hz) && m.linewidth_hz > 0
+            ? m.linewidth_hz * 1e-9
+            : Number.isFinite(imagGHz) && Math.abs(imagGHz) > 0
+              ? 2 * Math.abs(imagGHz)
+              : undefined;
     const alphaEff =
       typeof m.alphaEff === "number" && Number.isFinite(m.alphaEff)
         ? m.alphaEff
@@ -883,7 +988,11 @@ export function extractAntennaModesFromEigenPayload(
         ? m.id
         : typeof m.mode_index === "number"
           ? m.mode_index
-          : `mode-${i}`;
+          : typeof m.raw_mode_index === "number"
+            ? m.raw_mode_index
+            : typeof m.index === "number"
+              ? m.index
+              : `mode-${i}`;
     const label =
       typeof m.label === "string"
         ? m.label

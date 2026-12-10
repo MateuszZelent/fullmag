@@ -40,6 +40,10 @@ bool cuda_launch_ok(const char *operation, std::string &reason)
 
 double gpu_rk_oersted_scale(const Context &ctx, double evaluation_time_s)
 {
+    if (ctx.oersted.has_scaled_basis_field) {
+        return evaluate_oersted_scaled_envelope(
+            ctx.oersted, evaluation_time_s, ctx.zeeman.stage_start_time_s);
+    }
     if (!ctx.oersted.has_cylinder) {
         return 1.0;
     }
@@ -71,7 +75,9 @@ bool gpu_rk_prepare_oersted_heff_term(
     FemGpuHeffAccumulateTerms &terms,
     std::string &reason)
 {
-    if (!ctx.oersted.has_cylinder && !ctx.oersted.has_explicit_field) {
+    if (!ctx.oersted.has_cylinder &&
+        !ctx.oersted.has_explicit_field &&
+        !ctx.oersted.has_scaled_basis_field) {
         return true;
     }
 
@@ -80,11 +86,11 @@ bool gpu_rk_prepare_oersted_heff_term(
         reason = "GPU RK Oersted field requires device-resident H_oe buffers";
         return false;
     }
-    if (ctx.oersted.has_cylinder) {
+    if (ctx.oersted.has_cylinder || ctx.oersted.has_scaled_basis_field) {
         if (gpu.fields.h_oe_basis_per_ampere.x == nullptr ||
             gpu.fields.h_oe_basis_per_ampere.y == nullptr ||
             gpu.fields.h_oe_basis_per_ampere.z == nullptr) {
-            reason = "GPU RK Oersted cylinder field requires device-resident H_oe basis buffers";
+            reason = "GPU RK Oersted scaled field requires device-resident H_oe basis buffers";
             return false;
         }
         terms.h_oe_src_x = gpu.fields.h_oe_basis_per_ampere.x;
@@ -112,7 +118,9 @@ bool gpu_rk_accumulate_oersted_field(
     double evaluation_time_s,
     std::string &reason)
 {
-    if (!ctx.oersted.has_cylinder && !ctx.oersted.has_explicit_field) {
+    if (!ctx.oersted.has_cylinder &&
+        !ctx.oersted.has_explicit_field &&
+        !ctx.oersted.has_scaled_basis_field) {
         return true;
     }
 
@@ -121,7 +129,7 @@ bool gpu_rk_accumulate_oersted_field(
         reason = "GPU RK Oersted field requires device-resident H_oe buffers";
         return false;
     }
-    if (ctx.oersted.has_cylinder) {
+    if (ctx.oersted.has_cylinder || ctx.oersted.has_scaled_basis_field) {
         const double scale = gpu_rk_oersted_scale(ctx, evaluation_time_s);
         fullmag_cuda_scale_field(
             gpu.fields.h_oe_basis_per_ampere.x, gpu.fields.h_oe.x, scale, n, stream);

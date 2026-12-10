@@ -2314,6 +2314,8 @@ pub(crate) struct ImportSessionAssetRequest {
     pub file_name: String,
     pub content_base64: String,
     pub target_realization: String,
+    #[serde(default)]
+    pub limit_consent: Option<crate::schemas::projects::ProjectFromScriptLimitConsent>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

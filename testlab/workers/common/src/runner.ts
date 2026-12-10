@@ -14,6 +14,7 @@ import type {
   ExecutionLane,
   FidelityCheckRecord,
   FidelityStatusKind,
+  GpuDeviceDescriptor,
   ResolvedSolverSpec,
   ScenarioMode,
   Verdict,
@@ -152,6 +153,9 @@ export interface AttemptExecutionResult {
   readonly fidelityChecks?: readonly FidelityCheckRecord[];
   readonly unsupportedReason?: string | null;
   readonly targetExecutionId?: string | null;
+  readonly executionNodeId?: string | null;
+  readonly confirmedGpuUuid?: string | null;
+  readonly confirmedGpuModel?: string | null;
   readonly solverDurationMs?: number | null;
   readonly evidence?: readonly Omit<AttemptEvidenceRecord, "evidence_id" | "attempt_id">[];
   readonly cases?: readonly AttemptTestCaseInput[];
@@ -169,6 +173,9 @@ export interface WorkerRunnerLoopOptions {
   readonly supportedModes: readonly ScenarioMode[];
   readonly capabilities: readonly string[];
   readonly environmentIds?: readonly string[];
+  readonly gpuDevices?: readonly GpuDeviceDescriptor[];
+  readonly detectGpuDevices?: () => Promise<readonly GpuDeviceDescriptor[]>;
+  readonly maxConcurrency?: number;
   readonly leaseTtlS?: number;
   readonly pollIntervalMs?: number;
   readonly heartbeatIntervalMs?: number;
@@ -196,12 +203,18 @@ function defaultLogger(entry: Record<string, unknown>): void {
 export class WorkerRunnerLoop {
   private readonly options: WorkerRunnerLoopOptions;
   private readonly log: (entry: Record<string, unknown>) => void;
+  private readonly activeAssignments = new Map<string, Promise<void>>();
+  private cachedGpuDevices: readonly GpuDeviceDescriptor[] | undefined;
+  private wakeWaiter: (() => void) | null = null;
   private running = false;
   private stopRequested = false;
 
   constructor(options: WorkerRunnerLoopOptions) {
     this.options = options;
     this.log = options.logger ?? defaultLogger;
+    if (options.gpuDevices !== undefined) {
+      this.cachedGpuDevices = options.gpuDevices;
+    }
   }
 
   private get effectiveNodeId(): string {
@@ -212,7 +225,40 @@ export class WorkerRunnerLoop {
     );
   }
 
+  private async resolveVisibleGpuDevices(): Promise<readonly GpuDeviceDescriptor[] | undefined> {
+    if (this.options.gpuDevices !== undefined) {
+      this.cachedGpuDevices = this.options.gpuDevices;
+      return this.cachedGpuDevices;
+    }
+    if (this.options.detectGpuDevices) {
+      try {
+        this.cachedGpuDevices = await this.options.detectGpuDevices();
+      } catch {
+        // Keep last known GPU inventory on transient probe failure.
+      }
+      return this.cachedGpuDevices;
+    }
+    return undefined;
+  }
+
+  private getEffectiveMaxConcurrency(
+    gpuDevices: readonly GpuDeviceDescriptor[] | undefined,
+  ): number {
+    if (
+      typeof this.options.maxConcurrency === "number" &&
+      Number.isFinite(this.options.maxConcurrency)
+    ) {
+      return Math.max(1, Math.floor(this.options.maxConcurrency));
+    }
+    return Math.max(1, gpuDevices ? gpuDevices.length : 1);
+  }
+
+  getActiveAttemptIds(): string[] {
+    return Array.from(this.activeAssignments.keys());
+  }
+
   async register(): Promise<void> {
+    const gpuDevices = await this.resolveVisibleGpuDevices();
     await this.options.client.register({
       worker_id: this.options.workerId,
       worker_type: this.options.workerType,
@@ -220,14 +266,16 @@ export class WorkerRunnerLoop {
       supported_modes: this.options.supportedModes,
       capabilities: this.options.capabilities,
       environment_ids: this.options.environmentIds,
+      ...(gpuDevices !== undefined ? { gpu_devices: gpuDevices } : {}),
     });
   }
 
   /**
-   * Claims and executes at most one queued attempt.
+   * Claims and executes at most one queued attempt synchronously.
    * Returns `true` if an attempt was claimed and processed, `false` if queue had no matching work.
    */
   async runOnce(): Promise<boolean> {
+    const gpuDevices = await this.resolveVisibleGpuDevices();
     const assignment = await this.options.client.claimNext({
       worker_id: this.options.workerId,
       worker_type: this.options.workerType,
@@ -235,6 +283,7 @@ export class WorkerRunnerLoop {
       supported_modes: this.options.supportedModes,
       capabilities: this.options.capabilities,
       environment_ids: this.options.environmentIds,
+      ...(gpuDevices !== undefined ? { gpu_devices: gpuDevices } : {}),
       lease_ttl_s: this.options.leaseTtlS ?? 120,
     });
 
@@ -242,21 +291,52 @@ export class WorkerRunnerLoop {
       return false;
     }
 
-    await this.executeAssignment(assignment);
+    const task = this.executeAssignment(assignment).finally(() => {
+      this.activeAssignments.delete(assignment.attempt_id);
+    });
+    this.activeAssignments.set(assignment.attempt_id, task);
+    await task;
     return true;
+  }
+
+  private waitForNextEventOrPoll(pollMs: number): Promise<void> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (this.wakeWaiter === done) {
+          this.wakeWaiter = null;
+        }
+        resolve();
+      };
+      const timer = setTimeout(done, pollMs);
+      timer.unref();
+      this.wakeWaiter = done;
+      if (this.activeAssignments.size > 0) {
+        for (const task of this.activeAssignments.values()) {
+          void task.finally(done);
+        }
+      }
+    });
   }
 
   async start(): Promise<void> {
     this.running = true;
     this.stopRequested = false;
-    const pollMs = Math.max(200, this.options.pollIntervalMs ?? 1500);
+    const pollMs = Math.max(100, this.options.pollIntervalMs ?? 1500);
 
+    const initialGpus = await this.resolveVisibleGpuDevices();
     this.log({
       event: "testlab.worker.started",
       workerId: this.options.workerId,
       workerType: this.options.workerType,
+      nodeId: this.effectiveNodeId,
       supportedModes: this.options.supportedModes,
       capabilities: this.options.capabilities,
+      visibleGpuCount: initialGpus?.length ?? null,
+      maxConcurrency: this.getEffectiveMaxConcurrency(initialGpus),
     });
 
     let lastRegisterAt = 0;
@@ -267,9 +347,46 @@ export class WorkerRunnerLoop {
           await this.register();
           lastRegisterAt = now;
         }
-        const didWork = await this.runOnce();
-        if (!didWork && !this.stopRequested) {
-          await new Promise((resolve) => setTimeout(resolve, pollMs));
+
+        const maxConcurrency = this.getEffectiveMaxConcurrency(this.cachedGpuDevices);
+        let claimedAny = false;
+        while (!this.stopRequested && this.activeAssignments.size < maxConcurrency) {
+          const assignment = await this.options.client.claimNext({
+            worker_id: this.options.workerId,
+            worker_type: this.options.workerType,
+            node_id: this.effectiveNodeId,
+            supported_modes: this.options.supportedModes,
+            capabilities: this.options.capabilities,
+            environment_ids: this.options.environmentIds,
+            ...(this.cachedGpuDevices !== undefined ? { gpu_devices: this.cachedGpuDevices } : {}),
+            lease_ttl_s: this.options.leaseTtlS ?? 120,
+          });
+          if (!assignment) {
+            break;
+          }
+          claimedAny = true;
+          const task = this.executeAssignment(assignment)
+            .catch((err) => {
+              this.log({
+                event: "testlab.worker.unhandled_assignment_error",
+                workerId: this.options.workerId,
+                attemptId: assignment.attempt_id,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            })
+            .finally(() => {
+              this.activeAssignments.delete(assignment.attempt_id);
+              this.wakeWaiter?.();
+            });
+          this.activeAssignments.set(assignment.attempt_id, task);
+        }
+
+        if (!this.stopRequested) {
+          // If slots are full or queue returned empty, wait until either an active attempt
+          // releases its GPU/slot or pollMs elapses.
+          if (!claimedAny || this.activeAssignments.size >= maxConcurrency) {
+            await this.waitForNextEventOrPoll(pollMs);
+          }
         }
       } catch (error) {
         this.log({
@@ -279,15 +396,20 @@ export class WorkerRunnerLoop {
           error: error instanceof Error ? error.message : String(error),
         });
         if (!this.stopRequested) {
-          await new Promise((resolve) => setTimeout(resolve, pollMs));
+          await this.waitForNextEventOrPoll(pollMs);
         }
       }
+    }
+
+    if (this.activeAssignments.size > 0) {
+      await Promise.allSettled(this.activeAssignments.values());
     }
     this.running = false;
   }
 
   stop(): void {
     this.stopRequested = true;
+    this.wakeWaiter?.();
   }
 
   isRunning(): boolean {
@@ -723,10 +845,13 @@ export class WorkerRunnerLoop {
 
       await emitEvent({
         event_type: "attempt.started",
-        message: `Rozpoczęto wykonanie próby ${assignment.attempt_id} (${assignment.version_id}) przez ${this.options.workerId}.`,
+        message: `Rozpoczęto wykonanie próby ${assignment.attempt_id} (${assignment.version_id}) przez ${this.options.workerId}${assignment.allocated_gpu?.uuid ? ` na GPU ${assignment.allocated_gpu.uuid}` : ""}.`,
         payload: {
           worker_id: this.options.workerId,
           worker_type: this.options.workerType,
+          node_id: assignment.allocated_node_id ?? this.effectiveNodeId,
+          allocated_gpu_uuid: assignment.allocated_gpu?.uuid ?? null,
+          allocated_gpu_model: assignment.allocated_gpu?.model ?? null,
           package_sha256: assignment.package_sha256,
         },
       });
@@ -766,6 +891,10 @@ export class WorkerRunnerLoop {
           outcome.targetExecutionId !== undefined
             ? outcome.targetExecutionId
             : (currentTargetExecutionId ?? null),
+        execution_node_id:
+          outcome.executionNodeId ?? assignment.allocated_node_id ?? this.effectiveNodeId,
+        confirmed_gpu_uuid: outcome.confirmedGpuUuid ?? null,
+        confirmed_gpu_model: outcome.confirmedGpuModel ?? null,
         solver_duration_ms: outcome.solverDurationMs,
         evidence: outcome.evidence,
         cases: outcome.cases,
@@ -794,6 +923,7 @@ export class WorkerRunnerLoop {
           verify_artifacts: true,
           target_confirmed_stopped: false,
           target_execution_id: currentTargetExecutionId ?? null,
+          execution_node_id: assignment.allocated_node_id ?? this.effectiveNodeId,
           message: `Błąd wykonawcy ${this.options.workerId}: ${errMsg}`,
         });
       } catch {

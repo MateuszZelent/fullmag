@@ -99,6 +99,26 @@ pub struct WorkspaceItemList {
     pub outcome: WorkspaceOutcome,
 }
 
+/// A completed result listed from the local archive index.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceArchivedResult {
+    /// Archive identity, distinct from a workspace item id or a run id.
+    pub id: String,
+    pub run_id: String,
+    pub name: String,
+    pub source_folder: String,
+    pub completed_at: String,
+    pub archive_bytes: u64,
+    /// Result folder relative to the workspace root when already restored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restored_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceArchivedResultList {
+    pub entries: Vec<WorkspaceArchivedResult>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct WorkspaceEvent {
     /// Row id as a decimal string.
