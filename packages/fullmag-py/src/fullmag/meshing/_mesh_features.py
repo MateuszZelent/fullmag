@@ -28,6 +28,7 @@ class Feature:
     marker: int
     target_element_size_m: float
     kind: str
+    same_body_marker: int | None = None
 
     def __post_init__(self) -> None:
         start = tuple(float(value) for value in self.start_m)
@@ -49,6 +50,12 @@ class Feature:
             raise ValueError("air-gap features must use marker 0")
         if self.kind == "ferromagnet" and marker == 0:
             raise ValueError("ferromagnetic features must use a positive marker")
+        wall = self.same_body_marker
+        if wall is not None:
+            if (self.kind != "air_gap" or isinstance(wall, (bool, np.bool_))
+                    or not isinstance(wall, (int, np.integer)) or wall <= 0):
+                raise ValueError("same-body air clearances require a positive wall marker")
+            object.__setattr__(self, "same_body_marker", int(wall))
         if np.linalg.norm(np.asarray(end) - np.asarray(start)) <= 0.0:
             raise ValueError("feature endpoints must not coincide")
         object.__setattr__(self, "start_m", start)
@@ -574,12 +581,15 @@ def discover_features(
             distance = float(np.linalg.norm(endpoint - point))
             if distance <= epsilon:
                 continue
+            source_marker = target_surfaces[source_id].marker
+            target_marker = target_surfaces[target_id].marker
             feature_records.append((pair, Feature(
                 start_m=tuple(float(value) for value in point),
                 end_m=tuple(float(value) for value in endpoint),
                 marker=0,
                 target_element_size_m=distance / AIR_GAP_CELLS,
                 kind="air_gap",
+                same_body_marker=source_marker if source_marker == target_marker else None,
             )))
         feature_records.sort(key=lambda record: record[0])
         return [feature for _, feature in feature_records]
@@ -726,6 +736,67 @@ def _segment_tet_intervals(
     return hit_ids[order], hit_lower[order], hit_upper[order]
 
 
+def _merged_intervals(lower: np.ndarray, upper: np.ndarray, tolerance: float = 0.0) -> list[list[float]]:
+    merged: list[list[float]] = []
+    for lo, hi in zip(lower, upper, strict=True):
+        if not merged or lo > merged[-1][1] + tolerance:
+            merged.append([float(lo), float(hi)])
+        elif hi > merged[-1][1]:
+            merged[-1][1] = float(hi)
+    return merged
+
+
+def retrace_same_body_clearances(
+    mesh: "MeshData", anchors: Sequence[Feature],
+) -> tuple[list[Feature], list[Feature]]:
+    """Locate previously sampled air passages on their physical lines in a new Tet4 mesh."""
+    if not anchors:
+        return [], []
+    nodes, cells, markers = _tet4_data(mesh)
+    vertices = nodes[cells]
+    tree = _AABBTree(vertices.min(axis=1), vertices.max(axis=1), leaf_size=16)
+    recovered, missing = [], []
+    for anchor in anchors:
+        if anchor.same_body_marker is None:
+            raise ValueError("clearance tracking requires a same-body air probe")
+        start, end = np.asarray(anchor.start_m), np.asarray(anchor.end_m)
+        span = end - start
+        width = float(np.linalg.norm(span))
+        # The old walls are at 1/3 and 2/3 on the extended segment. Require an
+        # unbroken air interval containing the old centre, bounded on both sides
+        # by this magnet. A remote slit or two pieces of air cannot replace it.
+        first, last = start - span, end + span
+        coordinate_scale = max(float(np.max(np.abs([first, last]))), width)
+        tolerance = max(1e-8, 64.0 * np.finfo(float).eps * coordinate_scale / (3.0 * width))
+        _, air_lo, air_hi = _segment_tet_intervals(first, last, cells, nodes, markers, 0, tree)
+        _, wall_lo, wall_hi = _segment_tet_intervals(
+            first, last, cells, nodes, markers, anchor.same_body_marker, tree,
+        )
+        for lo, hi in _merged_intervals(air_lo, air_hi, tolerance):
+            if not (lo < 0.5 - tolerance and hi > 0.5 + tolerance):
+                continue
+            # Allow faceting to move each wall by at most half the old width,
+            # and require at least half the old aperture to remain open.
+            if (abs(lo - 1 / 3) > 1 / 6 + tolerance or abs(hi - 2 / 3) > 1 / 6 + tolerance
+                    or hi - lo < 1 / 6 - tolerance):
+                continue
+            touches_left = np.any((wall_lo < lo - tolerance) & (np.abs(wall_hi - lo) <= tolerance))
+            touches_right = np.any((wall_hi > hi + tolerance) & (np.abs(wall_lo - hi) <= tolerance))
+            if not (touches_left and touches_right):
+                continue
+            if abs(lo - 1 / 3) <= tolerance and abs(hi - 2 / 3) <= tolerance:
+                recovered.append(anchor)
+            else:
+                recovered.append(Feature(
+                    tuple(first + (3 * lo) * span), tuple(first + (3 * hi) * span),
+                    0, 3 * (hi - lo) * width / AIR_GAP_CELLS, "air_gap", anchor.same_body_marker,
+                ))
+            break
+        else:
+            missing.append(anchor)
+    return recovered, missing
+
+
 def measure_features(
     mesh: "MeshData",
     features: Sequence[Feature],
@@ -773,12 +844,7 @@ def measure_features(
         )
         chords = (upper - lower) * length
         if len(chords):
-            merged: list[list[float]] = []
-            for lo, hi in zip(lower, upper, strict=True):
-                if not merged or lo > merged[-1][1]:
-                    merged.append([float(lo), float(hi)])
-                elif hi > merged[-1][1]:
-                    merged[-1][1] = float(hi)
+            merged = _merged_intervals(lower, upper)
             start_deficit_fraction = max(0.0, merged[0][0]) if merged else 1.0
             end_deficit_fraction = max(0.0, 1.0 - merged[-1][1]) if merged else 0.0
             internal_gap_fraction = sum(
@@ -826,6 +892,7 @@ def measure_features(
             "feature_index": feature_index,
             "kind": feature.kind,
             "marker": feature.marker,
+            "same_body_marker": feature.same_body_marker,
             "start_m": list(feature.start_m),
             "end_m": list(feature.end_m),
             "feature_length_m": length,

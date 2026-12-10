@@ -8,6 +8,7 @@ import pytest
 
 import fullmag as fm
 from fullmag.meshing import _automatic_mesh as automatic_mesh
+from fullmag.meshing._mesh_features import Feature
 from fullmag.runtime import airbox_estimate
 from fullmag.runtime import helper
 
@@ -49,7 +50,7 @@ def test_pilot_estimate_reuses_the_extent_kernel_and_does_not_size_or_build_fina
         choices.append((reference, bounds, probes, kwargs))
         return SimpleNamespace(bounds_m=selected_bounds, report=choice_report)
 
-    gap = SimpleNamespace(kind="air_gap", start_m=[-0.5, 0.0, 0.0], end_m=[0.5, 0.0, 0.0])
+    gap = Feature((-0.5, 0.0, 0.0), (0.5, 0.0, 0.0), 0, 0.25, "air_gap")
     monkeypatch.setattr(automatic_mesh, "_discover", lambda *args, **kwargs: [gap])
     monkeypatch.setattr(automatic_mesh, "prepare_initial_magnetization", lambda spec, points, **kwargs: np.tile([0.0, 0.0, 1.0], (len(points), 1)))
     monkeypatch.setattr(automatic_mesh, "_body_sizes", lambda *args, **kwargs: pytest.fail("body sizing ran"))
@@ -89,7 +90,12 @@ def test_pilot_estimate_reuses_the_extent_kernel_and_does_not_size_or_build_fina
     }
 
 
-def test_mesh_proposal_samples_one_pilot_and_keeps_optimization_for_final_preparation(monkeypatch):
+@pytest.mark.parametrize(("wall_marker", "width", "curvature", "pilots"), [
+    (None, 0.6, None, 1), (1, 1.0, None, 1), (1, 0.6, None, 2), (1, 0.6, 0.3, 1),
+])
+def test_mesh_proposal_rechecks_only_subcell_cavities_before_grading(
+    monkeypatch, wall_marker, width, curvature, pilots,
+):
     geometry = fm.Box((2.0, 2.0, 2.0), name="cube_geom")
     pilot = _pilot_mesh()
     pilot.element_markers[1] = 0
@@ -99,16 +105,18 @@ def test_mesh_proposal_samples_one_pilot_and_keeps_optimization_for_final_prepar
         "per_geometry": [{"geometry": "cube_geom", "optimize": "Gmsh"}],
     }
     builds = []
+    boxes = []
 
     def build(box, workflow):
+        boxes.append(box)
         builds.append(workflow)
         return pilot, [{"geometry_name": "cube_geom", "marker": 1}], SimpleNamespace(degraded=False)
 
-    gap = SimpleNamespace(kind="air_gap", marker=0, start_m=[-0.5, 0, 0], end_m=[0.5, 0, 0],
-                          target_element_size_m=0.25)
-    layer = SimpleNamespace(kind="ferromagnet", marker=1, start_m=[0, 0, 0], end_m=[0, 0, 0.3],
-                            target_element_size_m=0.1)
+    gap = Feature((-width / 2, 0, 0), (width / 2, 0, 0), 0, width / 4, "air_gap",
+                  same_body_marker=wall_marker)
+    layer = Feature((0, 0, 0), (0, 0, 0.3), 1, 0.1, "ferromagnet")
     monkeypatch.setattr(automatic_mesh, "_discover", lambda *args: [gap, layer])
+    monkeypatch.setattr(automatic_mesh, "retrace_same_body_clearances", lambda mesh, anchors: (list(anchors), []))
     monkeypatch.setattr(automatic_mesh, "prepare_initial_magnetization",
                         lambda spec, points, **kwargs: np.tile([0.0, 0.0, 1.0], (len(points), 1)))
     monkeypatch.setattr(automatic_mesh, "_air_field_sizes", lambda *args: ([], {"probes": 1}))
@@ -120,28 +128,45 @@ def test_mesh_proposal_samples_one_pilot_and_keeps_optimization_for_final_prepar
             "gaps": {"estimated_rms_Apm": 1.5, "tolerance_Apm": 2.0},
         }}]},
     ))
+    universe = {} if curvature is None else {"airbox_curvature_factor": curvature}
     result = automatic_mesh.estimate_automatic_airbox(
-        [geometry], SimpleNamespace(order=1, mesh=None, hmax=1.0), universe={}, workflow=settings,
+        [geometry], SimpleNamespace(order=1, mesh=None, hmax=1.0), universe=universe, workflow=settings,
         source_inputs={"boundary": "robin", "textures": {
             "cube_geom": {"spec": {"kind": "uniform"}, "transform": None, "bounds": None},
         }},
         materials={"cube_geom": {"Ms": 800_000.0, "Aex": 13e-12, "Ku1": 0.0}},
         object_ids={"cube_geom": "cube-id"}, build=build, include_mesh_proposal=True,
     )
-    assert len(builds) == 1
-    assert builds[0]["mesh_options"] == {"algorithm_3d": 10}
+    assert len(builds) == pilots
+    if pilots == 2:
+        assert boxes[1]["airbox_curvature_factor"] == 0.6
+    assert all(build["mesh_options"] == {"algorithm_3d": 10} for build in builds)
     assert "optimize" not in builds[0]["per_geometry"][0]
     assert settings["mesh_options"]["optimize"] == "Netgen"
     assert settings["per_geometry"][0]["optimize"] == "Gmsh"
     assert result["maximum_ratio"] == 0.75
     proposal = result["mesh_proposal"]
     assert proposal["growth_rates"] == list(automatic_mesh.GROWTH_PROFILES)
-    assert proposal["minimum_gap_m"] == 1.0 and proposal["gap_cells"] == 4
-    assert proposal["minimum_local_size_m"] == pytest.approx(0.59 * 0.25)
+    assert proposal["minimum_gap_m"] == width and proposal["gap_cells"] == 4
+    expected_target = 0.59 * width / 4 * (0.5 if wall_marker and width < 1.0 else 1.0)
+    assert proposal["minimum_local_size_m"] == pytest.approx(expected_target)
     assert proposal["body_targets"] == [{
         "object_id": "cube-id", "maximum_element_size_m": 1.0,
         "minimum_local_size_m": pytest.approx(0.059), "refinement_count": 1,
     }]
+
+
+def test_bore_normal_retains_its_full_length_but_localizes_the_curvature_limit():
+    layer = Feature((0, 0, 0), (10, 0, 0), 2, 0.4, "ferromagnet")
+    size = automatic_mesh._size_for_normal(layer, "film", confined=True)
+    assert size.minimum_m[0] < 0 and size.maximum_m[0] > 10
+    assert size.target_m == pytest.approx(0.59 * 0.4)
+    np.testing.assert_allclose(size.maximum_m[1:], 1.5 * size.target_m + 0.65 * 3 * 0.4)
+    gap = Feature((0, 0, 0), (2, 0, 0), 0, 0.5, "air_gap")
+    bore = Feature((0, 0, 0), (2, 0, 0), 0, 0.5, "air_gap", same_body_marker=2)
+    assert automatic_mesh._feature_namespace([bore, gap]) - automatic_mesh._feature_namespace([gap]) == {
+        ("air_gap", 2),
+    }
 
 
 @pytest.mark.parametrize("fine_region", ["body", "air", "override"])

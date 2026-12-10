@@ -1937,7 +1937,7 @@ def _configure_mesh_size_fields(
                 size_min=vin * hscale,
                 size_max=vout * hscale,
                 ramp=ramp,
-                growth_rate=1.2,
+                growth_rate=float(params.get("GrowthRate", 1.2)),
             )
             fid = _add_component_restricted_matheval_field(
                 gmsh,

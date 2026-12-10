@@ -115,6 +115,14 @@ E_{\mathrm{ex},K}=\int_K A_\mathrm{ex}|\nabla\mathbf m|^2\,\mathrm dV.
 | $h_\perp,h_\parallel$ | normal and tangential element chords | $\mathrm m$ |
 | $g$ | growth hint of a spatial size ramp | $1$ |
 | $w,t,R,\delta$ | air clearance, magnetic thickness, curvature radius and sagitta allowance | $\mathrm m$ |
+| $h_{\max}$ | nominal magnetic edge size used to screen narrow clearances | $\mathrm m$ |
+| $N_a,N_m$ | target cell counts across an air clearance and magnetic thickness | $1$ |
+| $h_*$ | magnetic chord target limited by thickness and curvature | $\mathrm m$ |
+| $h_{\mathrm{air}},h_{\mathrm{mag}},h_{\mathrm{loc}}$ | initial air target, initial magnetic target and target for the current segment | $\mathrm m$ |
+| $\ell,b$ | normal segment length and transverse footprint scale | $\mathrm m$ |
+| $r_c,L_c$ | radius and full height of the cylindrical sizing region | $\mathrm m$ |
+| $d_i$ | margin of an axis-aligned sizing box along axis $i$ | $\mathrm m$ |
+| $i,n_i$ | Cartesian axis index and component of the unit segment direction along that axis | $1$ |
 | $\ell_\mathrm{ex}$ | exchange length | $\mathrm m$ |
 | $\Delta$ | uniaxial wall length scale | $\mathrm m$ |
 | $A_\mathrm{ex}$ | exchange stiffness | $\mathrm{J\,m^{-1}}$ |
@@ -129,8 +137,8 @@ E_{\mathrm{ex},K}=\int_K A_\mathrm{ex}|\nabla\mathbf m|^2\,\mathrm dV.
 |---|---|---|
 | FDM | CPU | Unsupported. The Cartesian discretization has no shared Poisson airbox mesh. |
 | FDM | GPU | Unsupported for the same discretization. |
-| FEM | CPU | Generated conforming OCC Tet4 meshes and isolated Poisson Dirichlet or constant dipole Robin. Measured execution and geometry are recorded for two Robin fixtures. |
-| FEM | GPU | The same preparation pass on the host. Native GPU execution and CPU–GPU field comparison are recorded for those Robin fixtures. |
+| FEM | CPU | Generated conforming OCC Tet4 meshes and isolated Poisson Dirichlet or constant dipole Robin. The qualification guide records native CPU steps for the unperforated bilayer and coaxial shells. Native execution of the perforated strip is unverified. |
+| FEM | GPU | The same preparation pass on the host. The guide records native GPU execution and CPU–GPU field comparison for the unperforated bilayer and coaxial shells. Native execution of the perforated strip is unverified. |
 
 The magnetostatic model uses uniform permeability and a prescribed P1
 magnetization source. Its divergence is constant inside each tetrahedron and
@@ -239,6 +247,21 @@ selects the first box meeting the reported cutoff budget. Its probe regions
 are the sampled magnetic bodies and detected clearances. Planar monitors
 sample the resulting domain and can include empty pixels outside it.
 
+Every boundary face contributes its flux to the cell-centred system.
+A cell at an edge receives two contributions and one at a corner receives
+three, with the corresponding normal and face area in each term. An affine
+reference potential checks the recovered correction gradient throughout
+an anisotropic box for both boundary conditions.
+
+The size decision minimizes volume within the ordered family of boxes.
+Each axis starts at the larger of its requested clearance and one eighth of
+the largest magnetic span. The trial multipliers are 1, 2, 4, 8 and 16.
+All side lengths increase, so the first box passing every probe region has
+the least volume among the passing trials. This argument requires no
+monotonicity of the field error. The difference between the two grid
+resolutions estimates discretization uncertainty. A certified error bound
+on the continuum solution would require a separate estimate.
+
 The authored `max_dofs` limits each candidate's P2 potential space and is
 recorded as `max_potential_dofs`. The harmonic estimator has its own limit
 of 100,000 finite-volume cells, recorded as `extent.max_dofs`. Each box
@@ -287,6 +310,82 @@ The initial size request uses 59% of the geometric chord limit to allow for
 the spread of realized edge lengths and orientations. The measured chord
 limits and field budgets above apply to every candidate.
 
+For opposing air interfaces of the same magnetic body, the pilot retains the
+wall marker separately from the air marker 0. If the sampled clearance $w$
+is smaller than the study's nominal magnetic edge size $h_{\max}$, the
+surface facets can underestimate the aperture. If the pilot curvature
+factor is unspecified or exceeds 0.60, preparation rebuilds the pilot at
+0.60 and traces the normals again. It retains a tighter authored factor
+in the first pilot. Preview applies its nominal work screen to each pilot.
+
+During Prepare, each sampled same-body clearance is identified by its
+physical segment and the positive material marker of its two walls.
+After remeshing, the search extends the segment by one original width at
+each end. The connected air interval on that line must contain the old
+midpoint and meet the same material at both ends. Each wall may move by
+up to half the old width, and at least half the old aperture must remain
+open. These allowances accommodate changes in surface faceting. A second
+opening elsewhere in the same body cannot satisfy this check.
+
+If the refined pilot loses a clearance, preparation stops with its marker
+and coordinates. If a candidate loses one, the geometry report records
+the original endpoints and marker in `missing_clearances` and the candidate
+fails the geometric check. Automatic air sizing measures the chords between
+the retraced walls. Body-only sizing verifies the existence of the opening
+while preserving the authored air controls.
+
+The initial air target depends on the sampled width $w$. The magnetic
+target uses $h_*$, the smaller of the thickness limit $\ell/N_m$ and the
+applicable curvature limits at the two ends of the magnetic normal.
+Here $N_a=4$ and $N_m=3$.
+
+```{math}
+:label: eq-fem-auto-normal-target
+h_{\mathrm{air}}=\frac{0.59\,w}{N_a}
+\begin{cases}
+1/2 & \text{across a same-body air clearance with } w<h_{\max},\\
+1 & \text{across other air clearances},
+\end{cases}
+\qquad h_{\mathrm{mag}}=0.59\,h_* .
+```
+
+For a normal of length $\ell$, let $h_{\mathrm{loc}}$ be $h_{\mathrm{air}}$
+in air and $h_{\mathrm{mag}}$ in the magnet. Across a narrow same-body air
+clearance, and along magnetic normals in a body with such a clearance, the
+local target occupies a cylinder centred at the segment midpoint with its
+axis parallel to the segment. Its radius $r_c$ and full height $L_c$ are
+
+```{math}
+:label: eq-fem-auto-normal-cylinder
+b=\begin{cases}
+N_a h_{\mathrm{air}} & \text{across a narrow same-body air clearance},\\
+\min(\ell,N_m h_*) & \text{along a magnetic normal in the affected body},
+\end{cases}
+\quad r_c=1.5h_{\mathrm{loc}}+0.65b,
+\quad L_c=\ell+3h_{\mathrm{loc}}.
+```
+
+For example, a 3 nm narrow air clearance gives $h_{\mathrm{air}}=0.22125$ nm.
+A 10 nm magnetic normal with $h_*=1$ nm gives $h_{\mathrm{mag}}=0.59$ nm,
+$r_c=2.835$ nm and $L_c=11.77$ nm. An oblique normal of the same length and
+target receives a cylinder of the same dimensions, rotated with the segment.
+Outside the cylinder, the field grades toward the far size using the growth
+hint for its air or magnetic owner.
+
+The other normal probes use an axis-aligned box enclosing the two endpoints.
+For a unit direction with Cartesian components $n_i$, the box extends by
+$d_i$ beyond each end of the segment's projection onto axis $i$,
+
+```{math}
+:label: eq-fem-auto-normal-box
+d_i=1.5h_{\mathrm{loc}}+0.65\ell\sqrt{1-n_i^2}.
+```
+
+Rotating an oblique segment can change these boxes' coverage. Preparation
+checks the realized P2 cost against the DOF budget and measures the geometric
+chord limits along the full segments. Finite sampling can miss a defect
+absent from the first surface mesh or its sampled normals.
+
 When automatic air sizing is enabled, Prepare compares growth hints $g=1.50$
 and $g=1.30$ on the same box, starting from identical local constraints.
 Each profile receives up to two local corrections, independently. A gentler
@@ -317,6 +416,8 @@ definition. It describes the resulting grid independently of the ramp hint.
 `MagnetostaticReference` evaluates the open-space potential and field.
 `choose_airbox` computes and compares cutoff estimates. `discover_features`
 and `measure_features` keep the geometric checks independent of field size.
+`retrace_same_body_clearances` locates each previously sampled same-body
+opening on the physical line of its pilot probe.
 The interpolation and exchange indicators request local size reductions.
 `realize_automatic_mesh` combines those requests with authored floors.
 `_select_grading` compares complete candidates and `air_neighbor_growth`
@@ -329,10 +430,28 @@ authoring path. [Mesh policy](../adr/0027-canonical-fem-mesh-policy-and-quality-
 
 Source tests compare analytic open-space fields and boundary behavior, verify
 the P2 indicator on affine fields, measure true chords through Tet4 cells and
-check canonical authoring round trips. The managed fixtures verify one native
-step for each device and geometry. Reported field probes use a continuous
+check canonical authoring round trips. The recorded native qualification at
+`852390207f5a648d4bfa5ec87bbf70c57ce12033` covers the unperforated bilayer
+and coaxial shells on CPU and GPU. Its field probes use a continuous
 nodal P1 projection and need a matched observable close to interfaces.
 [Measured geometry, field and device results](../guides/fem-airbox-auto-qualification.md)
+
+The perforated examples request the same two $24\times12\times4$ nm strips,
+a 4 nm gap and a 3 nm diameter through-hole centred at $x=4$ nm in the upper
+strip. Both request one overdamped RK23 relaxation step in FP64 with a Robin
+airbox. The author reported that `3723e8dc236624b75b8ddcdae19a25c8c1c99bbe`
+produced matching node coordinates, Tet4 connectivity and material markers
+for the two device requests. That mesh used axis-aligned sizing boxes for
+the normal probes and had 286,834 tetrahedra, 387,178 P2 potential DOF and
+130 passing geometry probes. The CPU attempt ended before its first accepted
+native step. [Perforated-strip preparation report](../guides/fem-airbox-auto-qualification.md)
+
+Qualification with the normal-aligned cylinders requires fresh preparation
+reports for both device requests, including the realized topology, geometry
+and field checks, and P2 cost. Native CPU–GPU comparison then requires an
+accepted step and resolved-device evidence on each device, followed by
+comparison of the stored `H_demag` vectors at matching physical points,
+including points inside the hole.
 
 | Planned case | Inputs | Measures |
 |---|---|---|
@@ -373,14 +492,25 @@ set and the selected box. It does not certify a global optimum.
 | `crates/fullmag-ir/src/mesh_policy.rs` | `FemAutomaticMeshIR` | Typed automatic intent and stable ordering. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_magnetostatic_reference.py` | `class MagnetostaticReference` | Potential and vector field of the prescribed magnetic source. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_airbox_extent.py` | `choose_airbox` | Boundary conditions and finite-volume fit. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_airbox_extent.py` | `_solve_harmonic` | Assemble all outer face contributions in the harmonic correction. | Source check |
+| `packages/fullmag-py/tests/test_fem_automatic_airbox_kernel.py` | `test_all_boundary_faces_contribute_at_edges_and_corners` | Compare the correction with the affine solution for both boundary conditions. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_mesh_features.py` | `discover_features` | Probe surfaces, clearance and curvature. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_mesh_features.py` | `measure_features` | Material-aware tetrahedron intersections and coverage. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_mesh_features.py` | `retrace_same_body_clearances` | Retrace the same opening on its original probe line and check both wall markers. | Source check |
+| `packages/fullmag-py/tests/test_fem_automatic_mesh_features.py` | `test_retrace_distinguishes_two_bores_on_one_body_and_detects_a_foreign_wall` | Detect a lost opening among two in the same body and a change of wall material. | Source check |
+| `packages/fullmag-py/tests/test_fem_automatic_mesh_features.py` | `test_body_automatic_sizing_checks_bores_without_refining_or_measuring_manual_air` | Check clearance identity during body-only sizing with manual air controls. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_field_mesh_size.py` | `field_error_on_tetrahedra` | Vector error of quadratic potential interpolation. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_field_mesh_size.py` | `texture_error_on_tetrahedra` | Magnetic texture and exchange indicators. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `_select_grading` | Rank budget-compliant graded meshes and retain their measured errors. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `_size_for_normal` | Convert a measured normal chord into the local size and refinement dimensions. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `_local_descriptors` | Set the field shape and growth hint for its owner. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py` | `_configure_mesh_size_fields` | Apply the graded cylinder and box profiles to their Gmsh volumes. | Source check |
+| `packages/fullmag-py/tests/test_fem_automatic_mesh_features.py` | `test_confined_bore_sizing_preserves_radius_for_a_rotated_magnetic_normal` | Check the cylinder axis, dimensions and growth hint after rotating a magnetic normal. | Source check |
+| `packages/fullmag-py/tests/test_fem_automatic_airbox_estimate.py` | `test_bore_normal_retains_its_full_length_but_localizes_the_curvature_limit` | Check the magnetic target and transverse extent along a bore normal. | Source check |
+| `packages/fullmag-py/tests/test_fem_automatic_airbox_estimate.py` | `test_mesh_proposal_rechecks_only_subcell_cavities_before_grading` | Check pilot selection and the initial air target. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_field_mesh_size.py` | `air_neighbor_growth` | Measure growth across shared air faces on the realized mesh. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `realize_automatic_mesh` | Local controls, candidate selection and evidence. | Source check |
-| `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `estimate_automatic_airbox` | Estimate bounds and optional initial refinement targets on one pilot. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `estimate_automatic_airbox` | Estimate bounds and initial targets on the curvature-checked pilot. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `_effective_settings` | Read realized local fields and resolved settings from the selected mesh. | Source check |
 | `crates/fullmag-api/src/router_v2/handlers/meshing/mesh.rs` | `estimate_mesh_airbox` | Estimate bounds for the current committed scene revision. | Source check |
 | `crates/fullmag-api/src/router_v2/handlers/meshing/mesh.rs` | `get_mesh_shared_domain_report` | Publish automatic sizing evidence with the mesh revision. | Source check |

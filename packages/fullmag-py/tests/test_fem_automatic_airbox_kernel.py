@@ -6,7 +6,7 @@ import unittest
 
 import numpy as np
 
-from fullmag.meshing._airbox_extent import choose_airbox
+from fullmag.meshing._airbox_extent import _solve_harmonic, choose_airbox
 from fullmag.meshing._magnetostatic_reference import MagnetostaticReference
 
 
@@ -168,6 +168,18 @@ class _LinearReference:
 
 
 class AirboxExtentTests(unittest.TestCase):
+    def test_all_boundary_faces_contribute_at_edges_and_corners(self):
+        reference = _LinearReference()
+        bounds = (np.array([-0.65, -0.25, -0.20]), np.array([0.65, 0.25, 0.20]))
+        counts = np.array([11, 7, 5])
+        for boundary, beta in (("dirichlet", None), ("robin", 4.0 / 1.30)):
+            with self.subTest(boundary=boundary):
+                gradient, info = _solve_harmonic(reference, bounds, counts, boundary, beta)
+                self.assertTrue(info["converged"])
+                # The correction cancels this affine open potential exactly.
+                expected = np.broadcast_to(reference.gradient[:, None, None, None], gradient.shape)
+                np.testing.assert_allclose(gradient, expected, rtol=1e-8, atol=1e-7)
+
     def test_dirichlet_and_robin_use_actual_manufactured_boundary_data(self):
         reference = _LinearReference()
         probes = {"roi": np.asarray([[0.0, 0.0, 0.0], [0.08, 0.02, -0.01]])}

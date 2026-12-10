@@ -12,6 +12,7 @@ from fullmag.meshing._mesh_features import (
     _surface_curvature_radii,
     discover_features,
     measure_features,
+    retrace_same_body_clearances,
 )
 
 
@@ -86,6 +87,7 @@ def test_air_gap_discovery_finds_opposed_walls_inside_one_concave_body():
     gaps = [feature for feature in features if feature.kind == "air_gap"]
     assert gaps
     assert all(feature.marker == 0 for feature in gaps)
+    assert all(feature.same_body_marker == 1 for feature in gaps)
     assert all(np.isclose(feature.target_element_size_m, 0.05) for feature in gaps)
     assert any(
         np.isclose(abs(feature.end_m[0] - feature.start_m[0]), 0.2)
@@ -241,3 +243,143 @@ def test_smooth_facet_curvature_tightens_size_with_bounded_sagitta_estimate():
     assert np.isclose(radii[0], radii[1])
     assert 0.0 < limited < 1.0
     assert _curvature_limited_size(1.0, float("inf"), 10.0) == 1.0
+
+def make_perforated_block(x_values, holes, *, scale=1.0, foreign_wall=False):
+    """One film (marker 1) with rectangular through-holes between y=1 and y=2."""
+    mesh = make_grid_mesh(x_values)
+    cells = mesh.cell_nodes.reshape(-1, 4)
+    x, y, z = mesh.nodes[cells].mean(axis=1).T
+    body = (x > 0) & (x < 3) & (y > 0) & (y < 3) & (z > 0) & (z < 1)
+    for lower, upper in holes:
+        body &= ~((x > lower) & (x < upper) & (y > 1) & (y < 2))
+    mesh.element_markers[:] = body
+    if foreign_wall:
+        mesh.element_markers[body & (x >= 1.9)] = 2
+    mesh.nodes *= scale
+    mesh.n_elements = len(cells)
+    return mesh
+
+
+def test_retrace_distinguishes_two_bores_on_one_body_and_detects_a_foreign_wall():
+    x = [-0.5, 0, 0.8, 1.2, 1.7, 1.9, 3, 3.5]
+    holes = [(0.8, 1.2), (1.7, 1.9)]
+    for scale in (1.0, 1e-9):
+        pilot = make_perforated_block(x, holes, scale=scale)
+        measured = discover_features(pilot, air=True, bodies={1}, max_probes=96)
+        wide, narrow = [
+            next(f for f in measured if np.isclose(abs(f.end_m[0] - f.start_m[0]) / scale, width))
+            for width in (0.4, 0.2)
+        ]
+        for candidate in (
+            make_perforated_block(x, holes[:1], scale=scale),
+            make_perforated_block(x, holes, scale=scale, foreign_wall=True),
+        ):
+            recovered, missing = retrace_same_body_clearances(candidate, [wide, narrow])
+            assert missing == [narrow]
+            assert len(recovered) == 1
+            np.testing.assert_allclose(np.asarray(recovered[0].start_m) / scale,
+                                       np.asarray(wide.start_m) / scale, atol=1e-7)
+
+
+def test_retrace_recovers_a_real_bore_missed_by_the_remeshed_global_probe_budget():
+    x = [-0.5, 0, 0.8, 1.2, 1.7, 1.9, 3, 3.5]
+    holes = [(0.8, 1.2), (1.7, 1.9)]
+    pilot = make_perforated_block(x, holes)
+    original = discover_features(pilot, air=True, bodies={1}, max_probes=96)
+    narrow = next(f for f in original if np.isclose(abs(f.end_m[0] - f.start_m[0]), 0.2))
+    fine_x = sorted(set(x + [
+        p for a, b in ((0.01, 0.79), (1.21, 1.69), (1.91, 2.99)) for p in np.linspace(a, b, 59)
+    ]))
+    candidate = make_perforated_block(fine_x, holes)
+    sampled = discover_features(candidate, air=True, bodies={1}, max_probes=96)
+    assert not any(np.isclose(abs(f.end_m[0] - f.start_m[0]), 0.2) for f in sampled)
+    found, missing = retrace_same_body_clearances(candidate, [narrow])
+    assert not missing and len(found) == 1
+    assert np.isclose(4 * found[0].target_element_size_m, 0.2)
+    # This air channel is too coarse for automatic sizing, but its walls exist.
+    assert not measure_features(candidate, found)["pass"]
+
+
+def test_retrace_updates_the_actual_walls_after_a_change_in_faceting():
+    x = [-0.5, 0, 0.8, 1.2, 1.67, 1.7, 1.9, 1.93, 3, 3.5]
+    pilot = make_perforated_block(x, [(1.7, 1.9)])
+    narrow = next(f for f in discover_features(pilot, air=True, bodies={1}, max_probes=96)
+                  if np.isclose(abs(f.end_m[0] - f.start_m[0]), 0.2))
+    adjusted = make_perforated_block(x, [(1.67, 1.93)])
+    recovered, missing = retrace_same_body_clearances(adjusted, [narrow])
+    assert not missing and len(recovered) == 1
+    assert np.isclose(4 * recovered[0].target_element_size_m, 0.26)
+
+def test_body_automatic_sizing_checks_bores_without_refining_or_measuring_manual_air():
+    from unittest import TestCase
+    from unittest.mock import patch
+
+    import fullmag as fm
+    from fullmag.meshing import _automatic_mesh as auto
+
+    x = [-0.5, 0, 0.8, 1.2, 1.7, 1.9, 3, 3.5]
+    pilot = make_perforated_block(x, [(0.8, 1.2), (1.7, 1.9)])
+    lost_narrow = make_perforated_block(x, [(0.8, 1.2)])
+    rows = [{"geometry_name": "film_geom", "marker": 1}]
+    geom = fm.Box((3, 3, 1), name="film_geom")
+
+    def prepare(build, curvature):
+        return auto.realize_automatic_mesh(
+            [geom], SimpleNamespace(order=1, mesh=None, hmax=0.6),
+            universe={"airbox_curvature_factor": curvature},
+            workflow={"automatic": {"body_object_ids": ["film"]}},
+            source_inputs={"boundary": "robin", "textures": {"film_geom": {
+                "spec": {"kind": "uniform"}, "transform": None, "bounds": None,
+            }}},
+            materials={"film_geom": {"Ms": 800000.0, "Aex": 0.0, "Ku1": 0.0}},
+            object_ids={"film_geom": "film"}, build=build,
+        )
+
+    pilots = iter((pilot, lost_narrow))
+    with TestCase().assertRaisesRegex(ValueError, "lost a sampled same-body clearance on marker 1"):
+        prepare(lambda *args: (next(pilots), rows, SimpleNamespace(degraded=False)), None)
+
+    class GradingChecked(Exception):
+        pass
+
+    def check_candidates(initial_sizes, *, assess, **kwargs):
+        assert initial_sizes and all(size.owner == "film_geom" for size in initial_sizes)
+        for mesh, expect_missing in ((pilot, False), (lost_narrow, True)):
+            measured, field, corrections = assess(mesh, 0)
+            assert bool(measured["missing_clearances"]) is expect_missing
+            if expect_missing:
+                assert not measured["pass"]
+                assert all(1.69 < row["start_m"][0] < 1.91 for row in measured["missing_clearances"])
+            assert all(row["kind"] == "ferromagnet" for row in measured["features"])
+            assert field is None and all(size.owner == "film_geom" for size in corrections)
+        raise GradingChecked
+
+    with patch.object(auto, "_select_grading", check_candidates), patch.object(auto, "_body_sizes", return_value=([], {})):
+        with TestCase().assertRaises(GradingChecked):
+            prepare(lambda *args: (pilot, rows, SimpleNamespace(degraded=False)), 0.3)
+
+
+def test_confined_bore_sizing_preserves_radius_for_a_rotated_magnetic_normal():
+    from fullmag.meshing._automatic_mesh import _local_descriptors, _size_for_normal
+
+    length = 100.0
+    target = 0.4
+    direction = np.array([1.0, 1.0, 0.0]) / np.sqrt(2.0)
+
+    def descriptor(endpoint):
+        feature = Feature((0.0, 0.0, 0.0), tuple(endpoint), 2, target, "ferromagnet")
+        size = _size_for_normal(feature, "film", confined=True)
+        return _local_descriptors([size], {"airbox_growth_rate": 1.5}, {}, 12.0, {})[0]
+
+    axial = descriptor([length, 0.0, 0.0])
+    rotated = descriptor(length * direction)
+    assert axial["kind"] == rotated["kind"] == "ComponentRestrictedGradedCylinder"
+    straight_params, rotated_params = axial["params"], rotated["params"]
+    np.testing.assert_allclose(rotated_params["Axis"], direction)
+    np.testing.assert_allclose(rotated_params["Center"], 0.5 * length * direction)
+    expected_size = 0.59 * target
+    expected_radius = 1.5 * expected_size + 0.65 * 3 * target
+    assert np.isclose(straight_params["Radius"], expected_radius)
+    assert np.isclose(rotated_params["Radius"], expected_radius)
+    assert np.isclose(rotated_params["Height"], length + 3 * expected_size)
+    assert rotated_params["GrowthRate"] == 1.5

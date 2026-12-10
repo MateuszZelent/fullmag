@@ -86,13 +86,6 @@ pub(crate) fn prepare_accepted_fem_task(
     if let Some(binding) = &preparation_lease.host_launch_binding {
         let token = std::env::var("FULLMAG_HOST_PREPARATION_LAUNCH_TOKEN")
             .context("host-bound FEM preparer requires its supervisor launch permit")?;
-        let ledger = retry_preparation_store_writer_busy(|| {
-            fullmag_session::host_resource_ledger::HostResourceLedger::open_for_current_application(
-                &binding.ledger_root,
-                binding.policy.clone(),
-            )
-        })
-        .context("open host resource ledger for accepted FEM preparation")?;
         let expected_generation = if binding.policy.requires_runtime_readiness() {
             Some(binding.require_runtime_generation_sha256()?)
         } else {
@@ -102,6 +95,13 @@ pub(crate) fn prepare_accepted_fem_task(
         retry_preparation_launch_within(
             std::time::Duration::from_secs(35),
             || {
+                fullmag_session::host_resource_ledger::HostResourceLedger::open_for_current_application(
+                    &binding.ledger_root,
+                    binding.policy.clone(),
+                )
+                .context("open host resource ledger for accepted FEM preparation")
+            },
+            |ledger| {
                 if let Some(expected_generation) = expected_generation {
                     ledger.validate_runtime_generation(expected_generation)
                         .context("validate host runtime generation for accepted FEM preparation")?;
@@ -662,34 +662,44 @@ fn retry_preparation_store_writer_busy<T>(operation: impl FnMut() -> Result<T>) 
     fullmag_runtime_control::retry_store_writer_busy(operation)
 }
 
-/// Wait only before native preparation, validating the same consumed permit on
-/// every attempt. No lock is held while waiting and no native work is replayed.
-fn retry_preparation_launch_within<T>(
+/// Opening the ledger and validating the consumed permit share one deadline.
+/// Drop the ledger before waiting. Native preparation starts after this gate.
+fn retry_preparation_launch_within<L, T>(
     budget: std::time::Duration,
-    mut validate: impl FnMut() -> Result<T>,
+    mut open_ledger: impl FnMut() -> Result<L>,
+    mut validate: impl FnMut(L) -> Result<T>,
     mut elapsed: impl FnMut() -> std::time::Duration,
     mut wait: impl FnMut(std::time::Duration),
 ) -> Result<T> {
+    const DEADLINE_ELAPSED: &str = "preparation launch validation deadline elapsed";
     let mut previous_error: Option<anyhow::Error> = None;
     loop {
-        if let Some(error) = previous_error.take() {
-            if elapsed() >= budget {
-                return Err(error.context("preparation launch validation deadline elapsed"));
-            }
+        if elapsed() >= budget {
+            return Err(previous_error.map_or_else(
+                || anyhow::anyhow!(DEADLINE_ELAPSED),
+                |error| error.context(DEADLINE_ELAPSED),
+            ));
         }
-        match validate() {
-            Ok(value) => return Ok(value),
+        let result = open_ledger().and_then(|ledger| {
+            if elapsed() >= budget {
+                bail!(DEADLINE_ELAPSED);
+            }
+            validate(ledger)
+        });
+        match result {
+            Ok(value) if elapsed() < budget => return Ok(value),
+            Ok(_) => bail!(DEADLINE_ELAPSED),
             Err(error) => {
                 let retryable = error.chain().any(|cause| {
                     cause.is::<fullmag_session::host_resource_ledger::ComputeNodeSampleNotCurrent>()
                         || cause.is::<fullmag_session::StoreWriterBusy>()
                 }) || fullmag_runtime_control::is_transient_store_io(&error);
-                if !retryable {
+                if !retryable || error.is::<fullmag_session::PublicationUncertain>() {
                     return Err(error);
                 }
                 let remaining = budget.saturating_sub(elapsed());
                 if remaining.is_zero() {
-                    return Err(error.context("preparation launch validation deadline elapsed"));
+                    return Err(error.context(DEADLINE_ELAPSED));
                 }
                 previous_error = Some(error);
                 wait(remaining.min(std::time::Duration::from_millis(250)));
@@ -722,6 +732,68 @@ mod tests {
     use anyhow::Error;
 
     #[test]
+    fn preparation_launch_wait_covers_ledger_open_before_validating_the_permit() {
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        let elapsed = Cell::new(Duration::ZERO);
+        let mut validations = 0;
+        let result = retry_preparation_launch_within(
+            Duration::from_secs(35),
+            || {
+                if elapsed.get() < Duration::from_secs(6) {
+                    return Err(Error::new(fullmag_session::StoreWriterBusy)
+                        .context("open host resource ledger for accepted FEM preparation"));
+                }
+                Ok("pinned ledger")
+            },
+            |ledger| {
+                validations += 1;
+                assert_eq!(ledger, "pinned ledger");
+                Ok("validated")
+            },
+            || elapsed.get(),
+            |delay| elapsed.set(elapsed.get() + delay),
+        )
+        .unwrap();
+        assert_eq!(result, "validated");
+        assert_eq!(elapsed.get(), Duration::from_secs(6));
+        assert_eq!(validations, 1);
+    }
+
+    #[test]
+    fn preparation_launch_wait_rejects_success_after_the_shared_deadline() {
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        let budget = Duration::from_secs(35);
+        for slow_open in [true, false] {
+            let elapsed = Cell::new(Duration::ZERO);
+            let mut validations = 0;
+            let error = retry_preparation_launch_within(
+                budget,
+                || {
+                    if slow_open {
+                        elapsed.set(budget + Duration::from_secs(1));
+                    }
+                    Ok("pinned ledger")
+                },
+                |ledger| {
+                    assert_eq!(ledger, "pinned ledger");
+                    validations += 1;
+                    elapsed.set(budget);
+                    Ok(())
+                },
+                || elapsed.get(),
+                |_| panic!("a slow successful operation must not retry"),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("preparation launch validation deadline elapsed"));
+            assert_eq!(validations, if slow_open { 0 } else { 1 });
+        }
+    }
+
+    #[test]
     fn preparation_launch_wait_revalidates_until_the_same_permit_is_current() {
         use std::cell::Cell;
         use std::time::Duration;
@@ -730,7 +802,8 @@ mod tests {
         let mut attempts = 0;
         let value = retry_preparation_launch_within(
             Duration::from_secs(1),
-            || {
+            || Ok(()),
+            |()| {
                 attempts += 1;
                 checks.push("generation");
                 checks.push("same-launch-permit");
@@ -757,7 +830,8 @@ mod tests {
         let mut attempts = 0;
         let error = retry_preparation_launch_within(
             Duration::from_millis(300),
-            || {
+            || Ok(()),
+            |()| {
                 attempts += 1;
                 if attempts < 3 {
                     Err(Error::new(fullmag_session::host_resource_ledger::ComputeNodeSampleNotCurrent))
@@ -781,7 +855,8 @@ mod tests {
             let mut attempts = 0;
             let error = retry_preparation_launch_within(
                 Duration::from_secs(35),
-                || { attempts += 1; Err::<(), _>(anyhow::anyhow!(message.to_owned())) },
+                || Ok(()),
+                |()| { attempts += 1; Err::<(), _>(anyhow::anyhow!(message.to_owned())) },
                 || Duration::ZERO,
                 |_| panic!("a hard fence must not wait"),
             ).unwrap_err();
@@ -798,7 +873,8 @@ mod tests {
         let mut checks = Vec::new();
         let error = retry_preparation_launch_within(
             Duration::from_secs(35),
-            || {
+            || Ok(()),
+            |()| {
                 checks.push("generation");
                 if checks.len() > 1 {
                     return Err::<(), _>(anyhow::anyhow!("runtime generation differs"));
