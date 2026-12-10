@@ -597,6 +597,29 @@ new revision, and the canonical
 `recommended_fetch = "/v2/sessions/current/simulation/preparation"`. HTTP v2
 remains authoritative; the event is cache invalidation only.
 
+### Recovery after an accepted Study stage fails
+
+`GET /v2/sessions/current/simulation/stage-recovery` returns the failure for
+one exact attempt of the current accepted Study when durable evidence is
+available. It reports the stage, the failure message, the catalog revision,
+and the most recent preceding completed stage. The failed attempt stays in
+the catalog. Control Room leaves the workspace open for an operator decision
+and shows retry availability from the backend.
+
+`POST /v2/sessions/current/simulation/stage-recovery/retry` authorizes one new
+attempt for the selected stage. It requires the current run ID, the failure
+ID, and the catalog revision seen by the operator. Execution retry requires a
+reconciled process exit and the exact released lease. Native preparation
+retry uses its own durable authorization and prepares that stage without
+opening a held Solve gate. A matching replay acknowledges the original
+operation. Changed inputs, a replacement run, or a stale failure reject the
+request with `409`.
+
+Earlier completed stages and their outputs remain bound to the accepted run.
+A retry reads current workspace resource policy and uses the immutable Study
+inputs. Continuing within a stage requires the separate compatible checkpoint
+contract described in ADR 0025.
+
 ### Document open, runtime restore and Compute preparation
 
 `OpenDocument` belongs to the project/persistence application use case. It

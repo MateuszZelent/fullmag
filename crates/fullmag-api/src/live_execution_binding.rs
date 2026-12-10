@@ -32,7 +32,7 @@ pub(crate) fn verified_history_run_spec(
     Ok(specification)
 }
 
-fn live_owner_matches(specification: &Value, session_id: &str, session_epoch: u64) -> bool {
+pub(crate) fn live_owner_matches(specification: &Value, session_id: &str, session_epoch: u64) -> bool {
     specification
         .pointer("/parameters/live_workspace")
         .is_some_and(|live| {

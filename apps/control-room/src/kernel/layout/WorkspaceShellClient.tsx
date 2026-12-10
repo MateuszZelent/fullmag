@@ -1,6 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useRef } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 
 import {
   ANALYZE_VIEWPORT_MODULE_ID,
@@ -19,11 +25,19 @@ import {
   usePlatformHealthResource,
   usePlatformRuntimeServiceResource,
 } from "../resources/runtimeExplorerResources";
-import { sessionRequestScopeKey } from "../resources/sessionResourceIdentity";
+import {
+  sessionRequestScopeKey,
+  sessionResourceIdentityKey,
+} from "../resources/sessionResourceIdentity";
 import { useStageExecutionResource } from "../resources/studyRuntimeResources";
+import {
+  StageRecoveryResourceContext,
+  useStageRecoveryResource,
+} from "../resources/stageRecoveryResources";
 import { useSessionCollection } from "../resources/useSessionCollection";
 import {
   useSessionBootstrapStatus,
+  useSessionResourceIdentity,
   useSessionStatusSelector,
 } from "../resources/useSessionStatus";
 import { useSavedResultsPlaybackSelection } from "../saved-results/useSavedResultsPlayback";
@@ -40,6 +54,7 @@ import {
   SimulationStartupOverlayView,
   useSimulationStartupOverlayState,
 } from "./SimulationStartupOverlay";
+import { StageRecoveryDialogHost } from "./StageRecoveryDialog";
 import { SlotHost } from "./SlotHost";
 import { useSessionTabAddress } from "./useSessionTabAddress";
 import { ScriptAuthoringSessionBridge } from "@/modules/script-editor/public";
@@ -226,9 +241,55 @@ export function WorkspaceShellClient() {
   );
 }
 
-function LiveSimulationStartupOverlayHost() {
+function LiveSimulationStartupOverlayHost({
+  children,
+}: {
+  readonly children?: ReactNode;
+}) {
   const startupState = useSimulationStartupOverlayState();
-  return <SimulationStartupOverlayView state={startupState} />;
+  const stageExecution = useStageExecutionResource();
+  const sessionIdentity = useSessionResourceIdentity();
+  const sessionIdentityKey = sessionIdentity
+    ? sessionResourceIdentityKey(sessionIdentity)
+    : null;
+  const hasFailedStage = Boolean(
+    stageExecution.data?.stages.some((stage) => stage.status === "failed"),
+  );
+  const hasPreparationFailure = Boolean(
+    startupState.failure && startupState.preparation,
+  );
+  const [recoverySessionKey, setRecoverySessionKey] = useState<string | null>(null);
+  const recoveryEnabled = Boolean(
+    sessionIdentityKey &&
+      (hasFailedStage ||
+        hasPreparationFailure ||
+        recoverySessionKey === sessionIdentityKey),
+  );
+  const nextRecoverySessionKey = recoveryEnabled ? sessionIdentityKey : null;
+  if (recoverySessionKey !== nextRecoverySessionKey) {
+    setRecoverySessionKey(nextRecoverySessionKey);
+  }
+  const stageRecovery = useStageRecoveryResource(sessionIdentity, recoveryEnabled);
+  const managedRecoveryActive = Boolean(stageRecovery.data?.notice);
+  const stageRecoverySettled =
+    stageRecovery.sessionIdentity === null ||
+    ["ready", "stale", "error"].includes(stageRecovery.status);
+  return (
+    <StageRecoveryResourceContext.Provider value={stageRecovery}>
+      <SimulationStartupOverlayView
+        managedRecoveryActive={managedRecoveryActive}
+        managedRecoveryResolved={stageRecoverySettled}
+        state={startupState}
+      />
+      <StageRecoveryDialogHost
+        preparation={startupState.preparation}
+        refetchPreparation={startupState.refetchPreparation}
+        resource={stageRecovery}
+        stageExecution={stageExecution}
+      />
+      {children}
+    </StageRecoveryResourceContext.Provider>
+  );
 }
 
 /**
@@ -322,15 +383,15 @@ function UnifiedWorkspaceShell({
       <div className="fm-workspace-overlay-host">
         <SlotHost slotId="overlay" />
         {mode === "live-session" ? (
-          <>
-            <LiveSimulationStartupOverlayHost />
+          <LiveSimulationStartupOverlayHost>
             <DeleteObjectImpactDialogHost />
             <StlImportLimitDialogHost />
             <ScriptAuthoringSessionBridge />
-          </>
+            <CommandFeedbackPresenter />
+          </LiveSimulationStartupOverlayHost>
         ) : null}
+        {mode !== "live-session" ? <CommandFeedbackPresenter /> : null}
       </div>
-      <CommandFeedbackPresenter />
     </WorkspaceContentScopeProvider>
   );
 }

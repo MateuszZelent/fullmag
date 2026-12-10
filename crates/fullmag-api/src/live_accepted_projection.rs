@@ -5,7 +5,7 @@
 //! projector for the Docker API-only lane: it never claims a task, starts a
 //! solver, allocates a device, or writes a durable catalog.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -23,6 +23,81 @@ const LIVE_PUBLICATION_FENCE_WAIT: Duration = Duration::from_secs(3);
 /// durable outputs, which on a multi-million-cell grid kept a core busy and
 /// the API's memory high for as long as the deferral lasted.
 const MAX_DEFERRAL_BACKOFF: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RetryProjectionWake {
+    session_id: String,
+    context_id: u64,
+    session_epoch: u64,
+    run_id: String,
+    execution_input_sha256: String,
+    catalog_revision: u64,
+}
+
+struct RegisteredRetryProjectionWake {
+    registration_id: u64,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    pending: Option<RetryProjectionWake>,
+}
+
+static NEXT_RETRY_PROJECTOR_REGISTRATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+static RETRY_PROJECTION_WAKERS: OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(String, u64), RegisteredRetryProjectionWake>>,
+> = OnceLock::new();
+
+fn retry_projection_wakers(
+) -> &'static std::sync::Mutex<
+    std::collections::HashMap<(String, u64), RegisteredRetryProjectionWake>,
+> {
+    RETRY_PROJECTION_WAKERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+struct RetryProjectionWakerRegistration {
+    session_id: String,
+    context_id: u64,
+    registration_id: u64,
+}
+
+impl Drop for RetryProjectionWakerRegistration {
+    fn drop(&mut self) {
+        let mut wakers = retry_projection_wakers()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (self.session_id.clone(), self.context_id);
+        if wakers
+            .get(&key)
+            .is_some_and(|waker| waker.registration_id == self.registration_id)
+        {
+            wakers.remove(&key);
+        }
+    }
+}
+
+fn register_retry_projection_waker(
+    session_id: String,
+    context_id: u64,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+) -> RetryProjectionWakerRegistration {
+    let registration_id = NEXT_RETRY_PROJECTOR_REGISTRATION
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    retry_projection_wakers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(
+            (session_id.clone(), context_id),
+            RegisteredRetryProjectionWake {
+                registration_id,
+                cancel_tx,
+                pending: None,
+            },
+        );
+    RetryProjectionWakerRegistration {
+        session_id,
+        context_id,
+        registration_id,
+    }
+}
 
 fn projection_deferral_backoff(error: &ApiError, repeated: u32) -> Duration {
     // Recording a heartbeat or committing a worker checkpoint can briefly
@@ -353,8 +428,15 @@ pub(crate) fn spawn_for_session(state: Arc<AppState>, session_id: String) {
         return;
     }
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-    state.register_session_projector(session_id, state.bound_session.context_id, cancel_tx);
-    tokio::spawn(run_projector_loop(state, Some(cancel_rx)));
+    let context_id = state.bound_session.context_id;
+    state.register_session_projector(session_id.clone(), context_id, cancel_tx.clone());
+    let wake_registration =
+        register_retry_projection_waker(session_id, context_id, cancel_tx);
+    tokio::spawn(run_projector_loop(
+        state,
+        Some(cancel_rx),
+        Some(wake_registration),
+    ));
 }
 
 /// Legacy single-slot projector entrypoint retained only for compatibility in tests.
@@ -363,12 +445,214 @@ pub(crate) fn spawn(state: Arc<AppState>) {
     if !crate::live_accepted_execution::docker_api_only_runtime() {
         return;
     }
-    tokio::spawn(run_projector_loop(state, None));
+    tokio::spawn(run_projector_loop(state, None, None));
+}
+
+/// Wake the one existing session projector after a durable, exact task retry.
+/// The store write has already verified the task/attempt and returned the new
+/// catalog revision. Stage execution and mesh workspace are mutable projections
+/// and may still describe a predecessor or lag behind the committed retry.
+pub(crate) async fn wake_after_exact_retry(
+    state: &AppState,
+    run_id: &str,
+    task_id: &str,
+    catalog_revision: u64,
+) -> bool {
+    if catalog_revision == 0 {
+        return false;
+    }
+    let mut matching_targets = Vec::new();
+    for (session_id, context) in state.all_live_sessions() {
+        let session_epoch = context
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        let snapshot = context.current_live_state.read().await.clone();
+        let Some(snapshot) = snapshot else { continue; };
+        if let Some(target) = retry_projection_wake_for_snapshot(
+            &snapshot,
+            &session_id,
+            context.context_id,
+            session_epoch,
+            run_id,
+            task_id,
+            catalog_revision,
+        ) {
+            matching_targets.push(target);
+        }
+    }
+    // Run IDs are globally unique, but require one exact live match anyway so
+    // a duplicate or stale session can never wake more than one owner.
+    let [target] = matching_targets.as_slice() else { return false; };
+
+    // Preserve the established lock order: the per-session owner map is
+    // checked before the private wake slot, and neither lock crosses an await.
+    let projectors = state
+        .live_session_projectors
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some((context_id, cancel_tx)) = projectors.get(&target.session_id) else {
+        return false;
+    };
+    if *context_id != target.context_id || *cancel_tx.borrow() {
+        return false;
+    }
+    let mut wakers = retry_projection_wakers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(waker) = wakers.get_mut(&(target.session_id.clone(), target.context_id)) else {
+        return false;
+    };
+    if !waker.cancel_tx.same_channel(cancel_tx) {
+        return false;
+    }
+    waker.pending = Some(match waker.pending.take() {
+        Some(previous) if retry_projection_wake_has_same_identity(&previous, &target) => {
+            if previous.catalog_revision >= target.catalog_revision {
+                previous
+            } else {
+                target.clone()
+            }
+        }
+        _ => target.clone(),
+    });
+    if cancel_tx.send(false).is_ok() {
+        true
+    } else {
+        waker.pending = None;
+        false
+    }
+}
+
+fn retry_projection_wake_for_snapshot(
+    snapshot: &SessionStateResponse,
+    session_id: &str,
+    context_id: u64,
+    session_epoch: u64,
+    run_id: &str,
+    _task_id: &str,
+    catalog_revision: u64,
+) -> Option<RetryProjectionWake> {
+    if catalog_revision == 0
+        || snapshot.session.session_id != session_id
+        || snapshot.run.as_ref().is_none_or(|run| {
+            run.run_id != run_id || run.session_id != session_id
+        })
+    {
+        return None;
+    }
+    // The durable writer checked the exact task, failed attempt, exit receipt,
+    // released lease, and committed this revision. The live stage list can be
+    // absent or stale while that commit is being projected, so use the exact
+    // registered session/run and the revision fence instead of mutable display
+    // carriers or command IDs.
+    let task_stage_is_projected = snapshot
+        .stage_execution
+        .as_ref()
+        .is_some_and(|execution| {
+            execution.stages.iter().any(|stage| {
+                stage.stage_id.as_deref().is_some_and(|stage_id| {
+                    fullmag_session::task_id_for_study_step(run_id, stage_id)
+                        .is_ok_and(|projected_task| projected_task.as_str() == _task_id)
+                })
+            })
+        });
+    if !task_stage_is_projected {
+        tracing::debug!(
+            session_id,
+            run_id,
+            task_id = _task_id,
+            "accepted retry targets a run whose live stage list is not current yet"
+        );
+    }
+    let scene = snapshot.scene_document.as_ref()?;
+    let execution_input_sha256 = crate::live_execution_binding::input_identity(scene)
+        .ok()?
+        .sha256;
+    Some(RetryProjectionWake {
+        session_id: session_id.into(),
+        context_id,
+        session_epoch,
+        run_id: run_id.into(),
+        execution_input_sha256,
+        catalog_revision,
+    })
+}
+
+fn retry_projection_wake_has_same_run(
+    left: &RetryProjectionWake,
+    right: &RetryProjectionWake,
+) -> bool {
+    left.session_id == right.session_id
+        && left.context_id == right.context_id
+        && left.session_epoch == right.session_epoch
+        && left.run_id == right.run_id
+}
+
+fn retry_projection_wake_has_same_identity(
+    left: &RetryProjectionWake,
+    right: &RetryProjectionWake,
+) -> bool {
+    retry_projection_wake_has_same_run(left, right)
+        && left.execution_input_sha256 == right.execution_input_sha256
+}
+
+fn pending_retry_projection_wake(
+    registration: &RetryProjectionWakerRegistration,
+) -> Option<RetryProjectionWake> {
+    let mut wakers = retry_projection_wakers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let waker = wakers.get_mut(&(registration.session_id.clone(), registration.context_id))?;
+    (waker.registration_id == registration.registration_id)
+        .then(|| waker.pending.clone())
+        .flatten()
+}
+
+fn clear_observed_retry_projection_wake(
+    registration: &RetryProjectionWakerRegistration,
+    observed: &RetryProjectionWake,
+    observed_revision: u64,
+) {
+    let mut wakers = retry_projection_wakers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(waker) = wakers.get_mut(&(registration.session_id.clone(), registration.context_id)) else {
+        return;
+    };
+    if waker.registration_id != registration.registration_id {
+        return;
+    }
+    if waker.pending.as_ref().is_some_and(|pending| {
+        retry_projection_wake_has_same_identity(pending, observed)
+            && pending.catalog_revision <= observed_revision
+    }) {
+        waker.pending = None;
+    }
+}
+
+fn clear_stale_retry_projection_wake(
+    registration: &RetryProjectionWakerRegistration,
+    stale: &RetryProjectionWake,
+) {
+    let mut wakers = retry_projection_wakers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(waker) = wakers.get_mut(&(registration.session_id.clone(), registration.context_id)) else {
+        return;
+    };
+    if waker.registration_id == registration.registration_id
+        && waker.pending.as_ref().is_some_and(|pending| {
+            retry_projection_wake_has_same_identity(pending, stale)
+        })
+    {
+        waker.pending = None;
+    }
 }
 
 async fn run_projector_loop(
     state: Arc<AppState>,
     mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    wake_registration: Option<RetryProjectionWakerRegistration>,
 ) {
     let mut interval = tokio::time::interval(POLL_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -380,6 +664,7 @@ async fn run_projector_loop(
     // The poll repeats every interval; report each distinct deferral once.
     let mut last_deferral: Option<String> = None;
     let mut repeated_deferrals: u32 = 0;
+    let wake_registration = wake_registration;
     loop {
         if let Some(rx) = cancel_rx.as_mut() {
             if *rx.borrow() {
@@ -401,9 +686,43 @@ async fn run_projector_loop(
         if let Err(error) = crate::accepted_run_performance::publish_if_changed(&state, &mut performance).await {
             tracing::debug!(error = %error, "automatic performance invalidation deferred");
         }
-        match observe_projection_phase("poll", poll_once(
-            &state, &mut cursor, &mut study_cache, &mut published_demand,
-        )).await {
+        let mut retry_wake = wake_registration
+            .as_ref()
+            .and_then(pending_retry_projection_wake);
+        if let (Some(registration), Some(wake)) = (wake_registration.as_ref(), retry_wake.as_ref()) {
+            if retry_projection_wake_is_stale(&state, wake).await {
+                clear_stale_retry_projection_wake(registration, wake);
+                retry_wake = None;
+            }
+        }
+        let poll_result = observe_projection_phase("poll", poll_once(
+            &state, &mut cursor, &mut study_cache, &mut published_demand, retry_wake.as_ref(),
+        )).await;
+        if let (Some(registration), Some(wake)) = (wake_registration.as_ref(), retry_wake.as_ref()) {
+            if retry_projection_wake_is_stale(&state, wake).await {
+                clear_stale_retry_projection_wake(registration, wake);
+            } else if poll_result.is_ok() {
+                if let Ok(Some(context)) = capture_context(&state).await {
+                    if retry_projection_wake_targets_context(&state, &context, wake)
+                        && cursor.as_ref().is_some_and(|observed| {
+                            cursor_matches_context(observed, &context)
+                                && observed.run_revision >= wake.catalog_revision
+                        })
+                    {
+                        let observed_revision = cursor
+                            .as_ref()
+                            .map(|observed| observed.run_revision)
+                            .unwrap_or_default();
+                        clear_observed_retry_projection_wake(
+                            registration,
+                            wake,
+                            observed_revision,
+                        );
+                    }
+                }
+            }
+        }
+        match poll_result {
             Ok(()) => {
                 last_deferral = None;
                 repeated_deferrals = 0;
@@ -449,6 +768,35 @@ async fn run_projector_loop(
             }
         }
     }
+}
+
+async fn retry_projection_wake_is_stale(state: &AppState, wake: &RetryProjectionWake) -> bool {
+    if wake.context_id != state.bound_session.context_id
+        || state
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            != wake.session_epoch
+    {
+        return true;
+    }
+    let current = state.current_live_state.read().await;
+    let Some(snapshot) = current.as_ref() else {
+        return true;
+    };
+    if snapshot.session.session_id != wake.session_id
+        || snapshot.run.as_ref().is_none_or(|run| {
+            run.run_id != wake.run_id || run.session_id != wake.session_id
+        })
+    {
+        return true;
+    }
+    let Some(scene) = snapshot.scene_document.as_ref() else {
+        return true;
+    };
+    let Ok(identity) = crate::live_execution_binding::input_identity(scene) else {
+        return true;
+    };
+    identity.sha256 != wake.execution_input_sha256
 }
 
 impl DurableProjection {
@@ -536,14 +884,22 @@ async fn poll_once(
     cursor: &mut Option<ProjectionCursor>,
     study_cache: &mut Option<Arc<fullmag_runtime_control::AcceptedStudySnapshot>>,
     published_demand: &mut Option<(String, Vec<String>)>,
+    retry_wake: Option<&RetryProjectionWake>,
 ) -> Result<(), ApiError> {
     let Some(context) = capture_context(state).await? else {
         return Ok(());
     };
+    let matching_retry_wake = if let Some(wake) = retry_wake {
+        retry_projection_wake_matches_context(state, &context, cursor, wake)
+    } else {
+        false
+    };
     // A terminal run whose final state is already projected has nothing left
     // to publish. Editing the model after it (the normal live workflow between
     // commands) changes the input identity and must not retry it forever.
-    let should_skip_terminal = if let Some(previous) = cursor.as_ref().filter(|previous| {
+    let should_skip_terminal = if matching_retry_wake {
+        false
+    } else if let Some(previous) = cursor.as_ref().filter(|previous| {
         previous.run_id == context.run_id
             && previous.session_id == context.session_id
             && previous.session_epoch == context.session_epoch
@@ -752,6 +1108,36 @@ async fn poll_once(
     observe_projection_phase("apply", apply_projection(state, &context, projection)).await?;
     *cursor = Some(next_cursor);
     Ok(())
+}
+
+fn retry_projection_wake_matches_context(
+    state: &AppState,
+    context: &ProjectionContext,
+    cursor: &Option<ProjectionCursor>,
+    wake: &RetryProjectionWake,
+) -> bool {
+    if !retry_projection_wake_targets_context(state, context, wake) {
+        return false;
+    }
+    cursor.as_ref().is_none_or(|previous| {
+        !cursor_matches_context(previous, context)
+            || previous.run_revision < wake.catalog_revision
+    })
+}
+
+fn retry_projection_wake_targets_context(
+    state: &AppState,
+    context: &ProjectionContext,
+    wake: &RetryProjectionWake,
+) -> bool {
+    wake.context_id == state.bound_session.context_id
+        && wake.session_id == context.session_id
+        && wake.session_epoch == context.session_epoch
+        && wake.run_id == context.run_id
+        && context
+            .execution_input
+            .as_ref()
+            .is_some_and(|identity| identity.sha256 == wake.execution_input_sha256)
 }
 
 async fn capture_context(state: &AppState) -> Result<Option<ProjectionContext>, ApiError> {
@@ -5944,7 +6330,7 @@ fn accepted_command_failure_message(snapshot: &SessionStateResponse) -> String {
         let cause = cause.split_whitespace().collect::<Vec<_>>().join(" ");
         format!("Stage {stage_id} failed: {}", cause.chars().take(768).collect::<String>())
     }).unwrap_or_else(|| "Accepted Study execution failed; no stage detail was published".into());
-    format!("{detail}. Inspect diagnostics and correct the cause before starting another run.")
+    detail
 }
 
 fn unix_time_millis_now() -> u128 {
@@ -5975,6 +6361,162 @@ mod tests {
         assert_eq!(projection_deferral_backoff(&awaiting_preparation, 20), MAX_DEFERRAL_BACKOFF);
         let invalid = ApiError::conflict("invalid field carrier");
         assert_eq!(projection_deferral_backoff(&invalid, 20), MAX_DEFERRAL_BACKOFF);
+    }
+
+    #[tokio::test]
+    async fn stage_recovery_retry_projection_wake_targets_the_exact_registered_run_and_coalesces_revisions() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let session_epoch = state
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        let (session_id, run_id, task_id) = {
+            let mut current = state.current_live_state.write().await;
+            let snapshot = current.as_mut().expect("live snapshot");
+            let session_id = snapshot.session.session_id.clone();
+            let run_id = "run-retry-projection".to_owned();
+            let stage_id = "step:retry";
+            let task_id = fullmag_session::task_id_for_study_step(&run_id, stage_id)
+                .unwrap()
+                .as_str()
+                .to_owned();
+            snapshot.run = Some(serde_json::from_value(json!({
+                "run_id": run_id,
+                "session_id": session_id,
+                "status": "failed",
+                "total_steps": 1,
+                "artifact_dir": ""
+            }))
+            .unwrap());
+            snapshot.scene_document = Some(fullmag_authoring::SceneDocument::default());
+            // A previous successful stage can remain the display carrier after
+            // a later stage fails. It must not be rewritten for retry routing.
+            snapshot.mesh_workspace = Some(json!({
+                "accepted_run_id": run_id,
+                "accepted_step_id": "relax",
+                "accepted_task_id": "task-relax",
+                "accepted_artifact_ids": ["artifact-relax-anchor"]
+            }).into());
+            snapshot.stage_execution = Some(crate::session::accepted_stage_execution_state(
+                vec![crate::session::accepted_stage_record(
+                    stage_id,
+                    None,
+                    crate::types::StageLifecycleState::Failed,
+                )],
+                crate::types::RuntimeLifecycleState::Failed,
+            ));
+            (session_id, run_id, task_id)
+        };
+        state.insert_live_session(
+            session_id.clone(),
+            state.bound_session.clone(),
+            true,
+        );
+        let snapshot = state.current_live_state.read().await.clone().unwrap();
+        assert_eq!(
+            snapshot.stage_execution.as_ref().unwrap().stages[0].command_id,
+            None,
+            "accepted failed stages need no user command ID to rearm projection"
+        );
+        let predecessor_workspace = snapshot.mesh_workspace.clone();
+        let target = retry_projection_wake_for_snapshot(
+            &snapshot,
+            &session_id,
+            state.bound_session.context_id,
+            session_epoch,
+            &run_id,
+            &task_id,
+            8,
+        )
+        .expect("exact live run must produce a revision-fenced wake");
+        assert_eq!(snapshot.mesh_workspace, predecessor_workspace);
+
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        state.register_session_projector(
+            session_id.clone(),
+            state.bound_session.context_id,
+            cancel_tx.clone(),
+        );
+        let registration = register_retry_projection_waker(
+            session_id.clone(),
+            state.bound_session.context_id,
+            cancel_tx,
+        );
+        assert!(wake_after_exact_retry(
+            &state,
+            &run_id,
+            &task_id,
+            8,
+        )
+        .await);
+        cancel_rx.changed().await.unwrap();
+        assert!(!*cancel_rx.borrow());
+        assert_eq!(
+            pending_retry_projection_wake(&registration),
+            Some(target.clone())
+        );
+        assert!(wake_after_exact_retry(&state, &run_id, &task_id, 10).await);
+        assert!(wake_after_exact_retry(&state, &run_id, &task_id, 9).await);
+        state.current_live_state.write().await.as_mut().unwrap().stage_execution = None;
+        assert!(wake_after_exact_retry(&state, &run_id, &task_id, 11).await);
+        let coalesced = pending_retry_projection_wake(&registration).unwrap();
+        assert_eq!(coalesced.catalog_revision, 11);
+        assert!(!wake_after_exact_retry(
+            &state,
+            "run-unrelated",
+            &task_id,
+            11,
+        )
+        .await);
+        assert_eq!(pending_retry_projection_wake(&registration), Some(coalesced.clone()));
+
+        let context = capture_context(&state)
+            .await
+            .expect("current projection context")
+            .expect("live run context");
+        assert!(retry_projection_wake_matches_context(
+            &state,
+            &context,
+            &None,
+            &coalesced
+        ));
+        let mut wrong_context = coalesced.clone();
+        wrong_context.context_id = wrong_context.context_id.wrapping_add(1);
+        assert!(!retry_projection_wake_matches_context(
+            &state,
+            &context,
+            &None,
+            &wrong_context
+        ));
+        assert!(retry_projection_wake_is_stale(&state, &wrong_context).await);
+
+        clear_observed_retry_projection_wake(&registration, &coalesced, 10);
+        assert_eq!(
+            pending_retry_projection_wake(&registration),
+            Some(coalesced.clone()),
+            "observing less than the requested catalog revision must retain the wake"
+        );
+        clear_observed_retry_projection_wake(&registration, &coalesced, 11);
+        assert!(pending_retry_projection_wake(&registration).is_none());
+
+        assert!(wake_after_exact_retry(&state, &run_id, &task_id, 12).await);
+        let stale_run_wake = pending_retry_projection_wake(&registration).unwrap();
+        state.current_live_state.write().await.as_mut().unwrap().run = Some(
+            serde_json::from_value(json!({
+                "run_id": "run-replaced",
+                "session_id": session_id,
+                "status": "running",
+                "total_steps": 1,
+                "artifact_dir": ""
+            }))
+            .unwrap(),
+        );
+        assert!(retry_projection_wake_is_stale(&state, &stale_run_wake).await);
+        clear_stale_retry_projection_wake(&registration, &stale_run_wake);
+        assert!(pending_retry_projection_wake(&registration).is_none());
+
+        assert_eq!(snapshot.mesh_workspace, predecessor_workspace);
+        state.cancel_session_projector(&session_id);
+        drop(registration);
     }
 
     #[test]
@@ -6009,7 +6551,7 @@ mod tests {
                 let mut study_cache = None;
                 let mut published_demand = None;
                 observe_projection_phase("idle_stack_test", poll_once(
-                    &state, &mut cursor, &mut study_cache, &mut published_demand,
+                    &state, &mut cursor, &mut study_cache, &mut published_demand, None,
                 )).await.unwrap();
                 assert!(cursor.is_none());
                 assert!(study_cache.is_none());
@@ -8465,7 +9007,7 @@ mod tests {
             assert_eq!(ledger[0].status, crate::types::CommandLifecycleState::Failed);
             assert_eq!(ledger[0].completion_status, Some(crate::types::CommandCompletionState::Failed));
             assert_eq!(ledger[0].error.as_deref(), Some(
-                "Stage step:run failed: no failure detail was published. Inspect diagnostics and correct the cause before starting another run.",
+                "Stage step:run failed: no failure detail was published",
             ));
             assert!(ledger.iter().skip(1).all(|record|
                 record.status == crate::types::CommandLifecycleState::Running));
@@ -9606,7 +10148,7 @@ mod tests {
         let mut published_demand = None;
 
         // Tick 1: project initial failed eigenmodes run (unrecovered, no solutions/ dir yet).
-        poll_once(&state, &mut cursor, &mut study_cache, &mut published_demand)
+        poll_once(&state, &mut cursor, &mut study_cache, &mut published_demand, None)
             .await
             .expect("initial poll_once");
         let c1 = cursor.as_ref().expect("cursor populated after initial poll");
@@ -9683,7 +10225,7 @@ mod tests {
 
         // Tick 2: poll_once wakes up on committed revision change, sees current_recovery_id is still None,
         // and MUST record unrelated_rev on cursor so Tick 3 can skip reopening SessionStore.
-        poll_once(&state, &mut cursor, &mut study_cache, &mut published_demand)
+        poll_once(&state, &mut cursor, &mut study_cache, &mut published_demand, None)
             .await
             .expect("poll_once after unrelated solutions/ publish");
         assert_eq!(
@@ -9707,7 +10249,7 @@ mod tests {
             .root()
             .join(format!("runs/{}/run_catalog.json.bak", fixture.run_id));
         std::fs::rename(&run_catalog_path, &backup_catalog_path).unwrap();
-        poll_once(&state, &mut cursor, &mut study_cache, &mut published_demand)
+        poll_once(&state, &mut cursor, &mut study_cache, &mut published_demand, None)
             .await
             .expect("Tick 3 should skip terminal poll without reading run_catalog.json");
         assert!(study_cache.is_none());
@@ -9732,7 +10274,7 @@ mod tests {
         std::fs::remove_dir_all(&fixture.attempt_dir).expect("delete attempt dir");
 
         // Tick 4: solutions/ mtime changed again -> poll_once invalidates cursor and projects recovery!
-        poll_once(&state, &mut cursor, &mut study_cache, &mut published_demand)
+        poll_once(&state, &mut cursor, &mut study_cache, &mut published_demand, None)
             .await
             .expect("Tick 4 must detect recovery and project recovered SolutionSet");
         let c4 = cursor.as_ref().unwrap();
@@ -9760,6 +10302,305 @@ mod tests {
             .artifact_refs
             .iter()
             .any(|r| r == MODAL_FREQUENCY_DOMAIN_MANIFEST_PATH));
+    }
+
+    #[tokio::test]
+    async fn stage_recovery_poll_once_reobserves_a_settled_failed_run_after_an_exact_durable_retry() {
+        use crate::accepted_study_worker::recovered_modal_publication::tests::setup_failed_modal_attempt;
+        use crate::router_v2::handlers::persistence::projects::{
+            retry_run_task_in_store, validate_run_task_retry_in_store,
+        };
+
+        let fixture = setup_failed_modal_attempt(false);
+        let original_catalog = fixture
+            .store
+            .read_run_catalog(&fixture.run_id)
+            .unwrap()
+            .unwrap();
+        let predecessor = original_catalog
+            .tasks
+            .iter()
+            .find(|task| task.task_id != fixture.task_id)
+            .unwrap()
+            .clone();
+        assert_eq!(predecessor.lifecycle, fullmag_session::FmsTaskLifecycle::Succeeded);
+        let predecessor_workspace: crate::shared_json::SharedJson = json!({
+            "accepted_run_id": fixture.run_id,
+            "accepted_step_id": "relax",
+            "accepted_task_id": predecessor.task_id,
+            "accepted_artifact_ids": predecessor.artifact_ids.clone(),
+            "accepted_anchor_sha256": fixture.relax_handoff_sha256.clone(),
+        })
+        .into();
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let (session_epoch, scene_revision, execution_input) = {
+            let mut current = state.current_live_state.write().await;
+            let snapshot = current.as_mut().expect("live snapshot");
+            snapshot.session.session_id = fixture.session_id.clone();
+            snapshot.session.run_id = fixture.run_id.clone();
+            snapshot.run = Some(serde_json::from_value(json!({
+                "run_id": fixture.run_id,
+                "session_id": fixture.session_id,
+                "status": "running",
+                "total_steps": 0,
+                "artifact_dir": ""
+            }))
+            .unwrap());
+            snapshot.mesh_workspace = Some(predecessor_workspace.clone());
+            let scene = snapshot
+                .scene_document
+                .get_or_insert_with(fullmag_authoring::SceneDocument::default);
+            (
+                state
+                    .current_live_session_epoch
+                    .load(std::sync::atomic::Ordering::Acquire),
+                scene.revision,
+                crate::live_execution_binding::input_identity(scene).unwrap(),
+            )
+        };
+        let state = {
+            let mut state = (*state).clone();
+            state.submit_store_root = Some(fixture.store.root().to_path_buf());
+            Arc::new(state)
+        };
+        state.insert_live_session(
+            fixture.session_id.clone(),
+            state.bound_session.clone(),
+            true,
+        );
+
+        let run_intent_path = fixture
+            .store
+            .root()
+            .join(format!("runs/{}/run_intent.json", fixture.run_id));
+        let mut run_intent = fixture
+            .store
+            .read_run_intent(&fixture.run_id)
+            .unwrap()
+            .unwrap();
+        let mut specification = run_intent.specification.clone();
+        specification["parameters"]["live_workspace"] = json!({
+            "api_instance_id": state.request_scope_instance_id,
+            "session_id": fixture.session_id,
+            "session_epoch": session_epoch,
+            "scene_revision": scene_revision,
+            "execution_input": execution_input.clone(),
+        });
+        let mut rebound_intent = fullmag_session::FmsRunIntent::new(
+            &fixture.run_id,
+            &run_intent.idempotency_key,
+            specification,
+        );
+        rebound_intent.accepted_at = run_intent.accepted_at;
+        rebound_intent.definition_object_ref = run_intent.definition_object_ref.take();
+        rebound_intent.study_object_ref = run_intent.study_object_ref.take();
+        rebound_intent.study_catalog_object_ref = run_intent.study_catalog_object_ref.take();
+        rebound_intent.asset_object_refs = run_intent.asset_object_refs;
+        std::fs::write(&run_intent_path, serde_json::to_vec(&rebound_intent).unwrap()).unwrap();
+
+        let mut cursor = None;
+        let mut study_cache = None;
+        let mut published_demand = None;
+        poll_once(&state, &mut cursor, &mut study_cache, &mut published_demand, None)
+            .await
+            .expect("initial failed run projection");
+        let failed_cursor = cursor.as_ref().unwrap().clone();
+        assert_eq!(failed_cursor.status, "failed");
+        assert!(!failed_cursor.stage_journal_pending);
+        let failed_snapshot = state.current_live_state.read().await.clone().unwrap();
+        assert_eq!(failed_snapshot.mesh_workspace, Some(predecessor_workspace.clone()));
+        assert!(failed_snapshot
+            .stage_execution
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.stage_id.as_deref() == Some(fixture.step_id.as_str()))
+            .is_some_and(|stage| stage.command_id.is_none()));
+
+        // A different run cannot rearm the settled terminal cursor.
+        let unrelated_wake = RetryProjectionWake {
+            session_id: fixture.session_id.clone(),
+            context_id: state.bound_session.context_id,
+            session_epoch,
+            run_id: "run-unrelated".into(),
+            execution_input_sha256: execution_input.sha256.clone(),
+            catalog_revision: original_catalog.revision.saturating_add(1),
+        };
+        let run_catalog_path = fixture
+            .store
+            .root()
+            .join(format!("runs/{}/run_catalog.json", fixture.run_id));
+        let hidden_catalog_path = run_catalog_path.with_extension("retry-wake-probe");
+        std::fs::rename(&run_catalog_path, &hidden_catalog_path).unwrap();
+        poll_once(
+            &state,
+            &mut cursor,
+            &mut study_cache,
+            &mut published_demand,
+            Some(&unrelated_wake),
+        )
+        .await
+        .expect("unrelated retry must retain the settled terminal fast path");
+        assert_eq!(cursor.as_ref().unwrap(), &failed_cursor);
+        std::fs::rename(&hidden_catalog_path, &run_catalog_path).unwrap();
+
+        let run_intent = fixture
+            .store
+            .read_run_intent(&fixture.run_id)
+            .unwrap()
+            .unwrap();
+        let specification: fullmag_application::RunSpecification =
+            serde_json::from_value(run_intent.specification).unwrap();
+        let project_id = specification.snapshot.project_id;
+        let run_id = fullmag_application::RunId::parse(fixture.run_id.clone()).unwrap();
+        let task_id = fullmag_application::TaskId::parse(fixture.task_id.clone()).unwrap();
+        let validation = {
+            let read = fixture.store.read_transaction().unwrap();
+            validate_run_task_retry_in_store(
+                &fixture.store,
+                &read,
+                &project_id,
+                &run_id,
+                &task_id,
+                Some(original_catalog.revision),
+            )
+            .expect("exact failed attempt has a released process-exit proof")
+        };
+        assert_eq!(validation.attempt_id, fixture.attempt_id);
+        assert_eq!(validation.ownership_epoch, fixture.ownership_epoch);
+        assert_eq!(validation.catalog_revision, original_catalog.revision);
+
+        let retry_request = crate::schemas::projects::ProjectRunTaskRetryRequest {
+            retry_id: "retry-live-stage-exact".into(),
+            expected_catalog_revision: validation.catalog_revision,
+        };
+        let (status, accepted) = retry_run_task_in_store(
+            &fixture.store,
+            &project_id,
+            &run_id,
+            &task_id,
+            &retry_request,
+        )
+        .expect("commit and apply exact durable retry");
+        assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+        assert_eq!(accepted.previous_attempt_id, fixture.attempt_id);
+        assert_eq!(accepted.previous_ownership_epoch, fixture.ownership_epoch);
+
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        state.register_session_projector(
+            fixture.session_id.clone(),
+            state.bound_session.context_id,
+            cancel_tx.clone(),
+        );
+        let registration = register_retry_projection_waker(
+            fixture.session_id.clone(),
+            state.bound_session.context_id,
+            cancel_tx,
+        );
+        assert!(wake_after_exact_retry(
+            &state,
+            &accepted.run_id,
+            &accepted.task_id,
+            accepted.catalog_revision,
+        )
+        .await);
+        cancel_rx.changed().await.unwrap();
+        assert!(!*cancel_rx.borrow());
+
+        // The retry decision is durable before projection refresh. Replaying
+        // the same identity remains idempotent while the live model is stale.
+        let (replay_status, replay) = retry_run_task_in_store(
+            &fixture.store,
+            &project_id,
+            &run_id,
+            &task_id,
+            &retry_request,
+        )
+        .expect("replay committed retry before projection refresh");
+        assert_eq!(replay_status, axum::http::StatusCode::OK);
+        assert_eq!(replay.retry_id, accepted.retry_id);
+        assert_eq!(replay.catalog_revision, accepted.catalog_revision);
+        assert!(wake_after_exact_retry(
+            &state,
+            &replay.run_id,
+            &replay.task_id,
+            replay.catalog_revision,
+        )
+        .await);
+
+        let retried_catalog = fixture
+            .store
+            .read_run_catalog(&fixture.run_id)
+            .unwrap()
+            .unwrap();
+        let queued_task = retried_catalog
+            .tasks
+            .iter()
+            .find(|task| task.task_id == fixture.task_id)
+            .unwrap();
+        assert_eq!(queued_task.lifecycle, fullmag_session::FmsTaskLifecycle::Queued);
+        assert_eq!(queued_task.attempt_id, None);
+        let retained_predecessor = retried_catalog
+            .tasks
+            .iter()
+            .find(|task| task.task_id == predecessor.task_id)
+            .unwrap();
+        assert_eq!(retained_predecessor.lifecycle, predecessor.lifecycle);
+        assert_eq!(retained_predecessor.attempt_id, predecessor.attempt_id);
+        assert_eq!(retained_predecessor.artifact_ids, predecessor.artifact_ids);
+
+        let pending = pending_retry_projection_wake(&registration)
+            .expect("durable retry must remain queued for projection");
+        assert_eq!(pending.run_id, fixture.run_id);
+        assert_eq!(pending.catalog_revision, accepted.catalog_revision);
+        assert_eq!(pending.context_id, state.bound_session.context_id);
+
+        // A temporarily missing catalog is an `Ok(None)`/deferred observation.
+        // It must not consume the revision-fenced wake.
+        std::fs::rename(&run_catalog_path, &hidden_catalog_path).unwrap();
+        let _deferred = poll_once(
+            &state,
+            &mut cursor,
+            &mut study_cache,
+            &mut published_demand,
+            Some(&pending),
+        )
+        .await;
+        assert_eq!(cursor.as_ref().unwrap(), &failed_cursor);
+        assert_eq!(pending_retry_projection_wake(&registration), Some(pending.clone()));
+        std::fs::rename(&hidden_catalog_path, &run_catalog_path).unwrap();
+
+        let retained_wake = pending_retry_projection_wake(&registration).unwrap();
+        poll_once(
+            &state,
+            &mut cursor,
+            &mut study_cache,
+            &mut published_demand,
+            Some(&retained_wake),
+        )
+        .await
+        .expect("exact retry wake must reread the durable run catalog");
+        let refreshed = cursor.as_ref().unwrap();
+        assert_eq!(refreshed.run_revision, accepted.catalog_revision);
+        assert_eq!(refreshed.run_revision, retried_catalog.revision);
+        assert_ne!(refreshed.status, "failed");
+        assert!(refreshed
+            .stage_execution
+            .stages
+            .iter()
+            .find(|stage| stage.stage_id.as_deref() == Some(fixture.step_id.as_str()))
+            .is_some_and(|stage| stage.status == crate::types::StageLifecycleState::Pending));
+        clear_observed_retry_projection_wake(
+            &registration,
+            &retained_wake,
+            refreshed.run_revision,
+        );
+        assert!(pending_retry_projection_wake(&registration).is_none());
+        let projected_snapshot = state.current_live_state.read().await.clone().unwrap();
+        assert_eq!(projected_snapshot.mesh_workspace, Some(predecessor_workspace));
+        state.cancel_session_projector(&fixture.session_id);
+        drop(registration);
     }
 }
 

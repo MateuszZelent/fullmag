@@ -1,5 +1,7 @@
 "use client";
 
+import { useRef } from "react";
+
 import { Button } from "@/shared/ui/Button";
 import {
   Dialog,
@@ -32,6 +34,7 @@ export function SimulationPreparationFailureDialog({
   open,
   state,
 }: SimulationPreparationFailureDialogProps) {
+  const leavePausedButtonRef = useRef<HTMLButtonElement>(null);
   const failure = state.failure;
   const snapshot = state.preparation;
   if (!failure || !snapshot) return null;
@@ -41,6 +44,10 @@ export function SimulationPreparationFailureDialog({
       <DialogContent
         aria-describedby="fm-simulation-preparation-failure-description"
         className="fm-simulation-preparation-failure-dialog"
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          leavePausedButtonRef.current?.focus();
+        }}
       >
         <DialogHeader>
           <DialogTitle>Simulation preparation failed</DialogTitle>
@@ -147,12 +154,19 @@ export function SimulationPreparationFailureDialog({
             onClick={onOpenDiagnostics}
             size="sm"
             type="button"
-            variant="primary"
+            variant="secondary"
           >
             Open full diagnostics
           </Button>
           <DialogClose asChild>
-            <Button size="sm" type="button">Close</Button>
+            <Button
+              autoFocus
+              ref={leavePausedButtonRef}
+              size="sm"
+              type="button"
+            >
+              Leave paused
+            </Button>
           </DialogClose>
         </DialogFooter>
       </DialogContent>

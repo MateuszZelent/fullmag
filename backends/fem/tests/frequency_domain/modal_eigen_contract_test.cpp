@@ -8842,6 +8842,61 @@ void verify_row_fault_unavailable_json_consumer()
           "row-fault consumer rejects phi evidence in a nested foreign object");
 }
 
+#if FULLMAG_HAS_MFEM_STACK && FULLMAG_FEM_WITH_SLEPC
+void check_native_hard_ksp_budget_failure(const char *diagnostics)
+{
+    // The monitor runs before GMRES finalizes its reason. Use the cached
+    // post-KSPSolve evidence, even after the outer EPSSolve has unwound.
+    const std::string recovery = json_object_after_key(
+        diagnostics, "\"ksp_certified_recovery\":");
+    const std::string exhausted = std::to_string(static_cast<int>(KSP_DIVERGED_ITS));
+    const std::string failed = std::to_string(static_cast<int>(PETSC_ERR_NOT_CONVERGED));
+    const bool reached_budget =
+        json_member_has_literal(recovery.c_str(), "\"last_inner_reason\":", exhausted.c_str()) &&
+        json_member_has_literal(recovery.c_str(), "\"last_failed_inner_iterations\":", "1") &&
+        json_member_has_literal(recovery.c_str(), "\"last_certified\":", "false") &&
+        json_member_has_literal(recovery.c_str(), "\"primary_error\":", failed.c_str());
+    if (!reached_budget) {
+        std::fprintf(stderr, "Unexpected hard-KSP outcome: %.2048s\n", recovery.c_str());
+    }
+    check(reached_budget, "the inner GMRES solve exhausted its single iteration without a certificate");
+}
+
+FullmagFemModalEigenRequest make_native_hard_ksp_request(
+    const FloquetContourSharedDomainFixture &fixture)
+{
+    FullmagFemModalEigenRequest request =
+        make_floquet_contour_request(fixture, nullptr, nullptr);
+    request.target_kind = "nearest_frequency";
+    request.target_frequency_hz = fixture.reference_frequency_hz;
+    request.frequency_min_hz = 0.0;
+    request.frequency_max_hz = 0.0;
+    request.eigensolver_family = 1;
+    request.max_linear_iterations = 64;
+
+    // The P2 potential moves the mode away from the field-only Kittel
+    // frequency. At that old shift the exact Schur PC can converge in one
+    // iteration. Measure a certified mode of this very same undamped pencil.
+    FullmagFemFrequencyDomainResult control = fullmag_fem_modal_eigen_solve(&request);
+    check(control.status == FULLMAG_FEM_FD_OK &&
+              contains(control.result_json, "\"floquet_descriptor_certified\":true") &&
+              !contains(control.diagnostics_json, "\"shifted_ksp_failure_probe\":"),
+          "native hard-KSP control must certify a mode before probing failure");
+    const double mode_hz = extract_json_number(
+        control.result_json, "\"frequency_hz\":", "hard_ksp_certified_control");
+    fullmag_fem_frequency_domain_result_destroy(&control);
+    check(std::isfinite(mode_hz) && mode_hz > 0.0,
+          "native hard-KSP control provides a positive finite frequency");
+
+    // Keep the shift just off the pole so LU setup succeeds, but a single
+    // GMRES step cannot resolve the ill-conditioned shifted equation. This
+    // exercises the real EPSSolve failure after the monitor has been called.
+    request.target_frequency_hz = mode_hz * (1.0 - 1.0e-9);
+    request.max_linear_iterations = 1;
+    return request;
+}
+#endif
+
 void floquet_live_shift_configuration_uses_native_count_fixture()
 {
 #if FULLMAG_HAS_MFEM_STACK && FULLMAG_FEM_WITH_SLEPC
@@ -8866,23 +8921,7 @@ void floquet_live_shift_configuration_uses_native_count_fixture()
                   6u * fixture.descriptor.node_count,
           "native-count modal payload preserves its canonical two-vector tangent frame at every mesh node");
 
-    FullmagFemModalEigenRequest request =
-        make_floquet_contour_request(fixture, nullptr, nullptr);
-    request.target_kind = "nearest_frequency";
-    request.target_frequency_hz = fixture.reference_frequency_hz;
-    request.frequency_min_hz = 0.0;
-    request.frequency_max_hz = 0.0;
-    request.eigensolver_family = 1;
-    request.mfem_operator_enabled = 0;
-    request.mfem_tangent_dof_count = 0u;
-    request.mfem_stiffness_matrix_row_major = nullptr;
-    request.mfem_gyrotropic_matrix_row_major = nullptr;
-    request.operator_request.operator_diagnostics_json =
-        "{\"operator_family\":\"mfem_linearized_llg\","
-        "\"payload_kind\":\"certified_shared_domain\"}";
-    // Keep a bounded iteration budget; the monitor getter must observe the
-    // live PC before EPS fails, even without a positive KSP convergence reason.
-    request.max_linear_iterations = 64;
+    FullmagFemModalEigenRequest request = make_native_hard_ksp_request(fixture);
 
     const ScopedFloquetDiagnosticEnvironment diagnostic_environment{};
     check(diagnostic_environment.ready,
@@ -8933,6 +8972,7 @@ void floquet_live_shift_configuration_uses_native_count_fixture()
               contains(failure_probe_json.c_str(),
                        "\"schema_version\":\"shifted_ksp_failure_probe.v1\""),
           "native-count nearest fixture must reach and report the real shifted SLEPc solve failure");
+    check_native_hard_ksp_budget_failure(diagnostics);
     check(contains(ksp_monitor_json.c_str(),
                    "\"schema_version\":\"floquet_shifted_ksp_monitor_progress.v1\"") &&
               contains(live_pclu_monitor_json.c_str(),
@@ -10200,30 +10240,16 @@ void modal_nonzero_k_floquet_shared_domain_nearest_reports_shifted_ksp_diagnosti
           "shared-domain nearest path resolves zero request tolerance before certifying");
     fullmag_fem_frequency_domain_result_destroy(&default_tolerance_result);
 
-    // Keep the hard-KSP serializer probes on the same native-count physical
-    // fixture used by the live shift-configuration contract. The compact
-    // fixture can certify its sole mode in one iteration,
-    // so a maxiter=1 request is not a reliable hard-failure trigger.
     FloquetContourSharedDomainFixture hard_ksp_fixture{};
     hard_ksp_fixture.initialize(5u, true);
     initialize_native_count_fixture(hard_ksp_fixture);
     verify_native_count_fixture_composed_operator(hard_ksp_fixture);
-    FullmagFemModalEigenRequest hard_ksp_nearest_request =
-        make_floquet_contour_request(hard_ksp_fixture, nullptr, nullptr);
-    hard_ksp_nearest_request.target_kind = "nearest_frequency";
-    hard_ksp_nearest_request.target_frequency_hz =
-        hard_ksp_fixture.reference_frequency_hz;
-    hard_ksp_nearest_request.frequency_min_hz = 0.0;
-    hard_ksp_nearest_request.frequency_max_hz = 0.0;
-    hard_ksp_nearest_request.eigensolver_family = 1;
-    hard_ksp_nearest_request.mfem_operator_enabled = 0;
-    hard_ksp_nearest_request.mfem_tangent_dof_count = 0u;
-    hard_ksp_nearest_request.mfem_stiffness_matrix_row_major = nullptr;
-    hard_ksp_nearest_request.mfem_gyrotropic_matrix_row_major = nullptr;
-    hard_ksp_nearest_request.operator_request.operator_diagnostics_json =
-        "{\"operator_family\":\"mfem_linearized_llg\","
-        "\"payload_kind\":\"certified_shared_domain\"}";
-    hard_ksp_nearest_request.max_linear_iterations = 64;
+    FullmagFemModalEigenRequest hard_ksp_nearest_request{};
+    if (hard_ksp_probe_case == FloquetHardKspProbeCase::diagnostics_opt_out ||
+        hard_ksp_probe_case == FloquetHardKspProbeCase::nearest_diagnostics ||
+        hard_ksp_probe_case == FloquetHardKspProbeCase::window) {
+        hard_ksp_nearest_request = make_native_hard_ksp_request(hard_ksp_fixture);
+    }
     if (hard_ksp_probe_case == FloquetHardKspProbeCase::diagnostics_opt_out) {
         FullmagFemFrequencyDomainResult hard_ksp_opt_out_result{};
         {
@@ -10261,6 +10287,7 @@ void modal_nonzero_k_floquet_shared_domain_nearest_reports_shifted_ksp_diagnosti
         }
         check(opt_out_serializer_contract,
               "private borrowed-Pmat evidence adds no JSON object when diagnostics are opted out");
+        check_native_hard_ksp_budget_failure(hard_ksp_opt_out_result.diagnostics_json);
         fullmag_fem_frequency_domain_result_destroy(&hard_ksp_opt_out_result);
         std::printf("PASS: modal_eigen_hard_ksp_diagnostics_opt_out_probe\n");
         return;
@@ -10289,6 +10316,7 @@ void modal_nonzero_k_floquet_shared_domain_nearest_reports_shifted_ksp_diagnosti
                   "\"callback_count\":",
                   "hard_ksp_failure_probe_callback_count") >= 1.0,
               "hard failure retains the actual registered callback count");
+        check_native_hard_ksp_budget_failure(hard_ksp_nearest_result.diagnostics_json);
         const bool candidate_waits_for_true_probe =
             contains(hard_ksp_nearest_result.diagnostics_json,
                      "\"candidate_operator_diagnostic\":{\"schema_version\":\"floquet_candidate_operator_diagnostic.v1\",\"requested\":true") &&
@@ -10623,9 +10651,10 @@ void modal_nonzero_k_floquet_shared_domain_nearest_reports_shifted_ksp_diagnosti
     }
     if (hard_ksp_probe_case == FloquetHardKspProbeCase::window) {
         constexpr double hard_ksp_two_pi = 2.0 * 3.14159265358979323846;
-        // Keep a positive symmetric test window; the Ms scale may exceed H0.
+        // A single subwindow uses its midpoint as the actual shift.
+        const double shift_hz = hard_ksp_nearest_request.target_frequency_hz;
         const double hard_ksp_frequency_radius_hz = std::min(
-            0.5 * hard_ksp_fixture.reference_frequency_hz,
+            0.5 * shift_hz,
             hard_ksp_fixture.payload.gamma0_m_per_a_s *
                 hard_ksp_fixture.payload.uniform_saturation_magnetisation_a_per_m /
                 hard_ksp_two_pi);
@@ -10633,9 +10662,9 @@ void modal_nonzero_k_floquet_shared_domain_nearest_reports_shifted_ksp_diagnosti
             hard_ksp_nearest_request;
         hard_ksp_window_request.target_kind = "frequency_window";
         hard_ksp_window_request.frequency_min_hz =
-            hard_ksp_fixture.reference_frequency_hz - hard_ksp_frequency_radius_hz;
+            shift_hz - hard_ksp_frequency_radius_hz;
         hard_ksp_window_request.frequency_max_hz =
-            hard_ksp_fixture.reference_frequency_hz + hard_ksp_frequency_radius_hz;
+            shift_hz + hard_ksp_frequency_radius_hz;
         hard_ksp_window_request.requested_mode_count = 1u;
         hard_ksp_window_request.completeness_policy = 0;
         check(std::isfinite(hard_ksp_frequency_radius_hz) &&
@@ -10647,7 +10676,7 @@ void modal_nonzero_k_floquet_shared_domain_nearest_reports_shifted_ksp_diagnosti
                       hard_ksp_fixture.reference_frequency_hz &&
                   hard_ksp_window_request.frequency_max_hz >
                       hard_ksp_fixture.reference_frequency_hz,
-              "hard-KSP window centers the native material frequency scale on the Kittel target");
+              "near-pole hard-KSP window brackets the field-only Kittel frequency");
         FullmagFemFrequencyDomainResult hard_ksp_window_result =
             fullmag_fem_modal_eigen_solve(&hard_ksp_window_request);
         check(hard_ksp_window_result.status == FULLMAG_FEM_FD_SOLVE_ERROR &&
@@ -10656,6 +10685,14 @@ void modal_nonzero_k_floquet_shared_domain_nearest_reports_shifted_ksp_diagnosti
                   contains(hard_ksp_window_result.diagnostics_json,
                            "\"shifted_ksp_failure_probe\":{\"schema_version\":\"shifted_ksp_failure_probe.v1\""),
               "window hard KSP failure preserves the failing subwindow probe in aggregate diagnostics");
+        const auto failed_subwindows = json_array_objects(json_array_after_key(
+            hard_ksp_window_result.diagnostics_json, "\"subwindows\":"));
+        check(failed_subwindows.size() == 1u &&
+                  json_member_has_literal(failed_subwindows.front().c_str(),
+                                          "\"unsupported_reason\":",
+                                          "\"floquet_slepc_solve_failed\""),
+              "the failure belongs to the only attempted subwindow");
+        check_native_hard_ksp_budget_failure(failed_subwindows.front().c_str());
         check(contains(hard_ksp_window_result.diagnostics_json,
                        "\"complete\":false,\"execution_lane\":\"production_cpu\"") &&
                   contains(hard_ksp_window_result.diagnostics_json,
