@@ -35,6 +35,15 @@ describe("Live Charts browser smoke contract", () => {
     expect(source).toContain("forbidden prefixed dimensionless label");
   });
 
+  it("checks Studio legend values and the newest full-precision entry from the current panels", () => {
+    const source = readFileSync(smokeScriptUrl, "utf8");
+    expect(source).toContain(".fm-lc-leg-chip");
+    expect(source).toContain('openChartPanel(page, "Entry Log", "Live Charts entry log")');
+    expect(source).toContain('getByRole("button", { name: "Copy TSV", exact: true })');
+    expect(source).toContain("header?.indexOf(quantity)");
+    expect(source).not.toContain('name: "Data Table"');
+  });
+
   it("gates revision coalescing, retained canvas, layout, and request budgets", () => {
     const source = readFileSync(smokeScriptUrl, "utf8");
 
@@ -50,13 +59,16 @@ describe("Live Charts browser smoke contract", () => {
     expect(source).toContain("resume did not issue exactly one latest payload request");
   });
 
-  it("requires the Live Charts Inspector to open with signal controls", () => {
+  it("uses the current inspector, channel, sample window, and export controls", () => {
     const source = readFileSync(smokeScriptUrl, "utf8");
 
     expect(source).toContain("verifyLiveChartsInspector");
     expect(source).toContain("[data-slot-id='panel-right']");
-    expect(source).toContain('getByRole("checkbox", { name: `Show ${quantity}` })');
-    expect(source).toContain("Live Charts Inspector must expose mx, my, and mz signal controls.");
+    for (const anchor of [
+      'getByRole("tab", { name: /^Series/ })', 'name: `Plot mode for ${quantity}`',
+      'name: "Search data channels"', 'name: "Horizontal axis"', 'name: "Sample window"',
+      'name: "Download CSV + provenance"', 'viewportTab(page, "Analyze")',
+    ]) expect(source).toContain(anchor);
   });
 
   it("scopes local-action budgets to Live Charts data resources", () => {
