@@ -4214,6 +4214,23 @@ extern "C" {
 
     pub fn fullmag_fem_preview_snapshot_destroy(snapshot: *mut fullmag_fem_preview_snapshot);
 
+    pub fn fullmag_fem_solve_waveguide_orbit_v1(
+        request: *const fullmag_fem_waveguide_orbit_request_v1,
+        out_m_xyz: *mut f64,
+        out_m_len: u64,
+        certificate: *mut fullmag_fem_waveguide_orbit_certificate_v1,
+        error_message: *mut std::ffi::c_char,
+        error_capacity: u64,
+    ) -> i32;
+
+    pub fn fullmag_fem_backend_solve_conservative_orbit_v1(
+        handle: *mut fullmag_fem_backend,
+        request: *const fullmag_fem_conservative_orbit_request_v1,
+        out_m_xyz: *mut f64,
+        out_m_len: u64,
+        certificate: *mut fullmag_fem_conservative_orbit_certificate_v1,
+    ) -> i32;
+
     pub fn fullmag_fem_backend_upload_magnetization_f64(
         handle: *mut fullmag_fem_backend,
         m_xyz: *const f64,
@@ -9231,4 +9248,96 @@ extern "C" {
         out_stress: *mut f64,
         tensor_capacity: u64,
     ) -> i32;
+}
+
+pub const FULLMAG_FEM_WAVEGUIDE_ORBIT_ABI_V1: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_waveguide_orbit_request_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub harmonics: u32,
+    pub phase_samples: u32,
+    pub validation_samples: u32,
+    pub seed_phase_count: u32,
+    pub node_count: u64,
+    pub triangle_count: u64,
+    pub outer_dirichlet_edge_count: u64,
+    pub nodes_uv_m: *const f64,
+    pub triangle_nodes: *const u32,
+    pub magnetic_element_mask: *const u8,
+    pub outer_dirichlet_edges: *const u32,
+    pub saturation_magnetization_a_per_m_by_element: *const f64,
+    pub exchange_a_j_per_m_by_element: *const f64,
+    pub uniaxial_k1_j_per_m3_by_element: *const f64,
+    pub uniaxial_axis_xyz_by_element: *const f64,
+    pub frame_e_u_xyz: [f64; 3],
+    pub frame_e_v_xyz: [f64; 3],
+    pub frame_axis_xyz: [f64; 3],
+    pub bias_field_a_per_m_xyz: [f64; 3],
+    pub wave_number_rad_per_m: f64,
+    pub gamma0_m_per_a_s: f64,
+    pub demag_enabled: i32,
+    pub reference_m_xyz: *const f64,
+    pub reference_len: u64,
+    pub seed_m_xyz: *const f64,
+    pub seed_len: u64,
+    pub frequency_seed_rad_s: f64,
+    pub action_target_j_s_per_m: f64,
+    pub llg_residual_rtol: f64,
+    pub interrupt_poll: fullmag_fem_interrupt_poll_fn,
+    pub interrupt_user_data: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct fullmag_fem_waveguide_orbit_certificate_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub harmonics: u32,
+    pub phase_samples: u32,
+    pub validation_samples: u32,
+    pub output_phase_count: u32,
+    pub angular_frequency_rad_s: f64,
+    pub action_j_s_per_m: f64,
+    pub relative_llg_residual: f64,
+    pub projected_residual: f64,
+    pub unfolding_parameter: f64,
+}
+
+pub const FULLMAG_FEM_CONSERVATIVE_ORBIT_ABI_V1: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct fullmag_fem_conservative_orbit_request_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub harmonics: u32,
+    pub phase_samples: u32,
+    pub validation_samples: u32,
+    pub seed_phase_count: u32,
+    pub reference_m_xyz: *const f64,
+    pub reference_len: u64,
+    pub seed_m_xyz: *const f64,
+    pub seed_len: u64,
+    pub frequency_seed_rad_s: f64,
+    pub action_target_j_s: f64,
+    pub llg_residual_rtol: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct fullmag_fem_conservative_orbit_certificate_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub harmonics: u32,
+    pub phase_samples: u32,
+    pub validation_samples: u32,
+    pub output_phase_count: u32,
+    pub angular_frequency_rad_s: f64,
+    pub action_j_s: f64,
+    pub relative_llg_residual: f64,
+    pub projected_residual: f64,
+    pub unfolding_parameter: f64,
 }

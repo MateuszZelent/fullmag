@@ -87,6 +87,40 @@ pub(crate) fn resolve_fdm_engine_with_registry(
     })
 }
 
+pub(crate) fn resolve_fem_nonlinear_orbit_runtime(
+    problem: &ProblemIR,
+    registry: Option<&RuntimeRegistry>,
+) -> Result<DispatchEngineResolution, RunError> {
+    let requested = effective_fem_device_request(problem);
+    if !matches!(requested.as_str(), "auto" | "cpu") {
+        return Err(RunError {
+            message: format!("FEM nonlinear orbit does not support requested device '{requested}'"),
+        });
+    }
+    let entry = if let Some(registry) = registry {
+        Some(registry.resolve("fem", "cpu", "double").ok_or_else(|| RunError {
+            message: "no registered native FEM CPU FP64 runtime for the nonlinear orbit".into(),
+        })?)
+    } else {
+        if !crate::native_fem::is_cpu_available() {
+            return Err(RunError {
+                message: "FEM nonlinear orbit requires the native FEM CPU/PETSc runtime".into(),
+            });
+        }
+        None
+    };
+    Ok(DispatchEngineResolution {
+        engine: DispatchEngine::Fem(FemEngine::CpuNative),
+        fallback: None,
+        runtime_family: entry.as_ref().map(|value| value.runtime_family.clone()),
+        worker: entry.map(|value| value.worker),
+        resolved_backend: "fem".into(),
+        resolved_device: "cpu".into(),
+        resolved_precision: "double".into(),
+        fem_crossover_decision: None,
+    })
+}
+
 pub(crate) fn resolve_fem_engine_with_registry(
     problem: &ProblemIR,
     registry: &RuntimeRegistry,
@@ -369,6 +403,11 @@ pub(crate) fn resolve_with_registry(
             BackendPlanIR::FdmMultilayer(_) => {
                 resolve_fdm_engine_with_registry(problem, registry, explicit_selection, None)
             }
+            BackendPlanIR::Fem(fem)
+                if fem.time_stage.study_kind == fullmag_ir::StudyKindIR::NonlinearDispersion =>
+            {
+                resolve_fem_nonlinear_orbit_runtime(problem, Some(registry))
+            }
             BackendPlanIR::Fem(fem) => resolve_fem_engine_with_registry(
                 problem,
                 registry,
@@ -395,6 +434,7 @@ pub(crate) fn resolve_with_registry(
             BackendPlanIR::FemFrequencyResponse(_) => {
                 resolve_fem_engine_with_registry(problem, registry, explicit_selection, None, false)
             }
+            BackendPlanIR::FemWaveguideOrbit(_) => resolve_fem_nonlinear_orbit_runtime(problem, Some(registry)),
             BackendPlanIR::FdmEigen(fdm_eigen) => {
                 crate::fdm::spectral::validate_fdm_eigen_execution_support(fdm_eigen)?;
                 resolve_fdm_engine_with_registry(
@@ -493,6 +533,7 @@ pub(crate) fn resolve_with_registry(
                     }
                 }
             }
+            BackendPlanIR::FemWaveguideOrbit(_) => resolve_fem_nonlinear_orbit_runtime(problem, None),
             BackendPlanIR::FemFrequencyResponse(_) => {
                 let resolution = resolve_fem_engine_with_trail(problem)?;
                 Ok(DispatchEngineResolution {

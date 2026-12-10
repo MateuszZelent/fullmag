@@ -10,7 +10,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from fullmag.model import Problem, Relaxation, StageAutosave, TableAutosave, TimeEvolution
+from fullmag.model import NonlinearDispersion, Problem, Relaxation, StageAutosave, TableAutosave, TimeEvolution
 from fullmag.model.antenna_inventory import AntennaAuthoringInventory
 from fullmag.model.structure import MagnetizationAssignment
 from fullmag.runtime.output_storage_lowering import configure_problem_ir_autosave
@@ -359,6 +359,16 @@ class LoadedProblem:
         _accepted_preparation: dict[str, object] | None = None,
     ) -> dict[str, object]:
         study_pipeline = self.study_pipeline_document()
+        physical_stages = [stage for stage in self.stages if stage.action is None]
+        if physical_stages and all(
+            isinstance(stage.problem.study, NonlinearDispersion)
+            and stage.problem.study.waveguide is not None
+            for stage in physical_stages
+        ):
+            # A waveguide-only pipeline carries its own 2D cross section. The
+            # base scene still supplies stable geometry/material identity, but
+            # must not trigger an unrelated 3D tetrahedral mesh build.
+            include_geometry_assets = False
         base_problem = self.pipeline_base_problem()
         effective_source_root = (
             Path(source_root) if source_root is not None else self.source_path.parent

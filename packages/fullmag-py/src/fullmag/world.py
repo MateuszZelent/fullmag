@@ -175,6 +175,8 @@ from fullmag.model.study import (
     DEFAULT_RELAXATION_TORQUE_TOLERANCE_T,
     AdaptiveRefinement,
     Eigenmodes,
+    NonlinearDispersion,
+    WaveguideOrbit,
     FieldOrientation,
     FieldWindow,
     HysteresisAngularFamily,
@@ -4187,6 +4189,19 @@ class EigenmodesStageSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class NonlinearDispersionStageSpec:
+    seed_angle_rad: float
+    frequency_seed_rad_s: float
+    action_target_j_s: float | None = None
+    harmonics: int = 8
+    phase_samples: int | None = None
+    validation_samples: int | None = None
+    output_phase_count: int = 64
+    llg_residual_rtol: float = 1e-8
+    waveguide: WaveguideOrbit | Mapping[str, object] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class FrequencyResponseStageSpec:
     frequencies_hz: Sequence[float]
     excitation_field_au_per_m: tuple[float, float, float] | None = None
@@ -4978,6 +4993,15 @@ def _capture_stage(
                 eigen_mechanical_damping_policy=stage_spec.mechanical_damping_policy,
             ),
             entrypoint_kind="flat_eigenmodes",
+            default_until_seconds=None,
+        )
+    if isinstance(stage_spec, NonlinearDispersionStageSpec):
+        return CapturedStage(
+            problem=_build_problem(
+                study_kind="nonlinear_dispersion",
+                nonlinear_dispersion_spec=stage_spec,
+            ),
+            entrypoint_kind="flat_nonlinear_dispersion",
             default_until_seconds=None,
         )
     if isinstance(stage_spec, FrequencyResponseStageSpec):
@@ -6480,6 +6504,70 @@ class StudyStagesBuilder:
             ),
             stage_id=stage_id,
             id_kind="eigenmodes",
+        )
+
+    @_not_in_live_mode("declared stages belong to `fullmag script.py`; in live mode call fm.relax()/fm.run() directly")
+    def add_nonlinear_dispersion(
+        self,
+        *,
+        stage_id: str | None = None,
+        seed_angle_rad: Annotated[
+            float,
+            ParamMeta(unit="rad", min=0.0, exclusive_min=True, control="scientific_number"),
+        ],
+        frequency_seed_rad_s: Annotated[
+            float,
+            ParamMeta(unit="rad/s", min=0.0, exclusive_min=True, control="scientific_number"),
+        ],
+        action_target_j_s: Annotated[
+            float | None,
+            ParamMeta(unit="J*s", min=0.0, exclusive_min=True, control="scientific_number"),
+        ] = None,
+        harmonics: Annotated[int, ParamMeta(unit="1", min=1.0, control="integer")] = 8,
+        phase_samples: Annotated[
+            int | None,
+            ParamMeta(unit="1", min=1.0, control="integer"),
+        ] = None,
+        validation_samples: Annotated[
+            int | None,
+            ParamMeta(unit="1", min=1.0, control="integer"),
+        ] = None,
+        output_phase_count: Annotated[
+            int,
+            ParamMeta(unit="1", min=1.0, control="integer"),
+        ] = 64,
+        llg_residual_rtol: Annotated[
+            float,
+            ParamMeta(unit="1", min=0.0, exclusive_min=True, control="scientific_number"),
+        ] = 1e-8,
+        waveguide: Annotated[
+            WaveguideOrbit | Mapping[str, object] | None,
+            ParamMeta(control="expression"),
+        ] = None,
+    ) -> "StudyStagesBuilder":
+        """Add a conservative nonlinear periodic-orbit stage.
+
+        ``seed_angle_rad`` is the finite initial cone angle around the scene's
+        magnetization direction. ``frequency_seed_rad_s`` is the positive angular-
+        frequency seed. Optional phase counts control projection and independent
+        validation sampling. ``action_target_j_s`` is the total action target for
+        full 3D HBM; when ``waveguide`` is supplied, set its per-length
+        ``action_target_j_s_per_m`` field instead.
+        """
+        return self.add_stage(
+            NonlinearDispersionStageSpec(
+                seed_angle_rad=seed_angle_rad,
+                frequency_seed_rad_s=frequency_seed_rad_s,
+                action_target_j_s=action_target_j_s,
+                harmonics=harmonics,
+                phase_samples=phase_samples,
+                validation_samples=validation_samples,
+                output_phase_count=output_phase_count,
+                llg_residual_rtol=llg_residual_rtol,
+                waveguide=waveguide,
+            ),
+            stage_id=stage_id,
+            id_kind="nonlinear_dispersion",
         )
 
     def add_frequency_response(
@@ -12267,6 +12355,7 @@ def _build_problem(
     eigen_include_mechanics: bool | None = None,
     eigen_equilibrium_mechanics: EquilibriumMechanicalState | None = None,
     eigen_mechanical_damping_policy: str | None = None,
+    nonlinear_dispersion_spec: NonlinearDispersionStageSpec | None = None,
     frequency_frequencies_hz: Sequence[float] = (1.0e9,),
     frequency_excitation_field_au_per_m: tuple[float, float, float] | None = None,
     frequency_excitation_phase_rad: float = 0.0,
@@ -12596,6 +12685,27 @@ def _build_problem(
             equilibrium_mechanics=eigen_equilibrium_mechanics,
             mechanical_damping_policy=eigen_mechanical_damping_policy,
             dynamics=dynamics,
+        )
+    elif study_kind == "nonlinear_dispersion":
+        if nonlinear_dispersion_spec is None:
+            raise ValueError("nonlinear_dispersion requires a stage specification")
+        if eigen_outputs or response_outputs:
+            raise ValueError(
+                "NonlinearDispersion does not accept eigen or frequency-response output requests"
+            )
+        # The orbit writes its own phase samples through output_phase_count;
+        # generic time-domain outputs stay attached to neighboring Run stages.
+        study = NonlinearDispersion(
+            dynamics=dynamics or LLG(),
+            seed_angle_rad=nonlinear_dispersion_spec.seed_angle_rad,
+            frequency_seed_rad_s=nonlinear_dispersion_spec.frequency_seed_rad_s,
+            action_target_j_s=nonlinear_dispersion_spec.action_target_j_s,
+            harmonics=nonlinear_dispersion_spec.harmonics,
+            phase_samples=nonlinear_dispersion_spec.phase_samples,
+            validation_samples=nonlinear_dispersion_spec.validation_samples,
+            output_phase_count=nonlinear_dispersion_spec.output_phase_count,
+            llg_residual_rtol=nonlinear_dispersion_spec.llg_residual_rtol,
+            waveguide=nonlinear_dispersion_spec.waveguide,
         )
     elif study_kind == "frequency_response":
         resolved_fr_observable = (

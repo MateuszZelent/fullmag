@@ -92,7 +92,8 @@ pub(crate) fn start(problem: &ProblemIR, plan: &ExecutionPlanIR, output: &Path, 
         | fullmag_ir::BackendPlanIR::FdmEigen(_)
         | fullmag_ir::BackendPlanIR::FdmFrequencyResponse(_) => "fdm",
         fullmag_ir::BackendPlanIR::Fem(_) | fullmag_ir::BackendPlanIR::FemEigen(_)
-            | fullmag_ir::BackendPlanIR::FemFrequencyResponse(_) => "fem",
+            | fullmag_ir::BackendPlanIR::FemFrequencyResponse(_)
+            | fullmag_ir::BackendPlanIR::FemWaveguideOrbit(_) => "fem",
         _ => "other",
     };
     let realization = format!("{backend}_{requested}");

@@ -558,6 +558,13 @@ fn prepared_multilayer_initial_state(
     Ok((values, layout))
 }
 
+fn waveguide_orbit_phase_codec_unavailable() -> ApiError {
+    ApiError::conflict_with_code(
+        "waveguide_orbit_phase_codec_unavailable",
+        "live scene preparation cannot publish nonlinear waveguide orbit phase artifacts yet; use the local headless CLI runner",
+    )
+}
+
 fn prepared_fem_mesh(
     execution_plan: &fullmag_ir::ExecutionPlanIR,
 ) -> Option<fullmag_runner::FemMeshPayload> {
@@ -578,6 +585,7 @@ fn prepared_fem_mesh(
         | fullmag_ir::BackendPlanIR::FdmMultilayer(_)
         | fullmag_ir::BackendPlanIR::FdmEigen(_)
         | fullmag_ir::BackendPlanIR::FdmFrequencyResponse(_)
+        | fullmag_ir::BackendPlanIR::FemWaveguideOrbit(_)
         | fullmag_ir::BackendPlanIR::AntennaExternalLeadInspection(_) => None,
     }
 }
@@ -589,6 +597,12 @@ fn prepared_domain_publication(
     snapshot: &SessionStateResponse,
     read_model: &LiveScenePreparationReadModel,
 ) -> Result<(Value, Option<fullmag_runner::FemMeshPayload>), ApiError> {
+    if matches!(
+        &read_model.execution_plan.backend_plan,
+        fullmag_ir::BackendPlanIR::FemWaveguideOrbit(_)
+    ) {
+        return Err(waveguide_orbit_phase_codec_unavailable());
+    }
     let mut metadata = match snapshot.metadata.as_deref() {
         None => serde_json::Map::new(),
         Some(Value::Object(metadata)) => metadata.clone(),
@@ -1656,6 +1670,9 @@ pub(crate) fn prepare_initial_magnetization(
                     plan.mesh.nodes.len(),
                 ),
             ),
+            fullmag_ir::BackendPlanIR::FemWaveguideOrbit(_) => {
+                return Err(waveguide_orbit_phase_codec_unavailable());
+            }
             fullmag_ir::BackendPlanIR::FemFrequencyResponse(plan)
                 if matches!(
                     &plan.equilibrium,

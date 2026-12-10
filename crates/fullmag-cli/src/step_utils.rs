@@ -151,6 +151,9 @@ pub(crate) fn emit_initial_state_warnings(
     problem: &fullmag_ir::ProblemIR,
     execution_plan: &fullmag_ir::ExecutionPlanIR,
 ) -> Result<()> {
+    if matches!(problem.study, fullmag_ir::StudyIR::NonlinearDispersion { .. }) {
+        return Ok(());
+    }
     let resolved_runtime = fullmag_runner::resolve_planned_runtime_engine(problem, execution_plan)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let diagnostic = crate::diagnostics::diagnose_initial_backend_plan(
@@ -503,6 +506,7 @@ pub(crate) fn initial_step_update(
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             antenna_inspection_step_update(stats, false)
         }
+        BackendPlanIR::FemWaveguideOrbit(_) => antenna_inspection_step_update(stats, false),
         BackendPlanIR::Fdm(fdm) => fullmag_runner::StepUpdate {
             coupled_checkpoint: None,
             stats,
@@ -731,6 +735,8 @@ pub(crate) fn final_stage_step_update(
     Some(match backend_plan {
         BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_) => return None,
         BackendPlanIR::AntennaFieldOnly(_) => return None,
+        // The waveguide solver publishes phase samples directly to Zarr and has no time-step row.
+        BackendPlanIR::FemWaveguideOrbit(_) => return None,
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             antenna_inspection_step_update(stats, finished)
         }
@@ -887,6 +893,8 @@ pub(crate) fn snapshot_step_update_from_stats(
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             antenna_inspection_step_update(stats, finished)
         }
+        // Phase coordinates live in the nonlinear orbit artifact, not generic live-state rows.
+        BackendPlanIR::FemWaveguideOrbit(_) => antenna_inspection_step_update(stats, finished),
         BackendPlanIR::Fdm(fdm) => fullmag_runner::StepUpdate {
             coupled_checkpoint: None,
             stats,
@@ -1108,6 +1116,9 @@ pub(crate) fn validate_imported_magnetization(
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             bail!("antenna inspection does not accept a magnetization import")
         }
+        BackendPlanIR::FemWaveguideOrbit(_) => {
+            bail!("nonlinear waveguide orbit uses its authored reference_m_xyz and does not accept a generic magnetization import")
+        }
         BackendPlanIR::Fdm(fdm) => fdm.initial_magnetization.len(),
         BackendPlanIR::FdmMultilayer(fdm) => fdm
             .layers
@@ -1134,6 +1145,12 @@ pub(crate) fn apply_continuation_initial_state(
     problem: &mut ProblemIR,
     final_magnetization: &[[f64; 3]],
 ) -> Result<()> {
+    if matches!(
+        &problem.study,
+        fullmag_ir::StudyIR::NonlinearDispersion { orbit, .. } if orbit.waveguide.is_some()
+    ) {
+        bail!("nonlinear waveguide orbit uses its authored reference_m_xyz and does not accept generic stage continuation");
+    }
     if problem.magnets.len() == 1 {
         problem.magnets[0].initial_magnetization =
             Some(fullmag_ir::InitialMagnetizationIR::SampledField {
@@ -1281,6 +1298,7 @@ fn planned_fem_mesh_node_count(problem: &ProblemIR) -> Result<Option<usize>> {
         BackendPlanIR::Fem(fem) => Some(fem.mesh.nodes.len()),
         BackendPlanIR::FemEigen(fem) => Some(fem.mesh.nodes.len()),
         BackendPlanIR::FemFrequencyResponse(fem) => Some(fem.mesh.nodes.len()),
+        BackendPlanIR::FemWaveguideOrbit(_) => None,
         BackendPlanIR::AntennaExternalLeadInspection(_)
         | BackendPlanIR::Fdm(_)
         | BackendPlanIR::FdmMultilayer(_)
@@ -1362,6 +1380,9 @@ pub(crate) fn continuation_source_from_backend_plan(
         BackendPlanIR::Fem(plan) => ContinuationSource::Fem(plan.mesh.clone()),
         BackendPlanIR::FemEigen(plan) => ContinuationSource::Fem(plan.mesh.clone()),
         BackendPlanIR::FemFrequencyResponse(plan) => ContinuationSource::Fem(plan.mesh.clone()),
+        BackendPlanIR::FemWaveguideOrbit(_) => ContinuationSource::Unsupported(
+            "nonlinear waveguide orbit phase artifacts are not a generic magnetic continuation carrier".to_string(),
+        ),
         BackendPlanIR::FdmEigen(plan) => match fdm_continuation_identity(&plan.fdm_base) {
             Ok(identity) => ContinuationSource::Fdm(identity),
             Err(error) => ContinuationSource::Unsupported(error.to_string()),
@@ -1438,6 +1459,9 @@ pub(crate) fn resample_continuation_if_cross_backend(
     match (source, &next_plan.backend_plan) {
         (_, BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)) => bail!("retained-current H-only inspection cannot receive magnetic continuation state"),
         (_, BackendPlanIR::AntennaFieldOnly(_)) => bail!("field_only cannot receive magnetic continuation state"),
+        (_, BackendPlanIR::FemWaveguideOrbit(_)) => {
+            bail!("nonlinear waveguide orbit uses its authored reference_m_xyz and cannot receive generic stage continuation")
+        }
         (ContinuationSource::Fdm(source_identity), BackendPlanIR::FdmEigen(target)) => {
             let target_identity = fdm_continuation_identity(&target.fdm_base)?;
             if *source_identity != target_identity {
@@ -1901,6 +1925,7 @@ pub(crate) fn build_interactive_command_stage(
                 | fullmag_ir::StudyIR::AntennaFieldSolve { .. }
                 | fullmag_ir::StudyIR::Eigenmodes { .. }
                 | fullmag_ir::StudyIR::FrequencyResponse { .. }
+                | fullmag_ir::StudyIR::NonlinearDispersion { .. }
                 | fullmag_ir::StudyIR::Hysteresis { .. }
                 | fullmag_ir::StudyIR::IvSweep { .. }
                 | fullmag_ir::StudyIR::BiasCurrentSweep { .. }

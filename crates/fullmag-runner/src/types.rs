@@ -2986,7 +2986,8 @@ impl FemStageExecutionContext {
             fullmag_ir::BackendPlanIR::FemFrequencyResponse(plan) => {
                 StageFemMeshIdentity::from_fem_frequency_response_plan(plan)
             }
-            fullmag_ir::BackendPlanIR::Fdm(_)
+            fullmag_ir::BackendPlanIR::FemWaveguideOrbit(_)
+            | fullmag_ir::BackendPlanIR::Fdm(_)
             | fullmag_ir::BackendPlanIR::FdmMultilayer(_)
             | fullmag_ir::BackendPlanIR::FdmEigen(_)
             | fullmag_ir::BackendPlanIR::FdmFrequencyResponse(_)
@@ -3278,7 +3279,8 @@ impl StageFemMeshAsset {
             fullmag_ir::BackendPlanIR::FemFrequencyResponse(plan) => {
                 Some(Self::build_from_fem_frequency_response_plan(plan))
             }
-            fullmag_ir::BackendPlanIR::Fdm(_)
+            fullmag_ir::BackendPlanIR::FemWaveguideOrbit(_)
+            | fullmag_ir::BackendPlanIR::Fdm(_)
             | fullmag_ir::BackendPlanIR::FdmMultilayer(_)
             | fullmag_ir::BackendPlanIR::FdmEigen(_)
             | fullmag_ir::BackendPlanIR::FdmFrequencyResponse(_)

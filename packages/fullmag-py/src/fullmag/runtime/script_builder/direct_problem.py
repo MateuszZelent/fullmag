@@ -3370,6 +3370,67 @@ def _apply_stage(
             min_handle.autosave(stage_au)
         return
 
+    if kind == "nonlinear_dispersion":
+        _reject_unrendered_scene_stage_fields(
+            stage,
+            kind=kind,
+            rendered_fields={
+                "integrator", "fixed_timestep", "adaptive_timestep",
+                "dt_initial", "dt_min", "dt_max", "max_err",
+                "demag_interval_s", "gamma", "g", "sampling",
+                "method", "regime", "waveguide", "seed_angle_rad", "frequency_seed_rad_s",
+                "action_target_j_s", "harmonics", "phase_samples",
+                "validation_samples", "output_phase_count", "llg_residual_rtol",
+            },
+        )
+        waveguide = stage.get("waveguide")
+        expected_method = "tw_bloch_s2" if waveguide is not None else "hbm_s2"
+        method = _text(stage.get("method"))
+        regime = _text(stage.get("regime"))
+        if (method and method != expected_method) or (regime and regime != "conservative_nnm"):
+            raise ValueError(
+                "SceneDocument nonlinear_dispersion method must match its waveguide request "
+                "and regime must be conservative_nnm"
+            )
+        seed_angle = _finite_number(stage.get("seed_angle_rad"))
+        frequency_seed = _finite_number(stage.get("frequency_seed_rad_s"))
+        if seed_angle is None or frequency_seed is None:
+            raise ValueError(
+                f"SceneDocument stages[{index}] nonlinear_dispersion requires finite seed_angle_rad and frequency_seed_rad_s"
+            )
+        kwargs: dict[str, object] = {
+            "seed_angle_rad": seed_angle,
+            "frequency_seed_rad_s": frequency_seed,
+        }
+        if waveguide is not None:
+            kwargs["waveguide"] = waveguide
+        if stage_id is not None:
+            kwargs["stage_id"] = stage_id
+        for key in (
+            "action_target_j_s",
+            "harmonics",
+            "phase_samples",
+            "validation_samples",
+            "output_phase_count",
+            "llg_residual_rtol",
+        ):
+            raw_value = stage.get(key)
+            if raw_value in (None, ""):
+                continue
+            value = (
+                _finite_number(raw_value)
+                if key in {"action_target_j_s", "llg_residual_rtol"}
+                else _positive_int(raw_value)
+            )
+            if value is None:
+                raise ValueError(
+                    f"SceneDocument stages[{index}] nonlinear_dispersion has invalid {key}"
+                )
+            kwargs[key] = value
+        _apply_solver(study, stage)
+        study.stages.add_nonlinear_dispersion(**kwargs)
+        return
+
     if kind == "eigenmodes":
         _reject_unrendered_scene_stage_fields(
             stage,

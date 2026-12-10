@@ -9,6 +9,7 @@ use std::path::Path;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StageSampleCoordinate {
     PhysicalTime { time_s: f64 },
+    OrbitalPhase { phase_rad: f64 },
     AcceptedStep { accepted_step: u64 },
 }
 

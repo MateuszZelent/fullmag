@@ -1067,8 +1067,10 @@ fn public_m1_fem_run_fixture() -> (fullmag_ir::ProblemIR, fullmag_runner::FemMes
         constitutive_version: "transport_constitutive.one_way.fullmag.v1".into(),
     }];
     match &mut problem.study {
-        StudyIR::FieldOnly { .. } | StudyIR::AntennaFieldSolve { .. } => {
-            panic!("magnetic fixture cannot use FieldOnly or AntennaFieldSolve")
+        StudyIR::FieldOnly { .. }
+        | StudyIR::AntennaFieldSolve { .. }
+        | StudyIR::NonlinearDispersion { .. } => {
+            panic!("fixture requires a magnetic study with time-domain output")
         }
         StudyIR::TimeEvolution { sampling, .. }
         | StudyIR::Relaxation { sampling, .. }

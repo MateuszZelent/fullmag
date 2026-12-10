@@ -5176,6 +5176,7 @@ fn fem_static_time_domain_plans_exchange_only_periodic_mesh_pairs() {
         | fullmag_ir::StudyIR::IvSweep { sampling, .. }
         | fullmag_ir::StudyIR::BiasCurrentSweep { sampling, .. }
         | fullmag_ir::StudyIR::RfFrequencySweep { sampling, .. }
+        | fullmag_ir::StudyIR::NonlinearDispersion { sampling, .. }
         | fullmag_ir::StudyIR::AntennaFieldSolve { sampling, .. } => sampling,
     };
     sampling.outputs.push(fullmag_ir::OutputIR::Field {
@@ -17437,6 +17438,7 @@ fn fdm_prescribed_zeeman_mask_antenna_plans_with_extra_geometry() {
         | StudyIR::IvSweep { sampling, .. }
         | StudyIR::BiasCurrentSweep { sampling, .. }
         | StudyIR::RfFrequencySweep { sampling, .. }
+        | StudyIR::NonlinearDispersion { sampling, .. }
         | StudyIR::AntennaFieldSolve { sampling, .. } => sampling.outputs.push(output),
     }
 
@@ -17489,6 +17491,7 @@ fn fdm_regional_field_drive_is_carried_as_canonical_plan_input() {
         | StudyIR::IvSweep { sampling, .. }
         | StudyIR::BiasCurrentSweep { sampling, .. }
         | StudyIR::RfFrequencySweep { sampling, .. }
+        | StudyIR::NonlinearDispersion { sampling, .. }
         | StudyIR::AntennaFieldSolve { sampling, .. } => {
             sampling.outputs.push(OutputIR::Field {
                 name: "H_drive".into(),

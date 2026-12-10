@@ -1558,7 +1558,7 @@ fn torque_display_mode(problem: &ProblemIR) -> Option<TorqueDisplayMode> {
             },
             *algorithm == RelaxationAlgorithmIR::LlgOverdamped,
         ),
-        StudyIR::Eigenmodes { .. } => return None,
+        StudyIR::Eigenmodes { .. } | StudyIR::NonlinearDispersion { .. } => return None,
         StudyIR::FrequencyResponse { .. } => return None,
         StudyIR::Hysteresis { .. }
         | StudyIR::IvSweep { .. }
@@ -2912,6 +2912,10 @@ fn stage_requires_relaxed_frequency_response_equilibrium(stage: &ResolvedScriptS
     )
 }
 
+fn uses_authored_waveguide_reference(problem: &ProblemIR) -> bool {
+    matches!(&problem.study, StudyIR::NonlinearDispersion { orbit, .. } if orbit.waveguide.is_some())
+}
+
 fn ensure_frequency_response_relaxed_continuation_is_qualified(
     stage: &ResolvedScriptStage,
     completion: Option<&fullmag_ir::StageCompletionIR>,
@@ -3522,6 +3526,8 @@ fn fem_mesh_payload_from_backend_plan(
         BackendPlanIR::Fem(fem) => Some(fullmag_runner::FemMeshPayload::from(fem)),
         BackendPlanIR::FemEigen(fem) => Some(fullmag_runner::FemMeshPayload::from(fem)),
         BackendPlanIR::FemFrequencyResponse(fem) => Some(fullmag_runner::FemMeshPayload::from(fem)),
+        // This plan carries a 2D section for the dedicated orbit solver, not a volume mesh.
+        BackendPlanIR::FemWaveguideOrbit(_) => None,
         BackendPlanIR::Fdm(_)
         | BackendPlanIR::FdmMultilayer(_)
         | BackendPlanIR::FdmEigen(_)
@@ -3816,6 +3822,7 @@ fn adaptive_remesh_backend_legality_reason(backend_plan: &BackendPlanIR) -> Opti
         BackendPlanIR::Fem(plan) => Some(plan.domain_mesh_mode),
         BackendPlanIR::FemEigen(plan) => Some(plan.domain_mesh_mode),
         BackendPlanIR::FemFrequencyResponse(plan) => Some(plan.domain_mesh_mode),
+        BackendPlanIR::FemWaveguideOrbit(_) => return Some("adaptive_waveguide_orbit_remesh_not_supported"),
         BackendPlanIR::Fdm(_)
         | BackendPlanIR::FdmMultilayer(_)
         | BackendPlanIR::FdmEigen(_)
@@ -4253,6 +4260,7 @@ pub(super) fn prepare_solved_antenna_drive_activation(
         BackendPlanIR::AntennaFieldOnly(_)
         | BackendPlanIR::FemEigen(_)
         | BackendPlanIR::FemFrequencyResponse(_)
+        | BackendPlanIR::FemWaveguideOrbit(_)
         | BackendPlanIR::FdmEigen(_)
         | BackendPlanIR::FdmFrequencyResponse(_) => {
             bail!("solved antenna drives are supported only by the FEM time-evolution LLG lane")
@@ -4382,7 +4390,8 @@ pub(super) fn attach_solved_antenna_drive_bases(
         | BackendPlanIR::FdmEigen(_)
         | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::FemEigen(_)
-        | BackendPlanIR::FemFrequencyResponse(_) => unreachable!(
+        | BackendPlanIR::FemFrequencyResponse(_)
+        | BackendPlanIR::FemWaveguideOrbit(_) => unreachable!(
             "backend lane was validated before antenna solution assets were materialized"
         ),
     }
@@ -7693,6 +7702,9 @@ fn checkpoint_resume_error_for_backend_plan(backend_plan: &BackendPlanIR) -> Opt
         BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_) => Some(
             "retained-current H-only inspection has no magnetic pause/resume checkpoint".to_string(),
         ),
+        BackendPlanIR::FemWaveguideOrbit(_) => Some(
+            "nonlinear waveguide orbit publishes a phase artifact and has no time-step checkpoint".to_string(),
+        ),
         BackendPlanIR::Fdm(fdm) => {
             fullmag_runner::validate_fdm_transport_checkpoint_resume_support(fdm)
                 .err()
@@ -7776,6 +7788,7 @@ fn backend_plan_family(backend_plan: &BackendPlanIR) -> &'static str {
         BackendPlanIR::Fem(_) => "fem",
         BackendPlanIR::FemEigen(_) => "fem_eigen",
         BackendPlanIR::FemFrequencyResponse(_) => "fem_frequency_response",
+        BackendPlanIR::FemWaveguideOrbit(_) => "fem_waveguide_orbit",
     }
 }
 
@@ -8130,6 +8143,8 @@ fn current_stage_magnetization_vectors(
             .flat_map(|layer| layer.initial_magnetization.iter().copied())
             .collect(),
         BackendPlanIR::Fem(fem) => fem.initial_magnetization.clone(),
+        // The section reference state is not a generic volume-mesh live carrier.
+        BackendPlanIR::FemWaveguideOrbit(_) => Vec::new(),
         BackendPlanIR::FemEigen(fem) => fem.equilibrium_magnetization.clone(),
         BackendPlanIR::FemFrequencyResponse(fem) => fem.equilibrium_magnetization.clone(),
         BackendPlanIR::FdmEigen(fdm) => fdm.fdm_base.initial_magnetization.clone(),
@@ -10337,6 +10352,13 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         script_requested_interactive,
         args.headless,
     );
+    if interactive_requested
+        && stage_execution_plans.iter().any(|plan| {
+            matches!(&plan.backend_plan, BackendPlanIR::FemWaveguideOrbit(_))
+        })
+    {
+        bail!("interactive workspace publication for nonlinear waveguide orbit phase artifacts is not implemented; run this study headlessly");
+    }
     let mut final_session_runtime = stages
         .last()
         .map(|stage| {
@@ -11685,7 +11707,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             current_fem_hmax_override,
             current_adaptive_runtime_state.as_ref(),
         );
-        if synthetic_action.is_none() {
+        if synthetic_action.is_none() && !uses_authored_waveguide_reference(&stage.ir) {
             if let Some(previous_final_magnetization) = continuation_magnetization.as_deref() {
                 ensure_frequency_response_relaxed_continuation_is_qualified(
                     &stage,
@@ -12773,7 +12795,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 | BackendPlanIR::FdmFrequencyResponse(_)
                 | BackendPlanIR::Fem(_)
                 | BackendPlanIR::FemEigen(_)
-                | BackendPlanIR::FemFrequencyResponse(_) => [0, 0, 0],
+                | BackendPlanIR::FemFrequencyResponse(_)
+                | BackendPlanIR::FemWaveguideOrbit(_) => [0, 0, 0],
             };
             let fem_mesh_generation_id = stage_fem_mesh_asset
                 .as_ref()
@@ -12872,7 +12895,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             live_workspace.force_publish_latest_scalar_row();
         }
 
-        headless_has_physical_predecessor = true;
+        let has_volume_state =
+            !matches!(&execution_plan.backend_plan, BackendPlanIR::FemWaveguideOrbit(_));
+        headless_has_physical_predecessor |= has_volume_state;
         // The runner has completed its normal writer drain and artifact owner.
         // Capture only the terminal accepted lifecycle, before replacing M.
         if let Some(context) = headless_frozen_context.as_ref() {
@@ -13055,16 +13080,18 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     .map_err(|error| anyhow!("publish accepted equilibrium: {}", error.message))?
             } else { Vec::new() }
         } else { Vec::new() };
-        continuation_magnetization = Some(next_continuation_magnetization);
-        continuation_completion = next_continuation_completion;
-        continuation_accepted_fields = next_continuation_accepted_fields;
-        continuation_certified_fields = next_continuation_certified_fields;
-        continuation_stage_source = Some(next_continuation_stage_source);
-        continuation_fem_mesh_payload = next_continuation_fem_mesh_payload;
-        continuation_relax_handoff = next_relax_handoff;
-        continuation_source = Some(continuation_source_from_backend_plan(
-            &execution_plan.backend_plan,
-        ));
+        if has_volume_state {
+            continuation_magnetization = Some(next_continuation_magnetization);
+            continuation_completion = next_continuation_completion;
+            continuation_accepted_fields = next_continuation_accepted_fields;
+            continuation_certified_fields = next_continuation_certified_fields;
+            continuation_stage_source = Some(next_continuation_stage_source);
+            continuation_fem_mesh_payload = next_continuation_fem_mesh_payload;
+            continuation_relax_handoff = next_relax_handoff;
+            continuation_source = Some(continuation_source_from_backend_plan(
+                &execution_plan.backend_plan,
+            ));
+        }
 
         // If the stage was cancelled (user clicked Stop) or paused, skip
         // remaining scripted stages so that the interactive command loop can
@@ -13212,7 +13239,18 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         }
 
         let stage_status = if stage_failed { "failed" } else { "completed" };
-        {
+        if let StudyIR::NonlinearDispersion { orbit, .. } = &stage.ir.study {
+            let output_phase_count = if stage_failed { 0 } else { orbit.output_phase_count };
+            eprintln!(
+                "[fullmag] stage {}/{} ({}) {} — orbital_phase_samples={}  {}",
+                stage_index + 1,
+                stage_count,
+                stage.entrypoint_kind,
+                stage_status,
+                output_phase_count,
+                format_stop_reason(stage_result.completion.as_ref()),
+            );
+        } else {
             let final_step = stage_result.steps.last();
             eprintln!(
                 "[fullmag] stage {}/{} ({}) {} — samples={}  final_step={}  t={:.4e}  max_torque[T]={:.4e}  stop: {}",
@@ -14050,7 +14088,10 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 current_adaptive_runtime_state.as_ref(),
             );
             attach_region_realization_revisions(&mut stage.ir, command.precondition.as_ref());
-            if let Some(previous_final_magnetization) = continuation_magnetization.as_deref() {
+            if let Some(previous_final_magnetization) = continuation_magnetization
+                .as_deref()
+                .filter(|_| !uses_authored_waveguide_reference(&stage.ir))
+            {
                 ensure_frequency_response_relaxed_continuation_is_qualified(
                     &stage,
                     continuation_completion.as_ref(),
@@ -14594,11 +14635,13 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 }
                 let last_offset_step = offset_steps.last().cloned();
                 aggregated_steps.extend(offset_steps);
-                continuation_magnetization = Some(stage_result.final_magnetization.clone());
-                continuation_completion = stage_result.completion.clone();
-                continuation_source = Some(continuation_source_from_backend_plan(
-                    &execution_plan.backend_plan,
-                ));
+                if !matches!(&execution_plan.backend_plan, BackendPlanIR::FemWaveguideOrbit(_)) {
+                    continuation_magnetization = Some(stage_result.final_magnetization.clone());
+                    continuation_completion = stage_result.completion.clone();
+                    continuation_source = Some(continuation_source_from_backend_plan(
+                        &execution_plan.backend_plan,
+                    ));
+                }
                 interactive_stage_index += 1;
 
                 let paused_at_unix_ms = unix_time_millis()?;
@@ -14726,11 +14769,13 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     time_offset = last.time;
                 }
                 aggregated_steps.extend(offset_steps);
-                continuation_magnetization = Some(stage_result.final_magnetization.clone());
-                continuation_completion = stage_result.completion.clone();
-                continuation_source = Some(continuation_source_from_backend_plan(
-                    &execution_plan.backend_plan,
-                ));
+                if !matches!(&execution_plan.backend_plan, BackendPlanIR::FemWaveguideOrbit(_)) {
+                    continuation_magnetization = Some(stage_result.final_magnetization.clone());
+                    continuation_completion = stage_result.completion.clone();
+                    continuation_source = Some(continuation_source_from_backend_plan(
+                        &execution_plan.backend_plan,
+                    ));
+                }
                 interactive_stage_index += 1;
 
                 let cancelled_at_unix_ms = unix_time_millis()?;
@@ -14937,7 +14982,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     | BackendPlanIR::FdmFrequencyResponse(_)
                     | BackendPlanIR::Fem(_)
                     | BackendPlanIR::FemEigen(_)
-                    | BackendPlanIR::FemFrequencyResponse(_) => [0, 0, 0],
+                    | BackendPlanIR::FemFrequencyResponse(_)
+                    | BackendPlanIR::FemWaveguideOrbit(_) => [0, 0, 0],
                 };
                 let fem_mesh_generation_id = stage_fem_mesh_asset
                     .as_ref()
@@ -15025,11 +15071,13 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 time_offset = last.time;
             }
             aggregated_steps.extend(offset_steps);
-            continuation_completion = stage_result.completion.clone();
-            continuation_magnetization = Some(stage_result.final_magnetization);
-            continuation_source = Some(continuation_source_from_backend_plan(
-                &execution_plan.backend_plan,
-            ));
+            if !matches!(&execution_plan.backend_plan, BackendPlanIR::FemWaveguideOrbit(_)) {
+                continuation_completion = stage_result.completion.clone();
+                continuation_magnetization = Some(stage_result.final_magnetization);
+                continuation_source = Some(continuation_source_from_backend_plan(
+                    &execution_plan.backend_plan,
+                ));
+            }
             interactive_stage_index += 1;
 
             let ready_at_unix_ms = unix_time_millis()?;

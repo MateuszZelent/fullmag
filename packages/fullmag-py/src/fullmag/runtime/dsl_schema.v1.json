@@ -19974,6 +19974,117 @@
         "build_fn"
       ]
     },
+    "fm.NonlinearDispersion": {
+      "aliases": [
+        "NonlinearDispersion"
+      ],
+      "domain": "stages",
+      "id": "fm.NonlinearDispersion",
+      "name": "NonlinearDispersion",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "positional_or_keyword",
+          "meaning": "Initial finite-cone angle around the scene magnetization direction (rad).",
+          "name": "seed_angle_rad",
+          "required": true,
+          "unit": "rad"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "positional_or_keyword",
+          "meaning": "Initial angular-frequency seed for the periodic orbit (rad/s).",
+          "name": "frequency_seed_rad_s",
+          "required": true,
+          "unit": "rad/s"
+        },
+        {
+          "annotation": "LLG",
+          "control": "expression",
+          "default_repr": "field(default_factory=LLG)",
+          "kind": "positional_or_keyword",
+          "meaning": "Dynamics parameter for NonlinearDispersion (LLG).",
+          "name": "dynamics",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Target action of the periodic orbit (J*s).",
+          "name": "action_target_j_s",
+          "required": false,
+          "unit": "J*s"
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 8,
+          "default_repr": "8",
+          "kind": "positional_or_keyword",
+          "meaning": "Harmonics parameter for NonlinearDispersion (int).",
+          "name": "harmonics",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Phase samples parameter for NonlinearDispersion (int | None).",
+          "name": "phase_samples",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Validation samples parameter for NonlinearDispersion (int | None).",
+          "name": "validation_samples",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 64,
+          "default_repr": "64",
+          "kind": "positional_or_keyword",
+          "meaning": "Output phase count parameter for NonlinearDispersion (int).",
+          "name": "output_phase_count",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1e-08,
+          "default_repr": "1e-08",
+          "kind": "positional_or_keyword",
+          "meaning": "Llg residual rtol parameter for NonlinearDispersion (float).",
+          "name": "llg_residual_rtol",
+          "required": false
+        },
+        {
+          "annotation": "WaveguideOrbit | Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Waveguide parameter for NonlinearDispersion (WaveguideOrbit | Mapping[str, object] | None).",
+          "name": "waveguide",
+          "required": false
+        }
+      ],
+      "summary": "Conservative nonlinear periodic-orbit study using HBM or waveguide Bloch dynamics.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.NormalCurrentElectrode": {
       "aliases": [
         "NormalCurrentElectrode"
@@ -22434,7 +22545,7 @@
           "validation": "interaction list; duplicate legality checked"
         },
         {
-          "annotation": "FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | FrequencyResponse | Hysteresis | IvSweep | BiasCurrentSweep | RfFrequencySweep | None",
+          "annotation": "FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | NonlinearDispersion | FrequencyResponse | Hysteresis | IvSweep | BiasCurrentSweep | RfFrequencySweep | None",
           "control": "expression",
           "default_repr": "None",
           "kind": "positional_or_keyword",
@@ -30116,6 +30227,77 @@
         }
       ],
       "summary": "Deterministic 2D columnar Voronoi granular parameter generator for polycrystalline stacks.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.WaveguideOrbit": {
+      "aliases": [
+        "WaveguideOrbit"
+      ],
+      "domain": "stages",
+      "id": "fm.WaveguideOrbit",
+      "name": "WaveguideOrbit",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "Mapping[str, object]",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "Frame parameter for WaveguideOrbit (Mapping[str, object]).",
+          "name": "frame",
+          "required": true
+        },
+        {
+          "annotation": "Mapping[str, object]",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "Cross section mesh parameter for WaveguideOrbit (Mapping[str, object]).",
+          "name": "cross_section_mesh",
+          "required": true
+        },
+        {
+          "annotation": "Sequence[float]",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "K vector rad per m parameter for WaveguideOrbit (rad/m).",
+          "name": "k_vector_rad_per_m",
+          "required": true,
+          "unit": "rad/m"
+        },
+        {
+          "annotation": "Sequence[Sequence[float]]",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "Reference m xyz parameter for WaveguideOrbit (Sequence[Sequence[float]]).",
+          "name": "reference_m_xyz",
+          "required": true
+        },
+        {
+          "annotation": "Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Magnetostatic bc parameter for WaveguideOrbit (Mapping[str, object] | None).",
+          "name": "magnetostatic_bc",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "scientific_number",
+          "default_repr": "None",
+          "exclusive_min": true,
+          "kind": "positional_or_keyword",
+          "meaning": "Action target j s per m parameter for WaveguideOrbit (J*s/m).",
+          "min": 0.0,
+          "name": "action_target_j_s_per_m",
+          "required": false,
+          "unit": "J*s/m"
+        }
+      ],
+      "summary": "Strict authoring request for a 2.5D nonlinear waveguide orbit.",
       "surface": [
         "study",
         "flat",
@@ -48981,6 +49163,133 @@
         "build_fn"
       ]
     },
+    "study.stages.add_nonlinear_dispersion": {
+      "aliases": [
+        "StudyStagesBuilder.add_nonlinear_dispersion"
+      ],
+      "domain": "stages",
+      "id": "study.stages.add_nonlinear_dispersion",
+      "name": "add_nonlinear_dispersion",
+      "owner": "StudyStagesBuilder",
+      "params": [
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unique identifier for this study stage in the execution pipeline.",
+          "name": "stage_id",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Initial finite-cone angle around the scene magnetization direction (rad).",
+          "min": 0.0,
+          "name": "seed_angle_rad",
+          "required": true,
+          "unit": "rad"
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Initial angular-frequency seed for the periodic orbit (rad/s).",
+          "min": 0.0,
+          "name": "frequency_seed_rad_s",
+          "required": true,
+          "unit": "rad/s"
+        },
+        {
+          "annotation": "float | None",
+          "control": "scientific_number",
+          "default_repr": "None",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Target action of the periodic orbit (J*s).",
+          "min": 0.0,
+          "name": "action_target_j_s",
+          "required": false,
+          "unit": "J*s"
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 8,
+          "default_repr": "8",
+          "kind": "keyword_only",
+          "meaning": "Harmonics parameter for study.stages.add_nonlinear_dispersion (int).",
+          "min": 1.0,
+          "name": "harmonics",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Phase samples parameter for study.stages.add_nonlinear_dispersion (int | None).",
+          "min": 1.0,
+          "name": "phase_samples",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Validation samples parameter for study.stages.add_nonlinear_dispersion (int | None).",
+          "min": 1.0,
+          "name": "validation_samples",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 64,
+          "default_repr": "64",
+          "kind": "keyword_only",
+          "meaning": "Output phase count parameter for study.stages.add_nonlinear_dispersion (int).",
+          "min": 1.0,
+          "name": "output_phase_count",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "default": 1e-08,
+          "default_repr": "1e-08",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Llg residual rtol parameter for study.stages.add_nonlinear_dispersion (float).",
+          "min": 0.0,
+          "name": "llg_residual_rtol",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "WaveguideOrbit | Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Waveguide parameter for study.stages.add_nonlinear_dispersion (WaveguideOrbit | Mapping[str, object] | None).",
+          "name": "waveguide",
+          "required": false
+        }
+      ],
+      "summary": "Add a conservative nonlinear periodic-orbit stage.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
     "study.stages.add_relax": {
       "aliases": [
         "StudyStagesBuilder.add_relax"
@@ -50828,7 +51137,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:1969",
+      "description": "Enum choices from fullmag/model/problem.py:1970",
       "id": "BackendTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -50884,7 +51193,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2163",
+      "description": "Enum choices from fullmag/model/problem.py:2164",
       "id": "DeviceTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -50914,7 +51223,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:1963",
+      "description": "Enum choices from fullmag/model/problem.py:1964",
       "id": "ExecutionMode",
       "labels": {
         "extended": "Extended",
@@ -50928,7 +51237,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:1976",
+      "description": "Enum choices from fullmag/model/problem.py:1977",
       "id": "ExecutionPrecision",
       "labels": {
         "double": "Double (FP64)",
@@ -50940,7 +51249,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:256",
+      "description": "Promoted choices from fullmag/world.py:258",
       "id": "FIELD_COMPONENT",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -50956,7 +51265,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:1981",
+      "description": "Enum choices from fullmag/model/problem.py:1982",
       "id": "FdmPrecisionPolicy",
       "labels": {
         "full_double": "Full Double (FP64)",
@@ -50984,7 +51293,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:253",
+      "description": "Promoted choices from fullmag/world.py:255",
       "id": "GEOMETRY_SCOPE",
       "labels": {
         "full": "Full boundary correction",
@@ -51062,7 +51371,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_FORMATS": {
-      "description": "Promoted choices from fullmag/model/study.py:472",
+      "description": "Promoted choices from fullmag/model/study.py:475",
       "id": "SUPPORTED_AUTOSAVE_FORMATS",
       "labels": {
         "hdf5": "HDF5 Archive",
@@ -51076,7 +51385,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_LAYOUTS": {
-      "description": "Promoted choices from fullmag/model/study.py:471",
+      "description": "Promoted choices from fullmag/model/study.py:474",
       "id": "SUPPORTED_AUTOSAVE_LAYOUTS",
       "labels": {
         "continuous": "Continuous Timeline",
@@ -51166,7 +51475,7 @@
       ]
     },
     "SUPPORTED_EIGEN_DAMPING_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:57",
+      "description": "Promoted choices from fullmag/model/study.py:60",
       "id": "SUPPORTED_EIGEN_DAMPING_POLICIES",
       "labels": {
         "ignore": "Ignore Damping (Conservative)",
@@ -51178,7 +51487,7 @@
       ]
     },
     "SUPPORTED_EIGEN_NORMALIZATIONS": {
-      "description": "Promoted choices from fullmag/model/study.py:56",
+      "description": "Promoted choices from fullmag/model/study.py:59",
       "id": "SUPPORTED_EIGEN_NORMALIZATIONS",
       "labels": {
         "unit_l2": "Unit L2 Norm",
@@ -51190,7 +51499,7 @@
       ]
     },
     "SUPPORTED_EIGEN_OPERATORS": {
-      "description": "Promoted choices from fullmag/model/study.py:53",
+      "description": "Promoted choices from fullmag/model/study.py:56",
       "id": "SUPPORTED_EIGEN_OPERATORS",
       "labels": {
         "full_2x2": "Full 2x2 Linearized Operator",
@@ -51202,7 +51511,7 @@
       ]
     },
     "SUPPORTED_EIGEN_TARGETS": {
-      "description": "Promoted choices from fullmag/model/study.py:54",
+      "description": "Promoted choices from fullmag/model/study.py:57",
       "id": "SUPPORTED_EIGEN_TARGETS",
       "labels": {
         "frequency_window": "Frequency Window",
@@ -51216,7 +51525,7 @@
       ]
     },
     "SUPPORTED_ELASTIC_KINEMATICS": {
-      "description": "Promoted choices from fullmag/model/study.py:69",
+      "description": "Promoted choices from fullmag/model/study.py:72",
       "id": "SUPPORTED_ELASTIC_KINEMATICS",
       "labels": {
         "green_lagrange": "Green Lagrange",
@@ -51228,7 +51537,7 @@
       ]
     },
     "SUPPORTED_EQUILIBRIUM_SOURCES": {
-      "description": "Promoted choices from fullmag/model/study.py:55",
+      "description": "Promoted choices from fullmag/model/study.py:58",
       "id": "SUPPORTED_EQUILIBRIUM_SOURCES",
       "labels": {
         "artifact": "Artifact",
@@ -51242,7 +51551,7 @@
       ]
     },
     "SUPPORTED_FIELD_ORIENTATION_PRESETS": {
-      "description": "Promoted choices from fullmag/model/study.py:357",
+      "description": "Promoted choices from fullmag/model/study.py:360",
       "id": "SUPPORTED_FIELD_ORIENTATION_PRESETS",
       "labels": {
         "in_plane_x": "In-Plane (+x)",
@@ -51258,7 +51567,7 @@
       ]
     },
     "SUPPORTED_FIELD_SEGMENT_ENDPOINT_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:172",
+      "description": "Promoted choices from fullmag/model/study.py:175",
       "id": "SUPPORTED_FIELD_SEGMENT_ENDPOINT_POLICIES",
       "labels": {
         "include_both": "Include Both",
@@ -51272,7 +51581,7 @@
       ]
     },
     "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS": {
-      "description": "Promoted choices from fullmag/model/study.py:219",
+      "description": "Promoted choices from fullmag/model/study.py:222",
       "id": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -51290,7 +51599,7 @@
       ]
     },
     "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS": {
-      "description": "Promoted choices from fullmag/model/study.py:207",
+      "description": "Promoted choices from fullmag/model/study.py:210",
       "id": "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -51316,7 +51625,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_BRANCH_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:375",
+      "description": "Promoted choices from fullmag/model/study.py:378",
       "id": "SUPPORTED_HYSTERESIS_BRANCH_MODES",
       "labels": {
         "major_loop": "Major Hysteresis Loop",
@@ -51332,7 +51641,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS": {
-      "description": "Promoted choices from fullmag/model/study.py:368",
+      "description": "Promoted choices from fullmag/model/study.py:371",
       "id": "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS",
       "labels": {
         "as_authored": "As Authored",
@@ -51350,7 +51659,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES": {
-      "description": "Promoted choices from fullmag/model/study.py:363",
+      "description": "Promoted choices from fullmag/model/study.py:366",
       "id": "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES",
       "labels": {
         "easy_axis": "Easy Axis",
@@ -51364,7 +51673,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:381",
+      "description": "Promoted choices from fullmag/model/study.py:384",
       "id": "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES",
       "labels": {
         "branch_only": "Branch Only",
@@ -51378,7 +51687,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION": {
-      "description": "Promoted choices from fullmag/model/study.py:386",
+      "description": "Promoted choices from fullmag/model/study.py:389",
       "id": "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION",
       "labels": {
         "every_n": "Every N",
@@ -51444,7 +51753,7 @@
       ]
     },
     "SUPPORTED_MAGNETOSTATIC_BCS": {
-      "description": "Promoted choices from fullmag/model/study.py:169",
+      "description": "Promoted choices from fullmag/model/study.py:172",
       "id": "SUPPORTED_MAGNETOSTATIC_BCS",
       "labels": {
         "floquet_airbox": "Floquet-Bloch Airbox",
@@ -51460,7 +51769,7 @@
       ]
     },
     "SUPPORTED_MECHANICAL_SCHEMES": {
-      "description": "Promoted choices from fullmag/model/study.py:61",
+      "description": "Promoted choices from fullmag/model/study.py:64",
       "id": "SUPPORTED_MECHANICAL_SCHEMES",
       "labels": {
         "auto": "Auto (recommended)",
@@ -51480,7 +51789,7 @@
       ]
     },
     "SUPPORTED_MECHANICAL_SOLVERS": {
-      "description": "Promoted choices from fullmag/model/study.py:60",
+      "description": "Promoted choices from fullmag/model/study.py:63",
       "id": "SUPPORTED_MECHANICAL_SOLVERS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -51508,7 +51817,7 @@
       ]
     },
     "SUPPORTED_RELAXATION_ALGORITHMS": {
-      "description": "Promoted choices from fullmag/model/study.py:37",
+      "description": "Promoted choices from fullmag/model/study.py:40",
       "id": "SUPPORTED_RELAXATION_ALGORITHMS",
       "labels": {
         "llg_overdamped": "LLG Overdamped Dynamics",
@@ -51524,7 +51833,7 @@
       ]
     },
     "SUPPORTED_RELAX_MECHANICS": {
-      "description": "Promoted choices from fullmag/model/study.py:58",
+      "description": "Promoted choices from fullmag/model/study.py:61",
       "id": "SUPPORTED_RELAX_MECHANICS",
       "labels": {
         "none": "None",
@@ -51538,7 +51847,7 @@
       ]
     },
     "SUPPORTED_RUN_MECHANICS": {
-      "description": "Promoted choices from fullmag/model/study.py:59",
+      "description": "Promoted choices from fullmag/model/study.py:62",
       "id": "SUPPORTED_RUN_MECHANICS",
       "labels": {
         "elastodynamics": "Full Elastodynamics",
@@ -51554,7 +51863,7 @@
       ]
     },
     "SUPPORTED_SATURATION_FAILURE_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:203",
+      "description": "Promoted choices from fullmag/model/study.py:206",
       "id": "SUPPORTED_SATURATION_FAILURE_POLICIES",
       "labels": {
         "continue_with_warning": "Continue With Warning",
@@ -51566,7 +51875,7 @@
       ]
     },
     "SUPPORTED_SETTLE_APPLIES_TO": {
-      "description": "Promoted choices from fullmag/model/study.py:179",
+      "description": "Promoted choices from fullmag/model/study.py:182",
       "id": "SUPPORTED_SETTLE_APPLIES_TO",
       "labels": {
         "all_points": "All Points",
@@ -51592,7 +51901,7 @@
       ]
     },
     "SUPPORTED_SETTLE_APPLIES_TO_OBJECT_KINDS": {
-      "description": "Promoted choices from fullmag/model/study.py:190",
+      "description": "Promoted choices from fullmag/model/study.py:193",
       "id": "SUPPORTED_SETTLE_APPLIES_TO_OBJECT_KINDS",
       "labels": {
         "all_points": "All Points",
@@ -51622,7 +51931,7 @@
       ]
     },
     "SUPPORTED_SETTLE_NON_CONVERGENCE_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:173",
+      "description": "Promoted choices from fullmag/model/study.py:176",
       "id": "SUPPORTED_SETTLE_NON_CONVERGENCE_POLICIES",
       "labels": {
         "continue_with_warning": "Continue With Warning",
@@ -51638,7 +51947,7 @@
       ]
     },
     "SUPPORTED_SETTLE_STOP_CRITERIA": {
-      "description": "Promoted choices from fullmag/model/study.py:194",
+      "description": "Promoted choices from fullmag/model/study.py:197",
       "id": "SUPPORTED_SETTLE_STOP_CRITERIA",
       "labels": {
         "energy_delta_below": "Energy Delta Below",
@@ -51658,7 +51967,7 @@
       ]
     },
     "SUPPORTED_SETTLE_STOP_CRITERIA_GROUPS": {
-      "description": "Promoted choices from fullmag/model/study.py:202",
+      "description": "Promoted choices from fullmag/model/study.py:205",
       "id": "SUPPORTED_SETTLE_STOP_CRITERIA_GROUPS",
       "labels": {
         "all_of": "All Of",
@@ -51670,7 +51979,7 @@
       ]
     },
     "SUPPORTED_SPIN_WAVE_BCS": {
-      "description": "Promoted choices from fullmag/model/study.py:168",
+      "description": "Promoted choices from fullmag/model/study.py:171",
       "id": "SUPPORTED_SPIN_WAVE_BCS",
       "labels": {
         "floquet": "Floquet",
@@ -51688,7 +51997,7 @@
       ]
     },
     "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES": {
-      "description": "Promoted choices from fullmag/model/study.py:411",
+      "description": "Promoted choices from fullmag/model/study.py:414",
       "id": "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES",
       "labels": {
         "dt": "Dt",
@@ -51792,7 +52101,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:244",
+      "description": "Promoted choices from fullmag/world.py:246",
       "id": "SURFACE_COLOR_SOURCE",
       "labels": {
         "colormap": "Colormap",
@@ -51814,7 +52123,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:255",
+      "description": "Promoted choices from fullmag/world.py:257",
       "id": "VECTOR_COLOR_MODE",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -51834,7 +52143,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:254",
+      "description": "Promoted choices from fullmag/world.py:256",
       "id": "VECTOR_DOMAIN",
       "labels": {
         "airbox_only": "Airbox Only",
@@ -51850,7 +52159,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:243",
+      "description": "Promoted choices from fullmag/world.py:245",
       "id": "VISUALIZATION_MODE",
       "labels": {
         "points": "Point Cloud",
@@ -52155,6 +52464,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "8f09fc51083a7848c654655a522a4b10bebc16fb49186c09a4779eb238ca89a4",
+  "schema_sha256": "1b06df4f9e43e1952993046c1e15e01bb5777332713ba6e87205939ef4996d62",
   "schema_version": "dsl_schema.v1"
 }

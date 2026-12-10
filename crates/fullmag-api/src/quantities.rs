@@ -219,7 +219,9 @@ fn scalar_metric_is_active(plan: Option<&ExecutionPlanIR>, metric_key: &str) -> 
                 || plan.layers.iter().any(|layer| layer.rotated_interfacial_dmi.is_some()),
             _ => true,
         },
-        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => false,
+        BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
+        | BackendPlanIR::FemWaveguideOrbit(_) => false,
     }
 }
 
@@ -285,6 +287,7 @@ fn plan_is_rotated_dmi_only(plan: &ExecutionPlanIR) -> bool {
         | BackendPlanIR::FemFrequencyResponse(_)
         | BackendPlanIR::FdmEigen(_)
         | BackendPlanIR::FdmFrequencyResponse(_)
+        | BackendPlanIR::FemWaveguideOrbit(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_) => false,
     }
 }
@@ -309,6 +312,7 @@ pub(crate) fn extract_fem_mesh_from_metadata(metadata: &SharedJson) -> Option<Fe
         | BackendPlanIR::FdmMultilayer(_)
         | BackendPlanIR::FdmEigen(_)
         | BackendPlanIR::FdmFrequencyResponse(_)
+        | BackendPlanIR::FemWaveguideOrbit(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_) => None,
     }
 }

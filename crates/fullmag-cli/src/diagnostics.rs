@@ -465,6 +465,7 @@ pub(crate) fn diagnose_initial_backend_plan(
                 magnetization_is_uniform(&plan.equilibrium_magnetization),
             )
         }
+        BackendPlanIR::FemWaveguideOrbit(_) => Ok(InitialStateDiagnostic::default()),
         BackendPlanIR::FemFrequencyResponse(plan) => {
             if plan.is_elastic_only() {
                 return Ok(InitialStateDiagnostic::default());
