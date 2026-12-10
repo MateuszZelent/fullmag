@@ -25,7 +25,7 @@ from ._mesh_features import AIR_GAP_CELLS, MAGNETIC_LAYER_CELLS, discover_featur
 from ._mesh_targets import SharedDomainBuildReport, _resolve_requested_partition_hmaxs
 
 
-ALGORITHM = "fullmag.automatic-fem-mesh.v4"
+ALGORITHM = "fullmag.automatic-fem-mesh.v5"
 GROWTH_PROFILES = (1.50, 1.30, 1.15)
 MAX_PROFILE_ATTEMPTS = 3
 DEFAULT_FIELD_ATOL = 1000.0

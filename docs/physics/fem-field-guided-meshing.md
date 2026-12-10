@@ -239,6 +239,21 @@ selects the first box meeting the reported cutoff budget. Its probe regions
 are the sampled magnetic bodies and detected clearances. Planar monitors
 sample the resulting domain and can include empty pixels outside it.
 
+Every boundary face contributes its flux to the cell-centred system.
+A cell at an edge receives two contributions and one at a corner receives
+three, with the corresponding normal and face area in each term. An affine
+reference potential checks the recovered correction gradient throughout
+an anisotropic box for both boundary conditions.
+
+The size decision minimizes volume within the ordered family of boxes.
+Each axis starts at the larger of its requested clearance and one eighth of
+the largest magnetic span. The trial multipliers are 1, 2, 4, 8 and 16.
+All side lengths increase, so the first box passing every probe region has
+the least volume among the passing trials. This argument requires no
+monotonicity of the field error. The difference between the two grid
+resolutions estimates discretization uncertainty. A certified error bound
+on the continuum solution would require a separate estimate.
+
 The authored `max_dofs` limits each candidate's P2 potential space and is
 recorded as `max_potential_dofs`. The harmonic estimator has its own limit
 of 100,000 finite-volume cells, recorded as `extent.max_dofs`. Each box

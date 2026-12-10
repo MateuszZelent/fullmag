@@ -209,19 +209,19 @@ def _solve_harmonic(
     flat_size = int(np.prod(counts))
     diagonal = np.zeros(tuple(counts), dtype=np.float64)
     rhs = np.zeros(tuple(counts), dtype=np.float64)
-    diag_flat = diagonal.ravel()
-    rhs_flat = rhs.ravel()
-
     if boundary == "dirichlet":
-        coefficient = layout.areas_m2 / layout.half_spacing_m
-        diag_flat[layout.cell_ids] += coefficient
-        rhs_flat[layout.cell_ids] += coefficient * (-phi_boundary)
+        face_diagonal = layout.areas_m2 / layout.half_spacing_m
+        face_rhs = -face_diagonal * phi_boundary
     else:
         assert beta_per_m is not None
         denominator = 1.0 + beta_per_m * layout.half_spacing_m
         g = np.einsum("pi,pi->p", h_boundary, layout.normals) - beta_per_m * phi_boundary
-        diag_flat[layout.cell_ids] += layout.areas_m2 * beta_per_m / denominator
-        rhs_flat[layout.cell_ids] += layout.areas_m2 * g / denominator
+        face_diagonal = layout.areas_m2 * beta_per_m / denominator
+        face_rhs = layout.areas_m2 * g / denominator
+
+    # Edge and corner cells occur once per incident boundary face.
+    np.add.at(diagonal.ravel(), layout.cell_ids, face_diagonal)
+    np.add.at(rhs.ravel(), layout.cell_ids, face_rhs)
 
     conductances: list[tuple[int, float]] = []
     for axis in range(3):
