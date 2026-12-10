@@ -36,6 +36,13 @@ pub(crate) struct StageRecoveryNotice {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_completed_stage_kind: Option<String>,
     pub can_retry: bool,
+    /// Last verified absolute accepted step in the failed worker attempt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_step: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_time_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_unavailable_reason: Option<String>,
 }
@@ -46,6 +53,9 @@ pub(crate) struct StageRecoveryRetryRequest {
     pub run_id: String,
     pub failure_id: String,
     pub expected_catalog_revision: u64,
+    /// Omit for a stage restart. A digest authorizes only this exact saved state.
+    #[serde(default)]
+    pub resume_checkpoint_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, ToSchema)]

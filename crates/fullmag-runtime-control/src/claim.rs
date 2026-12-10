@@ -224,7 +224,7 @@ fn commit_claimed_task_admission_with<'a>(
             claim.task_id.as_str(),
         )?,
     };
-    validate_claimed_task_resource(claim, &dependencies)?;
+    validate_claimed_task_resource(store, claim, &dependencies)?;
     let retry_queue_epoch = durable_task.ownership_epoch.is_some_and(|prior_epoch| {
         prior_epoch
             .checked_add(1)
@@ -318,10 +318,13 @@ pub(crate) fn claimed_task_resource_compatibility_from_snapshot(
     accepted: &crate::study::AcceptedStudySnapshot,
 ) -> Result<ClaimedTaskResourceCompatibility> {
     crate::study::require_current_accepted_study_intent(store, accepted)?;
-    claimed_task_resource_compatibility_for_snapshot(claim, &accepted.run.specification, accepted)
+    claimed_task_resource_compatibility_for_snapshot(
+        store, claim, &accepted.run.specification, accepted,
+    )
 }
 
 fn claimed_task_resource_compatibility_for_snapshot(
+    store: &SessionStore,
     claim: &TaskClaim,
     specification: &fullmag_application::RunSpecification,
     accepted: &crate::study::AcceptedStudySnapshot,
@@ -410,8 +413,77 @@ fn claimed_task_resource_compatibility_for_snapshot(
                 )));
             }
         }
+        return checkpoint_retry_resource_compatibility(store, claim);
     }
     Ok(compatibility)
+}
+
+fn checkpoint_retry_resource_compatibility(
+    store: &SessionStore,
+    claim: &TaskClaim,
+) -> Result<ClaimedTaskResourceCompatibility> {
+    if claim.ownership_epoch.value() == 1 {
+        return Ok(ClaimedTaskResourceCompatibility::Compatible);
+    }
+    let run_id = claim.run_id.as_str();
+    let mut decisions = store
+        .list_retry_decisions(run_id)?
+        .into_iter()
+        .filter(|decision| {
+            decision.task_id == claim.task_id.as_str()
+                && decision.ownership_epoch.checked_add(1) == Some(claim.ownership_epoch.value())
+        });
+    let decision = decisions.next();
+    if decisions.next().is_some() {
+        bail!("ambiguous checkpoint retry history");
+    }
+    let Some(decision) = decision.filter(|decision| decision.resume_checkpoint_sha256.is_some()) else {
+        return Ok(ClaimedTaskResourceCompatibility::Compatible);
+    };
+    let mut receipts = store
+        .list_worker_process_exit_receipts(run_id)?
+        .into_iter()
+        .filter(|receipt| {
+            receipt.task_id == decision.task_id
+                && receipt.attempt_id == decision.attempt_id
+                && receipt.ownership_epoch == decision.ownership_epoch
+        });
+    let receipt = receipts
+        .next()
+        .context("missing checkpoint retry process-exit receipt")?;
+    if receipts.next().is_some() {
+        bail!("ambiguous checkpoint retry process-exit evidence");
+    }
+    let prior = store
+        .read_resource_lease(run_id, &receipt.resource_id, &receipt.lease_token)?
+        .context("missing checkpoint retry resource lease")?;
+    if prior.state != FmsResourceLeaseState::Released
+        || prior.task_id != decision.task_id
+        || prior.attempt_id != decision.attempt_id
+        || prior.ownership_epoch != decision.ownership_epoch
+    {
+        bail!("checkpoint retry resource lease does not match the released attempt");
+    }
+
+    Ok(if checkpoint_retry_resource_matches(prior.kind, &prior.resource_id, &claim.lease) {
+        ClaimedTaskResourceCompatibility::Compatible
+    } else {
+        ClaimedTaskResourceCompatibility::Incompatible(
+            "checkpoint retry requires the original execution device and GPU resource".into(),
+        )
+    })
+}
+
+fn checkpoint_retry_resource_matches(
+    prior_kind: FmsResourceKind,
+    prior_id: &str,
+    offered: &ResourceLease,
+) -> bool {
+    match (prior_kind, &offered.kind) {
+        (FmsResourceKind::Cpu, ResourceKind::Cpu) => true,
+        (FmsResourceKind::Gpu, ResourceKind::Gpu) => offered.resource_id == prior_id,
+        _ => false,
+    }
 }
 
 fn resource_budget_meets_requested_minimum(
@@ -425,6 +497,7 @@ fn resource_budget_meets_requested_minimum(
 }
 
 fn validate_claimed_task_resource(
+    store: &SessionStore,
     claim: &TaskClaim,
     dependencies: &crate::study_completion::PreparedTaskDependencies<'_>,
 ) -> Result<()> {
@@ -435,6 +508,7 @@ fn validate_claimed_task_resource(
         .accepted_study()
         .context("accepted run has no immutable study object")?;
     match claimed_task_resource_compatibility_for_snapshot(
+        store,
         claim,
         &accepted.run.specification,
         accepted,
@@ -511,7 +585,20 @@ mod tests {
         resource_budget_meets_requested_minimum, solver_resource_compatibility,
         ClaimedTaskResourceCompatibility,
     };
-    use fullmag_application::{RequestedResourceBudget, ResourceBudget, ResourceKind};
+    use fullmag_application::{RequestedResourceBudget, ResourceBudget, ResourceKind, ResourceLease};
+    use fullmag_session::FmsResourceKind;
+
+    #[test]
+    fn checkpoint_retry_keeps_the_device_and_the_original_gpu() {
+        let gpu_a = ResourceLease::new("gpu-a", ResourceKind::Gpu, budget(100, 1, 1, 1)).unwrap();
+        let gpu_b = ResourceLease::new("gpu-b", ResourceKind::Gpu, budget(100, 1, 1, 1)).unwrap();
+        let cpu = ResourceLease::new("cpu-b", ResourceKind::Cpu, budget(100, 1, 0, 1)).unwrap();
+        assert!(super::checkpoint_retry_resource_matches(FmsResourceKind::Gpu, "gpu-a", &gpu_a));
+        assert!(!super::checkpoint_retry_resource_matches(FmsResourceKind::Gpu, "gpu-a", &gpu_b));
+        assert!(!super::checkpoint_retry_resource_matches(FmsResourceKind::Gpu, "gpu-a", &cpu));
+        assert!(!super::checkpoint_retry_resource_matches(FmsResourceKind::Cpu, "cpu-a", &gpu_a));
+        assert!(super::checkpoint_retry_resource_matches(FmsResourceKind::Cpu, "cpu-a", &cpu));
+    }
 
     fn budget(
         cpu_millis: u64,

@@ -78,6 +78,7 @@ fn configured_field_artifact_storage() -> Result<FieldArtifactStorage, RunError>
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ArtifactPipelineSummary {
+    pub solver_resume: Option<crate::solver_recovery::ResumeProvenance>,
     pub scalar_rows_written: usize,
     pub field_snapshots_written: usize,
     pub writer_jobs_completed: usize,
@@ -415,14 +416,11 @@ impl ArtifactJob {
 
 #[derive(Clone)]
 pub(crate) struct ArtifactPipelineSender {
+    pub(crate) solver_recovery: Option<crate::solver_recovery::StepRecovery>,
     tx: SyncSender<ArtifactJob>,
     queue_depth: Arc<AtomicUsize>,
     diagnostics: Arc<ArtifactPipelineDiagnosticsState>,
     physics_execution_context: Option<crate::physics_graph_execution::PhysicsGraphExecutionContext>,
-    #[cfg_attr(
-        not(any(feature = "fem-native", test)),
-        expect(dead_code, reason = "native FEM reads the stage autosave table schedule")
-    )]
     has_physical_time_stage_autosave_table: bool,
     #[cfg(any(feature = "cuda", feature = "fem-native"))]
     accepted_step_fields: Arc<Vec<(String, u64)>>,
@@ -450,10 +448,6 @@ impl ArtifactPipelineSender {
         !self.accepted_step_fields.is_empty()
     }
 
-    #[cfg_attr(
-        not(any(feature = "cuda", feature = "fem-native", test)),
-        expect(dead_code, reason = "CUDA and native FEM consumers inspect accepted-step autosave schedules")
-    )]
     pub(crate) fn has_accepted_step_autosave_schedules(&self) -> bool {
         let has_field_schedule = {
             #[cfg(any(feature = "cuda", feature = "fem-native"))]
@@ -475,10 +469,6 @@ impl ArtifactPipelineSender {
         }
     }
 
-    #[cfg_attr(
-        not(any(feature = "fem-native", test)),
-        expect(dead_code, reason = "native FEM checks for a physical-time stage autosave table")
-    )]
     pub(crate) fn has_physical_time_stage_autosave_table(&self) -> bool {
         self.has_physical_time_stage_autosave_table
     }
@@ -1089,6 +1079,7 @@ impl ArtifactPipeline {
 
     pub(crate) fn sender(&self) -> ArtifactPipelineSender {
         ArtifactPipelineSender {
+            solver_recovery: None,
             tx: self
                 .tx
                 .as_ref()
@@ -1501,6 +1492,11 @@ pub(crate) struct ArtifactRecorder {
 }
 
 impl ArtifactRecorder {
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn solver_recovery(&self) -> Option<crate::solver_recovery::StepRecovery> {
+        self.pipeline.as_ref()?.solver_recovery.clone()
+    }
+
     pub(crate) fn requests_vortex_core(&self) -> bool {
         self.pipeline
             .as_ref()
@@ -3812,6 +3808,7 @@ mod tests {
         initial_depth: usize,
     ) -> ArtifactPipelineSender {
         ArtifactPipelineSender {
+            solver_recovery: None,
             tx,
             queue_depth: Arc::new(AtomicUsize::new(initial_depth)),
             diagnostics: Arc::new(ArtifactPipelineDiagnosticsState::default()),

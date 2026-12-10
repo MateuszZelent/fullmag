@@ -1706,6 +1706,7 @@ fn retry_decision_for_candidate(
         task_id: task_id.as_str().into(),
         attempt_id: candidate.attempt_id.clone(),
         ownership_epoch: candidate.ownership_epoch,
+        resume_checkpoint_sha256: None,
         trigger: fullmag_session::FmsRetryTrigger::ExplicitOperatorRequest,
         action: fullmag_session::FmsRetryAction::Retry,
         reason: "explicit local operator retry".into(),
@@ -1770,6 +1771,17 @@ pub(crate) fn retry_run_task_in_store(
     task_id: &TaskId,
     request: &ProjectRunTaskRetryRequest,
 ) -> Result<(StatusCode, ProjectRunTaskRetryResource), ApiError> {
+    retry_run_task_with_checkpoint_in_store(store, project_id, run_id, task_id, request, None)
+}
+
+pub(crate) fn retry_run_task_with_checkpoint_in_store(
+    store: &fullmag_session::SessionStore,
+    project_id: &ProjectId,
+    run_id: &RunId,
+    task_id: &TaskId,
+    request: &ProjectRunTaskRetryRequest,
+    resume_checkpoint_sha256: Option<&str>,
+) -> Result<(StatusCode, ProjectRunTaskRetryResource), ApiError> {
     TaskId::parse(request.retry_id.clone())
         .map_err(|error| ApiError::bad_request(format!("invalid retry_id: {error}")))?;
     if request.expected_catalog_revision == 0 {
@@ -1800,6 +1812,7 @@ pub(crate) fn retry_run_task_in_store(
         if existing.task_id != task_id.as_str()
             || existing.action != fullmag_session::FmsRetryAction::Retry
             || existing.trigger != fullmag_session::FmsRetryTrigger::ExplicitOperatorRequest
+            || existing.resume_checkpoint_sha256.as_deref() != resume_checkpoint_sha256
         {
             return Err(ApiError::conflict_with_code(
                 "run_task_retry_identity_conflict",
@@ -1887,7 +1900,9 @@ pub(crate) fn retry_run_task_in_store(
                 && decision.ownership_epoch == candidate.ownership_epoch
         });
     if let Some(existing) = prior_attempt_decision {
-        if existing.action != fullmag_session::FmsRetryAction::Retry {
+        if existing.action != fullmag_session::FmsRetryAction::Retry
+            || existing.resume_checkpoint_sha256.as_deref() != resume_checkpoint_sha256
+        {
             return Err(ApiError::conflict_with_code(
                 "run_task_retry_already_decided",
                 "a different durable decision already exists for the current attempt",
@@ -1933,7 +1948,8 @@ pub(crate) fn retry_run_task_in_store(
         ));
     }
 
-    let decision = retry_decision_for_candidate(run_id, task_id, &candidate, &request.retry_id);
+    let mut decision = retry_decision_for_candidate(run_id, task_id, &candidate, &request.retry_id);
+    decision.resume_checkpoint_sha256 = resume_checkpoint_sha256.map(str::to_owned);
     ensure_retry_terminal_proof(&store, &decision)?;
     if store
         .read_active_resource_lease_for_retry_decision(&decision)
@@ -2103,6 +2119,7 @@ mod materialization_store_tests {
             process_id: 123,
             process_start_token: None,
             status_success: false,
+            termination_evidence: None,
             exit_code: Some(1),
             timed_out: false,
             stop_requested: false,

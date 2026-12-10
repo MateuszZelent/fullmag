@@ -34,6 +34,8 @@ use crate::types::{FdmMultilayerStageTelemetry, RunError};
 #[cfg(feature = "cuda")]
 use crate::types::{LivePreviewField, LivePreviewRequest};
 #[cfg(feature = "cuda")]
+use serde::{Deserialize, Serialize};
+#[cfg(feature = "cuda")]
 use sha2::{Digest, Sha256};
 
 #[cfg(feature = "cuda")]
@@ -1218,6 +1220,400 @@ mod device;
 pub(crate) mod residency;
 #[cfg(feature = "cuda")]
 pub(crate) use device::DeviceInfo;
+
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeLlgCheckpointRecoveryV1 {
+    schema_version: u32,
+    info: NativeLlgCheckpointInfoV4Wire,
+    payload_sha256: [u8; 32],
+    next_dt_bits: u64,
+    horizon_bits: u64,
+}
+
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct NativeCheckpointExecutionIdentityV3Wire {
+    words: [u32; 22],
+}
+
+#[cfg(feature = "cuda")]
+impl NativeCheckpointExecutionIdentityV3Wire {
+    fn from_native(value: &ffi::fullmag_fdm_checkpoint_execution_identity_v3) -> Self {
+        Self {
+            words: [
+                value.abi_version,
+                value.struct_size,
+                value.requested_backend,
+                value.resolved_backend,
+                value.executed_backend,
+                value.requested_policy,
+                value.resolved_policy,
+                value.executed_policy,
+                value.requested_realization,
+                value.resolved_realization,
+                value.executed_realization,
+                value.requested_device,
+                value.resolved_device,
+                value.executed_device,
+                value.requested_precision,
+                value.resolved_precision,
+                value.executed_precision,
+                value.requested_integrator,
+                value.resolved_integrator,
+                value.executed_integrator,
+                value.device_ordinal as u32,
+                value.reserved0,
+            ],
+        }
+    }
+
+    fn into_native(self) -> ffi::fullmag_fdm_checkpoint_execution_identity_v3 {
+        let [
+            abi_version,
+            struct_size,
+            requested_backend,
+            resolved_backend,
+            executed_backend,
+            requested_policy,
+            resolved_policy,
+            executed_policy,
+            requested_realization,
+            resolved_realization,
+            executed_realization,
+            requested_device,
+            resolved_device,
+            executed_device,
+            requested_precision,
+            resolved_precision,
+            executed_precision,
+            requested_integrator,
+            resolved_integrator,
+            executed_integrator,
+            device_ordinal,
+            reserved0,
+        ] = self.words;
+        ffi::fullmag_fdm_checkpoint_execution_identity_v3 {
+            abi_version,
+            struct_size,
+            requested_backend,
+            resolved_backend,
+            executed_backend,
+            requested_policy,
+            resolved_policy,
+            executed_policy,
+            requested_realization,
+            resolved_realization,
+            executed_realization,
+            requested_device,
+            resolved_device,
+            executed_device,
+            requested_precision,
+            resolved_precision,
+            executed_precision,
+            requested_integrator,
+            resolved_integrator,
+            executed_integrator,
+            device_ordinal: device_ordinal as i32,
+            reserved0,
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct NativeWorkspaceDependencyIdentityV1Wire {
+    words: [u32; 12],
+    grid_spacing_bits: [u64; 3],
+    hashes: [[u8; 32]; 4],
+}
+
+#[cfg(feature = "cuda")]
+impl NativeWorkspaceDependencyIdentityV1Wire {
+    fn from_native(value: &ffi::fullmag_fdm_workspace_dependency_identity_v1) -> Self {
+        Self {
+            words: [
+                value.abi_version,
+                value.struct_size,
+                value.grid_nx,
+                value.grid_ny,
+                value.grid_nz,
+                value.fft_nx,
+                value.fft_ny,
+                value.fft_nz,
+                value.precision,
+                value.integrator,
+                value.periodic_axis_mask,
+                value.reserved0,
+            ],
+            grid_spacing_bits: [
+                value.grid_dx.to_bits(),
+                value.grid_dy.to_bits(),
+                value.grid_dz.to_bits(),
+            ],
+            hashes: [
+                value.mask_topology_sha256,
+                value.material_layout_sha256,
+                value.spectra_sha256,
+                value.dependency_sha256,
+            ],
+        }
+    }
+
+    fn into_native(self) -> ffi::fullmag_fdm_workspace_dependency_identity_v1 {
+        let [
+            abi_version,
+            struct_size,
+            grid_nx,
+            grid_ny,
+            grid_nz,
+            fft_nx,
+            fft_ny,
+            fft_nz,
+            precision,
+            integrator,
+            periodic_axis_mask,
+            reserved0,
+        ] = self.words;
+        let [grid_dx, grid_dy, grid_dz] = self.grid_spacing_bits.map(f64::from_bits);
+        let [
+            mask_topology_sha256,
+            material_layout_sha256,
+            spectra_sha256,
+            dependency_sha256,
+        ] = self.hashes;
+        ffi::fullmag_fdm_workspace_dependency_identity_v1 {
+            abi_version,
+            struct_size,
+            grid_nx,
+            grid_ny,
+            grid_nz,
+            fft_nx,
+            fft_ny,
+            fft_nz,
+            precision,
+            integrator,
+            periodic_axis_mask,
+            reserved0,
+            grid_dx,
+            grid_dy,
+            grid_dz,
+            mask_topology_sha256,
+            material_layout_sha256,
+            spectra_sha256,
+            dependency_sha256,
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct NativeLlgCheckpointInfoV4Wire {
+    words: [u32; 12],
+    counters_and_float_bits: [u64; 23],
+    execution_identity: NativeCheckpointExecutionIdentityV3Wire,
+    workspace_dependency_identity: NativeWorkspaceDependencyIdentityV1Wire,
+}
+
+#[cfg(feature = "cuda")]
+impl NativeLlgCheckpointInfoV4Wire {
+    fn from_native(value: &ffi::fullmag_fdm_llg_checkpoint_info_v4) -> Self {
+        Self {
+            words: [
+                value.schema_version,
+                value.struct_size,
+                value.array_mask,
+                value.reserved0,
+                value.rng_algorithm,
+                value.rng_realization,
+                value.fsal_valid,
+                value.abm_startup,
+                value.adaptive_enabled,
+                value.adaptive_has_previous_error,
+                value.fsal_integrator_identity,
+                value.fsal_precision_identity,
+            ],
+            counters_and_float_bits: [
+                value.cell_count,
+                value.payload_bytes,
+                value.step_count,
+                value.accepted_step_index,
+                value.accepted_state_revision,
+                value.current_time.to_bits(),
+                value.current_dt.to_bits(),
+                value.thermal_seed,
+                value.transport_attempt_generation,
+                value.rhs_source_revision,
+                value.rhs_field_revision,
+                value.rhs_transport_revision,
+                value.projection_policy_identity,
+                value.abm_last_dt.to_bits(),
+                value.adaptive_previous_error.to_bits(),
+                value.fsal_accepted_state_revision,
+                value.fsal_accepted_time_bits,
+                value.fsal_accepted_dt_bits,
+                value.fsal_source_revision,
+                value.fsal_field_revision,
+                value.fsal_transport_revision,
+                value.fsal_transport_state_identity,
+                value.fsal_projection_policy_identity,
+            ],
+            execution_identity: NativeCheckpointExecutionIdentityV3Wire::from_native(
+                &value.execution_identity,
+            ),
+            workspace_dependency_identity:
+                NativeWorkspaceDependencyIdentityV1Wire::from_native(
+                    &value.workspace_dependency_identity,
+                ),
+        }
+    }
+
+    fn into_native(self) -> ffi::fullmag_fdm_llg_checkpoint_info_v4 {
+        let [
+            schema_version,
+            struct_size,
+            array_mask,
+            reserved0,
+            rng_algorithm,
+            rng_realization,
+            fsal_valid,
+            abm_startup,
+            adaptive_enabled,
+            adaptive_has_previous_error,
+            fsal_integrator_identity,
+            fsal_precision_identity,
+        ] = self.words;
+        let [
+            cell_count,
+            payload_bytes,
+            step_count,
+            accepted_step_index,
+            accepted_state_revision,
+            current_time_bits,
+            current_dt_bits,
+            thermal_seed,
+            transport_attempt_generation,
+            rhs_source_revision,
+            rhs_field_revision,
+            rhs_transport_revision,
+            projection_policy_identity,
+            abm_last_dt_bits,
+            adaptive_previous_error_bits,
+            fsal_accepted_state_revision,
+            fsal_accepted_time_bits,
+            fsal_accepted_dt_bits,
+            fsal_source_revision,
+            fsal_field_revision,
+            fsal_transport_revision,
+            fsal_transport_state_identity,
+            fsal_projection_policy_identity,
+        ] = self.counters_and_float_bits;
+        ffi::fullmag_fdm_llg_checkpoint_info_v4 {
+            schema_version,
+            struct_size,
+            execution_identity: self.execution_identity.into_native(),
+            workspace_dependency_identity: self.workspace_dependency_identity.into_native(),
+            array_mask,
+            reserved0,
+            cell_count,
+            payload_bytes,
+            step_count,
+            accepted_step_index,
+            accepted_state_revision,
+            current_time: f64::from_bits(current_time_bits),
+            current_dt: f64::from_bits(current_dt_bits),
+            thermal_seed,
+            rng_algorithm,
+            rng_realization,
+            transport_attempt_generation,
+            rhs_source_revision,
+            rhs_field_revision,
+            rhs_transport_revision,
+            projection_policy_identity,
+            fsal_valid,
+            abm_startup,
+            abm_last_dt: f64::from_bits(abm_last_dt_bits),
+            adaptive_enabled,
+            adaptive_has_previous_error,
+            adaptive_previous_error: f64::from_bits(adaptive_previous_error_bits),
+            fsal_accepted_state_revision,
+            fsal_accepted_time_bits,
+            fsal_accepted_dt_bits,
+            fsal_source_revision,
+            fsal_field_revision,
+            fsal_transport_revision,
+            fsal_transport_state_identity,
+            fsal_projection_policy_identity,
+            fsal_integrator_identity,
+            fsal_precision_identity,
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl NativeLlgCheckpointRecoveryV1 {
+    pub(crate) fn from_checkpoint(
+        checkpoint: &NativeLlgCheckpointV4,
+        next_dt: f64,
+        horizon_seconds: f64,
+    ) -> Self {
+        Self {
+            schema_version: 1,
+            info: NativeLlgCheckpointInfoV4Wire::from_native(&checkpoint.info),
+            payload_sha256: checkpoint.payload_sha256,
+            next_dt_bits: next_dt.to_bits(),
+            horizon_bits: horizon_seconds.to_bits(),
+        }
+    }
+
+    pub(crate) fn into_checkpoint(
+        self,
+        payload: Vec<u8>,
+    ) -> Result<(NativeLlgCheckpointV4, f64, f64), RunError> {
+        if self.schema_version != 1 {
+            return Err(RunError {
+                message: "unsupported portable native LLG checkpoint metadata version".to_string(),
+            });
+        }
+        let next_dt = f64::from_bits(self.next_dt_bits);
+        let horizon_seconds = f64::from_bits(self.horizon_bits);
+        if !next_dt.is_finite() || next_dt <= 0.0 || !horizon_seconds.is_finite() || horizon_seconds <= 0.0 {
+            return Err(RunError {
+                message: "portable native LLG checkpoint has an invalid next dt or horizon".to_string(),
+            });
+        }
+        let payload_bytes = u64::try_from(payload.len()).map_err(|_| RunError {
+            message: "LLG checkpoint payload exceeds u64".to_string(),
+        })?;
+        let payload_sha256: [u8; 32] = Sha256::digest(&payload).into();
+        if payload_sha256 != self.payload_sha256 {
+            return Err(RunError {
+                message: "portable native LLG checkpoint payload SHA-256 mismatch".to_string(),
+            });
+        }
+        let info = self.info.into_native();
+        if info.schema_version != ffi::FULLMAG_FDM_LLG_CHECKPOINT_SCHEMA_V4
+            || info.payload_bytes != payload_bytes
+        {
+            return Err(RunError {
+                message: "portable native LLG checkpoint schema or payload length mismatch".to_string(),
+            });
+        }
+        Ok((
+            NativeLlgCheckpointV4 {
+                info,
+                payload_sha256,
+                payload,
+            },
+            next_dt,
+            horizon_seconds,
+        ))
+    }
+}
 
 #[cfg(feature = "cuda")]
 #[derive(Debug, Clone)]
@@ -6348,15 +6744,84 @@ mod tests {
     }
 
     #[test]
-    fn llg_checkpoint_wrapper_restores_bitwise_and_rejects_corruption() {
-        assert_llg_checkpoint_round_trip(false);
-        assert_llg_checkpoint_round_trip(true);
+    fn llg_checkpoint_recovery_metadata_round_trips_native_info_bits() {
+        let mut info = ffi::fullmag_fdm_llg_checkpoint_info_v4::default();
+        info.schema_version = ffi::FULLMAG_FDM_LLG_CHECKPOINT_SCHEMA_V4;
+        info.payload_bytes = 4;
+        info.current_time = 0.125;
+        info.current_dt = 0.0025;
+        info.adaptive_previous_error = f64::from_bits(0x7ff8_0000_0000_0017);
+        info.execution_identity.device_ordinal = -7;
+        info.workspace_dependency_identity.grid_dx = f64::from_bits(0x8000_0000_0000_0000);
+        info.workspace_dependency_identity.mask_topology_sha256 = [0x5a; 32];
+        let payload = vec![1, 2, 3, 4];
+        let checkpoint = NativeLlgCheckpointV4 {
+            info,
+            payload_sha256: Sha256::digest(&payload).into(),
+            payload: payload.clone(),
+        };
+        let metadata = NativeLlgCheckpointRecoveryV1::from_checkpoint(
+            &checkpoint,
+            f64::from_bits(0x3f70_0000_0000_0001),
+            2.0,
+        );
+        let json = serde_json::to_vec(&metadata).expect("serialize recovery metadata");
+        let decoded: NativeLlgCheckpointRecoveryV1 =
+            serde_json::from_slice(&json).expect("deserialize recovery metadata");
+        let (restored, next_dt, horizon) = decoded
+            .into_checkpoint(payload)
+            .expect("restore portable checkpoint metadata");
+
+        assert_eq!(
+            NativeLlgCheckpointInfoV4Wire::from_native(&restored.info),
+            NativeLlgCheckpointInfoV4Wire::from_native(&checkpoint.info)
+        );
+        assert_eq!(next_dt.to_bits(), 0x3f70_0000_0000_0001);
+        assert_eq!(horizon.to_bits(), 2.0_f64.to_bits());
+        assert_eq!(restored.payload_sha256, checkpoint.payload_sha256);
     }
 
-    fn assert_llg_checkpoint_round_trip(thermal: bool) {
+    #[test]
+    fn llg_checkpoint_wrapper_restores_bitwise_for_supported_integrators_and_seeded_thermal() {
+        use fullmag_ir::IntegratorChoice::{Abm3, Heun, Rk23, Rk4, Rk45};
+
+        for integrator in [Heun, Rk4, Rk23, Rk45, Abm3] {
+            assert_llg_checkpoint_round_trip(integrator, false, false, integrator == Heun);
+        }
+        assert_llg_checkpoint_round_trip(Heun, false, true, false);
+        for integrator in [Rk23, Rk45] {
+            assert_llg_checkpoint_round_trip(integrator, true, false, false);
+        }
+    }
+
+    fn assert_llg_checkpoint_round_trip(
+        integrator: fullmag_ir::IntegratorChoice,
+        adaptive: bool,
+        thermal: bool,
+        check_corruption: bool,
+    ) {
         let mut plan = make_masked_test_plan(false, ExecutionPrecision::Double);
         plan.enable_exchange = false;
-        plan.fixed_timestep = Some(1.0e-15);
+        plan.integrator = Some(integrator);
+        if adaptive {
+            plan.fixed_timestep = None;
+            plan.adaptive_timestep = Some(fullmag_ir::AdaptiveTimeStepIR {
+                tolerance_mode: fullmag_ir::AdaptiveToleranceModeIR::MaxError,
+                atol: 1.0e-8,
+                rtol: 0.0,
+                dt_initial: Some(1.0e-15),
+                dt_min: 1.0e-17,
+                dt_max: Some(1.0e-14),
+                safety: 0.9,
+                growth_limit: 2.0,
+                shrink_limit: 0.25,
+                max_spin_rotation: None,
+                norm_tolerance: None,
+            });
+        } else {
+            plan.fixed_timestep = Some(1.0e-15);
+            plan.adaptive_timestep = None;
+        }
         if thermal {
             plan.temperature = Some(300.0);
             plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
@@ -6364,29 +6829,59 @@ mod tests {
                 seed: Some(0x5a17),
             });
         }
-        let dt = plan.fixed_timestep.expect("fixed timestep");
+        let mut continuous_dt = plan
+            .adaptive_timestep
+            .as_ref()
+            .and_then(|policy| policy.dt_initial)
+            .or(plan.fixed_timestep)
+            .expect("checkpoint timestep");
         let configure_identity = |backend: &mut NativeFdmBackend| {
             backend
                 .set_checkpoint_execution_identity(
                     fullmag_ir::BackendTarget::Fdm,
                     "gpu",
                     fullmag_ir::ExecutionMode::Strict,
-                    plan.integrator.expect("checkpoint integrator"),
+                    integrator,
                 )
                 .expect("checkpoint execution identity");
+        };
+        let advance = |backend: &mut NativeFdmBackend, dt: &mut f64| {
+            let stats = backend.step(*dt).expect("LLG checkpoint step");
+            if let Some(next_dt) = stats.dt_suggested {
+                *dt = next_dt;
+            }
+            stats
         };
 
         let mut continuous = NativeFdmBackend::create(&plan).expect("continuous backend");
         configure_identity(&mut continuous);
         for _ in 0..4 {
-            continuous.step(dt).expect("checkpoint prefix step");
+            advance(&mut continuous, &mut continuous_dt);
         }
-        let checkpoint = continuous
+        let exported_checkpoint = continuous
             .export_llg_checkpoint()
             .expect("export LLG checkpoint");
+        assert_eq!(exported_checkpoint.info.accepted_step_index, 4);
+        assert!(exported_checkpoint.info.current_time.is_finite());
+        assert!(exported_checkpoint.info.current_dt.is_finite() && exported_checkpoint.info.current_dt > 0.0);
+        let checkpoint_next_dt = continuous_dt;
+        let metadata = NativeLlgCheckpointRecoveryV1::from_checkpoint(
+            &exported_checkpoint,
+            checkpoint_next_dt,
+            1.0e-12,
+        );
+        let metadata_json = serde_json::to_vec(&metadata).expect("serialize checkpoint metadata");
+        let metadata: NativeLlgCheckpointRecoveryV1 =
+            serde_json::from_slice(&metadata_json).expect("restore checkpoint metadata");
+        let (checkpoint, restored_next_dt, restored_horizon) = metadata
+            .into_checkpoint(exported_checkpoint.payload.clone())
+            .expect("reconstruct portable native checkpoint");
+        assert_eq!(restored_horizon.to_bits(), 1.0e-12_f64.to_bits());
+        let mut expected_stats = None;
         for _ in 0..3 {
-            continuous.step(dt).expect("continuous suffix step");
+            expected_stats = Some(advance(&mut continuous, &mut continuous_dt));
         }
+        let expected_stats = expected_stats.expect("continuous suffix stats");
         let expected = continuous
             .copy_m(plan.initial_magnetization.len())
             .expect("continuous magnetization");
@@ -6396,24 +6891,38 @@ mod tests {
         restored
             .restore_llg_checkpoint(&checkpoint)
             .expect("restore LLG checkpoint");
+        // The metadata path persists the runner's next-dt value, which is not
+        // interchangeable with native current_dt for an adaptive integrator.
+        let mut restored_dt = restored_next_dt;
+        let mut actual_stats = None;
         for _ in 0..3 {
-            restored.step(dt).expect("restored suffix step");
+            actual_stats = Some(advance(&mut restored, &mut restored_dt));
         }
+        let actual_stats = actual_stats.expect("restored suffix stats");
         assert_eq!(
             restored
                 .copy_m(plan.initial_magnetization.len())
                 .expect("restored magnetization"),
             expected
         );
+        assert_eq!(actual_stats.step, expected_stats.step);
+        assert_eq!(actual_stats.time.to_bits(), expected_stats.time.to_bits());
+        assert_eq!(actual_stats.dt.to_bits(), expected_stats.dt.to_bits());
+        assert_eq!(
+            actual_stats.dt_suggested.map(f64::to_bits),
+            expected_stats.dt_suggested.map(f64::to_bits)
+        );
 
-        let mut corrupt = checkpoint.clone();
-        corrupt.payload[0] ^= 1;
-        let mut corrupt_target = NativeFdmBackend::create(&plan).expect("corrupt target");
-        configure_identity(&mut corrupt_target);
-        let error = corrupt_target
-            .restore_llg_checkpoint(&corrupt)
-            .expect_err("corrupt checkpoint must fail closed");
-        assert!(error.message.contains("SHA-256 mismatch"));
+        if check_corruption {
+            let mut corrupt = checkpoint.clone();
+            corrupt.payload[0] ^= 1;
+            let mut corrupt_target = NativeFdmBackend::create(&plan).expect("corrupt target");
+            configure_identity(&mut corrupt_target);
+            let error = corrupt_target
+                .restore_llg_checkpoint(&corrupt)
+                .expect_err("corrupt checkpoint must fail closed");
+            assert!(error.message.contains("SHA-256 mismatch"));
+        }
     }
 
     struct StageFaultPoll {

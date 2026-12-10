@@ -8155,6 +8155,7 @@ mod tests {
             task_id: task_id.into(),
             attempt_id: lease.attempt_id.clone(),
             ownership_epoch: lease.ownership_epoch,
+            resume_checkpoint_sha256: None,
             trigger: FmsRetryTrigger::WorkerDisconnected,
             action: FmsRetryAction::Retry,
             reason: "provider status has not reached a terminal state".into(),
@@ -9917,10 +9918,26 @@ mod tests {
             task_id: "task-retry".into(),
             attempt_id: "attempt-retry".into(),
             ownership_epoch: 3,
+            resume_checkpoint_sha256: None,
             trigger: FmsRetryTrigger::WorkerDisconnected,
             action: FmsRetryAction::Retry,
             reason: "worker disconnected after reconciliation".into(),
             created_at: now,
+        };
+        let mut resume = decision.clone();
+        resume.resume_checkpoint_sha256 = Some("a".repeat(64));
+        assert!(resume.validate().is_err(), "automatic retry cannot opt into resume");
+        resume.trigger = FmsRetryTrigger::ExplicitOperatorRequest;
+        resume.validate().unwrap();
+        resume.resume_checkpoint_sha256 = Some("invalid".into());
+        assert!(resume.validate().is_err());
+        let legacy = serde_json::to_value(&decision).unwrap();
+        assert!(legacy.get("resume_checkpoint_sha256").is_none());
+        assert_eq!(serde_json::from_value::<FmsRetryDecision>(legacy).unwrap(), decision);
+        let decision = FmsRetryDecision {
+            resume_checkpoint_sha256: Some("b".repeat(64)),
+            trigger: FmsRetryTrigger::ExplicitOperatorRequest,
+            ..decision
         };
         assert_eq!(
             store.commit_retry_decision(&decision).unwrap(),
@@ -9930,6 +9947,9 @@ mod tests {
             store.commit_retry_decision(&decision).unwrap(),
             RetryDecisionCommitDisposition::Replayed
         );
+        let mut changed = decision.clone();
+        changed.resume_checkpoint_sha256 = None;
+        assert!(store.commit_retry_decision(&changed).is_err());
         let loaded = store
             .read_retry_decision("run-retry", "decision-retry")
             .unwrap()
@@ -10037,6 +10057,7 @@ mod tests {
             task_id: task_id.clone(),
             attempt_id: "attempt-one".into(),
             ownership_epoch: 1,
+            resume_checkpoint_sha256: None,
             trigger: FmsRetryTrigger::WorkerDisconnected,
             action: FmsRetryAction::Retry,
             reason: "worker disconnected after reconciliation".into(),
@@ -10435,6 +10456,7 @@ mod tests {
             task_id: "task-apply-retry".into(),
             attempt_id: "attempt-apply-retry".into(),
             ownership_epoch: 3,
+            resume_checkpoint_sha256: None,
             trigger: FmsRetryTrigger::WorkerDisconnected,
             action: FmsRetryAction::Retry,
             reason: "worker disconnected after reconciliation".into(),
@@ -11121,6 +11143,7 @@ mod admission_tests {
             lease_heartbeat_sequence: 0,
             process_id: 42,
             process_start_token: Some("test-process-start".into()),
+            termination_evidence: None,
             status_success: false,
             exit_code: Some(1),
             timed_out: false,
@@ -11911,6 +11934,7 @@ mod admission_tests {
             task_id: task_id.into(),
             attempt_id: "attempt-terminal-orphan-retry".into(),
             ownership_epoch: 1,
+            resume_checkpoint_sha256: None,
             trigger: FmsRetryTrigger::WorkerDisconnected,
             action: FmsRetryAction::Retry,
             reason: "fixture orphan decision".into(),
@@ -12012,6 +12036,7 @@ mod admission_tests {
             lease_heartbeat_sequence: first.heartbeat_sequence,
             process_id: 401,
             process_start_token: Some("historical-first".into()),
+            termination_evidence: None,
             status_success: false,
             exit_code: Some(1),
             timed_out: false,
@@ -12037,6 +12062,7 @@ mod admission_tests {
             task_id: task_id.into(),
             attempt_id: first.attempt_id.clone(),
             ownership_epoch: first.ownership_epoch,
+            resume_checkpoint_sha256: None,
             trigger: FmsRetryTrigger::WorkerDisconnected,
             action: FmsRetryAction::Retry,
             reason: "fixture retry after first failure".into(),
@@ -12067,6 +12093,7 @@ mod admission_tests {
             lease_heartbeat_sequence: second.heartbeat_sequence,
             process_id: 402,
             process_start_token: Some("historical-second".into()),
+            termination_evidence: None,
             status_success: false,
             exit_code: Some(2),
             timed_out: false,

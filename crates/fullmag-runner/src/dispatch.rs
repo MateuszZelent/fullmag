@@ -4153,6 +4153,34 @@ fn execute_native_fem(
             message: "until_seconds must be positive".to_string(),
         });
     }
+    #[cfg(feature = "fem-native")]
+    let solver_recovery = artifact_writer
+        .as_ref()
+        .and_then(|writer| writer.solver_recovery.clone());
+    #[cfg(feature = "fem-native")]
+    let is_resuming_solver_state = solver_recovery
+        .as_ref()
+        .is_some_and(crate::solver_recovery::StepRecovery::is_resuming);
+    #[cfg(not(feature = "fem-native"))]
+    let is_resuming_solver_state = false;
+    #[cfg(feature = "fem-native")]
+    if solver_recovery.is_some() {
+        let unsupported_recovery_artifacts = artifact_writer.as_ref().is_some_and(|writer| {
+            writer.has_accepted_step_autosave_schedules()
+                || writer.has_physical_time_stage_autosave_table()
+                || writer.requests_vortex_core()
+                || writer.thermal_spectrum_request.is_some()
+        });
+        if !crate::fem::relax::supports_step_recovery(plan, outputs)
+            || unsupported_recovery_artifacts
+            || vortex_terminal_override.is_some()
+            || crate::fdm::multilayer::outputs_request_vortex_core(outputs)
+        {
+            return Err(RunError {
+                message: "native FEM solver recovery is not available for this plan or its artifact requests".into(),
+            });
+        }
+    }
     let native_relaxation_step =
         crate::fem::relax::algorithm::native_step_control(plan.relaxation.as_ref());
     if let Some(mech) = plan.mechanics.as_ref() {
@@ -4195,13 +4223,17 @@ fn execute_native_fem(
         native_relaxation_step.is_some(),
         plan.time_stage.start_time_s,
     );
-    let needs_initial_snapshot = native_fem_requires_initial_snapshot(
-        live.as_ref()
-            .is_some_and(|consumer| consumer.initial_snapshot),
-        native_relaxation_step.is_some(),
-        !field_schedules.is_empty() || artifact_writer.as_ref().is_some_and(ArtifactPipelineSender::has_accepted_step_fields),
-        stage_autosave_initial_table_requested,
-    );
+    let needs_initial_snapshot = !is_resuming_solver_state
+        && native_fem_requires_initial_snapshot(
+            live.as_ref()
+                .is_some_and(|consumer| consumer.initial_snapshot),
+            native_relaxation_step.is_some(),
+            !field_schedules.is_empty()
+                || artifact_writer
+                    .as_ref()
+                    .is_some_and(ArtifactPipelineSender::has_accepted_step_fields),
+            stage_autosave_initial_table_requested,
+        );
 
     let eager_initial_effective_field = needs_initial_snapshot
         && plan.time_stage.waveform_origin_time_s() == plan.time_stage.start_time_s;
@@ -4579,6 +4611,7 @@ fn execute_native_fem(
             last_preview_revision,
             vortex_during_run.as_ref(),
             thermal_spectrum.as_mut(),
+            engine == FemEngine::NativeGpu && execution_mode == ExecutionMode::Strict,
         )?;
         latest_stats = outcome.latest_stats;
         terminal_stats = None;
@@ -4786,6 +4819,33 @@ mod tests {
             StageStepTimeFrame::StageLocal
         );
         assert!(fdm_stage_step_time_frame("unknown").is_err());
+    }
+
+    #[test]
+    fn resumed_fem_llg_skips_stage_zero_outputs_and_keeps_live_observation() {
+        let source = include_str!("dispatch.rs");
+        let gate_start = source
+            .find("let solver_recovery = artifact_writer")
+            .expect("native FEM dispatch recovery source");
+        let gate_end = source[gate_start..]
+            .find("let native_relaxation_step =")
+            .map(|offset| gate_start + offset)
+            .expect("native FEM dispatch recovery gate end");
+        let gate = &source[gate_start..gate_end];
+        assert!(gate.contains("supports_step_recovery(plan, outputs)"));
+        assert!(gate.contains("has_accepted_step_autosave_schedules"));
+        assert!(gate.contains("requests_vortex_core"));
+        assert!(!gate.contains("live.is_some()"), "the accepted worker live sink remains eligible");
+        assert!(source.contains("let needs_initial_snapshot = !is_resuming_solver_state"));
+        let llg = include_str!("fem/relax/llg_overdamped.rs");
+        let restore = llg
+            .find("recovery.restore_binary::<FemLlgRecoveryMetadataV2>()")
+            .expect("FEM LLG checkpoint restore");
+        let publish = llg
+            .find("publish_initial_scalar_without_field_snapshot(")
+            .expect("FEM LLG live initial observation");
+        assert!(restore < publish, "restore must precede the accepted worker live observation");
+        assert!(llg.contains("let mut pending_initial_snapshot = live"));
     }
 
 

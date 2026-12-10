@@ -188,6 +188,7 @@ pub(crate) fn execute_accepted_fem_attempt(
     accepted_step: &AcceptedWorkerStep,
     prepared: &AcceptedFemPreparedExecution,
     attempt_output_dir: &Path,
+    recovery: fullmag_runner::solver_recovery::StepRecovery,
     autosave_root: &Path,
     interrupt_requested: Option<&AtomicBool>,
     profile: &mut crate::accepted_solver_profile::step_profile::Capture,
@@ -202,7 +203,7 @@ pub(crate) fn execute_accepted_fem_attempt(
     );
     let field_cadence = live_observation.field_cadence();
     let mut cuda_trace = start_cuda_trace()?;
-    let runner_result = fullmag_runner::run_planned_problem_with_live_preview_interruptible_with_initial_snapshot_and_fem_mesh_identity_and_autosave_root(
+    let runner_result = fullmag_runner::run_with_accepted_step_recovery(
         &prepared.problem,
         &prepared.execution_plan,
         Some(&prepared.stage_mesh.identity),
@@ -212,7 +213,7 @@ pub(crate) fn execute_accepted_fem_attempt(
         field_cadence,
         &display_selection,
         interrupt_requested,
-        false,
+        recovery,
         |update| {
             profile.observe(&update.stats);
             live_observation.observe(&update);

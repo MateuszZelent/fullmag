@@ -27,7 +27,7 @@ pub(crate) mod scalars;
 pub(crate) mod snapshots;
 pub mod stop;
 
-use fullmag_ir::{ExecutionMode, FemPlanIR, OutputIR};
+use fullmag_ir::{ExecutionMode, FemPlanIR, IntegratorChoice, OutputIR, RelaxationAlgorithmIR};
 
 use crate::artifact_pipeline::ArtifactPipelineSender;
 use crate::dispatch::FemEngine;
@@ -35,6 +35,185 @@ use crate::types::FemStageExecutionContext;
 use crate::types::{ExecutedRun, LiveStepConsumer, RunError};
 
 use super::engine::FemEngineKind;
+
+/// Whether the native FEM LLG lane has a complete, reproducible accepted-step
+/// state that can be checkpointed and restored without replaying physics.
+///
+/// Fixed Heun/RK4 checkpoints carry the accepted magnetization, measured
+/// timestep, absolute clock, waveform origin and output cursors. Overdamped
+/// relaxation also restores its native energy history and stop controller.
+/// Stateful interactions and other integrator histories require their own restore contract.
+pub(crate) fn supports_step_recovery(plan: &FemPlanIR, outputs: &[OutputIR]) -> bool {
+    let supported_integrator = matches!(plan.integrator, Some(IntegratorChoice::Heun | IntegratorChoice::Rk4));
+    let supported_relaxation = plan.relaxation.as_ref().is_none_or(|control| {
+        control.algorithm == RelaxationAlgorithmIR::LlgOverdamped
+            && control.stop.torque_tolerance_apm.is_none()
+            && control.stop.energy_tolerance_j.is_none()
+    });
+    let supported_outputs = outputs.iter().all(|output| match output {
+        OutputIR::Field { name, every_seconds }
+        | OutputIR::FieldResolvedAuto { name, every_seconds, .. }
+        | OutputIR::Scalar { name, every_seconds }
+        | OutputIR::ScalarResolvedAuto { name, every_seconds, .. } => {
+            every_seconds.is_finite()
+                && *every_seconds > 0.0
+                && !name.starts_with("vortex_core_")
+        }
+        OutputIR::Snapshot {
+            field,
+            component,
+            every_seconds,
+            layer,
+        } => {
+            every_seconds.is_finite()
+                && *every_seconds > 0.0
+                && !field.starts_with("vortex_core_")
+                && matches!(component.as_str(), "x" | "y" | "z" | "magnitude" | "3D")
+                && layer.is_none()
+        }
+        _ => false,
+    });
+
+    plan.precision == fullmag_ir::ExecutionPrecision::Double
+        && supported_integrator
+        && plan
+            .fixed_timestep
+            .is_some_and(|dt| dt.is_finite() && dt > 0.0)
+        && plan.adaptive_timestep.is_none()
+        && supported_relaxation
+        && !plan.enable_demag
+        && plan.demag_realization.is_none()
+        && plan.field_refresh.is_none()
+        && plan.temperature.unwrap_or(0.0) == 0.0
+        && plan.thermal_seed_config.is_none()
+        && plan.frozen_spins.is_none()
+        && plan.mesh.periodic_node_pairs.is_empty()
+        && plan.mesh.periodic_boundary_pairs.is_empty()
+        && plan.antenna_zeeman_masks.is_empty()
+        && plan.field_drives.is_empty()
+        && plan.solved_antenna_drive_bases.is_empty()
+        && plan.mask_field_term_bases.is_empty()
+        && plan.field_drive_geometry_masks.is_empty()
+        && plan.current_modules.is_empty()
+        && plan.charge_transport_plans.is_empty()
+        && plan.spin_transport_plans.is_empty()
+        && plan.current_density.is_none()
+        && plan.stt_degree.is_none()
+        && plan.stt_beta.is_none()
+        && plan.stt_spin_polarization.is_none()
+        && plan.stt_lambda.is_none()
+        && plan.stt_epsilon_prime.is_none()
+        && plan.stt_thickness.is_none()
+        && plan.stt_fixed_layer_position.is_none()
+        && plan.spin_torque_contract.is_none()
+        && !plan.has_oersted_cylinder
+        && plan.oersted_current.is_none()
+        && plan.oersted_radius.is_none()
+        && plan.oersted_center.is_none()
+        && plan.oersted_axis.is_none()
+        && plan.oersted_field_xyz.is_none()
+        && plan.oersted_realization.is_none()
+        && plan.oersted_time_dep_kind == 0
+        && plan.oersted_time_dep_freq == 0.0
+        && plan.oersted_time_dep_phase == 0.0
+        && plan.oersted_time_dep_offset == 0.0
+        && plan.oersted_time_dep_t_on == 0.0
+        && plan.oersted_time_dep_t_off == 0.0
+        && plan.magnetoelastic.is_none()
+        && plan.mechanics.is_none()
+        && plan.mtj_interfaces.is_none()
+        && plan.voronoi_realizations.is_empty()
+        && plan.gpu_bb_preconditioner.is_none()
+        && supported_outputs
+}
+
+#[cfg(test)]
+mod step_recovery_tests {
+    use super::supports_step_recovery;
+    use fullmag_ir::{
+        ExecutionPrecision, FemPlanIR, IntegratorChoice, OutputIR, RelaxStopIR,
+        RelaxationAlgorithmIR, RelaxationControlIR,
+    };
+
+    fn fixed_llg_plan() -> FemPlanIR {
+        let mut plan = FemPlanIR::default();
+        plan.precision = ExecutionPrecision::Double;
+        plan.integrator = Some(IntegratorChoice::Heun);
+        plan.fixed_timestep = Some(1.0e-15);
+        plan.relaxation = Some(RelaxationControlIR {
+            algorithm: RelaxationAlgorithmIR::LlgOverdamped,
+            stop: RelaxStopIR {
+                torque_tolerance_apm: None,
+                energy_tolerance_j: None,
+                max_steps: Some(12),
+                max_relaxation_time_s: None,
+            },
+        });
+        plan
+    }
+
+    #[test]
+    fn accepts_fixed_step_ordinary_and_overdamped_llg_with_periodic_outputs() {
+        let outputs = [
+            OutputIR::Field {
+                name: "m".into(),
+                every_seconds: 4.0e-15,
+            },
+            OutputIR::Scalar {
+                name: "E_total".into(),
+                every_seconds: 2.0e-15,
+            },
+            OutputIR::Snapshot {
+                field: "m".into(),
+                component: "z".into(),
+                every_seconds: 3.0e-15,
+                layer: None,
+            },
+        ];
+        assert!(supports_step_recovery(&fixed_llg_plan(), &outputs));
+        let mut ordinary = fixed_llg_plan();
+        ordinary.relaxation = None;
+        assert!(supports_step_recovery(&ordinary, &outputs));
+    }
+
+    #[test]
+    fn rejects_incomplete_or_history_dependent_solver_lanes() {
+        let mut adaptive = fixed_llg_plan();
+        adaptive.adaptive_timestep = Some(serde_json::from_value(serde_json::json!({
+            "tolerance_mode": "advanced", "atol": 1e-8, "rtol": 1e-6,
+            "dt_min": 1e-16, "safety": 0.9, "growth_limit": 2.0,
+            "shrink_limit": 0.2
+        })).expect("valid adaptive plan"));
+        assert!(!supports_step_recovery(&adaptive, &[]));
+
+        let mut torque_stop = fixed_llg_plan();
+        torque_stop.relaxation.as_mut().unwrap().stop.torque_tolerance_apm = Some(1.0);
+        assert!(!supports_step_recovery(&torque_stop, &[]));
+
+        let mut demag = fixed_llg_plan();
+        demag.enable_demag = true;
+        assert!(!supports_step_recovery(&demag, &[]));
+
+        let mut dynamic_field = fixed_llg_plan();
+        dynamic_field.oersted_time_dep_freq = 1.0e9;
+        assert!(!supports_step_recovery(&dynamic_field, &[]));
+    }
+
+    #[test]
+    fn rejects_non_fixed_integrators_and_untracked_outputs() {
+        let mut adaptive_integrator = fixed_llg_plan();
+        adaptive_integrator.integrator = Some(IntegratorChoice::Rk45);
+        assert!(!supports_step_recovery(&adaptive_integrator, &[]));
+
+        let output = OutputIR::SaveQuantity {
+            quantity_id: "M".into(),
+            every_seconds: 1.0e-15,
+            reduction: None,
+            component: None,
+        };
+        assert!(!supports_step_recovery(&fixed_llg_plan(), &[output]));
+    }
+}
 
 // ── Public entry point ────────────────────────────────────────────────────────
 

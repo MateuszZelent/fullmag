@@ -3,10 +3,15 @@ import { resolve } from "node:path";
 
 export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sessionStatus, normalizePath, fulfillJson }) {
   const runId = "inspector-run";
-  const failureId = "stage-retry-eigen-fixture";
+  const resume = process.env.CONTROL_ROOM_INSPECTOR_RESUME_STEP === "1";
+  const digest = "b".repeat(64);
+  const stageKind = resume ? "time_evolution" : "eigenmodes";
+  const failureId = resume ? "stage-resume-llg-fixture" : "stage-retry-eigen-fixture";
   const stageId = "script-execution-" + "a".repeat(64);
-  const rawMessage = "cudss_peak_memory_budget_exceeded";
-  const message = "cuDSS needs more GPU memory than the current budget allows. Check free VRAM and the GPU memory limit before retrying.";
+  const rawMessage = resume ? "worker exited with signal: 9 (SIGKILL)" : "cudss_peak_memory_budget_exceeded";
+  const message = resume
+    ? "The solver process was killed by the system or another process. Check the available memory and resource limits before continuing."
+    : "cuDSS needs more GPU memory than the current budget allows. Check free VRAM and the GPU memory limit before retrying.";
   const scope = {
     session_id: sessionStatus.session.session_id,
     session_epoch: sessionStatus.session.session_epoch,
@@ -38,7 +43,8 @@ export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sess
             message: rawMessage,
             phase: "execution",
             stage_id: stageId,
-            stage_kind: "eigenmodes",
+            stage_kind: stageKind,
+            ...(resume && { checkpoint_step: 37, checkpoint_time_s: 3.7e-11, checkpoint_sha256: digest }),
           },
         }),
       });
@@ -48,6 +54,7 @@ export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sess
         run_id: runId,
         failure_id: failureId,
         expected_catalog_revision: 20,
+        ...(resume && { resume_checkpoint_sha256: digest }),
       });
       exactRetryRequests += 1;
       retryAccepted = true;
@@ -68,7 +75,7 @@ export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sess
       return fulfillJson(route, {
         ...scope,
         active_stage_index: 1,
-        active_stage_kind: "eigenmodes",
+        active_stage_kind: stageKind,
         completed_stage_indexes: [0],
         revision: projectorAdvanced ? 21 : 20,
         run_id: runId,
@@ -76,7 +83,7 @@ export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sess
         stage_statuses: ["completed", state],
         stages: [
           { artifact_refs: ["relax-handoff"], index: 0, kind: "relax", stage_id: "relax-equilibrium", status: "completed" },
-          { index: 1, kind: "eigenmodes", stage_id: stageId, status: state },
+          { index: 1, kind: stageKind, stage_id: stageId, status: state },
         ],
         total_stages: 2,
       });
@@ -135,7 +142,11 @@ export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sess
   await dialog.screenshot({ path: resolve(outputDir, "stage-recovery-failure.png") });
   const details = dialog.locator("details");
   const summary = details.locator("summary");
-  await dialog.getByText("Eigensolve", { exact: true }).waitFor();
+  await dialog.getByText(resume ? "Time evolution" : "Eigensolve", { exact: true }).waitFor();
+  if (resume) {
+    await dialog.getByText(/^Step 37 at /).waitFor();
+    await dialog.getByRole("button", { name: "Restart stage" }).waitFor();
+  }
   assert.equal(await details.getByText(rawMessage, { exact: true }).isVisible(), false);
   await summary.press("Enter");
   await Promise.all([rawMessage, stageId, runId].map((value) =>
@@ -170,13 +181,14 @@ export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sess
   await page.keyboard.press("Escape");
   await dialog.getByText(message, { exact: true }).waitFor();
 
+  if (resume) await dialog.getByText(/Earlier samples stay in the previous attempt/).waitFor();
   const noticeCleared = page.waitForResponse(async (response) =>
     normalizePath(new URL(response.url()).pathname) === recoveryPath &&
     response.request().method() === "GET" &&
     response.ok() &&
     !(await response.json()).notice,
   );
-  await dialog.getByRole("button", { name: "Retry failed stage" }).click();
+  await dialog.getByRole("button", { name: resume ? "Resume from step 37" : "Retry failed stage" }).press("Enter");
   await dialog.getByText(/waiting for the backend/i).waitFor();
   await noticeCleared;
   assert.ok(clearedNoticeReads > 0);
@@ -188,5 +200,5 @@ export async function qualifyStageRecovery({ page, workspaceUrl, outputDir, sess
   await assertWorkspaceView();
   assert.deepEqual(unintendedActions, []);
   assert.deepEqual(pageErrors, []);
-  console.log(JSON.stringify({ result: "stage-recovery-browser-passed", exactRetryRequests, policyRevision }));
+  console.log(JSON.stringify({ result: "stage-recovery-browser-passed", resume, exactRetryRequests, policyRevision }));
 }

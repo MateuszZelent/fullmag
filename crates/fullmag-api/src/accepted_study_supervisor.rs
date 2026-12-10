@@ -1545,6 +1545,18 @@ fn finish_host_worker_exit(
     receipt: &FmsWorkerProcessExitReceipt,
     require_release: bool,
 ) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if matches!(receipt.termination_evidence.as_ref(),
+        Some(fullmag_session::FmsWorkerProcessTerminationEvidence::SupervisorLostTreeDrained { .. }))
+    {
+        accepted_worker_exit_observation::confirm_tree_drain_archive(store, receipt)?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    if matches!(receipt.termination_evidence.as_ref(),
+        Some(fullmag_session::FmsWorkerProcessTerminationEvidence::SupervisorLostTreeDrained { .. }))
+    {
+        bail!("non-Linux host reservation release cannot consume Linux tree-drain evidence");
+    }
     let lease = store
         .read_resource_lease(&receipt.run_id, &receipt.resource_id, &receipt.lease_token)?
         .context("host exit reconciliation requires the exact local resource lease")?;
@@ -1980,9 +1992,8 @@ where
     #[cfg(target_os = "linux")]
     let failed_reap = |status: ExitStatus, identity: &owned_worker_process::LinuxPreReapIdentity, cleanup: bool, reason: &str| {
         if let Some(observation) = observation {
-            observation.bind_child(identity);
             if cleanup { observation.confirm_cleanup(); }
-            else { observation.publish_reaped(status, identity.process_id, Some(&identity.start_token), false, false, Some(reason)); }
+            else { observation.publish_failed_spawn(status, identity, reason); }
         }
     };
     let child = OwnedWorkerProcess::spawn_with_reap_observer(&mut command, cpu_ids, cpu_rate_limit, linux_cgroup,
@@ -2277,7 +2288,10 @@ where
     #[cfg(not(target_os = "linux"))]
     let captured_start_token = process_start_token(process_id);
     #[cfg(target_os = "linux")]
-    if let Some(observation) = observation { observation.bind_child(child.pre_reap_identity()); }
+    if let Some(observation) = observation {
+        observation.bind_child(child.pre_reap_identity())
+            .context("persist exact worker process/cgroup identity before wait")?;
+    }
     let stdout = child
         .stdout
         .take()
@@ -2717,6 +2731,13 @@ fn reconcile_worker_exit(
         );
     }
 
+    // The worker writes this marker before entering any native solver side
+    // effect. Once it exists, a process exit may have left solver state or
+    // partial output behind, so require an explicit operator retry. Treat a
+    // malformed marker as ambiguous and retain the lease by failing closed.
+    let execution_may_have_started =
+        accepted_worker_execution_may_have_started(store, claim)?;
+
     let mut retryable_failure_reason = None;
     if matches!(
         phase,
@@ -2755,7 +2776,7 @@ fn reconcile_worker_exit(
     }
 
     if let Some(reason) = retryable_failure_reason {
-        if !failed_exit_with_unacknowledged_heartbeat {
+        if !failed_exit_with_unacknowledged_heartbeat && !execution_may_have_started {
             if let Some(decision) =
                 automatic_retry_decision(store, claim, lease, &reason, max_automatic_retries)?
             {
@@ -2869,6 +2890,7 @@ fn reported_nonretryable_failure(
         decision_id: format!("reported-failure-{}", fullmag_session::hex_sha256(last.message_id.as_bytes())),
         run_id: claim.run_id.as_str().into(), task_id: claim.task_id.as_str().into(),
         attempt_id: claim.attempt_id.as_str().into(), ownership_epoch: claim.ownership_epoch.value(),
+        resume_checkpoint_sha256: None,
         trigger: FmsRetryTrigger::WorkerDisconnected,
         action: FmsRetryAction::DoNotRetry, reason: reason.clone(), created_at: lease.acquired_at,
     };
@@ -2918,6 +2940,48 @@ fn accepted_worker_attempt_reserved(
     }
 }
 
+fn accepted_worker_execution_may_have_started(
+    store: &SessionStore,
+    claim: &fullmag_application::TaskClaim,
+) -> Result<bool> {
+    if !accepted_worker_attempt_reserved(store, claim)? {
+        return Ok(false);
+    }
+    let relative = format!(
+        "runs/{}/worker-attempts/{}/{}/epoch-{}",
+        claim.run_id.as_str(),
+        claim.task_id.as_str(),
+        claim.attempt_id.as_str(),
+        claim.ownership_epoch.value()
+    );
+    let attempt = fullmag_session::repository_path::checked_path(store.root(), &relative)
+        .context("resolve worker execution attempt before retry decision")?;
+    let marker = attempt.join(accepted_worker_execution_receipt::WORKER_EXECUTION_STARTED_RECEIPT);
+    match fs::symlink_metadata(&marker) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => Ok(true),
+        Ok(_) => bail!(
+            "worker execution start receipt `{}` must be a regular file",
+            marker.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut entries = fs::read_dir(&attempt)
+                .context("inspect unmarked worker attempt before automatic retry")?;
+            match entries.next() {
+                None => Ok(false),
+                Some(Ok(_)) => Ok(true),
+                Some(Err(error)) => Err(error)
+                    .context("read unmarked worker attempt before automatic retry"),
+            }
+        }
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "inspect worker execution start receipt `{}` before retry decision",
+                marker.display()
+            )
+        }),
+    }
+}
+
 fn worker_process_exit_receipt(
     claim: &fullmag_application::TaskClaim,
     lease: &FmsResourceLease,
@@ -2959,6 +3023,7 @@ fn worker_process_exit_receipt(
         lease_heartbeat_sequence: lease.heartbeat_sequence,
         process_id: outcome.process_id,
         process_start_token: outcome.process_start_token.clone(),
+        termination_evidence: Some(fullmag_session::FmsWorkerProcessTerminationEvidence::WaitStatus),
         status_success,
         exit_code: outcome.output.status.code(),
         timed_out: outcome.timed_out,
@@ -3061,7 +3126,35 @@ pub(crate) fn worker_process_exit_receipt_for_current_task(
     if matching.len() > 1 {
         bail!("multiple worker process exit receipts match the current task attempt");
     }
-    Ok(matching.pop())
+    let receipt = matching.pop();
+    #[cfg(target_os = "linux")]
+    if let Some(receipt) = receipt.as_ref() {
+        if matches!(receipt.termination_evidence.as_ref(),
+            Some(fullmag_session::FmsWorkerProcessTerminationEvidence::SupervisorLostTreeDrained { .. }))
+        {
+            accepted_worker_exit_observation::confirm_tree_drain_archive(store, receipt)?;
+        }
+    }
+    Ok(receipt)
+}
+
+pub(crate) fn recover_lost_supervisor_worker_exit(
+    store: &SessionStore,
+    run_id: &str,
+    task_id: &str,
+    resource_id: &str,
+) -> Result<Option<FmsWorkerProcessExitReceipt>> {
+    #[cfg(target_os = "linux")]
+    {
+        return accepted_worker_exit_observation::recover_lost_supervisor_tree(
+            store, run_id, task_id, resource_id,
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (store, run_id, task_id, resource_id);
+        Ok(None)
+    }
 }
 
 fn claim_from_worker_process_exit(
@@ -3384,6 +3477,7 @@ fn automatic_retry_decision(
         task_id: claim.task_id.as_str().into(),
         attempt_id: claim.attempt_id.as_str().into(),
         ownership_epoch: claim.ownership_epoch.value(),
+        resume_checkpoint_sha256: None,
         trigger: FmsRetryTrigger::WorkerDisconnected,
         action: FmsRetryAction::Retry,
         reason: reason.into(),
@@ -3946,6 +4040,7 @@ mod tests {
                 run_id: lease.run_id.clone(), task_id: lease.task_id.clone(), attempt_id: lease.attempt_id.clone(),
                 ownership_epoch: lease.ownership_epoch, resource_id: lease.resource_id.clone(), lease_token: lease.lease_token.clone(),
                 lease_heartbeat_sequence: 0, process_id: 42, process_start_token: None,
+                termination_evidence: None,
                 status_success: false, exit_code: Some(if mutation == "exit" { 2 } else { 1 }),
                 timed_out: false, stop_requested: false, failure_reason: Some("controlled failure".into()), observed_at: now,
             };
@@ -4096,6 +4191,7 @@ mod tests {
             ownership_epoch: lease.ownership_epoch, resource_id: lease.resource_id.clone(),
             lease_token: lease.lease_token.clone(), lease_heartbeat_sequence: lease.heartbeat_sequence,
             process_id: 7, process_start_token: None, status_success: false, exit_code: Some(1),
+            termination_evidence: None,
             timed_out: false, stop_requested: false, failure_reason: Some(reason), observed_at: now,
         };
         receipt.validate_for_lease(&lease).unwrap();
@@ -5137,6 +5233,219 @@ accepted worker failed: execute accepted worker Start: controlled failure\n";
         );
         assert_eq!(receipt.process_id, outcome.process_id);
         assert!(!receipt.status_success);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn running_solver_attempt_fixture() -> (HostLaunchTestFixture, PathBuf) {
+        let fixture = host_launch_test_fixture();
+        commit_host_launch_fixture_start(&fixture);
+        authorize_host_worker_launch(&fixture.host, &fixture.store, &fixture.lease).unwrap();
+
+        let recovered =
+            fullmag_runtime_control::recover_coordinator(&fixture.store, &fixture.claim).unwrap();
+        let start = recovered
+            .commands
+            .iter()
+            .find(|command| matches!(command.command, WorkerCommand::Start))
+            .unwrap()
+            .clone();
+        let mut inbox = fullmag_runtime_control::DurableWorkerInbox::new(
+            SessionStore::open_existing(fixture.store.root()).unwrap(),
+            fixture.claim.clone(),
+        );
+        assert_eq!(
+            inbox.receive(&start, |_| Ok(())).unwrap(),
+            fullmag_application::ProtocolDisposition::Accepted,
+        );
+        let persisted = fullmag_runtime_control::recover_worker_inbox(&fixture.store, &fixture.claim)
+            .unwrap()
+            .checkpoint();
+        assert_eq!(persisted.applied, vec![start]);
+        assert!(persisted.pending.is_none());
+        let mut coordinator =
+            fullmag_application::DurableWorkerCoordinator::new(recovered.coordinator);
+        commit_worker_event(
+            &fixture.store,
+            &mut coordinator,
+            WorkerEvent::Started,
+        )
+        .unwrap();
+
+        let attempt = fixture.store.root().join(format!(
+            "runs/{}/worker-attempts/{}/{}/epoch-{}",
+            fixture.claim.run_id.as_str(),
+            fixture.claim.task_id.as_str(),
+            fixture.claim.attempt_id.as_str(),
+            fixture.claim.ownership_epoch.value(),
+        ));
+        fs::create_dir_all(&attempt).unwrap();
+        fs::write(
+            attempt.join(accepted_worker_execution_receipt::WORKER_EXECUTION_STARTED_RECEIPT),
+            b"partial or complete execution-start marker",
+        )
+        .unwrap();
+        fs::write(attempt.join("partial-solver-output.bin"), b"preserve this partial output")
+            .unwrap();
+        (fixture, attempt)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_started_solver_failure_is_not_retried(
+        fixture: &HostLaunchTestFixture,
+        attempt: &Path,
+        outcome: &ObservedWorkerProcess,
+    ) -> FmsWorkerProcessExitReceipt {
+        let receipt = persist_worker_process_exit_receipt(
+            &fixture.store,
+            &fixture.claim,
+            &fixture.lease,
+            outcome,
+        )
+        .unwrap();
+        let result = reconcile_worker_exit(
+            &fixture.store,
+            &fixture.claim,
+            &fixture.lease,
+            &receipt,
+            Some(&outcome.output),
+            2,
+        )
+        .unwrap();
+        assert!(!result.retry_scheduled);
+        assert_eq!(result.worker_summary["status"], "failed");
+
+        let saved = fullmag_runtime_control::recover_coordinator(&fixture.store, &fixture.claim)
+            .unwrap();
+        let Some(WorkerEvent::Failed {
+            retryable: true,
+            reason,
+        }) = saved.events.last().map(|event| &event.event)
+        else {
+            panic!("a started solver failure must remain visibly retryable by an operator");
+        };
+        assert_eq!(reason, receipt.failure_reason.as_deref().unwrap());
+        assert!(fixture
+            .store
+            .list_retry_decisions(fixture.claim.run_id.as_str())
+            .unwrap()
+            .is_empty());
+
+        let catalog = fixture
+            .store
+            .read_run_catalog(fixture.claim.run_id.as_str())
+            .unwrap()
+            .unwrap();
+        let task = catalog
+            .tasks
+            .iter()
+            .find(|task| task.task_id == fixture.claim.task_id.as_str())
+            .unwrap();
+        assert_eq!(task.lifecycle, fullmag_session::FmsTaskLifecycle::Failed);
+        assert_eq!(task.attempt_id.as_deref(), Some(fixture.claim.attempt_id.as_str()));
+        assert_eq!(
+            fs::read(attempt.join("partial-solver-output.bin")).unwrap(),
+            b"preserve this partial output",
+        );
+        assert_eq!(
+            fixture
+                .store
+                .read_resource_lease(
+                    &fixture.lease.run_id,
+                    &fixture.lease.resource_id,
+                    &fixture.lease.lease_token,
+                )
+                .unwrap()
+                .unwrap()
+                .state,
+            fullmag_session::FmsResourceLeaseState::Released,
+        );
+        finish_host_worker_exit(&fixture.host, &fixture.store, &receipt, true).unwrap();
+        let reservation = fixture
+            .ledger
+            .read()
+            .unwrap()
+            .reservations
+            .into_iter()
+            .find(|reservation| reservation.identity.lease_token == fixture.lease.lease_token)
+            .unwrap();
+        assert_eq!(
+            reservation.state,
+            fullmag_session::host_resource_ledger::HostResourceReservationState::Released,
+        );
+        assert_eq!(reservation.identity.run_id, fixture.claim.run_id.as_str());
+        assert_eq!(reservation.identity.task_id, fixture.claim.task_id.as_str());
+        assert_eq!(reservation.identity.resource_id, fixture.lease.resource_id);
+        receipt
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn signaled_solver_exit_stays_failed_until_an_explicit_retry() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let (fixture, attempt) = running_solver_attempt_fixture();
+
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("accepted_study_supervisor::tests::signal_child_fixture")
+            .arg("--nocapture")
+            .env("FULLMAG_ACCEPTED_SUPERVISOR_SIGNAL_CHILD", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let outcome = observe_child(
+            OwnedWorkerProcess::unowned_test_fixture(child),
+            Some(Duration::from_secs(5)),
+            None,
+            || Ok(false),
+            || Ok(false),
+        )
+        .unwrap();
+        assert_eq!(outcome.output.status.signal(), Some(libc::SIGKILL));
+
+        let receipt = assert_started_solver_failure_is_not_retried(&fixture, &attempt, &outcome);
+        assert!(
+            receipt
+                .failure_reason
+                .as_deref()
+                .unwrap()
+                .contains("signal: 9 (SIGKILL)")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn started_solver_exit_137_does_not_schedule_automatic_retry() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let (fixture, attempt) = running_solver_attempt_fixture();
+        let outcome = ObservedWorkerProcess {
+            output: Output {
+                status: ExitStatus::from_raw(137 << 8),
+                stdout: Vec::new(),
+                stderr: b"solver exited with status 137".to_vec(),
+            },
+            timed_out: false,
+            stop_requested: false,
+            process_id: 137,
+            process_start_token: None,
+            control_failure_reason: None,
+        };
+        let receipt = assert_started_solver_failure_is_not_retried(&fixture, &attempt, &outcome);
+        assert_eq!(receipt.exit_code, Some(137));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn signal_child_fixture() {
+        if std::env::var_os("FULLMAG_ACCEPTED_SUPERVISOR_SIGNAL_CHILD").is_some() {
+            unsafe {
+                libc::kill(libc::getpid(), libc::SIGKILL);
+            }
+            std::process::exit(128 + libc::SIGKILL);
+        }
     }
 
     #[test]

@@ -212,6 +212,7 @@ struct RunMetadata<'a> {
     fem_gpu_relaxation_qualification: &'a serde_json::Value,
     executed: &'a ExecutedRun,
     accepted_solver_steps: usize,
+    solver_resume: Option<&'a crate::solver_recovery::ResumeProvenance>,
     artifact_pipeline: &'a serde_json::Value,
     material_field_assets: &'a [serde_json::Value],
     sampling_resolution: Option<&'a serde_json::Value>,
@@ -226,7 +227,8 @@ impl serde::Serialize for RunMetadata<'_> {
         use serde::ser::SerializeMap;
 
         let extra_entries =
-            usize::from(self.sampling_resolution.is_some()) + usize::from(self.mtj_observables.is_some());
+            usize::from(self.sampling_resolution.is_some()) + usize::from(self.mtj_observables.is_some())
+            + usize::from(self.solver_resume.is_some());
         let mut map = serializer.serialize_map(Some(25 + extra_entries))?;
         map.serialize_entry("problem_name", &self.problem.problem_meta.name)?;
         map.serialize_entry("ir_version", &self.problem.ir_version)?;
@@ -262,6 +264,9 @@ impl serde::Serialize for RunMetadata<'_> {
         map.serialize_entry("completion", &self.executed.result.completion)?;
         map.serialize_entry("scalar_rows", &self.executed.result.steps.len())?;
         map.serialize_entry("accepted_solver_steps", &self.accepted_solver_steps)?;
+        if let Some(resume) = self.solver_resume {
+            map.serialize_entry("solver_resume", resume)?;
+        }
         map.serialize_entry("field_snapshots", &self.executed.field_snapshot_count)?;
         map.serialize_entry("artifact_pipeline", self.artifact_pipeline)?;
         map.serialize_entry("material_field_assets", self.material_field_assets)?;
@@ -3182,6 +3187,7 @@ pub(crate) fn write_artifacts(
         fem_gpu_relaxation_qualification: &fem_gpu_relaxation_qualification,
         executed,
         accepted_solver_steps: accepted_steps.len(),
+        solver_resume: streamed.and_then(|summary| summary.solver_resume.as_ref()),
         artifact_pipeline: &artifact_pipeline,
         material_field_assets: &material_field_assets,
         sampling_resolution,

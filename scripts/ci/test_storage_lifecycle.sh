@@ -88,6 +88,7 @@ python -B scripts/test_docker_volume_resumed_budget_proof.py -v
 python -B scripts/test_docker_volume_resumed_budget_projection.py -v
 python -B scripts/test_docker_volume_activation_reconcile.py -v
 python -B scripts/test_docker_volume_offline_reconcile.py -v
+python -B -m unittest discover -s scripts -p test_docker_volume_idle_restart_interrupted.py -v
 python -B scripts/test_docker_offline_shared_consumers.py -v
 python -B scripts/test_docker_native_failed_recreate.py -v
 python -B scripts/test_docker_retained_recovery_context.py -v

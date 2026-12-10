@@ -200,6 +200,7 @@ CONTRACT_SCOPES = frozenset(
         "bias-field-artifacts",
         "browser",
         "positive-mass",
+        "accepted-control-cpu",
         "floquet-source-moments",
         "native-modal",
         "native-receipt",

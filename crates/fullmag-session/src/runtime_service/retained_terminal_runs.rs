@@ -2340,6 +2340,7 @@ mod tests {
             lease_heartbeat_sequence: 0,
             process_id: 123,
             process_start_token: Some("test-process-start".into()),
+            termination_evidence: None,
             status_success: false,
             exit_code: Some(1),
             timed_out: false,
@@ -2434,6 +2435,7 @@ mod tests {
             lease_heartbeat_sequence: fixture.lease.heartbeat_sequence,
             process_id: 123,
             process_start_token: Some("test-process-start".into()),
+            termination_evidence: None,
             status_success: false,
             exit_code: Some(143),
             timed_out: false,
@@ -2910,6 +2912,7 @@ mod tests {
         let retry = crate::types::FmsRetryDecision {
             schema_version: crate::types::FMS_RETRY_DECISION_SCHEMA.into(), decision_id: "operator-retry".into(),
             run_id: RUN_ID.into(), task_id: TASK_ID.into(), attempt_id: ATTEMPT_ID.into(), ownership_epoch: 1,
+            resume_checkpoint_sha256: None,
             trigger: crate::types::FmsRetryTrigger::ExplicitOperatorRequest, action: crate::types::FmsRetryAction::Retry,
             reason: "explicit local operator retry".into(), created_at: now,
         };

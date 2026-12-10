@@ -2722,6 +2722,9 @@ pub struct FmsRetryDecision {
     pub task_id: String,
     pub attempt_id: String,
     pub ownership_epoch: u64,
+    /// Exact bytes selected by the operator in the immediately preceding attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_checkpoint_sha256: Option<String>,
     pub trigger: FmsRetryTrigger,
     pub action: FmsRetryAction,
     pub reason: String,
@@ -2750,6 +2753,12 @@ impl FmsRetryDecision {
         }
         if self.reason.trim().is_empty() {
             bail!("retry decision reason must not be empty");
+        }
+        if let Some(digest) = &self.resume_checkpoint_sha256 {
+            if self.action != FmsRetryAction::Retry || self.trigger != FmsRetryTrigger::ExplicitOperatorRequest {
+                bail!("only an explicit operator retry can select a solver checkpoint");
+            }
+            validate_sha256(digest, "solver checkpoint digest")?;
         }
         Ok(())
     }
@@ -2809,12 +2818,12 @@ pub enum RetryDecisionApplyDisposition {
 /// Schema version for immutable proof that a supervised worker process exited.
 pub const FMS_WORKER_PROCESS_EXIT_RECEIPT_SCHEMA: &str = "worker_process_exit_receipt.v1";
 
-/// Durable proof captured only after the supervisor has reaped its child.
+/// Durable proof that the worker process and owned process tree have ended.
 ///
-/// The receipt is fenced to the exact task claim and the last active lease
-/// heartbeat observed by that supervisor.  It authorizes orphan
-/// reconciliation after a supervisor crash, but never creates a new claim or
-/// treats a missing process as evidence of termination.
+/// The receipt is fenced to the exact task claim and lease. A wait-status
+/// receipt records an observed child wait; a supervisor-loss receipt records
+/// a separately hashed proof that the exact owned cgroup tree was drained.
+/// Neither form treats a timeout or missing PID alone as evidence of death.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FmsWorkerProcessExitReceipt {
@@ -2830,6 +2839,10 @@ pub struct FmsWorkerProcessExitReceipt {
     pub process_id: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_start_token: Option<String>,
+    /// Omitted by legacy wait receipts; supervisor-loss recovery must supply
+    /// its separately persisted process-tree drain proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination_evidence: Option<FmsWorkerProcessTerminationEvidence>,
     pub status_success: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
@@ -2838,6 +2851,121 @@ pub struct FmsWorkerProcessExitReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
     pub observed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FmsWorkerProcessTerminationEvidence {
+    WaitStatus,
+    SupervisorLostTreeDrained { proof_sha256: String },
+}
+
+pub const FMS_WORKER_TREE_DRAIN_PROOF_SCHEMA: &str = "worker_tree_drain_proof.v1";
+
+/// Durable identity and cgroup-v2 drain evidence for recovery after the exact
+/// worker supervisor disappeared before it could publish a wait status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FmsWorkerTreeDrainProof {
+    pub schema_version: String,
+    pub store_id: String,
+    pub run_id: String,
+    pub task_id: String,
+    pub attempt_id: String,
+    pub ownership_epoch: u64,
+    pub resource_id: String,
+    pub lease_token: String,
+    pub lease_heartbeat_sequence: u64,
+    pub owner_sha256: String,
+    pub worker_identity_sha256: String,
+    pub supervisor_process_id: u32,
+    pub supervisor_start_token: String,
+    pub worker_process_id: u32,
+    pub worker_process_start_token: String,
+    pub boot_id: String,
+    pub pid_namespace: String,
+    pub cgroup_namespace: String,
+    pub mount_namespace: String,
+    pub slot_device: u64,
+    pub slot_inode: u64,
+    pub cgroup_root_path: String,
+    pub cgroup_root_device: u64,
+    pub cgroup_root_inode: u64,
+    pub cgroup_path: String,
+    pub cgroup_device: u64,
+    pub cgroup_inode: u64,
+    pub stop_requested: bool,
+    pub populated_zero_observed_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_removed_at: Option<DateTime<Utc>>,
+}
+
+impl FmsWorkerTreeDrainProof {
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version != FMS_WORKER_TREE_DRAIN_PROOF_SCHEMA {
+            bail!("unsupported worker tree-drain proof schema `{}`", self.schema_version);
+        }
+        validate_prefixed_sha256(&self.store_id, "worker tree-drain proof store_id")?;
+        for (value, field) in [
+            (self.run_id.as_str(), "run_id"),
+            (self.task_id.as_str(), "task_id"),
+            (self.attempt_id.as_str(), "attempt_id"),
+            (self.resource_id.as_str(), "resource_id"),
+            (self.lease_token.as_str(), "lease_token"),
+        ] {
+            crate::repository_path::validate_store_id(value)
+                .with_context(|| format!("invalid worker tree-drain proof {field}"))?;
+        }
+        // The lease starts at sequence zero. Its exact value is checked against
+        // the durable lease and the pre-wait identity during reconciliation.
+        if self.ownership_epoch == 0
+            || self.supervisor_process_id == 0
+            || self.worker_process_id == 0
+        {
+            bail!("worker tree-drain proof identities and lease epoch must be positive");
+        }
+        for (value, field) in [
+            (self.owner_sha256.as_str(), "owner_sha256"),
+            (self.worker_identity_sha256.as_str(), "worker_identity_sha256"),
+        ] {
+            validate_sha256(value, field)?;
+        }
+        for (value, field) in [
+            (self.supervisor_start_token.as_str(), "supervisor_start_token"),
+            (self.worker_process_start_token.as_str(), "worker_process_start_token"),
+            (self.boot_id.as_str(), "boot_id"),
+            (self.pid_namespace.as_str(), "pid_namespace"),
+            (self.cgroup_namespace.as_str(), "cgroup_namespace"),
+            (self.mount_namespace.as_str(), "mount_namespace"),
+        ] {
+            if value.trim().is_empty() || value.len() > 512 {
+                bail!("worker tree-drain proof {field} is invalid");
+            }
+        }
+        let root = std::path::Path::new(&self.cgroup_root_path);
+        let cgroup = std::path::Path::new(&self.cgroup_path);
+        if !root.is_absolute()
+            || !cgroup.is_absolute()
+            || cgroup.parent() != Some(root)
+            || cgroup.file_name().and_then(std::ffi::OsStr::to_str)
+                .and_then(|name| name.strip_prefix("fullmag-worker-"))
+                .is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
+        {
+            bail!("worker tree-drain proof cgroup paths are not an exact owned child");
+        }
+        if self.cgroup_root_device == 0
+            || self.cgroup_root_inode == 0
+            || self.cgroup_device == 0
+            || self.cgroup_inode == 0
+            || self.slot_device == 0
+            || self.slot_inode == 0
+            || self.cgroup_removed_at.as_ref()
+                .is_some_and(|removed| removed < &self.populated_zero_observed_at)
+        {
+            bail!("worker tree-drain proof has invalid filesystem identities or ordering");
+        }
+        Ok(())
+    }
 }
 
 impl FmsWorkerProcessExitReceipt {
@@ -2874,6 +3002,23 @@ impl FmsWorkerProcessExitReceipt {
         }
         if self.timed_out && self.stop_requested {
             bail!("worker process exit receipt cannot be both timed out and operator-stopped");
+        }
+        if let Some(evidence) = &self.termination_evidence {
+            match evidence {
+                FmsWorkerProcessTerminationEvidence::WaitStatus => {}
+                FmsWorkerProcessTerminationEvidence::SupervisorLostTreeDrained {
+                    proof_sha256,
+                } => {
+                    validate_sha256(proof_sha256, "worker tree-drain proof digest")?;
+                    if self.status_success
+                        || self.exit_code.is_some()
+                        || self.timed_out
+                        || self.process_start_token.is_none()
+                    {
+                        bail!("supervisor-loss tree-drain evidence requires a failed worker with unknown wait status and exact process identity");
+                    }
+                }
+            }
         }
         if self.status_success && self.timed_out {
             bail!("a timed-out worker process exit cannot report success");

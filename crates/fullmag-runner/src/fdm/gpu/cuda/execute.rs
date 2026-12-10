@@ -22,7 +22,8 @@ use crate::fdm::gpu::cuda::live_observations::{
 use crate::capabilities::GPU_M1_LIVE_PREVIEW_FIELDS;
 #[cfg(feature = "cuda")]
 use crate::fdm::gpu::cuda::native::{
-    single_grid_demag_operator_kind, NativeFdmBackend, NativeStatsMode, NativeStatsPolicy,
+    single_grid_demag_operator_kind, NativeFdmBackend, NativeLlgCheckpointRecoveryV1,
+    NativeStatsMode, NativeStatsPolicy,
 };
 #[cfg(feature = "cuda")]
 use crate::fdm::gpu::cuda::spin_transport::{
@@ -55,6 +56,140 @@ use crate::schedules::{
 #[cfg(feature = "cuda")]
 use crate::time_dependence::evaluate_time_dependence;
 use crate::types::{ExecutedRun, LiveStepConsumer, RunError};
+
+/// The direct native LLG checkpoint can resume only a single accepted-state
+/// history with no independently scheduled output streams to rewind. Writer
+/// sidecars (such as autosaves and vortex observations) are additionally
+/// rejected by the CUDA execution entry point.
+pub(crate) fn supports_step_recovery(plan: &FdmPlanIR, outputs: &[OutputIR]) -> bool {
+    let integrator = plan
+        .integrator
+        .unwrap_or(fullmag_ir::IntegratorChoice::Heun);
+    let temperature = plan.temperature.unwrap_or(0.0);
+    let thermal_seed_is_reproducible = if !temperature.is_finite() || temperature < 0.0 {
+        false
+    } else if temperature == 0.0 {
+        plan.thermal_seed_config.is_none()
+    } else {
+        integrator == fullmag_ir::IntegratorChoice::Heun
+            && plan.adaptive_timestep.is_none()
+            && plan.thermal_seed_config.as_ref().is_some_and(|seed| {
+                seed.policy == fullmag_ir::SeedPolicy::Fixed && seed.seed.is_some()
+            })
+    };
+    let has_authored_time_domain_drive = !plan.field_drives.is_empty()
+        || !plan.regional_field_drive_bases.is_empty()
+        || !plan.solved_antenna_drive_bases.is_empty()
+        || !plan.mask_field_term_bases.is_empty();
+    let integrator_policy_supported = match integrator {
+        fullmag_ir::IntegratorChoice::Heun | fullmag_ir::IntegratorChoice::Rk4 => {
+            plan.adaptive_timestep.is_none()
+        }
+        fullmag_ir::IntegratorChoice::Rk23 | fullmag_ir::IntegratorChoice::Rk45 => true,
+        fullmag_ir::IntegratorChoice::Abm3 => plan.adaptive_timestep.is_none(),
+    };
+    let timestep_policy_valid = match (plan.fixed_timestep, plan.adaptive_timestep.as_ref()) {
+        (Some(dt), None) => dt.is_finite() && dt > 0.0,
+        (None, Some(adaptive)) => {
+            let Some(dt_initial) = adaptive.dt_initial else {
+                return false;
+            };
+            let Some(dt_max) = adaptive.dt_max else {
+                return false;
+            };
+            dt_initial.is_finite()
+                && adaptive.dt_min.is_finite()
+                && dt_max.is_finite()
+                && adaptive.dt_min > 0.0
+                && dt_initial >= adaptive.dt_min
+                && dt_max >= dt_initial
+        }
+        _ => false,
+    };
+
+    outputs.is_empty()
+        && plan.precision == fullmag_ir::ExecutionPrecision::Double
+        && plan.relaxation.is_none()
+        && plan.elastodynamics.is_none()
+        && plan.frozen_spins.is_none()
+        && plan.spin_transport_plans.is_empty()
+        && plan.fdm_gpu_charge_transports.is_empty()
+        && plan.slonczewski_time_expression.is_none()
+        && plan.oersted_time_dep_kind == 0
+        && plan.current_density.is_none()
+        && plan.stt_degree.is_none()
+        && plan.stt_beta.is_none()
+        && plan.zhang_li_formula_version.is_none()
+        && plan.zhang_li_operator_version.is_none()
+        && plan.zhang_li_target.is_none()
+        && plan.zhang_li_lande_g.is_none()
+        && plan.stt_spin_polarization.is_none()
+        && plan.stt_lambda.is_none()
+        && plan.stt_epsilon_prime.is_none()
+        && plan.stt_thickness.is_none()
+        && plan.stt_fixed_layer_position.is_none()
+        && plan.slonczewski_formula_version.is_none()
+        && plan.slonczewski_stack_normal.is_none()
+        && plan.slonczewski_target.is_none()
+        && plan.slonczewski_active_mask.is_none()
+        && plan.sot_current_density.is_none()
+        && plan.sot_xi_dl.is_none()
+        && plan.sot_xi_fl.is_none()
+        && plan.sot_sigma.is_none()
+        && plan.sot_thickness.is_none()
+        && plan.sot_formula_version.is_none()
+        && plan.sot_target.is_none()
+        && plan.sot_active_mask.is_none()
+        && plan.sot_envelope.is_none()
+        && plan.sot_drive.is_none()
+        && plan.mel_b1.is_none()
+        && plan.mel_b2.is_none()
+        && plan.mel_uniform_strain.is_none()
+        && !has_authored_time_domain_drive
+        && plan.time_stage.start_time_s.is_finite()
+        && plan.time_stage.start_time_s >= 0.0
+        && matches!(
+            plan.time_stage.study_kind,
+            fullmag_ir::StudyKindIR::TimeEvolution | fullmag_ir::StudyKindIR::Unknown
+        )
+        && thermal_seed_is_reproducible
+        && integrator_policy_supported
+        && timestep_policy_valid
+}
+
+#[cfg(feature = "cuda")]
+fn save_cuda_llg_step_checkpoint(
+    backend: &NativeFdmBackend,
+    recovery: &crate::solver_recovery::StepRecovery,
+    plan: &FdmPlanIR,
+    stats: &StepStats,
+    next_dt: f64,
+    until_seconds: f64,
+    cell_count: usize,
+) -> Result<(), RunError> {
+    let checkpoint = backend.export_llg_checkpoint()?;
+    if checkpoint.info.accepted_step_index != stats.step
+        || checkpoint.info.cell_count != cell_count as u64
+        || checkpoint.info.current_time.to_bits() != stats.time.to_bits()
+    {
+        return Err(RunError {
+            message: "exported FDM CUDA checkpoint does not match the accepted step".to_string(),
+        });
+    }
+    let metadata = NativeLlgCheckpointRecoveryV1::from_checkpoint(
+        &checkpoint,
+        next_dt,
+        until_seconds,
+    );
+    let physical_time_s = crate::fdm::gpu::cuda::canonical_fdm_publication_time(plan, stats.time);
+    recovery.save_binary(
+        stats.step,
+        physical_time_s,
+        &metadata,
+        &checkpoint.payload,
+    )
+}
+
 #[cfg(feature = "cuda")]
 use crate::types::{
     ExecutionProvenance, FdmGpuEndpointCacheTelemetry, FdmGpuObservationPolicyProvenance,
@@ -1848,6 +1983,14 @@ fn execute_cuda_fdm_impl(
             message: "until_seconds must be positive".to_string(),
         });
     }
+    let solver_recovery = artifact_writer
+        .as_ref()
+        .and_then(|writer| writer.solver_recovery.clone());
+    if solver_recovery.is_some() && !supports_step_recovery(plan, outputs) {
+        return Err(RunError {
+            message: "FDM CUDA step recovery supports only compatible LLG plans without separate periodic outputs".to_string(),
+        });
+    }
     crate::mask_time::check_mask_time_programs(
         &plan.mask_field_term_bases,
         &plan.time_stage,
@@ -1877,11 +2020,25 @@ fn execute_cuda_fdm_impl(
     let has_accepted_step_autosave_schedules = artifact_writer
         .as_ref()
         .is_some_and(ArtifactPipelineSender::has_accepted_step_autosave_schedules);
-    let use_adaptive_batch = adaptive_batch_execution_eligible(
-        plan,
-        live.is_some(),
-        has_accepted_step_autosave_schedules,
-    );
+    if solver_recovery.is_some()
+        && (has_accepted_step_autosave_schedules
+            || terminal.is_some()
+            || terminal_vortex.is_some()
+            || persistent_session.is_some()
+            || artifact_writer
+                .as_ref()
+                .is_some_and(ArtifactPipelineSender::requests_vortex_core))
+    {
+        return Err(RunError {
+            message: "FDM CUDA step recovery cannot combine with persistent, terminal, autosave, or vortex state".to_string(),
+        });
+    }
+    let use_adaptive_batch = solver_recovery.is_none()
+        && adaptive_batch_execution_eligible(
+            plan,
+            live.is_some(),
+            has_accepted_step_autosave_schedules,
+        );
     let cuda_device_index = crate::solver_runtime::selection::fallback_runtime_gpu_index("fdm");
     crate::solver_runtime::selection::sync_native_fdm_thread_cuda_device(cuda_device_index);
     let persistent_eligible = persistent_session.is_some()
@@ -2028,6 +2185,72 @@ fn execute_cuda_fdm_impl(
     let cell_count = (plan.grid.cells[0] as usize)
         * (plan.grid.cells[1] as usize)
         * (plan.grid.cells[2] as usize);
+    let mut recovered_solver_clock = None;
+    if let Some(recovery) = solver_recovery.as_ref() {
+        match recovery.restore_binary::<NativeLlgCheckpointRecoveryV1>()? {
+            Some((step, physical_time_s, metadata, payload)) => {
+                let (checkpoint, next_dt, horizon_seconds) = metadata.into_checkpoint(payload)?;
+                let solver_time_s = checkpoint.info.current_time;
+                let (next_dt_matches_plan, current_dt_matches_plan) = match (
+                    plan.fixed_timestep,
+                    plan.adaptive_timestep.as_ref(),
+                ) {
+                    (Some(fixed_dt), None) => (
+                        fixed_dt.to_bits() == next_dt.to_bits(),
+                        checkpoint.info.current_dt <= fixed_dt,
+                    ),
+                    (None, Some(adaptive)) => {
+                        let within_limits = |dt: f64| {
+                            dt >= adaptive.dt_min
+                                && adaptive.dt_max.is_some_and(|dt_max| dt <= dt_max)
+                        };
+                        (
+                            within_limits(next_dt),
+                            adaptive
+                                .dt_max
+                                .is_some_and(|dt_max| checkpoint.info.current_dt <= dt_max),
+                        )
+                    }
+                    _ => (false, false),
+                };
+                if horizon_seconds.to_bits() != until_seconds.to_bits()
+                    || !next_dt_matches_plan
+                    || !current_dt_matches_plan
+                    || checkpoint.info.accepted_step_index != step
+                    || checkpoint.info.cell_count != cell_count as u64
+                    || !solver_time_s.is_finite()
+                    || solver_time_s < 0.0
+                    || solver_time_s > until_seconds
+                    || !checkpoint.info.current_dt.is_finite()
+                    || checkpoint.info.current_dt <= 0.0
+                    || crate::fdm::gpu::cuda::canonical_fdm_publication_time(plan, solver_time_s)
+                        .to_bits()
+                        != physical_time_s.to_bits()
+                {
+                    return Err(RunError {
+                        message: "FDM CUDA checkpoint step, clock, horizon, or grid does not match this run".to_string(),
+                    });
+                }
+                backend.restore_llg_checkpoint(&checkpoint)?;
+                // Pin the restored point into this attempt before allowing a
+                // further native step, so repeated crashes still have a local
+                // fully validated recovery source.
+                let metadata = NativeLlgCheckpointRecoveryV1::from_checkpoint(
+                    &checkpoint,
+                    next_dt,
+                    horizon_seconds,
+                );
+                recovery.save_binary(step, physical_time_s, &metadata, &checkpoint.payload)?;
+                recovered_solver_clock = Some((step, solver_time_s, next_dt));
+            }
+            None if recovery.is_resuming() => {
+                return Err(RunError {
+                    message: "selected FDM CUDA recovery checkpoint could not be restored".to_string(),
+                });
+            }
+            None => {}
+        }
+    }
     let initial_magnetization = if reused_without_upload {
         plan.initial_magnetization.clone()
     } else {
@@ -2125,7 +2348,7 @@ fn execute_cuda_fdm_impl(
     let mut field_capture_ledger = CudaFieldCaptureLedger::default();
     let mut magnetization_cache = StepMagnetizationCache::default();
     let mut latest_stats: Option<StepStats> = None;
-    let mut current_time = 0.0;
+    let mut current_time = recovered_solver_clock.map_or(0.0, |(_, time_s, _)| time_s);
     let mut energy_plateau = RelaxationEnergyPlateauWindow::default();
     let mut torque_confirmation = RelaxationTorqueConfirmation::default();
     let mut last_preview_revision: Option<u64> = None;
@@ -2143,10 +2366,19 @@ fn execute_cuda_fdm_impl(
     } else {
         backend.snapshot_step_stats(plan.grid.cells)?
     };
+    ensure_single_object_scalars(&mut current_stats, "free");
+    if let Some((step, time_s, _)) = recovered_solver_clock {
+        if current_stats.step != step || current_stats.time.to_bits() != time_s.to_bits() {
+            return Err(RunError {
+                message: "restored FDM CUDA backend clock disagrees with its checkpoint".to_string(),
+            });
+        }
+        // A terminal checkpoint completes from this verified native endpoint.
+        latest_stats = Some(current_stats.clone());
+    }
     let mut last_policy_snapshot_step: Option<u64> = Some(current_stats.step);
     let mut last_full_snapshot_step: Option<u64> =
         initial_stats_full.then_some(current_stats.step);
-    ensure_single_object_scalars(&mut current_stats, "free");
     capture_initial_cuda_fields(
         &backend,
         plan,
@@ -2238,7 +2470,10 @@ fn execute_cuda_fdm_impl(
         direct_minimizer_torque_confirmed = outcome.torque_confirmed;
         numerical_stagnation = outcome.numerical_stagnation;
     } else {
-        let mut dt = initial_dt.expect("LLG execution requires a resolved timestep policy");
+        let mut dt = recovered_solver_clock
+            .map(|(_, _, next_dt)| next_dt)
+            .or(initial_dt)
+            .expect("LLG execution requires a resolved timestep policy");
         let mut last_live_stats_snapshot: Option<Instant> = None;
         let mut prev_fsal_saved = backend.fsal_rhs_evaluations_saved();
         while current_time < until_seconds {
@@ -2731,6 +2966,17 @@ fn execute_cuda_fdm_impl(
                 }
             }
             if cancelled {
+                if let Some(recovery) = solver_recovery.as_ref() {
+                    save_cuda_llg_step_checkpoint(
+                        &backend,
+                        recovery,
+                        plan,
+                        &stats,
+                        dt,
+                        until_seconds,
+                        cell_count,
+                    )?;
+                }
                 break;
             }
             let stage_table_stats = if stage_table_due {
@@ -2773,6 +3019,17 @@ fn execute_cuda_fdm_impl(
                 gpu_transport.as_mut(),
                 track_vortex_during_run,
             )?;
+            if let Some(recovery) = solver_recovery.as_ref() {
+                save_cuda_llg_step_checkpoint(
+                    &backend,
+                    recovery,
+                    plan,
+                    &stats,
+                    dt,
+                    until_seconds,
+                    cell_count,
+                )?;
+            }
             let energy_plateau_range = if native_relaxation_control && !due_scalar_row {
                 energy_plateau.range()
             } else {
@@ -3267,7 +3524,7 @@ mod adaptive_batch_tests {
     use super::{
         adaptive_batch_execution_eligible, adaptive_batch_target, cap_cuda_step_to_drive_event,
         cap_cuda_target_to_drive_event, cuda_drive_event_schedule, execute_cuda_fdm,
-        record_cuda_initial_scalar,
+        record_cuda_initial_scalar, supports_step_recovery,
         resolve_observation_policy, should_refresh_cuda_terminal_stats, OutputSchedule,
     };
     use crate::artifact_pipeline::ArtifactRecorder;
@@ -3281,6 +3538,140 @@ mod adaptive_batch_tests {
         OutputIR, RegionalFieldDriveIR, ResolvedSolvedAntennaDriveBasisIR, SolvedAntennaDriveIR,
         StudyKindIR, TimeDependenceIR,
     };
+
+    #[test]
+    fn terminal_checkpoint_publishes_the_original_cuda_state_without_another_step() {
+        use crate::artifact_pipeline::ArtifactPipeline;
+        use crate::artifacts::FieldArtifactContext;
+        use crate::solver_recovery::StepRecovery;
+        use super::{FdmGpuAcceptedStateSnapshotV1, FDM_GPU_ACCEPTED_STATE_SNAPSHOT_FILE};
+
+        let checkpoint_dir = tempfile::tempdir().unwrap();
+        let checkpoint = StepRecovery::for_test(checkpoint_dir.path());
+        let plan = FdmPlanIR {
+            grid: GridDimensions { cells: [1, 1, 1] },
+            cell_size: [5.0e-9; 3],
+            region_mask: vec![0],
+            initial_magnetization: vec![[0.8, 0.0, 0.6]],
+            material: FdmMaterialIR {
+                saturation_magnetisation: 8.0e5,
+                damping: 0.1,
+                ..Default::default()
+            },
+            gyromagnetic_ratio: 2.211e5,
+            precision: ExecutionPrecision::Double,
+            integrator: Some(IntegratorChoice::Heun),
+            fixed_timestep: Some(2.0e-15),
+            enable_exchange: false,
+            enable_demag: false,
+            external_field: Some([0.0, 0.0, 8.0e5]),
+            ..FdmPlanIR::default()
+        };
+        let duration = 3.0e-15;
+        let run = |recovery| {
+            let output = tempfile::tempdir().unwrap();
+            let context = FieldArtifactContext {
+                snapshot_owner: None,
+                problem_name: "cuda-terminal-checkpoint".into(),
+                ir_version: "v0".into(),
+                source_hash: None,
+                execution_mode: ExecutionMode::Strict,
+                layout: serde_json::json!({"kind": "fdm", "cell_count": 1}),
+                magnetization_field_semantics: Ok(None),
+                execution_resolution: None,
+            };
+            let mut pipeline = ArtifactPipeline::start(output.path().into(), context, 2).unwrap();
+            let mut sender = pipeline.sender();
+            sender.solver_recovery = Some(recovery);
+            let result = execute_cuda_fdm(
+                BackendTarget::Fdm, "gpu", ExecutionMode::Strict, &plan, duration,
+                &[], None, Some(sender), None,
+            ).unwrap();
+            pipeline.finish().unwrap();
+            let artifact = result.auxiliary_artifacts.iter().find(|artifact|
+                artifact.relative_path == FDM_GPU_ACCEPTED_STATE_SNAPSHOT_FILE).unwrap();
+            let snapshot: FdmGpuAcceptedStateSnapshotV1 =
+                serde_json::from_slice(&artifact.bytes).unwrap();
+            snapshot.validate().unwrap();
+            (snapshot, result.result.final_magnetization)
+        };
+
+        let baseline = run(checkpoint.clone());
+        assert_eq!(baseline.0.clock.accepted_step, 2);
+        assert_eq!(baseline.0.clock.time_seconds, duration);
+        assert_eq!(baseline.0.clock.dt_seconds, Some(duration - 2.0e-15));
+        assert_ne!(baseline.1, plan.initial_magnetization);
+        let resumed = run(checkpoint.resume_for_test());
+        assert_eq!(resumed, baseline);
+    }
+
+    #[test]
+    fn step_recovery_admission_requires_llg_without_separate_outputs() {
+        let mut plan = FdmPlanIR::default();
+        plan.integrator = Some(IntegratorChoice::Heun);
+        plan.fixed_timestep = Some(1.0e-15);
+        assert!(supports_step_recovery(&plan, &[]));
+
+        let periodic_output = [OutputIR::Scalar {
+            name: "E_total".to_string(),
+            every_seconds: 1.0e-12,
+        }];
+        assert!(!supports_step_recovery(&plan, &periodic_output));
+
+        let mut single_precision = plan.clone();
+        single_precision.precision = ExecutionPrecision::Single;
+        assert!(!supports_step_recovery(&single_precision, &[]));
+
+        let mut adaptive = plan.clone();
+        adaptive.integrator = Some(IntegratorChoice::Rk23);
+        adaptive.fixed_timestep = None;
+        adaptive.adaptive_timestep = Some(AdaptiveTimeStepIR {
+            tolerance_mode: AdaptiveToleranceModeIR::MaxError,
+            atol: 1.0e-8,
+            rtol: 0.0,
+            dt_initial: Some(1.0e-15),
+            dt_min: 1.0e-17,
+            dt_max: Some(1.0e-14),
+            safety: 0.9,
+            growth_limit: 2.0,
+            shrink_limit: 0.25,
+            max_spin_rotation: None,
+            norm_tolerance: None,
+        });
+        assert!(supports_step_recovery(&adaptive, &[]));
+        adaptive.integrator = Some(IntegratorChoice::Heun);
+        assert!(!supports_step_recovery(&adaptive, &[]));
+
+        let mut relaxation = plan.clone();
+        relaxation.relaxation = Some(fullmag_ir::RelaxationControlIR {
+            algorithm: fullmag_ir::RelaxationAlgorithmIR::LlgOverdamped,
+            stop: fullmag_ir::RelaxStopIR {
+                torque_tolerance_apm: None,
+                energy_tolerance_j: None,
+                max_steps: Some(10),
+                max_relaxation_time_s: None,
+            },
+        });
+        assert!(!supports_step_recovery(&relaxation, &[]));
+
+        let mut thermal = plan.clone();
+        thermal.temperature = Some(300.0);
+        thermal.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+            policy: fullmag_ir::SeedPolicy::Fixed,
+            seed: Some(0x5a17),
+        });
+        assert!(supports_step_recovery(&thermal, &[]));
+        thermal.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig::default());
+        assert!(!supports_step_recovery(&thermal, &[]));
+
+        let mut time_dependent = plan;
+        time_dependent.slonczewski_time_expression = Some(fullmag_ir::TimeExpressionIR {
+            source: "sin(t)".to_string(),
+            constants: Default::default(),
+            event_times_s: Vec::new(),
+        });
+        assert!(!supports_step_recovery(&time_dependent, &[]));
+    }
 
     #[test]
     fn live_stop_before_first_cuda_step_retains_initial_state_without_event() {

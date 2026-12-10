@@ -7417,6 +7417,65 @@ void fullmag_fem_preview_snapshot_destroy(fullmag_fem_preview_snapshot *snapshot
     }
 }
 
+int fullmag_fem_backend_restore_accepted_state_v1(
+    fullmag_fem_backend *handle,
+    const double *m_xyz,
+    uint64_t len,
+    uint64_t accepted_step,
+    double accepted_time_s,
+    double waveform_origin_time_s
+) {
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_restore_accepted_state_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    handle->last_error.clear();
+    return fullmag::fem::context_restore_accepted_state_v1(
+        handle->context, m_xyz, len, accepted_step, accepted_time_s,
+        waveform_origin_time_s, handle->last_error);
+}
+
+int fullmag_fem_backend_export_accepted_control_v1(
+    fullmag_fem_backend *handle,
+    uint64_t accepted_step,
+    double accepted_time_s,
+    uint8_t *out,
+    uint64_t capacity,
+    uint64_t *written
+) {
+    if (handle == nullptr) {
+        if (written != nullptr) {
+            *written = 0;
+        }
+        fullmag_fem_set_global_error("fullmag_fem_backend_export_accepted_control_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    handle->last_error.clear();
+    return fullmag::fem::context_export_accepted_control_v1(
+        handle->context, accepted_step, accepted_time_s, out, capacity, written, handle->last_error);
+}
+
+int fullmag_fem_backend_restore_accepted_state_v2(
+    fullmag_fem_backend *handle,
+    const double *m_xyz,
+    uint64_t len,
+    uint64_t accepted_step,
+    double accepted_time_s,
+    double waveform_origin_time_s,
+    const uint8_t *control,
+    uint64_t control_len
+) {
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error("fullmag_fem_backend_restore_accepted_state_v2 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    handle->last_error.clear();
+    return fullmag::fem::context_restore_accepted_state_v2(
+        handle->context, m_xyz, len, accepted_step, accepted_time_s, waveform_origin_time_s,
+        control, control_len, handle->last_error);
+}
+
 int fullmag_fem_backend_upload_magnetization_f64(
     fullmag_fem_backend *handle,
     const double *m_xyz,
@@ -7677,8 +7736,13 @@ int fullmag_fem_backend_snapshot_stats(
 
 #if FULLMAG_HAS_MFEM_STACK
     handle->last_error.clear();
-    if (!fullmag::fem::context_snapshot_stats_mfem(
-            handle->context, *out_stats, handle->last_error)) {
+    // The device snapshot shares the RK statistics publisher. Observing an
+    // accepted field must not add another Relax energy or torque sample.
+    const auto completion = handle->context.stage_completion;
+    const bool available = fullmag::fem::context_snapshot_stats_mfem(
+        handle->context, *out_stats, handle->last_error);
+    handle->context.stage_completion = completion;
+    if (!available) {
         return FULLMAG_FEM_ERR_UNAVAILABLE;
     }
     apply_demag_solver_policy_to_step_stats(handle->context, *out_stats);

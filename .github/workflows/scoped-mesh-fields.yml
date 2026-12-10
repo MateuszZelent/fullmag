@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   actual-gmsh:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     # Mesh.Reproducible is experimental for multi-threaded Gmsh. Pin this
     # scoped gate to one thread to reduce scheduling variance across hosted

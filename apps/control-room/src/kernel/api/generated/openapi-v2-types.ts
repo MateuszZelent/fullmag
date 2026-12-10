@@ -24995,6 +24995,14 @@ export interface components {
             can_retry: boolean;
             /** Format: int64 */
             catalog_revision: number;
+            checkpoint_sha256?: string | null;
+            /**
+             * Format: int64
+             * @description Last verified absolute accepted step in the failed worker attempt.
+             */
+            checkpoint_step?: number | null;
+            /** Format: double */
+            checkpoint_time_s?: number | null;
             failure_id: string;
             last_completed_stage_id?: string | null;
             last_completed_stage_kind?: string | null;
@@ -25019,6 +25027,8 @@ export interface components {
             /** Format: int64 */
             expected_catalog_revision: number;
             failure_id: string;
+            /** @description Omit for a stage restart. A digest authorizes only this exact saved state. */
+            resume_checkpoint_sha256?: string | null;
             run_id: string;
         };
         StageRecoveryRetryResource: {

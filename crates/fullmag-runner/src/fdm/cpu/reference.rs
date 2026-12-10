@@ -4,6 +4,9 @@
 //! into the native CUDA backend.
 
 mod fft_backend;
+mod step_recovery;
+
+pub(crate) use step_recovery::supports_step_recovery;
 
 #[cfg(test)]
 pub(crate) use fft_backend::resolve_cpu_fft_backend_for_demag;
@@ -1676,6 +1679,29 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
     if terminal.is_some() && coupled_checkpoint.is_some() {
         return Err(RunError { message: "terminal publication context cannot authorize checkpoint resume".into() });
     }
+    let step_recovery = artifact_writer
+        .as_ref()
+        .and_then(|writer| writer.solver_recovery.clone());
+    if step_recovery.is_some() {
+        if !supports_step_recovery(plan, outputs) {
+            return Err(RunError {
+                message: "FDM CPU execution does not meet the accepted-step recovery support contract".into(),
+            });
+        }
+        if coupled_checkpoint.is_some()
+            || terminal.is_some()
+            || terminal_vortex.is_some()
+            || artifact_writer.as_ref().is_some_and(|writer| {
+                writer.has_accepted_step_autosave_schedules()
+                    || writer.has_physical_time_stage_autosave_table()
+                    || writer.requests_vortex_core()
+            })
+        {
+            return Err(RunError {
+                message: "FDM CPU accepted-step recovery cannot be combined with coupled/terminal state, vortex tracking, or external autosave schedules".into(),
+            });
+        }
+    }
     // Relaxation runs to convergence or its step limit, so an unbounded
     // horizon is legitimate there (the accepted worker passes +inf); every
     // other stage needs a finite positive endpoint.
@@ -1753,6 +1779,12 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
 
     let pure_damping_relax = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
     let stage_end_time_s = plan.time_stage.start_time_s + until_seconds;
+    let step_recovery_identity = step_recovery
+        .as_ref()
+        .map(|_| {
+            step_recovery::identity_for_run(plan, outputs, until_seconds, stage_end_time_s)
+        })
+        .transpose()?;
     if spin_transport.is_some()
         && (!plan.time_stage.start_time_s.is_finite()
             || !stage_end_time_s.is_finite()
@@ -1970,6 +2002,24 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
         resume_previous_timestep = resume_timestep;
         resume_step_count = Some(checkpoint.step);
     }
+    let restored_step_checkpoint = match (step_recovery.as_ref(), step_recovery_identity.as_ref()) {
+        (Some(recovery), Some(identity)) => {
+            let restored = step_recovery::restore_checkpoint(recovery, identity, plan)?;
+            if let Some((step, _time, checkpoint)) = restored.as_ref() {
+                step_recovery::restore_solver_state(checkpoint, plan, &mut problem, &mut state)?;
+                resume_timestep = Some(checkpoint.next_dt_seconds);
+                resume_previous_timestep = Some(checkpoint.last_dt_seconds);
+                resume_step_count = Some(*step);
+            }
+            restored.map(|(_, _, checkpoint)| checkpoint)
+        }
+        (None, None) => None,
+        _ => {
+            return Err(RunError {
+                message: "FDM CPU recovery identity was not initialized".into(),
+            });
+        }
+    };
     let all_active_dofs_frozen = problem
         .frozen_spins()
         .is_some_and(fullmag_engine::FrozenSpinsState::all_active_dofs_frozen);
@@ -2167,6 +2217,46 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
     let autosave_initial_field_names = artifacts.due_accepted_step_fields(step_count, false);
     #[cfg(not(any(feature = "cuda", feature = "fem-gpu")))]
     let autosave_initial_field_names: Vec<String> = Vec::new();
+    let mut energy_plateau = RelaxationEnergyPlateauWindow::default();
+    let mut torque_confirmation = RelaxationTorqueConfirmation::default();
+    let mut completion_metrics = crate::relaxation::RelaxationCompletionMetrics::default();
+    let mut recovery_stop_after_step = false;
+    if let Some(checkpoint) = restored_step_checkpoint.as_ref() {
+        step_recovery::restore_schedules(
+            checkpoint,
+            &mut scalar_schedules,
+            &mut field_schedules,
+        )?;
+        recovery_stop_after_step = step_recovery::restore_controller_state(
+            checkpoint,
+            &mut energy_plateau,
+            &mut torque_confirmation,
+            &mut completion_metrics,
+        )?;
+        let recovery = step_recovery
+            .as_ref()
+            .expect("a restored checkpoint must have a recovery writer");
+        let identity = step_recovery_identity
+            .as_ref()
+            .expect("a restored checkpoint must have an execution identity");
+        step_recovery::save_accepted_step(
+            recovery,
+            identity,
+            step_count,
+            state.time_seconds,
+            dt,
+            last_solver_dt,
+            &problem,
+            &state,
+            None,
+            &scalar_schedules,
+            &field_schedules,
+            &energy_plateau,
+            &torque_confirmation,
+            completion_metrics,
+            recovery_stop_after_step,
+        )?;
+    }
     if terminal.is_some() { artifacts.begin_terminal_history(outputs)?; }
 
 
@@ -2239,9 +2329,6 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
     let mut direct_minimizer_completion: Option<StageCompletionIR> = None;
     #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
     let mut direct_minimizer_terminal_fields = Vec::new();
-    let mut energy_plateau = RelaxationEnergyPlateauWindow::default();
-    let mut torque_confirmation = RelaxationTorqueConfirmation::default();
-    let mut completion_metrics = crate::relaxation::RelaxationCompletionMetrics::default();
     let mut last_preview_revision: Option<u64> = None;
     let mut cancelled = false;
     let mut paused = false;
@@ -2427,6 +2514,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             })
             .unwrap_or_default();
         while !skip_frozen_dynamics
+            && !recovery_stop_after_step
             && if spin_transport.is_some() {
                 state.time_seconds < stage_end_time_s
             } else {
@@ -3210,26 +3298,6 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             // independent and may be sparse.
             artifacts.record_solver_step(&latest_stats);
 
-            if cancelled || paused {
-                // The terminal snapshot below runs only on completion. Keep the
-                // displayed m on the last accepted step after a paused/stopped
-                // loop whose final payload the wall-clock gate skipped.
-                if let Some(live) = live.as_mut() {
-                    if live.field_cadence.take_deferred_step().is_some() {
-                        let _ = (live.on_step)(
-                            crate::live_field_cadence::deferred_magnetization_update(
-                                &latest_stats,
-                                live.grid,
-                                None,
-                                flatten_vectors(state.magnetization()),
-                                None,
-                            ),
-                        );
-                    }
-                }
-                break;
-            }
-
             let energy_plateau_range = energy_plateau.record(latest_stats.e_total);
             let stop_for_relaxation = plan.relaxation.as_ref().is_some_and(|control| {
                 step_count >= control.stop.max_steps.unwrap_or(u64::MAX)
@@ -3250,6 +3318,47 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
                 relaxation_time_s: Some(state.time_seconds),
                 numerical_stagnation: false,
             };
+            if let Some(recovery) = step_recovery.as_ref() {
+                step_recovery::save_accepted_step(
+                    recovery,
+                    step_recovery_identity
+                        .as_ref()
+                        .expect("a recovery writer must have an execution identity"),
+                    step_count,
+                    state.time_seconds,
+                    dt,
+                    last_solver_dt,
+                    &problem,
+                    &state,
+                    state_soa.as_ref(),
+                    &scalar_schedules,
+                    &field_schedules,
+                    &energy_plateau,
+                    &torque_confirmation,
+                    completion_metrics,
+                    stop_for_relaxation,
+                )?;
+            }
+
+            if cancelled || paused {
+                // The terminal snapshot below runs only on completion. Keep the
+                // displayed m on the last accepted step after a paused/stopped
+                // loop whose final payload the wall-clock gate skipped.
+                if let Some(live) = live.as_mut() {
+                    if live.field_cadence.take_deferred_step().is_some() {
+                        let _ = (live.on_step)(
+                            crate::live_field_cadence::deferred_magnetization_update(
+                                &latest_stats,
+                                live.grid,
+                                None,
+                                flatten_vectors(state.magnetization()),
+                                None,
+                            ),
+                        );
+                    }
+                }
+                break;
+            }
             if stop_for_relaxation {
                 break;
             }
@@ -11620,5 +11729,294 @@ mod tests {
                 .collect::<Vec<_>>(),
             "ExactResume must preserve the combined multistep and constraint state"
         );
+    }
+
+    #[test]
+    fn step_recovery_eligibility_covers_default_and_scheduled_llg_outputs() {
+        let plan = make_test_plan();
+        assert!(supports_step_recovery(&plan, &[]));
+        assert!(supports_step_recovery(
+            &plan,
+            &[
+                OutputIR::Scalar {
+                    name: "E_total".into(),
+                    every_seconds: 2.0e-14,
+                },
+                OutputIR::Field {
+                    name: "m".into(),
+                    every_seconds: 2.0e-14,
+                },
+            ],
+        ));
+        let thermal_plan = FdmPlanIR {
+            temperature: Some(300.0),
+            thermal_seed_config: Some(fullmag_ir::ThermalSeedConfig {
+                policy: fullmag_ir::SeedPolicy::SystemEntropy,
+                seed: None,
+            }),
+            ..plan.clone()
+        };
+        assert!(supports_step_recovery(&thermal_plan, &[]));
+        assert!(!supports_step_recovery(
+            &FdmPlanIR {
+                integrator: Some(IntegratorChoice::Abm3),
+                temperature: Some(300.0),
+                ..plan.clone()
+            },
+            &[],
+        ));
+        assert!(!supports_step_recovery(
+            &plan,
+            &[OutputIR::SaveQuantity {
+                quantity_id: "m".into(),
+                every_seconds: 2.0e-14,
+                reduction: None,
+                component: None,
+            }],
+        ));
+        assert!(!supports_step_recovery(
+            &FdmPlanIR {
+                relaxation: Some(direct_minimizer_test_control()),
+                ..plan
+            },
+            &[],
+        ));
+    }
+
+    const FDM_RECOVERY_CHILD_CASE_ENV: &str = "FULLMAG_TEST_FDM_RECOVERY_CHILD_CASE";
+    const FDM_RECOVERY_RESUME_CHILD_ENV: &str = "FULLMAG_TEST_FDM_RECOVERY_RESUME_CHILD";
+    const FDM_RECOVERY_DIRECTORY_ENV: &str = "FULLMAG_TEST_FDM_RECOVERY_DIRECTORY";
+    const FDM_RECOVERY_OUTPUT_ENV: &str = "FULLMAG_TEST_FDM_RECOVERY_OUTPUT";
+    const FDM_RECOVERY_EXIT_AFTER_STEP_ENV: &str = "FULLMAG_TEST_FDM_RECOVERY_EXIT_AFTER_STEP";
+
+    fn solver_recovery_test_case(case: &str) -> (FdmPlanIR, Vec<OutputIR>, f64) {
+        let mut plan = FdmPlanIR {
+            initial_magnetization: fullmag_plan::generate_random_unit_vectors(77, 16),
+            external_field: Some([0.0, 0.0, 1.0e4]),
+            ..make_test_plan()
+        };
+        match case {
+            "heun" => {}
+            "rk45" => {
+                plan.integrator = Some(IntegratorChoice::Rk45);
+                plan.fixed_timestep = None;
+                let mut adaptive = adaptive_test_policy();
+                adaptive.atol = 1.0e-4;
+                adaptive.dt_initial = Some(1.0e-14);
+                adaptive.dt_min = 1.0e-16;
+                adaptive.dt_max = Some(4.0e-14);
+                plan.adaptive_timestep = Some(adaptive);
+            }
+            "abm3" => {
+                plan.integrator = Some(IntegratorChoice::Abm3);
+            }
+            "thermal_entropy" => {
+                plan.temperature = Some(300.0);
+                plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                    policy: fullmag_ir::SeedPolicy::SystemEntropy,
+                    seed: None,
+                });
+            }
+            "relaxation" => {
+                plan.relaxation = Some(RelaxationControlIR {
+                    algorithm: RelaxationAlgorithmIR::LlgOverdamped,
+                    stop: fullmag_ir::RelaxStopIR {
+                        torque_tolerance_apm: Some(f64::MAX),
+                        energy_tolerance_j: None,
+                        max_steps: Some(20),
+                        max_relaxation_time_s: None,
+                    },
+                });
+            }
+            _ => panic!("unknown FDM recovery test case: {case}"),
+        }
+        let outputs = vec![
+            OutputIR::Scalar {
+                name: "E_total".into(),
+                every_seconds: 2.0e-14,
+            },
+            OutputIR::Field {
+                name: "m".into(),
+                every_seconds: 2.0e-14,
+            },
+        ];
+        let until = if case == "relaxation" { f64::INFINITY } else { 1.0e-13 };
+        (plan, outputs, until)
+    }
+
+    fn fdm_recovery_artifact_context(case: &str) -> crate::artifacts::FieldArtifactContext {
+        crate::artifacts::FieldArtifactContext {
+            snapshot_owner: None,
+            problem_name: format!("fdm-step-recovery-{case}"),
+            ir_version: "v0".to_string(),
+            source_hash: None,
+            execution_mode: fullmag_ir::ExecutionMode::Strict,
+            layout: serde_json::json!({"kind": "fdm", "cell_count": 16}),
+            magnetization_field_semantics: Ok(None),
+            execution_resolution: None,
+        }
+    }
+
+    fn execute_fdm_recovery_test_run(
+        plan: &FdmPlanIR,
+        until_seconds: f64,
+        outputs: &[OutputIR],
+        artifact_writer: Option<ArtifactPipelineSender>,
+    ) -> Result<ExecutedRun, RunError> {
+        let mut on_step = |_update: StepUpdate| StepAction::Continue;
+        execute_reference_fdm(
+            plan,
+            until_seconds,
+            outputs,
+            Some(LiveStepConsumer {
+                grid: plan.grid.cells,
+                field_cadence: crate::LiveFieldCadence::every_n_steps(u64::MAX),
+                initial_snapshot: false,
+                display_selection: None,
+                interrupt_requested: None,
+                on_step: &mut on_step,
+            }),
+            artifact_writer,
+        )
+    }
+
+    #[test]
+    fn accepted_fdm_step_checkpoint_resumes_exactly_after_process_death() {
+        if let Some(case) = std::env::var_os(FDM_RECOVERY_CHILD_CASE_ENV) {
+            let case = case.to_string_lossy();
+            let directory = std::path::PathBuf::from(
+                std::env::var_os(FDM_RECOVERY_DIRECTORY_ENV).expect("checkpoint directory"),
+            );
+            let output = std::path::PathBuf::from(
+                std::env::var_os(FDM_RECOVERY_OUTPUT_ENV).expect("child artifact directory"),
+            );
+            let (plan, outputs, until) = solver_recovery_test_case(&case);
+            let mut pipeline = crate::artifact_pipeline::ArtifactPipeline::start(
+                output,
+                fdm_recovery_artifact_context(&case),
+                2,
+            )
+            .expect("child artifact pipeline");
+            let mut sender = pipeline.sender();
+            let mut recovery = crate::solver_recovery::StepRecovery::for_test(&directory);
+            if std::env::var_os(FDM_RECOVERY_RESUME_CHILD_ENV).is_some() {
+                recovery = recovery.resume_for_test();
+            }
+            sender.solver_recovery = Some(recovery);
+            execute_fdm_recovery_test_run(&plan, until, &outputs, Some(sender))
+                .expect("child FDM execution before simulated process death");
+            panic!("accepted-step crash hook did not terminate the child process");
+        }
+
+        let test_root = tempfile::tempdir().expect("FDM recovery test directory");
+        for case in ["heun", "rk45", "abm3", "thermal_entropy", "relaxation"] {
+            let recovery_directory = test_root.path().join(format!("{case}-checkpoint"));
+            std::fs::create_dir(&recovery_directory).expect("checkpoint directory");
+            let child_output = test_root.path().join(format!("{case}-crashed-output"));
+            let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "fdm::cpu::reference::tests::accepted_fdm_step_checkpoint_resumes_exactly_after_process_death",
+                ])
+                .env(FDM_RECOVERY_CHILD_CASE_ENV, case)
+                .env(FDM_RECOVERY_DIRECTORY_ENV, &recovery_directory)
+                .env(FDM_RECOVERY_OUTPUT_ENV, &child_output)
+                .env(FDM_RECOVERY_EXIT_AFTER_STEP_ENV, "3")
+                .output()
+                .expect("start crash-isolation child");
+            assert_eq!(
+                child.status.code(),
+                Some(86),
+                "child must exit immediately after committing accepted step 3; stdout={}, stderr={}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr),
+            );
+
+            let recovery = crate::solver_recovery::StepRecovery::for_test(&recovery_directory)
+                .resume_for_test();
+            let (checkpoint_step, checkpoint_time, checkpoint) = recovery
+                .restore::<step_recovery::FdmCpuStepRecoveryCheckpointV1>()
+                .expect("committed checkpoint decodes")
+                .expect("child must leave a valid accepted-step checkpoint");
+            assert_eq!(checkpoint_step, 3);
+            assert_eq!(checkpoint.step, checkpoint_step);
+            assert_eq!(checkpoint.time_seconds.to_bits(), checkpoint_time.to_bits());
+
+            // Kill a second process immediately after it republishes the
+            // validated restored step. A later attempt must still select it.
+            let restore_child_output = test_root.path().join(format!("{case}-restored-child-output"));
+            let restore_child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "fdm::cpu::reference::tests::accepted_fdm_step_checkpoint_resumes_exactly_after_process_death",
+                ])
+                .env(FDM_RECOVERY_CHILD_CASE_ENV, case)
+                .env(FDM_RECOVERY_RESUME_CHILD_ENV, "1")
+                .env(FDM_RECOVERY_DIRECTORY_ENV, &recovery_directory)
+                .env(FDM_RECOVERY_OUTPUT_ENV, &restore_child_output)
+                .env(FDM_RECOVERY_EXIT_AFTER_STEP_ENV, "3")
+                .output()
+                .expect("start restored-checkpoint crash child");
+            assert_eq!(
+                restore_child.status.code(),
+                Some(86),
+                "restored child must exit immediately after re-saving step 3; stdout={}, stderr={}",
+                String::from_utf8_lossy(&restore_child.stdout),
+                String::from_utf8_lossy(&restore_child.stderr),
+            );
+            let after_restore_crash = crate::solver_recovery::StepRecovery::for_test(&recovery_directory)
+                .resume_for_test()
+                .restore::<step_recovery::FdmCpuStepRecoveryCheckpointV1>()
+                .expect("restored accepted checkpoint survives a second process death")
+                .expect("restored process must republish its accepted checkpoint before stepping");
+            assert_eq!(after_restore_crash.0, checkpoint_step);
+            assert_eq!(after_restore_crash.1.to_bits(), checkpoint_time.to_bits());
+            let recovery = crate::solver_recovery::StepRecovery::for_test(&recovery_directory)
+                .resume_for_test();
+
+            let (plan, outputs, until) = solver_recovery_test_case(case);
+            let mut baseline_plan = plan.clone();
+            if case == "thermal_entropy" {
+                baseline_plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                    policy: fullmag_ir::SeedPolicy::Fixed,
+                    seed: Some(checkpoint.thermal_seed),
+                });
+            }
+            let uninterrupted = execute_fdm_recovery_test_run(&baseline_plan, until, &outputs, None)
+                .expect("uninterrupted FDM baseline");
+
+            let resumed_output = test_root.path().join(format!("{case}-resumed-output"));
+            let mut pipeline = crate::artifact_pipeline::ArtifactPipeline::start(
+                resumed_output,
+                fdm_recovery_artifact_context(case),
+                2,
+            )
+            .expect("resume artifact pipeline");
+            let mut sender = pipeline.sender();
+            sender.solver_recovery = Some(recovery);
+            let resumed = execute_fdm_recovery_test_run(&plan, until, &outputs, Some(sender))
+                .expect("FDM step checkpoint resume");
+            pipeline.finish().expect("resume artifact pipeline drains");
+
+            assert_eq!(
+                resumed.result.final_magnetization.iter().flatten().map(|value| value.to_bits()).collect::<Vec<_>>(),
+                uninterrupted.result.final_magnetization.iter().flatten().map(|value| value.to_bits()).collect::<Vec<_>>(),
+                "magnetization must continue bitwise across a killed process for {case}"
+            );
+            let baseline_terminal = uninterrupted.result.steps.last().expect("baseline terminal row");
+            let resumed_terminal = resumed.result.steps.last().expect("resumed terminal row");
+            assert_eq!(resumed_terminal.step, baseline_terminal.step, "absolute step must continue for {case}");
+            assert_eq!(resumed_terminal.time.to_bits(), baseline_terminal.time.to_bits(), "physical time must continue for {case}");
+            if case != "relaxation" {
+                assert!(
+                    resumed.result.steps.iter().all(|row| row.step > checkpoint_step),
+                    "resumed output history must not republish the restored accepted row for {case}"
+                );
+            }
+            assert!(
+                resumed.result.steps.windows(2).all(|rows| rows[0].step < rows[1].step),
+                "resumed scalar output history must not contain duplicate accepted steps for {case}"
+            );
+        }
     }
 }

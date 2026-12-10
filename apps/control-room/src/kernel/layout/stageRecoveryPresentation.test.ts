@@ -12,6 +12,15 @@ describe("stage recovery presentation", () => {
     expect(stageRecoveryMessage("cudss_peak_memory_budget_exceeded")).toContain("VRAM");
   });
 
+  it("explains native crashes without diagnosing an unproven out-of-memory event", () => {
+    expect(stageRecoveryMessage("signal: 9 (SIGKILL)")).toContain("was killed");
+    expect(stageRecoveryMessage("exit status: 137")).toContain("code 137");
+    expect(stageRecoveryMessage("signal: 11 (SIGSEGV)")).toContain("invalid memory access");
+    expect(stageRecoveryMessage("signal: 6 (SIGABRT)")).toContain("aborted");
+    expect(stageRecoveryMessage("signal: 9 (SIGKILL)")).not.toContain("out of memory");
+    expect(stageDescription("script-execution-" + "b".repeat(64), "time_evolution")).toBe("Time evolution");
+  });
+
   it("preserves unfamiliar messages and operator-provided labels", () => {
     const reason = "The solver stopped after a numerical error.";
     expect(stageRecoveryMessage(reason)).toBe(reason);

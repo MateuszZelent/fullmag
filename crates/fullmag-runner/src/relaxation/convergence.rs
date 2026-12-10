@@ -3,13 +3,15 @@
 use fullmag_ir::{
     RelaxationAlgorithmIR, RelaxationControlIR, StageCompletionIR, StageMetricKind, StageStopReason,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::types::{RunStatus, StepStats};
 
 pub(crate) const RELAXATION_ENERGY_PLATEAU_WINDOW_STEPS: usize = 50;
 pub(crate) const RELAXATION_TORQUE_CONFIRMATION_STEPS: u32 = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct EnergyPlateauRangeJ {
     pub(crate) value: f64,
 }
@@ -58,6 +60,60 @@ impl RelaxationEnergyPlateauWindow {
         let value = max_energy - min_energy;
         value.is_finite().then_some(EnergyPlateauRangeJ { value })
     }
+
+    pub(crate) fn recovery_state(
+        &self,
+        torque: &RelaxationTorqueConfirmation,
+    ) -> RelaxationConvergenceRecoveryStateV1 {
+        RelaxationConvergenceRecoveryStateV1 {
+            energy_samples: self.samples.to_vec(),
+            energy_count: self.count,
+            energy_next: self.next,
+            torque_consecutive_samples: torque.consecutive_samples,
+            torque_last_sample_id: torque.last_sample_id,
+        }
+    }
+
+    pub(crate) fn restore_recovery_state(
+        state: RelaxationConvergenceRecoveryStateV1,
+        accepted_step: u64,
+    ) -> Result<(Self, RelaxationTorqueConfirmation), String> {
+        if state.energy_samples.len() != RELAXATION_ENERGY_PLATEAU_WINDOW_STEPS
+            || state.energy_count > RELAXATION_ENERGY_PLATEAU_WINDOW_STEPS
+            || state.energy_next >= RELAXATION_ENERGY_PLATEAU_WINDOW_STEPS
+            || (state.energy_count < RELAXATION_ENERGY_PLATEAU_WINDOW_STEPS
+                && state.energy_next != state.energy_count)
+            || state.energy_samples.iter().take(state.energy_count).any(|value| !value.is_finite())
+            || state.torque_consecutive_samples > RELAXATION_TORQUE_CONFIRMATION_STEPS
+            || state.torque_last_sample_id.is_some_and(|step| step > accepted_step)
+        {
+            return Err("invalid relaxation convergence checkpoint state".into());
+        }
+
+        let mut samples = [0.0; RELAXATION_ENERGY_PLATEAU_WINDOW_STEPS];
+        samples.copy_from_slice(&state.energy_samples);
+        Ok((
+            Self {
+                samples,
+                count: state.energy_count,
+                next: state.energy_next,
+            },
+            RelaxationTorqueConfirmation {
+                consecutive_samples: state.torque_consecutive_samples,
+                last_sample_id: state.torque_last_sample_id,
+            },
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RelaxationConvergenceRecoveryStateV1 {
+    pub(crate) energy_samples: Vec<f64>,
+    pub(crate) energy_count: usize,
+    pub(crate) energy_next: usize,
+    pub(crate) torque_consecutive_samples: u32,
+    pub(crate) torque_last_sample_id: Option<u64>,
 }
 
 pub(crate) fn relaxation_converged(
@@ -222,7 +278,8 @@ fn stage_completion(
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RelaxationCompletionMetrics {
     pub(crate) max_torque_apm: Option<f64>,
     pub(crate) torque_confirmed: bool,

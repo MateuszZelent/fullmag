@@ -48,6 +48,9 @@ pub(crate) mod modal_lifecycle;
 #[path = "accepted_scalar_history.rs"]
 pub(crate) mod scalar_history;
 
+#[path = "accepted_step_recovery.rs"]
+pub(crate) mod step_recovery;
+
 use crate::accepted_worker_execution_receipt;
 use crate::accepted_worker_execution_receipt::{
     validate_reported_native_failure_started,
@@ -3819,7 +3822,7 @@ fn execute_accepted_worker_start_with_snapshot(
                     StepAction::Continue
                 })
         } else {
-        fullmag_runner::run_planned_problem_with_live_preview_interruptible_with_initial_snapshot_and_fem_mesh_identity_and_autosave_root(
+        fullmag_runner::run_with_accepted_step_recovery(
             &problem,
             &execution_plan,
             None,
@@ -3829,7 +3832,10 @@ fn execute_accepted_worker_start_with_snapshot(
             field_cadence,
             &display_selection,
             interrupt_requested,
-            false,
+            step_recovery::bind(
+                store, &attempt_output_dir, &receipt_identity, &execution_plan,
+                until_seconds, &request.device, None,
+            )?,
             |update| {
                 live_observation.observe(&update);
                 StepAction::Continue
@@ -4270,6 +4276,10 @@ fn execute_accepted_fem_worker_start(
             accepted_step,
             &prepared,
             &attempt_output_dir,
+            step_recovery::bind(
+                store, &attempt_output_dir, &receipt_identity, &prepared.execution_plan,
+                prepared.until_seconds, &prepared.resolved_device, prepared.gpu_uuid.as_deref(),
+            )?,
             storage
                 .as_ref()
                 .map(|value| value.data_root())

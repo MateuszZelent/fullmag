@@ -516,6 +516,9 @@ def _validate_reconciled_iteration_terminal(control, attempt, expected_sha256, *
     fields = {"schema", "attempt", "receipt_sha256", "helper_id", "compose_sha256",
               "development_terminal_sha256", "previous_native_drain_sha256", "verified_sha256",
               "containers", "plan_sha256", "restart_replayed"}
+    previous = _json(previous_raw, "original development terminal")
+    if previous.get("state") == "failed-confirmed":
+        fields.add("verified_resume_sha256")
     if (_sha256(raw) != expected_sha256 or terminal.get("state") != "failed-confirmed"
             or terminal.get("error") != "Idle restart finalization interrupted after the fixed services started"
             or not isinstance(evidence, dict) or set(evidence) != fields
@@ -532,9 +535,11 @@ def _validate_reconciled_iteration_terminal(control, attempt, expected_sha256, *
     original_raw = _read_raw(control, root + "/unknown-receipt.json")
     drain_raw = _read_raw(control, root + "/backend-drain.json")
     original = _json(original_raw, "original idle restart")
-    previous = _json(previous_raw, "original development terminal")
-    validate_restart(original, previous, _json(drain_raw, "original native drain"), token=attempt,
-                     project=control.project, volume=control.volume, source=previous["inputs"]["source_root"])
+    resume_sha = validate_restart(original, previous, _json(drain_raw, "original native drain"), token=attempt,
+                                  project=control.project, volume=control.volume,
+                                  source=previous["inputs"]["source_root"], control=control)
+    if resume_sha != evidence.get("verified_resume_sha256"):
+        _fail("Reconciled iteration verified resume differs")
     pins = evidence["containers"]
     if (_sha256(original_raw) != evidence["receipt_sha256"]
             or _sha256(drain_raw) != evidence["previous_native_drain_sha256"]

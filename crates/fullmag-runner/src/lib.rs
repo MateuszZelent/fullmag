@@ -251,6 +251,7 @@ pub mod runtime_registry;
 mod scalar_metrics;
 mod schedules;
 mod solver_profile;
+pub mod solver_recovery;
 mod solver_runtime;
 pub mod solver_trace;
 pub mod spin_wave_response;
@@ -6235,6 +6236,40 @@ pub fn run_planned_problem_with_live_preview_interruptible_with_initial_snapshot
         on_step,
         None,
         None,
+        None,
+    )
+}
+
+/// Run an accepted attempt using its own durable checkpoint lineage.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_accepted_step_recovery(
+    problem: &ProblemIR,
+    plan: &fullmag_ir::ExecutionPlanIR,
+    fem_mesh_identity: Option<&StageFemMeshIdentity>,
+    until_seconds: f64,
+    output_dir: &Path,
+    autosave_root: &Path,
+    field_cadence: LiveFieldCadence,
+    display_selection: &(dyn Fn() -> DisplaySelectionState + Send + Sync),
+    interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
+    recovery: solver_recovery::StepRecovery,
+    on_step: impl FnMut(StepUpdate) -> StepAction + Send,
+) -> Result<RunResult, RunError> {
+    run_planned_problem_with_live_preview_artifact_context(
+        problem,
+        plan,
+        fem_mesh_identity,
+        until_seconds,
+        output_dir,
+        autosave_root,
+        field_cadence,
+        display_selection,
+        interrupt_requested,
+        false,
+        on_step,
+        None,
+        None,
+        Some(recovery),
     )
 }
 
@@ -6268,6 +6303,7 @@ pub fn run_planned_problem_with_live_preview_and_artifact_identity(
         initial_snapshot,
         on_step,
         Some(artifact_identity),
+        None,
         None,
     )
 }
@@ -6307,7 +6343,7 @@ pub fn run_planned_problem_with_live_preview_and_frozen_stage_context_and_observ
     let display_selection = DisplaySelectionState::default;
     run_planned_problem_with_live_preview_artifact_context(problem, plan, None, until_seconds,
         output_dir, autosave_root, field_cadence, &display_selection, interrupt_requested,
-        false, on_step, None, Some((frozen, source_frozen_plan)))
+        false, on_step, None, Some((frozen, source_frozen_plan)), None)
 }
 
 fn live_step_action_with_interrupt<T>(
@@ -6459,6 +6495,7 @@ fn run_planned_problem_with_live_preview_artifact_context(
     on_step: impl FnMut(StepUpdate) -> StepAction + Send,
     artifact_identity: Option<&eigen::FrequencyDomainArtifactIdentity>,
     frozen_stage: Option<(&constraints::FrozenStageContextV1, Option<&fullmag_ir::ResolvedFrozenSpinsPlanIR>)>,
+    recovery: Option<solver_recovery::StepRecovery>,
 ) -> Result<RunResult, RunError> {
     let mut performance = run_performance_integration::start(problem, plan, output_dir, "live_callback");
     let result = (|| {
@@ -6489,6 +6526,16 @@ fn run_planned_problem_with_live_preview_artifact_context(
     let execution_problem = bind_fem_execution_stage_identity(problem, plan)?;
     let problem = execution_problem.as_ref();
     require_resolved_runtime_sampling(problem, plan)?;
+    if recovery.as_ref().is_some_and(solver_recovery::StepRecovery::is_resuming)
+        && (!matches!(plan.backend_plan, BackendPlanIR::Fdm(_) | BackendPlanIR::Fem(_))
+            || matches!(problem.study,
+                fullmag_ir::StudyIR::Hysteresis { .. }
+                | fullmag_ir::StudyIR::IvSweep { .. }
+                | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+                | fullmag_ir::StudyIR::RfFrequencySweep { .. }))
+    {
+        return Err(RunError { message: "This workflow cannot resume a single solver step.".into() });
+    }
     let parallel_execution = validate_parallel_execution_workflow(problem, plan)?;
     if let fullmag_ir::StudyIR::Hysteresis { .. } = &problem.study {
         return hysteresis::run_planned_hysteresis_with_live_preview(
@@ -6536,8 +6583,29 @@ fn run_planned_problem_with_live_preview_artifact_context(
             artifacts::build_field_context(problem, plan),
             artifact_pipeline::DEFAULT_ARTIFACT_PIPELINE_CAPACITY,
         )?;
-    let artifact_writer = Some(artifact_pipeline.sender());
+    let sender = artifact_pipeline.sender();
     let runtime_outputs = runtime_outputs_with_table_autosave(problem, plan);
+    let artifact_writer = Some(sender.clone());
+    let writer_for_lane = |eligible: bool, lane: &str, gpu_uuid: Option<&str>| {
+        let mut writer = sender.clone();
+        if let Some(recovery) = &recovery {
+            let sampling = problem.study.sampling();
+            if eligible && sampling.table_autosave.is_none() && sampling.stage_autosave.is_none()
+                && frozen_stage.is_none() && !sender.requests_vortex_core()
+                && !sender.has_accepted_step_autosave_schedules()
+                && !sender.has_physical_time_stage_autosave_table()
+            {
+                writer.solver_recovery = Some(recovery.for_lane(
+                    lane, gpu_uuid, fem_mesh_identity.map(StageFemMeshIdentity::generation_id),
+                )?);
+            } else if recovery.is_resuming() {
+                return Err(RunError {
+                    message: "The selected solver cannot restore this checkpoint with the current outputs.".into(),
+                });
+            }
+        }
+        Ok::<_, RunError>(Some(writer))
+    };
 
     let cpu_threads = configured_control_pool_threads(problem, plan);
     let live_display_selection = (field_every_n != u64::MAX).then_some(display_selection);
@@ -6559,6 +6627,19 @@ fn run_planned_problem_with_live_preview_artifact_context(
             } else {
                 None
             };
+            let (eligible, lane) = match resolution.engine {
+                dispatch::FdmEngine::CpuReference => (
+                    cpu_reference::supports_step_recovery(fdm, &runtime_outputs), "fdm_cpu_reference",
+                ),
+                #[cfg(feature = "cuda")]
+                dispatch::FdmEngine::CudaFdm => (
+                    fdm::gpu::cuda::execute::supports_step_recovery(fdm, &runtime_outputs), "fdm_cuda",
+                ),
+                _ => (false, "unsupported"),
+            };
+            let artifact_writer = writer_for_lane(
+                eligible, lane, bound_gpu.as_ref().and_then(|gpu| gpu.provenance.resolved_gpu_uuid.as_deref()),
+            )?;
             let mut capture_terminal_fields = |update: StepUpdate| {
                 if let Some(fields) = update.cached_preview_fields.as_ref() {
                     terminal_fdm_fields = Some(fields.clone());
@@ -6642,6 +6723,14 @@ fn run_planned_problem_with_live_preview_artifact_context(
             } else {
                 None
             };
+            #[cfg(feature = "fem-native")]
+            let eligible = fem::relax::supports_step_recovery(fem, &runtime_outputs);
+            #[cfg(not(feature = "fem-native"))]
+            let eligible = false;
+            let artifact_writer = writer_for_lane(
+                eligible, dispatch::fem_engine_label(resolution.engine),
+                bound_gpu.as_ref().and_then(|gpu| gpu.provenance.resolved_gpu_uuid.as_deref()),
+            )?;
             let crossover_decision = resolution.fem_crossover_decision.clone();
             eprintln!(
                 "[fullmag-runner] live FEM engine: resolved_engine_id={} fallback={:?}",
@@ -6782,7 +6871,10 @@ fn run_planned_problem_with_live_preview_artifact_context(
             return Err(error);
         }
     };
-    let pipeline_summary = pipeline_summary?;
+    let mut pipeline_summary = pipeline_summary?;
+    if let Some(recovery) = &recovery {
+        pipeline_summary.solver_resume = recovery.resume_provenance()?;
+    }
     attach_plan_integrator_resolution(&mut executed, plan);
     physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
     spin_wave_response::append_requested_spin_wave_artifacts(problem, plan, &mut executed, until_seconds)?;
@@ -7024,7 +7116,7 @@ pub fn run_planned_problem_with_live_preview_interruptible_with_initial_snapshot
     }
     run_planned_problem_with_live_preview_artifact_context(problem, plan, fem_mesh_identity,
         until_seconds, output_dir, autosave_root, LiveFieldCadence::every_n_steps(field_every_n),
-        display_selection, interrupt_requested, initial_snapshot, on_step, None, frozen_stage)
+        display_selection, interrupt_requested, initial_snapshot, on_step, None, frozen_stage, None)
 }
 
 /// Run an FDM problem using a persistent interactive runtime for low-latency

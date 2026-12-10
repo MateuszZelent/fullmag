@@ -4631,6 +4631,59 @@ FULLMAG_FEM_API int fullmag_fem_backend_upload_magnetization_f64(
 );
 
 /*
+ * Restore one exact accepted state for deterministic fixed-step LLG
+ * continuation. The magnetization is validated and installed without
+ * normalization or periodic projection. This ABI is restricted to FP64,
+ * fixed-step Heun/RK4, without adaptive stepping, demag warm-start, thermal
+ * noise, periodic/frozen constraints, or stateful interaction callbacks.
+ * Call only on a fresh stage before its first accepted step. V1 accepts
+ * stages without Relax stop criteria. Relax requires the control record in V2.
+ */
+FULLMAG_FEM_API int fullmag_fem_backend_restore_accepted_state_v1(
+    fullmag_fem_backend *handle,
+    const double *m_xyz,
+    uint64_t len,
+    uint64_t accepted_step,
+    double accepted_time_s,
+    double waveform_origin_time_s
+);
+
+#define FULLMAG_FEM_ACCEPTED_CONTROL_MAX_BYTES_V1 1024u
+
+/*
+ * Export the fixed-step controller at exactly the supplied accepted step and
+ * absolute time. Pass a buffer of FULLMAG_FEM_ACCEPTED_CONTROL_MAX_BYTES_V1
+ * bytes. On success, written is the number of portable opaque bytes to retain
+ * with this step's magnetization. On error, written is zero when supplied.
+ */
+FULLMAG_FEM_API int fullmag_fem_backend_export_accepted_control_v1(
+    fullmag_fem_backend *handle,
+    uint64_t accepted_step,
+    double accepted_time_s,
+    uint8_t *out,
+    uint64_t capacity,
+    uint64_t *written
+);
+
+/*
+ * Restore the field and the matching control record to a fresh fixed-step
+ * stage, including any previously published completion. Step, absolute time,
+ * waveform origin, integrator and stop policy must match the captured stage.
+ * All input validation precedes installation. The caller retains the field
+ * and control from a single checkpoint as one unit.
+ */
+FULLMAG_FEM_API int fullmag_fem_backend_restore_accepted_state_v2(
+    fullmag_fem_backend *handle,
+    const double *m_xyz,
+    uint64_t len,
+    uint64_t accepted_step,
+    double accepted_time_s,
+    double waveform_origin_time_s,
+    const uint8_t *control,
+    uint64_t control_len
+);
+
+/*
  * Apply the native demag tangent operator to the supplied tangent
  * magnetization field.
  *
