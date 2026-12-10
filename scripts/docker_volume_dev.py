@@ -8361,8 +8361,6 @@ def _retained_operation(
     resume_recreation_id=None, refresh_frontend_service=False, retire_only=False,
 ):
     """Resume one exact retained start; a frontend-only recovery never restarts the backend."""
-    from docker_volume_held_fem_study import validate_archive_options
-    validate_archive_options(args, retire_only=retire_only)
     from docker_control_namespace_reader import option as namespace_reader_option
     reader = namespace_reader_option(args, retire_only=retire_only)
     from docker_volume_fenced_idle_stop import options as fenced_idle_options
@@ -8413,6 +8411,8 @@ def _retained_operation(
         ))
     ):
         raise BuildControlError("A post-drain writer stop may authorize only its own pinned fresh archive")
+    from docker_volume_held_fem_study import validate_archive_options
+    validate_archive_options(args, retire_only=retire_only)
     if retire_only and (not recreate_services or restart_idle_service or stop_after_drain
             or resume_recreation_id is not None or refresh_frontend_service
             or getattr(args, "fresh_state", False) is not True
