@@ -3,6 +3,7 @@ import type { ModuleManifest } from "../types";
 import type { WorkspaceSessionMode } from "./workspaceSessionMode";
 
 export const ANALYZE_VIEWPORT_MODULE_ID = "analysis-plots";
+export const LIVE_CHARTS_VIEWPORT_MODULE_ID = "live-charts";
 
 export const LIVE_VIEWPORT_MODULE_IDS = [
   "viewport-3d",
@@ -67,6 +68,12 @@ export function isWebGlViewportModule(moduleId: string): boolean {
 
 export function isAnalyzeViewportModule(moduleId: string): boolean {
   return moduleId === ANALYZE_VIEWPORT_MODULE_ID;
+}
+
+export function isLiveChartsViewportModule(
+  moduleId: string | null | undefined,
+): boolean {
+  return moduleId === LIVE_CHARTS_VIEWPORT_MODULE_ID;
 }
 
 export function isLiveViewportModule(moduleId: string): boolean {
@@ -259,12 +266,14 @@ export function countActiveWebGlViewports(
 export const __viewportTabHostTestUtils = {
   ANALYZE_VIEWPORT_MODULE_ID,
   CURATED_SPLIT_PRESETS,
+  LIVE_CHARTS_VIEWPORT_MODULE_ID,
   LIVE_VIEWPORT_MODULE_IDS,
   availableCompanionModules,
   canPairAsViewportCompanion,
   countActiveWebGlViewports,
   filterAllowedViewportModules,
   isAnalyzeViewportModule,
+  isLiveChartsViewportModule,
   isLiveViewportModule,
   isWebGlViewportModule,
   resolveSplitCompanionPresets,

@@ -4,7 +4,10 @@ import type { ReactNode } from "react";
 import type { Viewport3DInspectorContext } from "@/modules/viewport-3d/public";
 import { Tabs, TabsContent } from "@/shared/ui/Tabs";
 
-export type InspectorContextMode = Viewport3DInspectorContext | "analyze-tool";
+export type InspectorContextMode =
+  | Viewport3DInspectorContext
+  | "analyze-tool"
+  | "live-chart-tool";
 
 export function InspectorContexts({
   analyzeToolPanel = null,
@@ -12,6 +15,7 @@ export function InspectorContexts({
   context,
   dirtyFieldCount = 0,
   exportPanel = null,
+  liveChartToolPanel = null,
   onContextChange,
   view,
   viewActions,
@@ -21,6 +25,7 @@ export function InspectorContexts({
   context: InspectorContextMode;
   dirtyFieldCount?: number;
   exportPanel?: ReactNode;
+  liveChartToolPanel?: ReactNode;
   onContextChange: (context: InspectorContextMode) => void;
   view: ReactNode;
   viewActions?: ReactNode;
@@ -31,8 +36,11 @@ export function InspectorContexts({
       value={context}
       onValueChange={(value) => onContextChange(value as InspectorContextMode)}
     >
-      {/* Selection, Live 3D tools, and Analyze module RightToolPanels are chosen on the right side rail. */}
-      {context === "view" || context === "export" || context === "analyze-tool" ? (
+      {/* Selection, Live 3D tools, Live Charts Studio tools, and Analyze module RightToolPanels are chosen on the right side rail. */}
+      {context === "view" ||
+      context === "export" ||
+      context === "analyze-tool" ||
+      context === "live-chart-tool" ? (
         <div className="fm-inspector-contexts__header">
           {dirtyFieldCount > 0 ? (
             <button
@@ -88,6 +96,15 @@ export function InspectorContexts({
         value="analyze-tool"
       >
         {analyzeToolPanel}
+      </TabsContent>
+      <TabsContent
+        className="fm-inspector-contexts__content"
+        forceMount
+        hidden={context !== "live-chart-tool"}
+        inert={context !== "live-chart-tool" ? true : undefined}
+        value="live-chart-tool"
+      >
+        {liveChartToolPanel}
       </TabsContent>
     </Tabs>
   );

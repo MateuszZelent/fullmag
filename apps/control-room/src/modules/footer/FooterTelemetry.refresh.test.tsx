@@ -352,6 +352,67 @@ describe("FooterTelemetry scene refresh stability", () => {
     }
   });
 
+  it("advances the single-stage simulation clock while performance data is still on an older step", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const bus = new EventBus<KernelEventMap>();
+    const baseStatus = telemetryStatus();
+    hooks.scene = { data: null, status: "idle" };
+    hooks.performance = {
+      state: "running",
+      run_id: "run-1",
+      task_id: "task-1",
+      step_id: "dynamics",
+      attempt_id: "attempt-1",
+      ownership_epoch: 1,
+      stage_index: 0,
+      step_index: 105_988,
+      solver_clock: { step_index: 105_988, time_s: 10.6801e-9, dt_s: 4.097842e-14 },
+    } as RunPerformanceResource;
+    const renderStatus = async (step: number, time: number) => {
+      await act(async () => root.render(
+        <FooterTelemetry
+          bus={bus}
+          status={{
+            ...baseStatus,
+            run: {
+              ...baseStatus.run!,
+              stage_count: 1,
+              stage_index: 0,
+              stage_label: "Dynamics",
+              solver_steps: step,
+              solver_time: time,
+            },
+          }}
+          stageExecution={{ data: null, status: "ready" }}
+          view="overview"
+        />,
+      ));
+      return container.querySelector(".fm-footer-telemetry__hero-value")?.textContent;
+    };
+
+    try {
+      expect(await renderStatus(105_980, 10.68e-9)).toBe("10.6801");
+      hooks.solverStatus = {
+        run_id: "run-1",
+        runtime_state: "running",
+        step_index: 113_842,
+        sim_time_seconds: 13.599751040402472e-9,
+      } as SolverStatusResource;
+      expect(await renderStatus(113_842, 13.599751040402472e-9)).toBe("13.5998");
+      expect(await renderStatus(113_870, 13.602228000110787e-9)).toBe("13.6022");
+      hooks.solverStatus = { ...hooks.solverStatus, step_index: 113_900, sim_time_seconds: 13.605e-9 };
+      expect(await renderStatus(113_870, 13.602228000110787e-9)).toBe("13.605");
+    } finally {
+      await act(async () => root.unmount());
+      hooks.performance = null;
+      hooks.solverStatus = null;
+      dom.restore();
+    }
+  });
+
   it("keeps the accepted terminal stage fraction when the run completes", async () => {
     const dom = installSimulationPreparationTestDom();
     const container = dom.document.createElement("div");

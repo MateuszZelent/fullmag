@@ -42,6 +42,10 @@ import {
   useSelectionSelector,
 } from "@/kernel/selection/useSelection";
 import {
+  liveChartsUiStore,
+  useLiveChartsUiSelector,
+} from "@/modules/live-charts/public";
+import {
   Viewport3DExportPanelOutlet,
   Viewport3DInspectorOutlet,
   setViewport3DInspectorContext,
@@ -71,6 +75,7 @@ import {
   publishInspectorStagedDirtyCount,
   publishInspectorTabs,
 } from "./InspectorTabState";
+import { LiveChartsStudioInspector } from "./inspectors/visualizations/LiveChartsStudioInspector";
 import {
   InspectorHostProvider,
   type InspectorHostBreadcrumbSelection,
@@ -124,8 +129,12 @@ function TopLevelGuardedInspector() {
     (layout) => layout.activeViewportMainModuleId,
   );
   const isAnalyze = isAnalyzeViewportModule(activeViewportId);
+  const isLiveCharts = activeViewportId === "live-charts";
   const rightAnalyzeToolActive = useAnalyzeShellState(
     (s) => s.rightAnalyzeToolActive,
+  );
+  const liveChartsRightToolActive = useLiveChartsUiSelector(
+    (s) => s.rightToolActive,
   );
   const analyzeModuleId = useAnalysisContextSelector((s) => s.activeModuleId, {
     store: kernel.analysisContext,
@@ -203,18 +212,30 @@ function TopLevelGuardedInspector() {
 
   const restoreSelectionTab = useCallback(() => {
     analyzeShellState.setRightAnalyzeToolActive(false);
+    liveChartsUiStore.setRightToolActive(false);
     setViewport3DInspectorContext("selection");
   }, []);
 
   const effectiveContext: InspectorContextMode =
-    isAnalyze && rightAnalyzeToolActive ? "analyze-tool" : liveContext;
+    isAnalyze && rightAnalyzeToolActive
+      ? "analyze-tool"
+      : isLiveCharts && liveChartsRightToolActive
+        ? "live-chart-tool"
+        : liveContext;
 
   const handleContextChange = useCallback((next: InspectorContextMode) => {
     if (next === "analyze-tool") {
+      liveChartsUiStore.setRightToolActive(false);
       analyzeShellState.setRightAnalyzeToolActive(true);
       return;
     }
+    if (next === "live-chart-tool") {
+      analyzeShellState.setRightAnalyzeToolActive(false);
+      liveChartsUiStore.setRightToolActive(true);
+      return;
+    }
     analyzeShellState.setRightAnalyzeToolActive(false);
+    liveChartsUiStore.setRightToolActive(false);
     setViewport3DInspectorContext(next);
   }, []);
 
@@ -234,6 +255,7 @@ function TopLevelGuardedInspector() {
           exportPanel={
             hasViewport3D && exportVisited ? <ExportInspectorPanel /> : null
           }
+          liveChartToolPanel={isLiveCharts ? <LiveChartsRightToolOutlet /> : null}
           onContextChange={handleContextChange}
           view={hasViewport3D && viewVisited ? <ViewInspectorPanel /> : null}
           viewActions={<ViewInspectorActions />}
@@ -463,6 +485,64 @@ export function AnalyzeRightToolOutlet() {
           Loading Analyze tools…
         </div>
       )}
+    </section>
+  );
+}
+
+class LiveChartsRightToolBoundary extends Component<
+  RightToolBoundaryProps,
+  RightToolBoundaryState
+> {
+  state: RightToolBoundaryState = { errorMessage: null };
+
+  static getDerivedStateFromError(error: unknown): RightToolBoundaryState {
+    return {
+      errorMessage:
+        error instanceof Error
+          ? error.message
+          : "Live Charts tool panel failed to render.",
+    };
+  }
+
+  componentDidCatch(_error: unknown, _info: ErrorInfo): void {
+    // Isolate panel errors so Selection Inspector & shell remain responsive.
+  }
+
+  componentDidUpdate(prevProps: RightToolBoundaryProps): void {
+    if (prevProps.panelKey !== this.props.panelKey && this.state.errorMessage) {
+      this.setState({ errorMessage: null });
+    }
+  }
+
+  render(): ReactNode {
+    if (this.state.errorMessage) {
+      return (
+        <div
+          className="p-3 text-fm-xs text-fm-danger"
+          data-live-charts-right-tool-error="true"
+          role="alert"
+        >
+          Live Charts tool panel error: {this.state.errorMessage}
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export function LiveChartsRightToolOutlet() {
+  const rightTool = useLiveChartsUiSelector((s) => s.rightTool);
+  const selectedPaneId = useLiveChartsUiSelector((s) => s.selectedPaneId);
+
+  return (
+    <section
+      aria-label="Live Charts Studio Inspector"
+      className="fm-inspector-view"
+      data-live-charts-right-tool={rightTool}
+    >
+      <LiveChartsRightToolBoundary panelKey={`${rightTool}:${selectedPaneId}`}>
+        <LiveChartsStudioInspector />
+      </LiveChartsRightToolBoundary>
     </section>
   );
 }

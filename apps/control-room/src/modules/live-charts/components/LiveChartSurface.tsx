@@ -1,7 +1,13 @@
 "use client";
 
-import { Activity } from "lucide-react";
-import { useEffect, useMemo, useRef } from "react";
+import { Activity, LayoutGrid, PlusCircle } from "lucide-react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent as ReactDragEvent,
+} from "react";
 
 import { exportChartData } from "@/shared/analysis-charts/chartExport";
 import type {
@@ -10,21 +16,32 @@ import type {
 } from "@/shared/analysis-charts/chartRenderer";
 import type { ChartSeries } from "@/shared/domain/analysis/chartSeries";
 
-import { liveChartExportModel } from "../liveChartsPresentation";
+import {
+  canonicalLiveChartColumnKey,
+  liveChartExportModel,
+  liveChartPhysicsSymbol,
+} from "../liveChartsPresentation";
 import {
   liveChartsUiStore,
   useLiveChartsUiSelector,
   type LiveChartPaneKey,
+  type LiveChartWindowId,
 } from "../liveChartsUiStore";
 import type { LiveChartsViewProps } from "../liveChartsViewTypes";
 import { LiveChartDeltaStrip } from "./LiveChartDeltaStrip";
 import { LiveChartMinimapBrush } from "./LiveChartMinimapBrush";
 import { LiveChartPaneCard } from "./LiveChartPaneCard";
+import { LiveChartSnapOverlay } from "./LiveChartSnapOverlay";
 import { LiveChartStageRibbon } from "./LiveChartStageRibbon";
 import {
   buildOverviewPaneSlices,
   liveChartPaneModels,
 } from "./LiveChartSurface.model";
+import {
+  computeLiveChartSnapTarget,
+  type LiveChartSnapCardRect,
+  type LiveChartSnapTarget,
+} from "./liveChartsSnapLayout";
 
 export type LiveChartSurfaceProps = Omit<
   Pick<
@@ -80,6 +97,51 @@ function computeXExtent(
   return Number.isFinite(min) && Number.isFinite(max) ? [min, max] : null;
 }
 
+function snapTargetsEquivalent(
+  left: LiveChartSnapTarget | null,
+  right: LiveChartSnapTarget | null,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    left.kind === right.kind &&
+    left.targetId === right.targetId &&
+    Math.round(left.rect.left) === Math.round(right.rect.left) &&
+    Math.round(left.rect.top) === Math.round(right.rect.top) &&
+    Math.round(left.rect.width) === Math.round(right.rect.width) &&
+    Math.round(left.rect.height) === Math.round(right.rect.height)
+  );
+}
+
+function parseChannelTransfer(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("pane:")) return null;
+  return trimmed.startsWith("channel:")
+    ? trimmed.slice("channel:".length)
+    : trimmed;
+}
+
+function paneCodeForSlice(id: LiveChartWindowId, index: number): string {
+  switch (id) {
+    case "mag":
+      return "P1";
+    case "energy":
+      return "P2";
+    case "conv":
+      return "P3";
+    case "dt":
+      return "P4";
+    case "hysteresis":
+      return "HY";
+    case "fmr":
+      return "FM";
+    default: {
+      const match = /^custom:(p\d+)$/i.exec(id);
+      return match?.[1] ? match[1].toUpperCase() : `P${index + 1}`;
+    }
+  }
+}
+
 export function LiveChartSurface({
   activeStudyModules,
   descriptorId,
@@ -89,6 +151,7 @@ export function LiveChartSurface({
   hysteresisMetricsLabel = null,
   hysteresisSeries = [],
   initialRange = null,
+  onChartSelected,
   onFit,
   onOpen2dSplit,
   onPointSelected,
@@ -111,14 +174,29 @@ export function LiveChartSurface({
   const {
     cursorAFrac,
     cursorBFrac,
+    customPanes,
     deltaEnabled,
+    draggingChannelId,
+    draggingPaneId,
     focusedPaneId,
+    focusedWindowId,
+    gridCols,
     layoutMode,
     overviewHiddenSeriesIds,
+    paneOrder,
+    paneSpans,
+    panes,
+    splitPrimaryPaneId,
     stageMarkersEnabled,
     viewTab,
+    visiblePaneIds,
     xDomain,
   } = uiState;
+
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const activeSnapRef = useRef<LiveChartSnapTarget | null>(null);
+  const [activeSnap, setActiveSnap] = useState<LiveChartSnapTarget | null>(null);
+  const [newPaneDropActive, setNewPaneDropActive] = useState(false);
 
   const handleFit = onFit ?? (() => liveChartsUiStore.resetAllAxes());
 
@@ -127,41 +205,61 @@ export function LiveChartSurface({
   const isFmrView = viewTab === "fmr" && Boolean(activeStudyModules?.fmr);
   const isSpecialStudyView = isHysteresisView || isFmrView;
 
-  // Use Hero (1+2) / Stack / 2x2 overview ONLY when viewTab === "overview" AND
-  // unified `overviewSeries` is supplied by the controller (keeps standalone unit-pane
+  const effectiveFocusedId: LiveChartWindowId | null =
+    focusedWindowId ?? focusedPaneId;
+
+  // Use studio multi-window overview when viewTab === "overview" AND unified
+  // `overviewSeries` is supplied by the controller (keeps standalone unit-pane
   // surface tests backward-compatible).
-  const overviewCandidateSeries = useMemo(() => overviewSeries ?? [], [overviewSeries]);
+  const overviewCandidateSeries = useMemo(
+    () => overviewSeries ?? [],
+    [overviewSeries],
+  );
+  const inOverviewMode =
+    !isSpecialStudyView &&
+    viewTab === "overview" &&
+    overviewCandidateSeries.length > 0;
+
   const overviewSlices = useMemo(
     () =>
-      !isSpecialStudyView &&
-      viewTab === "overview" &&
-      overviewCandidateSeries.length > 0
+      inOverviewMode
         ? buildOverviewPaneSlices({
             allSeries: overviewCandidateSeries,
+            customPanes,
             focusedPaneId,
+            focusedWindowId,
             hiddenSeriesIds: overviewHiddenSeriesIds,
             layoutMode,
+            paneOrder,
+            paneSpans,
+            panes,
+            visiblePaneIds,
             xAxisLabel,
           })
         : [],
     [
+      customPanes,
       focusedPaneId,
-      isSpecialStudyView,
+      focusedWindowId,
+      inOverviewMode,
       layoutMode,
       overviewCandidateSeries,
       overviewHiddenSeriesIds,
-      viewTab,
+      paneOrder,
+      paneSpans,
+      panes,
+      visiblePaneIds,
       xAxisLabel,
     ],
   );
-  const useOverviewMode =
-    !isSpecialStudyView && viewTab === "overview" && overviewSlices.length > 0;
+  const useOverviewMode = inOverviewMode && overviewSlices.length > 0;
+  const allOverviewWindowsHidden = inOverviewMode && overviewSlices.length === 0;
 
   // Unit-separated pane models for focused presets (`<m>`, `E`, `τ`, `Custom`)
   // or standalone `<LiveChartSurface />` callers.
   const unitPanes = useMemo(
     () =>
-      !isSpecialStudyView && !useOverviewMode
+      !isSpecialStudyView && !inOverviewMode
         ? liveChartPaneModels({
             descriptorId,
             selectedSeriesIds,
@@ -172,11 +270,11 @@ export function LiveChartSurface({
         : [],
     [
       descriptorId,
+      inOverviewMode,
       isSpecialStudyView,
       selectedSeriesIds,
       series,
       title,
-      useOverviewMode,
       xAxisLabel,
     ],
   );
@@ -203,15 +301,18 @@ export function LiveChartSurface({
   const xExtent = useMemo(
     () =>
       computeXExtent(
-        useOverviewMode ? overviewCandidateSeries : activeSeriesForTools,
+        inOverviewMode ? overviewCandidateSeries : activeSeriesForTools,
       ),
-    [activeSeriesForTools, overviewCandidateSeries, useOverviewMode],
+    [activeSeriesForTools, inOverviewMode, overviewCandidateSeries],
   );
 
   const xUnit = useMemo(() => {
-    const source = useOverviewMode ? overviewCandidateSeries : series;
-    return source.find((item) => item.xUnit)?.xUnit ?? (xAxisId === "step" ? "1" : "s");
-  }, [overviewCandidateSeries, series, useOverviewMode, xAxisId]);
+    const source = inOverviewMode ? overviewCandidateSeries : series;
+    return (
+      source.find((item) => item.xUnit)?.xUnit ??
+      (xAxisId === "step" ? "1" : "s")
+    );
+  }, [inOverviewMode, overviewCandidateSeries, series, xAxisId]);
 
   const stageMarkers = useMemo<readonly ChartStageMarker[] | undefined>(() => {
     if (!stageMarkersEnabled || isSpecialStudyView || stages.length === 0) {
@@ -256,7 +357,11 @@ export function LiveChartSurface({
   const expectedPngPaneKeys = useMemo(() => {
     if (isHysteresisView) return hysteresisSeries.length > 0 ? ["hysteresis"] : [];
     if (isFmrView) return fmrSeries.length > 0 ? ["fmr"] : [];
-    if (useOverviewMode) return overviewSlices.map((slice) => slice.paneKey);
+    if (useOverviewMode) {
+      return overviewSlices
+        .filter((slice) => !slice.isCustom || slice.allSeries.length > 0)
+        .map((slice) => slice.windowId);
+    }
     return unitPanes.map((item) => item.pane.unit);
   }, [
     fmrSeries.length,
@@ -354,15 +459,173 @@ export function LiveChartSurface({
     acknowledgeExportFailure(onRequestedExportFailed, onRequestedExportHandled);
   };
 
-  const gridMode: "hero" | "stack" | "grid" | "single" = isSpecialStudyView
+  // Single-container macOS Sequoia snap tiling controller (zero child dragleave flicker).
+  const computeStageSnapTarget = (
+    clientX: number,
+    clientY: number,
+    draggedId: LiveChartWindowId,
+  ): LiveChartSnapTarget | null => {
+    const stageEl = stageRef.current;
+    if (!stageEl) return null;
+    const sr = stageEl.getBoundingClientRect();
+    const cardEls = stageEl.querySelectorAll<HTMLElement>("[data-pane-id]");
+    const cardRects: LiveChartSnapCardRect[] = [];
+    cardEls.forEach((el) => {
+      const paneId = el.dataset.paneId as LiveChartWindowId | undefined;
+      if (!paneId) return;
+      const cr = el.getBoundingClientRect();
+      cardRects.push({
+        paneId,
+        label: el.dataset.paneCode || paneId,
+        title: el.dataset.paneTitle || paneId,
+        rect: {
+          left: cr.left,
+          top: cr.top,
+          width: cr.width,
+          height: cr.height,
+        },
+      });
+    });
+
+    return computeLiveChartSnapTarget({
+      clientX,
+      clientY,
+      stageRect: {
+        left: sr.left,
+        top: sr.top,
+        width: sr.width,
+        height: sr.height,
+      },
+      cardRects,
+      draggingPaneId: draggedId,
+    });
+  };
+
+  const clearSnapPreview = () => {
+    activeSnapRef.current = null;
+    setActiveSnap(null);
+  };
+
+  const handleStageDragOver = (event: ReactDragEvent<HTMLDivElement>) => {
+    const draggedId = liveChartsUiStore.getSnapshot().draggingPaneId;
+    if (!draggedId) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    const nextSnap = computeStageSnapTarget(
+      event.clientX,
+      event.clientY,
+      draggedId,
+    );
+    if (!snapTargetsEquivalent(activeSnapRef.current, nextSnap)) {
+      activeSnapRef.current = nextSnap;
+      setActiveSnap(nextSnap);
+    }
+  };
+
+  const handleStageDragLeave = (event: ReactDragEvent<HTMLDivElement>) => {
+    if (!liveChartsUiStore.getSnapshot().draggingPaneId) return;
+    if (
+      event.relatedTarget instanceof Node &&
+      event.currentTarget.contains(event.relatedTarget)
+    ) {
+      return;
+    }
+    clearSnapPreview();
+  };
+
+  const handleStageDrop = (event: ReactDragEvent<HTMLDivElement>) => {
+    const draggedId = liveChartsUiStore.getSnapshot().draggingPaneId;
+    if (!draggedId) return;
+    event.preventDefault();
+    const snap =
+      computeStageSnapTarget(event.clientX, event.clientY, draggedId) ??
+      activeSnapRef.current;
+    clearSnapPreview();
+    liveChartsUiStore.setDraggingPaneId(null);
+    if (snap) {
+      liveChartsUiStore.applySnapCommit(draggedId, snap);
+    }
+  };
+
+  const handleNewPaneDragOver = (event: ReactDragEvent<HTMLDivElement>) => {
+    if (!liveChartsUiStore.getSnapshot().draggingChannelId) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    if (!newPaneDropActive) setNewPaneDropActive(true);
+  };
+
+  const handleNewPaneDragLeave = () => {
+    if (newPaneDropActive) setNewPaneDropActive(false);
+  };
+
+  const handleNewPaneDrop = (event: ReactDragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setNewPaneDropActive(false);
+    const storeChannelId = liveChartsUiStore.getSnapshot().draggingChannelId;
+    const transferChannelId = parseChannelTransfer(
+      event.dataTransfer.getData("text/plain"),
+    );
+    const channelId = storeChannelId ?? transferChannelId;
+    liveChartsUiStore.setDraggingChannelId(null);
+    if (!channelId) return;
+
+    const catalog = inOverviewMode ? overviewCandidateSeries : series;
+    const normalized = channelId.trim().toLowerCase();
+    const match = catalog.find(
+      (entry) =>
+        entry.id === channelId ||
+        entry.columnId === channelId ||
+        entry.quantity === channelId ||
+        canonicalLiveChartColumnKey(entry) === normalized,
+    );
+    const titleLabel = match
+      ? `${match.label || liveChartPhysicsSymbol(match).plain}`
+      : undefined;
+    liveChartsUiStore.addCustomPane([channelId], titleLabel);
+  };
+
+  const isSplitLayout =
+    useOverviewMode &&
+    effectiveFocusedId === null &&
+    overviewSlices.length >= 2 &&
+    (layoutMode === "split-left" || layoutMode === "split-right");
+
+  const effectiveSplitPrimaryId: LiveChartWindowId | null = isSplitLayout
+    ? overviewSlices.some((s) => s.windowId === splitPrimaryPaneId)
+      ? splitPrimaryPaneId
+      : (overviewSlices[0]?.windowId ?? null)
+    : null;
+
+  const gridMode:
+    | "hero"
+    | "stack"
+    | "grid"
+    | "split-left"
+    | "split-right"
+    | "single" = isSpecialStudyView
     ? "single"
     : useOverviewMode
-      ? focusedPaneId || overviewSlices.length === 1
+      ? effectiveFocusedId !== null || overviewSlices.length <= 1
         ? "single"
         : layoutMode
       : unitPanes.length <= 1
         ? "single"
         : "stack";
+
+  const gridColsAttr =
+    gridMode === "single"
+      ? "single"
+      : gridMode === "stack"
+        ? "1"
+        : gridMode === "grid"
+          ? String(gridCols)
+          : "2";
+
+  const splitGridStyle = isSplitLayout
+    ? {
+        gridTemplateRows: `repeat(${Math.max(1, overviewSlices.length - 1)}, minmax(175px, 1fr))`,
+      }
+    : undefined;
 
   const activeBrushRange: readonly [number, number] | null = xDomain
     ? xDomain
@@ -374,9 +637,17 @@ export function LiveChartSurface({
     ? true
     : isFmrView
       ? true
-      : useOverviewMode
+      : inOverviewMode
         ? overviewSlices.length > 0
         : unitPanes.length > 0;
+
+  const dndMode = draggingPaneId
+    ? "pane"
+    : draggingChannelId
+      ? "channel"
+      : undefined;
+
+  const effectiveActiveSnap = draggingPaneId ? activeSnap : null;
 
   return (
     <>
@@ -399,9 +670,9 @@ export function LiveChartSurface({
 
       {!isSpecialStudyView ? (
         <LiveChartDeltaStrip
-          energyDisplayUnit={uiState.panes.energy.displayUnitOverride}
-          series={useOverviewMode ? overviewCandidateSeries : series}
-          torqueDisplayUnit={uiState.panes.conv.displayUnitOverride}
+          energyDisplayUnit={panes.energy.displayUnitOverride}
+          series={inOverviewMode ? overviewCandidateSeries : series}
+          torqueDisplayUnit={panes.conv.displayUnitOverride}
           xAxisId={xAxisId}
           xExtent={xExtent}
           xUnit={xUnit}
@@ -410,266 +681,382 @@ export function LiveChartSurface({
       ) : null}
 
       <div
-        className="fm-lc-grid"
-        data-mode={gridMode}
-        data-pane-count={
-          isSpecialStudyView
-            ? 1
-            : useOverviewMode
-              ? overviewSlices.length
-              : unitPanes.length
-        }
+        ref={stageRef}
+        className="fm-lc-stage"
+        data-dnd-mode={dndMode}
+        data-testid="live-chart-stage"
+        onDragLeave={handleStageDragLeave}
+        onDragOver={handleStageDragOver}
+        onDrop={handleStageDrop}
       >
-        {!hasAnyPane ? (
-          <article className="fm-lc-pane">
-            <div className="fm-lc-pane__head">
-              <div className="fm-lc-pane__title-wrap">
-                <h3 className="fm-lc-pane__title">{title}</h3>
-              </div>
-            </div>
-            <div className="fm-live-charts__empty" role="status">
-              <Activity aria-hidden="true" size={28} />
-              <strong>
-                {series.length > 0
-                  ? "Select at least one signal"
-                  : emptySeriesMessage(presentation)}
-              </strong>
-              <span>
-                {series.length > 0
-                  ? "Choose signals from the Live charts rail or switch to Overview."
-                  : "Recorded scalar quantities will appear here as the simulation advances."}
+        <div
+          className="fm-lc-grid"
+          data-cols={gridColsAttr}
+          data-mode={gridMode}
+          data-pane-count={
+            isSpecialStudyView
+              ? 1
+              : useOverviewMode
+                ? overviewSlices.length
+                : unitPanes.length
+          }
+          style={splitGridStyle}
+        >
+          {allOverviewWindowsHidden ? (
+            <div className="fm-lc-empty-stage" role="status">
+              <span aria-hidden="true" className="fm-lc-empty-stage__icon">
+                <LayoutGrid size={22} />
               </span>
+              <strong>All chart windows are hidden</strong>
+              <span>
+                Re-enable windows from the toolbar Windows menu or drag a channel
+                from the Data Explorer.
+              </span>
+              <button
+                className="fm-lc-empty-stage__restore"
+                type="button"
+                onClick={() => liveChartsUiStore.applyStudioPreset("hero")}
+              >
+                Restore default layout
+              </button>
             </div>
-          </article>
-        ) : null}
+          ) : null}
 
-        {/* Dynamically Mounted Hysteresis M(H) Contextual View */}
-        {isHysteresisView ? (
-          <LiveChartPaneCard
-            allSeries={hysteresisSeries}
-            allowLogToggle={false}
-            allowMagnitudeLock={true}
-            allowTwinY={false}
-            canExpand={false}
-            dataExportModel={dataExportModel}
-            fitRequest={fitRequest}
-            presentation={
-              hysteresisSeries.length > 0
-                ? { kind: "ready", revision: hysteresisSeries[0]?.dataRevision ?? 1 }
-                : presentation
-            }
-            paneKey="hysteresis"
-            requestedExportRequest={
-              exportRequest?.format === "png" ? exportRequest : null
-            }
-            selectedSeriesIds={hysteresisSeries.map((s) => s.id)}
-            staticUnitTag="mT"
-            subtitleBadge={hysteresisMetricsLabel}
-            extraAction={
-              onOpen2dSplit
-                ? {
-                    label: "Open in 2D",
-                    title: "Inspect hysteresis state in 2D Field Map",
-                    onClick: onOpen2dSplit,
-                  }
-                : null
-            }
-            surface={{
-              ariaLabel: "Hysteresis M(H) live sweep",
-              chartId: `live-charts:hysteresis:${activeStudyModules?.hysteresis?.stageId ?? "active"}`,
-              presentationCopy: {
-                empty: "Waiting for hysteresis sweep points",
-                error: "Hysteresis data unavailable",
-                loading: "Loading hysteresis sweep",
-              },
-              provenance: {
-                dataRevision: hysteresisSeries[0]?.dataRevision ?? null,
-                decimation: "none",
-                descriptorId: "live:hysteresis",
-                query: "Hysteresis M(H)",
-                resourceKey:
-                  hysteresisSeries[0]?.source.resourceKey ??
-                  "analysis/hysteresis/points",
-              },
-            }}
-            title="Hysteresis Sweep"
-            visibleSeries={hysteresisSeries}
-            xAxisId="field_mT"
-            xAxisLabel="μ₀H [mT]"
-            xExtent={computeXExtent(hysteresisSeries)}
-            onFit={handleFit}
-            onPointSelected={onPointSelected}
-            onRangeSelected={onRangeSelected}
-            onRequestedExportFailed={handlePanePngFailed}
-            onRequestedExportHandled={() => handlePanePngHandled("hysteresis")}
-            onSeriesChange={() => undefined}
-          />
-        ) : null}
+          {!allOverviewWindowsHidden && !hasAnyPane ? (
+            <article className="fm-lc-pane">
+              <div className="fm-lc-pane__head fm-lc-pane__hdr">
+                <div className="fm-lc-pane__title-wrap">
+                  <h3 className="fm-lc-pane__title">{title}</h3>
+                </div>
+              </div>
+              <div className="fm-live-charts__empty" role="status">
+                <Activity aria-hidden="true" size={28} />
+                <strong>
+                  {series.length > 0
+                    ? "Select at least one signal"
+                    : emptySeriesMessage(presentation)}
+                </strong>
+                <span>
+                  {series.length > 0
+                    ? "Choose signals from the Live charts rail or switch to Overview."
+                    : "Recorded scalar quantities will appear here as the simulation advances."}
+                </span>
+              </div>
+            </article>
+          ) : null}
 
-        {/* Dynamically Mounted FMR χ″(f) Contextual View */}
-        {isFmrView ? (
-          <LiveChartPaneCard
-            allSeries={fmrSeries}
-            allowLogToggle={true}
-            allowMagnitudeLock={false}
-            allowTwinY={false}
-            canExpand={false}
-            dataExportModel={dataExportModel}
-            fitRequest={fitRequest}
-            paneKey="fmr"
-            presentation={
-              fmrSeries.length > 0
-                ? { kind: "ready", revision: fmrSeries[0]?.dataRevision ?? 1 }
-                : presentation
-            }
-            requestedExportRequest={
-              exportRequest?.format === "png" ? exportRequest : null
-            }
-            selectedSeriesIds={fmrSeries.map((s) => s.id)}
-            staticUnitTag={fmrSeries[0]?.xUnit || "GHz"}
-            surface={{
-              ariaLabel: "FMR absorption spectrum",
-              chartId: `live-charts:fmr:${activeStudyModules?.fmr?.stageId ?? "active"}`,
-              presentationCopy: {
-                empty: "Waiting for FMR frequency sweep samples",
-                error: "FMR spectrum unavailable",
-                loading: "Loading FMR spectrum",
-              },
-              provenance: {
-                dataRevision: fmrSeries[0]?.dataRevision ?? null,
-                decimation: "none",
-                descriptorId: "live:fmr",
-                query: "FMR χ″(f)",
-                resourceKey:
-                  fmrSeries[0]?.source.resourceKey ??
-                  "analysis/frequency-domain/response",
-              },
-            }}
-            title="FMR Absorption Spectrum"
-            visibleSeries={fmrSeries}
-            xAxisId="frequency"
-            xAxisLabel="Frequency"
-            xExtent={computeXExtent(fmrSeries)}
-            onFit={handleFit}
-            onPointSelected={onPointSelected}
-            onRangeSelected={onRangeSelected}
-            onRequestedExportFailed={handlePanePngFailed}
-            onRequestedExportHandled={() => handlePanePngHandled("fmr")}
-            onSeriesChange={() => undefined}
-          />
-        ) : null}
+          {/* Dynamically Mounted Hysteresis M(H) Contextual View */}
+          {isHysteresisView ? (
+            <LiveChartPaneCard
+              allAvailableSeries={hysteresisSeries}
+              allSeries={hysteresisSeries}
+              allowLogToggle={false}
+              allowMagnitudeLock={true}
+              allowTwinY={false}
+              canDrag={false}
+              canExpand={false}
+              canHide={false}
+              canSpanToggle={false}
+              dataExportModel={dataExportModel}
+              extraAction={
+                onOpen2dSplit
+                  ? {
+                      label: "Open in 2D",
+                      title: "Inspect hysteresis state in 2D Field Map",
+                      onClick: onOpen2dSplit,
+                    }
+                  : null
+              }
+              fitRequest={fitRequest}
+              paneKey="hysteresis"
+              presentation={
+                hysteresisSeries.length > 0
+                  ? {
+                      kind: "ready",
+                      revision: hysteresisSeries[0]?.dataRevision ?? 1,
+                    }
+                  : presentation
+              }
+              requestedExportRequest={
+                exportRequest?.format === "png" ? exportRequest : null
+              }
+              selectedSeriesIds={hysteresisSeries.map((s) => s.id)}
+              staticUnitTag="mT"
+              subtitleBadge={hysteresisMetricsLabel}
+              surface={{
+                ariaLabel: "Hysteresis M(H) live sweep",
+                chartId: `live-charts:hysteresis:${activeStudyModules?.hysteresis?.stageId ?? "active"}`,
+                presentationCopy: {
+                  empty: "Waiting for hysteresis sweep points",
+                  error: "Hysteresis data unavailable",
+                  loading: "Loading hysteresis sweep",
+                },
+                provenance: {
+                  dataRevision: hysteresisSeries[0]?.dataRevision ?? null,
+                  decimation: "none",
+                  descriptorId: "live:hysteresis",
+                  query: "Hysteresis M(H)",
+                  resourceKey:
+                    hysteresisSeries[0]?.source.resourceKey ??
+                    "analysis/hysteresis/points",
+                },
+              }}
+              title="Hysteresis Sweep"
+              visibleSeries={hysteresisSeries}
+              windowId="hysteresis"
+              xAxisId="field_mT"
+              xAxisLabel="μ₀H [mT]"
+              xExtent={computeXExtent(hysteresisSeries)}
+              onChartSelected={onChartSelected}
+              onFit={handleFit}
+              onPointSelected={onPointSelected}
+              onRangeSelected={onRangeSelected}
+              onRequestedExportFailed={handlePanePngFailed}
+              onRequestedExportHandled={() => handlePanePngHandled("hysteresis")}
+              onSeriesChange={() => undefined}
+            />
+          ) : null}
 
-        {/* Overview Mode: Synchronized Hero (1+2) / Stack / 2x2 Panes */}
-        {useOverviewMode
-          ? overviewSlices.map((slice, idx) => (
-              <LiveChartPaneCard
-                key={slice.paneKey}
-                allSeries={slice.allSeries}
-                allowLogToggle={slice.allowLogToggle}
-                allowMagnitudeLock={slice.allowMagnitudeLock}
-                allowTwinY={slice.allowTwinY}
-                canExpand={overviewSlices.length > 1 || focusedPaneId !== null}
-                dataExportModel={dataExportModel}
-                defaultRightKeys={slice.defaultRightKeys}
-                deltaCursors={deltaCursors}
-                fitRequest={fitRequest}
-                hero={slice.hero && gridMode === "hero"}
-                hideXLabels={gridMode === "stack" && idx < overviewSlices.length - 1}
-                initialRange={initialRange}
-                paneKey={slice.paneKey}
-                presentation={presentation}
-                requestedExportRequest={
-                  exportRequest?.format === "png" ? exportRequest : null
-                }
-                selectedSeriesIds={slice.visibleSeries.map((s) => s.id)}
-                stageMarkers={stageMarkers}
-                staticUnitTag={slice.staticUnitTag}
-                surface={slice.surface}
-                syncGroupId={SYNC_GROUP_ID}
-                title={slice.title}
-                unitCycleOptions={slice.unitCycleOptions}
-                visibleSeries={slice.visibleSeries}
-                xAxisId={xAxisId}
-                xAxisLabel={xAxisLabel}
-                xExtent={xExtent}
-                onFit={handleFit}
-                onPointSelected={onPointSelected}
-                onRangeSelected={onRangeSelected}
-                onRequestedExportFailed={handlePanePngFailed}
-                onRequestedExportHandled={() => handlePanePngHandled(slice.paneKey)}
-                onSeriesChange={onSeriesChange}
-                onToggleSeries={(seriesId, solo) => {
-                  if (solo) {
-                    liveChartsUiStore.soloOverviewPaneSeries(
-                      slice.allSeries.map((s) => s.id),
-                      seriesId,
-                    );
-                  } else {
-                    liveChartsUiStore.toggleOverviewSeries(seriesId);
-                  }
-                }}
-              />
-            ))
-          : null}
+          {/* Dynamically Mounted FMR χ″(f) Contextual View */}
+          {isFmrView ? (
+            <LiveChartPaneCard
+              allAvailableSeries={fmrSeries}
+              allSeries={fmrSeries}
+              allowLogToggle={true}
+              allowMagnitudeLock={false}
+              allowTwinY={false}
+              canDrag={false}
+              canExpand={false}
+              canHide={false}
+              canSpanToggle={false}
+              dataExportModel={dataExportModel}
+              fitRequest={fitRequest}
+              paneKey="fmr"
+              presentation={
+                fmrSeries.length > 0
+                  ? { kind: "ready", revision: fmrSeries[0]?.dataRevision ?? 1 }
+                  : presentation
+              }
+              requestedExportRequest={
+                exportRequest?.format === "png" ? exportRequest : null
+              }
+              selectedSeriesIds={fmrSeries.map((s) => s.id)}
+              staticUnitTag={fmrSeries[0]?.xUnit || "GHz"}
+              surface={{
+                ariaLabel: "FMR absorption spectrum",
+                chartId: `live-charts:fmr:${activeStudyModules?.fmr?.stageId ?? "active"}`,
+                presentationCopy: {
+                  empty: "Waiting for FMR frequency sweep samples",
+                  error: "FMR spectrum unavailable",
+                  loading: "Loading FMR spectrum",
+                },
+                provenance: {
+                  dataRevision: fmrSeries[0]?.dataRevision ?? null,
+                  decimation: "none",
+                  descriptorId: "live:fmr",
+                  query: "FMR χ″(f)",
+                  resourceKey:
+                    fmrSeries[0]?.source.resourceKey ??
+                    "analysis/frequency-domain/response",
+                },
+              }}
+              title="FMR Absorption Spectrum"
+              visibleSeries={fmrSeries}
+              windowId="fmr"
+              xAxisId="frequency"
+              xAxisLabel="Frequency"
+              xExtent={computeXExtent(fmrSeries)}
+              onChartSelected={onChartSelected}
+              onFit={handleFit}
+              onPointSelected={onPointSelected}
+              onRangeSelected={onRangeSelected}
+              onRequestedExportFailed={handlePanePngFailed}
+              onRequestedExportHandled={() => handlePanePngHandled("fmr")}
+              onSeriesChange={() => undefined}
+            />
+          ) : null}
 
-        {/* Focused Single Preset or Unit-Separated Custom Mode */}
-        {!isSpecialStudyView && !useOverviewMode
-          ? unitPanes.map(({ pane, paneKey, paneSeries, panelTitle, surface, visible }, idx) => (
-              <LiveChartPaneCard
-                key={pane.unit}
-                allSeries={paneSeries}
-                allowLogToggle={paneKey === "conv" || paneKey === "dt"}
-                allowMagnitudeLock={paneKey === "mag"}
-                allowTwinY={paneKey === "mag" || paneKey === "energy"}
-                canExpand={unitPanes.length > 1 || focusedPaneId !== null}
-                dataExportModel={dataExportModel}
-                defaultRightKeys={
-                  paneKey === "mag"
-                    ? ["mx", "my"]
-                    : paneKey === "energy"
-                      ? ["e_total", "total"]
-                      : []
-                }
-                deltaCursors={deltaCursors}
-                fitRequest={fitRequest}
-                hideXLabels={gridMode === "stack" && idx < unitPanes.length - 1}
-                initialRange={initialRange}
-                paneKey={paneKey as LiveChartPaneKey}
-                presentation={presentation}
-                requestedExportRequest={
-                  exportRequest?.format === "png" ? exportRequest : null
-                }
-                selectedSeriesIds={selectedSeriesIds}
-                stageMarkers={stageMarkers}
-                surface={surface}
-                syncGroupId={SYNC_GROUP_ID}
-                title={panelTitle}
-                unitCycleOptions={
-                  paneKey === "energy"
-                    ? ["aJ", "fJ", "pJ"]
-                    : paneKey === "conv"
-                      ? ["A/m", "mT"]
-                      : undefined
-                }
-                visibleSeries={visible}
-                xAxisId={xAxisId}
-                xAxisLabel={xAxisLabel}
-                xExtent={xExtent}
-                onFit={handleFit}
-                onPointSelected={onPointSelected}
-                onRangeSelected={onRangeSelected}
-                onRequestedExportFailed={handlePanePngFailed}
-                onRequestedExportHandled={() => handlePanePngHandled(pane.unit)}
-                onSeriesChange={onSeriesChange}
-              />
-            ))
-          : null}
+          {/* Overview Mode: User-Managed Draggable & macOS-Snap-Tiled Glass Windows */}
+          {useOverviewMode
+            ? overviewSlices.map((slice, idx) => {
+                const effectiveSpan: 1 | 2 =
+                  isSplitLayout ||
+                  gridColsAttr === "1" ||
+                  effectiveFocusedId !== null
+                    ? 1
+                    : slice.span;
+                return (
+                  <LiveChartPaneCard
+                    key={slice.windowId}
+                    allAvailableSeries={overviewCandidateSeries}
+                    allSeries={slice.allSeries}
+                    allowLogToggle={slice.allowLogToggle}
+                    allowMagnitudeLock={slice.allowMagnitudeLock}
+                    allowTwinY={slice.allowTwinY}
+                    canDrag={true}
+                    canExpand={
+                      overviewSlices.length > 1 || effectiveFocusedId !== null
+                    }
+                    canHide={true}
+                    canSpanToggle={gridColsAttr !== "1" && !isSplitLayout}
+                    dataExportModel={dataExportModel}
+                    defaultRightKeys={slice.defaultRightKeys}
+                    deltaCursors={deltaCursors}
+                    fitRequest={fitRequest}
+                    hero={
+                      (slice.hero || slice.span === 2) &&
+                      (gridMode === "hero" || gridMode === "grid")
+                    }
+                    hideXLabels={
+                      gridMode === "stack" && idx < overviewSlices.length - 1
+                    }
+                    initialRange={initialRange}
+                    isCustom={slice.isCustom}
+                    paneCode={paneCodeForSlice(slice.windowId, idx)}
+                    paneKey={slice.paneKey}
+                    presentation={presentation}
+                    requestedExportRequest={
+                      exportRequest?.format === "png" ? exportRequest : null
+                    }
+                    selectedSeriesIds={slice.visibleSeries.map((s) => s.id)}
+                    span={effectiveSpan}
+                    splitPrimary={
+                      isSplitLayout &&
+                      slice.windowId === effectiveSplitPrimaryId
+                    }
+                    stageMarkers={stageMarkers}
+                    staticUnitTag={slice.staticUnitTag}
+                    surface={slice.surface}
+                    syncGroupId={SYNC_GROUP_ID}
+                    title={slice.title}
+                    unitCycleOptions={slice.unitCycleOptions}
+                    visibleSeries={slice.visibleSeries}
+                    windowId={slice.windowId}
+                    xAxisId={xAxisId}
+                    xAxisLabel={xAxisLabel}
+                    xExtent={xExtent}
+                    onChartSelected={onChartSelected}
+                    onFit={handleFit}
+                    onPaneDragEnd={clearSnapPreview}
+                    onPointSelected={onPointSelected}
+                    onRangeSelected={onRangeSelected}
+                    onRequestedExportFailed={handlePanePngFailed}
+                    onRequestedExportHandled={() =>
+                      handlePanePngHandled(slice.windowId)
+                    }
+                    onSeriesChange={onSeriesChange}
+                    onToggleSeries={(seriesId, solo) => {
+                      if (solo) {
+                        liveChartsUiStore.soloOverviewPaneSeries(
+                          slice.allSeries.map((s) => s.id),
+                          seriesId,
+                        );
+                      } else {
+                        liveChartsUiStore.toggleOverviewSeries(seriesId);
+                      }
+                    }}
+                  />
+                );
+              })
+            : null}
+
+          {/* Focused Single Preset or Unit-Separated Custom Mode */}
+          {!isSpecialStudyView && !inOverviewMode
+            ? unitPanes.map(
+                ({ pane, paneKey, paneSeries, panelTitle, surface, visible }, idx) => (
+                  <LiveChartPaneCard
+                    key={pane.unit}
+                    allAvailableSeries={series}
+                    allSeries={paneSeries}
+                    allowLogToggle={paneKey === "conv" || paneKey === "dt"}
+                    allowMagnitudeLock={paneKey === "mag"}
+                    allowTwinY={paneKey === "mag" || paneKey === "energy"}
+                    canDrag={false}
+                    canExpand={
+                      unitPanes.length > 1 || effectiveFocusedId !== null
+                    }
+                    canHide={false}
+                    canSpanToggle={false}
+                    dataExportModel={dataExportModel}
+                    defaultRightKeys={
+                      paneKey === "mag"
+                        ? ["mx", "my"]
+                        : paneKey === "energy"
+                          ? ["e_total", "total"]
+                          : []
+                    }
+                    deltaCursors={deltaCursors}
+                    fitRequest={fitRequest}
+                    hideXLabels={
+                      gridMode === "stack" && idx < unitPanes.length - 1
+                    }
+                    initialRange={initialRange}
+                    paneKey={paneKey as LiveChartPaneKey}
+                    presentation={presentation}
+                    requestedExportRequest={
+                      exportRequest?.format === "png" ? exportRequest : null
+                    }
+                    selectedSeriesIds={selectedSeriesIds}
+                    stageMarkers={stageMarkers}
+                    surface={surface}
+                    syncGroupId={SYNC_GROUP_ID}
+                    title={panelTitle}
+                    unitCycleOptions={
+                      paneKey === "energy"
+                        ? ["aJ", "fJ", "pJ"]
+                        : paneKey === "conv"
+                          ? ["A/m", "mT"]
+                          : undefined
+                    }
+                    visibleSeries={visible}
+                    xAxisId={xAxisId}
+                    xAxisLabel={xAxisLabel}
+                    xExtent={xExtent}
+                    onChartSelected={onChartSelected}
+                    onFit={handleFit}
+                    onPointSelected={onPointSelected}
+                    onRangeSelected={onRangeSelected}
+                    onRequestedExportFailed={handlePanePngFailed}
+                    onRequestedExportHandled={() =>
+                      handlePanePngHandled(pane.unit)
+                    }
+                    onSeriesChange={onSeriesChange}
+                  />
+                ),
+              )
+            : null}
+        </div>
+
+        {/* macOS Sequoia Live Translucent Frosted-Glass Snap Overlay */}
+        <LiveChartSnapOverlay
+          activeSnap={effectiveActiveSnap}
+          draggingPaneId={draggingPaneId}
+        />
       </div>
+
+      {/* Bottom Drop Banner to Create a Brand-New Separate Chart Window */}
+      {!isSpecialStudyView && draggingChannelId !== null ? (
+        <div
+          aria-label="Drop channel here to create a new separate chart window"
+          className="fm-lc-new-pane-drop"
+          data-active={newPaneDropActive ? "true" : "false"}
+          data-testid="live-chart-new-pane-drop"
+          onDragLeave={handleNewPaneDragLeave}
+          onDragOver={handleNewPaneDragOver}
+          onDrop={handleNewPaneDrop}
+        >
+          <PlusCircle aria-hidden="true" size={16} />
+          <span>
+            + Drop channel here to create a{" "}
+            <strong>new separate chart window</strong>
+          </span>
+        </div>
+      ) : null}
 
       {!isSpecialStudyView ? (
         <LiveChartMinimapBrush
           activeRange={activeBrushRange}
-          series={useOverviewMode ? overviewCandidateSeries : series}
+          series={inOverviewMode ? overviewCandidateSeries : series}
           stages={stages}
           xAxisId={xAxisId}
           xExtent={xExtent}

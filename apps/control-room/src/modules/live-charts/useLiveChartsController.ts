@@ -25,6 +25,7 @@ import { useLiveChartArchivedTable } from "./hooks/useLiveChartArchivedTable";
 import {
   buildStageTimelineItems,
   isLiveChartServerXAxisId,
+  isLiveChartTimeXAxisId,
   liveChartDefaultSeriesForPreset,
   liveChartDescriptorDefaults,
   liveChartInitialRange,
@@ -49,6 +50,7 @@ import {
   liveChartsUiStore,
   useLiveChartsUiSelector,
   type LiveChartPaneKey,
+  type LiveChartRecentRow,
   type LiveChartsPublishedSnapshot,
 } from "./liveChartsUiStore";
 import type {
@@ -618,19 +620,90 @@ export function useLiveChartsController(
       .map((item) => item.id);
   }, [browserSourceSeries, inOverviewView, overviewHiddenSeriesIds, selectedSeriesIds]);
 
+  const sparklinesBySeriesId = useMemo(
+    () => buildSparklinesBySeriesId(browserSourceSeries, 24),
+    [browserSourceSeries],
+  );
+  const recentRows = useMemo(
+    () => buildRecentRows(chartTable, browserSourceSeries, effectiveXAxisId, 24),
+    [browserSourceSeries, chartTable, effectiveXAxisId],
+  );
+  const resourceTotalRows = tableData.tableResource?.data?.total_rows;
+  const publishedTotalRows: number | null =
+    typeof resourceTotalRows === "number" && Number.isFinite(resourceTotalRows)
+      ? resourceTotalRows
+      : typeof chartTable?.totalRows === "number" && Number.isFinite(chartTable.totalRows)
+        ? chartTable.totalRows
+        : useLegacyEnergyChannel && energyData.resource.data
+          ? energyData.resource.data.rows.length
+          : null;
+  const publishedTableId =
+    tableData.tableResource?.data?.table_id ?? chartTable?.tableId ?? "default";
+  const publishedTableRevision: string | number | null =
+    tableData.tableResource?.data?.revision ??
+    chartTable?.revision ??
+    tableView?.revision ??
+    (useLegacyEnergyChannel
+      ? (energyData.resource.data?.revision ?? energyData.resource.revision)
+      : null) ??
+    null;
+  const publishedDecimation: string | null = useLegacyEnergyChannel
+    ? "none"
+    : chartTable || tableData.tableResource?.data
+      ? "minmax_lttb"
+      : null;
+  const publishedTMaxSI = useMemo<number | null>(() => {
+    if (chartTable && chartTable.rowCount > 0) {
+      const tColIdx = chartTable.columns.findIndex((col) =>
+        isLiveChartTimeXAxisId(col.column_id),
+      );
+      if (tColIdx >= 0) {
+        const lastVal =
+          chartTable.values[(chartTable.rowCount - 1) * chartTable.columnCount + tColIdx];
+        if (typeof lastVal === "number" && Number.isFinite(lastVal)) return lastVal;
+      }
+    }
+    if (isLiveChartTimeXAxisId(effectiveXAxisId) && xExtent) {
+      return xExtent[1];
+    }
+    return null;
+  }, [chartTable, effectiveXAxisId, xExtent]);
+
+  const hasRangeChangeCallback = Boolean(viewActions.onRangeChange);
+  const hasSendWindowToFftCallback = Boolean(context?.onSendWindowToFft);
+
   const browserCallbacksRef = useRef<{
+    onExport: (format: "csv" | "tsv" | "png") => void;
+    onFit: () => void;
+    onRangeChange: ((range: ChartRangePreference) => void) | null;
     onResetSeries: () => void;
     onResetStageRange: () => void;
     onSelectStageRange: (fromSI: number, toSI: number) => void;
+    onSendWindowToFft: ((fromSI: number, toSI: number) => void) | null;
     onSeriesChange: (ids: string[]) => void;
+    onToggleFollow: () => void;
+    onXAxisChange: (id: string) => void;
   }>({
+    onExport: () => undefined,
+    onFit: () => undefined,
+    onRangeChange: null,
     onResetSeries: () => undefined,
     onResetStageRange: () => undefined,
     onSelectStageRange: () => undefined,
+    onSendWindowToFft: null,
     onSeriesChange: () => undefined,
+    onToggleFollow: () => undefined,
+    onXAxisChange: () => undefined,
   });
   useEffect(() => {
     browserCallbacksRef.current = {
+      onExport: (format) => {
+        viewActions.onExport(format);
+      },
+      onFit: () => {
+        viewActions.onFit();
+      },
+      onRangeChange: viewActions.onRangeChange ?? null,
       onResetSeries: () => {
         liveChartsUiStore.clearOverviewHiddenSeries();
         viewActions.onResetSeries();
@@ -641,6 +714,7 @@ export function useLiveChartsController(
       onSelectStageRange: (fromSI: number, toSI: number) => {
         viewActions.onRangeSelected(fromSI, toSI);
       },
+      onSendWindowToFft: context?.onSendWindowToFft ?? null,
       onSeriesChange: (nextIds: string[]) => {
         if (inOverviewView) {
           const nextSet = new Set(nextIds);
@@ -651,6 +725,12 @@ export function useLiveChartsController(
           return;
         }
         viewActions.onSeriesChange(nextIds);
+      },
+      onToggleFollow: () => {
+        viewActions.onToggleFollow();
+      },
+      onXAxisChange: (id: string) => {
+        viewActions.onXAxisChange(id);
       },
     };
   });
@@ -666,36 +746,86 @@ export function useLiveChartsController(
   const stableBrowserResetStageRange = useCallback(() => {
     browserCallbacksRef.current.onResetStageRange();
   }, []);
+  const stableBrowserXAxisChange = useCallback((id: string) => {
+    browserCallbacksRef.current.onXAxisChange(id);
+  }, []);
+  const stableBrowserRangeChange = useCallback((range: ChartRangePreference) => {
+    browserCallbacksRef.current.onRangeChange?.(range);
+  }, []);
+  const stableBrowserExport = useCallback((format: "csv" | "tsv" | "png") => {
+    browserCallbacksRef.current.onExport(format);
+  }, []);
+  const stableBrowserFit = useCallback(() => {
+    browserCallbacksRef.current.onFit();
+  }, []);
+  const stableBrowserToggleFollow = useCallback(() => {
+    browserCallbacksRef.current.onToggleFollow();
+  }, []);
+  const stableBrowserSendWindowToFft = useCallback((fromSI: number, toSI: number) => {
+    browserCallbacksRef.current.onSendWindowToFft?.(fromSI, toSI);
+  }, []);
 
   const pausedNewCount = paused ? (context?.pausedNewCount ?? 0) : 0;
   useEffect(() => {
     const snapshot: LiveChartsPublishedSnapshot = {
+      decimation: publishedDecimation,
       descriptorId,
       isFollowing: !paused,
       items: browserItems,
       mounted: true,
+      onExport: stableBrowserExport,
+      onFit: stableBrowserFit,
+      onRangeChange: hasRangeChangeCallback ? stableBrowserRangeChange : null,
       onResetSeries: stableBrowserResetSeries,
       onResetStageRange: stableBrowserResetStageRange,
       onSelectStageRange: stableBrowserSelectStageRange,
+      onSendWindowToFft: hasSendWindowToFftCallback ? stableBrowserSendWindowToFft : null,
       onSeriesChange: stableBrowserSeriesChange,
+      onToggleFollow: stableBrowserToggleFollow,
+      onXAxisChange: stableBrowserXAxisChange,
       pausedNewCount,
+      rangeMode: viewMetadata.range.mode,
+      recentRows,
       selectedSeriesIds: publishedSelectedIds,
+      sparklinesBySeriesId,
       stages,
+      tMaxSI: publishedTMaxSI,
+      tableId: publishedTableId,
+      tableRevision: publishedTableRevision,
+      totalRows: publishedTotalRows,
       xAxisId: effectiveXAxisId,
+      xAxisOptions: viewMetadata.xAxisOptions,
     };
     liveChartsUiStore.publishSnapshot(snapshot);
   }, [
     browserItems,
     descriptorId,
     effectiveXAxisId,
+    hasRangeChangeCallback,
+    hasSendWindowToFftCallback,
     paused,
     pausedNewCount,
+    publishedDecimation,
     publishedSelectedIds,
+    publishedTMaxSI,
+    publishedTableId,
+    publishedTableRevision,
+    publishedTotalRows,
+    recentRows,
+    sparklinesBySeriesId,
+    stableBrowserExport,
+    stableBrowserFit,
+    stableBrowserRangeChange,
     stableBrowserResetSeries,
     stableBrowserResetStageRange,
     stableBrowserSelectStageRange,
+    stableBrowserSendWindowToFft,
     stableBrowserSeriesChange,
+    stableBrowserToggleFollow,
+    stableBrowserXAxisChange,
     stages,
+    viewMetadata.range.mode,
+    viewMetadata.xAxisOptions,
   ]);
   useEffect(() => {
     return () => {
@@ -1148,4 +1278,96 @@ function applyLiveChartsCommand({
 function isCurrentExportCommand(requestId: string): boolean {
   const action = liveChartsCommandRequests.getSnapshot();
   return action?.kind === "export" && action.requestId === requestId;
+}
+
+function buildSparklinesBySeriesId(
+  seriesList: readonly ChartSeries[],
+  maxPoints: number,
+): Readonly<Record<string, readonly number[]>> {
+  const result: Record<string, readonly number[]> = {};
+  for (const item of seriesList) {
+    const pts = item.points;
+    const count = pts.length;
+    if (count === 0) {
+      result[item.id] = [];
+      continue;
+    }
+    if (count <= maxPoints) {
+      const values: number[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const y = pts[i]!.y;
+        if (Number.isFinite(y)) values.push(y);
+      }
+      result[item.id] = values;
+      continue;
+    }
+    const sampled: number[] = [];
+    for (let i = 0; i < maxPoints; i += 1) {
+      const idx = Math.round((i * (count - 1)) / (maxPoints - 1));
+      const y = pts[idx]!.y;
+      if (Number.isFinite(y)) sampled.push(y);
+    }
+    result[item.id] = sampled;
+  }
+  return result;
+}
+
+function buildRecentRows(
+  table: ReturnType<typeof useLiveTableData>["table"],
+  seriesList: readonly ChartSeries[],
+  xAxisId: string,
+  maxRows: number,
+): readonly LiveChartRecentRow[] {
+  if (table && table.rowCount > 0 && table.columnCount > 0) {
+    const stepColIdx = table.columns.findIndex((col) => col.column_id === "step");
+    const tColIdx = table.columns.findIndex((col) => isLiveChartTimeXAxisId(col.column_id));
+    const rows: LiveChartRecentRow[] = [];
+    const startIdx = Math.max(0, table.rowCount - maxRows);
+    for (let rowIdx = table.rowCount - 1; rowIdx >= startIdx; rowIdx -= 1) {
+      const baseOffset = rowIdx * table.columnCount;
+      const rawStep = stepColIdx >= 0 ? table.values[baseOffset + stepColIdx] : undefined;
+      const rawT = tColIdx >= 0 ? table.values[baseOffset + tColIdx] : undefined;
+      const values: Record<string, number> = {};
+      for (let colIdx = 0; colIdx < table.columns.length; colIdx += 1) {
+        if (colIdx === stepColIdx || colIdx === tColIdx) continue;
+        const col = table.columns[colIdx]!;
+        const val = table.values[baseOffset + colIdx];
+        if (typeof val === "number" && Number.isFinite(val)) {
+          values[col.column_id] = val;
+        }
+      }
+      rows.push({
+        step: typeof rawStep === "number" && Number.isFinite(rawStep) ? rawStep : null,
+        tSI: typeof rawT === "number" && Number.isFinite(rawT) ? rawT : null,
+        values,
+      });
+    }
+    return rows;
+  }
+
+  // Fallback when only series arrays exist (e.g. legacy energy history).
+  const first = seriesList.find((item) => item.points.length > 0);
+  if (!first) return [];
+  const count = first.points.length;
+  const startIdx = Math.max(0, count - maxRows);
+  const isTime = isLiveChartTimeXAxisId(xAxisId);
+  const isStep = xAxisId === "step";
+  const rows: LiveChartRecentRow[] = [];
+  for (let i = count - 1; i >= startIdx; i -= 1) {
+    const xVal = first.points[i]!.x;
+    const values: Record<string, number> = {};
+    for (const s of seriesList) {
+      const pt = s.points[i];
+      if (pt && Number.isFinite(pt.y)) {
+        const key = s.columnId || s.quantity || s.id;
+        values[key] = pt.y;
+      }
+    }
+    rows.push({
+      step: isStep && Number.isFinite(xVal) ? xVal : null,
+      tSI: isTime && Number.isFinite(xVal) ? xVal : null,
+      values,
+    });
+  }
+  return rows;
 }

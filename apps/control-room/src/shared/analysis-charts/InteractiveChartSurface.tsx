@@ -13,11 +13,14 @@ import type {
   ChartAxisRangeChangePayload,
   ChartAxisSlot,
   ChartDeltaCursors,
+  ChartGridStyle,
   ChartPointSelectionPayload,
+  ChartReferenceLine,
   ChartRendererInstance,
   ChartRendererOwner,
   ChartRenderModel,
   ChartStageMarker,
+  ChartTwinXAxis,
   ChartYScaleMode,
 } from "./chartRenderer";
 import type { ChartColorName } from "./fullmagChartTokens";
@@ -26,6 +29,7 @@ import {
   chartPointFromEChartsClick,
   chartPointSelectionFromEChartsClick,
   chartSeriesRenderModel,
+  type ChartSeriesStyleOverride,
   type InteractiveChartSurfaceIdentity,
 } from "./interactiveChartModel";
 
@@ -59,21 +63,25 @@ export interface InteractiveChartSurfaceProps extends ChartInteractionCallbacks 
   emphasizedSeriesIds?: ReadonlySet<string> | readonly string[];
   enableBoxZoom?: boolean;
   fitRequest?: number;
+  gridStyle?: ChartGridStyle;
   /** Hide the built-in bottom `ChartExportControls` bar when the host provides its own export menu. */
   hideExportControls?: boolean;
   hideXLabels?: boolean;
   highlightedSeriesId?: string | null;
   initialRange?: { fromValue: number; toValue: number } | null;
   presentation?: ChartDataPresentationState;
+  referenceLine?: ChartReferenceLine | null;
   requestedExportRequest?: ChartExportRequest | null;
   series: readonly ChartSeries[];
   seriesAxisMap?: Readonly<Record<string, ChartAxisSlot>>;
   seriesColorMap?: Readonly<Record<string, ChartColorName | number>>;
+  seriesStyles?: Readonly<Record<string, ChartSeriesStyleOverride>>;
   seriesSymbolLabels?: Readonly<Record<string, string>>;
   singleSeriesAreaFill?: boolean;
   stageMarkers?: readonly ChartStageMarker[];
   surface: InteractiveChartSurfaceIdentity;
   syncGroupId?: string;
+  twinXAxis?: ChartTwinXAxis | null;
   twinY?: boolean;
   ownerStatus?: string;
   xAxisLabel?: string;
@@ -95,6 +103,7 @@ export function InteractiveChartSurface({
   emphasizedSeriesIds,
   enableBoxZoom = false,
   fitRequest = 0,
+  gridStyle,
   hideExportControls = false,
   hideXLabels,
   highlightedSeriesId,
@@ -110,15 +119,18 @@ export function InteractiveChartSurface({
   onRequestedExportFailed,
   onResetZoom,
   presentation,
+  referenceLine,
   requestedExportRequest,
   series,
   seriesAxisMap,
   seriesColorMap,
+  seriesStyles,
   seriesSymbolLabels,
   singleSeriesAreaFill,
   stageMarkers,
   surface,
   syncGroupId,
+  twinXAxis,
   twinY,
   ownerStatus,
   xAxisLabel,
@@ -147,13 +159,17 @@ export function InteractiveChartSurface({
         {
           deltaCursors,
           emphasizedSeriesIds,
+          gridStyle,
           hideXLabels,
           highlightedSeriesId,
+          referenceLine,
           seriesAxisMap,
           seriesColorMap,
+          seriesStyles,
           seriesSymbolLabels,
           singleSeriesAreaFill,
           stageMarkers,
+          twinXAxis,
           twinY,
           xDomain,
           y1Domain,
@@ -168,16 +184,20 @@ export function InteractiveChartSurface({
       dataStatus,
       deltaCursors,
       emphasizedSeriesIds,
+      gridStyle,
       hideXLabels,
       highlightedSeriesId,
       presentation,
+      referenceLine,
       series,
       seriesAxisMap,
       seriesColorMap,
+      seriesStyles,
       seriesSymbolLabels,
       singleSeriesAreaFill,
       stageMarkers,
       surface,
+      twinXAxis,
       twinY,
       xAxisLabel,
       xDomain,
