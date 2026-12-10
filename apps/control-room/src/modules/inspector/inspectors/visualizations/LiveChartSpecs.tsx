@@ -8,18 +8,14 @@ import {
   Radio,
   RotateCcw,
 } from "lucide-react";
-import {
-  useCallback,
-  useContext,
-  useMemo,
-  useState,
-} from "react";
+import { useCallback, useContext, useMemo, useState } from "react";
 import { KernelContext } from "@/kernel/KernelContext";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import type { ChartRangePreference } from "@/kernel/workspace/liveChartPreferences";
 import { liveChartsWorkspaceStore } from "@/kernel/workspace/liveChartsWorkspace";
 import { useLiveChartPreferencesHydration } from "@/kernel/workspace/useLiveChartPreferencesHydration";
 import { useLiveChartsWorkspaceSelector } from "@/kernel/workspace/useLiveChartsWorkspace";
+import { liveChartsUiStore, type LiveChartPaneKey } from "@/modules/live-charts/public";
 import {
   LIVE_CHART_PRESETS,
   isLiveChartPresetId,
@@ -56,6 +52,14 @@ import {
   InspectorPhysicsSymbol,
   PointPhysicalReadoutCard,
 } from "./chartInspectorShared";
+
+const PRESET_TO_PANE_KEY: Readonly<Partial<Record<string, LiveChartPaneKey>>> = {
+  magnetization: "mag",
+  energy: "energy",
+  convergence: "conv",
+  hysteresis: "hysteresis",
+  fmr: "fmr",
+};
 
 /* ── 1. live.chart — Live Chart Inspector ────────────────────────────────── */
 
@@ -129,6 +133,7 @@ export function LiveChartTemplatePanel({ selection }: InspectorPanelProps) {
       return;
     }
     setRangeError(null);
+    liveChartsUiStore.setXDomain([fromSI, toSI]);
     executeLiveChartCommand("live-charts.set-range", {
       descriptorId: presetId,
       range: { mode: "fixed", fromSI, toSI },
@@ -138,6 +143,7 @@ export function LiveChartTemplatePanel({ selection }: InspectorPanelProps) {
   const handleClearRange = useCallback(() => {
     setRangeError(null);
     setRangeDraft({ key: persistedRangeKey, start: null, end: null });
+    liveChartsUiStore.setXDomain(null);
     executeLiveChartCommand("live-charts.set-range", {
       descriptorId: presetId,
       range: { mode: "follow" },
@@ -150,6 +156,8 @@ export function LiveChartTemplatePanel({ selection }: InspectorPanelProps) {
       value: ChartInspectorDraft[K],
     ) => {
       if (key === "presetId" && typeof value === "string") {
+        const paneKey = PRESET_TO_PANE_KEY[value];
+        if (paneKey) liveChartsUiStore.selectPane(paneKey);
         executeLiveChartCommand("live-charts.set-preset", {
           descriptorId: value,
         });
@@ -160,6 +168,7 @@ export function LiveChartTemplatePanel({ selection }: InspectorPanelProps) {
         });
       } else if (key === "windowMode" && typeof value === "string") {
         if (value === "fixed") return;
+        liveChartsUiStore.setXDomain(null);
         executeLiveChartCommand("live-charts.set-range", {
           descriptorId: presetId,
           range: rangePreferenceFromMode(value),
@@ -412,14 +421,9 @@ export function LiveChartTemplatePanel({ selection }: InspectorPanelProps) {
           descriptor?.liveMode === "paused",
         onResetDisplay: () => {
           const resetRange: ChartRangePreference = { mode: "follow" };
-          executeLiveChartCommand("live-charts.set-live-mode", {
-            descriptorId: presetId,
-            liveMode: "following",
-          });
-          executeLiveChartCommand("live-charts.set-range", {
-            descriptorId: presetId,
-            range: resetRange,
-          });
+          liveChartsUiStore.resetAllAxes();
+          executeLiveChartCommand("live-charts.set-live-mode", { descriptorId: presetId, liveMode: "following" });
+          executeLiveChartCommand("live-charts.set-range", { descriptorId: presetId, range: resetRange });
         },
       },
     }),

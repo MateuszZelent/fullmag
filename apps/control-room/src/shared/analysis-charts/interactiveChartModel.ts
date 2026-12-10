@@ -3,9 +3,12 @@ import type {
   ChartAxisDomain,
   ChartAxisSlot,
   ChartDeltaCursors,
+  ChartGridStyle,
   ChartPointSelectionPayload,
+  ChartReferenceLine,
   ChartRenderModel,
   ChartStageMarker,
+  ChartTwinXAxis,
   ChartYScaleMode,
 } from "./chartRenderer";
 import type { ChartColorName } from "./fullmagChartTokens";
@@ -23,6 +26,13 @@ export interface InteractiveChartSurfaceIdentity {
     loading: string;
   };
   provenance: NonNullable<ChartRenderModel["provenance"]>;
+}
+
+export interface ChartSeriesStyleOverride {
+  colorName?: ChartColorName;
+  mode?: "line" | "area" | "markers";
+  dash?: "solid" | "dash" | "dot";
+  width?: number;
 }
 
 export interface ChartSeriesRenderModelOptions {
@@ -57,6 +67,14 @@ export interface ChartSeriesRenderModelOptions {
   singleSeriesAreaFill?: boolean;
   /** Hide X-axis tick labels (stacked multi-pane layouts). */
   hideXLabels?: boolean;
+  /** Optional secondary top X2 axis (Twin X). */
+  twinXAxis?: ChartTwinXAxis | null;
+  /** Optional horizontal dashed reference/threshold line on Y1. */
+  referenceLine?: ChartReferenceLine | null;
+  /** Background split-line grid style (`"subtle" | "full" | "none"`). */
+  gridStyle?: ChartGridStyle;
+  /** Optional per-series visual overrides (color, line/area/markers mode, dash, stroke width). */
+  seriesStyles?: Readonly<Record<string, ChartSeriesStyleOverride>>;
 }
 
 function lookupSeriesOverride<T>(
@@ -184,16 +202,44 @@ export function chartSeriesRenderModel(
     provenance: surface.provenance,
     series: series.map((item, visibleIndex) => {
       const colorOverride = lookupSeriesOverride(options?.seriesColorMap, item);
+      const styleOverride = lookupSeriesOverride(options?.seriesStyles, item);
       const symbolLabel = lookupSeriesOverride(options?.seriesSymbolLabels, item);
       const emphasized = isSeriesEmphasized(options?.emphasizedSeriesIds, item);
+      const effectiveColorToken =
+        styleOverride?.colorName ??
+        (typeof colorOverride === "string" ? colorOverride : undefined);
+      const lineStyleType =
+        styleOverride?.dash === "dash"
+          ? "dashed"
+          : styleOverride?.dash === "dot"
+            ? "dotted"
+            : styleOverride?.dash === "solid"
+              ? "solid"
+              : undefined;
+      const areaFill =
+        styleOverride?.mode === "area"
+          ? true
+          : styleOverride?.mode === "line" || styleOverride?.mode === "markers"
+            ? false
+            : undefined;
+      const showMarkers =
+        styleOverride?.mode === "markers"
+          ? true
+          : styleOverride?.mode === "line" || styleOverride?.mode === "area"
+            ? false
+            : undefined;
       return {
         colorIndex:
           typeof colorOverride === "number"
             ? colorOverride
             : (colorIndexBySeriesId.get(item.id) ?? visibleIndex),
-        ...(typeof colorOverride === "string" ? { colorToken: colorOverride } : {}),
+        ...(effectiveColorToken ? { colorToken: effectiveColorToken } : {}),
         ...(symbolLabel ? { symbolLabel } : {}),
         ...(emphasized ? { emphasized: true } : {}),
+        ...(lineStyleType ? { lineStyleType } : {}),
+        ...(typeof styleOverride?.width === "number" ? { lineWidth: styleOverride.width } : {}),
+        ...(areaFill !== undefined ? { areaFill } : {}),
+        ...(showMarkers !== undefined ? { showMarkers } : {}),
         id: item.id,
         kind: item.kind ?? "line",
         label: item.label || item.quantity,
@@ -231,6 +277,9 @@ export function chartSeriesRenderModel(
       ? { singleSeriesAreaFill: options.singleSeriesAreaFill }
       : {}),
     ...(options?.hideXLabels !== undefined ? { hideXLabels: options.hideXLabels } : {}),
+    ...(options?.twinXAxis !== undefined ? { twinXAxis: options.twinXAxis } : {}),
+    ...(options?.referenceLine !== undefined ? { referenceLine: options.referenceLine } : {}),
+    ...(options?.gridStyle !== undefined ? { gridStyle: options.gridStyle } : {}),
   };
 }
 
