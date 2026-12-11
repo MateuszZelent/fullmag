@@ -18,7 +18,9 @@ import {
   FULLMAG_CAPABILITY_MATRIX_URL,
   FULLMAG_COORDINATION,
   FULLMAG_DOCS_URL,
+  FULLMAG_DOI_URL,
   FULLMAG_GRANT_INFO,
+  FULLMAG_NOTICE_URL,
   FULLMAG_PYTHON_API_URL,
   FULLMAG_REPOSITORY_URL,
 } from "../model/aboutFullmag";
@@ -180,6 +182,24 @@ export function AboutInspector({ compute, index }: AboutInspectorProps) {
         {/* External Resources */}
         <div className="fm-about-inspector__card">
           <h3 className="fm-about-inspector__card-title">Resources & Links</h3>
+          <a
+            className="fm-about-inspector__link-item"
+            href={FULLMAG_DOI_URL}
+            rel="noreferrer"
+            target="_blank"
+          >
+            <span>FullMag on Zenodo</span>
+            <ExternalLink aria-hidden="true" size={12} />
+          </a>
+          <a
+            className="fm-about-inspector__link-item"
+            href={FULLMAG_NOTICE_URL}
+            rel="noreferrer"
+            target="_blank"
+          >
+            <span>FullMag attribution terms</span>
+            <ExternalLink aria-hidden="true" size={12} />
+          </a>
           <a
             className="fm-about-inspector__link-item"
             href={FULLMAG_REPOSITORY_URL}

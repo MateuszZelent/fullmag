@@ -1,3 +1,5 @@
+// FullMag (GPL-3.0-or-later). See NOTICE for the section 7(b) and (c) attribution terms.
+
 //! Shared process and API implementation for the Fullmag API executables.
 
 include!("main.rs");

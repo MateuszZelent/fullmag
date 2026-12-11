@@ -1,3 +1,5 @@
+// FullMag (GPL-3.0-or-later). See NOTICE for the section 7(b) and (c) attribution terms.
+
 /**
  * What the About page says about FullMag itself (spelled as the README spells it). Everything here is taken from
  * the repository's `readme.md` ("Overview", "Citation and authors", "License",
@@ -30,7 +32,7 @@ export const FULLMAG_AUTHORS: readonly FullmagAuthor[] = [
       "Fachbereich Physik and Landesforschungszentrum OPTIMAS, RPTU Kaiserslautern-Landau, Germany",
   },
   {
-    name: "Dr Mateusz Gołebiewski",
+    name: "Dr Mateusz Gołębiewski",
     affiliation: "Faculty of Physics and Astronomy, Adam Mickiewicz University, Poznań, Poland",
   },
   {
@@ -47,24 +49,31 @@ export const FULLMAG_AUTHORS: readonly FullmagAuthor[] = [
 export const FULLMAG_COORDINATION = "Mateusz Zelent, RPTU Kaiserslautern-Landau";
 
 export const FULLMAG_CITATION_NOTE =
-  "Until a versioned release with a persistent identifier is available, cite the repository and the exact commit used for the reported result";
+  "Cite the original FullMag software in every publication that uses it, including work based on a fork. Report the exact release or commit used";
 
-export const FULLMAG_CITATION =
-  "M. Zelent, M. Gołebiewski, U. Makartsou, and P. Pirro, FullMag: a computational framework for reproducible finite-difference and finite-element micromagnetics, research software, 2026.";
+export const FULLMAG_DOI = "10.5281/zenodo.24697660";
+export const FULLMAG_DOI_URL = `https://doi.org/${FULLMAG_DOI}`;
+export const FULLMAG_CITATION_TEXT =
+  "M. Zelent, M. Gołębiewski, U. Makartsou, and P. Pirro (2026). FullMag: a computational framework for reproducible finite-difference and finite-element micromagnetics [Software]. Zenodo.";
+export const FULLMAG_CITATION = `${FULLMAG_CITATION_TEXT} ${FULLMAG_DOI_URL}`;
 
 export const FULLMAG_BIBTEX = `@software{fullmag_2026,
-  author = {Zelent, Mateusz and Gołebiewski, Mateusz and Makartsou, Uladzislau and Pirro, Philipp},
-  title  = {FullMag: A Computational Framework for Reproducible
-            Finite-Difference and Finite-Element Micromagnetics},
-  year   = {2026},
-  url    = {https://github.com/MateuszZelent/fullmag},
-  note   = {Research software; cite the exact release or commit used}
+  author    = {Zelent, Mateusz and Gołębiewski, Mateusz and Makartsou, Uladzislau and Pirro, Philipp},
+  title     = {{FullMag}: a computational framework for reproducible
+               finite-difference and finite-element micromagnetics},
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {${FULLMAG_DOI}},
+  url       = {${FULLMAG_DOI_URL}}
 }`;
 
 export const FULLMAG_REPOSITORY_URL = "https://github.com/MateuszZelent/fullmag";
 
+export const FULLMAG_LICENSE_URL = `${FULLMAG_REPOSITORY_URL}/blob/master/LICENSE`;
+export const FULLMAG_NOTICE_URL = `${FULLMAG_REPOSITORY_URL}/blob/master/NOTICE`;
+
 export const FULLMAG_LICENSE =
-  "FullMag is free software, licensed under the GNU General Public License, version 3 or any later version (GPL-3.0-or-later). The full text is in the LICENSE file at the repository root; the fullmag Python package ships the same text.";
+  "FullMag is free software under the GNU General Public License, version 3 or any later version (GPL-3.0-or-later), with additional attribution terms under section 7(b) and (c). You may fork and redistribute FullMag. When distributing a fork, preserve the original authors' names and the FullMag DOI, mark the fork as modified and give the relevant date.";
 
 export const FULLMAG_FUNDING =
   "Mateusz Zelent acknowledges funding from the European Union's Horizon Europe programme under HORIZON-MSCA-2024-PF-01, Marie Skłodowska-Curie Grant Agreement No. 101208951 (CNMA) and the Poznan Supercomputing and Networking Center (Grant No. PL0095-01 and PL0095-02).";
@@ -107,7 +116,7 @@ export const FULLMAG_EXTENDED_AUTHORS: readonly ExtendedAuthor[] = [
     grantBadge: "Horizon Europe MSCA Fellow",
   },
   {
-    name: "Dr Mateusz Gołebiewski",
+    name: "Dr Mateusz Gołębiewski",
     fullName: "Mateusz Gołębiewski",
     title: "Dr",
     initials: "MG",

@@ -18,7 +18,7 @@ source_of_truth: readme.md
   <div class="fm-home-masthead__authors">
     <p class="fm-home-label">Authors</p>
     <p><strong>Dr Mateusz Zelent</strong><br />RPTU Kaiserslautern-Landau</p>
-    <p><strong>Dr Mateusz Gołebiewski</strong><br />Adam Mickiewicz University, Poznań</p>
+    <p><strong>Dr Mateusz Gołębiewski</strong><br />Adam Mickiewicz University, Poznań</p>
     <p><strong>Uladzislau Makartsou</strong><br />Adam Mickiewicz University, Poznań</p>
     <p><strong>Prof. Philipp Pirro</strong><br />RPTU Kaiserslautern-Landau</p>
   </div>
@@ -175,5 +175,6 @@ citations with DOIs.
 
 ## Citation
 
-Until a versioned release with a persistent identifier is available, cite the repository and the
-exact commit used for the reported result (alongside the published [`fullmag`](https://pypi.org/project/fullmag/) PyPI version when applicable); full BibTeX and related software references are collected on {doc}`acknowledgements/index`.
+Cite [FullMag on Zenodo](https://doi.org/10.5281/zenodo.24697660) in every publication that
+uses FullMag or a fork. Report the release or commit you used and cite the fork as well, if applicable.
+See {doc}`acknowledgements/index` for the full reference and BibTeX.

@@ -170,7 +170,7 @@ jobs:
           cp packages/fullmag-py/dist/*.whl "${DIST_DIR}/python/"
           python -m pip install --disable-pip-version-check --target "${DIST_DIR}/python/site-packages" packages/fullmag-py/dist/*.whl
           python -c "import sys; sys.path.insert(0, '${DIST_DIR}/python/site-packages'); import fullmag; print('fullmag import ok')"
-          if [ -f "README.md" ]; then cp README.md "${DIST_DIR}/"; fi
+          cp LICENSE NOTICE CITATION.cff CITATION.bib readme.md "${DIST_DIR}/"
           python - "$DIST_DIR" "$TAG" "$GIT_SHA" <<'PY'
           import hashlib, json, os, pathlib, sys
           dist = pathlib.Path(sys.argv[1])
@@ -305,7 +305,7 @@ jobs:
           Copy-Item $wheel.FullName "$DIST\python\"
           python -m pip install --disable-pip-version-check --target "$DIST\python\site-packages" $wheel.FullName
           python -c "import sys; sys.path.insert(0, r'$DIST\python\site-packages'); import fullmag; print(fullmag.__version__ if hasattr(fullmag, '__version__') else 'fullmag import ok')"
-          if (Test-Path README.md) { Copy-Item README.md "$DIST\" }
+          Copy-Item -LiteralPath LICENSE, NOTICE, CITATION.cff, CITATION.bib, readme.md -Destination $DIST
           $identity = Get-Content source-identity.json -Raw | ConvertFrom-Json
           $files = @{}
           Get-ChildItem "$DIST" -File -Recurse -Force | Where-Object { $_.Name -ne "release-manifest.json" } | ForEach-Object {

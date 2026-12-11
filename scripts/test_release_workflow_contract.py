@@ -57,9 +57,25 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
                 "tag": "v1", "git_sha": "sha", "source_identity": {"head_commit_full": "sha"},
                 "platform": "linux-x86_64", "files_sha256": {"fullmag": hashlib.sha256(b"binary").hexdigest()},
             }
-            (root / "release-manifest.json").write_text(json.dumps(manifest))
+            manifest_path = root / "release-manifest.json"
             command = [sys.executable, str(ROOT / "scripts/ci/verify_release_bundle.py"), str(root), "v1", "sha"]
+            for name in ("LICENSE", "NOTICE", "CITATION.cff", "CITATION.bib"):
+                content = (ROOT / name).read_bytes()
+                (root / name).write_bytes(content)
+                manifest["files_sha256"][name] = hashlib.sha256(content).hexdigest()
+            manifest_path.write_text(json.dumps(manifest))
             subprocess.run([*command, "linux-x86_64"], check=True, capture_output=True)
+            # An internally consistent inventory can still omit the attribution.
+            notice = root / "NOTICE"
+            notice.unlink()
+            digest = manifest["files_sha256"].pop("NOTICE")
+            manifest_path.write_text(json.dumps(manifest))
+            missing = subprocess.run([*command, "linux-x86_64"], capture_output=True, text=True)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("NOTICE", missing.stderr)
+            notice.write_bytes((ROOT / "NOTICE").read_bytes())
+            manifest["files_sha256"]["NOTICE"] = digest
+            manifest_path.write_text(json.dumps(manifest))
             self.assertNotEqual(subprocess.run([*command, "windows-x86_64"], capture_output=True).returncode, 0)
             binary.write_bytes(b"modified")
             self.assertNotEqual(subprocess.run([*command, "linux-x86_64"], capture_output=True).returncode, 0)

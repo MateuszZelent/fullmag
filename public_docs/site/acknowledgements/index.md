@@ -72,7 +72,7 @@ magnonics at:
 | Contributor | Role | Affiliation |
 |---|---|---|
 | **Dr Mateusz Zelent** | Project Coordinator & Lead Architect | Fachbereich Physik and Landesforschungszentrum OPTIMAS, RPTU Kaiserslautern-Landau, Germany |
-| **Dr Mateusz Gołebiewski** | Co-Author & Numerical Architecture | Faculty of Physics and Astronomy, Adam Mickiewicz University, Poznań, Poland |
+| **Dr Mateusz Gołębiewski** | Co-Author & Numerical Architecture | Faculty of Physics and Astronomy, Adam Mickiewicz University, Poznań, Poland |
 | **Uladzislau Makartsou** | Co-Author & Computational Physics | Faculty of Physics and Astronomy, Adam Mickiewicz University, Poznań, Poland |
 | **Prof. Philipp Pirro** | Co-Author & Scientific Advisory | Fachbereich Physik and Landesforschungszentrum OPTIMAS, RPTU Kaiserslautern-Landau, Germany |
 
@@ -111,21 +111,32 @@ thank the maintainers of:
 
 ## How to cite FullMag
 
-Until a versioned release with a persistent identifier is available, cite the repository and the
-exact commit used for the reported result (together with the installed [`fullmag`](https://pypi.org/project/fullmag/) PyPI package version when applicable):
+Cite the original FullMag software in every publication that uses it, including work based on a fork.
+Report the exact release or commit used. If you used a fork, also cite that fork and identify
+your changes in the methods section. Include the installed `fullmag` Python package version
+when applicable.
 
-> M. Zelent, M. Gołebiewski, U. Makartsou, and P. Pirro, *FullMag: a computational framework for reproducible finite-difference and finite-element micromagnetics*, research software, 2026. Repository: [github.com/MateuszZelent/fullmag](https://github.com/MateuszZelent/fullmag). Documentation: [fullmag.mzelent.pl](https://fullmag.mzelent.pl/).
+> M. Zelent, M. Gołębiewski, U. Makartsou, and P. Pirro (2026). *FullMag: a computational framework for reproducible finite-difference and finite-element micromagnetics* [Software]. Zenodo. <https://doi.org/10.5281/zenodo.24697660>
 
 ```bibtex
 @software{fullmag_2026,
-  author = {Zelent, Mateusz and Gołebiewski, Mateusz and Makartsou, Uladzislau and Pirro, Philipp},
-  title  = {FullMag: A Computational Framework for Reproducible
-            Finite-Difference and Finite-Element Micromagnetics},
-  year   = {2026},
-  url    = {https://github.com/MateuszZelent/fullmag},
-  note   = {Research software; cite the exact release or commit used}
+  author    = {Zelent, Mateusz and Gołębiewski, Mateusz and Makartsou, Uladzislau and Pirro, Philipp},
+  title     = {{FullMag}: a computational framework for reproducible
+               finite-difference and finite-element micromagnetics},
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.24697660},
+  url       = {https://doi.org/10.5281/zenodo.24697660}
 }
 ```
+
+For bibliography styles that do not support `@software`, use the
+[classic BibTeX entry](https://github.com/MateuszZelent/fullmag/blob/master/CITATION.bib).
+
+The citation policy is a scientific standard. The [license](https://github.com/MateuszZelent/fullmag/blob/master/LICENSE)
+and [additional terms](https://github.com/MateuszZelent/fullmag/blob/master/NOTICE) govern redistribution.
+If you distribute a modified version, retain the original FullMag attribution and DOI,
+identify it as modified and give the relevant date.
 
 When reporting results that compare against or build on methods from the packages above, please also
 cite the original publications of those upstream projects.

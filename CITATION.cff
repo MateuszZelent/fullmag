@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+type: software
+message: >-
+  Cite the original FullMag software in every publication that uses it.
+  If you used a fork, cite it as well. Report the exact release or commit used.
+title: "FullMag: a computational framework for reproducible finite-difference and finite-element micromagnetics"
+authors:
+  - given-names: "Mateusz"
+    family-names: "Zelent"
+    affiliation: "Fachbereich Physik and Landesforschungszentrum OPTIMAS, RPTU Kaiserslautern-Landau, Germany"
+  - given-names: "Mateusz"
+    family-names: "Gołębiewski"
+    affiliation: "Faculty of Physics and Astronomy, Adam Mickiewicz University, Poznań, Poland"
+  - given-names: "Uladzislau"
+    family-names: "Makartsou"
+    affiliation: "Faculty of Physics and Astronomy, Adam Mickiewicz University, Poznań, Poland"
+  - given-names: "Philipp"
+    family-names: "Pirro"
+    affiliation: "Fachbereich Physik and Landesforschungszentrum OPTIMAS, RPTU Kaiserslautern-Landau, Germany"
+doi: "10.5281/zenodo.24697660"
+date-released: "2026-11-30"
+repository-code: "https://github.com/MateuszZelent/fullmag"
+url: "https://fullmag.mzelent.pl/"
+license: GPL-3.0-or-later

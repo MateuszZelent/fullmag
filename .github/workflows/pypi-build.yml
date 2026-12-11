@@ -80,7 +80,12 @@ jobs:
           python - <<'EOF'
           import pathlib, zipfile
           (wheel,) = pathlib.Path("dist").glob("*.whl")
-          names = zipfile.ZipFile(wheel).namelist()
+          with zipfile.ZipFile(wheel) as archive:
+              names = archive.namelist()
+              for name in ("LICENSE", "NOTICE"):
+                  (entry,) = [p for p in names if p.endswith(f".dist-info/licenses/{name}")]
+                  if archive.read(entry) != pathlib.Path(name).read_bytes():
+                      raise SystemExit(f"wheel {name} differs from the project {name}")
           stray = [n for n in names if not n.startswith(("fullmag/", "fullmag-"))]
           if stray:
               raise SystemExit(f"unexpected wheel entries: {stray}")

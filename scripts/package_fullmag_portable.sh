@@ -327,6 +327,7 @@ ln -s ../../python "${BUNDLE_ROOT}/.fullmag/local/python"
 
 write_wrapper "${BUNDLE_ROOT}/bin/fullmag"
 write_version_metadata "${BUNDLE_ROOT}/share/version.json"
+cp "${REPO_ROOT}"/{LICENSE,NOTICE,CITATION.cff,CITATION.bib} "${BUNDLE_ROOT}/share/licenses/"
 write_runtime_manifests
 
 if [[ -f "${REPO_ROOT}/external_solvers/tetrax/logo_large.png" ]]; then

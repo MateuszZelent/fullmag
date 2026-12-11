@@ -1,3 +1,5 @@
+// FullMag (GPL-3.0-or-later). See NOTICE for the section 7(b) and (c) attribution terms.
+
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
 use fullmag_application::{DocumentMode, FileProjectRepository, ProjectApplication, ProjectSource};
