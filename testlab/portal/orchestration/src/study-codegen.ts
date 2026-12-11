@@ -1857,7 +1857,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   const initialTimestep = configuredFixDt === null ? "" : ", fix_dt=" + formatScaledNumber(configuredFixDt);
   outLines.push('study.solver(integrator="rk4"' + initialTimestep + ')');
 
-  const saveEvery = tableAutoSaveS ?? 20.0e-12;
+  const saveEvery = tableAutoSaveS ?? (expectKeys.has("energy_ratio_R") ? 1e-12 : 20.0e-12);
   outLines.push("");
   outLines.push(`study.save("E_total", every=${formatScaledNumber(saveEvery)})`);
   if (ku1Val !== 0.0 || expectKeys.has("e_ani_final")) {
@@ -1876,6 +1876,10 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     outLines.push(`study.save("E_ext", every=${formatScaledNumber(saveEvery)})`);
   }
   outLines.push(`study.save("m", every=${formatScaledNumber(saveEvery)})`);
+  if (expectKeys.has("energy_ratio_R")) {
+    // FEM exposes the measured initialization row in the physical-time table.
+    outLines.push(`study.tableautosave(${formatScaledNumber(saveEvery)}, quantities=["step", "t", "mx", "my", "mz", "e_total", "e_ani", "e_ex", "e_demag", "e_ext"])`);
+  }
 
   let prevAlpha = effectiveStages[0]!.alpha;
   for (let idx = 0; idx < effectiveStages.length; idx += 1) {

@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -43,6 +44,9 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
     def setUp(self):
         direction = (1., 0., 0.1)
         m = [v / math.hypot(*direction) for v in direction]
+        self.tables = None
+        self.edit_table = None
+        self.gpu = None
         self.stages = []
         self.plans = []
         self.steps = []
@@ -74,12 +78,14 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
             def run(self, *, until, output_dir):
                 root = Path(output_dir)
                 index = int(root.name[-1])
-                meta, receipt = native_records(root, run_id=fixture.ids[index], gpu=None)
+                meta, receipt = native_records(root, run_id=fixture.ids[index], gpu=fixture.gpu)
                 meta["execution_plan"] = fixture.plans[index]
                 if fixture.plans[index].get("backend_plan", {}).get("kind") == "fem":
                     native = meta["execution_provenance"]
-                    native["execution_engine"] = "fem_cpu_native"
+                    native["execution_engine"] = "fem_native_gpu" if fixture.gpu else "fem_cpu_native"
                     native["execution_resolution"]["resolved_execution"]["backend"] = "fem"
+                if fixture.tables:
+                    fixture.write_fem_table(root, index, meta)
                 write_records(root, meta, receipt)
                 return SimpleNamespace(status="completed", output_dir=output_dir, steps=fixture.steps[index])
 
@@ -152,6 +158,112 @@ class EnergyRatioEvidenceTests(unittest.TestCase):
         self.assertEqual(self.execute()[0]["fidelity_status"], "verified")
         self.plans[0]["backend_plan"]["ms_element_field"] = [800e3, 1e6]
         self.assert_rejected("stage_1_model")
+
+    def use_fem_table(self):
+        # Native FEM returns accepted steps. The only t=0 sample is in StageAutosave.
+        self.tables = []
+        for plan, steps in zip(self.plans, self.steps):
+            backend = plan["backend_plan"]
+            backend["kind"] = "fem"
+            material = backend["material"]
+            material["uniaxial_anisotropy"] = material.pop("uniaxial_anisotropy_ku1")
+            initial = dict(steps.pop(0), step=0)
+            steps[0]["step"] = 50000
+            # The physical-time table need not sample the terminal accepted step.
+            steps[:0] = [dict(initial, step=1, time=2e-14, my=0.01),
+                         dict(initial, step=50, time=1e-12, my=0.1)]
+            self.tables.append([initial, steps[1].copy()])
+
+    def write_fem_table(self, root, index, meta):
+        rows = self.tables[index]
+        columns = ["e_total", "step", "my", "mx", "t", "mz"]
+        meta["problem_meta"]["entrypoint_kind"] = "direct"
+        meta.update(problem_name="anisenergy", ir_version="v1", source_hash=None,
+                    build_identity={"git_commit": "a" * 40, "built_at_utc": "2026-01-01T00:00:00Z"})
+        producer = {key: meta[key] for key in ("problem_name", "ir_version", "source_hash", "build_identity")}
+        producer.update(meta["execution_provenance"])
+        policy = dict(target="results", format="zarr", layout="separate")
+        identity = dict(target="results", stage_index=0, stage_id="direct")
+        stage = dict(policy, stage_id="direct", stage_index=0, complete=True, provenance=producer,
+                     schema_version="stage_autosave.v1", table_quantities=columns, table_sample_count=len(rows))
+        aggregate = dict(policy, schema_version="fullmag.stage_autosave.artifact.v1", stages=[stage])
+        attrs = dict(dimension_order=["sample", "quantity"], quantities=columns,
+                     completion_stage_identity=identity, provenance=producer)
+        shape = [len(rows), len(columns)]
+        array = dict(zarr_format=2, dtype="<f8", order="C", shape=shape, chunks=shape,
+                     compressor=None, filters=None, dimension_separator=".")
+        table = root / "results.zarr/stages/stage_0000_direct/table"
+        table.mkdir(parents=True)
+        for path, data in ((root / "results.autosave.json", aggregate), (table.parent / "manifest.json", stage),
+                           (table / ".zattrs", attrs), (table / ".zarray", array)):
+            path.write_text(json.dumps(data), encoding="utf-8")
+        values = [row["time" if key == "t" else key] for row in rows for key in columns]
+        (table / "0.0").write_bytes(struct.pack(f"<{len(values)}d", *values))
+        if index == 1 and self.edit_table:
+            self.edit_table(table)
+
+    def test_native_fem_initial_table_completes_both_stages_without_replacing_accepted_steps(self):
+        self.use_fem_table()
+        execution, obs, series = self.execute()
+        self.assertEqual(execution["fidelity_status"], "verified")
+        self.assertAlmostEqual(obs["energy_ratio_R"], 1e-8, delta=1e-15)
+        self.assertEqual(series["x"][:4], [0., 2e-14, 1e-12, 1e-9])
+        for i, boundary in enumerate(series["stage_boundaries"]):
+            self.assertEqual(boundary["start"]["time"], 0.)
+            self.assertEqual(boundary["start"]["my"], 0.)
+            self.assertEqual(boundary["end"]["e_total"], self.steps[i][-1]["e_total"])
+        self.assertEqual(self.execute(require_ratio=False)[2]["x"][0], 2e-14)
+
+    def test_fem_gpu_table_must_come_from_the_same_gpu(self):
+        self.use_fem_table()
+        self.gpu = GPU_B
+        self.assertEqual(self.execute()[0]["fidelity_status"], "verified")
+
+        def move_gpu(table):
+            for path in (table.parents[3] / "results.autosave.json", table.parent / "manifest.json", table / ".zattrs"):
+                path.write_text(path.read_text(encoding="utf-8").replace(GPU_B, GPU_A), encoding="utf-8")
+
+        self.edit_table = move_gpu
+        self.assert_rejected("stage_2_samples")
+
+    def test_fem_missing_or_unbound_table_does_not_certify_an_initial_state(self):
+        self.use_fem_table()
+        for filename, changes in (
+            ("../manifest.json", {"complete": False}),
+            ("../../../../results.autosave.json", {"stages": []}),
+            (".zattrs", {"completion_stage_identity": {"stage_id": "unrelated"}}),
+            (".zattrs", {"quantities": ["step", "t", "mx", "my", "mz", "e_total"]}),
+            (".zattrs", {"provenance": {"execution_engine": "fem_native_gpu"}}),
+            (".zarray", {"chunks": [1, 6]}),
+            (".zarray", {"dtype": ">f8"}),
+        ):
+            def edit(table):
+                path = table / filename
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                path.write_text(json.dumps({**raw, **changes}), encoding="utf-8")
+
+            with self.subTest(filename=filename, changes=changes):
+                self.edit_table = edit
+                self.assert_rejected("stage_2_samples")
+        self.edit_table = lambda table: (table / "0.0").write_bytes(b"truncated")
+        self.assert_rejected("stage_2_samples")
+        self.edit_table = lambda table: (table / "0.0").unlink()
+        self.assert_rejected("stage_2_samples")
+
+    def test_fem_table_must_start_at_zero_and_agree_with_the_accepted_trajectory(self):
+        self.use_fem_table()
+        first, later = self.tables[1]
+        for row, changes in ((first, {"time": 1e-15}), (first, {"step": 1}), (first, {"e_total": math.inf}),
+                             (later, {"step": 51}), (later, {"e_total": -2e-19}), (later, {"my": -0.5})):
+            with self.subTest(changes=changes), patch.dict(row, changes):
+                self.assert_rejected("stage_2_samples")
+        self.tables[1] = [first]
+        self.assert_rejected("stage_2_samples")
+
+    def test_native_zero_time_step_cannot_be_overwritten_by_the_fem_table(self):
+        self.use_fem_table()
+        self.steps[1].insert(0, dict(self.tables[1][0], mx=0., mz=1.))
+        self.assert_rejected("stage_2_m0")
 
     def test_nonfinite_difference_is_not_a_valid_zero_drift(self):
         self.steps[0][0]["e_total"] = 1e308

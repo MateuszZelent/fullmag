@@ -66,6 +66,7 @@ Test `scripts/test_fullmagvalid_anisenergy.py` sprawdza `study.to_ir` dla obu et
 | film.m | kierunek $(1,0,0.1)$ normalizowany do długości $1$ | magnets[].initial_magnetization |
 | study.cell | $(1,2,3)\times10^{-9}\,\mathrm{m}$ | backend_policy.discretization_hints.fdm.cell |
 | study.solver, study.save | RK4, domyślnie $2\times10^{-14}\,\mathrm{s}$, energia co $10^{-12}\,\mathrm{s}$ | study.dynamics, study.sampling |
+| study.tableautosave | numer kroku, czas w s, składowe magnetyzacji o jednostce $1$ i energie w J co $10^{-12}\,\mathrm{s}$ | study.sampling.table_autosave |
 
 Kryterium `energy_ratio_R` wymaga dwóch odrębnych wykonań po $10^{-9}\,\mathrm{s}$
 i jawnego resetu. W każdym etapie porównaj tłumienie z planem natywnym, a stan początkowy
@@ -73,6 +74,12 @@ z próbką magnetyzacji w czasie lokalnym zero. Zachowaj osobno koniec pierwszeg
 i początek drugiego. Cztery wartości `E1_0`, `E1_1`, `E2_0`, `E2_1` to skończone energie
 całkowite w $\mathrm{J}$ na początku i końcu kolejnych etapów.
 Różnice `dE1` i `dE0` oznaczają energię końcową pomniejszoną o początkową przy danym tłumieniu.
+
+Gdy lista zaakceptowanych kroków FEM rozpoczyna się po chwili zero, wykonawca
+odczytuje pierwszy wiersz tabeli StageAutosave z katalogu wyników danego etapu.
+Sprawdza manifesty Zarr, pochodzenie danych, urządzenie i zgodność kolejnych
+wierszy z zaakceptowanymi krokami. Brak potwierdzonego pomiaru dla kroku zero
+wyklucza próbę. Pole `stage_boundaries[].start_source` wskazuje źródło próbki.
 
 Przed dzieleniem wymagaj spadku energii przy tłumieniu większego od progu zaokrągleń.
 Przyjęty margines wynosi 64 odstępy od jedności do następnej liczby w danej precyzji,

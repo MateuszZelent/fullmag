@@ -40,6 +40,7 @@ study.solver(integrator="rk4", fix_dt=DT)
 study.save("E_total", every=1.0e-12)
 study.save("E_ani", every=1.0e-12)
 study.save("m", every=1.0e-12)
+study.tableautosave(1e-12, quantities=["step", "t", "mx", "my", "mz", "e_total", "e_ani", "e_ex", "e_demag", "e_ext"])
 
 # Stage 1: strongly damped relaxation (alpha = 1.0)
 study.stages.add_run(1.0e-9, stage_id="stage_1_damped")

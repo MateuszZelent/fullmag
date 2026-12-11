@@ -20,6 +20,7 @@ import struct
 import zlib
 from collections.abc import Mapping
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 FDM_CUDA_FP32_PRECISION_POLICY_ID = (
@@ -458,7 +459,9 @@ def _native_build_identity(metadata: dict[str, Any]) -> dict[str, str | None] | 
             "worktree_state": worktree if worktree in ("clean", "dirty", "unknown") else None}
 
 
-def _read_native_stage_provenance(result: Any, stage_dir: Path | None = None) -> dict[str, Any]:
+def _read_native_stage_provenance(
+    result: Any, stage_dir: Path | None = None, *, energy_steps: list[Any] | None = None,
+) -> dict[str, Any]:
     """Use the final native metadata from the one directory selected by Simulation.run."""
     observed = dict.fromkeys(("backend", "device", "precision", "mode", "execution_engine", "integrator",
                               "fem_demag", "gpu_uuid", "gpu_model", "run_id", "fallback_reason"))
@@ -534,7 +537,12 @@ def _read_native_stage_provenance(result: Any, stage_dir: Path | None = None) ->
     backend_plan = plan.get("backend_plan") if isinstance(plan, dict) else None
     material = backend_plan.get("material") if isinstance(backend_plan, dict) else None
     damping = material.get("damping") if isinstance(material, dict) else None
+    initial_sample = None
+    if (backend == "fem" and run_id and energy_steps
+            and (_extract_attr_float(energy_steps[0], "time", "t") or 0.) > 0):
+        initial_sample = _read_fem_initial_sample(root, metadata, energy_steps)
     return {
+        "initial_sample": initial_sample,
         "model": _native_energy_model(backend_plan) if isinstance(backend_plan, dict)
         and backend_plan.get("kind") == backend else None,
         "damping": damping if type(damping) in (float, int) and math.isfinite(damping) else None,
@@ -627,6 +635,80 @@ def _read_zarr_chunk(path: Path, meta: dict[str, Any], count: int) -> memoryview
     except (OSError, zlib.error):
         return None
     return memoryview(raw) if len(raw) == count * int(dtype[-1]) else None
+
+
+def _read_fem_initial_sample(root: Path, metadata: dict[str, Any], steps: list[Any]) -> dict[str, float] | None:
+    """Bind the FEM initialization row to the direct run and its accepted trajectory."""
+    problem = metadata["problem_meta"]
+    runtime = problem["runtime_metadata"]
+    stage_id = runtime.get("active_stage_id", problem.get("entrypoint_kind"))
+    if (runtime["resolved_output_storage"].get("data_format") != "zarr"
+            or not isinstance(stage_id, str) or not re.fullmatch(r"[\w.-]+", stage_id)):
+        return None
+
+    # Simulation.run owns a fresh directory per stage, not a shared multistage store.
+    stage = root / "results.zarr" / "stages" / f"stage_0000_{stage_id}"
+    table = stage / "table"
+    aggregate_path = root / "results.autosave.json"
+    files = (aggregate_path, stage / "manifest.json", table / ".zattrs", table / ".zarray", table / "0.0")
+    try:
+        if any(path.resolve() != path for path in files):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    aggregate, manifest, attrs, array = (_read_json_dict(path) or {} for path in files[:-1])
+    policy = {"target": "results", "layout": "separate", "format": "zarr"}
+    identity = {"target": "results", "stage_id": stage_id, "stage_index": 0}
+    if (aggregate.get("schema_version") != "fullmag.stage_autosave.artifact.v1"
+            or manifest.get("schema_version") != "stage_autosave.v1"
+            or manifest.get("complete") is not True or aggregate.get("stages") != [manifest]
+            or any(record.get(k) != v for record in (aggregate, manifest) for k, v in policy.items())
+            or any(manifest.get(k) != v for k, v in identity.items())
+            or attrs.get("completion_stage_identity") != identity):
+        return None
+
+    native = metadata["execution_provenance"]
+    producer = {key: metadata.get(key) for key in ("problem_name", "ir_version", "source_hash", "build_identity")}
+    producer.update({key: native.get(key) for key in ("execution_engine", "precision", "execution_resolution", "gpu_selection")})
+    if not producer["problem_name"] or not producer["ir_version"] or not producer["build_identity"]:
+        return None
+    for record in (manifest, attrs):
+        observed = record.get("provenance")
+        if (not isinstance(observed, dict) or any(observed.get(k) != v for k, v in producer.items())
+                or record.get("completion") != metadata.get("completion")):
+            return None
+
+    columns = manifest.get("table_quantities")
+    count = manifest.get("table_sample_count")
+    if (type(count) is not int or not 2 <= count <= len(steps) + 1
+            or not isinstance(columns, list) or not all(isinstance(c, str) for c in columns)
+            or len(columns) != len(set(columns)) or not {"step", "t", "mx", "my", "mz", "e_total"} <= set(columns)
+            or attrs.get("dimension_order") != ["sample", "quantity"] or attrs.get("quantities") != columns
+            or array.get("shape") != [count, len(columns)] or array.get("chunks") != array["shape"]
+            or array.get("dtype") != "<f8" or array.get("compressor") is not None):
+        return None
+    data = _read_zarr_chunk(table / "0.0", array, count * len(columns))
+    if data is None:
+        return None
+
+    # StageAutosave carries no run ID of its own. Every later row must therefore
+    # agree with a measured step of this run, even if the last step was off cadence.
+    rows = struct.iter_unpack(f"<{len(columns)}d", data)
+    initial = dict(zip(columns, next(rows)))
+    if initial["step"] != 0 or initial["t"] != 0 or not all(map(math.isfinite, initial.values())):
+        return None
+    accepted = iter(steps)
+    for values in rows:
+        row = dict(zip(columns, values))
+        sample = next((s for s in accepted if _extract_attr_float(s, "step") == row["step"]), None)
+        if sample is None:
+            return None
+        for key in ("t", "mx", "my", "mz", "e_total"):
+            value = _extract_attr_float(sample, "time" if key == "t" else key)
+            if value is None or not math.isclose(value, row[key], rel_tol=1e-14):
+                return None
+    initial["time"] = initial.pop("t")
+    return initial
 
 
 def _read_native_field_mean(field: Path, final_step: Any) -> dict[str, Any] | None:
@@ -923,6 +1005,7 @@ def _stage_boundary(stage: dict[str, Any]) -> dict[str, Any]:
     return {
         "stage_id": stage["stage_id"],
         "run_id": stage["provenance"]["run_id"],
+        "start_source": "stage_autosave" if stage["provenance"].get("initial_sample") else "steps",
         "start": sample(steps[0]),
         "end": sample(steps[-1]),
     }
@@ -1140,7 +1223,9 @@ def execute_captured_study(
                 "Silent fallback or synthetic results are strictly forbidden."
             )
 
-        native_prov = _read_native_stage_provenance(res, stage_out_dir)
+        native_prov = _read_native_stage_provenance(res, stage_out_dir, energy_steps=steps if require_ratio else None)
+        if native_prov.get("initial_sample") is not None:
+            steps.insert(0, SimpleNamespace(**native_prov["initial_sample"]))
         if native_prov["fallback_occurred"]:
             raise RuntimeError(
                 f"Silent fallback reported by native solver in stage '{stage_id}': "

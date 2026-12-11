@@ -36,6 +36,11 @@ class AnisenergyScenarioTests(unittest.TestCase):
                 self.assertEqual([term["kind"] for term in ir["energy_terms"]], ["exchange"])
                 outputs = ir["study"]["sampling"]["outputs"]
                 self.assertEqual([out["every_seconds"] for out in outputs if out["name"] == "E_total"], [1e-12])
+                table = ir["study"]["sampling"]["table_autosave"]
+                self.assertEqual(table["sample_period_s"], 1e-12)
+                self.assertEqual(set(table["quantities"]), {
+                    "step", "t", "mx", "my", "mz", "e_total", "e_ani", "e_ex", "e_demag", "e_ext",
+                })
         finally:
             world.finish_script_capture()
 
