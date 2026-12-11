@@ -22,12 +22,16 @@ def visible_devices():
     devices = []
     for ordinal in range(count.value):
         dev = ctypes.c_int()
+        parent = (ctypes.c_ubyte * 16)()
         identifier = (ctypes.c_ubyte * 16)()
         name = ctypes.create_string_buffer(256)
         call(cuda.cuDeviceGet, ctypes.byref(dev), ordinal)
+        call(cuda.cuDeviceGetUuid, parent, dev)
         call(cuda.cuDeviceGetUuid_v2, identifier, dev)
         call(cuda.cuDeviceGetName, name, len(name), dev)
-        devices.append({"uuid": "GPU-" + str(uuid.UUID(bytes=bytes(identifier))), "name": name.value.decode()})
+        # v2 returns the compute instance UUID for MIG, distinct from the physical GPU.
+        prefix = "GPU-" if bytes(parent) == bytes(identifier) else "MIG-"
+        devices.append({"uuid": prefix + str(uuid.UUID(bytes=bytes(identifier))), "name": name.value.decode()})
     return devices
 
 

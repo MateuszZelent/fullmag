@@ -18,6 +18,7 @@ async function execute(t: TestContext, options: {
   missingCid?: boolean;
   spoofedBanner?: boolean;
   leaveChild?: boolean;
+  noLauncher?: boolean;
 }) {
   const dir = mkdtempSync(path.join(tmpdir(), "testlab-oracle-gpu-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -57,7 +58,8 @@ exit ${options.interruption === "failed" ? "1" : "0"}
   const control = new AbortController();
   const adapter = new Mumax3OracleAdapter({
     dockerImage: options.native ? null : "oracle:test",
-    dockerBin: bin, mumax3Bin: options.native ? bin : null, nvidiaSmiBin: bin, pythonBin: bin,
+    dockerBin: options.noLauncher ? bin + "-missing" : bin,
+    mumax3Bin: options.native ? bin : null, nvidiaSmiBin: bin, pythonBin: options.noLauncher ? bin + "-missing" : bin,
     gpuProbe: async () => ({ sample: {
       deviceId: allocated, model: "NVIDIA RTX", driverVersion: "560",
       gpuUtilPct: 90, vramUsedBytes: 512, exclusive: true,
@@ -130,6 +132,15 @@ test("unassigned legacy MuMax3 preserves compatibility without inventing a UUID"
 test("an interrupted Docker client cannot prove absence before receiving the CID", async t => {
   const { result } = await execute(t, { interruption: "timed_out", missingCid: true });
   assert.equal(result.targetConfirmedStopped, false);
+});
+
+test("a missing Docker or Python executable has not started an external job", async t => {
+  for (const native of [true, false]) {
+    const { result } = await execute(t, { native, noLauncher: true });
+    assert.equal(result.verdict, "infra_error");
+    assert.equal(result.status, "failed");
+    assert.equal(result.targetConfirmedStopped, true);
+  }
 });
 
 test("native process numbers alone cannot confirm a GPU whose driver name contradicts the banner", async t => {

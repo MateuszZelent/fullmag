@@ -3,12 +3,45 @@
 import json
 import os
 import unittest
+import uuid
 from unittest.mock import patch
 
 import mumax3_device
 
 
 class CudaIdentityTests(unittest.TestCase):
+    def test_driver_bytes_distinguish_instances_from_the_parent_gpu(self):
+        parent = uuid.UUID("11111111-2222-3333-4444-555555555555")
+        instance = uuid.UUID("11111111-2222-3333-4444-aaaaaaaaaaaa")
+
+        class FakeDriver:
+            def cuInit(self, flags):
+                return 0
+
+            def cuDeviceGetCount(self, count):
+                count._obj.value = 2
+                return 0
+
+            def cuDeviceGet(self, dev, ordinal):
+                dev._obj.value = ordinal
+                return 0
+
+            def cuDeviceGetUuid(self, output, dev):
+                output[:] = parent.bytes
+                return 0
+
+            def cuDeviceGetUuid_v2(self, output, dev):
+                output[:] = (instance if dev.value else parent).bytes
+                return 0
+
+            def cuDeviceGetName(self, output, size, dev):
+                output.value = b"same GPU"
+                return 0
+
+        with patch("ctypes.CDLL", return_value=FakeDriver()):
+            actual = mumax3_device.visible_devices()
+        self.assertEqual([device["uuid"] for device in actual], ["GPU-" + str(parent), "MIG-" + str(instance)])
+
     def launch(self, devices, allocation):
         argv = ["/opt/mumax3", "-o", "/result", "study.mx3"]
         reader, writer = os.pipe()

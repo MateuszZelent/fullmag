@@ -741,6 +741,7 @@ export class Mumax3OracleAdapter {
 
     let gpuEvidence: Promise<string[]> | undefined;
     let processGroup: number | undefined;
+    let launchFailed = false;
     const deviceReport: Buffer[] = [];
     const gpuBannerPattern = /^\/\/\s*(?:GPU info:\s*|Using CUDA 0:\s*)([^(\r\n]+?)(?:\s*\(|\r?$)/m;
     const exitCode = await new Promise<number | null>((resolve, reject) => {
@@ -792,7 +793,15 @@ export class Mumax3OracleAdapter {
       child.on("error", (err) => {
         clearTimeout(force);
         ctx.signal.removeEventListener("abort", onAbort);
-        reject(err);
+        if (child.pid) {
+          reject(err);
+          return;
+        }
+        // ENOENT or EACCES before spawn cannot have handed work to the daemon.
+        launchFailed = true;
+        stderrChunks.push(Buffer.from(err.message));
+        ctx.appendLog("execution", err.message, "stderr");
+        resolve(null);
       });
       child.on("close", (code) => {
         clearTimeout(force);
@@ -804,9 +813,9 @@ export class Mumax3OracleAdapter {
     const cancelled = ctx.isCancelled();
     const timedOut = ctx.isTimedOut();
     const successful = exitCode === 0 && !cancelled && !timedOut;
-    const targetConfirmedStopped = dockerContainerName
+    const targetConfirmedStopped = launchFailed || (dockerContainerName
       ? successful || await this.stopContainer(dockerContainerName, cidFile, childEnv)
-      : await drainNativeGroup(processGroup, successful);
+      : await drainNativeGroup(processGroup, successful));
     const ok = successful && targetConfirmedStopped;
     if (!targetConfirmedStopped) {
       ctx.appendLog("execution",
@@ -1096,7 +1105,7 @@ export class Mumax3OracleAdapter {
       status: cancelled ? "cancelled" : ok ? "completed" : "failed",
       verdict: cancelled ? "cancelled"
         : timedOut ? "timed_out"
-        : !targetConfirmedStopped || gpuMismatch || (probeFailed && visible.length > 0) ? "infra_error"
+        : launchFailed || !targetConfirmedStopped || gpuMismatch || (probeFailed && visible.length > 0) ? "infra_error"
         : probeFailed || (ok && gpuUnverified) ? "incomplete"
         : undefined,
       verifyArtifacts: true,
