@@ -3065,21 +3065,36 @@ fn ensure_dispersive_nep_relaxation_is_qualified(
 
 fn resolve_floquet_orbit_source_directory(
     stage: &ResolvedScriptStage,
-    accepted_sources: &std::collections::BTreeMap<String, PathBuf>,
+    accepted_sources: &std::collections::BTreeMap<
+        String,
+        (PathBuf, fullmag_ir::NonlinearOrbitMethodIR),
+    >,
 ) -> Result<Option<PathBuf>> {
     let StudyIR::FloquetStability { stability, .. } = &stage.ir.study else {
         return Ok(None);
     };
     let authored_id = trusted_script_stage_id(stage)?
         .context("floquet_stability execution must carry an authored stage identity")?;
-    let source_directory = accepted_sources
+    let (source_directory, source_method) = accepted_sources
         .get(&stability.orbit_stage_id)
         .with_context(|| {
             format!(
-                "floquet_stability stage '{}' requires an earlier completed accepted finite HBM S2 2A/2B orbit stage '{}' in this run; TW Bloch stability requires a verified sideband provider",
+                "floquet_stability stage '{}' requires an earlier completed accepted orbit stage '{}' in this run",
                 authored_id, stability.orbit_stage_id
             )
         })?;
+    let expected_method = stability
+        .orbit_method
+        .unwrap_or(fullmag_ir::NonlinearOrbitMethodIR::HbmS2);
+    if *source_method != expected_method {
+        bail!(
+            "floquet_stability stage '{}' declares source method {:?}, but compiled source stage '{}' completed with {:?}",
+            authored_id,
+            expected_method,
+            stability.orbit_stage_id,
+            source_method
+        );
+    }
     Ok(Some(source_directory.clone()))
 }
 
@@ -3114,17 +3129,22 @@ fn completed_authored_orbit_source_id(
     stage: &ResolvedScriptStage,
     result: &fullmag_runner::RunResult,
     failed: bool,
-) -> Option<String> {
+) -> Option<(String, fullmag_ir::NonlinearOrbitMethodIR)> {
     let StudyIR::NonlinearDispersion { orbit, .. } = &stage.ir.study else {
         return None;
     };
     if failed
         || result.status != fullmag_runner::RunStatus::Completed
-        || orbit.method != fullmag_ir::NonlinearOrbitMethodIR::HbmS2
         || !matches!(
-            orbit.regime,
-            fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
-                | fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc
+            (orbit.method, orbit.regime),
+            (
+                fullmag_ir::NonlinearOrbitMethodIR::HbmS2,
+                fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
+                    | fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc
+            ) | (
+                fullmag_ir::NonlinearOrbitMethodIR::TwBlochS2,
+                fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
+            )
         )
         || !result.completion.as_ref().is_some_and(|completion| {
             completion.status == "completed" && completion.converged
@@ -3135,7 +3155,7 @@ fn completed_authored_orbit_source_id(
     trusted_script_stage_id(stage)
         .ok()
         .flatten()
-        .map(str::to_owned)
+        .map(|stage_id| (stage_id.to_owned(), orbit.method))
 }
 
 fn resolve_previous_mechanical_equilibrium(
@@ -4240,22 +4260,161 @@ fn refresh_materialized_stage_execution_plans(
         );
     }
 
-    let mut first_stage_plan = first_stage_plan;
-    for (index, (stage, plan_slot)) in stages
-        .iter()
-        .zip(stage_execution_plans.iter_mut())
-        .enumerate()
-    {
+    let mut refreshed = Vec::with_capacity(stages.len());
+    for (index, stage) in stages.iter().enumerate() {
         validate_ir(&stage.ir)?;
         if index == 0 {
-            if let Some(plan) = first_stage_plan.take() {
-                *plan_slot = plan;
+            if let Some(plan) = first_stage_plan.clone() {
+                refreshed.push(plan);
                 continue;
             }
         }
-        *plan_slot = plan_materialized_stage_snapshot(stage)?;
+        refreshed.push(plan_materialized_stage_using_previous(
+            stage,
+            stages,
+            index,
+            &refreshed,
+            None,
+        )?);
     }
+    stage_execution_plans.clone_from_slice(&refreshed);
     Ok(())
+}
+
+fn is_tw_bloch_floquet_stage(stage: &ResolvedScriptStage) -> bool {
+    matches!(
+        &stage.ir.study,
+        StudyIR::FloquetStability { stability, .. }
+            if stability.orbit_method == Some(fullmag_ir::NonlinearOrbitMethodIR::TwBlochS2)
+    )
+}
+
+fn tw_bloch_floquet_source_index(
+    stages: &[ResolvedScriptStage],
+    stage_index: usize,
+) -> Result<usize> {
+    let stage = stages
+        .get(stage_index)
+        .ok_or_else(|| anyhow!("floquet stage index is outside the compiled script"))?;
+    let StudyIR::FloquetStability { stability, .. } = &stage.ir.study else {
+        bail!("TW Floquet source resolution requires a floquet_stability stage");
+    };
+    if stability.orbit_method != Some(fullmag_ir::NonlinearOrbitMethodIR::TwBlochS2) {
+        bail!("TW Floquet source resolution requires orbit_method='tw_bloch_s2'");
+    }
+    let mut source_index = None;
+    for (index, candidate) in stages.iter().take(stage_index).enumerate() {
+        if trusted_script_stage_id(candidate)? == Some(stability.orbit_stage_id.as_str()) {
+            source_index = Some(index);
+            break;
+        }
+    }
+    let source_index = source_index.with_context(|| {
+        format!(
+            "TW Floquet stage '{}' must reference an earlier compiled source stage",
+            stability.orbit_stage_id
+        )
+    })?;
+    let source = &stages[source_index];
+    if source.action.is_some()
+        || !matches!(
+            &source.ir.study,
+            StudyIR::NonlinearDispersion { orbit, .. }
+                if orbit.method == fullmag_ir::NonlinearOrbitMethodIR::TwBlochS2
+                    && orbit.regime == fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
+        )
+    {
+        bail!(
+            "TW Floquet stage '{}' must reference a conservative tw_bloch_s2 nonlinear_dispersion source",
+            stability.orbit_stage_id
+        );
+    }
+    Ok(source_index)
+}
+
+fn plan_tw_bloch_floquet_from_source(
+    stage: &ResolvedScriptStage,
+    source_plan: &ExecutionPlanIR,
+    backend_override: Option<BackendTarget>,
+) -> Result<ExecutionPlanIR> {
+    let StudyIR::FloquetStability { stability, .. } = &stage.ir.study else {
+        bail!("TW Floquet planning requires a floquet_stability stage");
+    };
+    if stability.orbit_method != Some(fullmag_ir::NonlinearOrbitMethodIR::TwBlochS2) {
+        bail!("TW Floquet planning requires orbit_method='tw_bloch_s2'");
+    }
+    let requested_backend = backend_override.unwrap_or(stage.ir.backend_policy.requested_backend);
+    if !matches!(requested_backend, BackendTarget::Auto | BackendTarget::Fem) {
+        bail!(
+            "TW Bloch Floquet stability requires FEM CPU; requested backend '{}' is unsupported; fallback=none",
+            requested_backend.as_str()
+        );
+    }
+    if stage.ir.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double {
+        bail!("TW Bloch Floquet stability requires FP64; fallback=none");
+    }
+    let BackendPlanIR::FemWaveguideOrbit(waveguide) = &source_plan.backend_plan else {
+        bail!(
+            "TW Floquet source stage '{}' did not resolve to a FEM waveguide orbit plan",
+            stability.orbit_stage_id
+        );
+    };
+    if waveguide.wave_number_rad_per_m == 0.0 {
+        bail!(
+            "TW Bloch Floquet stability requires a nonzero carrier wave number k0; the fixed-Q sideband formulation is undefined at k0=0"
+        );
+    }
+    let mut common = source_plan.common.clone();
+    common.requested_backend = requested_backend;
+    common.resolved_backend = BackendTarget::Fem;
+    common.execution_mode = stage.ir.validation_profile.execution_mode;
+    let mut provenance = source_plan.provenance.clone();
+    provenance.notes.push(format!(
+        "Floquet stability: source_stage={}, source_method=tw_bloch_s2, carrier_plan=reused_exactly, resolved_device=cpu",
+        stability.orbit_stage_id
+    ));
+    Ok(ExecutionPlanIR {
+        common,
+        backend_plan: BackendPlanIR::FemWaveguideOrbit(waveguide.clone()),
+        output_plan: fullmag_ir::OutputPlanIR { outputs: Vec::new() },
+        provenance,
+    })
+}
+
+fn plan_materialized_stage_using_previous(
+    stage: &ResolvedScriptStage,
+    stages: &[ResolvedScriptStage],
+    stage_index: usize,
+    previous_plans: &[ExecutionPlanIR],
+    backend_override: Option<BackendTarget>,
+) -> Result<ExecutionPlanIR> {
+    if is_tw_bloch_floquet_stage(stage) {
+        let source_index = tw_bloch_floquet_source_index(stages, stage_index)?;
+        let source_plan = previous_plans.get(source_index).ok_or_else(|| {
+            anyhow!("TW Floquet source plan was not materialized before its analysis stage")
+        })?;
+        plan_tw_bloch_floquet_from_source(stage, source_plan, backend_override)
+    } else {
+        plan_materialized_stage_snapshot(stage)
+    }
+}
+
+fn plan_materialized_stage_snapshots(
+    stages: &[ResolvedScriptStage],
+    backend_override: Option<BackendTarget>,
+) -> Result<Vec<ExecutionPlanIR>> {
+    let mut plans = Vec::with_capacity(stages.len());
+    for (index, stage) in stages.iter().enumerate() {
+        validate_ir(&stage.ir)?;
+        plans.push(plan_materialized_stage_using_previous(
+            stage,
+            stages,
+            index,
+            &plans,
+            backend_override,
+        )?);
+    }
+    Ok(plans)
 }
 
 fn plan_materialized_stage_snapshot(stage: &ResolvedScriptStage) -> Result<ExecutionPlanIR> {
@@ -10167,6 +10326,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             },
             || {
                 for stage in &early_stages {
+                    if is_tw_bloch_floquet_stage(stage) {
+                        continue;
+                    }
                     stage
                         .ir
                         .plan_for(args.backend.map(BackendTarget::from))
@@ -10356,6 +10518,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 },
                 || {
                     for stage in &stages {
+                        if is_tw_bloch_floquet_stage(stage) {
+                            continue;
+                        }
                         stage
                             .ir
                             .plan_for(args.backend.map(BackendTarget::from))
@@ -10406,10 +10571,10 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             "solver_initialization_materialized_planning_failed",
             "Fully materialized execution planning failed during solver initialization",
             || {
-                let stage_execution_plans = stages
-                    .iter()
-                    .map(plan_materialized_stage_snapshot)
-                    .collect::<Result<Vec<_>>>()?;
+                let stage_execution_plans = plan_materialized_stage_snapshots(
+                    &stages,
+                    args.backend.map(BackendTarget::from),
+                )?;
                 if args.checkpoint_only {
                     validate_checkpoint_only_stage_contract(&stages)?;
                     for (stage, plan) in stages.iter().zip(&stage_execution_plans) {
@@ -10636,8 +10801,10 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
     let mut step_offset = 0u64;
     let mut time_offset = 0.0f64;
     let mut published_antenna_outputs = std::collections::BTreeMap::new();
-    let mut accepted_floquet_orbit_directories =
-        std::collections::BTreeMap::<String, PathBuf>::new();
+    let mut accepted_floquet_orbit_directories = std::collections::BTreeMap::<
+        String,
+        (PathBuf, fullmag_ir::NonlinearOrbitMethodIR),
+    >::new();
     let scheduled_spectrum_request_ids = stages
         .iter()
         .filter_map(|stage| match stage.action.as_ref() {
@@ -11868,6 +12035,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         if synthetic_action.is_none()
             && !uses_authored_waveguide_reference(&stage.ir)
             && !stage_uses_provided_dispersive_nep_equilibrium(&stage)
+            && !matches!(&stage.ir.study, StudyIR::FloquetStability { .. })
         {
             if let Some(previous_final_magnetization) = continuation_magnetization.as_deref() {
                 ensure_frequency_response_relaxed_continuation_is_qualified(
@@ -11973,18 +12141,33 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         let stage_plan_reusable = stage.ir == materialized_stage_ir;
         if !stage_plan_reusable {
             validate_ir(&stage.ir)?;
-            current_plan_summary = stage
-                .ir
-                .plan_for(args.backend.map(BackendTarget::from))
-                .map_err(join_errors)?;
+            if !is_tw_bloch_floquet_stage(&stage) {
+                current_plan_summary = stage
+                    .ir
+                    .plan_for(args.backend.map(BackendTarget::from))
+                    .map_err(join_errors)?;
+            }
         }
         let mut execution_plan = if stage_plan_reusable {
+            materialized_execution_plan
+        } else if is_tw_bloch_floquet_stage(&stage) {
+            // The compiled Floquet stage already carries an immutable copy
+            // of its exact source waveguide plan. Runtime metadata changes do
+            // not replan that physical carrier or construct a 3D mesh.
             materialized_execution_plan
         } else if matches!(stage.action.as_ref(), Some(ResolvedScriptStageAction::AntennaExternalLeadInspection { .. } | ResolvedScriptStageAction::AntennaClosedLoopInspection { .. })) {
             plan_materialized_stage_snapshot(&stage)?
         } else {
             fullmag_plan::plan(&stage.ir).map_err(|error| anyhow!(error.to_string()))?
         };
+        if is_tw_bloch_floquet_stage(&stage) {
+            current_plan_summary = fullmag_ir::ExecutionPlanSummary {
+                requested_backend: execution_plan.common.requested_backend,
+                resolved_backend: execution_plan.common.resolved_backend,
+                execution_mode: execution_plan.common.execution_mode,
+                notes: execution_plan.provenance.notes.clone(),
+            };
+        }
         if let BackendPlanIR::FemEigen(fem) = &execution_plan.backend_plan {
             trace_continuation_state("materialized-eigen-plan", &fem.equilibrium_magnetization);
         }
@@ -13061,14 +13244,17 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 .completion
                 .as_ref()
                 .is_some_and(|completion| completion.status == "failed");
-        if let Some(source_id) =
+        if let Some((source_id, source_method)) =
             completed_authored_orbit_source_id(&stage, &stage_result, stage_failed)
         {
             if accepted_floquet_orbit_directories
-                .insert(source_id, current_stage_artifact_dir.clone())
+                .insert(
+                    source_id,
+                    (current_stage_artifact_dir.clone(), source_method),
+                )
                 .is_some()
             {
-                bail!("an authored 2A/2B orbit stage was accepted more than once in the compiled run");
+                bail!("an authored nonlinear orbit stage was accepted more than once in the compiled run");
             }
         }
         let mut terminal_update = final_stage_step_update(

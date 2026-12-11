@@ -9555,6 +9555,7 @@ const _: () = {
 pub const FULLMAG_FEM_FLOQUET_HILL_ABI_V1: u32 = 1;
 pub const FULLMAG_FEM_FLOQUET_HILL_ORBIT_CONSERVATIVE_2A: u32 = 1;
 pub const FULLMAG_FEM_FLOQUET_HILL_ORBIT_DRIVEN_2B: u32 = 2;
+pub const FULLMAG_FEM_FLOQUET_HILL_CERT_WAVEGUIDE_FIXED_Q: u32 = 1 << 6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -9615,6 +9616,19 @@ extern "C" {
         out_multiplier_ri: *mut f64,
         out_multiplier_len: u64,
         certificate: *mut fullmag_fem_floquet_hill_certificate_v1,
+    ) -> i32;
+
+    pub fn fullmag_fem_solve_waveguide_floquet_hill_v1(
+        carrier: *const fullmag_fem_waveguide_orbit_request_v1,
+        request: *const fullmag_fem_floquet_hill_request_v1,
+        modulation_q_rad_per_m: f64,
+        out_mu_s_inv_ri: *mut f64,
+        out_mu_len: u64,
+        out_multiplier_ri: *mut f64,
+        out_multiplier_len: u64,
+        certificate: *mut fullmag_fem_floquet_hill_certificate_v1,
+        error_message: *mut std::ffi::c_char,
+        error_capacity: u64,
     ) -> i32;
 }
 

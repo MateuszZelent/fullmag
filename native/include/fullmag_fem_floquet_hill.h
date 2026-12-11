@@ -2,6 +2,7 @@
 #define FULLMAG_FEM_FLOQUET_HILL_H
 
 #include "fullmag_fem.h"
+#include "fullmag_fem_waveguide_orbit.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -55,6 +56,7 @@ typedef struct fullmag_fem_floquet_hill_certificate_v1 {
     double relative_gilbert_residual;
     double maximum_hill_relative_residual;
     double spectrum_refinement_relative_error;
+    /* -1 when fixed-Q sidebands make a same-Q replica-shift check inapplicable. */
     double replica_shift_relative_error;
     double maximum_outer_harmonic_fraction;
     /* -1 when no autonomous 2A Goldstone check is applicable. */
@@ -68,6 +70,7 @@ enum {
     FULLMAG_FEM_FLOQUET_HILL_CERT_REPLICA_SHIFT_VALID = 1u << 3,
     FULLMAG_FEM_FLOQUET_HILL_CERT_GOLDSTONE_CHECKED = 1u << 4,
     FULLMAG_FEM_FLOQUET_HILL_CERT_GOLDSTONE_VALID = 1u << 5,
+    FULLMAG_FEM_FLOQUET_HILL_CERT_FIXED_Q_SIDEBANDS = 1u << 6,
 };
 
 /*
@@ -93,6 +96,29 @@ FULLMAG_FEM_API int fullmag_fem_backend_solve_floquet_hill_v1(
     double *out_multiplier_ri,
     uint64_t out_multiplier_len,
     fullmag_fem_floquet_hill_certificate_v1 *certificate
+);
+
+/*
+ * Solve fixed-Q TW-Bloch-S2 2A stability on a waveguide P1 cross section.
+ * `carrier` supplies geometry, materials, frame, bias, k0, gamma, and the
+ * finite-air policy; its seed/reference/action/frequency fields are ignored.
+ * `request` supplies the complete saved cross-section orbit in dense
+ * [phase][node][xyz] order. The operator uses kappa_h = Q + h*k0 after
+ * Cartesian W multiplication and returns raw fixed-Q exponents. K/K+1
+ * certification is performed at the same Q without a same-Q replica-shift
+ * test. The existing full-volume Q=0 ABI remains unchanged.
+ */
+FULLMAG_FEM_API int fullmag_fem_solve_waveguide_floquet_hill_v1(
+    const fullmag_fem_waveguide_orbit_request_v1 *carrier,
+    const fullmag_fem_floquet_hill_request_v1 *request,
+    double modulation_q_rad_per_m,
+    double *out_mu_s_inv_ri,
+    uint64_t out_mu_len,
+    double *out_multiplier_ri,
+    uint64_t out_multiplier_len,
+    fullmag_fem_floquet_hill_certificate_v1 *certificate,
+    char *error_message,
+    uint64_t error_capacity
 );
 
 #ifdef __cplusplus

@@ -134,6 +134,7 @@ pub(crate) fn run_nonlinear_dispersion(
         orbit.llg_residual_rtol,
         provenance,
         (plan_descriptor, resolved_plan),
+        &[],
     )
 }
 
@@ -146,6 +147,7 @@ fn run_waveguide_dispersion(
     interrupt: Option<&AtomicBool>,
 ) -> Result<RunResult, RunError> {
     use serde_json::json;
+    use sha2::{Digest, Sha256};
 
     let err = |message: String| RunError { message };
     let authored = orbit
@@ -188,17 +190,23 @@ fn run_waveguide_dispersion(
     let resolved_plan = serde_json::to_value(plan).map_err(|error| err(error.to_string()))?;
     let physics_sha256 = fullmag_ir::canonical_ir_json_sha256(&resolved_plan)
         .map_err(|error| err(error.to_string()))?;
+    let resolved_plan_bytes =
+        serde_json::to_vec(&resolved_plan).map_err(|error| err(error.to_string()))?;
+    let resolved_plan_sha256 = format!("{:x}", Sha256::digest(&resolved_plan_bytes));
     let period_s = std::f64::consts::TAU / certificate.angular_frequency_rad_s;
     let provenance = json!({
         "schema_version": "fullmag.nonlinear_spin_wave_orbit.v1",
         "method": "tw_bloch_s2",
         "active_stage_id": problem.problem_meta.runtime_metadata.get("active_stage_id")
             .or_else(|| problem.problem_meta.runtime_metadata.get("producer_stage_id")),
+        "parameters": orbit,
         "wavevector_rad_per_m": authored.k_vector_rad_per_m,
         "signed_wave_number_rad_per_m": plan.wave_number_rad_per_m,
         "resolved_mesh_sha256": mesh_sha256,
         "resolved_physics_sha256": physics_sha256,
         "mesh_descriptor": "waveguide_section.json",
+        "resolved_plan_descriptor": "resolved_fem_waveguide_orbit_plan.json",
+        "resolved_plan_sha256": resolved_plan_sha256,
         "seed_angle_rad": orbit.seed_angle_rad,
         "frequency_seed_rad_s": orbit.frequency_seed_rad_s,
         "action_target_j_s_per_m": authored.action_target_j_s_per_m,
@@ -209,6 +217,7 @@ fn run_waveguide_dispersion(
         "resolved_backend": "fem",
         "angular_frequency_rad_s": certificate.angular_frequency_rad_s,
         "period_s": period_s,
+        "output_phase_count": certificate.output_phase_count,
         "action_j_s_per_m": certificate.action_j_s_per_m,
         "relative_llg_residual": certificate.relative_llg_residual,
         "projected_residual": certificate.projected_residual,
@@ -229,6 +238,7 @@ fn run_waveguide_dispersion(
         orbit.llg_residual_rtol,
         provenance,
         ("waveguide_section.json", geometry),
+        &[("resolved_fem_waveguide_orbit_plan.json", resolved_plan)],
     )
 }
 
@@ -243,6 +253,7 @@ fn publish_orbit(
     tolerance: f64,
     provenance: serde_json::Value,
     descriptor: (&str, serde_json::Value),
+    additional_descriptors: &[(&str, serde_json::Value)],
 ) -> Result<RunResult, RunError> {
     use crate::autosave_storage::{
         AutosaveSampleKind, AutosaveTargetWriter, ContinuousIndexEntry, StageManifest,
@@ -281,11 +292,14 @@ fn publish_orbit(
     };
     let mut writer = ZarrAutosaveWriter::new(output_dir);
     writer.begin_stage(&manifest).map_err(err)?;
-    let (descriptor_name, descriptor_value) = descriptor;
-    let descriptor_path = writer.store_path(target).join(descriptor_name);
-    let descriptor_bytes =
-        serde_json::to_vec(&descriptor_value).map_err(|error| err(error.to_string()))?;
-    std::fs::write(descriptor_path, descriptor_bytes).map_err(|error| err(error.to_string()))?;
+    for (descriptor_name, descriptor_value) in
+        std::iter::once(&descriptor).chain(additional_descriptors.iter())
+    {
+        let descriptor_path = writer.store_path(target).join(descriptor_name);
+        let descriptor_bytes =
+            serde_json::to_vec(descriptor_value).map_err(|error| err(error.to_string()))?;
+        std::fs::write(descriptor_path, descriptor_bytes).map_err(|error| err(error.to_string()))?;
+    }
     let mut flattened = Vec::with_capacity(reference.len() * 3);
     for (p, frame) in samples.chunks_exact(reference.len()).enumerate() {
         let ordinal = p as u64;

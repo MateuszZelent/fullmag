@@ -39,6 +39,12 @@ struct Vec3 {
     double z = 0.0;
 };
 
+struct ComplexVec3 {
+    Complex x{};
+    Complex y{};
+    Complex z{};
+};
+
 Vec3 operator+(const Vec3 &a, const Vec3 &b) noexcept
 {
     return {a.x + b.x, a.y + b.y, a.z + b.z};
@@ -130,6 +136,47 @@ bool finite_positive(double value) noexcept
     return std::isfinite(value) && value > 0.0;
 }
 
+ComplexVec3 as_complex(const Vec3 &value) noexcept
+{
+    return {value.x, value.y, value.z};
+}
+
+ComplexVec3 operator+(const ComplexVec3 &left, const ComplexVec3 &right) noexcept
+{
+    return {left.x + right.x, left.y + right.y, left.z + right.z};
+}
+
+ComplexVec3 operator*(double scale, const ComplexVec3 &value) noexcept
+{
+    return {scale * value.x, scale * value.y, scale * value.z};
+}
+
+ComplexVec3 operator*(Complex scale, const ComplexVec3 &value) noexcept
+{
+    return {scale * value.x, scale * value.y, scale * value.z};
+}
+
+ComplexVec3 cross(const ComplexVec3 &left, const ComplexVec3 &right) noexcept
+{
+    return {
+        left.y * right.z - left.z * right.y,
+        left.z * right.x - left.x * right.z,
+        left.x * right.y - left.y * right.x,
+    };
+}
+
+Complex dot(const Vec3 &left, const ComplexVec3 &right) noexcept
+{
+    return left.x * right.x + left.y * right.y + left.z * right.z;
+}
+
+bool finite(const ComplexVec3 &value) noexcept
+{
+    return std::isfinite(value.x.real()) && std::isfinite(value.x.imag()) &&
+        std::isfinite(value.y.real()) && std::isfinite(value.y.imag()) &&
+        std::isfinite(value.z.real()) && std::isfinite(value.z.imag());
+}
+
 struct OrbitSamples {
     std::size_t phase_count = 0u;
     std::size_t spin_count = 0u;
@@ -180,6 +227,13 @@ bool validate_problem(
         error = "Floquet-Hill requires complete phase-major orbit, damping, and field inputs";
         return false;
     }
+    if (problem.fixed_q_bloch &&
+        (problem.bloch_field.evaluate_batch == nullptr ||
+         !std::isfinite(problem.modulation_q_rad_per_m) ||
+         problem.orbit_kind != FloquetHillOrbitKind::conservative_2a)) {
+        error = "fixed-Q TW-Bloch Floquet-Hill requires finite Q, a complex field callback, and 2A";
+        return false;
+    }
     if (!finite_positive(problem.gamma0_m_per_a_s) ||
         !finite_positive(problem.angular_frequency_rad_s)) {
         error = "Floquet-Hill requires positive finite gamma0 and angular frequency";
@@ -188,12 +242,14 @@ bool validate_problem(
     if (!finite_positive(problem.orbit_residual_rtol) ||
         !finite_positive(problem.hill_residual_rtol) ||
         !finite_positive(problem.replica_convergence_rtol) ||
-        !finite_positive(problem.replica_shift_rtol) ||
+        (!problem.fixed_q_bloch &&
+         (!finite_positive(problem.replica_shift_rtol) ||
+          !finite_positive(problem.field_difference_step))) ||
+        ((!problem.fixed_q_bloch || problem.modulation_q_rad_per_m == 0.0) &&
+         !finite_positive(problem.goldstone_multiplier_tol)) ||
         !finite_positive(problem.max_outer_harmonic_fraction) ||
-        !finite_positive(problem.goldstone_multiplier_tol) ||
-        !finite_positive(problem.field_difference_step) ||
         problem.max_outer_harmonic_fraction >= 1.0) {
-        error = "Floquet-Hill tolerances and field difference step must be positive and finite";
+        error = "Floquet-Hill tolerances and applicable field steps must be positive and finite";
         return false;
     }
     if (problem.orbit_kind != FloquetHillOrbitKind::conservative_2a &&
@@ -250,13 +306,30 @@ bool validate_problem(
         return false;
     }
     std::size_t field_samples = 0u;
-    std::size_t centered_samples = 0u;
-    if (!checked_product(4u * problem.spin_count, operator_phase_count, centered_samples) ||
-        !checked_product(4u * problem.spin_count + 1u, operator_phase_count, field_samples) ||
-        centered_samples > kMaximumCenteredFieldSamples ||
-        field_samples > kMaximumFieldSamples) {
-        error = "centered FEM field-JVP work exceeds the reference limit of 2048 centered or 4096 total phase samples";
-        return false;
+    std::size_t field_evaluations = 0u;
+    if (problem.fixed_q_bloch) {
+        std::size_t fixed_q_columns = 0u;
+        if (!checked_product(tangent_dof, 4u * (problem.hill_harmonics + 1u),
+                             fixed_q_columns) ||
+            fixed_q_columns == std::numeric_limits<std::size_t>::max()) {
+            error = "fixed-Q Cartesian sideband field-work count overflows";
+            return false;
+        }
+        field_evaluations = fixed_q_columns + 1u;
+        if (!checked_product(field_evaluations, operator_phase_count, field_samples) ||
+            field_samples > kMaximumFieldSamples) {
+            error = "fixed-Q Cartesian sideband field work exceeds the 4096 phase-sample reference limit";
+            return false;
+        }
+    } else {
+        std::size_t centered_samples = 0u;
+        if (!checked_product(4u * problem.spin_count, operator_phase_count, centered_samples) ||
+            !checked_product(4u * problem.spin_count + 1u, operator_phase_count, field_samples) ||
+            centered_samples > kMaximumCenteredFieldSamples ||
+            field_samples > kMaximumFieldSamples) {
+            error = "centered FEM field-JVP work exceeds the reference limit of 2048 centered or 4096 total phase samples";
+            return false;
+        }
     }
     std::size_t requested_complex_dimension = 0u;
     std::size_t refined_complex_dimension = 0u;
@@ -552,6 +625,44 @@ bool evaluate_field(
     return true;
 }
 
+bool evaluate_bloch_field(
+    const FloquetHillProblem &problem,
+    const std::vector<double> &phase_rad,
+    const std::vector<Complex> &magnetization_aos,
+    std::vector<Complex> &effective_field_aos,
+    std::string &error)
+{
+    std::size_t sample_count = 0u;
+    std::size_t value_count = 0u;
+    if (!problem.fixed_q_bloch ||
+        !checked_product(phase_rad.size(), problem.spin_count, sample_count) ||
+        !checked_product(sample_count, 3u, value_count) ||
+        magnetization_aos.size() != value_count ||
+        problem.bloch_field.evaluate_batch == nullptr) {
+        error = "Floquet-Hill fixed-Q Bloch callback received inconsistent buffers";
+        return false;
+    }
+    effective_field_aos.assign(value_count, Complex{});
+    std::array<char, 1024> callback_error{};
+    if (!problem.bloch_field.evaluate_batch(
+            problem.bloch_field.user_context, problem.modulation_q_rad_per_m,
+            phase_rad.size(), problem.spin_count, phase_rad.data(),
+            magnetization_aos.data(), effective_field_aos.data(),
+            callback_error.data(), callback_error.size())) {
+        error = callback_error[0] == '\0'
+            ? "Floquet-Hill fixed-Q FEM field evaluation failed"
+            : callback_error.data();
+        return false;
+    }
+    for (const Complex &value : effective_field_aos) {
+        if (!std::isfinite(value.real()) || !std::isfinite(value.imag())) {
+            error = "Floquet-Hill fixed-Q FEM effective field contains a non-finite value";
+            return false;
+        }
+    }
+    return true;
+}
+
 Vec3 rf_field_at(const FloquetHillProblem &problem, double phase) noexcept
 {
     const double cosine = std::cos(phase);
@@ -767,6 +878,196 @@ bool assemble_tangent_generators(
             const std::size_t first = 2u * spin;
             out_generators[offset + first * dof + first + 1u] -= first_connection;
             out_generators[offset + (first + 1u) * dof + first] -= second_connection;
+        }
+    }
+    return true;
+}
+
+bool assemble_fixed_q_hill_matrix(
+    const FloquetHillProblem &problem,
+    const OrbitSamples &orbit,
+    const TangentFrame &frame,
+    const std::vector<double> &base_field,
+    std::size_t harmonics,
+    std::vector<Complex> &out_matrix,
+    std::string &error)
+{
+    const std::size_t phase_count = orbit.phase_count;
+    const std::size_t spin_count = orbit.spin_count;
+    const std::size_t dof = 2u * spin_count;
+    const std::size_t mode_count = 2u * harmonics + 1u;
+    std::size_t dimension = 0u;
+    std::size_t matrix_size = 0u;
+    std::size_t orbit_value_count = 0u;
+    if (!checked_product(dof, mode_count, dimension) ||
+        !checked_product(dimension, dimension, matrix_size) ||
+        !checked_product(phase_count * spin_count, 3u, orbit_value_count) ||
+        base_field.size() != orbit_value_count) {
+        error = "fixed-Q Floquet-Hill matrix dimensions overflow or disagree";
+        return false;
+    }
+    out_matrix.assign(matrix_size, Complex{});
+    std::size_t derivative_weight_count = 0u;
+    if (!checked_product(phase_count, phase_count, derivative_weight_count)) {
+        error = "fixed-Q Floquet-Hill tangent derivative dimensions overflow";
+        return false;
+    }
+    std::vector<double> derivative_weights(derivative_weight_count, 0.0);
+    const std::size_t maximum_harmonic = (phase_count - 1u) / 2u;
+    const double inverse_phase_count = 1.0 / static_cast<double>(phase_count);
+    for (std::size_t phase = 0u; phase < phase_count; ++phase) {
+        if (interrupted(problem)) {
+            error = "fixed-Q Floquet-Hill tangent connection assembly interrupted";
+            return false;
+        }
+        for (std::size_t sample = 0u; sample < phase_count; ++sample) {
+            const double phase_difference = kTwoPi *
+                (static_cast<double>(phase) - static_cast<double>(sample)) /
+                static_cast<double>(phase_count);
+            long double weight = 0.0L;
+            for (std::size_t harmonic = 1u;
+                 harmonic <= maximum_harmonic; ++harmonic) {
+                weight -= 2.0L * static_cast<long double>(harmonic) *
+                    std::sin(static_cast<double>(harmonic) * phase_difference) *
+                    static_cast<long double>(inverse_phase_count);
+            }
+            derivative_weights[phase * phase_count + sample] =
+                static_cast<double>(weight);
+        }
+    }
+    std::vector<double> connection01(phase_count * spin_count, 0.0);
+    for (std::size_t phase = 0u; phase < phase_count; ++phase) {
+        for (std::size_t spin = 0u; spin < spin_count; ++spin) {
+            Vec3 de1_dtheta{};
+            Vec3 de2_dtheta{};
+            for (std::size_t sample = 0u; sample < phase_count; ++sample) {
+                const double weight = derivative_weights[phase * phase_count + sample];
+                de1_dtheta = de1_dtheta + weight *
+                    frame.e1[sample * spin_count + spin];
+                de2_dtheta = de2_dtheta + weight *
+                    frame.e2[sample * spin_count + spin];
+            }
+            const Vec3 de1_dt = problem.angular_frequency_rad_s * de1_dtheta;
+            const Vec3 de2_dt = problem.angular_frequency_rad_s * de2_dtheta;
+            const Vec3 e1 = frame.e1[phase * spin_count + spin];
+            const Vec3 e2 = frame.e2[phase * spin_count + spin];
+            connection01[phase * spin_count + spin] = 0.5 *
+                (dot(e1, de2_dt) - dot(e2, de1_dt));
+        }
+    }
+
+    std::vector<Complex> perturbation(orbit_value_count, Complex{});
+    std::vector<Complex> delta_field;
+    std::vector<Complex> phase_tangent(phase_count * dof, Complex{});
+    for (int input_harmonic = -static_cast<int>(harmonics);
+         input_harmonic <= static_cast<int>(harmonics); ++input_harmonic) {
+        const std::size_t input_mode = static_cast<std::size_t>(
+            input_harmonic + static_cast<int>(harmonics));
+        for (std::size_t column = 0u; column < dof; ++column) {
+            if (interrupted(problem)) {
+                error = "fixed-Q Floquet-Hill tangent assembly interrupted";
+                return false;
+            }
+            const std::size_t column_spin = column / 2u;
+            const bool second_axis = column % 2u != 0u;
+            std::fill(perturbation.begin(), perturbation.end(), Complex{});
+            for (std::size_t phase = 0u; phase < phase_count; ++phase) {
+                const Vec3 basis = second_axis
+                    ? frame.e2[phase * spin_count + column_spin]
+                    : frame.e1[phase * spin_count + column_spin];
+                const Complex temporal_mode = std::exp(Complex(
+                    0.0, static_cast<double>(input_harmonic) * orbit.phase_rad[phase]));
+                Complex *sample = perturbation.data() +
+                    3u * (phase * spin_count + column_spin);
+                sample[0] = temporal_mode * basis.x;
+                sample[1] = temporal_mode * basis.y;
+                sample[2] = temporal_mode * basis.z;
+            }
+            if (!evaluate_bloch_field(problem, orbit.phase_rad, perturbation,
+                                      delta_field, error)) {
+                return false;
+            }
+            std::fill(phase_tangent.begin(), phase_tangent.end(), Complex{});
+            for (std::size_t phase = 0u; phase < phase_count; ++phase) {
+                const Vec3 drive = rf_field_at(problem, orbit.phase_rad[phase]);
+                const Complex temporal_mode = std::exp(Complex(
+                    0.0, static_cast<double>(input_harmonic) * orbit.phase_rad[phase]));
+                for (std::size_t row_spin = 0u; row_spin < spin_count; ++row_spin) {
+                    const std::size_t index = 3u * (phase * spin_count + row_spin);
+                    const Vec3 m = read_vec3(orbit.m_aos.data() + index);
+                    const Vec3 h = read_vec3(base_field.data() + index) + drive;
+                    const ComplexVec3 delta_h{
+                        delta_field[index], delta_field[index + 1u], delta_field[index + 2u]};
+                    const Vec3 delta_m = row_spin == column_spin
+                        ? (second_axis
+                            ? frame.e2[phase * spin_count + row_spin]
+                            : frame.e1[phase * spin_count + row_spin])
+                        : Vec3{};
+                    const ComplexVec3 delta_m_complex =
+                        temporal_mode * as_complex(delta_m);
+                    const ComplexVec3 m_complex = as_complex(m);
+                    const ComplexVec3 h_complex = as_complex(h);
+                    const ComplexVec3 m_cross_h = cross(m_complex, h_complex);
+                    const ComplexVec3 delta_precession =
+                        cross(delta_m_complex, h_complex) + cross(m_complex, delta_h);
+                    const ComplexVec3 delta_damping =
+                        cross(delta_m_complex, m_cross_h) +
+                        cross(m_complex, delta_precession);
+                    const double alpha = problem.alpha_by_spin[row_spin];
+                    const ComplexVec3 delta_f = (-problem.gamma0_m_per_a_s /
+                        (1.0 + alpha * alpha)) *
+                        (delta_precession + alpha * delta_damping);
+                    if (!finite(delta_f)) {
+                        error = "fixed-Q Floquet-Hill Gilbert JVP is non-finite";
+                        return false;
+                    }
+                    const Complex connection = connection01[
+                        phase * spin_count + row_spin] * temporal_mode;
+                    Complex first = dot(
+                        frame.e1[phase * spin_count + row_spin], delta_f);
+                    Complex second = dot(
+                        frame.e2[phase * spin_count + row_spin], delta_f);
+                    if (row_spin == column_spin) {
+                        if (second_axis) {
+                            first -= connection;
+                        } else {
+                            second += connection;
+                        }
+                    }
+                    phase_tangent[phase * dof + 2u * row_spin] = first;
+                    phase_tangent[phase * dof + 2u * row_spin + 1u] = second;
+                }
+            }
+
+            for (int output_harmonic = -static_cast<int>(harmonics);
+                 output_harmonic <= static_cast<int>(harmonics); ++output_harmonic) {
+                const std::size_t output_mode = static_cast<std::size_t>(
+                    output_harmonic + static_cast<int>(harmonics));
+                const std::size_t matrix_row_base = output_mode * dof;
+                const std::size_t matrix_column = input_mode * dof + column;
+                for (std::size_t row = 0u; row < dof; ++row) {
+                    Complex coefficient{};
+                    for (std::size_t phase = 0u; phase < phase_count; ++phase) {
+                        const Complex twiddle = std::exp(Complex(
+                            0.0, -static_cast<double>(output_harmonic) *
+                                orbit.phase_rad[phase]));
+                        coefficient += inverse_phase_count * twiddle *
+                            phase_tangent[phase * dof + row];
+                    }
+                    if (output_harmonic == input_harmonic && row == column) {
+                        coefficient += Complex(0.0,
+                            -static_cast<double>(input_harmonic) *
+                                problem.angular_frequency_rad_s);
+                    }
+                    if (!std::isfinite(coefficient.real()) ||
+                        !std::isfinite(coefficient.imag())) {
+                        error = "fixed-Q Floquet-Hill matrix contains a non-finite coefficient";
+                        return false;
+                    }
+                    out_matrix[(matrix_row_base + row) * dimension +
+                               matrix_column] = coefficient;
+                }
+            }
         }
     }
     return true;
@@ -1217,8 +1518,9 @@ bool initialize_slepc_locked(std::string &error)
 }
 #endif
 
+template <typename GeneratorScalar>
 bool build_hill_matrix(
-    const std::vector<double> &generators,
+    const std::vector<GeneratorScalar> &generators,
     std::size_t phase_count,
     std::size_t dof,
     double omega,
@@ -1484,19 +1786,22 @@ bool solve_dense_spectrum(
                 // The second realification channel belongs to conjugate(L).
                 // For a real phase-domain generator L=P*conj(L)*P, so reverse
                 // its Fourier blocks before testing it against L at this same μ.
-                mode_minus[reversed_mode * dof + component] =
-                    0.5 * (upper - Complex(0.0, 1.0) * lower);
+                if (!problem.fixed_q_bloch) {
+                    mode_minus[reversed_mode * dof + component] =
+                        0.5 * (upper - Complex(0.0, 1.0) * lower);
+                }
             }
         }
         const double plus_norm = vector_norm(mode_plus);
-        const double minus_norm = vector_norm(mode_minus);
+        const double minus_norm = problem.fixed_q_bloch
+            ? 0.0 : vector_norm(mode_minus);
         double plus_residual = std::numeric_limits<double>::infinity();
         double minus_residual = std::numeric_limits<double>::infinity();
         if (plus_norm > projection_floor) {
             plus_residual = hill_relative_residual(
                 hill_matrix, complex_dimension, mode_plus, eigenvalue);
         }
-        if (minus_norm > projection_floor) {
+        if (!problem.fixed_q_bloch && minus_norm > projection_floor) {
             minus_residual = hill_relative_residual(
                 hill_matrix, complex_dimension, mode_minus, eigenvalue);
         }
@@ -1509,6 +1814,33 @@ bool solve_dense_spectrum(
         const bool minus_valid = minus_norm > projection_floor &&
             std::isfinite(minus_residual) &&
             minus_residual <= problem.hill_residual_rtol;
+        const auto append_projected_candidate = [&](std::vector<Complex> eigenvector,
+                                                    double eigenvector_norm,
+                                                    double relative_residual) {
+            for (Complex &value : eigenvector) {
+                value /= eigenvector_norm;
+            }
+            EigenCandidate candidate{};
+            candidate.raw_mu = eigenvalue;
+            candidate.principal_mu = problem.fixed_q_bloch
+                ? eigenvalue : canonical_exponent(eigenvalue, omega);
+            candidate.vector = std::move(eigenvector);
+            candidate.relative_residual = relative_residual;
+            candidate.outer_fraction = outer_harmonic_fraction(
+                candidate.vector, dof, harmonics);
+            const HarmonicMoments moments = harmonic_moments(
+                candidate.vector, dof, harmonics);
+            candidate.harmonic_centroid = moments.centroid;
+            candidate.harmonic_second_moment = moments.second_moment;
+            out.raw_candidates.push_back(std::move(candidate));
+        };
+        if (problem.fixed_q_bloch) {
+            if (plus_valid) {
+                append_projected_candidate(
+                    std::move(mode_plus), plus_norm, plus_residual);
+            }
+            continue;
+        }
         if (!plus_valid && !minus_valid) {
             char diagnostic[512]{};
             std::snprintf(diagnostic, sizeof(diagnostic),
@@ -1522,25 +1854,6 @@ bool solve_dense_spectrum(
             error = diagnostic;
             return false;
         }
-        const auto append_projected_candidate = [&](std::vector<Complex> eigenvector,
-                                                    double eigenvector_norm,
-                                                    double relative_residual) {
-            for (Complex &value : eigenvector) {
-                value /= eigenvector_norm;
-            }
-            EigenCandidate candidate{};
-            candidate.raw_mu = eigenvalue;
-            candidate.principal_mu = canonical_exponent(eigenvalue, omega);
-            candidate.vector = std::move(eigenvector);
-            candidate.relative_residual = relative_residual;
-            candidate.outer_fraction = outer_harmonic_fraction(
-                candidate.vector, dof, harmonics);
-            const HarmonicMoments moments = harmonic_moments(
-                candidate.vector, dof, harmonics);
-            candidate.harmonic_centroid = moments.centroid;
-            candidate.harmonic_second_moment = moments.second_moment;
-            out.raw_candidates.push_back(std::move(candidate));
-        };
         if (plus_valid) {
             append_projected_candidate(
                 std::move(mode_plus), plus_norm, plus_residual);
@@ -1565,9 +1878,74 @@ bool solve_dense_spectrum(
 
     std::sort(out.raw_candidates.begin(), out.raw_candidates.end(),
         [](const EigenCandidate &left, const EigenCandidate &right) {
-            return left.principal_mu.real() > right.principal_mu.real();
+            if (left.principal_mu.real() != right.principal_mu.real()) {
+                return left.principal_mu.real() > right.principal_mu.real();
+            }
+            return left.principal_mu.imag() < right.principal_mu.imag();
         });
     const double grouping_scale = std::max(omega, 1.0);
+    if (problem.fixed_q_bloch) {
+        const double raw_grouping_tolerance = 1.0e-8 * grouping_scale;
+        for (const EigenCandidate &candidate : out.raw_candidates) {
+            const auto found = std::find_if(out.unique_candidates.begin(),
+                out.unique_candidates.end(), [&](const EigenCandidate &current) {
+                    return relative_complex_distance(
+                               current.raw_mu, candidate.raw_mu, grouping_scale) <=
+                               raw_grouping_tolerance / grouping_scale &&
+                        shifted_hill_vector_overlap(
+                            current, candidate, dof, harmonics, 0);
+                });
+            if (found == out.unique_candidates.end()) {
+                out.unique_candidates.push_back(candidate);
+            }
+        }
+        std::sort(out.unique_candidates.begin(), out.unique_candidates.end(),
+            [](const EigenCandidate &left, const EigenCandidate &right) {
+                if (left.raw_mu.real() != right.raw_mu.real()) {
+                    return left.raw_mu.real() > right.raw_mu.real();
+                }
+                return left.raw_mu.imag() < right.raw_mu.imag();
+            });
+        const double fixed_q_growth_tolerance = 1.0e-8 * grouping_scale;
+        for (std::size_t cluster_begin = 0u;
+             cluster_begin < out.unique_candidates.size();) {
+            const double cluster_max_growth =
+                out.unique_candidates[cluster_begin].raw_mu.real();
+            std::size_t cluster_end = cluster_begin + 1u;
+            while (cluster_end < out.unique_candidates.size() &&
+                   cluster_max_growth -
+                       out.unique_candidates[cluster_end].raw_mu.real() <=
+                       fixed_q_growth_tolerance) {
+                ++cluster_end;
+            }
+            std::sort(out.unique_candidates.begin() +
+                          static_cast<std::ptrdiff_t>(cluster_begin),
+                      out.unique_candidates.begin() +
+                          static_cast<std::ptrdiff_t>(cluster_end),
+                [fixed_q_growth_tolerance](
+                    const EigenCandidate &left, const EigenCandidate &right) {
+                    // Ignore roundoff in the harmonic moments when comparing
+                    // growth ties at K and K+1.
+                    const auto rank = [fixed_q_growth_tolerance](
+                        const EigenCandidate &candidate) {
+                        constexpr double harmonic_resolution = 1.0e-8;
+                        return std::array<double, 6>{
+                            std::round(candidate.harmonic_second_moment / harmonic_resolution),
+                            std::round(candidate.outer_fraction / harmonic_resolution),
+                            std::round(std::abs(candidate.harmonic_centroid) / harmonic_resolution),
+                            std::round(std::abs(candidate.raw_mu.imag()) / fixed_q_growth_tolerance),
+                            candidate.raw_mu.imag(), -candidate.raw_mu.real()};
+                    };
+                    return rank(left) < rank(right);
+                });
+            cluster_begin = cluster_end;
+        }
+        if (out.unique_candidates.empty()) {
+            error = "SLEPc EPSLAPACK returned no fixed-Q Hill eigenpairs for the requested operator";
+            return false;
+        }
+        return true;
+    }
     const double grouping_tolerance = 1.0e-8 * grouping_scale;
     constexpr double kCenteringTolerance = 1.0e-8;
     for (const EigenCandidate &candidate : out.raw_candidates) {
@@ -1634,8 +2012,9 @@ bool solve_dense_spectrum(
 #endif
 }
 
+template <typename GeneratorScalar>
 bool build_spectrum(
-    const std::vector<double> &generators,
+    const std::vector<GeneratorScalar> &generators,
     const OrbitSamples &orbit,
     double omega,
     std::size_t harmonics,
@@ -1703,11 +2082,63 @@ double replica_shift_error(
     return std::max(best_plus, best_minus);
 }
 
+double fixed_q_vector_mismatch(
+    const EigenCandidate &coarse,
+    const EigenCandidate &refined,
+    std::size_t dof,
+    std::size_t coarse_harmonics,
+    std::size_t refined_harmonics)
+{
+    const std::size_t common_harmonics =
+        std::min(coarse_harmonics, refined_harmonics);
+    const std::size_t coarse_modes = 2u * coarse_harmonics + 1u;
+    const std::size_t refined_modes = 2u * refined_harmonics + 1u;
+    if (coarse.vector.size() != dof * coarse_modes ||
+        refined.vector.size() != dof * refined_modes) {
+        return 1.0;
+    }
+    long double coarse_norm = 0.0L;
+    long double refined_norm = 0.0L;
+    long double coarse_common_norm = 0.0L;
+    long double refined_common_norm = 0.0L;
+    Complex overlap{};
+    for (int harmonic = -static_cast<int>(common_harmonics);
+         harmonic <= static_cast<int>(common_harmonics); ++harmonic) {
+        const std::size_t coarse_mode = static_cast<std::size_t>(
+            harmonic + static_cast<int>(coarse_harmonics));
+        const std::size_t refined_mode = static_cast<std::size_t>(
+            harmonic + static_cast<int>(refined_harmonics));
+        for (std::size_t component = 0u; component < dof; ++component) {
+            const Complex a = coarse.vector[coarse_mode * dof + component];
+            const Complex b = refined.vector[refined_mode * dof + component];
+            overlap += std::conj(a) * b;
+            coarse_common_norm += std::norm(a);
+            refined_common_norm += std::norm(b);
+        }
+    }
+    for (const Complex &value : coarse.vector) {
+        coarse_norm += std::norm(value);
+    }
+    for (const Complex &value : refined.vector) {
+        refined_norm += std::norm(value);
+    }
+    if (coarse_norm <= 0.0L || refined_norm <= 0.0L ||
+        coarse_common_norm <= 0.0L || refined_common_norm <= 0.0L ||
+        coarse_common_norm / coarse_norm < 0.5L ||
+        refined_common_norm / refined_norm < 0.5L) {
+        return 1.0;
+    }
+    const long double correlation = std::sqrt(std::norm(overlap) /
+        (coarse_common_norm * refined_common_norm));
+    return std::clamp(1.0 - static_cast<double>(correlation), 0.0, 1.0);
+}
+
 std::vector<std::size_t> minimum_cost_spectrum_matching(
     const Spectrum &coarse,
     const Spectrum &refined,
     std::size_t count,
-    double omega)
+    double omega,
+    bool fixed_q_bloch = false)
 {
     // Hungarian assignment over the same leading-N sets. This permits
     // numerical ordering changes inside a close cluster without allowing a
@@ -1731,10 +2162,19 @@ std::vector<std::size_t> minimum_cost_spectrum_matching(
                 if (column_used[column]) {
                     continue;
                 }
-                const double distance = floquet_distance(
-                    coarse.unique_candidates[current_row - 1u].principal_mu,
-                    refined.unique_candidates[column - 1u].principal_mu,
-                    omega);
+                const EigenCandidate &coarse_candidate =
+                    coarse.unique_candidates[current_row - 1u];
+                const EigenCandidate &refined_candidate =
+                    refined.unique_candidates[column - 1u];
+                const double distance = fixed_q_bloch
+                    ? relative_complex_distance(
+                          coarse_candidate.raw_mu, refined_candidate.raw_mu, omega) +
+                        fixed_q_vector_mismatch(
+                            coarse_candidate, refined_candidate,
+                            coarse.complex_dimension / (2u * coarse.harmonics + 1u),
+                            coarse.harmonics, refined.harmonics)
+                    : floquet_distance(coarse_candidate.principal_mu,
+                          refined_candidate.principal_mu, omega);
                 const double reduced_cost = distance - row_potential[current_row] -
                     column_potential[column];
                 if (reduced_cost < best_delta[column]) {
@@ -1785,11 +2225,18 @@ struct GoldstoneDiagnostic {
     Complex closest_principal_mu{};
 };
 
-GoldstoneDiagnostic goldstone_distance(const Spectrum &spectrum, double omega)
+GoldstoneDiagnostic goldstone_distance(
+    const Spectrum &spectrum,
+    double omega,
+    bool fixed_q_raw_cell = false)
 {
     GoldstoneDiagnostic diagnostic{};
     for (const EigenCandidate &candidate : spectrum.unique_candidates) {
-        const Complex mu = candidate.principal_mu;
+        if (fixed_q_raw_cell && !(std::abs(candidate.raw_mu.imag()) < 0.5 * omega)) {
+            continue;
+        }
+        const Complex mu = fixed_q_raw_cell
+            ? candidate.raw_mu : candidate.principal_mu;
         const double log_magnitude = kTwoPi * mu.real() / omega;
         if (log_magnitude > 700.0) {
             continue;
@@ -1848,8 +2295,13 @@ FloquetHillStatus solve_floquet_hill(
         result.exponent_count = problem.num_exponents;
         result.complex_matrix_dimension = dof *
             (2u * result.refinement_hill_harmonics + 1u);
-        result.field_sample_count = (4u * problem.spin_count + 1u) *
-            operator_phase_count;
+        result.field_sample_count = problem.fixed_q_bloch
+            ? (1u + dof * 4u * (problem.hill_harmonics + 1u)) *
+                operator_phase_count
+            : (4u * problem.spin_count + 1u) * operator_phase_count;
+        if (problem.fixed_q_bloch) {
+            result.replica_shift_relative_error = -1.0;
+        }
 
         OrbitSamples orbit{};
         if (!interpolate_orbit(problem, operator_phase_count, orbit,
@@ -1882,7 +2334,8 @@ FloquetHillStatus solve_floquet_hill(
             return FloquetHillStatus::residual_rejected;
         }
         std::vector<double> generators;
-        if (!assemble_tangent_generators(
+        if (!problem.fixed_q_bloch &&
+            !assemble_tangent_generators(
                 problem, orbit, frame, base_field, generators, error)) {
             write_error(error_message, error_capacity, error);
             if (error.find("interrupted") != std::string::npos) {
@@ -1897,10 +2350,31 @@ FloquetHillStatus solve_floquet_hill(
 
         Spectrum requested_spectrum{};
         Spectrum refined_spectrum{};
-        if (!build_spectrum(generators, orbit, problem.angular_frequency_rad_s,
-                            problem.hill_harmonics, problem, requested_spectrum, error) ||
-            !build_spectrum(generators, orbit, problem.angular_frequency_rad_s,
-                            problem.hill_harmonics + 1u, problem, refined_spectrum, error)) {
+        bool spectra_ok = false;
+        if (problem.fixed_q_bloch) {
+            const auto solve_fixed_q_band = [&](std::size_t harmonics,
+                                                Spectrum &spectrum) {
+                std::vector<Complex> matrix;
+                if (!assemble_fixed_q_hill_matrix(
+                        problem, orbit, frame, base_field, harmonics, matrix, error)) {
+                    return false;
+                }
+                const std::size_t dimension = dof * (2u * harmonics + 1u);
+                return solve_dense_spectrum(
+                    matrix, dimension, dof, harmonics,
+                    problem.angular_frequency_rad_s, problem, spectrum, error);
+            };
+            spectra_ok = solve_fixed_q_band(problem.hill_harmonics, requested_spectrum) &&
+                solve_fixed_q_band(problem.hill_harmonics + 1u, refined_spectrum);
+        } else {
+            spectra_ok = build_spectrum(generators, orbit,
+                            problem.angular_frequency_rad_s,
+                            problem.hill_harmonics, problem, requested_spectrum, error) &&
+                build_spectrum(generators, orbit,
+                            problem.angular_frequency_rad_s,
+                            problem.hill_harmonics + 1u, problem, refined_spectrum, error);
+        }
+        if (!spectra_ok) {
             write_error(error_message, error_capacity, error);
             if (error.find("interrupted") != std::string::npos) {
                 return FloquetHillStatus::cancelled;
@@ -1914,8 +2388,9 @@ FloquetHillStatus solve_floquet_hill(
             refined_spectrum.unique_candidates.size() < problem.num_exponents) {
             char diagnostic[256]{};
             std::snprintf(diagnostic, sizeof(diagnostic),
-                "Floquet-Hill centered spectrum has insufficient independent modes: "
-                "K=%zu/%zu, K+1=%zu/%zu",
+                problem.fixed_q_bloch
+                    ? "fixed-Q Floquet-Hill raw spectrum has insufficient independent modes: K=%zu/%zu, K+1=%zu/%zu"
+                    : "Floquet-Hill centered spectrum has insufficient independent modes: K=%zu/%zu, K+1=%zu/%zu",
                 requested_spectrum.unique_candidates.size(), problem.num_exponents,
                 refined_spectrum.unique_candidates.size(), problem.num_exponents);
             write_error(error_message, error_capacity, diagnostic);
@@ -1930,10 +2405,10 @@ FloquetHillStatus solve_floquet_hill(
         result.maximum_hill_relative_residual = 0.0;
         result.maximum_outer_harmonic_fraction = 0.0;
         result.spectrum_refinement_relative_error = 0.0;
-        result.replica_shift_relative_error = 0.0;
+        result.replica_shift_relative_error = problem.fixed_q_bloch ? -1.0 : 0.0;
         const std::vector<std::size_t> refined_matching = minimum_cost_spectrum_matching(
             requested_spectrum, refined_spectrum, problem.num_exponents,
-            problem.angular_frequency_rad_s);
+            problem.angular_frequency_rad_s, problem.fixed_q_bloch);
         if (refined_matching.size() != problem.num_exponents) {
             write_error(error_message, error_capacity,
                         "Floquet-Hill K+1 leading spectrum could not be matched one-to-one");
@@ -1952,24 +2427,35 @@ FloquetHillStatus solve_floquet_hill(
             refined_candidate_used[refined_index] = true;
             const EigenCandidate &refined =
                 refined_spectrum.unique_candidates[refined_index];
+            const double eigenvalue_refinement = problem.fixed_q_bloch
+                ? std::abs(refined.raw_mu - coarse.raw_mu) / spectral_scale
+                : floquet_distance(refined.principal_mu, coarse.principal_mu,
+                    problem.angular_frequency_rad_s) / spectral_scale;
+            const double vector_refinement = problem.fixed_q_bloch
+                ? fixed_q_vector_mismatch(coarse, refined, dof,
+                    requested_spectrum.harmonics, refined_spectrum.harmonics)
+                : 0.0;
             result.spectrum_refinement_relative_error = std::max(
                 result.spectrum_refinement_relative_error,
-                floquet_distance(refined.principal_mu, coarse.principal_mu,
-                    problem.angular_frequency_rad_s) / spectral_scale);
+                std::max(eigenvalue_refinement, vector_refinement));
             result.maximum_hill_relative_residual = std::max(
                 result.maximum_hill_relative_residual, refined.relative_residual);
             result.maximum_outer_harmonic_fraction = std::max(
                 result.maximum_outer_harmonic_fraction, refined.outer_fraction);
-            result.replica_shift_relative_error = std::max(
-                result.replica_shift_relative_error,
-                replica_shift_error(refined_spectrum, refined,
-                                    2u * orbit.spin_count,
-                                    refined_spectrum.harmonics,
-                                    problem.angular_frequency_rad_s,
-                                    problem.replica_shift_rtol));
-            result.exponents_s_inv.push_back(refined.principal_mu);
+            if (!problem.fixed_q_bloch) {
+                result.replica_shift_relative_error = std::max(
+                    result.replica_shift_relative_error,
+                    replica_shift_error(refined_spectrum, refined,
+                                        2u * orbit.spin_count,
+                                        refined_spectrum.harmonics,
+                                        problem.angular_frequency_rad_s,
+                                        problem.replica_shift_rtol));
+            }
+            const Complex output_mu = problem.fixed_q_bloch
+                ? refined.raw_mu : refined.principal_mu;
+            result.exponents_s_inv.push_back(output_mu);
             result.multipliers.push_back(std::exp(
-                kTwoPi * refined.principal_mu / problem.angular_frequency_rad_s));
+                kTwoPi * output_mu / problem.angular_frequency_rad_s));
         }
         if (std::find(refined_candidate_used.begin(), refined_candidate_used.end(), false) !=
             refined_candidate_used.end()) {
@@ -1985,13 +2471,15 @@ FloquetHillStatus solve_floquet_hill(
             result.spectrum_refinement_relative_error <= problem.replica_convergence_rtol &&
             std::isfinite(result.maximum_outer_harmonic_fraction) &&
             result.maximum_outer_harmonic_fraction <= problem.max_outer_harmonic_fraction;
-        result.replica_shift_valid =
+        result.replica_shift_valid = !problem.fixed_q_bloch &&
             std::isfinite(result.replica_shift_relative_error) &&
             result.replica_shift_relative_error <= problem.replica_shift_rtol;
-        if (problem.orbit_kind == FloquetHillOrbitKind::conservative_2a) {
+        if (problem.orbit_kind == FloquetHillOrbitKind::conservative_2a &&
+            (!problem.fixed_q_bloch || problem.modulation_q_rad_per_m == 0.0)) {
             result.goldstone_checked = true;
             const GoldstoneDiagnostic goldstone = goldstone_distance(
-                refined_spectrum, problem.angular_frequency_rad_s);
+                refined_spectrum, problem.angular_frequency_rad_s,
+                problem.fixed_q_bloch);
             result.goldstone_multiplier_distance = goldstone.multiplier_distance;
             result.goldstone_valid = std::isfinite(result.goldstone_multiplier_distance) &&
                 result.goldstone_multiplier_distance <= problem.goldstone_multiplier_tol;
@@ -2008,7 +2496,8 @@ FloquetHillStatus solve_floquet_hill(
             *out_result = result;
             return FloquetHillStatus::residual_rejected;
         }
-        if (!result.replica_convergence_valid || !result.replica_shift_valid) {
+        if (!result.replica_convergence_valid ||
+            (!problem.fixed_q_bloch && !result.replica_shift_valid)) {
             char diagnostic[320]{};
             std::snprintf(diagnostic, sizeof(diagnostic),
                 "Floquet-Hill spectrum certification failed: K/K+1 relative error=%.6e "
@@ -2024,7 +2513,8 @@ FloquetHillStatus solve_floquet_hill(
         }
         if (result.goldstone_checked && !result.goldstone_valid) {
             const GoldstoneDiagnostic goldstone = goldstone_distance(
-                refined_spectrum, problem.angular_frequency_rad_s);
+                refined_spectrum, problem.angular_frequency_rad_s,
+                problem.fixed_q_bloch);
             char diagnostic[320]{};
             std::snprintf(diagnostic, sizeof(diagnostic),
                 "autonomous 2A Goldstone check failed: nearest principal mu=(%.6e, %.6e) s^-1, "

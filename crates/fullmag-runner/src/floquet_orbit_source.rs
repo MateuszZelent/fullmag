@@ -2,7 +2,10 @@
 
 use crate::autosave_storage::StageManifest;
 use crate::types::RunError;
-use fullmag_ir::{FemPlanIR, FloquetArcSelectionIR, FloquetArcStepSelectorIR};
+use fullmag_ir::{
+    FemPlanIR, FemWaveguideOrbitPlanIR, FloquetArcSelectionIR, FloquetArcStepSelectorIR,
+    NonlinearOrbitMethodIR, NonlinearOrbitRegimeIR,
+};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -14,6 +17,7 @@ use std::path::{Path, PathBuf};
 const MAX_JSON_BYTES: usize = 128 * 1024 * 1024;
 const MAX_FRAME_VALUES: usize = 4 * 1024 * 1024;
 const PLAN_NAME: &str = "resolved_fem_orbit_plan.json";
+const WAVEGUIDE_PLAN_NAME: &str = "resolved_fem_waveguide_orbit_plan.json";
 
 #[derive(Deserialize)]
 struct OrbitProvenance {
@@ -30,6 +34,25 @@ struct OrbitProvenance {
     relative_llg_residual: Option<f64>,
     laboratory_rf_cos_a_per_m: Option<[f64; 3]>,
     laboratory_rf_sin_a_per_m: Option<[f64; 3]>,
+    parameters: fullmag_ir::NonlinearOrbitParametersIR,
+}
+
+#[derive(Deserialize)]
+struct WaveguideOrbitProvenance {
+    schema_version: String,
+    method: String,
+    active_stage_id: Option<String>,
+    resolved_plan_descriptor: String,
+    resolved_plan_sha256: String,
+    resolved_physics_sha256: String,
+    resolved_mesh_sha256: String,
+    mesh_descriptor: String,
+    node_count: usize,
+    output_phase_count: usize,
+    angular_frequency_rad_s: f64,
+    relative_llg_residual: f64,
+    wavevector_rad_per_m: [f64; 3],
+    signed_wave_number_rad_per_m: f64,
     parameters: fullmag_ir::NonlinearOrbitParametersIR,
 }
 
@@ -75,6 +98,16 @@ pub(super) struct StoredOrbitSource {
     pub rf_sin: [f64; 3],
     pub driven: bool,
     pub points: Vec<StoredOrbitPoint>,
+}
+
+pub(super) struct StoredWaveguideOrbitSource {
+    pub plan: FemWaveguideOrbitPlanIR,
+    pub parameters: fullmag_ir::NonlinearOrbitParametersIR,
+    pub phase_count: usize,
+    pub harmonics: u32,
+    pub tolerance: f64,
+    pub physics_digest: String,
+    pub point: StoredOrbitPoint,
 }
 
 fn invalid(message: impl std::fmt::Display) -> RunError {
@@ -322,68 +355,241 @@ impl StoredOrbitSource {
         &self,
         point: &StoredOrbitPoint,
     ) -> Result<(Vec<[f64; 3]>, String), RunError> {
-        let manifest: StageManifest =
-            read_json(&point.stage_dir.join("manifest.json"), MAX_JSON_BYTES)?;
+        read_dense_orbit_samples(point, self.phase_count, self.fem.mesh.nodes.len())
+    }
+}
+
+impl StoredWaveguideOrbitSource {
+    pub fn open(
+        source_dir: &Path,
+        expected_stage_id: &str,
+        selector: &FloquetArcStepSelectorIR,
+        expected_plan: &FemWaveguideOrbitPlanIR,
+    ) -> Result<Self, RunError> {
+        let store = source_dir.join("nonlinear_orbit.zarr");
+        if !store.is_dir() || source_dir.join("nonlinear_frc.zarr").exists() {
+            return Err(invalid(
+                "TW Bloch Floquet requires exactly one completed conservative orbit store",
+            ));
+        }
+        check_indices(selector, 1)?;
+        if !selected(selector, 1, 0) {
+            return Err(invalid(
+                "arc_step_selector does not select the single TW Bloch orbit",
+            ));
+        }
+        let stage_dir = store.join("stages/stage_0000_orbit");
+        let manifest_bytes = read_bytes(&stage_dir.join("manifest.json"), MAX_JSON_BYTES)?;
+        let manifest: StageManifest = serde_json::from_slice(&manifest_bytes).map_err(invalid)?;
         if manifest.stage_id != "orbit"
+            || manifest.stage_index != 0
             || !manifest.complete
-            || manifest.stage_index != point.index
-            || manifest.field_sample_count != self.phase_count as u64
+            || !manifest
+                .completion
+                .is_some_and(|completion| completion.status == "completed" && completion.converged)
         {
+            return Err(invalid("the TW Bloch orbit was not fully certified"));
+        }
+        let provenance: WaveguideOrbitProvenance = serde_json::from_value(
+            manifest
+                .provenance
+                .ok_or_else(|| invalid("missing TW Bloch orbit provenance"))?,
+        )
+        .map_err(invalid)?;
+        if provenance.schema_version != "fullmag.nonlinear_spin_wave_orbit.v1"
+            || provenance.method != "tw_bloch_s2"
+            || provenance.active_stage_id.as_deref() != Some(expected_stage_id)
+            || provenance.resolved_plan_descriptor != WAVEGUIDE_PLAN_NAME
+            || provenance.mesh_descriptor != "waveguide_section.json"
+            || provenance.parameters.method != NonlinearOrbitMethodIR::TwBlochS2
+            || provenance.parameters.regime != NonlinearOrbitRegimeIR::ConservativeNnm
+        {
+            return Err(invalid(
+                "TW orbit source stage, method, regime or plan descriptor disagrees with the compiled stage",
+            ));
+        }
+        provenance
+            .parameters
+            .validate()
+            .map_err(|errors| invalid(errors.join("; ")))?;
+        let orbit_request = provenance
+            .parameters
+            .waveguide
+            .as_deref()
+            .ok_or_else(|| invalid("TW orbit parameters have no waveguide request"))?;
+        if !provenance.angular_frequency_rad_s.is_finite()
+            || provenance.angular_frequency_rad_s <= 0.0
+            || !(0.0..=provenance.parameters.llg_residual_rtol)
+                .contains(&provenance.relative_llg_residual)
+            || provenance.output_phase_count != provenance.parameters.output_phase_count as usize
+            || !(3..=128).contains(&provenance.output_phase_count)
+        {
+            return Err(invalid("TW orbit frequency, residual or phase count is invalid"));
+        }
+
+        let plan_bytes = read_bytes(&store.join(WAVEGUIDE_PLAN_NAME), MAX_JSON_BYTES)?;
+        let raw_plan_hash = format!("{:x}", Sha256::digest(&plan_bytes));
+        if raw_plan_hash != provenance.resolved_plan_sha256 {
+            return Err(invalid("TW resolved waveguide plan digest disagrees with provenance"));
+        }
+        let plan_json: Value = serde_json::from_slice(&plan_bytes).map_err(invalid)?;
+        let plan_hash = fullmag_ir::canonical_ir_json_sha256(&plan_json).map_err(invalid)?;
+        let plan: FemWaveguideOrbitPlanIR = serde_json::from_value(plan_json).map_err(invalid)?;
+        if plan_hash != provenance.resolved_physics_sha256
+            || plan != *expected_plan
+            || plan.wave_number_rad_per_m == 0.0
+            || plan.reference_m_xyz.len() != provenance.node_count
+            || plan.reference_m_xyz.len() != plan.nodes_uv_m.len()
+            || plan.wave_number_rad_per_m != provenance.signed_wave_number_rad_per_m
+            || orbit_request.k_vector_rad_per_m != provenance.wavevector_rad_per_m
+            || orbit_request.frame != plan.frame
+        {
+            return Err(invalid(
+                "TW resolved physics plan or source k vector disagrees with its pinned provenance",
+            ));
+        }
+        let frame = fullmag_ir::validate_waveguide_frame(plan.frame).map_err(invalid)?;
+        let signed_k = frame
+            .project_global_k(orbit_request.k_vector_rad_per_m)
+            .map_err(invalid)?
+            .signed_k_rad_per_m();
+        if signed_k != plan.wave_number_rad_per_m {
+            return Err(invalid("TW plan wave number disagrees with its authored global k vector"));
+        }
+        let geometry: Value = json!({
+            "schema_version": "fullmag.waveguide_orbit_section.v1",
+            "frame": &plan.frame,
+            "nodes_uv_m": &plan.nodes_uv_m,
+            "triangles": &plan.triangles,
+            "magnetic_element_mask": &plan.magnetic_element_mask,
+            "outer_dirichlet_edges": &plan.outer_dirichlet_edges
+        });
+        let geometry_hash = fullmag_ir::canonical_ir_json_sha256(&geometry).map_err(invalid)?;
+        if geometry_hash != provenance.resolved_mesh_sha256 {
+            return Err(invalid("TW cross-section mesh digest disagrees with its pinned plan"));
+        }
+        let geometry_bytes = read_bytes(&store.join("waveguide_section.json"), MAX_JSON_BYTES)?;
+        let saved_geometry: Value = serde_json::from_slice(&geometry_bytes).map_err(invalid)?;
+        if fullmag_ir::canonical_ir_json_sha256(&saved_geometry).map_err(invalid)? != geometry_hash {
+            return Err(invalid("saved TW cross-section descriptor disagrees with its resolved plan"));
+        }
+        let width = plan
+            .nodes_uv_m
+            .len()
+            .checked_mul(3)
+            .ok_or_else(|| invalid("TW orbit width overflow"))?;
+        let value_count = width
+            .checked_mul(provenance.output_phase_count)
+            .filter(|&count| count > 0 && count <= MAX_FRAME_VALUES)
+            .ok_or_else(|| invalid("TW orbit phase array exceeds the Floquet input budget"))?;
+        let array_metadata: Value = read_json(
+            &stage_dir.join("fields/m/.zarray"),
+            16 * 1024,
+        )?;
+        if manifest.field_sample_count != provenance.output_phase_count as u64
+            || array_metadata["zarr_format"] != 2
+            || array_metadata["dtype"] != "<f8"
+            || array_metadata["order"] != "C"
+            || array_metadata["shape"] != json!([provenance.output_phase_count, width])
+            || array_metadata["chunks"] != json!([1, width])
+            || !array_metadata["compressor"].is_null()
+            || !array_metadata["filters"].is_null()
+            || array_metadata["dimension_separator"] != "."
+        {
+            return Err(invalid("TW orbit lacks the exact complete phase-array layout"));
+        }
+        let point = StoredOrbitPoint {
+            index: 0,
+            omega: provenance.angular_frequency_rad_s,
+            residual: provenance.relative_llg_residual,
+            digest: format!("{:x}", Sha256::digest(manifest_bytes)),
+            stage_dir,
+        };
+        let _ = value_count;
+        let parameters = provenance.parameters;
+        let phase_count = provenance.output_phase_count;
+        let harmonics = parameters.harmonics;
+        let tolerance = parameters.llg_residual_rtol;
+        Ok(Self {
+            plan,
+            parameters,
+            phase_count,
+            harmonics,
+            tolerance,
+            physics_digest: plan_hash,
+            point,
+        })
+    }
+
+    pub fn read_samples(&self) -> Result<(Vec<[f64; 3]>, String), RunError> {
+        read_dense_orbit_samples(&self.point, self.phase_count, self.plan.nodes_uv_m.len())
+    }
+}
+
+fn read_dense_orbit_samples(
+    point: &StoredOrbitPoint,
+    phase_count: usize,
+    nodes: usize,
+) -> Result<(Vec<[f64; 3]>, String), RunError> {
+    let manifest: StageManifest = read_json(&point.stage_dir.join("manifest.json"), MAX_JSON_BYTES)?;
+    if manifest.stage_id != "orbit"
+        || !manifest.complete
+        || manifest.stage_index != point.index
+        || manifest.field_sample_count != phase_count as u64
+    {
+        return Err(invalid(format_args!(
+            "point {} has no complete phase array",
+            point.index
+        )));
+    }
+    let width = nodes
+        .checked_mul(3)
+        .ok_or_else(|| invalid("invalid orbit width"))?;
+    let count = width
+        .checked_mul(phase_count)
+        .filter(|&count| count > 0 && count <= MAX_FRAME_VALUES)
+        .ok_or_else(|| invalid("the source phase array exceeds the Floquet input budget"))?;
+    let array = point.stage_dir.join("fields/m");
+    let metadata: Value = read_json(&array.join(".zarray"), 16 * 1024)?;
+    if metadata["zarr_format"] != 2
+        || metadata["dtype"] != "<f8"
+        || metadata["order"] != "C"
+        || metadata["shape"] != json!([phase_count, width])
+        || metadata["chunks"] != json!([1, width])
+        || !metadata["compressor"].is_null()
+        || !metadata["filters"].is_null()
+        || metadata["dimension_separator"] != "."
+    {
+        return Err(invalid("unexpected orbit array encoding"));
+    }
+    let mut frames = Vec::new();
+    frames.try_reserve_exact(count / 3).map_err(invalid)?;
+    let mut digest = Sha256::new();
+    for phase in 0..phase_count {
+        let bytes = read_bytes(&array.join(format!("{phase}.0")), width * 8)?;
+        if bytes.len() != width * 8 {
             return Err(invalid(format_args!(
-                "point {} has no complete phase array",
+                "point {} phase {phase} has the wrong width",
                 point.index
             )));
         }
-        let nodes = self.fem.mesh.nodes.len();
-        let width = nodes
-            .checked_mul(3)
-            .ok_or_else(|| invalid("invalid orbit width"))?;
-        let count = width
-            .checked_mul(self.phase_count)
-            .filter(|&count| count > 0 && count <= MAX_FRAME_VALUES)
-            .ok_or_else(|| invalid("the source phase array exceeds the Floquet input budget"))?;
-        let array = point.stage_dir.join("fields/m");
-        let metadata: Value = read_json(&array.join(".zarray"), 16 * 1024)?;
-        if metadata["zarr_format"] != 2
-            || metadata["dtype"] != "<f8"
-            || metadata["order"] != "C"
-            || metadata["shape"] != json!([self.phase_count, width])
-            || metadata["chunks"] != json!([1, width])
-            || !metadata["compressor"].is_null()
-            || !metadata["filters"].is_null()
-            || metadata["dimension_separator"] != "."
-        {
-            return Err(invalid("unexpected orbit array encoding"));
-        }
-        let mut frames = Vec::new();
-        frames.try_reserve_exact(count / 3).map_err(invalid)?;
-        let mut digest = Sha256::new();
-        for phase in 0..self.phase_count {
-            let bytes = read_bytes(&array.join(format!("{phase}.0")), width * 8)?;
-            if bytes.len() != width * 8 {
-                return Err(invalid(format_args!(
-                    "point {} phase {phase} has the wrong width",
-                    point.index
-                )));
+        digest.update(&bytes);
+        for spin in bytes.chunks_exact(24) {
+            let m = std::array::from_fn(|axis| {
+                let start = 8 * axis;
+                f64::from_le_bytes(
+                    spin[start..start + 8]
+                        .try_into()
+                        .expect("fixed chunk width"),
+                )
+            });
+            if m.iter().any(|value| !value.is_finite()) {
+                return Err(invalid("non-finite orbit sample"));
             }
-            digest.update(&bytes);
-            for spin in bytes.chunks_exact(24) {
-                let m = std::array::from_fn(|axis| {
-                    let start = 8 * axis;
-                    f64::from_le_bytes(
-                        spin[start..start + 8]
-                            .try_into()
-                            .expect("fixed chunk width"),
-                    )
-                });
-                if m.iter().any(|value| !value.is_finite()) {
-                    return Err(invalid("non-finite orbit sample"));
-                }
-                frames.push(m);
-            }
+            frames.push(m);
         }
-        Ok((frames, format!("{:x}", digest.finalize())))
     }
+    Ok((frames, format!("{:x}", digest.finalize())))
 }
 
 fn check_indices(selector: &FloquetArcStepSelectorIR, point_count: usize) -> Result<(), RunError> {

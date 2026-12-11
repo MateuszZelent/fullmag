@@ -2411,11 +2411,65 @@ def _normalize_floquet_modulation_q_grid(
     )
 
 
+def _project_floquet_axial_vector(
+    vector: Sequence[float], axis: Sequence[float], context: str
+) -> float:
+    """Project a finite global vector onto a validated waveguide axis."""
+    axis_scale = max(abs(value) for value in axis)
+    if not math.isfinite(axis_scale) or axis_scale == 0.0:
+        raise ValueError("waveguide.frame.axis_unit must be finite and nonzero")
+    scaled_axis = tuple(value / axis_scale for value in axis)
+    axis_norm = math.hypot(*scaled_axis)
+    if not math.isfinite(axis_norm) or axis_norm == 0.0:
+        raise ValueError("waveguide.frame.axis_unit must be finite and nonzero")
+    unit_axis = tuple(value / axis_norm for value in scaled_axis)
+
+    vector_scale = max(abs(value) for value in vector)
+    if vector_scale == 0.0:
+        return 0.0
+    scaled_vector = tuple(value / vector_scale for value in vector)
+    projection = math.fsum(value * axis_value for value, axis_value in zip(scaled_vector, unit_axis))
+    residual = tuple(value - projection * axis_value for value, axis_value in zip(scaled_vector, unit_axis))
+    vector_norm = math.hypot(*scaled_vector)
+    relative_error = math.hypot(*residual) / vector_norm
+    if not math.isfinite(relative_error) or relative_error > 1e-12:
+        raise ValueError(f"{context} must be axial to the TW waveguide frame axis")
+    axial = vector_scale * projection
+    if not math.isfinite(axial):
+        raise ValueError(f"{context} axial projection is not finite")
+    return axial
+
+
+def _validate_floquet_waveguide_q_grid(
+    q_grid: Sequence[Sequence[float]], waveguide: Mapping[str, object]
+) -> None:
+    frame = waveguide["frame"]
+    assert isinstance(frame, Mapping)
+    axis = frame["axis_unit"]
+    assert isinstance(axis, Sequence)
+    carrier = waveguide["k_vector_rad_per_m"]
+    assert isinstance(carrier, Sequence)
+    carrier_k = _project_floquet_axial_vector(
+        carrier, axis, "waveguide.k_vector_rad_per_m"
+    )
+    if carrier_k == 0.0:
+        raise ValueError(
+            "TW Bloch Floquet stability requires a nonzero carrier wave number k0"
+        )
+    for index, q_vector in enumerate(q_grid):
+        _project_floquet_axial_vector(
+            q_vector, axis, f"modulation_q_grid[{index}]"
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class FloquetStability:
     """Linear stability spectrum of a previously authored periodic orbit."""
 
     orbit_stage_id: str
+    orbit_method: Literal["hbm_s2", "tw_bloch_s2"] | None = field(
+        default=None, repr=False, compare=False, kw_only=True
+    )
     dynamics: LLG = field(default_factory=LLG)
     arc_step_selector: Literal["last", "all"] | Sequence[int] = "last"
     modulation_q_grid: Sequence[Sequence[float]] = ((0.0, 0.0, 0.0),)
@@ -2437,6 +2491,12 @@ class FloquetStability:
             "modulation_q_grid",
             _normalize_floquet_modulation_q_grid(self.modulation_q_grid),
         )
+        if self.orbit_method not in (None, "hbm_s2", "tw_bloch_s2"):
+            raise ValueError("orbit_method must be 'hbm_s2' or 'tw_bloch_s2'")
+        if any(value != 0.0 for vector in self.modulation_q_grid for value in vector) and self.orbit_method != "tw_bloch_s2":
+            raise ValueError(
+                "nonzero modulation_q_grid requires a conservative tw_bloch_s2 source orbit"
+            )
 
         hill_harmonics = parse_integer(self.hill_harmonics, "hill_harmonics", minimum=1)
         assert hill_harmonics is not None
@@ -2464,7 +2524,7 @@ class FloquetStability:
 
     def to_ir(self) -> dict[str, object]:
         selector = self.arc_step_selector
-        return {
+        payload: dict[str, object] = {
             "kind": "floquet_stability",
             "dynamics": self.dynamics.to_ir(),
             "orbit_stage_id": self.orbit_stage_id,
@@ -2475,6 +2535,9 @@ class FloquetStability:
             "goldstone_multiplier_tol": self.goldstone_multiplier_tol,
             "sampling": {"outputs": []},
         }
+        if self.orbit_method == "tw_bloch_s2":
+            payload["orbit_method"] = self.orbit_method
+        return payload
 
 
 @dataclass(frozen=True, slots=True)

@@ -133,8 +133,8 @@ siatki kończą planowanie błędem.
 
 | Etap | FEM CPU | FEM GPU, FDM CPU, FDM GPU |
 | --- | --- | --- |
-| `floquet_stability` | Natywny P1 FP64, skończona domena HBM w sektorze $Q=0$, ukończone orbity 2A i 2B z bieżącego studium, ograniczony rozmiar macierzy Hilla. | Niedostępne. |
-| `dispersive_nep` | Natywny P1 FP64, $k=0$, skończona pasywna domena sprężysta. Rozszerzenie wymierne SLEPc EPS i certyfikat operatora Schura. | Niedostępne. |
+| `floquet_stability` | Natywny P1 FP64, skończona domena HBM w sektorze $Q=0$ dla 2A i 2B oraz osiowe sektory Blocha dla ukończonego falowodu TW-Bloch-S2 2A. Rozmiar macierzy Hilla jest ograniczony. | Niedostępne. |
+| `dispersive_nep` | Natywny P1 FP64, skończona pasywna domena sprężysta oraz komórka okresowa bez demagnetyzacji z wektorem $\mathbf k$ na zgodnych osiach magnetycznych i sprężystych. Rozszerzenie wymierne SLEPc EPS i certyfikat operatora Schura. | Niedostępne. |
 
 Jawna intencja urządzenia i silnika pozostaje w planie i wynikach obu etapów.
 Wzory, warunki i przypadki weryfikacyjne zawierają

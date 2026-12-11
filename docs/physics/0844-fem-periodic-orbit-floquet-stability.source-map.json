@@ -78,6 +78,45 @@
       "sources": [
         "hill-core"
       ]
+    },
+    {
+      "id": "floquet-tw-sidebands",
+      "symbols": [
+        "delta",
+        "x",
+        "t",
+        "mu",
+        "Q",
+        "W",
+        "theta",
+        "h",
+        "eta-h",
+        "k0",
+        "kappa"
+      ],
+      "sources": [
+        "hill-core",
+        "tw-field"
+      ]
+    },
+    {
+      "id": "floquet-tw-field",
+      "symbols": [
+        "delta-h",
+        "field-bloch",
+        "kappa",
+        "W",
+        "eta",
+        "L-Q",
+        "delta-f",
+        "omega",
+        "theta",
+        "mu"
+      ],
+      "sources": [
+        "hill-core",
+        "tw-field"
+      ]
     }
   ],
   "symbols": [
@@ -206,6 +245,84 @@
       "latex": "$K_F$",
       "meaning": "Rząd obcięcia Hilla.",
       "si_unit": "$1$"
+    },
+    {
+      "id": "eta-h",
+      "latex": "$\\widehat\\eta_h$",
+      "meaning": "Harmoniczna współrzędnych stycznych.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "xi",
+      "latex": "$\\xi$",
+      "meaning": "Okresowa amplituda kartezjańskiego zaburzenia.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "xi-h",
+      "latex": "$\\widehat{\\xi}_h$",
+      "meaning": "Harmoniczna amplitudy kartezjańskiej.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "kappa",
+      "latex": "$\\kappa_h$",
+      "meaning": "Osiowa liczba falowa $h$-tej wstęgi.",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "field-bloch",
+      "latex": "$\\mathcal B(\\kappa_h)$",
+      "meaning": "Pochodna pola FEM w sektorze wstęgi.",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "delta-h",
+      "latex": "$\\widehat{\\delta\\mathbf H}_h$",
+      "meaning": "Harmoniczna przyrostu pola efektywnego.",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "delta-f",
+      "latex": "$\\delta\\mathbf F$",
+      "meaning": "Przyrost prawej strony pełnego równania Gilberta.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "L-Q",
+      "latex": "$\\mathcal L_Q$",
+      "meaning": "Operator Blocha–Hilla na amplitudzie stycznej.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "laplace-cross-section",
+      "latex": "$\\Delta_\\perp$",
+      "meaning": "Laplasjan na przekroju.",
+      "si_unit": "$\\mathrm{m^{-2}}$"
+    },
+    {
+      "id": "shift-index",
+      "latex": "$\\ell$",
+      "meaning": "Całkowity indeks przesunięcia reprezentacji.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "x",
+      "latex": "$x$",
+      "meaning": "Współrzędna osiowa.",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "Q",
+      "latex": "$Q$",
+      "meaning": "Osiowa liczba falowa modulacji.",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "k0",
+      "latex": "$k_0$",
+      "meaning": "Osiowa liczba falowa nośnej.",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
     }
   ],
   "sources": [
@@ -244,6 +361,18 @@
       "path": "examples/fem_floquet_frc_stability.py",
       "symbol": "study",
       "responsibility": "Definiuje trzy punkty kwalifikacyjne na gałęziach FRC."
+    },
+    {
+      "id": "tw-field",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/waveguide_orbit_field.hpp",
+      "symbol": "evaluate_bloch_linearized_batch",
+      "responsibility": "Używa operatorów pola przekroju dla wstęg fali biegnącej."
+    },
+    {
+      "id": "scenario-tw",
+      "path": "examples/validation/fem_floquet_waveguide_bloch_exchange.py",
+      "symbol": "study",
+      "responsibility": "Porównuje wstęgi fali biegnącej z widmem analitycznym."
     }
   ],
   "public_api": {
@@ -253,7 +382,7 @@
         "type": "str",
         "default": "required",
         "si_unit": "$1$",
-        "validation": "Niepusty identyfikator wcześniejszego etapu HBM.",
+        "validation": "Niepusty identyfikator wcześniejszego etapu HBM lub TW-Bloch-S2 2A.",
         "meaning": "Źródło okresowego stanu FEM.",
         "backend_support": "FEM CPU P1 FP64",
         "problem_ir": "study.orbit_stage_id"
@@ -273,7 +402,7 @@
         "type": "Sequence[Sequence[float]]",
         "default": "[(0, 0, 0)]",
         "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
-        "validation": "Jedna skończona próbka Q=0 w geometrii HBM.",
+        "validation": "Osiowe skończone wektory w geometrii TW. Skończona domena HBM przyjmuje jedną próbkę Q=0.",
         "meaning": "Sektor zaburzenia.",
         "backend_support": "FEM CPU P1 FP64",
         "problem_ir": "study.modulation_q_grid"
