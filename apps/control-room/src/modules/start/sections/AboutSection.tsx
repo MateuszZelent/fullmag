@@ -24,8 +24,10 @@ import {
   FULLMAG_CAPABILITY_MATRIX_URL,
   FULLMAG_CITATION,
   FULLMAG_CITATION_NOTE,
+  FULLMAG_CITATION_TEXT,
   FULLMAG_COORDINATION,
   FULLMAG_DOCS_URL,
+  FULLMAG_DOI_URL,
   FULLMAG_PIPELINE_STAGES,
   FULLMAG_EXTENDED_AUTHORS,
   FULLMAG_EXTENDED_ENGINES,
@@ -33,6 +35,8 @@ import {
   FULLMAG_GRANT_INFO,
   FULLMAG_KEY_PILLARS,
   FULLMAG_LICENSE,
+  FULLMAG_LICENSE_URL,
+  FULLMAG_NOTICE_URL,
   FULLMAG_OVERVIEW,
   FULLMAG_PHYSICS_MODULES,
   FULLMAG_REPOSITORY_URL,
@@ -424,7 +428,10 @@ export function AboutSection({ compute, index }: AboutSectionProps) {
             </p>
 
             <blockquote className="fm-about-citation-quote">
-              {FULLMAG_CITATION}
+              {FULLMAG_CITATION_TEXT}{" "}
+              <a href={FULLMAG_DOI_URL} rel="noreferrer" target="_blank">
+                {FULLMAG_DOI_URL}
+              </a>
             </blockquote>
 
             <div className="fm-about-bibtex-wrapper">
@@ -514,6 +521,14 @@ export function AboutSection({ compute, index }: AboutSectionProps) {
           <p className="fm-start-about__text fm-about-flush">
             {FULLMAG_LICENSE}
           </p>
+          <div className="fm-start-about__links">
+            <a href={FULLMAG_LICENSE_URL} rel="noreferrer" target="_blank">
+              GNU GPL v3 <ExternalLink aria-hidden="true" size={12} />
+            </a>
+            <a href={FULLMAG_NOTICE_URL} rel="noreferrer" target="_blank">
+              FullMag attribution terms <ExternalLink aria-hidden="true" size={12} />
+            </a>
+          </div>
         </div>
       </section>
     </div>

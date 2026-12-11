@@ -51,8 +51,11 @@ export const FULLMAG_COORDINATION = "Mateusz Zelent, RPTU Kaiserslautern-Landau"
 export const FULLMAG_CITATION_NOTE =
   "Cite the original FullMag software in every publication that uses it, including work based on a fork. Report the exact release or commit used";
 
-export const FULLMAG_CITATION =
-  "M. Zelent, M. Gołębiewski, U. Makartsou, and P. Pirro (2026). FullMag: a computational framework for reproducible finite-difference and finite-element micromagnetics [Software]. Zenodo. https://doi.org/10.5281/zenodo.24697660";
+export const FULLMAG_DOI = "10.5281/zenodo.24697660";
+export const FULLMAG_DOI_URL = `https://doi.org/${FULLMAG_DOI}`;
+export const FULLMAG_CITATION_TEXT =
+  "M. Zelent, M. Gołębiewski, U. Makartsou, and P. Pirro (2026). FullMag: a computational framework for reproducible finite-difference and finite-element micromagnetics [Software]. Zenodo.";
+export const FULLMAG_CITATION = `${FULLMAG_CITATION_TEXT} ${FULLMAG_DOI_URL}`;
 
 export const FULLMAG_BIBTEX = `@software{fullmag_2026,
   author    = {Zelent, Mateusz and Gołębiewski, Mateusz and Makartsou, Uladzislau and Pirro, Philipp},
@@ -60,11 +63,14 @@ export const FULLMAG_BIBTEX = `@software{fullmag_2026,
                finite-difference and finite-element micromagnetics},
   year      = {2026},
   publisher = {Zenodo},
-  doi       = {10.5281/zenodo.24697660},
-  url       = {https://doi.org/10.5281/zenodo.24697660}
+  doi       = {${FULLMAG_DOI}},
+  url       = {${FULLMAG_DOI_URL}}
 }`;
 
 export const FULLMAG_REPOSITORY_URL = "https://github.com/MateuszZelent/fullmag";
+
+export const FULLMAG_LICENSE_URL = `${FULLMAG_REPOSITORY_URL}/blob/master/LICENSE`;
+export const FULLMAG_NOTICE_URL = `${FULLMAG_REPOSITORY_URL}/blob/master/NOTICE`;
 
 export const FULLMAG_LICENSE =
   "FullMag is free software under the GNU General Public License, version 3 or any later version (GPL-3.0-or-later), with additional attribution terms under section 7(b) and (c). You may fork and redistribute FullMag. When distributing a fork, preserve the original authors' names and the FullMag DOI, mark the fork as modified and give the relevant date.";
