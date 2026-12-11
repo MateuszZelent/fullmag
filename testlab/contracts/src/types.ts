@@ -1719,6 +1719,9 @@ export interface FemAirboxConfig {
   readonly field_atol?: number | null;
   readonly field_rtol?: number | null;
   readonly max_dofs?: number | null;
+  readonly force?: boolean;
+  readonly optimize?: "Netgen" | "Gmsh" | "None" | null;
+  readonly optimize_iterations?: number | null;
 }
 
 export interface SolverExecutionSpec {

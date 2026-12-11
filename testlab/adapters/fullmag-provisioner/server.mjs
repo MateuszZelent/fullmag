@@ -1027,59 +1027,101 @@ export async function runProvisioner() {
     }),
   );
 
-  let lastHeartbeat = 0;
   let lastGpuProbe = Date.now();
   let lastRemoteSync = 0;
-  while (true) {
-    try {
+  let heartbeatPromise = null;
+
+  async function sendHeartbeat({ force = false } = {}) {
+    if (heartbeatPromise) {
+      if (!force) return;
+      await heartbeatPromise.catch(() => {});
+    }
+    const run = (async () => {
       const now = Date.now();
-      if (now - lastHeartbeat >= 5000) {
-        if (now - lastGpuProbe >= 15_000) {
-          gpuInfo = detectHostGpus();
-          lastGpuProbe = now;
-        }
-        const checkouts = discoverRegisteredCheckouts().map(
-          ({ frontend_container: _fc, backend_container: _bc, frontend_network: _fn, ...pub }) => pub,
-        );
-        await portalFetch("/api/provisioner/heartbeat", {
-          node_id: NODE_ID,
-          hostname: os.hostname(),
-          display_name: NODE_DISPLAY_NAME,
-          main_repo: mainRepo,
-          capabilities: [
-            "fullmag-checkout-provision",
-            "repo-suite",
-            "docker-isolated",
-            ...(gpuInfo.gpu_available ? ["gpu", "nvidia-telemetry"] : []),
-          ],
-          gpu_available: gpuInfo.gpu_available,
-          gpu_label: gpuInfo.gpu_label,
-          gpu_devices: gpuInfo.gpu_devices,
-          checkouts,
-        });
-        lastHeartbeat = now;
+      if (now - lastGpuProbe >= 15_000) {
+        gpuInfo = detectHostGpus();
+        lastGpuProbe = now;
       }
+      const checkouts = discoverRegisteredCheckouts().map(
+        ({ frontend_container: _fc, backend_container: _bc, frontend_network: _fn, ...pub }) => pub,
+      );
+      await portalFetch("/api/provisioner/heartbeat", {
+        node_id: NODE_ID,
+        hostname: os.hostname(),
+        display_name: NODE_DISPLAY_NAME,
+        main_repo: mainRepo,
+        capabilities: [
+          "fullmag-checkout-provision",
+          "repo-suite",
+          "docker-isolated",
+          ...(gpuInfo.gpu_available ? ["gpu", "nvidia-telemetry"] : []),
+        ],
+        gpu_available: gpuInfo.gpu_available,
+        gpu_label: gpuInfo.gpu_label,
+        gpu_devices: gpuInfo.gpu_devices,
+        checkouts,
+      });
+    })();
+    heartbeatPromise = run;
+    try {
+      await run;
+    } finally {
+      if (heartbeatPromise === run) {
+        heartbeatPromise = null;
+      }
+    }
+  }
 
-      if (now - lastRemoteSync >= 60_000) {
-        await publishLocalRemoteSnapshot();
-        lastRemoteSync = now;
-      }
-
-      const claimed = await portalFetch("/api/provisioner/claim", { node_id: NODE_ID });
-      if (claimed.status === 200 && claimed.data?.job) {
-        await executeProvisionJob(claimed.data.job);
-        lastHeartbeat = 0; // Immediately refresh checkout statuses after provision finishes
-        continue;
-      }
-    } catch (err) {
+  // Keep heartbeats running on an independent timer so long docker_dev.py builds never mark this node offline.
+  const rawInterval = Number(process.env.FULLMAG_PROVISIONER_HEARTBEAT_MS);
+  const heartbeatIntervalMs =
+    Number.isFinite(rawInterval) && rawInterval > 0 ? Math.max(200, rawInterval) : 5000;
+  const heartbeatTimer = setInterval(() => {
+    sendHeartbeat().catch((err) => {
       console.error(
         JSON.stringify({
-          event: "testlab.fullmag_provisioner.poll_error",
+          event: "testlab.fullmag_provisioner.heartbeat_error",
           error: err instanceof Error ? err.message : String(err),
         }),
       );
+    });
+  }, heartbeatIntervalMs);
+  heartbeatTimer.unref?.();
+
+  // Send initial heartbeat immediately before claiming jobs.
+  let initialHeartbeatDone = false;
+  try {
+    while (true) {
+      try {
+        if (!initialHeartbeatDone) {
+          await sendHeartbeat({ force: true });
+          initialHeartbeatDone = true;
+        }
+
+        const now = Date.now();
+        if (now - lastRemoteSync >= 60_000) {
+          await publishLocalRemoteSnapshot();
+          lastRemoteSync = now;
+        }
+
+        const claimed = await portalFetch("/api/provisioner/claim", { node_id: NODE_ID });
+        if (claimed.status === 200 && claimed.data?.job) {
+          await executeProvisionJob(claimed.data.job);
+          await sendHeartbeat({ force: true }); // Immediately refresh checkout statuses after provision finishes
+          continue;
+        }
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: "testlab.fullmag_provisioner.poll_error",
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }
+      await new Promise((r) => setTimeout(r, POLL_MS));
     }
-    await new Promise((r) => setTimeout(r, POLL_MS));
+  } finally {
+    clearInterval(heartbeatTimer);
   }
 }
 

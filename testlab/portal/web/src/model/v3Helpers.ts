@@ -51,15 +51,32 @@ export const DEFAULT_STUDY_AIRBOX: FemAirboxConfig = {
   field_atol: null,
   field_rtol: null,
   max_dofs: null,
+  force: false,
+  optimize: "Netgen",
+  optimize_iterations: null,
 };
 
 export function initialStudyAirbox(variants: readonly StudyVariantConfigRecord[]): FemAirboxConfig {
   const saved = variants.find((variant) => variant.enabled && variant.spec.fem_airbox)?.spec.fem_airbox
     ?? variants.find((variant) => variant.spec.fem_airbox)?.spec.fem_airbox;
-  return saved ? { ...saved, mode: saved.mode ?? "manual" } : DEFAULT_STUDY_AIRBOX;
+  return saved
+    ? {
+        ...saved,
+        mode: saved.mode ?? "manual",
+        force: Boolean(saved.force),
+        optimize: saved.optimize ?? "Netgen",
+        optimize_iterations: saved.optimize_iterations ?? null,
+      }
+    : DEFAULT_STUDY_AIRBOX;
 }
 
 export function autoAirboxIssue(airbox: FemAirboxConfig): string | null {
+  if (
+    airbox.optimize_iterations != null &&
+    (!Number.isSafeInteger(airbox.optimize_iterations) || airbox.optimize_iterations <= 0)
+  ) {
+    return "optimize_iterations musi być dodatnią liczbą całkowitą.";
+  }
   if (airbox.mode !== "auto") return null;
   const { field_atol: atol, field_rtol: rtol, max_dofs: budget } = airbox;
   if (atol != null && (!Number.isFinite(atol) || atol <= 0)) return "field_atol musi być dodatnią, skończoną liczbą.";
@@ -249,7 +266,11 @@ export function createFemPreviewRequest(
 ): FemPreviewRequest | null {
   if (!studyPy.trim()) return null;
   const defaults = Object.keys(DEFAULT_STUDY_AIRBOX) as (keyof FemAirboxConfig)[];
-  const matchesDefaults = defaults.every((key) => (airbox[key] ?? null) === DEFAULT_STUDY_AIRBOX[key]);
+  const matchesDefaults = defaults.every((key) => {
+    if (key === "force") return Boolean(airbox.force) === Boolean(DEFAULT_STUDY_AIRBOX.force);
+    if (key === "optimize") return (airbox.optimize ?? "Netgen") === DEFAULT_STUDY_AIRBOX.optimize;
+    return (airbox[key] ?? null) === (DEFAULT_STUDY_AIRBOX[key] ?? null);
+  });
   return {
     issue: autoAirboxIssue(airbox),
     cachedScript: matchesDefaults && translation?.study_py === studyPy ? translation.fem_study_py ?? null : null,
