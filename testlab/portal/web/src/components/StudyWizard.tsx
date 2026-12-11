@@ -56,6 +56,7 @@ import {
 } from "../model/v3Helpers";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
 import { Mx3ExpectReview } from "./Mx3ExpectReview";
+import { formatPolishCount } from "../model/studyStudioModel";
 
 export interface StudyWizardProps {
   readonly targetRevision: TargetRevisionSelection;
@@ -66,6 +67,20 @@ export interface StudyWizardProps {
     campaign: ComparisonCampaignRecord | null,
   ) => void;
 }
+
+const STARTER_CLEAN_MX3 = `// Wklej swój skrypt MuMax3 (.mx3) — przykład minimalnej relaksacji:
+SetGridsize(16, 16, 1)
+SetCellsize(4e-9, 4e-9, 4e-9)
+
+Msat = 800e3
+Aex = 13e-12
+alpha = 0.5
+B_ext = vector(0.05, 0, 0)
+m = uniform(0.8, 0.6, 0)
+
+Relax()
+Save(m)
+`;
 
 const PRESET_ANISENERGY_MX3 = `// MuMax3 canonical anisotropy energy conservation test (anisenergy.mx3)
 SetGridsize(32, 32, 1)
@@ -566,14 +581,12 @@ export function StudyWizard(props: StudyWizardProps) {
   const [sourceKind, setSourceKind] = useState<StudySourceKind>("mx3");
   const [stepIdx, setStepIdx] = useState(0);
 
-  // Step 1 fields
-  const [scenarioId, setScenarioId] = useState("mx3-anisenergy-study");
-  const [title, setTitle] = useState("Anisenergy — parytet MuMax3 vs Fullmag i zbieżność Δt");
-  const [goal, setGoal] = useState(
-    "Weryfikacja zachowania energii anizotropii (α=1 → α=0) i parytetu MuMax3 względem FDM/FEM.",
-  );
-  const [studyFamily, setStudyFamily] = useState("anisotropy_energy");
-  const [mx3Source, setMx3Source] = useState(PRESET_ANISENERGY_MX3);
+  // Step 1 fields — clean starter (user can load canonical presets with 1 click)
+  const [scenarioId, setScenarioId] = useState("");
+  const [title, setTitle] = useState("");
+  const [goal, setGoal] = useState("");
+  const [studyFamily, setStudyFamily] = useState("mumax_parity");
+  const [mx3Source, setMx3Source] = useState(STARTER_CLEAN_MX3);
   const [studyPy, setStudyPy] = useState("");
   const [observablesPy, setObservablesPy] = useState("");
   const [showStep1CompareMx3, setShowStep1CompareMx3] = useState(false);
@@ -581,8 +594,10 @@ export function StudyWizard(props: StudyWizardProps) {
   const [mumax3IncludeSweep, setMumax3IncludeSweep] = useState(false);
   const [mumax3ForceRerun, setMumax3ForceRerun] = useState(false);
 
-  // Expected assertion criteria (supports multiple expect() / expectv() entries)
-  const [criteria, setCriteria] = useState<WizardCriterionDraft[]>([]);
+  // Expected assertion criteria (supports multiple expect() / expectv() entries and MuMax3 Oracle)
+  const [criteria, setCriteria] = useState<WizardCriterionDraft[]>(() =>
+    appendWizardOraclePreset([], "m_average", STARTER_CLEAN_MX3),
+  );
 
   const showCriterionSource = sourceKind === "mx3" || criteria.some((row) => row.mode === "oracle_mumax3");
 
@@ -598,7 +613,7 @@ export function StudyWizard(props: StudyWizardProps) {
   // Step 3: Solver variants, Planner capabilities, Airbox & Sweep
   const [capabilities, setCapabilities] = useState<PlannerCapabilityCell[]>([]);
   const [variants, setVariants] = useState<StudyVariantConfigRecord[]>(createDefaultStudyVariants);
-  const [sweepPreset, setSweepPreset] = useState<SweepPresetId>("dt_fs");
+  const [sweepPreset, setSweepPreset] = useState<SweepPresetId>("single");
   const [airbox, setAirbox] = useState<FemAirboxConfig>(DEFAULT_STUDY_AIRBOX);
   const [activeScriptVariantId, setActiveScriptVariantId] = useState<string>("fdm-cpu-fp64");
   const [wizardScriptViewMode, setWizardScriptViewMode] = useState<"single" | "compare">("single");
@@ -776,13 +791,26 @@ export function StudyWizard(props: StudyWizardProps) {
     }
   };
 
-  const applyPreset = (preset: "anisenergy" | "regional_exchange") => {
+  const applyPreset = (preset: "clean" | "anisenergy" | "regional_exchange") => {
     invalidateTranslation();
     setStepIdx(0);
     setRenderedPlan(null);
     setTranslateError(null);
     setShowStep1CompareMx3(false);
-    if (preset === "anisenergy") {
+    if (preset === "clean") {
+      setSourceKind("mx3");
+      setScenarioId("");
+      setTitle("");
+      setGoal("");
+      setStudyFamily("mumax_parity");
+      setMx3Source(STARTER_CLEAN_MX3);
+      setStudyPy("");
+      setObservablesPy("");
+      setIncludeMumax3Oracle(true);
+      setSweepPreset("single");
+      setCriteria(appendWizardOraclePreset([], "m_average", STARTER_CLEAN_MX3));
+      setTranslation(null);
+    } else if (preset === "anisenergy") {
       setSourceKind("mx3");
       setScenarioId("mx3-anisenergy-study");
       setTitle("Anisenergy — parytet MuMax3 vs Fullmag i zbieżność Δt");
@@ -896,9 +924,15 @@ export function StudyWizard(props: StudyWizardProps) {
     setSubmitError(null);
     try {
       if (airboxIssue) throw new Error(airboxIssue);
-      const cleanId = scenarioId.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
+      const rawIdSource = scenarioId.trim() || title.trim();
+      const cleanId = rawIdSource
+        .normalize("NFKD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "-")
+        .replace(/^-+|-+$/g, "");
       if (!cleanId) {
-        throw new Error("Podaj poprawny identyfikator badania (scenario_id).");
+        throw new Error("Podaj identyfikator badania (scenario_id) lub jego tytuł w kroku Źródło.");
       }
 
       let effectiveStudyPy = studyPy;
@@ -1098,6 +1132,17 @@ export function StudyWizard(props: StudyWizardProps) {
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             <button
               type="button"
+              className="fm-button fm-button--ghost"
+              style={{ fontSize: 11.5, paddingInline: 9 }}
+              disabled={submitting}
+              onClick={() => applyPreset("clean")}
+              data-testid="wizard-preset-clean"
+            >
+              <RotateCcw size={12} aria-hidden="true" />
+              <span>Czysty szablon</span>
+            </button>
+            <button
+              type="button"
               className="fm-button fm-button--secondary"
               style={{ fontSize: 11.5, paddingInline: 10 }}
               disabled={submitting}
@@ -1140,7 +1185,7 @@ export function StudyWizard(props: StudyWizardProps) {
                     <span className="tl-wizard-step-num">
                       {isDone ? <CheckCircle2 size={13} aria-hidden="true" /> : st.number}
                     </span>
-                    <span>{st.shortLabel}</span>
+                    <span>{st.shortLabel.replace(/^\d+\.\s*/, "")}</span>
                   </button>
                 </li>
               );
@@ -1272,6 +1317,7 @@ export function StudyWizard(props: StudyWizardProps) {
                 <input
                   id="wiz-id"
                   className="tl-input tl-input--mono"
+                  placeholder="np. mx3-relax-parity-demo"
                   value={scenarioId}
                   onChange={(e) => setScenarioId(e.target.value)}
                 />
@@ -1300,6 +1346,7 @@ export function StudyWizard(props: StudyWizardProps) {
                 <input
                   id="wiz-title"
                   className="tl-input"
+                  placeholder="np. Relaksacja 16×16×1 — parytet MuMax3 vs Fullmag FDM/FEM"
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                 />
@@ -1311,6 +1358,7 @@ export function StudyWizard(props: StudyWizardProps) {
                 <input
                   id="wiz-goal"
                   className="tl-input"
+                  placeholder="np. Porównanie końcowej magnetyzacji m.average() z MuMax3 Oracle dla FDM/FEM"
                   value={goal}
                   onChange={(e) => setGoal(e.target.value)}
                 />
@@ -1490,11 +1538,12 @@ export function StudyWizard(props: StudyWizardProps) {
               </div>
               {criteria.length === 0 ? (
                 <p style={{ margin: 0, fontSize: 11.5, color: "var(--fm-text-muted)" }}>
-                  Brak kryteriów liczbowych — badanie sprawdzi wyłącznie poprawne zakończenie solvera (<code>solver.completed</code>).
+                  Dodaj co najmniej jedno kryterium liczbowe (np. kliknij „m.average() z MuMax3” powyżej)
+                  albo użyj <code>expect(...)</code> w skrypcie <code>.mx3</code>.
                 </p>
               ) : (
-                <div className="tl-table-scroll" tabIndex={0} role="region" aria-label="Kryteria liczbowe badania">
-                  <table className="tl-table">
+                <div className="tl-criteria-table-wrap" tabIndex={0} role="region" aria-label="Kryteria liczbowe badania">
+                  <table className="tl-table tl-criteria-table">
                     <thead>
                       <tr>
                         {showCriterionSource ? <th scope="col">Źródło wzorca</th> : null}
@@ -1510,7 +1559,7 @@ export function StudyWizard(props: StudyWizardProps) {
                       {criteria.map((row, idx) => (
                         <tr key={`${row.id}-${idx}`} data-testid={`wizard-criterion-row-${idx}`}>
                           {showCriterionSource ? (
-                            <td style={{ width: 136 }}>
+                            <td data-label="Źródło wzorca">
                               <select
                                 aria-label={`Źródło kryterium ${idx + 1}`}
                                 className="tl-select"
@@ -1533,7 +1582,7 @@ export function StudyWizard(props: StudyWizardProps) {
                               </select>
                             </td>
                           ) : null}
-                          <td>
+                          <td data-label="Obserwabla (pole)">
                             <input
                               aria-label={`Obserwabla kryterium ${idx + 1}`}
                               className="tl-input tl-input--mono"
@@ -1553,7 +1602,7 @@ export function StudyWizard(props: StudyWizardProps) {
                               </div>
                             ) : null}
                           </td>
-                          <td style={{ width: 130 }}>
+                          <td data-label="Wartość oczekiwana">
                             {row.mode === "oracle_mumax3" ? (
                               <span className="tl-pill tl-pill--solver" style={{ fontSize: 10.5 }}>
                                 Z MuMax3 (.ovf)
@@ -1561,32 +1610,32 @@ export function StudyWizard(props: StudyWizardProps) {
                             ) : (
                               <input
                                 aria-label={`Wartość oczekiwana kryterium ${idx + 1}`}
-                                className="tl-input tl-input--mono"
+                                className="tl-input tl-input--mono tl-input--numeric"
                                 style={{ height: 28, fontSize: 11.5 }}
                                 value={row.expectedValue}
                                 onChange={(e) => updateCriterion(idx, { expectedValue: e.target.value })}
                               />
                             )}
                           </td>
-                          <td style={{ width: 100 }}>
+                          <td data-label="atol">
                             <input
                               aria-label={`atol kryterium ${idx + 1}`}
-                              className="tl-input tl-input--mono"
+                              className="tl-input tl-input--mono tl-input--numeric"
                               style={{ height: 28, fontSize: 11.5 }}
                               value={row.atol}
                               onChange={(e) => updateCriterion(idx, { atol: e.target.value })}
                             />
                           </td>
-                          <td style={{ width: 88 }}>
+                          <td data-label="rtol">
                             <input
                               aria-label={`rtol kryterium ${idx + 1}`}
-                              className="tl-input tl-input--mono"
+                              className="tl-input tl-input--mono tl-input--numeric"
                               style={{ height: 28, fontSize: 11.5 }}
                               value={row.rtol}
                               onChange={(e) => updateCriterion(idx, { rtol: e.target.value })}
                             />
                           </td>
-                          <td style={{ width: 72 }}>
+                          <td data-label="Jedn. SI">
                             <input
                               aria-label={`Jednostka kryterium ${idx + 1}`}
                               className="tl-input tl-input--mono"
@@ -1595,7 +1644,7 @@ export function StudyWizard(props: StudyWizardProps) {
                               onChange={(e) => updateCriterion(idx, { unit: e.target.value })}
                             />
                           </td>
-                          <td style={{ width: 36 }}>
+                          <td data-label="Akcje" className="tl-criteria-actions-cell">
                             <button
                               type="button"
                               className="fm-button fm-button--ghost"
@@ -1736,7 +1785,7 @@ export function StudyWizard(props: StudyWizardProps) {
                             {row.sourceLabel ?? row.id}
                             {wizardCriterionIssue(row, sourceKind) ? <div className="tl-field-help">{wizardCriterionIssue(row, sourceKind)}</div> : null}
                           </td>
-                          <td>
+                          <td data-label="Obserwabla (pole)">
                             <input
                               aria-label={`Obserwabla kroku translacji ${idx + 1}`}
                               className="tl-input tl-input--mono"
@@ -1878,8 +1927,21 @@ export function StudyWizard(props: StudyWizardProps) {
             <div className="tl-wizard-summary-strip">
               <span className="tl-pill tl-pill--solver" data-testid="wizard-sim-counter">
                 <Layers size={12} aria-hidden="true" />
-                Zaplanowano symulacji:{" "}
-                <strong>{renderedPlan?.runnable_simulations ?? variants.filter((v) => v.enabled).length}</strong>
+                Zaplanowano:{" "}
+                <strong>
+                  {formatPolishCount(
+                    renderingPlan
+                      ? variants.filter((v) => v.enabled).length *
+                          Math.max(1, SWEEP_PRESETS[sweepPreset].points.length) +
+                          (sourceKind === "mx3" && (includeMumax3Oracle || criteria.some((c) => c.mode === "oracle_mumax3"))
+                            ? mumax3IncludeSweep
+                              ? Math.max(1, SWEEP_PRESETS[sweepPreset].points.length)
+                              : 1
+                            : 0)
+                      : (renderedPlan?.runnable_simulations ?? variants.filter((v) => v.enabled).length),
+                    ["symulację", "symulacje", "symulacji"],
+                  )}
+                </strong>
               </span>
               {sourceKind === "mx3" && includeMumax3Oracle ? (
                 <span className="tl-pill tl-pill--warn">MuMax3 Oracle aktywny</span>
@@ -2403,7 +2465,8 @@ export function StudyWizard(props: StudyWizardProps) {
                   <span key={`${ws.environment_id}-${ws.worker_hint}`} className="tl-pill">
                     <Server size={12} aria-hidden="true" />
                     <span>
-                      {ws.worker_hint}: <strong>{ws.job_count}</strong> zadań
+                      {ws.worker_hint}:{" "}
+                      <strong>{formatPolishCount(ws.job_count, ["zadanie", "zadania", "zadań"])}</strong>
                     </span>
                   </span>
                 ))}

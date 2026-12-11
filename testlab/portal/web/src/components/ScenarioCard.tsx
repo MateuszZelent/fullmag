@@ -6,8 +6,10 @@ import {
   FileCode2,
   FileDiff,
   FilePlus2,
+  FlaskConical,
   FolderGit2,
   GitBranch,
+  GitCommitHorizontal,
   History,
   ListChecks,
   Network,
@@ -20,6 +22,7 @@ import {
 import { useEffect, useState } from "react";
 
 import type {
+  CampaignDagNodeRecord,
   ComparisonCampaignRecord,
   EnvironmentRecord,
   LabRunRecord,
@@ -31,6 +34,12 @@ import type {
   ScenarioVersionRecord,
 } from "@testlab/contracts";
 import { testlabApi, type RemoteStatusResponse } from "../api/client";
+import type { StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
+import {
+  defaultStudyFocusForSubTab,
+  studyFocusToDefinitionSection,
+  type StudyNodeFocus,
+} from "../model/studyStudioModel";
 import {
   evidenceTierLabel,
   isValidCommitSha,
@@ -41,7 +50,6 @@ import {
   type TargetRevisionSelection,
 } from "../model/v2Helpers";
 import { isPhysicalSolverStudy } from "../model/v3Helpers";
-import type { StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
 import { CheckoutHistoryTab } from "./CheckoutHistoryTab";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ConvergenceChartsView } from "./ConvergenceChartsView";
@@ -67,6 +75,8 @@ export interface ScenarioCardProps {
   readonly selectedVersionId: string | null;
   readonly activeSubTab: ScenarioCardSubTab;
   readonly onSelectSubTab: (tab: ScenarioCardSubTab) => void;
+  readonly studyFocus?: StudyNodeFocus;
+  readonly onSelectStudyFocus?: (focus: StudyNodeFocus) => void;
   readonly onSelectVersion: (versionId: string) => void;
   readonly onEditAsNewVersion: () => void;
   readonly onEnqueueRun: (versionId: string) => void;
@@ -78,6 +88,11 @@ export interface ScenarioCardProps {
   readonly onRollbackVersion?: () => void;
   readonly onDeleteScenario?: (scenarioId: string) => void;
   readonly onOpenYamlTab: () => void;
+  readonly onOpenRevisionInspector?: () => void;
+  readonly onLiveDraftChange?: (draft: StudyLiveScriptDraft | null) => void;
+  readonly onOracleStatusChange?: (status: "ready" | "running" | "missing" | null) => void;
+  readonly onCampaignsLoaded?: (campaigns: readonly ComparisonCampaignRecord[]) => void;
+  readonly onSelectDagNode?: (node: CampaignDagNodeRecord | null) => void;
   readonly queueing: boolean;
   readonly historyRefreshNonce?: number;
   readonly campaignRefreshNonce?: number;
@@ -116,6 +131,23 @@ function qualificationLabel(status: ScenarioVersionRecord["qualification_status"
   }
 }
 
+function formatCompactRevisionLabel(
+  rev: TargetRevisionSelection,
+  remoteStatus: RemoteStatusResponse | null,
+): string {
+  if (rev.kind === "latest_remote_master") {
+    const sha = remoteStatus?.master?.commit_sha?.slice(0, 7);
+    return sha ? `origin/master@${sha}` : "origin/master";
+  }
+  if (rev.kind === "branch") {
+    return rev.refName || "master";
+  }
+  if (rev.kind === "commit_sha") {
+    return rev.commitSha ? `SHA ${rev.commitSha.slice(0, 8)}` : "SHA (brak)";
+  }
+  return rev.checkoutId ? `Worktree: ${rev.checkoutId}` : "Worktree";
+}
+
 function summarizeAssertion(a: ScenarioAssertion): string {
   switch (a.kind) {
     case "ui.visible":
@@ -148,6 +180,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
 
   useEffect(() => {
     setLiveScriptDraft(null);
+    props.onLiveDraftChange?.(null);
   }, [scenario.scenario_id, version.version_id]);
 
   useEffect(() => {
@@ -214,6 +247,30 @@ export function ScenarioCard(props: ScenarioCardProps) {
       ? props.targetRevision.refName || "master"
       : "origin/master";
 
+  const activeFocus: StudyNodeFocus =
+    props.studyFocus ?? defaultStudyFocusForSubTab(effectiveSubTab, isPhysical, hasMx3InStudy);
+
+  const handleSelectFocus = (nextFocus: StudyNodeFocus) => {
+    if (props.onSelectStudyFocus) {
+      props.onSelectStudyFocus(nextFocus);
+    } else if (nextFocus.kind === "variants") {
+      props.onSelectSubTab("variants");
+    } else if (nextFocus.kind === "dag") {
+      props.onSelectSubTab("dag");
+    } else if (nextFocus.kind === "results") {
+      props.onSelectSubTab("results");
+    } else if (nextFocus.kind === "history") {
+      props.onSelectSubTab("history");
+    } else {
+      props.onSelectSubTab("definition");
+    }
+  };
+
+  const handleDraftChange = (draft: StudyLiveScriptDraft | null) => {
+    setLiveScriptDraft(draft);
+    props.onLiveDraftChange?.(draft);
+  };
+
   const handleCopyYaml = async () => {
     try {
       await navigator.clipboard.writeText(version.manifest_yaml);
@@ -224,152 +281,261 @@ export function ScenarioCard(props: ScenarioCardProps) {
     }
   };
 
+  const definitionSectionMode = isPhysical
+    ? studyFocusToDefinitionSection(activeFocus)
+    : "all";
+
   return (
-    <div data-testid="scenario-card" data-scenario-id={scenario.scenario_id}>
-      <div className="tl-surface-card">
-        {isPhysical ? (
-          <div className="tl-study-compact-header" data-testid="physical-study-header">
-            <div className="tl-study-compact-header__top">
-              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, minWidth: 0 }}>
-                <span className="tl-pill tl-pill--solver tl-pill--mono">
-                  {hasMx3InStudy ? "MuMax3 (.mx3)" : "Python Fullmag"}
+    <div
+      className="tl-study-stage"
+      data-testid="scenario-card"
+      data-scenario-id={scenario.scenario_id}
+    >
+      {isPhysical ? (
+        /* Sleek Single-Band Study Studio Header (TargetRevisionBar lives in Right Inspector!) */
+        <div className="tl-studio-header" data-testid="physical-study-header">
+          <div className="tl-studio-header__row">
+            <div className="tl-studio-header__identity">
+              <span className="tl-pill tl-pill--solver tl-pill--mono">
+                {hasMx3InStudy ? "MuMax3 (.mx3)" : "Python Fullmag"}
+              </span>
+              <h2 className="tl-studio-header__title" title={version.manifest.title}>
+                {version.manifest.title}
+              </h2>
+              <select
+                className="tl-select tl-input--mono tl-studio-header__ver"
+                aria-label="Wybierz wersję badania"
+                data-testid="scenario-card-version"
+                value={version.version_id}
+                onChange={(e) => props.onSelectVersion(e.target.value)}
+              >
+                {scenario.versions.map((v) => (
+                  <option key={v.version_id} value={v.version_id}>
+                    v{v.version_number}
+                    {scenario.active_version_id === v.version_id ? " · Aktywna" : ""}
+                  </option>
+                ))}
+              </select>
+              <span
+                className={`tl-pill ${
+                  version.qualification_status === "qualified"
+                    ? "tl-pill--ok"
+                    : version.qualification_status === "rejected"
+                      ? "tl-pill--danger"
+                      : version.qualification_status === "pending_verification"
+                        ? "tl-pill--warn"
+                        : ""
+                }`}
+                data-testid="scenario-qualification-badge"
+              >
+                {qualificationLabel(version.qualification_status)}
+              </span>
+              {isActiveVersion ? (
+                <span className="tl-pill tl-pill--ok" data-testid="scenario-active-badge">
+                  Aktywna
                 </span>
-                <select
-                  className="tl-select tl-input--mono"
-                  style={{ width: "auto", minWidth: 112, height: 24, fontSize: 11.5 }}
-                  aria-label="Wybierz wersję badania"
-                  data-testid="scenario-card-version"
-                  value={version.version_id}
-                  onChange={(e) => props.onSelectVersion(e.target.value)}
-                >
-                  {scenario.versions.map((v) => (
-                    <option key={v.version_id} value={v.version_id}>
-                      v{v.version_number}
-                      {scenario.active_version_id === v.version_id ? " · Aktywna" : ""}
-                    </option>
-                  ))}
-                </select>
-                <span
-                  className={`tl-pill ${
-                    version.qualification_status === "qualified"
-                      ? "tl-pill--ok"
-                      : version.qualification_status === "rejected"
-                        ? "tl-pill--danger"
-                        : version.qualification_status === "pending_verification"
-                          ? "tl-pill--warn"
-                          : ""
-                  }`}
-                  data-testid="scenario-qualification-badge"
-                >
-                  {qualificationLabel(version.qualification_status)}
+              ) : null}
+            </div>
+
+            <div className="tl-studio-header__actions">
+              <button
+                type="button"
+                className="tl-revision-chip"
+                title="Zmień cel rewizji (origin/master, gałąź, SHA lub worktree) w Prawym Inspektorze"
+                onClick={() => props.onOpenRevisionInspector?.()}
+                data-testid="study-header-revision-chip"
+              >
+                <GitCommitHorizontal size={12} aria-hidden="true" />
+                <span className="tl-mono">
+                  {formatCompactRevisionLabel(props.targetRevision, props.remoteStatus)}
                 </span>
-                {isActiveVersion ? (
-                  <span className="tl-pill tl-pill--ok" data-testid="scenario-active-badge">
-                    Aktywna
+                {props.targetRevision.forceRerun ? (
+                  <span className="tl-pill tl-pill--warn" style={{ height: 16, fontSize: 9.5 }}>
+                    bez cache
                   </span>
                 ) : null}
-              </div>
+              </button>
 
-              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="fm-button fm-button--ghost"
+                style={{ minHeight: 26, paddingInline: 8, fontSize: 11.5 }}
+                onClick={() => setShowDiff((prev) => !prev)}
+                data-testid="card-toggle-diff-btn"
+              >
+                <FileDiff size={12} aria-hidden="true" />
+                <span>{showDiff ? "Ukryj Diff" : "Diff"}</span>
+              </button>
+              <button
+                type="button"
+                className="fm-button fm-button--ghost"
+                style={{ minHeight: 26, paddingInline: 8, fontSize: 11.5 }}
+                onClick={props.onOpenYamlTab}
+              >
+                <FileCode2 size={12} aria-hidden="true" />
+                <span>YAML</span>
+              </button>
+              {props.onActivateVersion &&
+              version.qualification_status === "qualified" &&
+              !isActiveVersion ? (
+                <button
+                  type="button"
+                  className="fm-button fm-button--primary"
+                  style={{ minHeight: 26, paddingInline: 10, fontSize: 11.5 }}
+                  disabled={props.queueing}
+                  onClick={() => props.onActivateVersion?.(version.version_id, criteriaApproved)}
+                  data-testid="card-activate-version-btn"
+                >
+                  <CheckCircle2 size={12} aria-hidden="true" />
+                  <span>Aktywuj</span>
+                </button>
+              ) : null}
+              {props.onRollbackVersion && canRollback ? (
                 <button
                   type="button"
                   className="fm-button fm-button--ghost"
                   style={{ minHeight: 26, paddingInline: 8, fontSize: 11.5 }}
-                  onClick={() => setShowDiff((prev) => !prev)}
-                  data-testid="card-toggle-diff-btn"
+                  disabled={props.queueing}
+                  onClick={() => props.onRollbackVersion?.()}
+                  data-testid="card-rollback-version-btn"
                 >
-                  <FileDiff size={12} aria-hidden="true" />
-                  <span>{showDiff ? "Ukryj Diff" : "Diff"}</span>
+                  <RotateCcw size={12} aria-hidden="true" />
+                  <span>Cofnij</span>
                 </button>
+              ) : null}
+              {props.onDeleteScenario ? (
                 <button
                   type="button"
                   className="fm-button fm-button--ghost"
-                  style={{ minHeight: 26, paddingInline: 8, fontSize: 11.5 }}
-                  onClick={props.onOpenYamlTab}
+                  style={{ minHeight: 26, paddingInline: 8, fontSize: 11.5, color: "var(--fm-danger-text, #ef4444)" }}
+                  disabled={props.queueing}
+                  title="Usuń badanie i jego historię uruchomień"
+                  data-testid="card-delete-scenario-btn"
+                  onClick={() => setDeleteConfirmOpen(true)}
                 >
-                  <FileCode2 size={12} aria-hidden="true" />
-                  <span>YAML</span>
+                  <Trash2 size={12} aria-hidden="true" />
+                  <span>Usuń</span>
                 </button>
-                {props.onActivateVersion &&
-                version.qualification_status === "qualified" &&
-                !isActiveVersion ? (
-                  <button
-                    type="button"
-                    className="fm-button fm-button--primary"
-                    style={{ minHeight: 26, paddingInline: 10, fontSize: 11.5 }}
-                    disabled={props.queueing}
-                    onClick={() => props.onActivateVersion?.(version.version_id, criteriaApproved)}
-                    data-testid="card-activate-version-btn"
-                  >
-                    <CheckCircle2 size={12} aria-hidden="true" />
-                    <span>Aktywuj</span>
-                  </button>
-                ) : null}
-                {props.onRollbackVersion && canRollback ? (
-                  <button
-                    type="button"
-                    className="fm-button fm-button--ghost"
-                    style={{ minHeight: 26, paddingInline: 8, fontSize: 11.5 }}
-                    disabled={props.queueing}
-                    onClick={() => props.onRollbackVersion?.()}
-                    data-testid="card-rollback-version-btn"
-                  >
-                    <RotateCcw size={12} aria-hidden="true" />
-                    <span>Cofnij</span>
-                  </button>
-                ) : null}
-                {props.onDeleteScenario ? (
-                  <button
-                    type="button"
-                    className="fm-button fm-button--ghost"
-                    style={{ minHeight: 26, paddingInline: 8, fontSize: 11.5, color: "var(--fm-danger-text, #ef4444)" }}
-                    disabled={props.queueing}
-                    title="Usuń badanie i jego historię uruchomień"
-                    data-testid="card-delete-scenario-btn"
-                    onClick={() => setDeleteConfirmOpen(true)}
-                  >
-                    <Trash2 size={12} aria-hidden="true" />
-                    <span>Usuń</span>
-                  </button>
-                ) : null}
-              </div>
-            </div>
-
-            <h2 className="tl-surface-card__title" style={{ marginTop: 6 }}>
-              {version.manifest.title}
-            </h2>
-            <p className="tl-surface-card__subtitle" style={{ marginTop: 2 }}>
-              {version.goal}
-            </p>
-
-            {scenario.freshness &&
-            (scenario.freshness.status === "needs_rerun" ||
-              scenario.freshness.status === "stale_unrelated") ? (
-              <div style={{ marginTop: 8 }}>
-                <FreshnessBadge
-                  freshness={scenario.freshness}
-                  variant="banner"
-                  busy={props.queueing}
-                  onRerunCurrentHead={() => props.onSelectSubTab("variants")}
-                />
-              </div>
-            ) : null}
-
-            <div className="tl-card-toolbar" style={{ marginTop: 8 }}>
-              <TargetRevisionBar
-                value={props.targetRevision}
-                onChange={props.onChangeTargetRevision}
-                remoteStatus={props.remoteStatus}
-                syncingRemote={props.syncingRemote}
-                onSyncRemote={props.onSyncRemote}
-                nodes={props.nodes}
-                checkouts={props.checkouts ?? []}
-                compact
-                hideExecutionControls
-              />
+              ) : null}
             </div>
           </div>
-        ) : (
+
+          {scenario.freshness &&
+          (scenario.freshness.status === "needs_rerun" ||
+            scenario.freshness.status === "stale_unrelated") ? (
+            <div style={{ marginTop: 6 }}>
+              <FreshnessBadge
+                freshness={scenario.freshness}
+                variant="banner"
+                busy={props.queueing}
+                onRerunCurrentHead={() => handleSelectFocus({ kind: "variants" })}
+              />
+            </div>
+          ) : null}
+
+          {/* Slim Study Quick-Strip (synchronized with Left Study Tree; smooth scroll fade on narrow containers) */}
+          <div
+            className="tl-subtabs-bar tl-subtabs-bar--slim"
+            role="tablist"
+            aria-label="Sekcje robocze badania"
+          >
+            <button
+              type="button"
+              role="tab"
+              className="tl-center-tab"
+              aria-selected={
+                effectiveSubTab === "definition" && definitionSectionMode === "scripts"
+              }
+              onClick={() =>
+                handleSelectFocus(hasMx3InStudy ? { kind: "source_mx3" } : { kind: "script_base" })
+              }
+              data-testid="scenario-subtab-definition"
+            >
+              <FileCode2 size={13} aria-hidden="true" />
+              <span>Skrypty</span>
+            </button>
+            {hasMx3InStudy ? (
+              <button
+                type="button"
+                role="tab"
+                className="tl-center-tab"
+                aria-selected={
+                  effectiveSubTab === "definition" && definitionSectionMode === "oracle"
+                }
+                onClick={() => handleSelectFocus({ kind: "oracle" })}
+                data-testid="scenario-subtab-oracle"
+              >
+                <FlaskConical size={13} aria-hidden="true" />
+                <span>MuMax3</span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              role="tab"
+              className="tl-center-tab"
+              aria-selected={
+                effectiveSubTab === "definition" && definitionSectionMode === "criteria"
+              }
+              onClick={() => handleSelectFocus({ kind: "criteria" })}
+              data-testid="scenario-subtab-criteria"
+            >
+              <ListChecks size={13} aria-hidden="true" />
+              <span>
+                Kryteria (
+                {liveScriptDraft?.versionId === version.version_id
+                  ? liveScriptDraft.assertionRows.length
+                  : version.manifest.assertions.length}
+                )
+              </span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tl-center-tab"
+              aria-selected={effectiveSubTab === "variants"}
+              onClick={() => handleSelectFocus({ kind: "variants" })}
+              data-testid="scenario-subtab-variants"
+            >
+              <SlidersHorizontal size={13} aria-hidden="true" />
+              <span>Warianty</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tl-center-tab"
+              aria-selected={effectiveSubTab === "dag"}
+              onClick={() => handleSelectFocus({ kind: "dag", nodeId: null })}
+              data-testid="scenario-subtab-dag"
+            >
+              <Network size={13} aria-hidden="true" />
+              <span>Graf</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tl-center-tab"
+              aria-selected={effectiveSubTab === "results"}
+              onClick={() => handleSelectFocus({ kind: "results", subView: "trajectories" })}
+              data-testid="scenario-subtab-results"
+            >
+              <Activity size={13} aria-hidden="true" />
+              <span>Wyniki</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="tl-center-tab"
+              aria-selected={effectiveSubTab === "history"}
+              onClick={() => handleSelectFocus({ kind: "history" })}
+              data-testid="scenario-subtab-history"
+            >
+              <GitBranch size={13} aria-hidden="true" />
+              <span>Historia</span>
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="tl-surface-card">
           <div className="tl-surface-card__header">
             <div style={{ minWidth: 0 }}>
               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
@@ -415,11 +581,6 @@ export function ScenarioCard(props: ScenarioCardProps) {
                     Aktywna
                   </span>
                 ) : null}
-                {scenario.catalog_managed ? (
-                  <span className="tl-pill tl-pill--mono" title="Zarządzany deklaratywnie przez testlab/catalog/repo-suites.json">
-                    katalog repo
-                  </span>
-                ) : null}
               </div>
 
               <h2 className="tl-surface-card__title" style={{ marginTop: 8 }}>
@@ -428,7 +589,6 @@ export function ScenarioCard(props: ScenarioCardProps) {
               <p className="tl-surface-card__subtitle">{version.goal}</p>
             </div>
 
-            {/* Continuous Remote Freshness & Impact Banner (RED when directly impacted!) */}
             <FreshnessBadge
               freshness={scenario.freshness}
               variant="banner"
@@ -436,7 +596,6 @@ export function ScenarioCard(props: ScenarioCardProps) {
               onRerunCurrentHead={() => props.onRunCurrentBranch(version.version_id)}
             />
 
-            {/* Always-visible Target Revision Bar (4 equal modes: master / branch / SHA / worktree) */}
             <div className="tl-card-toolbar">
               <TargetRevisionBar
                 value={props.targetRevision}
@@ -487,7 +646,6 @@ export function ScenarioCard(props: ScenarioCardProps) {
                   <FileDiff size={13} aria-hidden="true" />
                   <span>{showDiff ? "Ukryj Diff" : "Diff wersji"}</span>
                 </button>
-
                 {props.onVerifyVersion && hasExecutablePackage ? (
                   <button
                     type="button"
@@ -501,7 +659,6 @@ export function ScenarioCard(props: ScenarioCardProps) {
                     <span>Kwalifikuj (3×)</span>
                   </button>
                 ) : null}
-
                 {props.onActivateVersion &&
                 version.qualification_status === "qualified" &&
                 !isActiveVersion ? (
@@ -517,7 +674,6 @@ export function ScenarioCard(props: ScenarioCardProps) {
                     <span>Aktywuj wersję</span>
                   </button>
                 ) : null}
-
                 {props.onRollbackVersion && canRollback ? (
                   <button
                     type="button"
@@ -531,7 +687,6 @@ export function ScenarioCard(props: ScenarioCardProps) {
                     <span>Cofnij</span>
                   </button>
                 ) : null}
-
                 {props.onDeleteScenario ? (
                   <button
                     type="button"
@@ -553,68 +708,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
               </div>
             </div>
           </div>
-        )}
 
-        {/* Sub-tab navigation synced to URL (?scenario=<id>&tab=<subtab>) */}
-        {isPhysical ? (
-          <div className="tl-subtabs-bar" role="tablist" aria-label="Etapy pracy z badaniem fizycznym">
-            <button
-              type="button"
-              role="tab"
-              className="tl-center-tab"
-              aria-selected={effectiveSubTab === "definition"}
-              onClick={() => props.onSelectSubTab("definition")}
-              data-testid="scenario-subtab-definition"
-            >
-              <FileCode2 size={13} aria-hidden="true" />
-              <span>{hasMx3InStudy ? "1. Skrypt i translacja" : "1. Skrypt badania"}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="tl-center-tab"
-              aria-selected={effectiveSubTab === "variants"}
-              onClick={() => props.onSelectSubTab("variants")}
-              data-testid="scenario-subtab-variants"
-            >
-              <SlidersHorizontal size={13} aria-hidden="true" />
-              <span>2. Warianty FDM/FEM i start</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="tl-center-tab"
-              aria-selected={effectiveSubTab === "dag"}
-              onClick={() => props.onSelectSubTab("dag")}
-              data-testid="scenario-subtab-dag"
-            >
-              <Network size={13} aria-hidden="true" />
-              <span>3. Graf i postęp</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="tl-center-tab"
-              aria-selected={effectiveSubTab === "results"}
-              onClick={() => props.onSelectSubTab("results")}
-              data-testid="scenario-subtab-results"
-            >
-              <Activity size={13} aria-hidden="true" />
-              <span>4. Wyniki i zbieżność</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="tl-center-tab"
-              aria-selected={effectiveSubTab === "history"}
-              onClick={() => props.onSelectSubTab("history")}
-              data-testid="scenario-subtab-history"
-            >
-              <GitBranch size={13} aria-hidden="true" />
-              <span>5. Historia (A/B)</span>
-            </button>
-          </div>
-        ) : (
           <div className="tl-subtabs-bar" role="tablist" aria-label="Zakładki karty scenariusza">
             <button
               type="button"
@@ -674,8 +768,8 @@ export function ScenarioCard(props: ScenarioCardProps) {
               <span>Manifest YAML</span>
             </button>
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {showDiff && diff ? (
         <div className="tl-surface-card" data-testid="version-diff-panel">
@@ -734,13 +828,15 @@ export function ScenarioCard(props: ScenarioCardProps) {
           onCampaignLaunched={(campaign) => {
             props.onSelectCampaignId?.(campaign.campaign_id);
             props.onCampaignCreated?.(campaign);
-            props.onSelectSubTab("dag");
+            handleSelectFocus({ kind: "dag", nodeId: null });
           }}
           onVersionCreated={(updated, newVersionId) => {
-            setLiveScriptDraft(null);
+            handleDraftChange(null);
             props.onScenarioUpdated?.(updated, newVersionId);
           }}
-          onOpenDefinition={() => props.onSelectSubTab("definition")}
+          onOpenDefinition={() =>
+            handleSelectFocus(hasMx3InStudy ? { kind: "source_mx3" } : { kind: "script_base" })
+          }
         />
       ) : effectiveSubTab === "dag" ? (
         <SweepDagGraph
@@ -748,34 +844,53 @@ export function ScenarioCard(props: ScenarioCardProps) {
           version={version}
           selectedCampaignId={props.selectedCampaignId ?? null}
           onSelectCampaignId={props.onSelectCampaignId ?? NOOP_SELECT_CAMPAIGN}
+          selectedNodeIdOverride={activeFocus.kind === "dag" ? (activeFocus.nodeId ?? null) : null}
+          onSelectNode={(node) => {
+            props.onSelectDagNode?.(node);
+            if (node && activeFocus.kind === "dag" && activeFocus.nodeId !== node.node_id) {
+              props.onSelectStudyFocus?.({ kind: "dag", nodeId: node.node_id });
+            }
+          }}
+          onCampaignsLoaded={props.onCampaignsLoaded}
           targetRevision={props.targetRevision}
           checkouts={props.checkouts ?? []}
           refreshNonce={(props.campaignRefreshNonce ?? 0) + (props.historyRefreshNonce ?? 0)}
           onOpenRun={props.onOpenRun}
-          onConfigureCampaign={() => props.onSelectSubTab("variants")}
-          onOpenDefinition={() => props.onSelectSubTab("definition")}
+          onConfigureCampaign={() => handleSelectFocus({ kind: "variants" })}
+          onOpenDefinition={() =>
+            handleSelectFocus(hasMx3InStudy ? { kind: "source_mx3" } : { kind: "script_base" })
+          }
         />
       ) : effectiveSubTab === "results" ? (
         <ConvergenceChartsView
           scenarioId={scenario.scenario_id}
           campaignId={props.selectedCampaignId ?? null}
+          initialSubView={activeFocus.kind === "results" ? activeFocus.subView : undefined}
+          onSubViewChange={(next) => props.onSelectStudyFocus?.({ kind: "results", subView: next })}
           refreshNonce={(props.campaignRefreshNonce ?? 0) + (props.historyRefreshNonce ?? 0)}
         />
       ) : effectiveSubTab === "definition" ? (
         <StudyDefinitionTab
           key={version.version_id}
           oracleRefresh={oracleRefresh?.versionId === version.version_id ? oracleRefresh.sequence : 0}
-          onOracleCalibrationStarted={(versionId) => setOracleRefresh((previous) => ({
-            versionId, sequence: (previous?.sequence ?? 0) + 1,
-          }))}
+          onOracleCalibrationStarted={(versionId) =>
+            setOracleRefresh((previous) => ({
+              versionId,
+              sequence: (previous?.sequence ?? 0) + 1,
+            }))
+          }
           scenario={scenario}
           version={version}
           recentRuns={props.recentRuns ?? []}
           liveDraft={isPhysical ? liveScriptDraft : null}
-          onDraftScriptsChange={isPhysical ? setLiveScriptDraft : undefined}
-          onProceedToVariants={isPhysical ? () => props.onSelectSubTab("variants") : undefined}
+          studyFocus={isPhysical ? activeFocus : undefined}
+          sectionMode={definitionSectionMode}
+          onSelectStudyFocus={isPhysical ? handleSelectFocus : undefined}
+          onOracleStatusChange={props.onOracleStatusChange}
+          onDraftScriptsChange={isPhysical ? handleDraftChange : undefined}
+          onProceedToVariants={isPhysical ? () => handleSelectFocus({ kind: "variants" }) : undefined}
           onVersionCreated={(updated, newVersionId) => {
-            setLiveScriptDraft(null);
+            handleDraftChange(null);
             props.onScenarioUpdated?.(updated, newVersionId);
           }}
         />
@@ -893,7 +1008,6 @@ export function ScenarioCard(props: ScenarioCardProps) {
           <pre className="tl-code-block">{version.manifest_yaml}</pre>
         </div>
       ) : (
-        /* Overview sub-tab: metadata + watch paths + quick link to history */
         <>
           <div className="tl-surface-card">
             <div className="tl-card-meta-grid" style={{ marginTop: 0 }}>
@@ -965,7 +1079,6 @@ export function ScenarioCard(props: ScenarioCardProps) {
             ) : null}
           </div>
 
-          {/* Embedded live history preview right inside Overview so operator immediately sees regression & recent runs */}
           <ScenarioHistoryTab
             scenarioId={scenario.scenario_id}
             activeBranchLabel={activeBranchLabel}

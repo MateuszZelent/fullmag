@@ -578,7 +578,12 @@ export function ScenarioHistoryTab(props: ScenarioHistoryTabProps) {
                         </td>
                         <td>
                           <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                            {item.resolved_lane ? (
+                            {item.environment_id === "env-mumax3-oracle" ||
+                            (item.requested_profile ?? "").toLowerCase().includes("mumax3") ? (
+                              <span className="tl-pill tl-pill--warn">
+                                MuMax3 Oracle (CUDA FP32)
+                              </span>
+                            ) : item.resolved_lane ? (
                               <span className="tl-pill tl-pill--solver">
                                 {laneLabel(item.resolved_lane)}
                               </span>

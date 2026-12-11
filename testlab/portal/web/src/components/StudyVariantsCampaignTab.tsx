@@ -39,6 +39,7 @@ import {
 } from "../model/v3Helpers";
 import { definitionAssertionsForVersion, definitionRequiresOracle, type StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
+import { formatPolishCount } from "../model/studyStudioModel";
 
 export interface StudyVariantsCampaignTabProps {
   readonly scenario: ScenarioDetailRecord;
@@ -1371,7 +1372,13 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
         <div className="tl-surface-card__header" style={{ marginBottom: 12 }}>
           <div>
             <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
-              Plan kolejki kampanii i uruchomienie ({renderedPlan?.runnable_simulations ?? runnableCount} symulacji)
+              Plan kolejki kampanii i uruchomienie (
+              {formatPolishCount(renderedPlan?.runnable_simulations ?? runnableCount, [
+                "symulacja",
+                "symulacje",
+                "symulacji",
+              ])}
+              )
             </h3>
             <p className="tl-surface-card__subtitle" style={{ marginTop: 2 }}>
               System automatycznie zakolejkuje wszystkie wybrane warianty, rozdzieli je pomiędzy workery CPU / GPU / MuMax3 i połączy wyniki w jednym grafie DAG.

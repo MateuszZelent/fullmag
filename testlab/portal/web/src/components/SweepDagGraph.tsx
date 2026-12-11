@@ -28,6 +28,10 @@ import type {
 import { testlabApi } from "../api/client";
 import { buildTargetRevisionPayload, type TargetRevisionSelection } from "../model/v2Helpers";
 import {
+  formatObservableUnitSuffix,
+  formatWorkerDisplayName,
+} from "../model/studyStudioModel";
+import {
   computeCampaignProgressSegments,
   computeDagLayout,
   createDefaultStudyVariants,
@@ -46,6 +50,9 @@ export interface SweepDagGraphProps {
   readonly version: ScenarioVersionRecord;
   readonly selectedCampaignId: string | null;
   readonly onSelectCampaignId: (campaignId: string | null) => void;
+  readonly selectedNodeIdOverride?: string | null;
+  readonly onSelectNode?: (node: CampaignDagNodeRecord | null) => void;
+  readonly onCampaignsLoaded?: (campaigns: readonly ComparisonCampaignRecord[]) => void;
   readonly targetRevision: TargetRevisionSelection;
   readonly checkouts: readonly ProvisionerCheckoutInfo[];
   readonly refreshNonce?: number;
@@ -89,6 +96,10 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
 
   const onSelectCampaignIdRef = useRef(props.onSelectCampaignId);
   onSelectCampaignIdRef.current = props.onSelectCampaignId;
+  const onCampaignsLoadedRef = useRef(props.onCampaignsLoaded);
+  onCampaignsLoadedRef.current = props.onCampaignsLoaded;
+  const onSelectNodeRef = useRef(props.onSelectNode);
+  onSelectNodeRef.current = props.onSelectNode;
   const selectedCampaignIdRef = useRef(props.selectedCampaignId);
   selectedCampaignIdRef.current = props.selectedCampaignId;
   const loadSeqRef = useRef(0);
@@ -108,6 +119,7 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
       const list = await testlabApi.listStudyCampaigns(props.scenario.scenario_id, 20);
       if (seq !== loadSeqRef.current) return;
       setCampaigns(list);
+      onCampaignsLoadedRef.current?.(list);
       const currentSelectedId = selectedCampaignIdRef.current;
       if (
         list.length > 0 &&
@@ -135,8 +147,8 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
   }, [loadCampaigns, props.refreshNonce]);
 
   useEffect(() => {
-    setSelectedNodeId(null);
-  }, [props.selectedCampaignId]);
+    setSelectedNodeId(props.selectedNodeIdOverride ?? null);
+  }, [props.selectedCampaignId, props.selectedNodeIdOverride]);
 
   const activeCampaign = useMemo(
     () =>
@@ -161,6 +173,15 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
       null,
     [activeCampaign, selectedNodeId],
   );
+
+  useEffect(() => {
+    onSelectNodeRef.current?.(selectedNode);
+  }, [selectedNode]);
+
+  const handleSelectDagNode = (node: CampaignDagNodeRecord) => {
+    setSelectedNodeId(node.node_id);
+    onSelectNodeRef.current?.(node);
+  };
 
   const handleLaunchCampaign = async () => {
     setLaunching(true);
@@ -405,6 +426,9 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
             </div>
             <span className="tl-verdict-card__sub">
               Baseline: <code>{activeCampaign.baseline_mode}</code>
+              {ex.failed > 0 && ph.failed + ph.blocked === 0
+                ? ` · ${ex.failed} nieocenione (błąd wykonania)`
+                : ""}
             </span>
           </div>
         </div>
@@ -431,9 +455,9 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
               Węzły w grafie: {activeCampaign.nodes.length}
             </span>
             {activeWorkers.map((w) => (
-              <span key={w} className="tl-pill tl-pill--mono">
+              <span key={w} className="tl-pill tl-pill--mono" title={w}>
                 <Server size={11} aria-hidden="true" />
-                {w}
+                {formatWorkerDisplayName(w)}
               </span>
             ))}
           </div>
@@ -489,12 +513,16 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
                   className="tl-dag-node"
                   role="button"
                   tabIndex={0}
+                  style={{ cursor: "pointer", pointerEvents: "all" }}
                   aria-label={`${node.title} — ${badge}`}
-                  onClick={() => setSelectedNodeId(node.node_id)}
+                  aria-pressed={isSelected}
+                  data-selected={isSelected ? "true" : "false"}
+                  data-testid={`dag-node-${node.node_id}`}
+                  onClick={() => handleSelectDagNode(node)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
-                      setSelectedNodeId(node.node_id);
+                      handleSelectDagNode(node);
                     }
                   }}
                 >
@@ -504,7 +532,7 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
                     rx={10}
                     fill="var(--fm-bg-elevated, #262638)"
                     stroke={stroke}
-                    strokeWidth={isSelected ? 2.5 : 1.5}
+                    strokeWidth={isSelected ? 2.6 : 1.4}
                     className={node.status === "running" ? "tl-dag-node-running" : undefined}
                   />
                   {/* Left status accent bar */}
@@ -512,16 +540,16 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
                   {/* Badge pill */}
                   <rect
                     x={pos.width - 78}
-                    y={8}
+                    y={9}
                     width={70}
-                    height={17}
-                    rx={8}
+                    height={18}
+                    rx={9}
                     fill={stroke}
                     fillOpacity={0.18}
                   />
                   <text
                     x={pos.width - 43}
-                    y={20}
+                    y={21}
                     textAnchor="middle"
                     fontSize={9}
                     fontWeight={700}
@@ -533,31 +561,31 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
                   {/* Title */}
                   <text
                     x={14}
-                    y={22}
-                    fontSize={11.5}
+                    y={23}
+                    fontSize={12}
                     fontWeight={600}
                     fill="var(--fm-text-primary, #cdd6f4)"
                   >
-                    {node.title.length > 16 ? `${node.title.slice(0, 15)}…` : node.title}
+                    {node.title.length > 23 ? `${node.title.slice(0, 22)}…` : node.title}
                   </text>
                   {/* Metric / Subtitle */}
                   <text
                     x={14}
-                    y={42}
+                    y={46}
                     fontSize={10.5}
                     fill="var(--fm-text-secondary, #a6adc8)"
                     fontFamily="var(--fm-font-mono)"
                   >
                     {node.primary_metric_value !== null
-                      ? `${node.primary_metric_label}: ${formatScientific(node.primary_metric_value, 2)}`
-                      : node.subtitle.length > 26
-                        ? `${node.subtitle.slice(0, 25)}…`
+                      ? `${node.primary_metric_label}: ${formatScientific(node.primary_metric_value, 3)}${formatObservableUnitSuffix(node.primary_metric_unit)}`
+                      : node.subtitle.length > 32
+                        ? `${node.subtitle.slice(0, 31)}…`
                         : node.subtitle}
                   </text>
                   {/* Bottom progress bar inside node */}
                   <rect
                     x={14}
-                    y={56}
+                    y={62}
                     width={pos.width - 24}
                     height={5}
                     rx={2.5}
@@ -565,12 +593,14 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
                   />
                   <rect
                     x={14}
-                    y={56}
+                    y={62}
                     width={Math.max(4, ((pos.width - 24) * Math.min(100, node.progress_pct)) / 100)}
                     height={5}
                     rx={2.5}
                     fill={stroke}
                   />
+                  {/* Transparent full-node hit overlay so clicking text never misses */}
+                  <rect width={pos.width} height={pos.height} rx={10} fill="transparent" />
                 </g>
               );
             })}
@@ -638,7 +668,7 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
               <span className="tl-fact-tile__label">Główna obserwabla &amp; tolerancja</span>
               <span className="tl-fact-tile__value tl-mono">
                 {selectedNode.primary_metric_value !== null
-                  ? `${selectedNode.primary_metric_label} = ${formatScientific(selectedNode.primary_metric_value, 4)} ${selectedNode.primary_metric_unit ?? ""}`
+                  ? `${selectedNode.primary_metric_label} = ${formatScientific(selectedNode.primary_metric_value, 4)}${formatObservableUnitSuffix(selectedNode.primary_metric_unit)}`
                   : "Brak danych liczbowych"}
               </span>
               {selectedNode.tolerance_budget_pct !== null ? (
@@ -655,19 +685,26 @@ export function SweepDagGraph(props: SweepDagGraphProps) {
                 {formatDurationMs(selectedNode.duration_ms)} · VRAM: {formatBytes(selectedNode.vram_peak_bytes)} · RAM:{" "}
                 {formatBytes(selectedNode.ram_peak_bytes)}
               </span>
-              <span style={{ fontSize: 11, color: "var(--fm-text-secondary)", fontFamily: "var(--fm-font-mono)" }}>
-                Host: {selectedNode.host_node_id ?? "—"} · Worker: {selectedNode.worker_id ?? "oczekuje"}
-                {(selectedNode.commit_sha ?? activeCampaign.target_commit_sha)
-                  ? ` · SHA: ${(selectedNode.commit_sha ?? activeCampaign.target_commit_sha)!.slice(0, 8)}`
-                  : ""}
-              </span>
+              <div className="tl-node-meta-chips">
+                <span className="tl-pill tl-pill--mono">
+                  Host: {selectedNode.host_node_id ?? "—"}
+                </span>
+                <span className="tl-pill tl-pill--mono" title={selectedNode.worker_id ?? undefined}>
+                  Worker: {formatWorkerDisplayName(selectedNode.worker_id)}
+                </span>
+                {(selectedNode.commit_sha ?? activeCampaign.target_commit_sha) ? (
+                  <span className="tl-pill tl-pill--mono">
+                    SHA: {(selectedNode.commit_sha ?? activeCampaign.target_commit_sha)!.slice(0, 8)}
+                  </span>
+                ) : null}
+              </div>
               {selectedNode.gpu_model || selectedNode.gpu_uuid ? (
-                <span
-                  style={{ fontSize: 10.5, color: "var(--fm-text-muted)", fontFamily: "var(--fm-font-mono)" }}
+                <div
+                  style={{ fontSize: 10.5, color: "var(--fm-text-muted)", fontFamily: "var(--fm-font-mono)", marginTop: 3 }}
                   title={selectedNode.gpu_uuid ?? undefined}
                 >
                   GPU: {selectedNode.gpu_model ?? "CUDA"} ({selectedNode.gpu_uuid ?? "—"})
-                </span>
+                </div>
               ) : null}
             </div>
           </div>

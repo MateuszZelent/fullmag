@@ -20,6 +20,8 @@ import {
 export interface ConvergenceChartsViewProps {
   readonly scenarioId: string;
   readonly campaignId: string | null;
+  readonly initialSubView?: "trajectories" | "convergence";
+  readonly onSubViewChange?: (subView: "trajectories" | "convergence") => void;
   readonly refreshNonce?: number;
 }
 
@@ -56,7 +58,16 @@ function readThemePalette() {
 
 export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
   const scopeKey = `${props.scenarioId}::${props.campaignId ?? ""}`;
-  const [subView, setSubView] = useState<ResultsSubView>("trajectories");
+  const [subView, setSubView] = useState<ResultsSubView>(props.initialSubView ?? "trajectories");
+  useEffect(() => {
+    if (props.initialSubView) {
+      setSubView(props.initialSubView);
+    }
+  }, [props.initialSubView]);
+  const handleSelectSubView = (next: ResultsSubView) => {
+    setSubView(next);
+    props.onSubViewChange?.(next);
+  };
   const [comparison, setComparison] = useState<StudyResultsComparisonResponse | null>(null);
   const [convergence, setConvergence] = useState<StudyConvergenceResponse | null>(null);
   const [selection, setSelection] = useState<{
@@ -604,13 +615,13 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
       {/* Sub-navigation & controls */}
       <div className="tl-surface-card">
         <div className="tl-results-toolbar">
-          <div className="tl-subtabs-bar" role="tablist" aria-label="Widoki wyników i zbieżności" style={{ borderBottom: 0, padding: 0 }}>
+          <div className="tl-subtabs-bar tl-subtabs-bar--inline" role="tablist" aria-label="Widoki wyników i zbieżności">
             <button
               type="button"
               role="tab"
               aria-selected={subView === "trajectories"}
               className="tl-center-tab"
-              onClick={() => setSubView("trajectories")}
+              onClick={() => handleSelectSubView("trajectories")}
               data-testid="results-subtab-trajectories"
             >
               <LineChart size={13} aria-hidden="true" />
@@ -621,7 +632,7 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
               role="tab"
               aria-selected={subView === "convergence"}
               className="tl-center-tab"
-              onClick={() => setSubView("convergence")}
+              onClick={() => handleSelectSubView("convergence")}
               data-testid="results-subtab-convergence"
             >
               <TrendingDown size={13} aria-hidden="true" />
@@ -843,6 +854,15 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                         const fid = fidelityStatusLabel(ch.fidelity_status);
                         const phys = physicsVerdictLabel(ch.physics_verdict);
                         const gpuSummary = ch.gpu_model || ch.gpu_uuid;
+                        const noMetrics =
+                          (ch.execution_status === "failed" ||
+                            ch.execution_status === "infra_error" ||
+                            ch.execution_status === "timed_out" ||
+                            ch.execution_status === "cancelled") &&
+                          ch.delta_values.length === 0 &&
+                          ch.max_abs_error === 0 &&
+                          ch.l2_error === 0 &&
+                          ch.rms_error === 0;
                         return (
                           <tr key={ch.run_id}>
                             <td>
@@ -898,9 +918,13 @@ export function ConvergenceChartsView(props: ConvergenceChartsViewProps) {
                                 </div>
                               )}
                             </td>
-                            <td className="tl-mono">{formatScientific(ch.max_abs_error, 3)}</td>
                             <td className="tl-mono">
-                              {formatScientific(ch.l2_error, 2)} / {formatScientific(ch.rms_error, 2)}
+                              {noMetrics ? "—" : formatScientific(ch.max_abs_error, 3)}
+                            </td>
+                            <td className="tl-mono">
+                              {noMetrics
+                                ? "—"
+                                : `${formatScientific(ch.l2_error, 2)} / ${formatScientific(ch.rms_error, 2)}`}
                             </td>
                             <td className="tl-mono">
                               {ch.tolerance_budget_pct !== null

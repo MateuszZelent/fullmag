@@ -37,6 +37,7 @@ export interface FullmagCodeEditorProps {
   readonly ariaLabel?: string;
   readonly fileLabel?: string;
   readonly statusBadge?: string | null;
+  readonly defaultLineWrap?: boolean;
   readonly testId?: string;
 }
 
@@ -64,6 +65,7 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
     ariaLabel,
     fileLabel,
     statusBadge,
+    defaultLineWrap = true,
     testId,
   } = props;
 
@@ -77,10 +79,11 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
   const readOnlyCompartment = useMemo(() => new Compartment(), []);
   const dslCompartment = useMemo(() => new Compartment(), []);
   const ariaCompartment = useMemo(() => new Compartment(), []);
-  const [lineWrap, setLineWrap] = useState(false);
+  const [lineWrap, setLineWrap] = useState(defaultLineWrap);
   const [copied, setCopied] = useState(false);
   const wrapController = useMemo(
-    () => createLineWrapController(false, (wrapped) => setLineWrap(wrapped)),
+    () => createLineWrapController(defaultLineWrap, (wrapped) => setLineWrap(wrapped)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 

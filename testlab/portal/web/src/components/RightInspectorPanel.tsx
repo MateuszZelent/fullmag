@@ -1,22 +1,56 @@
 import {
   Activity,
+  Box,
   Check,
   ChevronRight,
+  Clock,
   Copy,
   Cpu,
+  ExternalLink,
   FileCode2,
+  FlaskConical,
   GitBranch,
+  GitCommitHorizontal,
+  ListChecks,
   MonitorPlay,
+  Network,
+  Play,
+  Server,
+  SlidersHorizontal,
 } from "lucide-react";
 import { useState } from "react";
 
 import type {
+  CampaignDagNodeRecord,
   EnvironmentRecord,
   LabRunRecord,
+  ProvisionerCheckoutInfo,
+  RunnerNodeRecord,
   ScenarioDetailRecord,
   ScenarioVersionRecord,
+  WorkerRegistrationRecord,
 } from "@testlab/contracts";
+import type { RemoteStatusResponse } from "../api/client";
+import type { StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
+import {
+  formatObservableUnitSuffix,
+  formatPolishCount,
+  formatWorkerDisplayName,
+  studyFocusTitle,
+  type StudyNodeFocus,
+} from "../model/studyStudioModel";
+import type { TargetRevisionSelection } from "../model/v2Helpers";
+import {
+  executionStatusLabel,
+  fidelityStatusLabel,
+  formatBytes,
+  formatDurationMs,
+  formatScientific,
+  isPhysicalSolverStudy,
+  physicsVerdictLabel,
+} from "../model/v3Helpers";
 import type { RightSectionId } from "./SideRail";
+import { TargetRevisionBar } from "./TargetRevisionBar";
 
 export interface RightInspectorPanelProps {
   readonly activeTab: RightSectionId;
@@ -26,13 +60,50 @@ export interface RightInspectorPanelProps {
   readonly runVersion?: ScenarioVersionRecord | null;
   readonly environments: readonly EnvironmentRecord[];
   readonly onSelectVersion: (versionId: string) => void;
+  readonly onSelectTab?: (tab: RightSectionId) => void;
+  readonly studioMode?: boolean;
+  readonly studyFocus?: StudyNodeFocus;
+  readonly onSelectStudyFocus?: (focus: StudyNodeFocus) => void;
+  readonly selectedDagNode?: CampaignDagNodeRecord | null;
+  readonly liveDraft?: StudyLiveScriptDraft | null;
+  readonly targetRevision?: TargetRevisionSelection;
+  readonly onChangeTargetRevision?: (next: TargetRevisionSelection) => void;
+  readonly remoteStatus?: RemoteStatusResponse | null;
+  readonly syncingRemote?: boolean;
+  readonly onSyncRemote?: () => void;
+  readonly nodes?: readonly RunnerNodeRecord[];
+  readonly workers?: readonly WorkerRegistrationRecord[];
+  readonly checkouts?: readonly ProvisionerCheckoutInfo[];
+  readonly selectedEnvironmentId?: string;
+  readonly onSelectEnvironment?: (envId: string) => void;
+  readonly provisionMode?: "reuse_or_build" | "rebuild";
+  readonly onSelectProvisionMode?: (mode: "reuse_or_build" | "rebuild") => void;
+  readonly onOpenRun?: (labRunId: string) => void;
+  readonly onOpenYamlTab?: () => void;
+}
+
+function summarizeRevisionShort(
+  rev: TargetRevisionSelection | undefined,
+  remoteStatus: RemoteStatusResponse | null | undefined,
+): string {
+  if (!rev) return "origin/master";
+  if (rev.kind === "latest_remote_master") {
+    const sha = remoteStatus?.master?.commit_sha?.slice(0, 8);
+    return sha ? `origin/master · ${sha}` : "Najnowszy origin/master";
+  }
+  if (rev.kind === "branch") {
+    return `Gałąź: ${rev.refName || "master"}`;
+  }
+  if (rev.kind === "commit_sha") {
+    return rev.commitSha ? `SHA: ${rev.commitSha.slice(0, 10)}` : "Dokładny SHA (brak)";
+  }
+  return rev.checkoutId ? `Worktree: ${rev.checkoutId}` : "Worktree (stacja)";
 }
 
 export function RightInspectorPanel(props: RightInspectorPanelProps) {
   const [copiedId, setCopiedId] = useState(false);
 
   const focusRun = props.selectedRun;
-  // When inspecting a run, resolve requirements & contract from exact run.version_id, never another scenario.
   const version: ScenarioVersionRecord | null = focusRun
     ? (props.runVersion && props.runVersion.version_id === focusRun.version_id
         ? props.runVersion
@@ -63,7 +134,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
         <div className="fm-inspector__header">
           <div className="fm-inspector__path-bar">
             <span style={{ fontSize: 12, color: "var(--fm-text-muted)" }}>
-              FullMagValid / Szczegóły
+              FullMagValid / Inspektor
             </span>
           </div>
           <div className="tl-inspector-identity">
@@ -73,7 +144,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
             <div>
               <strong style={{ fontSize: 13 }}>Brak zaznaczonego obiektu</strong>
               <div style={{ fontSize: 11, color: "var(--fm-text-muted)" }}>
-                Wybierz scenariusz lub uruchomienie, aby zobaczyć wersję, wymagania i kontrakt.
+                Wybierz badanie lub uruchomienie, aby zobaczyć inspektor, cel rewizji i kontrakt.
               </div>
             </div>
           </div>
@@ -84,12 +155,40 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
 
   const focusAttempt = focusRun?.attempts[focusRun.attempts.length - 1] ?? null;
   const focusEnv = props.environments.find(
-    (e) => e.environment_id === (focusRun?.environment_id ?? ""),
+    (e) => e.environment_id === (focusRun?.environment_id ?? props.selectedEnvironmentId ?? ""),
   );
+  const isPhysical = props.scenario ? isPhysicalSolverStudy(props.scenario) : false;
+  const dagNode = props.studioMode && props.studyFocus?.kind === "dag" ? props.selectedDagNode ?? null : null;
 
-  const entityId = focusRun ? focusRun.lab_run_id : (version?.version_id ?? props.scenario!.scenario_id);
-  const entityTitle = focusRun ? `Uruchomienie ${focusRun.scenario_id}` : props.scenario!.title;
-  const entityStatus = focusRun ? focusRun.status : (props.scenario!.status === "draft" ? "Szkic" : props.scenario!.status);
+  const entityId = dagNode?.lab_run_id
+    ? dagNode.lab_run_id
+    : focusRun
+      ? focusRun.lab_run_id
+      : (version?.version_id ?? props.scenario!.scenario_id);
+  const entityTitle = dagNode
+    ? dagNode.title
+    : focusRun
+      ? `Uruchomienie ${focusRun.scenario_id}`
+      : props.studioMode && props.studyFocus
+        ? studyFocusTitle(props.studyFocus, version?.entrypoint)
+        : props.scenario!.title;
+  const entityStatus = dagNode
+    ? executionStatusLabel(dagNode.execution_status).label
+    : focusRun
+      ? focusRun.status
+      : (props.scenario!.status === "draft" ? "Szkic" : props.scenario!.status);
+
+  const assertions = version?.manifest.assertions ?? [];
+  const parityCount = assertions.filter((a) => a.kind === "parity.close").length;
+  const numericCount = assertions.filter((a) => a.kind === "numeric.close").length;
+  const oracleParityCount = assertions.filter(
+    (a) => a.kind === "parity.close" && a.baseline.source === "oracle_mumax3",
+  ).length;
+  const enabledVariants = (version?.default_variants ?? []).filter((v) => v.enabled);
+  const draftMatches = Boolean(version && props.liveDraft?.versionId === version.version_id);
+  const onlineWorkers = (props.workers ?? []).filter((w) => w.status === "online" || w.status === "busy");
+  const mumaxOnline = onlineWorkers.some((w) => w.capabilities.includes("mumax3"));
+  const totalVisibleGpus = (props.nodes ?? []).reduce((acc, n) => acc + (n.gpu_devices?.length ?? 0), 0);
 
   return (
     <div
@@ -98,21 +197,13 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
       data-domain={domain}
       data-testid="right-inspector-panel"
     >
-      {/* Slots 1–3: Sticky Control Room Inspector Header */}
+      {/* Sticky Contextual Inspector Header */}
       <div className="fm-inspector__header">
         <div className="fm-inspector__path-bar">
           <nav className="fm-inspector__breadcrumbs" aria-label="Ścieżka inspektora">
             <ol className="fm-inspector__breadcrumb-list">
-              <li className="fm-inspector__breadcrumb-item">FullMagValid</li>
-              <li className="fm-inspector__breadcrumb-separator" aria-hidden="true">
-                <ChevronRight size={12} />
-              </li>
               <li className="fm-inspector__breadcrumb-item">
-                {focusRun
-                  ? "Uruchomienia"
-                  : props.scenario?.mode === "solver_headless"
-                    ? "Solvery bez UI"
-                    : "UI i solvery"}
+                {props.studioMode ? "Badanie" : "FullMagValid"}
               </li>
               <li className="fm-inspector__breadcrumb-separator" aria-hidden="true">
                 <ChevronRight size={12} />
@@ -137,73 +228,326 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
 
         <div className="tl-inspector-identity">
           <span className="tl-inspector-icon" aria-hidden="true">
-            {domain === "physics" ? <Cpu size={17} /> : <MonitorPlay size={17} />}
+            {dagNode ? (
+              <Network size={16} />
+            ) : props.studyFocus?.kind === "oracle" ? (
+              <FlaskConical size={16} />
+            ) : props.studyFocus?.kind === "script_fem" ? (
+              <Box size={16} />
+            ) : props.studyFocus?.kind === "criteria" ? (
+              <ListChecks size={16} />
+            ) : props.studyFocus?.kind === "variants" ? (
+              <SlidersHorizontal size={16} />
+            ) : domain === "physics" ? (
+              <Cpu size={16} />
+            ) : (
+              <MonitorPlay size={16} />
+            )}
           </span>
           <div style={{ minWidth: 0, flex: 1 }}>
-            <div
-              style={{
-                fontSize: 13,
-                fontWeight: 600,
-                color: "var(--fm-text-primary)",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
+            <div className="tl-inspector-identity__title" title={entityTitle}>
               {entityTitle}
             </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2 }}>
-              <span
-                style={{
-                  fontFamily: "var(--fm-font-mono)",
-                  fontSize: 11,
-                  color: "var(--fm-text-muted)",
-                }}
-              >
-                {entityId}
+            <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2, flexWrap: "wrap" }}>
+              <span className="tl-mono" style={{ fontSize: 11, color: "var(--fm-text-muted)" }}>
+                {props.scenario?.scenario_id ?? entityId}
               </span>
               <span className="tl-pill">{entityStatus}</span>
             </div>
           </div>
         </div>
 
-        {/* Slot 3: Key Facts (max 4 tiles, exact Control Room Inspector rule) */}
+        {/* Key Facts (compact 2x2 grid) */}
         <div className="tl-inspector-facts">
           <div className="tl-fact-tile">
-            <span className="tl-fact-tile__label">Tryb</span>
-            <span className="tl-fact-tile__value" style={{ fontFamily: "var(--fm-font-mono)" }}>
-              {focusRun?.mode ?? props.scenario?.mode}
-            </span>
-          </div>
-          <div className="tl-fact-tile">
-            <span className="tl-fact-tile__label">Zakres / Wersja</span>
-            <span className="tl-fact-tile__value" style={{ fontFamily: "var(--fm-font-mono)" }}>
+            <span className="tl-fact-tile__label">Wersja</span>
+            <span className="tl-fact-tile__value tl-mono">
               {focusRun
                 ? focusRun.version_id.split("@")[1] ?? "v1"
-                : (version?.ui_scope ?? `v${version?.version_number ?? 1}`)}
-            </span>
-          </div>
-          <div className="tl-fact-tile">
-            <span className="tl-fact-tile__label">Profil</span>
-            <span className="tl-fact-tile__value" style={{ fontFamily: "var(--fm-font-mono)" }}>
-              {focusRun?.requested_profile ?? version?.profile ?? "—"}
+                : `v${version?.version_number ?? 1}`}
             </span>
           </div>
           <div className="tl-fact-tile">
             <span className="tl-fact-tile__label">
-              {focusRun ? "Środowisko" : "Limit czasu"}
+              {isPhysical ? "Kryteria" : "Tryb"}
             </span>
-            <span className="tl-fact-tile__value" style={{ fontFamily: "var(--fm-font-mono)" }}>
-              {focusRun ? focusRun.environment_id : `${version?.timeout_s ?? 0} s`}
+            <span className="tl-fact-tile__value tl-mono">
+              {isPhysical
+                ? `${assertions.length} (${parityCount} par.)`
+                : (focusRun?.mode ?? props.scenario?.mode)}
+            </span>
+          </div>
+          <div className="tl-fact-tile">
+            <span className="tl-fact-tile__label">
+              {isPhysical ? "Warianty" : "Profil"}
+            </span>
+            <span className="tl-fact-tile__value tl-mono">
+              {isPhysical
+                ? `${enabledVariants.length} aktyw.`
+                : (focusRun?.requested_profile ?? version?.profile ?? "—")}
+            </span>
+          </div>
+          <div className="tl-fact-tile">
+            <span className="tl-fact-tile__label">
+              {focusRun ? "Środowisko" : "Rewizja"}
+            </span>
+            <span
+              className="tl-fact-tile__value tl-mono"
+              title={summarizeRevisionShort(props.targetRevision, props.remoteStatus)}
+            >
+              {focusRun
+                ? focusRun.environment_id
+                : summarizeRevisionShort(props.targetRevision, props.remoteStatus)}
             </span>
           </div>
         </div>
       </div>
 
-      {/* Scrollable Inspector Sections */}
+      {/* Scrollable Inspector Body */}
       <div className="tl-inspector-body">
-        {props.activeTab === "details" ? (
+        {props.activeTab === "revision" && props.targetRevision && props.onChangeTargetRevision ? (
+          /* Dedicated Revision & Execution Target Inspector */
           <>
+            <details className="tl-inspector-section" open>
+              <summary>
+                <span>
+                  <GitCommitHorizontal size={12} style={{ verticalAlign: "-1px", marginRight: 5 }} aria-hidden="true" />
+                  Cel rewizji Fullmaga
+                </span>
+              </summary>
+              <div className="tl-inspector-section__content">
+                <TargetRevisionBar
+                  value={props.targetRevision}
+                  onChange={props.onChangeTargetRevision}
+                  remoteStatus={props.remoteStatus ?? null}
+                  syncingRemote={props.syncingRemote}
+                  onSyncRemote={props.onSyncRemote}
+                  nodes={props.nodes ?? []}
+                  checkouts={props.checkouts ?? []}
+                  environments={props.environments}
+                  selectedEnvironmentId={props.selectedEnvironmentId}
+                  onSelectEnvironment={props.onSelectEnvironment}
+                  filterMode={props.scenario?.mode}
+                  provisionMode={props.provisionMode}
+                  onSelectProvisionMode={props.onSelectProvisionMode}
+                  compact
+                />
+              </div>
+            </details>
+
+            <details className="tl-inspector-section" open>
+              <summary>
+                <span>
+                  <Server size={12} style={{ verticalAlign: "-1px", marginRight: 5 }} aria-hidden="true" />
+                  Dostępne workery i GPU
+                </span>
+                <span className={`tl-pill ${onlineWorkers.length > 0 ? "tl-pill--ok" : "tl-pill--warn"}`}>
+                  {onlineWorkers.length} online
+                </span>
+              </summary>
+              <dl className="tl-inspector-section__content" style={{ margin: 0 }}>
+                <div className="tl-kv-row">
+                  <dt>MuMax3 Oracle</dt>
+                  <dd>{mumaxOnline ? "dostępny (capability: mumax3)" : "brak online"}</dd>
+                </div>
+                <div className="tl-kv-row">
+                  <dt>Widoczne GPU</dt>
+                  <dd>{totalVisibleGpus > 0 ? `${totalVisibleGpus} CUDA` : "sprawdź węzły"}</dd>
+                </div>
+                {onlineWorkers.map((w) => (
+                  <div key={w.worker_id} className="tl-kv-row">
+                    <dt title={w.worker_id}>{formatWorkerDisplayName(w.worker_id)}</dt>
+                    <dd>{w.status}</dd>
+                  </div>
+                ))}
+              </dl>
+            </details>
+          </>
+        ) : props.activeTab === "details" ? (
+          <>
+            {/* Context A: Active DAG Node Inspector */}
+            {dagNode ? (
+              <details className="tl-inspector-section" open data-testid="right-inspector-dag-node">
+                <summary>
+                  <span>Węzeł grafu: {dagNode.title}</span>
+                  <span className={`tl-pill tl-pill--${executionStatusLabel(dagNode.execution_status).tone}`}>
+                    {executionStatusLabel(dagNode.execution_status).label}
+                  </span>
+                </summary>
+                <div className="tl-inspector-section__content">
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                    <span className={`tl-pill tl-pill--${executionStatusLabel(dagNode.execution_status).tone}`}>
+                      {executionStatusLabel(dagNode.execution_status).label}
+                    </span>
+                    <span className={`tl-pill tl-pill--${fidelityStatusLabel(dagNode.fidelity_status).tone}`}>
+                      {fidelityStatusLabel(dagNode.fidelity_status).label}
+                    </span>
+                    <span className={`tl-pill tl-pill--${physicsVerdictLabel(dagNode.physics_verdict).tone}`}>
+                      {physicsVerdictLabel(dagNode.physics_verdict).label}
+                    </span>
+                  </div>
+
+                  <dl style={{ margin: 0 }}>
+                    <div className="tl-kv-row">
+                      <dt>Obserwabla</dt>
+                      <dd>
+                        {dagNode.primary_metric_value !== null
+                          ? `${dagNode.primary_metric_label} = ${formatScientific(dagNode.primary_metric_value, 4)}${formatObservableUnitSuffix(dagNode.primary_metric_unit)}`
+                          : "Brak danych"}
+                      </dd>
+                    </div>
+                    {dagNode.tolerance_budget_pct !== null ? (
+                      <div className="tl-kv-row">
+                        <dt>Budżet tol.</dt>
+                        <dd>{dagNode.tolerance_budget_pct.toFixed(1)}%</dd>
+                      </div>
+                    ) : null}
+                    <div className="tl-kv-row">
+                      <dt>Żądany solver</dt>
+                      <dd>
+                        {dagNode.spec
+                          ? `${dagNode.spec.engine}/${dagNode.spec.discretization ?? "fdm"}/${dagNode.spec.device}/${dagNode.spec.precision}`
+                          : "—"}
+                      </dd>
+                    </div>
+                    <div className="tl-kv-row">
+                      <dt>Potwierdzony</dt>
+                      <dd>
+                        {dagNode.resolved_spec
+                          ? `${dagNode.resolved_spec.engine}/${dagNode.resolved_spec.discretization ?? "fdm"}/${dagNode.resolved_spec.device}/${dagNode.resolved_spec.precision}`
+                          : "oczekuje"}
+                      </dd>
+                    </div>
+                    <div className="tl-kv-row">
+                      <dt>Czas / VRAM</dt>
+                      <dd>
+                        <Clock size={11} style={{ verticalAlign: "-1px", marginRight: 3 }} aria-hidden="true" />
+                        {formatDurationMs(dagNode.duration_ms)} · {formatBytes(dagNode.vram_peak_bytes)}
+                      </dd>
+                    </div>
+                    <div className="tl-kv-row">
+                      <dt>Worker / Host</dt>
+                      <dd title={dagNode.worker_id ?? undefined}>
+                        {formatWorkerDisplayName(dagNode.worker_id)} · {dagNode.host_node_id ?? "—"}
+                      </dd>
+                    </div>
+                    {dagNode.gpu_model || dagNode.gpu_uuid ? (
+                      <div className="tl-kv-row">
+                        <dt>GPU</dt>
+                        <dd title={dagNode.gpu_uuid ?? undefined}>
+                          {dagNode.gpu_model ?? "CUDA"}
+                        </dd>
+                      </div>
+                    ) : null}
+                  </dl>
+
+                  {dagNode.lab_run_id && props.onOpenRun ? (
+                    <button
+                      type="button"
+                      className="fm-button fm-button--primary"
+                      style={{ width: "100%", justifyContent: "center", fontSize: 12, marginTop: 4 }}
+                      onClick={() => props.onOpenRun?.(dagNode.lab_run_id!)}
+                      data-testid="inspector-open-node-logs-btn"
+                    >
+                      <ExternalLink size={12} aria-hidden="true" />
+                      <span>Otwórz logi i artefakty</span>
+                    </button>
+                  ) : null}
+                </div>
+              </details>
+            ) : null}
+
+            {/* Context B: Study Studio Contextual Actions & Summary */}
+            {props.studioMode && isPhysical && !dagNode && version ? (
+              <>
+                <details className="tl-inspector-section" open data-testid="right-inspector-context-card">
+                  <summary>
+                    <span>Kontekst: {studyFocusTitle(props.studyFocus ?? { kind: "source_mx3" }, version.entrypoint)}</span>
+                    {draftMatches &&
+                    (props.liveDraft?.assertionsDirty ||
+                      Object.values(props.liveDraft?.dirtyFiles ?? {}).some(Boolean)) ? (
+                      <span className="tl-pill tl-pill--warn">szkic</span>
+                    ) : null}
+                  </summary>
+                  <div className="tl-inspector-section__content">
+                    <dl style={{ margin: 0 }}>
+                      <div className="tl-kv-row">
+                        <dt>Źródło</dt>
+                        <dd>{version.source_kind === "mx3" ? "MuMax3 (.mx3)" : "Python Fullmag"}</dd>
+                      </div>
+                      <div className="tl-kv-row">
+                        <dt>Plik bazowy</dt>
+                        <dd>{version.entrypoint}</dd>
+                      </div>
+                      <div className="tl-kv-row">
+                        <dt>Kryteria</dt>
+                        <dd>
+                          {numericCount} stałych · {parityCount} parytetu
+                          {oracleParityCount > 0 ? ` (${oracleParityCount} Oracle)` : ""}
+                        </dd>
+                      </div>
+                      <div className="tl-kv-row">
+                        <dt>Warianty</dt>
+                        <dd>
+                          {enabledVariants.length > 0
+                            ? formatPolishCount(enabledVariants.length, ["aktywny", "aktywne", "aktywnych"])
+                            : "domyślne FDM"}
+                        </dd>
+                      </div>
+                      <div className="tl-kv-row">
+                        <dt>Cel rewizji</dt>
+                        <dd>{summarizeRevisionShort(props.targetRevision, props.remoteStatus)}</dd>
+                      </div>
+                    </dl>
+
+                    <div className="tl-inspector-quick-actions">
+                      {props.onSelectTab ? (
+                        <button
+                          type="button"
+                          className="fm-button fm-button--secondary"
+                          style={{ width: "100%", justifyContent: "space-between", fontSize: 11.5 }}
+                          onClick={() => props.onSelectTab?.("revision")}
+                          data-testid="inspector-edit-revision-btn"
+                        >
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                            <GitCommitHorizontal size={13} aria-hidden="true" />
+                            <span>Zmień cel rewizji (master / PR / SHA)</span>
+                          </span>
+                          <ChevronRight size={13} aria-hidden="true" />
+                        </button>
+                      ) : null}
+
+                      {props.onSelectStudyFocus && props.studyFocus?.kind !== "variants" ? (
+                        <button
+                          type="button"
+                          className="fm-button fm-button--primary"
+                          style={{ width: "100%", justifyContent: "center", fontSize: 11.5 }}
+                          onClick={() => props.onSelectStudyFocus?.({ kind: "variants" })}
+                          data-testid="inspector-jump-variants-btn"
+                        >
+                          <Play size={12} aria-hidden="true" />
+                          <span>Przejdź do wariantów i startu</span>
+                        </button>
+                      ) : null}
+
+                      {props.onOpenYamlTab ? (
+                        <button
+                          type="button"
+                          className="fm-button fm-button--ghost"
+                          style={{ width: "100%", justifyContent: "center", fontSize: 11.5 }}
+                          onClick={props.onOpenYamlTab}
+                        >
+                          <FileCode2 size={12} aria-hidden="true" />
+                          <span>Podgląd manifestu scenario.yaml</span>
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                </details>
+              </>
+            ) : null}
+
+            {/* Context C: Selected Run Execution Details */}
             {focusRun ? (
               <details className="tl-inspector-section" open>
                 <summary>
@@ -247,7 +591,12 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                   </div>
                   <div className="tl-kv-row">
                     <dt>Tor CPU/GPU</dt>
-                    <dd>{focusRun.resolved_lane ?? focusRun.requested_lane ?? "—"}</dd>
+                    <dd>
+                      {focusRun.environment_id === "env-mumax3-oracle" ||
+                      focusRun.requested_profile?.includes("mumax3")
+                        ? "MuMax3 Oracle (CUDA FP32)"
+                        : (focusRun.resolved_lane ?? focusRun.requested_lane ?? "—")}
+                    </dd>
                   </div>
                   <div className="tl-kv-row">
                     <dt>Proweniencja</dt>
@@ -257,20 +606,13 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                     <dt>Wersja badanego SW</dt>
                     <dd>{focusAttempt?.target_software_version ?? "oczekuje na wykonawcę"}</dd>
                   </div>
-                  <div className="tl-kv-row">
-                    <dt>target_execution_id</dt>
-                    <dd>{focusAttempt?.target_execution_id ?? "nieprzypisane"}</dd>
-                  </div>
-                  <div className="tl-kv-row">
-                    <dt>Generacja dzierżawy</dt>
-                    <dd>{focusAttempt?.lease_generation ?? 0}</dd>
-                  </div>
                 </dl>
               </details>
             ) : null}
 
+            {/* Scenario Contract Metadata (collapsed by default in Study Studio so contextual section leads) */}
             {version ? (
-              <details className="tl-inspector-section" open>
+              <details className="tl-inspector-section" open={!props.studioMode || !isPhysical}>
                 <summary>
                   <span>Wymagania scenariusza</span>
                   <span className="tl-pill tl-pill--mono">v{version.version_number}</span>
@@ -305,26 +647,10 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                       {version.requested_lane ? ` · ${version.requested_lane}` : ""}
                     </dd>
                   </div>
-                  {version.watch_paths && version.watch_paths.length > 0 ? (
-                    <div className="tl-kv-row">
-                      <dt>Śledzone ścieżki</dt>
-                      <dd>{version.watch_paths.join(", ")}</dd>
-                    </div>
-                  ) : null}
                   <div className="tl-kv-row">
                     <dt>Kroki / Asercje</dt>
                     <dd>
                       {version.manifest.steps.length} / {version.manifest.assertions.length}
-                    </dd>
-                  </div>
-                  <div className="tl-kv-row">
-                    <dt>Wymagane zasoby</dt>
-                    <dd>
-                      {version.mode === "solver_headless"
-                        ? "solver_compute"
-                        : version.ui_scope === "interface_and_solver"
-                          ? "browser_session + solver_compute"
-                          : "browser_session"}
                     </dd>
                   </div>
                 </dl>
@@ -349,9 +675,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                   onClick={() => props.onSelectVersion(v.version_id)}
                 >
                   <div className="tl-nav-card__top">
-                    <span className="tl-nav-card__title" style={{ fontFamily: "var(--fm-font-mono)" }}>
-                      {v.version_id}
-                    </span>
+                    <span className="tl-nav-card__title tl-mono">{v.version_id}</span>
                     <span className="tl-pill">{v.qualification_status}</span>
                   </div>
                   <span className="tl-nav-card__id">sha256: {v.package_sha256.slice(0, 20)}…</span>
@@ -399,15 +723,10 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
             <summary>
               <span>
                 <Activity size={12} style={{ verticalAlign: "-1px", marginRight: 5 }} aria-hidden="true" />
-                Gotowość telemetrii CPU/GPU i wzorców
+                Telemetria CPU/GPU i wzorce
               </span>
             </summary>
             <div className="tl-inspector-section__content">
-              <p style={{ margin: 0, lineHeight: 1.45 }}>
-                Model SQLite przechowuje powiązanie <code>version_id</code> → <code>attempt_id</code> →{" "}
-                <code>target_execution_id</code>, <code>reference_artifacts</code>,{" "}
-                <code>attempt_evidence</code> oraz <code>attempt_telemetry_summary</code> (CPU, RAM, GPU, VRAM i <code>telemetry.jsonl</code>).
-              </p>
               {focusAttempt?.telemetry ? (
                 <dl style={{ margin: 0 }}>
                   <div className="tl-kv-row">
@@ -427,7 +746,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                   </div>
                   <div className="tl-kv-row">
                     <dt>RAM szczyt</dt>
-                    <dd>{focusAttempt.telemetry.ram_peak_bytes ?? "—"} B</dd>
+                    <dd>{formatBytes(focusAttempt.telemetry.ram_peak_bytes)}</dd>
                   </div>
                   {focusAttempt.telemetry.gpu_device_id ||
                   focusAttempt.telemetry.missing_required_metrics.length > 0 ? (
@@ -436,7 +755,7 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                         <dt>GPU / VRAM</dt>
                         <dd>
                           {focusAttempt.telemetry.gpu_avg_util_pct !== null
-                            ? `${focusAttempt.telemetry.gpu_avg_util_pct}% / ${focusAttempt.telemetry.vram_peak_bytes ?? "—"} B`
+                            ? `${focusAttempt.telemetry.gpu_avg_util_pct}% / ${formatBytes(focusAttempt.telemetry.vram_peak_bytes)}`
                             : "brak odczytu"}
                         </dd>
                       </div>
@@ -450,8 +769,8 @@ export function RightInspectorPanel(props: RightInspectorPanelProps) {
                   ) : null}
                 </dl>
               ) : (
-                <p style={{ margin: 0, color: "var(--fm-text-muted)" }}>
-                  Wybierz zakończone uruchomienie solvera, aby wyświetlić próbki CPU/RAM/GPU i link do <code>telemetry.jsonl</code>.
+                <p style={{ margin: 0, color: "var(--fm-text-muted)", lineHeight: 1.45 }}>
+                  Wybierz zakończone uruchomienie lub węzeł w grafie kampanii, aby wyświetlić próbki CPU/RAM/GPU i <code>telemetry.jsonl</code>.
                 </p>
               )}
             </div>

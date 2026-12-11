@@ -2893,7 +2893,7 @@ export function renderVariantPlan(
         preferred_worker_hint: chooseWorkerHint(spec, availableNodes),
         cache_policy: req.mumax3_force_rerun
           ? "Wymuszony rerun (bez cache)"
-          : "Cache niezalezny od commita Fullmaga (hash .mx3 + wersja MuMax3)",
+          : "Cache niezależny od commita Fullmaga (hash .mx3 + wersja MuMax3)",
       });
     }
   }
