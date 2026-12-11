@@ -513,6 +513,15 @@ export async function installLiveChartsFixtureRoutes(page, fixture, evidence) {
       });
       return;
     }
+    if (url.pathname === "/v2/sessions/current/data/quantities") {
+      await route.fulfill({
+        body: JSON.stringify({ schema_version: "quantities.v2", quantities: [] }),
+        contentType: "application/json",
+        headers: cors,
+        status: 200,
+      });
+      return;
+    }
     if (url.pathname === "/v2/sessions/current/data/tables") {
       await route.fulfill({ body: JSON.stringify({ revision: fixture.revision, tables: [table] }), contentType: "application/json", headers: cors, status: 200 });
       return;
