@@ -92,6 +92,21 @@ Punkt FRC jest akceptowany dopiero po niezależnej kontroli pełnego wektorowego
 
 $\eta_{\rm LLG}$ jest bezwymiarowa. Implementowany mianownik $\max(\omega_{\rm rf},\gamma_0\max_{j,\tau}\|\mathbf H_{{\rm eff},j}(\tau)\|_2)$ daje skończoną skalę również przy zerowym RF podczas startowej rampy. llg_residual_rtol jest osobnym progiem tej certyfikacji i nie zastępuje continuation.newton_rtol, które ogranicza residuum projekcji HBM oraz residuum płaszczyzny PALC.
 
+### 2.3. Wymuszona orbita 2B w periodycznej komórce
+
+Jeżeli siatka P1 zawiera jawne pary węzłów period-pair o translacjach $\mathbf R_a$, źródłowa orbita 2B jest rozwiązywana na jednej komórce w sektorze $\Gamma$:
+
+```{math}
+:label: eq-driven-frc-periodic-gamma
+\mathbf m(\mathbf r+\mathbf R_a,\tau)=\mathbf m(\mathbf r,\tau),\qquad
+\mathbf m_{\rm full}(\tau)=C(\mathbf 0)\,\mathbf m_{\rm cell}(\tau),\qquad
+C(\mathbf 0)_{i,r(i)}=1.
+```
+
+Macierz $C(\mathbf 0)$ rozszerza niezależne nodalne stopnie swobody komórki do pełnego uporządkowania węzłów siatki, w tym do duplikatów na szwie. Każda harmoniczna HBM ma dwie współrzędne styczne na węzeł klasy periodycznej; pole źródłowe i residuum Gilberta są nadal obliczane dla pełnego, tłumionego LLG z ustaloną fazą laboratoryjnego RF. Metryka PALC używa zsumowanej wagi spinowego działania klasy, aby duplikaty szwu nie tworzyły niezależnych zmiennych ani nie zmieniały wyniku zależnie od numeracji węzłów. Zapis orbity odtwarza równe wartości na obu stronach każdego szwu.
+
+Pary węzłów, ich translacje, klasy równoważności, komórka P1, materiały oraz RF należą do fingerprintu źródła. Nie dodaje się warunku fazowego: zewnętrzne RF nadal kotwiczy fazę odpowiedzi także dla okresowej komórki. Ta realizacja dotyczy FEM CPU P1 FP64; wymuszony tor GPU oraz FDM nie korzystają z tej numeryki.
+
 Wymuszenie łamie ciągłą symetrię przesunięcia czasu, więc faza orbity jest już wyznaczona przez $\phi_{\rm rf}$: **nie dodajemy warunku fazowego**. Tłumienie i praca RF usuwają całkę energii, więc **nie dodajemy sztucznego tłumienia ani niezależnego więzu amplitudy**. W tej publicznej wersji pole RF jest stałe podczas kontynuacji, a parametrem łuku jest częstotliwość $\omega_{\rm rf}$.
 
 
@@ -126,7 +141,7 @@ $w_j$ są dodatnimi nodalnymi wagami FEM wyliczonymi z gęstości spinowego mome
 
 $\mathcal M_{\rm PA}$ jest metryką powyżej, a $\Delta s$ jest bezwymiarowym krokiem pseudołuku. Rozszerzony układ ma $N_{\rm HB}+1$ równań i niewiadomych. Korektor PALC może przejść przez prosty punkt fold, w którym zwykły sweep częstotliwościowy ma osobliwy jakobian stanu. Kolejność gałęzi zachowuje kolejność kontynuacji; nie sortujemy punktów po częstotliwości. Trójpunktowy bracket lokalnego maksimum lub minimum częstości jest próbkowaną oceną położenia foldoveru, a nie certyfikowanym przedziałem matematycznym ani testem stabilności Floqueta.
 
-Korektor PETSc SNESNEWTONLS wyznacza krok Newtona z residuum pełnej orbity. Dla najwyżej 128 niewiadomych składa jego jakobian centralnymi różnicami i używa faktoryzacji PETSc LU. Większe układy używają macierzowo-wolnego GMRES z wewnętrzną tolerancją względną $10^{-3}$. Niezależne kryteria akceptacji sprawdzają residuum HBM, płaszczyznę PALC i pełne wektorowe residuum LLG.
+Korektor PETSc SNESNEWTONLS wyznacza krok Newtona z residuum pełnej orbity. Jakobian składa centralnymi różnicami i rozwiązuje przez PETSc LU do 128 niewiadomych w domenie skończonej oraz do 256 w komórce periodycznej. Wyższy limit dla komórki periodycznej obejmuje przypadki, w których GMRES bez warunkowania wstępnego na początku rampy RF nie uzyskał kroku Newtona. Większe układy używają macierzowo-wolnego GMRES z wewnętrzną tolerancją względną $10^{-3}$. Niezależne kryteria akceptacji sprawdzają residuum HBM, płaszczyznę PALC i pełne wektorowe residuum LLG.
 
 Gałąź zaczyna się od statycznego stanu przekazanego przez poprzedni etap. Przy pierwszej częstości solver buduje pełnonapędzony anchor, rampując amplitudę RF od zera do jedności; następnie rozwiązuje drugi pełnonapędzony anchor przy drugiej częstości i kontynuuje gałąź PALC. Rampa służy wyłącznie do uzyskania stanu startowego i nie wprowadza dodatkowego parametru gałęzi.
 
@@ -243,13 +258,16 @@ Wielkość $A_{1,\rm rms}$ jest nieważonym po węzłach RMS amplitudy pierwszej
 | $R_z$ | Macierz obrotu wokół osi $z$ | $1$ |
 | $n_{*,x},n_{*,y},n_{*,z}$ | Składowe $\mathbf n_*$ w rozwiązaniu dokładnego makrospinu | $1$ |
 | $G$ | Skalarne równanie dokładnego obracającego się makrospinu | $1$ |
+| $\mathbf R_a$ | Rzeczywista translacja pary period-pair komórki źródłowej. | $\mathrm m$ |
+| $C(\mathbf 0)$ | Operator rozszerzenia klas P1 periodycznej komórki Gamma do pełnego uporządkowania węzłów. | $1$ |
+| $r(i)$ | Indeks reprezentanta węzła $i$ w klasie periodycznej. | $1$ |
 
 
 (assumptions-and-validity)=
 ## 4. Założenia i granice ważności
 
 - $M_s(\mathbf r)>0$ jest skończone w aktywnym obszarze, $\alpha(\mathbf r)\ge0$ jest skończone i ma wartość dodatnią co najmniej w jednym magnetycznym węźle. Zmienne RF i parametry materiału są skończone.
-- Napęd RF jest przestrzennie jednorodny w tej wersji API. Część statyczna może zawierać tylko energie obsługiwane przez plan FEM. Dodatkowe czasowe pola, anteny, STT/SOT, prądy, więzy periodyczne i frozen spins są niedozwolone w tym etapie.
+- Napęd RF jest przestrzennie jednorodny w tej wersji API. Część statyczna może zawierać tylko energie obsługiwane przez plan FEM. Jawnie certyfikowane pary period-pair P1 są dozwolone dla źródłowej orbity Γ opisanej w §2.3; pozostałe więzy periodyczne oraz frozen spins są niedozwolone. Dodatkowe czasowe pola, anteny, STT/SOT i prądy także są niedozwolone.
 - Mapa Lamberta ogranicza pojedynczą kartę współrzędnych warunkiem $\|\mathbf q_j(\tau)\|<2$. Przekroczenie granicy mapy oznacza odrzucenie punktu, nie cichą normalizację ani zmianę fazy.
 - Bilans pracy RF i strat Gilberta jest konieczny dla orbity okresowej, ale nie gwarantuje jej jednoznaczności: dla tej samej częstotliwości i pola RF mogą istnieć różne odpowiedzi okresowe o różnych amplitudach. Śledzona gałąź zależy od seedów, punktów startowych i kroku PALC; `fundamental_rms` nie klasyfikuje stabilności.
 - Trzy punkty wokół zawracania częstości są numerycznym bracketem folda. Dokładna lokalizacja bifurkacji wymaga osobnego augmentowanego solve; stabilność okresowej orbity wymaga analizy Floqueta, której ten etap nie wykonuje.
@@ -385,7 +403,7 @@ Wymuszenie i kontynuacja są zagnieżdżone pod `driven_response`; wspólne para
 (problem-ir)=
 ## 6. ProblemIR, walidacja i provenance
 
-`DrivenResponseParametersIR` waliduje skończone i różne dodatnie częstotliwości, skończone kwadratury i fazę RF oraz dopuszczalny zakres polityki PALC. `NonlinearOrbitParametersIR` wymaga `method=hbm_s2` i obecności `driven_response` dokładnie dla `regime=driven_frc`; odrzuca parametry stożka, działania i geometrii fali biegnącej. Planer wymaga FEM CPU, FP64 i P1, co najmniej jednego dodatniego tłumienia Gilberta, braku więzów periodycznych i braku nieobsługiwanych czasowych źródeł, prądów lub momentów. Brak GPU nie powoduje fallbacku do CPU.
+`DrivenResponseParametersIR` waliduje skończone i różne dodatnie częstotliwości, skończone kwadratury i fazę RF oraz dopuszczalny zakres polityki PALC. `NonlinearOrbitParametersIR` wymaga `method=hbm_s2` i obecności `driven_response` dokładnie dla `regime=driven_frc`; odrzuca parametry stożka, działania i geometrii fali biegnącej. Planer wymaga FEM CPU, FP64 i P1, co najmniej jednego dodatniego tłumienia Gilberta, poprawnej revisioned period-pair klasyfikacji przy aktywnej komórce periodycznej oraz braku nieobsługiwanych czasowych źródeł, prądów lub momentów. Brak GPU nie powoduje fallbacku do CPU.
 
 Provenance zachowuje `requested_device`, `resolved_backend=fem`, `resolved_device=cpu`, `resolved_precision=double`, metodę, parametry napędu, częstotliwości, fazę, aktywny `stage_id`, próbkowanie faz i residua. `resolved_plan_sha256` jest SHA-256 kanonicznych bajtów planu zapisanego bez zmian w `resolved_fem_orbit_plan.json`. `resolved_physics_sha256` hashuje kanoniczny kontekst zawierający digest planu oraz kosinusową i sinusową kwadraturę RF po zastosowaniu wspólnej fazy; te same 32 bajty trafiają do natywnego fingerprintu fizyki.
 
@@ -486,6 +504,12 @@ Przykład przeszedł przez publiczny Python DSL, materializację CLI i solver FE
 
 Maksimum natywnego residuum Gilberta wyniosło $3{,}53\times10^{-14}$ przy progu $10^{-8}$. Niezależny test odczytał wszystkie klatki z Zarr, wyznaczył pochodną fazową przez FFT i odtworzył jawną prawą stronę pełnego LLG dla pola wzorca. Największy błąd względny w normie $L^2$, skalowany większą z norm prędkości i prawej strony, wyniósł $2{,}17\times10^{-13}$. Maksymalne odchylenie $|\|\mathbf m\|_2-1|$ wyniosło $1{,}11\times10^{-16}$. Audyt potwierdził też maskę magnetyczną, amplitudy RMS i SHA-256 rozwiązanego planu.
 
+W komórce periodycznej w osi $x$ redukcja 30 aktywnych węzłów do 25 klas dała
+150 niewiadomych HBM przy $K=1$. Zarządzany FEM CPU FP64 zapisał 492 punkty
+gałęzi. PALC przeszedł minimum 3,299357 GHz i maksimum 3,371684 GHz.
+Maksymalne względne residuum pełnego LLG wyniosło $3{,}81\times10^{-14}$.
+[Przykład 2B i dalsza analiza stabilności](../../examples/validation/fem_forced_2b_periodic_q.py).
+
 (limitations)=
 ## 11. Ograniczenia i prace odroczone
 
@@ -493,6 +517,7 @@ Maksimum natywnego residuum Gilberta wyniosło $3{,}53\times10^{-14}$ przy progu
 - Brak automatycznej klasyfikacji stabilności odpowiedzi okresowej; potrzebny jest odrębny solve Floqueta.
 - Brak kontynuacji po amplitudzie pola RF w obecnej publicznej sygnaturze; częstotliwość jest parametrem gałęzi.
 - Siatka harmoniczna nie gwarantuje jakości przez sam warunek $M_t\ge4K+1$. Należy zmieniać $K$, próbki projekcji i gęstą siatkę walidacji osobno.
+- Oddzielna kwalifikacja periodycznej orbity źródłowej z §2.3 używa przypadku z [noty Bloch–Floqueta](0844-fem-periodic-orbit-floquet-stability.md).
 - Wynik FEM CPU nie kwalifikuje żadnego toru GPU ani FDM. Brak dowodu z managed runtime oznacza `NOT VERIFIED`.
 
 (scientific-bibliography)=
@@ -524,5 +549,6 @@ Maksimum natywnego residuum Gilberta wyniosło $3{,}53\times10^{-14}$ przy progu
 | Native FEM binding | crates/fullmag-runner/src/native_fem/driven_frc.rs + trace_driven_frc | Passes FEM orbit inputs and RF quadratures to the native ABI. | FEM CPU | source-visible |
 | First-harmonic observables | crates/fullmag-runner/src/driven_frc.rs + fundamental | Computes equal-active-node first-harmonic RMS and lab-frame RF phase lag. | FEM CPU | source-visible |
 | Native C ABI entry point | backends/fem/src/frequency_domain/driven_orbit_abi.cpp + fullmag_fem_backend_trace_driven_orbit_v1 | Native ABI entry point for the branch callback and physics fingerprint. | FEM CPU | managed ABI contract passed |
+| Periodic source-cell reduction | backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp + prepare_driven | Reduces revisioned period-pair classes at Gamma and accumulates their spin-action weights. | FEM CPU | managed FEM CPU periodic exchange benchmark verified |
 | Exact macrospin fold contract | backends/fem/tests/frequency_domain/driven_orbit_contract.cpp + branch_crosses_both_exact_frequency_folds | Checks the exact rotating macrospin branch and both frequency folds. | FEM CPU | managed CTest passed |
 | FEM field callback ABI contract | backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp + main | Checks the C ABI using the FEM field callback on a tetrahedral mesh. | FEM CPU | managed CTest passed |

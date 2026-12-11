@@ -61,6 +61,31 @@ Operator liniowego przyrostu pola $\mathcal B(\kappa_h)$ działa na każdej harm
 
 Tutaj $\delta\mathbf F$ jest pochodną pełnego momentu Gilberta względem $\delta\mathbf m$ i $\delta\mathbf H$. Pole orbity jest liczone dla $h k_0$. Przyrost pola korzysta z tej samej dyskretyzacji przekroju. W wymianie składowa osiowa drugiej pochodnej daje $-\kappa_h^2$, a równanie potencjału demagnetyzacji ma operator $-\Delta_\perp+\kappa_h^2$ z warunkami Dirichleta źródłowego modelu.
 
+### 2.1. Niezależny przestrzenny $Q$ dla wymuszonej komórki 2B
+
+Dla wymuszonej 2B orbity na jawnie periodycznej P1-komórce zaburzenie ma niezależny od harmonicznej czasowej Blochowski wektor przestrzenny $\mathbf Q$:
+
+```{math}
+:label: floquet-periodic-cell-bloch
+\delta\mathbf m(\mathbf r,t)=e^{\mu t-\mathrm i\mathbf Q\cdot\mathbf r}
+W(\theta)\sum_{h=-K_F}^{K_F}\widehat\eta_h(\mathbf r)e^{\mathrm ih\theta},
+\qquad \widehat\eta_h(\mathbf r+\mathbf R_a)=\widehat\eta_h(\mathbf r).
+```
+
+W dyskretyzacji nodalnej nie narzucamy fazy przez postprocessing. Operator rozszerzenia $C(\mathbf Q)$ przypisuje każdemu węzłowi klasy periodycznej fizyczną fazę względem reprezentanta klasy:
+
+```{math}
+:label: floquet-periodic-cell-seam
+C(\mathbf Q)_{i,r(i)}=e^{-\mathrm i\mathbf Q\cdot(\mathbf r_i-\mathbf r_{r(i)})},\qquad
+\widehat{\boldsymbol\xi}_{h,\rm full}=C(\mathbf Q)\widehat{\boldsymbol\xi}_{h,\rm cell},\qquad
+\widehat{\boldsymbol\xi}_{h,b}=e^{-\mathrm i\mathbf Q\cdot\mathbf R_{ab}}
+\widehat{\boldsymbol\xi}_{h,a}.
+```
+
+Wektor $\mathbf Q$ jest signed i należy do przestrzeni rozpiętej przez translacje rzeczywistych par period-pair. Dyskretny operator P1 wymiany jest składany jako $K_{\mathbf Q}=C(\mathbf Q)^\mathsf H K C(\mathbf Q)$; dla masy używanej przez projekcję pola analogicznie $M_{\mathbf Q}=C(\mathbf Q)^\mathsf H M C(\mathbf Q)$. Zapis przez kowariantną pochodną obwiedni $D_{\mathbf Q}=\nabla-\mathrm i\mathbf Q$ jest równoważny w ciągłej przestrzeni, lecz na skończonej siatce P1 może dać inną przestrzeń aproksymacji niż jawne dyskretne $C(\mathbf Q)^\mathsf H K C(\mathbf Q)$; oracle dla tej implementacji musi używać tego samego dyskretnego $C(\mathbf Q)$.
+
+Dla komórki wymuszonej każda harmoniczna czasowa $h$ używa tego samego $\mathbf Q$; nie występuje przesunięcie $\mathbf Q+h\mathbf k_0$. Wykładniki porównuje się w głównym pasie Floqueta, a repliki czasowe dopasowuje po przesunięciu indeksu harmonicznej przy niezmienionym $\mathbf Q$. Faza RF pozostaje ustalona, więc analiza wymuszonej 2B nie wymaga ani nie dopasowuje mnożnika Goldstone'a, także w sektorze $\mathbf Q=0$. Dla wymuszonego toru obsługiwane są tylko jawnie zaimplementowane operatory pola; skończone-$Q$ demagnetyzacja i okresowe DMI pozostają niedopuszczone do czasu niezależnego operatora P1 i walidacji. Te zasady różnią się od poprzedzającego toru TW-Bloch-S2 2A, gdzie $\kappa_h=Q+h k_0$ i surowy wykładnik jest zachowywany.
+
 Przemnożenie amplitudy przez $\exp(\mathrm i\ell\theta)$ zachowuje pole fizyczne wraz z przekształceniem $(Q,\mu)\mapsto(Q-\ell k_0,\mu-\mathrm i\ell\omega_p)$ dla całkowitego $\ell$. Przy ustalonym $Q$ i $k_0\ne0$ przesunięcie harmonicznej oznacza inną przestrzenną wstęgę boczną. Certyfikacja porównuje widma przy tym samym $Q$ i dwóch obcięciach, zachowując położenie wstęgi w surowym wykładniku. Warunek Goldstone'a dotyczy autonomicznej orbity przy $Q=0$.
 
 (symbols-and-si-units)=
@@ -88,7 +113,13 @@ Przemnożenie amplitudy przez $\exp(\mathrm i\ell\theta)$ zachowuje pole fizyczn
 | $h$ | Indeks harmonicznej wyjściowej. | $1$ |
 | $h'$ | Indeks harmonicznej wejściowej. | $1$ |
 | $K_F$ | Rząd obcięcia Hilla. | $1$ |
-| $Q$ | Osiowa liczba falowa modulacji. | $\mathrm{rad\,m^{-1}}$ |
+| $\mathbf Q$ | Signed kartezjański wektor Blocha w rozpiętości aktywnych period-pair; w TW 2A osiowy. | $\mathrm{rad\,m^{-1}}$ |
+| $\mathbf R_a$ | Rzeczywista translacja pary period-pair komórki źródłowej. | $\mathrm m$ |
+| $C(\mathbf Q)$ | Dyskretne nodalne rozszerzenie fazy Blocha od reprezentantów do pełnych węzłów P1. | $1$ |
+| $K_{\mathbf Q}=C^H K C$ | Dyskretna P1 macierz wymiany po projekcji pełnego nodalnego operatora przez C(Q). | Zgodnie z formą źródłową |
+| $M_{\mathbf Q}=C^H M C$ | Dyskretna P1 masa Ms po projekcji pełnego nodalnego operatora przez C(Q). | Zgodnie z formą źródłową |
+| $D_{\mathbf Q}$ | Ciągła kowariantna pochodna obwiedni $\nabla-\mathrm i\mathbf Q$. | $\mathrm{m^{-1}}$ |
+| $\mathbf r$ | Położenie węzła albo reprezentanta klasy period-pair. | $\mathrm m$ |
 | $k_0$ | Osiowa liczba falowa nośnej. | $\mathrm{rad\,m^{-1}}$ |
 | $x$ | Współrzędna osiowa. | $\mathrm m$ |
 | $\widehat\eta_h$ | Harmoniczna współrzędnych stycznych. | $1$ |
@@ -109,16 +140,16 @@ Wynik dotyczy małych zaburzeń zbieżnej orbity w jej własnym modelu przestrze
 
 (python-api)=
 
-`study.stages.add_floquet_stability` wskazuje `orbit_stage_id` wcześniejszego etapu. `arc_step_selector` wybiera punkty FRC. `modulation_q_grid` zawiera wektory w $\mathrm{rad\,m^{-1}}$. `hill_harmonics`, `num_exponents` i `goldstone_multiplier_tol` są bezwymiarowe.
+`study.stages.add_floquet_stability` wskazuje `orbit_stage_id` wcześniejszego etapu. `arc_step_selector` wybiera punkty FRC. `modulation_q_grid` zawiera wektory w $\mathrm{rad\,m^{-1}}$. Dla źródła TW-Bloch-S2 2A są to osiowe wektory modulacji; dla wymuszonej periodycznej orbity 2B są to signed kartezjańskie wektory w przestrzeni translacji aktywnej komórki P1. Każdy punkt 2B jest liczony na tej samej siatce i z tym samym certyfikatem period-pair co orbita źródłowa. `hill_harmonics`, `num_exponents` i `goldstone_multiplier_tol` są bezwymiarowe; tolerancja Goldstone'a dotyczy wyłącznie autonomicznej 2A.
 
 | Parametr | Typ | Domyślnie | SI | Walidacja | Znaczenie | Realizacja | IR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| StudyStagesBuilder.add_floquet_stability.orbit_stage_id | str | required | $1$ | Niepusty identyfikator wcześniejszego etapu HBM lub TW-Bloch-S2 2A. | Źródło okresowego stanu FEM. | FEM CPU P1 FP64 | study.orbit_stage_id |
+| StudyStagesBuilder.add_floquet_stability.orbit_stage_id | str | required | $1$ | Niepusty identyfikator wcześniejszego etapu HBM, TW-Bloch-S2 2A albo wymuszonej periodycznej orbity HBM 2B. | Źródło okresowego stanu FEM. Dla 2B natywny runner ponownie wiąże pełne RF quadratures, fingerprint fizyki, dokładną MeshIR i `periodic_mesh_certificate_v6`. | FEM CPU P1 FP64 | study.orbit_stage_id |
 | StudyStagesBuilder.add_floquet_stability.arc_step_selector | str \| Sequence[int] | last | $1$ | last, all albo rosnąca lista indeksów FRC. | Wybór punktów z kontynuacji PALC. | FEM CPU P1 FP64 | study.arc_step_selector |
-| StudyStagesBuilder.add_floquet_stability.modulation_q_grid | Sequence[Sequence[float]] | [(0, 0, 0)] | $\mathrm{rad\,m^{-1}}$ | Osiowe skończone wektory w geometrii TW. Skończona domena HBM przyjmuje jedną próbkę Q=0. | Sektor zaburzenia. | FEM CPU P1 FP64 | study.modulation_q_grid |
+| StudyStagesBuilder.add_floquet_stability.modulation_q_grid | Sequence[Sequence[float]] | [(0, 0, 0)] | $\mathrm{rad\,m^{-1}}$ | 2A TW: skończone osiowe Q w geometrii falowodu. Skończone HBM: pojedyncze Q=0. Wymuszona periodyczna 2B: skończone signed kartezjańskie Q w rozpiętości translacji aktywnego period-pair; każde Q używa pełnego nodalnego $C(Q)$ na tej samej komórce P1 co źródło. | Niezależny sektor zaburzenia; w 2B Q pozostaje stałe dla wszystkich harmonicznych czasowych. | FEM CPU P1 FP64 | study.modulation_q_grid |
 | StudyStagesBuilder.add_floquet_stability.hill_harmonics | int | 5 | $1$ | 1..31, co najmniej rząd źródła, ograniczenie pamięci FEM. | Obcięcie szeregu Floqueta. | FEM CPU P1 FP64 | study.hill_harmonics |
 | StudyStagesBuilder.add_floquet_stability.num_exponents | int | 12 | $1$ | 1..256 i najwyżej rozmiar przestrzeni stycznej. | Liczba wiodących wykładników. | FEM CPU P1 FP64 | study.num_exponents |
-| StudyStagesBuilder.add_floquet_stability.goldstone_multiplier_tol | float | 1e-06 | $1$ | (0, 1e-2]. | Tolerancja neutralnej modulacji autonomicznej. | FEM CPU P1 FP64 | study.goldstone_multiplier_tol |
+| StudyStagesBuilder.add_floquet_stability.goldstone_multiplier_tol | float | 1e-06 | $1$ | (0, 1e-2]. | Tolerancja neutralnego mnożnika wyłącznie dla autonomicznej 2A przy Q=0. Wymuszona 2B nigdy nie żąda mnożnika Goldstone'a, także w Γ. | FEM CPU P1 FP64 | study.goldstone_multiplier_tol |
 
 Przykład [fem_floquet_frc_stability.py](../../examples/fem_floquet_frc_stability.py).
 
@@ -145,7 +176,7 @@ study.stages.add_floquet_stability(
 
 (problem-ir)=
 
-`StudyIR::FloquetStability` przechowuje wybór orbity i parametry spektralne. Plan wskazuje wykonanie na natywnym FEM CPU P1 FP64. Zapis wyniku przypina plan i punkt źródłowy.
+`StudyIR::FloquetStability` przechowuje wybór orbity i parametry spektralne. Plan wskazuje wykonanie na natywnym FEM CPU P1 FP64. Dla 2B plan przechowuje Q jako signed wektor kartezjański; źródłowy fingerprint i dokładny `MeshIR` wraz z `periodic_mesh_certificate_v6` muszą być zgodne z planem Floqueta. Orbitę wymuszoną przechowuje się jako pełne próbki [faza][węzeł][xyz], równe na klasach period-pair przy Q=0. Zapis wyniku przypina plan i punkt źródłowy.
 
 (round-trip-and-failure-semantics)=
 
@@ -155,21 +186,29 @@ study.stages.add_floquet_stability(
 
 (discrete-realization)=
 
-Operator wariacyjny korzysta z tych samych aktywnych węzłów i jednostek co solver orbity. Pochodna ramy stycznej jest liczona spektralnie na siatce fazowej operatora. Koneksja jest częścią antysymetryczną $W^\top\dot W$. W skończonej domenie HBM reprezentacje mają środek masy współczynników Fouriera w przedziale od $-1/2$ do $1/2$ indeksu harmonicznej. Certyfikat porównuje wynik przy dwóch obcięciach i sprawdza obie repliki HBM przesunięte o jedną harmoniczną tej samej linii własnej. W falowodzie TW dobór i porównanie wektorów własnych są przeprowadzane przy ustalonym $Q$ z zachowaniem przestrzennych wstęg. Wynik obejmuje $\mu$, $\rho$ i rozdzielczość oceny znaku wzrostu. Obejmuje ona szerokość grupy bliskich wykładników przy obcięciu listy oraz oszacowanie błędu spektralnego.
+Operator wariacyjny korzysta z tych samych aktywnych węzłów i jednostek co solver orbity. Pochodna ramy stycznej jest liczona spektralnie na siatce fazowej operatora. Koneksja jest częścią antysymetryczną $W^\top\dot W$. W skończonej domenie HBM reprezentacje mają środek masy współczynników Fouriera w przedziale od $-1/2$ do $1/2$ indeksu harmonicznej. Certyfikat porównuje wynik przy dwóch obcięciach i sprawdza obie repliki HBM przesunięte o jedną harmoniczną tej samej linii własnej. W falowodzie TW dobór i porównanie wektorów własnych są przeprowadzane przy ustalonym $Q$ z zachowaniem przestrzennych wstęg. Wynik obejmuje $\mu$, $\rho$ i rozdzielczość oceny znaku wzrostu. Obejmuje ona szerokość grupy bliskich wykładników przy obcięciu listy oraz oszacowanie błędu spektralnego. Dla 2B operator pola używa pełnego, laboratoryjnego prawa Gilberta i obu zapisanych quadratures RF. Przy niezerowym Q native tworzy dyskretne $C(Q)^\mathsf H K C(Q)$ oraz $C(Q)^\mathsf H M C(Q)$ z rzeczywistych P1 form źródłowego FEM; `use_consistent_mass=true` wybiera spójną masę $M_s$, a `false` lub brak ustawienia wybiera zważoną masę skupioną.
 
 (implementation-mapping)=
 
-Natywny wariant w `backends/fem/cpu/frequency_domain/nonlinear` wykorzystuje operator pola i maskę magnetyczną źródłowej orbity. Runner wiąże go z certyfikatem orbity i zgłasza przerwanie przez ten sam sygnał co pozostałe etapy FEM.
+Natywny wariant `fullmag_fem_backend_solve_periodic_floquet_hill_v1` przyjmuje istniejący `fullmag_fem_floquet_hill_request_v1` oraz signed `q_xyz_rad_per_m[3]`; layout request/certificate v1 pozostaje niezmieniony. Bit certyfikatu `PERIODIC_CELL_BLOCH` (bit 7) potwierdza tor. Certificate `active_node_count` zachowuje liczbę pełnych aktywnych węzłów maski, a `goldstone_multiplier_distance=-1` sygnalizuje brak kontroli Goldstone'a. Natywny wariant w `backends/fem/cpu/frequency_domain/nonlinear` wykorzystuje operator pola i maskę magnetyczną źródłowej orbity. Runner wiąże go z certyfikatem orbity i zgłasza przerwanie przez ten sam sygnał co pozostałe etapy FEM. Artefakt Floqueta publikuje `output_dir/floquet_stability/manifest.json` i `spectra.jsonl` ze źródłem `nonlinear_frc.zarr`.
 
 (validation)=
 
-Kontrole obejmują autonomiczną precesję w polu jednorodnym oraz stabilne i niestabilne rozwiązania na zagiętej krzywej RF. Niezależne złożenie operatora wymiany P1 i generatora wariacyjnego w układzie obracającym się pozwala porównać czołowe mnożniki wymuszonej precesji.
+Kontrole obejmują autonomiczną precesję w polu jednorodnym oraz stabilne i niestabilne rozwiązania na zagiętej krzywej RF. Niezależne złożenie operatora wymiany P1 i generatora wariacyjnego w układzie obracającym się pozwala porównać czołowe mnożniki wymuszonej precesji. Walidacja wymuszonej komórki 2B sprawdza sektor Γ oraz signed $Q=\pm\pi/(2L)$ na tej samej periodycznej siatce i porównuje widma z niezależnym pełnym RHS/rotating-frame oracle; checker: [check_fem_forced_2b_oracle.py](../../examples/validation/check_fem_forced_2b_oracle.py), przypadek: [fem_forced_2b_periodic_q.py](../../examples/validation/fem_forced_2b_periodic_q.py).
+
+W zarządzanym wykonaniu FEM CPU obcięcia $K=3$ i $K+1$ porównano dla
+trzech punktów gałęzi i trzech sektorów. Układ kontrolny miał 450 zespolonych
+niewiadomych. Maksymalny błąd wsteczny Hilla wyniósł $3{,}97\times10^{-15}$.
+Porównanie mnożników z niezależnym generatorem pełnego LLG w układzie
+obracającym się dało względny błąd do $5{,}49\times10^{-11}$.
+Promienie spektralne w sektorze $\Gamma$ wyniosły 0,90037, 1,08088 i 0,88967
+odpowiednio na pierwszej, środkowej i końcowej gałęzi.
 
 Porównanie z analitycznym widmem skończonego stożka wymiany w falowodzie obejmuje sektory Γ oraz dodatni i ujemny Q. Skrypt [fem_floquet_waveguide_bloch_exchange.py](../../examples/validation/fem_floquet_waveguide_bloch_exchange.py) zapisuje widma do samodzielnej kontroli.
 
 (limitations)=
 
-FEM CPU obsługuje skończone domeny HBM przy $Q=0$ dla 2A i 2B. Osiowe sektory Blocha należą do konserwatywnego falowodu TW-Bloch-S2 2A z niezerową liczbą falową nośnej. Przestrzeń modulacji falowodu jest jednowymiarowa. Przy zerowej liczbie falowej nośnej przesunięcie harmonicznej dawałoby replikę czasową w tym samym sektorze. Baza materiałowa i magnetostatyka dziedziczą ograniczenia jego operatora pola. Skończone obcięcie widma ogranicza wnioski do certyfikowanych wykładników. Gęsty solver dopuszcza do 512 zespolonych stopni swobody w obcięciu kontrolnym, do 128 próbek fazowych operatora i do 4096 próbek pola. FEM GPU, FDM CPU i FDM GPU wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
+FEM CPU P1 FP64 obsługuje skończone domeny HBM przy $Q=0$ dla 2A i 2B oraz wymuszoną periodyczną orbitę 2B na tej samej P1-komórce źródła przy signed kartezjańskim Q w rozpiętości period-pair. Tor 2B dopuszcza przy $Q\ne0$ wymianę P1 i lokalne pola. Demagnetyzacja, DMI, wymiana międzywarstwowa i exchange bias przy $Q\ne0$ są jawnie odrzucane, dopóki nie powstanie bezpośrednio zweryfikowany operator Blocha. Wymuszona 2B nie wymaga Goldstone'a dla żadnego Q. Osiowe sektory Blocha należą też do konserwatywnego falowodu TW-Bloch-S2 2A z niezerową liczbą falową nośnej. Przestrzeń modulacji falowodu jest jednowymiarowa. Przy zerowej liczbie falowej nośnej przesunięcie harmonicznej dawałoby replikę czasową w tym samym sektorze. Dla wymuszonej 2B indeks harmonicznej czasowej nie przesuwa przestrzennego Q. Baza materiałowa i magnetostatyka dziedziczą ograniczenia właściwego operatora pola. Skończone obcięcie widma ogranicza wnioski do certyfikowanych wykładników. Gęsty solver dopuszcza do 512 zespolonych stopni swobody w obcięciu kontrolnym, do 128 próbek fazowych operatora i do 4096 próbek pola. FEM GPU, FDM CPU i FDM GPU wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 
 (scientific-bibliography)=
 
@@ -180,7 +219,11 @@ FEM CPU obsługuje skończone domeny HBM przy $Q=0$ dla 2A i 2B. Osiowe sektory 
 
 | Plik | Symbol | Odpowiedzialność |
 | --- | --- | --- |
-| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `solve_floquet_hill` | Składa i certyfikuje operator wariacyjny i widmo Hilla. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `solve_floquet_hill` | Składa i certyfikuje operator wariacyjny i widmo Hilla; rozdziela raw Q+h k0 dla 2A TW od principal-strip i temporalnych replik przy tym samym Q dla 2B. |
+| `backends/fem/src/frequency_domain/floquet_hill_abi.cpp` | `fullmag_fem_backend_solve_periodic_floquet_hill_v1` | Wiąże wymuszoną orbitę 2B i signed Q z tym samym native FEM handle oraz publikuje certyfikat period-cell Blocha. |
+| `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `prepare_periodic_cell_bloch` | Waliduje signed Q względem translacji period-pair i składa dyskretne nodalne P1 C(Q)^H K C(Q) oraz wybraną masę. |
+| `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `evaluate_periodic_cell_bloch` | Dołącza Blochową wymianę i wariację lokalnego pola do zespolonego zaburzenia każdej fazy. |
+| `backends/fem/src/frequency_domain/driven_orbit_abi.cpp` | `fullmag_fem_backend_trace_driven_orbit_v1` | Rozwija zredukowane klasy periodyczne do pełnej, Γ-seam-equal orbity źródłowej. |
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.hpp` | `FemOrbitField` | Ewaluuje aktualne pole efektywne modelu źródłowego FEM. |
 | `crates/fullmag-runner/src/floquet_orbit_source.rs` | `StoredOrbitSource` | Weryfikuje tożsamość modelu i wczytuje zbieżne punkty orbity. |
 | `packages/fullmag-py/src/fullmag/world.py` | `add_floquet_stability` | Autoryzuje wybór orbity i parametrów widma. |

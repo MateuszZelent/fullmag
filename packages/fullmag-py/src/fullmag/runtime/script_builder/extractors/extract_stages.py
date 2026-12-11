@@ -669,8 +669,8 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
                 )
             },
         }
-        if study_ir.get("orbit_method") == "tw_bloch_s2":
-            payload["orbit_method"] = "tw_bloch_s2"
+        if study_ir.get("orbit_method") in ("hbm_s2", "tw_bloch_s2"):
+            payload["orbit_method"] = study_ir["orbit_method"]
         if dynamics.adaptive_timestep is not None:
             payload["adaptive_timestep"] = _stage_adaptive_timestep_draft(
                 dynamics.adaptive_timestep
