@@ -103,7 +103,7 @@ const MODEL_DISABLED_REASON =
  * Pure 3-zone Left Rail builder (Call D + Spec §4.4):
  * - Zone 1: `Model` (always present; `aria-disabled` in empty-session/standalone-folder)
  * - Zone 2: Live tabs preserve `Resources | Live charts | Helper`;
- *           Live Charts swaps to Study-hue `Data Explorer | Windows & Layout | Entry Log`;
+ *           Live Charts swaps to canonical accent `Data Explorer | Windows & Layout | Entry Log`;
  *           Analyze swaps to Mauve `ANALYZE_MODULE_REGISTRY` core + enabled optional modules + `+` popover
  * - Zone 3: `Jobs | Diagnostics | Errors` (always present)
  */
@@ -164,7 +164,7 @@ export function buildLeftRailZones(
             activeLiveChartsLeftTab === tool.tab,
           disabled: false,
           disabledReason: null,
-          tone: "study",
+          tone: "default",
           kind: "live-charts-left",
           liveChartsTab: tool.tab,
         }))
@@ -253,7 +253,7 @@ export interface BuildRightRailZonesInput {
  * Pure 2-zone Right Rail builder (Call D + Spec §4.4):
  * - Zone 1: `Selection` (always present with dirty dot) + dynamic object `tab:*` sub-tabs
  * - Zone 2: Live tabs preserve `3D View | Export`;
- *           Live Charts swaps to Study-hue `Chart Inspector | Measure Δ A/B | Export & Provenance`;
+ *           Live Charts swaps to canonical accent `Chart Inspector | Measure Δ A/B | Export & Provenance`;
  *           Analyze swaps to Mauve icons from active plugin's `RightToolPanels[]`
  */
 export function buildRightRailZones(
@@ -338,7 +338,7 @@ export function buildRightRailZones(
         liveChartsRightToolActive && activeLiveChartsRightTool === tool.tool,
       disabled: false,
       disabledReason: null,
-      tone: "study",
+      tone: "default",
       kind: "live-charts-right",
       toolId: tool.tool,
       liveChartsTool: tool.tool,

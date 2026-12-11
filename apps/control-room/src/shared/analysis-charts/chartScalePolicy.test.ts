@@ -50,4 +50,15 @@ describe("chart scale policy", () => {
       displayUnit: "",
     });
   });
+
+  it("formats high-magnitude reciprocal rate units (1/s) as reciprocal time units instead of G1/s", () => {
+    const gigaRate = createChartDisplayTransform("1/s", [1e8, 1.2482e10]);
+    expect(gigaRate.displayUnit).toBe("ns⁻¹");
+    expect(gigaRate.formatValue(1.2482e10)).toBe("12.482 ns⁻¹");
+    expect(chartAxisName("|∂m/∂t|", gigaRate)).toBe("|∂m/∂t| [ns⁻¹]");
+
+    const subUnityRate = createChartDisplayTransform("1/s", [1e-4, 2e-2]);
+    expect(subUnityRate.displayUnit).toBe("1/s");
+    expect(subUnityRate.displayUnit).not.toContain("m1/s");
+  });
 });

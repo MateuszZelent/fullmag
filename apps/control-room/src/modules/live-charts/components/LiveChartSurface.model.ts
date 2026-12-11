@@ -6,6 +6,7 @@ type ChartSeriesPoint = ChartSeries["points"][number];
 import {
   canonicalLiveChartColumnKey,
   classifyLiveChartSeriesPane,
+  isRedundantDefaultConvergenceSeries,
   visibleLiveChartPanes,
 } from "../liveChartsPresentation";
 import {
@@ -361,8 +362,8 @@ const BUILTIN_OVERVIEW_META: Readonly<Record<"mag" | "energy" | "conv" | "dt", B
     paneKey: "conv",
     defaultTitle: "Convergence",
     defaultHero: false,
-    allowTwinY: false,
-    defaultRightKeys: [],
+    allowTwinY: true,
+    defaultRightKeys: ["max_dm_dt", "max_rhs_norm_per_s"],
     allowMagnitudeLock: false,
     allowLogToggle: true,
     unitCycleOptions: ["A/m", "mT"],
@@ -489,7 +490,13 @@ export function buildOverviewPaneSlices({
 
       if (!isVisibleByConfig && !isFocusedTarget) continue;
 
-      const baseBucket = buckets[windowId];
+      const rawBucket = buckets[windowId];
+      const baseBucket =
+        windowId === "conv"
+          ? rawBucket.filter(
+              (item) => !isRedundantDefaultConvergenceSeries(item, rawBucket),
+            )
+          : rawBucket;
       const extraSeries = paneUi?.customSeriesIds?.length
         ? resolveSeriesByIds(allSeries, paneUi.customSeriesIds)
         : [];

@@ -107,6 +107,7 @@ function defaultRightKeysForPane(
 ): readonly string[] {
   if (windowId === "mag") return ["mx", "my"];
   if (windowId === "energy") return ["e_total", "total"];
+  if (windowId === "conv") return ["max_dm_dt", "max_rhs_norm_per_s"];
   if (customSeriesIds && customSeriesIds.length > 1) {
     return [customSeriesIds[customSeriesIds.length - 1]!];
   }
@@ -403,7 +404,8 @@ export function LiveChartControls({
                 >
                   <Ruler aria-hidden="true" data-icon="" size={ICON_SIZE} />
                   <span className="fm-lc-hide-sm">
-                    <span className="fm-live-charts__sym">Δ</span> A/B
+                    <span className="fm-live-charts__sym">Δ</span>
+                    <span className="fm-lc-hide-md"> A/B</span>
                   </span>
                 </button>
               </ToolbarTooltip>
@@ -479,7 +481,7 @@ export function LiveChartControls({
                     onClick={handleToggleTwinY}
                   >
                     <Columns2 aria-hidden="true" data-icon="" size={ICON_SIZE} />
-                    <span className="fm-lc-hide-sm">Twin Y</span>
+                    <span className="fm-lc-hide-md">Twin Y</span>
                   </button>
                 </ToolbarTooltip>
                 <ToolbarTooltip content="Toggle Twin X (bottom X1 + top X2) on active chart">
@@ -493,7 +495,7 @@ export function LiveChartControls({
                     onClick={handleToggleTwinX}
                   >
                     <Rows2 aria-hidden="true" data-icon="" size={ICON_SIZE} />
-                    <span className="fm-lc-hide-sm">Twin X</span>
+                    <span className="fm-lc-hide-md">Twin X</span>
                   </button>
                 </ToolbarTooltip>
                 <ToolbarTooltip content="Toggle logarithmic Y1 scale on active chart">
@@ -527,7 +529,6 @@ export function LiveChartControls({
             <button
               aria-pressed={viewTab === "overview"}
               className="fm-lc-tb-seg__btn"
-              data-hue="study"
               data-preset="overview"
               type="button"
               onClick={() => selectPresetTab("overview")}
@@ -538,7 +539,6 @@ export function LiveChartControls({
               aria-label="Magnetization"
               aria-pressed={viewTab === "magnetization"}
               className="fm-lc-tb-seg__btn"
-              data-hue="study"
               data-preset="magnetization"
               title="Magnetization ⟨m⟩"
               type="button"
@@ -550,7 +550,6 @@ export function LiveChartControls({
               aria-label="Energies"
               aria-pressed={viewTab === "energy"}
               className="fm-lc-tb-seg__btn"
-              data-hue="study"
               data-preset="energy"
               title="Micromagnetic energies E"
               type="button"
@@ -562,7 +561,6 @@ export function LiveChartControls({
               aria-label="Convergence"
               aria-pressed={viewTab === "convergence"}
               className="fm-lc-tb-seg__btn"
-              data-hue="study"
               data-preset="convergence"
               title="Convergence torque τ"
               type="button"
@@ -574,7 +572,6 @@ export function LiveChartControls({
               <button
                 aria-pressed={viewTab === "custom"}
                 className="fm-lc-tb-seg__btn"
-                data-hue="study"
                 data-preset="custom"
                 type="button"
                 onClick={() => selectPresetTab("custom")}
@@ -630,7 +627,7 @@ export function LiveChartControls({
             >
               <div
                 aria-label="Grid columns"
-                className="fm-lc-tb-seg fm-lc-hide-sm"
+                className="fm-lc-tb-seg fm-lc-hide-lg"
                 role="group"
               >
                 {([1, 2, 3] as const).map((cols) => (
@@ -740,6 +737,20 @@ export function LiveChartControls({
                   </div>
 
                   <div className="fm-lc-win-popover__divider" role="separator" />
+
+                  <div className="fm-lc-win-popover__cols" role="group" aria-label="Columns">
+                    {([1, 2, 3] as const).map((cols) => (
+                      <button
+                        key={cols}
+                        aria-pressed={isColActive(cols)}
+                        className="fm-lc-win-popover__split-btn"
+                        type="button"
+                        onClick={() => handleSetGridCols(cols)}
+                      >
+                        {cols} col
+                      </button>
+                    ))}
+                  </div>
 
                   <div className="fm-lc-win-popover__splits">
                     <button
@@ -928,7 +939,7 @@ export function LiveChartControls({
                       data-icon="inline-start"
                       size={ICON_SIZE}
                     />
-                    <span className="fm-lc-hide-sm">Export</span>
+                    <span className="fm-lc-hide-md">Export</span>
                     <ChevronDown
                       aria-hidden="true"
                       className="fm-lc-tb-btn__chevron"

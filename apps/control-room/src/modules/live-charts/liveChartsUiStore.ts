@@ -281,6 +281,8 @@ function createInitialPanes(): Record<LiveChartPaneKey, LiveChartPaneUiState> {
     }),
     conv: createBasePaneState({
       title: "Convergence",
+      twinY: true,
+      rightSeriesIds: ["max_dm_dt", "max_rhs_norm_per_s"],
       yScale: "log",
     }),
     dt: createBasePaneState({

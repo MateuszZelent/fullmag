@@ -84,6 +84,34 @@ export function resolveChartScalePolicy(unit: string): ChartScalePolicy {
       };
 }
 
+const RECIPROCAL_RATE_UNITS: Readonly<Record<string, string>> = Object.freeze({
+  k: "ms⁻¹",
+  M: "µs⁻¹",
+  G: "ns⁻¹",
+  T: "ps⁻¹",
+});
+
+function formatPrefixedCanonicalUnit(
+  canonicalUnit: string,
+  scale: { factor: number; prefix: string },
+): { factor: number; displayUnit: string } {
+  if (canonicalUnit === "1/s") {
+    if (!scale.prefix) {
+      return { factor: 1, displayUnit: "1/s" };
+    }
+    const reciprocal = RECIPROCAL_RATE_UNITS[scale.prefix];
+    if (reciprocal) {
+      return { factor: scale.factor, displayUnit: reciprocal };
+    }
+    // Avoid nonsensical prefixed reciprocal units like "m1/s" or "µ1/s".
+    return { factor: 1, displayUnit: "1/s" };
+  }
+  return {
+    factor: scale.factor,
+    displayUnit: `${scale.prefix}${canonicalUnit}`,
+  };
+}
+
 export function createChartDisplayTransform(
   unit: string,
   extrema: readonly [number, number] | null,
@@ -130,9 +158,10 @@ export function createChartDisplayTransform(
         true,
       )
     : { factor: 1, prefix: "" };
+  const resolvedDisplay = formatPrefixedCanonicalUnit(policy.canonicalUnit, scale);
   const transform: ChartDisplayTransform = {
-    factor: scale.factor / scaleToCanonical,
-    displayUnit: `${scale.prefix}${policy.canonicalUnit}`,
+    factor: resolvedDisplay.factor / scaleToCanonical,
+    displayUnit: resolvedDisplay.displayUnit,
     formatValue: (value) =>
       `${formatChartDisplayValue(value, transform)}${
         transform.displayUnit ? ` ${sanitizeLabelText(transform.displayUnit)}` : ""

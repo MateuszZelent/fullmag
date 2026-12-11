@@ -12,7 +12,8 @@ import { liveChartsWorkspaceStore } from "@/kernel/workspace/liveChartsWorkspace
 import { useLiveChartsWorkspaceSelector } from "@/kernel/workspace/useLiveChartsWorkspace";
 import {
   DEFAULT_LIVE_CHART_PANE_TRANSFORMS, DEFAULT_LIVE_CHART_REFERENCE_LINE, getPaneUiState,
-  isBuiltinLiveChartPaneKey, liveChartsUiStore, useLiveChartPaneMeasurement, useLiveChartsPublishedSnapshot, useLiveChartsUiSelector,
+  isBuiltinLiveChartPaneKey, isRedundantDefaultConvergenceSeries, liveChartsUiStore,
+  useLiveChartPaneMeasurement, useLiveChartsPublishedSnapshot, useLiveChartsUiSelector,
   type LiveChartPaneKey, type LiveChartPaneUiState, type LiveChartSignalBrowserItem,
   type LiveChartWindowId, type LiveChartsPublishedSnapshot, type LiveChartsUiState,
 } from "@/modules/live-charts/public";
@@ -122,7 +123,15 @@ function resolvePaneSeriesItems(
   };
 
   if (isBuiltinLiveChartPaneKey(paneId)) {
-    const base = publishedItems.filter((i) => i.paneKey === paneId && !hiddenSet.has(i.id)).map((i) => toItem(i, true));
+    const base = publishedItems
+      .filter((i) => {
+        if (i.paneKey !== paneId || hiddenSet.has(i.id)) return false;
+        if (paneId === "conv" && isRedundantDefaultConvergenceSeries(i, publishedItems)) {
+          return false;
+        }
+        return true;
+      })
+      .map((i) => toItem(i, true));
     const seen = new Set(base.map((e) => e.id));
     for (const extraId of paneUi.customSeriesIds ?? []) {
       const m = findItem(extraId);
@@ -172,8 +181,9 @@ function resolveDisplayUnitOptions(
 function hasPaneDisplayOverrides(paneId: LiveChartWindowId, paneUi: LiveChartPaneUiState): boolean {
   const tr = paneUi.transforms ?? DEFAULT_LIVE_CHART_PANE_TRANSFORMS;
   const ref = paneUi.referenceLine ?? DEFAULT_LIVE_CHART_REFERENCE_LINE;
+  const defaultTwinY = paneId === "conv";
   return (
-    paneUi.twinY || Boolean(paneUi.twinX) || (paneUi.xAxisMode ?? "t") !== "t" ||
+    paneUi.twinY !== defaultTwinY || Boolean(paneUi.twinX) || (paneUi.xAxisMode ?? "t") !== "t" ||
     paneUi.yScale !== (paneId === "conv" ? "log" : "linear") || !paneUi.y1Auto || !paneUi.y2Auto ||
     paneUi.displayUnitOverride !== null || tr.baselineDelta || tr.derivative || tr.normalize || tr.emaWindow !== 0 ||
     ref.enabled || (paneUi.gridStyle ?? "subtle") !== "subtle" || (paneUi.legendPosition ?? "header") !== "header" ||
@@ -224,7 +234,7 @@ function ToolPanelFrame({
 }) {
   return (
     <TooltipProvider delayDuration={250}>
-      <aside aria-label={ariaLabel} className="fm-inspector fm-live-studio-tool" data-domain="study" data-live-studio-mode={mode} data-slot="inspector-root">
+      <aside aria-label={ariaLabel} className="fm-inspector fm-live-studio-tool" data-domain="visualization" data-live-studio-mode={mode} data-slot="inspector-root">
         <header className="fm-inspector__header" data-slot="inspector-header">
           <div className="fm-inspector__identity">
             <span aria-hidden="true" className="fm-inspector__identity-icon"><Icon size={18} /></span>
@@ -698,7 +708,7 @@ export function LiveChartsStudioInspector() {
       } : {}),
     },
     identity: {
-      domain: "study", icon: paneIconForId(selectedPaneId, paneUi.sourcePaneKey),
+      domain: "visualization", icon: paneIconForId(selectedPaneId, paneUi.sourcePaneKey),
       title: (d) => d.title, renameFieldKey: "title", kindLabel: "Live Chart Pane",
       entityId: `pane:${selectedPaneId}`,
       statePill: () => ({ tone: published.isFollowing ? "live" : "warn", label: published.isFollowing ? "Live" : "Paused" }),
@@ -812,7 +822,7 @@ export function LiveChartsStudioInspector() {
 
   return (
     <InspectorTemplate
-      activeModeTabId={activeModeTabId} baseline={draft} dirtyFields={EMPTY_STRING_SET}
+      activeModeTabId={activeModeTabId} baseline={draft} className="fm-live-studio-inspector" dirtyFields={EMPTY_STRING_SET}
       draft={draft} invalidFields={parseErrors} selection={selection} spec={spec} touchedFields={touchedFields}
       onActiveModeTabChange={setActiveModeTabId} onFieldChange={handleFieldChange}
       onFieldTouch={(fieldKey) => setTouchedFields((prev) => (prev.has(fieldKey) ? prev : new Set([...prev, fieldKey])))}

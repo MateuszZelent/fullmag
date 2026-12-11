@@ -293,7 +293,25 @@ export function LiveChartPaneCard({
   const isBeingDragged = draggingPaneId === resolvedWindowId;
   const showChannelDropOverlay =
     draggingChannelId !== null && !isSpecialStudyPane;
-  const effectiveTwinY = (allowTwinY || isCustom || paneUi.twinY) && paneUi.twinY;
+  const rightSeriesSetForToggle = useMemo(
+    () => new Set(paneUi.rightSeriesIds),
+    [paneUi.rightSeriesIds],
+  );
+  const hasRightSeriesInPane = useMemo(
+    () =>
+      allSeries.some(
+        (entry) =>
+          rightSeriesSetForToggle.has(entry.id) ||
+          rightSeriesSetForToggle.has(canonicalLiveChartColumnKey(entry)),
+      ),
+    [allSeries, rightSeriesSetForToggle],
+  );
+  const effectiveTwinY =
+    (allowTwinY || isCustom || paneUi.twinY) &&
+    paneUi.twinY &&
+    (paneKey !== "conv" || hasRightSeriesInPane);
+  const y2UsesLogScale =
+    effectiveTwinY && paneKey === "conv" && paneUi.yScale === "log";
   const activeUnitOverride = paneUi.displayUnitOverride;
   const catalog = useMemo(
     () =>
@@ -491,8 +509,8 @@ export function LiveChartPaneCard({
   const y2Bounds = useMemo(() => {
     if (!effectiveTwinY) return null;
     const rightSeries = displaySeries.filter((s) => seriesAxisMap?.[s.id] === 1);
-    return computeSeriesRange(rightSeries, false);
-  }, [displaySeries, effectiveTwinY, seriesAxisMap]);
+    return computeSeriesRange(rightSeries, y2UsesLogScale);
+  }, [displaySeries, effectiveTwinY, seriesAxisMap, y2UsesLogScale]);
 
   const isMagLocked =
     allowMagnitudeLock &&
@@ -527,8 +545,12 @@ export function LiveChartPaneCard({
       );
     }
     if (twinXAxis) badges.push("Twin X");
-    if (effectiveTwinY) badges.push("Twin Y");
-    if (paneUi.yScale === "log") badges.push("Log₁₀");
+    if (effectiveTwinY && paneUi.legendPosition === "hidden") {
+      badges.push("Twin Y");
+    }
+    if (paneUi.yScale === "log" && (!allowLogToggle || isCustom)) {
+      badges.push("Log₁₀");
+    }
     if (paneUi.transforms?.baselineDelta) badges.push("Δy₀");
     if (paneUi.transforms?.derivative) {
       badges.push(isParametricXY ? "dy/dx" : xAxisId === "step" ? "dy/dstep" : "dy/dt");
@@ -540,7 +562,10 @@ export function LiveChartPaneCard({
     return badges;
   }, [
     effectiveTwinY,
+    allowLogToggle,
+    isCustom,
     isParametricXY,
+    paneUi.legendPosition,
     paneUi.transforms,
     twinXAxis,
     paneUi.yScale,
@@ -815,73 +840,6 @@ export function LiveChartPaneCard({
               {badge}
             </span>
           ))}
-
-          {paneUi.legendPosition !== "hidden" ? (
-            <div
-              aria-label={`${title} series`}
-              className="fm-lc-pane__legend"
-              role="group"
-            >
-              {allSeries.map((entry) => {
-                const visible = visibleSet.has(entry.id);
-                const sym = liveChartPhysicsSymbol(entry);
-                const colorName = seriesColorMap[entry.id] ?? "blue";
-                const onY2 = effectiveTwinY && seriesAxisMap?.[entry.id] === 1;
-                const isDimmed = paneHasHovered && hoveredSeriesId !== entry.id;
-                const displayMatch =
-                  displaySeries.find((s) => s.id === entry.id) ?? entry;
-                const latestY = displayMatch.points.at(-1)?.y ?? Number.NaN;
-                const formattedLatest = formatLiveScientificNumber(
-                  latestY,
-                  displayMatch.unit,
-                  activeUnitOverride,
-                );
-                const chipTitle = effectiveTwinY
-                  ? `Click to move ${sym.plain} between Y1 and Y2 · Shift+click to solo`
-                  : `Hover to isolate · Click to toggle ${sym.plain} · Shift+click to solo`;
-                return (
-                  <button
-                    key={entry.id}
-                    aria-label={`${entry.label || sym.plain}, unit ${entry.unit || "dimensionless"}, latest ${formattedLatest}. ${visible ? "Selected" : "Hidden"}.`}
-                    aria-pressed={visible}
-                    className="fm-lc-leg-chip tabular-nums"
-                    data-dim={isDimmed ? "true" : undefined}
-                    data-hidden={!visible ? "true" : undefined}
-                    title={chipTitle}
-                    type="button"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      handleChipClick(entry, event.shiftKey);
-                    }}
-                    onMouseEnter={() =>
-                      liveChartsUiStore.setHoveredSeriesId(entry.id)
-                    }
-                    onMouseLeave={() => liveChartsUiStore.setHoveredSeriesId(null)}
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={`fm-lc-swatch fm-lc-swatch--${colorName}`}
-                    />
-                    <span className="fm-live-charts__sym">
-                      {sym.prefix ?? ""}
-                      {sym.base}
-                      {sym.sub ? <sub>{sym.sub}</sub> : null}
-                      {sym.suffix ?? ""}
-                    </span>
-                    <span className="fm-lc-leg-val">{formattedLatest}</span>
-                    {effectiveTwinY && visible ? (
-                      <span
-                        className="fm-lc-axis-badge"
-                        data-axis={onY2 ? "R" : "L"}
-                      >
-                        {onY2 ? "Y2" : "Y1"}
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
-          ) : null}
         </div>
 
         <div
@@ -971,7 +929,7 @@ export function LiveChartPaneCard({
                   : `Expand ${title} to 2×1 Hero width`
               }
               aria-pressed={effectiveSpan === 2}
-              className="fm-lc-mini-pill"
+              className="fm-lc-mini-pill fm-lc-pane__span-btn"
               title={
                 effectiveSpan === 2
                   ? "Shrink to 1 column (1×1)"
@@ -986,7 +944,9 @@ export function LiveChartPaneCard({
               }
             >
               <ArrowLeftRight aria-hidden="true" data-icon="" size={11} />
-              <span>{effectiveSpan === 2 ? "2×1" : "1×1"}</span>
+              <span className="fm-lc-pane__span-label">
+                {effectiveSpan === 2 ? "2×1" : "1×1"}
+              </span>
             </button>
           ) : null}
 
@@ -1021,6 +981,75 @@ export function LiveChartPaneCard({
             </button>
           ) : null}
         </div>
+
+        {paneUi.legendPosition !== "hidden" && allSeries.length > 0 ? (
+          <div
+            aria-label={`${title} series`}
+            className="fm-lc-pane__legend"
+            data-series-count={allSeries.length}
+            role="group"
+            onClick={(event) => event.stopPropagation()}
+          >
+            {allSeries.map((entry) => {
+              const visible = visibleSet.has(entry.id);
+              const sym = liveChartPhysicsSymbol(entry);
+              const colorName = seriesColorMap[entry.id] ?? "blue";
+              const onY2 = effectiveTwinY && seriesAxisMap?.[entry.id] === 1;
+              const isDimmed = paneHasHovered && hoveredSeriesId !== entry.id;
+              const displayMatch =
+                displaySeries.find((s) => s.id === entry.id) ?? entry;
+              const latestY = displayMatch.points.at(-1)?.y ?? Number.NaN;
+              const formattedLatest = formatLiveScientificNumber(
+                latestY,
+                displayMatch.unit,
+                activeUnitOverride,
+              );
+              const chipTitle = effectiveTwinY
+                ? `Click to move ${sym.plain} between Y1 and Y2 · Shift+click to solo`
+                : `Hover to isolate · Click to toggle ${sym.plain} · Shift+click to solo`;
+              return (
+                <button
+                  key={entry.id}
+                  aria-label={`${entry.label || sym.plain}, unit ${entry.unit || "dimensionless"}, latest ${formattedLatest}. ${visible ? "Selected" : "Hidden"}.`}
+                  aria-pressed={visible}
+                  className="fm-lc-leg-chip tabular-nums"
+                  data-dim={isDimmed ? "true" : undefined}
+                  data-hidden={!visible ? "true" : undefined}
+                  title={chipTitle}
+                  type="button"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    handleChipClick(entry, event.shiftKey);
+                  }}
+                  onMouseEnter={() =>
+                    liveChartsUiStore.setHoveredSeriesId(entry.id)
+                  }
+                  onMouseLeave={() => liveChartsUiStore.setHoveredSeriesId(null)}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`fm-lc-swatch fm-lc-swatch--${colorName}`}
+                  />
+                  <span className="fm-live-charts__sym">
+                    {sym.prefix ?? ""}
+                    {sym.base}
+                    {sym.sub ? <sub>{sym.sub}</sub> : null}
+                    {sym.suffix ?? ""}
+                  </span>
+                  <span className="fm-lc-leg-val">{formattedLatest}</span>
+                  {effectiveTwinY && visible ? (
+                    <span
+                      className="fm-lc-axis-badge"
+                      data-axis={onY2 ? "R" : "L"}
+                    >
+                      {onY2 ? "Y2" : "Y1"}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
       </div>
 
       <div className="fm-lc-pane__body">
@@ -1062,11 +1091,14 @@ export function LiveChartPaneCard({
             xAxisLabel={effectiveXAxisLabel}
             xDomain={toAxisDomain(paneXDomain)}
             y1Domain={paneUi.y1Auto ? null : toAxisDomain(paneUi.y1Domain)}
+            y1Label={paneKey === "conv" ? "τ" : undefined}
             y2Domain={
               !effectiveTwinY || paneUi.y2Auto
                 ? null
                 : toAxisDomain(paneUi.y2Domain)
             }
+            y2Label={paneKey === "conv" && effectiveTwinY ? "|∂m/∂t|" : undefined}
+            yAxisScales={y2UsesLogScale ? ["log", "log"] : undefined}
             yScale={paneUi.yScale}
             onAxisRangeChange={handleAxisRangeChange}
             onCursorChange={handleCursorChange}

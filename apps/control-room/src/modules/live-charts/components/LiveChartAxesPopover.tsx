@@ -1,5 +1,6 @@
 "use client";
 
+import { SlidersHorizontal } from "lucide-react";
 import { useState } from "react";
 
 import { Button } from "@/shared/ui/Button";
@@ -133,7 +134,8 @@ export function LiveChartAxesPopover({
           title="Edit X / Y1 / Y2 axis limits"
           type="button"
         >
-          Axes
+          <SlidersHorizontal aria-hidden="true" className="fm-lc-pane__axes-icon" data-icon="" size={11} />
+          <span className="fm-lc-pane__axes-label">Axes</span>
         </button>
       </PopoverTrigger>
       <PopoverContent align="end" className="fm-lc-axes-popover">

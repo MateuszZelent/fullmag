@@ -61,9 +61,9 @@ const CANONICAL_SERIES_COLORS: Readonly<Record<string, ChartColorName>> = Object
   e_rotated_dmi: "yellow",
   max_torque_apm: "teal",
   max_torque: "teal",
-  max_torque_t: "teal",
-  max_dm_dt: "green",
-  max_rhs_norm_per_s: "sky",
+  max_torque_t: "sky",
+  max_dm_dt: "peach",
+  max_rhs_norm_per_s: "lavender",
   max_h_eff: "lavender",
   max_h_demag: "pink",
   dt: "mauve",
@@ -107,7 +107,7 @@ const CANONICAL_PHYSICS_SYMBOLS: Readonly<Record<string, LiveChartPhysicsSymbol>
     total: { base: "E", sub: "tot", plain: "E_tot", emphasized: true },
     max_torque_apm: { base: "τ", sub: "max", plain: "τ_max", emphasized: true },
     max_torque: { base: "τ", sub: "max", plain: "τ_max", emphasized: true },
-    max_torque_t: { base: "τ", sub: "max", plain: "τ_max (T)" },
+    max_torque_t: { prefix: "μ₀", base: "τ", sub: "max", plain: "μ₀τ_max" },
     max_dm_dt: { prefix: "|", base: "∂m/∂t", sub: "max", suffix: "|", plain: "|∂m/∂t|_max" },
     max_rhs_norm_per_s: { base: "‖RHS‖", sub: "max", plain: "‖RHS‖_max" },
     max_h_eff: { base: "H", sub: "eff,max", plain: "H_eff,max" },
@@ -183,6 +183,27 @@ export function classifyLiveChartSeriesPane(series: {
   if (CONVERGENCE_KEYS.has(key)) return "conv";
   if (STEP_KEYS.has(key)) return "dt";
   return "other";
+}
+
+/**
+ * Omit duplicate `max_torque_t` (B = μ₀H duplicate of `max_torque_apm`) from the
+ * default Convergence pane when `max_torque_apm` or `max_torque` is already present.
+ * Users can still toggle `[A/m ↔ mT]` on the pane or explicitly drag `max_torque_t`.
+ */
+export function isRedundantDefaultConvergenceSeries<
+  T extends { columnId?: string; columnKey?: string; id: string; quantity?: string },
+>(
+  item: T,
+  allCandidates: readonly T[],
+): boolean {
+  const itemKey = (item.columnKey ?? canonicalLiveChartColumnKey(item)).trim().toLowerCase();
+  if (itemKey !== "max_torque_t") return false;
+  return allCandidates.some((candidate) => {
+    const key = (candidate.columnKey ?? canonicalLiveChartColumnKey(candidate))
+      .trim()
+      .toLowerCase();
+    return key === "max_torque_apm" || key === "max_torque";
+  });
 }
 
 export function liveChartSeriesGroup(

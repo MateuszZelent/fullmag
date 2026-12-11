@@ -649,7 +649,7 @@ export function chartRenderModelToEChartsOption(
   const bgPopover = resolvedTokens.bgPopover;
   const bgField = resolvedTokens.bgField;
   const y2AccentColor = resolvedTokens.chartColors?.peach ?? resolvedTokens.accent;
-  const studyHue = resolvedTokens.studyHue;
+  const accentColor = resolvedTokens.accent;
   const warningHue = resolvedTokens.warningHue;
   const isLightTheme = resolvedTokens.theme === "light";
 
@@ -740,12 +740,12 @@ export function chartRenderModelToEChartsOption(
       {
         xAxis: cursorA,
         silent: true,
-        lineStyle: { color: studyHue, width: 1.5, type: [5, 3] },
+        lineStyle: { color: accentColor, width: 1.5, type: [5, 3] },
         label: {
           show: true,
           formatter: "A",
           position: "insideEndTop",
-          backgroundColor: studyHue,
+          backgroundColor: accentColor,
           color: textInverse,
           borderRadius: 4,
           padding: [2, 5],
@@ -776,7 +776,7 @@ export function chartRenderModelToEChartsOption(
       silent: true,
       animation: false,
       itemStyle: {
-        color: rgbaWithAlpha(studyHue, 0.08),
+        color: rgbaWithAlpha(accentColor, 0.08),
       },
       data: [
         [
@@ -913,8 +913,8 @@ export function chartRenderModelToEChartsOption(
       bottom: model.hideXLabels ? 12 : 42,
       containLabel: true,
       left: 10,
-      right: hasTwinY ? (yAxisCount > 2 ? 60 + (yAxisCount - 2) * 56 : 56) : 16,
-      top: hasTwinX ? 46 : hasTwinY ? 28 : 24,
+      right: hasTwinY ? (yAxisCount > 2 ? 64 + (yAxisCount - 2) * 58 : 56) : 24,
+      top: hasTwinX ? 46 : hasTwinY ? 32 : 28,
     },
 
     // External ChartLegend component is the single source of truth for series visibility.
@@ -1182,11 +1182,12 @@ export function chartRenderModelToEChartsOption(
       const formattedAxisName = explicitTag
         ? baseAxisName
           ? index === 0
-            ? `{tag|${explicitTag}}  ${baseAxisName}`
-            : `${baseAxisName}  {tag|${explicitTag}}`
+            ? `{tag|${explicitTag}} ${baseAxisName}`
+            : `${baseAxisName} {tag|${explicitTag}}`
           : `{tag|${explicitTag}}`
         : baseAxisName;
 
+      const isExtraRightAxis = index >= 2;
       const commonYAxis = {
         axisLabel: {
           color: textMuted,
@@ -1195,6 +1196,7 @@ export function chartRenderModelToEChartsOption(
           formatter: isLog
             ? logAxisLabelFormatter(axisScale(yScale))
             : scaledAxisLabelFormatter(axisScale(yScale), 4),
+          hideOverlap: true,
           margin: 6,
         },
         axisLine: { show: false },
@@ -1202,13 +1204,18 @@ export function chartRenderModelToEChartsOption(
         ...(minBound !== undefined ? { min: minBound } : {}),
         ...(maxBound !== undefined ? { max: maxBound } : {}),
         name: formattedAxisName,
-        nameGap: 8,
-        nameLocation: "end" as const,
+        nameGap: isExtraRightAxis ? 42 : 10,
+        nameLocation: isExtraRightAxis ? ("middle" as const) : ("end" as const),
+        ...(isExtraRightAxis ? { nameRotate: 90 } : {}),
         nameTextStyle: {
-          align: index === 0 ? ("left" as const) : ("right" as const),
+          align: isExtraRightAxis
+            ? ("center" as const)
+            : index === 0
+              ? ("left" as const)
+              : ("right" as const),
           color: textMuted,
           fontFamily,
-          fontSize: 10.5,
+          fontSize: 10,
           fontWeight: 500,
           ...(explicitTag
             ? {
@@ -1224,7 +1231,7 @@ export function chartRenderModelToEChartsOption(
             : {}),
         },
         position: index === 0 ? ("left" as const) : ("right" as const),
-        ...(index >= 2 ? { offset: (index - 1) * 56 } : {}),
+        ...(isExtraRightAxis ? { offset: (index - 1) * 58 } : {}),
         splitLine: {
           lineStyle: {
             color: borderSubtle,

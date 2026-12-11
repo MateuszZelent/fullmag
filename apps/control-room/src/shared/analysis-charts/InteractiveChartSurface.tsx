@@ -90,6 +90,7 @@ export interface InteractiveChartSurfaceProps extends ChartInteractionCallbacks 
   y1Label?: string;
   y2Domain?: ChartAxisDomain | null;
   y2Label?: string;
+  yAxisScales?: readonly ChartYScaleMode[];
   yScale?: ChartYScaleMode;
   onRequestedExportHandled?: () => void;
 }
@@ -139,6 +140,7 @@ export function InteractiveChartSurface({
   y1Label,
   y2Domain,
   y2Label,
+  yAxisScales,
   yScale,
 }: InteractiveChartSurfaceProps) {
   const [isTableOpen, setIsTableOpen] = useState(false);
@@ -176,6 +178,7 @@ export function InteractiveChartSurface({
           y1Label,
           y2Domain,
           y2Label,
+          yAxisScales,
           yScale,
         },
       ),
@@ -205,6 +208,7 @@ export function InteractiveChartSurface({
       y1Label,
       y2Domain,
       y2Label,
+      yAxisScales,
       yScale,
     ],
   );

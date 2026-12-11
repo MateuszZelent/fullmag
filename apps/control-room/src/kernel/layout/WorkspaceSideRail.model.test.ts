@@ -33,7 +33,7 @@ describe("isLiveChartsViewportModule", () => {
 });
 
 describe("WorkspaceSideRail.model Live Charts contextual zones", () => {
-  it("swaps Left Rail Zone 2 to Study-hue Live Charts tools while keeping Zone 1 Model and Zone 3 global tabs", () => {
+  it("swaps Left Rail Zone 2 to canonical accent Live Charts tools while keeping Zone 1 Model and Zone 3 global tabs", () => {
     const zones = buildLeftRailZones({
       isAnalyze: false,
       isLiveCharts: true,
@@ -59,7 +59,7 @@ describe("WorkspaceSideRail.model Live Charts contextual zones", () => {
         active: false,
         disabled: false,
         disabledReason: null,
-        tone: "study",
+        tone: "default",
         kind: "live-charts-left",
         liveChartsTab: "explorer",
       },
@@ -69,7 +69,7 @@ describe("WorkspaceSideRail.model Live Charts contextual zones", () => {
         active: true,
         disabled: false,
         disabledReason: null,
-        tone: "study",
+        tone: "default",
         kind: "live-charts-left",
         liveChartsTab: "windows",
       },
@@ -79,7 +79,7 @@ describe("WorkspaceSideRail.model Live Charts contextual zones", () => {
         active: false,
         disabled: false,
         disabledReason: null,
-        tone: "study",
+        tone: "default",
         kind: "live-charts-left",
         liveChartsTab: "entries",
       },
@@ -116,7 +116,7 @@ describe("WorkspaceSideRail.model Live Charts contextual zones", () => {
     expect(zones.zone3.find((item) => item.id === "jobs")?.active).toBe(true);
   });
 
-  it("swaps Right Rail Zone 2 to Study-hue Live Charts tools while pinning Selection + dirty count in Zone 1", () => {
+  it("swaps Right Rail Zone 2 to canonical accent Live Charts tools while pinning Selection + dirty count in Zone 1", () => {
     const toolActive = buildRightRailZones({
       isAnalyze: false,
       isLiveCharts: true,
@@ -146,7 +146,7 @@ describe("WorkspaceSideRail.model Live Charts contextual zones", () => {
         active: false,
         disabled: false,
         disabledReason: null,
-        tone: "study",
+        tone: "default",
         kind: "live-charts-right",
         toolId: "inspector",
         liveChartsTool: "inspector",
@@ -157,7 +157,7 @@ describe("WorkspaceSideRail.model Live Charts contextual zones", () => {
         active: true,
         disabled: false,
         disabledReason: null,
-        tone: "study",
+        tone: "default",
         kind: "live-charts-right",
         toolId: "measure",
         liveChartsTool: "measure",
@@ -168,7 +168,7 @@ describe("WorkspaceSideRail.model Live Charts contextual zones", () => {
         active: false,
         disabled: false,
         disabledReason: null,
-        tone: "study",
+        tone: "default",
         kind: "live-charts-right",
         toolId: "export",
         liveChartsTool: "export",
