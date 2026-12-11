@@ -31,7 +31,7 @@ Nakładka `compose.mumax3-gpu.yaml` przekazuje GPU NVIDIA do `runner-solver`, mo
 
 ### Provisioner checkoutów (`systemd --user`)
 
-Aby utrzymać lokalnego agenta `fullmag-provisioner` z automatycznym restartem po restarcie WSL/Linux, uruchom `testlab/deploy/remote-runner/start-provisioner.mjs` jako usługę `systemd --user` z `Restart=always`.
+Aby utrzymać lokalnego agenta `fullmag-provisioner` z automatycznym restartem po restarcie WSL/Linux, uruchom `testlab/deploy/remote-runner/start-provisioner.mjs` jako usługę `systemd --user` z `Restart=always`. Ustaw również `FMV_NODE_ID` w `testlab/deploy/remote-runner/.env` na nazwę hosta stacji roboczej (np. wynik `hostname`), aby kontenery `runner-solver` i `runner-ui` zgłaszały ten sam `node_id` co hostowy provisioner zamiast losowego ID kontenera Docker.
 
 ## Bezpieczeństwo i odwoływanie dostępu
 

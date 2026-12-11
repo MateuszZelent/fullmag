@@ -27,9 +27,10 @@ const ACTIVE_STATES = new Set<HubUpdaterState>([
   "swapping",
   "verifying",
 ]);
-// If an updater state file stays stuck in an active state longer than 20 minutes (e.g., power loss),
-// treat it as stale so the operator is never permanently locked out.
-const STALE_ACTIVE_STATE_MS = 20 * 60 * 1000;
+// If an updater state file stays stuck in an active state longer than 35 minutes
+// (aligned above the 30-minute Windows Scheduled Task ExecutionTimeLimit), treat it as
+// timed out so the operator is never locked out and auto-update never enters a retry loop.
+const STALE_ACTIVE_STATE_MS = 35 * 60 * 1000;
 
 interface PersistedUpdateStatusFile {
   state?: HubUpdaterState;
@@ -203,6 +204,10 @@ export class HubUpdaterController {
     return this.nowMs() - stampMs < STALE_ACTIVE_STATE_MS;
   }
 
+  private isPersistedStaleActive(persisted: PersistedUpdateStatusFile): boolean {
+    return Boolean(persisted.state && ACTIVE_STATES.has(persisted.state) && !this.isPersistedActive(persisted));
+  }
+
   getStatus(): HubUpdateStatusSnapshot {
     const build = this.readInstalledBuild();
     const settings = this.readSettings();
@@ -279,11 +284,29 @@ export class HubUpdaterController {
     }
 
     const inProgress = this.isPersistedActive(persisted);
+    const staleActive = this.isPersistedStaleActive(persisted);
+    const staleTargetAlreadyInstalled = Boolean(
+      staleActive &&
+        installedSha &&
+        persisted.target_sha &&
+        persisted.target_sha.toLowerCase() === installedSha.toLowerCase(),
+    );
     const updaterState: HubUpdaterState = inProgress
       ? (persisted.state ?? "queued")
-      : persisted.state && !ACTIVE_STATES.has(persisted.state)
-        ? persisted.state
-        : "idle";
+      : staleActive
+        ? (staleTargetAlreadyInstalled ? "succeeded" : "failed")
+        : persisted.state && !ACTIVE_STATES.has(persisted.state)
+          ? persisted.state
+          : "idle";
+    const effectiveFailedTargetSha =
+      staleActive && !staleTargetAlreadyInstalled
+        ? (persisted.target_sha?.toLowerCase() ?? persisted.failed_target_sha ?? null)
+        : (persisted.failed_target_sha ?? null);
+    const effectiveError =
+      staleActive && !staleTargetAlreadyInstalled
+        ? (persisted.error?.trim() ||
+          `Poprzednia aktualizacja przerwała się bez zakończenia na etapie '${persisted.state}' (limit czasu zadania lub nagłe zatrzymanie procesu). Sprawdź updater.log przed ręcznym ponowieniem.`)
+        : (persisted.error ?? null);
 
     return {
       supported: this.isSupported,
@@ -316,8 +339,8 @@ export class HubUpdaterController {
       last_started_at: persisted.started_at ?? null,
       last_finished_at: persisted.finished_at ?? null,
       last_target_sha: persisted.target_sha ?? null,
-      last_failed_target_sha: persisted.failed_target_sha ?? null,
-      last_error: persisted.error ?? null,
+      last_failed_target_sha: effectiveFailedTargetSha,
+      last_error: effectiveError,
       last_backup_path: persisted.backup_path ?? null,
       log_tail: readLogTail(this.config.logFilePath),
     };
@@ -387,6 +410,32 @@ export class HubUpdaterController {
    * - this exact target SHA has not already failed/rolled back (prevents retry loops).
    */
   async maybeAutoUpdate(): Promise<{ triggered: boolean; reason: string }> {
+    if (!this.isSupported) return { triggered: false, reason: "unsupported" };
+
+    const persisted = this.readPersistedStatus();
+    if (this.isPersistedStaleActive(persisted)) {
+      const installedSha = this.getInstalledCommitSha();
+      const alreadyInstalled = Boolean(
+        installedSha &&
+          persisted.target_sha &&
+          persisted.target_sha.toLowerCase() === installedSha.toLowerCase(),
+      );
+      const nowIso = new Date(this.nowMs()).toISOString();
+      writeJsonAtomic(this.config.statusFilePath, {
+        ...persisted,
+        state: alreadyInstalled ? "succeeded" : "failed",
+        updated_at: nowIso,
+        finished_at: nowIso,
+        failed_target_sha: alreadyInstalled
+          ? null
+          : (persisted.target_sha?.toLowerCase() ?? persisted.failed_target_sha ?? null),
+        error: alreadyInstalled
+          ? null
+          : (persisted.error?.trim() ||
+            `Poprzednia aktualizacja przerwała się bez zakończenia na etapie '${persisted.state}' (limit czasu zadania lub nagłe zatrzymanie procesu). Sprawdź updater.log przed ręcznym ponowieniem.`),
+      });
+    }
+
     const snap = this.getStatus();
     if (!snap.supported) return { triggered: false, reason: "unsupported" };
     if (!snap.auto_update_enabled) return { triggered: false, reason: "disabled" };

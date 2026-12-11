@@ -8,6 +8,7 @@ services:
       dockerfile: deploy/Dockerfile.solver
     environment:
       FULLMAGVALID_HUB_URL: ${FULLMAGVALID_HUB_URL:-https://valid.fullmag.mzelent.pl:8443}
+      FULLMAGVALID_NODE_ID: ${FMV_NODE_ID:-}
       FULLMAGVALID_WORKER_ID: ${FMV_SOLVER_WORKER_ID:-}
       FULLMAGVALID_WORKER_TOKEN: ${FMV_SOLVER_WORKER_TOKEN:-}
       FULLMAGVALID_ENVIRONMENT_IDS: ${FMV_SOLVER_ENVS:-env-solver-cpu,env-solver-gpu,env-fullmag-solver,env-fullmag-solver-gpu,env-fullmag-repo-unit,env-mumax3-oracle}
@@ -28,6 +29,7 @@ services:
     ipc: host
     environment:
       FULLMAGVALID_HUB_URL: ${FULLMAGVALID_HUB_URL:-https://valid.fullmag.mzelent.pl:8443}
+      FULLMAGVALID_NODE_ID: ${FMV_NODE_ID:-}
       FULLMAGVALID_WORKER_ID: ${FMV_UI_WORKER_ID:-}
       FULLMAGVALID_WORKER_TOKEN: ${FMV_UI_WORKER_TOKEN:-}
       FULLMAGVALID_ENVIRONMENT_IDS: ${FMV_UI_ENVS:-env-app-ui,env-fullmag-ui}

@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { TestLabStore } from "@testlab/orchestration";
 
 import { HubUpdaterController } from "../dist/hub-updater.js";
 import { createPortalServer } from "../dist/server.js";
 
-function createTestHubFixture() {
+function createTestHubFixture(options?: { readonly nowMs?: () => number }) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "fullmagvalid-updater-test-"));
   const store = new TestLabStore({
     dbPath: path.join(dir, "hub.sqlite"),
@@ -27,6 +30,7 @@ function createTestHubFixture() {
     repo: "MateuszZelent/fullmag",
     serverStartedAt: "2026-12-08T10:00:00.000Z",
     platform: "win32",
+    nowMs: options?.nowMs,
     triggerTaskImpl: async (taskName) => {
       triggeredTasks.push(taskName);
     },
@@ -378,6 +382,164 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
     } finally {
       server.close();
       fx.cleanup();
+    }
+  });
+
+  it("prevents infinite retry loops when an active updater run goes stale/timed-out while still allowing manual retry or newer commits", async () => {
+    let clockMs = Date.parse("2026-12-11T10:00:00.000Z");
+    const fx = createTestHubFixture({ nowMs: () => clockMs });
+    try {
+      const shaInstalled = "1".repeat(40);
+      const shaStuck = "2".repeat(40);
+      const shaNext = "3".repeat(40);
+
+      writeFileSync(
+        fx.buildFilePath,
+        JSON.stringify({
+          commit_sha: shaInstalled,
+          branch: "master",
+          source: "windows_installer",
+          built_at: "2026-12-11T08:00:00.000Z",
+        }),
+        "utf8",
+      );
+      fx.store.upsertRemoteRef({
+        ref_name: "master",
+        ref_kind: "branch",
+        commit_sha: shaStuck,
+        commit_title: "feat(testlab): studio redesign",
+        source: "github_api",
+      });
+      fx.store.upsertCommitDiff({
+        base_sha: shaInstalled,
+        head_sha: shaStuck,
+        status: "ahead",
+        ahead_by: 1,
+        behind_by: 0,
+        changed_files: ["testlab/portal/web/src/App.tsx"],
+        source: "github_api",
+      });
+      fx.controller.updateSettings({ auto_update_enabled: true, auto_update_only_when_idle: true });
+
+      // Simulate Task Scheduler hard-killing the updater while state='building'
+      writeFileSync(
+        fx.statusFilePath,
+        JSON.stringify({
+          state: "building",
+          triggered_by: "auto-updater",
+          started_at: "2026-12-11T09:10:00.000Z",
+          updated_at: "2026-12-11T09:15:00.000Z",
+          finished_at: null,
+          target_sha: shaStuck,
+          failed_target_sha: null,
+          error: null,
+        }),
+        "utf8",
+      );
+
+      // 45 minutes later (> 35 min STALE_ACTIVE_STATE_MS): must report failed, NOT idle!
+      const staleSnap = fx.controller.getStatus();
+      assert.equal(staleSnap.in_progress, false);
+      assert.equal(staleSnap.updater_state, "failed");
+      assert.equal(staleSnap.last_failed_target_sha, shaStuck);
+      assert.match(staleSnap.last_error ?? "", /building/);
+
+      // Auto-updater must persist failed state and refuse to retry-loop the same SHA
+      const auto1 = await fx.controller.maybeAutoUpdate();
+      assert.deepEqual(auto1, { triggered: false, reason: "previously_failed_sha" });
+      assert.equal(fx.triggeredTasks.length, 0);
+
+      const persistedAfter = JSON.parse(readFileSync(fx.statusFilePath, "utf8")) as {
+        state: string;
+        failed_target_sha: string | null;
+      };
+      assert.equal(persistedAfter.state, "failed");
+      assert.equal(persistedAfter.failed_target_sha, shaStuck);
+
+      // Manual operator trigger STILL succeeds immediately
+      await fx.controller.triggerUpdate("MateuszZelent");
+      assert.equal(fx.triggeredTasks.length, 1);
+
+      // Advance clock past stale window again, then land a NEW commit -> auto-update triggers
+      clockMs += 40 * 60 * 1000;
+      fx.store.upsertRemoteRef({
+        ref_name: "master",
+        ref_kind: "branch",
+        commit_sha: shaNext,
+        commit_title: "fix(testlab): updater timeout",
+        source: "github_api",
+      });
+      fx.store.upsertCommitDiff({
+        base_sha: shaInstalled,
+        head_sha: shaNext,
+        status: "ahead",
+        ahead_by: 2,
+        behind_by: 0,
+        changed_files: ["testlab/deploy/windows/update-hub.ps1"],
+        source: "github_api",
+      });
+      const autoNext = await fx.controller.maybeAutoUpdate();
+      assert.equal(autoNext.triggered, true);
+      assert.equal(fx.triggeredTasks.length, 2);
+
+      // If a stale active record matches the ALREADY-installed commit (manual install-hub.ps1 ran),
+      // report succeeded without a false failure error.
+      clockMs += 40 * 60 * 1000;
+      writeFileSync(
+        fx.buildFilePath,
+        JSON.stringify({
+          commit_sha: shaNext,
+          branch: "master",
+          source: "windows_installer",
+          built_at: "2026-12-11T11:10:00.000Z",
+        }),
+        "utf8",
+      );
+      const recoveredSnap = fx.controller.getStatus();
+      assert.equal(recoveredSnap.updater_state, "succeeded");
+      assert.equal(recoveredSnap.last_error, null);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("extracts and executes the Windows update-hub.ps1 SQLite VACUUM INTO helper cleanly via node:sqlite", () => {
+    const hereDir = path.dirname(fileURLToPath(import.meta.url));
+    const ps1Path = path.resolve(hereDir, "../../../deploy/windows/update-hub.ps1");
+    const ps1Source = readFileSync(ps1Path, "utf8");
+    assert.match(ps1Source, /\$ProgressPreference\s*=\s*"SilentlyContinue"/);
+    assert.doesNotMatch(ps1Source, /\\"''\\"/, "must not contain broken PS 5.1 backslash quote escaping");
+
+    const hereStringMatch = ps1Source.match(/\$backupScriptBody\s*=\s*@'\r?\n([\s\S]*?)\r?\n'@/);
+    assert.ok(hereStringMatch && hereStringMatch[1], "expected single-quoted here-string $backupScriptBody in update-hub.ps1");
+
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fullmagvalid-sqlbackup-test-"));
+    try {
+      const srcDbPath = path.join(dir, "source.sqlite");
+      const dstDbPath = path.join(dir, "pre-update's-backup.sqlite");
+      const scriptPath = path.join(dir, "sqlite-backup.cjs");
+
+      const store = new TestLabStore({
+        dbPath: srcDbPath,
+        artifactsDir: path.join(dir, "artifacts"),
+      });
+      store.close();
+
+      writeFileSync(scriptPath, hereStringMatch[1], "utf8");
+      execFileSync(process.execPath, ["--no-warnings", scriptPath, srcDbPath, dstDbPath], {
+        stdio: "pipe",
+      });
+
+      assert.equal(existsSync(dstDbPath), true);
+      const verifyDb = new DatabaseSync(dstDbPath);
+      try {
+        const integrity = verifyDb.prepare("PRAGMA integrity_check").get() as { integrity_check: string };
+        assert.equal(integrity.integrity_check, "ok");
+      } finally {
+        verifyDb.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

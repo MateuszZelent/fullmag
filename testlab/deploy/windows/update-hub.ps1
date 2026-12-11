@@ -22,6 +22,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
+# Disable Windows PowerShell 5.1 console progress bar updates (which slow Invoke-WebRequest by 10-50x).
+$ProgressPreference = "SilentlyContinue"
 
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 3072
@@ -109,6 +111,90 @@ function Invoke-NativeChecked([scriptblock]$Command, [string]$FailureMessage, [i
     return $output
 }
 
+function Download-FileStreaming([string]$Url, [hashtable]$Headers, [string]$OutFile, [int]$TimeoutMs = 180000) {
+    $maxAttempts = 2
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        if (Test-Path -LiteralPath $OutFile) {
+            Remove-Item -Force -LiteralPath $OutFile -ErrorAction SilentlyContinue
+        }
+        try {
+            $req = [System.Net.HttpWebRequest]([System.Net.WebRequest]::Create($Url))
+            $req.Method = "GET"
+            $req.AllowAutoRedirect = $true
+            $req.MaximumAutomaticRedirections = 5
+            $req.Timeout = $TimeoutMs
+            $req.ReadWriteTimeout = 60000
+            $req.AutomaticDecompression = [System.Net.DecompressionMethods]::None
+            foreach ($k in $Headers.Keys) {
+                $val = [string]$Headers[$k]
+                if ($k -ieq "Accept") {
+                    $req.Accept = $val
+                } elseif ($k -ieq "User-Agent") {
+                    $req.UserAgent = $val
+                } else {
+                    $req.Headers.Add($k, $val)
+                }
+            }
+            $resp = $req.GetResponse()
+            try {
+                $inStream = $resp.GetResponseStream()
+                $outStream = [System.IO.File]::Create($OutFile)
+                try {
+                    $inStream.CopyTo($outStream, 65536)
+                } finally {
+                    $outStream.Dispose()
+                    $inStream.Dispose()
+                }
+            } finally {
+                $resp.Dispose()
+            }
+            return
+        } catch {
+            if (Test-Path -LiteralPath $OutFile) {
+                Remove-Item -Force -LiteralPath $OutFile -ErrorAction SilentlyContinue
+            }
+            if ($attempt -ge $maxAttempts) {
+                throw
+            }
+            Write-UpdaterLog "Download attempt $attempt failed ($($_.Exception.Message)); retrying in 3s..."
+            Start-Sleep -Seconds 3
+        }
+    }
+}
+
+function Write-Utf8WithBom([string]$Path, [string]$Content) {
+    $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+    [System.IO.File]::WriteAllText($Path, $Content, $utf8Bom)
+}
+
+function Sync-InstalledUpdaterScript([string]$AppDirPath, [string]$RootPath) {
+    $candidateSrc = Join-Path $AppDirPath "deploy\windows\update-hub.ps1"
+    $installedDst = Join-Path $RootPath "bin\update-hub.ps1"
+    if (-not (Test-Path -LiteralPath $candidateSrc)) { return }
+    try {
+        $nextContent = [System.IO.File]::ReadAllText($candidateSrc, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+        $currentContent = if (Test-Path -LiteralPath $installedDst) {
+            [System.IO.File]::ReadAllText($installedDst, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+        } else {
+            ""
+        }
+        if ($nextContent -ceq $currentContent) { return }
+        $parseErrs = $null
+        $parseToks = $null
+        [void][System.Management.Automation.Language.Parser]::ParseInput($nextContent, [ref]$parseToks, [ref]$parseErrs)
+        if ($parseErrs -and $parseErrs.Count -gt 0) {
+            Write-UpdaterLog "WARN: Skipping self-refresh of bin\update-hub.ps1 due to PS parse error."
+            return
+        }
+        $tmpScript = "$installedDst.tmp-$PID"
+        Write-Utf8WithBom -Path $tmpScript -Content $nextContent
+        Move-Item -Force -LiteralPath $tmpScript -Destination $installedDst
+        Write-UpdaterLog "Self-refreshed $installedDst from updated release."
+    } catch {
+        Write-UpdaterLog "WARN: Could not self-refresh bin\update-hub.ps1: $($_.Exception.Message)"
+    }
+}
+
 function Resolve-ToolPath([string]$Name, [string[]]$Fallbacks) {
     $cmd = Get-Command $Name -ErrorAction SilentlyContinue
     if ($cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source)) {
@@ -185,7 +271,16 @@ $startedAtIso = if ($existingStatus -and $existingStatus.state -eq "queued" -and
 $triggeredBy = if ($existingStatus -and $existingStatus.triggered_by) { [string]$existingStatus.triggered_by } else { "scheduled-task" }
 $script:TargetSha = $null
 $script:BackupPath = $null
+$script:ActiveZipPath = $null
+$script:ActiveBackupScript = $null
 $script:FailedTargetSha = if ($existingStatus -and $existingStatus.failed_target_sha) { [string]$existingStatus.failed_target_sha } else { $null }
+
+# Clean any orphaned staging archives or temp backup helpers left by previously terminated runs.
+foreach ($stalePattern in @("src-*.zip", "sqlite-backup-*.cjs")) {
+    Get-ChildItem -LiteralPath $stagingDir -Filter $stalePattern -File -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -Force -LiteralPath $_.FullName -ErrorAction SilentlyContinue
+    }
+}
 
 function Save-UpdateStatus([string]$State, [string]$ErrorText = $null, [bool]$Finished = $false) {
     $nowIso = (Get-Date).ToUniversalTime().ToString("o")
@@ -282,13 +377,17 @@ try {
         exit 0
     }
 
-    # 1. Download exact immutable commit zipball
+    # 1. Download exact immutable commit zipball (streaming HttpWebRequest, zero PS 5.1 progress slowdown)
     Save-UpdateStatus -State "downloading"
     $zipPath = Join-Path $stagingDir "src-$shortSha.zip"
-    if (Test-Path -LiteralPath $zipPath) { Remove-Item -Force -LiteralPath $zipPath }
+    $script:ActiveZipPath = $zipPath
     $zipUrl = "https://api.github.com/repos/$repo/zipball/$targetSha"
     Write-UpdaterLog "Downloading immutable archive for $shortSha..."
-    Invoke-WebRequest -Uri $zipUrl -Headers $headers -OutFile $zipPath -TimeoutSec 120 -UseBasicParsing
+    $dlWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    Download-FileStreaming -Url $zipUrl -Headers $headers -OutFile $zipPath -TimeoutMs 180000
+    $dlWatch.Stop()
+    $zipMb = [Math]::Round(((Get-Item -LiteralPath $zipPath).Length / 1MB), 1)
+    Write-UpdaterLog "Downloaded $zipMb MiB archive in $([Math]::Round($dlWatch.Elapsed.TotalSeconds, 1))s."
 
     # 2. Extract ONLY <topDir>/testlab/** into clean app-next with strict path-traversal checks
     if (Test-Path -LiteralPath $appNextDir) {
@@ -332,12 +431,23 @@ try {
 
     # 3. Build completely in app-next while current Hub keeps serving uninterrupted
     Save-UpdateStatus -State "building"
+    $npmCacheDir = Join-Path $stagingDir "npm-cache"
+    if (-not (Test-Path -LiteralPath $npmCacheDir)) {
+        New-Item -ItemType Directory -Path $npmCacheDir -Force | Out-Null
+    }
     Write-UpdaterLog "Running npm ci & npm run build in $appNextDir (live Hub stays online)..."
     Push-Location $appNextDir
     try {
         $env:PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1"
-        Invoke-NativeChecked { & $npmCmd ci --no-audit --no-fund } "npm ci in app-next failed" | Out-Null
+        $ciWatch = [System.Diagnostics.Stopwatch]::StartNew()
+        Invoke-NativeChecked { & $npmCmd ci --no-audit --no-fund --prefer-offline --cache $npmCacheDir } "npm ci in app-next failed" | Out-Null
+        $ciWatch.Stop()
+        Write-UpdaterLog "npm ci finished in $([Math]::Round($ciWatch.Elapsed.TotalSeconds, 1))s; starting npm run build..."
+        Save-UpdateStatus -State "building"
+        $buildWatch = [System.Diagnostics.Stopwatch]::StartNew()
         Invoke-NativeChecked { & $npmCmd run build } "npm run build in app-next failed" | Out-Null
+        $buildWatch.Stop()
+        Write-UpdaterLog "npm run build finished in $([Math]::Round($buildWatch.Elapsed.TotalSeconds, 1))s."
     } finally {
         Pop-Location
     }
@@ -359,16 +469,39 @@ try {
     Write-UpdaterLog "Staged build succeeded for $shortSha."
 
     # 4. Create online SQLite backup via Node built-in node:sqlite (VACUUM INTO)
+    # Write a clean temporary .cjs helper using a single-quoted here-string to avoid PS 5.1 quote-stripping bugs.
     Save-UpdateStatus -State "backing_up"
     if (Test-Path -LiteralPath $dbPath) {
         $stampTs = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss")
         $backupFile = Join-Path $backupsDir "pre-update-$stampTs-$shortSha.sqlite"
         $dbPathFwd = $dbPath.Replace("\", "/")
         $backupFwd = $backupFile.Replace("\", "/")
+        $backupScriptPath = Join-Path $stagingDir "sqlite-backup-$PID.cjs"
+        $script:ActiveBackupScript = $backupScriptPath
+        $backupScriptBody = @'
+'use strict';
+const { DatabaseSync } = require('node:sqlite');
+const [src, dst] = process.argv.slice(2);
+if (!src || !dst) {
+  console.error('Usage: sqlite-backup.cjs <src> <dst>');
+  process.exit(2);
+}
+const db = new DatabaseSync(src);
+try {
+  db.exec('PRAGMA busy_timeout = 10000;');
+  const escaped = dst.replace(/'/g, "''");
+  db.exec("VACUUM INTO '" + escaped + "'");
+} finally {
+  db.close();
+}
+'@
+        Write-Utf8NoBom -Path $backupScriptPath -Content $backupScriptBody
         Write-UpdaterLog "Creating online SQLite backup: $backupFile"
         Invoke-NativeChecked {
-            & $nodeExe --no-warnings -e "const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(process.argv[1]); db.exec('PRAGMA busy_timeout = 10000;'); const dst = process.argv[2].replace(/'/g, \"''\"); db.exec('VACUUM INTO ''' + dst + ''''); db.close();" $dbPathFwd $backupFwd
+            & $nodeExe --no-warnings $backupScriptPath $dbPathFwd $backupFwd
         } "Online SQLite backup failed" | Out-Null
+        Remove-Item -Force -LiteralPath $backupScriptPath -ErrorAction SilentlyContinue
+        $script:ActiveBackupScript = $null
         $script:BackupPath = $backupFile
 
         # Keep only the 5 newest pre-update backups
@@ -406,6 +539,7 @@ try {
     $healthy = Wait-LocalHealth -Port $internalPort -MaxSeconds 30
 
     if ($healthy) {
+        Sync-InstalledUpdaterScript -AppDirPath $appDir -RootPath $DataRoot
         Write-UpdaterLog "SUCCESS: FullMagValid Hub updated to $branch @ $shortSha and passed healthcheck."
         $script:FailedTargetSha = $null
         Save-UpdateStatus -State "succeeded" -Finished $true
@@ -455,5 +589,11 @@ try {
     Save-UpdateStatus -State "failed" -ErrorText $msg -Finished $true
     exit 1
 } finally {
+    if ($script:ActiveZipPath -and (Test-Path -LiteralPath $script:ActiveZipPath)) {
+        Remove-Item -Force -LiteralPath $script:ActiveZipPath -ErrorAction SilentlyContinue
+    }
+    if ($script:ActiveBackupScript -and (Test-Path -LiteralPath $script:ActiveBackupScript)) {
+        Remove-Item -Force -LiteralPath $script:ActiveBackupScript -ErrorAction SilentlyContinue
+    }
     Remove-Item -Force -LiteralPath $lockPath -ErrorAction SilentlyContinue
 }
