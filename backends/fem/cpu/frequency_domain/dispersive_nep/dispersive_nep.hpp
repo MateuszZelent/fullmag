@@ -18,6 +18,7 @@ struct Options {
 struct ModeCertificate {
     double backward_error = 0.0;
     double acoustic_backward_error = 0.0;
+    double potential_backward_error = 0.0;
     double pole_separation = 0.0;
     double magnetic_participation = 0.0;
     uint32_t flags = 0u;

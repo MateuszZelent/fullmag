@@ -3714,6 +3714,23 @@ bool execute_coupled_magnon_polaron_api(
             return false;
         }
 
+        if (dispersive_nep_options != nullptr && ctx.demag.enabled) {
+            const bool nonzero_k = pencil.k_rad_per_m != std::array<double, 3>{{0.0, 0.0, 0.0}};
+            if (nonzero_k && periodic_axis_mask == 0u) {
+                error = "dispersive NEP dynamic demagnetization at nonzero Bloch k requires a periodic quotient";
+                return false;
+            }
+            if (periodic_axis_mask != 0u &&
+                (periodic_axis_mask == 0x7u ||
+                 ctx.demag.realization != FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET ||
+                 pencil.assembled_airbox_outer_facets <= 0 ||
+                 pencil.n_phi_demag <= 0 ||
+                 pencil.phi_gauge_pin_applied)) {
+                error = "periodic dispersive NEP demagnetization requires marked outer Dirichlet facets, free dynamic P1 potential DOFs, an open axis, and no gauge pin";
+                return false;
+            }
+        }
+
         MagnonPolaronEigenOptions eopts{};
         eopts.requested_mode_count = static_cast<int>(n_req);
         eopts.lowest_positive = target_lowest && !use_window;
@@ -3731,11 +3748,6 @@ bool execute_coupled_magnon_polaron_api(
             if (use_gpu || use_sylvester_inertia || desc.freq_count != 0u || n_k != 1u ||
                 out_branch_ids != nullptr) {
                 error = "dispersive NEP v1 requires one CPU modal solve without Sylvester inertia or branch tracking";
-                return false;
-            }
-            if (pencil.k_rad_per_m != std::array<double, 3>{0.0, 0.0, 0.0} &&
-                pencil.n_phi_demag > 0) {
-                error = "dispersive NEP nonzero-k periodic-cell solves do not yet support dynamic airbox demagnetization";
                 return false;
             }
             dispersive_nep::Options nep_opts{};
@@ -4591,6 +4603,273 @@ static bool probe_dispersive_nep_bloch_synthetic(std::string &json, std::string 
     return true;
 }
 
+static bool probe_dispersive_nep_bloch_demag_synthetic(std::string &json, std::string &error)
+{
+    constexpr double omega0 = 1.0e9;
+    constexpr double kx = -2.5e7;
+    const Complex acoustic_coupling = 0.08 * Complex(std::cos(0.63), std::sin(0.63));
+
+    CoupledMagnonPolaronPencil pencil{};
+    pencil.n_q = 2;
+    pencil.n_u = 2;
+    pencil.n_phi = 1;
+    pencil.n_phi_demag = 1;
+    pencil.u_fe_order = 1;
+    pencil.lossless = false;
+    pencil.k_rad_per_m = {kx, 0.0, 0.0};
+    pencil.fm_volume_m3 = 1.0e-24;
+    pencil.equilibrium_torque_valid = true;
+    pencil.A_qq = probe_csr(2, 2, {{0, 0, {1.0, 0.0}}, {1, 1, {1.0, 0.0}}});
+    pencil.G_qq = probe_csr(2, 2, {{0, 1, {1.0e-9, 0.0}}, {1, 0, {-1.0e-9, 0.0}}});
+    pencil.D_qq = probe_csr(2, 2, {{0, 0, {2.0e-11, 0.0}}, {1, 1, {2.0e-11, 0.0}}});
+    pencil.A_qu = probe_csr(2, 2, {{0, 0, acoustic_coupling}});
+    pencil.A_uq = pencil.A_qu.adjoint();
+    pencil.D_qu_barnett = probe_zero_csr(2, 2);
+    pencil.D_uq_barnett = probe_zero_csr(2, 2);
+    pencil.K_uu = probe_csr(2, 2, {{0, 0, {1.0, 0.0}}, {1, 1, {1.0, 0.0}}});
+    pencil.D_uu = probe_csr(2, 2, {{0, 0, {4.0e-11, 0.0}}, {1, 1, {4.0e-11, 0.0}}});
+    pencil.M_uu = probe_csr(2, 2, {{0, 0, {1.0e-18, 0.0}}, {1, 1, {1.0e-18, 0.0}}});
+    pencil.P_phi = probe_csr(1, 1, {{0, 0, {1.0, 0.0}}});
+    pencil.A_phiq = probe_csr(1, 2, {{0, 0, {250.0, 80.0}}, {0, 1, {-100.0, 30.0}}});
+    const ComplexCsrMatrix aphiq_adjoint = pencil.A_phiq.adjoint();
+    ComplexCsrBuilder aqphi_builder(2, 1);
+    aqphi_builder.reserve(static_cast<size_t>(aphiq_adjoint.nnz()));
+    for (int row = 0; row < aphiq_adjoint.n_rows; ++row) {
+        for (int offset = aphiq_adjoint.row_offsets[static_cast<size_t>(row)];
+             offset < aphiq_adjoint.row_offsets[static_cast<size_t>(row + 1)]; ++offset) {
+            aqphi_builder.add(
+                row,
+                aphiq_adjoint.col_indices[static_cast<size_t>(offset)],
+                -kMu0 * aphiq_adjoint.values[static_cast<size_t>(offset)]);
+        }
+    }
+    pencil.A_qphi = aqphi_builder.finalize(true);
+    pencil.build_congruent_scaling(omega0);
+
+    dispersive_nep::Options options{};
+    options.frequency_min_hz = 1.2e8;
+    options.frequency_max_hz = 2.0e8;
+    options.backward_error_tol = 1.0e-7;
+    options.min_magnetic_participation = 0.02;
+    options.max_candidates = 8u;
+    dispersive_nep::Result result{};
+    if (!dispersive_nep::solve(pencil, options, result, error)) return false;
+    if (result.modes.size() != 2u) {
+        error = "dispersive NEP signed-k demagnetization synthetic probe must retain both hybrid branches";
+        return false;
+    }
+
+    double max_schur_error = 0.0;
+    double max_potential_error = 0.0;
+    for (const auto &candidate : result.modes) {
+        const auto &cert = candidate.certificate;
+        const uint32_t required_flags =
+            FULLMAG_FEM_DISPERSIVE_NEP_CERT_SCHUR_OK |
+            FULLMAG_FEM_DISPERSIVE_NEP_CERT_ACOUSTIC_OK |
+            FULLMAG_FEM_DISPERSIVE_NEP_CERT_POLE_SEPARATED |
+            FULLMAG_FEM_DISPERSIVE_NEP_CERT_MAGNETIC |
+            FULLMAG_FEM_DISPERSIVE_NEP_CERT_PASSIVE;
+        if (cert.flags != required_flags ||
+            cert.backward_error > options.backward_error_tol ||
+            cert.acoustic_backward_error > options.backward_error_tol ||
+            cert.potential_backward_error > options.backward_error_tol) {
+            error = "dispersive NEP signed-k demagnetization failed original complex Schur, acoustic, or potential certification";
+            return false;
+        }
+        max_schur_error = std::max(max_schur_error, cert.backward_error);
+        max_potential_error = std::max(max_potential_error, cert.potential_backward_error);
+    }
+
+    std::ostringstream stream;
+    stream << std::setprecision(16)
+           << "{\"ok\":true,\"bloch_k_rad_per_m\":[" << kx << ",0,0]"
+           << ",\"n_phi_demag\":" << pencil.n_phi_demag
+           << ",\"max_schur_backward_error\":" << max_schur_error
+           << ",\"max_potential_backward_error\":" << max_potential_error
+           << ",\"retained_count\":" << result.modes.size() << "}";
+    json = stream.str();
+    return true;
+}
+
+static bool probe_dispersive_nep_periodic_demag_blocks(std::string &json, std::string &error)
+{
+    constexpr double length = 20.0e-9;
+    constexpr double kx = 0.37 / length;
+    auto mesh = build_probe_layered_hex8(
+        3, 2, length, length, {0.0, 0.25 * length, 0.75 * length, length}, {0u, 1u, 0u});
+    auto nid = [](int ix, int iy, int iz) -> uint32_t {
+        constexpr int px = 4;
+        constexpr int py = 3;
+        return static_cast<uint32_t>(ix + px * (iy + py * iz));
+    };
+    for (int iz = 0; iz <= 3; ++iz) {
+        for (int iy = 0; iy <= 2; ++iy) {
+            mesh.periodic_node_pairs.push_back(nid(0, iy, iz));
+            mesh.periodic_node_pairs.push_back(nid(3, iy, iz));
+        }
+        for (int ix = 0; ix <= 3; ++ix) {
+            mesh.periodic_node_pairs.push_back(nid(ix, 0, iz));
+            mesh.periodic_node_pairs.push_back(nid(ix, 2, iz));
+        }
+    }
+
+    MechanicalSubMeshSpace space;
+    if (!space.build_from_parent(mesh, {1u}, {1u}, 1, error)) return false;
+    std::vector<double> m0(3u * mesh.n_nodes, 0.0);
+    for (uint32_t node = 0; node < mesh.n_nodes; ++node) {
+        m0[2u * mesh.n_nodes + node] = 1.0;
+    }
+    std::vector<double> u0(3u * space.n_mech_vertices, 0.0);
+    const auto yig = make_yig_material(1u, false);
+
+    auto assemble = [&](const std::array<double, 3> &k, CoupledMagnonPolaronPencil &p) {
+        MagnonPolaron3DAssemblyOptions opts{};
+        opts.k_rad_per_m = k;
+        opts.periodic_axis_mask = 0x3u;
+        opts.require_explicit_periodic_pair_equivalence = true;
+        opts.include_demag = true;
+        opts.airbox_dirichlet_outer = true;
+        opts.airbox_outer_bdr_attr = 0; // Synthetic probe uses the nonperiodic z-cap fallback.
+        opts.h_ext_a_m = {0.0, 0.0, 1.0e5};
+        opts.aex_uniform_j_m = 3.7e-12;
+        return assemble_coupled_magnon_polaron_3d(
+            mesh, space, {yig}, MechanicalConstraintSet{}, m0.data(), u0.data(), opts, p, error);
+    };
+
+    CoupledMagnonPolaronPencil plus, minus, gamma;
+    if (!assemble({kx, 0.0, 0.0}, plus)) return false;
+    if (!assemble({-kx, 0.0, 0.0}, minus)) return false;
+    if (!assemble({0.0, 0.0, 0.0}, gamma)) return false;
+    if (plus.n_phi_demag <= 0 || plus.assembled_airbox_outer_facets <= 0 || plus.phi_gauge_pin_applied ||
+        minus.n_phi_demag != plus.n_phi_demag || minus.assembled_airbox_outer_facets <= 0 ||
+        minus.phi_gauge_pin_applied || gamma.n_phi_demag <= 0 ||
+        gamma.assembled_airbox_outer_facets <= 0 || gamma.phi_gauge_pin_applied) {
+        error = "periodic dynamic demagnetization assembly omitted the open Dirichlet airbox potential or applied a gauge pin";
+        return false;
+    }
+
+    auto dense_conjugate_error = [](const ComplexCsrMatrix &a, const ComplexCsrMatrix &b) {
+        if (a.n_rows != b.n_rows || a.n_cols != b.n_cols) return std::numeric_limits<double>::infinity();
+        const auto av = a.to_dense_row_major();
+        const auto bv = b.to_dense_row_major();
+        long double diff_sq = 0.0L, scale_sq = 0.0L;
+        for (size_t i = 0; i < av.size(); ++i) {
+            diff_sq += static_cast<long double>(std::norm(av[i] - std::conj(bv[i])));
+            scale_sq += static_cast<long double>(std::norm(av[i]) + std::norm(bv[i]));
+        }
+        return std::sqrt(static_cast<double>(diff_sq)) /
+            (std::sqrt(static_cast<double>(scale_sq)) + 1.0e-300);
+    };
+    auto relative_reciprocity_error = [](const ComplexCsrMatrix &aqphi, const ComplexCsrMatrix &aphiq) {
+        if (aqphi.n_rows != aphiq.n_cols || aqphi.n_cols != aphiq.n_rows) {
+            return std::numeric_limits<double>::infinity();
+        }
+        const auto av = aqphi.to_dense_row_major();
+        const auto hv = aphiq.adjoint().to_dense_row_major();
+        long double diff_sq = 0.0L;
+        for (size_t i = 0; i < av.size(); ++i) {
+            diff_sq += static_cast<long double>(std::norm(av[i] + kMu0 * hv[i]));
+        }
+        return std::sqrt(static_cast<double>(diff_sq)) /
+            (aqphi.frobenius_norm() + kMu0 * aphiq.frobenius_norm() + 1.0e-300);
+    };
+    auto imaginary_norm = [](const ComplexCsrMatrix &matrix) {
+        long double imaginary_sq = 0.0L;
+        for (const Complex &value : matrix.values) imaginary_sq += static_cast<long double>(value.imag() * value.imag());
+        return std::sqrt(static_cast<double>(imaginary_sq));
+    };
+    auto imaginary_fraction = [&](const ComplexCsrMatrix &matrix) {
+        return imaginary_norm(matrix) / (matrix.frobenius_norm() + 1.0e-300);
+    };
+
+    const double plus_hermitian_error = plus.P_phi.hermitian_rel_error();
+    const double minus_hermitian_error = minus.P_phi.hermitian_rel_error();
+    const double hermitian_error = std::max(plus_hermitian_error, minus_hermitian_error);
+    const double plus_reciprocity_error = relative_reciprocity_error(plus.A_qphi, plus.A_phiq);
+    const double minus_reciprocity_error = relative_reciprocity_error(minus.A_qphi, minus.A_phiq);
+    const double reciprocity_error = std::max(plus_reciprocity_error, minus_reciprocity_error);
+    const double p_opposite_sector_error = dense_conjugate_error(plus.P_phi, minus.P_phi);
+    const double aphiq_opposite_sector_error = dense_conjugate_error(plus.A_phiq, minus.A_phiq);
+    const double aqphi_opposite_sector_error = dense_conjugate_error(plus.A_qphi, minus.A_qphi);
+    const double opposite_sector_error = std::max({
+        p_opposite_sector_error,
+        aphiq_opposite_sector_error,
+        aqphi_opposite_sector_error});
+    const double gamma_p_imaginary_fraction = imaginary_fraction(gamma.P_phi);
+    const double gamma_a_imaginary_fraction = imaginary_fraction(gamma.A_phiq);
+    const double gamma_aqphi_imaginary_fraction = imaginary_fraction(gamma.A_qphi);
+    const double gamma_imaginary_fraction = std::max({
+        gamma_p_imaginary_fraction,
+        gamma_a_imaginary_fraction,
+        gamma_aqphi_imaginary_fraction});
+    const double plus_p_imaginary_fraction = imaginary_fraction(plus.P_phi);
+    const double plus_a_imaginary_fraction = imaginary_fraction(plus.A_phiq);
+    const double plus_aqphi_imaginary_fraction = imaginary_fraction(plus.A_qphi);
+    if (!(hermitian_error <= 1.0e-10) || !(reciprocity_error <= 1.0e-10) ||
+        !(opposite_sector_error <= 1.0e-10) || !(gamma_imaginary_fraction <= 1.0e-14) ||
+        !(plus_p_imaginary_fraction > 1.0e-8) || !(plus_a_imaginary_fraction > 1.0e-8) ||
+        !(plus_aqphi_imaginary_fraction > 1.0e-8)) {
+        std::ostringstream failure;
+        failure << std::setprecision(16)
+                << "periodic dynamic demagnetization block check failed; metrics={"
+                << "P_phi_hermitian_rel_error_plus:" << plus_hermitian_error
+                << ",P_phi_hermitian_rel_error_minus:" << minus_hermitian_error
+                << ",A_qphi_reciprocity_rel_error_plus:" << plus_reciprocity_error
+                << ",A_qphi_reciprocity_rel_error_minus:" << minus_reciprocity_error
+                << ",P_phi_opposite_sector_conjugation_rel_error:" << p_opposite_sector_error
+                << ",A_phiq_opposite_sector_conjugation_rel_error:" << aphiq_opposite_sector_error
+                << ",A_qphi_opposite_sector_conjugation_rel_error:" << aqphi_opposite_sector_error
+                << ",Gamma_P_phi_imaginary_fraction:" << gamma_p_imaginary_fraction
+                << ",Gamma_A_phiq_imaginary_fraction:" << gamma_a_imaginary_fraction
+                << ",Gamma_A_qphi_imaginary_fraction:" << gamma_aqphi_imaginary_fraction
+                << ",plus_k_P_phi_imaginary_fraction:" << plus_p_imaginary_fraction
+                << ",plus_k_P_phi_imaginary_norm:" << imaginary_norm(plus.P_phi)
+                << ",plus_k_P_phi_frobenius_norm:" << plus.P_phi.frobenius_norm()
+                << ",plus_k_A_phiq_imaginary_fraction:" << plus_a_imaginary_fraction
+                << ",plus_k_A_phiq_imaginary_norm:" << imaginary_norm(plus.A_phiq)
+                << ",plus_k_A_phiq_frobenius_norm:" << plus.A_phiq.frobenius_norm()
+                << ",plus_k_A_qphi_imaginary_fraction:" << plus_aqphi_imaginary_fraction
+                << ",plus_k_A_qphi_imaginary_norm:" << imaginary_norm(plus.A_qphi)
+                << ",plus_k_A_qphi_frobenius_norm:" << plus.A_qphi.frobenius_norm()
+                << ",thresholds:{symmetry:1e-10,Gamma_imaginary_fraction:1e-14,nonzero_k_imaginary_fraction:1e-8}"
+                << "}";
+        error = failure.str();
+        return false;
+    }
+
+    std::ostringstream stream;
+    stream << std::setprecision(16)
+           << "{\"ok\":true,\"periodic_axis_mask\":3"
+           << ",\"n_phi_demag\":" << plus.n_phi_demag
+           << ",\"assembled_outer_facets\":" << plus.assembled_airbox_outer_facets
+           << ",\"phi_gauge_pin_applied\":false"
+           << ",\"P_phi_hermitian_rel_error\":" << hermitian_error
+           << ",\"P_phi_hermitian_rel_error_plus\":" << plus_hermitian_error
+           << ",\"P_phi_hermitian_rel_error_minus\":" << minus_hermitian_error
+           << ",\"A_qphi_reciprocity_rel_error\":" << reciprocity_error
+           << ",\"A_qphi_reciprocity_rel_error_plus\":" << plus_reciprocity_error
+           << ",\"A_qphi_reciprocity_rel_error_minus\":" << minus_reciprocity_error
+           << ",\"opposite_sector_conjugation_rel_error\":" << opposite_sector_error
+           << ",\"P_phi_opposite_sector_conjugation_rel_error\":" << p_opposite_sector_error
+           << ",\"A_phiq_opposite_sector_conjugation_rel_error\":" << aphiq_opposite_sector_error
+           << ",\"A_qphi_opposite_sector_conjugation_rel_error\":" << aqphi_opposite_sector_error
+           << ",\"Gamma_imaginary_fraction\":" << gamma_imaginary_fraction
+           << ",\"Gamma_P_phi_imaginary_fraction\":" << gamma_p_imaginary_fraction
+           << ",\"Gamma_A_phiq_imaginary_fraction\":" << gamma_a_imaginary_fraction
+           << ",\"Gamma_A_qphi_imaginary_fraction\":" << gamma_aqphi_imaginary_fraction
+           << ",\"plus_k_P_phi_imaginary_fraction\":" << plus_p_imaginary_fraction
+           << ",\"plus_k_P_phi_imaginary_norm\":" << imaginary_norm(plus.P_phi)
+           << ",\"plus_k_P_phi_frobenius_norm\":" << plus.P_phi.frobenius_norm()
+           << ",\"plus_k_A_phiq_imaginary_fraction\":" << plus_a_imaginary_fraction
+           << ",\"plus_k_A_phiq_imaginary_norm\":" << imaginary_norm(plus.A_phiq)
+           << ",\"plus_k_A_phiq_frobenius_norm\":" << plus.A_phiq.frobenius_norm()
+           << ",\"plus_k_A_qphi_imaginary_fraction\":" << plus_aqphi_imaginary_fraction
+           << ",\"plus_k_A_qphi_imaginary_norm\":" << imaginary_norm(plus.A_qphi)
+           << ",\"plus_k_A_qphi_frobenius_norm\":" << plus.A_qphi.frobenius_norm() << "}";
+    json = stream.str();
+    return true;
+}
+
 static bool probe_dispersive_nep_periodic_quotient(std::string &json, std::string &error)
 {
     constexpr double length = 20.0e-9;
@@ -4777,6 +5056,12 @@ bool run_fem_magnon_polaron_probe_json(
     }
     if (c == "dispersive_nep_bloch_synthetic") {
         return probe_dispersive_nep_bloch_synthetic(out_json, error);
+    }
+    if (c == "dispersive_nep_bloch_demag_synthetic") {
+        return probe_dispersive_nep_bloch_demag_synthetic(out_json, error);
+    }
+    if (c == "dispersive_nep_periodic_demag_blocks") {
+        return probe_dispersive_nep_periodic_demag_blocks(out_json, error);
     }
     if (c == "dispersive_nep_periodic_quotient") {
         return probe_dispersive_nep_periodic_quotient(out_json, error);

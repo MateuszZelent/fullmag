@@ -79,6 +79,45 @@ fn should_log_preset_texture_sample_once(key: String) -> bool {
     }
 }
 
+/// Resolve the Cartesian axes of the periodic node classes actually present in a mesh.
+pub(crate) fn cartesian_periodic_axis_mask(mesh: &MeshIR) -> Result<u32, String> {
+    let pair_ids: BTreeSet<_> = mesh
+        .periodic_node_pairs
+        .iter()
+        .map(|pair| pair.pair_id.as_str())
+        .collect();
+    let mut mask = 0u32;
+    for id in pair_ids {
+        let translation = mesh
+            .periodic_boundary_pairs
+            .iter()
+            .find(|pair| pair.pair_id == id)
+            .and_then(|pair| pair.translation)
+            .ok_or_else(|| format!("periodic pair '{id}' has no lattice translation"))?;
+        let magnitude = translation.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+        if magnitude == 0.0 || translation.iter().any(|x| !x.is_finite()) {
+            return Err(format!(
+                "periodic pair '{id}' has an invalid lattice translation"
+            ));
+        }
+        let tolerance = 1.0e-6 * magnitude;
+        let mut axes = translation
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| x.abs() > tolerance);
+        let Some((axis, _)) = axes.next() else {
+            return Err(format!("periodic pair '{id}' has no Cartesian axis"));
+        };
+        if axes.next().is_some() || mask & (1 << axis) != 0 {
+            return Err(format!(
+                "periodic pair '{id}' must supply a distinct Cartesian axis"
+            ));
+        }
+        mask |= 1 << axis;
+    }
+    Ok(mask)
+}
+
 pub(crate) fn mesh_has_air_elements(mesh: &MeshIR) -> bool {
     mesh.element_markers
         .iter()
