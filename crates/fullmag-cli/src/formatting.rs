@@ -336,6 +336,14 @@ pub(crate) fn execution_plan_log_lines(
             }
             lines.push(format!("FE order: {}", fem.fe_order));
             lines.push(format!("hmax: {}", format_length_m(fem.hmax)));
+            if let fullmag_ir::StudyIR::NonlinearDispersion { orbit, .. } = &stage.ir.study {
+                if let Some(drive) = orbit.driven_response.as_deref() {
+                    lines.push(format!(
+                        "Driven LLG FRC: {:.8e} Hz → {:.8e} Hz with PALC, {} phases per orbit",
+                        drive.frequency_start_hz, drive.frequency_stop_hz, orbit.output_phase_count,
+                    ));
+                }
+            }
         }
         BackendPlanIR::FemEigen(fem) => {
             lines.push("Backend plan: fem_eigen".to_string());

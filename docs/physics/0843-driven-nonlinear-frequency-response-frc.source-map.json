@@ -1,0 +1,961 @@
+{
+  "document": {
+    "path": "docs/physics/0843-driven-nonlinear-frequency-response-frc.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "qualified",
+      "reason": "Managed FEM CPU P1 FP64 benchmark with exchange passed CLI and Zarr publication, both oracle fold comparisons, and independently reconstructed full LLG residual."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "No Driven-FRC GPU implementation or execution plan exists in this increment."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "No Driven-FRC FDM implementation exists in this increment."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "No Driven-FRC FDM/GPU implementation or execution plan exists in this increment."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-driven-frc-llg",
+      "symbols": [
+        "sym_005",
+        "sym_008",
+        "sym_011",
+        "sym_012",
+        "sym_015"
+      ],
+      "sources": [
+        "hb-residual"
+      ]
+    },
+    {
+      "id": "eq-driven-frc-rf",
+      "symbols": [
+        "sym_015",
+        "sym_016",
+        "sym_017",
+        "sym_018",
+        "sym_020",
+        "sym_022",
+        "sym_021"
+      ],
+      "sources": [
+        "python-api",
+        "runner"
+      ]
+    },
+    {
+      "id": "eq-driven-frc-pointwise-residual",
+      "symbols": [
+        "sym_009",
+        "sym_022",
+        "sym_005",
+        "sym_008"
+      ],
+      "sources": [
+        "hb-residual"
+      ]
+    },
+    {
+      "id": "eq-driven-frc-gilbert-residual",
+      "symbols": [
+        "sym_010",
+        "sym_011",
+        "sym_022",
+        "sym_005",
+        "sym_015",
+        "sym_012"
+      ],
+      "sources": [
+        "hb-residual"
+      ]
+    },
+    {
+      "id": "eq-driven-frc-hb-residual",
+      "symbols": [
+        "sym_040",
+        "sym_041",
+        "sym_010",
+        "sym_022",
+        "sym_039",
+        "sym_026"
+      ],
+      "sources": [
+        "hb-residual"
+      ]
+    },
+    {
+      "id": "eq-driven-frc-independent-certificate",
+      "symbols": [
+        "sym_048",
+        "sym_010",
+        "sym_022",
+        "sym_012",
+        "sym_015",
+        "sym_049"
+      ],
+      "sources": [
+        "llg-certificate"
+      ]
+    },
+    {
+      "id": "eq-driven-frc-pa-metric",
+      "symbols": [
+        "sym_043",
+        "sym_031",
+        "sym_032",
+        "sym_033",
+        "sym_066",
+        "sym_023"
+      ],
+      "sources": [
+        "palc"
+      ]
+    },
+    {
+      "id": "eq-driven-frc-palc",
+      "symbols": [
+        "sym_045",
+        "sym_040",
+        "sym_034",
+        "sym_044",
+        "sym_047"
+      ],
+      "sources": [
+        "palc",
+        "branch"
+      ]
+    },
+    {
+      "id": "eq-driven-frc-published-observables",
+      "symbols": [
+        "sym_056",
+        "sym_057",
+        "sym_052",
+        "sym_060",
+        "sym_061",
+        "sym_062",
+        "sym_063",
+        "sym_053",
+        "sym_054"
+      ],
+      "sources": [
+        "observables"
+      ]
+    },
+    {
+      "id": "eq-driven-frc-macrospin-oracle",
+      "symbols": [
+        "sym_080",
+        "sym_071",
+        "sym_072",
+        "sym_073",
+        "sym_074",
+        "sym_075",
+        "sym_076"
+      ],
+      "sources": [
+        "fold-contract"
+      ]
+    },
+    {
+      "id": "eq-driven-frc-macrospin-state",
+      "symbols": [
+        "sym_077",
+        "sym_071",
+        "sym_072",
+        "sym_078"
+      ],
+      "sources": [
+        "fold-contract",
+        "abi-contract"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "sym_001",
+      "latex": "$\\Omega_{\\rm FM}$",
+      "meaning": "Domena ferromagnetyczna",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "sym_002",
+      "latex": "$\\mathbf r$",
+      "meaning": "Położenie przestrzenne",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "sym_003",
+      "latex": "$t$",
+      "meaning": "Czas laboratoryjny",
+      "si_unit": "$\\mathrm s$"
+    },
+    {
+      "id": "sym_004",
+      "latex": "$\\tau$",
+      "meaning": "Faza orbitalna $\\omega_{\\rm rf}t$",
+      "si_unit": "$\\mathrm{rad}$"
+    },
+    {
+      "id": "sym_005",
+      "latex": "$\\mathbf m$",
+      "meaning": "Zredukowana magnetyzacja, $|\\mathbf m|=1$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_006",
+      "latex": "$\\partial_t\\mathbf m$",
+      "meaning": "Pochodna magnetyzacji po czasie",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "sym_007",
+      "latex": "$\\partial_\\tau\\mathbf m$",
+      "meaning": "Pochodna po fazie orbitalnej",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_008",
+      "latex": "$\\mathbf F_{\\rm LLG}$",
+      "meaning": "Jawna prawa strona LLG",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "sym_009",
+      "latex": "$\\mathbf r_j$",
+      "meaning": "Punktowe residuum równania jawnego węzła $j$",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "sym_010",
+      "latex": "$\\mathbf R_{G,j}$",
+      "meaning": "Residuum równania Gilberta węzła $j$",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "sym_011",
+      "latex": "$\\alpha(\\mathbf r),\\alpha_j$",
+      "meaning": "Bezwymiarowe lokalne tłumienie Gilberta",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_012",
+      "latex": "$\\gamma_0$",
+      "meaning": "Dodatni współczynnik żyromagnetyczny dla pola $H$",
+      "si_unit": "$\\mathrm{m\\,A^{-1}\\,s^{-1}}$"
+    },
+    {
+      "id": "sym_013",
+      "latex": "$\\mu_0$",
+      "meaning": "Przenikalność magnetyczna próżni",
+      "si_unit": "$\\mathrm{N\\,A^{-2}}$"
+    },
+    {
+      "id": "sym_014",
+      "latex": "$M_s$",
+      "meaning": "Magnetyzacja nasycenia",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "sym_015",
+      "latex": "$\\mathbf H_{\\rm eff}$",
+      "meaning": "Całkowite pole efektywne",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "sym_016",
+      "latex": "$\\mathbf H_{\\rm stat}$",
+      "meaning": "Statyczna składowa pola efektywnego",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "sym_017",
+      "latex": "$\\mathbf h_{\\rm c}$",
+      "meaning": "Wymagany kosinusowy wektor pola RF",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "sym_018",
+      "latex": "$\\mathbf h_{\\rm s}$",
+      "meaning": "Sinusowy wektor pola RF, domyślnie zero",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "sym_019",
+      "latex": "$h_0$",
+      "meaning": "Amplituda składowych kołowego napędu",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "sym_020",
+      "latex": "$\\phi_{\\rm rf}$",
+      "meaning": "Faza laboratoryjnego pola RF",
+      "si_unit": "$\\mathrm{rad}$"
+    },
+    {
+      "id": "sym_021",
+      "latex": "$f_{\\rm rf}$",
+      "meaning": "Częstotliwość RF w API",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "sym_022",
+      "latex": "$\\omega_{\\rm rf}$",
+      "meaning": "Częstotliwość kątowa RF, $2\\pi f_{\\rm rf}$",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "sym_023",
+      "latex": "$\\omega_{\\rm ref}$",
+      "meaning": "Większa z częstości dwóch anchorów PALC",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "sym_024",
+      "latex": "$\\widehat\\omega$",
+      "meaning": "Bezwymiarowa częstość normalizowana",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_025",
+      "latex": "$K$",
+      "meaning": "Najwyższa zachowana harmoniczna",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_026",
+      "latex": "$M_t$",
+      "meaning": "Liczba równomiernych próbek faz projekcji",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_027",
+      "latex": "$N$",
+      "meaning": "Liczba aktywnych węzłów magnetycznych P1",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_028",
+      "latex": "$N_{\\rm HB}$",
+      "meaning": "Liczba rzeczywistych współczynników harmonicznych",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_029",
+      "latex": "$\\mathbf q$",
+      "meaning": "Dwie styczne współrzędne lokalnej mapy sferycznej",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_030",
+      "latex": "$\\mathbf q_j$",
+      "meaning": "Wektor dwóch współrzędnych mapy węzła $j$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_031",
+      "latex": "$\\mathbf q_{0,j}$",
+      "meaning": "Współczynnik stały współrzędnych węzła $j$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_032",
+      "latex": "$\\mathbf q_{h,c,j}$",
+      "meaning": "Współczynnik kosinusowy harmonicznej $h$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_033",
+      "latex": "$\\mathbf q_{h,s,j}$",
+      "meaning": "Współczynnik sinusowy harmonicznej $h$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_034",
+      "latex": "$\\mathbf U$",
+      "meaning": "Wektor współczynników Fouriera pola $\\mathbf q$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_035",
+      "latex": "$\\delta\\mathbf U$",
+      "meaning": "Przyrost współczynników Fouriera w metryce PALC",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_036",
+      "latex": "$\\delta\\mathbf q_{0,j},\\delta\\mathbf q_{h,c,j},\\delta\\mathbf q_{h,s,j}$",
+      "meaning": "Przyrosty współczynników mapy w metryce PALC",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_037",
+      "latex": "$\\mathbf m_{\\rm ref}$",
+      "meaning": "Kierunek odniesienia sferycznej mapy",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_038",
+      "latex": "$\\mathbf E_j$",
+      "meaning": "Ortonormalna baza styczna węzła $j$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_039",
+      "latex": "$b_n$",
+      "meaning": "Funkcja bazowa harmonicznej fazowej",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_040",
+      "latex": "$\\mathbf R_{{\\rm HB},j,n}$",
+      "meaning": "Bezwymiarowe residuum harmoniczne węzła $j$ i trybu $n$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_041",
+      "latex": "$\\mathbf J_j$",
+      "meaning": "Jakobian mapy sferycznej $\\partial\\mathbf m_j/\\partial\\mathbf q_j$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_042",
+      "latex": "$s_j$",
+      "meaning": "Nodalna waga spinowego działania",
+      "si_unit": "$\\mathrm{J\\,s}$"
+    },
+    {
+      "id": "sym_043",
+      "latex": "$w_j$",
+      "meaning": "Znormalizowana waga spinowa $s_j/\\sum_\\ell s_\\ell$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_044",
+      "latex": "$\\mathcal M_{\\rm PA}$",
+      "meaning": "Bezwymiarowa metryka pseudołuku",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_045",
+      "latex": "$\\mathcal F_{\\rm 2B}$",
+      "meaning": "Rozszerzony układ residuum HBM i hiperpłaszczyzny PALC",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_046",
+      "latex": "$\\mathbf U_0,\\widehat\\omega_0$",
+      "meaning": "Współczynniki i znormalizowana częstotliwość poprzedniego anchoru PALC",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_047",
+      "latex": "$\\Delta s$",
+      "meaning": "Krok bezwymiarowego pseudołuku",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_048",
+      "latex": "$\\eta_{\\rm LLG}$",
+      "meaning": "Względne residuum pełnego LLG na niezależnej siatce",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_049",
+      "latex": "$\\mathcal T_{\\rm val}$",
+      "meaning": "Gęsta, przesunięta siatka faz niezależnej certyfikacji",
+      "si_unit": "$\\mathrm{rad}$"
+    },
+    {
+      "id": "sym_050",
+      "latex": "$\\eta_{\\rm proj}$",
+      "meaning": "Maksymalna bezwzględna składowa bezwymiarowego residuum projekcji",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_051",
+      "latex": "$H_{\\rm ref}$",
+      "meaning": "Referencyjne pole makrospinowego wzorca do normalizacji częstości",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "sym_052",
+      "latex": "$A_{1,\\rm rms}$",
+      "meaning": "RMS amplitudy pierwszej harmonicznej odpowiedzi",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_053",
+      "latex": "$\\delta_{\\rm lag}$",
+      "meaning": "Różnica fazowa pierwszej harmonicznej odpowiedzi i RF",
+      "si_unit": "$\\mathrm{rad}$"
+    },
+    {
+      "id": "sym_054",
+      "latex": "$M_o$",
+      "meaning": "Liczba próbek fazy zapisanych dla orbity",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_055",
+      "latex": "$\\tau_\\ell^{(o)}$",
+      "meaning": "Faza orbitalna próbki wyjściowej $\\ell$",
+      "si_unit": "$\\mathrm{rad}$"
+    },
+    {
+      "id": "sym_056",
+      "latex": "$\\mathbf C_{1,j}$",
+      "meaning": "Kosinusowy wektor współczynnika pierwszej harmonicznej na węźle $j$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_057",
+      "latex": "$\\mathbf S_{1,j}$",
+      "meaning": "Sinusowy wektor współczynnika pierwszej harmonicznej na węźle $j$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_058",
+      "latex": "$\\overline{\\mathbf C}_1$",
+      "meaning": "Nieważona średnia $\\mathbf C_{1,j}$ po aktywnych węzłach magnetycznych",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_059",
+      "latex": "$\\overline{\\mathbf S}_1$",
+      "meaning": "Nieważona średnia $\\mathbf S_{1,j}$ po aktywnych węzłach magnetycznych",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_060",
+      "latex": "$\\mathbf h_{\\rm c}^{\\rm lab}$",
+      "meaning": "Kosinusowa kwadratura RF po uwzględnieniu wspólnej fazy",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "sym_061",
+      "latex": "$\\mathbf h_{\\rm s}^{\\rm lab}$",
+      "meaning": "Sinusowa kwadratura RF po uwzględnieniu wspólnej fazy",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "sym_062",
+      "latex": "$I_{\\rm RF}$",
+      "meaning": "Rzut pierwszej harmonicznej na składową w fazie RF",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "sym_063",
+      "latex": "$Q_{\\rm RF}$",
+      "meaning": "Rzut pierwszej harmonicznej na kwadraturę RF",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "sym_064",
+      "latex": "$h$",
+      "meaning": "Rząd dodatniej harmonicznej Fouriera",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_065",
+      "latex": "$\\omega_0,\\omega_1$",
+      "meaning": "Częstości kątowe dwóch certyfikowanych anchorów PALC",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "sym_066",
+      "latex": "$\\delta\\omega$",
+      "meaning": "Przyrost częstotliwości kątowej w metryce pseudołuku",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "sym_067",
+      "latex": "$\\dot{\\mathbf U}_0,\\dot{\\widehat\\omega}_0$",
+      "meaning": "Znormalizowana styczna gałęzi w anchorze PALC",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_068",
+      "latex": "$j$",
+      "meaning": "Indeks aktywnego węzła magnetycznego",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_069",
+      "latex": "$n$",
+      "meaning": "Indeks trybu Fouriera od $0$ do $2K$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_070",
+      "latex": "$\\ell$",
+      "meaning": "Indeks próbki fazowej",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_071",
+      "latex": "$u$",
+      "meaning": "Osiowa składowa magnetyzacji makrospinu w układzie obracającym",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_072",
+      "latex": "$w$",
+      "meaning": "Częstość znormalizowana $\\omega_{\\rm rf}/(\\gamma_0H_{\\rm ref})$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_073",
+      "latex": "$H_{\\rm bias}$",
+      "meaning": "Osiowe pole biasu wzorca makrospinowego",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "sym_074",
+      "latex": "$H_k$",
+      "meaning": "Pole anizotropii jednoosiowej wzorca makrospinowego",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "sym_075",
+      "latex": "$H_z(u)$",
+      "meaning": "Osiowa składowa pola w układzie obracającym wzorca",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "sym_076",
+      "latex": "$K_1$",
+      "meaning": "Gęstość energii anizotropii jednoosiowej",
+      "si_unit": "$\\mathrm{J\\,m^{-3}}$"
+    },
+    {
+      "id": "sym_077",
+      "latex": "$\\mathbf n_*$",
+      "meaning": "Stały kierunek magnetyzacji w układzie obracającym",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_078",
+      "latex": "$R_z$",
+      "meaning": "Macierz obrotu wokół osi $z$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_079",
+      "latex": "$n_{*,x},n_{*,y},n_{*,z}$",
+      "meaning": "Składowe $\\mathbf n_*$ w rozwiązaniu dokładnego makrospinu",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "sym_080",
+      "latex": "$G$",
+      "meaning": "Skalarne równanie dokładnego obracającego się makrospinu",
+      "si_unit": "$1$"
+    }
+  ],
+  "sources": [
+    {
+      "id": "python-api",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_nonlinear_frequency_response",
+      "responsibility": "Public method and defaults for the driven frequency-response stage."
+    },
+    {
+      "id": "python-policy",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "class PalcContinuationPolicy",
+      "responsibility": "Continuation defaults and validation ranges."
+    },
+    {
+      "id": "python-roundtrip",
+      "path": "packages/fullmag-py/tests/test_nonlinear_dispersion_stage.py",
+      "symbol": "test_forced_frequency_response_round_trips_through_both_script_exports",
+      "responsibility": "Public script export round-trip coverage."
+    },
+    {
+      "id": "python-sine",
+      "path": "packages/fullmag-py/tests/test_nonlinear_dispersion_stage.py",
+      "symbol": "test_forced_frequency_response_accepts_sine_only_excitation",
+      "responsibility": "Quadrature validation permits a sine-only nonzero RF field."
+    },
+    {
+      "id": "ir-drive",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "DrivenResponseParametersIR",
+      "responsibility": "Nested drive fields and continuation policy in ProblemIR."
+    },
+    {
+      "id": "ir-orbit",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "NonlinearOrbitParametersIR",
+      "responsibility": "Method, regime, and shared harmonic-orbit controls."
+    },
+    {
+      "id": "cli-payload",
+      "path": "crates/fullmag-application/src/script_stage_materialization.rs",
+      "symbol": "parse_nonlinear_orbit_payload",
+      "responsibility": "Materializes the authorized driven_response stage payload and rejects incompatible fields."
+    },
+    {
+      "id": "planner",
+      "path": "crates/fullmag-plan/src/lib.rs",
+      "symbol": "plan",
+      "responsibility": "Resolves supported FEM CPU execution and rejects unsupported combinations."
+    },
+    {
+      "id": "hb-residual",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp",
+      "symbol": "evaluate_harmonic_balance",
+      "responsibility": "Projects the full Gilbert residual through the spherical chart in the real Fourier basis."
+    },
+    {
+      "id": "llg-certificate",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp",
+      "symbol": "certify_dense_full_gilbert",
+      "responsibility": "Independently certifies the full vector LLG residual on a shifted phase grid."
+    },
+    {
+      "id": "palc",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.hpp",
+      "symbol": "correct_driven_orbit_palc",
+      "responsibility": "Corrects the branch with the spin-action-weighted arclength metric."
+    },
+    {
+      "id": "branch",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.hpp",
+      "symbol": "continue_driven_orbit_branch",
+      "responsibility": "Ramps RF to construct anchors and follows the oriented branch through folds."
+    },
+    {
+      "id": "sphere-chart",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp",
+      "symbol": "map_to_sphere",
+      "responsibility": "Maps two tangent coordinates to the unit sphere."
+    },
+    {
+      "id": "runner",
+      "path": "crates/fullmag-runner/src/driven_frc.rs",
+      "symbol": "run_driven_frc",
+      "responsibility": "Runs the branch and writes point, manifest, and Zarr publication."
+    },
+    {
+      "id": "native-binding",
+      "path": "crates/fullmag-runner/src/native_fem/driven_frc.rs",
+      "symbol": "trace_driven_frc",
+      "responsibility": "Passes FEM orbit inputs and RF quadratures to the native ABI."
+    },
+    {
+      "id": "observables",
+      "path": "crates/fullmag-runner/src/driven_frc.rs",
+      "symbol": "fundamental",
+      "responsibility": "Computes equal-active-node first-harmonic RMS and lab-frame RF phase lag."
+    },
+    {
+      "id": "c-abi",
+      "path": "backends/fem/src/frequency_domain/driven_orbit_abi.cpp",
+      "symbol": "fullmag_fem_backend_trace_driven_orbit_v1",
+      "responsibility": "Native ABI entry point for the branch callback and physics fingerprint."
+    },
+    {
+      "id": "fold-contract",
+      "path": "backends/fem/tests/frequency_domain/driven_orbit_contract.cpp",
+      "symbol": "branch_crosses_both_exact_frequency_folds",
+      "responsibility": "Checks the exact rotating macrospin branch and both frequency folds."
+    },
+    {
+      "id": "abi-contract",
+      "path": "backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp",
+      "symbol": "main",
+      "responsibility": "Checks the C ABI using the FEM field callback on a tetrahedral mesh."
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "Parametr",
+        "type": "Typ",
+        "default": "Domyślnie",
+        "si_unit": "Jednostka SI",
+        "validation": "Walidacja",
+        "meaning": "Znaczenie",
+        "backend_support": "Obsługa",
+        "problem_ir": "ProblemIR"
+      },
+      {
+        "python": "stage_id",
+        "type": "str | None",
+        "default": "automatyczny identyfikator etapu",
+        "si_unit": "$1$",
+        "validation": "Jeśli podano: niepusty i unikalny w studium",
+        "meaning": "Tożsamość etapu i jego artefaktów",
+        "backend_support": "FEM CPU",
+        "problem_ir": "Metadane etapu"
+      },
+      {
+        "python": "method",
+        "type": "Literal[\"hbm_s2\"]",
+        "default": "\"hbm_s2\"",
+        "si_unit": "$1$",
+        "validation": "Jedyna dozwolona wartość to `\"hbm_s2\"`",
+        "meaning": "Harmonic-balance method w mapie sferycznej",
+        "backend_support": "FEM CPU",
+        "problem_ir": "study.method"
+      },
+      {
+        "python": "frequency_start_hz`, `frequency_stop_hz",
+        "type": "float",
+        "default": "wymagane",
+        "si_unit": "$\\mathrm{Hz}$",
+        "validation": "Skończone, dodatnie, różne; także $2\\pi f$ musi być skończone; kolejność wyznacza kierunek gałęzi",
+        "meaning": "Dwa stałoczęstotliwościowe anchory startowe i orientacja śledzenia częstotliwości",
+        "backend_support": "FEM CPU",
+        "problem_ir": "study.driven_response.{frequency_start_hz,frequency_stop_hz}"
+      },
+      {
+        "python": "excitation_field_a_per_m",
+        "type": "tuple[float,float,float]",
+        "default": "wymagane",
+        "si_unit": "$\\mathrm{A\\,m^{-1}}$",
+        "validation": "Skończone składowe; razem z wektorem sinusowym pole nie może być zerowe",
+        "meaning": "Kosinusowy wektor pola RF w osiach laboratoryjnych",
+        "backend_support": "FEM CPU",
+        "problem_ir": "study.driven_response.excitation_field_a_per_m"
+      },
+      {
+        "python": "excitation_quadrature_field_a_per_m",
+        "type": "tuple[float,float,float] | None",
+        "default": "None (normalizowane do (0,0,0))",
+        "si_unit": "$\\mathrm{A\\,m^{-1}}$",
+        "validation": "Skończone składowe",
+        "meaning": "Sinusowy wektor RF; razem z kosinusem definiuje polaryzację",
+        "backend_support": "FEM CPU",
+        "problem_ir": "study.driven_response.excitation_quadrature_field_a_per_m"
+      },
+      {
+        "python": "excitation_phase_rad",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{rad}$",
+        "validation": "Skończona wartość",
+        "meaning": "Wspólne przesunięcie fazy obu kwadratur RF",
+        "backend_support": "FEM CPU",
+        "problem_ir": "study.driven_response.excitation_phase_rad"
+      },
+      {
+        "python": "continuation",
+        "type": "fm.PalcContinuationPolicy | Mapping[str, object] | None",
+        "default": "`None` (polityka domyślna)",
+        "si_unit": "pola zgodnie z wierszami niżej",
+        "validation": "`0 < min_arc_step <= initial_arc_step <= max_arc_step <= 2`; `max_steps` 1–10000; `newton_rtol` $(0,1)$; iteracje 1–200",
+        "meaning": "Predyktor-korektor PALC",
+        "backend_support": "FEM CPU",
+        "problem_ir": "study.driven_response.continuation"
+      },
+      {
+        "python": "continuation.initial_arc_step`, `min_arc_step`, `max_arc_step",
+        "type": "float",
+        "default": "0.01`, `1e-5`, `0.05",
+        "si_unit": "$1$",
+        "validation": "Skończone; spełniają wspólny porządek i górny limit 2",
+        "meaning": "Początkowa, minimalna i maksymalna długość łuku",
+        "backend_support": "FEM CPU",
+        "problem_ir": "study.driven_response.continuation.*"
+      },
+      {
+        "python": "continuation.max_steps",
+        "type": "int",
+        "default": "160",
+        "si_unit": "$1$",
+        "validation": "Liczba całkowita 1–10000",
+        "meaning": "Górna granica zaakceptowanych kroków kontynuacji",
+        "backend_support": "FEM CPU",
+        "problem_ir": "study.driven_response.continuation.max_steps"
+      },
+      {
+        "python": "continuation.newton_rtol",
+        "type": "float",
+        "default": "1e-10",
+        "si_unit": "$1$",
+        "validation": "Skończone w $(0,1)$",
+        "meaning": "Względna tolerancja korektora Newtona",
+        "backend_support": "FEM CPU",
+        "problem_ir": "study.driven_response.continuation.newton_rtol"
+      },
+      {
+        "python": "continuation.max_newton_iterations",
+        "type": "int",
+        "default": "20",
+        "si_unit": "$1$",
+        "validation": "Liczba całkowita 1–200",
+        "meaning": "Limit iteracji korektora",
+        "backend_support": "FEM CPU",
+        "problem_ir": "study.driven_response.continuation.max_newton_iterations"
+      },
+      {
+        "python": "harmonics",
+        "type": "int",
+        "default": "5",
+        "si_unit": "$1$",
+        "validation": "Dodatnia liczba całkowita wspierana przez solver",
+        "meaning": "Najwyższy rząd współczynników harmonicznych",
+        "backend_support": "FEM CPU",
+        "problem_ir": "study.harmonics"
+      },
+      {
+        "python": "phase_samples",
+        "type": "int | None",
+        "default": "`None` (domyślnie $\\max(8K+1,64)$)",
+        "si_unit": "$1$",
+        "validation": "Jeśli jawne: co najmniej $4K+1$",
+        "meaning": "Siatka fazowa projekcji harmonicznej",
+        "backend_support": "FEM CPU",
+        "problem_ir": "study.phase_samples"
+      },
+      {
+        "python": "validation_samples",
+        "type": "int | None",
+        "default": "`None` (domyślnie $2M_t+1$)",
+        "si_unit": "$1$",
+        "validation": "Jeśli jawne: gęsta niezależna siatka, co najmniej $2M_t+1$ z przesunięciem fazy",
+        "meaning": "Niezależny audyt pełnego LLG",
+        "backend_support": "FEM CPU",
+        "problem_ir": "study.validation_samples"
+      },
+      {
+        "python": "output_phase_count",
+        "type": "int",
+        "default": "64",
+        "si_unit": "$1$",
+        "validation": "Co najmniej $2K+1$",
+        "meaning": "Liczba faz zapisywanych dla orbity każdego zaakceptowanego punktu",
+        "backend_support": "FEM CPU",
+        "problem_ir": "study.output_phase_count"
+      },
+      {
+        "python": "llg_residual_rtol",
+        "type": "float",
+        "default": "1e-8",
+        "si_unit": "$1$",
+        "validation": "Skończone w $(0,1)$",
+        "meaning": "Próg certyfikacji względnego pełnego residuum LLG",
+        "backend_support": "FEM CPU",
+        "problem_ir": "study.llg_residual_rtol"
+      }
+    ]
+  }
+}

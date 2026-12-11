@@ -20085,6 +20085,141 @@
         "build_fn"
       ]
     },
+    "fm.NonlinearFrequencyResponse": {
+      "aliases": [
+        "NonlinearFrequencyResponse"
+      ],
+      "domain": "runtime_solver",
+      "id": "fm.NonlinearFrequencyResponse",
+      "name": "NonlinearFrequencyResponse",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "exclusive_min": true,
+          "kind": "positional_or_keyword",
+          "meaning": "Frequency start hz parameter for NonlinearFrequencyResponse (Hz).",
+          "min": 0.0,
+          "name": "frequency_start_hz",
+          "required": true,
+          "unit": "Hz"
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "exclusive_min": true,
+          "kind": "positional_or_keyword",
+          "meaning": "Frequency stop hz parameter for NonlinearFrequencyResponse (Hz).",
+          "min": 0.0,
+          "name": "frequency_stop_hz",
+          "required": true,
+          "unit": "Hz"
+        },
+        {
+          "annotation": "tuple[float, float, float]",
+          "control": "expression",
+          "kind": "positional_or_keyword",
+          "meaning": "Excitation field a per m parameter for NonlinearFrequencyResponse (A/m).",
+          "name": "excitation_field_a_per_m",
+          "required": true,
+          "unit": "A/m"
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Excitation quadrature field a per m parameter for NonlinearFrequencyResponse (A/m).",
+          "name": "excitation_quadrature_field_a_per_m",
+          "required": false,
+          "unit": "A/m"
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "positional_or_keyword",
+          "meaning": "Excitation phase rad parameter for NonlinearFrequencyResponse (rad).",
+          "name": "excitation_phase_rad",
+          "required": false,
+          "unit": "rad"
+        },
+        {
+          "annotation": "PalcContinuationPolicy | Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Continuation parameter for NonlinearFrequencyResponse (PalcContinuationPolicy | Mapping[str, object] | None).",
+          "name": "continuation",
+          "required": false
+        },
+        {
+          "annotation": "LLG",
+          "control": "expression",
+          "default_repr": "field(default_factory=LLG)",
+          "kind": "positional_or_keyword",
+          "meaning": "Dynamics parameter for NonlinearFrequencyResponse (LLG).",
+          "name": "dynamics",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 5,
+          "default_repr": "5",
+          "kind": "positional_or_keyword",
+          "meaning": "Harmonics parameter for NonlinearFrequencyResponse (int).",
+          "name": "harmonics",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Phase samples parameter for NonlinearFrequencyResponse (int | None).",
+          "name": "phase_samples",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Validation samples parameter for NonlinearFrequencyResponse (int | None).",
+          "name": "validation_samples",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 64,
+          "default_repr": "64",
+          "kind": "positional_or_keyword",
+          "meaning": "Output phase count parameter for NonlinearFrequencyResponse (int).",
+          "name": "output_phase_count",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1e-08,
+          "default_repr": "1e-08",
+          "kind": "positional_or_keyword",
+          "meaning": "Llg residual rtol parameter for NonlinearFrequencyResponse (float).",
+          "name": "llg_residual_rtol",
+          "required": false
+        }
+      ],
+      "summary": "Forced nonlinear periodic response with pseudo-arclength continuation.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.NormalCurrentElectrode": {
       "aliases": [
         "NormalCurrentElectrode"
@@ -20642,6 +20777,102 @@
         }
       ],
       "summary": "Policy for run results and private temporary data.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.PalcContinuationPolicy": {
+      "aliases": [
+        "PalcContinuationPolicy"
+      ],
+      "domain": "runtime_solver",
+      "id": "fm.PalcContinuationPolicy",
+      "name": "PalcContinuationPolicy",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "default": 0.01,
+          "default_repr": "0.01",
+          "exclusive_min": true,
+          "kind": "positional_or_keyword",
+          "meaning": "Initial arc step parameter for PalcContinuationPolicy (float).",
+          "min": 0.0,
+          "name": "initial_arc_step",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "default": 1e-05,
+          "default_repr": "1e-05",
+          "exclusive_min": true,
+          "kind": "positional_or_keyword",
+          "meaning": "Min arc step parameter for PalcContinuationPolicy (float).",
+          "min": 0.0,
+          "name": "min_arc_step",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "default": 0.05,
+          "default_repr": "0.05",
+          "exclusive_min": true,
+          "kind": "positional_or_keyword",
+          "max": 2.0,
+          "meaning": "Max arc step parameter for PalcContinuationPolicy (float).",
+          "min": 0.0,
+          "name": "max_arc_step",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 160,
+          "default_repr": "160",
+          "kind": "positional_or_keyword",
+          "max": 10000.0,
+          "meaning": "Maximum number of solver iterations or steps.",
+          "min": 1.0,
+          "name": "max_steps",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "default": 1e-10,
+          "default_repr": "1e-10",
+          "exclusive_min": true,
+          "kind": "positional_or_keyword",
+          "meaning": "Newton rtol parameter for PalcContinuationPolicy (float).",
+          "min": 0.0,
+          "name": "newton_rtol",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 20,
+          "default_repr": "20",
+          "kind": "positional_or_keyword",
+          "max": 200.0,
+          "meaning": "Max newton iterations parameter for PalcContinuationPolicy (int).",
+          "min": 1.0,
+          "name": "max_newton_iterations",
+          "required": false,
+          "unit": "1"
+        }
+      ],
+      "summary": "Pseudo-arclength continuation and Newton controls for nonlinear stages.",
       "surface": [
         "study",
         "flat",
@@ -22545,7 +22776,7 @@
           "validation": "interaction list; duplicate legality checked"
         },
         {
-          "annotation": "FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | NonlinearDispersion | FrequencyResponse | Hysteresis | IvSweep | BiasCurrentSweep | RfFrequencySweep | None",
+          "annotation": "FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | NonlinearDispersion | NonlinearFrequencyResponse | FrequencyResponse | Hysteresis | IvSweep | BiasCurrentSweep | RfFrequencySweep | None",
           "control": "expression",
           "default_repr": "None",
           "kind": "positional_or_keyword",
@@ -49290,6 +49521,164 @@
         "build_fn"
       ]
     },
+    "study.stages.add_nonlinear_frequency_response": {
+      "aliases": [
+        "StudyStagesBuilder.add_nonlinear_frequency_response"
+      ],
+      "domain": "stages",
+      "id": "study.stages.add_nonlinear_frequency_response",
+      "name": "add_nonlinear_frequency_response",
+      "owner": "StudyStagesBuilder",
+      "params": [
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unique identifier for this study stage in the execution pipeline.",
+          "name": "stage_id",
+          "required": false
+        },
+        {
+          "annotation": "Literal['hbm_s2']",
+          "choices": [
+            "hbm_s2"
+          ],
+          "control": "select",
+          "default": "hbm_s2",
+          "default_repr": "'hbm_s2'",
+          "kind": "keyword_only",
+          "meaning": "Method parameter for study.stages.add_nonlinear_frequency_response (Literal['hbm_s2']).",
+          "name": "method",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Frequency start hz parameter for study.stages.add_nonlinear_frequency_response (Hz).",
+          "min": 0.0,
+          "name": "frequency_start_hz",
+          "required": true,
+          "unit": "Hz"
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Frequency stop hz parameter for study.stages.add_nonlinear_frequency_response (Hz).",
+          "min": 0.0,
+          "name": "frequency_stop_hz",
+          "required": true,
+          "unit": "Hz"
+        },
+        {
+          "annotation": "tuple[float, float, float]",
+          "control": "expression",
+          "kind": "keyword_only",
+          "meaning": "Excitation field a per m parameter for study.stages.add_nonlinear_frequency_response (A/m).",
+          "name": "excitation_field_a_per_m",
+          "required": true,
+          "unit": "A/m"
+        },
+        {
+          "annotation": "tuple[float, float, float] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Excitation quadrature field a per m parameter for study.stages.add_nonlinear_frequency_response (A/m).",
+          "name": "excitation_quadrature_field_a_per_m",
+          "required": false,
+          "unit": "A/m"
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "keyword_only",
+          "meaning": "Excitation phase rad parameter for study.stages.add_nonlinear_frequency_response (rad).",
+          "name": "excitation_phase_rad",
+          "required": false,
+          "unit": "rad"
+        },
+        {
+          "annotation": "PalcContinuationPolicy | Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Continuation parameter for study.stages.add_nonlinear_frequency_response (PalcContinuationPolicy | Mapping[str, object] | None).",
+          "name": "continuation",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 5,
+          "default_repr": "5",
+          "kind": "keyword_only",
+          "meaning": "Harmonics parameter for study.stages.add_nonlinear_frequency_response (int).",
+          "min": 1.0,
+          "name": "harmonics",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Phase samples parameter for study.stages.add_nonlinear_frequency_response (int | None).",
+          "min": 1.0,
+          "name": "phase_samples",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Validation samples parameter for study.stages.add_nonlinear_frequency_response (int | None).",
+          "min": 1.0,
+          "name": "validation_samples",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 64,
+          "default_repr": "64",
+          "kind": "keyword_only",
+          "meaning": "Output phase count parameter for study.stages.add_nonlinear_frequency_response (int).",
+          "min": 1.0,
+          "name": "output_phase_count",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "default": 1e-08,
+          "default_repr": "1e-08",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Llg residual rtol parameter for study.stages.add_nonlinear_frequency_response (float).",
+          "min": 0.0,
+          "name": "llg_residual_rtol",
+          "required": false,
+          "unit": "1"
+        }
+      ],
+      "summary": "Add a forced nonlinear periodic-response stage.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
     "study.stages.add_relax": {
       "aliases": [
         "StudyStagesBuilder.add_relax"
@@ -51137,7 +51526,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:1970",
+      "description": "Enum choices from fullmag/model/problem.py:1971",
       "id": "BackendTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -51193,7 +51582,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2164",
+      "description": "Enum choices from fullmag/model/problem.py:2165",
       "id": "DeviceTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -51223,7 +51612,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:1964",
+      "description": "Enum choices from fullmag/model/problem.py:1965",
       "id": "ExecutionMode",
       "labels": {
         "extended": "Extended",
@@ -51237,7 +51626,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:1977",
+      "description": "Enum choices from fullmag/model/problem.py:1978",
       "id": "ExecutionPrecision",
       "labels": {
         "double": "Double (FP64)",
@@ -51249,7 +51638,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:258",
+      "description": "Promoted choices from fullmag/world.py:260",
       "id": "FIELD_COMPONENT",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -51265,7 +51654,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:1982",
+      "description": "Enum choices from fullmag/model/problem.py:1983",
       "id": "FdmPrecisionPolicy",
       "labels": {
         "full_double": "Full Double (FP64)",
@@ -51293,7 +51682,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:255",
+      "description": "Promoted choices from fullmag/world.py:257",
       "id": "GEOMETRY_SCOPE",
       "labels": {
         "full": "Full boundary correction",
@@ -52101,7 +52490,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:246",
+      "description": "Promoted choices from fullmag/world.py:248",
       "id": "SURFACE_COLOR_SOURCE",
       "labels": {
         "colormap": "Colormap",
@@ -52123,7 +52512,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:257",
+      "description": "Promoted choices from fullmag/world.py:259",
       "id": "VECTOR_COLOR_MODE",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -52143,7 +52532,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:256",
+      "description": "Promoted choices from fullmag/world.py:258",
       "id": "VECTOR_DOMAIN",
       "labels": {
         "airbox_only": "Airbox Only",
@@ -52159,7 +52548,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:245",
+      "description": "Promoted choices from fullmag/world.py:247",
       "id": "VISUALIZATION_MODE",
       "labels": {
         "points": "Point Cloud",
@@ -52464,6 +52853,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "1b06df4f9e43e1952993046c1e15e01bb5777332713ba6e87205939ef4996d62",
+  "schema_sha256": "f24f68c204439cdd67e229beb87cfe4efc0042631ba6c045d5bd5ed62a8cc47b",
   "schema_version": "dsl_schema.v1"
 }

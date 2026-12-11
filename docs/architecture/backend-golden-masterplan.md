@@ -680,6 +680,21 @@ routing i numerykę, a runner nadal wykonuje część method rejection/resolutio
 docelowej architektury. Ich naprawa jest późniejszym behavior-preserving
 refaktorem i implementacją, nie częścią tego dokumentacyjnego patcha.
 
+### Nieliniowa odpowiedź wymuszona FEM CPU
+
+Etap `driven_frc` rozwiązuje przestrzenny problem FEM P1 w FP64. Natywny
+moduł `backends/fem/cpu/frequency_domain/nonlinear/` wyznacza residuum pełnego
+równania Gilberta i wykonuje HBM oraz adaptacyjną kontynuację częstotliwości
+PALC. Ewaluator MFEM dostarcza pole dla aktualnej magnetyzacji na każdej
+fazie. Pole RF w globalnych osiach definiuje fazę odniesienia i jest
+częścią residuum solvera.
+
+Runner zarządza wywołaniem C ABI, przerwaniem i publikacją certyfikowanych
+punktów w Zarr. Kolejność punktów jest kolejnością łuku. Częstotliwość
+może zawracać. Certyfikat porównuje pełne LLG na niezależnej, gęstszej
+siatce fazowej. Równania i zakres podaje
+[nota 0843](../physics/0843-driven-nonlinear-frequency-response-frc.md).
+
 ### Adaptacyjne próbkowanie dyspersji FEM CPU
 
 Polityka wykonania i granice dopuszczania procesów są opisane w

@@ -13241,8 +13241,13 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         let stage_status = if stage_failed { "failed" } else { "completed" };
         if let StudyIR::NonlinearDispersion { orbit, .. } = &stage.ir.study {
             let output_phase_count = if stage_failed { 0 } else { orbit.output_phase_count };
+            let phase_count_label = if orbit.driven_response.is_some() {
+                "orbital_phase_samples_per_point"
+            } else {
+                "orbital_phase_samples"
+            };
             eprintln!(
-                "[fullmag] stage {}/{} ({}) {} — orbital_phase_samples={}  {}",
+                "[fullmag] stage {}/{} ({}) {} — {phase_count_label}={}  {}",
                 stage_index + 1,
                 stage_count,
                 stage.entrypoint_kind,

@@ -52,6 +52,11 @@ pub(crate) fn run_nonlinear_dispersion(
         fullmag_fem_sys::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_M,
         fem.mesh.nodes.len(),
     )?;
+    if let Some(drive) = orbit.driven_response.as_deref() {
+        return crate::driven_frc::run_driven_frc(
+            &fem, orbit, drive, &requested, &mut backend, reference, output_dir, interrupt,
+        );
+    }
     let stop_requested = || interrupt.is_some_and(|flag| flag.load(Ordering::Relaxed));
     let cancelled = || RunResult {
         status: RunStatus::Cancelled,

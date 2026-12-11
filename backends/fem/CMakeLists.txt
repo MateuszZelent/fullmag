@@ -33,6 +33,7 @@ set(FEM_PUBLIC_HEADERS
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_mtj_transport.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_mtj_eigen.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_nonlinear_orbit.h
+    ${CMAKE_SOURCE_DIR}/include/fullmag_fem_driven_orbit.h
 )
 
 set(FEM_SOURCES
@@ -241,6 +242,7 @@ set(FEM_SOURCES
     cpu/frequency_domain/slepc_modal_eigen.cpp
     cpu/frequency_domain/spectral_transform.cpp
     src/frequency_domain/conservative_orbit_abi.cpp
+    src/frequency_domain/driven_orbit_abi.cpp
     src/frequency_domain/waveguide_orbit_abi.cpp
     gpu/cuda/demag_poisson/cudss_direct_solver.cpp
     gpu/cuda/demag_poisson/hypre_device_solver.cpp
@@ -741,6 +743,7 @@ if(FULLMAG_USE_MFEM_STACK)
         fullmag_private_string_define(fullmag_fem FULLMAG_FEM_SLEPC_LIBRARY_PATH "${SLEPc_LIBRARY}")
         target_sources(fullmag_fem PRIVATE
             cpu/frequency_domain/nonlinear/conservative_orbit.cpp
+            cpu/frequency_domain/nonlinear/driven_orbit.cpp
             cpu/frequency_domain/nonlinear/conservative_orbit_branch.cpp
             cpu/frequency_domain/nonlinear/fem_orbit_field.cpp
             cpu/frequency_domain/nonlinear/waveguide_orbit_field.cpp
@@ -1690,12 +1693,21 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC)
     )
     target_link_libraries(fem_conservative_orbit_contract PRIVATE PETSC::petsc MPI::MPI_CXX)
     add_fem_source_facade_contract(
+        fem_driven_orbit_contract
+        tests/frequency_domain/driven_orbit_contract.cpp
+    )
+    target_link_libraries(fem_driven_orbit_contract PRIVATE PETSC::petsc MPI::MPI_CXX)
+    add_fem_source_facade_contract(
         fem_conservative_orbit_branch_contract
         tests/frequency_domain/conservative_orbit_branch_contract.cpp
     )
     add_fem_source_facade_contract(
         fem_conservative_orbit_abi_contract
         tests/frequency_domain/conservative_orbit_abi_contract.cpp
+    )
+    add_fem_source_facade_contract(
+        fem_driven_orbit_abi_contract
+        tests/frequency_domain/driven_orbit_abi_contract.cpp
     )
     add_fem_source_facade_contract(
         fem_waveguide_orbit_abi_contract

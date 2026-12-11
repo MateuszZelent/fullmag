@@ -4386,7 +4386,7 @@ match &study {
             errors.push("nonlinear_dispersion uses phase-resolved orbit output, not time-stage sampling".into());
         }
         if matches!(study.mechanics(), Some(mechanics) if !matches!(mechanics, MechanicsIR::Disabled)) {
-            errors.push("nonlinear_dispersion conservative_nnm does not support active mechanics".into());
+            errors.push("nonlinear_dispersion does not support active mechanics".into());
         }
     }
     StudyIR::TimeEvolution { dynamics, .. } => {

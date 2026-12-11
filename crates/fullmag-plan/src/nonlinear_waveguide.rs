@@ -1305,6 +1305,7 @@ mod tests {
                 method: NonlinearOrbitMethodIR::TwBlochS2,
                 regime: NonlinearOrbitRegimeIR::ConservativeNnm,
                 waveguide: Some(Box::new(request.clone())),
+                driven_response: None,
                 seed_angle_rad: 1.0,
                 frequency_seed_rad_s: 2.0e9,
                 action_target_j_s: None,

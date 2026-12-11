@@ -171,6 +171,157 @@ class NonlinearDispersionStageTests(unittest.TestCase):
         )
         self.assertEqual(_resolve_until_seconds(loaded.stages[0].problem.study, None), 0.0)
 
+    def test_forced_frequency_response_lowers_driven_frc_without_2a_seed_fields(self) -> None:
+        loaded = _load(
+            _PREFIX
+            + "study.stages.add_nonlinear_frequency_response("
+            + "frequency_start_hz=3.6e9, frequency_stop_hz=4.4e9, "
+            + "excitation_field_a_per_m=(1200.0, 0.0, 0.0))"
+        )
+
+        study_ir = loaded.stages[0].problem.to_ir(
+            include_geometry_assets=False
+        )["study"]
+        self.assertEqual(study_ir["kind"], "nonlinear_dispersion")
+        self.assertEqual(study_ir["method"], "hbm_s2")
+        self.assertEqual(study_ir["regime"], "driven_frc")
+        self.assertNotIn("seed_angle_rad", study_ir)
+        self.assertNotIn("frequency_seed_rad_s", study_ir)
+        self.assertEqual(
+            study_ir["driven_response"],
+            {
+                "frequency_start_hz": 3.6e9,
+                "frequency_stop_hz": 4.4e9,
+                "excitation_field_a_per_m": [1200.0, 0.0, 0.0],
+                "excitation_quadrature_field_a_per_m": [0.0, 0.0, 0.0],
+                "excitation_phase_rad": 0.0,
+                "continuation": {
+                    "initial_arc_step": 0.01,
+                    "min_arc_step": 1e-5,
+                    "max_arc_step": 0.05,
+                    "max_steps": 160,
+                    "newton_rtol": 1e-10,
+                    "max_newton_iterations": 20,
+                },
+            },
+        )
+        self.assertEqual(study_ir["harmonics"], 5)
+        self.assertEqual(study_ir["output_phase_count"], 64)
+        self.assertEqual(study_ir["llg_residual_rtol"], 1e-8)
+
+    def test_forced_frequency_response_round_trips_through_both_script_exports(self) -> None:
+        loaded = _load(
+            _PREFIX
+            + "study.stages.add_nonlinear_frequency_response("
+            + "stage_id='frc', method='hbm_s2', frequency_start_hz=4.4e9, "
+            + "frequency_stop_hz=3.6e9, excitation_field_a_per_m=(1200.0, 0.0, 0.0), "
+            + "excitation_quadrature_field_a_per_m=(0.0, 25.0, 0.0), "
+            + "excitation_phase_rad=0.25, "
+            + "continuation=fm.PalcContinuationPolicy(initial_arc_step=0.02, "
+            + "min_arc_step=1e-4, max_arc_step=0.1, max_steps=45, "
+            + "newton_rtol=2e-10, max_newton_iterations=18), "
+            + "harmonics=3, phase_samples=17, validation_samples=35, "
+            + "output_phase_count=9, llg_residual_rtol=2e-7)"
+        )
+        expected = loaded.stages[0].problem.to_ir(
+            include_geometry_assets=False
+        )["study"]
+        draft = export_builder_draft(loaded)
+        payload = draft["study_pipeline"]["nodes"][0]["payload"]
+        self.assertEqual(payload["regime"], "driven_frc")
+        self.assertNotIn("seed_angle_rad", payload)
+        self.assertNotIn("frequency_seed_rad_s", payload)
+        self.assertEqual(
+            payload["driven_response"]["excitation_quadrature_field_a_per_m"],
+            [0.0, 25.0, 0.0],
+        )
+
+        sources = (
+            rewrite_loaded_problem_script(loaded)["rendered_source"],
+            render_scene_document_as_script(
+                build_scene_document_from_builder(draft)
+            ),
+        )
+        for source in sources:
+            replayed = _load(source)
+            actual = replayed.stages[0].problem.to_ir(
+                include_geometry_assets=False
+            )["study"]
+            self.assertEqual(actual, expected)
+            self.assertEqual(actual["regime"], "driven_frc")
+            self.assertNotIn("seed_angle_rad", actual)
+            self.assertNotIn("frequency_seed_rad_s", actual)
+
+    def test_forced_frequency_response_validation_rejects_bad_windows_fields_and_palc(self) -> None:
+        defaults = {
+            "frequency_start_hz": 3.6e9,
+            "frequency_stop_hz": 4.4e9,
+            "excitation_field_a_per_m": (1200.0, 0.0, 0.0),
+        }
+        for overrides in (
+            {"frequency_start_hz": 0.0},
+            {"frequency_stop_hz": float("inf")},
+            {"frequency_stop_hz": 1e308},
+            {"frequency_start_hz": 4.4e9, "frequency_stop_hz": 4.4e9},
+            {
+                "frequency_start_hz": 3_000_000_000.000_002,
+                "frequency_stop_hz": 3_000_000_000.000_002_4,
+            },
+            {
+                "excitation_field_a_per_m": (0.0, 0.0, 0.0),
+                "excitation_quadrature_field_a_per_m": (0.0, 0.0, 0.0),
+            },
+            {"excitation_field_a_per_m": (1.0, float("nan"), 0.0)},
+            {"excitation_field_a_per_m": (True, 0.0, 0.0)},
+            {"excitation_quadrature_field_a_per_m": (1.0, 2.0)},
+            {"excitation_phase_rad": float("nan")},
+            {"continuation": {"initial_arc_step": 0.1, "max_arc_step": 0.05}},
+            {"continuation": {"future_field": 1}},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises((ValueError, TypeError)):
+                fm.NonlinearFrequencyResponse(**dict(defaults, **overrides))
+
+        with self.assertRaisesRegex(ValueError, "method='hbm_s2'"):
+            _load(
+                _PREFIX
+                + "study.stages.add_nonlinear_frequency_response("
+                + "method='tw_bloch_s2', frequency_start_hz=3.6e9, "
+                + "frequency_stop_hz=4.4e9, excitation_field_a_per_m=(1200.0, 0.0, 0.0))"
+            )
+
+        with self.assertRaisesRegex(ValueError, "initial_arc_step"):
+            fm.PalcContinuationPolicy(initial_arc_step=0.2, max_arc_step=0.1)
+        with self.assertRaisesRegex(ValueError, "max_steps"):
+            fm.PalcContinuationPolicy(max_steps=10001)
+        with self.assertRaisesRegex(ValueError, "max_newton_iterations"):
+            fm.PalcContinuationPolicy(max_newton_iterations=201)
+        with self.assertRaisesRegex(ValueError, "newton_rtol"):
+            fm.PalcContinuationPolicy(newton_rtol=1.0)
+
+    def test_forced_frequency_response_accepts_sine_only_excitation(self) -> None:
+        study = fm.NonlinearFrequencyResponse(
+            frequency_start_hz=3.6e9,
+            frequency_stop_hz=4.4e9,
+            excitation_field_a_per_m=(0.0, 0.0, 0.0),
+            excitation_quadrature_field_a_per_m=(0.0, 25.0, 0.0),
+        )
+        response = study.to_ir()["driven_response"]
+        self.assertEqual(response["excitation_field_a_per_m"], [0.0, 0.0, 0.0])
+        self.assertEqual(
+            response["excitation_quadrature_field_a_per_m"], [0.0, 25.0, 0.0]
+        )
+
+    def test_forced_nonlinear_solver_stage_does_not_require_a_time_stop(self) -> None:
+        from fullmag.runtime.cli import _resolve_until_seconds
+
+        loaded = _load(
+            _PREFIX
+            + "study.stages.add_nonlinear_frequency_response("
+            + "frequency_start_hz=3.6e9, frequency_stop_hz=4.4e9, "
+            + "excitation_field_a_per_m=(1200.0, 0.0, 0.0))"
+        )
+        self.assertEqual(_resolve_until_seconds(loaded.stages[0].problem.study, None), 0.0)
+
     def test_waveguide_model_selects_tw_bloch_and_keeps_action_units_distinct(self) -> None:
         waveguide = _waveguide()
         typed_waveguide = fm.WaveguideOrbit(**waveguide)

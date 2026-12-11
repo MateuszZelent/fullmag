@@ -1431,6 +1431,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn driven_frc_round_trips_without_conservative_constraints() {
+        let authored = serde_json::json!({
+            "method": "hbm_s2",
+            "regime": "driven_frc",
+            "harmonics": 3,
+            "output_phase_count": 24,
+            "llg_residual_rtol": 1.0e-8,
+            "driven_response": {
+                "frequency_start_hz": 4.0e9,
+                "frequency_stop_hz": 3.0e9,
+                "excitation_field_a_per_m": [500.0, 0.0, 0.0],
+                "excitation_quadrature_field_a_per_m": [0.0, 500.0, 0.0]
+            }
+        });
+        let mut orbit: NonlinearOrbitParametersIR = serde_json::from_value(authored).unwrap();
+        assert_eq!(orbit.validate(), Ok(()));
+        let canonical = serde_json::to_value(&orbit).unwrap();
+        assert!(canonical.get("seed_angle_rad").is_none());
+        assert!(canonical.get("frequency_seed_rad_s").is_none());
+        assert!(canonical.get("action_target_j_s").is_none());
+        assert_eq!(serde_json::from_value::<NonlinearOrbitParametersIR>(canonical).unwrap(), orbit);
+        orbit.action_target_j_s = Some(1.0e-25);
+        assert!(orbit.validate().unwrap_err().iter().any(|e| e.contains("action target")));
+        orbit.action_target_j_s = None;
+        let drive = orbit.driven_response.as_mut().unwrap();
+        drive.excitation_field_a_per_m = [0.0; 3];
+        drive.excitation_quadrature_field_a_per_m = [0.0; 3];
+        drive.continuation.min_arc_step = 0.1;
+        drive.frequency_start_hz = 3_000_000_000.000_002;
+        drive.frequency_stop_hz = 3_000_000_000.000_002_4;
+        let errors = orbit.validate().unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("frequencies in rad/s")));
+        assert!(errors.iter().any(|e| e.contains("nonzero RF field")));
+        assert!(errors.iter().any(|e| e.contains("min_arc_step")));
+    }
+
+    #[test]
     fn drive_activation_scopes_default_rf_and_explicit_relax_stage() {
         let default_rf = DriveActivationIR::AllTimeEvolution {};
         assert!(default_rf.is_active_for(StudyKindIR::TimeEvolution, Some("run")));
@@ -1798,6 +1835,86 @@ pub enum NonlinearOrbitMethodIR {
 #[serde(rename_all = "snake_case")]
 pub enum NonlinearOrbitRegimeIR {
     ConservativeNnm,
+    DrivenFrc,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PalcContinuationPolicyIR {
+    pub initial_arc_step: f64,
+    pub min_arc_step: f64,
+    pub max_arc_step: f64,
+    pub max_steps: u32,
+    pub newton_rtol: f64,
+    pub max_newton_iterations: u32,
+}
+
+impl Default for PalcContinuationPolicyIR {
+    fn default() -> Self {
+        Self {
+            initial_arc_step: 0.01,
+            min_arc_step: 1.0e-5,
+            max_arc_step: 0.05,
+            max_steps: 160,
+            newton_rtol: 1.0e-10,
+            max_newton_iterations: 20,
+        }
+    }
+}
+
+/// A laboratory-frame uniform RF field and oriented frequency continuation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DrivenResponseParametersIR {
+    pub frequency_start_hz: f64,
+    pub frequency_stop_hz: f64,
+    pub excitation_field_a_per_m: [f64; 3],
+    #[serde(default)]
+    pub excitation_quadrature_field_a_per_m: [f64; 3],
+    #[serde(default)]
+    pub excitation_phase_rad: f64,
+    #[serde(default)]
+    pub continuation: PalcContinuationPolicyIR,
+}
+
+impl DrivenResponseParametersIR {
+    fn validate(&self, errors: &mut Vec<String>) {
+        let angular_frequencies =
+            [self.frequency_start_hz, self.frequency_stop_hz].map(|f| std::f64::consts::TAU * f);
+        if angular_frequencies.iter().any(|&omega| !omega.is_finite() || omega <= 0.0)
+            || angular_frequencies[0] == angular_frequencies[1]
+        {
+            errors.push("driven_response requires distinct finite positive start and stop frequencies in rad/s".into());
+        }
+        let components = self
+            .excitation_field_a_per_m
+            .iter()
+            .chain(&self.excitation_quadrature_field_a_per_m);
+        if components.clone().any(|h| !h.is_finite())
+            || components.clone().all(|&h| h == 0.0)
+            || !self.excitation_phase_rad.is_finite()
+        {
+            errors.push("driven_response requires finite RF quadratures, a nonzero RF field and a finite phase".into());
+        }
+        let policy = &self.continuation;
+        if !(policy.min_arc_step > 0.0
+            && policy.min_arc_step <= policy.initial_arc_step
+            && policy.initial_arc_step <= policy.max_arc_step
+            && policy.max_arc_step <= 2.0)
+        {
+            errors.push("driven_response.continuation requires 0 < min_arc_step <= initial_arc_step <= max_arc_step <= 2".into());
+        }
+        if !(policy.newton_rtol > 0.0 && policy.newton_rtol < 1.0)
+            || !(1..=10_000).contains(&policy.max_steps)
+            || !(1..=200).contains(&policy.max_newton_iterations)
+        {
+            errors.push("driven_response.continuation requires max_steps in [1, 10000], max_newton_iterations in [1, 200] and newton_rtol in (0, 1)".into());
+        }
+    }
+}
+
+fn conservative_seed_absent(value: &f64) -> bool {
+    *value == 0.0
 }
 
 /// Requested cross section of a continuously translation-invariant waveguide.
@@ -1823,7 +1940,11 @@ pub struct NonlinearOrbitParametersIR {
     pub regime: NonlinearOrbitRegimeIR,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waveguide: Option<Box<NonlinearWaveguideRequestIR>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driven_response: Option<Box<DrivenResponseParametersIR>>,
+    #[serde(default, skip_serializing_if = "conservative_seed_absent")]
     pub seed_angle_rad: f64,
+    #[serde(default, skip_serializing_if = "conservative_seed_absent")]
     pub frequency_seed_rad_s: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_target_j_s: Option<f64>,
@@ -1839,10 +1960,29 @@ pub struct NonlinearOrbitParametersIR {
 impl NonlinearOrbitParametersIR {
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
-        if !(self.seed_angle_rad > 0.0 && self.seed_angle_rad < std::f64::consts::PI) {
-            errors.push("nonlinear_dispersion.seed_angle_rad must be between zero and pi".into());
-        }
         let positive_finite = |x: f64| x.is_finite() && x > 0.0;
+        match (self.regime, self.driven_response.as_deref()) {
+            (NonlinearOrbitRegimeIR::ConservativeNnm, None) => {
+                if !(self.seed_angle_rad > 0.0 && self.seed_angle_rad < std::f64::consts::PI) {
+                    errors.push("nonlinear_dispersion.seed_angle_rad must be between zero and pi".into());
+                }
+                if !positive_finite(self.frequency_seed_rad_s) {
+                    errors.push("nonlinear_dispersion.frequency_seed_rad_s must be finite and positive".into());
+                }
+            }
+            (NonlinearOrbitRegimeIR::DrivenFrc, Some(response)) => {
+                if self.method != NonlinearOrbitMethodIR::HbmS2
+                    || self.waveguide.is_some()
+                    || self.seed_angle_rad != 0.0
+                    || self.frequency_seed_rad_s != 0.0
+                    || self.action_target_j_s.is_some()
+                {
+                    errors.push("driven_frc requires hbm_s2 and forbids a waveguide, cone seed, eigenfrequency seed or action target".into());
+                }
+                response.validate(&mut errors);
+            }
+            _ => errors.push("driven_response must be present exactly for regime driven_frc".into()),
+        }
         match (self.method, self.waveguide.as_deref()) {
             (NonlinearOrbitMethodIR::HbmS2, None) => {}
             (NonlinearOrbitMethodIR::TwBlochS2, Some(waveguide)) => {
@@ -1869,9 +2009,6 @@ impl NonlinearOrbitParametersIR {
             (NonlinearOrbitMethodIR::TwBlochS2, None) => {
                 errors.push("tw_bloch_s2 requires a waveguide cross section".into());
             }
-        }
-        if !positive_finite(self.frequency_seed_rad_s) {
-            errors.push("nonlinear_dispersion.frequency_seed_rad_s must be finite and positive".into());
         }
         if self.action_target_j_s.is_some_and(|x| !positive_finite(x)) {
             errors.push("nonlinear_dispersion.action_target_j_s must be finite and positive".into());

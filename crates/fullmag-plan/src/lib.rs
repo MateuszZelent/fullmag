@@ -270,6 +270,8 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
 
     let mut errors = Vec::new();
     let nonlinear_orbit = matches!(problem.study, StudyIR::NonlinearDispersion { .. });
+    let driven_frc = matches!(&problem.study, StudyIR::NonlinearDispersion { orbit, .. }
+        if orbit.regime == fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc);
     let resolved_backend = match problem.backend_policy.requested_backend {
         BackendTarget::Auto if nonlinear_orbit => BackendTarget::Fem,
         BackendTarget::Fdm => BackendTarget::Fdm,
@@ -307,7 +309,7 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         if problem.backend_policy.execution_precision == fullmag_ir::ExecutionPrecision::Single {
             errors.push("nonlinear_dispersion requires FP64".into());
         }
-        if problem.materials.iter().any(|m| {
+        if !driven_frc && problem.materials.iter().any(|m| {
             m.damping != 0.0 || m.alpha_field.as_ref().is_some_and(|field| field.iter().any(|&a| a != 0.0))
         }) {
             errors.push("nonlinear_dispersion conservative_nnm requires zero Gilbert damping".into());
@@ -448,12 +450,17 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         let fullmag_ir::BackendPlanIR::Fem(fem) = &execution_plan.backend_plan else {
             unreachable!("nonlinear_dispersion planning requires a FEM carrier");
         };
+        let resolved_damping = fem.material.alpha_field.as_deref()
+            .unwrap_or_else(|| std::slice::from_ref(&fem.material.damping));
         let reason = if fem.fe_order != 1 || fem.precision != fullmag_ir::ExecutionPrecision::Double {
             Some("nonlinear_dispersion requires an FP64 FEM P1 carrier")
         } else if !fem.mesh.periodic_node_pairs.is_empty() {
             Some("nonlinear_dispersion hbm_s2 does not support periodic node constraints")
-        } else if fem.material.damping != 0.0 || fem.material.alpha_field.as_ref().is_some_and(|field| field.iter().any(|&a| a != 0.0)) {
-            Some("nonlinear_dispersion resolved nonzero Gilbert damping")
+        } else if !driven_frc && (fem.material.damping != 0.0 || resolved_damping.iter().any(|&a| a != 0.0)) {
+            Some("nonlinear_dispersion conservative_nnm resolved nonzero Gilbert damping")
+        } else if driven_frc && (resolved_damping.iter().any(|&a| !a.is_finite() || a < 0.0)
+            || !resolved_damping.iter().any(|&a| a > 0.0)) {
+            Some("nonlinear_dispersion driven_frc requires finite nonnegative Gilbert damping with at least one positive value")
         } else if fem.frozen_spins.is_some() {
             Some("nonlinear_dispersion does not support frozen spin constraints")
         } else if !fem.field_drives.is_empty() || !fem.solved_antenna_drive_bases.is_empty() ||
@@ -470,8 +477,9 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
             return Err(PlanError { reasons: vec![reason.into()] });
         }
         execution_plan.provenance.notes.push(format!(
-            "Nonlinear LLG orbit: requested_device={}, resolved_device=cpu, projection=hbm_s2, regime=conservative_nnm",
-            util::runtime_device_request(problem).unwrap_or("auto")
+            "Nonlinear LLG orbit: requested_device={}, resolved_device=cpu, projection=hbm_s2, regime={}",
+            util::runtime_device_request(problem).unwrap_or("auto"),
+            if driven_frc { "driven_frc" } else { "conservative_nnm" }
         ));
     }
     finalize_execution_plan(problem, parsed_compute_resources.as_ref(), execution_plan)

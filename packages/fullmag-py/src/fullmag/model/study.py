@@ -2079,6 +2079,299 @@ class WaveguideOrbit:
 
 
 @dataclass(frozen=True, slots=True)
+class PalcContinuationPolicy:
+    """Pseudo-arclength continuation and Newton controls for nonlinear stages."""
+
+    initial_arc_step: Annotated[
+        float, ParamMeta(unit="1", min=0.0, exclusive_min=True, control="scientific_number")
+    ] = 0.01
+    min_arc_step: Annotated[
+        float, ParamMeta(unit="1", min=0.0, exclusive_min=True, control="scientific_number")
+    ] = 1e-5
+    max_arc_step: Annotated[
+        float, ParamMeta(unit="1", min=0.0, exclusive_min=True, max=2.0, control="scientific_number")
+    ] = 0.05
+    max_steps: Annotated[
+        int, ParamMeta(unit="1", min=1.0, max=10000.0, control="integer")
+    ] = 160
+    newton_rtol: Annotated[
+        float, ParamMeta(unit="1", min=0.0, exclusive_min=True, control="scientific_number")
+    ] = 1e-10
+    max_newton_iterations: Annotated[
+        int, ParamMeta(unit="1", min=1.0, max=200.0, control="integer")
+    ] = 20
+
+    def __post_init__(self) -> None:
+        initial = parse_finite_float(
+            self.initial_arc_step, "continuation.initial_arc_step", positive=True
+        )
+        minimum = parse_finite_float(
+            self.min_arc_step, "continuation.min_arc_step", positive=True
+        )
+        maximum = parse_finite_float(
+            self.max_arc_step, "continuation.max_arc_step", positive=True
+        )
+        assert initial is not None and minimum is not None and maximum is not None
+        if maximum > 2.0 or not minimum <= initial <= maximum:
+            raise ValueError(
+                "continuation steps must satisfy 0 < min_arc_step <= "
+                "initial_arc_step <= max_arc_step <= 2"
+            )
+        object.__setattr__(self, "initial_arc_step", initial)
+        object.__setattr__(self, "min_arc_step", minimum)
+        object.__setattr__(self, "max_arc_step", maximum)
+
+        max_steps = parse_integer(
+            self.max_steps, "continuation.max_steps", minimum=1
+        )
+        max_newton_iterations = parse_integer(
+            self.max_newton_iterations,
+            "continuation.max_newton_iterations",
+            minimum=1,
+        )
+        assert max_steps is not None and max_newton_iterations is not None
+        if max_steps > 10_000:
+            raise ValueError("continuation.max_steps must be at most 10000")
+        if max_newton_iterations > 200:
+            raise ValueError(
+                "continuation.max_newton_iterations must be at most 200"
+            )
+        object.__setattr__(self, "max_steps", max_steps)
+        object.__setattr__(self, "max_newton_iterations", max_newton_iterations)
+
+        newton_rtol = parse_finite_float(
+            self.newton_rtol, "continuation.newton_rtol", positive=True
+        )
+        assert newton_rtol is not None
+        if newton_rtol >= 1.0:
+            raise ValueError("continuation.newton_rtol must be in (0, 1)")
+        object.__setattr__(self, "newton_rtol", newton_rtol)
+
+    def to_ir(self) -> dict[str, object]:
+        return {
+            "initial_arc_step": self.initial_arc_step,
+            "min_arc_step": self.min_arc_step,
+            "max_arc_step": self.max_arc_step,
+            "max_steps": self.max_steps,
+            "newton_rtol": self.newton_rtol,
+            "max_newton_iterations": self.max_newton_iterations,
+        }
+
+
+def _normalize_driven_field_vector(
+    value: object,
+    field_name: str,
+) -> tuple[float, float, float]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, Mapping)):
+        raise TypeError(f"{field_name} must be a sequence of 3 finite real values")
+    try:
+        components = tuple(value)  # type: ignore[arg-type]
+    except TypeError as exc:
+        raise TypeError(
+            f"{field_name} must be a sequence of 3 finite real values"
+        ) from exc
+    if len(components) != 3:
+        raise ValueError(f"{field_name} must contain exactly 3 values")
+    normalized = tuple(
+        parse_finite_float(component, f"{field_name}[{index}]")
+        for index, component in enumerate(components)
+    )
+    assert all(component is not None for component in normalized)
+    return (normalized[0], normalized[1], normalized[2])  # type: ignore[return-value]
+
+
+@dataclass(frozen=True, slots=True)
+class NonlinearFrequencyResponse:
+    """Forced nonlinear periodic response with pseudo-arclength continuation."""
+
+    frequency_start_hz: Annotated[
+        float,
+        ParamMeta(unit="Hz", min=0.0, exclusive_min=True, control="scientific_number"),
+    ]
+    frequency_stop_hz: Annotated[
+        float,
+        ParamMeta(unit="Hz", min=0.0, exclusive_min=True, control="scientific_number"),
+    ]
+    excitation_field_a_per_m: Annotated[
+        tuple[float, float, float],
+        ParamMeta(unit="A/m", control="expression"),
+    ]
+    excitation_quadrature_field_a_per_m: Annotated[
+        tuple[float, float, float] | None,
+        ParamMeta(unit="A/m", control="expression"),
+    ] = None
+    excitation_phase_rad: Annotated[
+        float, ParamMeta(unit="rad", control="scientific_number")
+    ] = 0.0
+    continuation: Annotated[
+        PalcContinuationPolicy | Mapping[str, object] | None,
+        ParamMeta(control="expression"),
+    ] = None
+    dynamics: LLG = field(default_factory=LLG)
+    harmonics: int = 5
+    phase_samples: int | None = None
+    validation_samples: int | None = None
+    output_phase_count: int = 64
+    llg_residual_rtol: float = 1e-8
+
+    def __post_init__(self) -> None:
+        frequency_start = parse_finite_float(
+            self.frequency_start_hz, "frequency_start_hz", positive=True
+        )
+        frequency_stop = parse_finite_float(
+            self.frequency_stop_hz, "frequency_stop_hz", positive=True
+        )
+        assert frequency_start is not None and frequency_stop is not None
+        angular_start = frequency_start * math.tau
+        angular_stop = frequency_stop * math.tau
+        if not math.isfinite(angular_start) or not math.isfinite(angular_stop):
+            raise ValueError(
+                "frequency endpoints must remain representable after conversion to rad/s"
+            )
+        if angular_start == angular_stop:
+            raise ValueError("frequency_start_hz and frequency_stop_hz must differ in rad/s")
+        object.__setattr__(self, "frequency_start_hz", frequency_start)
+        object.__setattr__(self, "frequency_stop_hz", frequency_stop)
+
+        excitation = _normalize_driven_field_vector(
+            self.excitation_field_a_per_m, "excitation_field_a_per_m"
+        )
+        object.__setattr__(self, "excitation_field_a_per_m", excitation)
+
+        quadrature = (
+            (0.0, 0.0, 0.0)
+            if self.excitation_quadrature_field_a_per_m is None
+            else _normalize_driven_field_vector(
+                self.excitation_quadrature_field_a_per_m,
+                "excitation_quadrature_field_a_per_m",
+            )
+        )
+        object.__setattr__(self, "excitation_quadrature_field_a_per_m", quadrature)
+        if math.hypot(*excitation, *quadrature) == 0.0:
+            raise ValueError(
+                "cosine and quadrature excitation fields must not both be zero"
+            )
+
+        phase = parse_finite_float(self.excitation_phase_rad, "excitation_phase_rad")
+        assert phase is not None
+        object.__setattr__(self, "excitation_phase_rad", phase)
+
+        continuation = self.continuation
+        if continuation is None:
+            normalized_continuation = PalcContinuationPolicy()
+        elif isinstance(continuation, PalcContinuationPolicy):
+            normalized_continuation = continuation
+        elif isinstance(continuation, Mapping):
+            allowed = {
+                "initial_arc_step",
+                "min_arc_step",
+                "max_arc_step",
+                "max_steps",
+                "newton_rtol",
+                "max_newton_iterations",
+            }
+            unknown = set(continuation) - allowed
+            if unknown:
+                raise ValueError(
+                    "continuation contains unsupported fields: "
+                    + ", ".join(sorted(str(key) for key in unknown))
+                )
+            normalized_continuation = PalcContinuationPolicy(**continuation)
+        else:
+            raise TypeError(
+                "continuation must be a PalcContinuationPolicy, mapping, or None"
+            )
+        object.__setattr__(self, "continuation", normalized_continuation)
+
+        harmonics = parse_integer(self.harmonics, "harmonics", minimum=1)
+        assert harmonics is not None
+        if harmonics > 0xFFFF_FFFF:
+            raise ValueError("harmonics must fit in the u32 range")
+        object.__setattr__(self, "harmonics", harmonics)
+
+        if self.phase_samples is not None:
+            phase_samples = parse_integer(
+                self.phase_samples,
+                "phase_samples",
+                minimum=4 * harmonics + 1,
+            )
+            assert phase_samples is not None
+            if phase_samples > 0xFFFF_FFFF:
+                raise ValueError("phase_samples must fit in the u32 range")
+            object.__setattr__(self, "phase_samples", phase_samples)
+
+        if self.validation_samples is not None:
+            validation_samples = parse_integer(
+                self.validation_samples,
+                "validation_samples",
+                minimum=1,
+            )
+            assert validation_samples is not None
+            if validation_samples > 0xFFFF_FFFF:
+                raise ValueError("validation_samples must fit in the u32 range")
+            projection_samples = (
+                self.phase_samples
+                if self.phase_samples is not None
+                else max(8 * harmonics + 1, 64)
+            )
+            if validation_samples < 2 * projection_samples + 1:
+                raise ValueError(
+                    "validation_samples must be at least twice the projection sample count plus one"
+                )
+            object.__setattr__(self, "validation_samples", validation_samples)
+
+        output_phase_count = parse_integer(
+            self.output_phase_count,
+            "output_phase_count",
+            minimum=2 * harmonics + 1,
+        )
+        assert output_phase_count is not None
+        if output_phase_count > 0xFFFF_FFFF:
+            raise ValueError("output_phase_count must fit in the u32 range")
+        object.__setattr__(self, "output_phase_count", output_phase_count)
+
+        residual_rtol = parse_finite_float(
+            self.llg_residual_rtol, "llg_residual_rtol", positive=True
+        )
+        assert residual_rtol is not None
+        if residual_rtol >= 1.0:
+            raise ValueError("llg_residual_rtol must be in (0, 1)")
+        object.__setattr__(self, "llg_residual_rtol", residual_rtol)
+
+        if not isinstance(self.dynamics, LLG):
+            raise TypeError("dynamics must be an LLG instance")
+
+    def to_ir(self) -> dict[str, object]:
+        continuation = self.continuation
+        assert isinstance(continuation, PalcContinuationPolicy)
+        quadrature = self.excitation_quadrature_field_a_per_m
+        assert quadrature is not None
+        payload: dict[str, object] = {
+            "kind": "nonlinear_dispersion",
+            "dynamics": self.dynamics.to_ir(),
+            "method": "hbm_s2",
+            "regime": "driven_frc",
+            "harmonics": self.harmonics,
+            "output_phase_count": self.output_phase_count,
+            "llg_residual_rtol": self.llg_residual_rtol,
+            "driven_response": {
+                "frequency_start_hz": self.frequency_start_hz,
+                "frequency_stop_hz": self.frequency_stop_hz,
+                "excitation_field_a_per_m": list(self.excitation_field_a_per_m),
+                "excitation_quadrature_field_a_per_m": list(quadrature),
+                "excitation_phase_rad": self.excitation_phase_rad,
+                "continuation": continuation.to_ir(),
+            },
+            "sampling": {"outputs": []},
+        }
+        if self.phase_samples is not None:
+            payload["phase_samples"] = self.phase_samples
+        if self.validation_samples is not None:
+            payload["validation_samples"] = self.validation_samples
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
 class NonlinearDispersion:
     """Conservative nonlinear periodic-orbit study using HBM or waveguide Bloch dynamics."""
 

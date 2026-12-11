@@ -136,6 +136,7 @@ try:
         Hysteresis,
         IvSweep,
         NonlinearDispersion,
+        NonlinearFrequencyResponse,
         Relaxation,
         RfFrequencySweep,
         TableAutosave,
@@ -1116,6 +1117,97 @@ def _render_stages(
                     )
                 )
             lines.append(f"study.stages.add_nonlinear_dispersion({', '.join(call_parts)})")
+            continue
+        if isinstance(study, NonlinearFrequencyResponse):
+            study_ir = study.to_ir()
+            raw_response = stage_override.get("driven_response", study_ir["driven_response"])
+            if not isinstance(raw_response, Mapping):
+                raise ValueError("canonical rewrite received an invalid driven_response")
+            if _override_string(stage_override, "method", "hbm_s2") != "hbm_s2":
+                raise ValueError("canonical rewrite nonlinear frequency response requires method='hbm_s2'")
+            if _override_string(stage_override, "regime", "driven_frc") != "driven_frc":
+                raise ValueError("canonical rewrite nonlinear frequency response requires regime='driven_frc'")
+            call_parts = ["method='hbm_s2'"]
+            if stage.stage_id is not None:
+                call_parts.insert(0, f"stage_id={_py_repr(stage.stage_id)}")
+            for key in ("frequency_start_hz", "frequency_stop_hz", "excitation_phase_rad"):
+                fallback = raw_response.get(key)
+                number = _override_number({key: fallback}, key, None)
+                if number is None:
+                    raise ValueError(
+                        f"canonical rewrite received invalid nonlinear frequency response {key}"
+                    )
+                call_parts.append(f"{key}={_py_float_roundtrip(number)}")
+            for key in (
+                "excitation_field_a_per_m",
+                "excitation_quadrature_field_a_per_m",
+            ):
+                vector = raw_response.get(key)
+                if key == "excitation_quadrature_field_a_per_m" and vector is None:
+                    vector = (0.0, 0.0, 0.0)
+                if not isinstance(vector, (list, tuple)) or len(vector) != 3:
+                    raise ValueError(
+                        f"canonical rewrite received invalid nonlinear frequency response {key}"
+                    )
+                call_parts.append(
+                    f"{key}="
+                    + format_literal(
+                        vector,
+                        style=DEFAULT_STYLE,
+                        float_mode="roundtrip",
+                        allow_none=False,
+                        context=key,
+                    )
+                )
+            continuation = raw_response.get("continuation")
+            if not isinstance(continuation, Mapping):
+                raise ValueError("canonical rewrite received an invalid PALC continuation")
+            call_parts.append(
+                "continuation=fm.PalcContinuationPolicy(**"
+                + format_literal(
+                    dict(continuation),
+                    style=DEFAULT_STYLE,
+                    float_mode="roundtrip",
+                    allow_none=False,
+                    context="PALC continuation",
+                )
+                + ")"
+            )
+            harmonics = _override_int(stage_override, "harmonics", study.harmonics)
+            if harmonics is None:
+                raise ValueError("canonical rewrite received invalid nonlinear frequency response harmonics")
+            if harmonics != 5:
+                call_parts.append(f"harmonics={harmonics}")
+            for key, value in (
+                ("phase_samples", study.phase_samples),
+                ("validation_samples", study.validation_samples),
+            ):
+                resolved = _override_int(stage_override, key, value)
+                if resolved is not None:
+                    call_parts.append(f"{key}={resolved}")
+            output_phase_count = _override_int(
+                stage_override,
+                "output_phase_count",
+                study.output_phase_count,
+            )
+            if output_phase_count is None:
+                raise ValueError("canonical rewrite received invalid nonlinear frequency response output_phase_count")
+            if output_phase_count != 64:
+                call_parts.append(f"output_phase_count={output_phase_count}")
+            residual_rtol = _override_number(
+                stage_override,
+                "llg_residual_rtol",
+                study.llg_residual_rtol,
+            )
+            if residual_rtol is None:
+                raise ValueError("canonical rewrite received invalid nonlinear frequency response llg_residual_rtol")
+            if residual_rtol != 1e-8:
+                call_parts.append(f"llg_residual_rtol={_py_float_roundtrip(residual_rtol)}")
+            lines.append(
+                "study.stages.add_nonlinear_frequency_response("
+                + ", ".join(call_parts)
+                + ")"
+            )
             continue
         if isinstance(study, Eigenmodes):
             raw_count = stage_override.get("eigen_count")
@@ -2135,6 +2227,8 @@ def _stage_override_for(
         elif isinstance(stage.problem.study, FrequencyResponse):
             expected_kind = "frequency_response"
         elif isinstance(stage.problem.study, NonlinearDispersion):
+            expected_kind = "nonlinear_dispersion"
+        elif isinstance(stage.problem.study, NonlinearFrequencyResponse):
             expected_kind = "nonlinear_dispersion"
         else:
             expected_kind = "run"
