@@ -1553,6 +1553,16 @@ out_dir = Path(os.environ["TESTLAB_OUTPUT_DIR"])
     assert.deepEqual(provMod.parseNvidiaSmiGpuList(csv, "none"), []);
   });
 
+  it("binds the original MuMax3 ratio without accepting an unrelated label or duplicate", () => {
+    const label = "Relative energy non-conservation:";
+    const result = "//Relative energy non-conservation: : 5.783828128066662e-07 OK";
+    const spoof = "//energy_ratio_R : 0 OK";
+    assert.equal(parseExpectOutputs(result, label).observables.energy_ratio_R, 5.783828128066662e-7);
+    assert.equal(parseExpectOutputs(spoof, null).observables.energy_ratio_R, undefined);
+    assert.equal(parseExpectOutputs(spoof, label).observables.energy_ratio_R, undefined);
+    assert.equal(parseExpectOutputs(result + "\n" + result, label).observables.energy_ratio_R, undefined);
+  });
+
   it("parseExpectOutputs handles MuMax3 3.10 expect(), expectv() brackets, spaced labels, named observations, and real failure lines", () => {
     const stdout = [
       "//GPU info: NVIDIA GeForce RTX 4090 (24564MB)",

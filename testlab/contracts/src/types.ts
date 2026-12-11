@@ -804,6 +804,8 @@ export interface WorkerClaimRequest {
 }
 
 export interface WorkerClaimAssignment {
+  /** Validated binding for the ratio in the exact MuMax3 script handed to the worker. */
+  readonly energy_ratio_expect?: { readonly label: string; readonly script_sha256: string } | null;
   readonly attempt_id: string;
   readonly lab_run_id: string;
   readonly scenario_id: string;

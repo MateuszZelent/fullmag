@@ -70,8 +70,8 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
           fidelity_status: string;
         };
       };
-      assert.equal(trBody.translation.fidelity_status, "warning");
-      assert.equal(trBody.translation.diagnostics.length, 2);
+      assert.equal(trBody.translation.fidelity_status, "verified");
+      assert.deepEqual(trBody.translation.diagnostics, []);
       assert.match(trBody.translation.study_py, /FIDELITY FIX/);
       assert.ok(trBody.translation.fem_study_py, "expected fem_study_py from /api/studies/translate-mx3");
       assert.match(trBody.translation.fem_study_py!, /study\.engine\("fem"\)/);

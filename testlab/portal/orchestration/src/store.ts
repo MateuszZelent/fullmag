@@ -17,6 +17,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import {
   expectedEntrypointForMode,
+  hasEnergyRatioAssertion,
   hasOracleParityAssertions,
   isEvidenceTier,
   isExecutionAdapter,
@@ -187,6 +188,7 @@ import {
 import { evaluateScenarioFreshness } from "./impact.js";
 import { applyMigrations, seedDefaultEnvironments } from "./migrations.js";
 import {
+  analyzeMx3Source,
   canonicalSolverSpecHash,
   checkSolverSpecLegality,
   renderVariantPlan,
@@ -3158,6 +3160,7 @@ export class TestLabStore {
           const baselineFields = version.manifest.assertions
             .filter((rule): rule is ParityCloseAssertion => rule.kind === "parity.close" && rule.baseline.source === "oracle_mumax3")
             .map(rule => rule.baseline.field);
+          if (hasEnergyRatioAssertion(version.manifest.assertions)) baselineFields.push("energy_ratio_R");
           const oracleHit = this.lookupOracleCache(oracleScriptSha, baselineFields);
           if (oracleHit) {
             return {
@@ -4317,6 +4320,24 @@ export class TestLabStore {
           { lab_run_id: assignment.lab_run_id, attempt_id: assignment.attempt_id },
         );
       }
+    }
+    if (assignment?.execution_adapter === "mumax3_oracle" && hasEnergyRatioAssertion(assignment.manifest.assertions)) {
+      // Resolve outside the reservation transaction. A label, by itself, is not an observable.
+      const scriptPath = assignment.requested_solver_spec?.script_path || "reference.mx3";
+      try {
+        const script = this.readVersionPackageFile(assignment.version_id, scriptPath);
+        if (script) {
+          const expects = analyzeMx3Source(script.content).extracted_expects;
+          const ratios = expects.filter(e => !e.comparison_issue && e.observable_key === "energy_ratio_R");
+          const label = ratios[0]?.label.trim();
+          if (label && ratios.length === 1 && expects.filter(e => e.label.trim() === label).length === 1) {
+            return { ...assignment, energy_ratio_expect: { label, script_sha256: script.sha256 } };
+          }
+        }
+      } catch {
+        // The worker still reports a missing/invalid package through the normal readiness path.
+      }
+      return { ...assignment, energy_ratio_expect: null };
     }
     return assignment;
   }

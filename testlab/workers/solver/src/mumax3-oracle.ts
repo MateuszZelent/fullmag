@@ -15,6 +15,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 import {
+  hasEnergyRatioAssertion,
   isSafeRelativePath,
   type FidelityCheckRecord,
   type FidelityStatusKind,
@@ -319,7 +320,7 @@ export function parseFmvScalarOutputs(
   return out;
 }
 
-export function parseExpectOutputs(stdoutText: string): {
+export function parseExpectOutputs(stdoutText: string, ratioLabel?: string | null): {
   readonly checks: FidelityCheckRecord[];
   readonly observables: Record<string, number>;
 } {
@@ -348,6 +349,15 @@ export function parseExpectOutputs(stdoutText: string): {
       passed: !failure && match[3]!.toUpperCase() !== "FAIL" && Number.isFinite(value),
       severity: "error",
     });
+  }
+  if (ratioLabel !== undefined) {
+    // Reserve the protocol field when requested. Preserve all raw expect:<label> values.
+    delete observables.energy_ratio_R;
+    const matches = ratioLabel ? checks.filter(c => c.label === "MuMax3 expect(" + ratioLabel + ")") : [];
+    const value = matches[0]?.observed;
+    if (matches.length === 1 && typeof value === "number" && Number.isFinite(value) && value >= 0) {
+      observables.energy_ratio_R = value;
+    }
   }
   return { checks, observables };
 }
@@ -831,7 +841,11 @@ export class Mumax3OracleAdapter {
       if (!Object.hasOwn(observables, k)) observables[k] = v;
     }
 
-    const expectRes = parseExpectOutputs(combinedOutput);
+    const ratio = assignment.energy_ratio_expect;
+    const ratioLabel = hasEnergyRatioAssertion(assignment.manifest?.assertions ?? [])
+      ? ratio?.script_sha256 === scriptSha256 ? ratio.label : null
+      : undefined;
+    const expectRes = parseExpectOutputs(combinedOutput, ratioLabel);
     fidelityChecks.push(...expectRes.checks);
     for (const [k, v] of Object.entries(expectRes.observables)) {
       if (!Object.hasOwn(observables, k)) observables[k] = v;

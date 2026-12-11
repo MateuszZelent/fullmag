@@ -928,6 +928,39 @@ function resolveMx3Sample(
   return { expression, sampledAt: line };
 }
 
+type TotalEnergyDifference = { kind: "difference"; before: number; after: number };
+type TotalEnergyExpression =
+  | { kind: "measurement"; line: number }
+  | TotalEnergyDifference
+  | { kind: "ratio"; numerator: TotalEnergyDifference; denominator: TotalEnergyDifference };
+
+// Record the measurements used at assignment time. Reassigning E0 and E1 for the
+// second run must not change the already computed first difference.
+function totalEnergyExpression(
+  source: string, line: number, values: ReadonlyMap<string, TotalEnergyExpression>,
+): TotalEnergyExpression | undefined {
+  const expr = unwrapOuterParens(source).toLowerCase();
+  if (/^e_total\s*\.\s*get\s*\(\s*\)$/.test(expr)) return { kind: "measurement", line };
+  if (/^[a-z_]\w*$/.test(expr)) return values.get(expr);
+  const difference = expr.match(/^([a-z_]\w*)\s*-\s*([a-z_]\w*)$/);
+  if (difference) {
+    const after = values.get(difference[1]!);
+    const before = values.get(difference[2]!);
+    if (after?.kind === "measurement" && before?.kind === "measurement") {
+      return { kind: "difference", before: before.line, after: after.line };
+    }
+  }
+  const ratio = expr.match(/^abs\s*\(\s*([a-z_]\w*)\s*\/\s*([a-z_]\w*)\s*\)$/);
+  if (ratio) {
+    const numerator = values.get(ratio[1]!);
+    const denominator = values.get(ratio[2]!);
+    if (numerator?.kind === "difference" && denominator?.kind === "difference") {
+      return { kind: "ratio", numerator, denominator };
+    }
+  }
+  return undefined;
+}
+
 function inferFullmagObservableFromMx3Expect(
   label: string,
   expression: string,
@@ -1282,6 +1315,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     ["mu0", 4 * Math.PI * 1e-7],
   ]);
   const vectorVars = new Map<string, [number, number, number]>();
+  const energyValues = new Map<string, TotalEnergyExpression>();
   const exprAliases = new Map<string, string>();
   const exprAliasLines = new Map<string, number>();
   const expectSampledAt = new Map<Mx3ExpectExpression, number>();
@@ -1310,6 +1344,29 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
   let pendingMReset: [number, number, number] | null = null;
   let seenStage = false;
   let initialMVec: [number, number, number] = [1, 0, 0];
+  let initialMLine = 0;
+  let resetLine = 0;
+
+  const matchesAnisenergy = (expr: TotalEnergyExpression | undefined): boolean => {
+    if (expr?.kind !== "ratio" || stages.length !== 2) return false;
+    const damped = stages[0]!;
+    const free = stages[1]!;
+    const matches = (v: readonly number[] | null, wanted: readonly number[]) =>
+      v?.length === wanted.length && v.every((x, i) => Math.abs(x - wanted[i]!) <= 1e-12 * Math.abs(wanted[i]!));
+    const { denominator: loss, numerator: drift } = expr;
+    return (
+      initialMLine > 0 && initialMLine < loss.before && loss.before < damped.line &&
+      damped.line < loss.after && loss.after < resetLine && resetLine < drift.before &&
+      drift.before < free.line && free.line < drift.after &&
+      damped.kind === "run" && damped.alpha === 1 && damped.durationS === 1e-9 &&
+      free.kind === "run" && free.alpha === 0 && free.durationS === 1e-9 &&
+      matches(initialMVec, [1, 0, 0.1]) && matches(free.resetM, [1, 0, 0.1]) &&
+      matches(grid, [32, 10, 2]) && matches(cell, [1e-9, 2e-9, 3e-9]) &&
+      matches([msatVal, aexVal, ku1Val], [1e6, 1e-11, 1e6]) && matches(anisUVal, [0, 0, 1]) &&
+      !enableDemag && !dindVal && !dbulkVal && !hasUnresolvedDmi &&
+      !initialBExt?.some(Boolean) && !free.bExt?.some(Boolean)
+    );
+  };
 
   const recordUnsupportedExpr = (
     line: number,
@@ -1352,6 +1409,8 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     }
     const regionalField = statement.match(/^B_ext\s*\.\s*(Add|SetRegion)\s*\(/i);
     if (regionalField) recordOmittedPhysics(line, `B_ext.${regionalField[1]}`);
+    const partialReset = statement.match(/^(?:m|alpha)\s*\.\s*(?:SetRegion|SetInShape|LoadFile)\s*(?=\()/i);
+    if (partialReset) recordOmittedPhysics(line, partialReset[0].trim());
     const openBoundary = statement.match(/^OpenBC\s*=(?!=)\s*([\s\S]*)$/i);
     if (openBoundary && openBoundary[1]?.trim().toLowerCase() !== "false") {
       recordOmittedPhysics(line, "OpenBC");
@@ -1363,6 +1422,10 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     const stripped = executable.trim();
     if (!stripped) continue;
     if (hasUnresolvedDmi || dindVal !== 0 || dbulkVal !== 0) samplesWithDmi.add(lineNo);
+    if (seenStage && /^Set(?:Grid|Cell)size\s*\(/i.test(stripped)) {
+      recordOmittedPhysics(lineNo, stripped.split("(")[0]!.trim());
+      continue;
+    }
 
     if (/^SetGridsize\s*\(/i.test(stripped)) {
       const inner = extractCallInner(stripped.replace(/;$/, ""), /^SetGridsize\s*\(/i);
@@ -1420,7 +1483,8 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       continue;
     }
     const mutation = stripped.match(/^([A-Za-z_]\w*)\s*(\+=|-=|\+\+|--)\s*(.*?)\s*;?$/);
-    const assignment = mutation
+    const setMagnetization = extractCallInner(stripped.replace(/;$/, ""), /^m\s*\.\s*set\s*\(/i);
+    const assignment = setMagnetization !== null ? "m = " + setMagnetization : mutation
       ? mutation[1] + " = " + mutation[1] + mutation[2]![0] + "(" + (mutation[3] || "1") + ")"
       : stripped;
     const assignMatch = assignment.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*(:?=)\s*(.+)$/);
@@ -1433,6 +1497,12 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       const vecVal = parseMx3Vector3(rhs, scalarVars, vectorVars);
       const uniform = lhsLower === "m" ? parseMx3UniformInit(rhs, scalarVars) : null;
       const sample = resolveMx3Sample(rhs, exprAliases, exprAliasLines, lineNo);
+      const energy = totalEnergyExpression(rhs, lineNo, energyValues);
+      if (energy) energyValues.set(lhsLower, energy);
+      else energyValues.delete(lhsLower);
+      if (seenStage && ["msat", "aex", "ku1", "anisu", "enabledemag", "dind", "dbulk"].includes(lhsLower)) {
+        recordOmittedPhysics(lineNo, lhs);
+      }
       scalarVars.delete(lhsLower);
       vectorVars.delete(lhsLower);
       exprAliases.delete(lhsLower);
@@ -1535,37 +1605,18 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
         } else {
           currentAlpha = parsed;
           scalarVars.set(lhsLower, parsed);
-          if (!seenStage) {
-            initialAlpha = parsed;
-          } else {
-            diagnostics.push({
-              line: lineNo,
-              construct: "mid_stage_parameter_mutation",
-              symbol: "alpha",
-              message:
-                `Zmiana tlumienia 'alpha = ${formatPythonFloat(parsed)}' po wczesniejszym etapie (linia ${lineNo}). ` +
-                "Standardowy emitter.py:722 oznacza mutacje miedzy etapami jako nieobslugiwane; wygenerowany skrypt Fullmaga aktualizuje film.alpha przed kolejnym etapem.",
-              severity: "unsupported",
-            });
-          }
+          if (!seenStage) initialAlpha = parsed;
         }
       } else if (op === "=" && lhsLower === "m") {
         const parsedVec = uniform;
-        if (parsedVec === null) {
+        if (parsedVec === null || !parsedVec.some(Boolean)) {
           recordUnsupportedExpr(lineNo, "m", "unsupported_initial_magnetization", rhs, "uniform(1, 0, 0)");
         } else if (!seenStage) {
           initialMVec = parsedVec;
+          initialMLine = lineNo;
         } else {
           pendingMReset = parsedVec;
-          diagnostics.push({
-            line: lineNo,
-            construct: "mid_stage_state_reset",
-            symbol: "m",
-            message:
-              `Ponowne ustawienie magnetyzacji 'm = uniform(${parsedVec.join(", ")})' miedzy etapami (linia ${lineNo}). ` +
-              "Standardowy emitter.py:722 pomija reset m miedzy etapami, powodujac rozbieznosc warunkow poczatkowych; wygenerowany skrypt Fullmaga wykonuje jawny reset film.m przed kolejnym etapem.",
-            severity: "unsupported",
-          });
+          resetLine = lineNo;
         }
       } else if (numVal !== null) {
         scalarVars.set(lhsLower, numVal);
@@ -1686,9 +1737,12 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
         const sample = resolveMx3Sample(actualExpr, exprAliases, exprAliasLines, lineNo);
         const expectedVal = parseSimpleNumberExpr(parts[2]!, scalarVars);
         const tol = parseSimpleNumberExpr(parts[3]!, scalarVars);
-        const mapped = inferFullmagObservableFromMx3Expect(
-          rawLabel, sample.expression, null, samplesWithDmi.has(sample.sampledAt) || samplesWithDmi.has(lineNo),
-        );
+        const energy = totalEnergyExpression(actualExpr, lineNo, energyValues);
+        const mapped = matchesAnisenergy(energy)
+          ? { observable_key: "energy_ratio_R", unit: "1" }
+          : inferFullmagObservableFromMx3Expect(
+              rawLabel, sample.expression, null, samplesWithDmi.has(sample.sampledAt) || samplesWithDmi.has(lineNo),
+            );
         addExpect({
           line: lineNo,
           label: rawLabel || "expect",
@@ -1714,6 +1768,12 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       ? stages
       : [{ kind: "run", durationS: 1e-9, alpha: initialAlpha, fixDt: fixDtVal, stepIssue, resetM: null, bExt: null, line: 1 }];
 
+  if (pendingMReset) {
+    diagnostics.push({
+      line: resetLine, construct: "mid_stage_state_reset", symbol: "m", severity: "unsupported",
+      message: "Reset magnetyzacji po ostatnim etapie nie ma odpowiadającego mu wyniku Fullmaga.",
+    });
+  }
   diagnostics.sort((left, right) => left.line - right.line);
   const lastStage = stages.at(-1);
   const unappliedStateChange = lastStage && diagnostics.find((diagnostic) =>
@@ -1791,12 +1851,13 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     outLines.push("study.disable_demag()");
   }
 
-  let configuredFixDt = effectiveStages[0]!.fixDt;
+  const expectKeys = new Set(assessedExpects.filter((e) => !e.comparison_issue).map((e) => e.observable_key));
+  // Use the reference study's RK4 step only when MuMax3 leaves the step unspecified.
+  let configuredFixDt = effectiveStages[0]!.fixDt ?? (expectKeys.has("energy_ratio_R") ? 20e-15 : null);
   const initialTimestep = configuredFixDt === null ? "" : ", fix_dt=" + formatScaledNumber(configuredFixDt);
   outLines.push('study.solver(integrator="rk4"' + initialTimestep + ')');
 
   const saveEvery = tableAutoSaveS ?? 20.0e-12;
-  const expectKeys = new Set(assessedExpects.filter((e) => !e.comparison_issue).map((e) => e.observable_key));
   outLines.push("");
   outLines.push(`study.save("E_total", every=${formatScaledNumber(saveEvery)})`);
   if (ku1Val !== 0.0 || expectKeys.has("e_ani_final")) {

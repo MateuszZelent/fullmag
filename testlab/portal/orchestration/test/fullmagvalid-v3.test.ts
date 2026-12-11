@@ -112,12 +112,9 @@ test("analyzeMx3Source detects mid-stage m reset and alpha mutation and emits FE
   const translated = analyzeMx3Source(anisenergyMx3);
   assert.deepEqual(translated.detected_grid, [32, 32, 1]);
   assert.equal(translated.stages_detected, 2);
-  assert.equal(translated.fidelity_status, "warning");
-  assert.equal(translated.diagnostics.length, 2);
-  assert.equal(translated.diagnostics[0]!.symbol, "m");
-  assert.equal(translated.diagnostics[0]!.line, 11);
-  assert.equal(translated.diagnostics[1]!.symbol, "alpha");
-  assert.equal(translated.diagnostics[1]!.line, 12);
+  assert.equal(translated.fidelity_status, "verified");
+  assert.deepEqual(translated.diagnostics, []);
+  assert.ok(translated.extracted_expects[0]?.comparison_issue, "undefined differences cannot be compared");
   assert.equal(translated.extracted_expects.length, 1);
   assert.equal(translated.extracted_expects[0]!.tolerance, 1e-6);
 
