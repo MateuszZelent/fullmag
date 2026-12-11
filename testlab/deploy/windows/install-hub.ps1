@@ -26,6 +26,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
+$ProgressPreference = "SilentlyContinue"
 
 # Ensure Windows PowerShell 5.1 negotiates TLS 1.2/1.3 for caddyserver.com and HTTPS healthchecks.
 try {
@@ -463,7 +464,7 @@ $updaterAction = New-ScheduledTaskAction `
 $updaterSettings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
-    -ExecutionTimeLimit (New-TimeSpan -Minutes 15) `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 30) `
     -MultipleInstances IgnoreNew
 
 $bootTrigger = New-ScheduledTaskTrigger -AtStartup
