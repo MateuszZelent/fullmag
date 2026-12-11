@@ -56,6 +56,8 @@ W modelu dyskretnym ze spinowymi wagami $s_j$ działanie orbity i warunek własn
 | $j$ | Indeks spinu | $1$ |
 | $\overline{\mathcal E}$ | Średnia energia orbity | $\mathrm{J}$ |
 | $\mathcal I$ | Działanie orbity | $\mathrm{J\,s}$ |
+| $\mathcal I_{\rm target}$ | Zadane działanie orbity | $\mathrm{J\,s}$ |
+| $\theta$ | Kąt stożka precesji | $\mathrm{rad}$ |
 | $\mathbf k$ | Wektor falowy | $\mathrm{rad\,m^{-1}}$ |
 | $\mathbf r$ | Położenie | $\mathrm{m}$ |
 | $K$ | Rząd obcięcia szeregu Fouriera | $1$ |
@@ -76,6 +78,27 @@ Szereg Fouriera obcina współrzędne $\mathbf Q$, a pole efektywne liczone jest
 O akceptacji decyduje także względne residuum pełnego LLG na niezależnej, zagęszczonej i przesuniętej siatce fazowej, bez zmiennej pomocniczej. Mała norma rzutu Galerkina i wartość ostatniej zachowanej harmonicznej mogą współwystępować z dużym błędem dynamiki. Metody kwadraturowe z $4K+1$ punktami są dobrym wyborem startowym dla skończonych wielomianów trzeciego stopnia. Dokładna rekonstrukcja sferyczna i wyższe człony energii wymagają kontroli zbieżności kwadratury i liczby harmonicznych osobno.
 
 Natywny `correct_conservative_orbit_palc` przyjmuje dwa uprzednio certyfikowane punkty tej samej gałęzi przy ustalonym $k$. Zgodność modelu i siatki wiąże wspólny SHA-256. Korektor najpierw wyrównuje fazy orbit, a potem zastępuje więz stałego działania hiperpłaszczyzną w metryce ważonej spinami. Współrzędne tej metryki to $(\mathbf Q,\omega/\omega_\mathrm{ref},\mathcal I/\mathcal I_\mathrm{scale})$. Nowy punkt przechodzi niezależne sprawdzenie pełnego LLG, działania i hiperpłaszczyzny na gęstej siatce. Natywny test przeszedł przez ekstremum częstości analitycznej gałęzi makrospinu.
+
+### Małe amplitudy i granica mapy w referencji CPU
+
+Referencja Pythona sprawdza względny błąd działania
+$|\mathcal I/\mathcal I_{\rm target}-1|$ także na niezależnej siatce fazowej.
+Wartość $\mathcal I_{\rm target}$ oznacza zadane działanie w $\mathrm{J\,s}$.
+Próg tej kontroli wynosi `residual_rtol`. Dla precesji kołowej dokładna zależność
+$\mathcal I=2s_1\sin^2(\theta/2)$ pozwala wyznaczyć działanie pojedynczego spinu
+bez odejmowania niemal równych liczb. Kąt $\theta$ wyrażamy w radianach.
+Mały bezwzględny błąd dla wąskiego stożka może odpowiadać dużej względnej
+zmianie amplitudy nawet przy dokładnie spełnionym równaniu LLG.
+
+Po kontroli normy z tolerancją $10^{-10}$ przywracamy jednostkową długość
+wektorów przed sprawdzeniem antypodu. Przy małej amplitudzie równania
+projekcji i fazy skalujemy przez średnią
+kwadratową prędkości fazowej współrzędnych startowych. Dla ustalonej orbity
+poprawkę częstości wyznaczamy z rzutu residuum na pochodną po częstości.
+Przy wyznaczaniu jakobianu ograniczamy próbne przyrosty Fouriera odległością
+od brzegu mapy. Rzeczywiste opuszczenie mapy nadal przerywa obliczenia.
+Przypadki kontrolne obejmują zmianę działania przy kącie $10^{-11}\,\mathrm{rad}$
+i korektę częstości w pobliżu przeciwnego bieguna.
 
 ### Film i wielowarstwa 1D wzdłuż grubości
 
@@ -153,7 +176,7 @@ assert orbit.relative_llg_residual < 1e-10
 | `harmonics` | int | 8 | $1$ | Co najmniej jeden i co najmniej $2K+1$ próbek startowych | Liczba dodatnich harmonicznych | Referencja CPU | Wywołanie lokalne poza ProblemIR |
 | `phase_samples` | int lub None | max(8K+1, 64) | $1$ | Przynajmniej $4K+1$ punktów dla całkowitego wejścia | Liczba faz używanych do rzutowania residuum | Referencja CPU | Wywołanie lokalne poza ProblemIR |
 | `action_j_s` | float lub None | działanie obciętej orbity startowej | $\mathrm{J\,s}$ | Dodatnie, skończone | Zadana wartość działania orbity | Referencja CPU | Wywołanie lokalne poza ProblemIR |
-| `residual_rtol` | float | 1e-8 | $1$ | W przedziale $(0,1)$ | Tolerancja względnego pełnego residuum | Referencja CPU | Wywołanie lokalne poza ProblemIR |
+| `residual_rtol` | float | 1e-8 | $1$ | W przedziale $(0,1)$ | Tolerancja względna pełnego residuum LLG i działania | Referencja CPU | Wywołanie lokalne poza ProblemIR |
 | `max_evaluations` | int | 2000 | $1$ | Dodatnia liczba całkowita | Limit wywołań residuum przez korektor MINPACK | Referencja CPU | Wywołanie lokalne poza ProblemIR |
 
 ### Natywny etap studium
@@ -216,6 +239,7 @@ Wykorzystany korektor gęsty jest przeznaczony dla małych układów. Pojedynczy
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py` | `_lambert` | Dokładna rekonstrukcja magnetyzacji w otwartej mapie. |
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py` | `_action_density` | Wyznaczenie działania okresowej orbity. |
 | `packages/fullmag-py/tests/test_nonlinear_eigenmodes.py` | `test_anharmonic_travelling_wave_closes_on_ring` | Porównanie pełnej trajektorii fali z integracją czasową. |
+| `packages/fullmag-py/tests/test_nonlinear_eigenmodes.py` | `test_larmor_action_and_frequency_are_relative_constraints` | Kontrola względna działania i częstości dla małych i dużych kątów. |
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_spin_wave_film.py` | `class LayeredFilmField` | Pola we wszystkich sektorach harmonicznych filmu. |
 | `backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp` | `solve_conservative_orbit` | Natywny korektor PETSc SNES i niezależna weryfikacja całej orbity. |
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `FemOrbitField::evaluate` | Pełne pole FEM dla aktualnej fazy ze świeżą demagnetyzacją. |

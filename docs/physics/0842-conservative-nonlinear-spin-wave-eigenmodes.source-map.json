@@ -73,6 +73,7 @@
       ],
       "sources": [
         "action",
+        "action-validation",
         "solver",
         "native-palc"
       ]
@@ -158,6 +159,18 @@
       "si_unit": "\\mathrm{J\\,s}"
     },
     {
+      "id": "I_target",
+      "latex": "\\mathcal I_{\\rm target}",
+      "meaning": "Zadane działanie orbity",
+      "si_unit": "\\mathrm{J\\,s}"
+    },
+    {
+      "id": "theta",
+      "latex": "\\theta",
+      "meaning": "Kąt stożka precesji",
+      "si_unit": "\\mathrm{rad}"
+    },
+    {
       "id": "k",
       "latex": "\\mathbf k",
       "meaning": "Wektor falowy",
@@ -212,6 +225,12 @@
       "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py",
       "symbol": "_action_density",
       "responsibility": "Wyznaczenie działania okresowej orbity."
+    },
+    {
+      "id": "action-validation",
+      "path": "packages/fullmag-py/tests/test_nonlinear_eigenmodes.py",
+      "symbol": "test_larmor_action_and_frequency_are_relative_constraints",
+      "responsibility": "Kontrola względna działania i częstości dla małych i dużych kątów."
     },
     {
       "id": "validation",
@@ -372,7 +391,7 @@
         "default": "1e-8",
         "si_unit": "1",
         "validation": "W przedziale $(0,1)$",
-        "meaning": "Tolerancja względnego pełnego residuum",
+        "meaning": "Tolerancja względna pełnego residuum LLG i działania",
         "backend_support": "Referencja CPU",
         "problem_ir": "Wywołanie lokalne poza ProblemIR"
       },

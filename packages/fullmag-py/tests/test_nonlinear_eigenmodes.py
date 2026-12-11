@@ -39,9 +39,36 @@ def test_larmor_mode_at_large_angle() -> None:
         seed, harmonics=2, frequency=4.4e8, gamma=2.21e5, spins=3e-26,
     )
     assert result.angular_frequency_rad_s == pytest.approx(4.42e8, rel=1e-12)
-    assert result.action_j_s == pytest.approx(3e-26 * (1 - np.cos(np.deg2rad(140))))
+    assert result.action_j_s == pytest.approx(3e-26 * (1 - np.cos(np.deg2rad(140))), rel=1e-12, abs=0)
     np.testing.assert_allclose(result.magnetization(phase), seed, atol=1e-12)
     assert result.relative_llg_residual < 1e-10
+
+
+@pytest.mark.parametrize(
+    "angle, target_factor, frequency",
+    [(1e-11, 4.0, 1.0), (1e-5, 1.00001, 1.0), (1e-10, 1.0, 0.96),
+     (np.pi - 1e-3, 1.0, 0.96), (np.pi - 1e-3, 0.99, 0.96)],
+)
+def test_larmor_action_and_frequency_are_relative_constraints(angle, target_factor, frequency):
+    phase = 2 * np.pi * np.arange(64) / 64
+    spin_weight = 3e-26
+    # 1 - cos(theta) loses all significant digits for a narrow cone.
+    target = spin_weight * 2 * np.sin(angle / 2)**2 * target_factor
+    orbit = solve_conservative_orbit(
+        lambda m, _: np.broadcast_to([0.0, 0.0, 1.0], m.shape),
+        cone(phase, angle)[:, None, :], reference_m=[[0, 0, 1]],
+        gamma0_m_per_a_s=1.0, spin_action_j_s=spin_weight,
+        frequency_seed_rad_s=frequency, action_j_s=target, harmonics=2,
+    )
+    assert orbit.action_j_s == pytest.approx(target, rel=1e-9, abs=0)
+    assert orbit.angular_frequency_rad_s == pytest.approx(1.0, rel=1e-10)
+    assert orbit.relative_llg_residual < 1e-8
+
+
+def test_tolerated_norm_roundoff_cannot_hide_the_antipode():
+    seed = np.broadcast_to([0.0, 0.0, -1.0 + 5e-11], (32, 1, 3))
+    with pytest.raises(ValueError, match="antipode"):
+        solve(lambda m, _: np.zeros_like(m), seed, harmonics=2)
 
 
 def test_rejects_small_projected_residual_with_large_full_llg_residual() -> None:

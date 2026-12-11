@@ -126,9 +126,13 @@ def solve_conservative_orbit(
         raise ValueError("seed_m must have shape (phase, spin, 3) with at least one spin")
     if len(seed) < 2 * harmonics + 1 or reference.shape != seed.shape[1:]:
         raise ValueError("provide at least 2K+1 seed phases and one reference vector per spin")
-    for vector in (seed, reference):
-        if not np.allclose(np.linalg.norm(vector, axis=-1), 1.0, atol=1e-10, rtol=0):
-            raise ValueError("seed_m and reference_m must contain finite unit vectors")
+    seed_norm = np.linalg.norm(seed, axis=-1, keepdims=True)
+    reference_norm = np.linalg.norm(reference, axis=-1, keepdims=True)
+    if not all(np.allclose(norm, 1.0, atol=1e-10, rtol=0) for norm in (seed_norm, reference_norm)):
+        raise ValueError("seed_m and reference_m must contain finite unit vectors")
+    # Restore the unit sphere within input roundoff before testing the pole.
+    seed = seed / seed_norm
+    reference /= reference_norm
     if not np.isfinite(gamma0_m_per_a_s) or gamma0_m_per_a_s <= 0:
         raise ValueError("gamma0_m_per_a_s must be positive and finite")
     if not np.isfinite(frequency_seed_rad_s) or frequency_seed_rad_s <= 0:
@@ -155,7 +159,15 @@ def solve_conservative_orbit(
     projection = np.sum(seed * reference, axis=-1, keepdims=True)
     if np.any(projection <= -1 + 1e-12):
         raise ValueError("seed_m intersects the antipode of its Lambert chart")
-    q_seed = np.einsum("pni,nij->pnj", seed, frame) * np.sqrt(2 / (1 + projection))
+    tangent = np.einsum("pni,nij->pnj", seed, frame)
+    # Use the well-conditioned hemisphere of the inverse Lambert map.
+    # Near the south pole 1 + cos(theta) loses significant digits.
+    factor = np.sqrt(2 / (1 + projection))
+    south = projection[..., 0] < 0
+    factor[south] = np.sqrt(2 * (1 - projection[south])) / np.linalg.norm(
+        tangent[south], axis=-1, keepdims=True,
+    )
+    q_seed = tangent * factor
     basis, _ = _trig_basis(2 * np.pi * np.arange(len(seed)) / len(seed), harmonics)
     coefficients_seed = _project(basis, q_seed)
 
@@ -172,6 +184,7 @@ def solve_conservative_orbit(
     phase_speed = np.sqrt(np.mean(np.sum(qps**2, axis=-1) @ weights))
     if phase_speed <= 1e-12:
         raise ValueError("the seed must contain a nonstationary periodic orbit")
+    orbit_scale = min(phase_speed, 1.0)
 
     def get_field(m: FloatArray, phases: FloatArray) -> FloatArray:
         field = np.asarray(effective_field(m, phases), dtype=float)
@@ -192,9 +205,9 @@ def solve_conservative_orbit(
         canonical = -field_q - state[-2] * action_gradient + state[-1] * qp
         phase_condition = np.mean(np.sum((q - qs) * qps, axis=-1) @ weights) / phase_speed
         return np.r_[
-            _project(basis, canonical).ravel(),
-            phase_condition,
-            (_action_density(q, qp, weights) - target) / phase_speed,
+            _project(basis, canonical).ravel() / orbit_scale,
+            phase_condition / orbit_scale,
+            (_action_density(q, qp, weights) - target) / target,
         ]
 
     def jacobian(state: FloatArray) -> FloatArray:
@@ -202,18 +215,43 @@ def solve_conservative_orbit(
         # An absolute step floor keeps the corresponding columns resolvable.
         jac = np.empty((len(state), len(state)))
         trial = state.copy()
-        for i, value in enumerate(state):
-            step = 1e-5 * max(1.0, abs(value))
+        coeff = state[:-2].reshape(coefficients_seed.shape)
+        q = _synthesize(basis, coeff)
+        # A basis column has peak <= sqrt(2). Keep both finite-difference
+        # probes strictly in the chart, even for near-antipodal orbits.
+        chart_step = (2 - np.max(np.linalg.norm(q, axis=-1))) / (2 * np.sqrt(2))
+        for i, value in enumerate(state[:-2]):
+            step = min(1e-5 * max(1.0, abs(value)), chart_step)
+            if step <= 0 or value + step == value or value - step == value:
+                raise OrbitConvergenceError("Lambert chart has no resolvable Jacobian step")
             trial[i] = value + step
             plus = residual(trial)
             trial[i] = value - step
             jac[:, i] = (plus - residual(trial)) / (2 * step)
             trial[i] = value
+        qp = _synthesize(derivative, coeff)
+        jac[:-2, -2] = frequency_column(qp).ravel()
+        jac[:-2, -1] = _project(basis, qp).ravel() / orbit_scale
+        jac[-2:, -2:] = 0
         return jac
+
+    def frequency_column(qp: FloatArray) -> FloatArray:
+        return _project(basis, np.stack((-qp[..., 1], qp[..., 0]), axis=-1)) / orbit_scale
 
     initial = np.r_[coefficients_seed.ravel(), 1.0, 0.0]
     projected_tolerance = min(1e-10, 0.01 * residual_rtol)
-    if np.max(np.abs(residual(initial))) <= projected_tolerance:
+    initial_error = residual(initial)
+    # At fixed coefficients the frequency column is exact. A weighted
+    # least-squares step avoids a dense solve for a pure period mismatch.
+    column = frequency_column(qps)
+    weighted_column = column * weights[None, :, None]
+    correction = np.sum(initial_error[:-2].reshape(column.shape) * weighted_column) / np.sum(
+        column * weighted_column
+    )
+    if np.isfinite(correction) and correction < 1:
+        initial[-2] -= correction
+        initial_error[:-2] -= correction * column.ravel()
+    if np.max(np.abs(initial_error)) <= projected_tolerance:
         state = initial
     else:
         solved = root(
@@ -222,7 +260,7 @@ def solve_conservative_orbit(
         )
         state = solved.x
     projected_error = float(np.max(np.abs(residual(state))))
-    if projected_error > projected_tolerance or state[-2] <= 0:
+    if not np.isfinite(projected_error) or projected_error > projected_tolerance or state[-2] <= 0:
         raise OrbitConvergenceError(f"projected harmonic balance residual {projected_error:.3e} exceeded tolerance or frequency was nonpositive")
 
     coefficients = state[:-2].reshape(coefficients_seed.shape)
@@ -232,6 +270,12 @@ def solve_conservative_orbit(
     validation_basis, validation_derivative = _trig_basis(validation_phase, harmonics)
     q = _synthesize(validation_basis, coefficients)
     qp = _synthesize(validation_derivative, coefficients)
+    action = _action_density(q, qp, weights)
+    action_error = abs(action - target) / target
+    if not np.isfinite(action_error) or action_error > residual_rtol:
+        raise OrbitConvergenceError(
+            f"relative orbit action error {action_error:.3e} exceeds {residual_rtol:.3e}"
+        )
     m, scale, transverse = _lambert(q, reference, frame)
     qqp = np.sum(q * qp, axis=-1, keepdims=True)
     mp = (
@@ -261,6 +305,6 @@ def solve_conservative_orbit(
     for array in (coefficients, reference, frame):
         array.setflags(write=False)
     return ConservativeOrbit(
-        frequency, _action_density(q, qp, weights) * total_weight, relative, projected_error,
+        frequency, action * total_weight, relative, projected_error,
         float(state[-1]), harmonics, count, validation_count, coefficients, reference, frame,
     )
