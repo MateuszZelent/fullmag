@@ -1926,6 +1926,8 @@ pub(crate) fn build_interactive_command_stage(
                 | fullmag_ir::StudyIR::Eigenmodes { .. }
                 | fullmag_ir::StudyIR::FrequencyResponse { .. }
                 | fullmag_ir::StudyIR::NonlinearDispersion { .. }
+                | fullmag_ir::StudyIR::FloquetStability { .. }
+                | fullmag_ir::StudyIR::DispersiveNep { .. }
                 | fullmag_ir::StudyIR::Hysteresis { .. }
                 | fullmag_ir::StudyIR::IvSweep { .. }
                 | fullmag_ir::StudyIR::BiasCurrentSweep { .. }

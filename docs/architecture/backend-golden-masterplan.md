@@ -695,6 +695,22 @@ może zawracać. Certyfikat porównuje pełne LLG na niezależnej, gęstszej
 siatce fazowej. Równania i zakres podaje
 [nota 0843](../physics/0843-driven-nonlinear-frequency-response-frc.md).
 
+### Natywne etapy widmowe orbit i modeli dyspersyjnych
+
+`backends/fem/cpu/frequency_domain/nonlinear/` jest właścicielem
+wariacyjnego operatora Floqueta wokół okresowego rozwiązania pełnego LLG.
+Używa operatora pola źródłowego FEM, bazy stycznej i pochodnej bazy po
+fazie. Runner weryfikuje powiązanie ze źródłowym etapem i publikuje wykładniki
+oraz mnożniki w kolejności punktów źródłowych.
+
+`backends/fem/cpu/frequency_domain/dispersive_nep/` korzysta z istniejących
+bloków magnonu-polaronu FEM i weryfikuje pary własne na zespolonym operatorze
+Schura po eliminacji elastycznej. Planner rozwiązuje jawne żądanie na FEM CPU,
+a runner sprawdza certyfikat statycznej równowagi i zapisuje widmo oraz pola
+modów. Kontrakty fizyczne zawierają
+[nota 0844](../physics/0844-fem-periodic-orbit-floquet-stability.md)
+i [nota 0845](../physics/0845-fem-dispersive-nep-omega.md).
+
 ### Adaptacyjne próbkowanie dyspersji FEM CPU
 
 Polityka wykonania i granice dopuszczania procesów są opisane w

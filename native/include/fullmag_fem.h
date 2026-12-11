@@ -5724,6 +5724,77 @@ static_assert(offsetof(fullmag_fem_mechanics_v22_telemetry_v1, max_green_lagrang
               "fullmag_fem_mechanics_v22_telemetry_v1.max_green_lagrange_strain offset mismatch");
 #endif
 
+/* ── Tier 4 FEM CPU dispersive nonlinear eigenproblem ABI ── */
+#define FULLMAG_FEM_DISPERSIVE_NEP_V1_ABI_VERSION 1u
+#define FULLMAG_FEM_DISPERSIVE_NEP_CERT_SCHUR_OK       (1u << 0)
+#define FULLMAG_FEM_DISPERSIVE_NEP_CERT_ACOUSTIC_OK    (1u << 1)
+#define FULLMAG_FEM_DISPERSIVE_NEP_CERT_POLE_SEPARATED (1u << 2)
+#define FULLMAG_FEM_DISPERSIVE_NEP_CERT_MAGNETIC       (1u << 3)
+#define FULLMAG_FEM_DISPERSIVE_NEP_CERT_PASSIVE        (1u << 4)
+#define FULLMAG_FEM_DISPERSIVE_NEP_CERT_REAL_SYMMETRY  (1u << 5)
+
+typedef struct fullmag_fem_dispersive_nep_options_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    double frequency_min_hz;
+    double frequency_max_hz;
+    double backward_error_tol;
+    double min_magnetic_participation;
+    uint32_t max_candidates;
+    uint32_t reserved;
+} fullmag_fem_dispersive_nep_options_v1;
+
+typedef struct fullmag_fem_dispersive_nep_mode_certificate_v1 {
+    double backward_error;
+    double acoustic_backward_error;
+    double pole_separation;             /* estimated sigma_min(Z_u)/||Z_u||_F; zero at an acoustic pole */
+    double magnetic_participation;
+    uint32_t flags;                     /* FULLMAG_FEM_DISPERSIVE_NEP_CERT_* bits; accepted modes have all bits */
+    uint32_t reserved;
+} fullmag_fem_dispersive_nep_mode_certificate_v1;
+
+typedef struct fullmag_fem_dispersive_nep_certificate_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint64_t mode_capacity;
+    fullmag_fem_dispersive_nep_mode_certificate_v1 *modes;
+    uint32_t modes_written;
+    uint32_t candidates_found;
+    uint32_t candidates_rejected;
+    uint32_t reserved;
+    double equilibrium_max_torque_apm;
+    double equilibrium_rms_torque_apm;
+    double equilibrium_rms_relative_torque;
+} fullmag_fem_dispersive_nep_certificate_v1;
+
+#if defined(__cplusplus)
+static_assert(sizeof(fullmag_fem_dispersive_nep_options_v1) == 48,
+              "fullmag_fem_dispersive_nep_options_v1 size mismatch");
+static_assert(offsetof(fullmag_fem_dispersive_nep_options_v1, frequency_min_hz) == 8,
+              "fullmag_fem_dispersive_nep_options_v1.frequency_min_hz offset mismatch");
+static_assert(offsetof(fullmag_fem_dispersive_nep_options_v1, max_candidates) == 40,
+              "fullmag_fem_dispersive_nep_options_v1.max_candidates offset mismatch");
+static_assert(sizeof(fullmag_fem_dispersive_nep_mode_certificate_v1) == 40,
+              "fullmag_fem_dispersive_nep_mode_certificate_v1 size mismatch");
+static_assert(offsetof(fullmag_fem_dispersive_nep_mode_certificate_v1, flags) == 32,
+              "fullmag_fem_dispersive_nep_mode_certificate_v1.flags offset mismatch");
+static_assert(sizeof(fullmag_fem_dispersive_nep_certificate_v1) == 64,
+              "fullmag_fem_dispersive_nep_certificate_v1 size mismatch");
+static_assert(offsetof(fullmag_fem_dispersive_nep_certificate_v1, modes) == 16,
+              "fullmag_fem_dispersive_nep_certificate_v1.modes offset mismatch");
+static_assert(offsetof(fullmag_fem_dispersive_nep_certificate_v1, equilibrium_max_torque_apm) == 40,
+              "fullmag_fem_dispersive_nep_certificate_v1.equilibrium_max_torque_apm offset mismatch");
+#endif
+
+FULLMAG_FEM_API int fullmag_fem_solve_dispersive_nep_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21,
+    const fullmag_fem_mechanics_v22_ext_v1 *v22,
+    const fullmag_fem_dispersive_nep_options_v1 *options,
+    fullmag_fem_magnon_polaron_result_v1 *modes,
+    fullmag_fem_dispersive_nep_certificate_v1 *certificate);
+
 /* ── Append-only Track B1 Coupled 2D/3D Piezoelectricity & IDT Electrodes ABI (v1) ── */
 #define FULLMAG_FEM_MECHANICS_PIEZO_EXT_ABI_VERSION 1u
 #define FULLMAG_FEM_MECHANICS_PIEZO_TELEMETRY_ABI_VERSION 1u

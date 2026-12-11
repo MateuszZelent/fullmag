@@ -34,6 +34,7 @@ set(FEM_PUBLIC_HEADERS
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_mtj_eigen.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_nonlinear_orbit.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_driven_orbit.h
+    ${CMAKE_SOURCE_DIR}/include/fullmag_fem_floquet_hill.h
 )
 
 set(FEM_SOURCES
@@ -244,6 +245,7 @@ set(FEM_SOURCES
     src/frequency_domain/conservative_orbit_abi.cpp
     src/frequency_domain/driven_orbit_abi.cpp
     src/frequency_domain/waveguide_orbit_abi.cpp
+    src/frequency_domain/floquet_hill_abi.cpp
     gpu/cuda/demag_poisson/cudss_direct_solver.cpp
     gpu/cuda/demag_poisson/hypre_device_solver.cpp
     gpu/cuda/demag_poisson/hypre_pcg_graph_solver.cpp
@@ -317,6 +319,7 @@ if(FULLMAG_USE_MFEM_STACK)
         cpu/frequency_domain/magnon_polaron/magnon_polaron_branch_tracking.cpp
         cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp
         cpu/frequency_domain/magnon_polaron/magnon_polaron_lowest.cpp
+        cpu/frequency_domain/dispersive_nep/dispersive_nep.cpp
         cpu/mfem/common/sparse_linear_solver.cpp
         cpu/mfem/transport/steady_transport.cpp
         cpu/mfem/transport/affine_rt0_element.cpp
@@ -746,6 +749,7 @@ if(FULLMAG_USE_MFEM_STACK)
             cpu/frequency_domain/nonlinear/driven_orbit.cpp
             cpu/frequency_domain/nonlinear/conservative_orbit_branch.cpp
             cpu/frequency_domain/nonlinear/fem_orbit_field.cpp
+            cpu/frequency_domain/nonlinear/floquet_hill.cpp
             cpu/frequency_domain/nonlinear/waveguide_orbit_field.cpp
         )
         target_link_libraries(fullmag_fem PRIVATE PETSC::petsc SLEPC::slepc)
@@ -1513,6 +1517,16 @@ add_fem_source_facade_contract(
     fem_modal_eigen_contract
     tests/frequency_domain/modal_eigen_contract_test.cpp
 )
+if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC)
+    add_executable(
+        fem_dispersive_nep_contract
+        tests/frequency_domain/dispersive_nep_contract.cpp
+    )
+    target_link_libraries(fem_dispersive_nep_contract PRIVATE fullmag_fem)
+    target_include_directories(fem_dispersive_nep_contract PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME fem_dispersive_nep_contract COMMAND fem_dispersive_nep_contract)
+    set_tests_properties(fem_dispersive_nep_contract PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 add_executable(fem_modal_eigen_nodal_energy_hessian_contract
     tests/frequency_domain/nodal_energy_hessian_contract_test.cpp
 )
@@ -1687,6 +1701,13 @@ add_fem_source_facade_contract(
     tests/frequency_domain/floquet_modal_solver_test.cpp
 )
 if(FULLMAG_USE_MFEM_STACK AND FULLMAG_FEM_WITH_SLEPC)
+    add_fem_source_facade_contract(
+        fem_floquet_hill_contract
+        tests/frequency_domain/floquet_hill_contract.cpp
+    )
+    target_link_libraries(fem_floquet_hill_contract PRIVATE
+        PETSC::petsc SLEPC::slepc MPI::MPI_CXX
+    )
     add_fem_source_facade_contract(
         fem_conservative_orbit_contract
         tests/frequency_domain/conservative_orbit_contract.cpp

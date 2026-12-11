@@ -157,6 +157,8 @@ pub enum StudyKindIR {
     Eigenmodes,
     FrequencyResponse,
     NonlinearDispersion,
+    FloquetStability,
+    DispersiveNep,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2057,6 +2059,18 @@ pub enum StudyIR {
         orbit: NonlinearOrbitParametersIR,
         sampling: SamplingIR,
     },
+    FloquetStability {
+        dynamics: DynamicsIR,
+        #[serde(flatten)]
+        stability: crate::FloquetStabilityParametersIR,
+        sampling: SamplingIR,
+    },
+    DispersiveNep {
+        dynamics: DynamicsIR,
+        #[serde(flatten)]
+        nep: crate::DispersiveNepParametersIR,
+        sampling: SamplingIR,
+    },
     Relaxation {
         algorithm: RelaxationAlgorithmIR,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2261,6 +2275,8 @@ impl StudyIR {
             Self::Relaxation { .. } => StudyKindIR::Relaxation,
             Self::Eigenmodes { .. } => StudyKindIR::Eigenmodes,
             Self::NonlinearDispersion { .. } => StudyKindIR::NonlinearDispersion,
+            Self::FloquetStability { .. } => StudyKindIR::FloquetStability,
+            Self::DispersiveNep { .. } => StudyKindIR::DispersiveNep,
             Self::FrequencyResponse { .. } => StudyKindIR::FrequencyResponse,
             Self::Hysteresis { .. } => StudyKindIR::Hysteresis,
             Self::IvSweep { .. } => StudyKindIR::IvSweep,
@@ -2279,6 +2295,8 @@ impl StudyIR {
             StudyIR::AntennaFieldSolve { .. } => None,
             StudyIR::TimeEvolution { dynamics, .. }
             | StudyIR::NonlinearDispersion { dynamics, .. }
+            | StudyIR::FloquetStability { dynamics, .. }
+            | StudyIR::DispersiveNep { dynamics, .. }
             | StudyIR::Eigenmodes { dynamics, .. }
             | StudyIR::FrequencyResponse { dynamics, .. } => Some(dynamics),
             StudyIR::Relaxation { dynamics, .. } => dynamics.as_ref(),
@@ -2297,6 +2315,8 @@ impl StudyIR {
             | StudyIR::TimeEvolution { sampling, .. }
             | StudyIR::Relaxation { sampling, .. }
             | StudyIR::NonlinearDispersion { sampling, .. }
+            | StudyIR::FloquetStability { sampling, .. }
+            | StudyIR::DispersiveNep { sampling, .. }
             | StudyIR::Eigenmodes { sampling, .. }
             | StudyIR::FrequencyResponse { sampling, .. }
             | StudyIR::Hysteresis { sampling, .. }
@@ -2313,6 +2333,8 @@ impl StudyIR {
             | StudyIR::TimeEvolution { sampling, .. }
             | StudyIR::Relaxation { sampling, .. }
             | StudyIR::NonlinearDispersion { sampling, .. }
+            | StudyIR::FloquetStability { sampling, .. }
+            | StudyIR::DispersiveNep { sampling, .. }
             | StudyIR::Eigenmodes { sampling, .. }
             | StudyIR::FrequencyResponse { sampling, .. }
             | StudyIR::Hysteresis { sampling, .. }
@@ -2328,6 +2350,8 @@ impl StudyIR {
             | StudyIR::AntennaFieldSolve { .. }
             | StudyIR::TimeEvolution { .. }
             | StudyIR::NonlinearDispersion { .. }
+            | StudyIR::FloquetStability { .. }
+            | StudyIR::DispersiveNep { .. }
             | StudyIR::Eigenmodes { .. }
             | StudyIR::FrequencyResponse { .. }
             | StudyIR::Hysteresis { .. }
@@ -2364,6 +2388,8 @@ impl StudyIR {
                 })
             }),
             StudyIR::NonlinearDispersion { dynamics, .. }
+            | StudyIR::FloquetStability { dynamics, .. }
+            | StudyIR::DispersiveNep { dynamics, .. }
             | StudyIR::Eigenmodes { dynamics, .. }
             | StudyIR::FrequencyResponse { dynamics, .. } => {
                 let DynamicsIR::Llg { mechanics, .. } = dynamics;

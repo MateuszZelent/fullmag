@@ -1,0 +1,313 @@
+{
+  "document": {
+    "path": "docs/physics/0844-fem-periodic-orbit-floquet-stability.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "documented",
+      "reason": "Ograniczony tor HBM S2 w sektorze Q=0."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Brak natywnej realizacji GPU dla tego operatora."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "Brak odpowiedniego operatora w dyskretyzacji FDM."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Brak odpowiedniego operatora i solvera FDM GPU."
+    }
+  ],
+  "equations": [
+    {
+      "id": "floquet-gilbert-rhs",
+      "symbols": [
+        "m",
+        "gamma",
+        "alpha",
+        "rhs",
+        "H",
+        "He",
+        "Hc",
+        "Hs",
+        "theta"
+      ],
+      "sources": [
+        "hill-core",
+        "fem-field"
+      ]
+    },
+    {
+      "id": "floquet-tangent",
+      "symbols": [
+        "delta",
+        "W",
+        "eta",
+        "A",
+        "rhs",
+        "mstar",
+        "theta",
+        "t"
+      ],
+      "sources": [
+        "hill-core"
+      ]
+    },
+    {
+      "id": "floquet-hill",
+      "symbols": [
+        "A",
+        "eta",
+        "mu",
+        "rho",
+        "omega",
+        "h",
+        "hp",
+        "kf"
+      ],
+      "sources": [
+        "hill-core"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "m",
+      "latex": "$\\mathbf m$",
+      "meaning": "Magnetyzowanie jednostkowe.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "mstar",
+      "latex": "$\\mathbf m_\\star$",
+      "meaning": "Zbieżna orbita jednostkowa.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "delta",
+      "latex": "$\\delta\\mathbf m$",
+      "meaning": "Zaburzenie styczne.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "gamma",
+      "latex": "$\\gamma_0$",
+      "meaning": "Współczynnik giromagnetyczny dla pola H.",
+      "si_unit": "$\\mathrm{m\\,A^{-1}\\,s^{-1}}$"
+    },
+    {
+      "id": "alpha",
+      "latex": "$\\alpha$",
+      "meaning": "Tłumienie Gilberta.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "rhs",
+      "latex": "$\\mathbf F$",
+      "meaning": "Prawa strona pełnego LLG.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "H",
+      "latex": "$\\mathbf H$",
+      "meaning": "Pole całkowite.",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "He",
+      "latex": "$\\mathbf H_{\\rm eff}$",
+      "meaning": "Pole efektywne FEM.",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "Hc",
+      "latex": "$\\mathbf H_c$",
+      "meaning": "Kwadratura cosinusowa RF.",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "Hs",
+      "latex": "$\\mathbf H_s$",
+      "meaning": "Kwadratura sinusowa RF.",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "theta",
+      "latex": "$\\theta$",
+      "meaning": "Faza okresowego przebiegu.",
+      "si_unit": "$\\mathrm{rad}$"
+    },
+    {
+      "id": "t",
+      "latex": "$t$",
+      "meaning": "Czas.",
+      "si_unit": "$\\mathrm{s}$"
+    },
+    {
+      "id": "W",
+      "latex": "$W$",
+      "meaning": "Okresowa baza styczna.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "eta",
+      "latex": "$\\eta$",
+      "meaning": "Współrzędne zaburzenia.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "A",
+      "latex": "$A$",
+      "meaning": "Generator wariacyjny.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "mu",
+      "latex": "$\\mu$",
+      "meaning": "Wykładnik Floqueta.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "rho",
+      "latex": "$\\rho$",
+      "meaning": "Mnożnik Floqueta.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "omega",
+      "latex": "$\\omega_p$",
+      "meaning": "Częstość podstawowa.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "h",
+      "latex": "$h$",
+      "meaning": "Indeks harmonicznej wyjściowej.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "hp",
+      "latex": "$h'$",
+      "meaning": "Indeks harmonicznej wejściowej.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "kf",
+      "latex": "$K_F$",
+      "meaning": "Rząd obcięcia Hilla.",
+      "si_unit": "$1$"
+    }
+  ],
+  "sources": [
+    {
+      "id": "hill-core",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "solve_floquet_hill",
+      "responsibility": "Składa i certyfikuje operator wariacyjny i widmo Hilla."
+    },
+    {
+      "id": "fem-field",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.hpp",
+      "symbol": "FemOrbitField",
+      "responsibility": "Ewaluuje aktualne pole efektywne modelu źródłowego FEM."
+    },
+    {
+      "id": "source",
+      "path": "crates/fullmag-runner/src/floquet_orbit_source.rs",
+      "symbol": "StoredOrbitSource",
+      "responsibility": "Weryfikuje tożsamość modelu i wczytuje zbieżne punkty orbity."
+    },
+    {
+      "id": "dsl",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_floquet_stability",
+      "responsibility": "Autoryzuje wybór orbity i parametrów widma."
+    },
+    {
+      "id": "ir",
+      "path": "crates/fullmag-ir/src/spectral_stability.rs",
+      "symbol": "FloquetStabilityParametersIR",
+      "responsibility": "Waliduje kanoniczne żądanie."
+    },
+    {
+      "id": "scenario",
+      "path": "examples/fem_floquet_frc_stability.py",
+      "symbol": "study",
+      "responsibility": "Definiuje trzy punkty kwalifikacyjne na gałęziach FRC."
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "StudyStagesBuilder.add_floquet_stability.orbit_stage_id",
+        "type": "str",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "Niepusty identyfikator wcześniejszego etapu HBM.",
+        "meaning": "Źródło okresowego stanu FEM.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.orbit_stage_id"
+      },
+      {
+        "python": "StudyStagesBuilder.add_floquet_stability.arc_step_selector",
+        "type": "str | Sequence[int]",
+        "default": "last",
+        "si_unit": "$1$",
+        "validation": "last, all albo rosnąca lista indeksów FRC.",
+        "meaning": "Wybór punktów z kontynuacji PALC.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.arc_step_selector"
+      },
+      {
+        "python": "StudyStagesBuilder.add_floquet_stability.modulation_q_grid",
+        "type": "Sequence[Sequence[float]]",
+        "default": "[(0, 0, 0)]",
+        "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
+        "validation": "Jedna skończona próbka Q=0 w geometrii HBM.",
+        "meaning": "Sektor zaburzenia.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.modulation_q_grid"
+      },
+      {
+        "python": "StudyStagesBuilder.add_floquet_stability.hill_harmonics",
+        "type": "int",
+        "default": "5",
+        "si_unit": "$1$",
+        "validation": "1..31, co najmniej rząd źródła, ograniczenie pamięci FEM.",
+        "meaning": "Obcięcie szeregu Floqueta.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.hill_harmonics"
+      },
+      {
+        "python": "StudyStagesBuilder.add_floquet_stability.num_exponents",
+        "type": "int",
+        "default": "12",
+        "si_unit": "$1$",
+        "validation": "1..256 i najwyżej rozmiar przestrzeni stycznej.",
+        "meaning": "Liczba wiodących wykładników.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.num_exponents"
+      },
+      {
+        "python": "StudyStagesBuilder.add_floquet_stability.goldstone_multiplier_tol",
+        "type": "float",
+        "default": "1e-06",
+        "si_unit": "$1$",
+        "validation": "(0, 1e-2].",
+        "meaning": "Tolerancja neutralnej modulacji autonomicznej.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.goldstone_multiplier_tol"
+      }
+    ]
+  }
+}

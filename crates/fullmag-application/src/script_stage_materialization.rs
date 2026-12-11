@@ -37,7 +37,9 @@ pub fn resolve_script_until_seconds(
         ),
         fullmag_ir::StudyIR::Eigenmodes { .. } => Ok(0.0),
         fullmag_ir::StudyIR::FrequencyResponse { .. }
-        | fullmag_ir::StudyIR::NonlinearDispersion { .. } => Ok(0.0),
+        | fullmag_ir::StudyIR::NonlinearDispersion { .. }
+        | fullmag_ir::StudyIR::FloquetStability { .. }
+        | fullmag_ir::StudyIR::DispersiveNep { .. } => Ok(0.0),
         fullmag_ir::StudyIR::Hysteresis { .. }
         | fullmag_ir::StudyIR::IvSweep { .. }
         | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
@@ -741,6 +743,7 @@ fn materialize_script_stages_with_stage_limit(
                 default_until_seconds,
                 &mut expansion_budget,
             )?;
+            validate_flat_floquet_orbit_sources(&materialized, Some(&document))?;
             for stage in &mut materialized {
                 configure_stage_output_storage(stage, output_storage.as_ref(), output_policy)?;
             }
@@ -763,7 +766,9 @@ fn materialize_script_stages_with_stage_limit(
         let mut stage = ResolvedScriptStage::solver(ir, until_seconds, entrypoint_kind);
         configure_stage_output_storage(&mut stage, output_storage.as_ref(), output_policy)?;
         resolve_stage_auto_sampling(&mut stage)?;
-        return Ok(vec![stage]);
+        let materialized = vec![stage];
+        validate_flat_floquet_orbit_sources(&materialized, None)?;
+        return Ok(materialized);
     }
 
     let mut local_assignments = study_pipeline.as_ref()
@@ -820,7 +825,159 @@ fn materialize_script_stages_with_stage_limit(
         bail!("authored stage '{id}' has no physical snapshot for its magnetization");
     }
     validate_antenna_equilibrium_dependencies(&materialized)?;
+    validate_flat_floquet_orbit_sources(&materialized, study_pipeline.as_ref())?;
     Ok(annotate_stage_transitions(materialized))
+}
+
+fn validate_flat_floquet_orbit_sources(
+    stages: &[ResolvedScriptStage],
+    pipeline: Option<&StudyPipelineDocument>,
+) -> Result<()> {
+    if !stages
+        .iter()
+        .any(|stage| matches!(&stage.ir.study, fullmag_ir::StudyIR::FloquetStability { .. }))
+    {
+        return Ok(());
+    }
+    if let Some(pipeline) = pipeline {
+        validate_pipeline_node_ids(&pipeline.nodes, &mut BTreeSet::new())?;
+    }
+
+    let mut ids = BTreeMap::<String, Vec<usize>>::new();
+    let mut stage_ids = Vec::with_capacity(stages.len());
+    for (index, stage) in stages.iter().enumerate() {
+        let snapshot_id = stage
+            .ir
+            .problem_meta
+            .runtime_metadata
+            .get("active_stage_id")
+            .map(|value| {
+                value
+                    .as_str()
+                    .context("active_stage_id snapshot must be a string")
+            })
+            .transpose()?
+            .filter(|value| !value.trim().is_empty());
+        if snapshot_id.is_some_and(|id| id != id.trim()) {
+            bail!("active_stage_id snapshot must not contain surrounding whitespace");
+        }
+        let provenance_id = stage
+            .provenance
+            .as_ref()
+            .map(|provenance| provenance.authored_step_id.as_str())
+            .filter(|value| !value.trim().is_empty());
+        if provenance_id.is_some_and(|id| id != id.trim()) {
+            bail!("script stage provenance ID must not contain surrounding whitespace");
+        }
+        if stage.provenance.is_some() && provenance_id.is_none() {
+            bail!("script stage provenance contains an empty authored ID");
+        }
+        if let (Some(provenance), Some(snapshot)) = (provenance_id, snapshot_id) {
+            if provenance != snapshot {
+                bail!("script stage active_stage_id snapshot differs from its authored provenance");
+            }
+        }
+        let id = provenance_id.or(snapshot_id).map(str::to_owned);
+        if let Some(id) = id.as_ref() {
+            ids.entry(id.clone()).or_default().push(index);
+        }
+        stage_ids.push(id);
+    }
+
+    for (consumer_index, consumer) in stages.iter().enumerate() {
+        let fullmag_ir::StudyIR::FloquetStability { stability, .. } = &consumer.ir.study else {
+            continue;
+        };
+        let consumer_id = stage_ids[consumer_index].as_deref().with_context(|| {
+            "floquet_stability requires a trusted active_stage_id snapshot when authored provenance is absent"
+        })?;
+        if ids.get(consumer_id).is_none_or(|matches| matches.len() != 1) {
+            bail!("duplicate authored Floquet stage ID '{consumer_id}' in the ordered stage list");
+        }
+        if let Some(pipeline) = pipeline {
+            let (enabled, kind) = authored_pipeline_stage_kind(&pipeline.nodes, &stability.orbit_stage_id)
+                .with_context(|| format!("floquet orbit source '{}' is missing from the authored pipeline", stability.orbit_stage_id))?;
+            if !enabled {
+                bail!("floquet orbit source '{}' is disabled in the authored pipeline", stability.orbit_stage_id);
+            }
+            if kind != Some("nonlinear_dispersion") {
+                bail!("floquet orbit source '{}' does not identify an authored nonlinear_dispersion primitive", stability.orbit_stage_id);
+            }
+            let (consumer_enabled, consumer_kind) = authored_pipeline_stage_kind(&pipeline.nodes, consumer_id)
+                .with_context(|| format!("floquet stage '{consumer_id}' is missing from the authored pipeline"))?;
+            if !consumer_enabled || consumer_kind != Some("floquet_stability") {
+                bail!("floquet active_stage_id '{consumer_id}' disagrees with its enabled authored pipeline node");
+            }
+        }
+
+        let source_matches = ids.get(&stability.orbit_stage_id).with_context(|| {
+            format!(
+                "floquet_stability stage '{consumer_id}' references missing or disabled authored source stage '{}' in this run",
+                stability.orbit_stage_id
+            )
+        })?;
+        if source_matches.len() != 1 {
+            bail!("floquet orbit source '{}' has duplicate authored stage IDs in this run", stability.orbit_stage_id);
+        }
+        let source_index = source_matches[0];
+        if source_index >= consumer_index {
+            bail!("floquet_stability stage '{consumer_id}' references forward source stage '{}'", stability.orbit_stage_id);
+        }
+        if !matches!(
+            &stages[source_index].ir.study,
+            fullmag_ir::StudyIR::NonlinearDispersion { orbit, .. }
+                if orbit.method == fullmag_ir::NonlinearOrbitMethodIR::HbmS2
+                    && matches!(orbit.regime,
+                        fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
+                            | fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc)
+        ) {
+            bail!("floquet orbit source '{}' must be an earlier finite HBM S2 conservative 2A or driven 2B nonlinear_dispersion stage; TW Bloch stability requires a verified sideband provider", stability.orbit_stage_id);
+        }
+    }
+    Ok(())
+}
+
+fn authored_pipeline_stage_kind<'a>(
+    nodes: &'a [StudyPipelineNode],
+    id: &str,
+) -> Option<(bool, Option<&'a str>)> {
+    fn find<'a>(
+        nodes: &'a [StudyPipelineNode],
+        id: &str,
+        ancestors_enabled: bool,
+    ) -> Option<(bool, Option<&'a str>)> {
+        for node in nodes {
+            match node {
+                StudyPipelineNode::Primitive {
+                    id: node_id,
+                    enabled,
+                    stage_kind,
+                    ..
+                } if node_id == id => return Some((ancestors_enabled && *enabled, Some(stage_kind.as_str()))),
+                StudyPipelineNode::Macro {
+                    id: node_id,
+                    enabled,
+                    ..
+                } if node_id == id => return Some((ancestors_enabled && *enabled, None)),
+                StudyPipelineNode::Group {
+                    id: node_id,
+                    enabled,
+                    children,
+                    ..
+                } => {
+                    if node_id == id {
+                        return Some((ancestors_enabled && *enabled, None));
+                    }
+                    if let Some(found) = find(children, id, ancestors_enabled && *enabled) {
+                        return Some(found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    find(nodes, id, true)
 }
 
 // Validate executable consumers, not inherited authoring inventory. Runtime
@@ -1709,6 +1866,12 @@ fn materialize_pipeline_primitive(
             "nonlinear_dispersion" => {
                 materialize_pipeline_nonlinear_dispersion(current_ir, payload).map(Some)
             }
+            "floquet_stability" => {
+                materialize_pipeline_floquet_stability(current_ir, payload).map(Some)
+            }
+            "dispersive_nep" => {
+                materialize_pipeline_dispersive_nep(current_ir, payload).map(Some)
+            }
             "frequency_response" => {
                 materialize_pipeline_frequency_response(current_ir, payload).map(Some)
             }
@@ -2534,7 +2697,9 @@ fn normalize_stage_sampling(ir: &mut ProblemIR) {
     match &mut ir.study {
         fullmag_ir::StudyIR::FieldOnly { .. } => {}
         fullmag_ir::StudyIR::AntennaFieldSolve { .. }
-        | fullmag_ir::StudyIR::NonlinearDispersion { .. } => {}
+        | fullmag_ir::StudyIR::NonlinearDispersion { .. }
+        | fullmag_ir::StudyIR::FloquetStability { .. }
+        | fullmag_ir::StudyIR::DispersiveNep { .. } => {}
         fullmag_ir::StudyIR::TimeEvolution { sampling, .. }
         | fullmag_ir::StudyIR::Relaxation { sampling, .. }
         | fullmag_ir::StudyIR::Hysteresis { sampling, .. }
@@ -3357,6 +3522,192 @@ pub(crate) fn parse_nonlinear_orbit_payload(
     };
     orbit.validate().map_err(|errors| anyhow::anyhow!("{}", errors.join("; ")))?;
     Ok(orbit)
+}
+
+const SPECTRAL_STAGE_COMMON_FIELDS: &[&str] = &[
+    "kind",
+    "stage_id",
+    "entrypoint_kind",
+    "integrator",
+    "fixed_timestep",
+    "adaptive_timestep",
+    "magnetization_assignments",
+    "wait_for_solve",
+    "interactive_session_requested",
+    "equilibrium_mechanics",
+];
+
+fn parse_spectral_stage_parameters<T>(
+    payload: &BTreeMap<String, Value>,
+    stage_kind: &str,
+    parameter_fields: &[&str],
+) -> Result<T>
+where
+    T: serde::de::DeserializeOwned,
+{
+    if let Some(kind) = payload.get("kind") {
+        let authored_kind = kind
+            .as_str()
+            .context("spectral study stage kind must be a string")?;
+        if authored_kind != stage_kind {
+            bail!("spectral stage payload kind '{authored_kind}' does not match '{stage_kind}'");
+        }
+    }
+    for key in payload.keys() {
+        if !SPECTRAL_STAGE_COMMON_FIELDS.contains(&key.as_str())
+            && !parameter_fields.contains(&key.as_str())
+        {
+            bail!("unsupported {stage_kind} payload field '{key}'");
+        }
+    }
+    let parameters = Value::Object(
+        payload
+            .iter()
+            .filter(|(key, _)| parameter_fields.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    );
+    serde_json::from_value(parameters)
+        .with_context(|| format!("invalid {stage_kind} study parameters"))
+}
+
+pub(crate) fn parse_floquet_stability_payload(
+    payload: &BTreeMap<String, Value>,
+) -> Result<fullmag_ir::FloquetStabilityParametersIR> {
+    if payload.contains_key("equilibrium_mechanics") {
+        bail!("equilibrium_mechanics is only supported by dispersive_nep stages");
+    }
+    const FIELDS: &[&str] = &[
+        "orbit_stage_id",
+        "arc_step_selector",
+        "modulation_q_grid",
+        "hill_harmonics",
+        "num_exponents",
+        "goldstone_multiplier_tol",
+    ];
+    let parameters: fullmag_ir::FloquetStabilityParametersIR =
+        parse_spectral_stage_parameters(payload, "floquet_stability", FIELDS)?;
+    parameters
+        .validate()
+        .map_err(|errors| anyhow::anyhow!("{}", errors.join("; ")))?;
+    Ok(parameters)
+}
+
+pub(crate) fn parse_dispersive_nep_payload(
+    payload: &BTreeMap<String, Value>,
+) -> Result<fullmag_ir::DispersiveNepParametersIR> {
+    const FIELDS: &[&str] = &[
+        "equilibrium_source",
+        "frequency_min_hz",
+        "frequency_max_hz",
+        "k_vector",
+        "provider",
+        "engine",
+        "max_candidates",
+        "backward_error_tol",
+        "min_magnetic_participation",
+    ];
+    let parameters: fullmag_ir::DispersiveNepParametersIR =
+        parse_spectral_stage_parameters(payload, "dispersive_nep", FIELDS)?;
+    parameters
+        .validate()
+        .map_err(|errors| anyhow::anyhow!("{}", errors.join("; ")))?;
+    Ok(parameters)
+}
+
+pub(crate) fn parse_dispersive_nep_equilibrium_mechanics(
+    payload: &BTreeMap<String, Value>,
+    parameters: &fullmag_ir::DispersiveNepParametersIR,
+) -> Result<Option<fullmag_ir::EquilibriumMechanicalStateIR>> {
+    let Some(value) = payload.get("equilibrium_mechanics") else {
+        return Ok(None);
+    };
+    if parameters.equilibrium_source != fullmag_ir::DispersiveNepEquilibriumIR::Provided {
+        bail!("dispersive_nep equilibrium_mechanics payload is only valid with equilibrium_source='provided'");
+    }
+    let object = value
+        .as_object()
+        .context("dispersive_nep equilibrium_mechanics must be an object")?;
+    const ALLOWED: &[&str] = &[
+        "u0_tensor_id",
+        "u0_sha256",
+        "eps0_tensor_id",
+        "elastic_residual_norm",
+    ];
+    if let Some(key) = object.keys().find(|key| !ALLOWED.contains(&key.as_str())) {
+        bail!("unsupported dispersive_nep equilibrium_mechanics field '{key}'");
+    }
+    let equilibrium: fullmag_ir::EquilibriumMechanicalStateIR =
+        serde_json::from_value(value.clone())
+            .context("invalid dispersive_nep equilibrium_mechanics")?;
+    if equilibrium
+        .u0_sha256
+        .as_deref()
+        .is_none_or(|sha256| sha256.trim().is_empty())
+    {
+        bail!("dispersive_nep equilibrium_source='provided' requires equilibrium_mechanics with a pinned u0_sha256");
+    }
+    Ok(Some(equilibrium))
+}
+
+fn non_sampled_study_sampling() -> fullmag_ir::SamplingIR {
+    fullmag_ir::SamplingIR {
+        outputs: Vec::new(),
+        table_autosave: None,
+        stage_autosave: None,
+    }
+}
+
+fn materialize_pipeline_floquet_stability(
+    base_ir: &ProblemIR,
+    payload: &BTreeMap<String, Value>,
+) -> Result<ResolvedScriptStage> {
+    let mut ir = base_ir.clone();
+    let mut dynamics = required_study_dynamics(&ir.study, "floquet stability pipeline stage")?;
+    apply_dynamics_overrides(&mut dynamics, payload)?;
+    let stability = parse_floquet_stability_payload(payload)?;
+    let entrypoint_kind = payload_string(payload, "entrypoint_kind")
+        .unwrap_or_else(|| "study_pipeline_floquet_stability".to_string());
+    ir.problem_meta.entrypoint_kind = entrypoint_kind.clone();
+    ir.study = fullmag_ir::StudyIR::FloquetStability {
+        dynamics,
+        stability,
+        sampling: non_sampled_study_sampling(),
+    };
+    Ok(ResolvedScriptStage::solver(ir, 0.0, entrypoint_kind))
+}
+
+fn materialize_pipeline_dispersive_nep(
+    base_ir: &ProblemIR,
+    payload: &BTreeMap<String, Value>,
+) -> Result<ResolvedScriptStage> {
+    let mut ir = base_ir.clone();
+    let mut dynamics = required_study_dynamics(&ir.study, "dispersive NEP pipeline stage")?;
+    apply_dynamics_overrides(&mut dynamics, payload)?;
+    let nep = parse_dispersive_nep_payload(payload)?;
+    if let Some(equilibrium) =
+        parse_dispersive_nep_equilibrium_mechanics(payload, &nep)?
+    {
+        ir.equilibrium_mechanical_state = Some(equilibrium);
+    }
+    if nep.equilibrium_source == fullmag_ir::DispersiveNepEquilibriumIR::Provided
+        && ir
+            .equilibrium_mechanical_state
+            .as_ref()
+            .and_then(|state| state.u0_sha256.as_deref())
+            .is_none_or(|sha256| sha256.trim().is_empty())
+    {
+        bail!("dispersive_nep equilibrium_source='provided' requires a top-level pinned equilibrium_mechanical_state.u0_sha256");
+    }
+    let entrypoint_kind = payload_string(payload, "entrypoint_kind")
+        .unwrap_or_else(|| "study_pipeline_dispersive_nep".to_string());
+    ir.problem_meta.entrypoint_kind = entrypoint_kind.clone();
+    ir.study = fullmag_ir::StudyIR::DispersiveNep {
+        dynamics,
+        nep,
+        sampling: non_sampled_study_sampling(),
+    };
+    Ok(ResolvedScriptStage::solver(ir, 0.0, entrypoint_kind))
 }
 
 fn materialize_pipeline_nonlinear_dispersion(

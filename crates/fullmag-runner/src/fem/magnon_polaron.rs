@@ -130,7 +130,7 @@ fn parse_u0_json_values(val: &serde_json::Value) -> Result<Vec<f64>, RunError> {
 
 /// Load and strictly validate equilibrium mechanical displacement `u0` from the certified
 /// `EquilibriumMechanicalStateIR` file path (`3 * expected_parent_nodes` finite floats).
-fn load_and_validate_equilibrium_u0(
+pub(crate) fn load_and_validate_equilibrium_u0(
     eq: &EquilibriumMechanicalStateIR,
     expected_parent_nodes: usize,
     context: &str,
@@ -174,7 +174,7 @@ fn load_and_validate_equilibrium_u0(
     Ok((u0, provenance))
 }
 
-fn magnetization_aos_to_soa(m_aos: &[[f64; 3]]) -> Vec<f64> {
+pub(crate) fn magnetization_aos_to_soa(m_aos: &[[f64; 3]]) -> Vec<f64> {
     let n = m_aos.len();
     let mut soa = vec![0.0_f64; 3 * n];
     for (i, v) in m_aos.iter().enumerate() {
@@ -495,7 +495,7 @@ fn validate_harmonic_cell_roles(types: &[fullmag_ir::FemCellTypeIR], markers: &[
     Ok(())
 }
 
-fn validate_coupled_spectral_feature_support(
+pub(crate) fn validate_coupled_spectral_feature_support(
     context: &str,
     fe_order: u32,
     enable_demag: bool,
@@ -730,7 +730,7 @@ fn build_fem_plan_from_frequency_response(
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-fn build_fem_plan_from_eigen(
+pub(crate) fn build_fem_plan_from_eigen(
     plan: &FemEigenPlanIR,
     mech: &FemMechanicalPlanIR,
     use_gpu: bool,

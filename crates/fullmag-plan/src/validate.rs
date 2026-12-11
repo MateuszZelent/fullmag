@@ -507,7 +507,9 @@ pub(crate) fn planned_study_controls(
             | fullmag_ir::StudyIR::RfFrequencySweep { .. } => Some(IntegratorChoice::Rk45),
             fullmag_ir::StudyIR::FieldOnly { .. } => None,
             fullmag_ir::StudyIR::AntennaFieldSolve { .. }
-            | fullmag_ir::StudyIR::NonlinearDispersion { .. } => None,
+            | fullmag_ir::StudyIR::NonlinearDispersion { .. }
+            | fullmag_ir::StudyIR::FloquetStability { .. }
+            | fullmag_ir::StudyIR::DispersiveNep { .. } => None,
         })
     } else {
         None

@@ -48209,6 +48209,159 @@
         "build_fn"
       ]
     },
+    "study.stages.add_dispersive_nep": {
+      "aliases": [
+        "StudyStagesBuilder.add_dispersive_nep"
+      ],
+      "domain": "stages",
+      "id": "study.stages.add_dispersive_nep",
+      "name": "add_dispersive_nep",
+      "owner": "StudyStagesBuilder",
+      "params": [
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Frequency min hz parameter for study.stages.add_dispersive_nep (Hz).",
+          "min": 0.0,
+          "name": "frequency_min_hz",
+          "required": true,
+          "unit": "Hz"
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "meaning": "Frequency max hz parameter for study.stages.add_dispersive_nep (Hz).",
+          "min": 0.0,
+          "name": "frequency_max_hz",
+          "required": true,
+          "unit": "Hz"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unique identifier for this study stage in the execution pipeline.",
+          "name": "stage_id",
+          "required": false
+        },
+        {
+          "annotation": "Literal['provided', 'relax']",
+          "choices": [
+            "provided",
+            "relax"
+          ],
+          "control": "select",
+          "default": "relax",
+          "default_repr": "'relax'",
+          "kind": "keyword_only",
+          "meaning": "Source of static equilibrium state for linearization.",
+          "name": "equilibrium_source",
+          "required": false
+        },
+        {
+          "annotation": "Sequence[float]",
+          "control": "expression",
+          "default": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "default_repr": "(0.0, 0.0, 0.0)",
+          "kind": "keyword_only",
+          "meaning": "K vector parameter for study.stages.add_dispersive_nep (rad/m).",
+          "name": "k_vector",
+          "required": false,
+          "unit": "rad/m"
+        },
+        {
+          "annotation": "Literal['finite_elastic_slab']",
+          "choices": [
+            "finite_elastic_slab"
+          ],
+          "control": "select",
+          "default": "finite_elastic_slab",
+          "default_repr": "'finite_elastic_slab'",
+          "kind": "keyword_only",
+          "meaning": "Provider parameter for study.stages.add_dispersive_nep (Literal['finite_elastic_slab']).",
+          "name": "provider",
+          "required": false
+        },
+        {
+          "annotation": "Literal['auto', 'slepc_real_eps_rational']",
+          "choices": [
+            "auto",
+            "slepc_real_eps_rational"
+          ],
+          "control": "select",
+          "default": "auto",
+          "default_repr": "'auto'",
+          "kind": "keyword_only",
+          "meaning": "Engine parameter for study.stages.add_dispersive_nep (Literal['auto', 'slepc_real_eps_rational']).",
+          "name": "engine",
+          "required": false
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 24,
+          "default_repr": "24",
+          "kind": "keyword_only",
+          "max": 256.0,
+          "meaning": "Max candidates parameter for study.stages.add_dispersive_nep (int).",
+          "min": 1.0,
+          "name": "max_candidates",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "default": 1e-08,
+          "default_repr": "1e-08",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "max": 0.001,
+          "meaning": "Backward error tol parameter for study.stages.add_dispersive_nep (float).",
+          "min": 0.0,
+          "name": "backward_error_tol",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "default": 1e-08,
+          "default_repr": "1e-08",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "max": 1.0,
+          "meaning": "Min magnetic participation parameter for study.stages.add_dispersive_nep (float).",
+          "min": 0.0,
+          "name": "min_magnetic_participation",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "EquilibriumMechanicalState | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Equilibrium mechanics parameter for study.stages.add_dispersive_nep (EquilibriumMechanicalState | None).",
+          "name": "equilibrium_mechanics",
+          "required": false
+        }
+      ],
+      "summary": "Add the finite-elastic-slab dispersive NEP over a positive Hz window.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
     "study.stages.add_eigenmodes": {
       "aliases": [
         "StudyStagesBuilder.add_eigenmodes"
@@ -48521,6 +48674,104 @@
         }
       ],
       "summary": "Add a regional field drive or a mask antenna after all preceding stages.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
+    "study.stages.add_floquet_stability": {
+      "aliases": [
+        "StudyStagesBuilder.add_floquet_stability"
+      ],
+      "domain": "stages",
+      "id": "study.stages.add_floquet_stability",
+      "name": "add_floquet_stability",
+      "owner": "StudyStagesBuilder",
+      "params": [
+        {
+          "annotation": "str",
+          "control": "select",
+          "kind": "keyword_only",
+          "meaning": "Orbit stage id parameter for study.stages.add_floquet_stability (str).",
+          "name": "orbit_stage_id",
+          "required": true
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unique identifier for this study stage in the execution pipeline.",
+          "name": "stage_id",
+          "required": false
+        },
+        {
+          "annotation": "Literal['last', 'all'] | Sequence[int]",
+          "choices": [
+            "last",
+            "all"
+          ],
+          "control": "expression",
+          "default": "last",
+          "default_repr": "'last'",
+          "kind": "keyword_only",
+          "meaning": "Arc step selector parameter for study.stages.add_floquet_stability (Literal['last', 'all'] | Sequence[int]).",
+          "name": "arc_step_selector",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "Sequence[Sequence[float]]",
+          "control": "expression",
+          "default_repr": "((0.0, 0.0, 0.0),)",
+          "kind": "keyword_only",
+          "meaning": "Modulation q grid parameter for study.stages.add_floquet_stability (rad/m).",
+          "name": "modulation_q_grid",
+          "required": false,
+          "unit": "rad/m"
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 5,
+          "default_repr": "5",
+          "kind": "keyword_only",
+          "max": 31.0,
+          "meaning": "Hill harmonics parameter for study.stages.add_floquet_stability (int).",
+          "min": 1.0,
+          "name": "hill_harmonics",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "int",
+          "control": "integer",
+          "default": 12,
+          "default_repr": "12",
+          "kind": "keyword_only",
+          "max": 256.0,
+          "meaning": "Num exponents parameter for study.stages.add_floquet_stability (int).",
+          "min": 1.0,
+          "name": "num_exponents",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float",
+          "control": "scientific_number",
+          "default": 1e-06,
+          "default_repr": "1e-06",
+          "exclusive_min": true,
+          "kind": "keyword_only",
+          "max": 0.01,
+          "meaning": "Goldstone multiplier tol parameter for study.stages.add_floquet_stability (float).",
+          "min": 0.0,
+          "name": "goldstone_multiplier_tol",
+          "required": false,
+          "unit": "1"
+        }
+      ],
+      "summary": "Add Floquet stability analysis for an earlier nonlinear orbit stage.",
       "surface": [
         "study",
         "build_fn"
@@ -51638,7 +51889,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:260",
+      "description": "Promoted choices from fullmag/world.py:262",
       "id": "FIELD_COMPONENT",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -51682,7 +51933,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:257",
+      "description": "Promoted choices from fullmag/world.py:259",
       "id": "GEOMETRY_SCOPE",
       "labels": {
         "full": "Full boundary correction",
@@ -52490,7 +52741,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:248",
+      "description": "Promoted choices from fullmag/world.py:250",
       "id": "SURFACE_COLOR_SOURCE",
       "labels": {
         "colormap": "Colormap",
@@ -52512,7 +52763,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:259",
+      "description": "Promoted choices from fullmag/world.py:261",
       "id": "VECTOR_COLOR_MODE",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -52532,7 +52783,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:258",
+      "description": "Promoted choices from fullmag/world.py:260",
       "id": "VECTOR_DOMAIN",
       "labels": {
         "airbox_only": "Airbox Only",
@@ -52548,7 +52799,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:247",
+      "description": "Promoted choices from fullmag/world.py:249",
       "id": "VISUALIZATION_MODE",
       "labels": {
         "points": "Point Cloud",
@@ -52853,6 +53104,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "f24f68c204439cdd67e229beb87cfe4efc0042631ba6c045d5bd5ed62a8cc47b",
+  "schema_sha256": "f4664192df8bf1c9fa28254936b7463ea9a5900db34cce9dec7e51cdff3acb6e",
   "schema_version": "dsl_schema.v1"
 }

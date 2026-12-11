@@ -322,7 +322,21 @@ pub(crate) fn execution_plan_log_lines(
             lines.push(format!("Active native cells total: {}", active_cells));
         }
         BackendPlanIR::Fem(fem) => {
-            lines.push("Backend plan: fem".to_string());
+            if let fullmag_ir::StudyIR::FloquetStability { stability, .. } = &stage.ir.study {
+                lines.push("Backend plan: fem_floquet_stability (finite HBM orbit linearization)".to_string());
+                lines.push(format!(
+                    "Orbit source: authored stage {} (arc selector: {:?})",
+                    stability.orbit_stage_id, stability.arc_step_selector
+                ));
+                lines.push(format!(
+                    "Floquet-Hill: {} harmonics, {} exponents, {} modulation wavevectors",
+                    stability.hill_harmonics,
+                    stability.num_exponents,
+                    stability.modulation_q_grid.len()
+                ));
+            } else {
+                lines.push("Backend plan: fem".to_string());
+            }
             lines.push(format!("Mesh: {}", fem.mesh_name));
             lines.push(format!(
                 "Mesh size: {} nodes, {} elements, {} boundary faces",
@@ -346,7 +360,15 @@ pub(crate) fn execution_plan_log_lines(
             }
         }
         BackendPlanIR::FemEigen(fem) => {
-            lines.push("Backend plan: fem_eigen".to_string());
+            let nep = match &stage.ir.study {
+                fullmag_ir::StudyIR::DispersiveNep { nep, .. } => Some(nep),
+                _ => None,
+            };
+            lines.push(if nep.is_some() {
+                "Backend plan: fem_dispersive_nep (finite_elastic_slab)".to_string()
+            } else {
+                "Backend plan: fem_eigen".to_string()
+            });
             lines.push(format!("Mesh: {}", fem.mesh_name));
             lines.push(format!(
                 "Mesh size: {} nodes, {} elements, {} boundary faces",
@@ -360,7 +382,20 @@ pub(crate) fn execution_plan_log_lines(
             }
             lines.push(format!("FE order: {}", fem.fe_order));
             lines.push(format!("hmax: {}", format_length_m(fem.hmax)));
-            lines.push(format!("Requested modes: {}", fem.count));
+            if let Some(nep) = nep {
+                lines.push(format!(
+                    "Dispersive NEP: {:.8e} Hz → {:.8e} Hz, k=[{:.6e}, {:.6e}, {:.6e}] rad/m",
+                    nep.frequency_min_hz,
+                    nep.frequency_max_hz,
+                    nep.k_vector[0], nep.k_vector[1], nep.k_vector[2]
+                ));
+                lines.push(format!(
+                    "Candidate limit: {}; requested engine: {:?}; provider: {:?}",
+                    nep.max_candidates, nep.engine, nep.provider
+                ));
+            } else {
+                lines.push(format!("Requested modes: {}", fem.count));
+            }
         }
         BackendPlanIR::FemFrequencyResponse(fem) => {
             lines.push("Backend plan: fem_frequency_response".to_string());
@@ -574,7 +609,7 @@ pub(crate) fn current_artifact_layout(
             let world_extent_source = domain_frame
                 .as_ref()
                 .and_then(|frame| frame.effective_source.clone());
-            serde_json::json!({
+            let mut layout = serde_json::json!({
                 "backend": "fem",
                 "mesh_name": fem.mesh.mesh_name,
                 "mesh_source": fem.mesh_source,
@@ -591,7 +626,18 @@ pub(crate) fn current_artifact_layout(
                 "world_extent_source": world_extent_source,
                 "domain_frame": domain_frame,
                 "domain_mesh_mode": fem.domain_mesh_mode,
-            })
+            });
+            if let fullmag_ir::StudyIR::FloquetStability { stability, .. } = &problem.study {
+                layout["stage_kind"] = serde_json::json!("floquet_stability");
+                layout["spectral_analysis"] = serde_json::json!({
+                    "orbit_stage_id": &stability.orbit_stage_id,
+                    "arc_step_selector": &stability.arc_step_selector,
+                    "modulation_q_grid": &stability.modulation_q_grid,
+                    "hill_harmonics": stability.hill_harmonics,
+                    "num_exponents": stability.num_exponents,
+                });
+            }
+            layout
         }
         BackendPlanIR::FemEigen(fem) => {
             let mesh_bounds = fem_mesh_bbox(&fem.mesh);
@@ -618,7 +664,11 @@ pub(crate) fn current_artifact_layout(
             let world_extent_source = domain_frame
                 .as_ref()
                 .and_then(|frame| frame.effective_source.clone());
-            serde_json::json!({
+            let nep = match &problem.study {
+                fullmag_ir::StudyIR::DispersiveNep { nep, .. } => Some(nep),
+                _ => None,
+            };
+            let mut layout = serde_json::json!({
                 "backend": "fem_eigen",
                 "mesh_name": fem.mesh.mesh_name,
                 "mesh_source": fem.mesh_source,
@@ -636,7 +686,25 @@ pub(crate) fn current_artifact_layout(
                 "domain_frame": domain_frame,
                 "domain_mesh_mode": fem.domain_mesh_mode,
                 "mode_count": fem.count,
-            })
+            });
+            if let Some(nep) = nep {
+                if let Some(object) = layout.as_object_mut() {
+                    object.remove("mode_count");
+                }
+                layout["stage_kind"] = serde_json::json!("dispersive_nep");
+                layout["candidate_limit"] = serde_json::json!(nep.max_candidates);
+                layout["spectral_analysis"] = serde_json::json!({
+                    "frequency_min_hz": nep.frequency_min_hz,
+                    "frequency_max_hz": nep.frequency_max_hz,
+                    "k_vector": nep.k_vector,
+                    "provider": &nep.provider,
+                    "engine": &nep.engine,
+                    "equilibrium_source": &nep.equilibrium_source,
+                    "backward_error_tol": nep.backward_error_tol,
+                    "min_magnetic_participation": nep.min_magnetic_participation,
+                });
+            }
+            layout
         }
         BackendPlanIR::FemFrequencyResponse(fem) => {
             let mesh_bounds = fem_mesh_bbox(&fem.mesh);

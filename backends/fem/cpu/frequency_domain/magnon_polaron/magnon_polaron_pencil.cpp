@@ -2134,6 +2134,10 @@ bool assemble_coupled_magnon_polaron_3d(
     out_pencil.n_phi = n_phi_free;
     out_pencil.n_p = n_p_free;
     out_pencil.n_u = n_u_free;
+    std::vector<std::array<double, 2>> equilibrium_tangent_gradient(
+        static_cast<size_t>(n_fm_red), {0.0, 0.0});
+    std::vector<double> equilibrium_lumped_ms(static_cast<size_t>(n_fm_red), 0.0);
+    std::vector<double> equilibrium_lumped_field_scale(static_cast<size_t>(n_fm_red), 0.0);
     // Infinitesimal rotations of a free, nonperiodic body have zero symmetric
     // strain. Lattice rotation and Nanson shape rotation can lift these modes
     // and must be excluded here.
@@ -2721,6 +2725,51 @@ bool assemble_coupled_magnon_polaron_3d(
                 opts.magnetic_a_qq_includes_h_mel0 ? (mu0_ms_hpar_mag + mu0_ms_hpar_mel) : mu0_ms_hpar_mag;
             const double mu0_ms_hpar_for_mel =
                 opts.magnetic_a_qq_includes_h_mel0 ? 0.0 : mu0_ms_hpar_mel;
+
+            // Assemble the discrete first variation independently of the
+            // modal Hessian.  This uses the same FE quadrature, m0, u0 strain,
+            // supported Zeeman/demag, anisotropy, exchange, and magnetoelastic
+            // terms as A_qq; mass-lumping maps the weak tangent gradient back
+            // to an A/m torque diagnostic for the supplied equilibrium.
+            const Vec3 h_static{
+                opts.h_ext_a_m[0] + h_demag0_qp[0],
+                opts.h_ext_a_m[1] + h_demag0_qp[1],
+                opts.h_ext_a_m[2] + h_demag0_qp[2],
+            };
+            const Vec3 neg_de_static{
+                neg_de_ani_dm[0] + neg_de_mel_dm[0],
+                neg_de_ani_dm[1] + neg_de_mel_dm[1],
+                neg_de_ani_dm[2] + neg_de_mel_dm[2],
+            };
+            const double h_static_norm = norm3(h_static);
+            const double h_material_norm = (mu0_ms > 0.0) ? norm3(neg_de_static) / mu0_ms : 0.0;
+            const double h_parallel_static = (mu0_ms > 0.0)
+                ? (mu0_ms_hpar_mag + mu0_ms_hpar_mel) / mu0_ms
+                : 0.0;
+            const double h_static_scale = std::max({1.0, h_static_norm + h_material_norm,
+                                                     std::abs(h_parallel_static)});
+            for (int a = 0; a < nd_m; ++a) {
+                const int qred = q_red_nodes[static_cast<size_t>(a)];
+                if (qred < 0 || qred >= n_fm_red) continue;
+                const NodalTangentFrame &frame =
+                    out_pencil.tangent_frames[parent_verts[static_cast<size_t>(a)]];
+                std::array<double, 3> weak_gradient{};
+                for (int c = 0; c < 3; ++c) {
+                    weak_gradient[static_cast<size_t>(c)] = -shape_m(a) *
+                        (mu0_ms * h_static[static_cast<size_t>(c)] + neg_de_static[static_cast<size_t>(c)]);
+                    for (int d = 0; d < 3; ++d) {
+                        weak_gradient[static_cast<size_t>(c)] += 2.0 * aex_qp *
+                            dshape_m_phys(a, d) * grad_m0[c][d];
+                    }
+                }
+                equilibrium_tangent_gradient[static_cast<size_t>(qred)][0] += w *
+                    (frame.e1[0] * weak_gradient[0] + frame.e1[1] * weak_gradient[1] + frame.e1[2] * weak_gradient[2]);
+                equilibrium_tangent_gradient[static_cast<size_t>(qred)][1] += w *
+                    (frame.e2[0] * weak_gradient[0] + frame.e2[1] * weak_gradient[1] + frame.e2[2] * weak_gradient[2]);
+                const double lump = w * shape_m(a) * ms_qp;
+                equilibrium_lumped_ms[static_cast<size_t>(qred)] += lump;
+                equilibrium_lumped_field_scale[static_cast<size_t>(qred)] += lump * h_static_scale;
+            }
 
             Mat3 local_stiff_3x3{};
             for (int r = 0; r < 3; ++r) {
@@ -3725,6 +3774,41 @@ bool assemble_coupled_magnon_polaron_3d(
         out_pencil.P_phi = b_Pphi.finalize(true);
         out_pencil.A_phiq = b_Aphiq.finalize(false);
         out_pencil.A_qphi = scale_csr(out_pencil.A_phiq.adjoint(), {-kMu0, 0.0});
+    }
+
+    double torque_square_weighted = 0.0;
+    double relative_torque_square_weighted = 0.0;
+    double torque_weight = 0.0;
+    for (int qred = 0; qred < n_fm_red; ++qred) {
+        const size_t qi = static_cast<size_t>(qred);
+        const double mass = equilibrium_lumped_ms[qi];
+        if (!std::isfinite(mass)) {
+            error = "nonfinite magnetic equilibrium lumped Ms mass at reduced site " + std::to_string(qred);
+            return false;
+        }
+        if (!(mass > 0.0)) continue;
+        const double h1 = equilibrium_tangent_gradient[qi][0] / (kMu0 * mass);
+        const double h2 = equilibrium_tangent_gradient[qi][1] / (kMu0 * mass);
+        const double torque = std::hypot(h1, h2);
+        const double field_scale = std::max(1.0, equilibrium_lumped_field_scale[qi] / mass);
+        const double relative_torque = torque / field_scale;
+        if (!std::isfinite(h1) || !std::isfinite(h2) || !std::isfinite(torque) ||
+            !std::isfinite(field_scale) || !std::isfinite(relative_torque)) {
+            error = "nonfinite magnetic equilibrium first variation at reduced site " + std::to_string(qred);
+            return false;
+        }
+        out_pencil.equilibrium_max_torque_a_m = std::max(out_pencil.equilibrium_max_torque_a_m, torque);
+        out_pencil.equilibrium_max_relative_torque =
+            std::max(out_pencil.equilibrium_max_relative_torque, relative_torque);
+        torque_square_weighted += mass * torque * torque;
+        relative_torque_square_weighted += mass * relative_torque * relative_torque;
+        torque_weight += mass;
+    }
+    if (torque_weight > 0.0) {
+        out_pencil.equilibrium_rms_torque_a_m = std::sqrt(torque_square_weighted / torque_weight);
+        out_pencil.equilibrium_rms_relative_torque =
+            std::sqrt(relative_torque_square_weighted / torque_weight);
+        out_pencil.equilibrium_torque_valid = true;
     }
 
     // 6. Mandatory congruent scaling (S_L^T, S, E_scale)
