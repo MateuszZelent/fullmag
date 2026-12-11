@@ -212,17 +212,108 @@ function Stop-HubServerProcess([string]$RootPath) {
         Stop-ScheduledTask -TaskName "FullMagValid-Server" -ErrorAction SilentlyContinue
     }
     Start-Sleep -Seconds 2
+    for ($round = 0; $round -lt 5; $round++) {
+        $killedIds = @()
+        try {
+            $lingering = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+                $_.ProcessId -ne $PID -and
+                $_.CommandLine -and
+                $_.CommandLine.IndexOf("update-hub.ps1", [System.StringComparison]::OrdinalIgnoreCase) -lt 0 -and (
+                    ($_.Name -eq "node.exe" -and $_.CommandLine.IndexOf($RootPath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+                    ($_.Name -eq "powershell.exe" -and $_.CommandLine.IndexOf("run-server.ps1", [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+                )
+            })
+            if ($lingering.Count -eq 0) {
+                break
+            }
+            foreach ($p in $lingering) {
+                Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+                $killedIds += [int]$p.ProcessId
+            }
+        } catch {
+            break
+        }
+        foreach ($procId in $killedIds) {
+            try {
+                Wait-Process -Id $procId -Timeout 10 -ErrorAction SilentlyContinue
+            } catch { }
+        }
+        Start-Sleep -Seconds 1
+    }
+}
+
+function Repair-CaddyWorkingDirectory([string]$RootPath, [string]$AppDirPath) {
+    $runCaddyPath = Join-Path $RootPath "bin\run-caddy.ps1"
+    if (-not (Test-Path -LiteralPath $runCaddyPath)) { return }
     try {
-        $lingering = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-            $_.Name -eq "node.exe" -and
-            $_.CommandLine -and
-            $_.CommandLine.IndexOf($RootPath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+        $content = [System.IO.File]::ReadAllText($runCaddyPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+        $escapedAppDir = [regex]::Escape($AppDirPath.Replace("'", "''"))
+        $pattern = "-WorkingDirectory\s+'$escapedAppDir'"
+        if ($content -notmatch $pattern) { return }
+        $safeRoot = $RootPath.Replace("'", "''").Replace('$', '$$')
+        $updated = [regex]::Replace($content, $pattern, "-WorkingDirectory '$safeRoot'", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if ($updated -ceq $content) { return }
+        $parseErrs = $null
+        $parseToks = $null
+        [void][System.Management.Automation.Language.Parser]::ParseInput($updated, [ref]$parseToks, [ref]$parseErrs)
+        if ($parseErrs -and $parseErrs.Count -gt 0) {
+            Write-UpdaterLog "WARN: Skipping self-heal of bin\run-caddy.ps1 due to PS parse error."
+            return
         }
-        foreach ($p in $lingering) {
-            Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+        $tmpFile = "$runCaddyPath.tmp-$PID"
+        Write-Utf8WithBom -Path $tmpFile -Content $updated
+        Move-Item -Force -LiteralPath $tmpFile -Destination $runCaddyPath
+        Write-UpdaterLog "Repaired bin\run-caddy.ps1 WorkingDirectory ($AppDirPath -> $RootPath); restarting FullMagValid-Caddy to release directory lock..."
+        $caddyTask = Get-ScheduledTask -TaskName "FullMagValid-Caddy" -ErrorAction SilentlyContinue
+        if ($caddyTask) {
+            Stop-ScheduledTask -TaskName "FullMagValid-Caddy" -ErrorAction SilentlyContinue
         }
-    } catch { }
-    Start-Sleep -Seconds 1
+        Start-Sleep -Seconds 2
+        try {
+            $lingeringCaddy = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+                $_.ProcessId -ne $PID -and
+                $_.CommandLine -and (
+                    ($_.Name -eq "caddy.exe" -and $_.CommandLine.IndexOf($RootPath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+                    ($_.Name -eq "powershell.exe" -and $_.CommandLine.IndexOf("run-caddy.ps1", [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+                )
+            })
+            foreach ($p in $lingeringCaddy) {
+                Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+                try { Wait-Process -Id $p.ProcessId -Timeout 10 -ErrorAction SilentlyContinue } catch { }
+            }
+        } catch { }
+        Start-Sleep -Seconds 1
+        if ($caddyTask) {
+            Start-ScheduledTask -TaskName "FullMagValid-Caddy"
+        }
+        Start-Sleep -Seconds 2
+    } catch {
+        Write-UpdaterLog "WARN: Could not self-heal bin\run-caddy.ps1: $($_.Exception.Message)"
+    }
+}
+
+function Invoke-DirectorySwapOpWithRetry(
+    [scriptblock]$Operation,
+    [string]$Label,
+    [string]$RootPath,
+    [int]$MaxAttempts = 12,
+    [int]$DelaySeconds = 2
+) {
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        try {
+            & $Operation
+            return
+        } catch {
+            if ($attempt -ge $MaxAttempts) {
+                throw
+            }
+            Write-UpdaterLog "Swap step '$Label' hit transient lock (attempt $attempt/$MaxAttempts): $($_.Exception.Message)"
+            if ($attempt -eq 3 -or $attempt -eq 7) {
+                Stop-HubServerProcess -RootPath $RootPath
+            }
+            Start-Sleep -Seconds $DelaySeconds
+        }
+    }
 }
 
 function Wait-LocalHealth([int]$Port, [int]$MaxSeconds) {
@@ -273,6 +364,9 @@ $script:TargetSha = $null
 $script:BackupPath = $null
 $script:ActiveZipPath = $null
 $script:ActiveBackupScript = $null
+$script:ServerStoppedForSwap = $false
+$script:SwappedPrevDir = $false
+$script:InternalPort = 4180
 $script:FailedTargetSha = if ($existingStatus -and $existingStatus.failed_target_sha) { [string]$existingStatus.failed_target_sha } else { $null }
 
 # Clean any orphaned staging archives or temp backup helpers left by previously terminated runs.
@@ -326,6 +420,7 @@ try {
     } else {
         4180
     }
+    $script:InternalPort = $internalPort
     $dbPath = if ($envMap.ContainsKey("FULLMAGVALID_DB_PATH") -and $envMap["FULLMAGVALID_DB_PATH"]) {
         $envMap["FULLMAGVALID_DB_PATH"].Trim()
     } else {
@@ -513,18 +608,29 @@ try {
 
     # 5. Atomic swap (app -> app-prev, app-next -> app) + restart FullMagValid-Server
     Save-UpdateStatus -State "swapping"
+    Repair-CaddyWorkingDirectory -RootPath $DataRoot -AppDirPath $appDir
     Write-UpdaterLog "Stopping FullMagValid-Server and swapping app directories..."
+    $script:ServerStoppedForSwap = $true
     Stop-HubServerProcess -RootPath $DataRoot
 
     $hasPrev = $false
     if (Test-Path -LiteralPath $appPrevDir) {
-        Remove-Item -Recurse -Force -LiteralPath $appPrevDir
+        Invoke-DirectorySwapOpWithRetry -Label "remove app-prev" -RootPath $DataRoot -Operation {
+            if (Test-Path -LiteralPath $appPrevDir) {
+                Remove-Item -Recurse -Force -LiteralPath $appPrevDir
+            }
+        }
     }
     if (Test-Path -LiteralPath $appDir) {
-        Move-Item -LiteralPath $appDir -Destination $appPrevDir
+        Invoke-DirectorySwapOpWithRetry -Label "move app -> app-prev" -RootPath $DataRoot -Operation {
+            Move-Item -LiteralPath $appDir -Destination $appPrevDir
+        }
         $hasPrev = $true
+        $script:SwappedPrevDir = $true
     }
-    Move-Item -LiteralPath $appNextDir -Destination $appDir
+    Invoke-DirectorySwapOpWithRetry -Label "move app-next -> app" -RootPath $DataRoot -Operation {
+        Move-Item -LiteralPath $appNextDir -Destination $appDir
+    }
 
     # Re-apply strict inherited NTFS permissions so SYSTEM & Administrators own the swapped tree
     Invoke-NativeChecked {
@@ -532,6 +638,7 @@ try {
     } "Failed to normalize ACLs on $appDir" -MaxOkExitCode 1 | Out-Null
 
     Start-ScheduledTask -TaskName "FullMagValid-Server"
+    $script:ServerStoppedForSwap = $false
 
     # 6. Verify health and auto-rollback if new version fails to start cleanly
     Save-UpdateStatus -State "verifying"
@@ -555,12 +662,20 @@ try {
     Write-UpdaterLog "ERROR: New build ($shortSha) failed healthcheck within 30s! Initiating automatic rollback..."
 
     if ($hasPrev -and (Test-Path -LiteralPath $appPrevDir)) {
+        $script:ServerStoppedForSwap = $true
         Stop-HubServerProcess -RootPath $DataRoot
         $failedDir = Join-Path $stagingDir "app-failed-$shortSha"
-        if (Test-Path -LiteralPath $failedDir) { Remove-Item -Recurse -Force -LiteralPath $failedDir }
-        Move-Item -LiteralPath $appDir -Destination $failedDir -ErrorAction SilentlyContinue
-        Move-Item -LiteralPath $appPrevDir -Destination $appDir
+        if (Test-Path -LiteralPath $failedDir) { Remove-Item -Recurse -Force -LiteralPath $failedDir -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $appDir) {
+            Invoke-DirectorySwapOpWithRetry -Label "move failed app -> staging" -RootPath $DataRoot -Operation {
+                Move-Item -LiteralPath $appDir -Destination $failedDir
+            }
+        }
+        Invoke-DirectorySwapOpWithRetry -Label "restore app-prev -> app" -RootPath $DataRoot -Operation {
+            Move-Item -LiteralPath $appPrevDir -Destination $appDir
+        }
         Start-ScheduledTask -TaskName "FullMagValid-Server"
+        $script:ServerStoppedForSwap = $false
         $restoredOk = Wait-LocalHealth -Port $internalPort -MaxSeconds 25
         $script:FailedTargetSha = $targetSha
         $rbMsg = if ($restoredOk) {
@@ -580,6 +695,26 @@ try {
 } catch {
     $msg = $_.Exception.Message
     Write-UpdaterLog "FAILED: $msg"
+    if ($script:SwappedPrevDir -and (-not (Test-Path -LiteralPath $appDir)) -and (Test-Path -LiteralPath $appPrevDir)) {
+        try {
+            Write-UpdaterLog "Restoring $appPrevDir -> $appDir after mid-swap failure..."
+            Invoke-DirectorySwapOpWithRetry -Label "catch restore app-prev -> app" -RootPath $DataRoot -Operation {
+                Move-Item -LiteralPath $appPrevDir -Destination $appDir
+            }
+        } catch {
+            Write-UpdaterLog "ERROR: Could not restore $appPrevDir to ${appDir}: $($_.Exception.Message)"
+        }
+    }
+    if ($script:ServerStoppedForSwap -and (Test-Path -LiteralPath (Join-Path $appDir "portal\api\dist\main.js"))) {
+        try {
+            Write-UpdaterLog "Restarting FullMagValid-Server after failed update so Hub stays online..."
+            Start-ScheduledTask -TaskName "FullMagValid-Server"
+            $recoveredOk = Wait-LocalHealth -Port $script:InternalPort -MaxSeconds 20
+            Write-UpdaterLog "Post-failure FullMagValid-Server recovery healthcheck: recoveredOk=$recoveredOk"
+        } catch {
+            Write-UpdaterLog "ERROR: Could not restart FullMagValid-Server after failure: $($_.Exception.Message)"
+        }
+    }
     if (Test-Path -LiteralPath $appNextDir) {
         Remove-Item -Recurse -Force -LiteralPath $appNextDir -ErrorAction SilentlyContinue
     }

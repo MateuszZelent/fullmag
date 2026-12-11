@@ -542,4 +542,39 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("prevents Caddy from locking app/ CWD and enforces swap retry + failure restart recovery in Windows Hub scripts", () => {
+    const hereDir = path.dirname(fileURLToPath(import.meta.url));
+    const installPs1 = readFileSync(path.resolve(hereDir, "../../../deploy/windows/install-hub.ps1"), "utf8");
+    const updatePs1 = readFileSync(path.resolve(hereDir, "../../../deploy/windows/update-hub.ps1"), "utf8");
+
+    // Caddy must never use $appDir as WorkingDirectory (Windows denies Move-Item on a directory held as CWD).
+    const caddyStartLine = installPs1.split(/\r?\n/).find((line) => line.includes("caddyExeEsc") && line.includes("Start-Process"));
+    assert.ok(caddyStartLine, "expected Start-Process line for caddy.exe in install-hub.ps1");
+    assert.match(caddyStartLine, /-WorkingDirectory\s+'\$dataRootEsc'/);
+    assert.doesNotMatch(caddyStartLine, /-WorkingDirectory\s+'\$appDirEsc'/);
+
+    // update-hub.ps1 must self-heal legacy run-caddy.ps1 pointing at app/, wait for stopped server processes,
+    // retry transient NTFS directory-swap locks, and always restart FullMagValid-Server in catch on failure.
+    assert.match(updatePs1, /function\s+Repair-CaddyWorkingDirectory\b/);
+    assert.match(updatePs1, /function\s+Invoke-DirectorySwapOpWithRetry\b/);
+    assert.match(updatePs1, /Wait-Process\b/);
+    assert.match(updatePs1, /run-server\.ps1/);
+    assert.match(updatePs1, /\$script:ServerStoppedForSwap\s*=\s*\$true/);
+
+    const finallyIdx = updatePs1.lastIndexOf("\n} finally {");
+    const catchIdx = updatePs1.lastIndexOf("\n} catch {", finallyIdx);
+    assert.ok(catchIdx > 0 && finallyIdx > catchIdx, "expected top-level try/catch/finally structure in update-hub.ps1");
+    const catchBlock = updatePs1.slice(catchIdx, finallyIdx);
+    assert.match(
+      catchBlock,
+      /Start-ScheduledTask\s+-TaskName\s+"FullMagValid-Server"/,
+      "catch block must restart FullMagValid-Server if swap failed after stopping it (prevents HTTP 502 outage)",
+    );
+    assert.match(
+      catchBlock,
+      /\$script:SwappedPrevDir/,
+      "catch block must restore app-prev back to app if Move-Item app-next failed mid-swap",
+    );
+  });
 });
