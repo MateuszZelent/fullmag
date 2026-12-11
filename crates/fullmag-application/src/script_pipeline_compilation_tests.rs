@@ -781,7 +781,7 @@ fn spectral_pipeline_rejects_late_or_wrong_kind_floquet_sources() {
     )
     .unwrap_err()
     .to_string();
-    assert!(error.contains("earlier enabled authored source stage"), "{error}");
+    assert!(error.contains("stage 'orbit-stability' references forward source stage 'orbit-2a'"), "{error}");
 
     let mut wrong_kind = spectral_study_pipeline();
     if let Some(crate::script_stage_contract::StudyPipelineNode::Primitive { stage_kind, .. }) =
@@ -796,5 +796,5 @@ fn spectral_pipeline_rejects_late_or_wrong_kind_floquet_sources() {
     )
     .unwrap_err()
     .to_string();
-    assert!(error.contains("finite HBM S2 conservative 2A or driven 2B"), "{error}");
+    assert!(error.contains("source 'orbit-2a' does not identify an authored nonlinear_dispersion primitive"), "{error}");
 }

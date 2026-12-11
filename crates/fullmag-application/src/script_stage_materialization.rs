@@ -743,7 +743,7 @@ fn materialize_script_stages_with_stage_limit(
                 default_until_seconds,
                 &mut expansion_budget,
             )?;
-            validate_flat_floquet_orbit_sources(&materialized, Some(&document))?;
+            validate_floquet_orbit_sources(&materialized, Some(&document))?;
             for stage in &mut materialized {
                 configure_stage_output_storage(stage, output_storage.as_ref(), output_policy)?;
             }
@@ -767,7 +767,7 @@ fn materialize_script_stages_with_stage_limit(
         configure_stage_output_storage(&mut stage, output_storage.as_ref(), output_policy)?;
         resolve_stage_auto_sampling(&mut stage)?;
         let materialized = vec![stage];
-        validate_flat_floquet_orbit_sources(&materialized, None)?;
+        validate_floquet_orbit_sources(&materialized, None)?;
         return Ok(materialized);
     }
 
@@ -825,11 +825,11 @@ fn materialize_script_stages_with_stage_limit(
         bail!("authored stage '{id}' has no physical snapshot for its magnetization");
     }
     validate_antenna_equilibrium_dependencies(&materialized)?;
-    validate_flat_floquet_orbit_sources(&materialized, study_pipeline.as_ref())?;
+    validate_floquet_orbit_sources(&materialized, study_pipeline.as_ref())?;
     Ok(annotate_stage_transitions(materialized))
 }
 
-fn validate_flat_floquet_orbit_sources(
+fn validate_floquet_orbit_sources(
     stages: &[ResolvedScriptStage],
     pipeline: Option<&StudyPipelineDocument>,
 ) -> Result<()> {
@@ -1623,7 +1623,7 @@ fn materialize_study_pipeline(
     Ok(stages)
 }
 
-fn validate_pipeline_node_ids(
+pub(crate) fn validate_pipeline_node_ids(
     nodes: &[StudyPipelineNode],
     seen: &mut BTreeSet<String>,
 ) -> Result<()> {

@@ -9,7 +9,7 @@ use crate::script_stage_contract::{
     ResolvedScriptStage, ScriptExecutionConfig, ScriptExecutionStageAction, StageMagnetizationAssignments, StudyPipelineDocument, StudyPipelineNode, ScriptStageProvenance,
 };
 use crate::script_stage_materialization::{
-    materialize_script_stages_with_output_policy_bounded, StageOutputPolicy,
+    materialize_script_stages_with_output_policy_bounded, validate_pipeline_node_ids, StageOutputPolicy,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,18 +72,11 @@ pub fn materialize_script_pipeline_with_output_policy_bounded(
         .as_ref()
         .context("pipeline compilation requires an authored study_pipeline")?
         .clone();
+    validate_pipeline_node_ids(&authored_pipeline.nodes, &mut BTreeSet::new())?;
     let magnetization_assignments = authored_pipeline.magnetization_assignments_by_stage()?;
     let explicit = !config.stages.is_empty();
     let mut nodes = Vec::new();
     collect_node_bindings(&authored_pipeline.nodes, &[], true, &mut nodes);
-    let mut authored_ids = BTreeSet::new();
-    for node in &nodes {
-        if node.authored_step_id.trim().is_empty()
-            || !authored_ids.insert(node.authored_step_id.as_str())
-        {
-            bail!("study pipeline authored IDs must be nonempty and unique, including disabled nodes");
-        }
-    }
     if explicit { validate_physical_snapshot_coverage(&authored_pipeline, &nodes, &config)?; }
     let authored_pipeline_sha256 =
         fullmag_ir::canonical_ir_json_sha256(&serde_json::to_value(&authored_pipeline)?)?;
@@ -111,7 +104,6 @@ pub fn materialize_script_pipeline_with_output_policy_bounded(
             stage.ir.problem_meta.runtime_metadata.insert("stage_start_time_s".into(), serde_json::json!(start));
         }
     }
-    validate_floquet_orbit_sources(&authored_pipeline, &stages)?;
     let by_id: BTreeMap<_, _> = nodes
         .iter()
         .enumerate()
@@ -156,62 +148,6 @@ pub fn materialize_script_pipeline_with_output_policy_bounded(
         executions,
         magnetization_assignments,
     })
-}
-
-fn validate_floquet_orbit_sources(
-    document: &StudyPipelineDocument,
-    stages: &[ResolvedScriptStage],
-) -> Result<()> {
-    for (consumer_index, consumer) in stages.iter().enumerate() {
-        let fullmag_ir::StudyIR::FloquetStability { stability, .. } = &consumer.ir.study else {
-            continue;
-        };
-        let consumer_source = consumer
-            .provenance
-            .as_ref()
-            .context("floquet_stability must be inside an ordered authored study pipeline")?;
-        let source_id = stability.orbit_stage_id.as_str();
-        let prior_matches = stages[..consumer_index]
-            .iter()
-            .filter(|candidate| {
-                candidate
-                    .provenance
-                    .as_ref()
-                    .is_some_and(|source| source.authored_step_id == source_id)
-            })
-            .collect::<Vec<_>>();
-        if prior_matches.len() != 1 {
-            let exists_in_graph = stages.iter().any(|candidate| {
-                candidate
-                    .provenance
-                    .as_ref()
-                    .is_some_and(|source| source.authored_step_id == source_id)
-            });
-            bail!(
-                "floquet_stability stage '{}' must reference exactly one earlier enabled authored source stage '{source_id}' in this run; source_present={exists_in_graph}",
-                consumer_source.authored_step_id
-            );
-        }
-        let source_stage = prior_matches[0];
-        let Some(StudyPipelineNode::Primitive { stage_kind, .. }) =
-            authored_node(&document.nodes, source_id)
-        else {
-            bail!("floquet orbit source '{source_id}' must be an authored primitive stage");
-        };
-        if stage_kind != "nonlinear_dispersion"
-            || !matches!(
-                &source_stage.ir.study,
-                fullmag_ir::StudyIR::NonlinearDispersion { orbit, .. }
-                    if orbit.method == fullmag_ir::NonlinearOrbitMethodIR::HbmS2
-                        && matches!(orbit.regime,
-                            fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
-                                | fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc)
-            )
-        {
-            bail!("floquet orbit source '{source_id}' must be an earlier finite HBM S2 conservative 2A or driven 2B nonlinear_dispersion stage; TW Bloch stability requires a verified sideband provider");
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn read_physical_stage_start(problem: &fullmag_ir::ProblemIR) -> Result<f64> {
