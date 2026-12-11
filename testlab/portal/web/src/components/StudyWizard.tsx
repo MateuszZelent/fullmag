@@ -34,6 +34,8 @@ import type {
   StudySourceKind,
   StudyVariantConfigRecord,
 } from "@testlab/contracts";
+import PRESET_ANISENERGY_MX3 from "../../../../adapters/fullmag-scenarios/anisenergy-parity-convergence/reference.mx3?raw";
+import PRESET_ANISENERGY_PY from "../../../../adapters/fullmag-scenarios/anisenergy-parity-convergence/scenario.py?raw";
 import PRESET_REGIONAL_EXCHANGE_PY from "../../../../adapters/fullmag-scenarios/regional-exchange-spatial-convergence/scenario.py?raw";
 import PRESET_REGIONAL_EXCHANGE_OBSERVABLES_PY from "../../../../adapters/fullmag-scenarios/regional-exchange-spatial-convergence/observables.py?raw";
 import { testlabApi } from "../api/client";
@@ -82,76 +84,6 @@ m = uniform(0.8, 0.6, 0)
 
 Relax()
 Save(m)
-`;
-
-const PRESET_ANISENERGY_MX3 = `// MuMax3 canonical anisotropy energy conservation test (anisenergy.mx3)
-SetGridsize(32, 32, 1)
-SetCellsize(4e-9, 4e-9, 4e-9)
-
-Msat = 800e3
-Aex = 13e-12
-Ku1 = 5e5
-anisU = vector(0, 0, 1)
-EnableDemag = false
-
-// Stage 1: damped relaxation (alpha = 1)
-m = uniform(1, 0, 0.1)
-alpha = 1
-Run(1e-9)
-
-// Stage 2: reset magnetization & zero damping (alpha = 0)
-m = uniform(1, 0, 0.1)
-alpha = 0
-Run(1e-9)
-
-expect("energy_ratio_R", dE0/dE1, 0, 1e-6)
-`;
-
-const PRESET_ANISENERGY_PY = `"""Uniaxial Anisotropy Energy Conservation (canonical Fullmag Python DSL).
-
-Matches MuMax3 anisenergy.mx3 (32 x 32 x 1, 4 nm cells):
-- Stage 1: m = (1, 0, 0.1), alpha = 1.0, run 1 ns
-- Stage 2: reset m = (1, 0, 0.1), alpha = 0.0, run 1 ns
-"""
-
-import fullmag as fm
-
-DT = 20.0e-15
-
-study = fm.study("anisenergy_study")
-study.engine("fdm")
-study.device("gpu", precision="double")
-study.mode("strict")
-
-study.universe(
-    mode="manual",
-    size=(128.0e-9, 128.0e-9, 4.0e-9),
-    center=(0.0, 0.0, 0.0),
-    padding=(0.0, 0.0, 0.0),
-)
-study.cell(4.0e-9, 4.0e-9, 4.0e-9)
-
-film = study.geometry(fm.Box(128.0e-9, 128.0e-9, 4.0e-9), name="film")
-film.Ms = 800.0e3
-film.Aex = 13.0e-12
-film.Ku1 = 500.0e3
-film.anisU = (0.0, 0.0, 1.0)
-film.alpha = 1.0
-film.m = fm.init.UniformMagnetization((1.0, 0.0, 0.1))
-
-study.exchange()
-study.disable_demag()
-study.solver(integrator="rk4", fix_dt=DT)
-
-study.save("E_total", every=20.0e-12)
-study.save("E_ani", every=20.0e-12)
-study.save("m", every=20.0e-12)
-
-study.stages.add_run(1.0e-9, stage_id="stage_1_damped")
-
-film.m = fm.init.UniformMagnetization((1.0, 0.0, 0.1))
-film.alpha = 0.0
-study.stages.add_run(1.0e-9, stage_id="stage_2_undamped")
 `;
 
 type SweepPresetId = "single" | "dt_fs" | "nx_spatial";

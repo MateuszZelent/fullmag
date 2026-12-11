@@ -355,20 +355,17 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       assert.equal(anisBody.scenario.source_kind, "mx3");
       assert.equal(anisBody.scenario.study_family, "anisotropy_energy");
       const anisVariants = anisBody.scenario.latest_version.default_variants ?? [];
-      assert.equal(anisVariants.length, 4);
+      assert.equal(anisVariants.length, 5);
       assert.ok(anisVariants.some((v) => v.variant_id === "fdm-cpu-fp64" && v.spec.device === "cpu" && v.spec.precision === "double"));
       assert.ok(anisVariants.some((v) => v.variant_id === "fdm-gpu-fp64" && v.spec.device === "gpu" && v.spec.precision === "double"));
       assert.ok(anisVariants.some((v) => v.variant_id === "fdm-gpu-fp32" && v.spec.device === "gpu" && v.spec.precision === "single"));
-      assert.ok(
-        anisVariants.some(
-          (v) =>
-            v.variant_id === "fem-gpu-fp64-robin" &&
-            v.spec.discretization === "fem" &&
-            v.spec.device === "gpu" &&
-            v.spec.fem_demag === "poisson_robin" &&
-            v.spec.fem_airbox?.boundary === "poisson_robin",
-        ),
-      );
+      for (const device of ["cpu", "gpu"]) {
+        const variant = anisVariants.find((v) => v.variant_id === `fem-${device}-fp64`);
+        assert.equal(variant?.spec.discretization, "fem");
+        assert.equal(variant?.spec.device, device);
+        assert.equal(variant?.spec.precision, "double");
+        assert.ok(!variant?.spec.fem_demag && !variant?.spec.fem_airbox);
+      }
 
       const anisFilesRes = await fetch(
         `${baseUrl}/api/versions/${encodeURIComponent(anisBody.scenario.latest_version_id)}/files`,
@@ -384,8 +381,9 @@ describe("FullMagValid v3 HTTP API: Planner Matrix, .mx3 Translation, Package Fi
       );
       assert.equal(anisMx3Res.status, 200);
       const anisMx3Body = (await anisMx3Res.json()) as { file: { content: string } };
-      assert.match(anisMx3Body.file.content, /SetGridsize\(32,\s*32,\s*1\)/);
-      assert.match(anisMx3Body.file.content, /expect\("energy_ratio_R",\s*dE0\/dE1,\s*0,\s*1e-6\)/);
+      assert.match(anisMx3Body.file.content, /SetGridsize\(32,\s*10,\s*2\)/i);
+      assert.match(anisMx3Body.file.content, /SetCellsize\(1e-9,\s*2e-9,\s*3e-9\)/i);
+      assert.match(anisMx3Body.file.content, /expect\("energy_ratio_R",\s*abs\(dE0\/dE1\),\s*0,\s*1e-6\)/);
 
       const anisPyRes = await fetch(
         `${baseUrl}/api/versions/${encodeURIComponent(anisBody.scenario.latest_version_id)}/files/scenario.py`,

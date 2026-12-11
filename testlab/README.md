@@ -44,6 +44,48 @@ node testlab/deploy/verify-stage2-e2e.mjs
 docker exec -i testlab-portal-1 env TESTLAB_URL=http://127.0.0.1:8080 TESTLAB_CLI_PATH=/app/authoring/cli/dist/cli.js node --input-type=module - < testlab/deploy/verify-stage3-e2e.mjs
 ```
 
+## Odbiór przypadku anisenergy
+
+Katalog i kreator korzystają z jednego [pakietu](adapters/fullmag-scenarios/anisenergy-parity-convergence/).
+Punktem odniesienia jest `external_solvers/3/test/anisenergy.mx3` z podmodułu
+`899177ce99b1d2c24e8166f0f5a90bf7ab0f40a6`, od ustawienia siatki po końcowe `expect`.
+Obowiązują [energia anizotropii jednoosiowej](../docs/physics/0402-uniaxial-anisotropy.md)
+i [równanie LLG](../docs/physics/0200-llg-exchange-reference-engine.md).
+
+W obu etapach `scenario.py` definiuje w `study` ten sam prostopadłościan 32 × 20 × 6 nm.
+Siatka FDM ma 32 × 10 × 2 komórki o wymiarach 1 × 2 × 3 nm. FEM dyskretyzuje tę samą
+objętość. Pole rozmagnesowania i pole zewnętrzne są wyłączone. Wymiana jest aktywna.
+Test `scripts/test_fullmagvalid_anisenergy.py` sprawdza `study.to_ir` dla obu etapów.
+
+| Wejście skalarne lub wektorowe DSL | Wartość w SI | ProblemIR |
+|---|---|---|
+| film.Ms | $10^6\,\mathrm{A\,m^{-1}}$ | materials[].saturation_magnetisation |
+| film.Aex | $10^{-11}\,\mathrm{J\,m^{-1}}$ | materials[].exchange_stiffness |
+| film.Ku1, film.anisU | $10^6\,\mathrm{J\,m^{-3}}$, $(0,0,1)$, jednostka $1$ | materials[].uniaxial_anisotropy, anisotropy_axis |
+| film.alpha | kolejno $1$ i $0$, jednostka $1$ | materials[].damping |
+| film.m | kierunek $(1,0,0.1)$ normalizowany do długości $1$ | magnets[].initial_magnetization |
+| study.cell | $(1,2,3)\times10^{-9}\,\mathrm{m}$ | backend_policy.discretization_hints.fdm.cell |
+| study.solver, study.save | RK4, domyślnie $2\times10^{-14}\,\mathrm{s}$, energia co $10^{-12}\,\mathrm{s}$ | study.dynamics, study.sampling |
+
+Kryterium `energy_ratio_R` wymaga dwóch odrębnych wykonań po $10^{-9}\,\mathrm{s}$
+i jawnego resetu. W każdym etapie porównaj tłumienie z planem natywnym, a stan początkowy
+z próbką magnetyzacji w czasie lokalnym zero. Zachowaj osobno koniec pierwszego etapu
+i początek drugiego. Cztery wartości `E1_0`, `E1_1`, `E2_0`, `E2_1` to skończone energie
+całkowite w $\mathrm{J}$ na początku i końcu kolejnych etapów.
+Różnice `dE1` i `dE0` oznaczają energię końcową pomniejszoną o początkową przy danym tłumieniu.
+
+Przed dzieleniem wymagaj spadku energii przy tłumieniu większego od progu zaokrągleń.
+Przyjęty margines wynosi 64 odstępy od jedności do następnej liczby w danej precyzji,
+pomnożone przez większą z energii bezwzględnych pierwszego etapu i skalę anizotropii
+$3.84\times10^{-18}\,\mathrm{J}$ (stała anizotropii razy objętość).
+Margines chroni przed dzieleniem przez resztę numeryczną przy niemal stałej energii.
+O zaliczeniu decyduje osobna asercja `abs(dE0/dE1) <= 1e-6` (jednostka $1$).
+Wierność wejść, błąd fazy i zbieżność czasowa to odrębne wyniki.
+
+Kandydatami są FDM CPU FP64, FDM GPU FP64 i FP32 oraz FEM CPU i GPU FP64.
+Każdy wariant wymaga potwierdzenia przez planner i własnego wyniku z urządzeniem,
+precyzją i identyfikatorem wykonania. Sam wpis w katalogu nie kwalifikuje żadnej ścieżki.
+
 ## Struktura katalogów
 
 - `contracts/` — schemat `scenario-v1.schema.json` (`testlab/v1`), walidacja `mode`/`ui_scope`, kanoniczny serializator `scenario.yaml`, typy pakietów, artefaktów, uzgodnień i `result.json`
