@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
+#include <exception>
 #include <cstdio>
 #include <vector>
 
@@ -49,6 +51,69 @@ bool evaluate_static_field(
         }
     }
     return true;
+}
+
+struct FixedQExchange {
+    double carrier_k0_rad_per_m = 0.0;
+    double stiffness_a_m = 0.0;
+};
+
+bool evaluate_fixed_q_exchange(
+    void *user_context,
+    double modulation_q_rad_per_m,
+    std::size_t phase_count,
+    std::size_t spin_count,
+    const double *phase_rad,
+    const std::complex<double> *magnetization_aos,
+    std::complex<double> *effective_field_aos,
+    char *error_message,
+    std::size_t error_capacity) noexcept
+{
+    const auto fail = [&](const char *message) {
+        if (error_message != nullptr && error_capacity != 0u) {
+            std::snprintf(error_message, error_capacity, "%s", message);
+        }
+        return false;
+    };
+    const auto *exchange = static_cast<const FixedQExchange *>(user_context);
+    if (exchange == nullptr || phase_rad == nullptr || magnetization_aos == nullptr ||
+        effective_field_aos == nullptr || spin_count != 1u || phase_count < 3u ||
+        phase_count % 2u == 0u || !std::isfinite(modulation_q_rad_per_m)) {
+        return fail("fixed-Q test exchange received an invalid batch");
+    }
+    try {
+        std::fill_n(effective_field_aos, phase_count * spin_count * 3u,
+                    std::complex<double>{});
+        const int half = static_cast<int>(phase_count / 2u);
+        const double inverse_count = 1.0 / static_cast<double>(phase_count);
+        for (int harmonic = -half; harmonic <= half; ++harmonic) {
+            std::array<std::complex<double>, 2> coefficient{};
+            for (std::size_t phase = 0u; phase < phase_count; ++phase) {
+                const auto twiddle = std::exp(std::complex<double>(
+                    0.0, -static_cast<double>(harmonic) * phase_rad[phase]));
+                for (std::size_t component = 0u; component < 2u; ++component) {
+                    coefficient[component] += inverse_count * twiddle *
+                        magnetization_aos[3u * phase + component];
+                }
+            }
+            const double kappa = modulation_q_rad_per_m +
+                static_cast<double>(harmonic) * exchange->carrier_k0_rad_per_m;
+            const double multiplier = exchange->stiffness_a_m * kappa * kappa;
+            for (std::size_t phase = 0u; phase < phase_count; ++phase) {
+                const auto reconstruction = std::exp(std::complex<double>(
+                    0.0, static_cast<double>(harmonic) * phase_rad[phase]));
+                for (std::size_t component = 0u; component < 2u; ++component) {
+                    effective_field_aos[3u * phase + component] +=
+                        multiplier * coefficient[component] * reconstruction;
+                }
+            }
+        }
+        return true;
+    } catch (const std::exception &) {
+        return fail("fixed-Q test exchange allocation failed");
+    } catch (...) {
+        return fail("fixed-Q test exchange failed");
+    }
 }
 
 std::vector<double> circular_orbit(double cone_angle_rad)
@@ -143,6 +208,80 @@ bool autonomous_orbit_has_explicit_goldstone_mode()
     return passed;
 }
 
+bool fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma()
+{
+    using namespace fullmag::fem::nonlinear;
+    constexpr std::size_t phase_count = 9u;
+    constexpr double gamma = 1.0;
+    constexpr double omega = 10.0;
+    constexpr double carrier_k0 = 0.2;
+    constexpr double stiffness = 1.0;
+    constexpr double nonzero_q = 3.0;
+    std::array<double, phase_count> phases{};
+    std::vector<double> orbit(3u * phase_count);
+    for (std::size_t phase = 0u; phase < phase_count; ++phase) {
+        phases[phase] = kTwoPi * static_cast<double>(phase) /
+            static_cast<double>(phase_count);
+        orbit[3u * phase + 2u] = 1.0;
+    }
+    const double alpha[1]{0.0};
+    StaticField base_field{{0.0, 0.0, 0.0}};
+    FixedQExchange exchange{carrier_k0, stiffness};
+
+    const auto solve_at_q = [&](double q, FloquetHillResult &result,
+                                std::array<char, 512> &error) {
+        FloquetHillProblem problem{};
+        problem.spin_count = 1u;
+        problem.phase_count = phase_count;
+        problem.hill_harmonics = 1u;
+        problem.num_exponents = 2u;
+        problem.phase_rad = phases.data();
+        problem.orbit_m_aos = orbit.data();
+        problem.alpha_by_spin = alpha;
+        problem.gamma0_m_per_a_s = gamma;
+        problem.angular_frequency_rad_s = omega;
+        problem.orbit_kind = FloquetHillOrbitKind::conservative_2a;
+        problem.field = {&base_field, evaluate_static_field};
+        problem.fixed_q_bloch = true;
+        problem.modulation_q_rad_per_m = q;
+        problem.bloch_field = {&exchange, evaluate_fixed_q_exchange};
+        return solve_floquet_hill(problem, &result, error.data(), error.size());
+    };
+
+    FloquetHillResult gamma_result{};
+    std::array<char, 512> gamma_error{};
+    const auto gamma_status = solve_at_q(0.0, gamma_result, gamma_error);
+    FloquetHillResult finite_q_result{};
+    std::array<char, 512> finite_q_error{};
+    const auto finite_q_status = solve_at_q(nonzero_q, finite_q_result, finite_q_error);
+    bool passed = true;
+    passed &= check(gamma_status == FloquetHillStatus::success, gamma_error.data());
+    passed &= check(finite_q_status == FloquetHillStatus::success,
+                    finite_q_error.data());
+    passed &= check(gamma_result.replica_shift_relative_error == -1.0 &&
+                    !gamma_result.replica_shift_valid,
+                    "fixed-Q TW spectra must mark same-Q replica-shift certification inapplicable");
+    passed &= check(gamma_result.goldstone_checked && gamma_result.goldstone_valid,
+                    "fixed-Q 2A at Gamma must retain the autonomous Goldstone check");
+    passed &= check(!finite_q_result.goldstone_checked,
+                    "nonzero-Q fixed-Q modes must not receive the Gamma Goldstone check");
+    passed &= check(gamma_result.field_sample_count == 153u &&
+                    finite_q_result.field_sample_count == 153u,
+                    "fixed-Q certificate must count the base field plus K and K+1 harmonic columns");
+    const double expected_imaginary = gamma * stiffness * nonzero_q * nonzero_q;
+    passed &= check(finite_q_result.exponents_s_inv.size() == 2u &&
+                    std::abs(std::abs(finite_q_result.exponents_s_inv[0].imag()) -
+                             expected_imaginary) < 1.0e-8 &&
+                    std::abs(std::abs(finite_q_result.exponents_s_inv[1].imag()) -
+                             expected_imaginary) < 1.0e-8,
+                    "fixed-Q spectrum must retain the raw sideband-zero exponents at nonzero Q");
+    if (!passed) {
+        report_diagnostics("fixed-Q TW-Bloch", finite_q_status,
+                           finite_q_result, finite_q_error.data());
+    }
+    return passed;
+}
+
 bool driven_lab_phase_orbit_does_not_claim_goldstone()
 {
     using namespace fullmag::fem::nonlinear;
@@ -210,7 +349,9 @@ int main(int argc, char **argv)
     }
     const bool autonomous_passed = autonomous_orbit_has_explicit_goldstone_mode();
     const bool driven_passed = driven_lab_phase_orbit_does_not_claim_goldstone();
-    return autonomous_passed && driven_passed ? 0 : 1;
+    const bool fixed_q_passed =
+        fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma();
+    return autonomous_passed && driven_passed && fixed_q_passed ? 0 : 1;
 #else
     (void)argc;
     (void)argv;

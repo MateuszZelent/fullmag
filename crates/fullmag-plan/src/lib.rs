@@ -305,11 +305,18 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         errors.push("automatic mesh preparation requires FEM execution".to_string());
     }
 
-    if let StudyIR::FloquetStability { stability, .. } = &problem.study {
-        if stability.modulation_q_grid.as_slice() != &[[0.0; 3]] {
-            errors.push("floquet_stability finite HBM requires the single Q=0 sector; fallback=none".into());
+    let tw_bloch_floquet = if let StudyIR::FloquetStability { stability, .. } = &problem.study {
+        let is_tw = stability.orbit_method
+            == Some(fullmag_ir::NonlinearOrbitMethodIR::TwBlochS2);
+        if stability.modulation_q_grid.iter().flatten().any(|q| *q != 0.0) && !is_tw {
+            errors.push(
+                "floquet_stability nonzero Q requires a tw_bloch_s2 source; fallback=none".into(),
+            );
         }
-    }
+        is_tw
+    } else {
+        false
+    };
     if floquet_stability || dispersive_nep {
         let study = if floquet_stability { "floquet_stability" } else { "dispersive_nep" };
         if resolved_backend != BackendTarget::Fem || util::runtime_requests_cuda(problem) {
@@ -392,6 +399,13 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
 
     if !errors.is_empty() {
         return Err(PlanError { reasons: errors });
+    }
+    if tw_bloch_floquet {
+        return Err(PlanError {
+            reasons: vec![
+                "tw_bloch_s2 Floquet planning requires the compiled source stage's exact FEM waveguide plan; standalone planning will not generate an unrelated 3D mesh".into(),
+            ],
+        });
     }
     mtj::validate_mtj_problem_legality(
         problem,

@@ -41,6 +41,20 @@ struct FloquetHillFieldCallback {
         std::size_t error_capacity) noexcept = nullptr;
 };
 
+struct FloquetHillBlochFieldCallback {
+    void *user_context = nullptr;
+    bool (*evaluate_batch)(
+        void *user_context,
+        double modulation_q_rad_per_m,
+        std::size_t phase_count,
+        std::size_t spin_count,
+        const double *phase_rad,
+        const std::complex<double> *magnetization_aos,
+        std::complex<double> *effective_field_aos,
+        char *error_message,
+        std::size_t error_capacity) noexcept = nullptr;
+};
+
 struct FloquetHillProblem {
     std::size_t spin_count = 0;
     std::size_t phase_count = 0;
@@ -75,6 +89,14 @@ struct FloquetHillProblem {
     void *interrupt_user_context = nullptr;
     bool (*should_interrupt)(void *user_context) noexcept = nullptr;
     FloquetHillFieldCallback field{};
+
+    // Fixed-Q traveling-wave Bloch mode. This route uses a genuinely complex
+    // periodic perturbation and a sideband-aware field callback. At fixed Q,
+    // K/K+1 comparison is on raw exponents/vectors; no same-Q Floquet replica
+    // shift or conjugate partner is assumed.
+    bool fixed_q_bloch = false;
+    double modulation_q_rad_per_m = 0.0;
+    FloquetHillBlochFieldCallback bloch_field{};
 };
 
 struct FloquetHillResult {
@@ -104,8 +126,10 @@ struct FloquetHillResult {
     // -1 when no autonomous 2A Goldstone check is applicable.
     double goldstone_multiplier_distance = -1.0;
 
-    // Exponents are returned in the principal Floquet strip
-    // [-omega/2, omega/2); multipliers are exp(2*pi*mu/omega).
+    // Legacy Q=0 results use the principal Floquet strip [-omega/2, omega/2).
+    // Fixed-Q Bloch results retain raw exponents because temporal sideband
+    // shifts change the physical Q when the carrier k0 is nonzero. Multipliers
+    // are exp(2*pi*mu/omega) in both routes.
     std::vector<std::complex<double>> exponents_s_inv;
     std::vector<std::complex<double>> multipliers;
 };

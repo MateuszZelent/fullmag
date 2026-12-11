@@ -179,6 +179,8 @@ from fullmag.model.study import (
     FloquetStability,
     NonlinearDispersion,
     NonlinearFrequencyResponse,
+    _normalize_floquet_modulation_q_grid,
+    _validate_floquet_waveguide_q_grid,
     PalcContinuationPolicy,
     WaveguideOrbit,
     FieldOrientation,
@@ -4223,6 +4225,7 @@ class NonlinearFrequencyResponseStageSpec:
 @dataclass(frozen=True, slots=True)
 class FloquetStabilityStageSpec:
     orbit_stage_id: str
+    orbit_method: Literal["hbm_s2", "tw_bloch_s2"]
     arc_step_selector: Literal["last", "all"] | Sequence[int] = "last"
     modulation_q_grid: Sequence[Sequence[float]] = ((0.0, 0.0, 0.0),)
     hill_harmonics: int = 5
@@ -6765,11 +6768,28 @@ class StudyStagesBuilder:
             raise ValueError(
                 "orbit_stage_id must reference a nonlinear periodic-orbit stage (Tier 2A or 2B)"
             )
+        orbit_study = orbit_stage.problem.study
+        orbit_method = (
+            "tw_bloch_s2"
+            if isinstance(orbit_study, NonlinearDispersion) and orbit_study.waveguide is not None
+            else "hbm_s2"
+        )
+        q_grid = _normalize_floquet_modulation_q_grid(modulation_q_grid)
+        has_nonzero_q = any(value != 0.0 for vector in q_grid for value in vector)
+        if has_nonzero_q and orbit_method != "tw_bloch_s2":
+            raise ValueError(
+                "nonzero modulation_q_grid requires a conservative tw_bloch_s2 source orbit"
+            )
+        if orbit_method == "tw_bloch_s2":
+            assert isinstance(orbit_study, NonlinearDispersion)
+            assert isinstance(orbit_study.waveguide, Mapping)
+            _validate_floquet_waveguide_q_grid(q_grid, orbit_study.waveguide)
         return self.add_stage(
             FloquetStabilityStageSpec(
                 orbit_stage_id=normalized_orbit_stage_id,
+                orbit_method=orbit_method,
                 arc_step_selector=arc_step_selector,
-                modulation_q_grid=modulation_q_grid,
+                modulation_q_grid=q_grid,
                 hill_harmonics=hill_harmonics,
                 num_exponents=num_exponents,
                 goldstone_multiplier_tol=goldstone_multiplier_tol,
@@ -13032,6 +13052,7 @@ def _build_problem(
         study = FloquetStability(
             dynamics=dynamics or LLG(),
             orbit_stage_id=floquet_stability_spec.orbit_stage_id,
+            orbit_method=floquet_stability_spec.orbit_method,
             arc_step_selector=floquet_stability_spec.arc_step_selector,
             modulation_q_grid=floquet_stability_spec.modulation_q_grid,
             hill_harmonics=floquet_stability_spec.hill_harmonics,

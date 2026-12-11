@@ -3377,11 +3377,12 @@ def _apply_stage(
             rendered_fields={
                 "integrator", "fixed_timestep", "adaptive_timestep", "until_seconds",
                 "relax_algorithm", "torque_tolerance", "energy_tolerance", "max_steps",
-                "orbit_stage_id", "arc_step_selector", "modulation_q_grid",
+                "orbit_stage_id", "orbit_method", "arc_step_selector", "modulation_q_grid",
                 "hill_harmonics", "num_exponents", "goldstone_multiplier_tol",
             },
         )
         orbit_stage_id = _text(stage.get("orbit_stage_id"))
+        authored_orbit_method = _text(stage.get("orbit_method"))
         if not orbit_stage_id:
             raise ValueError(
                 f"SceneDocument stages[{index}] floquet_stability requires orbit_stage_id"
@@ -3410,6 +3411,33 @@ def _apply_stage(
                     f"SceneDocument stages[{index}] floquet_stability has invalid goldstone_multiplier_tol"
                 )
             kwargs["goldstone_multiplier_tol"] = tolerance
+        if authored_orbit_method not in (None, "", "tw_bloch_s2"):
+            raise ValueError(
+                f"SceneDocument stages[{index}] Floquet orbit_method is unsupported"
+            )
+        source_stage = next(
+            (
+                candidate
+                for candidate in world._state._declared_stages
+                if candidate.stage_id == orbit_stage_id
+            ),
+            None,
+        )
+        if source_stage is None:
+            raise ValueError(
+                f"SceneDocument stages[{index}] floquet_stability source stage was not declared earlier"
+            )
+        source_study = source_stage.problem.study
+        expected_orbit_method = (
+            "tw_bloch_s2"
+            if isinstance(source_study, world.NonlinearDispersion)
+            and source_study.waveguide is not None
+            else "hbm_s2"
+        )
+        if authored_orbit_method and authored_orbit_method != expected_orbit_method:
+            raise ValueError(
+                f"SceneDocument stages[{index}] orbit_method does not match the compiled source stage"
+            )
         _apply_solver(study, stage)
         study.stages.add_floquet_stability(**kwargs)
         return

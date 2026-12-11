@@ -31,7 +31,16 @@ T(\omega)\psi=0,\qquad
 T(\omega)=Z_m(\omega)-K_{qu}Z_u(\omega)^{-1}K_{uq}.
 ```
 
-Część urojona $\operatorname{Im}\omega>0$ oznacza zanik amplitudy. Rozwiązanie przy biegunie $Z_u^{-1}$ lub z zerowym śladem magnetycznym wymaga osobnego traktowania. Operator $T$ oraz zrekonstruowane sprzężone równania muszą przejść niezależne kontrole rezyduum.
+Dla komórki periodycznej wektor $\mathbf k$ jest rzeczywisty i leży w podprzestrzeni osi periodycznych. Obwiednie magnetyczna i sprężysta spełniają periodyczne więzy węzłowe, a pole fizyczne otrzymujemy po pomnożeniu przez $\exp(-\mathrm i\mathbf k\cdot\mathbf r)$. W słabych formach obu przestrzeni używamy operatora
+
+```{math}
+:label: dispersive-bloch-gradient
+\mathcal D_{\mathbf k}\varphi=\nabla\varphi-\mathrm i\mathbf k\,\varphi.
+```
+
+Zespolone sprzężenie funkcji testowych obowiązuje również w blokach mieszanych. Wszystkie bloki układu i operator Schura odnoszą się do tego samego $\mathbf k$. Statyczny stan $(\mathbf m_0,\mathbf u_0)$ jest stanem komórki w sektorze $\mathbf k=0$, a jego przemieszczenie jest przypięte do certyfikatu równowagi. Wybranie $\mathbf k$ dotyczy wyłącznie małych zaburzeń. Rzeczywista reprezentacja blokowa zachowuje zespolony ołówek. Wektory z EPS są rzutowane na fizyczny sektor zespolony przed oceną dodatniej częstości i certyfikacją Schura.
+
+Część urojona $\operatorname{Im}\omega>0$ oznacza zanik amplitudy. Rozwiązanie przy biegunie $Z_u^{-1}$ lub z zerowym śladem magnetycznym wymaga osobnego traktowania. Operator $T$ oraz zrekonstruowane sprzężone równania muszą przejść niezależne kontrole rezyduum. Rezyduum akustyczne normujemy przez sumę iloczynów norm bloków $K_{uu}$, $\omega D_{uu}$, $\omega^2 M_{uu}$ z normą $u$ oraz bloków sprzężenia z normą $\psi$. Taka skala obowiązuje również wtedy, gdy symetria modu sprawia, że $K_{uq}\psi$ znika.
 
 Jeżeli $B$ jest numerycznym przybliżeniem $Z_u^{-1}$ i $\|I-Z_uB\|_F<1$,
 szereg Neumanna ogranicza normę odwrotności przez
@@ -46,6 +55,12 @@ i uwzględnia błąd zaokrąglenia FP64 przy odrzucaniu punktów blisko bieguna.
 | $Z_m$ | Impedancja magnetyczna. | $\mathrm{J}$ |
 | $Z_u$ | Impedancja mechaniczna. | $\mathrm{N\,m^{-1}}$ |
 | $\omega$ | Zespolona częstość. | $\mathrm{s^{-1}}$ |
+| $\mathbf k$ | Wektor falowy Blocha. | $\mathrm{rad\,m^{-1}}$ |
+| $\mathbf r$ | Położenie w komórce. | $\mathrm m$ |
+| $\varphi$ | Skalarna funkcja bazowa obwiedni. | $1$ |
+| $\mathcal D_{\mathbf k}\varphi$ | Gradient funkcji bazowej z fazą Blocha. | $\mathrm{m^{-1}}$ |
+| $\mathbf m_0$ | Magnetyzowanie jednostkowe w równowadze. | $1$ |
+| $\mathbf u_0$ | Przemieszczenie statyczne w komórce. | $\mathrm m$ |
 | $\psi$ | Magnetyzowanie styczne. | $1$ |
 | $u$ | Przemieszczenie. | $\mathrm{m}$ |
 | $T$ | Magnetyczny operator NEP po eliminacji. | $\mathrm{J}$ |
@@ -60,18 +75,18 @@ i uwzględnia błąd zaokrąglenia FP64 przy odrzucaniu punktów blisko bieguna.
 
 (assumptions-and-validity)=
 
-Domena sprężysta jest skończona i dyskretyzowana na tej samej siatce FEM. Obowiązują warunki mechaniczne zapisane w studium, sprzężenie magnetosprężyste i statyczny stan równowagi. Małe amplitudy magnetyczne i sprężyste definiują ważność modelu.
+Domena sprężysta jest dyskretyzowana na tej samej siatce FEM. Model może mieć skończoną geometrię w trzech osiach lub skończoną grubość i periodyczność na wybranych osiach kartezjańskich. Obowiązują warunki mechaniczne zapisane w studium, sprzężenie magnetosprężyste i statyczny stan równowagi. Małe amplitudy magnetyczne i sprężyste definiują ważność modelu.
 
 (python-api)=
 
-`study.stages.add_dispersive_nep` przyjmuje `frequency_min_hz`, `frequency_max_hz`, `equilibrium_source`, `provider="finite_elastic_slab"` i `engine="slepc_real_eps_rational"`. Warunki mechaniczne, parametry tłumienia oraz materiały pozostają częścią modelu FEM.
+`study.stages.add_dispersive_nep` przyjmuje `frequency_min_hz`, `frequency_max_hz`, `equilibrium_source`, `provider="finite_elastic_slab"` i `engine="slepc_real_eps_rational"`. Warunki mechaniczne, parametry tłumienia oraz materiały są częścią modelu FEM. W modelu okresowym należy zadeklarować siatkę PBC i mechaniczny `Periodic(pair_id)` dla tych samych szwów. Etap przyjmuje pojedynczy wektor. W komórce okresowej użyj `equilibrium_source="provided"` i pliku przemieszczeń z przypiętą sumą SHA-256. Ten sam stan równowagi można podać w etapach dla kolejnych wektorów.
 
 | Parametr | Typ | Domyślnie | SI | Walidacja | Znaczenie | Realizacja | IR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | StudyStagesBuilder.add_dispersive_nep.equilibrium_source | str | relax | $1$ | relax albo provided z certyfikatem u0. | Źródło równowagi. | FEM CPU P1 FP64 | study.equilibrium_source |
 | StudyStagesBuilder.add_dispersive_nep.frequency_min_hz | float | required | $\mathrm{Hz}$ | Skończone 0 < min < max. | Dolna granica okna. | FEM CPU P1 FP64 | study.frequency_min_hz |
 | StudyStagesBuilder.add_dispersive_nep.frequency_max_hz | float | required | $\mathrm{Hz}$ | Skończone min < max i reprezentowalne 2π max. | Górna granica okna. | FEM CPU P1 FP64 | study.frequency_max_hz |
-| StudyStagesBuilder.add_dispersive_nep.k_vector | Sequence[float] | (0, 0, 0) | $\mathrm{rad\,m^{-1}}$ | Dokładnie k=0 w tym torze. | Sektor przestrzenny. | FEM CPU P1 FP64 | study.k_vector |
+| StudyStagesBuilder.add_dispersive_nep.k_vector | Sequence[float] | (0, 0, 0) | $\mathrm{rad\,m^{-1}}$ | Skończony wektor. Niezerowe składowe wymagają rozpoznanej osi okresowej komórki. | Sektor przestrzenny. | FEM CPU P1 FP64 | study.k_vector |
 | StudyStagesBuilder.add_dispersive_nep.provider | str | finite_elastic_slab | $1$ | finite_elastic_slab. | Model dyspersyjny. | FEM CPU P1 FP64 | study.provider |
 | StudyStagesBuilder.add_dispersive_nep.engine | str | auto | $1$ | auto albo slepc_real_eps_rational. | Wybór algorytmu. | FEM CPU P1 FP64 | study.engine |
 | StudyStagesBuilder.add_dispersive_nep.max_candidates | int | 24 | $1$ | 1..256. | Limit kandydatów spektralnych. | FEM CPU P1 FP64 | study.max_candidates |
@@ -79,7 +94,8 @@ Domena sprężysta jest skończona i dyskretyzowana na tej samej siatce FEM. Obo
 | StudyStagesBuilder.add_dispersive_nep.min_magnetic_participation | float | 1e-08 | $1$ | (0, 1]. | Minimalny udział energii magnetycznej. | FEM CPU P1 FP64 | study.min_magnetic_participation |
 | StudyStagesBuilder.add_dispersive_nep.equilibrium_mechanics | EquilibriumMechanicalState \| None | None | $1$ | Certyfikat u0 z SHA-256 dla provided. | Przypięty stan przemieszczeń. | FEM CPU P1 FP64 | equilibrium_mechanical_state |
 
-Przykład [fem_dispersive_nep_slab.py](../../examples/fem_dispersive_nep_slab.py).
+Przykład skończonej geometrii [fem_dispersive_nep_slab.py](../../examples/fem_dispersive_nep_slab.py).
+W periodycznej geometrii użyj `study.pbc(x=True)` oraz `mechanical_bc.periodic(pair_id="x_faces")` przy szwie zgodnym z tą osią. Pakiet pól zawiera zespolone obwiednie w klasach periodycznych z odtworzeniem kolejności węzłów, wektor `k_vector_rad_per_m` i konwencję fazy.
 
 ```python
 """Passive damped YIG/GGG modes of a finite coupled FEM slab."""
@@ -164,7 +180,7 @@ study.stages.add_dispersive_nep(
 
 (round-trip-and-failure-semantics)=
 
-Jawna równowaga wymaga pliku przemieszczeń przypiętego przez SHA-256, deklarowanego rezyduum sprężystego oraz mierzonego testu magnetycznego momentu statycznego. Pochodzenie rezyduum sprężystego jest jawne w widmie. Źródło z relaksacji wymaga ukończonego etapu w tym samym przebiegu, rezyduum sprężystego zmierzonego przez solver i zapisu końcowego pola `u` w formacie migawki JSON. Wywołanie `study.save("u", every=...)` udostępnia tę migawkę w domyślnym profilu. Nieobsługiwane modele materiałowe, warunki przestrzenne lub metody zatrzymują planowanie albo obliczenie z określoną przyczyną.
+Jawna równowaga wymaga pliku przemieszczeń przypiętego przez SHA-256, deklarowanego rezyduum sprężystego oraz mierzonego testu magnetycznego momentu statycznego. Pochodzenie rezyduum sprężystego jest jawne w widmie. W skończonej geometrii źródło z relaksacji wymaga ukończonego etapu w tym samym przebiegu, rezyduum sprężystego zmierzonego przez solver i zapisu końcowego pola `u` w formacie migawki JSON. Wywołanie `study.save("u", every=...)` udostępnia tę migawkę w domyślnym profilu. Nieobsługiwane modele materiałowe, warunki przestrzenne lub metody zatrzymują planowanie albo obliczenie z określoną przyczyną.
 
 Żądanie urządzenia i metody (requested intent) pozostaje w metadanych. Zrealizowany tor (resolved execution) podaje backend, urządzenie i precyzję. Błędy walidacji (validation errors) wskazują wejście i przyczynę przerwania. Niedopuszczone kombinacje (unsupported combinations) są jawnie odrzucane.
 
@@ -180,9 +196,13 @@ Macierze pochodzą z `assemble_coupled_magnon_polaron_3d`. Niezależne rozwiąza
 
 Sprawdzamy częstości układu o znanych biegunach, wymuszając odrzucenie osobliwego bloku akustycznego i modów bez amplitudy magnetycznej. Dyskretyzacja FEM ma odtworzyć hybrydyzację i znak tłumienia. Test produkcyjny wiąże wynik z rzeczywistym planem, parametrami materiałów i przyjętą równowagą.
 
+W periodycznej płycie o skończonej grubości sprawdzamy rozszczepienie dwóch tłumionych modów z analitycznego równania magnetosprężystego w obu sektorach Blocha oraz rezonans przy Γ. Wszystkie próbki używają tego samego jawnego stanu równowagi. [fem_dispersive_nep_bloch_slab.py](../../examples/validation/fem_dispersive_nep_bloch_slab.py)
+
 (limitations)=
 
-FEM CPU używa skończonej pasywnej domeny sprężystej. Strumieniowa certyfikacja bieguna dopuszcza do 4096 swobodnych stopni przemieszczenia. Analityczna impedancja DtN ciągłego podłoża, prądy wirowe i porty radiacyjne mają inne funkcje operatorowe i wymagają osobnych realizacji. FDM CPU, FDM GPU i FEM GPU wymagają własnej kwalifikacji.
+Periodyczny tor FEM CPU P1 FP64 przyjmuje zgodne szwy magnetyczne i sprężyste oraz osie kartezjańskie. Klasy węzłów użyte w obu blokach muszą pokrywać się z klasami wyznaczonymi przez jawne pary siatki. Rozdzielony węzeł mechaniczny na szwie podlega odrzuceniu, gdy jednej parze siatki odpowiada kilka wierzchołków mechanicznych. Dla tej komórki wymagamy wyłączonej demagnetyzacji. Periodyczny stan sprężysty trzeba dostarczyć z zewnątrz, ponieważ relaksacja quasistatyczna FEM CPU nie obsługuje mechanicznych szwów periodycznych. Skończona geometria przy $\mathbf k=0$ zachowuje obsługiwany airbox Poissona. Sprawdzenie stanu statycznego w periodycznej geometrii obejmuje zgodność magnetyzacji i przemieszczenia na każdym szwie. Używa tolerancji $10^{-8}$ dla magnetyzowania jednostkowego i względnej tolerancji $10^{-8}$ względem największej składowej przemieszczenia. W tej samej klasie periodycznej składowe baz stycznych magnetyzowania muszą być zgodne z tolerancją bezwzględną $10^{-7}$.
+
+Liczba znalezionych kandydatów jest ograniczona deklarowanym oknem i budżetem solvera. Strumieniowa certyfikacja bieguna dopuszcza do 4096 swobodnych stopni przemieszczenia. Warunki dla separacji biegunów i rezyduum Schura dotyczą publikowanych modów. Pasywny model obejmuje skończoną domenę sprężystą. Analityczna impedancja DtN ciągłego podłoża, prądy wirowe i porty radiacyjne wymagają odrębnych operatorów. FEM GPU, FDM CPU i FDM GPU wymagają odrębnych realizacji oraz kwalifikacji.
 
 (scientific-bibliography)=
 
@@ -199,3 +219,5 @@ FEM CPU używa skończonej pasywnej domeny sprężystej. Strumieniowa certyfikac
 | `packages/fullmag-py/src/fullmag/world.py` | `add_dispersive_nep` | Parametryzuje okno fizyczne, równowagę i solver. |
 | `crates/fullmag-ir/src/spectral_stability.rs` | `DispersiveNepParametersIR` | Waliduje kanoniczne żądanie NEP. |
 | `examples/fem_dispersive_nep_slab.py` | `study` | Definiuje tłumiony benchmark YIG/GGG. |
+| `crates/fullmag-plan/src/dispersive_nep.rs` | `plan_fem_dispersive_nep` | Weryfikuje fazę i wspólne szwy komórki magnetosprężystej. |
+| `examples/validation/fem_dispersive_nep_bloch_slab.py` | `study` | Sprawdza rozszczepienie magnetosprężyste przy obu znakach k. |

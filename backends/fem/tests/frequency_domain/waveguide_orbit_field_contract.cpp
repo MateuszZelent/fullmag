@@ -465,6 +465,74 @@ double maximum_absolute_component(const OrbitBatch &batch, std::size_t component
     return maximum;
 }
 
+void fixed_q_cartesian_sideband_matches_finite_air_reference()
+{
+    using fullmag::fem::nonlinear::WaveguideOrbitField;
+    constexpr double carrier_k0 = 0.63e9;
+    constexpr double modulation_q = 0.11e9;
+    constexpr int input_harmonic = -2;
+    constexpr double sideband_k = modulation_q + input_harmonic * carrier_k0;
+    constexpr double wrong_unshifted_k = modulation_q;
+
+    WaveguideOrbitField field(make_problem(carrier_k0));
+    std::string error;
+    require(field.prepare(error), error.c_str());
+    std::vector<double> phases(kPhaseCount);
+    std::vector<Complex> perturbation(kPhaseCount * kMagneticNodeCount * 3u);
+    std::vector<Complex> effective_field(perturbation.size());
+    std::array<Complex, 3u * kNodeCount> dense_mode{};
+    const std::array<Complex, 3u> amplitude{
+        Complex(0.31, -0.07), Complex(-0.19, 0.13), Complex(0.23, 0.11)};
+    const auto &active_nodes = field.magnetic_nodes();
+    for (std::size_t spin = 0u; spin < active_nodes.size(); ++spin) {
+        const std::size_t dense = 3u * static_cast<std::size_t>(active_nodes[spin]);
+        std::copy(amplitude.begin(), amplitude.end(), dense_mode.begin() +
+            static_cast<std::ptrdiff_t>(dense));
+    }
+    for (std::size_t phase = 0u; phase < kPhaseCount; ++phase) {
+        phases[phase] = kTwoPi * static_cast<double>(phase) /
+            static_cast<double>(kPhaseCount);
+        const Complex temporal_mode = std::exp(Complex(
+            0.0, static_cast<double>(input_harmonic) * phases[phase]));
+        for (std::size_t spin = 0u; spin < kMagneticNodeCount; ++spin) {
+            for (std::size_t component = 0u; component < 3u; ++component) {
+                perturbation[3u * (phase * kMagneticNodeCount + spin) + component] =
+                    temporal_mode * amplitude[component];
+            }
+        }
+    }
+    std::array<char, 512> callback_error{};
+    require(field.evaluate_bloch_linearized_batch(
+                modulation_q, kPhaseCount, kMagneticNodeCount,
+                phases.data(), perturbation.data(), effective_field.data(),
+                callback_error.data(), callback_error.size()), callback_error.data());
+
+    const auto expected = independent_finite_air_p1_field_mode(sideband_k, dense_mode);
+    const auto wrong = independent_finite_air_p1_field_mode(
+        wrong_unshifted_k, dense_mode);
+    double sideband_difference = 0.0;
+    for (std::size_t phase = 0u; phase < kPhaseCount; ++phase) {
+        const Complex temporal_mode = std::exp(Complex(
+            0.0, static_cast<double>(input_harmonic) * phases[phase]));
+        for (std::size_t spin = 0u; spin < kMagneticNodeCount; ++spin) {
+            for (std::size_t component = 0u; component < 3u; ++component) {
+                const Complex actual = effective_field[
+                    3u * (phase * kMagneticNodeCount + spin) + component];
+                const Complex exact = temporal_mode * expected[
+                    3u * spin + component];
+                const double scale = std::max({1.0, std::abs(actual), std::abs(exact)});
+                require(std::abs(actual - exact) <= 5.0e-8 * scale,
+                        "fixed-Q Cartesian sideband differs from independent finite-air P1 assembly");
+                sideband_difference = std::max(sideband_difference,
+                    std::abs(expected[3u * spin + component] -
+                             wrong[3u * spin + component]));
+            }
+        }
+    }
+    require(sideband_difference > 1.0e-3,
+            "fixture must distinguish Q+h*k0 from the unshifted Q operator");
+}
+
 void full_vector_field_matches_finite_air_reference_for_signed_k_and_dc()
 {
     constexpr double k0 = 0.63e9;
@@ -527,5 +595,6 @@ int main()
 {
     full_vector_field_matches_finite_air_reference_for_signed_k_and_dc();
     transverse_source_has_the_correct_longitudinal_sign_for_signed_k();
+    fixed_q_cartesian_sideband_matches_finite_air_reference();
     return 0;
 }

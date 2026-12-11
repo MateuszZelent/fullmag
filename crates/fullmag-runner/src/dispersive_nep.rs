@@ -14,12 +14,13 @@ pub fn run_dispersive_nep(
     use crate::autosave_zarr::{write_bytes_atomic, write_json_atomic};
     use crate::fem::magnon_polaron::{
         build_fem_plan_from_eigen, load_and_validate_equilibrium_u0, magnetization_aos_to_soa,
-        validate_coupled_spectral_feature_support,
+        resolve_periodic_axis_mask, validate_coupled_spectral_feature_support,
     };
     use crate::native_fem::{NativeCoupledMagnonPolaronRequest, NativeFemBackend};
     use crate::types::RunStatus;
     use fullmag_ir::{
-        BackendPlanIR, DispersiveNepEquilibriumIR, ExecutionPrecision, StageCompletionIR, StudyIR,
+        BackendPlanIR, DispersiveNepEquilibriumIR, ExecutionPrecision, KSamplingIR,
+        StageCompletionIR, StudyIR,
     };
     use serde_json::json;
     use std::{f64::consts::TAU, fs, sync::atomic::Ordering};
@@ -40,13 +41,15 @@ pub fn run_dispersive_nep(
     if !matches!(requested.as_str(), "auto" | "cpu")
         || fem.precision != ExecutionPrecision::Double
         || !fem.include_mechanics
-        || nep.k_vector != [0.0; 3]
+        || !matches!(
+            fem.k_sampling.as_ref(),
+            Some(KSamplingIR::Single { k_vector }) if *k_vector == nep.k_vector
+        )
         || fem.fe_order != 1
         || fem.count != nep.max_candidates
     {
         return Err(error(
-            "Dispersive NEP requires a matching native FEM CPU P1 FP64 k=0 plan; fallback=none"
-                .into(),
+            "Dispersive NEP requires a matching native FEM CPU P1 FP64 plan; fallback=none".into(),
         ));
     }
     let stopped = || interrupt.is_some_and(|flag| flag.load(Ordering::Relaxed));
@@ -91,6 +94,54 @@ pub fn run_dispersive_nep(
         fem.bulk_dmi,
         mech,
     )?;
+    let periodic_axis_mask = resolve_periodic_axis_mask(
+        &fem.spin_wave_bc,
+        &fem.mesh,
+        fem.magnetostatic_bc,
+        mech,
+        false,
+    )?;
+    if nep
+        .k_vector
+        .iter()
+        .enumerate()
+        .any(|(axis, component)| *component != 0.0 && periodic_axis_mask & (1 << axis) == 0)
+    {
+        return Err(error(
+            "Dispersive NEP k_vector lies outside the resolved periodic axes".into(),
+        ));
+    }
+    if fem.equilibrium_magnetization.len() != n_parent || u0.len() != 3 * n_parent {
+        return Err(error(
+            "Dispersive NEP equilibrium does not match the parent mesh".into(),
+        ));
+    }
+    if periodic_axis_mask != 0 {
+        // The reused equilibrium is periodic at Gamma. Its perturbations
+        // take the Bloch phase only in the spectral solve.
+        let u_scale = u0.iter().map(|value| value.abs()).fold(0.0_f64, f64::max);
+        for pair in &fem.mesh.periodic_node_pairs {
+            let a = pair.node_a as usize;
+            let b = pair.node_b as usize;
+            if a >= n_parent || b >= n_parent {
+                return Err(error(
+                    "Invalid periodic node pair in the FEM NEP plan".into(),
+                ));
+            }
+            let m_a = fem.equilibrium_magnetization[a];
+            let m_b = fem.equilibrium_magnetization[b];
+            let matches_gamma = (0..3).all(|component| {
+                (m_a[component] - m_b[component]).abs() <= 1.0e-8
+                    && (u0[3 * a + component] - u0[3 * b + component]).abs() <= 1.0e-8 * u_scale
+            });
+            if !matches_gamma {
+                return Err(error(format!(
+                    "Dispersive NEP equilibrium violates the Gamma seam '{}' at nodes {a} and {b}",
+                    pair.pair_id
+                )));
+            }
+        }
+    }
     let fem_plan = build_fem_plan_from_eigen(fem, mech, false);
     let mut backend = NativeFemBackend::create_for_coupled_spectral(&fem_plan)?;
     let m0 = magnetization_aos_to_soa(&fem.equilibrium_magnetization);
@@ -115,7 +166,7 @@ pub fn run_dispersive_nep(
         include_damping: true,
         use_gpu: false,
         use_sylvester_inertia: false,
-        periodic_axis_mask: 0,
+        periodic_axis_mask,
         susceptibility: false,
         h_rf_re_a_m: [0.0; 3],
         h_rf_im_a_m: [0.0; 3],
@@ -146,6 +197,13 @@ pub fn run_dispersive_nep(
     let mut modes = Vec::with_capacity(cert.modes.len());
     let mut max_backward_error = 0.0_f64;
     let stride = solved.stride_doubles;
+    let gamma_sector = nep.k_vector == [0.0; 3];
+    let required_flags = if gamma_sector {
+        fullmag_fem_sys::FULLMAG_FEM_DISPERSIVE_NEP_CERT_ALL
+    } else {
+        fullmag_fem_sys::FULLMAG_FEM_DISPERSIVE_NEP_CERT_ALL
+            & !fullmag_fem_sys::FULLMAG_FEM_DISPERSIVE_NEP_CERT_REAL_SYMMETRY
+    };
     for (index, mode) in cert.modes.iter().enumerate() {
         let w_re = solved.omega_re_rad_s[index];
         let w_im = solved.omega_im_rad_s[index];
@@ -160,7 +218,7 @@ pub fn run_dispersive_nep(
             || !(nep.min_magnetic_participation..=1.0).contains(&mode.magnetic_participation)
             || !block_residual.is_finite()
             || block_residual < 0.0
-            || mode.flags != fullmag_fem_sys::FULLMAG_FEM_DISPERSIVE_NEP_CERT_ALL
+            || mode.flags != required_flags
             || solved.modes_q_u_re_im[index * stride..(index + 1) * stride]
                 .iter()
                 .any(|value| !value.is_finite())
@@ -176,12 +234,18 @@ pub fn run_dispersive_nep(
             "magnetic_participation": mode.magnetic_participation,
             "schur_backward_error": mode.backward_error, "acoustic_backward_error": mode.acoustic_backward_error,
             "acoustic_pole_separation": mode.pole_separation, "max_block_residual": block_residual,
+            "certificate_flags": mode.flags,
         }));
     }
     let result_dir = output_dir.join("dispersive_nep");
     fs::create_dir_all(output_dir).map_err(|e| error(e.to_string()))?;
     fs::create_dir(&result_dir).map_err(|e| error(e.to_string()))?;
     let fields = result_dir.join("mode_fields.zarr");
+    let spatial_representation = if periodic_axis_mask == 0 {
+        "finite_domain"
+    } else {
+        "periodic_bloch_envelope"
+    };
     fs::create_dir(&fields).map_err(|e| error(e.to_string()))?;
     write_json_atomic(
         &fields.join(".zarray"),
@@ -197,6 +261,7 @@ pub fn run_dispersive_nep(
         &json!({
             "_ARRAY_DIMENSIONS": ["mode", "component"],
             "node_count": n_parent, "complex_layout": "re_im",
+            "spatial_representation": spatial_representation, "k_vector_rad_per_m": nep.k_vector,
             "tangent_q": {"offset": 0, "shape": [n_parent, 2, 2], "unit": "1"},
             "displacement_u": {"offset": 4 * n_parent, "shape": [n_parent, 3, 2], "unit": "m"},
         }),
@@ -229,6 +294,8 @@ pub fn run_dispersive_nep(
         "resolved_engine": "slepc_real_eps_rational", "resolved_plan_sha256": resolved_plan_sha256,
         "resolved_plan_descriptor": "resolved_fem_nep_plan.json",
         "evolution_convention": "exp(+i*omega*t)",
+        "spatial_representation": spatial_representation, "periodic_axis_mask": periodic_axis_mask,
+        "bloch_phase_convention": fem.spin_wave_bc.phase_convention(),
         "selection": "bounded_eigensolver_candidates_in_frequency_window",
         "equilibrium": equilibrium, "equilibrium_max_torque_a_per_m": cert.equilibrium_max_torque_apm,
         "equilibrium_rms_torque_a_per_m": cert.equilibrium_rms_torque_apm,

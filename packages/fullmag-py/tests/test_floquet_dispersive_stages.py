@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+import json
 import textwrap
 import unittest
 from pathlib import Path
@@ -14,6 +16,35 @@ from fullmag.runtime.script_builder import (
     rewrite_loaded_problem_script,
 )
 from fullmag.model.study import DispersiveNep, FloquetStability
+
+
+_WAVEGUIDE_MESH_PATH = (
+    Path(__file__).resolve().parents[3]
+    / "crates/fullmag-ir/tests/fixtures/waveguide_cross_section_mesh.v1.json"
+)
+_WAVEGUIDE_MESH = json.loads(_WAVEGUIDE_MESH_PATH.read_text(encoding="utf-8"))
+
+
+def _waveguide() -> dict[str, object]:
+    reference = [[0.0, 0.0, 0.0] for _ in _WAVEGUIDE_MESH["nodes_uv_m"]]
+    for node in (5, 6, 9, 10):
+        reference[node] = [1.0, 0.0, 0.0]
+    return {
+        "frame": {
+            "origin_m": [0.0, 0.0, 0.0],
+            "e_u": [1.0, 0.0, 0.0],
+            "e_v": [0.0, 1.0, 0.0],
+            "axis_unit": [0.0, 0.0, 1.0],
+        },
+        "cross_section_mesh": copy.deepcopy(_WAVEGUIDE_MESH),
+        "k_vector_rad_per_m": [0.0, 0.0, 2.5e6],
+        "magnetostatic_bc": {
+            "kind": "finite_air_cross_section_dirichlet",
+            "boundary_component_ids": ["boundary-air-outer"],
+        },
+        "reference_m_xyz": reference,
+        "action_target_j_s_per_m": 3.25e-18,
+    }
 
 
 def _load(script: str):
@@ -59,11 +90,13 @@ class FloquetStabilityStageTests(unittest.TestCase):
     def test_ir_config_and_both_script_exports_preserve_the_orbit_reference(self) -> None:
         loaded = _load(
             _MAGNETIC_PREFIX
+            + "film.alpha = 0.0\n"
             + "study.stages.add_nonlinear_dispersion("
-            + "stage_id='orbit-2a', seed_angle_rad=0.25, frequency_seed_rad_s=2.5e9)\n"
+            + "stage_id='orbit-2a', seed_angle_rad=0.25, frequency_seed_rad_s=2.5e9, "
+            + f"waveguide={_waveguide()!r})\n"
             + "study.stages.add_floquet_stability("
             + "stage_id='floquet', orbit_stage_id='orbit-2a', arc_step_selector=[1, 3], "
-            + "modulation_q_grid=[(0.0, 0.0, 0.0), (0.0, 0.0, 1e7)], "
+            + "modulation_q_grid=[(0.0, 0.0, 0.0), (0.0, 0.0, -1e7)], "
             + "hill_harmonics=7, num_exponents=20, goldstone_multiplier_tol=2e-6)"
         )
         expected = loaded.stages[1].problem.to_ir(include_geometry_assets=False)["study"]
@@ -73,8 +106,9 @@ class FloquetStabilityStageTests(unittest.TestCase):
                 "kind": "floquet_stability",
                 "dynamics": fm.LLG().to_ir(),
                 "orbit_stage_id": "orbit-2a",
+                "orbit_method": "tw_bloch_s2",
                 "arc_step_selector": [1, 3],
-                "modulation_q_grid": [[0.0, 0.0, 0.0], [0.0, 0.0, 1e7]],
+                "modulation_q_grid": [[0.0, 0.0, 0.0], [0.0, 0.0, -1e7]],
                 "hill_harmonics": 7,
                 "num_exponents": 20,
                 "goldstone_multiplier_tol": 2e-6,
@@ -87,10 +121,11 @@ class FloquetStabilityStageTests(unittest.TestCase):
         nodes = config["study_pipeline"]["nodes"]
         self.assertEqual([node["id"] for node in nodes], ["orbit-2a", "floquet"])
         self.assertEqual(nodes[1]["payload"]["orbit_stage_id"], "orbit-2a")
+        self.assertEqual(nodes[1]["payload"]["orbit_method"], "tw_bloch_s2")
         self.assertEqual(nodes[1]["payload"]["arc_step_selector"], [1, 3])
         self.assertEqual(
             nodes[1]["payload"]["modulation_q_grid"],
-            [[0.0, 0.0, 0.0], [0.0, 0.0, 1e7]],
+            [[0.0, 0.0, 0.0], [0.0, 0.0, -1e7]],
         )
 
         for source in (
@@ -125,14 +160,56 @@ class FloquetStabilityStageTests(unittest.TestCase):
             + "study.stages.add_floquet_stability(orbit_stage_id='orbit-2b')"
         )
         self.assertEqual(loaded.stages[1].problem.study.orbit_stage_id, "orbit-2b")
+        self.assertNotIn(
+            "orbit_method",
+            loaded.stages[1].problem.to_ir(include_geometry_assets=False)["study"],
+        )
+
+    def test_nonzero_q_requires_tw_orbit_and_axial_nonzero_carrier(self) -> None:
+        with self.assertRaisesRegex(ValueError, "nonzero modulation_q_grid.*tw_bloch_s2"):
+            _load(
+                _MAGNETIC_PREFIX
+                + "study.stages.add_nonlinear_dispersion("
+                + "stage_id='orbit', seed_angle_rad=0.25, frequency_seed_rad_s=2.5e9)\n"
+                + "study.stages.add_floquet_stability(orbit_stage_id='orbit', "
+                + "modulation_q_grid=[(0.0, 0.0, 1.0)])"
+            )
+        with self.assertRaisesRegex(ValueError, "must be axial"):
+            _load(
+                _MAGNETIC_PREFIX
+                + "film.alpha = 0.0\n"
+                + "study.stages.add_nonlinear_dispersion("
+                + "stage_id='orbit', seed_angle_rad=0.25, frequency_seed_rad_s=2.5e9, "
+                + f"waveguide={_waveguide()!r})\n"
+                + "study.stages.add_floquet_stability(orbit_stage_id='orbit', "
+                + "modulation_q_grid=[(1.0, 0.0, 0.0)])"
+            )
+        zero_carrier = _waveguide()
+        zero_carrier["k_vector_rad_per_m"] = [0.0, 0.0, 0.0]
+        with self.assertRaisesRegex(ValueError, "nonzero carrier wave number k0"):
+            _load(
+                _MAGNETIC_PREFIX
+                + "film.alpha = 0.0\n"
+                + "study.stages.add_nonlinear_dispersion("
+                + "stage_id='orbit', seed_angle_rad=0.25, frequency_seed_rad_s=2.5e9, "
+                + f"waveguide={zero_carrier!r})\n"
+                + "study.stages.add_floquet_stability(orbit_stage_id='orbit')"
+            )
 
     def test_selector_grid_and_spectral_bounds_are_validated(self) -> None:
+        legacy = FloquetStability("orbit", fm.LLG())
+        self.assertEqual(legacy.dynamics, fm.LLG())
+        self.assertNotIn("orbit_method", legacy.to_ir())
         for selector in ([], [1, 1], [2, 1], [-1], [2**64]):
             with self.subTest(selector=selector), self.assertRaises((ValueError, TypeError)):
                 FloquetStability(orbit_stage_id="orbit", arc_step_selector=selector)
         for q_grid in ([], [(0.0, 1.0)], [(0.0, float("nan"), 0.0)]):
             with self.subTest(q_grid=q_grid), self.assertRaises((ValueError, TypeError)):
                 FloquetStability(orbit_stage_id="orbit", modulation_q_grid=q_grid)
+        with self.assertRaisesRegex(ValueError, "nonzero modulation_q_grid.*tw_bloch_s2"):
+            FloquetStability(
+                orbit_stage_id="orbit", modulation_q_grid=[(0.0, 0.0, -1.0)]
+            )
         for overrides in (
             {"hill_harmonics": 0},
             {"hill_harmonics": 32},
@@ -152,7 +229,7 @@ class DispersiveNepStageTests(unittest.TestCase):
             + "stage_id='relax-eq', dt=1e-13, mechanics='quasistatic', elastic_rtol=1e-11)\n"
             + "study.stages.add_dispersive_nep("
             + "stage_id='nep', frequency_min_hz=1e9, frequency_max_hz=8e9, "
-            + "engine='slepc_real_eps_rational', max_candidates=30, "
+            + "engine='slepc_real_eps_rational', max_candidates=30, k_vector=(-2e6, 3e6, 0), "
             + "backward_error_tol=2e-7, min_magnetic_participation=3e-7)"
         )
         expected = loaded.stages[1].problem.to_ir(include_geometry_assets=False)["study"]
@@ -168,7 +245,7 @@ class DispersiveNepStageTests(unittest.TestCase):
                 "equilibrium_source": "relax",
                 "frequency_min_hz": 1e9,
                 "frequency_max_hz": 8e9,
-                "k_vector": [0.0, 0.0, 0.0],
+                "k_vector": [-2e6, 3e6, 0.0],
                 "provider": "finite_elastic_slab",
                 "engine": "slepc_real_eps_rational",
                 "max_candidates": 30,
@@ -186,6 +263,7 @@ class DispersiveNepStageTests(unittest.TestCase):
         self.assertNotIn("equilibrium_mechanics", nodes[1]["payload"])
         self.assertEqual(nodes[1]["payload"]["frequency_min_hz"], 1e9)
         self.assertEqual(nodes[1]["payload"]["frequency_max_hz"], 8e9)
+        self.assertEqual(nodes[1]["payload"]["k_vector"], [-2e6, 3e6, 0.0])
 
         for source in (
             rewrite_loaded_problem_script(loaded)["rendered_source"],
@@ -260,7 +338,7 @@ class DispersiveNepStageTests(unittest.TestCase):
             {"frequency_min_hz": 8e9, "frequency_max_hz": 8e9},
             {"frequency_min_hz": 0.0},
             {"frequency_max_hz": float("inf")},
-            {"k_vector": (0.0, 0.0, 1.0)},
+            {"k_vector": (0.0, 0.0, float("nan"))},
             {"provider": "analytic_half_space"},
             {"engine": "unknown"},
             {"max_candidates": 257},

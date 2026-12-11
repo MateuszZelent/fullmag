@@ -5749,7 +5749,7 @@ typedef struct fullmag_fem_dispersive_nep_mode_certificate_v1 {
     double acoustic_backward_error;
     double pole_separation;             /* estimated sigma_min(Z_u)/||Z_u||_F; zero at an acoustic pole */
     double magnetic_participation;
-    uint32_t flags;                     /* FULLMAG_FEM_DISPERSIVE_NEP_CERT_* bits; accepted modes have all bits */
+    uint32_t flags;                     /* REAL_SYMMETRY is specific to the k=0 sector. */
     uint32_t reserved;
 } fullmag_fem_dispersive_nep_mode_certificate_v1;
 

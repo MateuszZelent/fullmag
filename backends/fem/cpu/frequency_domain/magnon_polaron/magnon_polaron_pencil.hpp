@@ -447,6 +447,9 @@ struct MagnonPolaron3DAssemblyOptions {
     bool include_damping = false;
     // Periodic boundary identification along x/y/z (bit 0=x, bit 1=y, bit 2=z)
     uint32_t periodic_axis_mask = 0u;
+    // NEP-only guard: require the coordinate-wrap quotient to match imported
+    // periodic_node_pairs exactly, rejecting any unlisted seam/coincident join.
+    bool require_explicit_periodic_pair_equivalence = false;
     // Optional airbox Robin coefficient beta on non-periodic outer boundaries (0 = natural/Dirichlet)
     double airbox_robin_beta = 0.0;
     bool airbox_dirichlet_outer = false;

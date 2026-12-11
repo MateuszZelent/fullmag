@@ -3,6 +3,7 @@
 #include "cpu/frequency_domain/nonlinear/conservative_orbit.hpp"
 
 #include <array>
+#include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -115,6 +116,33 @@ public:
         const double *phase_rad,
         const double *magnetization_aos,
         double *effective_field_aos,
+        char *error_message,
+        std::size_t error_capacity) noexcept;
+
+    // Applies the exact linear FEM field operator to a complex periodic
+    // perturbation with axial Bloch modulation Q. After Fourier transforming
+    // the Cartesian perturbation, harmonic h uses the physical sideband
+    // kappa_h = Q + h * wave_number_rad_per_m. Unlike evaluate_batch(), this
+    // operation does not impose conjugate symmetry between positive and
+    // negative harmonics at fixed Q.
+    bool evaluate_bloch_linearized_batch(
+        double modulation_q_rad_per_m,
+        std::size_t phase_count,
+        std::size_t spin_count,
+        const double *phase_rad,
+        const std::complex<double> *delta_magnetization_aos,
+        std::complex<double> *delta_effective_field_aos,
+        char *error_message,
+        std::size_t error_capacity) noexcept;
+
+    static bool evaluate_bloch_callback(
+        void *user_context,
+        double modulation_q_rad_per_m,
+        std::size_t phase_count,
+        std::size_t spin_count,
+        const double *phase_rad,
+        const std::complex<double> *delta_magnetization_aos,
+        std::complex<double> *delta_effective_field_aos,
         char *error_message,
         std::size_t error_capacity) noexcept;
 

@@ -254,7 +254,7 @@ fn infer_pair_axis_bit_by_id(pair_id: &str, mesh: &MeshIR) -> Result<u32, RunErr
     })
 }
 
-fn resolve_periodic_axis_mask(
+pub(crate) fn resolve_periodic_axis_mask(
     bc: &fullmag_ir::SpinWaveBoundaryConditionIR,
     mesh: &MeshIR,
     magnetostatic_bc: MagnetostaticBoundaryConditionIR,

@@ -923,15 +923,26 @@ fn validate_floquet_orbit_sources(
         if source_index >= consumer_index {
             bail!("floquet_stability stage '{consumer_id}' references forward source stage '{}'", stability.orbit_stage_id);
         }
-        if !matches!(
-            &stages[source_index].ir.study,
-            fullmag_ir::StudyIR::NonlinearDispersion { orbit, .. }
-                if orbit.method == fullmag_ir::NonlinearOrbitMethodIR::HbmS2
-                    && matches!(orbit.regime,
-                        fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
-                            | fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc)
-        ) {
-            bail!("floquet orbit source '{}' must be an earlier finite HBM S2 conservative 2A or driven 2B nonlinear_dispersion stage; TW Bloch stability requires a verified sideband provider", stability.orbit_stage_id);
+        use fullmag_ir::{NonlinearOrbitMethodIR, NonlinearOrbitRegimeIR, StudyIR};
+        let StudyIR::NonlinearDispersion { orbit, .. } = &stages[source_index].ir.study else {
+            bail!(
+                "floquet orbit source '{}' must be an earlier nonlinear_dispersion stage",
+                stability.orbit_stage_id
+            );
+        };
+        let expected_method = stability.orbit_method.unwrap_or(NonlinearOrbitMethodIR::HbmS2);
+        let supported = matches!(
+            (orbit.method, orbit.regime),
+            (
+                NonlinearOrbitMethodIR::HbmS2,
+                NonlinearOrbitRegimeIR::ConservativeNnm | NonlinearOrbitRegimeIR::DrivenFrc
+            ) | (NonlinearOrbitMethodIR::TwBlochS2, NonlinearOrbitRegimeIR::ConservativeNnm)
+        );
+        if orbit.method != expected_method || !supported {
+            bail!(
+                "floquet orbit source '{}' must match the declared method and be a conservative HBM S2 or TW Bloch S2 orbit, or a driven HBM S2 orbit",
+                stability.orbit_stage_id
+            );
         }
     }
     Ok(())
@@ -3579,6 +3590,7 @@ pub(crate) fn parse_floquet_stability_payload(
     }
     const FIELDS: &[&str] = &[
         "orbit_stage_id",
+        "orbit_method",
         "arc_step_selector",
         "modulation_q_grid",
         "hill_harmonics",

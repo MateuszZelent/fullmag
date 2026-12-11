@@ -26,6 +26,10 @@ impl Default for FloquetArcStepSelectorIR {
 #[serde(deny_unknown_fields)]
 pub struct FloquetStabilityParametersIR {
     pub orbit_stage_id: String,
+    /// Method pinned from the authored source stage. `None` keeps older
+    /// finite-orbit IR payloads readable and means legacy HBM semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbit_method: Option<crate::NonlinearOrbitMethodIR>,
     #[serde(default)]
     pub arc_step_selector: FloquetArcStepSelectorIR,
     #[serde(default = "gamma_grid")]
@@ -77,6 +81,14 @@ impl FloquetStabilityParametersIR {
         {
             errors.push("floquet_stability requires a nonempty finite modulation_q_grid".into());
         }
+        if self.modulation_q_grid.iter().flatten().any(|q| *q != 0.0)
+            && self.orbit_method != Some(crate::NonlinearOrbitMethodIR::TwBlochS2)
+        {
+            errors.push(
+                "floquet_stability nonzero modulation_q_grid requires a tw_bloch_s2 source orbit"
+                    .into(),
+            );
+        }
         if !(1..=31).contains(&self.hill_harmonics) || !(1..=256).contains(&self.num_exponents) {
             errors.push(
                 "floquet_stability requires hill_harmonics in 1..=31 and num_exponents in 1..=256"
@@ -91,6 +103,49 @@ impl FloquetStabilityParametersIR {
         } else {
             Err(errors)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FloquetStabilityParametersIR;
+    use crate::NonlinearOrbitMethodIR;
+
+    #[test]
+    fn floquet_q0_keeps_legacy_ir_and_nonzero_q_requires_tw_method() {
+        let legacy: FloquetStabilityParametersIR = serde_json::from_value(serde_json::json!({
+            "orbit_stage_id": "orbit",
+            "modulation_q_grid": [[0.0, 0.0, 0.0]]
+        }))
+        .expect("legacy Q=0 payload deserializes");
+        assert!(legacy.orbit_method.is_none());
+        assert!(legacy.validate().is_ok());
+
+        let nonzero: FloquetStabilityParametersIR = serde_json::from_value(serde_json::json!({
+            "orbit_stage_id": "orbit",
+            "modulation_q_grid": [[0.0, 0.0, -2.0]]
+        }))
+        .expect("finite Q vector is syntactically valid");
+        assert!(nonzero.validate().unwrap_err().iter().any(|error| {
+            error.contains("nonzero modulation_q_grid requires a tw_bloch_s2 source orbit")
+        }));
+
+        let tw: FloquetStabilityParametersIR = serde_json::from_value(serde_json::json!({
+            "orbit_stage_id": "tw_orbit",
+            "orbit_method": "tw_bloch_s2",
+            "modulation_q_grid": [[0.0, 0.0, -2.0]]
+        }))
+        .expect("TW method is part of the typed IR");
+        assert_eq!(tw.orbit_method, Some(NonlinearOrbitMethodIR::TwBlochS2));
+        assert!(tw.validate().is_ok());
+
+        let hbm: FloquetStabilityParametersIR = serde_json::from_value(serde_json::json!({
+            "orbit_stage_id": "hbm_orbit",
+            "orbit_method": "hbm_s2",
+            "modulation_q_grid": [[1.0, 0.0, 0.0]]
+        }))
+        .expect("HBM method is part of the typed IR");
+        assert!(hbm.validate().is_err());
     }
 }
 

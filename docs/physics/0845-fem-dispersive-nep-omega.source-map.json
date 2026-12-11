@@ -65,6 +65,18 @@
         "schur",
         "solver"
       ]
+    },
+    {
+      "id": "dispersive-bloch-gradient",
+      "symbols": [
+        "k",
+        "phi",
+        "dk"
+      ],
+      "sources": [
+        "pencil",
+        "nep-plan"
+      ]
     }
   ],
   "symbols": [
@@ -151,6 +163,42 @@
       "latex": "$M_{uu}$",
       "meaning": "Masa FEM.",
       "si_unit": "$\\mathrm{kg}$"
+    },
+    {
+      "id": "k",
+      "latex": "$\\mathbf k$",
+      "meaning": "Wektor falowy Blocha.",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "r",
+      "latex": "$\\mathbf r$",
+      "meaning": "Położenie w komórce.",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "phi",
+      "latex": "$\\varphi$",
+      "meaning": "Skalarna funkcja bazowa obwiedni.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "dk",
+      "latex": "$\\mathcal D_{\\mathbf k}\\varphi$",
+      "meaning": "Gradient funkcji bazowej z fazą Blocha.",
+      "si_unit": "$\\mathrm{m^{-1}}$"
+    },
+    {
+      "id": "m0",
+      "latex": "$\\mathbf m_0$",
+      "meaning": "Magnetyzowanie jednostkowe w równowadze.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "u0",
+      "latex": "$\\mathbf u_0$",
+      "meaning": "Przemieszczenie statyczne w komórce.",
+      "si_unit": "$\\mathrm m$"
     }
   ],
   "sources": [
@@ -189,6 +237,18 @@
       "path": "examples/fem_dispersive_nep_slab.py",
       "symbol": "study",
       "responsibility": "Definiuje tłumiony benchmark YIG/GGG."
+    },
+    {
+      "id": "nep-plan",
+      "path": "crates/fullmag-plan/src/dispersive_nep.rs",
+      "symbol": "plan_fem_dispersive_nep",
+      "responsibility": "Weryfikuje fazę i wspólne szwy komórki magnetosprężystej."
+    },
+    {
+      "id": "scenario-bloch",
+      "path": "examples/validation/fem_dispersive_nep_bloch_slab.py",
+      "symbol": "study",
+      "responsibility": "Sprawdza rozszczepienie magnetosprężyste przy obu znakach k."
     }
   ],
   "public_api": {
@@ -228,7 +288,7 @@
         "type": "Sequence[float]",
         "default": "(0, 0, 0)",
         "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
-        "validation": "Dokładnie k=0 w tym torze.",
+        "validation": "Skończony wektor. Niezerowe składowe wymagają rozpoznanej osi okresowej komórki.",
         "meaning": "Sektor przestrzenny.",
         "backend_support": "FEM CPU P1 FP64",
         "problem_ir": "study.k_vector"

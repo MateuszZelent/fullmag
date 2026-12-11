@@ -1212,6 +1212,14 @@ def _render_stages(
             )
             continue
         if isinstance(study, FloquetStability):
+            expected_orbit_method = study.orbit_method or "hbm_s2"
+            authored_orbit_method = _override_string(
+                stage_override, "orbit_method", expected_orbit_method
+            )
+            if authored_orbit_method != expected_orbit_method:
+                raise ValueError(
+                    "canonical rewrite Floquet orbit_method does not match its source stage"
+                )
             orbit_stage_id = _override_string(
                 stage_override, "orbit_stage_id", study.orbit_stage_id
             )
