@@ -540,4 +540,16 @@ describe("FEM preview input identity", () => {
     assert.deepEqual(outputs, []);
     assert.equal(presentFemPreview(cached, null).text, translation.fem_study_py);
   });
+
+  it("exposes automesh v10 force/optimize defaults and bypasses cached preview when changed", () => {
+    assert.equal(DEFAULT_STUDY_AIRBOX.mode, "auto");
+    assert.equal(DEFAULT_STUDY_AIRBOX.optimize, "Netgen");
+    assert.equal(DEFAULT_STUDY_AIRBOX.force, false);
+    assert.equal(autoAirboxIssue({ ...DEFAULT_STUDY_AIRBOX, optimize_iterations: 0 }), "optimize_iterations musi być dodatnią liczbą całkowitą.");
+    assert.equal(autoAirboxIssue({ ...DEFAULT_STUDY_AIRBOX, force: true, optimize: "Gmsh", optimize_iterations: 2 }), null);
+    const forcedReq = createFemPreviewRequest("A", "mx3", { ...DEFAULT_STUDY_AIRBOX, force: true }, translation)!;
+    assert.equal(forcedReq.cachedScript, null);
+    const gmshReq = createFemPreviewRequest("A", "mx3", { ...DEFAULT_STUDY_AIRBOX, optimize: "Gmsh" }, translation)!;
+    assert.equal(gmshReq.cachedScript, null);
+  });
 });

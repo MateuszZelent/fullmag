@@ -1041,6 +1041,60 @@ export function StudyVariantsCampaignTab(props: StudyVariantsCampaignTabProps) {
                 </div>
               </div>
             )}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 14,
+                marginTop: 10,
+                paddingTop: 10,
+                borderTop: "1px solid var(--fm-border-subtle)",
+              }}
+            >
+              <div className="tl-field" style={{ minWidth: 190, margin: 0 }}>
+                <label className="tl-label" htmlFor="st-ab-opt">Optymalizacja siatki Gmsh</label>
+                <select
+                  id="st-ab-opt"
+                  name="airbox_optimize"
+                  className="tl-select"
+                  data-testid="study-airbox-optimize"
+                  value={airbox.optimize ?? "Netgen"}
+                  onChange={(e) =>
+                    updateAirbox({
+                      optimize: e.target.value as NonNullable<FemAirboxConfig["optimize"]>,
+                    })
+                  }
+                >
+                  <option value="Netgen">Netgen (zalecana · HXT + Netgen)</option>
+                  <option value="Gmsh">Gmsh (lokalna optymalizacja)</option>
+                  <option value="None">Wyłączona (bez optymalizacji)</option>
+                </select>
+              </div>
+              {airbox.mode === "auto" ? (
+                <label
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 8,
+                    fontSize: 12,
+                    color: "var(--fm-text-primary)",
+                    cursor: "pointer",
+                    paddingTop: 16,
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    data-testid="study-airbox-force"
+                    checked={Boolean(airbox.force)}
+                    onChange={(e) => updateAirbox({ force: e.target.checked })}
+                  />
+                  <span>
+                    <strong>Wymuś auto-sizing (<code>force=True</code>)</strong> — pozwala <code>automesh</code> i <code>airbox.auto</code> nadpisać limity rozmiaru, gradacji i warstw thin-film
+                  </span>
+                </label>
+              ) : null}
+            </div>
           </fieldset>
         ) : null}
 

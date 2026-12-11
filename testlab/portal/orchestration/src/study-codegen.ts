@@ -24,6 +24,9 @@ const DEFAULT_AIRBOX: FemAirboxConfig = {
   field_atol: null,
   field_rtol: null,
   max_dofs: null,
+  force: false,
+  optimize: "Netgen",
+  optimize_iterations: null,
 };
 
 export const FDM_CUDA_FP32_PRECISION_POLICY_ID =
@@ -39,6 +42,12 @@ const SUPPORTED_FEM_DEMAG_STRATEGIES = new Set<string>([
 const SUPPORTED_FEM_AIRBOX_BOUNDARIES = new Set<string>([
   "poisson_robin",
   "poisson_dirichlet",
+]);
+
+const SUPPORTED_FEM_MESH_OPTIMIZERS = new Set<string>([
+  "Netgen",
+  "Gmsh",
+  "None",
 ]);
 
 const MUMAX3_SI_UNIT_MULTIPLIERS: Readonly<Record<string, number>> = {
@@ -470,6 +479,30 @@ export function checkSolverSpecLegality(spec: SolverExecutionSpec): SolverLegali
         precisionPolicyId: null,
       };
     }
+    if (
+      spec.fem_airbox.optimize !== undefined &&
+      spec.fem_airbox.optimize !== null &&
+      !SUPPORTED_FEM_MESH_OPTIMIZERS.has(String(spec.fem_airbox.optimize))
+    ) {
+      return {
+        supported: false,
+        reason:
+          `Nieobslugiwana metoda optymalizacji siatki FEM '${String(spec.fem_airbox.optimize)}'; dozwolone: Netgen, Gmsh, None.`,
+        precisionPolicyId: null,
+      };
+    }
+    if (
+      spec.fem_airbox.optimize_iterations !== undefined &&
+      spec.fem_airbox.optimize_iterations !== null &&
+      (!Number.isSafeInteger(spec.fem_airbox.optimize_iterations) ||
+        spec.fem_airbox.optimize_iterations <= 0)
+    ) {
+      return {
+        supported: false,
+        reason: "optimize_iterations musi byc dodatnia liczba calkowita.",
+        precisionPolicyId: null,
+      };
+    }
   }
   return {
     supported: true,
@@ -529,6 +562,13 @@ export function canonicalSolverSpecHash(
           field_atol: spec.fem_airbox.field_atol ?? null,
           field_rtol: spec.fem_airbox.field_rtol ?? null,
           max_dofs: spec.fem_airbox.max_dofs ?? null,
+          ...(spec.fem_airbox.force ? { force: true } : {}),
+          ...(spec.fem_airbox.optimize && spec.fem_airbox.optimize !== "Netgen"
+            ? { optimize: spec.fem_airbox.optimize }
+            : {}),
+          ...(spec.fem_airbox.optimize_iterations && spec.fem_airbox.optimize_iterations > 1
+            ? { optimize_iterations: spec.fem_airbox.optimize_iterations }
+            : {}),
         }
       : spec.discretization === "fem" &&
           spec.fem_demag !== "fredkin_koehler" &&
@@ -1082,10 +1122,10 @@ function injectPythonHeaderAfterFutureImports(baseStudyPy: string, headerBlock: 
 }
 
 function injectMumax3SweepParam(mx3Input: string, spec: SolverExecutionSpec): string {
-  let mx3 = mx3Input.trimEnd();
   if (!spec.sweep_param_name || !spec.sweep_param_value) {
-    return `${mx3}\n`;
+    return mx3Input;
   }
+  let mx3 = mx3Input.trimEnd();
   const pname = spec.sweep_param_name.trim();
   const pval = spec.sweep_param_value.trim();
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(pname)) {
@@ -2258,6 +2298,9 @@ function hasUnsupportedAutomaticMeshInput(source: string): boolean {
 
 function formatAutoAirboxCall(studyVar: string, airbox: FemAirboxConfig): string {
   const args: string[] = ["True"];
+  if (airbox.force === true) {
+    args.push("force=True");
+  }
   if (
     airbox.field_atol !== null &&
     airbox.field_atol !== undefined &&
@@ -2283,6 +2326,35 @@ function formatAutoAirboxCall(studyVar: string, airbox: FemAirboxConfig): string
     args.push(`max_dofs=${formatPythonInt(airbox.max_dofs)}`);
   }
   return `${studyVar}.airbox.auto(${args.join(", ")})`;
+}
+
+function resolveFemMeshOptimize(airbox: FemAirboxConfig | null): {
+  readonly method: "Netgen" | "Gmsh" | null;
+  readonly iterations: number | null;
+} {
+  const raw = airbox?.optimize;
+  if (raw === "None") {
+    return { method: null, iterations: null };
+  }
+  const method: "Netgen" | "Gmsh" = raw === "Gmsh" ? "Gmsh" : "Netgen";
+  const rawIters = airbox?.optimize_iterations;
+  const iterations =
+    typeof rawIters === "number" && Number.isSafeInteger(rawIters) && rawIters > 1
+      ? rawIters
+      : null;
+  return { method, iterations };
+}
+
+function formatBodyMeshOptimizeCall(
+  bodyVar: string,
+  method: "Netgen" | "Gmsh",
+  iterations: number | null,
+): string {
+  const args = [pyStringLiteral(method)];
+  if (iterations !== null) {
+    args.push(`iterations=${formatPythonInt(iterations)}`);
+  }
+  return `${bodyVar}.mesh.optimize(${args.join(", ")})`;
 }
 
 function updateStudySolverCall(
@@ -2509,16 +2581,20 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
         ? Math.min(airboxHminM, bodyHmaxM * 0.5)
         : Math.min(airboxHminM, bodyHmaxM);
 
+    const meshOpt = resolveFemMeshOptimize(airbox);
+    const forceAuto = airbox?.force === true;
+    const hasAuthoredThinFilm = new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`, "m").test(code);
+
     code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.configure\\s*\\(`));
 
     if (useAutoMesh) {
       usedAutoMesh = true;
-      // Automatic FEM airbox + body sizing: let Fullmag compute the airbox extent and graded Tet4 mesh.
+      // Automatic FEM airbox + body sizing (`fullmag.automatic-fem-mesh.v10`): let Fullmag compute
+      // the airbox extent, graded Tet4 mesh, and optional forced sizing / Netgen optimization.
       const pilotHmaxM = cellDims
         ? Math.min(airboxHmaxM, Math.max(cellDims[0], cellDims[1]))
         : airboxHmaxM;
       code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\s*\\(`));
-      code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`));
       // Automatic FEM meshing prepares the shared domain mesh during problem.to_ir()/Prepare;
       // explicit study.build_domain_mesh() enforces manual study.universe.mesh(maximum_element_size=...).
       code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.build_domain_mesh\\s*\\(`));
@@ -2529,28 +2605,60 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
         new RegExp(`^\\s*${studyVar}\\.mode\\s*\\(`),
         "after",
       );
-      const autoBodyMeshBlock = [
-        `${bodyVar}.mesh(`,
-        `    maximum_element_size=${formatScaledNumber(pilotHmaxM)},`,
-        "    algorithm_3d=10,",
-        '    optimize="Netgen",',
-        "    order=1,",
-        ")",
-      ].join("\n");
-      code = replaceOrInsertCall(
-        code,
-        new RegExp(`^\\s*${bodyVar}\\.mesh\\s*\\(`),
-        autoBodyMeshBlock,
-        new RegExp(`^\\s*${bodyVar}\\.m\\s*=`),
-        "after",
-      );
-      code = replaceOrInsertCall(
-        code,
-        new RegExp(`^\\s*${bodyVar}\\.mesh\\.auto\\s*\\(`),
-        `${bodyVar}.mesh.auto(True)`,
-        new RegExp(`^\\s*${bodyVar}\\.mesh\\s*\\(`),
-        "after",
-      );
+      if (hasAuthoredThinFilm) {
+        // Preserve authored thin_film() layered tetrahedral recipe (supported by automatic-fem-mesh.v10).
+        code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\s*\\(`));
+        if (meshOpt.method !== null) {
+          code = replaceOrInsertCall(
+            code,
+            new RegExp(`^\\s*${bodyVar}\\.mesh\\.optimize\\s*\\(`),
+            formatBodyMeshOptimizeCall(bodyVar, meshOpt.method, meshOpt.iterations),
+            new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`),
+            "after",
+          );
+        } else {
+          code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.optimize\\s*\\(`));
+        }
+        code = replaceOrInsertCall(
+          code,
+          new RegExp(`^\\s*${bodyVar}\\.mesh\\.auto\\s*\\(`),
+          forceAuto ? `${bodyVar}.mesh.auto(True, force=True)` : `${bodyVar}.mesh.auto(True)`,
+          meshOpt.method !== null
+            ? new RegExp(`^\\s*${bodyVar}\\.mesh\\.optimize\\s*\\(`)
+            : new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`),
+          "after",
+        );
+      } else {
+        code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`));
+        code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.optimize\\s*\\(`));
+        const autoBodyMeshLines = [
+          `${bodyVar}.mesh(`,
+          `    maximum_element_size=${formatScaledNumber(pilotHmaxM)},`,
+          "    algorithm_3d=10,",
+        ];
+        if (meshOpt.method !== null) {
+          autoBodyMeshLines.push(`    optimize=${pyStringLiteral(meshOpt.method)},`);
+          if (meshOpt.iterations !== null) {
+            autoBodyMeshLines.push(`    optimize_iterations=${formatPythonInt(meshOpt.iterations)},`);
+          }
+        }
+        autoBodyMeshLines.push("    order=1,", ")");
+        const autoBodyMeshBlock = autoBodyMeshLines.join("\n");
+        code = replaceOrInsertCall(
+          code,
+          new RegExp(`^\\s*${bodyVar}\\.mesh\\s*\\(`),
+          autoBodyMeshBlock,
+          new RegExp(`^\\s*${bodyVar}\\.m\\s*=`),
+          "after",
+        );
+        code = replaceOrInsertCall(
+          code,
+          new RegExp(`^\\s*${bodyVar}\\.mesh\\.auto\\s*\\(`),
+          forceAuto ? `${bodyVar}.mesh.auto(True, force=True)` : `${bodyVar}.mesh.auto(True)`,
+          new RegExp(`^\\s*${bodyVar}\\.mesh\\s*\\(`),
+          "after",
+        );
+      }
 
       const realization = airbox.boundary ?? demagStrategy ?? "poisson_robin";
       code = replaceOrInsertCall(
@@ -2663,13 +2771,22 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
               ")",
             ].join("\n");
           })()
-        : [
-            `${bodyVar}.mesh(`,
-            `    minimum_element_size=${formatScaledNumber(bodyHminM)},`,
-            `    maximum_element_size=${formatScaledNumber(bodyHmaxM)},`,
-            "    order=1,",
-            ")",
-          ].join("\n");
+        : (() => {
+            const lines = [
+              `${bodyVar}.mesh(`,
+              `    minimum_element_size=${formatScaledNumber(bodyHminM)},`,
+              `    maximum_element_size=${formatScaledNumber(bodyHmaxM)},`,
+              "    algorithm_3d=10,",
+            ];
+            if (meshOpt.method !== null) {
+              lines.push(`    optimize=${pyStringLiteral(meshOpt.method)},`);
+              if (meshOpt.iterations !== null) {
+                lines.push(`    optimize_iterations=${formatPythonInt(meshOpt.iterations)},`);
+              }
+            }
+            lines.push("    order=1,", ")");
+            return lines.join("\n");
+          })();
 
       // Strip any alternate body mesh form before inserting/replacing so thin_film and mesh never duplicate.
       if (useThinFilmMesh) {
@@ -2681,8 +2798,20 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
           new RegExp(`^\\s*${bodyVar}\\.m\\s*=`),
           "after",
         );
+        if (meshOpt.method !== null) {
+          code = replaceOrInsertCall(
+            code,
+            new RegExp(`^\\s*${bodyVar}\\.mesh\\.optimize\\s*\\(`),
+            formatBodyMeshOptimizeCall(bodyVar, meshOpt.method, meshOpt.iterations),
+            new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`),
+            "after",
+          );
+        } else {
+          code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.optimize\\s*\\(`));
+        }
       } else {
         code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`));
+        code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.optimize\\s*\\(`));
         code = replaceOrInsertCall(
           code,
           new RegExp(`^\\s*${bodyVar}\\.mesh\\s*\\(`),
@@ -2734,6 +2863,7 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
     // FDM structured grid: strip FEM-only mesh/airbox/automesh/solver directives cleanly.
     code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.configure\\s*\\(`));
     code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.auto\\s*\\(`));
+    code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.optimize\\s*\\(`));
     code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.airbox\\.auto\\s*\\(`));
     code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\s*\\(`));
     code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`));

@@ -2871,3 +2871,109 @@ test("oracle parity requires the terminal proof and the actual baseline observab
     }
   }
 });
+
+test("FEM automesh v10 supports force=True, optimizer selection across all FEM modes, thin_film automesh preservation, and byte-exact non-sweep MuMax3 scripts", () => {
+  const base = automaticMeshFixture();
+
+  // 1. force=True + Gmsh optimizer with iterations propagates to both body.mesh.auto and study.airbox.auto
+  const forcedSpec = {
+    ...automaticMeshFemSpec,
+    fem_demag: "poisson_robin" as const,
+    fem_airbox: {
+      mode: "auto" as const,
+      padding_factor: 3,
+      boundary: "poisson_robin" as const,
+      hmax_nm: 8,
+      hmin_nm: 2,
+      growth_rate: 1.35,
+      field_atol: 1000,
+      field_rtol: 0.02,
+      max_dofs: 250000,
+      force: true,
+      optimize: "Gmsh" as const,
+      optimize_iterations: 2,
+    },
+  };
+  assert.equal(checkSolverSpecLegality(forcedSpec).supported, true);
+  const forcedPy = generateVariantScript(base, forcedSpec);
+  assert.match(forcedPy, /film\.mesh\.auto\(True, force=True\)/);
+  assert.match(forcedPy, /study\.airbox\.auto\(True, force=True, field_atol=1000, field_rtol=0\.02, max_dofs=250000\)/);
+  assert.match(forcedPy, /optimize="Gmsh"/);
+  assert.match(forcedPy, /optimize_iterations=2/);
+  assert.notEqual(
+    canonicalSolverSpecHash(forcedSpec),
+    canonicalSolverSpecHash({ ...forcedSpec, fem_airbox: { ...forcedSpec.fem_airbox, force: false } }),
+  );
+
+  // 2. optimize="None" disables mesh optimization cleanly
+  const noOptPy = generateVariantScript(base, {
+    ...forcedSpec,
+    fem_airbox: { ...forcedSpec.fem_airbox, force: false, optimize: "None", optimize_iterations: null },
+  });
+  assert.doesNotMatch(noOptPy, /optimize=/);
+  assert.match(noOptPy, /algorithm_3d=10/);
+
+  // 3. Authored thin_film() script preserves thin_film() under automesh v10 and attaches mesh.optimize + mesh.auto
+  const cofebStudy = [
+    "import fullmag as fm",
+    'study = fm.study("cofeb")',
+    'study.engine("fem")',
+    'study.device("gpu", precision="double")',
+    'study.mode("strict")',
+    'study.universe(mode="auto")',
+    'film = study.geometry(fm.Box(2300e-9, 700e-9, 1.7e-9), name="cofeb")',
+    "film.Ms = 521e3",
+    "film.Aex = 15e-12",
+    "film.alpha = 0.045",
+    "film.m = fm.init.UniformMagnetization((0.0, 1.0, 0.0))",
+    "film.mesh.thin_film(",
+    "    minimum_element_size=6e-9,",
+    "    maximum_element_size=14e-9,",
+    "    interface_maximum_element_size=14e-9,",
+    "    layers=1,",
+    "    order=1,",
+    '    topology="tetrahedral",',
+    ")",
+    "study.exchange()",
+    'study.demag(realization="poisson_robin")',
+    'study.stages.add_relax(stage_id="probe", max_steps=1)',
+  ].join("\n");
+  const cofebAuto = generateVariantScript(cofebStudy, forcedSpec);
+  assert.match(cofebAuto, /film\.mesh\.thin_film\(/);
+  assert.match(cofebAuto, /film\.mesh\.optimize\("Gmsh", iterations=2\)/);
+  assert.match(cofebAuto, /film\.mesh\.auto\(True, force=True\)/);
+  assert.match(cofebAuto, /study\.airbox\.auto\(True, force=True, field_atol=1000, field_rtol=0\.02, max_dofs=250000\)/);
+  // Switching back to FDM strips mesh.optimize cleanly
+  const cofebFdm = generateVariantScript(cofebAuto, {
+    engine: "fullmag", discretization: "fdm", device: "gpu", precision: "double",
+  });
+  assert.doesNotMatch(cofebFdm, /mesh\.optimize|mesh\.auto|mesh\.thin_film|airbox\.auto/);
+
+  // 4. Fredkin-Koehler FEM receives HXT + Netgen mesh optimization by default
+  const fkPy = generateVariantScript(base, {
+    ...automaticMeshFemSpec,
+    fem_demag: "fredkin_koehler",
+    fem_airbox: null,
+  });
+  assert.match(fkPy, /algorithm_3d=10/);
+  assert.match(fkPy, /optimize="Netgen"/);
+  assert.match(fkPy, /study\.demag\(realization="fredkin_koehler"\)/);
+
+  // 5. Invalid optimizer or optimize_iterations rejected fail-closed
+  assert.equal(
+    checkSolverSpecLegality({
+      ...forcedSpec,
+      fem_airbox: { ...forcedSpec.fem_airbox, optimize_iterations: 0 },
+    }).supported,
+    false,
+  );
+
+  // 6. Non-sweep MuMax3 oracle preserves reference.mx3 bytes verbatim (including trailing spaces/newlines)
+  const rawMx3 = 'SetGridsize(2, 2, 2)\nexpect("kxx", B_demag.Average()[0], -1./3., 5e-4) \n\n';
+  const renderedMx3 = generateVariantScript(
+    base,
+    { engine: "mumax3", discretization: "fdm", device: "gpu", precision: "single" },
+    rawMx3,
+  );
+  assert.equal(renderedMx3, rawMx3);
+});
