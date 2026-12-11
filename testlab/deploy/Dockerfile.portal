@@ -29,6 +29,7 @@ COPY authoring ./authoring
 RUN npm run build
 
 FROM builder AS test
+COPY deploy/windows/update-hub.ps1 ./deploy/windows/update-hub.ps1
 RUN npm run typecheck && npm test
 
 FROM node:24-slim AS runtime
