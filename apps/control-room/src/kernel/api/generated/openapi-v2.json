@@ -132354,6 +132354,8 @@
     "run",
     "eigenmodes",
     "nonlinear_dispersion",
+    "floquet_stability",
+    "dispersive_nep",
     "frequency_response",
     "hysteresis",
     "iv_sweep",
