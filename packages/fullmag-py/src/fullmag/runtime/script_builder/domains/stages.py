@@ -129,9 +129,11 @@ try:
     from fullmag.model.study import (
         AntennaFieldSolve,
         BiasCurrentSweep,
+        DispersiveNep,
         Eigenmodes,
         FieldOnly,
         FiniteKResponseAnalysis,
+        FloquetStability,
         FrequencyResponse,
         Hysteresis,
         IvSweep,
@@ -1208,6 +1210,140 @@ def _render_stages(
                 + ", ".join(call_parts)
                 + ")"
             )
+            continue
+        if isinstance(study, FloquetStability):
+            orbit_stage_id = _override_string(
+                stage_override, "orbit_stage_id", study.orbit_stage_id
+            )
+            if not orbit_stage_id:
+                raise ValueError("canonical rewrite received invalid Floquet orbit_stage_id")
+            call_parts = [f"orbit_stage_id={_py_repr(orbit_stage_id)}"]
+            if stage.stage_id is not None:
+                call_parts.insert(0, f"stage_id={_py_repr(stage.stage_id)}")
+            selector = stage_override.get("arc_step_selector", study.arc_step_selector)
+            if isinstance(selector, tuple):
+                selector = list(selector)
+            if selector != "last":
+                call_parts.append(
+                    "arc_step_selector="
+                    + format_literal(
+                        selector,
+                        style=DEFAULT_STYLE,
+                        float_mode="roundtrip",
+                        allow_none=False,
+                        context="Floquet arc step selector",
+                    )
+                )
+            q_grid = stage_override.get(
+                "modulation_q_grid",
+                [list(vector) for vector in study.modulation_q_grid],
+            )
+            if q_grid != [[0.0, 0.0, 0.0]]:
+                call_parts.append(
+                    "modulation_q_grid="
+                    + format_literal(
+                        q_grid,
+                        style=DEFAULT_STYLE,
+                        float_mode="roundtrip",
+                        allow_none=False,
+                        context="Floquet modulation q grid",
+                    )
+                )
+            for key, fallback, default in (
+                ("hill_harmonics", study.hill_harmonics, 5),
+                ("num_exponents", study.num_exponents, 12),
+            ):
+                value = _override_int(stage_override, key, fallback)
+                if value is None:
+                    raise ValueError(f"canonical rewrite received invalid Floquet {key}")
+                if value != default:
+                    call_parts.append(f"{key}={value}")
+            tolerance = _override_number(
+                stage_override,
+                "goldstone_multiplier_tol",
+                study.goldstone_multiplier_tol,
+            )
+            if tolerance is None:
+                raise ValueError("canonical rewrite received invalid goldstone_multiplier_tol")
+            if tolerance != 1e-6:
+                call_parts.append(
+                    f"goldstone_multiplier_tol={_py_float_roundtrip(tolerance)}"
+                )
+            lines.append(
+                f"study.stages.add_floquet_stability({', '.join(call_parts)})"
+            )
+            continue
+        if isinstance(study, DispersiveNep):
+            frequency_min = _override_number(
+                stage_override, "frequency_min_hz", study.frequency_min_hz
+            )
+            frequency_max = _override_number(
+                stage_override, "frequency_max_hz", study.frequency_max_hz
+            )
+            if frequency_min is None or frequency_max is None:
+                raise ValueError("canonical rewrite received invalid Dispersive NEP frequency window")
+            call_parts = [
+                f"frequency_min_hz={_py_float_roundtrip(frequency_min)}",
+                f"frequency_max_hz={_py_float_roundtrip(frequency_max)}",
+            ]
+            if stage.stage_id is not None:
+                call_parts.insert(0, f"stage_id={_py_repr(stage.stage_id)}")
+            equilibrium_source = _override_string(
+                stage_override, "equilibrium_source", study.equilibrium_source
+            ) or study.equilibrium_source
+            if equilibrium_source != "relax":
+                call_parts.append(f"equilibrium_source={_py_repr(equilibrium_source)}")
+            k_vector = stage_override.get("k_vector", list(study.k_vector))
+            if k_vector != [0.0, 0.0, 0.0] and k_vector != (0.0, 0.0, 0.0):
+                call_parts.append(
+                    "k_vector="
+                    + format_literal(
+                        k_vector,
+                        style=DEFAULT_STYLE,
+                        float_mode="roundtrip",
+                        allow_none=False,
+                        context="Dispersive NEP k vector",
+                    )
+                )
+            provider = _override_string(stage_override, "provider", study.provider) or study.provider
+            if provider != "finite_elastic_slab":
+                call_parts.append(f"provider={_py_repr(provider)}")
+            engine = _override_string(stage_override, "engine", study.engine) or study.engine
+            if engine != "auto":
+                call_parts.append(f"engine={_py_repr(engine)}")
+            for key, fallback, default in (
+                ("max_candidates", study.max_candidates, 24),
+            ):
+                value = _override_int(stage_override, key, fallback)
+                if value is None:
+                    raise ValueError(f"canonical rewrite received invalid Dispersive NEP {key}")
+                if value != default:
+                    call_parts.append(f"{key}={value}")
+            for key, fallback, default in (
+                ("backward_error_tol", study.backward_error_tol, 1e-8),
+                ("min_magnetic_participation", study.min_magnetic_participation, 1e-8),
+            ):
+                value = _override_number(stage_override, key, fallback)
+                if value is None:
+                    raise ValueError(f"canonical rewrite received invalid Dispersive NEP {key}")
+                if value != default:
+                    call_parts.append(f"{key}={_py_float_roundtrip(value)}")
+            equilibrium_mechanics_override = stage_override.get("equilibrium_mechanics")
+            equilibrium_mechanics = (
+                equilibrium_mechanics_override
+                if isinstance(equilibrium_mechanics_override, Mapping)
+                else (
+                    stage.problem.equilibrium_mechanical_state.to_ir()
+                    if stage.problem.equilibrium_mechanical_state is not None
+                    else None
+                )
+            )
+            if isinstance(equilibrium_mechanics, Mapping):
+                call_parts.append(
+                    "equilibrium_mechanics="
+                    + _render_equilibrium_mechanics_expr(equilibrium_mechanics)
+                )
+            lines.append(f"study.stages.add_dispersive_nep({', '.join(call_parts)})")
             continue
         if isinstance(study, Eigenmodes):
             raw_count = stage_override.get("eigen_count")

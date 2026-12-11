@@ -2371,6 +2371,199 @@ class NonlinearFrequencyResponse:
         return payload
 
 
+def _normalize_floquet_arc_step_selector(
+    value: object,
+) -> Literal["last", "all"] | tuple[int, ...]:
+    if isinstance(value, str):
+        if value not in {"last", "all"}:
+            raise ValueError("arc_step_selector must be 'last', 'all', or ascending u64 indices")
+        return value  # type: ignore[return-value]
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, Mapping)):
+        raise TypeError("arc_step_selector must be 'last', 'all', or a sequence of u64 indices")
+    indices = tuple(value)
+    if not indices:
+        raise ValueError("arc_step_selector index sequence must not be empty")
+    normalized: list[int] = []
+    previous = -1
+    for index, raw_value in enumerate(indices):
+        step = parse_integer(raw_value, f"arc_step_selector[{index}]", minimum=0)
+        assert step is not None
+        if step > 0xFFFF_FFFF_FFFF_FFFF:
+            raise ValueError("arc_step_selector indices must fit in the u64 range")
+        if step <= previous:
+            raise ValueError("arc_step_selector indices must be distinct and ascending")
+        normalized.append(step)
+        previous = step
+    return tuple(normalized)
+
+
+def _normalize_floquet_modulation_q_grid(
+    value: object,
+) -> tuple[tuple[float, float, float], ...]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, Mapping)):
+        raise TypeError("modulation_q_grid must be a non-empty sequence of finite 3-vectors")
+    vectors = tuple(value)
+    if not vectors:
+        raise ValueError("modulation_q_grid must not be empty")
+    return tuple(
+        _normalize_driven_field_vector(vector, f"modulation_q_grid[{index}]")
+        for index, vector in enumerate(vectors)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class FloquetStability:
+    """Linear stability spectrum of a previously authored periodic orbit."""
+
+    orbit_stage_id: str
+    dynamics: LLG = field(default_factory=LLG)
+    arc_step_selector: Literal["last", "all"] | Sequence[int] = "last"
+    modulation_q_grid: Sequence[Sequence[float]] = ((0.0, 0.0, 0.0),)
+    hill_harmonics: int = 5
+    num_exponents: int = 12
+    goldstone_multiplier_tol: float = 1e-6
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.orbit_stage_id, str):
+            raise TypeError("orbit_stage_id must be a non-empty string")
+        object.__setattr__(self, "orbit_stage_id", require_non_empty(self.orbit_stage_id, "orbit_stage_id"))
+        object.__setattr__(
+            self,
+            "arc_step_selector",
+            _normalize_floquet_arc_step_selector(self.arc_step_selector),
+        )
+        object.__setattr__(
+            self,
+            "modulation_q_grid",
+            _normalize_floquet_modulation_q_grid(self.modulation_q_grid),
+        )
+
+        hill_harmonics = parse_integer(self.hill_harmonics, "hill_harmonics", minimum=1)
+        assert hill_harmonics is not None
+        if hill_harmonics > 31:
+            raise ValueError("hill_harmonics must be in [1, 31]")
+        object.__setattr__(self, "hill_harmonics", hill_harmonics)
+
+        num_exponents = parse_integer(self.num_exponents, "num_exponents", minimum=1)
+        assert num_exponents is not None
+        if num_exponents > 256:
+            raise ValueError("num_exponents must be in [1, 256]")
+        object.__setattr__(self, "num_exponents", num_exponents)
+
+        tolerance = parse_finite_float(
+            self.goldstone_multiplier_tol,
+            "goldstone_multiplier_tol",
+            positive=True,
+        )
+        assert tolerance is not None
+        if tolerance > 1e-2:
+            raise ValueError("goldstone_multiplier_tol must be in (0, 1e-2]")
+        object.__setattr__(self, "goldstone_multiplier_tol", tolerance)
+        if not isinstance(self.dynamics, LLG):
+            raise TypeError("dynamics must be an LLG instance")
+
+    def to_ir(self) -> dict[str, object]:
+        selector = self.arc_step_selector
+        return {
+            "kind": "floquet_stability",
+            "dynamics": self.dynamics.to_ir(),
+            "orbit_stage_id": self.orbit_stage_id,
+            "arc_step_selector": list(selector) if not isinstance(selector, str) else selector,
+            "modulation_q_grid": [list(vector) for vector in self.modulation_q_grid],
+            "hill_harmonics": self.hill_harmonics,
+            "num_exponents": self.num_exponents,
+            "goldstone_multiplier_tol": self.goldstone_multiplier_tol,
+            "sampling": {"outputs": []},
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class DispersiveNep:
+    """Magnetoelastic nonlinear eigenproblem around an authored equilibrium."""
+
+    frequency_min_hz: float
+    frequency_max_hz: float
+    equilibrium_source: Literal["provided", "relax"] = "relax"
+    dynamics: LLG = field(default_factory=LLG)
+    k_vector: Sequence[float] = (0.0, 0.0, 0.0)
+    provider: Literal["finite_elastic_slab"] = "finite_elastic_slab"
+    engine: Literal["auto", "slepc_real_eps_rational"] = "auto"
+    max_candidates: int = 24
+    backward_error_tol: float = 1e-8
+    min_magnetic_participation: float = 1e-8
+
+    def __post_init__(self) -> None:
+        frequency_min = parse_finite_float(
+            self.frequency_min_hz, "frequency_min_hz", positive=True
+        )
+        frequency_max = parse_finite_float(
+            self.frequency_max_hz, "frequency_max_hz", positive=True
+        )
+        assert frequency_min is not None and frequency_max is not None
+        if frequency_min >= frequency_max:
+            raise ValueError("frequency_min_hz must be less than frequency_max_hz")
+        if not math.isfinite(frequency_min * math.tau) or not math.isfinite(frequency_max * math.tau):
+            raise ValueError("frequency endpoints must remain representable after conversion to rad/s")
+        object.__setattr__(self, "frequency_min_hz", frequency_min)
+        object.__setattr__(self, "frequency_max_hz", frequency_max)
+
+        source = self.equilibrium_source
+        if source not in {"provided", "relax"}:
+            raise ValueError("equilibrium_source must be 'provided' or 'relax'")
+
+        k_vector = _normalize_finite_vec3(self.k_vector, "k_vector")
+        if any(component != 0.0 for component in k_vector):
+            raise ValueError("k_vector currently supports only [0, 0, 0]")
+        object.__setattr__(self, "k_vector", k_vector)
+
+        if self.provider != "finite_elastic_slab":
+            raise ValueError("provider must be 'finite_elastic_slab'")
+        if self.engine not in {"auto", "slepc_real_eps_rational"}:
+            raise ValueError("engine must be 'auto' or 'slepc_real_eps_rational'")
+
+        max_candidates = parse_integer(self.max_candidates, "max_candidates", minimum=1)
+        assert max_candidates is not None
+        if max_candidates > 256:
+            raise ValueError("max_candidates must be in [1, 256]")
+        object.__setattr__(self, "max_candidates", max_candidates)
+
+        backward_error_tol = parse_finite_float(
+            self.backward_error_tol, "backward_error_tol", positive=True
+        )
+        assert backward_error_tol is not None
+        if backward_error_tol > 1e-3:
+            raise ValueError("backward_error_tol must be in (0, 1e-3]")
+        object.__setattr__(self, "backward_error_tol", backward_error_tol)
+
+        participation = parse_finite_float(
+            self.min_magnetic_participation,
+            "min_magnetic_participation",
+            positive=True,
+        )
+        assert participation is not None
+        if participation > 1.0:
+            raise ValueError("min_magnetic_participation must be in (0, 1]")
+        object.__setattr__(self, "min_magnetic_participation", participation)
+        if not isinstance(self.dynamics, LLG):
+            raise TypeError("dynamics must be an LLG instance")
+
+    def to_ir(self) -> dict[str, object]:
+        return {
+            "kind": "dispersive_nep",
+            "dynamics": self.dynamics.to_ir(),
+            "equilibrium_source": self.equilibrium_source,
+            "frequency_min_hz": self.frequency_min_hz,
+            "frequency_max_hz": self.frequency_max_hz,
+            "k_vector": list(self.k_vector),
+            "provider": self.provider,
+            "engine": self.engine,
+            "max_candidates": self.max_candidates,
+            "backward_error_tol": self.backward_error_tol,
+            "min_magnetic_participation": self.min_magnetic_participation,
+            "sampling": {"outputs": []},
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class NonlinearDispersion:
     """Conservative nonlinear periodic-orbit study using HBM or waveguide Bloch dynamics."""

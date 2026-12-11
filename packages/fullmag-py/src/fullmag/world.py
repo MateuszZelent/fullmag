@@ -171,10 +171,12 @@ from fullmag.model.output_storage import OutputStorage
 from fullmag.model.compute_resources import ComputeResources
 from fullmag.model.execution_profile import ExecutionProfile, ExecutionRequestLayer, _parallel_execution_lane
 from fullmag.model.study import (
+    DispersiveNep,
     FieldOnly,
     DEFAULT_RELAXATION_TORQUE_TOLERANCE_T,
     AdaptiveRefinement,
     Eigenmodes,
+    FloquetStability,
     NonlinearDispersion,
     NonlinearFrequencyResponse,
     PalcContinuationPolicy,
@@ -4219,6 +4221,30 @@ class NonlinearFrequencyResponseStageSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class FloquetStabilityStageSpec:
+    orbit_stage_id: str
+    arc_step_selector: Literal["last", "all"] | Sequence[int] = "last"
+    modulation_q_grid: Sequence[Sequence[float]] = ((0.0, 0.0, 0.0),)
+    hill_harmonics: int = 5
+    num_exponents: int = 12
+    goldstone_multiplier_tol: float = 1e-6
+
+
+@dataclass(frozen=True, slots=True)
+class DispersiveNepStageSpec:
+    frequency_min_hz: float
+    frequency_max_hz: float
+    equilibrium_source: Literal["provided", "relax"] = "relax"
+    k_vector: Sequence[float] = (0.0, 0.0, 0.0)
+    provider: Literal["finite_elastic_slab"] = "finite_elastic_slab"
+    engine: Literal["auto", "slepc_real_eps_rational"] = "auto"
+    max_candidates: int = 24
+    backward_error_tol: float = 1e-8
+    min_magnetic_participation: float = 1e-8
+    equilibrium_mechanics: EquilibriumMechanicalState | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class FrequencyResponseStageSpec:
     frequencies_hz: Sequence[float]
     excitation_field_au_per_m: tuple[float, float, float] | None = None
@@ -5028,6 +5054,24 @@ def _capture_stage(
                 nonlinear_frequency_response_spec=stage_spec,
             ),
             entrypoint_kind="flat_nonlinear_frequency_response",
+            default_until_seconds=None,
+        )
+    if isinstance(stage_spec, FloquetStabilityStageSpec):
+        return CapturedStage(
+            problem=_build_problem(
+                study_kind="floquet_stability",
+                floquet_stability_spec=stage_spec,
+            ),
+            entrypoint_kind="flat_floquet_stability",
+            default_until_seconds=None,
+        )
+    if isinstance(stage_spec, DispersiveNepStageSpec):
+        return CapturedStage(
+            problem=_build_problem(
+                study_kind="dispersive_nep",
+                dispersive_nep_spec=stage_spec,
+            ),
+            entrypoint_kind="flat_dispersive_nep",
             default_until_seconds=None,
         )
     if isinstance(stage_spec, FrequencyResponseStageSpec):
@@ -6669,6 +6713,155 @@ class StudyStagesBuilder:
             ),
             stage_id=stage_id,
             id_kind="nonlinear_frequency_response",
+        )
+
+    @_not_in_live_mode("declared stages belong to `fullmag script.py`; in live mode call fm.relax()/fm.run() directly")
+    def add_floquet_stability(
+        self,
+        *,
+        orbit_stage_id: Annotated[str, ParamMeta(control="select")],
+        stage_id: str | None = None,
+        arc_step_selector: Annotated[
+            Literal["last", "all"] | Sequence[int],
+            ParamMeta(unit="1", control="expression"),
+        ] = "last",
+        modulation_q_grid: Annotated[
+            Sequence[Sequence[float]],
+            ParamMeta(unit="rad/m", control="expression"),
+        ] = ((0.0, 0.0, 0.0),),
+        hill_harmonics: Annotated[
+            int,
+            ParamMeta(unit="1", min=1.0, max=31.0, control="integer"),
+        ] = 5,
+        num_exponents: Annotated[
+            int,
+            ParamMeta(unit="1", min=1.0, max=256.0, control="integer"),
+        ] = 12,
+        goldstone_multiplier_tol: Annotated[
+            float,
+            ParamMeta(unit="1", min=0.0, exclusive_min=True, max=1e-2, control="scientific_number"),
+        ] = 1e-6,
+    ) -> "StudyStagesBuilder":
+        """Add Floquet stability analysis for an earlier nonlinear orbit stage.
+
+        ``orbit_stage_id`` must name an earlier conservative 2A or forced 2B
+        periodic-orbit stage in this study. ``arc_step_selector`` chooses its
+        saved continuation point and ``modulation_q_grid`` lists rad/m sectors.
+        """
+        normalized_orbit_stage_id = require_non_empty(orbit_stage_id, "orbit_stage_id")
+        orbit_stage = next(
+            (
+                stage
+                for stage in _state._declared_stages
+                if stage.stage_id == normalized_orbit_stage_id
+            ),
+            None,
+        )
+        if orbit_stage is None:
+            raise ValueError(
+                "orbit_stage_id must reference a previously authored stage in this study"
+            )
+        if not isinstance(orbit_stage.problem.study, (NonlinearDispersion, NonlinearFrequencyResponse)):
+            raise ValueError(
+                "orbit_stage_id must reference a nonlinear periodic-orbit stage (Tier 2A or 2B)"
+            )
+        return self.add_stage(
+            FloquetStabilityStageSpec(
+                orbit_stage_id=normalized_orbit_stage_id,
+                arc_step_selector=arc_step_selector,
+                modulation_q_grid=modulation_q_grid,
+                hill_harmonics=hill_harmonics,
+                num_exponents=num_exponents,
+                goldstone_multiplier_tol=goldstone_multiplier_tol,
+            ),
+            stage_id=stage_id,
+            id_kind="floquet_stability",
+        )
+
+    @_not_in_live_mode("declared stages belong to `fullmag script.py`; in live mode call fm.relax()/fm.run() directly")
+    def add_dispersive_nep(
+        self,
+        *,
+        frequency_min_hz: Annotated[
+            float,
+            ParamMeta(unit="Hz", min=0.0, exclusive_min=True, control="scientific_number"),
+        ],
+        frequency_max_hz: Annotated[
+            float,
+            ParamMeta(unit="Hz", min=0.0, exclusive_min=True, control="scientific_number"),
+        ],
+        stage_id: str | None = None,
+        equilibrium_source: Annotated[
+            Literal["provided", "relax"],
+            ParamMeta(control="select"),
+        ] = "relax",
+        k_vector: Annotated[
+            Sequence[float], ParamMeta(unit="rad/m", control="expression")
+        ] = (0.0, 0.0, 0.0),
+        provider: Annotated[
+            Literal["finite_elastic_slab"], ParamMeta(control="select")
+        ] = "finite_elastic_slab",
+        engine: Annotated[
+            Literal["auto", "slepc_real_eps_rational"], ParamMeta(control="select")
+        ] = "auto",
+        max_candidates: Annotated[
+            int,
+            ParamMeta(unit="1", min=1.0, max=256.0, control="integer"),
+        ] = 24,
+        backward_error_tol: Annotated[
+            float,
+            ParamMeta(unit="1", min=0.0, exclusive_min=True, max=1e-3, control="scientific_number"),
+        ] = 1e-8,
+        min_magnetic_participation: Annotated[
+            float,
+            ParamMeta(unit="1", min=0.0, exclusive_min=True, max=1.0, control="scientific_number"),
+        ] = 1e-8,
+        equilibrium_mechanics: Annotated[
+            EquilibriumMechanicalState | None,
+            ParamMeta(control="expression"),
+        ] = None,
+    ) -> "StudyStagesBuilder":
+        """Add the finite-elastic-slab dispersive NEP over a positive Hz window.
+
+        The problem's magnetoelastic modules, mechanical boundary conditions,
+        dynamics and initial state supply the physical model. With
+        ``equilibrium_source='relax'``, author a preceding completed Relax
+        stage; a provided state is checked for static magnetic equilibrium.
+        """
+        if equilibrium_mechanics is not None and not isinstance(
+            equilibrium_mechanics, EquilibriumMechanicalState
+        ):
+            raise TypeError("equilibrium_mechanics must be an EquilibriumMechanicalState or None")
+        if (
+            equilibrium_source == "provided"
+            and equilibrium_mechanics is not None
+            and equilibrium_mechanics.u0_sha256 is None
+        ):
+            raise ValueError(
+                "equilibrium_mechanics.u0_sha256 is required when equilibrium_source='provided'"
+            )
+        if equilibrium_source == "relax" and not any(
+            isinstance(stage.problem.study, Relaxation)
+            for stage in _state._declared_stages
+        ):
+            raise ValueError(
+                "equilibrium_source='relax' requires a previously authored relaxation stage in this study"
+            )
+        return self.add_stage(
+            DispersiveNepStageSpec(
+                frequency_min_hz=frequency_min_hz,
+                frequency_max_hz=frequency_max_hz,
+                equilibrium_source=equilibrium_source,
+                k_vector=k_vector,
+                provider=provider,
+                engine=engine,
+                max_candidates=max_candidates,
+                backward_error_tol=backward_error_tol,
+                min_magnetic_participation=min_magnetic_participation,
+                equilibrium_mechanics=equilibrium_mechanics,
+            ),
+            stage_id=stage_id,
+            id_kind="dispersive_nep",
         )
 
     def add_frequency_response(
@@ -12458,6 +12651,8 @@ def _build_problem(
     eigen_mechanical_damping_policy: str | None = None,
     nonlinear_dispersion_spec: NonlinearDispersionStageSpec | None = None,
     nonlinear_frequency_response_spec: NonlinearFrequencyResponseStageSpec | None = None,
+    floquet_stability_spec: FloquetStabilityStageSpec | None = None,
+    dispersive_nep_spec: DispersiveNepStageSpec | None = None,
     frequency_frequencies_hz: Sequence[float] = (1.0e9,),
     frequency_excitation_field_au_per_m: tuple[float, float, float] | None = None,
     frequency_excitation_phase_rad: float = 0.0,
@@ -12829,6 +13024,37 @@ def _build_problem(
                 llg_residual_rtol=nonlinear_dispersion_spec.llg_residual_rtol,
                 waveguide=nonlinear_dispersion_spec.waveguide,
             )
+    elif study_kind == "floquet_stability":
+        if floquet_stability_spec is None:
+            raise ValueError("floquet_stability requires a stage specification")
+        if eigen_outputs or response_outputs:
+            raise ValueError("Floquet stability does not accept eigen or frequency-response output requests")
+        study = FloquetStability(
+            dynamics=dynamics or LLG(),
+            orbit_stage_id=floquet_stability_spec.orbit_stage_id,
+            arc_step_selector=floquet_stability_spec.arc_step_selector,
+            modulation_q_grid=floquet_stability_spec.modulation_q_grid,
+            hill_harmonics=floquet_stability_spec.hill_harmonics,
+            num_exponents=floquet_stability_spec.num_exponents,
+            goldstone_multiplier_tol=floquet_stability_spec.goldstone_multiplier_tol,
+        )
+    elif study_kind == "dispersive_nep":
+        if dispersive_nep_spec is None:
+            raise ValueError("dispersive_nep requires a stage specification")
+        if eigen_outputs or response_outputs:
+            raise ValueError("Dispersive NEP does not accept eigen or frequency-response output requests")
+        study = DispersiveNep(
+            dynamics=dynamics or LLG(),
+            frequency_min_hz=dispersive_nep_spec.frequency_min_hz,
+            frequency_max_hz=dispersive_nep_spec.frequency_max_hz,
+            equilibrium_source=dispersive_nep_spec.equilibrium_source,
+            k_vector=dispersive_nep_spec.k_vector,
+            provider=dispersive_nep_spec.provider,
+            engine=dispersive_nep_spec.engine,
+            max_candidates=dispersive_nep_spec.max_candidates,
+            backward_error_tol=dispersive_nep_spec.backward_error_tol,
+            min_magnetic_participation=dispersive_nep_spec.min_magnetic_participation,
+        )
     elif study_kind == "frequency_response":
         resolved_fr_observable = (
             ("u_complex" if elastic_only else "susceptibility_tensor")
@@ -13007,6 +13233,11 @@ def _build_problem(
         electric_bcs=tuple(s._electric_bcs),
         acoustic_drives=tuple(s._acoustic_drives),
         magnetization_constraints=tuple(s._magnetization_constraints),
+        equilibrium_mechanical_state=(
+            dispersive_nep_spec.equilibrium_mechanics
+            if dispersive_nep_spec is not None
+            else None
+        ),
         pbc=s._pbc,
         parameters=s._parameters if s._parameters.names else None,
     )

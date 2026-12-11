@@ -129,6 +129,18 @@ siatki kończą planowanie błędem.
 
 [Nieliniowa odpowiedź wymuszona i walidacja](../physics/0843-driven-nonlinear-frequency-response-frc.md).
 
+### Stabilność okresowa i dyspersyjne zagadnienie własne
+
+| Etap | FEM CPU | FEM GPU, FDM CPU, FDM GPU |
+| --- | --- | --- |
+| `floquet_stability` | Natywny P1 FP64, skończona domena HBM w sektorze $Q=0$, ukończone orbity 2A i 2B z bieżącego studium, ograniczony rozmiar macierzy Hilla. | Niedostępne. |
+| `dispersive_nep` | Natywny P1 FP64, $k=0$, skończona pasywna domena sprężysta. Rozszerzenie wymierne SLEPc EPS i certyfikat operatora Schura. | Niedostępne. |
+
+Jawna intencja urządzenia i silnika pozostaje w planie i wynikach obu etapów.
+Wzory, warunki i przypadki weryfikacyjne zawierają
+[nota 0844](../physics/0844-fem-periodic-orbit-floquet-stability.md)
+oraz [nota 0845](../physics/0845-fem-dispersive-nep-omega.md).
+
 ### Fixed-step ABM3 capability
 
 `time_integrator.abm3.fixed.v1` is `reference_executable` only for the FDM CPU

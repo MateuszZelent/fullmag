@@ -194,6 +194,14 @@ struct CoupledMagnonPolaronPencil {
     bool lossless = true; // true iff alpha == 0 and D_uu == 0
     bool has_piezo = false;
     bool magnetic_a_qq_included_h_mel0 = false;
+    // Lumped FE first-variation diagnostics for the supplied static (m0, u0).
+    // The torque is derived from the same supported magnetic energy terms used
+    // to assemble A_qq, including the magnetoelastic gradient at u0.
+    double equilibrium_max_torque_a_m = 0.0;
+    double equilibrium_rms_torque_a_m = 0.0;
+    double equilibrium_max_relative_torque = 0.0;
+    double equilibrium_rms_relative_torque = 0.0;
+    bool equilibrium_torque_valid = false;
     std::array<double, 3> k_rad_per_m{{0.0, 0.0, 0.0}};
     double gamma0_m_a_s = 2.211e5;
 

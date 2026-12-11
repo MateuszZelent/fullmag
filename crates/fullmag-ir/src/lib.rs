@@ -58,6 +58,7 @@ pub mod planar_monitor;
 pub mod project_output_policy;
 pub mod quantities;
 pub mod selection;
+pub mod spectral_stability;
 pub mod spectral_validation;
 pub mod spin_transport;
 pub mod transport_identity;
@@ -129,6 +130,7 @@ pub use selection::*;
 pub use spectral_validation::BlochWavevectorIR;
 pub use spin_transport::*;
 pub use antenna_lead_preparation::*;
+pub use spectral_stability::*;
 pub use study::*;
 pub use study_v04::*;
 pub use waveguide_frame::{
@@ -1318,6 +1320,9 @@ impl ProblemIR {
                 }
                 StudyIR::NonlinearDispersion { .. } => {
                     errors.push("elastic_only does not support nonlinear_dispersion studies".into());
+                }
+                StudyIR::FloquetStability { .. } | StudyIR::DispersiveNep { .. } => {
+                    errors.push("Floquet stability and dispersive NEP studies require magnetic degrees of freedom".into());
                 }
                 StudyIR::Eigenmodes {
                     operator,
@@ -4375,6 +4380,27 @@ match &study {
                 "antenna_field_solve uses stage output requests, not magnetic time sampling"
                     .to_string(),
             );
+        }
+    }
+    StudyIR::FloquetStability { dynamics, stability, sampling } => {
+        validate_frequency_response_dynamics(dynamics, &mut errors);
+        if let Err(stability_errors) = stability.validate() {
+            errors.extend(stability_errors);
+        }
+        if !sampling.outputs.is_empty() || sampling.table_autosave.is_some() || sampling.stage_autosave.is_some() {
+            errors.push("floquet_stability publishes a spectrum and does not use time-stage sampling".into());
+        }
+        if matches!(study.mechanics(), Some(mechanics) if !matches!(mechanics, MechanicsIR::Disabled)) {
+            errors.push("floquet_stability does not support active mechanics".into());
+        }
+    }
+    StudyIR::DispersiveNep { dynamics, nep, sampling } => {
+        validate_frequency_response_dynamics(dynamics, &mut errors);
+        if let Err(nep_errors) = nep.validate() {
+            errors.extend(nep_errors);
+        }
+        if !sampling.outputs.is_empty() || sampling.table_autosave.is_some() || sampling.stage_autosave.is_some() {
+            errors.push("dispersive_nep publishes its own modal results and does not use time-stage sampling".into());
         }
     }
     StudyIR::NonlinearDispersion { dynamics, orbit, sampling } => {

@@ -9862,6 +9862,167 @@ int fullmag_fem_solve_coupled_magnon_polaron_v22_v1(
 #endif
 }
 
+/* ── Tier 4 FEM CPU dispersive nonlinear eigenproblem ABI ── */
+int fullmag_fem_solve_dispersive_nep_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    const fullmag_fem_mechanics_v21_ext_v1 *v21,
+    const fullmag_fem_mechanics_v22_ext_v1 *v22,
+    const fullmag_fem_dispersive_nep_options_v1 *options,
+    fullmag_fem_magnon_polaron_result_v1 *modes,
+    fullmag_fem_dispersive_nep_certificate_v1 *certificate)
+{
+    const char *entrypoint = "fullmag_fem_solve_dispersive_nep_v1";
+    if (desc == nullptr || ext == nullptr || options == nullptr || modes == nullptr || certificate == nullptr) {
+        fullmag_fem_set_global_error(std::string(entrypoint) + " requires non-null descriptor, extension, options, modes, and certificate");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (desc->abi_version != FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION ||
+        desc->struct_size != sizeof(fullmag_fem_magnon_polaron_desc_v1) ||
+        desc->backend_handle == nullptr) {
+        fullmag_fem_set_global_error(std::string(entrypoint) + " received invalid descriptor ABI or backend handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (!validate_fem_mechanics_desc_v1(desc->backend_handle, desc->mechanics, entrypoint)) {
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (options->abi_version != FULLMAG_FEM_DISPERSIVE_NEP_V1_ABI_VERSION ||
+        options->struct_size != sizeof(fullmag_fem_dispersive_nep_options_v1) || options->reserved != 0u ||
+        !std::isfinite(options->frequency_min_hz) || !(options->frequency_min_hz > 0.0) ||
+        !std::isfinite(options->frequency_max_hz) || !(options->frequency_max_hz > options->frequency_min_hz) ||
+        !std::isfinite(options->backward_error_tol) || !(options->backward_error_tol > 0.0) ||
+        options->backward_error_tol > 1.0e-3 ||
+        !std::isfinite(options->min_magnetic_participation) ||
+        !(options->min_magnetic_participation > 0.0 && options->min_magnetic_participation <= 1.0) ||
+        options->max_candidates == 0u || options->max_candidates > 256u ||
+        options->frequency_max_hz > std::numeric_limits<double>::max() / 6.28318530717958647692) {
+        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " received invalid options ABI, bounds, or reserved field");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (certificate->abi_version != FULLMAG_FEM_DISPERSIVE_NEP_V1_ABI_VERSION ||
+        certificate->struct_size != sizeof(fullmag_fem_dispersive_nep_certificate_v1) ||
+        certificate->modes == nullptr || certificate->mode_capacity < options->max_candidates ||
+        certificate->mode_capacity > 256u ||
+        certificate->mode_capacity > std::numeric_limits<size_t>::max() /
+            sizeof(fullmag_fem_dispersive_nep_mode_certificate_v1)) {
+        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " received invalid certificate ABI or insufficient mode capacity");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (ext->abi_version != FULLMAG_FEM_MAGNON_POLARON_EXT_V1_ABI_VERSION ||
+        ext->struct_size != sizeof(fullmag_fem_magnon_polaron_ext_v1) ||
+        ext->include_damping > 1u || ext->use_gpu != 0u || ext->use_sylvester_inertia != 0u ||
+        ext->periodic_axis_mask != 0u) {
+        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " requires the base CPU k=0 extension with no Sylvester inertia");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (desc->freq_count != 0u || desc->waveguide_2p5d_axis_z != 0u ||
+        desc->requested_mode_count != options->max_candidates || desc->k_point_count > 1u ||
+        (desc->k_point_count == 1u && desc->k_vectors_rad_per_m == nullptr) ||
+        desc->mechanics->mode != 3u || desc->mechanics->displacement_order != 1u ||
+        desc->mechanics->acoustic_drive_count != 0u ||
+        desc->m0_nodal_soa == nullptr || desc->u0_mech_nodal == nullptr ||
+        modes->out_omega_re_rad_s == nullptr || modes->out_omega_im_rad_s == nullptr ||
+        modes->out_hybridization_chi_ph == nullptr || modes->out_max_block_residual == nullptr ||
+        modes->out_modes_q_u_re_im == nullptr) {
+        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " requires an undriven elastodynamic modal descriptor, certified m0/u0, k=0, and complete mode outputs");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (desc->k_point_count == 1u &&
+        (desc->k_vectors_rad_per_m[0] != 0.0 || desc->k_vectors_rad_per_m[1] != 0.0 ||
+         desc->k_vectors_rad_per_m[2] != 0.0)) {
+        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " supports k=0 only");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    for (uint64_t i = 0; i < desc->mechanics->boundary_condition_count; ++i) {
+        if (desc->mechanics->boundary_conditions[i].bc_kind == 3u) {
+            fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " does not accept a harmonic traction drive in a modal solve");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+    }
+    for (double value : ext->h_rf_re_a_m) {
+        if (value != 0.0) {
+            fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " does not accept a driven RF field");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+    }
+    for (double value : ext->h_rf_im_a_m) {
+        if (value != 0.0) {
+            fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " does not accept a driven RF field");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+    }
+    std::string error;
+    if (!validate_fem_mechanics_v22_ext_v1(v22, /*is_spectral=*/true, error)) {
+        fullmag_fem_set_handle_error(desc->backend_handle, error);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (v21 != nullptr && (v21->abi_version != FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION ||
+        v21->struct_size != sizeof(fullmag_fem_mechanics_v21_ext_v1) ||
+        v21->use_taylor_hood_p2_p1 != 0u)) {
+        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " v1 requires the public P1/P1 FEM policy");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (v22 != nullptr && v22->enable_taylor_hood_spectral != 0u) {
+        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " v1 requires the public P1/P1 FEM policy");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+
+    std::fill(certificate->modes,
+              certificate->modes + certificate->mode_capacity,
+              fullmag_fem_dispersive_nep_mode_certificate_v1{});
+    certificate->modes_written = 0u;
+    certificate->candidates_found = 0u;
+    certificate->candidates_rejected = 0u;
+    certificate->reserved = 0u;
+    certificate->equilibrium_max_torque_apm = 0.0;
+    certificate->equilibrium_rms_torque_apm = 0.0;
+    certificate->equilibrium_rms_relative_torque = 0.0;
+#if FULLMAG_HAS_MFEM_STACK && defined(FULLMAG_FEM_WITH_SLEPC) && FULLMAG_FEM_WITH_SLEPC
+    std::array<fullmag::fem::magnon_polaron::Complex, 3> h_rf{};
+    const double omega_min = 2.0 * 3.14159265358979323846 * options->frequency_min_hz;
+    const double omega_max = 2.0 * 3.14159265358979323846 * options->frequency_max_hz;
+    if (!fullmag::fem::magnon_polaron::execute_coupled_magnon_polaron_api(
+            desc->backend_handle->context,
+            *desc,
+            ext->u0_value_count,
+            h_rf,
+            omega_min,
+            omega_max,
+            ext->include_damping != 0u,
+            /*use_gpu=*/false,
+            /*use_sylvester_inertia=*/false,
+            /*periodic_axis_mask=*/0u,
+            *modes,
+            nullptr,
+            nullptr,
+            nullptr,
+            ext->out_mode_count_found,
+            nullptr,
+            nullptr,
+            0u,
+            error,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            v21,
+            v22,
+            nullptr,
+            nullptr,
+            0u,
+            options,
+            certificate)) {
+        fullmag_fem_set_handle_error(desc->backend_handle, error);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    desc->backend_handle->last_error.clear();
+    return FULLMAG_FEM_OK;
+#else
+    fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " requires MFEM + SLEPc build");
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+#endif
+}
+
 /* ── Track B1 (Gate G12) Append-Only FEM Piezoelectricity & SAW-IDT C ABI Entrypoints ── */
 
 int fullmag_fem_backend_configure_mechanics_piezo_v1(

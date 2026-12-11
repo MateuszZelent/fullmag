@@ -1558,7 +1558,10 @@ fn torque_display_mode(problem: &ProblemIR) -> Option<TorqueDisplayMode> {
             },
             *algorithm == RelaxationAlgorithmIR::LlgOverdamped,
         ),
-        StudyIR::Eigenmodes { .. } | StudyIR::NonlinearDispersion { .. } => return None,
+        StudyIR::Eigenmodes { .. }
+        | StudyIR::NonlinearDispersion { .. }
+        | StudyIR::FloquetStability { .. }
+        | StudyIR::DispersiveNep { .. } => return None,
         StudyIR::FrequencyResponse { .. } => return None,
         StudyIR::Hysteresis { .. }
         | StudyIR::IvSweep { .. }
@@ -2912,6 +2915,32 @@ fn stage_requires_relaxed_frequency_response_equilibrium(stage: &ResolvedScriptS
     )
 }
 
+fn stage_requires_relaxed_dispersive_nep_equilibrium(stage: &ResolvedScriptStage) -> bool {
+    matches!(
+        &stage.ir.study,
+        StudyIR::DispersiveNep {
+            nep: fullmag_ir::DispersiveNepParametersIR {
+                equilibrium_source: fullmag_ir::DispersiveNepEquilibriumIR::Relax,
+                ..
+            },
+            ..
+        }
+    )
+}
+
+fn stage_uses_provided_dispersive_nep_equilibrium(stage: &ResolvedScriptStage) -> bool {
+    matches!(
+        &stage.ir.study,
+        StudyIR::DispersiveNep {
+            nep: fullmag_ir::DispersiveNepParametersIR {
+                equilibrium_source: fullmag_ir::DispersiveNepEquilibriumIR::Provided,
+                ..
+            },
+            ..
+        }
+    )
+}
+
 fn uses_authored_waveguide_reference(problem: &ProblemIR) -> bool {
     matches!(&problem.study, StudyIR::NonlinearDispersion { orbit, .. } if orbit.waveguide.is_some())
 }
@@ -2980,6 +3009,133 @@ struct ContinuationStageSource {
     stage_id: String,
     stage_kind: String,
     is_relaxation: bool,
+}
+
+fn ensure_dispersive_nep_relaxation_is_qualified(
+    stage: &ResolvedScriptStage,
+    completion: Option<&fullmag_ir::StageCompletionIR>,
+    source: Option<&ContinuationStageSource>,
+    equilibrium_magnetization: Option<&[[f64; 3]]>,
+    equilibrium_mechanics: Option<&fullmag_ir::EquilibriumMechanicalStateIR>,
+) -> Result<()> {
+    if !stage_requires_relaxed_dispersive_nep_equilibrium(stage) {
+        return Ok(());
+    }
+    let Some(source) = source.filter(|source| source.is_relaxation) else {
+        bail!("dispersive_nep stage '{}' requested equilibrium_source='relax', but no prior relaxation stage in this run owns the continuation state", stage.entrypoint_kind);
+    };
+    if equilibrium_magnetization.is_none() {
+        bail!("dispersive_nep stage '{}' requested equilibrium_source='relax', but the prior relaxation has no continuation magnetization", stage.entrypoint_kind);
+    }
+    let Some(mechanics) = equilibrium_mechanics else {
+        bail!("dispersive_nep stage '{}' requested equilibrium_source='relax', but the prior relaxation has no certified quasistatic mechanical equilibrium", stage.entrypoint_kind);
+    };
+    if mechanics.producer.as_ref().is_none_or(|producer| {
+        producer.run_id != source.run_id || producer.stage_id != source.stage_id
+    }) {
+        bail!("dispersive_nep stage '{}' requested equilibrium_source='relax', but the mechanical equilibrium certificate does not belong to the prior relaxation stage", stage.entrypoint_kind);
+    }
+    let Some(completion) = completion else {
+        bail!("dispersive_nep stage '{}' requested equilibrium_source='relax', but the prior relaxation has no authoritative completion record", stage.entrypoint_kind);
+    };
+    let coherent_metric = matches!(
+        (completion.reason, completion.metric),
+        (
+            Some(fullmag_ir::StageStopReason::Torque),
+            Some(fullmag_ir::StageMetricKind::MaxTorqueApm)
+        ) | (
+            Some(fullmag_ir::StageStopReason::Energy),
+            Some(fullmag_ir::StageMetricKind::TotalEnergyPlateauRangeJ)
+        )
+    );
+    let threshold_satisfied = matches!(
+        (completion.metric_value, completion.threshold),
+        (Some(value), Some(threshold))
+            if value.is_finite() && threshold.is_finite() && value <= threshold
+    );
+    if completion.status == "completed"
+        && completion.converged
+        && coherent_metric
+        && threshold_satisfied
+    {
+        return Ok(());
+    }
+    bail!("dispersive_nep stage '{}' requested equilibrium_source='relax', but the prior relaxation did not produce an accepted converged magnetic equilibrium", stage.entrypoint_kind);
+}
+
+fn resolve_floquet_orbit_source_directory(
+    stage: &ResolvedScriptStage,
+    accepted_sources: &std::collections::BTreeMap<String, PathBuf>,
+) -> Result<Option<PathBuf>> {
+    let StudyIR::FloquetStability { stability, .. } = &stage.ir.study else {
+        return Ok(None);
+    };
+    let authored_id = trusted_script_stage_id(stage)?
+        .context("floquet_stability execution must carry an authored stage identity")?;
+    let source_directory = accepted_sources
+        .get(&stability.orbit_stage_id)
+        .with_context(|| {
+            format!(
+                "floquet_stability stage '{}' requires an earlier completed accepted finite HBM S2 2A/2B orbit stage '{}' in this run; TW Bloch stability requires a verified sideband provider",
+                authored_id, stability.orbit_stage_id
+            )
+        })?;
+    Ok(Some(source_directory.clone()))
+}
+
+fn trusted_script_stage_id(stage: &ResolvedScriptStage) -> Result<Option<&str>> {
+    let snapshot_id = stage
+        .ir
+        .problem_meta
+        .runtime_metadata
+        .get("active_stage_id")
+        .map(|value| {
+            value
+                .as_str()
+                .context("active_stage_id snapshot must be a string")
+        })
+        .transpose()?;
+    let provenance_id = stage
+        .provenance
+        .as_ref()
+        .map(|provenance| provenance.authored_step_id.as_str());
+    if let Some(id) = snapshot_id.into_iter().chain(provenance_id).find(|id| id.trim().is_empty()) {
+        bail!("script stage identity must not be empty ('{id}')");
+    }
+    if let (Some(provenance), Some(snapshot)) = (provenance_id, snapshot_id) {
+        if provenance != snapshot {
+            bail!("script stage active_stage_id snapshot differs from its authored provenance");
+        }
+    }
+    Ok(provenance_id.or(snapshot_id))
+}
+
+fn completed_authored_orbit_source_id(
+    stage: &ResolvedScriptStage,
+    result: &fullmag_runner::RunResult,
+    failed: bool,
+) -> Option<String> {
+    let StudyIR::NonlinearDispersion { orbit, .. } = &stage.ir.study else {
+        return None;
+    };
+    if failed
+        || result.status != fullmag_runner::RunStatus::Completed
+        || orbit.method != fullmag_ir::NonlinearOrbitMethodIR::HbmS2
+        || !matches!(
+            orbit.regime,
+            fullmag_ir::NonlinearOrbitRegimeIR::ConservativeNnm
+                | fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc
+        )
+        || !result.completion.as_ref().is_some_and(|completion| {
+            completion.status == "completed" && completion.converged
+        })
+    {
+        return None;
+    }
+    trusted_script_stage_id(stage)
+        .ok()
+        .flatten()
+        .map(str::to_owned)
 }
 
 fn resolve_previous_mechanical_equilibrium(
@@ -10480,6 +10636,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
     let mut step_offset = 0u64;
     let mut time_offset = 0.0f64;
     let mut published_antenna_outputs = std::collections::BTreeMap::new();
+    let mut accepted_floquet_orbit_directories =
+        std::collections::BTreeMap::<String, PathBuf>::new();
     let scheduled_spectrum_request_ids = stages
         .iter()
         .filter_map(|stage| match stage.action.as_ref() {
@@ -11707,7 +11865,10 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             current_fem_hmax_override,
             current_adaptive_runtime_state.as_ref(),
         );
-        if synthetic_action.is_none() && !uses_authored_waveguide_reference(&stage.ir) {
+        if synthetic_action.is_none()
+            && !uses_authored_waveguide_reference(&stage.ir)
+            && !stage_uses_provided_dispersive_nep_equilibrium(&stage)
+        {
             if let Some(previous_final_magnetization) = continuation_magnetization.as_deref() {
                 ensure_frequency_response_relaxed_continuation_is_qualified(
                     &stage,
@@ -11768,6 +11929,21 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     );
                 }
             }
+        }
+        if stage_requires_relaxed_dispersive_nep_equilibrium(&stage) {
+            ensure_dispersive_nep_relaxation_is_qualified(
+                &stage,
+                continuation_completion.as_ref(),
+                continuation_stage_source.as_ref(),
+                continuation_magnetization.as_deref(),
+                continuation_equilibrium_mechanics.as_ref(),
+            )?;
+            stage.ir.equilibrium_mechanical_state = Some(
+                continuation_equilibrium_mechanics
+                    .as_ref()
+                    .expect("qualified NEP relaxation has certified mechanical state")
+                    .clone(),
+            );
         }
         // Resolve certified equilibrium_mechanics handoff from a prior converged coupled relax stage
         // when the stage explicitly requests `u0_tensor_id == "stage_handoff:previous_relax"`.
@@ -11850,6 +12026,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             BackendPlanIR::FemFrequencyResponse(fem) => fem.include_mechanics,
             _ => false,
         };
+        let is_dispersive_nep =
+            matches!(&stage.ir.study, StudyIR::DispersiveNep { .. });
         let use_live_callback = !(args.headless && has_bidirectional_mechanics)
             && matches!(
                 &execution_plan.backend_plan,
@@ -11891,6 +12069,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 current_stage_artifact_dir.display()
             )
         })?;
+        let floquet_source_directory =
+            resolve_floquet_orbit_source_directory(&stage, &accepted_floquet_orbit_directories)?;
         if output_paths.is_sibling_zarr_bundle {
             initialize_zarr_group(
                 &current_stage_artifact_dir,
@@ -12578,7 +12758,29 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             );
             fullmag_runner::StepAction::Continue
         };
-        let stage_execution_result = if args.checkpoint_only {
+        if args.checkpoint_only
+            && (floquet_source_directory.is_some() || is_dispersive_nep)
+        {
+            bail!("spectral analysis stages are not checkpoint-only execution stages");
+        }
+        let stage_execution_result = if let Some(source_directory) =
+            floquet_source_directory.as_deref()
+        {
+            fullmag_runner::run_planned_floquet_stability(
+                &stage.ir,
+                &execution_plan,
+                source_directory,
+                &current_stage_artifact_dir,
+                Some(interrupt_signal.as_ref()),
+            )
+        } else if is_dispersive_nep {
+            fullmag_runner::run_planned_dispersive_nep(
+                &stage.ir,
+                &execution_plan,
+                &current_stage_artifact_dir,
+                Some(interrupt_signal.as_ref()),
+            )
+        } else if args.checkpoint_only {
             fullmag_runner::run_planned_fdm_checkpoint_only(
                 &stage.ir,
                 &execution_plan,
@@ -12859,6 +13061,16 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 .completion
                 .as_ref()
                 .is_some_and(|completion| completion.status == "failed");
+        if let Some(source_id) =
+            completed_authored_orbit_source_id(&stage, &stage_result, stage_failed)
+        {
+            if accepted_floquet_orbit_directories
+                .insert(source_id, current_stage_artifact_dir.clone())
+                .is_some()
+            {
+                bail!("an authored 2A/2B orbit stage was accepted more than once in the compiled run");
+            }
+        }
         let mut terminal_update = final_stage_step_update(
             &execution_plan.backend_plan,
             stage_fem_mesh_asset
@@ -12956,9 +13168,13 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 "Relaxation did not converge; the next eigen stage requested equilibrium_acceptance=\"force\" and will linearize around the non-equilibrium state (note 0830)".to_string(),
             );
         }
+        // Bidirectional quasistatic relaxation owns a separate displacement
+        // certificate. Do not demand the pure magnetic handoff files from that
+        // path; consumers that require them still fail closed at their handoff gate.
         let next_continuation_accepted_fields =
             if matches!(&stage.ir.study, fullmag_ir::StudyIR::Relaxation { .. })
                 && matches!(&execution_plan.backend_plan, BackendPlanIR::Fem(_))
+                && !has_bidirectional_mechanics
                 && stage_result.completion.as_ref().is_some_and(|completion| {
                     completion.status == "completed"
                         && (completion.converged || forced_relax_handoff)
@@ -12984,6 +13200,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         let next_continuation_certified_fields =
             if matches!(&stage.ir.study, fullmag_ir::StudyIR::Relaxation { .. })
                 && matches!(&execution_plan.backend_plan, BackendPlanIR::Fem(_))
+                && !has_bidirectional_mechanics
                 && stage_result.completion.as_ref().is_some_and(|completion| {
                     completion.status == "completed"
                         && (completion.converged || forced_relax_handoff)
@@ -13008,6 +13225,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         let next_continuation_recomputed_certificate =
             if matches!(&stage.ir.study, fullmag_ir::StudyIR::Relaxation { .. })
                 && matches!(&execution_plan.backend_plan, BackendPlanIR::Fem(_))
+                && !has_bidirectional_mechanics
                 && stage_result.completion.as_ref().is_some_and(|completion| {
                     completion.status == "completed"
                         && (completion.converged || forced_relax_handoff)

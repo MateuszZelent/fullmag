@@ -20,6 +20,8 @@ pub(crate) mod accepted_terminal_charge;
 mod charge_transport;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 mod driven_frc;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) mod floquet_hill;
 mod eigen;
 mod frequency_domain;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -4746,6 +4748,16 @@ pub(crate) struct NativeCoupledMagnonPolaronRequest<'a> {
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) struct NativeDispersiveNepCertificate {
+    pub modes: Vec<ffi::fullmag_fem_dispersive_nep_mode_certificate_v1>,
+    pub candidates_found: u32,
+    pub candidates_rejected: u32,
+    pub equilibrium_max_torque_apm: f64,
+    pub equilibrium_rms_torque_apm: f64,
+    pub equilibrium_rms_relative_torque: f64,
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub(crate) struct NativeCoupledMagnonPolaronResponse {
     pub omega_re_rad_s: Vec<f64>,
     pub omega_im_rad_s: Vec<f64>,
@@ -4765,6 +4777,7 @@ pub(crate) struct NativeCoupledMagnonPolaronResponse {
     pub mode_count_found: u32,
     pub measured_cudss_pivots: Option<u32>,
     pub cudss_pivot_status: &'static str,
+    pub dispersive_nep: Option<NativeDispersiveNepCertificate>,
 }
 
 #[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
@@ -7169,6 +7182,21 @@ impl NativeFemBackend {
         req: &NativeCoupledMagnonPolaronRequest<'_>,
         write_strain: bool, write_stress: bool,
     ) -> Result<NativeCoupledMagnonPolaronResponse, RunError> {
+        self.solve_coupled_spectrum(req, write_strain, write_stress, None)
+    }
+
+    pub(crate) fn solve_dispersive_nep(
+        &self, req: &NativeCoupledMagnonPolaronRequest<'_>,
+        nep: &fullmag_ir::DispersiveNepParametersIR,
+    ) -> Result<NativeCoupledMagnonPolaronResponse, RunError> {
+        self.solve_coupled_spectrum(req, false, false, Some(nep))
+    }
+
+    fn solve_coupled_spectrum(
+        &self, req: &NativeCoupledMagnonPolaronRequest<'_>,
+        write_strain: bool, write_stress: bool,
+        nep: Option<&fullmag_ir::DispersiveNepParametersIR>,
+    ) -> Result<NativeCoupledMagnonPolaronResponse, RunError> {
         let distinct_nonzero_markers: Vec<u32> = req
             .mesh
             .element_markers
@@ -7634,6 +7662,11 @@ impl NativeFemBackend {
         let mut strain_complex = write_strain.then(|| vec![0.0; tensor_len]);
         let mut stress_complex = write_stress.then(|| vec![0.0; tensor_len]);
 
+        if nep.is_some() && n_items.checked_mul(stride_doubles)
+            .is_none_or(|values| values > (128 * 1024 * 1024) / size_of::<f64>())
+        {
+            return Err(RunError { message: "FEM dispersive NEP mode buffers exceed 128 MiB".into() });
+        }
         let mut out_omega_re = vec![0.0_f64; n_items];
         let mut out_omega_im = vec![0.0_f64; n_items];
         let mut out_chi_ph = vec![0.0_f64; n_items];
@@ -7759,7 +7792,82 @@ impl NativeFemBackend {
         } else {
             None
         };
-        let rc = if any_piezo {
+        let v21 = ffi::fullmag_fem_mechanics_v21_ext_v1 {
+            abi_version: ffi::FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_v21_ext_v1>() as u32,
+            use_taylor_hood_p2_p1: u32::from(mech.use_taylor_hood_p2_p1),
+            reserved0: 0,
+            region_physics: if region_v21_descs.is_empty() {
+                std::ptr::null()
+            } else {
+                region_v21_descs.as_ptr()
+            },
+            region_physics_count: region_v21_descs.len() as u64,
+        };
+        let nl = mech.nonlinear_solver.clone().unwrap_or_default();
+        let v22 = ffi::fullmag_fem_mechanics_v22_ext_v1 {
+            abi_version: ffi::FULLMAG_FEM_MECHANICS_V22_EXT_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_v22_ext_v1>() as u32,
+            kinematics: ffi::FULLMAG_FEM_KINEMATICS_SMALL_STRAIN,
+            newton_max_iterations: nl.newton_max_iterations,
+            load_steps: nl.load_steps,
+            enable_taylor_hood_spectral: u32::from(mech.use_taylor_hood_p2_p1),
+            newton_rtol: nl.newton_rtol,
+            newton_atol: nl.newton_atol,
+            region_kinematics: if region_v22_descs.is_empty() {
+                std::ptr::null()
+            } else {
+                region_v22_descs.as_ptr()
+            },
+            region_kinematics_count: region_v22_descs.len() as u64,
+            interfaces: if iface_v22_descs.is_empty() {
+                std::ptr::null()
+            } else {
+                iface_v22_descs.as_ptr()
+            },
+            interface_count: iface_v22_descs.len() as u64,
+        };
+        let mut nep_modes = if nep.is_some() {
+            vec![ffi::fullmag_fem_dispersive_nep_mode_certificate_v1::default(); n_items]
+        } else {
+            Vec::new()
+        };
+        let mut nep_cert = ffi::fullmag_fem_dispersive_nep_certificate_v1 {
+            abi_version: ffi::FULLMAG_FEM_DISPERSIVE_NEP_V1_ABI_VERSION,
+            struct_size: size_of::<ffi::fullmag_fem_dispersive_nep_certificate_v1>() as u32,
+            mode_capacity: nep_modes.len() as u64,
+            modes: nep_modes.as_mut_ptr(),
+            modes_written: 0,
+            candidates_found: 0,
+            candidates_rejected: 0,
+            reserved: 0,
+            equilibrium_max_torque_apm: f64::NAN,
+            equilibrium_rms_torque_apm: f64::NAN,
+            equilibrium_rms_relative_torque: f64::NAN,
+        };
+        let rc = if let Some(nep) = nep {
+            if any_piezo || is_driven || req.use_gpu {
+                return Err(RunError { message: "FEM dispersive NEP requires a passive nonpiezoelectric CPU pencil".into() });
+            }
+            let options = ffi::fullmag_fem_dispersive_nep_options_v1 {
+                abi_version: ffi::FULLMAG_FEM_DISPERSIVE_NEP_V1_ABI_VERSION,
+                struct_size: size_of::<ffi::fullmag_fem_dispersive_nep_options_v1>() as u32,
+                frequency_min_hz: nep.frequency_min_hz,
+                frequency_max_hz: nep.frequency_max_hz,
+                backward_error_tol: nep.backward_error_tol,
+                min_magnetic_participation: nep.min_magnetic_participation,
+                max_candidates: nep.max_candidates,
+                reserved: 0,
+            };
+            unsafe {
+                ffi::fullmag_fem_solve_dispersive_nep_v1(
+                    &mp_desc, &mp_ext.base,
+                    if any_v21 { &v21 } else { std::ptr::null() },
+                    if any_v22 { &v22 } else { std::ptr::null() },
+                    &options, &mut mp_out, &mut nep_cert,
+                )
+            }
+        } else if any_piezo {
             let packed_piezo = pack_fem_piezo_ext(
                 mech,
                 region_piezo_descs,
@@ -7786,41 +7894,6 @@ impl NativeFemBackend {
                 )
             }
         } else if any_v22 {
-            let v21 = ffi::fullmag_fem_mechanics_v21_ext_v1 {
-                abi_version: ffi::FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION,
-                struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_v21_ext_v1>() as u32,
-                use_taylor_hood_p2_p1: u32::from(mech.use_taylor_hood_p2_p1),
-                reserved0: 0,
-                region_physics: if region_v21_descs.is_empty() {
-                    std::ptr::null()
-                } else {
-                    region_v21_descs.as_ptr()
-                },
-                region_physics_count: region_v21_descs.len() as u64,
-            };
-            let nl = mech.nonlinear_solver.clone().unwrap_or_default();
-            let v22 = ffi::fullmag_fem_mechanics_v22_ext_v1 {
-                abi_version: ffi::FULLMAG_FEM_MECHANICS_V22_EXT_ABI_VERSION,
-                struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_v22_ext_v1>() as u32,
-                kinematics: ffi::FULLMAG_FEM_KINEMATICS_SMALL_STRAIN,
-                newton_max_iterations: nl.newton_max_iterations,
-                load_steps: nl.load_steps,
-                enable_taylor_hood_spectral: u32::from(mech.use_taylor_hood_p2_p1),
-                newton_rtol: nl.newton_rtol,
-                newton_atol: nl.newton_atol,
-                region_kinematics: if region_v22_descs.is_empty() {
-                    std::ptr::null()
-                } else {
-                    region_v22_descs.as_ptr()
-                },
-                region_kinematics_count: region_v22_descs.len() as u64,
-                interfaces: if iface_v22_descs.is_empty() {
-                    std::ptr::null()
-                } else {
-                    iface_v22_descs.as_ptr()
-                },
-                interface_count: iface_v22_descs.len() as u64,
-            };
             unsafe {
                 ffi::fullmag_fem_solve_coupled_magnon_polaron_v22_v1(
                     &mp_desc,
@@ -7838,18 +7911,6 @@ impl NativeFemBackend {
                 )
             }
         } else if any_v21 {
-            let v21 = ffi::fullmag_fem_mechanics_v21_ext_v1 {
-                abi_version: ffi::FULLMAG_FEM_MECHANICS_V21_EXT_ABI_VERSION,
-                struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_v21_ext_v1>() as u32,
-                use_taylor_hood_p2_p1: u32::from(mech.use_taylor_hood_p2_p1),
-                reserved0: 0,
-                region_physics: if region_v21_descs.is_empty() {
-                    std::ptr::null()
-                } else {
-                    region_v21_descs.as_ptr()
-                },
-                region_physics_count: region_v21_descs.len() as u64,
-            };
             unsafe {
                 ffi::fullmag_fem_solve_coupled_magnon_polaron_v21_v1(
                     &mp_desc,
@@ -7884,7 +7945,29 @@ impl NativeFemBackend {
         if rc != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("Coupled FEM magnon-polaron solve failed"));
         }
+        let dispersive_nep = if nep.is_some() {
+            let count = nep_cert.modes_written as usize;
+            if count > nep_modes.len()
+                || out_mode_count_found != nep_cert.modes_written
+                || nep_cert.candidates_found.checked_sub(nep_cert.candidates_rejected)
+                    != Some(nep_cert.modes_written)
+            {
+                return Err(RunError { message: "FEM returned inconsistent dispersive NEP candidate counts".into() });
+            }
+            nep_modes.truncate(count);
+            Some(NativeDispersiveNepCertificate {
+                modes: nep_modes,
+                candidates_found: nep_cert.candidates_found,
+                candidates_rejected: nep_cert.candidates_rejected,
+                equilibrium_max_torque_apm: nep_cert.equilibrium_max_torque_apm,
+                equilibrium_rms_torque_apm: nep_cert.equilibrium_rms_torque_apm,
+                equilibrium_rms_relative_torque: nep_cert.equilibrium_rms_relative_torque,
+            })
+        } else {
+            None
+        };
         Ok(NativeCoupledMagnonPolaronResponse {
+            dispersive_nep,
             omega_re_rad_s: out_omega_re,
             omega_im_rad_s: out_omega_im,
             hybridization_chi_ph: out_chi_ph,

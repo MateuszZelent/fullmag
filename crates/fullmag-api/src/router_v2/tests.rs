@@ -1069,7 +1069,9 @@ fn public_m1_fem_run_fixture() -> (fullmag_ir::ProblemIR, fullmag_runner::FemMes
     match &mut problem.study {
         StudyIR::FieldOnly { .. }
         | StudyIR::AntennaFieldSolve { .. }
-        | StudyIR::NonlinearDispersion { .. } => {
+        | StudyIR::NonlinearDispersion { .. }
+        | StudyIR::FloquetStability { .. }
+        | StudyIR::DispersiveNep { .. } => {
             panic!("fixture requires a magnetic study with time-domain output")
         }
         StudyIR::TimeEvolution { sampling, .. }

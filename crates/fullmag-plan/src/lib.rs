@@ -25,6 +25,7 @@ mod antenna_validity;
 mod antenna_zeeman;
 mod compute_resources;
 mod current_transport;
+mod dispersive_nep;
 mod error;
 mod execution_profile_guard;
 mod fdm;
@@ -270,10 +271,12 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
 
     let mut errors = Vec::new();
     let nonlinear_orbit = matches!(problem.study, StudyIR::NonlinearDispersion { .. });
+    let floquet_stability = matches!(problem.study, StudyIR::FloquetStability { .. });
+    let dispersive_nep = matches!(problem.study, StudyIR::DispersiveNep { .. });
     let driven_frc = matches!(&problem.study, StudyIR::NonlinearDispersion { orbit, .. }
         if orbit.regime == fullmag_ir::NonlinearOrbitRegimeIR::DrivenFrc);
     let resolved_backend = match problem.backend_policy.requested_backend {
-        BackendTarget::Auto if nonlinear_orbit => BackendTarget::Fem,
+        BackendTarget::Auto if nonlinear_orbit || floquet_stability || dispersive_nep => BackendTarget::Fem,
         BackendTarget::Fdm => BackendTarget::Fdm,
         BackendTarget::Auto => {
             if let Err(reason) = mesh::reject_auto_backend_mixed_fem_topology(problem) {
@@ -302,6 +305,20 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         errors.push("automatic mesh preparation requires FEM execution".to_string());
     }
 
+    if let StudyIR::FloquetStability { stability, .. } = &problem.study {
+        if stability.modulation_q_grid.as_slice() != &[[0.0; 3]] {
+            errors.push("floquet_stability finite HBM requires the single Q=0 sector; fallback=none".into());
+        }
+    }
+    if floquet_stability || dispersive_nep {
+        let study = if floquet_stability { "floquet_stability" } else { "dispersive_nep" };
+        if resolved_backend != BackendTarget::Fem || util::runtime_requests_cuda(problem) {
+            errors.push(format!("{study} requires native FEM CPU; fallback=none"));
+        }
+        if problem.backend_policy.execution_precision != fullmag_ir::ExecutionPrecision::Double {
+            errors.push(format!("{study} requires FP64"));
+        }
+    }
     if nonlinear_orbit {
         if resolved_backend != BackendTarget::Fem || util::runtime_requests_cuda(problem) {
             errors.push("nonlinear_dispersion currently requires native FEM CPU; fallback=none".into());
@@ -385,6 +402,9 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
     let mut execution_plan = match resolved_backend {
         BackendTarget::Fem => match &problem.study {
             StudyIR::Eigenmodes { .. } => fem::plan_fem_eigen(problem, resolved_backend),
+            StudyIR::DispersiveNep { dynamics, nep, .. } => {
+                dispersive_nep::plan_fem_dispersive_nep(problem, dynamics, nep)
+            }
             StudyIR::FrequencyResponse { .. } => {
                 fem::plan_fem_frequency_response(problem, resolved_backend)
             }
@@ -446,6 +466,20 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         BackendTarget::Auto => unreachable!("auto backend should resolve before dispatch"),
     }?;
 
+    if floquet_stability {
+        let fullmag_ir::BackendPlanIR::Fem(fem) = &execution_plan.backend_plan else {
+            unreachable!("Floquet stability requires a FEM carrier");
+        };
+        if fem.fe_order != 1 || !fem.mesh.periodic_node_pairs.is_empty() {
+            return Err(PlanError { reasons: vec![
+                "floquet_stability requires a P1 FEM carrier without periodic node constraints".into()
+            ] });
+        }
+        execution_plan.provenance.notes.push(format!(
+            "Floquet stability: requested_device={}, resolved_device=cpu, operator=periodic_llg_variational",
+            util::runtime_device_request(problem).unwrap_or("auto")
+        ));
+    }
     if nonlinear_orbit {
         let fullmag_ir::BackendPlanIR::Fem(fem) = &execution_plan.backend_plan else {
             unreachable!("nonlinear_dispersion planning requires a FEM carrier");

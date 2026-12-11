@@ -192,7 +192,13 @@ mod fem_eigen;
 mod frequency_response;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 mod driven_frc;
+mod floquet_stability;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+mod floquet_orbit_source;
+pub use floquet_stability::run_planned_floquet_stability;
 mod nonlinear_orbit;
+mod dispersive_nep;
+pub use dispersive_nep::run_dispersive_nep as run_planned_dispersive_nep;
 pub use frequency_response::{frequency_response_input_descriptor, FrequencyResponseInputDescriptor};
 pub use frequency_response::{
     collect_publish_accepted_frequency_response_artifacts,
@@ -4900,6 +4906,12 @@ fn run_planned_problem_with_artifact_context(
     artifact_identity: Option<&eigen::FrequencyDomainArtifactIdentity>,
     frozen_stage: Option<(&constraints::FrozenStageContextV1, Option<&fullmag_ir::ResolvedFrozenSpinsPlanIR>)>,
 ) -> Result<RunResult, RunError> {
+    if matches!(problem.study, fullmag_ir::StudyIR::FloquetStability { .. }) {
+        return Err(RunError { message: "floquet_stability requires a completed orbit from the ordered study".into() });
+    }
+    if matches!(problem.study, fullmag_ir::StudyIR::DispersiveNep { .. }) {
+        return dispersive_nep::run_dispersive_nep(problem, plan, output_dir, None);
+    }
     if matches!(problem.study, fullmag_ir::StudyIR::NonlinearDispersion { .. }) {
         return nonlinear_orbit::run_nonlinear_dispersion(problem, plan, output_dir, None);
     }
@@ -5580,6 +5592,12 @@ fn run_planned_problem_with_callback_artifact_context(
     artifact_identity: Option<&eigen::FrequencyDomainArtifactIdentity>,
     frozen_stage: Option<(&constraints::FrozenStageContextV1, Option<&fullmag_ir::ResolvedFrozenSpinsPlanIR>)>,
 ) -> Result<RunResult, RunError> {
+    if matches!(problem.study, fullmag_ir::StudyIR::FloquetStability { .. }) {
+        return Err(RunError { message: "floquet_stability requires a completed orbit from the ordered study".into() });
+    }
+    if matches!(problem.study, fullmag_ir::StudyIR::DispersiveNep { .. }) {
+        return dispersive_nep::run_dispersive_nep(problem, plan, output_dir, None);
+    }
     if matches!(problem.study, fullmag_ir::StudyIR::NonlinearDispersion { .. }) {
         return nonlinear_orbit::run_nonlinear_dispersion(problem, plan, output_dir, None);
     }
@@ -6517,6 +6535,12 @@ fn run_planned_problem_with_live_preview_artifact_context(
     frozen_stage: Option<(&constraints::FrozenStageContextV1, Option<&fullmag_ir::ResolvedFrozenSpinsPlanIR>)>,
     recovery: Option<solver_recovery::StepRecovery>,
 ) -> Result<RunResult, RunError> {
+    if matches!(problem.study, fullmag_ir::StudyIR::FloquetStability { .. }) {
+        return Err(RunError { message: "floquet_stability requires a completed orbit from the ordered study".into() });
+    }
+    if matches!(problem.study, fullmag_ir::StudyIR::DispersiveNep { .. }) {
+        return dispersive_nep::run_dispersive_nep(problem, plan, output_dir, interrupt_requested);
+    }
     if matches!(problem.study, fullmag_ir::StudyIR::NonlinearDispersion { .. }) {
         return nonlinear_orbit::run_nonlinear_dispersion(problem, plan, output_dir, interrupt_requested);
     }
@@ -8049,6 +8073,19 @@ pub fn resolve_planned_runtime_engine(
     plan: &fullmag_ir::ExecutionPlanIR,
 ) -> Result<RuntimeEngineInfo, RunError> {
     require_supported_fem_topology(problem, plan)?;
+    if matches!(problem.study, fullmag_ir::StudyIR::FloquetStability { .. } | fullmag_ir::StudyIR::DispersiveNep { .. }) {
+        solver_runtime::registry::resolve_fem_nonlinear_orbit_runtime(problem, None)?;
+        let (backend_family, engine_label) = match &problem.study {
+            fullmag_ir::StudyIR::FloquetStability { .. } => ("fem_floquet_stability", "FEM CPU Fourier–Hill stability"),
+            _ => ("fem_dispersive_nep", "FEM CPU dispersive NEP (SLEPc EPS)"),
+        };
+        return Ok(RuntimeEngineInfo {
+            backend_family: backend_family.into(),
+            engine_id: dispatch::fem_engine_id(dispatch::FemEngine::CpuNative).into(),
+            engine_label: engine_label.into(),
+            accelerator: "cpu".into(),
+        });
+    }
     match &plan.backend_plan {
         BackendPlanIR::AntennaFieldOnly(_)
         | BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)

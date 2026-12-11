@@ -12,7 +12,9 @@ from fullmag.model.eigen import KPath, serialize_k_sampling
 from fullmag.model.outputs import SaveDispersion
 from fullmag.model.study import (
     BiasCurrentSweep,
+    DispersiveNep,
     Eigenmodes,
+    FloquetStability,
     FrequencyResponse,
     Hysteresis,
     IvSweep,
@@ -288,6 +290,8 @@ def _export_study_pipeline_node(
 def _infer_pipeline_stage_kind(stage_draft: dict[str, object]) -> str:
     kind = str(stage_draft.get("kind") or "").strip().lower()
     if kind in {
+        "dispersive_nep",
+        "floquet_stability",
         "nonlinear_dispersion",
         "save_state",
         "load_state",
@@ -346,6 +350,8 @@ def _study_pipeline_stage_label(
         "bias_current_sweep": "Bias Current Sweep",
         "change_device": "Change Device",
         "eigenmodes": "Eigenmodes",
+        "floquet_stability": "Floquet Stability",
+        "dispersive_nep": "Dispersive NEP",
         "export": "Export",
         "fft_response": "FFT Response",
         "frequency_response": "Frequency Response",
@@ -638,6 +644,70 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
             payload["adaptive_timestep"] = _stage_adaptive_timestep_draft(
                 dynamics.adaptive_timestep
             )
+        return payload
+    if isinstance(study, FloquetStability):
+        study_ir = study.to_ir()
+        payload = {
+            "kind": "floquet_stability",
+            "entrypoint_kind": stage.entrypoint_kind,
+            "integrator": dynamics.integrator,
+            "fixed_timestep": _text_number(dynamics.fixed_timestep),
+            "until_seconds": "",
+            "relax_algorithm": "",
+            "torque_tolerance": "",
+            "energy_tolerance": "",
+            "max_steps": "",
+            **{
+                key: copy.deepcopy(study_ir[key])
+                for key in (
+                    "orbit_stage_id",
+                    "arc_step_selector",
+                    "modulation_q_grid",
+                    "hill_harmonics",
+                    "num_exponents",
+                    "goldstone_multiplier_tol",
+                )
+            },
+        }
+        if dynamics.adaptive_timestep is not None:
+            payload["adaptive_timestep"] = _stage_adaptive_timestep_draft(
+                dynamics.adaptive_timestep
+            )
+        return payload
+    if isinstance(study, DispersiveNep):
+        study_ir = study.to_ir()
+        payload = {
+            "kind": "dispersive_nep",
+            "entrypoint_kind": stage.entrypoint_kind,
+            "integrator": dynamics.integrator,
+            "fixed_timestep": _text_number(dynamics.fixed_timestep),
+            "until_seconds": "",
+            "relax_algorithm": "",
+            "torque_tolerance": "",
+            "energy_tolerance": "",
+            "max_steps": "",
+            **{
+                key: copy.deepcopy(study_ir[key])
+                for key in (
+                    "equilibrium_source",
+                    "frequency_min_hz",
+                    "frequency_max_hz",
+                    "k_vector",
+                    "provider",
+                    "engine",
+                    "max_candidates",
+                    "backward_error_tol",
+                    "min_magnetic_participation",
+                )
+            },
+        }
+        if dynamics.adaptive_timestep is not None:
+            payload["adaptive_timestep"] = _stage_adaptive_timestep_draft(
+                dynamics.adaptive_timestep
+            )
+        equilibrium_mechanics = stage.problem.equilibrium_mechanical_state
+        if equilibrium_mechanics is not None:
+            payload["equilibrium_mechanics"] = equilibrium_mechanics.to_ir()
         return payload
     if isinstance(study, Eigenmodes):
         solver_policy = study.solver_policy

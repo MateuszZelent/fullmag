@@ -7,11 +7,13 @@
  */
 
 #include "cpu/frequency_domain/magnon_polaron/magnon_polaron_slepc.hpp"
+#include "cpu/frequency_domain/dispersive_nep/dispersive_nep.hpp"
 
 #include "context.hpp"
 #include "core/petsc_slepc_runtime.hpp"
 #include "cpu/mfem/mechanics/mkl_pardiso_solver.hpp"
 #include "cpu/mfem/mechanics/mumps_elastic_solver.hpp"
+#include "cpu/mfem/runtime/interrupt.hpp"
 #include "cpu/mfem/runtime/mpi_init.hpp"
 
 #if FULLMAG_HAS_CUDA_RUNTIME && defined(FULLMAG_FEM_CUDSS_ENABLED) && FULLMAG_FEM_CUDSS_ENABLED
@@ -30,6 +32,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <memory>
@@ -3053,7 +3056,9 @@ bool execute_coupled_magnon_polaron_api(
     const fullmag_fem_mechanics_v22_ext_v1 *v22,
     const fullmag_fem_mechanics_piezo_ext_v1 *piezo,
     double *out_phi_e_re_im,
-    uint64_t phi_e_capacity)
+    uint64_t phi_e_capacity,
+    const fullmag_fem_dispersive_nep_options_v1 *dispersive_nep_options,
+    fullmag_fem_dispersive_nep_certificate_v1 *dispersive_nep_certificate)
 {
     error.clear();
     if (out_max_cudss_pivots) *out_max_cudss_pivots = -2;
@@ -3668,6 +3673,19 @@ bool execute_coupled_magnon_polaron_api(
     const size_t n_parent = static_cast<size_t>(ctx.mesh.n_nodes);
     const size_t n_mech = static_cast<size_t>(mech_space.n_mech_vertices);
     const size_t mode_stride = 10u * n_parent;
+    if (dispersive_nep_options != nullptr) {
+        const size_t slot_count = static_cast<size_t>(n_k) * static_cast<size_t>(n_req);
+        for (size_t flat = 0; flat < slot_count; ++flat) {
+            if (out.out_omega_re_rad_s) out.out_omega_re_rad_s[flat] = 0.0;
+            if (out.out_omega_im_rad_s) out.out_omega_im_rad_s[flat] = 0.0;
+            if (out.out_hybridization_chi_ph) out.out_hybridization_chi_ph[flat] = 0.0;
+            if (out.out_max_block_residual) out.out_max_block_residual[flat] = 0.0;
+            if (out.out_modes_q_u_re_im) {
+                std::fill(out.out_modes_q_u_re_im + flat * mode_stride,
+                          out.out_modes_q_u_re_im + (flat + 1u) * mode_stride, 0.0);
+            }
+        }
+    }
 
     MTrackSweep tracking;
     uint32_t total_written = 0u;
@@ -3704,7 +3722,37 @@ bool execute_coupled_magnon_polaron_api(
         eopts.slepc_tol = 1.0e-12;
 
         MagnonPolaronEigenResult eres{};
-        if (use_gpu) {
+        std::vector<dispersive_nep::ModeCertificate> nep_mode_certificates;
+        if (dispersive_nep_options != nullptr) {
+            if (use_gpu || use_sylvester_inertia || desc.freq_count != 0u || n_k != 1u ||
+                out_branch_ids != nullptr || pencil.k_rad_per_m != std::array<double, 3>{0.0, 0.0, 0.0}) {
+                error = "dispersive NEP v1 requires one k=0 CPU modal solve without Sylvester inertia or branch tracking";
+                return false;
+            }
+            dispersive_nep::Options nep_opts{};
+            nep_opts.frequency_min_hz = dispersive_nep_options->frequency_min_hz;
+            nep_opts.frequency_max_hz = dispersive_nep_options->frequency_max_hz;
+            nep_opts.backward_error_tol = dispersive_nep_options->backward_error_tol;
+            nep_opts.min_magnetic_participation = dispersive_nep_options->min_magnetic_participation;
+            nep_opts.max_candidates = dispersive_nep_options->max_candidates;
+            nep_opts.interrupted = [&ctx]() { return fullmag::fem::poll_interrupt(ctx); };
+            dispersive_nep::Result nep_result{};
+            if (!dispersive_nep::solve(pencil, nep_opts, nep_result, error)) return false;
+            eres.modes.reserve(nep_result.modes.size());
+            nep_mode_certificates.reserve(nep_result.modes.size());
+            for (auto &certified : nep_result.modes) {
+                eres.modes.push_back(std::move(certified.mode));
+                nep_mode_certificates.push_back(certified.certificate);
+            }
+            if (dispersive_nep_certificate != nullptr) {
+                dispersive_nep_certificate->candidates_found = nep_result.candidates_found;
+                dispersive_nep_certificate->candidates_rejected = nep_result.candidates_rejected;
+                dispersive_nep_certificate->equilibrium_max_torque_apm = pencil.equilibrium_max_torque_a_m;
+                dispersive_nep_certificate->equilibrium_rms_torque_apm = pencil.equilibrium_rms_torque_a_m;
+                dispersive_nep_certificate->equilibrium_rms_relative_torque =
+                    pencil.equilibrium_rms_relative_torque;
+            }
+        } else if (use_gpu) {
 #if FULLMAG_HAS_CUDA_RUNTIME && defined(FULLMAG_FEM_CUDSS_ENABLED) && FULLMAG_FEM_CUDSS_ENABLED
             if (!gpu::solve_magnon_polaron_gpu_block_ritz(pencil, eopts, eres, error)) {
                 return false;
@@ -3750,6 +3798,18 @@ bool execute_coupled_magnon_polaron_api(
             const size_t flat = static_cast<size_t>(ki) * n_req + mi;
             if (mi < m_avail) {
                 const auto &m = eres.modes[mi];
+                if (dispersive_nep_certificate != nullptr && dispersive_nep_certificate->modes != nullptr &&
+                    flat < dispersive_nep_certificate->mode_capacity &&
+                    mi < nep_mode_certificates.size()) {
+                    const auto &src = nep_mode_certificates[mi];
+                    auto &dst = dispersive_nep_certificate->modes[flat];
+                    dst.backward_error = src.backward_error;
+                    dst.acoustic_backward_error = src.acoustic_backward_error;
+                    dst.pole_separation = src.pole_separation;
+                    dst.magnetic_participation = src.magnetic_participation;
+                    dst.flags = src.flags;
+                    dst.reserved = 0u;
+                }
                 if (out.out_omega_re_rad_s != nullptr) out.out_omega_re_rad_s[flat] = m.omega_rad_s.real();
                 if (out.out_omega_im_rad_s != nullptr) out.out_omega_im_rad_s[flat] = m.omega_rad_s.imag();
                 if (out.out_hybridization_chi_ph != nullptr) out.out_hybridization_chi_ph[flat] = m.chi_ph;
@@ -3829,6 +3889,9 @@ bool execute_coupled_magnon_polaron_api(
     }
     if (out_mode_count_found != nullptr) {
         *out_mode_count_found = total_written;
+    }
+    if (dispersive_nep_certificate != nullptr) {
+        dispersive_nep_certificate->modes_written = total_written;
     }
     return true;
 }
@@ -4329,6 +4392,110 @@ bool probe_fix_round1_audit_checks(std::string &out_json, std::string &error) {
 // Task 13 Probe Router
 // ============================================================================
 
+static ComplexCsrMatrix probe_csr(
+    int rows,
+    int cols,
+    std::initializer_list<std::tuple<int, int, Complex>> entries)
+{
+    ComplexCsrBuilder builder(rows, cols);
+    builder.reserve(entries.size());
+    for (const auto &[row, col, value] : entries) builder.add(row, col, value);
+    return builder.finalize(true);
+}
+
+static ComplexCsrMatrix probe_zero_csr(int rows, int cols)
+{
+    ComplexCsrMatrix matrix{};
+    matrix.n_rows = rows;
+    matrix.n_cols = cols;
+    matrix.row_offsets.assign(static_cast<size_t>(rows + 1), 0);
+    return matrix;
+}
+
+static bool probe_dispersive_nep_synthetic(std::string &json, std::string &error)
+{
+    constexpr double omega0 = 1.0e9;
+    CoupledMagnonPolaronPencil pencil{};
+    pencil.n_q = 2;
+    pencil.n_u = 2;
+    pencil.u_fe_order = 1;
+    pencil.lossless = false;
+    pencil.fm_volume_m3 = 1.0e-24;
+    pencil.equilibrium_torque_valid = true;
+    pencil.A_qq = probe_csr(2, 2, {{0, 0, {1.0, 0.0}}, {1, 1, {1.0, 0.0}}});
+    pencil.G_qq = probe_csr(2, 2, {{0, 1, {1.0e-9, 0.0}}, {1, 0, {-1.0e-9, 0.0}}});
+    pencil.D_qq = probe_csr(2, 2, {{0, 0, {2.0e-11, 0.0}}, {1, 1, {2.0e-11, 0.0}}});
+    pencil.A_qu = probe_csr(2, 2, {{0, 0, {0.08, 0.0}}});
+    pencil.A_uq = pencil.A_qu.adjoint();
+    pencil.D_qu_barnett = probe_zero_csr(2, 2);
+    pencil.D_uq_barnett = probe_zero_csr(2, 2);
+    pencil.K_uu = probe_csr(2, 2, {{0, 0, {1.0, 0.0}}, {1, 1, {1.0, 0.0}}});
+    pencil.D_uu = probe_csr(2, 2, {{0, 0, {4.0e-11, 0.0}}, {1, 1, {4.0e-11, 0.0}}});
+    pencil.M_uu = probe_csr(2, 2, {{0, 0, {1.0e-18, 0.0}}, {1, 1, {1.0e-18, 0.0}}});
+    pencil.build_congruent_scaling(omega0);
+
+    dispersive_nep::Options options{};
+    options.frequency_min_hz = 1.2e8;
+    options.frequency_max_hz = 2.0e8;
+    options.backward_error_tol = 1.0e-7;
+    options.min_magnetic_participation = 0.02;
+    options.max_candidates = 8u;
+    dispersive_nep::Result result{};
+    if (!dispersive_nep::solve(pencil, options, result, error)) return false;
+
+    if (result.modes.size() < 2u) {
+        error = "dispersive NEP synthetic coupled oscillator did not retain both hybrid branches";
+        return false;
+    }
+    const double uncoupled_hz = omega0 / kTwoPi;
+    bool below_uncoupled = false;
+    bool above_uncoupled = false;
+    bool retained_hybrid = false;
+    for (const auto &candidate : result.modes) {
+        const auto &cert = candidate.certificate;
+        const uint32_t required_flags =
+            FULLMAG_FEM_DISPERSIVE_NEP_CERT_SCHUR_OK |
+            FULLMAG_FEM_DISPERSIVE_NEP_CERT_ACOUSTIC_OK |
+            FULLMAG_FEM_DISPERSIVE_NEP_CERT_POLE_SEPARATED |
+            FULLMAG_FEM_DISPERSIVE_NEP_CERT_MAGNETIC |
+            FULLMAG_FEM_DISPERSIVE_NEP_CERT_PASSIVE |
+            FULLMAG_FEM_DISPERSIVE_NEP_CERT_REAL_SYMMETRY;
+        if (cert.flags != required_flags || cert.backward_error > options.backward_error_tol ||
+            cert.acoustic_backward_error > options.backward_error_tol ||
+            cert.pole_separation < 1.0e-10 || cert.magnetic_participation < options.min_magnetic_participation ||
+            candidate.mode.omega_rad_s.imag() < -1.0e-8) {
+            error = "dispersive NEP synthetic mode failed a required original-operator, pole, reality, or passivity certificate";
+            return false;
+        }
+        below_uncoupled = below_uncoupled || candidate.mode.frequency_hz < uncoupled_hz;
+        above_uncoupled = above_uncoupled || candidate.mode.frequency_hz > uncoupled_hz;
+        retained_hybrid = retained_hybrid || cert.magnetic_participation < 0.98;
+    }
+    if (!below_uncoupled || !above_uncoupled || !retained_hybrid) {
+        error = "dispersive NEP synthetic roots do not show hybrid splitting around the uncoupled resonance";
+        return false;
+    }
+    if (result.candidates_rejected == 0u) {
+        error = "dispersive NEP synthetic dark acoustic pole was not rejected";
+        return false;
+    }
+
+    std::ostringstream stream;
+    stream << std::setprecision(16)
+           << "{\"ok\":true,\"candidate_count\":" << result.candidates_found
+           << ",\"retained_count\":" << result.modes.size()
+           << ",\"rejected_count\":" << result.candidates_rejected
+           << ",\"uncoupled_frequency_hz\":" << uncoupled_hz
+           << ",\"lower_hybrid_frequency_hz\":" << result.modes.front().mode.frequency_hz
+           << ",\"upper_hybrid_frequency_hz\":" << result.modes.back().mode.frequency_hz
+           << ",\"max_schur_backward_error\":";
+    double max_schur_error = 0.0;
+    for (const auto &candidate : result.modes) max_schur_error = std::max(max_schur_error, candidate.certificate.backward_error);
+    stream << max_schur_error << "}";
+    json = stream.str();
+    return true;
+}
+
 // A sloped roof gives a non-affine isoparametric map, while the physical affine
 // displacement remains exactly representable. The x-periodic seam folds its nodes.
 static bool probe_driven_harmonic_element_tensors(std::string &json, std::string &error) {
@@ -4442,6 +4609,9 @@ bool run_fem_magnon_polaron_probe_json(
     if (c == "driven_harmonic_element_tensors") return probe_driven_harmonic_element_tensors(out_json, error);
     if (c == "fix_round1_audit_checks") {
         return probe_fix_round1_audit_checks(out_json, error);
+    }
+    if (c == "dispersive_nep_synthetic") {
+        return probe_dispersive_nep_synthetic(out_json, error);
     }
     error = "run_fem_magnon_polaron_probe_json: unknown case '" + c + "'";
     return false;

@@ -1,0 +1,122 @@
+#pragma once
+
+#include <array>
+#include <complex>
+#include <cstddef>
+#include <vector>
+
+namespace fullmag::fem::nonlinear {
+
+enum class FloquetHillOrbitKind {
+    conservative_2a,
+    driven_2b,
+};
+
+enum class FloquetHillStatus {
+    success,
+    invalid_input,
+    callback_failed,
+    cancelled,
+    eigenproblem_failed,
+    residual_rejected,
+    convergence_rejected,
+};
+
+// The field provider borrows phase-major real vectors with layout
+// [phase][spin][global xyz]. It returns the conservative H_eff in A/m and
+// must not advance or otherwise mutate the physical state. The modulation
+// argument is reserved for a spatially dispersive TW provider; the full-volume
+// FEM reference path accepts exactly Q=0.
+struct FloquetHillFieldCallback {
+    void *user_context = nullptr;
+    bool (*evaluate_batch)(
+        void *user_context,
+        double modulation_q_rad_per_m,
+        std::size_t phase_count,
+        std::size_t spin_count,
+        const double *phase_rad,
+        const double *magnetization_aos,
+        double *effective_field_aos,
+        char *error_message,
+        std::size_t error_capacity) noexcept = nullptr;
+};
+
+struct FloquetHillProblem {
+    std::size_t spin_count = 0;
+    std::size_t phase_count = 0;
+    std::size_t hill_harmonics = 0;
+    std::size_t num_exponents = 0;
+
+    // A uniform grid on [0, 2*pi), with no repeated endpoint. The orbit is
+    // the complete saved 2A/2B period, not Fourier coefficients or a seed.
+    const double *phase_rad = nullptr;
+    const double *orbit_m_aos = nullptr; // [phase][spin][xyz], dimensionless
+    const double *alpha_by_spin = nullptr;
+
+    double gamma0_m_per_a_s = 0.0;
+    double angular_frequency_rad_s = 0.0;
+    FloquetHillOrbitKind orbit_kind = FloquetHillOrbitKind::conservative_2a;
+
+    // Laboratory-frame RF quadratures, in A/m. Both are exactly zero for 2A.
+    std::array<double, 3> drive_cos_a_per_m_xyz{};
+    std::array<double, 3> drive_sin_a_per_m_xyz{};
+
+    // Independent certification tolerances. The orbit tolerance is applied
+    // to the recomputed full Gilbert residual, not trusted from a source-stage
+    // receipt. Hill and replica tolerances are relative dimensionless errors.
+    double orbit_residual_rtol = 1.0e-8;
+    double hill_residual_rtol = 1.0e-8;
+    double replica_convergence_rtol = 1.0e-3;
+    double replica_shift_rtol = 1.0e-3;
+    double max_outer_harmonic_fraction = 0.2;
+    double goldstone_multiplier_tol = 1.0e-5;
+    double field_difference_step = 1.0e-5;
+
+    void *interrupt_user_context = nullptr;
+    bool (*should_interrupt)(void *user_context) noexcept = nullptr;
+    FloquetHillFieldCallback field{};
+};
+
+struct FloquetHillResult {
+    bool certified = false;
+    bool orbit_residual_valid = false;
+    bool hill_residual_valid = false;
+    bool replica_convergence_valid = false;
+    bool replica_shift_valid = false;
+    bool goldstone_checked = false;
+    bool goldstone_valid = false;
+
+    std::size_t phase_count = 0;
+    std::size_t operator_phase_count = 0;
+    std::size_t spin_count = 0;
+    std::size_t hill_harmonics = 0;
+    std::size_t refinement_hill_harmonics = 0;
+    std::size_t exponent_count = 0;
+    std::size_t complex_matrix_dimension = 0;
+    std::size_t field_sample_count = 0;
+
+    double maximum_unit_norm_error = 0.0;
+    double relative_gilbert_residual = 0.0;
+    double maximum_hill_relative_residual = 0.0;
+    double spectrum_refinement_relative_error = 0.0;
+    double replica_shift_relative_error = 0.0;
+    double maximum_outer_harmonic_fraction = 0.0;
+    // -1 when no autonomous 2A Goldstone check is applicable.
+    double goldstone_multiplier_distance = -1.0;
+
+    // Exponents are returned in the principal Floquet strip
+    // [-omega/2, omega/2); multipliers are exp(2*pi*mu/omega).
+    std::vector<std::complex<double>> exponents_s_inv;
+    std::vector<std::complex<double>> multipliers;
+};
+
+// On certification rejection after spectrum assembly, out_result receives
+// the measured diagnostic fields with certified=false. The public C ABI remains
+// transactional and copies its output buffers only on success.
+FloquetHillStatus solve_floquet_hill(
+    const FloquetHillProblem &problem,
+    FloquetHillResult *out_result,
+    char *error_message,
+    std::size_t error_capacity) noexcept;
+
+} // namespace fullmag::fem::nonlinear

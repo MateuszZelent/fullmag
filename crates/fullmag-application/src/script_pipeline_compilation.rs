@@ -9,7 +9,7 @@ use crate::script_stage_contract::{
     ResolvedScriptStage, ScriptExecutionConfig, ScriptExecutionStageAction, StageMagnetizationAssignments, StudyPipelineDocument, StudyPipelineNode, ScriptStageProvenance,
 };
 use crate::script_stage_materialization::{
-    materialize_script_stages_with_output_policy_bounded, StageOutputPolicy,
+    materialize_script_stages_with_output_policy_bounded, validate_pipeline_node_ids, StageOutputPolicy,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +72,7 @@ pub fn materialize_script_pipeline_with_output_policy_bounded(
         .as_ref()
         .context("pipeline compilation requires an authored study_pipeline")?
         .clone();
+    validate_pipeline_node_ids(&authored_pipeline.nodes, &mut BTreeSet::new())?;
     let magnetization_assignments = authored_pipeline.magnetization_assignments_by_stage()?;
     let explicit = !config.stages.is_empty();
     let mut nodes = Vec::new();
@@ -248,7 +249,7 @@ fn validate_physical_snapshot_coverage(document:&StudyPipelineDocument,nodes:&[S
         if node.authored_step_id.trim().is_empty() || !ids.insert(&node.authored_step_id) {return Err(reject());}
         match authored_node(&document.nodes,&node.authored_step_id) {
             Some(StudyPipelineNode::Group{..})=>{},
-            Some(StudyPipelineNode::Primitive{stage_kind,..}) if matches!(stage_kind.as_str(),"relax"|"run"|"eigenmodes"|"nonlinear_dispersion"|"antenna_field_solve")=>{},
+            Some(StudyPipelineNode::Primitive{stage_kind,..}) if matches!(stage_kind.as_str(),"relax"|"run"|"eigenmodes"|"nonlinear_dispersion"|"floquet_stability"|"dispersive_nep"|"antenna_field_solve")=>{},
             Some(node) if is_input_configuration_node(node) || is_save_state_node(node)=>{},
             _=>return Err(reject()),
         }
@@ -268,6 +269,31 @@ fn validate_physical_snapshot_coverage(document:&StudyPipelineDocument,nodes:&[S
                 let authored = crate::script_stage_materialization::parse_nonlinear_orbit_payload(payload)?;
                 if &authored != orbit {
                     bail!("nonlinear_dispersion snapshot for '{}' differs from its authored parameters", binding.authored_step_id);
+                }
+            },
+            ("floquet_stability", None, fullmag_ir::StudyIR::FloquetStability { stability, .. }) => {
+                let authored = crate::script_stage_materialization::parse_floquet_stability_payload(payload)?;
+                if &authored != stability {
+                    bail!("floquet_stability snapshot for '{}' differs from its authored parameters", binding.authored_step_id);
+                }
+            },
+            ("dispersive_nep", None, fullmag_ir::StudyIR::DispersiveNep { nep, .. }) => {
+                let authored = crate::script_stage_materialization::parse_dispersive_nep_payload(payload)?;
+                if &authored != nep {
+                    bail!("dispersive_nep snapshot for '{}' differs from its authored parameters", binding.authored_step_id);
+                }
+                let authored_equilibrium = crate::script_stage_materialization::parse_dispersive_nep_equilibrium_mechanics(payload, &authored)?
+                    .or_else(|| config.ir.equilibrium_mechanical_state.clone());
+                if authored.equilibrium_source == fullmag_ir::DispersiveNepEquilibriumIR::Provided
+                    && authored_equilibrium
+                        .as_ref()
+                        .and_then(|state| state.u0_sha256.as_deref())
+                        .is_none_or(|sha256| sha256.trim().is_empty())
+                {
+                    bail!("dispersive_nep provided snapshot for '{}' requires an authored pinned equilibrium_mechanical_state", binding.authored_step_id);
+                }
+                if snapshot.ir.equilibrium_mechanical_state != authored_equilibrium {
+                    bail!("dispersive_nep snapshot for '{}' differs from its authored equilibrium_mechanical_state", binding.authored_step_id);
                 }
             },
             ("antenna_field_solve", Some(crate::script_stage_contract::ScriptExecutionStageAction::AntennaFieldSolve {

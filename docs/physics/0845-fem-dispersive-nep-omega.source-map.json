@@ -1,0 +1,298 @@
+{
+  "document": {
+    "path": "docs/physics/0845-fem-dispersive-nep-omega.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "documented",
+      "reason": "Wymierna eliminacja skończonej pasywnej domeny sprężystej."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Brak natywnej realizacji GPU dla tego operatora."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "Brak odpowiedniego operatora w dyskretyzacji FDM."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Brak odpowiedniego operatora i solvera FDM GPU."
+    }
+  ],
+  "equations": [
+    {
+      "id": "dispersive-coupled",
+      "symbols": [
+        "Zm",
+        "Zu",
+        "omega",
+        "q",
+        "u",
+        "Aqq",
+        "Gqq",
+        "Dqq",
+        "Kqu",
+        "Kuq",
+        "Kuu",
+        "Duu",
+        "Muu"
+      ],
+      "sources": [
+        "pencil"
+      ]
+    },
+    {
+      "id": "dispersive-schur",
+      "symbols": [
+        "T",
+        "omega",
+        "q",
+        "Zm",
+        "Zu",
+        "Kqu",
+        "Kuq"
+      ],
+      "sources": [
+        "schur",
+        "solver"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "Zm",
+      "latex": "$Z_m$",
+      "meaning": "Impedancja magnetyczna.",
+      "si_unit": "$\\mathrm{J}$"
+    },
+    {
+      "id": "Zu",
+      "latex": "$Z_u$",
+      "meaning": "Impedancja mechaniczna.",
+      "si_unit": "$\\mathrm{N\\,m^{-1}}$"
+    },
+    {
+      "id": "omega",
+      "latex": "$\\omega$",
+      "meaning": "Zespolona częstość.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "q",
+      "latex": "$\\psi$",
+      "meaning": "Magnetyzowanie styczne.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "u",
+      "latex": "$u$",
+      "meaning": "Przemieszczenie.",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "T",
+      "latex": "$T$",
+      "meaning": "Magnetyczny operator NEP po eliminacji.",
+      "si_unit": "$\\mathrm{J}$"
+    },
+    {
+      "id": "Aqq",
+      "latex": "$A_{qq}$",
+      "meaning": "Hesjan magnetyczny.",
+      "si_unit": "$\\mathrm{J}$"
+    },
+    {
+      "id": "Gqq",
+      "latex": "$G_{qq}$",
+      "meaning": "Blok giroskopowy.",
+      "si_unit": "$\\mathrm{J\\,s}$"
+    },
+    {
+      "id": "Dqq",
+      "latex": "$D_{qq}$",
+      "meaning": "Blok Gilberta.",
+      "si_unit": "$\\mathrm{J\\,s}$"
+    },
+    {
+      "id": "Kqu",
+      "latex": "$K_{qu}$",
+      "meaning": "Sprzężenie do sektora magnetycznego.",
+      "si_unit": "$\\mathrm{J\\,m^{-1}}$"
+    },
+    {
+      "id": "Kuq",
+      "latex": "$K_{uq}$",
+      "meaning": "Sprzężenie do sektora mechanicznego.",
+      "si_unit": "$\\mathrm{J\\,m^{-1}}$"
+    },
+    {
+      "id": "Kuu",
+      "latex": "$K_{uu}$",
+      "meaning": "Sztywność sprężysta.",
+      "si_unit": "$\\mathrm{N\\,m^{-1}}$"
+    },
+    {
+      "id": "Duu",
+      "latex": "$D_{uu}$",
+      "meaning": "Tłumienie mechaniczne.",
+      "si_unit": "$\\mathrm{N\\,s\\,m^{-1}}$"
+    },
+    {
+      "id": "Muu",
+      "latex": "$M_{uu}$",
+      "meaning": "Masa FEM.",
+      "si_unit": "$\\mathrm{kg}$"
+    }
+  ],
+  "sources": [
+    {
+      "id": "pencil",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.hpp",
+      "symbol": "assemble_coupled_magnon_polaron_3d",
+      "responsibility": "Definiuje bloki magnetyczne i mechaniczne."
+    },
+    {
+      "id": "schur",
+      "path": "backends/fem/cpu/frequency_domain/dispersive_nep/dispersive_nep.cpp",
+      "symbol": "certify_original_schur_operator",
+      "responsibility": "Rozwiązuje pomocniczą akustykę i mierzy rezyduum Schura."
+    },
+    {
+      "id": "solver",
+      "path": "backends/fem/src/api.cpp",
+      "symbol": "fullmag_fem_solve_dispersive_nep_v1",
+      "responsibility": "Rozwiązuje wymierne rozszerzenie i stosuje bramki własne."
+    },
+    {
+      "id": "dsl",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_dispersive_nep",
+      "responsibility": "Parametryzuje okno fizyczne, równowagę i solver."
+    },
+    {
+      "id": "ir",
+      "path": "crates/fullmag-ir/src/spectral_stability.rs",
+      "symbol": "DispersiveNepParametersIR",
+      "responsibility": "Waliduje kanoniczne żądanie NEP."
+    },
+    {
+      "id": "scenario",
+      "path": "examples/fem_dispersive_nep_slab.py",
+      "symbol": "study",
+      "responsibility": "Definiuje tłumiony benchmark YIG/GGG."
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "StudyStagesBuilder.add_dispersive_nep.equilibrium_source",
+        "type": "str",
+        "default": "relax",
+        "si_unit": "$1$",
+        "validation": "relax albo provided z certyfikatem u0.",
+        "meaning": "Źródło równowagi.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.equilibrium_source"
+      },
+      {
+        "python": "StudyStagesBuilder.add_dispersive_nep.frequency_min_hz",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{Hz}$",
+        "validation": "Skończone 0 < min < max.",
+        "meaning": "Dolna granica okna.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.frequency_min_hz"
+      },
+      {
+        "python": "StudyStagesBuilder.add_dispersive_nep.frequency_max_hz",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{Hz}$",
+        "validation": "Skończone min < max i reprezentowalne 2π max.",
+        "meaning": "Górna granica okna.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.frequency_max_hz"
+      },
+      {
+        "python": "StudyStagesBuilder.add_dispersive_nep.k_vector",
+        "type": "Sequence[float]",
+        "default": "(0, 0, 0)",
+        "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
+        "validation": "Dokładnie k=0 w tym torze.",
+        "meaning": "Sektor przestrzenny.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.k_vector"
+      },
+      {
+        "python": "StudyStagesBuilder.add_dispersive_nep.provider",
+        "type": "str",
+        "default": "finite_elastic_slab",
+        "si_unit": "$1$",
+        "validation": "finite_elastic_slab.",
+        "meaning": "Model dyspersyjny.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.provider"
+      },
+      {
+        "python": "StudyStagesBuilder.add_dispersive_nep.engine",
+        "type": "str",
+        "default": "auto",
+        "si_unit": "$1$",
+        "validation": "auto albo slepc_real_eps_rational.",
+        "meaning": "Wybór algorytmu.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.engine"
+      },
+      {
+        "python": "StudyStagesBuilder.add_dispersive_nep.max_candidates",
+        "type": "int",
+        "default": "24",
+        "si_unit": "$1$",
+        "validation": "1..256.",
+        "meaning": "Limit kandydatów spektralnych.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.max_candidates"
+      },
+      {
+        "python": "StudyStagesBuilder.add_dispersive_nep.backward_error_tol",
+        "type": "float",
+        "default": "1e-08",
+        "si_unit": "$1$",
+        "validation": "(0, 1e-3].",
+        "meaning": "Błąd wsteczny Schura i bloku sprężystego.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.backward_error_tol"
+      },
+      {
+        "python": "StudyStagesBuilder.add_dispersive_nep.min_magnetic_participation",
+        "type": "float",
+        "default": "1e-08",
+        "si_unit": "$1$",
+        "validation": "(0, 1].",
+        "meaning": "Minimalny udział energii magnetycznej.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "study.min_magnetic_participation"
+      },
+      {
+        "python": "StudyStagesBuilder.add_dispersive_nep.equilibrium_mechanics",
+        "type": "EquilibriumMechanicalState | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "Certyfikat u0 z SHA-256 dla provided.",
+        "meaning": "Przypięty stan przemieszczeń.",
+        "backend_support": "FEM CPU P1 FP64",
+        "problem_ir": "equilibrium_mechanical_state"
+      }
+    ]
+  }
+}

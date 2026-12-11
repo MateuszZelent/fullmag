@@ -9488,3 +9488,137 @@ const _: () = {
         ) == 48
     );
 };
+
+pub const FULLMAG_FEM_DISPERSIVE_NEP_V1_ABI_VERSION: u32 = 1;
+pub const FULLMAG_FEM_DISPERSIVE_NEP_CERT_ALL: u32 = 0x3f;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct fullmag_fem_dispersive_nep_options_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub frequency_min_hz: f64,
+    pub frequency_max_hz: f64,
+    pub backward_error_tol: f64,
+    pub min_magnetic_participation: f64,
+    pub max_candidates: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct fullmag_fem_dispersive_nep_mode_certificate_v1 {
+    pub backward_error: f64,
+    pub acoustic_backward_error: f64,
+    pub pole_separation: f64,
+    pub magnetic_participation: f64,
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct fullmag_fem_dispersive_nep_certificate_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub mode_capacity: u64,
+    pub modes: *mut fullmag_fem_dispersive_nep_mode_certificate_v1,
+    pub modes_written: u32,
+    pub candidates_found: u32,
+    pub candidates_rejected: u32,
+    pub reserved: u32,
+    pub equilibrium_max_torque_apm: f64,
+    pub equilibrium_rms_torque_apm: f64,
+    pub equilibrium_rms_relative_torque: f64,
+}
+
+extern "C" {
+    pub fn fullmag_fem_solve_dispersive_nep_v1(
+        desc: *const fullmag_fem_magnon_polaron_desc_v1,
+        ext: *const fullmag_fem_magnon_polaron_ext_v1,
+        v21: *const fullmag_fem_mechanics_v21_ext_v1,
+        v22: *const fullmag_fem_mechanics_v22_ext_v1,
+        options: *const fullmag_fem_dispersive_nep_options_v1,
+        result: *mut fullmag_fem_magnon_polaron_result_v1,
+        certificate: *mut fullmag_fem_dispersive_nep_certificate_v1,
+    ) -> i32;
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<fullmag_fem_dispersive_nep_options_v1>() == 48);
+    assert!(std::mem::size_of::<fullmag_fem_dispersive_nep_mode_certificate_v1>() == 40);
+    #[cfg(target_pointer_width = "64")]
+    assert!(std::mem::size_of::<fullmag_fem_dispersive_nep_certificate_v1>() == 64);
+};
+
+pub const FULLMAG_FEM_FLOQUET_HILL_ABI_V1: u32 = 1;
+pub const FULLMAG_FEM_FLOQUET_HILL_ORBIT_CONSERVATIVE_2A: u32 = 1;
+pub const FULLMAG_FEM_FLOQUET_HILL_ORBIT_DRIVEN_2B: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct fullmag_fem_floquet_hill_request_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub orbit_kind: u32,
+    pub hill_harmonics: u32,
+    pub num_exponents: u32,
+    pub reserved: u32,
+    pub phase_count: u64,
+    pub node_count: u64,
+    pub active_node_count: u64,
+    pub orbit_m_xyz: *const f64,
+    pub orbit_len: u64,
+    pub angular_frequency_rad_s: f64,
+    pub drive_cos_a_per_m_xyz: [f64; 3],
+    pub drive_sin_a_per_m_xyz: [f64; 3],
+    pub orbit_residual_rtol: f64,
+    pub hill_residual_rtol: f64,
+    pub replica_convergence_rtol: f64,
+    pub replica_shift_rtol: f64,
+    pub max_outer_harmonic_fraction: f64,
+    pub goldstone_multiplier_tol: f64,
+    pub interrupt_poll: fullmag_fem_interrupt_poll_fn,
+    pub interrupt_user_data: *mut std::ffi::c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct fullmag_fem_floquet_hill_certificate_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub flags: u32,
+    pub exponent_count: u32,
+    pub operator_phase_count: u32,
+    pub hill_harmonics: u32,
+    pub refinement_hill_harmonics: u32,
+    pub reserved: u32,
+    pub active_node_count: u64,
+    pub complex_matrix_dimension: u64,
+    pub field_sample_count: u64,
+    pub maximum_unit_norm_error: f64,
+    pub relative_gilbert_residual: f64,
+    pub maximum_hill_relative_residual: f64,
+    pub spectrum_refinement_relative_error: f64,
+    pub replica_shift_relative_error: f64,
+    pub maximum_outer_harmonic_fraction: f64,
+    pub goldstone_multiplier_distance: f64,
+}
+
+extern "C" {
+    pub fn fullmag_fem_backend_solve_floquet_hill_v1(
+        handle: *mut fullmag_fem_backend,
+        request: *const fullmag_fem_floquet_hill_request_v1,
+        out_mu_s_inv_ri: *mut f64,
+        out_mu_len: u64,
+        out_multiplier_ri: *mut f64,
+        out_multiplier_len: u64,
+        certificate: *mut fullmag_fem_floquet_hill_certificate_v1,
+    ) -> i32;
+}
+
+const _: () = {
+    #[cfg(target_pointer_width = "64")]
+    assert!(std::mem::size_of::<fullmag_fem_floquet_hill_request_v1>() == 184);
+    assert!(std::mem::size_of::<fullmag_fem_floquet_hill_certificate_v1>() == 112);
+};

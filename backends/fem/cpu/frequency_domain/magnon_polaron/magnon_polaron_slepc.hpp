@@ -194,7 +194,9 @@ bool execute_coupled_magnon_polaron_api(
     const fullmag_fem_mechanics_v22_ext_v1 *v22 = nullptr,
     const fullmag_fem_mechanics_piezo_ext_v1 *piezo = nullptr,
     double *out_phi_e_re_im = nullptr,
-    uint64_t phi_e_capacity = 0u);
+    uint64_t phi_e_capacity = 0u,
+    const fullmag_fem_dispersive_nep_options_v1 *dispersive_nep_options = nullptr,
+    fullmag_fem_dispersive_nep_certificate_v1 *dispersive_nep_certificate = nullptr);
 
 /// Run Task 13 kernel & physics verification probes returning JSON.
 bool run_fem_magnon_polaron_probe_json(

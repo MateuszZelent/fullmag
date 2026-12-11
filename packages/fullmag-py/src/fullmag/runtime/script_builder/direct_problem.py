@@ -3370,6 +3370,111 @@ def _apply_stage(
             min_handle.autosave(stage_au)
         return
 
+    if kind == "floquet_stability":
+        _reject_unrendered_scene_stage_fields(
+            stage,
+            kind=kind,
+            rendered_fields={
+                "integrator", "fixed_timestep", "adaptive_timestep", "until_seconds",
+                "relax_algorithm", "torque_tolerance", "energy_tolerance", "max_steps",
+                "orbit_stage_id", "arc_step_selector", "modulation_q_grid",
+                "hill_harmonics", "num_exponents", "goldstone_multiplier_tol",
+            },
+        )
+        orbit_stage_id = _text(stage.get("orbit_stage_id"))
+        if not orbit_stage_id:
+            raise ValueError(
+                f"SceneDocument stages[{index}] floquet_stability requires orbit_stage_id"
+            )
+        kwargs: dict[str, object] = {
+            "orbit_stage_id": orbit_stage_id,
+            "arc_step_selector": stage.get("arc_step_selector", "last"),
+            "modulation_q_grid": stage.get("modulation_q_grid", ((0.0, 0.0, 0.0),)),
+            **stage_id_kw,
+        }
+        for key in ("hill_harmonics", "num_exponents"):
+            raw_value = stage.get(key)
+            if raw_value in (None, ""):
+                continue
+            value = _positive_int(raw_value)
+            if value is None:
+                raise ValueError(
+                    f"SceneDocument stages[{index}] floquet_stability has invalid {key}"
+                )
+            kwargs[key] = value
+        raw_tol = stage.get("goldstone_multiplier_tol")
+        if raw_tol not in (None, ""):
+            tolerance = _finite_number(raw_tol)
+            if tolerance is None:
+                raise ValueError(
+                    f"SceneDocument stages[{index}] floquet_stability has invalid goldstone_multiplier_tol"
+                )
+            kwargs["goldstone_multiplier_tol"] = tolerance
+        _apply_solver(study, stage)
+        study.stages.add_floquet_stability(**kwargs)
+        return
+
+    if kind == "dispersive_nep":
+        _reject_unrendered_scene_stage_fields(
+            stage,
+            kind=kind,
+            rendered_fields={
+                "integrator", "fixed_timestep", "adaptive_timestep", "until_seconds",
+                "relax_algorithm", "torque_tolerance", "energy_tolerance", "max_steps",
+                "equilibrium_source", "frequency_min_hz", "frequency_max_hz",
+                "k_vector", "provider", "engine", "max_candidates",
+                "backward_error_tol", "min_magnetic_participation",
+                "equilibrium_mechanics",
+            },
+        )
+        frequency_min_hz = _finite_number(stage.get("frequency_min_hz"))
+        frequency_max_hz = _finite_number(stage.get("frequency_max_hz"))
+        if frequency_min_hz is None or frequency_max_hz is None:
+            raise ValueError(
+                f"SceneDocument stages[{index}] dispersive_nep requires finite frequency_min_hz and frequency_max_hz"
+            )
+        kwargs = {
+            "frequency_min_hz": frequency_min_hz,
+            "frequency_max_hz": frequency_max_hz,
+            "equilibrium_source": _text(stage.get("equilibrium_source")) or "relax",
+            "k_vector": stage.get("k_vector", (0.0, 0.0, 0.0)),
+            "provider": _text(stage.get("provider")) or "finite_elastic_slab",
+            "engine": _text(stage.get("engine")) or "auto",
+            **stage_id_kw,
+        }
+        raw_equilibrium_mechanics = stage.get("equilibrium_mechanics")
+        if raw_equilibrium_mechanics is not None:
+            if not isinstance(raw_equilibrium_mechanics, Mapping):
+                raise ValueError(
+                    f"SceneDocument stages[{index}] dispersive_nep has invalid equilibrium_mechanics"
+                )
+            kwargs["equilibrium_mechanics"] = EquilibriumMechanicalState.from_ir(
+                raw_equilibrium_mechanics
+            )
+        for key in ("max_candidates",):
+            raw_value = stage.get(key)
+            if raw_value in (None, ""):
+                continue
+            value = _positive_int(raw_value)
+            if value is None:
+                raise ValueError(
+                    f"SceneDocument stages[{index}] dispersive_nep has invalid {key}"
+                )
+            kwargs[key] = value
+        for key in ("backward_error_tol", "min_magnetic_participation"):
+            raw_value = stage.get(key)
+            if raw_value in (None, ""):
+                continue
+            value = _finite_number(raw_value)
+            if value is None:
+                raise ValueError(
+                    f"SceneDocument stages[{index}] dispersive_nep has invalid {key}"
+                )
+            kwargs[key] = value
+        _apply_solver(study, stage)
+        study.stages.add_dispersive_nep(**kwargs)
+        return
+
     if kind == "nonlinear_dispersion":
         _reject_unrendered_scene_stage_fields(
             stage,

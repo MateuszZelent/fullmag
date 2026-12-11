@@ -658,3 +658,143 @@ fn physical_clock_crosses_relaxation_and_macro_expansion_without_advancing_durin
         .map(|execution| read_physical_stage_start(&execution.stage.ir).unwrap()).collect();
     assert_eq!(starts, vec![4e-12, 4e-12 + 1e-12]);
 }
+
+fn spectral_study_pipeline() -> ScriptExecutionConfig {
+    let mut input = config();
+    input.study_pipeline = Some(
+        serde_json::from_value(json!({
+            "version": "study_pipeline.v1",
+            "nodes": [
+                {
+                    "node_kind": "primitive",
+                    "id": "orbit-2a",
+                    "label": "Conservative orbit",
+                    "stage_kind": "nonlinear_dispersion",
+                    "payload": {
+                        "seed_angle_rad": 0.1,
+                        "frequency_seed_rad_s": 1.0e9,
+                        "action_target_j_s": 1.0e-24
+                    }
+                },
+                {
+                    "node_kind": "primitive",
+                    "id": "orbit-stability",
+                    "label": "Orbit stability",
+                    "stage_kind": "floquet_stability",
+                    "payload": {"orbit_stage_id": "orbit-2a"}
+                },
+                {
+                    "node_kind": "primitive",
+                    "id": "coupled-modes",
+                    "label": "Dispersive modes",
+                    "stage_kind": "dispersive_nep",
+                    "payload": {
+                        "frequency_min_hz": 1.0e9,
+                        "frequency_max_hz": 2.0e9
+                    }
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+    input
+}
+
+#[test]
+fn spectral_studies_materialize_from_authored_payload_and_require_an_earlier_2a_orbit() {
+    let compiled = materialize_script_pipeline_with_output_policy_bounded(
+        spectral_study_pipeline(),
+        fullmag_ir::configure_project_autosave_policy,
+        8,
+    )
+    .unwrap();
+    assert_eq!(compiled.executions.len(), 3);
+    let fullmag_ir::StudyIR::FloquetStability { stability, sampling, .. } =
+        &compiled.executions[1].stage.ir.study
+    else {
+        panic!("Floquet authoring payload must materialize into FloquetStability");
+    };
+    assert_eq!(stability.orbit_stage_id, "orbit-2a");
+    assert_eq!(stability.num_exponents, 12);
+    assert!(sampling.outputs.is_empty());
+    let fullmag_ir::StudyIR::DispersiveNep { nep, sampling, .. } =
+        &compiled.executions[2].stage.ir.study
+    else {
+        panic!("dispersive NEP authoring payload must materialize into DispersiveNep");
+    };
+    assert_eq!(nep.equilibrium_source, fullmag_ir::DispersiveNepEquilibriumIR::Relax);
+    assert_eq!(nep.max_candidates, 24);
+    assert!(sampling.outputs.is_empty());
+}
+
+#[test]
+fn spectral_explicit_snapshots_must_match_authored_payload_parameters() {
+    use crate::script_stage_contract::ScriptExecutionStage;
+
+    let mut input = spectral_study_pipeline();
+    let materialized = materialize_script_stages_with_output_policy_bounded(
+        input.clone(),
+        fullmag_ir::configure_project_autosave_policy,
+        8,
+    )
+    .unwrap();
+    input.stages = materialized
+        .into_iter()
+        .map(|stage| ScriptExecutionStage {
+            ir: stage.ir,
+            default_until_seconds: Some(stage.until_seconds),
+            entrypoint_kind: stage.entrypoint_kind,
+            action: None,
+        })
+        .collect();
+    materialize_script_pipeline_with_output_policy_bounded(
+        input.clone(),
+        fullmag_ir::configure_project_autosave_policy,
+        8,
+    )
+    .expect("matching explicit snapshots should compile");
+
+    let fullmag_ir::StudyIR::FloquetStability { stability, .. } =
+        &mut input.stages[1].ir.study
+    else {
+        unreachable!();
+    };
+    stability.num_exponents += 1;
+    let error = materialize_script_pipeline_with_output_policy_bounded(
+        input,
+        fullmag_ir::configure_project_autosave_policy,
+        8,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("floquet_stability snapshot") && error.contains("authored parameters"), "{error}");
+}
+
+#[test]
+fn spectral_pipeline_rejects_late_or_wrong_kind_floquet_sources() {
+    let mut late = spectral_study_pipeline();
+    late.study_pipeline.as_mut().unwrap().nodes.swap(0, 1);
+    let error = materialize_script_pipeline_with_output_policy_bounded(
+        late,
+        fullmag_ir::configure_project_autosave_policy,
+        8,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("stage 'orbit-stability' references forward source stage 'orbit-2a'"), "{error}");
+
+    let mut wrong_kind = spectral_study_pipeline();
+    if let Some(crate::script_stage_contract::StudyPipelineNode::Primitive { stage_kind, .. }) =
+        wrong_kind.study_pipeline.as_mut().unwrap().nodes.first_mut()
+    {
+        *stage_kind = "relax".into();
+    }
+    let error = materialize_script_pipeline_with_output_policy_bounded(
+        wrong_kind,
+        fullmag_ir::configure_project_autosave_policy,
+        8,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("source 'orbit-2a' does not identify an authored nonlinear_dispersion primitive"), "{error}");
+}
