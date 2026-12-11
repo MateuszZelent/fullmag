@@ -357,6 +357,7 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
     if (tok.worker_type === "runner-ui") {
       return [
         `FULLMAGVALID_HUB_URL=${hubOrigin}`,
+        `FMV_NODE_ID=<hostname-stacji-roboczej>`,
         `FMV_UI_WORKER_ID=${tok.worker_id ?? "runner-ui-remote"}`,
         `FMV_UI_WORKER_TOKEN=${plaintext}`,
         `FMV_UI_ENVS=${tok.allowed_environment_ids.join(",") || "env-app-ui,env-fullmag-ui"}`,
@@ -365,6 +366,7 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
     if (tok.worker_type === "runner-solver") {
       return [
         `FULLMAGVALID_HUB_URL=${hubOrigin}`,
+        `FMV_NODE_ID=<hostname-stacji-roboczej>`,
         `FMV_SOLVER_WORKER_ID=${tok.worker_id ?? "runner-solver-remote"}`,
         `FMV_SOLVER_WORKER_TOKEN=${plaintext}`,
         `FMV_SOLVER_ENVS=${tok.allowed_environment_ids.join(",") || "env-solver-cpu,env-solver-gpu,env-fullmag-solver"}`,

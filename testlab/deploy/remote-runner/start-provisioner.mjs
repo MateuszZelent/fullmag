@@ -33,7 +33,19 @@ function loadEnvFile(filePath, allowedKeys) {
 }
 
 const runnerEnvPath = process.env.FMV_RUNNER_ENV_FILE || path.join(__dirname, ".env");
-loadEnvFile(runnerEnvPath, new Set(["FULLMAGVALID_HUB_URL", "FULLMAGVALID_PROVISIONER_TOKEN", "FMV_PROVISIONER_ENV_FILE"]));
+loadEnvFile(
+  runnerEnvPath,
+  new Set([
+    "FULLMAGVALID_HUB_URL",
+    "FULLMAGVALID_PROVISIONER_TOKEN",
+    "FULLMAGVALID_NODE_ID",
+    "FMV_NODE_ID",
+    "FMV_PROVISIONER_ENV_FILE",
+  ]),
+);
+if (!process.env.FULLMAGVALID_NODE_ID && process.env.FMV_NODE_ID) {
+  process.env.FULLMAGVALID_NODE_ID = process.env.FMV_NODE_ID;
+}
 
 const hubEnvPath = process.env.FMV_PROVISIONER_ENV_FILE || "/mnt/f/FullMagValid/fullmagvalid.env";
 loadEnvFile(hubEnvPath, new Set(["FULLMAGVALID_PROVISIONER_TOKEN", "FULLMAGVALID_HUB_URL"]));
