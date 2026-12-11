@@ -18,6 +18,8 @@ pub(crate) mod accepted_external_lead;
 pub(crate) mod accepted_terminal_charge;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 mod charge_transport;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+mod driven_frc;
 mod eigen;
 mod frequency_domain;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]

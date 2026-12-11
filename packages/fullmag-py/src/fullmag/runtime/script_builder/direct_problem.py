@@ -3381,8 +3381,101 @@ def _apply_stage(
                 "method", "regime", "waveguide", "seed_angle_rad", "frequency_seed_rad_s",
                 "action_target_j_s", "harmonics", "phase_samples",
                 "validation_samples", "output_phase_count", "llg_residual_rtol",
+                "driven_response",
             },
         )
+        regime = _text(stage.get("regime"))
+        if regime == "driven_frc":
+            method = _text(stage.get("method"))
+            if method and method != "hbm_s2":
+                raise ValueError(
+                    "SceneDocument nonlinear frequency response requires method='hbm_s2'"
+                )
+            raw_response = stage.get("driven_response")
+            if not isinstance(raw_response, Mapping):
+                raise ValueError(
+                    f"SceneDocument stages[{index}] nonlinear frequency response requires driven_response"
+                )
+            allowed_response_fields = {
+                "frequency_start_hz",
+                "frequency_stop_hz",
+                "excitation_field_a_per_m",
+                "excitation_quadrature_field_a_per_m",
+                "excitation_phase_rad",
+                "continuation",
+            }
+            unknown_response_fields = sorted(set(raw_response) - allowed_response_fields)
+            if unknown_response_fields:
+                raise ValueError(
+                    f"SceneDocument stages[{index}] driven_response contains unsupported field(s): "
+                    + ", ".join(str(key) for key in unknown_response_fields)
+                )
+            frequency_start = _finite_number(raw_response.get("frequency_start_hz"))
+            frequency_stop = _finite_number(raw_response.get("frequency_stop_hz"))
+            excitation = _vec3(raw_response.get("excitation_field_a_per_m"))
+            if frequency_start is None or frequency_stop is None or excitation is None:
+                raise ValueError(
+                    f"SceneDocument stages[{index}] driven_response requires finite frequency endpoints and a 3-vector excitation_field_a_per_m"
+                )
+            raw_quadrature = raw_response.get("excitation_quadrature_field_a_per_m")
+            quadrature = None if raw_quadrature is None else _vec3(raw_quadrature)
+            if raw_quadrature is not None and quadrature is None:
+                raise ValueError(
+                    f"SceneDocument stages[{index}] driven_response has invalid excitation_quadrature_field_a_per_m"
+                )
+            phase = _finite_number(raw_response.get("excitation_phase_rad", 0.0))
+            if phase is None:
+                raise ValueError(
+                    f"SceneDocument stages[{index}] driven_response has invalid excitation_phase_rad"
+                )
+            raw_continuation = raw_response.get("continuation")
+            if raw_continuation is not None and not isinstance(raw_continuation, Mapping):
+                raise ValueError(
+                    f"SceneDocument stages[{index}] driven_response has invalid continuation"
+                )
+            kwargs: dict[str, object] = {
+                "method": "hbm_s2",
+                "frequency_start_hz": frequency_start,
+                "frequency_stop_hz": frequency_stop,
+                "excitation_field_a_per_m": excitation,
+                "excitation_phase_rad": phase,
+            }
+            if quadrature is not None:
+                kwargs["excitation_quadrature_field_a_per_m"] = quadrature
+            if raw_continuation is not None:
+                kwargs["continuation"] = dict(raw_continuation)
+            if stage_id is not None:
+                kwargs["stage_id"] = stage_id
+            for key in (
+                "harmonics",
+                "phase_samples",
+                "validation_samples",
+                "output_phase_count",
+            ):
+                raw_value = stage.get(key)
+                if raw_value in (None, ""):
+                    continue
+                value = _positive_int(raw_value)
+                if value is None:
+                    raise ValueError(
+                        f"SceneDocument stages[{index}] nonlinear frequency response has invalid {key}"
+                    )
+                kwargs[key] = value
+            raw_rtol = stage.get("llg_residual_rtol")
+            if raw_rtol not in (None, ""):
+                residual_rtol = _finite_number(raw_rtol)
+                if residual_rtol is None:
+                    raise ValueError(
+                        f"SceneDocument stages[{index}] nonlinear frequency response has invalid llg_residual_rtol"
+                    )
+                kwargs["llg_residual_rtol"] = residual_rtol
+            _apply_solver(study, stage)
+            study.stages.add_nonlinear_frequency_response(**kwargs)
+            return
+        if regime and regime != "conservative_nnm":
+            raise ValueError(
+                "SceneDocument nonlinear_dispersion regime must be conservative_nnm or driven_frc"
+            )
         waveguide = stage.get("waveguide")
         expected_method = "tw_bloch_s2" if waveguide is not None else "hbm_s2"
         method = _text(stage.get("method"))

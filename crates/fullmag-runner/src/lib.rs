@@ -190,6 +190,8 @@ pub use fullmag_engine::fem::MeshTopology;
 mod fem_baseline;
 mod fem_eigen;
 mod frequency_response;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+mod driven_frc;
 mod nonlinear_orbit;
 pub use frequency_response::{frequency_response_input_descriptor, FrequencyResponseInputDescriptor};
 pub use frequency_response::{

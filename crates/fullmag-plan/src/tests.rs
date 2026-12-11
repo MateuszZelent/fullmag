@@ -14842,6 +14842,46 @@ fn fem_eigen_surface_anisotropy_requires_positive_ks_and_axis() {
 }
 
 #[test]
+fn driven_frc_plans_damped_fem_p1_and_rejects_gpu_and_zero_damping() {
+    let mut ir = fem_frequency_response_mesh_asset_problem();
+    ir.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Double;
+    for material in &mut ir.materials {
+        material.damping = 0.02;
+        material.alpha_field = None;
+    }
+    ir.study = fullmag_ir::StudyIR::NonlinearDispersion {
+        dynamics: ir.study.dynamics().clone(),
+        orbit: serde_json::from_value(serde_json::json!({
+            "method": "hbm_s2", "regime": "driven_frc", "harmonics": 1,
+            "output_phase_count": 8, "llg_residual_rtol": 1e-8,
+            "driven_response": {
+                "frequency_start_hz": 4.0e9, "frequency_stop_hz": 3.0e9,
+                "excitation_field_a_per_m": [500.0, 0.0, 0.0]
+            }
+        })).unwrap(),
+        sampling: fullmag_ir::SamplingIR {
+            outputs: Vec::new(), table_autosave: None, stage_autosave: None,
+        },
+    };
+    let planned = plan(&ir).expect("damped native FEM driven FRC");
+    let BackendPlanIR::Fem(fem) = planned.backend_plan else {
+        panic!("the FRC must retain the nonlinear field carrier");
+    };
+    assert_eq!(fem.material.damping, 0.02);
+    assert!(planned.provenance.notes.iter().any(|note| note.contains("regime=driven_frc")));
+
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device": "gpu"}),
+    );
+    assert!(plan(&ir).unwrap_err().reasons.iter().any(|message| message.contains("FEM CPU")));
+    ir.problem_meta.runtime_metadata.remove("runtime_selection");
+    for material in &mut ir.materials {
+        material.damping = 0.0;
+    }
+    assert!(plan(&ir).unwrap_err().reasons.iter().any(|message| message.contains("positive value")));
+}
+
+#[test]
 fn fem_frequency_response_with_mesh_asset_plans_successfully() {
     let ir = fem_frequency_response_mesh_asset_problem();
 

@@ -3298,7 +3298,7 @@ pub(crate) fn parse_nonlinear_orbit_payload(
         "kind", "entrypoint_kind", "stage_id", "integrator", "fixed_timestep", "adaptive_timestep",
         "magnetization_assignments", "wait_for_solve", "interactive_session_requested",
         "method", "regime", "waveguide", "seed_angle_rad", "frequency_seed_rad_s", "action_target_j_s",
-        "harmonics", "phase_samples", "validation_samples", "output_phase_count",
+        "driven_response", "harmonics", "phase_samples", "validation_samples", "output_phase_count",
         "llg_residual_rtol",
     ];
     for key in payload.keys() {
@@ -3307,21 +3307,47 @@ pub(crate) fn parse_nonlinear_orbit_payload(
         }
     }
 
+    let regime = payload
+        .get("regime")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or(NonlinearOrbitRegimeIR::ConservativeNnm);
+    let (seed_angle_rad, frequency_seed_rad_s) = match regime {
+        NonlinearOrbitRegimeIR::ConservativeNnm => (
+            payload_f64(payload, "seed_angle_rad")?
+                .context("nonlinear_dispersion requires seed_angle_rad")?,
+            payload_f64(payload, "frequency_seed_rad_s")?
+                .context("nonlinear_dispersion requires frequency_seed_rad_s")?,
+        ),
+        NonlinearOrbitRegimeIR::DrivenFrc => {
+            for field in ["seed_angle_rad", "frequency_seed_rad_s", "action_target_j_s", "waveguide"] {
+                if payload_field_is_set(payload, field) {
+                    bail!("driven_frc does not accept nonlinear_dispersion field '{field}'");
+                }
+            }
+            (0.0, 0.0)
+        }
+    };
     let orbit = NonlinearOrbitParametersIR {
         method: payload.get("method").cloned().map(serde_json::from_value)
             .transpose()?.unwrap_or(NonlinearOrbitMethodIR::HbmS2),
-        regime: payload.get("regime").cloned().map(serde_json::from_value)
-            .transpose()?.unwrap_or(NonlinearOrbitRegimeIR::ConservativeNnm),
+        regime,
         waveguide: payload
             .get("waveguide")
             .cloned()
             .map(serde_json::from_value)
             .transpose()?
             .flatten(),
-        seed_angle_rad: payload_f64(payload, "seed_angle_rad")?
-            .context("nonlinear_dispersion requires seed_angle_rad")?,
-        frequency_seed_rad_s: payload_f64(payload, "frequency_seed_rad_s")?
-            .context("nonlinear_dispersion requires frequency_seed_rad_s")?,
+        driven_response: payload
+            .get("driven_response")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .context("invalid nonlinear_dispersion driven_response")?
+            .flatten(),
+        seed_angle_rad,
+        frequency_seed_rad_s,
         action_target_j_s: payload_f64(payload, "action_target_j_s")?,
         harmonics: payload_u32(payload, "harmonics")?.unwrap_or(8),
         phase_samples: payload_u32(payload, "phase_samples")?,
@@ -5764,6 +5790,36 @@ mod nonlinear_orbit_payload_tests {
         payload.insert("k_sampling".into(), serde_json::json!({"kind": "k_path"}));
         let error = parse_nonlinear_orbit_payload(&payload).unwrap_err();
         assert!(error.to_string().contains("unsupported nonlinear_dispersion payload field"));
+    }
+
+    #[test]
+    fn driven_frc_pipeline_preserves_rf_and_rejects_conservative_fields() {
+        let mut payload = BTreeMap::from([
+            ("regime".into(), serde_json::json!("driven_frc")),
+            ("harmonics".into(), serde_json::json!(1)),
+            (
+                "driven_response".into(),
+                serde_json::json!({
+                    "frequency_start_hz": 4.0e9,
+                    "frequency_stop_hz": 3.0e9,
+                    "excitation_field_a_per_m": [900.0, 0.0, 0.0],
+                    "excitation_quadrature_field_a_per_m": [0.0, 900.0, 0.0],
+                    "excitation_phase_rad": 0.25,
+                    "continuation": {"max_steps": 650}
+                }),
+            ),
+        ]);
+        let orbit = parse_nonlinear_orbit_payload(&payload).unwrap();
+        let response = orbit.driven_response.as_ref().unwrap();
+        assert_eq!(response.frequency_start_hz, 4.0e9);
+        assert_eq!(response.frequency_stop_hz, 3.0e9);
+        assert_eq!(response.excitation_quadrature_field_a_per_m, [0.0, 900.0, 0.0]);
+        assert_eq!(response.excitation_phase_rad, 0.25);
+        assert_eq!(response.continuation.max_steps, 650);
+
+        payload.insert("seed_angle_rad".into(), serde_json::json!(0.0));
+        let error = parse_nonlinear_orbit_payload(&payload).unwrap_err();
+        assert!(error.to_string().contains("driven_frc does not accept"));
     }
 }
 

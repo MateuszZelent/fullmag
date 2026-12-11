@@ -112,6 +112,23 @@ i CAS również podlegają limitom lease. Nie ustanawia to exact restartu.
 Zakres accepted przyjęcia pozostaje double/strict; nie dodaje się tu nowej
 legalności extended/hybrid, publicznego Python/IR słownika ani schematu OpenAPI.
 
+### Nieliniowa odpowiedź wymuszona `driven_frc`
+
+`study.stages.add_nonlinear_frequency_response` jest etapem skryptów w
+zarządzanym FEM CPU P1 FP64. Dopuszcza dodatnie tłumienie w co najmniej
+jednym aktywnym węźle i jawny jednorodny napęd RF. `auto` zachowuje
+intencję w metadanych. Wymuszone GPU, FDM, FP32 i niespójny nośnik
+siatki kończą planowanie błędem.
+
+| Tor | Zakres |
+| --- | --- |
+| FEM CPU | HBM-S2 i PALC po częstotliwości dla małej siatki FEM P1 w FP64. |
+| FEM GPU | Niedostępny dla `driven_frc`. |
+| FDM CPU | Niedostępny dla `driven_frc`. |
+| FDM GPU | Niedostępny dla `driven_frc`. |
+
+[Nieliniowa odpowiedź wymuszona i walidacja](../physics/0843-driven-nonlinear-frequency-response-frc.md).
+
 ### Fixed-step ABM3 capability
 
 `time_integrator.abm3.fixed.v1` is `reference_executable` only for the FDM CPU
