@@ -12,6 +12,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import {
@@ -42,6 +44,8 @@ export interface Mumax3OracleAdapterOptions {
   readonly dockerImage?: string | null;
   readonly mumax3Bin?: string | null;
   readonly dockerBin?: string;
+  readonly nvidiaSmiBin?: string;
+  readonly pythonBin?: string;
   readonly samplePeriodMs?: number;
   readonly gpuProbe?: GpuProbeFn;
 }
@@ -375,11 +379,49 @@ function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void
   }
 }
 
+async function drainNativeGroup(pid: number | undefined, successful: boolean): Promise<boolean> {
+  if (!pid || process.platform === "win32") return successful;
+  const stopped = () => {
+    try {
+      process.kill(-pid, 0);
+      return false;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ESRCH";
+    }
+  };
+  if (stopped()) return true;
+  // A wrapper may exit while its descendants keep running with detached stdio.
+  // Never fall back to a possibly reused individual PID after the leader exits.
+  for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+    try { process.kill(-pid, signal); } catch { return stopped(); }
+    for (let i = 0; i < 20; i++) {
+      if (stopped()) return true;
+      await delay(50);
+    }
+  }
+  return stopped();
+}
+
+interface CudaDevice { uuid: string; name: string }
+
+function nativeDeviceReport(chunks: Buffer[]): CudaDevice[] {
+  try {
+    const devices = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    return Array.isArray(devices) && devices.every(d =>
+      typeof d?.uuid === "string" && isRealGpuUuid(d.uuid) && typeof d.name === "string" && d.name.trim())
+      ? devices : [];
+  } catch {
+    return [];
+  }
+}
+
 export class Mumax3OracleAdapter {
   readonly adapterId = "mumax3-oracle-adapter";
   private readonly dockerImage: string | null;
   private readonly mumax3Bin: string | null;
   private readonly dockerBin: string;
+  private readonly nvidiaSmiBin: string;
+  private readonly pythonBin: string;
   private readonly samplePeriodMs: number;
   private readonly gpuProbe?: GpuProbeFn;
 
@@ -393,8 +435,73 @@ export class Mumax3OracleAdapter {
     this.mumax3Bin =
       options.mumax3Bin !== undefined ? options.mumax3Bin?.trim() || null : envBin ?? defaultBin;
     this.dockerBin = options.dockerBin ?? "docker";
+    this.nvidiaSmiBin = options.nvidiaSmiBin ?? "nvidia-smi";
+    this.pythonBin = options.pythonBin ?? process.env.TESTLAB_PYTHON_BIN ?? "python3";
     this.samplePeriodMs = options.samplePeriodMs ?? 200;
     this.gpuProbe = options.gpuProbe;
+  }
+
+  private async observeContainerGpuUuids(
+    container: string,
+    env: NodeJS.ProcessEnv,
+  ): Promise<string[]> {
+    // The CUDA banner identifies a model. Only compute contexts belonging to
+    // this process (or to its Docker container) can establish a physical UUID.
+    const options = { timeout: 3000, env, encoding: "utf8" as const };
+    try {
+      const [processes, applications] = await Promise.all([
+        execFileAsync(this.dockerBin, ["top", container, "-eo", "pid"], options),
+        execFileAsync(this.nvidiaSmiBin, [
+          "--query-compute-apps=pid,gpu_uuid", "--format=csv,noheader,nounits",
+        ], options),
+      ]);
+      const pids = new Set(processes.stdout.split(/\r?\n/).map(line => line.trim())
+        .filter(line => /^[1-9]\d*$/.test(line)));
+      const devices = new Map<string, string>();
+      for (const row of applications.stdout.split(/\r?\n/)) {
+        const [owner, uuid] = row.split(",").map(value => value.trim());
+        if (owner && pids.has(owner) && uuid && /^(?:GPU-|MIG-)[^\s,]+$/i.test(uuid)) {
+          devices.set(uuid.toLowerCase(), uuid);
+        }
+      }
+      return [...devices.values()];
+    } catch {
+      // Unavailable driver data or a process that already exited is not proof.
+      return [];
+    }
+  }
+
+  private async stopContainer(
+    containerName: string,
+    cidFile: string,
+    env: NodeJS.ProcessEnv,
+  ): Promise<boolean> {
+    // Use the same Docker endpoint as the launch. The client can exit before
+    // the daemon has created the container, so an absent name alone is unsafe.
+    let id: string | null = null;
+    try {
+      const content = readFileSync(cidFile, "utf8").trim();
+      if (/^[0-9a-f]{64}$/.test(content)) id = content;
+    } catch {
+      // An interrupted launch might not have reported its container ID.
+    }
+    const options = { timeout: 5000, env, encoding: "utf8" as const };
+    try {
+      const { stdout } = await execFileAsync(this.dockerBin, ["rm", "-f", id ?? containerName], options);
+      if (id && stdout.trim() === id) return true;
+    } catch {
+      // --rm may already have removed this exact ID.
+    }
+    // A successful CLI exit alone cannot rule out a late daemon-side creation.
+    if (!id) return false;
+    try {
+      const { stdout } = await execFileAsync(this.dockerBin, [
+        "ps", "-a", "--no-trunc", "--filter", `id=${id}`, "--format", "{{.ID}}",
+      ], options);
+      return stdout.trim() === "";
+    } catch {
+      return false;
+    }
   }
 
   isAvailable(): boolean {
@@ -541,11 +648,14 @@ export class Mumax3OracleAdapter {
     const dockerContainerName = this.dockerImage
       ? `fmv-mumax3-${randomUUID().replace(/-/g, "").slice(0, 16)}`
       : null;
+    const cidFile = path.join(ctx.workDir, `${targetExecutionId}.cid`);
     if (this.dockerImage) {
       spawnBin = this.dockerBin;
       spawnArgs = [
         "run",
         "--rm",
+        "--cidfile",
+        cidFile,
         "--name",
         dockerContainerName!,
         "--gpus",
@@ -573,21 +683,14 @@ export class Mumax3OracleAdapter {
           : ["-o", mumaxOutDir, runMx3Path];
     }
 
-    const removeDockerContainerAsync = (): void => {
-      if (!dockerContainerName) return;
-      try {
-        const rmChild = spawn(this.dockerBin, ["rm", "-f", dockerContainerName], {
-          stdio: "ignore",
-          detached: false,
-        });
-        rmChild.on("error", () => {
-          // Best-effort cleanup; ignore if container is already gone.
-        });
-        rmChild.unref();
-      } catch {
-        // Best-effort cleanup.
-      }
-    };
+    const nativeProbe = !dockerContainerName && Boolean(realGpuUuid);
+    if (nativeProbe) {
+      // The runner and the GPU driver may use different PID namespaces. Check
+      // the CUDA mask before exec, in the same process, on a private descriptor.
+      const launcher = fileURLToPath(new URL("../python/mumax3_device.py", import.meta.url));
+      spawnArgs = ["-I", "-B", launcher, spawnBin, ...spawnArgs];
+      spawnBin = this.pythonBin;
+    }
 
     const telemetry = new ProcessTelemetryCollector({
       attemptId: assignment.attempt_id,
@@ -610,40 +713,53 @@ export class Mumax3OracleAdapter {
       "step",
     );
 
+    const childEnv: Record<string, string> = {
+      PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+      HOME: ctx.workDir,
+      TMPDIR: ctx.workDir,
+    };
+    for (const safeKey of [
+      "LD_LIBRARY_PATH",
+      "CUDA_VISIBLE_DEVICES",
+      "NVIDIA_VISIBLE_DEVICES",
+      "NVIDIA_DRIVER_CAPABILITIES",
+    ]) {
+      const val = process.env[safeKey];
+      if (typeof val === "string" && val.length > 0) {
+        childEnv[safeKey] = val;
+      }
+    }
+    // Pin native MuMax3 strictly to the assigned GPU UUID, overriding inherited env.
+    if (realGpuUuid) {
+      childEnv.CUDA_VISIBLE_DEVICES = realGpuUuid;
+      childEnv.NVIDIA_VISIBLE_DEVICES = realGpuUuid;
+      childEnv.TESTLAB_ALLOCATED_GPU_UUID = realGpuUuid;
+    }
+    if (executionNodeId) {
+      childEnv.TESTLAB_ALLOCATED_NODE_ID = executionNodeId;
+    }
+
+    let gpuEvidence: Promise<string[]> | undefined;
+    let processGroup: number | undefined;
+    const deviceReport: Buffer[] = [];
+    const gpuBannerPattern = /^\/\/\s*(?:GPU info:\s*|Using CUDA 0:\s*)([^(\r\n]+?)(?:\s*\(|\r?$)/m;
     const exitCode = await new Promise<number | null>((resolve, reject) => {
-      const childEnv: Record<string, string> = {
-        PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-        HOME: ctx.workDir,
-        TMPDIR: ctx.workDir,
-      };
-      for (const safeKey of [
-        "LD_LIBRARY_PATH",
-        "CUDA_VISIBLE_DEVICES",
-        "NVIDIA_VISIBLE_DEVICES",
-        "NVIDIA_DRIVER_CAPABILITIES",
-      ]) {
-        const val = process.env[safeKey];
-        if (typeof val === "string" && val.length > 0) {
-          childEnv[safeKey] = val;
-        }
-      }
-      // Pin native MuMax3 strictly to the assigned GPU UUID, overriding inherited env.
-      if (realGpuUuid) {
-        childEnv.CUDA_VISIBLE_DEVICES = realGpuUuid;
-        childEnv.NVIDIA_VISIBLE_DEVICES = realGpuUuid;
-        childEnv.TESTLAB_ALLOCATED_GPU_UUID = realGpuUuid;
-      }
-      if (executionNodeId) {
-        childEnv.TESTLAB_ALLOCATED_NODE_ID = executionNodeId;
-      }
       const child = spawn(spawnBin, spawnArgs, {
         cwd: ctx.outputDir,
         env: childEnv,
         detached: process.platform !== "win32",
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["ignore", "pipe", "pipe", "pipe"],
       });
 
+      processGroup = child.pid;
+      child.stdio[3]?.on("data", (chunk: Buffer) => { if (nativeProbe) deviceReport.push(chunk); });
       if (child.pid) telemetry.start(child.pid);
+      const logLine = (line: string, stream: "stdout" | "stderr") => {
+        if (realGpuUuid && dockerContainerName && !gpuEvidence && gpuBannerPattern.test(line)) {
+          gpuEvidence = this.observeContainerGpuUuids(dockerContainerName, childEnv);
+        }
+        ctx.appendLog("execution", line, stream);
+      };
 
       child.stdout?.on("data", (chunk: Buffer) => {
         stdoutChunks.push(chunk);
@@ -651,7 +767,7 @@ export class Mumax3OracleAdapter {
         const lines = stdoutPartial.split(/\r?\n/);
         stdoutPartial = lines.pop() ?? "";
         for (const l of lines) {
-          if (l.length > 0) ctx.appendLog("execution", l, "stdout");
+          if (l.length > 0) logLine(l, "stdout");
         }
       });
       child.stderr?.on("data", (chunk: Buffer) => {
@@ -660,27 +776,26 @@ export class Mumax3OracleAdapter {
         const lines = stderrPartial.split(/\r?\n/);
         stderrPartial = lines.pop() ?? "";
         for (const l of lines) {
-          if (l.length > 0) ctx.appendLog("execution", l, "stderr");
+          if (l.length > 0) logLine(l, "stderr");
         }
       });
 
+      let force: NodeJS.Timeout | undefined;
       const onAbort = () => {
-        removeDockerContainerAsync();
         killProcessGroup(child.pid, "SIGTERM");
-        const force = setTimeout(() => {
-          removeDockerContainerAsync();
-          killProcessGroup(child.pid, "SIGKILL");
-        }, 2500);
+        force = setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), 2500);
         force.unref();
       };
       if (ctx.signal.aborted) onAbort();
       else ctx.signal.addEventListener("abort", onAbort, { once: true });
 
       child.on("error", (err) => {
+        clearTimeout(force);
         ctx.signal.removeEventListener("abort", onAbort);
         reject(err);
       });
       child.on("close", (code) => {
+        clearTimeout(force);
         ctx.signal.removeEventListener("abort", onAbort);
         resolve(code);
       });
@@ -688,13 +803,15 @@ export class Mumax3OracleAdapter {
 
     const cancelled = ctx.isCancelled();
     const timedOut = ctx.isTimedOut();
-    const ok = exitCode === 0 && !cancelled && !timedOut;
-    if (dockerContainerName && !ok) {
-      await execFileAsync(this.dockerBin, ["rm", "-f", dockerContainerName], {
-        timeout: 5000,
-      }).catch(() => {
-        // Container may already have been removed by --rm or earlier cleanup.
-      });
+    const successful = exitCode === 0 && !cancelled && !timedOut;
+    const targetConfirmedStopped = dockerContainerName
+      ? successful || await this.stopContainer(dockerContainerName, cidFile, childEnv)
+      : await drainNativeGroup(processGroup, successful);
+    const ok = successful && targetConfirmedStopped;
+    if (!targetConfirmedStopped) {
+      ctx.appendLog("execution",
+        `Nie potwierdzono zatrzymania zadania ${dockerContainerName ?? targetExecutionId}. Rezerwacja GPU wymaga uzgodnienia.`,
+        "stderr");
     }
 
     if (stdoutPartial.length > 0) ctx.appendLog("execution", stdoutPartial, "stdout");
@@ -857,13 +974,23 @@ export class Mumax3OracleAdapter {
       "utf8",
     );
 
-    // MuMax3 prints this banner after creating the CUDA context. With a one-device
-    // grant the reported context is bound to the allocated UUID on either launch path.
-    const gpuBanner = `${stdoutText}\n${stderrText}`.match(
-      /^\/\/\s*(?:GPU info:\s*|Using CUDA 0:\s*)([^(\r\n]+?)(?:\s*\(|\r?$)/m,
-    );
-    const confirmedGpuModel = gpuBanner?.[1]?.trim() || null;
-    const confirmedGpuUuid = confirmedGpuModel && exitCode === 0 ? realGpuUuid : null;
+    const confirmedGpuModel = combinedOutput.match(gpuBannerPattern)?.[1]?.trim() || null;
+    const visible = nativeDeviceReport(deviceReport);
+    const observedGpuUuids = nativeProbe ? visible.map(d => d.uuid) : (await gpuEvidence) ?? [];
+    const bannerMatches = !nativeProbe || visible[0]?.name.trim() === confirmedGpuModel;
+    const confirmedGpuUuid = observedGpuUuids.length === 1 && bannerMatches ? observedGpuUuids[0]! : null;
+    const probeFailed = nativeProbe && exitCode === 78 && !confirmedGpuModel;
+    const gpuMismatch = Boolean(realGpuUuid && confirmedGpuUuid &&
+      confirmedGpuUuid.toLowerCase() !== realGpuUuid.toLowerCase());
+    const gpuUnverified = Boolean(realGpuUuid && !confirmedGpuUuid);
+    if (ok && realGpuUuid) {
+      fidelityChecks.push({
+        check_id: "mumax3_compute_gpu", label: "MuMax3 CUDA GPU UUID",
+        detail: nativeProbe ? "cuda_single_device_and_banner" : "container_compute_pid",
+        expected: realGpuUuid, observed: confirmedGpuUuid ?? observedGpuUuids,
+        passed: !gpuMismatch && !gpuUnverified, severity: gpuMismatch ? "error" : "warning",
+      });
+    }
 
     const resolvedSpec: ResolvedSolverSpec = {
       engine: "mumax3",
@@ -881,7 +1008,7 @@ export class Mumax3OracleAdapter {
     };
 
     const hasFailedExpect = expectRes.checks.some((c) => !c.passed);
-    const fidelityStatus: FidelityStatusKind = hasFailedExpect
+    const fidelityStatus: FidelityStatusKind = hasFailedExpect || gpuMismatch
       ? "diverged"
       : !ok
         ? "not_applicable"
@@ -894,6 +1021,11 @@ export class Mumax3OracleAdapter {
     const ovfStatus = ovfSummaryRecord ? "parsed" : ovfPath ? "unreadable" : epilogue.ovfFilename ? "missing" : "not_requested";
     const oracleExecJson = {
       target_execution_id: targetExecutionId,
+      target_confirmed_stopped: targetConfirmedStopped,
+      docker_container_name: dockerContainerName,
+      observed_gpu_uuids: observedGpuUuids,
+      gpu_evidence_source: !realGpuUuid ? null : nativeProbe ? "cuda_single_device_and_banner" : "container_compute_pid",
+      cuda_visible_devices: visible,
       resolved_lane: "fdm_gpu",
       resolved_solver_spec: resolvedSpec,
       host_node_id: executionNodeId,
@@ -962,11 +1094,15 @@ export class Mumax3OracleAdapter {
 
     return {
       status: cancelled ? "cancelled" : ok ? "completed" : "failed",
-      verdict: cancelled ? "cancelled" : timedOut ? "timed_out" : undefined,
+      verdict: cancelled ? "cancelled"
+        : timedOut ? "timed_out"
+        : !targetConfirmedStopped || gpuMismatch || (probeFailed && visible.length > 0) ? "infra_error"
+        : probeFailed || (ok && gpuUnverified) ? "incomplete"
+        : undefined,
       verifyArtifacts: true,
       solverCompleted: ok,
       solverExitCode: exitCode,
-      targetConfirmedStopped: true,
+      targetConfirmedStopped,
       resolvedProfile: "mumax3-cuda-fp32",
       targetSoftwareVersion: oracleVersion,
       resolvedLane: "fdm_gpu",

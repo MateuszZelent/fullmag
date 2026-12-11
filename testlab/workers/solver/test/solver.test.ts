@@ -384,6 +384,13 @@ if [ "$1" = "-v" ]; then
   echo "mumax3 3.10_mock CUDA 12.4"
   exit 0
 fi
+if [ "$1" = "-I" ]; then
+  shift 3
+  echo '[{"uuid":"GPU-MOCK-4090","name":"NVIDIA GeForce RTX 4090"}]' >&3
+  exec 3>&-
+  exec "$@"
+fi
+echo "//GPU info: NVIDIA GeForce RTX 4090 (24564MB)"
 OUT_DIR=""
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "-o" ]; then
@@ -526,7 +533,7 @@ save_study_results(
             exclusive: true,
           },
         }),
-        mumax3: { mumax3Bin: fakeMumaxBin, dockerImage: null },
+        mumax3: { mumax3Bin: fakeMumaxBin, dockerImage: null, pythonBin: fakeMumaxBin },
       });
       const loop = createSolverRunnerLoop({
         baseUrl: portal.baseUrl,
@@ -553,6 +560,8 @@ save_study_results(
       const { run: mxRun } = (await mxRes.json()) as { run: LabRunRecord };
       assert.equal(mxRun.verdict, "passed");
       assert.equal(mxRun.resolved_solver_spec?.engine, "mumax3");
+      assert.equal(mxRun.confirmed_gpu_uuid, "GPU-MOCK-4090");
+      assert.equal(mxRun.fidelity_checks?.find(c => c.check_id === "mumax3_compute_gpu")?.passed, true);
       assert.match(mxRun.resolved_solver_spec?.oracle_version ?? "", /mumax3/);
       const mxObsRes = await fetch(
         `${portal.baseUrl}/api/attempts/${mxRun.attempts[0]!.attempt_id}/artifacts/observables.json`,
@@ -1121,6 +1130,12 @@ if [ "$1" = "-v" ]; then
   echo "mumax3 3.10_failmock"
   exit 0
 fi
+if [ "$1" = "-I" ]; then
+  shift 3
+  echo '[{"uuid":"GPU-HARDEN","name":"NVIDIA GeForce RTX 4090"}]' >&3
+  exec 3>&-
+  exec "$@"
+fi
 echo "syntax error in study_oracle.mx3" >&2
 exit 1
 `,
@@ -1158,7 +1173,7 @@ exit 1
             exclusive: true,
           },
         }),
-        mumax3: { mumax3Bin: failingMumaxBin, dockerImage: null },
+        mumax3: { mumax3Bin: failingMumaxBin, dockerImage: null, pythonBin: failingMumaxBin },
       });
       const hardenedLoop = createSolverRunnerLoop({
         baseUrl: portal.baseUrl,
@@ -1235,6 +1250,15 @@ exit 1
         fakeDockerBin,
         `#!/bin/sh
 if [ "$1" = "rm" ]; then
+  exit 0
+fi
+if [ "$1" = "top" ]; then
+  echo PID
+  echo 9851
+  exit 0
+fi
+if [ "$1" = "--query-compute-apps=pid,gpu_uuid" ]; then
+  awk '{ for (i=1; i<=NF; i++) if ($i ~ /^device=/) print "9851, " substr($i, 8) }' ${JSON.stringify(dockerArgsFile)}
   exit 0
 fi
 printf '%s\\n' "$*" > ${JSON.stringify(dockerArgsFile)}
@@ -1407,6 +1431,7 @@ out_dir = Path(os.environ["TESTLAB_OUTPUT_DIR"])
         mumax3: {
           dockerImage: "mumax3-mock:latest",
           dockerBin: fakeDockerBin,
+          nvidiaSmiBin: fakeDockerBin,
           mumax3Bin: null,
         },
       });

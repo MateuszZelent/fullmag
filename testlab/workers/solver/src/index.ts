@@ -189,6 +189,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
     this.samplePeriodMs = options.samplePeriodMs ?? 200;
     this.gpuProbe = options.gpuProbe;
     this.mumax3Adapter = new Mumax3OracleAdapter({
+      pythonBin: this.pythonBin,
       samplePeriodMs: this.samplePeriodMs,
       gpuProbe: options.gpuProbe,
       ...(options.mumax3 ?? {}),
