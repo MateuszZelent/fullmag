@@ -370,7 +370,7 @@ foreach (`$lf in @('$caddyLogEsc', '$caddyErrLogEsc')) {
         Move-Item -Force -LiteralPath `$lf -Destination "`$lf.prev" -ErrorAction SilentlyContinue
     }
 }
-`$proc = Start-Process -FilePath '$caddyExeEsc' -ArgumentList @('run', '--config', '$caddyfileEsc', '--adapter', 'caddyfile') -WorkingDirectory '$appDirEsc' -RedirectStandardOutput '$caddyLogEsc' -RedirectStandardError '$caddyErrLogEsc' -NoNewWindow -Wait -PassThru
+`$proc = Start-Process -FilePath '$caddyExeEsc' -ArgumentList @('run', '--config', '$caddyfileEsc', '--adapter', 'caddyfile') -WorkingDirectory '$dataRootEsc' -RedirectStandardOutput '$caddyLogEsc' -RedirectStandardError '$caddyErrLogEsc' -NoNewWindow -Wait -PassThru
 exit `$proc.ExitCode
 "@
 Write-Utf8WithBom -Path $runCaddyPs1 -Content $runCaddyScript
