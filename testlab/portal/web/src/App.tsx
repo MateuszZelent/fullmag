@@ -14,6 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type {
   AttemptEventRecord,
+  CampaignDagNodeRecord,
   ComparisonCampaignRecord,
   EnvironmentRecord,
   ExecutionLane,
@@ -67,9 +68,18 @@ import {
   type RightSectionId,
 } from "./components/SideRail";
 import { StatusBar } from "./components/StatusBar";
+import { StudyTreePanel } from "./components/StudyTreePanel";
 import { StudyWizard } from "./components/StudyWizard";
 import { SuitesPipelinesView } from "./components/SuitesPipelinesView";
 import { useTheme } from "./hooks/useTheme";
+import type { StudyLiveScriptDraft } from "./model/studyDefinitionDraft";
+import {
+  defaultStudyFocusForSubTab,
+  formatPolishCount,
+  mapStudyFocusToSubTab,
+  type StudyLeftToolId,
+  type StudyNodeFocus,
+} from "./model/studyStudioModel";
 import {
   buildDraftPayloadFromForm,
   createNeutralDraftState,
@@ -87,8 +97,10 @@ import {
 } from "./model/v2Helpers";
 import {
   createDefaultStudyVariants,
+  groupScenariosByFamily,
   isPhysicalSolverStudy,
 } from "./model/v3Helpers";
+import { FreshnessBadge } from "./components/FreshnessBadge";
 
 function createClientIdempotencyKey(prefix: string): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -117,13 +129,13 @@ interface PersistedLayout {
   bottomHeight: number;
 }
 
-const LAYOUT_STORAGE_KEY = "testlab.workspace.layout.v3";
+const LAYOUT_STORAGE_KEY = "testlab.workspace.layout.v4";
 const DEFAULT_LAYOUT: PersistedLayout = {
   leftOpen: true,
-  rightOpen: false,
+  rightOpen: typeof window !== "undefined" ? window.innerWidth >= 1400 : false,
   bottomExpanded: false,
-  leftWidth: 276,
-  rightWidth: 360,
+  leftWidth: 284,
+  rightWidth: 328,
   bottomHeight: 220,
 };
 
@@ -151,13 +163,13 @@ function readPersistedLayout(): PersistedLayout {
           ? parsed.bottomExpanded
           : DEFAULT_LAYOUT.bottomExpanded,
       leftWidth:
-        typeof parsed.leftWidth === "number" && parsed.leftWidth >= 200 && parsed.leftWidth <= 400
+        typeof parsed.leftWidth === "number" && parsed.leftWidth >= 240 && parsed.leftWidth <= 440
           ? parsed.leftWidth
           : DEFAULT_LAYOUT.leftWidth,
       rightWidth:
         typeof parsed.rightWidth === "number" &&
-        parsed.rightWidth >= 240 &&
-        parsed.rightWidth <= 560
+        parsed.rightWidth >= 260 &&
+        parsed.rightWidth <= 520
           ? parsed.rightWidth
           : DEFAULT_LAYOUT.rightWidth,
       bottomHeight:
@@ -196,6 +208,7 @@ export function App() {
 
   // Server data
   const [connected, setConnected] = useState(true);
+  const [initialPortalLoaded, setInitialPortalLoaded] = useState(false);
   const [status, setStatus] = useState<PortalStatusSnapshot | null>(null);
   const [environments, setEnvironments] = useState<EnvironmentRecord[]>([]);
   const [selectedEnvId, setSelectedEnvId] = useState<string>("");
@@ -225,9 +238,19 @@ export function App() {
   const [selectedCheckout, setSelectedCheckout] = useState<string>("");
   const [provisionMode, setProvisionMode] = useState<"reuse_or_build" | "rebuild">("reuse_or_build");
 
-  // Selection & per-section isolated filter state
+  // Selection & Study Studio state
   const [filterBySection, setFilterBySection] = useState<Record<LeftSectionId, string>>(EMPTY_FILTERS);
   const [selectedScenario, setSelectedScenario] = useState<ScenarioDetailRecord | null>(null);
+  const [studioOpen, setStudioOpen] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    return Boolean(new URLSearchParams(window.location.search).get("scenario"));
+  });
+  const [studyLeftTool, setStudyLeftTool] = useState<StudyLeftToolId>("tree");
+  const [studyFocus, setStudyFocus] = useState<StudyNodeFocus>({ kind: "source_mx3" });
+  const [studyCampaigns, setStudyCampaigns] = useState<readonly ComparisonCampaignRecord[]>([]);
+  const [selectedDagNode, setSelectedDagNode] = useState<CampaignDagNodeRecord | null>(null);
+  const [studyLiveDraft, setStudyLiveDraft] = useState<StudyLiveScriptDraft | null>(null);
+  const [studyOracleStatus, setStudyOracleStatus] = useState<"ready" | "running" | "missing" | null>(null);
   const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [selectedRunVersion, setSelectedRunVersion] = useState<ScenarioVersionRecord | null>(null);
@@ -275,10 +298,19 @@ export function App() {
     }
   }, [layout]);
 
-  // Exact Control Room WorkspaceDockLayout parity: below 760px collapse side panels and restore when widening.
+  // Auto-dismiss transient success banners after 6s so they never stay pinned across tabs.
+  useEffect(() => {
+    if (!bannerNotice) return;
+    if (bannerNotice.startsWith("Błąd")) return;
+    const timer = window.setTimeout(() => setBannerNotice(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [bannerNotice]);
+
+  // Collapse side panels cleanly on narrow viewports (< 900px) and right inspector below 1200px.
   useEffect(() => {
     if (typeof window.matchMedia !== "function") return;
-    const query = window.matchMedia("(max-width: 759px)");
+    const query = window.matchMedia("(max-width: 899px)");
+    const rightQuery = window.matchMedia("(max-width: 1199px)");
     const apply = () => {
       const current = layoutRef.current;
       if (query.matches && narrowRestoreRef.current === null) {
@@ -295,13 +327,19 @@ export function App() {
         setLayout((prev) => ({
           ...prev,
           leftOpen: previous.left,
-          rightOpen: previous.right,
+          rightOpen: rightQuery.matches ? false : previous.right,
         }));
+      } else if (rightQuery.matches && current.rightOpen) {
+        setLayout((prev) => (prev.rightOpen ? { ...prev, rightOpen: false } : prev));
       }
     };
     apply();
     query.addEventListener("change", apply);
-    return () => query.removeEventListener("change", apply);
+    rightQuery.addEventListener("change", apply);
+    return () => {
+      query.removeEventListener("change", apply);
+      rightQuery.removeEventListener("change", apply);
+    };
   }, []);
 
   useEffect(() => {
@@ -316,7 +354,7 @@ export function App() {
   const loadScenarioDetail = useCallback(
     async (
       scenarioId: string,
-      options?: { openCardTab?: boolean; subTab?: ScenarioCardSubTab },
+      options?: { openCardTab?: boolean; subTab?: ScenarioCardSubTab; enterStudio?: boolean },
     ) => {
       const seq = ++detailRequestSeqRef.current;
       try {
@@ -324,21 +362,58 @@ export function App() {
         // Discard stale responses and never hijack an active draft/wizard editor unless explicitly requested.
         if (seq !== detailRequestSeqRef.current) return;
         if (!options?.openCardTab && (centerTabRef.current === "draft" || centerTabRef.current === "wizard")) return;
+        const physical = isPhysicalSolverStudy(detail);
+        const hasMx3 =
+          detail.latest_version.source_kind === "mx3" ||
+          (detail.latest_version.package_files ?? []).includes("reference.mx3");
+        const nextSubTab: ScenarioCardSubTab = options?.subTab
+          ? options.subTab
+          : physical
+            ? runsRef.current.some((r) => r.scenario_id === detail.scenario_id)
+              ? "dag"
+              : "definition"
+            : "overview";
         setSelectedScenario(detail);
         setSelectedVersionId(detail.latest_version_id);
         setSelectedCampaignId(null);
         setSelectedRunId(null);
         setSelectedRunVersion(null);
-        if (options?.subTab) {
-          setScenarioCardSubTab(options.subTab);
-        } else if (isPhysicalSolverStudy(detail)) {
-          const hasAnyRuns = runsRef.current.some((r) => r.scenario_id === detail.scenario_id);
-          setScenarioCardSubTab(hasAnyRuns ? "dag" : "definition");
-        } else {
-          setScenarioCardSubTab("overview");
+        setSelectedDagNode(null);
+        setStudyLiveDraft(null);
+        setStudyOracleStatus(null);
+        setStudyCampaigns([]);
+        setScenarioCardSubTab(nextSubTab);
+        setStudyFocus(defaultStudyFocusForSubTab(nextSubTab, physical, hasMx3));
+        setStudyLeftTool("tree");
+        if (options?.enterStudio !== false && options?.openCardTab !== false) {
+          setStudioOpen(true);
+          setBannerNotice(null);
+          if (typeof window !== "undefined") {
+            const url = new URL(window.location.href);
+            url.searchParams.delete("run");
+            url.searchParams.delete("view");
+            url.searchParams.set("scenario", detail.scenario_id);
+            url.searchParams.set("tab", nextSubTab);
+            window.history.replaceState({}, "", url.toString());
+          }
         }
         if (options?.openCardTab !== false) {
           setCenterTab("card");
+        }
+        if (physical) {
+          void testlabApi
+            .listStudyCampaigns(detail.scenario_id, 20)
+            .then((list) => {
+              if (seq === detailRequestSeqRef.current) {
+                setStudyCampaigns(list);
+                if (list.length > 0) {
+                  setSelectedCampaignId((prev) =>
+                    prev && list.some((c) => c.campaign_id === prev) ? prev : list[0]!.campaign_id,
+                  );
+                }
+              }
+            })
+            .catch(() => {});
         }
       } catch {
         // Keep previous selection on transient error.
@@ -350,15 +425,82 @@ export function App() {
   const handleSelectScenarioSubTab = useCallback(
     (tab: ScenarioCardSubTab) => {
       setScenarioCardSubTab(tab);
+      if (selectedScenario) {
+        const physical = isPhysicalSolverStudy(selectedScenario);
+        const ver =
+          selectedScenario.versions.find((v) => v.version_id === selectedVersionId) ??
+          selectedScenario.latest_version;
+        const hasMx3 =
+          ver.source_kind === "mx3" || (ver.package_files ?? []).includes("reference.mx3");
+        setStudyFocus(defaultStudyFocusForSubTab(tab, physical, hasMx3));
+      }
       if (typeof window !== "undefined" && selectedScenario) {
         const url = new URL(window.location.href);
+        url.searchParams.delete("run");
         url.searchParams.set("scenario", selectedScenario.scenario_id);
         url.searchParams.set("tab", tab);
         window.history.replaceState({}, "", url.toString());
       }
     },
-    [selectedScenario],
+    [selectedScenario, selectedVersionId],
   );
+
+  const handleSelectStudyFocus = useCallback(
+    (nextFocus: StudyNodeFocus) => {
+      setStudyFocus(nextFocus);
+      if (!selectedScenario) return;
+      const physical = isPhysicalSolverStudy(selectedScenario);
+      const nextSubTab = mapStudyFocusToSubTab(nextFocus, physical);
+      setScenarioCardSubTab(nextSubTab);
+      if (centerTabRef.current === "yaml" && nextFocus.kind !== "yaml") {
+        setCenterTab("card");
+      }
+      if (nextFocus.kind !== "dag") {
+        setSelectedDagNode(null);
+      } else if (nextFocus.nodeId) {
+        const activeCamp =
+          studyCampaigns.find((c) => c.campaign_id === selectedCampaignId) ?? studyCampaigns[0];
+        const found = activeCamp?.nodes.find((n) => n.node_id === nextFocus.nodeId) ?? null;
+        if (found) setSelectedDagNode(found);
+      }
+      if (typeof window !== "undefined") {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("run");
+        url.searchParams.set("scenario", selectedScenario.scenario_id);
+        url.searchParams.set("tab", nextSubTab);
+        window.history.replaceState({}, "", url.toString());
+      }
+    },
+    [selectedCampaignId, selectedScenario, studyCampaigns],
+  );
+
+  const handleBackToCatalog = useCallback(() => {
+    setStudioOpen(false);
+    setSelectedDagNode(null);
+    setCenterTab("card");
+    setLayout((prev) => ({ ...prev, leftOpen: true }));
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("scenario");
+      url.searchParams.delete("tab");
+      url.searchParams.delete("version");
+      url.searchParams.delete("run");
+      window.history.replaceState({}, "", url.toString());
+    }
+  }, []);
+
+  const handleOpenRunInQueue = useCallback((labRunId: string) => {
+    setSelectedRunId(labRunId);
+    setCenterTab("queue");
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("scenario");
+      url.searchParams.delete("tab");
+      url.searchParams.delete("version");
+      url.searchParams.set("run", labRunId);
+      window.history.replaceState({}, "", url.toString());
+    }
+  }, []);
 
   const refreshPortal = useCallback(async () => {
     try {
@@ -432,6 +574,7 @@ export function App() {
       setSelectedEnvId((prev) =>
         resolvePreferredEnvironmentId(envData, activeModeRef.current, prev),
       );
+      setInitialPortalLoaded(true);
     } catch (error) {
       if (error instanceof ApiClientError && error.status === 401 && error.code === "AUTH_REQUIRED") {
         // Handled globally via setApiUnauthorizedHandler(markSessionExpired).
@@ -710,7 +853,11 @@ export function App() {
         setSelectedScenario(detail);
         setSelectedVersionId(linkedVersion || detail.latest_version_id);
         setSelectedRunId(null);
-        if (
+        const physical = isPhysicalSolverStudy(detail);
+        const hasMx3 =
+          detail.latest_version.source_kind === "mx3" ||
+          (detail.latest_version.package_files ?? []).includes("reference.mx3");
+        const resolvedTab: ScenarioCardSubTab =
           linkedTab === "definition" ||
           linkedTab === "variants" ||
           linkedTab === "dag" ||
@@ -719,12 +866,24 @@ export function App() {
           linkedTab === "history" ||
           linkedTab === "assertions" ||
           linkedTab === "yaml"
-        ) {
-          setScenarioCardSubTab(linkedTab);
-        } else {
-          setScenarioCardSubTab(isPhysicalSolverStudy(detail) ? "definition" : "overview");
-        }
+            ? linkedTab
+            : physical
+              ? "definition"
+              : "overview";
+        setScenarioCardSubTab(resolvedTab);
+        setStudyFocus(defaultStudyFocusForSubTab(resolvedTab, physical, hasMx3));
+        setStudioOpen(true);
+        setStudyLeftTool("tree");
         setCenterTab("card");
+        if (physical) {
+          void testlabApi
+            .listStudyCampaigns(detail.scenario_id, 20)
+            .then((list) => {
+              setStudyCampaigns(list);
+              if (list.length > 0) setSelectedCampaignId(list[0]!.campaign_id);
+            })
+            .catch(() => {});
+        }
       } catch {
         // Ignore stale deep-link IDs.
       }
@@ -780,36 +939,56 @@ export function App() {
     }
   }, []);
 
-  // Select first scenario in current mode if nothing is selected and not editing a draft or wizard
+  // Keep selectedScenario synced if already in Study Studio mode; never auto-hijack the Catalog landing screen.
   useEffect(() => {
+    if (!studioOpen) return;
     if (centerTab === "draft" || centerTab === "wizard" || centerTab === "queue") return;
     if (leftSection !== "solver_headless" && leftSection !== "ui") return;
     if (selectedScenario && selectedScenario.mode === leftSection) {
       return;
     }
     const modeScenarios = scenarios.filter((s) => s.mode === leftSection);
-    if (modeScenarios.length > 0) {
-      void loadScenarioDetail(modeScenarios[0]!.scenario_id, { openCardTab: false });
-    } else {
-      detailRequestSeqRef.current += 1;
-      setSelectedScenario(null);
-      setSelectedVersionId(null);
+    if (modeScenarios.length > 0 && !selectedScenario) {
+      void loadScenarioDetail(modeScenarios[0]!.scenario_id, {
+        openCardTab: false,
+        enterStudio: true,
+      });
     }
-  }, [centerTab, leftSection, loadScenarioDetail, scenarios, selectedScenario]);
+  }, [centerTab, leftSection, loadScenarioDetail, scenarios, selectedScenario, studioOpen]);
+
+  const isStudyStudioMode = Boolean(
+    studioOpen && selectedScenario && (centerTab === "card" || centerTab === "yaml"),
+  );
+
+  const handleSelectStudyLeftTool = useCallback(
+    (tool: StudyLeftToolId) => {
+      if (layout.leftOpen && studyLeftTool === tool) {
+        setLayout((prev) => ({ ...prev, leftOpen: false }));
+        return;
+      }
+      setStudyLeftTool(tool);
+      setLayout((prev) => ({ ...prev, leftOpen: true }));
+    },
+    [layout.leftOpen, studyLeftTool],
+  );
 
   const handleSelectLeftSection = useCallback(
     (section: LeftSectionId) => {
       // Exact Control Room choose() behavior: activating the already-open active rail item collapses its panel.
-      if (layout.leftOpen && leftSection === section) {
+      if (!isStudyStudioMode && layout.leftOpen && leftSection === section) {
         setLayout((prev) => ({ ...prev, leftOpen: false }));
         return;
+      }
+      if (isStudyStudioMode) {
+        setStudioOpen(false);
+        setSelectedDagNode(null);
       }
       selectLeftSection(section);
       setLayout((prev) => {
         const isNarrow =
           typeof window !== "undefined" &&
           typeof window.matchMedia === "function" &&
-          window.matchMedia("(max-width: 759px)").matches;
+          window.matchMedia("(max-width: 899px)").matches;
         return {
           ...prev,
           leftOpen: true,
@@ -839,7 +1018,7 @@ export function App() {
         setSelectedEnvId((prev) => resolvePreferredEnvironmentId(environments, section, prev));
       }
     },
-    [centerTab, environments, layout.leftOpen, leftSection, selectLeftSection],
+    [centerTab, environments, isStudyStudioMode, layout.leftOpen, leftSection, selectLeftSection],
   );
 
   const handleSelectRightSection = useCallback(
@@ -1688,6 +1867,11 @@ export function App() {
                   pendingQueueCount={status?.counts.queue_pending ?? 0}
                   impactedCount={freshnessSummary.needs_rerun}
                   onSelectSection={handleSelectLeftSection}
+                  studioMode={isStudyStudioMode}
+                  activeStudyTool={studyLeftTool}
+                  studyCampaignsCount={studyCampaigns.length}
+                  onSelectStudyTool={handleSelectStudyLeftTool}
+                  onBackToCatalog={handleBackToCatalog}
                 />
 
                 <div className="tl-dock-columns">
@@ -1705,29 +1889,58 @@ export function App() {
                           <section
                             className="fm-slot"
                             data-slot-id="panel-left"
-                            aria-label="Panel nawigacji FullMagValid"
+                            aria-label={
+                              isStudyStudioMode
+                                ? "Drzewo otwartego badania FullMagValid"
+                                : "Panel nawigacji FullMagValid"
+                            }
                           >
-                            <LeftNavigationPanel
-                              activeSection={leftSection}
-                              scenarios={scenarios}
-                              selectedScenarioId={selectedScenario?.scenario_id ?? null}
-                              runs={runs}
-                              selectedRunId={selectedRunId}
-                              environments={environments}
-                              suites={suites}
-                              pipelines={pipelines}
-                              schedules={schedules}
-                              filterText={filterBySection[leftSection] ?? ""}
-                              onFilterChange={(val) =>
-                                setFilterBySection((prev) => ({ ...prev, [leftSection]: val }))
-                              }
-                              onSelectScenario={(id) => void loadScenarioDetail(id, { openCardTab: true })}
-                              onSelectRun={(runId) => {
-                                setSelectedRunId(runId);
-                                setCenterTab("queue");
-                              }}
-                              onNewDraft={handleStartNewDraft}
-                            />
+                            {isStudyStudioMode && selectedScenario && selectedVersionObj ? (
+                              <StudyTreePanel
+                                activeTool={studyLeftTool}
+                                scenario={selectedScenario}
+                                version={selectedVersionObj}
+                                focus={studyFocus}
+                                liveDraft={studyLiveDraft}
+                                campaigns={studyCampaigns}
+                                activeCampaignId={selectedCampaignId}
+                                recentRuns={runs.filter(
+                                  (r) => r.scenario_id === selectedScenario.scenario_id,
+                                )}
+                                allScenarios={scenarios}
+                                oracleStatus={studyOracleStatus}
+                                onSelectFocus={handleSelectStudyFocus}
+                                onSelectCampaign={(cid) => setSelectedCampaignId(cid)}
+                                onSelectRun={handleOpenRunInQueue}
+                                onSelectScenario={(id) =>
+                                  void loadScenarioDetail(id, { openCardTab: true, enterStudio: true })
+                                }
+                                onBackToCatalog={handleBackToCatalog}
+                                onQuickLaunchVariants={() => handleSelectStudyFocus({ kind: "variants" })}
+                              />
+                            ) : (
+                              <LeftNavigationPanel
+                                activeSection={leftSection}
+                                scenarios={scenarios}
+                                selectedScenarioId={selectedScenario?.scenario_id ?? null}
+                                runs={runs}
+                                selectedRunId={selectedRunId}
+                                environments={environments}
+                                suites={suites}
+                                pipelines={pipelines}
+                                schedules={schedules}
+                                filterText={filterBySection[leftSection] ?? ""}
+                                loading={!initialPortalLoaded}
+                                onFilterChange={(val) =>
+                                  setFilterBySection((prev) => ({ ...prev, [leftSection]: val }))
+                                }
+                                onSelectScenario={(id) =>
+                                  void loadScenarioDetail(id, { openCardTab: true, enterStudio: true })
+                                }
+                                onSelectRun={handleOpenRunInQueue}
+                                onNewDraft={handleStartNewDraft}
+                              />
+                            )}
                           </section>
                         </div>
                       </div>
@@ -1741,9 +1954,9 @@ export function App() {
                         onPointerDown={(e) => startResize("left", e.clientX)}
                         onKeyDown={(e) => {
                           if (e.key === "ArrowLeft") {
-                            setLayout((p) => ({ ...p, leftWidth: Math.max(200, p.leftWidth - 16) }));
+                            setLayout((p) => ({ ...p, leftWidth: Math.max(240, p.leftWidth - 16) }));
                           } else if (e.key === "ArrowRight") {
-                            setLayout((p) => ({ ...p, leftWidth: Math.min(400, p.leftWidth + 16) }));
+                            setLayout((p) => ({ ...p, leftWidth: Math.min(440, p.leftWidth + 16) }));
                           }
                         }}
                       />
@@ -1803,10 +2016,14 @@ export function App() {
                                   ) : (
                                     <MonitorPlay size={14} aria-hidden="true" style={{ color: "var(--fm-hue-geometry)" }} />
                                   )}
-                                  <span className="tl-context-bar__crumb">
+                                  <button
+                                    type="button"
+                                    className="tl-context-bar__crumb-btn"
+                                    onClick={handleBackToCatalog}
+                                  >
                                     {activeMode === "solver_headless" ? "Solvery bez UI" : "UI i solvery przez UI"}
-                                  </span>
-                                  {selectedScenario ? (
+                                  </button>
+                                  {isStudyStudioMode && selectedScenario ? (
                                     <>
                                       <span className="tl-context-bar__sep" aria-hidden="true">/</span>
                                       <span className="tl-context-bar__active">
@@ -1887,17 +2104,39 @@ export function App() {
                                 checkouts={checkouts}
                                 onCancel={() => setCenterTab("card")}
                                 onCreated={(saved, campaign) => {
+                                  const hasMx3 =
+                                    saved.latest_version.source_kind === "mx3" ||
+                                    (saved.latest_version.package_files ?? []).includes("reference.mx3");
+                                  const nextTab: ScenarioCardSubTab = campaign ? "dag" : "definition";
                                   setScenarios((prev) => upsertScenarioRecord(prev, saved));
                                   setSelectedScenario(saved);
                                   setSelectedVersionId(saved.latest_version_id);
                                   setSelectedCampaignId(campaign?.campaign_id ?? null);
+                                  setStudyCampaigns(campaign ? [campaign] : []);
+                                  setSelectedDagNode(null);
                                   selectLeftSection("solver_headless");
-                                  setScenarioCardSubTab("dag");
+                                  setScenarioCardSubTab(nextTab);
+                                  setStudyFocus(
+                                    campaign
+                                      ? { kind: "dag", nodeId: null }
+                                      : hasMx3
+                                        ? { kind: "source_mx3" }
+                                        : { kind: "script_base" },
+                                  );
+                                  setStudyLeftTool("tree");
+                                  setStudioOpen(true);
                                   setCenterTab("card");
                                   setCampaignRefreshNonce((n) => n + 1);
+                                  if (typeof window !== "undefined") {
+                                    const url = new URL(window.location.href);
+                                    url.searchParams.delete("run");
+                                    url.searchParams.set("scenario", saved.scenario_id);
+                                    url.searchParams.set("tab", nextTab);
+                                    window.history.replaceState({}, "", url.toString());
+                                  }
                                   setBannerNotice(
                                     campaign
-                                      ? `Utworzono badanie '${saved.scenario_id}' i zakolejkowano kampanię ${campaign.campaign_id} (${campaign.execution_summary.total} zadań).`
+                                      ? `Utworzono badanie '${saved.scenario_id}' i zakolejkowano kampanię ${campaign.campaign_id} (${formatPolishCount(campaign.execution_summary.total, ["zadanie", "zadania", "zadań"])}).`
                                       : `Zapisano badanie '${saved.scenario_id}' (${saved.latest_version_id}).`,
                                   );
                                   void refreshPortal();
@@ -1915,12 +2154,10 @@ export function App() {
                                   void loadScenarioDetail(sid, {
                                     openCardTab: true,
                                     subTab: "history",
+                                    enterStudio: true,
                                   });
                                 }}
-                                onOpenRun={(rid) => {
-                                  setSelectedRunId(rid);
-                                  setCenterTab("queue");
-                                }}
+                                onOpenRun={handleOpenRunInQueue}
                               />
                             ) : centerTab === "draft" ? (
                               <ScenarioDraftForm
@@ -1974,10 +2211,7 @@ export function App() {
                                 nodes={runnerNodes}
                                 checkouts={checkouts}
                                 onRefresh={() => void refreshPortal()}
-                                onOpenRun={(rid) => {
-                                  setSelectedRunId(rid);
-                                  setCenterTab("queue");
-                                }}
+                                onOpenRun={handleOpenRunInQueue}
                                 onNotice={setBannerNotice}
                               />
                             ) : centerTab === "schedules" ? (
@@ -2036,12 +2270,14 @@ export function App() {
                                   testId="yaml-tab-editor"
                                 />
                               </div>
-                            ) : selectedScenario ? (
+                            ) : studioOpen && selectedScenario ? (
                               <ScenarioCard
                                 scenario={selectedScenario}
                                 selectedVersionId={selectedVersionId}
                                 activeSubTab={scenarioCardSubTab}
                                 onSelectSubTab={handleSelectScenarioSubTab}
+                                studyFocus={studyFocus}
+                                onSelectStudyFocus={handleSelectStudyFocus}
                                 onSelectVersion={setSelectedVersionId}
                                 onEditAsNewVersion={handleEditAsNewVersion}
                                 onEnqueueRun={(verId) =>
@@ -2073,10 +2309,7 @@ export function App() {
                                     forceRerun: false,
                                   })
                                 }
-                                onOpenRun={(rid) => {
-                                  setSelectedRunId(rid);
-                                  setCenterTab("queue");
-                                }}
+                                onOpenRun={handleOpenRunInQueue}
                                 onVerifyVersion={(verId) => void handleVerifyVersion(verId)}
                                 onActivateVersion={(verId, approved) =>
                                   void handleActivateVersion(verId, approved)
@@ -2084,6 +2317,14 @@ export function App() {
                                 onRollbackVersion={() => void handleRollbackVersion()}
                                 onDeleteScenario={(sid) => void handleDeleteScenario(sid)}
                                 onOpenYamlTab={() => setCenterTab("yaml")}
+                                onOpenRevisionInspector={() => {
+                                  setRightSection("revision");
+                                  setLayout((prev) => ({ ...prev, rightOpen: true }));
+                                }}
+                                onLiveDraftChange={setStudyLiveDraft}
+                                onOracleStatusChange={setStudyOracleStatus}
+                                onCampaignsLoaded={setStudyCampaigns}
+                                onSelectDagNode={setSelectedDagNode}
                                 queueing={queueingRun}
                                 historyRefreshNonce={historyRefreshNonce}
                                 campaignRefreshNonce={campaignRefreshNonce}
@@ -2094,8 +2335,12 @@ export function App() {
                                 onSelectCampaignId={setSelectedCampaignId}
                                 onCampaignCreated={(campaign) => {
                                   setCampaignRefreshNonce((n) => n + 1);
+                                  setStudyCampaigns((prev) => [
+                                    campaign,
+                                    ...prev.filter((c) => c.campaign_id !== campaign.campaign_id),
+                                  ]);
                                   setBannerNotice(
-                                    `Zakolejkowano kampanię ${campaign.campaign_id} (${campaign.execution_summary.total} zadań).`,
+                                    `Zakolejkowano kampanię ${campaign.campaign_id} (${formatPolishCount(campaign.execution_summary.total, ["zadanie", "zadania", "zadań"])}).`,
                                   );
                                   void refreshPortal();
                                 }}
@@ -2122,6 +2367,101 @@ export function App() {
                                 provisionMode={provisionMode}
                                 onSelectProvisionMode={setProvisionMode}
                               />
+                            ) : !initialPortalLoaded ? (
+                              <div className="tl-surface-card tl-catalog-skeleton" aria-busy="true" data-testid="catalog-loading-skeleton">
+                                <div className="tl-skeleton tl-skeleton--title" />
+                                <div className="tl-skeleton tl-skeleton--subtitle" />
+                                <div className="tl-catalog-grid">
+                                  <div className="tl-skeleton tl-skeleton--tile" />
+                                  <div className="tl-skeleton tl-skeleton--tile" />
+                                  <div className="tl-skeleton tl-skeleton--tile" />
+                                  <div className="tl-skeleton tl-skeleton--tile" />
+                                </div>
+                              </div>
+                            ) : scenarios.filter((s) => s.mode === activeMode).length > 0 ? (
+                              <div className="tl-catalog-hub" data-testid="catalog-hub-dashboard">
+                                <div className="tl-surface-card tl-catalog-hero">
+                                  <div className="tl-catalog-hero__copy">
+                                    <h2 className="tl-surface-card__title">
+                                      {activeMode === "solver_headless"
+                                        ? "Katalog badań fizycznych i solverów"
+                                        : "Katalog scenariuszy UI i E2E"}
+                                    </h2>
+                                    <p className="tl-surface-card__subtitle">
+                                      Wybierz badanie, aby otworzyć dedykowane środowisko z drzewem pomiarów, skryptami MuMax3/FDM/FEM i kontekstowym inspektorem.
+                                    </p>
+                                  </div>
+                                  <div className="tl-catalog-hero__actions">
+                                    <button
+                                      type="button"
+                                      className="fm-button fm-button--primary"
+                                      onClick={() =>
+                                        handleStartNewDraft(
+                                          activeMode,
+                                          activeMode === "ui" ? "interface_only" : undefined,
+                                        )
+                                      }
+                                      data-testid="catalog-hub-new-study-btn"
+                                    >
+                                      <Plus size={14} aria-hidden="true" />
+                                      <span>
+                                        {activeMode === "solver_headless" ? "Nowe badanie" : "Nowy szkic UI"}
+                                      </span>
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {groupScenariosByFamily(
+                                  scenarios.filter((s) => s.mode === activeMode),
+                                ).map((group) => (
+                                  <section key={group.familyKey} className="tl-catalog-family">
+                                    <div className="tl-catalog-family__head">
+                                      <h3>{group.label}</h3>
+                                      <span className="tl-pill tl-pill--mono">{group.items.length}</span>
+                                      {group.impactedCount > 0 ? (
+                                        <span className="tl-pill tl-pill--danger">
+                                          {group.impactedCount} wymaga powtórzenia
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                    <div className="tl-catalog-grid">
+                                      {group.items.slice(0, 12).map((sc) => (
+                                        <button
+                                          key={sc.scenario_id}
+                                          type="button"
+                                          className="tl-catalog-card"
+                                          onClick={() =>
+                                            void loadScenarioDetail(sc.scenario_id, {
+                                              openCardTab: true,
+                                              enterStudio: true,
+                                            })
+                                          }
+                                          data-testid={`catalog-card-${sc.scenario_id}`}
+                                        >
+                                          <div className="tl-catalog-card__top">
+                                            <span className="tl-catalog-card__title">{sc.title}</span>
+                                            <span className="tl-pill tl-pill--mono">
+                                              v{sc.latest_version_number}
+                                            </span>
+                                          </div>
+                                          <span className="tl-catalog-card__id tl-mono">
+                                            {sc.scenario_id}
+                                          </span>
+                                          <div className="tl-catalog-card__footer">
+                                            <FreshnessBadge freshness={sc.freshness} variant="pill" />
+                                            {sc.source_kind ? (
+                                              <span className="tl-pill tl-pill--solver tl-pill--mono">
+                                                {sc.source_kind.toUpperCase()}
+                                              </span>
+                                            ) : null}
+                                            <span className="tl-pill">{sc.product_area}</span>
+                                          </div>
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </section>
+                                ))}
+                              </div>
                             ) : (
                               <div className="tl-surface-card" data-testid="empty-workspace-card">
                                 <div className="tl-surface-card__header">
@@ -2251,12 +2591,43 @@ export function App() {
                           >
                             <RightInspectorPanel
                               activeTab={rightSection}
-                              scenario={selectedScenario}
+                              scenario={
+                                centerTab === "wizard" || centerTab === "draft"
+                                  ? null
+                                  : selectedScenario
+                              }
                               selectedVersionId={selectedVersionId}
-                              selectedRun={selectedRun}
+                              selectedRun={
+                                centerTab === "wizard" || centerTab === "draft"
+                                  ? null
+                                  : selectedRun
+                              }
                               runVersion={selectedRunVersion}
                               environments={environments}
                               onSelectVersion={setSelectedVersionId}
+                              onSelectTab={(tab) => {
+                                setRightSection(tab);
+                                setLayout((prev) => ({ ...prev, rightOpen: true }));
+                              }}
+                              studioMode={isStudyStudioMode}
+                              studyFocus={studyFocus}
+                              onSelectStudyFocus={handleSelectStudyFocus}
+                              selectedDagNode={selectedDagNode}
+                              liveDraft={studyLiveDraft}
+                              targetRevision={targetRevision}
+                              onChangeTargetRevision={setTargetRevision}
+                              remoteStatus={remoteStatus}
+                              syncingRemote={syncingRemote}
+                              onSyncRemote={() => void handleSyncRemote()}
+                              nodes={runnerNodes}
+                              workers={workers}
+                              checkouts={checkouts}
+                              selectedEnvironmentId={selectedEnvId}
+                              onSelectEnvironment={setSelectedEnvId}
+                              provisionMode={provisionMode}
+                              onSelectProvisionMode={setProvisionMode}
+                              onOpenRun={handleOpenRunInQueue}
+                              onOpenYamlTab={() => setCenterTab("yaml")}
                             />
                           </section>
                         </div>
@@ -2269,6 +2640,7 @@ export function App() {
                   open={layout.rightOpen}
                   activeSection={rightSection}
                   onSelectSection={handleSelectRightSection}
+                  studioMode={isStudyStudioMode}
                 />
               </div>
             </div>

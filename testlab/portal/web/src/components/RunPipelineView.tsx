@@ -883,6 +883,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                             <div className="tl-log-line tl-log-line--muted">
                               <span className="tl-log-line__no">—</span>
                               <span className="tl-log-line__ts" />
+                              <span className="tl-log-badge tl-log-badge--muted">INFO</span>
                               <span className="tl-log-line__text">
                                 {st.summary ?? "Brak wpisów w tym etapie."}
                               </span>

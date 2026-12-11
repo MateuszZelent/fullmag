@@ -51,6 +51,7 @@ export interface LeftNavigationPanelProps {
   readonly onSelectScenario: (scenarioId: string) => void;
   readonly onSelectRun: (runId: string) => void;
   readonly onNewDraft: (mode: ScenarioMode, uiScope?: UiScope) => void;
+  readonly loading?: boolean;
 }
 
 function statusLabel(status: string): string {
@@ -174,8 +175,9 @@ export function LeftNavigationPanel(props: LeftNavigationPanelProps) {
         {isCatalogSection ? (
           <button
             type="button"
-            className="fm-button fm-button--primary"
-            style={{ paddingInline: 9, minHeight: 26, fontSize: 11 }}
+            className="fm-button fm-button--primary tl-nav-add-btn"
+            aria-label={props.activeSection === "solver_headless" ? "Nowe badanie" : "Nowy szkic UI"}
+            title={props.activeSection === "solver_headless" ? "Nowe badanie (Kreator)" : "Nowy szkic UI"}
             data-testid="left-panel-new-draft"
             onClick={() =>
               props.onNewDraft(
@@ -184,8 +186,7 @@ export function LeftNavigationPanel(props: LeftNavigationPanelProps) {
               )
             }
           >
-            <Plus size={12} aria-hidden="true" />
-            <span>{props.activeSection === "solver_headless" ? "Nowe badanie" : "Szkic UI"}</span>
+            <Plus size={14} aria-hidden="true" />
           </button>
         ) : null}
       </div>
@@ -217,7 +218,7 @@ export function LeftNavigationPanel(props: LeftNavigationPanelProps) {
               value={testLevelFilter}
               onChange={(e) => setTestLevelFilter(e.target.value as TestLevel | "")}
             >
-              <option value="">Poziom: wszystkie</option>
+              <option value="">Poziom (wszystkie)</option>
               <option value="unit">Jednostkowe</option>
               <option value="contract">Kontraktowe</option>
               <option value="integration">Integracyjne</option>
@@ -232,7 +233,7 @@ export function LeftNavigationPanel(props: LeftNavigationPanelProps) {
               value={areaFilter}
               onChange={(e) => setAreaFilter(e.target.value as ProductArea | "")}
             >
-              <option value="">Obszar: wszystkie</option>
+              <option value="">Obszar (wszystkie)</option>
               <option value="fdm">FDM</option>
               <option value="fem">FEM</option>
               <option value="mesh">Siatki</option>
@@ -260,7 +261,14 @@ export function LeftNavigationPanel(props: LeftNavigationPanelProps) {
 
       <div className="tl-nav-list">
         {isCatalogSection ? (
-          filteredScenarios.length === 0 ? (
+          props.loading && props.scenarios.length === 0 ? (
+            <div className="tl-nav-skeletons" aria-busy="true" aria-label="Wczytywanie katalogu badań">
+              <div className="tl-skeleton tl-skeleton--card" />
+              <div className="tl-skeleton tl-skeleton--card" />
+              <div className="tl-skeleton tl-skeleton--card" />
+              <div className="tl-skeleton tl-skeleton--card" />
+            </div>
+          ) : filteredScenarios.length === 0 ? (
             <div className="tl-surface-card" style={{ padding: 12 }}>
               <p style={{ margin: 0, fontSize: 12, color: "var(--fm-text-secondary)" }}>
                 Brak scenariuszy spełniających kryteria w sekcji <strong>{meta.title}</strong>.

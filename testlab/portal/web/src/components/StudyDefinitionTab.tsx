@@ -64,6 +64,10 @@ import {
   type StudyLiveScriptDraft,
 } from "../model/studyDefinitionDraft";
 import { Mx3ExpectReview } from "./Mx3ExpectReview";
+import type {
+  StudyDefinitionSectionMode,
+  StudyNodeFocus,
+} from "../model/studyStudioModel";
 
 const FEM_AUTOMESH_PREVIEW_KEY = "__fem_automesh_preview__";
 
@@ -83,6 +87,10 @@ export interface StudyDefinitionTabProps {
   readonly version: ScenarioVersionRecord;
   readonly recentRuns: readonly LabRunRecord[];
   readonly liveDraft?: StudyLiveScriptDraft | null;
+  readonly studyFocus?: StudyNodeFocus;
+  readonly sectionMode?: StudyDefinitionSectionMode;
+  readonly onSelectStudyFocus?: (focus: StudyNodeFocus) => void;
+  readonly onOracleStatusChange?: (status: "ready" | "running" | "missing" | null) => void;
   readonly oracleRefresh?: number;
   readonly onOracleCalibrationStarted: (versionId: string) => void;
   readonly onVersionCreated: (updated: ScenarioDetailRecord, newVersionId: string) => void;
@@ -221,6 +229,58 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     if (key === comparePair.leftKey) setLeftCompareFile(comparePair.rightKey);
     setRightCompareFile(key);
   };
+
+  // Sync editor layout & active file when user clicks nodes in the Left Study Tree.
+  const studyFocusKind = props.studyFocus?.kind;
+  const studyFocusFile = props.studyFocus?.kind === "file" ? props.studyFocus.path : null;
+  useEffect(() => {
+    if (!studyFocusKind) return;
+    if (studyFocusKind === "source_mx3") {
+      setEditorLayout("split");
+      if (effectiveFiles.includes("reference.mx3")) setLeftCompareFile("reference.mx3");
+      if (effectiveFiles.includes(version.entrypoint)) setRightCompareFile(version.entrypoint);
+    } else if (studyFocusKind === "script_fdm") {
+      setEditorLayout("split");
+      if (effectiveFiles.includes("reference.mx3")) setLeftCompareFile("reference.mx3");
+      if (effectiveFiles.includes(version.entrypoint)) setRightCompareFile(version.entrypoint);
+    } else if (studyFocusKind === "script_fem") {
+      setEditorLayout("split");
+      setLeftCompareFile(
+        effectiveFiles.includes("reference.mx3") ? "reference.mx3" : version.entrypoint,
+      );
+      setRightCompareFile(FEM_AUTOMESH_PREVIEW_KEY);
+    } else if (studyFocusKind === "script_base") {
+      if (hasMx3File) {
+        setEditorLayout("split");
+        setLeftCompareFile("reference.mx3");
+        setRightCompareFile(version.entrypoint);
+      } else {
+        setEditorLayout("files");
+        setActiveFile(version.entrypoint);
+      }
+    } else if (studyFocusKind === "file" && studyFocusFile) {
+      setEditorLayout("files");
+      setActiveFile(studyFocusFile);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [studyFocusKind, studyFocusFile, version.version_id]);
+
+  // Publish live MuMax3 Oracle calibration status up to Left Study Tree badges.
+  const onOracleStatusChangeRef = useRef(props.onOracleStatusChange);
+  onOracleStatusChangeRef.current = props.onOracleStatusChange;
+  useEffect(() => {
+    if (!hasMx3File) {
+      onOracleStatusChangeRef.current?.(null);
+      return;
+    }
+    if (runningOracleCalibration || oracleRef?.inflight_run) {
+      onOracleStatusChangeRef.current?.("running");
+    } else if (oracleRef?.found) {
+      onOracleStatusChangeRef.current?.("ready");
+    } else {
+      onOracleStatusChangeRef.current?.("missing");
+    }
+  }, [hasMx3File, runningOracleCalibration, oracleRef?.inflight_run, oracleRef?.found]);
 
   useEffect(() => {
     let cancelled = false;
@@ -837,7 +897,46 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
         </div>
       ) : null}
 
+      {/* Compact Sticky Unsaved Changes Strip when focused on Oracle or Criteria */}
+      {hasAnyUnsaved && (props.sectionMode === "oracle" || props.sectionMode === "criteria") ? (
+        <div className="tl-unsaved-strip" data-testid="definition-unsaved-strip">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <span className="tl-pill tl-pill--warn">Niezapisane zmiany w kryteriach / skryptach</span>
+            <span style={{ fontSize: 12, color: "var(--fm-text-secondary)" }}>
+              Zapisz jako <code>v{scenario.latest_version_number + 1}</code> przed uruchomieniem nowej kampanii.
+            </span>
+          </div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="fm-button fm-button--primary"
+              style={{ fontSize: 12, paddingInline: 12 }}
+              disabled={savingVersion}
+              onClick={() => void handleSaveNewVersion()}
+              data-testid="definition-save-new-version-btn"
+            >
+              <Save size={13} aria-hidden="true" />
+              <span>
+                {savingVersion ? "Zapisywanie…" : `Zapisz jako v${scenario.latest_version_number + 1}`}
+              </span>
+            </button>
+            {props.onProceedToVariants ? (
+              <button
+                type="button"
+                className="fm-button fm-button--secondary"
+                style={{ fontSize: 12, paddingInline: 10 }}
+                onClick={props.onProceedToVariants}
+              >
+                <span>Dalej: Warianty</span>
+                <ArrowRight size={12} aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
       {/* Side-by-Side Translator & Multi-File Script Editor */}
+      {(!props.sectionMode || props.sectionMode === "all" || props.sectionMode === "scripts") ? (
       <div className="tl-surface-card">
         <div className="tl-surface-card__header" style={{ marginBottom: 10 }}>
           <div>
@@ -1150,10 +1249,10 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               />
             </div>
             <div className="tl-field">
-              <div className="tl-split-pane-header" style={{ display: "flex", gap: 6, alignItems: "center", justifyContent: "space-between" }}>
+              <div className="tl-split-pane-header tl-split-pane-header--with-toggle">
                 {compareOptions.length > 2 ? (
                   <select
-                    className="tl-select tl-input--mono"
+                    className="tl-select tl-input--mono tl-split-pane-select"
                     aria-label="Wybierz plik dla prawego panelu porównania"
                     value={comparePair.rightKey}
                     onChange={(e) => selectRightComparison(e.target.value)}
@@ -1183,7 +1282,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   </span>
                 )}
                 {supportsFemPreview ? (
-                  <div className="tl-segmented" role="group" aria-label="Skrypt bazowy i wariant FEM">
+                  <div className="tl-segmented tl-segmented--nowrap" role="group" aria-label="Skrypt bazowy i wariant FEM">
                     <button
                       type="button"
                       className="tl-segmented__btn"
@@ -1191,7 +1290,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                       onClick={() => selectRightComparison(version.entrypoint)}
                       data-testid="def-right-fdm-btn"
                     >
-                      {isTranslatedFdm ? "FDM" : "Skrypt bazowy"}
+                      {isTranslatedFdm || hasMx3File ? "FDM" : "Bazowy"}
                     </button>
                     <button
                       type="button"
@@ -1292,9 +1391,46 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           </>
         )}
       </div>
+      ) : null}
+
+      {/* Quick Context Footer when in focused Scripts view */}
+      {props.sectionMode === "scripts" && props.onSelectStudyFocus ? (
+        <div className="tl-studio-quick-links">
+          {hasMx3File ? (
+            <button
+              type="button"
+              className="tl-quick-link-card"
+              onClick={() => props.onSelectStudyFocus?.({ kind: "oracle" })}
+            >
+              <FlaskConical size={15} style={{ color: "var(--fm-warning, #f9e2af)" }} aria-hidden="true" />
+              <div>
+                <strong>Wzorzec z MuMax3 Oracle</strong>
+                <span>
+                  {oracleRef?.found
+                    ? `Gotowy (OVF ${oracleRef.ovf_summary?.grid_nodes.join("×") ?? "OK"})`
+                    : "Uruchom MuMax3, aby wyznaczyć wartości końcowe"}
+                </span>
+              </div>
+              <ArrowRight size={13} aria-hidden="true" />
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="tl-quick-link-card"
+            onClick={() => props.onSelectStudyFocus?.({ kind: "criteria" })}
+          >
+            <CheckCircle2 size={15} style={{ color: "var(--fm-success, #a6e3a1)" }} aria-hidden="true" />
+            <div>
+              <strong>Kryteria i tolerancje ({assertionRows.length})</strong>
+              <span>Wartości oczekiwane, tolerancje atol/rtol oraz symulacja dry-run</span>
+            </div>
+            <ArrowRight size={13} aria-hidden="true" />
+          </button>
+        </div>
+      ) : null}
 
       {/* MuMax3 Oracle Calibration & Reference Card (when reference.mx3 is present) */}
-      {hasMx3File ? (
+      {hasMx3File && (!props.sectionMode || props.sectionMode === "all" || props.sectionMode === "oracle") ? (
         <div className="tl-surface-card" data-testid="definition-oracle-calibration-card">
           <div className="tl-surface-card__header" style={{ marginBottom: 8 }}>
             <div>
@@ -1436,6 +1572,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       ) : null}
 
       {/* Explicit Expected Values & Tolerances Table + Dry-run Evaluator */}
+      {(!props.sectionMode || props.sectionMode === "all" || props.sectionMode === "criteria") ? (
       <div className="tl-surface-card">
         <div className="tl-surface-card__header" style={{ marginBottom: 10 }}>
           <div>
@@ -1495,18 +1632,18 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           </div>
         </div>
 
-        <div className="tl-table-scroll" tabIndex={0} role="region" aria-label="Tabela asercji i wartości oczekiwanych">
-          <table className="tl-table">
+        <div className="tl-table-scroll tl-criteria-table-wrap" tabIndex={0} role="region" aria-label="Tabela asercji i wartości oczekiwanych">
+          <table className="tl-table tl-criteria-table">
             <thead>
               <tr>
-                <th scope="col">ID</th>
-                <th scope="col">Źródło / Rodzaj</th>
-                <th scope="col">Artefakt : Obserwabla</th>
-                <th scope="col">Oczekiwana wartość / Baza</th>
-                <th scope="col">atol</th>
-                <th scope="col">rtol</th>
-                <th scope="col">Jedn.</th>
-                <th scope="col" aria-label="Akcje" />
+                <th scope="col" className="tl-crit-col-id">ID</th>
+                <th scope="col" className="tl-crit-col-source">Źródło / Rodzaj</th>
+                <th scope="col" className="tl-crit-col-field">Artefakt : Obserwabla</th>
+                <th scope="col" className="tl-crit-col-expected">Oczekiwana wartość / Baza</th>
+                <th scope="col" className="tl-crit-col-tol">atol</th>
+                <th scope="col" className="tl-crit-col-tol">rtol</th>
+                <th scope="col" className="tl-crit-col-unit">Jedn.</th>
+                <th scope="col" className="tl-crit-col-act" aria-label="Akcje" />
               </tr>
             </thead>
             <tbody>
@@ -1517,20 +1654,20 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   ? oracleRef?.observables[row.referenceField || row.field] : undefined;
                 return (
                 <tr key={`${row.assertion_id}-${idx}`}>
-                  <td style={{ width: 130 }}>
+                  <td data-label="ID" className="tl-crit-col-id">
                     <input
                       className="tl-input tl-input--mono"
-                      style={{ height: 28, fontSize: 11.5 }}
+                      style={{ height: 30, fontSize: 12 }}
                       value={row.assertion_id}
                       disabled={row.kind !== "numeric.close" && row.kind !== "parity.close"}
                       onChange={(e) => handleUpdateAssertion(idx, { assertion_id: e.target.value })}
                     />
                   </td>
-                  <td style={{ width: 150 }}>
+                  <td data-label="Źródło" className="tl-crit-col-source">
                     {hasMx3File && (row.kind === "numeric.close" || row.kind === "parity.close") ? (
                       <select
                         className="tl-select"
-                        style={{ height: 28, fontSize: 11.5 }}
+                        style={{ height: 30, fontSize: 12 }}
                         aria-label={`Źródło wartości oczekiwanej dla ${row.assertion_id}`}
                         value={otherBaseline ?? row.kind}
                         onChange={(e) =>
@@ -1549,56 +1686,56 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                       <span className="tl-pill tl-pill--mono">{row.kind}</span>
                     )}
                   </td>
-                  <td>
+                  <td data-label="Artefakt : Obserwabla" className="tl-crit-col-field">
                     {row.kind === "numeric.close" || row.kind === "parity.close" ? (
-                      <div style={{ display: "flex", gap: 4 }}>
+                      <div className="tl-crit-artifact-pair">
                         <input
                           className="tl-input tl-input--mono"
-                          style={{ height: 28, fontSize: 11.5, width: 130 }}
+                          style={{ height: 30, fontSize: 12 }}
                           value={row.artifact}
                           onChange={(e) => handleUpdateAssertion(idx, { artifact: e.target.value })}
                         />
                         <input
                           className="tl-input tl-input--mono"
-                          style={{ height: 28, fontSize: 11.5, width: 120 }}
+                          style={{ height: 30, fontSize: 12 }}
                           value={row.field}
                           onChange={(e) => handleUpdateAssertion(idx, { field: e.target.value })}
                         />
                       </div>
                     ) : (
-                      <span style={{ fontSize: 11.5, color: "var(--fm-text-secondary)" }}>
+                      <span style={{ fontSize: 12, color: "var(--fm-text-secondary)" }}>
                         {row.description || "Potwierdzenie wykonania bez cichego fallbacku"}
                       </span>
                     )}
                   </td>
-                  <td style={{ width: 165 }}>
+                  <td data-label="Wartość / Baza" className="tl-crit-col-expected">
                     {row.kind === "numeric.close" ? (
                       <div>
                         <input
-                          className="tl-input tl-input--mono"
-                          style={{ height: 28, fontSize: 11.5 }}
+                          className="tl-input tl-input--mono tl-input--numeric"
+                          style={{ height: 30, fontSize: 12 }}
                           placeholder={row.referenceSha256 ? `sha:${row.referenceSha256.slice(0, 6)}` : "np. 0"}
                           value={row.expectedValue}
                           onChange={(e) => handleUpdateAssertion(idx, { expectedValue: e.target.value })}
                           data-testid={`def-expected-val-${idx}`}
                         />
                         {row.oracleRunId ? (
-                          <div style={{ fontSize: 10, color: "var(--fm-text-muted)", marginTop: 2 }}>
+                          <div style={{ fontSize: 10.5, color: "var(--fm-text-muted)", marginTop: 2 }}>
                             MuMax3{row.oracleArtifactPath ? ` · ${row.oracleArtifactPath}` : ""}
                             {row.oracleArtifactSha256 ? ` (${row.oracleArtifactSha256.slice(0, 6)})` : ""}
                           </div>
                         ) : null}
                       </div>
                     ) : row.kind === "parity.close" ? (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                        <span className="tl-pill tl-pill--solver" style={{ fontSize: 10.5 }}>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                        <span className="tl-pill tl-pill--solver" style={{ fontSize: 11 }}>
                           {typeof oracleObservedVal === "number"
-                            ? `Oracle: ${formatScientific(oracleObservedVal, 4)}`
+                            ? `Oracle: ${formatScientific(oracleObservedVal, 5)}`
                             : otherBaseline === "baseline_variant" ? "Z wariantu bazowego" : otherBaseline === "analytical" ? "Ze wzorca analitycznego" : "Z MuMax3 Oracle"}
                         </span>
                         <input
                           className="tl-input tl-input--mono"
-                          style={{ height: 22, fontSize: 10.5 }}
+                          style={{ height: 24, fontSize: 11 }}
                           aria-label={`Pole bazowe dla ${row.assertion_id}`}
                           placeholder="pole bazowe"
                           value={row.referenceField}
@@ -1610,11 +1747,11 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                       <span className="tl-mono">—</span>
                     )}
                   </td>
-                  <td style={{ width: 92 }}>
+                  <td data-label="atol" className="tl-crit-col-tol">
                     {row.kind === "numeric.close" || row.kind === "parity.close" ? (
                       <input
-                        className="tl-input tl-input--mono"
-                        style={{ height: 28, fontSize: 11.5 }}
+                        className="tl-input tl-input--mono tl-input--numeric"
+                        style={{ height: 30, fontSize: 12 }}
                         value={row.atol}
                         onChange={(e) => handleUpdateAssertion(idx, { atol: e.target.value })}
                         data-testid={`def-atol-${idx}`}
@@ -1623,11 +1760,11 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                       "—"
                     )}
                   </td>
-                  <td style={{ width: 82 }}>
+                  <td data-label="rtol" className="tl-crit-col-tol">
                     {row.kind === "numeric.close" || row.kind === "parity.close" ? (
                       <input
-                        className="tl-input tl-input--mono"
-                        style={{ height: 28, fontSize: 11.5 }}
+                        className="tl-input tl-input--mono tl-input--numeric"
+                        style={{ height: 30, fontSize: 12 }}
                         value={row.rtol}
                         onChange={(e) => handleUpdateAssertion(idx, { rtol: e.target.value })}
                       />
@@ -1635,11 +1772,11 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                       "—"
                     )}
                   </td>
-                  <td style={{ width: 64 }}>
+                  <td data-label="Jedn." className="tl-crit-col-unit">
                     {row.kind === "numeric.close" || row.kind === "parity.close" ? (
                       <input
                         className="tl-input tl-input--mono"
-                        style={{ height: 28, fontSize: 11.5 }}
+                        style={{ height: 30, fontSize: 12 }}
                         value={row.unit}
                         onChange={(e) => handleUpdateAssertion(idx, { unit: e.target.value })}
                       />
@@ -1647,16 +1784,16 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                       "—"
                     )}
                   </td>
-                  <td style={{ width: 36 }}>
+                  <td data-label="Akcje" className="tl-crit-col-act">
                     {row.kind === "numeric.close" || row.kind === "parity.close" ? (
                       <button
                         type="button"
                         className="fm-button fm-button--ghost"
-                        style={{ padding: 4, minHeight: 24 }}
+                        style={{ padding: 4, minHeight: 28 }}
                         aria-label={`Usuń asercję ${row.assertion_id}`}
                         onClick={() => handleRemoveAssertion(idx)}
                       >
-                        <Trash2 size={12} aria-hidden="true" />
+                        <Trash2 size={13} aria-hidden="true" />
                       </button>
                     ) : null}
                   </td>
@@ -1729,9 +1866,12 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           ) : null}
         </div>
       </div>
+      ) : null}
 
       {/* Importer Fidelity Diagnostics History if present */}
-      {version.fidelity_diagnostics && version.fidelity_diagnostics.length > 0 ? (
+      {(!props.sectionMode || props.sectionMode === "all" || props.sectionMode === "scripts") &&
+      version.fidelity_diagnostics &&
+      version.fidelity_diagnostics.length > 0 ? (
         <div className="tl-surface-card">
           <h4 style={{ margin: "0 0 8px", fontSize: 13, fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
             <AlertTriangle size={14} style={{ color: "var(--fm-warning, #f9e2af)" }} aria-hidden="true" />

@@ -446,12 +446,12 @@ export function computeDagLayout(
   nodes: readonly CampaignDagNodeRecord[],
   edges: readonly CampaignDagEdgeRecord[],
 ): DagLayoutResult {
-  const NODE_W = 196;
-  const NODE_H = 74;
-  const COL_GAP = 64;
-  const ROW_GAP = 26;
-  const PAD_X = 28;
-  const PAD_Y = 28;
+  const NODE_W = 248;
+  const NODE_H = 82;
+  const COL_GAP = 56;
+  const ROW_GAP = 22;
+  const PAD_X = 24;
+  const PAD_Y = 24;
 
   const rootNode = nodes.find((n) => n.kind === "root") ?? null;
   const aggNode = nodes.find((n) => n.kind === "aggregation") ?? null;
