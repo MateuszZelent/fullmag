@@ -9961,6 +9961,7 @@ int fullmag_fem_solve_dispersive_nep_v1(
                 std::string(entrypoint) + " periodic airbox demagnetization requires explicit Dirichlet on Gamma_out; Robin is not supported by this NEP realization");
             return FULLMAG_FEM_ERR_INVALID;
         }
+#if FULLMAG_HAS_MFEM_STACK
         const int64_t selector = context.poisson_demag.boundary_marker;
         const auto &mesh = context.mesh;
         if (selector <= 0 || selector > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
@@ -9973,6 +9974,7 @@ int fullmag_fem_solve_dispersive_nep_v1(
                 std::string(entrypoint) + " periodic airbox Dirichlet requires an explicit marked Gamma_out disjoint from periodic seam markers");
             return FULLMAG_FEM_ERR_INVALID;
         }
+#endif
         for (size_t axis = 0; axis < k_rad_per_m.size(); ++axis) {
             if (k_rad_per_m[axis] != 0.0 &&
                 (periodic_axis_mask & (1u << static_cast<uint32_t>(axis))) == 0u) {
