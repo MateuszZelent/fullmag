@@ -2313,7 +2313,10 @@ bool solve_magnon_polaron_slepc_single_window(
         } else {
             // Exact chiral projection from real-split eigenvector x = xr + i*xi:
             //   z_+ = (a_r - b_i) + i*(a_i + b_r)       with eigenvalue lam
-            //   conj(z_-) = (a_r + b_i) - i*(a_i - b_r) with eigenvalue conj(lam)
+            //   conj(z_-) = (a_r + b_i) - i*(a_i - b_r) with eigenvalue conj(lam).
+            // For a complex pencil, both channels can contain physical modes of the same
+            // requested operator. Each reconstructed vector is checked against that
+            // original complex pencil; duplicate physical modes are removed below.
             std::vector<Complex> z_plus(static_cast<size_t>(n_full));
             std::vector<Complex> z_minus_conj(static_cast<size_t>(n_full));
             for (int k = 0; k < n_full; ++k) {
@@ -3691,6 +3694,7 @@ bool execute_coupled_magnon_polaron_api(
     uint32_t total_written = 0u;
     for (uint32_t ki = 0; ki < n_k; ++ki) {
         MagnonPolaron3DAssemblyOptions opts = base_opts;
+        opts.require_explicit_periodic_pair_equivalence = (dispersive_nep_options != nullptr);
         if (desc.k_vectors_rad_per_m != nullptr && ki < desc.k_point_count) {
             opts.k_rad_per_m = {
                 desc.k_vectors_rad_per_m[3u * ki + 0u],
@@ -3725,8 +3729,13 @@ bool execute_coupled_magnon_polaron_api(
         std::vector<dispersive_nep::ModeCertificate> nep_mode_certificates;
         if (dispersive_nep_options != nullptr) {
             if (use_gpu || use_sylvester_inertia || desc.freq_count != 0u || n_k != 1u ||
-                out_branch_ids != nullptr || pencil.k_rad_per_m != std::array<double, 3>{0.0, 0.0, 0.0}) {
-                error = "dispersive NEP v1 requires one k=0 CPU modal solve without Sylvester inertia or branch tracking";
+                out_branch_ids != nullptr) {
+                error = "dispersive NEP v1 requires one CPU modal solve without Sylvester inertia or branch tracking";
+                return false;
+            }
+            if (pencil.k_rad_per_m != std::array<double, 3>{0.0, 0.0, 0.0} &&
+                pencil.n_phi_demag > 0) {
+                error = "dispersive NEP nonzero-k periodic-cell solves do not yet support dynamic airbox demagnetization";
                 return false;
             }
             dispersive_nep::Options nep_opts{};
@@ -4496,6 +4505,159 @@ static bool probe_dispersive_nep_synthetic(std::string &json, std::string &error
     return true;
 }
 
+static bool probe_dispersive_nep_bloch_synthetic(std::string &json, std::string &error)
+{
+    constexpr double omega0 = 1.0e9;
+    constexpr double kx = 2.5e7;
+    constexpr double coupling_phase_rad = 0.63;
+    const Complex coupling = 0.08 * Complex(std::cos(coupling_phase_rad), std::sin(coupling_phase_rad));
+
+    CoupledMagnonPolaronPencil pencil{};
+    pencil.n_q = 2;
+    pencil.n_u = 2;
+    pencil.u_fe_order = 1;
+    pencil.lossless = false;
+    pencil.k_rad_per_m = {kx, 0.0, 0.0};
+    pencil.fm_volume_m3 = 1.0e-24;
+    pencil.equilibrium_torque_valid = true;
+    pencil.A_qq = probe_csr(2, 2, {{0, 0, {1.0, 0.0}}, {1, 1, {1.0, 0.0}}});
+    pencil.G_qq = probe_csr(2, 2, {{0, 1, {1.0e-9, 0.0}}, {1, 0, {-1.0e-9, 0.0}}});
+    pencil.D_qq = probe_csr(2, 2, {{0, 0, {2.0e-11, 0.0}}, {1, 1, {2.0e-11, 0.0}}});
+    pencil.A_qu = probe_csr(2, 2, {{0, 0, coupling}});
+    pencil.A_uq = pencil.A_qu.adjoint();
+    pencil.D_qu_barnett = probe_zero_csr(2, 2);
+    pencil.D_uq_barnett = probe_zero_csr(2, 2);
+    pencil.K_uu = probe_csr(2, 2, {{0, 0, {1.0, 0.0}}, {1, 1, {1.0, 0.0}}});
+    pencil.D_uu = probe_csr(2, 2, {{0, 0, {4.0e-11, 0.0}}, {1, 1, {4.0e-11, 0.0}}});
+    pencil.M_uu = probe_csr(2, 2, {{0, 0, {1.0e-18, 0.0}}, {1, 1, {1.0e-18, 0.0}}});
+    pencil.build_congruent_scaling(omega0);
+
+    dispersive_nep::Options options{};
+    options.frequency_min_hz = 1.2e8;
+    options.frequency_max_hz = 2.0e8;
+    options.backward_error_tol = 1.0e-7;
+    options.min_magnetic_participation = 0.02;
+    options.max_candidates = 8u;
+    dispersive_nep::Result result{};
+    if (!dispersive_nep::solve(pencil, options, result, error)) return false;
+
+    if (result.modes.size() != 2u) {
+        error = "dispersive NEP Bloch synthetic phase probe must retain each physical hybrid branch once";
+        return false;
+    }
+    const uint32_t required_flags =
+        FULLMAG_FEM_DISPERSIVE_NEP_CERT_SCHUR_OK |
+        FULLMAG_FEM_DISPERSIVE_NEP_CERT_ACOUSTIC_OK |
+        FULLMAG_FEM_DISPERSIVE_NEP_CERT_POLE_SEPARATED |
+        FULLMAG_FEM_DISPERSIVE_NEP_CERT_MAGNETIC |
+        FULLMAG_FEM_DISPERSIVE_NEP_CERT_PASSIVE;
+    constexpr std::array<double, 2> expected_frequency_hz{{
+        152608606.942,
+        165350623.857,
+    }};
+    constexpr std::array<double, 2> expected_imag_omega{{
+        19596012.843,
+        20395990.356,
+    }};
+    double max_schur_error = 0.0;
+    for (size_t i = 0; i < result.modes.size(); ++i) {
+        const auto &candidate = result.modes[i];
+        const auto &cert = candidate.certificate;
+        if (cert.flags != required_flags || cert.backward_error > options.backward_error_tol ||
+            cert.acoustic_backward_error > options.backward_error_tol ||
+            cert.pole_separation < 1.0e-10 ||
+            cert.magnetic_participation < options.min_magnetic_participation ||
+            candidate.mode.omega_rad_s.real() <= 0.0 || candidate.mode.omega_rad_s.imag() < -1.0e-8 ||
+            std::abs(candidate.mode.frequency_hz - expected_frequency_hz[i]) >
+                1.0e-5 * expected_frequency_hz[i] ||
+            std::abs(candidate.mode.omega_rad_s.imag() - expected_imag_omega[i]) >
+                1.0e-5 * expected_imag_omega[i]) {
+            error = "dispersive NEP Bloch synthetic mode failed current-k Schur, acoustic, pole, participation, or passivity certification";
+            return false;
+        }
+        max_schur_error = std::max(max_schur_error, cert.backward_error);
+    }
+
+    std::ostringstream stream;
+    stream << std::setprecision(16)
+           << "{\"ok\":true,\"bloch_k_rad_per_m\":[" << kx << ",0,0]"
+           << ",\"coupling_phase_rad\":" << coupling_phase_rad
+           << ",\"complex_coupling_imag\":" << coupling.imag()
+           << ",\"retained_count\":" << result.modes.size()
+           << ",\"lower_frequency_hz\":" << result.modes[0].mode.frequency_hz
+           << ",\"upper_frequency_hz\":" << result.modes[1].mode.frequency_hz
+           << ",\"max_schur_backward_error\":" << max_schur_error << "}";
+    json = stream.str();
+    return true;
+}
+
+static bool probe_dispersive_nep_periodic_quotient(std::string &json, std::string &error)
+{
+    constexpr double length = 20.0e-9;
+    auto mesh = build_probe_tet4_box(1, 1, 1, 0.0, 0.0, 0.0, length, length, length);
+    mesh.periodic_node_pairs = {0u, 1u}; // Deliberately omit most x/y seam pairs.
+
+    auto make_space = [&](const FemMeshRuntimeState &source, MechanicalSubMeshSpace &space) {
+        return space.build_from_parent(source, {1u}, {1u}, 1, error);
+    };
+    auto make_equilibrium = [](const FemMeshRuntimeState &source,
+                               const MechanicalSubMeshSpace &space,
+                               std::vector<double> &m0,
+                               std::vector<double> &u0) {
+        m0.assign(3u * source.n_nodes, 0.0);
+        for (uint32_t node = 0; node < source.n_nodes; ++node) m0[2u * source.n_nodes + node] = 1.0;
+        u0.assign(3u * space.n_mech_vertices, 0.0);
+    };
+    auto make_options = [&]() {
+        MagnonPolaron3DAssemblyOptions opts{};
+        opts.k_rad_per_m = {0.25 / length, 0.0, 0.0};
+        opts.periodic_axis_mask = 0x3u;
+        opts.aex_uniform_j_m = 3.7e-12;
+        opts.h_ext_a_m = {0.0, 0.0, 1.0e5};
+        opts.include_demag = false;
+        opts.require_explicit_periodic_pair_equivalence = true;
+        return opts;
+    };
+
+    MechanicalSubMeshSpace incomplete_space;
+    if (!make_space(mesh, incomplete_space)) return false;
+    std::vector<double> incomplete_m0, incomplete_u0;
+    make_equilibrium(mesh, incomplete_space, incomplete_m0, incomplete_u0);
+    CoupledMagnonPolaronPencil incomplete_pencil;
+    const bool incomplete_accepted = assemble_coupled_magnon_polaron_3d(
+        mesh, incomplete_space, {make_yig_material(1u, false)}, MechanicalConstraintSet{},
+        incomplete_m0.data(), incomplete_u0.data(), make_options(), incomplete_pencil, error);
+    if (incomplete_accepted || error.find("NEP exact periodic quotient") == std::string::npos) {
+        error = "NEP periodic quotient guard failed to reject bbox joins absent from explicit parent pairs";
+        return false;
+    }
+
+    error.clear();
+    // Both x and y seam pairs exercise transitive corner classes.
+    mesh.periodic_node_pairs = {
+        0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u,
+        0u, 2u, 1u, 3u, 4u, 6u, 5u, 7u,
+    };
+    MechanicalSubMeshSpace complete_space;
+    if (!make_space(mesh, complete_space)) return false;
+    std::vector<double> complete_m0, complete_u0;
+    make_equilibrium(mesh, complete_space, complete_m0, complete_u0);
+    CoupledMagnonPolaronPencil complete_pencil;
+    if (!assemble_coupled_magnon_polaron_3d(
+            mesh, complete_space, {make_yig_material(1u, false)}, MechanicalConstraintSet{},
+            complete_m0.data(), complete_u0.data(), make_options(), complete_pencil, error)) {
+        error = "NEP periodic quotient guard rejected matching explicit parent and P1 displacement pairs: " + error;
+        return false;
+    }
+
+    std::ostringstream stream;
+    stream << "{\"ok\":true,\"rejected_unlisted_bbox_join\":true"
+           << ",\"accepted_matching_parent_p1_quotients\":true"
+           << ",\"mechanical_p1_dofs\":" << complete_pencil.n_u << "}";
+    json = stream.str();
+    return true;
+}
+
 // A sloped roof gives a non-affine isoparametric map, while the physical affine
 // displacement remains exactly representable. The x-periodic seam folds its nodes.
 static bool probe_driven_harmonic_element_tensors(std::string &json, std::string &error) {
@@ -4612,6 +4774,12 @@ bool run_fem_magnon_polaron_probe_json(
     }
     if (c == "dispersive_nep_synthetic") {
         return probe_dispersive_nep_synthetic(out_json, error);
+    }
+    if (c == "dispersive_nep_bloch_synthetic") {
+        return probe_dispersive_nep_bloch_synthetic(out_json, error);
+    }
+    if (c == "dispersive_nep_periodic_quotient") {
+        return probe_dispersive_nep_periodic_quotient(out_json, error);
     }
     error = "run_fem_magnon_polaron_probe_json: unknown case '" + c + "'";
     return false;

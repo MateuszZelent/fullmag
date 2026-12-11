@@ -2,10 +2,12 @@ use fullmag_ir::{
     BackendPlanIR, BackendTarget, DispersiveNepEquilibriumIR, DispersiveNepParametersIR,
     DynamicsIR, EigenDampingPolicyIR, EigenNormalizationIR, EigenOperatorConfigIR, EigenOperatorIR,
     EigenTargetIR, EquilibriumMechanicalStateIR, EquilibriumSourceIR, ExecutionPlanIR,
-    ExecutionPrecision, KSamplingIR, MechanicalBoundaryConditionIR, ProblemIR, SamplingIR, StudyIR,
+    ExecutionPrecision, KSamplingIR, MechanicalBoundaryConditionIR, MeshIR, ProblemIR, SamplingIR,
+    SpinWaveBoundaryConditionIR, SpinWaveBoundaryConfigIR, SpinWaveBoundaryKindIR, StudyIR,
 };
 
 use crate::{fem, PlanError};
+use std::collections::BTreeSet;
 
 pub(crate) const RELAX_HANDOFF: &str = "stage_handoff:previous_relax";
 
@@ -17,8 +19,24 @@ pub(crate) fn plan_fem_dispersive_nep(
     let reject = |reason: &str| PlanError {
         reasons: vec![format!("dispersive_nep {reason}; fallback=none")],
     };
-    if nep.k_vector != [0.0; 3] {
-        return Err(reject("finite_elastic_slab requires k=0"));
+    let mut periodic_pairs = problem
+        .mechanical_bcs
+        .iter()
+        .filter_map(|bc| match bc {
+            MechanicalBoundaryConditionIR::Periodic { pair_id } => Some(pair_id.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    periodic_pairs.sort_unstable();
+    if nep.k_vector != [0.0; 3] && periodic_pairs.is_empty() {
+        return Err(reject(
+            "nonzero k requires declared mechanical periodic pairs on a conforming FEM cell",
+        ));
+    }
+    if !periodic_pairs.is_empty() && nep.equilibrium_source == DispersiveNepEquilibriumIR::Relax {
+        return Err(reject(
+            "periodic finite_elastic_slab requires equilibrium_source='provided' with a pinned displacement; FEM CPU quasistatic relaxation does not support mechanical periodic seams",
+        ));
     }
     if nep.equilibrium_source == DispersiveNepEquilibriumIR::Provided
         && problem
@@ -69,6 +87,23 @@ pub(crate) fn plan_fem_dispersive_nep(
         .energy_terms
         .iter()
         .any(|term| matches!(term, fullmag_ir::EnergyTermIR::Demag { .. }));
+    if !periodic_pairs.is_empty() && include_demag {
+        return Err(reject(
+            "periodic finite_elastic_slab requires demagnetization to be disabled",
+        ));
+    }
+    let spin_wave_bc = if periodic_pairs.is_empty() {
+        SpinWaveBoundaryConditionIR::default()
+    } else {
+        SpinWaveBoundaryConditionIR::Config(SpinWaveBoundaryConfigIR {
+            kind: SpinWaveBoundaryKindIR::Floquet,
+            boundary_pair_id: None,
+            pair_ids: periodic_pairs.clone(),
+            phase_convention: Default::default(),
+            surface_anisotropy_ks: None,
+            surface_anisotropy_axis: None,
+        })
+    };
     carrier.study = StudyIR::Eigenmodes {
         dynamics: dynamics.clone(),
         operator: EigenOperatorConfigIR {
@@ -87,7 +122,7 @@ pub(crate) fn plan_fem_dispersive_nep(
         bias_field_sweep: None,
         normalization: EigenNormalizationIR::UnitL2,
         damping_policy: EigenDampingPolicyIR::Include,
-        spin_wave_bc: Default::default(),
+        spin_wave_bc,
         magnetostatic_bc: Default::default(),
         mode_tracking: None,
         include_mechanics: true,
@@ -115,15 +150,16 @@ pub(crate) fn plan_fem_dispersive_nep(
     {
         return Err(reject("requires FP64 P1 magnetization and P1 displacement"));
     }
-    if !fem.mesh.periodic_node_pairs.is_empty()
-        || mechanics.boundary_conditions.iter().any(|bc| {
-            !matches!(
-                bc,
-                MechanicalBoundaryConditionIR::Clamped { .. }
-                    | MechanicalBoundaryConditionIR::TractionFree { .. }
-            )
-        })
-        || !mechanics.absorbing_boundaries.is_empty()
+    let periodic_axes = validate_bloch_cell(&fem.mesh, &periodic_pairs, nep.k_vector)
+        .map_err(|reason| reject(&reason))?;
+    if mechanics.boundary_conditions.iter().any(|bc| {
+        !matches!(
+            bc,
+            MechanicalBoundaryConditionIR::Clamped { .. }
+                | MechanicalBoundaryConditionIR::TractionFree { .. }
+                | MechanicalBoundaryConditionIR::Periodic { .. }
+        )
+    }) || !mechanics.absorbing_boundaries.is_empty()
         || mechanics.has_piezoelectricity
         || !mechanics.acoustic_drives.is_empty()
         || mechanics.kinematics == fullmag_ir::ElasticKinematicsIR::GreenLagrange
@@ -132,7 +168,7 @@ pub(crate) fn plan_fem_dispersive_nep(
         || fem.bulk_dmi.is_some_and(|d| d != 0.0)
     {
         return Err(reject(
-            "requires supported passive finite-slab interactions and free or clamped boundaries",
+            "requires supported passive finite-slab interactions and free, clamped or matching periodic boundaries",
         ));
     }
     if !mechanics
@@ -150,8 +186,98 @@ pub(crate) fn plan_fem_dispersive_nep(
         !note.contains("FEM eigen execution") && !note.starts_with("study: eigenmodes")
     });
     plan.provenance.notes.push(format!(
-        "Dispersive NEP: requested_device={}, resolved_device=cpu, requested_engine={:?}, resolved_engine=slepc_real_eps_rational, provider=finite_elastic_slab",
+        "Dispersive NEP: requested_device={}, resolved_device=cpu, requested_engine={:?}, resolved_engine=slepc_real_eps_rational, provider=finite_elastic_slab, periodic_axis_mask={periodic_axes:#x}",
         crate::util::runtime_device_request(problem).unwrap_or("auto"), nep.engine
     ));
     Ok(plan)
+}
+
+// The Cartesian seams used by the coupled pencil must also constrain the
+// static mechanical problem that supplied the equilibrium displacement.
+fn validate_bloch_cell(mesh: &MeshIR, pair_ids: &[String], k: [f64; 3]) -> Result<u32, String> {
+    let selected = pair_ids.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    let realized = mesh
+        .periodic_node_pairs
+        .iter()
+        .map(|pair| pair.pair_id.as_str())
+        .collect::<BTreeSet<_>>();
+    if selected != realized || selected.len() != pair_ids.len() {
+        return Err(
+            "requires mechanical periodic pairs matching all realized magnetic mesh seams".into(),
+        );
+    }
+    let mut mask = 0u32;
+    for id in selected {
+        let translation = mesh
+            .periodic_boundary_pairs
+            .iter()
+            .find(|pair| pair.pair_id == id)
+            .and_then(|pair| pair.translation)
+            .ok_or_else(|| format!("periodic pair '{id}' has no lattice translation"))?;
+        let magnitude = translation.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+        if magnitude == 0.0 || translation.iter().any(|x| !x.is_finite()) {
+            return Err(format!(
+                "periodic pair '{id}' has an invalid lattice translation"
+            ));
+        }
+        let tolerance = 1.0e-6 * magnitude;
+        let mut axes = translation
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| x.abs() > tolerance);
+        let Some((axis, _)) = axes.next() else {
+            return Err(format!("periodic pair '{id}' has no Cartesian axis"));
+        };
+        if axes.next().is_some() || mask & (1 << axis) != 0 {
+            return Err(format!(
+                "periodic pair '{id}' must supply a distinct Cartesian axis"
+            ));
+        }
+        mask |= 1 << axis;
+    }
+    if k.iter()
+        .enumerate()
+        .any(|(axis, component)| *component != 0.0 && mask & (1 << axis) == 0)
+    {
+        return Err("requires k_vector to lie in the declared periodic axes".into());
+    }
+    Ok(mask)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fullmag_ir::{MeshPeriodicBoundaryPairIR, MeshPeriodicNodePairIR};
+
+    #[test]
+    fn dispersive_nep_requires_matched_cartesian_bloch_seams() {
+        let mut mesh = MeshIR {
+            periodic_boundary_pairs: vec![MeshPeriodicBoundaryPairIR {
+                pair_id: "x_faces".into(),
+                source_marker: None,
+                destination_marker: None,
+                marker_a: 1,
+                marker_b: 2,
+                translation: Some([45e-9, 0.0, 0.0]),
+                tolerance: None,
+                axis_hint: None,
+                orientation: None,
+                pairing_policy: None,
+            }],
+            periodic_node_pairs: vec![MeshPeriodicNodePairIR {
+                pair_id: "x_faces".into(),
+                node_a: 0,
+                node_b: 1,
+            }],
+            ..MeshIR::default()
+        };
+        let pairs = ["x_faces".to_owned()];
+        for kx in [-2e6, 0.0, 2e6] {
+            assert_eq!(validate_bloch_cell(&mesh, &pairs, [kx, 0.0, 0.0]), Ok(1));
+        }
+        assert!(validate_bloch_cell(&mesh, &pairs, [0.0, 1.0, 0.0]).is_err());
+        assert!(validate_bloch_cell(&mesh, &[], [0.0; 3]).is_err());
+        mesh.periodic_boundary_pairs[0].translation = Some([45e-9, 1e-9, 0.0]);
+        assert!(validate_bloch_cell(&mesh, &pairs, [2e6, 0.0, 0.0]).is_err());
+    }
 }

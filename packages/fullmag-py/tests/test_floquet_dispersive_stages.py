@@ -152,7 +152,7 @@ class DispersiveNepStageTests(unittest.TestCase):
             + "stage_id='relax-eq', dt=1e-13, mechanics='quasistatic', elastic_rtol=1e-11)\n"
             + "study.stages.add_dispersive_nep("
             + "stage_id='nep', frequency_min_hz=1e9, frequency_max_hz=8e9, "
-            + "engine='slepc_real_eps_rational', max_candidates=30, "
+            + "engine='slepc_real_eps_rational', max_candidates=30, k_vector=(-2e6, 3e6, 0), "
             + "backward_error_tol=2e-7, min_magnetic_participation=3e-7)"
         )
         expected = loaded.stages[1].problem.to_ir(include_geometry_assets=False)["study"]
@@ -168,7 +168,7 @@ class DispersiveNepStageTests(unittest.TestCase):
                 "equilibrium_source": "relax",
                 "frequency_min_hz": 1e9,
                 "frequency_max_hz": 8e9,
-                "k_vector": [0.0, 0.0, 0.0],
+                "k_vector": [-2e6, 3e6, 0.0],
                 "provider": "finite_elastic_slab",
                 "engine": "slepc_real_eps_rational",
                 "max_candidates": 30,
@@ -186,6 +186,7 @@ class DispersiveNepStageTests(unittest.TestCase):
         self.assertNotIn("equilibrium_mechanics", nodes[1]["payload"])
         self.assertEqual(nodes[1]["payload"]["frequency_min_hz"], 1e9)
         self.assertEqual(nodes[1]["payload"]["frequency_max_hz"], 8e9)
+        self.assertEqual(nodes[1]["payload"]["k_vector"], [-2e6, 3e6, 0.0])
 
         for source in (
             rewrite_loaded_problem_script(loaded)["rendered_source"],
@@ -260,7 +261,7 @@ class DispersiveNepStageTests(unittest.TestCase):
             {"frequency_min_hz": 8e9, "frequency_max_hz": 8e9},
             {"frequency_min_hz": 0.0},
             {"frequency_max_hz": float("inf")},
-            {"k_vector": (0.0, 0.0, 1.0)},
+            {"k_vector": (0.0, 0.0, float("nan"))},
             {"provider": "analytic_half_space"},
             {"engine": "unknown"},
             {"max_candidates": 257},

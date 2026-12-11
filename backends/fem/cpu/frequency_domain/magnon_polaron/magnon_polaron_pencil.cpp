@@ -280,6 +280,68 @@ int build_periodic_vertex_map(
     return next_id;
 }
 
+int equivalence_root(std::vector<int> &parent, int item)
+{
+    int root = item;
+    while (parent[static_cast<size_t>(root)] != root) {
+        root = parent[static_cast<size_t>(root)];
+    }
+    while (parent[static_cast<size_t>(item)] != item) {
+        const int next = parent[static_cast<size_t>(item)];
+        parent[static_cast<size_t>(item)] = root;
+        item = next;
+    }
+    return root;
+}
+
+void join_equivalence_classes(std::vector<int> &parent, int a, int b)
+{
+    const int root_a = equivalence_root(parent, a);
+    const int root_b = equivalence_root(parent, b);
+    if (root_a != root_b) parent[static_cast<size_t>(root_b)] = root_a;
+}
+
+bool same_equivalence_partition(
+    const std::vector<int> &coordinate_classes,
+    const std::vector<int> &explicit_classes,
+    const char *space_name,
+    std::string &error)
+{
+    if (coordinate_classes.size() != explicit_classes.size()) {
+        error = std::string("NEP exact periodic quotient: ") + space_name +
+                " coordinate and explicit class cardinalities differ";
+        return false;
+    }
+    std::vector<int> coordinate_to_explicit(coordinate_classes.size(), -1);
+    std::vector<int> explicit_to_coordinate(explicit_classes.size(), -1);
+    for (size_t i = 0; i < coordinate_classes.size(); ++i) {
+        const int coordinate_class = coordinate_classes[i];
+        const int explicit_class = explicit_classes[i];
+        if (coordinate_class < 0 || explicit_class < 0 ||
+            static_cast<size_t>(coordinate_class) >= coordinate_to_explicit.size() ||
+            static_cast<size_t>(explicit_class) >= explicit_to_coordinate.size()) {
+            error = std::string("NEP exact periodic quotient: ") + space_name +
+                    " contains an invalid class index";
+            return false;
+        }
+        int &mapped_explicit = coordinate_to_explicit[static_cast<size_t>(coordinate_class)];
+        if (mapped_explicit < 0) mapped_explicit = explicit_class;
+        else if (mapped_explicit != explicit_class) {
+            error = std::string("NEP exact periodic quotient: coordinate wrapping joins ") + space_name +
+                    " DOFs absent from the explicit periodic-pair equivalence";
+            return false;
+        }
+        int &mapped_coordinate = explicit_to_coordinate[static_cast<size_t>(explicit_class)];
+        if (mapped_coordinate < 0) mapped_coordinate = coordinate_class;
+        else if (mapped_coordinate != coordinate_class) {
+            error = std::string("NEP exact periodic quotient: explicit periodic pairs identify ") + space_name +
+                    " DOFs that the coordinate quotient leaves separate";
+            return false;
+        }
+    }
+    return true;
+}
+
 #endif // FULLMAG_HAS_MFEM_STACK
 
 } // namespace
@@ -1890,6 +1952,32 @@ bool assemble_coupled_magnon_polaron_3d(
     std::vector<int> parent_periodic_class;
     const int n_parent_periodic =
         build_periodic_vertex_map(parent_mesh, opts.periodic_axis_mask, parent_periodic_class);
+    if (opts.require_explicit_periodic_pair_equivalence) {
+        const auto &pairs = parent_mesh_state.periodic_node_pairs;
+        if ((pairs.size() % 2u) != 0u) {
+            error = "NEP exact periodic quotient requires flattened parent periodic_node_pairs with even length";
+            return false;
+        }
+        std::vector<int> explicit_parent_class(static_cast<size_t>(n_parent_nodes));
+        std::iota(explicit_parent_class.begin(), explicit_parent_class.end(), 0);
+        for (size_t pair = 0; pair + 1u < pairs.size(); pair += 2u) {
+            const uint32_t node_a = pairs[pair];
+            const uint32_t node_b = pairs[pair + 1u];
+            if (node_a >= n_parent_nodes || node_b >= n_parent_nodes || node_a == node_b) {
+                error = "NEP exact periodic quotient found an invalid parent periodic node pair";
+                return false;
+            }
+            join_equivalence_classes(
+                explicit_parent_class, static_cast<int>(node_a), static_cast<int>(node_b));
+        }
+        for (int &equivalence_class : explicit_parent_class) {
+            equivalence_class = equivalence_root(explicit_parent_class, equivalence_class);
+        }
+        if (!same_equivalence_partition(
+                parent_periodic_class, explicit_parent_class, "parent magnetic", error)) {
+            return false;
+        }
+    }
 
     // Identify FM vertices (vertices belonging to any FM element in submesh)
     std::vector<uint8_t> parent_is_fm_node(n_parent_nodes, 0u);
@@ -1919,6 +2007,37 @@ bool assemble_coupled_magnon_polaron_3d(
         return false;
     }
 
+    if (opts.require_explicit_periodic_pair_equivalence) {
+        // Equal tangent coefficients must reconstruct the same physical
+        // direction at periodic copies. Nearly equal m0 can select different
+        // reference axes at the tangent-frame construction threshold.
+        std::vector<uint32_t> frame_anchor(
+            static_cast<size_t>(n_parent_periodic), n_parent_nodes);
+        const auto agree = [](const Vec3 &a, const Vec3 &b) {
+            for (size_t component = 0; component < a.size(); ++component) {
+                if (std::abs(a[component] - b[component]) > 1.0e-7) return false;
+            }
+            return true;
+        };
+        for (uint32_t node = 0; node < n_parent_nodes; ++node) {
+            if (!parent_is_fm_node[node]) continue;
+            uint32_t &anchor =
+                frame_anchor[static_cast<size_t>(parent_periodic_class[node])];
+            if (anchor == n_parent_nodes) {
+                anchor = node;
+                continue;
+            }
+            const auto &reference = out_pencil.tangent_frames[anchor];
+            const auto &frame = out_pencil.tangent_frames[node];
+            if (!agree(reference.m0, frame.m0) || !agree(reference.e1, frame.e1) ||
+                !agree(reference.e2, frame.e2)) {
+                error = "NEP periodic magnetic tangent frames disagree at parent nodes " +
+                    std::to_string(anchor) + " and " + std::to_string(node);
+                return false;
+            }
+        }
+    }
+
     // Assign compact reduced FM node indices (respecting periodic equivalence)
     std::vector<int> periodic_class_to_fm_red(static_cast<size_t>(n_parent_periodic), -1);
     out_pencil.full_fm_node_to_reduced.assign(n_parent_nodes, -1);
@@ -1939,6 +2058,71 @@ bool assemble_coupled_magnon_polaron_3d(
     const std::vector<Vec3> u_dof_coords = extract_scalar_dof_coords(sub_u_scalar_fes);
     std::vector<int> u_dof_to_pcls;
     const int n_u_periodic = build_submesh_periodic_dof_map(sub_u_scalar_fes, u_dof_coords, u_dof_to_pcls);
+    if (opts.require_explicit_periodic_pair_equivalence) {
+        if (u_order != 1 || opts.use_taylor_hood_p2_p1 ||
+            mech_space.mech_vertex_to_parent.size() != static_cast<size_t>(n_mech_nodes)) {
+            error = "NEP exact periodic displacement quotient requires P1 mechanics and a complete mechanical-to-parent vertex map";
+            return false;
+        }
+        std::vector<std::vector<int>> parent_to_mech_vertices(static_cast<size_t>(n_parent_nodes));
+        for (uint32_t mv = 0; mv < n_mech_nodes; ++mv) {
+            const uint32_t pv = mech_space.mech_vertex_to_parent[static_cast<size_t>(mv)];
+            if (pv >= n_parent_nodes) {
+                error = "NEP exact periodic displacement quotient found an out-of-range mechanical-to-parent vertex mapping";
+                return false;
+            }
+            parent_to_mech_vertices[static_cast<size_t>(pv)].push_back(static_cast<int>(mv));
+        }
+
+        std::vector<int> explicit_mech_class(static_cast<size_t>(n_mech_nodes));
+        std::iota(explicit_mech_class.begin(), explicit_mech_class.end(), 0);
+        const auto &pairs = parent_mesh_state.periodic_node_pairs;
+        for (size_t pair = 0; pair + 1u < pairs.size(); pair += 2u) {
+            const uint32_t node_a = pairs[pair];
+            const uint32_t node_b = pairs[pair + 1u];
+            const auto &mech_a = parent_to_mech_vertices[static_cast<size_t>(node_a)];
+            const auto &mech_b = parent_to_mech_vertices[static_cast<size_t>(node_b)];
+            if (mech_a.empty() && mech_b.empty()) continue;
+            if (mech_a.empty() || mech_b.empty()) {
+                error = "NEP exact periodic displacement quotient found a periodic parent pair with only one mechanical endpoint";
+                return false;
+            }
+            if (mech_a.size() != 1u || mech_b.size() != 1u) {
+                error = "NEP exact periodic P1 displacement quotient does not support a periodic seam endpoint split across a Schoenberg interface";
+                return false;
+            }
+            join_equivalence_classes(explicit_mech_class, mech_a.front(), mech_b.front());
+        }
+
+        mfem::Array<int> vertex_dofs;
+        std::vector<int> scalar_dof_to_mech_vertex(static_cast<size_t>(n_u_scalar), -1);
+        std::vector<int> explicit_mech_dof_class(static_cast<size_t>(n_u_scalar), -1);
+        for (uint32_t mv = 0; mv < n_mech_nodes; ++mv) {
+            sub_u_scalar_fes.GetVertexDofs(static_cast<int>(mv), vertex_dofs);
+            if (vertex_dofs.Size() != 1) {
+                error = "NEP exact periodic P1 displacement quotient expected one MFEM scalar vertex DOF per mechanical vertex";
+                return false;
+            }
+            const int scalar_dof = (vertex_dofs[0] >= 0) ? vertex_dofs[0] : (-1 - vertex_dofs[0]);
+            if (scalar_dof < 0 || scalar_dof >= n_u_scalar ||
+                scalar_dof_to_mech_vertex[static_cast<size_t>(scalar_dof)] != -1) {
+                error = "NEP exact periodic P1 displacement quotient found an invalid or repeated MFEM vertex DOF";
+                return false;
+            }
+            scalar_dof_to_mech_vertex[static_cast<size_t>(scalar_dof)] = static_cast<int>(mv);
+            explicit_mech_dof_class[static_cast<size_t>(scalar_dof)] =
+                equivalence_root(explicit_mech_class, static_cast<int>(mv));
+        }
+        if (std::find(scalar_dof_to_mech_vertex.begin(), scalar_dof_to_mech_vertex.end(), -1) !=
+            scalar_dof_to_mech_vertex.end()) {
+            error = "NEP exact periodic P1 displacement quotient found a scalar DOF without a mechanical vertex";
+            return false;
+        }
+        if (!same_equivalence_partition(
+                u_dof_to_pcls, explicit_mech_dof_class, "P1 displacement", error)) {
+            return false;
+        }
+    }
 
     std::vector<uint8_t> mech_vdof_essential(static_cast<size_t>(n_mech_vdofs), 0u);
     for (int d : constraints.essential_dofs) {

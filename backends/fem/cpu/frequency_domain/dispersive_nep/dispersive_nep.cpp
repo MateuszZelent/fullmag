@@ -385,11 +385,17 @@ bool certify_original_schur_operator(
         acoustic_residual[static_cast<size_t>(i)] =
             zu_u[static_cast<size_t>(i)] + rhs_u_original[static_cast<size_t>(i)];
     }
-    const double acoustic_denominator =
-        pencil.K_uu.frobenius_norm() * vector_norm(mode.u) +
-        std::abs(lambda) * pencil.D_uu.frobenius_norm() * vector_norm(mode.u) +
-        std::norm(lambda) * pencil.M_uu.frobenius_norm() * vector_norm(mode.u) +
-        vector_norm(rhs_u_original) + 1.0e-300;
+    const double lambda_abs = std::abs(lambda);
+    const double elastic_scale = pencil.K_uu.frobenius_norm() +
+        lambda_abs * pencil.D_uu.frobenius_norm() +
+        std::norm(lambda) * pencil.M_uu.frobenius_norm();
+    const double coupling_scale = pencil.A_uq.frobenius_norm() +
+        lambda_abs * pencil.D_uq_barnett.frobenius_norm();
+    // Normalize by the norms of the operator blocks and mode vectors. On a
+    // symmetry-decoupled magnetic mode the acoustic right-hand side cancels,
+    // so using its computed norm would measure roundoff against roundoff.
+    const double acoustic_denominator = elastic_scale * vector_norm(mode.u) +
+        coupling_scale * vector_norm(q) + 1.0e-300;
     certificate.acoustic_backward_error = vector_norm(acoustic_residual) / acoustic_denominator;
 
     std::vector<Complex> x_scaled;
@@ -487,8 +493,16 @@ bool solve(
         error = "dispersive NEP options require a finite positive frequency window, valid residual/participation bounds, and 1..=256 candidates";
         return false;
     }
-    if (pencil.k_rad_per_m != std::array<double, 3>{0.0, 0.0, 0.0}) {
-        error = "dispersive NEP finite_elastic_slab provider requires k=0";
+    for (double component : pencil.k_rad_per_m) {
+        if (!std::isfinite(component)) {
+            error = "dispersive NEP requires a finite real Bloch wave vector";
+            return false;
+        }
+    }
+    const bool gamma_sector =
+        pencil.k_rad_per_m == std::array<double, 3>{0.0, 0.0, 0.0};
+    if (!gamma_sector && pencil.n_phi_demag > 0) {
+        error = "dispersive NEP nonzero-k periodic-cell solves do not yet support dynamic airbox demagnetization";
         return false;
     }
     if (pencil.n_q <= 0 || pencil.n_u <= 0 || pencil.n_p != 0 || pencil.n_phi_e != 0 ||
@@ -500,8 +514,9 @@ bool solve(
         error = "FEM dispersive NEP pole certification supports up to 4096 free displacement DOFs";
         return false;
     }
-    if (!coefficients_are_real(pencil)) {
-        error = "dispersive NEP real-EPS realization requires real k=0 finite-slab coefficients";
+    const bool real_coefficients = coefficients_are_real(pencil);
+    if (gamma_sector && !real_coefficients) {
+        error = "dispersive NEP at k=0 requires real finite-slab coefficients";
         return false;
     }
     if (!pencil.equilibrium_torque_valid ||
@@ -559,7 +574,6 @@ bool solve(
 
     out.candidates_found = static_cast<uint32_t>(std::min<size_t>(
         raw.modes.size(), std::numeric_limits<uint32_t>::max()));
-    const bool real_coefficients = coefficients_are_real(pencil);
     for (UnscaledModeCertification &mode : raw.modes) {
         if (poll_interruption(options, "between candidate certifications", error)) return false;
         const double omega_real = mode.omega_rad_s.real();
@@ -584,8 +598,9 @@ bool solve(
         const bool pole_separated = certificate.pole_separation >= kMinRelativePoleSeparation;
         const bool magnetic = certificate.magnetic_participation >= options.min_magnetic_participation;
         const bool passive = mode.omega_rad_s.imag() >= -passive_tolerance;
-        const bool real_symmetry = real_coefficients && schur_ok && acoustic_ok;
-        if (!schur_ok || !acoustic_ok || !pole_separated || !magnetic || !passive || !real_symmetry) {
+        const bool real_symmetry = gamma_sector && real_coefficients && schur_ok && acoustic_ok;
+        if (!schur_ok || !acoustic_ok || !pole_separated || !magnetic || !passive ||
+            (gamma_sector && !real_symmetry)) {
             ++out.candidates_rejected;
             continue;
         }
@@ -594,8 +609,10 @@ bool solve(
             FULLMAG_FEM_DISPERSIVE_NEP_CERT_ACOUSTIC_OK |
             FULLMAG_FEM_DISPERSIVE_NEP_CERT_POLE_SEPARATED |
             FULLMAG_FEM_DISPERSIVE_NEP_CERT_MAGNETIC |
-            FULLMAG_FEM_DISPERSIVE_NEP_CERT_PASSIVE |
-            FULLMAG_FEM_DISPERSIVE_NEP_CERT_REAL_SYMMETRY;
+            FULLMAG_FEM_DISPERSIVE_NEP_CERT_PASSIVE;
+        if (real_symmetry) {
+            certificate.flags |= FULLMAG_FEM_DISPERSIVE_NEP_CERT_REAL_SYMMETRY;
+        }
         out.modes.push_back({std::move(mode), certificate});
     }
     std::sort(out.modes.begin(), out.modes.end(), [](const CertifiedMode &a, const CertifiedMode &b) {

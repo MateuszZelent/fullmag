@@ -9490,6 +9490,7 @@ const _: () = {
 };
 
 pub const FULLMAG_FEM_DISPERSIVE_NEP_V1_ABI_VERSION: u32 = 1;
+pub const FULLMAG_FEM_DISPERSIVE_NEP_CERT_REAL_SYMMETRY: u32 = 1 << 5;
 pub const FULLMAG_FEM_DISPERSIVE_NEP_CERT_ALL: u32 = 0x3f;
 
 #[repr(C)]

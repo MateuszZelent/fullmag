@@ -2512,8 +2512,6 @@ class DispersiveNep:
             raise ValueError("equilibrium_source must be 'provided' or 'relax'")
 
         k_vector = _normalize_finite_vec3(self.k_vector, "k_vector")
-        if any(component != 0.0 for component in k_vector):
-            raise ValueError("k_vector currently supports only [0, 0, 0]")
         object.__setattr__(self, "k_vector", k_vector)
 
         if self.provider != "finite_elastic_slab":

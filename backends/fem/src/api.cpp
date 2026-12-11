@@ -9911,8 +9911,8 @@ int fullmag_fem_solve_dispersive_nep_v1(
     if (ext->abi_version != FULLMAG_FEM_MAGNON_POLARON_EXT_V1_ABI_VERSION ||
         ext->struct_size != sizeof(fullmag_fem_magnon_polaron_ext_v1) ||
         ext->include_damping > 1u || ext->use_gpu != 0u || ext->use_sylvester_inertia != 0u ||
-        ext->periodic_axis_mask != 0u) {
-        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " requires the base CPU k=0 extension with no Sylvester inertia");
+        (ext->periodic_axis_mask & ~0x7u) != 0u) {
+        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " requires a CPU extension with a valid three-axis periodic mask and no Sylvester inertia");
         return FULLMAG_FEM_ERR_INVALID;
     }
     if (desc->freq_count != 0u || desc->waveguide_2p5d_axis_z != 0u ||
@@ -9924,14 +9924,85 @@ int fullmag_fem_solve_dispersive_nep_v1(
         modes->out_omega_re_rad_s == nullptr || modes->out_omega_im_rad_s == nullptr ||
         modes->out_hybridization_chi_ph == nullptr || modes->out_max_block_residual == nullptr ||
         modes->out_modes_q_u_re_im == nullptr) {
-        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " requires an undriven elastodynamic modal descriptor, certified m0/u0, k=0, and complete mode outputs");
+        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " requires an undriven elastodynamic modal descriptor, certified m0/u0, at most one Bloch k point, and complete mode outputs");
         return FULLMAG_FEM_ERR_INVALID;
     }
-    if (desc->k_point_count == 1u &&
-        (desc->k_vectors_rad_per_m[0] != 0.0 || desc->k_vectors_rad_per_m[1] != 0.0 ||
-         desc->k_vectors_rad_per_m[2] != 0.0)) {
-        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " supports k=0 only");
+
+    std::array<double, 3> k_rad_per_m{{0.0, 0.0, 0.0}};
+    if (desc->k_point_count == 1u) {
+        for (size_t axis = 0; axis < k_rad_per_m.size(); ++axis) {
+            const double component = desc->k_vectors_rad_per_m[axis];
+            if (!std::isfinite(component)) {
+                fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " requires a finite real Bloch wave vector");
+                return FULLMAG_FEM_ERR_INVALID;
+            }
+            k_rad_per_m[axis] = component;
+        }
+    }
+    const bool nonzero_k = k_rad_per_m != std::array<double, 3>{{0.0, 0.0, 0.0}};
+    const uint32_t periodic_axis_mask = ext->periodic_axis_mask;
+    if (nonzero_k && desc->backend_handle->context.demag.enabled) {
+        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " does not yet support dynamic airbox demagnetization at nonzero Bloch k; periodic-cell NEP currently requires demag disabled");
         return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (periodic_axis_mask != 0u && desc->backend_handle->context.demag.enabled) {
+        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " does not yet qualify periodic-cell dynamic airbox demagnetization; use a no-demag periodic NEP or the existing isolated k=0 airbox path");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+
+    const auto &mesh = desc->backend_handle->context.mesh;
+    uint32_t mesh_periodic_axis_mask = 0u;
+    if ((mesh.periodic_node_pairs.size() % 2u) != 0u ||
+        mesh.nodes_xyz.size() != 3u * static_cast<size_t>(mesh.n_nodes)) {
+        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " requires well-formed explicit periodic node pairs and mesh coordinates");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    for (size_t pair = 0; pair + 1u < mesh.periodic_node_pairs.size(); pair += 2u) {
+        const uint32_t node_a = mesh.periodic_node_pairs[pair];
+        const uint32_t node_b = mesh.periodic_node_pairs[pair + 1u];
+        if (node_a >= mesh.n_nodes || node_b >= mesh.n_nodes) {
+            fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " found an out-of-range explicit periodic node pair");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        std::array<double, 3> translation{};
+        double largest_component = 0.0;
+        for (size_t axis = 0; axis < translation.size(); ++axis) {
+            translation[axis] = mesh.nodes_xyz[3u * static_cast<size_t>(node_b) + axis] -
+                                mesh.nodes_xyz[3u * static_cast<size_t>(node_a) + axis];
+            if (!std::isfinite(translation[axis])) {
+                fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " found a non-finite periodic node-pair translation");
+                return FULLMAG_FEM_ERR_INVALID;
+            }
+            largest_component = std::max(largest_component, std::abs(translation[axis]));
+        }
+        if (!(largest_component > 0.0)) {
+            fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " found a zero periodic node-pair translation");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        const double axis_tolerance = 1.0e-6 * largest_component;
+        size_t translated_axes = 0u;
+        uint32_t pair_axis = 0u;
+        for (size_t axis = 0; axis < translation.size(); ++axis) {
+            if (std::abs(translation[axis]) > axis_tolerance) {
+                ++translated_axes;
+                pair_axis = 1u << axis;
+            }
+        }
+        if (translated_axes != 1u) {
+            fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " requires axis-aligned explicit periodic node-pair translations");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        mesh_periodic_axis_mask |= pair_axis;
+    }
+    if (periodic_axis_mask != mesh_periodic_axis_mask) {
+        fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " periodic_axis_mask does not match the explicit periodic axes in the imported mesh (requested=" + std::to_string(periodic_axis_mask) + ", mesh=" + std::to_string(mesh_periodic_axis_mask) + ")");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    for (size_t axis = 0; axis < k_rad_per_m.size(); ++axis) {
+        if (k_rad_per_m[axis] != 0.0 && (periodic_axis_mask & (1u << axis)) == 0u) {
+            fullmag_fem_set_handle_error(desc->backend_handle, std::string(entrypoint) + " Bloch wave-vector components must lie on explicit periodic mesh axes");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
     }
     for (uint64_t i = 0; i < desc->mechanics->boundary_condition_count; ++i) {
         if (desc->mechanics->boundary_conditions[i].bc_kind == 3u) {
@@ -9991,7 +10062,7 @@ int fullmag_fem_solve_dispersive_nep_v1(
             ext->include_damping != 0u,
             /*use_gpu=*/false,
             /*use_sylvester_inertia=*/false,
-            /*periodic_axis_mask=*/0u,
+            periodic_axis_mask,
             *modes,
             nullptr,
             nullptr,
