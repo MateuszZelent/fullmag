@@ -86,6 +86,26 @@ Kandydatami są FDM CPU FP64, FDM GPU FP64 i FP32 oraz FEM CPU i GPU FP64.
 Każdy wariant wymaga potwierdzenia przez planner i własnego wyniku z urządzeniem,
 precyzją i identyfikatorem wykonania. Sam wpis w katalogu nie kwalifikuje żadnej ścieżki.
 
+## Dowody wykonania i rezerwacje GPU
+
+Hub przelicza `energy_ratio_R` z pomiarów granicznych obu etapów i porównuje
+`observables.json` z `series.json` oraz raportem wykonawcy. Potwierdzenie
+`portal_energy_ratio_v1` nadaje Hub. Starsze próby Fullmaga bez tego dowodu
+pozostają w historii uruchomień, ale nie dostarczają wyników do ponownego użycia.
+
+Dla fizycznego przydziału GPU natywny wykonawca MuMax3 sprawdza widoczność
+dokładnie jednego urządzenia przez CUDA Driver API w procesie uruchamiającym
+solver. Porównuje jego UUID z rezerwacją i model z komunikatem MuMax3.
+W trybie Docker wykonawca wiąże PID z kontenera zadania z kontekstem obliczeniowym
+w `nvidia-smi`. Źródło dowodu zapisuje w `oracle_execution.json`. Brak jednoznacznego
+potwierdzenia urządzenia wyklucza próbę jako referencję. WSL może ograniczać
+[dostępność informacji o procesach GPU](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#features-not-yet-supported).
+
+Po przerwaniu próby wykonawca potwierdza zatrzymanie grupy procesów lub usunięcie
+konkretnego kontenera. Brak potwierdzenia pozostawia rezerwację w stanie
+`held_reconciling`. Przed zwolnieniem sprawdź stan tego samego zadania według
+`target_execution_id` i danych kontenera z raportu próby.
+
 ## Struktura katalogów
 
 - `contracts/` — schemat `scenario-v1.schema.json` (`testlab/v1`), walidacja `mode`/`ui_scope`, kanoniczny serializator `scenario.yaml`, typy pakietów, artefaktów, uzgodnień i `result.json`

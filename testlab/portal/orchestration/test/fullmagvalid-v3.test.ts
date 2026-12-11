@@ -1736,6 +1736,7 @@ test("PR #713 multi-GPU per-UUID scheduling acceptance: 2-GPU concurrency across
         lease_token: assignment.lease_token,
         lease_generation: assignment.lease_generation,
         status: "completed",
+        resolved_profile: assignment.requested_profile,
         solver_completed: true,
         solver_exit_code: 0,
         target_confirmed_stopped: true,
@@ -1744,6 +1745,10 @@ test("PR #713 multi-GPU per-UUID scheduling acceptance: 2-GPU concurrency across
         execution_node_id: "node-dual-4090",
         confirmed_gpu_uuid: opts.gpuUuid,
         confirmed_gpu_model: "NVIDIA GeForce RTX 4090",
+        fidelity_checks: opts.spec.engine === "mumax3" ? [{
+          check_id: "mumax3_compute_gpu", label: "MuMax3 CUDA process GPU UUID",
+          expected: assignment.allocated_gpu?.uuid, observed: opts.gpuUuid, passed: true, severity: "warning",
+        }] : [],
         resolved_lane: opts.spec.discretization === "fem" ? "fem_gpu" : "fdm_gpu",
         resolved_solver_spec: {
           engine: opts.spec.engine,

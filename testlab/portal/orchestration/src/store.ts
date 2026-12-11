@@ -457,12 +457,32 @@ function isInverseGridSweepParam(paramName: string): boolean {
   return INVERSE_GRID_SWEEP_PARAMS.has(normalized);
 }
 
+// Older workers copied the allocated UUID from a model banner. For a physical
+// allocation require one matching process observation, even on a cache hit.
+// NULL (before GPU reservations) and node: (exclusive legacy grants) have no UUID.
+const oracleGpuEvidenceSql = `(
+  a.allocated_gpu_uuid IS NULL OR a.allocated_gpu_uuid LIKE 'node:%'
+  OR (
+    a.allocated_gpu_uuid = a.confirmed_gpu_uuid COLLATE NOCASE
+    AND (
+      SELECT COUNT(*) = 1 AND MAX(
+        json_type(proof.value, '$.passed') = 'true'
+        AND json_extract(proof.value, '$.expected') = a.allocated_gpu_uuid COLLATE NOCASE
+        AND json_extract(proof.value, '$.observed') = a.confirmed_gpu_uuid COLLATE NOCASE
+      )
+      FROM json_each(a.fidelity_checks_json) proof
+      WHERE proof.type = 'object' AND json_extract(proof.value, '$.check_id') = 'mumax3_compute_gpu'
+    )
+  )
+)`;
+
 // Cache, calibration and live campaign comparisons must apply the same proof to
 // the exact attempt that owns the observations, including after a run is retried.
 const eligibleOracleAttemptSql = `
   a.solver_engine = 'mumax3' AND a.status = 'completed'
   AND (a.execution_status = 'completed' OR (a.execution_status IS NULL AND a.verdict = 'passed'))
   AND (a.fidelity_status IS NULL OR a.fidelity_status != 'diverged')
+  AND ${oracleGpuEvidenceSql}
   AND NOT EXISTS (
     SELECT 1 FROM attempt_evidence failed
     WHERE failed.attempt_id = a.attempt_id AND failed.kind = 'solver.completed' AND failed.passed = 0
@@ -4426,6 +4446,11 @@ export class TestLabStore {
       const nextExpiry = addSecondsIso(leaseTtlS);
       const nextStatus =
         req.status ?? (attempt.status === "claimed" ? "running" : String(attempt.status));
+      const targetId = req.target_execution_id?.trim() || null;
+      if (attempt.solver_engine === "mumax3" && targetId && attempt.target_execution_id &&
+          attempt.target_execution_id !== targetId) {
+        throw new ConflictError("Próba MuMax3 ma już inne aktywne zadanie.", "TARGET_EXECUTION_ID_MISMATCH");
+      }
 
       this.db
         .prepare(
@@ -4436,7 +4461,7 @@ export class TestLabStore {
                   updated_at = ?
             WHERE attempt_id = ?`,
         )
-        .run(nextStatus, nextExpiry, req.target_execution_id ?? null, now, attemptId);
+        .run(nextStatus, nextExpiry, targetId, now, attemptId);
 
       if (nextStatus === "reconciling") {
         this.db
@@ -4924,12 +4949,14 @@ export class TestLabStore {
         now,
       );
       const version = this.getVersion(String(attempt.version_id));
-      const targetExecutionId =
-        req.target_execution_id !== undefined
-          ? req.target_execution_id
-          : attempt.target_execution_id === null
-            ? null
-            : String(attempt.target_execution_id);
+      const submittedId = typeof attempt.target_execution_id === "string" ? attempt.target_execution_id.trim() : "";
+      const reportedId = req.target_execution_id?.trim();
+      // Fullmag replaces its provisional ID with the final native run ID.
+      // A MuMax3 launch has one immutable ID throughout its lifetime.
+      const conflictingOracleId = attempt.solver_engine === "mumax3" &&
+        Boolean(submittedId && reportedId && submittedId !== reportedId);
+      const targetExecutionId = conflictingOracleId ? submittedId :
+        req.target_execution_id === undefined ? submittedId || null : reportedId || null;
 
       const uploadedArtifacts = this.listAttemptArtifacts(attemptId);
       const artifactByPath = new Map<string, AttemptArtifactRecord>(
@@ -6003,16 +6030,23 @@ export class TestLabStore {
         .filter(isRealGpuUuid)
         .map((uuid) => uuid.trim());
       const reportedIds = new Set(observedUuids.map((uuid) => uuid.toLowerCase()));
-      const confirmedGpuUuid = reportedIds.size === 1 ? observedUuids[0]! : null;
+      const reportedGpuUuid = reportedIds.size === 1 ? observedUuids[0]! : null;
       const hasGpuUuidMismatch = reportedIds.size > 1 || (
-        isRealGpuUuid(allocatedGpuUuid) && confirmedGpuUuid !== null &&
-        allocatedGpuUuid.toLowerCase() !== confirmedGpuUuid.toLowerCase()
+        isRealGpuUuid(allocatedGpuUuid) && reportedGpuUuid !== null &&
+        allocatedGpuUuid.toLowerCase() !== reportedGpuUuid.toLowerCase()
       );
+      // Apply the cache's proof rule even to a completion from a pre-upgrade worker.
+      const missingProcessProof = attempt.solver_engine === "mumax3" && isRealGpuUuid(allocatedGpuUuid) &&
+        reportedGpuUuid !== null && !hasGpuUuidMismatch && !this.db.prepare(
+          `SELECT 1 FROM (SELECT ? AS allocated_gpu_uuid, ? AS confirmed_gpu_uuid, ? AS fidelity_checks_json) a
+            WHERE ${oracleGpuEvidenceSql}`,
+        ).get(allocatedGpuUuid, reportedGpuUuid, JSON.stringify(req.fidelity_checks ?? []));
+      const confirmedGpuUuid = missingProcessProof ? null : reportedGpuUuid;
       const confirmedGpuModel = [
         req.confirmed_gpu_model, req.resolved_solver_spec?.gpu_model, req.resolved_solver_spec?.gpu_name,
       ].find((name) => typeof name === "string" && name.trim() && !/^(?:GPU-|MIG-)/i.test(name.trim()))?.trim() ?? null;
-      if (evidenceTier === "runtime_solver" && req.status === "completed" &&
-          isRealGpuUuid(allocatedGpuUuid) && !confirmedGpuUuid && !hasGpuUuidMismatch) {
+      if ((evidenceTier === "runtime_solver" || attempt.solver_engine === "mumax3") &&
+          req.status === "completed" && isRealGpuUuid(allocatedGpuUuid) && !confirmedGpuUuid && !hasGpuUuidMismatch) {
         missingProvenanceFields.push("confirmed_gpu_uuid");
         evidenceReasons.push("GPU_UUID_UNVERIFIED");
         provenanceCompleteness = "incomplete_snapshot";
@@ -6020,6 +6054,7 @@ export class TestLabStore {
 
       let finalVerdict: Verdict;
       let evaluationReasons: string[] = [...portalIncompleteReasons, ...evidenceReasons];
+      if (conflictingOracleId) evaluationReasons.push("TARGET_EXECUTION_ID_MISMATCH");
       if (hasGpuUuidMismatch) {
         evaluationReasons.push(
           `GPU_UUID_MISMATCH:allocated=${allocatedGpuUuid}:confirmed=${observedUuids.join(",")}`,
@@ -6034,7 +6069,8 @@ export class TestLabStore {
       }
       if (req.status === "cancelled") {
         finalVerdict = "cancelled";
-      } else if (hasCommitMismatch || hasGpuUuidMismatch) {
+      } else if (hasCommitMismatch || hasGpuUuidMismatch || conflictingOracleId ||
+          (allocatedGpuUuid && req.status === "completed" && req.target_confirmed_stopped === false)) {
         finalVerdict = "infra_error";
       } else if (laneMismatch) {
         finalVerdict = "failed";
@@ -6238,16 +6274,18 @@ export class TestLabStore {
         producer: "portal",
       });
 
-      // If a submitted target job ends with timed_out or infra_error WITHOUT confirmed stop,
-      // keep the resource held in `held_reconciling` and fence off the old worker until reconciled.
-      const needsReconciliation =
-        (finalVerdict === "timed_out" || finalVerdict === "infra_error") &&
-        Boolean(targetExecutionId && targetExecutionId.trim().length > 0) &&
-        req.target_confirmed_stopped !== true;
+      // A failed GPU job or cancelled Docker client can leave the solver running.
+      // Keep the heartbeat ID for recovery even if the worker has no native result.
+      const submittedTargetId = targetExecutionId || submittedId || null;
+      const needsReconciliation = conflictingOracleId ||
+        (allocatedGpuUuid !== null && req.target_confirmed_stopped === false) ||
+        (Boolean(submittedTargetId) && req.target_confirmed_stopped !== true &&
+         (finalVerdict === "timed_out" || finalVerdict === "infra_error" ||
+          (allocatedGpuUuid !== null && req.status !== "completed")));
 
       const nextAttemptStatus = needsReconciliation ? "reconciling" : req.status;
       const nextWaitReason = needsReconciliation
-        ? `Wymagane uzgodnienie stanu zadania ${targetExecutionId} na celu po werdykcie ${finalVerdict}`
+        ? `Wymagane uzgodnienie stanu zadania ${submittedTargetId} na celu po werdykcie ${finalVerdict}`
         : null;
       const fencedGeneration = needsReconciliation
         ? Number(attempt.lease_generation) + 1
@@ -6316,7 +6354,7 @@ export class TestLabStore {
           provenanceCompleteness,
           JSON.stringify(missingProvenanceFields),
           hasCommitMismatch ? 1 : 0,
-          targetExecutionId,
+          needsReconciliation ? submittedTargetId : targetExecutionId,
           req.solver_duration_ms ?? null,
           finalResultText,
           needsReconciliation ? null : now,
@@ -6332,6 +6370,7 @@ export class TestLabStore {
       const effectiveTargetDirty =
         Boolean(Number(attempt.target_dirty ?? 0)) || executedWorktreeState === "dirty";
       const cacheEligible =
+        !needsReconciliation &&
         attempt.solver_engine !== "mumax3" &&
         !hasCommitMismatch &&
         !effectiveTargetDirty &&
@@ -6572,12 +6611,12 @@ export class TestLabStore {
         message:
           req.message ??
           (needsReconciliation
-            ? `Próba ${attemptId} (${finalVerdict}) wstrzymała zasób w stanie held_reconciling do potwierdzenia zatrzymania ${targetExecutionId}.`
+            ? `Próba ${attemptId} (${finalVerdict}) wstrzymała zasób w stanie held_reconciling do potwierdzenia zatrzymania ${submittedTargetId}.`
             : `Zakończono próbę ${attemptId} ze statusem ${req.status} i werdyktem ${finalVerdict}.`),
         payload: {
           status: nextAttemptStatus,
           verdict: finalVerdict,
-          target_execution_id: targetExecutionId,
+          target_execution_id: needsReconciliation ? submittedTargetId : targetExecutionId,
           needs_reconciliation: needsReconciliation,
           verification_reasons: evaluationReasons,
         },
@@ -6656,20 +6695,28 @@ export class TestLabStore {
       const fencedGen = prevGen + 1;
       const existingVerdict = attempt.verdict === null ? null : (attempt.verdict as Verdict);
       const finalVerdict: Verdict =
-        existingVerdict === "timed_out" || existingVerdict === "infra_error"
+        existingVerdict === "timed_out" || existingVerdict === "infra_error" ||
+        existingVerdict === "cancelled" || existingVerdict === "failed"
           ? existingVerdict
           : "incomplete";
-      const targetExecId =
-        input.target_execution_id !== undefined
-          ? input.target_execution_id
-          : attempt.target_execution_id === null
-            ? null
-            : String(attempt.target_execution_id);
+      const submittedId = typeof attempt.target_execution_id === "string"
+        ? attempt.target_execution_id.trim() : "";
+      if (input.target_execution_id != null && typeof input.target_execution_id !== "string") {
+        throw new ValidationError("Pole target_execution_id musi być identyfikatorem tekstowym.");
+      }
+      const confirmedId = input.target_execution_id?.trim();
+      if (submittedId && confirmedId && submittedId !== confirmedId) {
+        throw new ConflictError(
+          "Potwierdzenie dotyczy innego zadania niż przypisane do tej próby.",
+          "TARGET_EXECUTION_ID_MISMATCH",
+        );
+      }
+      const targetExecId = submittedId || confirmedId || null;
 
       this.db
         .prepare(
           `UPDATE run_attempts
-              SET status = 'failed',
+              SET status = ?,
                   verdict = ?,
                   wait_reason = NULL,
                   lease_token = NULL,
@@ -6679,15 +6726,17 @@ export class TestLabStore {
                   updated_at = ?
             WHERE attempt_id = ?`,
         )
-        .run(finalVerdict, fencedGen, targetExecId, now, now, attemptId);
+        .run(finalVerdict === "cancelled" ? "cancelled" : "failed", finalVerdict,
+          fencedGen, targetExecId, now, now, attemptId);
 
       this.db
         .prepare(
           `UPDATE lab_runs
-              SET status = 'completed', verdict = ?, updated_at = ?
+              SET status = ?, verdict = ?, updated_at = ?
             WHERE lab_run_id = ?`,
         )
-        .run(finalVerdict, now, String(attempt.lab_run_id));
+        .run(finalVerdict === "cancelled" ? "cancelled" : "completed", finalVerdict,
+          now, String(attempt.lab_run_id));
 
       this.db
         .prepare(
@@ -11274,18 +11323,8 @@ export class TestLabStore {
     const targetVariantId = params.assertion.baseline.variant_id?.trim() || null;
     const currentVariantId = params.requestedSpec?.variant_id?.trim() || null;
     const currentLabel = params.requestedSpec?.label?.trim() || null;
-    const isMumax =
-      params.solverEngine === "mumax3" || params.requestedSpec?.engine === "mumax3";
-
     if (baselineSource === "oracle_mumax3") {
-      if (isMumax) return true;
-      if (
-        targetVariantId &&
-        (currentVariantId === targetVariantId || currentLabel === targetVariantId)
-      ) {
-        return true;
-      }
-      return false;
+      return params.solverEngine === "mumax3";
     }
     if (baselineSource === "baseline_variant") {
       if (targetVariantId) {
@@ -11385,11 +11424,7 @@ export class TestLabStore {
       const isMumax = row.solver_engine === "mumax3" || spec?.engine === "mumax3";
 
       if (baselineSource === "oracle_mumax3") {
-        if (isMumax) return true;
-        if (targetVariantId && (rowVariantId === targetVariantId || rowLabel === targetVariantId)) {
-          return true;
-        }
-        return false;
+        return row.solver_engine === "mumax3";
       }
       if (targetVariantId) {
         return rowVariantId === targetVariantId || rowLabel === targetVariantId;
@@ -13550,6 +13585,10 @@ export class TestLabStore {
           campaignBaselineRunId: effectiveMembership?.baselineRunId ?? null,
         });
         if (isBaseline) {
+          // A preview can show the run's values without certifying it as its own oracle.
+          if (run.solver_engine === "mumax3" && !this.db.prepare(
+            `SELECT 1 FROM run_attempts a WHERE a.attempt_id = ? AND ${eligibleOracleAttemptSql}`,
+          ).get(latestAttempt.attempt_id)) continue;
           const ownMetric = observedMetrics[parityAssertion.baseline.field];
           if (ownMetric) {
             referenceValues[parityAssertion.baseline.field] = ownMetric;
