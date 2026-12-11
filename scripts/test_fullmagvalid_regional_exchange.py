@@ -30,7 +30,7 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
         self.assertIn({"kind": "field", "name": "H_ex", "every_seconds": 1e-12},
                       stage["sampling"]["outputs"])
 
-    def test_tetrahedral_measurement_survives_node_permutation_and_ignores_air(self):
+    def _rod(self):
         s = self.scenario
         length, w = s["L"], s["W"]
         # Unequal longitudinal segments and four nodes at each cross-section.
@@ -49,6 +49,12 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
         parts = [{"role": "magnetic_object", "element_selector": {"kind": "element_marker_set", "markers": [1, 2]}}]
         ms = np.choose(markers, [0, s["MS1"], s["MS2"]])
         aex = np.choose(markers, [0, s["A1"], s["A2"]])
+        return nodes, tets, markers, parts, ms, aex
+
+    def test_tetrahedral_measurement_survives_node_permutation_and_ignores_air(self):
+        s = self.scenario
+        length, w = s["L"], s["W"]
+        nodes, tets, markers, parts, ms, aex = self._rod()
 
         def quadrature(nodes, tets):
             return self.observables["_fem_quadrature"]({
@@ -112,20 +118,45 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.observables["_vectors"](dict(frame, **change), "H_ex", 100, 1e-12, layout, metadata)
 
+    def test_fem_observable_consumes_mesh_from_executed_script(self):
+        s = self.scenario
+        nodes, tets, markers, parts, ms, aex = self._rod()
+        mesh = {
+            "nodes": nodes,
+            "cells": {"types": ["tet4"]*len(tets), "offsets": list(range(0, 4*len(tets)+1, 4)),
+                      "nodes": np.asarray(tets).ravel().tolist()},
+            "element_markers": markers,
+            "periodic_boundary_pairs": [{"axis_hint": a, "pair_id": a} for a in ("y", "z")],
+            "periodic_node_pairs": [{"pair_id": a} for a in ("y", "z")],
+        }
+        layout = {"backend": "fem", "topology_fingerprint": "rod",
+                  "field_semantics": {"active_node_mask": [True]*(len(nodes)-1) + [False]}}
+        plan = dict(mesh=mesh, mesh_parts=parts, ms_element_field=ms.tolist(), a_element_field=aex.tolist())
+        x = np.asarray(nodes)[:, 0] + s["L"]/2
+        self._check_measurement(dict(s, authored_mesh=mesh), layout, plan, x)
+
     def test_fdm_observable_evaluates_measured_exchange_field(self):
         s = self.scenario
         n = s["NX"]
         layout = {"backend": "fdm", "origin_m": [-s["L"]/2, -s["W"]/2, -s["W"]/2],
                   "cell_size": [s["DX"], s["W"], s["W"]], "grid_cells": [n, 1, 1], "active_cell_count": n}
-        provenance = {"problem_name": "regional_exchange_spatial_convergence", "execution_engine": "cpu_reference",
-                      "source_hash": "accepted-script", "build_identity": {"commit": "abc"}}
         material = {"damping": s["ALPHA"], "ms_field": [s["MS1"]]*(n//2)+[s["MS2"]]*(n//2),
                     "a_field": [s["A1"]]*(n//2)+[s["A2"]]*(n//2)}
-        plan = {"kind": "fdm", "relaxation": {"algorithm": "llg_overdamped"}, "integrator": "rk4",
-                "material": material, "gyromagnetic_ratio": s["GAMMA"], "enable_exchange": True, "enable_demag": False}
+        self._check_measurement(s, layout, {"material": material}, (np.arange(n)+0.5)*s["DX"])
+
+    def _check_measurement(self, s, layout, backend_fields, x):
+        n = len(x)
+        fem = layout["backend"] == "fem"
+        provenance = {"problem_name": "regional_exchange_spatial_convergence",
+                      "execution_engine": "fem_cpu_native" if fem else "cpu_reference",
+                      "source_hash": "accepted-script", "build_identity": {"commit": "abc"}}
+        plan = {"kind": layout["backend"], "relaxation": {"algorithm": "llg_overdamped"}, "integrator": "rk4",
+                "material": {"damping": s["ALPHA"]}, "gyromagnetic_ratio": s["GAMMA"],
+                "enable_exchange": True, "enable_demag": False, **backend_fields}
         metadata = {**provenance, "artifact_layout": layout, "execution_plan": {"backend_plan": plan},
                     "pbc": {"axes": ["open", "periodic", "periodic"]}, "execution_provenance": provenance}
-        x = (np.arange(n)+0.5)*s["DX"]
+        if fem:
+            metadata["mesh"] = {"topology_fingerprint": layout["topology_fingerprint"]}
         def m_values(t):
             theta = self.observables["exact_amplitude"](t, s)*np.cos(s["K"]*x)
             return np.column_stack((np.cos(theta), np.sin(theta), np.zeros(n))).tolist()
@@ -145,7 +176,11 @@ class RegionalExchangeScenarioTests(unittest.TestCase):
             stage = {"result": SimpleNamespace(output_dir=tmp), "steps": steps}
             data = self.observables["compute_observables"]([stage], s)
             with self.assertRaisesRegex(ValueError, "provenance"):
-                self.observables["compute_observables"]([dict(stage, provenance={"backend": "fem"})], s)
+                self.observables["compute_observables"]([dict(stage, provenance={"backend": "fdm" if fem else "fem"})], s)
+            if fem:
+                for bad_mesh in (None, {}, dict(s["authored_mesh"], element_markers=[99])):
+                    with self.subTest(mesh=bad_mesh), self.assertRaisesRegex(ValueError, "FEM topology"):
+                        self.observables["compute_observables"]([stage], dict(s, authored_mesh=bad_mesh))
         self.assertAlmostEqual(data["observables"]["field_relative_l2"], 1.)
         self.assertLess(data["observables"]["amplitude_relative"], 1e-14)
         self.assertLess(data["observables"]["energy_relative"], 1e-14)

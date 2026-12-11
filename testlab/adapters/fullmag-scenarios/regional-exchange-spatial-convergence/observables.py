@@ -182,7 +182,10 @@ def compute_observables(results: list[dict], script_globals: dict) -> dict:
     h = _vectors(read(f"fields/H_ex/step_{STEPS:06d}.json"), "H_ex", STEPS, T_END, layout, metadata)
     if backend == "fem":
         mesh = plan["mesh"]
-        if (authored_mesh is None or any(mesh[key] != authored_mesh[key] for key in ("cells", "element_markers"))
+        authored_mesh = script_globals.get("authored_mesh")
+        if (not isinstance(authored_mesh, dict)
+                or not {"nodes", "cells", "element_markers"} <= authored_mesh.keys()
+                or any(mesh[key] != authored_mesh[key] for key in ("cells", "element_markers"))
                 or np.shape(mesh["nodes"]) != np.shape(authored_mesh["nodes"])
                 or not np.allclose(mesh["nodes"], authored_mesh["nodes"], rtol=2e-14, atol=1e-24)
                 or metadata["mesh"]["topology_fingerprint"] != layout["topology_fingerprint"]
