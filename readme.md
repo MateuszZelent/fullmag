@@ -534,8 +534,13 @@ Project coordination: **Mateusz Zelent, RPTU Kaiserslautern-Landau**.
 
 ## License
 
-FullMag is free software, licensed under the GNU General Public License, version 3 or any later version (`GPL-3.0-or-later`). The full text is in the LICENSE file at
-the repository root; the `fullmag` Python package ships the same text.
+FullMag is free software under the GNU General Public License, version 3 or any later version
+(`GPL-3.0-or-later`), with additional attribution terms under section 7(b) and (c).
+You may fork and redistribute FullMag. When distributing a fork, preserve the original authors'
+names and the FullMag DOI, mark the fork as modified and give the relevant date.
+
+The Python distribution includes both the [GPL text](LICENSE) and the [attribution notice](NOTICE).
+The scientific citation policy above is separate from the license conditions.
 
 ## Funding and EU grant acknowledgement
 

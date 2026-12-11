@@ -1,0 +1,48 @@
+FullMag licensing and attribution notice
+========================================
+
+FullMag is licensed under the GNU General Public License, version 3 or
+any later version (GPL-3.0-or-later). The full GPL text is in LICENSE.
+
+Original author attribution
+---------------------------
+
+    FullMag by Mateusz Zelent, Mateusz Gołębiewski, Uladzislau Makartsou
+    and Philipp Pirro (2026). https://doi.org/10.5281/zenodo.24697660
+
+Additional terms under GNU GPL version 3, section 7(b) and (c)
+-------------------------------------------------------------
+
+The FullMag copyright holders apply the following terms to the original
+FullMag work distributed with this notice and to FullMag material that
+carries or refers to these terms. Separately licensed third-party material
+remains under its own terms. These terms do not change the licenses of
+copies previously distributed without them.
+
+1. Preserve the original author attribution above, including the project
+   name, authors and DOI, when conveying this material in source or binary
+   form, including as part of a fork. You may keep the attribution in this
+   notice with the material or in the Appropriate Legal Notices displayed
+   by a work containing it. Formatting may vary.
+
+2. Do not misrepresent the origin of the material. When conveying a
+   modified version, clearly mark it as modified from FullMag and give
+   the relevant date. You may credit your contributions separately.
+   Do not present a modified version as an official FullMag release.
+
+You may use, modify, fork and redistribute FullMag under the GPL with
+these terms. All other applicable GPL obligations remain in force,
+including those concerning notices and Corresponding Source.
+
+Scientific citation policy
+--------------------------
+
+Cite the original FullMag software in every publication that uses FullMag
+or a modified version for simulations, data analysis or figures. Include
+the project DOI in the references and report the release or commit used.
+If you used a fork, identify and cite it alongside the original software.
+
+This is a scientific attribution standard, separate from the license
+conditions above. It does not restrict running the software or publishing
+research results. See CITATION.cff in the source repository for the full
+reference and CITATION.bib for classic BibTeX.

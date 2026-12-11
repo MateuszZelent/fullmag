@@ -337,6 +337,10 @@ function Write-StageManifest {
     python_packages = $pythonPackageInventory
     share = @(
       "share/version.json",
+      "share/licenses/LICENSE",
+      "share/licenses/NOTICE",
+      "share/licenses/CITATION.cff",
+      "share/licenses/CITATION.bib",
       "share/licenses/node-LICENSE.txt"
       "share/licenses/python-LICENSE.txt"
     )
@@ -577,6 +581,9 @@ try {
   Ensure-Dir $runtimesDir
   Ensure-Dir $examplesDir
   Ensure-Dir $licensesDir
+  foreach ($name in @("LICENSE", "NOTICE", "CITATION.cff", "CITATION.bib")) {
+    Copy-Item -LiteralPath (Join-Path $RepoRoot $name) -Destination $licensesDir
+  }
 
   foreach ($binary in @(
     "fullmag.exe",

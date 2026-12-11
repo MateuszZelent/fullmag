@@ -199,6 +199,14 @@ uses this package or a fork. Include the package version and the solver release 
 If you used a fork, cite it alongside the original FullMag software.
 [Full reference and BibTeX](https://fullmag.mzelent.pl/acknowledgements/index.html#how-to-cite-fullmag)
 
+## License and attribution
+
+FullMag uses GPL-3.0-or-later with additional terms under section 7(b) and (c).
+When distributing a fork, preserve the original author attribution and DOI, mark your
+changes and give the relevant date. The package includes the [GPL](https://github.com/MateuszZelent/fullmag/blob/master/LICENSE)
+and the [attribution terms](https://github.com/MateuszZelent/fullmag/blob/master/NOTICE).
+The scientific citation policy is separate from these license conditions.
+
 ## Acknowledgements, EU Funding &amp; Scientific Heritage
 
 Mateusz Zelent acknowledges funding from the European Union's Horizon Europe programme under

@@ -1,3 +1,5 @@
+# FullMag (GPL-3.0-or-later). See NOTICE for the section 7(b) and (c) attribution terms.
+
 cmake_minimum_required(VERSION 3.18)
 project(fullmag_native LANGUAGES C CXX)
 

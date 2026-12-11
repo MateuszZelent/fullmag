@@ -1,3 +1,5 @@
+// FullMag (GPL-3.0-or-later). See NOTICE for the section 7(b) and (c) attribution terms.
+
 // ── Existing sub-crate modules ────────────────────────────────────────
 pub mod circuit;
 pub mod distributed;

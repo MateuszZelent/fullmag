@@ -13,6 +13,7 @@ if [[ ! -x "${REPO_ROOT}/.fullmag/local/bin/fullmag" ]]; then
 fi
 
 mkdir -p "${DIST_ROOT}/bin" "${DIST_ROOT}/lib"
+cp "${REPO_ROOT}"/{LICENSE,NOTICE,CITATION.cff,CITATION.bib} "${DIST_ROOT}/"
 cp -a "${REPO_ROOT}/.fullmag/local/bin/fullmag" "${DIST_ROOT}/bin/"
 cp -a "${REPO_ROOT}/.fullmag/local/bin/fullmag-bin" "${DIST_ROOT}/bin/"
 

@@ -18,6 +18,10 @@ def verify(root: Path, tag: str, commit: str, platform: str) -> None:
     }
     if not expected or set(expected) != files.keys():
         raise ValueError(f"release file inventory differs: {sorted(set(expected) ^ files.keys())}")
+    required = {"LICENSE", "NOTICE", "CITATION.cff", "CITATION.bib"}
+    missing = required - files.keys()
+    if missing:
+        raise ValueError(f"release is missing license or citation files: {sorted(missing)}")
     for name, path in files.items():
         digest = hashlib.sha256()
         with path.open("rb") as source:

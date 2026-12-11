@@ -68,6 +68,9 @@ require_file "$BUNDLE_ROOT/python/bin/python3"
 require_file "$BUNDLE_ROOT/packages/fullmag-py/src/fullmag/__init__.py"
 require_file "$BUNDLE_ROOT/share/smoke_quick.py"
 require_file "$BUNDLE_ROOT/share/version.json"
+for name in LICENSE NOTICE CITATION.cff CITATION.bib; do
+  require_file "$BUNDLE_ROOT/share/licenses/$name"
+done
 
 check_no_missing_ldd "$BUNDLE_ROOT/bin/fullmag-bin"
 check_no_missing_ldd "$BUNDLE_ROOT/bin/fullmag-api"

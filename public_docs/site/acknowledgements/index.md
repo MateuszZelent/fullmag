@@ -133,6 +133,11 @@ when applicable.
 For bibliography styles that do not support `@software`, use the
 [classic BibTeX entry](https://github.com/MateuszZelent/fullmag/blob/master/CITATION.bib).
 
+The citation policy is a scientific standard. The [license](https://github.com/MateuszZelent/fullmag/blob/master/LICENSE)
+and [additional terms](https://github.com/MateuszZelent/fullmag/blob/master/NOTICE) govern redistribution.
+If you distribute a modified version, retain the original FullMag attribution and DOI,
+identify it as modified and give the relevant date.
+
 When reporting results that compare against or build on methods from the packages above, please also
 cite the original publications of those upstream projects.
 

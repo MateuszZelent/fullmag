@@ -1,3 +1,5 @@
+// FullMag (GPL-3.0-or-later). See NOTICE for the section 7(b) and (c) attribution terms.
+
 /**
  * What the About page says about FullMag itself (spelled as the README spells it). Everything here is taken from
  * the repository's `readme.md` ("Overview", "Citation and authors", "License",
@@ -65,7 +67,7 @@ export const FULLMAG_BIBTEX = `@software{fullmag_2026,
 export const FULLMAG_REPOSITORY_URL = "https://github.com/MateuszZelent/fullmag";
 
 export const FULLMAG_LICENSE =
-  "FullMag is free software, licensed under the GNU General Public License, version 3 or any later version (GPL-3.0-or-later). The full text is in the LICENSE file at the repository root; the fullmag Python package ships the same text.";
+  "FullMag is free software under the GNU General Public License, version 3 or any later version (GPL-3.0-or-later), with additional attribution terms under section 7(b) and (c). You may fork and redistribute FullMag. When distributing a fork, preserve the original authors' names and the FullMag DOI, mark the fork as modified and give the relevant date.";
 
 export const FULLMAG_FUNDING =
   "Mateusz Zelent acknowledges funding from the European Union's Horizon Europe programme under HORIZON-MSCA-2024-PF-01, Marie Skłodowska-Curie Grant Agreement No. 101208951 (CNMA) and the Poznan Supercomputing and Networking Center (Grant No. PL0095-01 and PL0095-02).";
