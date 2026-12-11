@@ -93,6 +93,8 @@ test("an explicitly unconfirmed GPU job remains held even without the first hear
     ...lease, status: "failed", verdict: "timed_out", target_execution_id: null, target_confirmed_stopped: false,
   });
   assert.equal(run.status, "reconciling");
+  assert.ok(run.attempts[0]?.wait_reason?.includes(first.attempt_id));
+  assert.equal(run.attempts[0]?.target_execution_id, null);
   assert.equal(claim("other"), null);
 });
 

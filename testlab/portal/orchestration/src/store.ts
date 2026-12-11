@@ -6284,8 +6284,9 @@ export class TestLabStore {
           (allocatedGpuUuid !== null && req.status !== "completed")));
 
       const nextAttemptStatus = needsReconciliation ? "reconciling" : req.status;
+      const targetDescription = submittedTargetId ? `zadania ${submittedTargetId}` : `próby ${attemptId}`;
       const nextWaitReason = needsReconciliation
-        ? `Wymagane uzgodnienie stanu zadania ${submittedTargetId} na celu po werdykcie ${finalVerdict}`
+        ? `Wymagane uzgodnienie stanu ${targetDescription} po werdykcie ${finalVerdict}`
         : null;
       const fencedGeneration = needsReconciliation
         ? Number(attempt.lease_generation) + 1
@@ -6611,7 +6612,7 @@ export class TestLabStore {
         message:
           req.message ??
           (needsReconciliation
-            ? `Próba ${attemptId} (${finalVerdict}) wstrzymała zasób w stanie held_reconciling do potwierdzenia zatrzymania ${submittedTargetId}.`
+            ? `Próba ${attemptId} (${finalVerdict}) wstrzymała zasób w stanie held_reconciling do potwierdzenia zatrzymania ${targetDescription}.`
             : `Zakończono próbę ${attemptId} ze statusem ${req.status} i werdyktem ${finalVerdict}.`),
         payload: {
           status: nextAttemptStatus,
