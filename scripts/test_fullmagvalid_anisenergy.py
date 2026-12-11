@@ -1,9 +1,11 @@
 """Verify the FullMagValid anisenergy inputs through the public DSL and ProblemIR."""
 import json
+import math
 from pathlib import Path
 import runpy
 import unittest
 
+import fullmag as fm
 import fullmag.world as world
 
 
@@ -20,7 +22,7 @@ class AnisenergyScenarioTests(unittest.TestCase):
             self.assertEqual(len(stages), 2)
             self.assertEqual(len(stages[1].magnetization_assignments), 1)
             reset = stages[1].magnetization_assignments[0]
-            self.assertEqual((reset.object_id, reset.initializer.value), ("film", (1.0, 0.0, 0.1)))
+            self.assertEqual(reset.object_id, "film")
             for index, damping in enumerate((1.0, 0.0)):
                 self.assertEqual(stages[index].default_until_seconds, 1e-9)
                 ir = study.to_ir(stage_index=index, include_geometry_assets=False)
@@ -32,7 +34,15 @@ class AnisenergyScenarioTests(unittest.TestCase):
                 self.assertEqual(material["uniaxial_anisotropy"], 1e6)
                 self.assertEqual(material["anisotropy_axis"], [0., 0., 1.])
                 self.assertEqual(material["damping"], damping)
-                self.assertEqual(ir["magnets"][0]["initial_magnetization"]["value"], [1., 0., 0.1])
+                # Check the solver input as well as the editable direction in the authoring IR.
+                runtime = fm.Simulation(stages[index].problem).to_ir()
+                m0 = runtime["magnets"][0]["initial_magnetization"]
+                self.assertEqual(m0["kind"], "uniform")
+                self.assertAlmostEqual(math.hypot(*m0["value"]), 1., places=14)
+                self.assertEqual(ir["magnets"][0]["initial_magnetization"]["preset_params"]["direction"], [1., 0., 0.1])
+                self.assertAlmostEqual(m0["value"][0], 1. / math.sqrt(1.01))
+                self.assertEqual(m0["value"][1], 0.)
+                self.assertAlmostEqual(m0["value"][2], 0.1 / math.sqrt(1.01))
                 self.assertEqual([term["kind"] for term in ir["energy_terms"]], ["exchange"])
                 outputs = ir["study"]["sampling"]["outputs"]
                 self.assertEqual([out["every_seconds"] for out in outputs if out["name"] == "E_total"], [1e-12])

@@ -2177,7 +2177,7 @@ expectv("m", m.average(), wantM, TOL)
   assert.ok(Math.abs(varsRes.detected_cell_m![2] - 1.15e-9) < 1e-20);
   assert.match(varsRes.study_py, /study\.disable_demag\(\)/);
   assert.match(varsRes.study_py, /film\.anisU = \(1\.0, 1\.0, 0\.0\)/);
-  assert.match(varsRes.study_py, /UniformMagnetization\(\(0\.3, 0\.7, 0\.1\)\)/);
+  assert.match(varsRes.study_py, /fm\.texture\.uniform\(0\.3, 0\.7, 0\.1\)/);
   assert.equal(varsRes.extracted_expects.length, 9);
 
   const byLabel = (lbl: string) => varsRes.extracted_expects.find((e) => e.label === lbl)!;

@@ -71,6 +71,7 @@ test("the catalog and reassigned energy samples bind exactly one dimensionless a
     assert.match(translated.study_py, /study\.solver\(integrator="rk4", fix_dt=2e-14\)/);
     const table = translated.study_py.indexOf('study.tableautosave(1e-12, quantities=["step", "t", "mx", "my", "mz", "e_total", "e_ani", "e_ex", "e_demag", "e_ext"])');
     assert.ok(table >= 0 && table < translated.study_py.indexOf("study.stages.add_run"));
+    assert.equal(translated.study_py.match(/film\.m = fm\.texture\.uniform\(1\.0, 0\.0, 0\.1\)/g)?.length, 2);
     assert.equal(translated.extracted_expects.length, 1);
     const criterion = translated.extracted_expects[0]!;
     assert.equal(criterion.comparison_issue, undefined);

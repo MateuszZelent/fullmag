@@ -31,7 +31,7 @@ film.Aex = 1.0e-11
 film.Ku1 = 1.0e6
 film.anisU = (0.0, 0.0, 1.0)
 film.alpha = 1.0
-film.m = fm.init.UniformMagnetization((1.0, 0.0, 0.1))
+film.m = fm.texture.uniform(1.0, 0.0, 0.1)
 
 study.exchange()
 study.disable_demag()
@@ -46,6 +46,6 @@ study.tableautosave(1e-12, quantities=["step", "t", "mx", "my", "mz", "e_total",
 study.stages.add_run(1.0e-9, stage_id="stage_1_damped")
 
 # Stage 2: explicit magnetization reset & zero damping (alpha = 0.0)
-film.m = fm.init.UniformMagnetization((1.0, 0.0, 0.1))
+film.m = fm.texture.uniform(1.0, 0.0, 0.1)
 film.alpha = 0.0
 study.stages.add_run(1.0e-9, stage_id="stage_2_undamped")

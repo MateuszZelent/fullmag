@@ -63,7 +63,7 @@ Test `scripts/test_fullmagvalid_anisenergy.py` sprawdza `study.to_ir` dla obu et
 | film.Aex | $10^{-11}\,\mathrm{J\,m^{-1}}$ | materials[].exchange_stiffness |
 | film.Ku1, film.anisU | $10^6\,\mathrm{J\,m^{-3}}$, $(0,0,1)$, jednostka $1$ | materials[].uniaxial_anisotropy, anisotropy_axis |
 | film.alpha | kolejno $1$ i $0$, jednostka $1$ | materials[].damping |
-| film.m | kierunek $(1,0,0.1)$ normalizowany do długości $1$ | magnets[].initial_magnetization |
+| film.m | oba przypisania przez fm.texture.uniform, kierunek $(1,0,0.1)$ normalizowany do długości $1$ przed integracją | magnets[].initial_magnetization |
 | study.cell | $(1,2,3)\times10^{-9}\,\mathrm{m}$ | backend_policy.discretization_hints.fdm.cell |
 | study.solver, study.save | RK4, domyślnie $2\times10^{-14}\,\mathrm{s}$, energia co $10^{-12}\,\mathrm{s}$ | study.dynamics, study.sampling |
 | study.tableautosave | numer kroku, czas w s, składowe magnetyzacji o jednostce $1$ i energie w J co $10^{-12}\,\mathrm{s}$ | study.sampling.table_autosave |

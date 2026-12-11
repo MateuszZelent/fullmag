@@ -1836,7 +1836,9 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
     outLines.push(`film.Dbulk = ${formatScaledNumber(dbulkVal)}`);
   }
   outLines.push(`film.alpha = ${formatPythonFloat(effectiveStages[0]!.alpha)}`);
-  outLines.push(`film.m = fm.init.UniformMagnetization(${fmtVec3(initialMVec)})`);
+  // MuMax3 uniform() specifies a direction. The public texture preset normalizes
+  // it before dispatch, including on devices that upload raw vectors unchanged.
+  outLines.push(`film.m = fm.texture.uniform${fmtVec3(initialMVec)}`);
   outLines.push("");
 
   if (initialBExt !== null && (initialBExt[0] !== 0 || initialBExt[1] !== 0 || initialBExt[2] !== 0)) {
@@ -1897,7 +1899,7 @@ export function analyzeMx3Source(mx3Source: string): Mx3TranslateResponse {
       outLines.push(`# Stage ${stageNum} (.mx3 line ${formatPythonInt(st.line)})`);
     }
     if (st.resetM !== null) {
-      outLines.push(`film.m = fm.init.UniformMagnetization(${fmtVec3(st.resetM)})`);
+      outLines.push(`film.m = fm.texture.uniform${fmtVec3(st.resetM)}`);
     }
     if (hasAlphaChange) {
       outLines.push(`film.alpha = ${formatPythonFloat(st.alpha)}`);
