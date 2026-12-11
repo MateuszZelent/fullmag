@@ -171,6 +171,8 @@ import {
   evaluateNumericClose,
   evaluateTelemetryCompleteness,
   evaluateThreePartVerdict,
+  ENERGY_RATIO_CERTIFICATE,
+  verifyEnergyRatio,
   extractNumericPayloadField,
   parseSeriesArtifact,
   profileRequiresGpu,
@@ -417,6 +419,28 @@ export function computePackageSha256(
 
 const MAX_ARTIFACT_BYTES = 96 * 1024 * 1024;
 const SHA256_RE = /^[a-f0-9]{64}$/;
+// A pre-upgrade worker could certify an energy ratio without ever measuring a reset.
+const energyProofSql = `EXISTS (
+  SELECT 1 FROM json_each(a.fidelity_checks_json) proof
+   WHERE proof.type = 'object'
+     AND json_extract(proof.value, '$.check_id') = '${ENERGY_RATIO_CERTIFICATE}'
+     AND json_type(proof.value, '$.passed') = 'true'
+)`;
+const eligibleEnergyAttemptSql = `(
+  a.solver_engine = 'mumax3' OR NOT EXISTS (
+    SELECT 1 FROM scenario_versions v, json_each(v.manifest_json, '$.assertions') rule
+     WHERE v.version_id = a.version_id
+       AND json_extract(rule.value, '$.kind') IN ('numeric.close', 'parity.close')
+       AND json_extract(rule.value, '$.actual.artifact') = 'observables.json'
+       AND json_extract(rule.value, '$.actual.field') = 'energy_ratio_R'
+  ) OR ${energyProofSql}
+)`;
+const certifiedRunSql = `SELECT lab_run_id FROM lab_runs
+  WHERE validation_key = ? AND status = 'completed' AND verdict IN ('passed', 'failed')
+    AND (SELECT ${eligibleEnergyAttemptSql} FROM run_attempts a
+          WHERE a.lab_run_id = lab_runs.lab_run_id ORDER BY a.attempt_number DESC LIMIT 1)
+  ORDER BY created_at DESC LIMIT 1`;
+
 const INVERSE_GRID_SWEEP_PARAMS: ReadonlySet<string> = new Set([
   "nx",
   "ny",
@@ -3191,11 +3215,7 @@ export class TestLabStore {
 
       if (validationKey && !forceRerun) {
         const certifiedHit = this.db
-          .prepare(
-            `SELECT lab_run_id FROM lab_runs
-             WHERE validation_key = ? AND status = 'completed' AND verdict IN ('passed', 'failed')
-             ORDER BY created_at DESC LIMIT 1`,
-          )
+          .prepare(certifiedRunSql)
           .get(validationKey) as { lab_run_id: string } | undefined;
         if (certifiedHit) {
           return {
@@ -6096,9 +6116,23 @@ export class TestLabStore {
               : req.status === "failed"
                 ? "failed"
                 : "completed";
-      const fidelityChecks: readonly FidelityCheckRecord[] = Array.isArray(req.fidelity_checks)
-        ? req.fidelity_checks
+      const fidelityChecks: FidelityCheckRecord[] = Array.isArray(req.fidelity_checks)
+        ? req.fidelity_checks.filter(c => c && c.check_id !== ENERGY_RATIO_CERTIFICATE)
         : [];
+      if (version && requiresSolver && req.status === "completed" && attempt.solver_engine !== "mumax3" &&
+          hasEnergyRatioAssertion(version.manifest.assertions)) {
+        const readProof = (name: string) => {
+          const record = findAttemptArtifact(name);
+          if (!record || record.producer !== "worker") return null;
+          const file = this.readAttemptArtifactFile(attemptId, record.relative_path);
+          if (!file || sha256Buffer(file.content) !== record.sha256) return null;
+          return parseJsonObjectSafe<Record<string, unknown>>(file.content.toString("utf8"));
+        };
+        fidelityChecks.push(verifyEnergyRatio({
+          checks: fidelityChecks, target: targetExecutionId, resolved: req.resolved_solver_spec ?? null,
+          observables: readProof("observables.json"), series: readProof("series.json"),
+        }));
+      }
       const threePart = evaluateThreePartVerdict({
         baseExecutionStatus: baseExecStatus,
         basePhysicsVerdict: finalVerdict,
@@ -6162,7 +6196,7 @@ export class TestLabStore {
         status: req.status,
         verdict: finalVerdict,
         verification_reasons: evaluationReasons,
-        physical_verification_passed: physicalVerificationPassed,
+        physical_verification_passed: threePart.fidelityStatus === "diverged" ? false : physicalVerificationPassed,
         telemetry_complete: telemetryComplete,
         solver_duration_ms:
           req.solver_duration_ms ??
@@ -9213,11 +9247,7 @@ export class TestLabStore {
       return { validation_key: null, status: "miss", existing_run: null };
     }
     const certifiedHit = this.db
-      .prepare(
-        `SELECT lab_run_id FROM lab_runs
-         WHERE validation_key = ? AND status = 'completed' AND verdict IN ('passed', 'failed')
-         ORDER BY created_at DESC LIMIT 1`,
-      )
+      .prepare(certifiedRunSql)
       .get(validationKey) as { lab_run_id: string } | undefined;
     if (certifiedHit) {
       return {
@@ -11325,6 +11355,7 @@ export class TestLabStore {
             AND m.metric_key = ?
             AND r.status = 'completed'
             AND ((r.solver_engine IS NOT 'mumax3' AND r.verdict = 'passed') OR (${eligibleOracleAttemptSql}))
+            AND ${eligibleEnergyAttemptSql}
             AND (r.fidelity_status IS NULL OR r.fidelity_status != 'diverged')
           ORDER BY m.created_at ASC`,
       )
@@ -11754,7 +11785,7 @@ export class TestLabStore {
             ...prevResult,
             verdict: finalVerdict,
             verification_reasons: evaluationReasons,
-            physical_verification_passed: physicalVerificationPassed,
+            physical_verification_passed: threePart.fidelityStatus === "diverged" ? false : physicalVerificationPassed,
             assertions: persistedEvidence,
             certified_at: now,
           };
@@ -13464,6 +13495,11 @@ export class TestLabStore {
     }
 
     // Build flat reference field map from existing approved references + inline_references.
+    if (run.solver_engine !== "mumax3" && hasEnergyRatioAssertion(req.assertions) &&
+        !this.db.prepare(`SELECT 1 FROM run_attempts a WHERE a.attempt_id = ? AND ${energyProofSql}`)
+          .get(latestAttempt.attempt_id)) {
+      delete observedMetrics.energy_ratio_R;
+    }
     const referenceValues: Record<string, { readonly value: number; readonly unit: string }> = {};
     for (const inlineRef of req.inline_references ?? []) {
       if (!inlineRef?.data || typeof inlineRef.data !== "object") continue;

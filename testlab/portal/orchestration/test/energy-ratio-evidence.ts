@@ -1,0 +1,36 @@
+import type { FidelityCheckRecord } from "@testlab/contracts";
+
+// Two independent 1 ns runs, with a known energy loss and controlled drift.
+export function energyEvidence(target: string, drift = 1e-8) {
+  const checks: FidelityCheckRecord[] = [];
+  function check(check_id: string, observed: unknown) {
+    checks.push({ check_id, label: check_id, expected: observed, observed, passed: true, severity: "error" });
+  }
+  const lane = ["fdm", "cpu", "double"];
+  const ids = [target + "-damped", target];
+  const model = { Ms: 1e6, A: 1e-11, Ku1: 1e6, axis: [0, 0, 1], exchange: true, demag: false, uniform: true };
+  const direction = [1, 0, 0.1];
+  const [mx, my, mz] = direction.map(x => x / Math.hypot(...direction));
+  const dE1 = -1e-18;
+  const dE0 = -drift * dE1;
+  const observables = { E1_0: 0, E2_0: 0, E1_1: dE1, E2_1: dE0, dE1, dE0, energy_ratio_R: Math.abs(dE0 / dE1) };
+  check("energy_ratio_stages", 2);
+  check("energy_ratio_runs", ids);
+  check("stage_2_reset", true);
+  check("energy_ratio_lane", [lane, lane]);
+  const stage_boundaries = ids.map((run_id, i) => {
+    const stage_id = "stage_" + (i + 1);
+    const start = { time: 0, mx, my, mz, e_total: 0 };
+    const end = { time: 1e-9, mx: 0, my: 0, mz: 1, e_total: i ? dE0 : dE1 };
+    check(stage_id + "_alpha", { authored: 1 - i, native: 1 - i });
+    check(stage_id + "_m0", { authored: direction, native: [mx, my, mz] });
+    check(stage_id + "_field", [[0, 0, 0], [0, 0, 0]]);
+    check(stage_id + "_model", { size: [32e-9, 20e-9, 6e-9], authored: model, native: model });
+    check(stage_id + "_samples", { start, end, count: 2 });
+    return { stage_id, run_id, start, end };
+  });
+  check("stage2_initial_energy_reset", 0);
+  check("energy_ratio_dissipation", dE1);
+  check("energy_ratio_finite", observables.energy_ratio_R);
+  return { observables, checks, stage_boundaries };
+}

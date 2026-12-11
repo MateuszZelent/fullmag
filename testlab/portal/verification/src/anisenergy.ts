@@ -1,0 +1,117 @@
+import type { FidelityCheckRecord, ResolvedSolverSpec } from "@testlab/contracts";
+
+export const ENERGY_RATIO_CERTIFICATE = "portal_energy_ratio_v1";
+
+type JsonRecord = Record<string, unknown>;
+
+function object(value: unknown): JsonRecord {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : {};
+}
+
+function vector(value: unknown, expected: number[], tolerance = 0): value is number[] {
+  return Array.isArray(value) && value.length === expected.length && value.every(Number.isFinite)
+    && Math.hypot(...expected.map((x, i) => value[i] - x)) <= tolerance;
+}
+
+function matchesModel(value: unknown) {
+  const m = object(value);
+  return m.Ms === 1e6 && m.A === 1e-11 && m.Ku1 === 1e6 && vector(m.axis, [0, 0, 1])
+    && m.exchange === true && m.demag === false && m.uniform === true;
+}
+
+interface EnergyEvidence {
+  readonly target: string | null;
+  readonly resolved: ResolvedSolverSpec | null;
+  readonly checks: readonly FidelityCheckRecord[];
+  readonly observables: JsonRecord | null;
+  readonly series: JsonRecord | null;
+}
+
+// Neither the worker's expected values nor a green worker verdict define the protocol.
+// Check the independent observations against the uploaded samples before applying the
+// study's numeric tolerance, which is deliberately separate from this fidelity check.
+function invalidMeasurement({ target, resolved, checks, observables: obs, series }: EnergyEvidence): string | null {
+  const observed = (id: string) => {
+    const matches = checks.filter(c => c?.check_id === id);
+    const c = matches.length === 1 ? matches[0] : null;
+    return c?.passed === true && c.severity === "error" ? c.observed : undefined;
+  };
+  const boundaries = series?.stage_boundaries;
+  if (!obs || !Array.isArray(boundaries) || boundaries.length !== 2 || observed("energy_ratio_stages") !== 2) {
+    return "energy_ratio_stages";
+  }
+  const ids = observed("energy_ratio_runs");
+  if (!target || !Array.isArray(ids) || ids.length !== 2 || ids[0] === ids[1] || ids[1] !== target ||
+      ids.some(id => typeof id !== "string" || !id.trim() || id.startsWith("exec_"))) return "energy_ratio_runs";
+  const lanes = observed("energy_ratio_lane");
+  if (!resolved || resolved.engine !== "fullmag" || !["single", "double"].includes(resolved.precision ?? "") ||
+      !["fdm", "fem"].includes(resolved.discretization ?? "") || !["cpu", "gpu"].includes(resolved.device ?? "") ||
+      !Array.isArray(lanes) || lanes.length !== 2 || !lanes.every(lane => Array.isArray(lane) &&
+        lane[0] === resolved.discretization && lane[1] === resolved.device && lane[2] === resolved.precision)) {
+    return "energy_ratio_lane";
+  }
+  if (observed("stage_2_reset") !== true) return "stage_2_reset";
+  const initial = [1, 0, 0.1].map(x => x / Math.hypot(1, 0, 0.1));
+  for (let i = 0; i < 2; i++) {
+    const prefix = "stage_" + (i + 1) + "_";
+    const boundary = object(boundaries[i]);
+    if (boundary.run_id !== ids[i] || typeof boundary.stage_id !== "string" || !boundary.stage_id.trim()
+        || boundary.stage_id === object(boundaries[1 - i]).stage_id) return "energy_ratio_runs";
+    const alpha = object(observed(prefix + "alpha"));
+    if (alpha.native !== 1 - i || alpha.authored !== 1 - i) return prefix + "alpha";
+    const model = object(observed(prefix + "model"));
+    if (!matchesModel(model.native) || !matchesModel(model.authored) ||
+        !vector(model.size, [32e-9, 20e-9, 6e-9], 1e-20)) return prefix + "model";
+    const fields = observed(prefix + "field");
+    if (!Array.isArray(fields) || fields.length !== 2 || !fields.every(f => vector(f, [0, 0, 0]))) return prefix + "field";
+    const samples = object(observed(prefix + "samples"));
+    const start = object(samples.start);
+    const end = object(samples.end);
+    const first = object(boundary.start);
+    const last = object(boundary.end);
+    if (typeof samples.count !== "number" || !Number.isSafeInteger(samples.count) || samples.count < 2 ||
+        start.time !== 0 || first.time !== start.time || typeof end.time !== "number" ||
+        !Number.isFinite(end.time) || Math.abs(end.time - 1e-9) > 1e-18 || last.time !== end.time ||
+        !Number.isFinite(start.e_total) || !Number.isFinite(end.e_total) ||
+        first.e_total !== start.e_total || last.e_total !== end.e_total ||
+        first.e_total !== obs["E" + (i + 1) + "_0"] || last.e_total !== obs["E" + (i + 1) + "_1"]) {
+      return prefix + "samples";
+    }
+    const m = object(observed(prefix + "m0"));
+    const authored = m.authored;
+    const direction = Array.isArray(authored) && authored.length === 3 && authored.every(Number.isFinite)
+      ? authored.map(x => x / Math.hypot(...authored)) : null;
+    if (!vector(direction, initial, 1e-12) || !vector(m.native, initial, 1e-6) ||
+        !vector([first.mx, first.my, first.mz], m.native) ||
+        !vector([start.mx, start.my, start.mz], m.native)) return prefix + "m0";
+  }
+
+  const { E1_0: a, E1_1: b, E2_0: c, E2_1: d } = obs;
+  if (typeof a !== "number" || typeof b !== "number" || typeof c !== "number" || typeof d !== "number") {
+    return "energy_ratio_finite";
+  }
+  const damped = b - a;
+  const undamped = d - c;
+  const epsilon = resolved.precision === "single" ? 2 ** -23 : Number.EPSILON;
+  const floor = 64 * epsilon * Math.max(Math.abs(a), Math.abs(b), 1e6 * 32e-9 * 20e-9 * 6e-9);
+  if (!Number.isFinite(damped) || damped >= -floor || obs.dE1 !== damped ||
+      observed("energy_ratio_dissipation") !== damped) return "energy_ratio_dissipation";
+  if (Math.abs(a - c) > Math.max(floor, 1e-6 * Math.max(Math.abs(a), Math.abs(c))) ||
+      observed("stage2_initial_energy_reset") !== c) return "stage2_initial_energy_reset";
+  const ratio = Math.abs(undamped / damped);
+  if (!Number.isFinite(ratio) || obs.dE0 !== undamped || obs.energy_ratio_R !== ratio ||
+      observed("energy_ratio_finite") !== ratio) return "energy_ratio_finite";
+  return null;
+}
+
+export function verifyEnergyRatio(evidence: EnergyEvidence): FidelityCheckRecord {
+  const reason = invalidMeasurement(evidence);
+  return {
+    check_id: ENERGY_RATIO_CERTIFICATE,
+    label: "Niezależna kontrola dwóch etapów i bilansu energii",
+    expected: "anisenergy/v1",
+    observed: reason ?? "anisenergy/v1",
+    passed: reason === null,
+    severity: "error",
+  };
+}

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
+import { energyEvidence } from "./energy-ratio-evidence.ts";
 
 import {
   analyzeMx3Source,
@@ -443,11 +444,13 @@ test("End-to-end v3 campaign, fidelity gate, oracle cache isolation, convergence
         environment_ids: ["env-fullmag-solver"],
       });
       assert.ok(assign);
+      const proof = energyEvidence("fullmag-cpu-" + i, sweepErrors[i]!);
       uploadJson(assign.attempt_id, "w-cpu", assign.lease_token, assign.lease_generation, "observables.json", {
-        energy_ratio_R: sweepErrors[i]!,
+        ...proof.observables,
         mz_final: 0.998 - sweepErrors[i]!,
       });
       uploadJson(assign.attempt_id, "w-cpu", assign.lease_token, assign.lease_generation, "series.json", {
+        stage_boundaries: proof.stage_boundaries,
         x_label: "t",
         x_unit: "ns",
         x: i === 0 ? [0, 0.5] : i === 1 ? [0.5, 1.0] : [0, 0.5, 1.0],
@@ -496,6 +499,7 @@ test("End-to-end v3 campaign, fidelity gate, oracle cache isolation, convergence
           fdm_precision_policy: "full_double.v1",
         },
         fidelity_status: "verified",
+        fidelity_checks: proof.checks,
       });
       assert.equal(completed.verdict, "passed");
       assert.equal(completed.physics_verdict, "passed");
