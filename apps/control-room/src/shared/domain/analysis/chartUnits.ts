@@ -80,9 +80,15 @@ const UNIT_DEFINITIONS: Readonly<Record<string, Omit<ChartUnit, "unit">>> =
     "s^-1": { canonicalUnit: "1/s", dimension: "rate", scaleToCanonical: 1 },
     "s⁻¹": { canonicalUnit: "1/s", dimension: "rate", scaleToCanonical: 1 },
     "1/ms": { canonicalUnit: "1/s", dimension: "rate", scaleToCanonical: 1e3 },
+    "ms⁻¹": { canonicalUnit: "1/s", dimension: "rate", scaleToCanonical: 1e3 },
     "1/µs": { canonicalUnit: "1/s", dimension: "rate", scaleToCanonical: 1e6 },
+    "µs⁻¹": { canonicalUnit: "1/s", dimension: "rate", scaleToCanonical: 1e6 },
     "1/ns": { canonicalUnit: "1/s", dimension: "rate", scaleToCanonical: 1e9 },
+    "ns⁻¹": { canonicalUnit: "1/s", dimension: "rate", scaleToCanonical: 1e9 },
     "1/ps": { canonicalUnit: "1/s", dimension: "rate", scaleToCanonical: 1e12 },
+    "ps⁻¹": { canonicalUnit: "1/s", dimension: "rate", scaleToCanonical: 1e12 },
+    "1/fs": { canonicalUnit: "1/s", dimension: "rate", scaleToCanonical: 1e15 },
+    "fs⁻¹": { canonicalUnit: "1/s", dimension: "rate", scaleToCanonical: 1e15 },
     "aW": { canonicalUnit: "W", dimension: "power", scaleToCanonical: 1e-18 },
     "fW": { canonicalUnit: "W", dimension: "power", scaleToCanonical: 1e-15 },
     "pW": { canonicalUnit: "W", dimension: "power", scaleToCanonical: 1e-12 },
@@ -146,7 +152,7 @@ const UNIT_DEFINITIONS: Readonly<Record<string, Omit<ChartUnit, "unit">>> =
   });
 
 /** Input aliases kept for resolution/conversion but omitted from duplicate dropdown options. */
-const DISPLAY_OPTION_ALIASES = new Set(["us", "s^-1", "s⁻¹"]);
+const DISPLAY_OPTION_ALIASES = new Set(["us", "s^-1", "s⁻¹", "ms⁻¹", "µs⁻¹", "ns⁻¹", "ps⁻¹", "fs⁻¹"]);
 
 export function resolveChartUnit(unit: string): ChartUnit | null {
   const definition = UNIT_DEFINITIONS[unit.trim()];

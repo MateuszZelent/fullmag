@@ -74,7 +74,7 @@ const INSPECTOR_PHYSICS_SYMBOLS: Readonly<Record<string, PhysicsSymbolDescriptor
     total: { base: "E", sub: "tot" },
     max_torque_apm: { base: "τ", sub: "max" },
     max_torque: { base: "τ", sub: "max" },
-    max_torque_t: { base: "τ", sub: "max" },
+    max_torque_t: { prefix: "μ₀", base: "τ", sub: "max" },
     max_dm_dt: { prefix: "|", base: "∂m/∂t", sub: "max", suffix: "|" },
     dt: { base: "Δt" },
     solver_dt: { base: "Δt" },

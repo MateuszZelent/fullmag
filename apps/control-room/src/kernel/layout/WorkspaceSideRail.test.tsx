@@ -315,7 +315,7 @@ describe("WorkspaceSideRail (left)", () => {
     }
   });
 
-  it("swaps left rail Zone 2 to Study-hue Live Charts tools and coordinates drawer mode with Explorer tabs", async () => {
+  it("swaps left rail Zone 2 to canonical accent Live Charts tools and coordinates drawer mode with Explorer tabs", async () => {
     const dom = installSimulationPreparationTestDom();
     const container = dom.document.createElement("div");
     dom.document.body.appendChild(container);
@@ -351,7 +351,7 @@ describe("WorkspaceSideRail (left)", () => {
         (element) => element.getAttribute("data-rail-item") === "live-charts-left:windows",
         "windows rail item",
       );
-      expect(windowsButton.getAttribute("data-rail-tone")).toBe("study");
+      expect(windowsButton.getAttribute("data-rail-tone")).toBe("default");
       expect(windowsButton.getAttribute("aria-label")).toBe("Windows & Layout");
 
       await act(async () => {
@@ -427,7 +427,7 @@ describe("WorkspaceSideRail (right, Live Charts context)", () => {
         (element) => element.getAttribute("data-rail-item") === "live-charts-right:measure",
         "measure rail item",
       );
-      expect(measureButton.getAttribute("data-rail-tone")).toBe("study");
+      expect(measureButton.getAttribute("data-rail-tone")).toBe("default");
       expect(measureButton.getAttribute("aria-label")).toBe("Measure Δ A/B");
 
       await act(async () => {

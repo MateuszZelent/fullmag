@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { chartRenderModelToEChartsOption } from "@/shared/analysis-charts/chartRenderer";
 import { chartSeriesRenderModel, type InteractiveChartSurfaceIdentity } from "@/shared/analysis-charts/interactiveChartModel";
 import { buildScalarTableSeries } from "@/shared/domain/analysis/scalarTableChart";
-import { applyLiveChartTransforms, buildParametricXYSeries, liveChartTwinXSamples, measureLiveChartPane } from "./LiveChartSurface.model";
+import { applyLiveChartTransforms, buildOverviewPaneSlices, buildParametricXYSeries, liveChartTwinXSamples, measureLiveChartPane } from "./LiveChartSurface.model";
 
 const columns = [["t", "s"], ["field", "T"], ["energy", "J"]].map(([id, unit]) => ({
   column_id: id!, label: id!, unit: unit!,
@@ -91,5 +91,33 @@ describe("scientific coordinates in a Live Charts window", () => {
     } finally {
       chart.dispose();
     }
+  });
+
+  it("deduplicates max_torque_t from default Convergence pane and routes max_dm_dt to Twin Y2", () => {
+    const convTable = {
+      columns: [
+        { column_id: "t", label: "t", unit: "s" },
+        { column_id: "max_torque_apm", label: "max torque", unit: "A/m" },
+        { column_id: "max_torque_t", label: "max torque", unit: "T" },
+        { column_id: "max_dm_dt", label: "max |dm/dt|", unit: "1/s" },
+      ],
+      rows: [
+        [0, 5e5, 0.628, 1.2e10],
+        [1e-9, 5e4, 0.0628, 1.2e9],
+      ],
+    };
+    const convSeries = buildScalarTableSeries({ table: convTable, xAxisId: "t", tableId: "default", dataRevision: 1 });
+    const slices = buildOverviewPaneSlices({
+      allSeries: convSeries,
+      focusedPaneId: null,
+      hiddenSeriesIds: [],
+      layoutMode: "hero",
+      xAxisLabel: "t [s]",
+    });
+    const convSlice = slices.find((s) => s.paneKey === "conv");
+    expect(convSlice).toBeDefined();
+    expect(convSlice!.allSeries.map((s) => s.columnId)).toEqual(["max_torque_apm", "max_dm_dt"]);
+    expect(convSlice!.allowTwinY).toBe(true);
+    expect(convSlice!.defaultRightKeys).toContain("max_dm_dt");
   });
 });

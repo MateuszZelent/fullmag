@@ -25,6 +25,9 @@ export {
   type OverviewPaneSlice,
 } from "./components/LiveChartSurface.model";
 export {
+  isRedundantDefaultConvergenceSeries,
+} from "./liveChartsPresentation";
+export {
   DEFAULT_LIVE_CHART_PANE_TRANSFORMS,
   DEFAULT_LIVE_CHART_REFERENCE_LINE,
   getPaneUiState,

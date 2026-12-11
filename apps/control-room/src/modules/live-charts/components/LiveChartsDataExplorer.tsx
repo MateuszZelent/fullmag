@@ -26,6 +26,7 @@ import { cn } from "@/shared/utils/className";
 
 import {
   formatLiveScientificNumber,
+  isRedundantDefaultConvergenceSeries,
   liveChartPhysicsSymbol,
 } from "../liveChartsPresentation";
 import {
@@ -200,9 +201,15 @@ function paneContainsItem(
   item: LiveChartSignalBrowserItem,
   paneId: LiveChartWindowId,
   paneUi: LiveChartPaneUiState,
+  allItems: readonly LiveChartSignalBrowserItem[],
 ): boolean {
   if (isBuiltinLiveChartPaneKey(paneId)) {
-    return item.paneKey === paneId || paneMatchesSeriesId(paneUi.customSeriesIds, item);
+    if (paneMatchesSeriesId(paneUi.customSeriesIds, item)) return true;
+    if (item.paneKey !== paneId) return false;
+    if (paneId === "conv" && isRedundantDefaultConvergenceSeries(item, allItems)) {
+      return false;
+    }
+    return true;
   }
   if (paneUi.customSeriesIds !== undefined) {
     return paneMatchesSeriesId(paneUi.customSeriesIds, item);
@@ -215,9 +222,10 @@ function isItemActiveOnPane(
   paneId: LiveChartWindowId,
   paneUi: LiveChartPaneUiState,
   hiddenSet: ReadonlySet<string>,
+  allItems: readonly LiveChartSignalBrowserItem[],
 ): boolean {
   if (hiddenSet.has(item.id)) return false;
-  return paneContainsItem(item, paneId, paneUi);
+  return paneContainsItem(item, paneId, paneUi, allItems);
 }
 
 function SignalSymbol({
@@ -504,7 +512,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
   const activePaneItems = useMemo(
     () =>
       published.items.filter((item) =>
-        isItemActiveOnPane(item, selectedPaneId, activePaneUi, hiddenSet),
+        isItemActiveOnPane(item, selectedPaneId, activePaneUi, hiddenSet, published.items),
       ),
     [activePaneUi, hiddenSet, published.items, selectedPaneId],
   );
@@ -512,6 +520,24 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
     () => new Set(activePaneItems.map((item) => item.id)),
     [activePaneItems],
   );
+  const plottedPaneCodeByItemId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const paneId of paneOrder) {
+      if (!visiblePaneSet.has(paneId)) continue;
+      const paneState = isBuiltinLiveChartPaneKey(paneId)
+        ? panes[paneId]
+        : customPanes[paneId];
+      if (!paneState) continue;
+      const code = paneCodeForWindowId(paneId);
+      for (const item of published.items) {
+        if (map.has(item.id)) continue;
+        if (isItemActiveOnPane(item, paneId, paneState, hiddenSet, published.items)) {
+          map.set(item.id, code);
+        }
+      }
+    }
+    return map;
+  }, [customPanes, hiddenSet, paneOrder, panes, published.items, visiblePaneSet]);
 
   const query = search.trim().toLocaleLowerCase();
   const filteredItems = useMemo(() => {
@@ -678,8 +704,8 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
 
   const telemetrySurfaceStyle: CSSProperties = {
     background:
-      "linear-gradient(145deg, color-mix(in srgb, var(--fm-hue-study) 11%, transparent), color-mix(in srgb, var(--fm-bg-surface) 74%, transparent))",
-    borderColor: "color-mix(in srgb, var(--fm-hue-study) 34%, var(--fm-border-subtle))",
+      "linear-gradient(145deg, color-mix(in srgb, var(--fm-accent) 9%, transparent), color-mix(in srgb, var(--fm-bg-surface) 76%, transparent))",
+    borderColor: "color-mix(in srgb, var(--fm-accent) 26%, var(--fm-border-subtle))",
   };
 
   if (leftTab === "windows") {
@@ -696,14 +722,14 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
         <header className="fm-lc-explorer__header flex flex-none items-center gap-2 border-b border-[var(--fm-border-subtle)] px-3 py-2.5">
           <LayoutGrid
             aria-hidden="true"
-            className="shrink-0 text-[var(--fm-hue-study-text)]"
+            className="shrink-0 text-[var(--fm-accent-text)]"
             size={15}
           />
           <h2 className="m-0 min-w-0 flex-1 truncate text-xs font-semibold">
             Windows &amp; Layout
           </h2>
           <button
-            className="fm-lc-explorer__action-btn inline-flex items-center gap-1 rounded-[var(--fm-radius-pill)] border border-[color-mix(in_srgb,var(--fm-hue-study)_42%,var(--fm-border-default))] bg-[var(--fm-raised-bg)] px-2.5 py-1 text-xs font-medium text-[var(--fm-text-primary)] shadow-[var(--fm-elevation-sm)] cursor-pointer"
+            className="fm-lc-explorer__action-btn inline-flex items-center gap-1 rounded-[var(--fm-radius-pill)] border border-[color-mix(in_srgb,var(--fm-accent)_42%,var(--fm-border-default))] bg-[var(--fm-raised-bg)] px-2.5 py-1 text-xs font-medium text-[var(--fm-text-primary)] shadow-[var(--fm-elevation-sm)] cursor-pointer"
             data-action="add-window"
             type="button"
             onClick={handleAddNewWindow}
@@ -733,7 +759,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
               const code = paneCodeForWindowId(paneId);
               const title = paneTitleForWindowId(paneId, paneUi);
               const seriesCount = published.items.filter((item) =>
-                isItemActiveOnPane(item, paneId, paneUi, hiddenSet),
+                isItemActiveOnPane(item, paneId, paneUi, hiddenSet, published.items),
               ).length;
 
               return (
@@ -741,7 +767,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
                   className={cn(
                     "fm-lc-explorer__win-row flex items-center gap-2 rounded-[var(--fm-radius-section)] border px-2 py-2",
                     isSelected
-                      ? "border-[color-mix(in_srgb,var(--fm-hue-study)_48%,var(--fm-border-default))] bg-[var(--fm-raised-bg)] shadow-[var(--fm-elevation-sm)]"
+                      ? "border-[color-mix(in_srgb,var(--fm-accent)_48%,var(--fm-border-default))] bg-[var(--fm-raised-bg)] shadow-[var(--fm-elevation-sm)]"
                       : "border-[var(--fm-border-subtle)] bg-[var(--fm-field-bg)]",
                   )}
                   data-pane-id={paneId}
@@ -755,7 +781,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
                     className={cn(
                       "grid h-7 w-7 shrink-0 place-items-center rounded-[var(--fm-radius-field)] border cursor-pointer",
                       isVisible
-                        ? "border-[color-mix(in_srgb,var(--fm-hue-study)_38%,transparent)] bg-[color-mix(in_srgb,var(--fm-hue-study)_14%,transparent)] text-[var(--fm-hue-study-text)]"
+                        ? "border-[color-mix(in_srgb,var(--fm-accent)_38%,transparent)] bg-[color-mix(in_srgb,var(--fm-accent)_14%,transparent)] text-[var(--fm-accent-text)]"
                         : "border-transparent bg-transparent text-[var(--fm-text-muted)] opacity-60",
                     )}
                     data-action="toggle-visibility"
@@ -778,7 +804,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
                     onClick={() => liveChartsUiStore.selectPane(paneId)}
                   >
                     <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="font-mono text-[11px] font-semibold text-[var(--fm-hue-study-text)]">
+                      <span className="font-mono text-[11px] font-semibold text-[var(--fm-accent-text)]">
                         {code}
                       </span>
                       <span
@@ -908,7 +934,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
         <header className="fm-lc-explorer__header flex flex-none items-center gap-2 border-b border-[var(--fm-border-subtle)] px-3 py-2.5">
           <Table2
             aria-hidden="true"
-            className="shrink-0 text-[var(--fm-hue-study-text)]"
+            className="shrink-0 text-[var(--fm-accent-text)]"
             size={15}
           />
           <h2 className="m-0 min-w-0 flex-1 truncate text-xs font-semibold">
@@ -943,7 +969,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
         <p
           aria-live="polite"
           className={cn(
-            "m-0 px-3 pb-1 text-[11px] text-[var(--fm-hue-study-text)]",
+            "m-0 px-3 pb-1 text-[11px] text-[var(--fm-accent-text)]",
             !copyStatus && "sr-only",
           )}
           role="status"
@@ -996,7 +1022,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
                       className={cn(
                         "fm-lc-explorer__entry-row",
                         isNewest &&
-                          "bg-[color-mix(in_srgb,var(--fm-hue-study)_10%,transparent)] font-semibold",
+                          "bg-[color-mix(in_srgb,var(--fm-accent)_10%,transparent)] font-semibold",
                       )}
                       data-newest={isNewest ? "true" : undefined}
                       key={rowKey}
@@ -1053,7 +1079,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
       <header className="fm-lc-explorer__header flex flex-none items-center gap-2 border-b border-[var(--fm-border-subtle)] px-3 py-2.5">
         <Database
           aria-hidden="true"
-          className="shrink-0 text-[var(--fm-hue-study-text)]"
+          className="shrink-0 text-[var(--fm-accent-text)]"
           size={15}
         />
         <h2 className="m-0 min-w-0 flex-1 truncate text-xs font-semibold">
@@ -1071,7 +1097,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
           className="fm-lc-explorer__telemetry flex flex-col gap-2 rounded-[var(--fm-radius-section)] border p-2.5"
           style={telemetrySurfaceStyle}
         >
-          <div className="flex items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs">
             <span className="inline-flex min-w-0 items-center gap-1.5 font-semibold">
               <span
                 aria-hidden="true"
@@ -1080,7 +1106,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
                   !published.isFollowing && "fm-lc-dot--paused",
                 )}
               />
-              <span className="truncate">
+              <span className="whitespace-nowrap">
                 {published.isFollowing
                   ? "Live stream"
                   : published.pausedNewCount > 0
@@ -1098,7 +1124,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
             </span>
           </div>
 
-          <div className="flex items-center justify-between gap-2 text-[11px]">
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px]">
             <span
               className="min-w-0 truncate font-mono text-[var(--fm-text-secondary)]"
               data-telemetry-table-id
@@ -1139,16 +1165,17 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
         </section>
 
         {/* Active Target Pane Hint */}
-        <div className="flex items-center justify-between gap-2 rounded-[var(--fm-radius-field)] border border-[var(--fm-border-subtle)] bg-[var(--fm-field-bg)] px-2.5 py-1.5 text-[11px]">
-          <span className="truncate text-[var(--fm-text-muted)]">
-            Drag to plot or click target
-          </span>
+        <div
+          className="flex items-center justify-between gap-2 rounded-[var(--fm-radius-field)] border border-[var(--fm-border-subtle)] bg-[var(--fm-field-bg)] px-2.5 py-1.5 text-[11px]"
+          title="Drag any channel onto a chart pane, or click to toggle on the active target pane"
+        >
+          <span className="shrink-0 text-[var(--fm-text-muted)]">Target</span>
           <span
-            className="inline-flex shrink-0 items-center gap-1 rounded-[var(--fm-radius-sm)] border border-[color-mix(in_srgb,var(--fm-hue-study)_40%,transparent)] bg-[color-mix(in_srgb,var(--fm-hue-study)_14%,transparent)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--fm-hue-study-text)]"
+            className="inline-flex min-w-0 items-center gap-1 rounded-[var(--fm-radius-sm)] border border-[color-mix(in_srgb,var(--fm-accent)_40%,transparent)] bg-[color-mix(in_srgb,var(--fm-accent)_14%,transparent)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--fm-accent-text)]"
             data-active-target-pane={selectedPaneId}
           >
-            <span className="font-mono">{activePaneCode}</span>
-            <span className="max-w-[96px] truncate">{activePaneTitle}</span>
+            <span className="shrink-0 font-mono">{activePaneCode}</span>
+            <span className="truncate">{activePaneTitle}</span>
           </span>
         </div>
 
@@ -1183,7 +1210,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
                 className={cn(
                   "fm-lc-explorer__chip rounded-[var(--fm-radius-pill)] border px-2 py-0.5 text-[11px] cursor-pointer",
                   pressed
-                    ? "border-[color-mix(in_srgb,var(--fm-hue-study)_46%,var(--fm-border-default))] bg-[var(--fm-raised-bg)] font-semibold text-[var(--fm-text-primary)] shadow-[var(--fm-elevation-sm)]"
+                    ? "border-[color-mix(in_srgb,var(--fm-accent)_46%,var(--fm-border-default))] bg-[var(--fm-raised-bg)] font-semibold text-[var(--fm-text-primary)] shadow-[var(--fm-elevation-sm)]"
                     : "border-[var(--fm-border-subtle)] bg-[var(--fm-field-bg)] text-[var(--fm-text-muted)]",
                 )}
                 data-filter-chip={chip.id}
@@ -1210,8 +1237,8 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
             </p>
           ) : (
             groupedItems.map(({ group, entries }) => {
-              const activeCount = entries.filter((item) =>
-                activePaneItemIdSet.has(item.id),
+              const plottedCount = entries.filter((item) =>
+                plottedPaneCodeByItemId.has(item.id),
               ).length;
               return (
                 <details
@@ -1227,14 +1254,18 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
                       size={13}
                     />
                     <span className="min-w-0 flex-1 truncate">{group}</span>
-                    <span className="text-[11px] font-medium text-[var(--fm-text-muted)] tabular-nums">
-                      {activeCount}/{entries.length}
+                    <span
+                      className="text-[11px] font-medium text-[var(--fm-text-muted)] tabular-nums"
+                      title={`${plottedCount} of ${entries.length} channels plotted in visible charts`}
+                    >
+                      {plottedCount}/{entries.length}
                     </span>
                   </summary>
 
                   <div className="fm-lc-explorer__group-body flex flex-col gap-1 px-1.5 pb-1.5">
                     {entries.map((item) => {
                       const onActivePane = activePaneItemIdSet.has(item.id);
+                      const plottedCode = plottedPaneCodeByItemId.get(item.id);
                       const onY2 =
                         onActivePane &&
                         activePaneUi.twinY &&
@@ -1247,7 +1278,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
                           className={cn(
                             "fm-lc-explorer__row grid grid-cols-[14px_10px_minmax(0,1fr)_auto] items-center gap-1.5 rounded-[var(--fm-radius-field)] border px-1.5 py-1.5",
                             onActivePane
-                              ? "border-[color-mix(in_srgb,var(--fm-hue-study)_38%,var(--fm-border-subtle))] bg-[var(--fm-raised-bg)] shadow-[var(--fm-elevation-sm)]"
+                              ? "border-[color-mix(in_srgb,var(--fm-accent)_40%,var(--fm-border-subtle))] bg-[var(--fm-raised-bg)] shadow-[var(--fm-elevation-sm)]"
                               : "border-transparent bg-transparent hover:border-[var(--fm-border-subtle)] hover:bg-[var(--fm-field-bg)]",
                           )}
                           data-active={onActivePane ? "true" : "false"}
@@ -1304,6 +1335,13 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
                                 >
                                   {onY2 ? "Y2" : "Y1"}
                                 </span>
+                              ) : !onActivePane && plottedCode ? (
+                                <span
+                                  className="shrink-0 rounded-[var(--fm-radius-sm)] border border-[var(--fm-border-subtle)] bg-[var(--fm-section-bg)] px-1 font-mono text-[9px] text-[var(--fm-text-muted)]"
+                                  title={`Shown in ${plottedCode}`}
+                                >
+                                  {plottedCode}
+                                </span>
                               ) : null}
                             </span>
                             <span className="truncate text-[10px] text-[var(--fm-text-muted)] tabular-nums">
@@ -1348,7 +1386,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
               />
               <Flag
                 aria-hidden="true"
-                className="shrink-0 text-[var(--fm-hue-study-text)]"
+                className="shrink-0 text-[var(--fm-accent-text)]"
                 size={12}
               />
               <span className="min-w-0 flex-1 truncate">Study stages</span>
@@ -1367,7 +1405,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
                 className={cn(
                   "flex w-full items-center justify-between gap-2 rounded-[var(--fm-radius-field)] border px-2 py-1.5 text-left text-xs cursor-pointer",
                   stageFilterId === "all"
-                    ? "border-[color-mix(in_srgb,var(--fm-hue-study)_42%,var(--fm-border-default))] bg-[var(--fm-raised-bg)] font-semibold text-[var(--fm-text-primary)]"
+                    ? "border-[color-mix(in_srgb,var(--fm-accent)_42%,var(--fm-border-default))] bg-[var(--fm-raised-bg)] font-semibold text-[var(--fm-text-primary)]"
                     : "border-transparent bg-transparent text-[var(--fm-text-muted)] hover:bg-[var(--fm-field-bg)]",
                 )}
                 data-stage-id="all"
@@ -1388,7 +1426,7 @@ export function LiveChartsDataExplorer({ className }: LiveChartsDataExplorerProp
                     className={cn(
                       "flex w-full items-center justify-between gap-2 rounded-[var(--fm-radius-field)] border px-2 py-1.5 text-left text-xs cursor-pointer",
                       active
-                        ? "border-[color-mix(in_srgb,var(--fm-hue-study)_42%,var(--fm-border-default))] bg-[var(--fm-raised-bg)] font-semibold text-[var(--fm-text-primary)]"
+                        ? "border-[color-mix(in_srgb,var(--fm-accent)_42%,var(--fm-border-default))] bg-[var(--fm-raised-bg)] font-semibold text-[var(--fm-text-primary)]"
                         : "border-transparent bg-transparent text-[var(--fm-text-secondary)] hover:bg-[var(--fm-field-bg)]",
                     )}
                     data-stage-id={stage.id}
