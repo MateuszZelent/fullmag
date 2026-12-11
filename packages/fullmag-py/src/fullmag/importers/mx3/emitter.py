@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 import json
+import math
 import re
 from typing import Any
 
@@ -28,6 +29,7 @@ from .emitter_shapes import (
     _EMPTY_SHAPE,
     _emit_regions_and_couplings,
     _emit_shape_expr,
+    _emit_stage_magnetization_reset,
     _emit_texture_expr,
 )
 from .interpreter import Mx3ModelState, UnsupportedItem
@@ -40,7 +42,6 @@ _SOLVER_STAGE_KINDS = frozenset(
 _STAGE_DIFF_KEYS: tuple[str, ...] = (
     "msat",
     "aex",
-    "alpha",
     "ku1",
     "ku2",
     "kc1",
@@ -699,6 +700,16 @@ def emit_fullmag_script(
             for st_idx, st in enumerate(state.stages):
                 if st.kind in {"save", "save_as"}:
                     if st.save_target and st.save_target.lower() == "m":
+                        if seen_first_solver and st.params_snapshot.get("m_reassigned"):
+                            symbol = "SaveAs" if st.kind == "save_as" else "Save"
+                            unsupported.append(
+                                UnsupportedItem(
+                                    st.line, f"{symbol}(m)", symbol,
+                                    "cannot save a pending magnetization reset before the next physical stage",
+                                    "unsupported",
+                                )
+                            )
+                            continue
                         art = st.save_filename or f"state_{save_counter}"
                         save_counter += 1
                         lines.append(f'study.stages.add_save_state(artifact_name={art!r})')
@@ -720,19 +731,23 @@ def emit_fullmag_script(
 
                 if seen_first_solver:
                     if st.params_snapshot.get("m_reassigned"):
-                        unsupported.append(
-                            UnsupportedItem(
-                                st.line,
-                                "m = ... (between stages)",
-                                "m",
-                                "mid-pipeline magnetization reassignment between solver stages has no Fullmag stage equivalent (use add_load_state)",
-                                "unsupported",
-                            )
+                        _emit_stage_magnetization_reset(
+                            lines, st.params_snapshot.get("m_initial"), state, world_size, cell, st.line, unsupported
                         )
                     changed_keys = [
                         pk for pk in _STAGE_DIFF_KEYS
                         if st.params_snapshot.get(pk) != first_snap.get(pk)
                     ]
+                    # Compare with the last emitted value so A -> B -> A restores A.
+                    stage_alpha = st.params_snapshot.get("alpha", 0.0)
+                    if not isinstance(stage_alpha, (int, float)) or not math.isfinite(stage_alpha) or stage_alpha < 0:
+                        changed_keys.append("alpha")
+                    elif stage_alpha != alpha_num:
+                        if state.absorbing_boundary is not None or any("alpha" in rp for rp in reg_override_source):
+                            changed_keys.append("alpha")
+                        else:
+                            alpha_num = float(stage_alpha)
+                            lines.append(f"body.alpha = {fmt_float(alpha_num)}")
                     if first_reg_overrides is not None and st.region_overrides_snapshot != first_reg_overrides:
                         changed_keys.append("region_overrides")
                     if changed_keys:
