@@ -1,0 +1,28 @@
+{
+  "title": "FullMag: a computational framework for reproducible finite-difference and finite-element micromagnetics",
+  "upload_type": "software",
+  "creators": [
+    {
+      "name": "Zelent, Mateusz",
+      "affiliation": "Fachbereich Physik and Landesforschungszentrum OPTIMAS, RPTU Kaiserslautern-Landau, Germany"
+    },
+    {
+      "name": "Gołębiewski, Mateusz",
+      "affiliation": "Faculty of Physics and Astronomy, Adam Mickiewicz University, Poznań, Poland"
+    },
+    {
+      "name": "Makartsou, Uladzislau",
+      "affiliation": "Faculty of Physics and Astronomy, Adam Mickiewicz University, Poznań, Poland"
+    },
+    {
+      "name": "Pirro, Philipp",
+      "affiliation": "Fachbereich Physik and Landesforschungszentrum OPTIMAS, RPTU Kaiserslautern-Landau, Germany"
+    }
+  ],
+  "license": "gpl-3.0-or-later",
+  "grants": [
+    {
+      "id": "10.13039/501100000780::101208951"
+    }
+  ]
+}

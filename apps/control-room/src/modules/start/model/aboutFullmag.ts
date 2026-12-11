@@ -30,7 +30,7 @@ export const FULLMAG_AUTHORS: readonly FullmagAuthor[] = [
       "Fachbereich Physik and Landesforschungszentrum OPTIMAS, RPTU Kaiserslautern-Landau, Germany",
   },
   {
-    name: "Dr Mateusz Gołebiewski",
+    name: "Dr Mateusz Gołębiewski",
     affiliation: "Faculty of Physics and Astronomy, Adam Mickiewicz University, Poznań, Poland",
   },
   {
@@ -47,18 +47,19 @@ export const FULLMAG_AUTHORS: readonly FullmagAuthor[] = [
 export const FULLMAG_COORDINATION = "Mateusz Zelent, RPTU Kaiserslautern-Landau";
 
 export const FULLMAG_CITATION_NOTE =
-  "Until a versioned release with a persistent identifier is available, cite the repository and the exact commit used for the reported result";
+  "Cite the original FullMag software in every publication that uses it, including work based on a fork. Report the exact release or commit used";
 
 export const FULLMAG_CITATION =
-  "M. Zelent, M. Gołebiewski, U. Makartsou, and P. Pirro, FullMag: a computational framework for reproducible finite-difference and finite-element micromagnetics, research software, 2026.";
+  "M. Zelent, M. Gołębiewski, U. Makartsou, and P. Pirro (2026). FullMag: a computational framework for reproducible finite-difference and finite-element micromagnetics [Software]. Zenodo. https://doi.org/10.5281/zenodo.24697660";
 
 export const FULLMAG_BIBTEX = `@software{fullmag_2026,
-  author = {Zelent, Mateusz and Gołebiewski, Mateusz and Makartsou, Uladzislau and Pirro, Philipp},
-  title  = {FullMag: A Computational Framework for Reproducible
-            Finite-Difference and Finite-Element Micromagnetics},
-  year   = {2026},
-  url    = {https://github.com/MateuszZelent/fullmag},
-  note   = {Research software; cite the exact release or commit used}
+  author    = {Zelent, Mateusz and Gołębiewski, Mateusz and Makartsou, Uladzislau and Pirro, Philipp},
+  title     = {{FullMag}: a computational framework for reproducible
+               finite-difference and finite-element micromagnetics},
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.24697660},
+  url       = {https://doi.org/10.5281/zenodo.24697660}
 }`;
 
 export const FULLMAG_REPOSITORY_URL = "https://github.com/MateuszZelent/fullmag";
@@ -107,7 +108,7 @@ export const FULLMAG_EXTENDED_AUTHORS: readonly ExtendedAuthor[] = [
     grantBadge: "Horizon Europe MSCA Fellow",
   },
   {
-    name: "Dr Mateusz Gołebiewski",
+    name: "Dr Mateusz Gołębiewski",
     fullName: "Mateusz Gołębiewski",
     title: "Dr",
     initials: "MG",

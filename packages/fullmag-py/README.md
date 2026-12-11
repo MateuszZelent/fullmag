@@ -192,6 +192,13 @@ with fm.ExecutionContext():
 `ExecutionContext` owns the mutable flat authoring state and restores the previous binding on exit,
 including exception paths. Entering a context does not build a mesh or start a solver.
 
+## Citing FullMag
+
+Cite [FullMag on Zenodo](https://doi.org/10.5281/zenodo.24697660) in every publication that
+uses this package or a fork. Include the package version and the solver release or commit.
+If you used a fork, cite it alongside the original FullMag software.
+[Full reference and BibTeX](https://fullmag.mzelent.pl/acknowledgements/index.html#how-to-cite-fullmag)
+
 ## Acknowledgements, EU Funding &amp; Scientific Heritage
 
 Mateusz Zelent acknowledges funding from the European Union's Horizon Europe programme under

@@ -17,6 +17,7 @@
     <a href="https://pypi.org/project/fullmag/"><img alt="PyPI fullmag" src="https://img.shields.io/badge/PyPI-pip_install_fullmag-3775A9?style=for-the-badge&amp;logo=pypi&amp;logoColor=white" /></a>
     <a href="https://fullmag.mzelent.pl/"><img alt="Public Documentation" src="https://img.shields.io/badge/Docs-fullmag.mzelent.pl-1E66F5?style=for-the-badge" /></a>
     <a href="https://fullmag.mzelent.pl/acknowledgements/index.html"><img alt="EU Horizon Europe MSCA Grant 101208951 CNMA" src="https://img.shields.io/badge/EU_Horizon_Europe-MSCA_101208951_(CNMA)-003399?style=for-the-badge" /></a>
+    <a href="https://doi.org/10.5281/zenodo.24697660"><img alt="DOI 10.5281/zenodo.24697660" src="https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24697660-1682D4?style=for-the-badge" /></a>
     <a href="LICENSE"><img alt="License GPL-3.0-or-later" src="https://img.shields.io/badge/License-GPL--3.0--or--later-40A02B?style=for-the-badge" /></a>
   </p>
 
@@ -495,22 +496,28 @@ solver, mesh, and workload scope.
 
 ## Citation and authors
 
-Until a versioned release with a persistent identifier is available, cite the repository and the
-exact commit used for the reported result (together with the installed [`fullmag`](https://pypi.org/project/fullmag/) PyPI package version when applicable):
+Cite the original FullMag software in every publication that uses it, including work based on a fork.
+Report the exact release or commit used. If you used a fork, also cite that fork and identify
+your changes in the methods section. Include the installed `fullmag` Python package version
+when applicable.
 
-> M. Zelent, M. Gołebiewski, U. Makartsou, and P. Pirro, *FullMag: a computational framework for reproducible finite-difference and finite-element micromagnetics*, research software, 2026. Repository: [github.com/MateuszZelent/fullmag](https://github.com/MateuszZelent/fullmag). Documentation: [fullmag.mzelent.pl](https://fullmag.mzelent.pl/).
+> M. Zelent, M. Gołębiewski, U. Makartsou, and P. Pirro (2026). *FullMag: a computational framework for reproducible finite-difference and finite-element micromagnetics* [Software]. Zenodo. https://doi.org/10.5281/zenodo.24697660
+
+Download the [citation metadata](CITATION.cff) or use [classic BibTeX](CITATION.bib)
+if your bibliography style does not support `@software`.
 
 <details>
 <summary><strong>BibTeX</strong></summary>
 
 ```bibtex
 @software{fullmag_2026,
-  author = {Zelent, Mateusz and Gołebiewski, Mateusz and Makartsou, Uladzislau and Pirro, Philipp},
-  title  = {FullMag: A Computational Framework for Reproducible
-            Finite-Difference and Finite-Element Micromagnetics},
-  year   = {2026},
-  url    = {https://github.com/MateuszZelent/fullmag},
-  note   = {Research software; cite the exact release or commit used}
+  author    = {Zelent, Mateusz and Gołębiewski, Mateusz and Makartsou, Uladzislau and Pirro, Philipp},
+  title     = {{FullMag}: a computational framework for reproducible
+               finite-difference and finite-element micromagnetics},
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.24697660},
+  url       = {https://doi.org/10.5281/zenodo.24697660}
 }
 ```
 
@@ -519,7 +526,7 @@ exact commit used for the reported result (together with the installed [`fullmag
 | Author | Affiliation |
 |---|---|
 | Dr Mateusz Zelent | Fachbereich Physik and Landesforschungszentrum OPTIMAS, RPTU Kaiserslautern-Landau, Germany |
-| Dr Mateusz Gołebiewski | Faculty of Physics and Astronomy, Adam Mickiewicz University, Poznań, Poland |
+| Dr Mateusz Gołębiewski | Faculty of Physics and Astronomy, Adam Mickiewicz University, Poznań, Poland |
 | Uladzislau Makartsou | Faculty of Physics and Astronomy, Adam Mickiewicz University, Poznań, Poland |
 | Prof. Philipp Pirro | Fachbereich Physik and Landesforschungszentrum OPTIMAS, RPTU Kaiserslautern-Landau, Germany |
 
