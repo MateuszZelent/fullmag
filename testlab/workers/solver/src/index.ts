@@ -15,6 +15,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
 import {
+  hasEnergyRatioAssertion,
   isSafeRelativePath,
   type BuildIdentitySnapshot,
   type ExecutionLane,
@@ -632,6 +633,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
       TESTLAB_PACKAGE_DIR: ctx.packageDir,
       TESTLAB_FIXTURES_DIR: path.join(ctx.packageDir, "fixtures"),
       TESTLAB_SCENARIO_ID: assignment.scenario_id,
+      ...(hasEnergyRatioAssertion(assignment.manifest.assertions) ? { FULLMAGVALID_ENERGY_RATIO: "1" } : {}),
       TESTLAB_VERSION_ID: assignment.version_id,
       TESTLAB_ATTEMPT_ID: assignment.attempt_id,
       TESTLAB_TARGET_EXECUTION_ID: targetExecutionId,

@@ -35,6 +35,7 @@ it("attributes a runtime solver's binary to its executed stages even when a diff
       const out = mkdtempSync(path.join(root, "attempt-"));
       const receipt = { run_id: "native-run", resolved_lane: "fdm_cpu", build_identity: recorded };
       writeFileSync(path.join(root, "scenario.py"),
+        "import os\nassert os.environ.get('FULLMAGVALID_ENERGY_RATIO') == " + (recorded ? "'1'" : "None") + "\n" +
         "from pathlib import Path\nPath('fullmag_execution.json').write_text(" + JSON.stringify(JSON.stringify(receipt)) + ")\n");
       const noop = async () => {};
       const result = await adapter.executeAttempt({
@@ -42,6 +43,9 @@ it("attributes a runtime solver's binary to its executed stages even when a diff
         assignment: {
           attempt_id: "attempt", scenario_id: "scenario", version_id: "v1", requested_profile: "solver-cpu",
           environment: { capabilities: [] }, evidence_tier: tier, target_checkout: "selected-checkout",
+          manifest: { assertions: recorded ? [{
+            kind: "numeric.close", actual: { artifact: "observables.json", field: "energy_ratio_R" },
+          }] : [] },
         },
         provisionFullmagCheckout: async () => ({
           checkoutId: "selected-checkout", commitSha: provisionedBuild.git_commit, targetUrl: "http://backend",
@@ -808,11 +812,13 @@ with tempfile.TemporaryDirectory() as td:
     ser = json.loads((out_dir / "series.json").read_text(encoding="utf-8"))
     exe = json.loads((out_dir / "fullmag_execution.json").read_text(encoding="utf-8"))
     assert obs["stages_executed"] == 2, obs
-    assert abs(obs["energy_ratio_R"] - 1e-8) < 1e-12, obs
+    # Generic runs have no energy-ratio requirement or independent protocol evidence.
+    assert "energy_ratio_R" not in obs, obs
+    assert len(ser["stage_boundaries"]) == 2, ser
     assert len(ser["x"]) >= 3 and "e_total" in ser["channels"], ser
     assert exe["provenance_verified"] is True, exe
     assert exe["resolved_lane"] == "fdm_cpu", exe
-    assert exe["fidelity_status"] == "verified", exe
+    assert exe["fidelity_status"] == "not_applicable", exe
     # Regression B: Native solver run_id from output-storage.json MUST propagate as target_execution_id & run_id!
     assert exe["target_execution_id"] == "py-native-123456-1", exe
     assert exe["run_id"] == "py-native-123456-1", exe

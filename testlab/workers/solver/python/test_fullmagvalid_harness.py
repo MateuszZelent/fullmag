@@ -1,5 +1,6 @@
 """Regression checks for the native evidence consumed by the FullMagValid worker."""
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -36,6 +37,196 @@ def write_records(root, metadata, receipt):
         (root / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
     if receipt is not None:
         (root / "output-storage.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+
+class EnergyRatioEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        direction = (1., 0., 0.1)
+        m = [v / math.hypot(*direction) for v in direction]
+        self.stages = []
+        self.plans = []
+        self.steps = []
+        self.ids = ["py-10-1", "py-10-2"]
+        for i, alpha in enumerate((1., 0.)):
+            mag = SimpleNamespace(name="film", geometry=SimpleNamespace(size=(32e-9, 20e-9, 6e-9)),
+                                  material=SimpleNamespace(alpha=alpha, Ms=1e6, A=1e-11, Ku1=1e6, anisU=(0, 0, 1)),
+                                  m0=SimpleNamespace(value=direction))
+            problem = SimpleNamespace(magnets=[mag], energy=[type("Exchange", (), {})()])
+            self.reset = (SimpleNamespace(object_id="film", region_id=None, initializer=mag.m0),)
+            self.stages.append(SimpleNamespace(stage_id=f"run_{i}", problem=problem,
+                                               default_until_seconds=1e-9, magnetization_assignments=self.reset if i else ()))
+            material = {"damping": alpha, "saturation_magnetisation": 1e6, "exchange_stiffness": 1e-11,
+                        "uniaxial_anisotropy_ku1": 1e6, "anisotropy_axis": [0., 0., 1.]}
+            self.plans.append({"backend_plan": {"kind": "fdm", "material": material,
+                                                "enable_exchange": True, "enable_demag": False}})
+            self.steps.append([
+                dict(time=0., e_total=-1e-19, mx=m[0], my=m[1], mz=m[2]),
+                dict(time=1e-9, e_total=-2e-19 if not i else -1e-19 + 1e-27, mx=0., my=0., mz=1.),
+            ])
+
+    def execute(self, *, require_ratio=True, hook=None):
+        fixture = self
+
+        class Simulation:
+            def __init__(self, _):
+                pass
+
+            def run(self, *, until, output_dir):
+                root = Path(output_dir)
+                index = int(root.name[-1])
+                meta, receipt = native_records(root, run_id=fixture.ids[index], gpu=None)
+                meta["execution_plan"] = fixture.plans[index]
+                if fixture.plans[index].get("backend_plan", {}).get("kind") == "fem":
+                    native = meta["execution_provenance"]
+                    native["execution_engine"] = "fem_cpu_native"
+                    native["execution_resolution"]["resolved_execution"]["backend"] = "fem"
+                write_records(root, meta, receipt)
+                return SimpleNamespace(status="completed", output_dir=output_dir, steps=fixture.steps[index])
+
+        env = {"FULLMAGVALID_ENERGY_RATIO": "1"} if require_ratio else {}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, env, clear=True):
+            output = execute_captured_study(
+                fm_module=SimpleNamespace(Simulation=Simulation), captured_stages=self.stages,
+                workspace_problem=None, script_globals={"compute_observables": hook}, out_dir=tmp, spec={},
+            )
+            execution = json.loads(output.read_text())
+            obs = json.loads((output.parent / "observables.json").read_text())
+            series = json.loads((output.parent / "series.json").read_text())
+        return execution, obs, series
+
+    def assert_rejected(self, check_id, **kwargs):
+        execution, obs, _ = self.execute(**kwargs)
+        self.assertEqual(execution["fidelity_status"], "diverged")
+        self.assertIn(check_id, {c["check_id"] for c in execution["fidelity_checks"] if not c["passed"]})
+        self.assertNotIn("energy_ratio_R", obs)
+
+    def test_independent_measurements_and_both_sides_of_the_reset_are_retained(self):
+        execution, obs, series = self.execute()
+        self.assertEqual(execution["fidelity_status"], "verified")
+        self.assertAlmostEqual(obs["energy_ratio_R"], 1e-8, delta=1e-15)
+        self.assertEqual(obs["dE0"], obs["E2_1"] - obs["E2_0"])
+        self.assertEqual(obs["dE1"], obs["E1_1"] - obs["E1_0"])
+        left, right = series["stage_boundaries"]
+        self.assertEqual([left["run_id"], right["run_id"]], self.ids)
+        self.assertEqual(left["end"]["e_total"], obs["E1_1"])
+        self.assertEqual(right["start"]["e_total"], obs["E2_0"])
+        self.assertEqual(right["start"]["time"], 0.)
+        self.assertNotEqual(left["end"]["mz"], right["start"]["mz"])
+
+    def test_unrelated_multistage_runs_never_self_certify(self):
+        execution, obs, _ = self.execute(require_ratio=False)
+        self.assertEqual(execution["fidelity_status"], "not_applicable")
+        self.assertNotIn("energy_ratio_R", obs)
+
+    def test_must_have_exactly_two_distinct_native_runs(self):
+        self.ids[1] = self.ids[0]
+        self.assert_rejected("energy_ratio_runs")
+        self.stages.pop()
+        self.assert_rejected("energy_ratio_stages")
+        self.stages.extend([self.stages[0], self.stages[0]])
+        self.assert_rejected("energy_ratio_stages")
+
+    def test_checks_native_and_authored_damping_independently(self):
+        self.plans[1]["backend_plan"]["material"]["damping"] = 1.
+        self.assert_rejected("stage_2_alpha")
+        self.plans[1] = {}
+        self.assert_rejected("stage_2_alpha")
+        self.stages[0].problem.magnets[0].material.alpha = 0.
+        self.assert_rejected("stage_1_alpha")
+
+    def test_imported_uniform_texture_is_the_same_direction_as_the_catalog_initializer(self):
+        preset = SimpleNamespace(preset_kind="uniform", params={"direction": [1., 0., 0.1]})
+        for stage in self.stages:
+            stage.problem.magnets[0].m0 = preset
+        self.reset[0].initializer = preset
+        self.assertEqual(self.execute()[0]["fidelity_status"], "verified")
+        preset.preset_kind = "vortex"
+        self.assert_rejected("stage_1_m0")
+
+    def test_native_fem_material_fields_and_nonuniform_parameters(self):
+        for stage in self.plans:
+            plan = stage["backend_plan"]
+            material = plan["material"]
+            plan["kind"] = "fem"
+            material["uniaxial_anisotropy"] = material.pop("uniaxial_anisotropy_ku1")
+        self.assertEqual(self.execute()[0]["fidelity_status"], "verified")
+        self.plans[0]["backend_plan"]["ms_element_field"] = [800e3, 1e6]
+        self.assert_rejected("stage_1_model")
+
+    def test_nonfinite_difference_is_not_a_valid_zero_drift(self):
+        self.steps[0][0]["e_total"] = 1e308
+        self.steps[1][0]["e_total"] = 1e308
+        self.steps[1][-1]["e_total"] = -1e308
+        self.assert_rejected("energy_ratio_finite")
+
+    def test_wrong_material_geometry_or_extra_physics_cannot_certify_the_benchmark(self):
+        magnet = self.stages[1].problem.magnets[0]
+        plan = self.plans[1]["backend_plan"]
+        for obj, field, value in (
+            (vars(magnet.geometry), "size", (128e-9, 128e-9, 4e-9)),
+            (vars(magnet.material), "Ms", 8e5),
+            (vars(magnet.material), "A", 13e-12),
+            (vars(magnet.material), "Ku1", 5e5),
+            (vars(magnet.material), "anisU", (1, 0, 0)),
+            (plan["material"], "uniaxial_anisotropy_ku1", 0.),
+            (plan["material"], "alpha_field", [0.1]),
+            (plan, "enable_demag", True),
+            (plan, "enable_exchange", False),
+        ):
+            with self.subTest(field=field), patch.dict(obj, {field: value}):
+                self.assert_rejected("stage_2_model")
+        for field in ((0., 0., 1.), (0.,), None):
+            with self.subTest(field=field):
+                self.stages[1].problem.energy[1:] = [type("Zeeman", (), {"B": field})()]
+                self.assert_rejected("stage_2_field")
+        self.stages[1].problem.energy[1:] = []
+        plan["external_field"] = [0., 0., 0.1]
+        self.assert_rejected("stage_2_field")
+
+    def test_extra_action_and_reset_of_another_magnet_are_not_the_protocol(self):
+        self.stages.insert(1, SimpleNamespace(action="relax"))
+        self.assert_rejected("energy_ratio_stages")
+        self.stages.pop(1)
+        self.reset[0].object_id = "other"
+        self.assert_rejected("stage_2_reset")
+
+    def test_explicit_reset_must_match_authored_and_measured_magnetization(self):
+        self.stages[1].magnetization_assignments = ()
+        self.assert_rejected("stage_2_reset")
+        self.stages[1].magnetization_assignments = self.reset
+        self.stages[1].problem.magnets[0].m0.value = (0., 0., 1.)
+        self.assert_rejected("stage_2_m0")
+        self.stages[1].problem.magnets[0].m0.value = (1., 0., 0.1)
+        self.steps[1][0].update(mx=0., my=0., mz=1.)
+        self.assert_rejected("stage_2_m0")
+        self.steps[0][0].pop("mx")
+        self.assert_rejected("stage_1_m0")
+
+    def test_incomplete_nonfinite_misordered_and_truncated_measurements(self):
+        start, end = self.steps[1]
+        for case in ([start], [dict(start, time=1e-15), end], [start, dict(end, time=0.9e-9)],
+                     [start, dict(end, time=math.nan)], [start, dict(start), end],
+                     [start, dict(end, e_total=math.inf)], [start, {"time": 1e-9}]):
+            with self.subTest(case=case):
+                self.steps[1] = case
+                self.assert_rejected("stage_2_samples")
+
+    def test_rejects_missing_dissipation_numerical_noise_and_increase(self):
+        for energy in (-1e-19, -1e-19 - 1e-33, -0.5e-19):
+            with self.subTest(energy=energy):
+                self.steps[0][-1]["e_total"] = energy
+                self.assert_rejected("energy_ratio_dissipation")
+
+    def test_postprocessing_cannot_fabricate_an_accepted_ratio(self):
+        self.steps[1][0]["e_total"] *= 2.
+        self.assert_rejected("stage2_initial_energy_reset", hook=lambda results: {"energy_ratio_R": 0.})
+
+    def test_large_undamped_drift_is_returned_for_the_separate_numeric_gate(self):
+        self.steps[1][-1]["e_total"] = -1.5e-19
+        execution, obs, _ = self.execute(hook=lambda results: {"energy_ratio_R": 0., "dE0": 0.})
+        self.assertEqual(execution["fidelity_status"], "verified")
+        self.assertAlmostEqual(obs["energy_ratio_R"], 0.5)
+        self.assertEqual(obs["dE0"], obs["E2_1"] - obs["E2_0"])
 
 
 class NativeStageEvidenceTests(unittest.TestCase):
@@ -138,6 +329,20 @@ class NativeStageEvidenceTests(unittest.TestCase):
         record = _read_native_stage_provenance(SimpleNamespace(output_dir=selected), old)
         self.assertEqual((record["run_id"], record["device"]), ("py-20-2", "cpu"))
         self.assertIsNone(record["gpu_uuid"])
+
+    def test_managed_zarr_metadata_requires_the_matching_run_receipt(self):
+        metadata, receipt = native_records(self.root)
+        write_records(self.root, None, receipt)
+        (self.root / "artifacts").mkdir()
+        write_records(self.root / "artifacts", metadata, None)
+        result = SimpleNamespace(output_dir=self.root)
+        self.assertIsNone(_read_native_stage_provenance(result)["device"])
+        (self.root / "fullmag-run.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(_read_native_stage_provenance(result)["gpu_uuid"], GPU_B)
+        receipt["resolved"]["run_id"] = "another"
+        write_records(self.root, None, receipt)
+        with self.assertRaises(RuntimeError):
+            _read_native_stage_provenance(result)
 
     def test_mismatched_nonterminal_or_incomplete_storage_cannot_verify_a_run(self):
         for fault in ("run", "path", "state", "missing_receipt", "missing_metadata_identity"):
