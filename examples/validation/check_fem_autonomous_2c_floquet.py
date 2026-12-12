@@ -85,9 +85,7 @@ def uniform_generator(m, h, h_k, j, sot, spectrum):
     else:
         eta = 1.6 * factor / (5.0 - 3.0 * m[2])
         torque = eta * second
-        derivative = eta * (
-            d_second + (3.0 / (5.0 - 3.0 * m[2])) * np.outer(second, axis)
-        )
+        derivative = eta * (d_second + (3.0 / (5.0 - 3.0 * m[2])) * np.outer(second, axis))
     raw = torque - llgs.GAMMA * mix @ h
     common = derivative + llgs.GAMMA * (skew3(h) - np.outer(mix[:, 2], h_k * axis))
     slopes = common - llgs.GAMMA * spectrum[:, None, None] * mix
@@ -138,9 +136,7 @@ def uniform_multipliers(path, omega, j, sot, hk, exchange, hx=0.0):
     leak = float(np.max(np.abs(m0 @ v)))
     require(leak < 1e-8, "perturbations left the tangent plane")
     values = np.linalg.eigvals(basis.T @ v).ravel()
-    require(
-        min(abs(values - 1.0)) < 1e-7, "missing unit multiplier in direct propagation"
-    )
+    require(min(abs(values - 1.0)) < 1e-7, "missing unit multiplier in direct propagation")
     return values[np.argsort(-abs(values))], leak
 
 
@@ -154,7 +150,11 @@ def matched_distance(observed, reference):
 
 def reference_spectrum(j, sot, hk, exchange, hx, mz, propagate):
     direct_error = leak = None
-    if hx:
+    if exchange.shape == (3 * len(hk), 3 * len(hk)):
+        reference, motion, path, ratio, _ = llgs.finite_demag_reference(exchange, hk, j)
+        exact, leak = reference.direct(path, motion, ratio)
+        w = ratio * llgs.FREQ_SCALE
+    elif hx:
         path, w, _ = llgs.tilted_cone(hx, j)
         exact, leak = uniform_multipliers(path, w, j, sot, hk, exchange, hx)
     else:
@@ -188,8 +188,7 @@ def compare_spectrum(record, exact, omega):
     phase = int(np.argmin(abs(values - 1.0)))
     distance = abs(values[phase] - 1.0)
     require(
-        distance <= 1.0e-6
-        and abs(analysis["goldstone_multiplier_distance"] - distance) < 1.0e-12,
+        distance <= 1.0e-6 and abs(analysis["goldstone_multiplier_distance"] - distance) < 1.0e-12,
         "neutral phase multiplier absent or mislabeled",
     )
     error = matched_distance(values, exact[: len(values)])
@@ -200,9 +199,7 @@ def compare_spectrum(record, exact, omega):
     reference_phase = np.argmin(abs(exact - 1.0))
     transverse = float(np.max(abs(np.delete(values, phase))))
     expected = float(np.max(abs(np.delete(exact, reference_phase))))
-    require(
-        abs(transverse - expected) < 2.0e-6, "the transverse radius is inconsistent"
-    )
+    require(abs(transverse - expected) < 2.0e-6, "the transverse radius is inconsistent")
     growth = float(np.max(np.delete(rates.real, phase)))
     resolution = analysis["growth_sign_resolution_per_s"]
     if abs(expected - 1.0) > 2.0e-6:
@@ -224,9 +221,7 @@ def check_2c_floquet(folder, *, check_source=True):
     if check_source:
         llgs.check_autonomous_2c(folder)
     (store,) = folder.glob("stages/*/nonlinear_auto_oscillator.zarr")
-    info = json.loads((store / "auto_oscillator_manifest.json").read_bytes())[
-        "provenance"
-    ]
+    info = json.loads((store / "auto_oscillator_manifest.json").read_bytes())["provenance"]
     plan = json.loads((store / "resolved_fem_orbit_plan.json").read_bytes())
     mask, _, ex, hk, sot, _, _, hx = llgs.check_plan(plan, info)
     lines = (store / "points.jsonl").read_bytes().splitlines(keepends=True)
@@ -261,17 +256,14 @@ def check_2c_floquet(folder, *, check_source=True):
             and spec["source_current_density_a_per_m2"] == j
             and spec["dc_torque_linearized"] is True
             and spec["source_phase_samples_sha256"] == rec["phase_samples_sha256"]
-            and spec["source_point_certificate_sha256"]
-            == hashlib.sha256(line).hexdigest()
+            and spec["source_point_certificate_sha256"] == hashlib.sha256(line).hexdigest()
             and spec["source_angular_frequency_rad_s"]
             == spec["pump_angular_frequency_rad_s"]
             == omega
             and spec["source_relative_llgs_residual"] == rec["relative_llgs_residual"]
             and spec["modulation_q_rad_per_m"] == [0.0, 0.0, 0.0]
             and spec["fixed_pump_phase_rad"] is None
-            and spec["pump_rf_cos_a_per_m"]
-            == spec["pump_rf_sin_a_per_m"]
-            == [0.0, 0.0, 0.0],
+            and spec["pump_rf_cos_a_per_m"] == spec["pump_rf_sin_a_per_m"] == [0.0, 0.0, 0.0],
             "2C spectrum belongs to another point, current, orbit or drive",
         )
         a = spec["analysis"]
@@ -285,8 +277,7 @@ def check_2c_floquet(folder, *, check_source=True):
             and a["hill_harmonics"] + 1 == a["refinement_hill_harmonics"]
             and a["complex_matrix_dimension"]
             == 2 * sum(mask) * (2 * a["refinement_hill_harmonics"] + 1)
-            and a["field_evaluations"]
-            == (1 + 4 * sum(mask)) * a["operator_phase_count"],
+            and a["field_evaluations"] == (1 + 4 * sum(mask)) * a["operator_phase_count"],
             "incomplete 2C variational certificate",
         )
         frames = llgs.read_frames(store, info, i, rec, mask)

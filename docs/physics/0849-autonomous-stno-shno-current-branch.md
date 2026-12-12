@@ -627,6 +627,34 @@ z `artifacts/` dla pojedynczego etapu lub z podkatalogu `stages/`
 dla źródła Floqueta. W obu przypadkach skrypt sprawdza jego ścieżkę
 w `fullmag-run.json`.
 
+### 8.7. Skończona próbka z polem demagnetyzacji
+
+Przykład `fem_autonomous_2c_cpp_demag.py` rozwiązuje LLGS dla
+warstwy o wymiarach 8 × 8 × 2 nm w obszarze obliczeniowym
+20 × 20 × 10 nm. Uwzględnia rzeczywistą anizotropię jednoosiową
+z polem 386 kA/m i potencjał o zerowym śladzie na zewnętrznym brzegu.
+Wartość 40 kA/m służy wyłącznie do wyboru prądu i częstości startowej.
+Właściwy operator obejmuje wymianę P1 oraz potencjał P2 od magnetyzacji
+we wszystkich dziesięciu węzłach warstwy. W części magnetycznej jest
+12 z 76 tetraedrów. Po narzuceniu warunku Dirichleta pozostaje
+85 niewiadomych potencjału. Korygujemy dziewięć harmonicznych
+i częstość, łącznie 381 niewiadomych, na 37 fazach. Warunki odbioru
+sprawdzamy na 75 fazach.
+
+Skrypt odniesienia wylicza brzeg z krotności ścian i sprawdza oznaczenia
+z siatki. Niezależnie składa macierze potencjału, źródła i słabej
+rekonstrukcji pola. Kontroluje równanie Poissona, samosprzężoność
+w metryce objętości i znak energii. Współrzędne kartezjańskie na półkuli
+północnej i warunek zerowej średniej składowej poprzecznej w pierwszej
+fazie pozwalają wyznaczyć cały okres bez dostępu do natywnych
+współczynników orbity. Porównanie dopuszcza jedno wspólne przesunięcie
+fazy. Dla stabilności całkujemy pełne LLGS wraz z 20 niezależnymi
+zaburzeniami stycznymi. Próg bilansu mocy jest taki sam jak w §8.6.
+
+To sprawdzenie dotyczy dyskretyzacji na małej, ustalonej siatce.
+Nie określa błędu względem otwartej przestrzeni ani zbieżności przy
+zwiększaniu obszaru powietrza.
+
 ## 9. Ograniczenia i prace odroczone
 
 (limitations)=
@@ -711,3 +739,8 @@ w `fullmag-run.json`.
 | native-off-grid-terms | backends/fem/tests/frequency_domain/autonomous_orbit_contract.cpp + test_local_off_grid_llgs_and_conservative_power | Rozdziela defekt lokalnego ruchu i niezbilansowaną pracę w zachowawczym polu. | FEM CPU | §2.2 i §2.5 |
 | reference-off-grid-terms | packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py + test_off_grid_certificate_separates_local_motion_and_conservative_power | Odtwarza test składowych stycznych w referencji NumPy. | Python CPU | §2.2 i §2.5 |
 | native-target-nodes | examples/validation/check_fem_autonomous_2c.py + check_torque_support | Porównuje stabilny identyfikator oraz maski z elementami magnetycznymi. | FEM CPU | §2.2 i §2.5 |
+| native-cpp-demag | examples/validation/fem_autonomous_2c_cpp_demag.py + study | Rozwiązuje cykl CPP z polem demagnetyzacji w skończonym obszarze. | FEM CPU | kwalifikacja §8.7 |
+| native-finite-operators | examples/validation/_fem_p1_p2_reference.py + assemble | Składa wymianę i pole magnetostatyczne z potencjału P2, kontroluje znak energii. | FEM CPU | kwalifikacja §8.7 |
+| native-finite-collocation | examples/validation/_fem_autonomous_2c_demag.py + collocation | Wyznacza nieliniową orbitę w kartezjańskich współrzędnych poprzecznych. | FEM CPU | kwalifikacja §8.7 |
+| native-finite-time | examples/validation/_fem_autonomous_2c_demag.py + direct | Całkuje stan i wszystkie styczne perturbacje na pełnym okresie. | FEM CPU | kwalifikacja §8.7 |
+| native-finite-check | packages/fullmag-py/tests/test_fem_p1_p2_reference.py + test_cartesian_reference_matches_an_exact_attracting_cycle | Porównuje monodromię ze znanym cyklem przyciągającym. | FEM CPU | kwalifikacja §8.7 |

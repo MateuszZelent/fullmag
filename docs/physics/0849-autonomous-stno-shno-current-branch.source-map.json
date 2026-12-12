@@ -56,7 +56,11 @@
         "native-dc-model",
         "native-dc-torque",
         "native-auto-plan",
-        "native-target-nodes"
+        "native-target-nodes",
+        "native-cpp-demag",
+        "native-finite-operators",
+        "native-finite-time",
+        "native-finite-check"
       ]
     },
     {
@@ -144,7 +148,8 @@
         "native-weak-case",
         "native-tilt-reference",
         "native-phase-local",
-        "native-local-check"
+        "native-local-check",
+        "native-finite-collocation"
       ]
     },
     {
@@ -945,6 +950,36 @@
       "path": "examples/validation/check_fem_autonomous_2c.py",
       "symbol": "check_torque_support",
       "responsibility": "Porównuje stabilny identyfikator oraz maski z elementami magnetycznymi."
+    },
+    {
+      "id": "native-cpp-demag",
+      "path": "examples/validation/fem_autonomous_2c_cpp_demag.py",
+      "symbol": "study",
+      "responsibility": "Rozwiązuje cykl CPP z polem demagnetyzacji w skończonym obszarze."
+    },
+    {
+      "id": "native-finite-operators",
+      "path": "examples/validation/_fem_p1_p2_reference.py",
+      "symbol": "assemble",
+      "responsibility": "Składa wymianę i pole magnetostatyczne z potencjału P2, kontroluje znak energii."
+    },
+    {
+      "id": "native-finite-collocation",
+      "path": "examples/validation/_fem_autonomous_2c_demag.py",
+      "symbol": "collocation",
+      "responsibility": "Wyznacza nieliniową orbitę w kartezjańskich współrzędnych poprzecznych."
+    },
+    {
+      "id": "native-finite-time",
+      "path": "examples/validation/_fem_autonomous_2c_demag.py",
+      "symbol": "direct",
+      "responsibility": "Całkuje stan i wszystkie styczne perturbacje na pełnym okresie."
+    },
+    {
+      "id": "native-finite-check",
+      "path": "packages/fullmag-py/tests/test_fem_p1_p2_reference.py",
+      "symbol": "test_cartesian_reference_matches_an_exact_attracting_cycle",
+      "responsibility": "Porównuje monodromię ze znanym cyklem przyciągającym."
     }
   ],
   "public_api": {

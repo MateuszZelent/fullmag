@@ -1,6 +1,6 @@
 """Independent LLGS, P1 exchange, power and period checks for the 2C examples.
 
-Run with a completed native CPP, graded CPP, tilted CPP or SOT .zarr result.
+Run with a completed native CPP, graded CPP, tilted CPP, finite demag or SOT .zarr result.
 The reference solves for an axial steady rotation or shoots a noncircular
 orbit in a transverse bias. A separate initial-value solve checks a full turn.
 """
@@ -88,7 +88,12 @@ def gilbert(m, h, j, sot):
 
 
 def field(m, exchange, hk, hx=0.0):
-    h = exchange @ m
+    if exchange.shape[1] == 3 * m.shape[-2]:
+        # In the finite demag problem this is the full vector operator
+        # (P1 exchange plus the P2 negative-gradient recovery).
+        h = (m.reshape(*m.shape[:-2], -1) @ exchange.T).reshape(m.shape)
+    else:
+        h = exchange @ m
     h[..., 0] += hx
     h[..., 2] += BIAS + hk * m[..., 2]
     return h
@@ -255,17 +260,32 @@ def phase_residual(frames, omega, j, sot, hk, exchange, v, hx=0.0):
     return float(defect), float(loss), float(pump), float(imbalance)
 
 
+def finite_demag_reference(exchange, hk, j):
+    """Solve the finite non-axial specimen without a native seed."""
+    if __package__:
+        from . import _fem_autonomous_2c_demag as reference
+    else:
+        import _fem_autonomous_2c_demag as reference
+
+    def motion(m):
+        return gilbert(m, field(m, exchange, hk), j, False)[0] / FREQ_SCALE
+
+    path, ratio, error = reference.collocation(motion, len(hk))
+    return reference, motion, path, ratio, error
+
+
 def compare_point(
     frames, omega, j, sot, hk, exchange, v, *, gradient=False, propagate=False, hx=0.0
 ):
     axis = float(np.mean(frames[..., 2]))
+    demag = exchange.shape == (3 * len(v), 3 * len(v))
     if sot:
         u0, j0, w0 = sot_solution()
         require(
             abs(j / j0 - 1) < 1e-12 and abs(axis - u0) < 2e-7 and abs(omega / w0 - 1) < 2e-7,
             "SOT signs or field-like frequency shift differ from the analytic cone",
         )
-    elif gradient or hx:
+    elif gradient or hx or demag:
         u0 = math.cos(math.pi / 6)
         require(abs(j / current_cpp(u0) - 1) < 1e-12, "wrong CPP current")
     else:
@@ -278,7 +298,12 @@ def compare_point(
     # Relative phases, orbit shapes and amplitudes are part of the prediction.
     phases = math.tau * np.arange(len(frames)) / len(frames)
     reference_path = None
-    if hx:
+    if demag:
+        reference, _, traj, ratio, independent_defect = finite_demag_reference(exchange, hk, j)
+        reference_path = reference.align(traj, frames)
+        independent = reference_path(phases)
+        expected = ratio * FREQ_SCALE
+    elif hx:
         reference_path, expected, independent_defect = shooting_reference(hx, j, frames[0, 0])
         independent = reference_path(phases)
         require(np.ptp(frames[:, 0, 2]) > 0.07, "tilted field must produce a noncircular orbit")
@@ -289,7 +314,8 @@ def compare_point(
     maximum_m = float(np.max(np.linalg.norm(frames - independent, axis=-1)))
     spatial = float(np.max(np.ptp(frames, axis=1)))
     require(
-        (spatial > 1e-6 if gradient else spatial < 1e-7), f"unexpected spatial profile: {spatial}"
+        (spatial > 1e-6 if gradient or demag else spatial < 1e-7),
+        f"unexpected spatial profile: {spatial}",
     )
     require(
         maximum_m < 2e-6 and abs(omega / expected - 1) < 2e-6,
@@ -345,19 +371,22 @@ def check_torque_support(torque, mask, markers, *, sot):
 def check_plan(plan, info):
     stage = info["active_stage_id"]
     require(
-        stage in {"cpp_branch", "cpp_gradient", "cpp_tilted", "sot_anchor"},
+        stage in {"cpp_branch", "cpp_gradient", "cpp_tilted", "cpp_demag", "sot_anchor"},
         "unexpected autonomous example",
     )
     hx = 8e3 if stage == "cpp_tilted" else 0.0
+    demag = stage == "cpp_demag"
     sot = stage == "sot_anchor"
     gradient = stage == "cpp_gradient"
     j0 = (
-        sot_solution()[1] if sot else current_cpp(math.cos(math.pi / 6) if gradient or hx else 0.25)
+        sot_solution()[1]
+        if sot
+        else current_cpp(math.cos(math.pi / 6) if gradient or hx or demag else 0.25)
     )
     require(
         plan["time_stage"]["active_stage_id"] == stage
         and plan["enable_exchange"] is True
-        and plan["enable_demag"] is False
+        and plan["enable_demag"] is demag
         and plan["fe_order"] == 1
         and plan["precision"] == "double"
         and plan["use_consistent_mass"] is False
@@ -382,6 +411,14 @@ def check_plan(plan, info):
         "magnetic node count disagrees with mesh",
     )
     hk = (-4.0e4 if sot else 4.0e4) * (1.0 + (0.01 if gradient else 0.0) * x / (8e-9))
+    if demag:
+        if __package__:
+            from ._fem_autonomous_2c_demag import operators
+        else:
+            from _fem_autonomous_2c_demag import operators
+
+        ex = operators(mesh, MS, AEX, ids, v, ex)
+        hk = np.full(len(v), 3.86e5)
     ku = np.asarray(material["ku_field"])[ids] if gradient else material["uniaxial_anisotropy"]
     require(
         np.allclose(ku, 0.5 * MU0 * MS * hk, rtol=2e-12, atol=0.0),
@@ -486,7 +523,8 @@ def check_turns(records, brackets, branch):
     return {turn}
 
 
-def check_history(records, branch, *, tilted=False):
+def check_history(records, branch, *, tilted=False, demag=False):
+    phase_count = 37 if demag else 25 if tilted else 9
     kinds = (
         ["first_current_anchor", "second_current_anchor"] + ["palc_corrector"] * 16
         if branch
@@ -518,8 +556,8 @@ def check_history(records, branch, *, tilted=False):
             "inconsistent signed current or branch order",
         )
         require(
-            p["phase_samples"] == (25 if tilted else 9)
-            and p["validation_samples"] == (51 if tilted else 19)
+            p["phase_samples"] == phase_count
+            and p["validation_samples"] == 2 * phase_count + 1
             and p["fundamental_period_verified"] is True
             and 0 <= p["relative_llgs_residual"] <= 1e-8
             and 0 <= p["projected_residual"] <= (1e-11 if branch else 1e-10)
@@ -540,20 +578,14 @@ def check_palc_metric(records, frames, volume):
     """Reconstruct the physical secants from all saved spins, starting at +z."""
     samples = np.asarray(frames)
     n = samples.shape[1]
-    require(
-        samples.shape == (len(records), n, len(volume), 3), "incomplete PALC phase data"
-    )
+    require(samples.shape == (len(records), n, len(volume), 3), "incomplete PALC phase data")
     # The orientation of the two tangent axes at +z cancels in scalar
     # products. The Lambert radius is sqrt(2*(1-m_z)).
     normal = 1.0 + samples[..., 2]
-    require(
-        np.min(normal) > 1e-10, "cannot reconstruct the orbit chart at the antipode"
-    )
+    require(np.min(normal) > 1e-10, "cannot reconstruct the orbit chart at the antipode")
     q = samples[..., :2] * np.sqrt(2.0 / normal)[..., None]
     phase = np.arange(n) * math.tau / n
-    basis = np.stack(
-        (np.ones(n), math.sqrt(2) * np.cos(phase), math.sqrt(2) * np.sin(phase))
-    )
+    basis = np.stack((np.ones(n), math.sqrt(2) * np.cos(phase), math.sqrt(2) * np.sin(phase)))
     coefficients = np.einsum("mt,ptsc->pmsc", basis, q) / n
     require(
         np.max(np.abs(q - np.einsum("mt,pmsc->ptsc", basis, coefficients))) < 1e-8,
@@ -565,9 +597,7 @@ def check_palc_metric(records, frames, volume):
     scaled = (coefficients * w[None, None, :, None]).reshape(len(records), -1)
     omega = np.asarray([p["angular_frequency_rad_s"] for p in records])
     current = np.asarray([p["current_density_a_per_m2"] for p in records])
-    state = np.column_stack(
-        (scaled, omega / max(omega[:2]), current / max(abs(current[:2])))
-    )
+    state = np.column_stack((scaled, omega / max(omega[:2]), current / max(abs(current[:2]))))
     increments = np.diff(state, axis=0)
     distance = np.linalg.norm(increments, axis=1)
     steps = np.asarray([p["accepted_arc_step"] for p in records[1:]])
@@ -643,7 +673,7 @@ def check_autonomous_2c(folder):
         "incomplete branch",
     )
     records = [json.loads(line) for line in lines]
-    check_history(records, branch, tilted=bool(hx))
+    check_history(records, branch, tilted=bool(hx), demag=info["active_stage_id"] == "cpp_demag")
     require(abs(records[0]["current_density_a_per_m2"] / j0 - 1) < 1e-12, "wrong first current")
     for metric, field_name in (
         ("relative_llgs_residual", "relative_llgs_residual"),
