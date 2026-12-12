@@ -4,8 +4,8 @@ status: implemented
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
-last_updated: 2026-11-26
-reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
+last_updated: 2026-12-12
+reviewed_revision: eba164348cbbba34bd65b6484a5f83444b19bffc
 source_of_truth: docs/physics/0600-periodic-boundary-conditions.md
 ---
 
@@ -110,9 +110,25 @@ axes. For the magnetization:
 where $L_d$ is the period length along direction $d$. For linear spin-wave eigenmodes and
 frequency-domain dispersion studies with non-zero Bloch wavevector $\mathbf{k}$, `fm.FloquetBC`
 generalizes the seam identification to the phase-twisted Bloch law
-$\delta\mathbf{m}(\mathbf{r} + L_d\hat{\mathbf{e}}_d) = e^{\mathrm{i} k_d L_d}\delta\mathbf{m}(\mathbf{r})$
-(including single-$k$ GPU Floquet eigensolves; see
-{ref}`numerical-methods-performance-fem-spectral-multiphysics`).
+$\delta\mathbf{m}(\mathbf{r} + L_d\hat{\mathbf{e}}_d) = e^{-\mathrm{i} k_d L_d}\delta\mathbf{m}(\mathbf{r})$.
+
+### Floquet eigenmodes on FEM GPU
+
+For dynamic demagnetization, use strict FP64, first-order (P1) elements,
+matched periodic faces, the full $2\times2$ spin-wave operator and a
+Poisson airbox. Select the GPU explicitly or through a runtime override.
+
+- Supply one nonzero wave vector or a `KPath` of finite vectors with
+  at least one nonzero point.
+- Target the mode nearest a positive frequency or choose a window with
+  $0 \le f_{\min} < f_{\max}$. All target frequencies must be finite.
+- Use conservative Hermitian interactions. Damping must be nonnegative
+  when ignored. To include it, use first-order perturbation theory.
+
+The {doc}`December 2026 test summary </validation/qualification-status>`
+reports 60 of 60 modes across five points along $\Gamma\to Y$, with a
+maximum residual of `9.31e-11` in `74.4 s` on an RTX 4080 SUPER. The
+raw run files are unavailable for independent verification.
 
 ### PBC in FDM
 
@@ -280,7 +296,7 @@ is silently dropped.
 | FDM | CPU | Wrapped `neighbor_index` along periodic axes, open-face clamping/DMI stencil closures, frozen-spin RHS projection, and spatial $\alpha$ absorbing ramps. |
 | FDM | GPU | CUDA kernels consume the resolved periodic neighbor policy, frozen-spin mask (applied after fused torque assembly), and absorbing $\alpha$ array; FP32+PBC demag is intentionally rejected by the qualification gate. |
 | FEM | CPU | Periodic and Floquet reductions via explicit node/face pairing (`P^T A P`), weak-form natural exchange/DMI boundary terms, and essential airbox/mechanical constraints on the reduced space. |
-| FEM | GPU | Device-resident reduced-space operators supporting PBC-reduced 1D Robin and 2D pinned-Neumann `cuDSS` direct solves (`26.8×–35.5×` speedup vs baseline with FSAL reuse), unified CSR periodic GPU DMI, and single-$k$ GPU Floquet eigensolves (see {ref}`numerical-methods-performance-fem-gpu-demag` and {ref}`numerical-methods-performance-fem-spectral-multiphysics`). |
+| FEM | GPU | Device-resident reduced-space operators; PBC-reduced Robin/Neumann `cuDSS` solves; CSR periodic GPU DMI; bounded Poisson-airbox Floquet eigensolves for a single non-zero $k$ or `KPath` under the conditions above. |
 
 (boundary-conditions-implementation-mapping)=
 ## Implementation mapping
@@ -323,3 +339,4 @@ implemented status.
 | FEM periodic reduction | [`backends/fem/cpu/mfem/interactions/exchange_mass_projection.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/interactions/exchange_mass_projection.cpp#L39) | [`apply_periodic_consistent_mass_component`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/interactions/exchange_mass_projection.cpp#L39) |
 | FEM interfacial DMI boundary field | [`backends/fem/cpu/mfem/interactions/dmi_interfacial.cpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/interactions/dmi_interfacial.cpp#L31) | [`compute_interfacial_dmi_field`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/interactions/dmi_interfacial.cpp#L31) |
 | FEM demag closure | [`backends/fem/cpu/mfem/interactions/demag.hpp`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/interactions/demag.hpp#L135) | [`compute_demag_field_for_magnetization`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/cpu/mfem/interactions/demag.hpp#L135) |
+| FEM GPU Floquet planner | `crates/fullmag-plan/src/fem.rs` | `floquet_airbox_dynamic_demag_gpu_plan_supported` |

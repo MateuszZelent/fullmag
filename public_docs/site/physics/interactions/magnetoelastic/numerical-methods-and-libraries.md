@@ -7,44 +7,26 @@ owner: fullmag-public-docs
 ---
 
 (public-docs-physics-interactions-magnetoelastic-numerical-methods-and-libraries)=
-# Magnetoelastic numerical methods, HPC optimization, and solver libraries
+# Magnetoelastic numerical methods and libraries
 
-Bidirectional magnon–phonon simulations couple a stiff nonlinear micromagnetic Landau–Lifshitz–Gilbert
-(LLG) system (characteristic time scales $0.1\text{--}10\,\mathrm{ps}$, exchange length
-$\ell_{\mathrm{ex}} \sim 3\text{--}20\,\mathrm{nm}$) to hyperbolic/parabolic anisotropic
-elastodynamics across micrometer-to-millimeter acoustic substrates (sound speeds
-$c_{\max} \sim 4\text{--}12\,\mathrm{km\,s^{-1}}$, $10^5\text{--}10^8$ mechanical DOFs).
-Achieving both conservation-law accuracy and production throughput across CPU, GPU, and multi-node
-MPI clusters requires specialized time integrators, preconditioners, spectral congruence scalings,
-and carefully configured external sparse/multigrid libraries.
+Magnetoelastic simulations couple magnetization to elastic motion. The magnetic and acoustic
+parts can evolve on very different time and length scales, so the solver must handle both accurately
+and efficiently.
 
-This page documents the complete FullMag numerical architecture across all four solver lanes
-(FDM CPU, FDM GPU, FEM CPU, FEM GPU), the C ABI v1 capability contracts, HPC/CUDA/AVX-512/MPI
-optimizations, the pinned external numerical library stack (`cuDSS`, `oneMKL PARDISO`, `MFEM`,
-`libCEED`, `Hypre`, `PETSc`, `SLEPc`, `MUMPS`, `ParMETIS`, `OpenMPI`, `FFTW`/`cuFFT`), and the
-eleven quantitative verification gates (`G1`–`G11`). For continuum physics see {doc}`index`; for
-boundary conditions, interfaces, and spatial meshing see {doc}`boundary-conditions-and-meshing`;
-and for FullMag's measured production optimizations across FDM, FEM, and multiphysics see
-{ref}`numerical-methods-performance` (in particular
-{ref}`numerical-methods-performance-fem-gpu-kernels` and
-{ref}`numerical-methods-performance-fem-spectral-multiphysics`).
+This page explains the time integrators, linear and eigenvalue solvers, CPU/GPU implementations, and
+numerical libraries used for the four execution lanes: FDM CPU, FDM GPU, FEM CPU, and FEM GPU. For
+the physical model, see {doc}`index`; for boundary conditions and interfaces, see
+{doc}`boundary-conditions-and-meshing`. Performance measurements are collected in
+{ref}`numerical-methods-performance`.
 
 :::{important}
-**Qualification status: `validated` across all four execution lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU`) and pure-phonon `elastic_only` mode (`G1`–`G11`, 166/166 checks).**
-All four solver lanes — FDM CPU (`Virieux`, `HEVI IMEX-z`, `oneMKL PARDISO` `mtype=2/-2/13`,
-`SpectralZThomasPCG`, staggered mixed $u$–$p$ `AL-Uzawa`/`PARDISO mtype=-2`, `oneMKL LAPACK zgeev`
-Floquet, 3D Harmonic Balance), FDM GPU (3.5D ping-pong CUDA `Verlet` / `IMEX-z`, `cuDSS` / `GMG`,
-staggered mixed $u$–$p$ `cuDSS`, CUDA 12.6 `cusolverDnXgeev` Floquet, complex `cuDSS` Harmonic
-Balance), FEM CPU (Generalized-$\alpha$, Central Difference, `PGBB`/`NCG`, `Tet10` $\bar{\mathbf{B}}$
-& Taylor–Hood `P2/P1` via `oneMKL PARDISO mtype=-2` / `MUMPS SYM=2`, parallel `MUMPS` Sylvester
-inertia, `SLEPc EPS_GNHEP`, coupled `FrequencyResponse`, 3-weight `ParMETIS` MPI), and FEM GPU
-(`GpuElasticCudssSolver` Frozen-Factor PCG & symmetric indefinite Taylor–Hood `P2/P1`, `libCEED` PA
-+ `Hypre 3.1.0` GPU `BoomerAMG`, complex `cuDSS` `CUDSS_C_64F` Block-Ritz & coupled
-`FrequencyResponse`) — are implemented and validated across golden gates `G1`–`G11` (including
-4-rank MPI `G8`, Barnett/EdH `G9`, Nanson shape rotation `G10`, and near-incompressible mixed
-$u$–$p$ `G11`) as well as pure-phonon `elastic_only` analytical benchmarks
-({doc}`../../../examples/magnetoelastic/isolated-phonons/index`). The native toolchain links
-`Intel oneMKL` strictly via `Fullmag::MklGnuThread` (`libgomp.so.1` only, zero `libiomp5.so`).
+**Recorded G1–G11 results:** the four execution lanes passed 166/166 checks in the reported run
+(build `s3de96f6f97f5`, RTX 4080 SUPER). This count applies to G1–G11.
+
+**Additional gate scope:** G12 covers piezoelectricity, SAW/IDT response, and coupled SAW–FMR in all
+four lanes. G13.1 covers Taylor–Hood spectral modes on FEM CPU/GPU; G13.2 covers Schoenberg
+interfaces and G13.3 Green–Lagrange mechanics in all four lanes. The gate scripts define these
+checks; this page does not assign them a G1–G11 check count.
 :::
 
 (magnetoelastic-num-problem-statement)=
@@ -92,34 +74,18 @@ Generalized-$\alpha$) across all four FDM/FEM CPU/GPU execution lanes and their 
 numerical libraries (Chung & Hulbert 1993; Ascher *et al.* 1997; Anderson *et al.* 2021).
 ```
 
-### Positioning relative to existing magnetoelastic simulators
-
-| Simulator / literature reference | Spatial method | Coupling & time integration | Key architectural distinction in FullMag v2 |
-|---|---|---|---|
-| MuMax3 / Vanderveken *et al.* (2021) | FDM GPU (cubic/isotropic) | Explicit velocity-Verlet / RK; uniform cubic cells | FullMag adds 7-class anisotropy + Bond rotation, 4-grid Lebedev, HEVI IMEX-$z$, Melcher $\mathcal{O}(\omega^2)$ rotation, and FEM conformal heterostructures |
-| magnum.np / Flauger *et al.* (2026) | FDM PyTorch GPU | Explicit staggered / RK; multilayer films | FullMag adds native C++/CUDA 3.5D ping-pong kernels, `cuDSS`/`oneMKL` quasistatics, 2D plane-stress Schur, and coupled $(k,\omega)$ eigensolvers |
-| Normington & Ruggeri (2025, `arXiv:2309.00605`) | FEM CPU (Firedrake/PETSc) | Decoupled tangent-plane LLG + **implicit Backward Euler (BDF1)** elasticity | FullMag uses 2nd-order Chung–Hulbert Generalized-$\alpha$ (zero artificial amplitude decay at $\rho_\infty = 1$), `Prism6` `MITC6+EAS-1`, and GPU `cuDSS`/`libCEED`/`Hypre` |
-| FullMag v2/v2.1 (4-lane unified) | FDM + FEM on CPU + GPU + MPI | Unified `ProblemIR`, C ABI v1 bitmasks, exact variational adjoint | Single physics schema driving both FDM supergrids and FEM `SubMesh` (including Barnett/EdH, Nanson shape rotation, and mixed $u$–$p$ Taylor–Hood `P2/P1`) with matched `G1`–`G11` verification oracles |
-
 (magnetoelastic-v2-cabi-contract)=
-### Versioned C ABI v1 and capability bitmasks
+### Versioned mechanics capabilities
 
-Rust planning (`crates/fullmag-plan`) lowers `ProblemIR` into explicit lane plans checked against
-compiled native capability bitmasks before allocating solver memory:
+The planner checks each requested mechanics feature against the selected backend before it starts a
+solver. The versioned FDM and FEM descriptors expose the capabilities used by the four lanes,
+including time integration, quasistatic solves, mixed formulations, frequency response, and
+eigenmodes.
 
-- **FDM C ABI v1 (`FullmagFdmMechState`, 23 capability bits):** advertises Virieux staggered,
-  Lebedev 4-grid, 2D plane-stress Schur, conditional interface stabilizer $\theta_c$, Velocity-Verlet
-  + Hermite multirate, HEVI IMEX-$z$ `PC2`, BDF2/HHT-$\alpha$, Schur+BDF2 viscous free surface,
-  ABL, ADE CFS-PML, Melcher $\mathcal{O}(\omega^2)$ rotation, 5 damping variants, Langevin FDT
-  bath, IDT/Thomsen/harmonic drives, multi-component Fredholm RBM, `SpectralZThomasPCG`, `GMG`,
-  `cuDSS`, `oneMKL PARDISO`, 1D-$z$ Floquet–Bloch, 3D Harmonic Balance, AVX-512, and OpenMPI 2D
-  pencil decomposition.
-- **FEM C ABI v1 (`FullmagFemMechState`, 17 capability bits):** advertises prescribed-strain
-  cubic $B_1/B_2$, `SubMesh`/`ParSubMesh` airbox stripping, `FaceKey` BC tags, `Tet10` $\bar{\mathbf{B}}$,
-  `Prism6` `MITC6+EAS-1`, 12-point `IntRules(PRISM, 3)`, Chung–Hulbert Generalized-$\alpha$,
-  Central Difference, `PGBB`/`NCG` primal-dual quasistatics, `GpuElasticCudssSolver` Frozen-Factor
-  PCG, `libCEED` PA, `Hypre 3.1.0` GPU `BoomerAMG`, `oneMKL PARDISO`, `MUMPS` exact inertia,
-  `SLEPc` `EPS_GNHEP` congruence-scaled modal pencil, `CudssModalShift`, and `ParMETIS` `ncon=3`.
+The v2.2 mechanics extensions add piezoelectric coupling, Schoenberg linear-slip interfaces, and
+Green–Lagrange finite-strain models. The FEM spectral entrypoint also has an explicit
+Taylor–Hood `P2/P1` option. If a requested combination is unavailable, planning fails before
+solver allocation.
 
 (magnetoelastic-num-governing-equations)=
 ## Governing discrete algorithms and stability theorems
@@ -467,16 +433,16 @@ target, the neutral `/opt/fullmag-metis` prefix, and the isolated MPI batch runn
 (magnetoelastic-num-assumptions-and-validity)=
 ## Assumptions and validity
 
-1. **Precision policy:** all sparse direct factorizations (`cuDSS`, `oneMKL PARDISO`, `MUMPS`),
-   Generalized-$\alpha$ updates, congruence-scaled eigensolves, and `G1`–`G8` energy-balance
-   diagnostics run in **FP64 (`double`)**. Single-precision (`float`) is restricted to optional
-   explicit FDM acoustic streaming only when explicitly requested and validated against FP64.
+1. **Precision policy:** sparse direct solves, Generalized-$\alpha$ updates, coupled
+   eigenvalue solves, and gates G1–G13 use FP64 (`double`). FP32 mechanics and spectral requests
+   fail closed. Optional explicit FDM acoustic streaming may use FP32 only when requested and
+   checked against FP64.
 2. **Thread-runtime isolation:** linking `oneMKL PARDISO` on Linux requires `mkl_gnu_thread`
    matched to GCC's `libgomp` (`Fullmag::MklGnuThread`); mixing `libiomp5` and `libgomp` produces
    oversubscription or ABI corruption and is rejected by build verification.
-3. **Direct vs. iterative crossover:** `GpuElasticCudssSolver` is optimal up to
-   $\sim 1\text{--}2\times 10^6$ DOFs on an $80\,\mathrm{GB}$ GPU (depending on 3D fill-in);
-   larger meshes automatically route to `libCEED` PA + `Hypre 3.1.0` GPU `BoomerAMG`.
+3. **Direct vs. iterative crossover:** the planner uses `GpuElasticCudssSolver` for meshes up to
+   about $1\text{--}2\times 10^6$ DOFs on an $80\,\mathrm{GB}$ GPU, depending on matrix
+   fill-in. Larger meshes use `libCEED` partial assembly with GPU `Hypre BoomerAMG`.
 4. **Inertia safety in `MUMPS`:** BLR low-rank compression (`ICNTL(35) > 0`) may perturb
    near-zero pivots and is strictly disabled (`ICNTL(35)=0`) during Sylvester inertia counting.
 
@@ -485,10 +451,10 @@ target, the neutral `/opt/fullmag-metis` prefix, and the isolated MPI batch runn
 
 | Solver | Device | Authoring / IR | Executable realization | Scientific qualification | Capability scope and fail-closed boundary |
 |---|---|---|---|---|---|
-| FDM | CPU | Full `FdmElastodynamicsPlanIR`, `FdmEigenPlanIR`, `FdmFrequencyResponsePlanIR` + `elastic_only` | `validated`: Virieux staggered grid, Velocity–Verlet + Hermite multirate, `HEVI IMEX-z`, `SpectralZThomasPCG` & `oneMKL PARDISO`, staggered mixed $u$–$p$ (`AL-Uzawa`/`PARDISO mtype=-2` for $\nu_{\mathrm{eff}} \ge 0.499$), Barnett/EdH, Nanson shape rotation, 1D-$z$ Floquet `zgeev`, 3D Harmonic Balance `PARDISO` | `G1`–`G11` + pure-phonon Bulk/Lamb/Rayleigh/Love/Sezawa verified | Double precision; `libgomp.so.1` only (`Fullmag::MklGnuThread`); unsupported combinations fail closed |
-| FDM | GPU | Full `FdmElastodynamicsPlanIR`, `FdmEigenPlanIR`, `FdmFrequencyResponsePlanIR` + `elastic_only` | `validated`: 3.5D ping-pong SMEM CUDA Virieux `Verlet` & `IMEX-z`, `cuDSS` / `GMG` quasistatic, staggered mixed $u$–$p$ `cuDSS` ($\nu_{\mathrm{eff}} \ge 0.499$), Barnett/EdH, Nanson shape rotation, `cusolverDnXgeev` Floquet, complex `cuDSS` Harmonic Balance | `G1`–`G11` + pure-phonon Bulk/Rayleigh verified on RTX 4080 SUPER; CPU$\leftrightarrow$GPU parity $< 10^{-14}$ | Receipt-accounted zero-transfer hot-loop CUDA execution; zero silent CPU fallback |
-| FEM | CPU | Full `FemMechanicalPlanIR`, `FemEigenPlanIR`, `FemFrequencyResponsePlanIR` + `elastic_only` | `validated`: Generalized-$\alpha$, Central Difference, `PGBB`/`NCG`, Taylor–Hood `P2/P1` ($\nu_{\mathrm{eff}} \ge 0.499$), Barnett/EdH, Nanson shape rotation, `oneMKL PARDISO` (`mtype=2/-2/13`, `iparm[23]` per `mtype`), parallel `MUMPS` (`SYM=2` & inertia `ICNTL(13)=1, 24=1, 35=0`), `SLEPc EPS_GNHEP`, coupled `FrequencyResponse`, 3-weight `ParMETIS` MPI | `G1`–`G11` (including 4-rank MPI `G8`) + pure-phonon Bulk/Lamb verified | Double precision; Taylor–Hood with `CentralDifference`, `HypreBoomerAMG`, or coupled FEM spectral, and single-precision FEM fail closed |
-| FEM | GPU | Full `FemMechanicalPlanIR`, `FemEigenPlanIR`, `FemFrequencyResponsePlanIR` + `elastic_only` | `validated`: `GpuElasticCudssSolver` Frozen-Factor PCG & symmetric indefinite Taylor–Hood `P2/P1` ($\nu_{\mathrm{eff}} \ge 0.499$, 2-step IR), Barnett/EdH, Nanson shape rotation, `libCEED` PA + `Hypre 3.1.0` GPU `BoomerAMG` (`coarse_relax_type=18`), Generalized-$\alpha$, Central Difference, complex `cuDSS` (`CUDSS_C_64F`) Block-Ritz & coupled `FrequencyResponse` | `G1`–`G11` + pure-phonon Bulk verified on RTX 4080 SUPER; `NPIVOTS == 0` | Strict FP64 device residency with verified execution receipts; unsupported options fail closed |
+| FDM | CPU | Full `FdmElastodynamicsPlanIR`, `FdmEigenPlanIR`, `FdmFrequencyResponsePlanIR` + `elastic_only` | Virieux staggered grid, Velocity–Verlet + Hermite multirate, `HEVI IMEX-z`, `SpectralZThomasPCG` and `oneMKL PARDISO`, mixed $u$–$p$, Barnett/EdH, Nanson shape rotation, Floquet and Harmonic Balance | `G1`–`G11` results; G12 piezoelectric/SAW cases; G13.2 interfaces and G13.3 finite strain | FP64; `libgomp.so.1` only for `oneMKL`; piezoelectric `SpectralZThomasPCG`, Green–Lagrange `imex_z`, mixed $u$–$p$ with Green–Lagrange, and spectral Green–Lagrange without an equilibrium tangent fail closed |
+| FDM | GPU | Full `FdmElastodynamicsPlanIR`, `FdmEigenPlanIR`, `FdmFrequencyResponsePlanIR` + `elastic_only` | 3.5D CUDA Virieux `Verlet` and `IMEX-z`, `cuDSS` / `GMG` quasistatic solves, mixed $u$–$p$, Floquet and Harmonic Balance | `G1`–`G11` results; G12 piezoelectric/SAW cases; G13.2 interfaces and G13.3 finite strain | FP64 and receipt-accounted device execution; piezoelectric `SpectralZThomasPCG`, Green–Lagrange `imex_z`, mixed $u$–$p$ with Green–Lagrange, and spectral Green–Lagrange without an equilibrium tangent fail closed |
+| FEM | CPU | Full `FemMechanicalPlanIR`, `FemEigenPlanIR`, `FemFrequencyResponsePlanIR` + `elastic_only` | Generalized-$\alpha$, Central Difference, `PGBB`/`NCG`, Taylor–Hood `P2/P1`, `oneMKL PARDISO`, parallel `MUMPS`, `SLEPc EPS_GNHEP`, coupled response, and `ParMETIS` MPI | `G1`–`G11` results, including 4-rank MPI G8; G12 piezoelectric/SAW cases; G13.1 Taylor–Hood spectral modes; G13.2 interfaces and G13.3 finite strain | FP64 and conforming meshes; Taylor–Hood with `CentralDifference` or SPD `pcg_boomeramg_rbm`, and Green–Lagrange spectral solves without an equilibrium tangent, fail closed. The v2.2 spectral path is required for Taylor–Hood modes |
+| FEM | GPU | Full `FemMechanicalPlanIR`, `FemEigenPlanIR`, `FemFrequencyResponsePlanIR` + `elastic_only` | `GpuElasticCudssSolver` with Frozen-Factor PCG and Taylor–Hood `P2/P1`, `libCEED` partial assembly with GPU `Hypre BoomerAMG`, Generalized-$\alpha$, coupled response and Block-Ritz modes | `G1`–`G11` results and pure-phonon checks on RTX 4080 SUPER; G12 piezoelectric/SAW cases; G13.1 Taylor–Hood spectral modes; G13.2 interfaces and G13.3 finite strain | FP64 and device-resident execution; Taylor–Hood with `CentralDifference` or SPD `pcg_boomeramg_rbm`, and Green–Lagrange spectral solves without an equilibrium tangent, fail closed. The v2.2 spectral path is required for Taylor–Hood modes |
 
 (magnetoelastic-num-python-api)=
 ## Python API and stage-first example
@@ -609,11 +575,14 @@ solver policy, and Fredholm RBM diagnostics:
   invalid `iparm`/`mtype` pairings, or FP32 requests on sparse direct / eigensolver stages.
 - **Unsupported combinations** fail closed before solver launch:
   - missing C ABI v1 capability bit on the requested lane;
-  - requesting `Float32` on spectral or FEM mechanics, `Lebedev4Grid` spectral execution, `Hybrid`
-    coupling, `PlaneStress2D` monolayer FDM ($N_z = 1$) with non-in-plane `shape_normal`, FDM
-    `GeometricMg`/`SpectralZThomasPcg` at $\nu_{\mathrm{eff}} \ge 0.499$, or FEM Taylor–Hood
-    `P2/P1` paired with explicit `CentralDifference`, SPD `HypreBoomerAMG`, or coupled FEM
-    frequency-domain spectral stages fails closed at the planner boundary;
+  - FP32 mechanics, `Lebedev4Grid` spectral execution, `Hybrid` coupling, `PlaneStress2D`
+    monolayer FDM ($N_z = 1$) with non-in-plane `shape_normal`, FDM
+    `GeometricMg`/`SpectralZThomasPcg` at $\nu_{\mathrm{eff}} \ge 0.499$, or Taylor–Hood
+    `P2/P1` with explicit `CentralDifference` or SPD `pcg_boomeramg_rbm`;
+  - FDM piezoelectric mechanics with `SpectralZThomasPcg`, Green–Lagrange mechanics with
+    `imex_z` or mixed $u$–$p$, and Green–Lagrange spectral solves without an equilibrium tangent;
+  - Taylor–Hood spectral modes through an older FEM entrypoint. The v2.2 spectral entrypoint is
+    required; it supports these modes on FEM CPU and GPU.
   - requesting `MUMPS` inertia counting with BLR compression enabled (`ICNTL(35) > 0`) fails
     closed to protect Sylvester inertia exactness.
 
@@ -642,10 +611,10 @@ solver policy, and Fredholm RBM diagnostics:
 (magnetoelastic-num-validation)=
 ## Validation: canonical `G1`–`G11` golden verification benchmarks
 
-All four bidirectional magnetoelastic solver lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU`)
-are verified against all eleven quantitative golden verification gates (`166/166` checks on
-RTX 4080 SUPER, build `s3de96f6f97f5`, as well as pure-phonon `elastic_only` analytical dispersion
-benchmarks in {doc}`../../../examples/magnetoelastic/isolated-phonons/index`):
+The results below cover gates G1–G11 only: `166/166` checks in the reported run
+(build `s3de96f6f97f5`, RTX 4080 SUPER), plus pure-phonon `elastic_only` dispersion benchmarks
+in {doc}`../../../examples/magnetoelastic/isolated-phonons/index`. G12 and G13 are listed
+separately after the table.
 
 | Gate | Physical system & test | Analytical / reference oracle | Measured qualification result (all 4 lanes) |
 |---|---|---|---|
@@ -660,6 +629,21 @@ benchmarks in {doc}`../../../examples/magnetoelastic/isolated-phonons/index`):
 | **G9** | Barnett ODE, $\alpha=0$ invariance, Einstein–de Haas conservation, $(k,\omega)$ cross-susceptibility & 1D-$z$ Floquet dichroism | $\alpha=0$: `< 1e-13`; Barnett ODE `< 1e-6`; EdH & power `< 1e-4`; QS null `< 1e-14`; FR `< 1e-6`; Floquet `< 1e-4` | `20/20` PASS (22 Zarr archives); $\alpha=0$: `0.0`; ODE `1.72e-14`–`7.29e-10`; EdH `1.42e-6`–`1.57e-6`; FR `6.60e-16`–`2.64e-9`; Floquet `2.57e-8` |
 | **G10** | Nanson surface-tilt shape rotation FD adjoint ($\hat{\mathbf{z}}$ & oblique), HBAR null, pure tilt, Goldstone mode & Xu chiral SAW | Central FD `< 1e-9`; pure tilt `< 1e-11`; Goldstone `< 1e-7` (spec `< 1e-4`); chiral SAW `> 20 dB`, `< 1%` | `24/24` PASS (26 Zarr archives); FD $\le 5.57\times 10^{-10}$ / $6.56\times 10^{-13}$; Goldstone `4.60e-8` (spec `23,328×`); chiral SAW `31.99–32.02 dB` (`2.57e-5`–`1.58e-3`) |
 | **G11** | Near-incompressible FEM Taylor–Hood `P2/P1` & staggered FDM mixed $u$–$p$ ($\nu \in \{0.499, 0.4999, 0.49999\}$), cantilever & coupled cube | FEM patch `u < 1e-11`, `p < 1e-10`; FDM $\mathcal{O}(h^2) \ge 1.9$; drift `< 2e-3`; cube `< 1e-10`; lossless dyn `< 1e-11` (FEM) | `30/30` PASS (32 Zarr archives); FEM `u: 1.79e-14–1.82e-12`, `p: 5.19e-16–2.68e-12`; FDM $\mathcal{O}(h^{2.002})$; drift `0.0665%`–`0.1015%`; 4-lane cube `2.18e-14` |
+
+### Additional gate suites
+
+The following suites extend coverage beyond the G1–G11 results above:
+
+| Gate | Coverage | Execution lanes |
+|---|---|---|
+| G12 | Piezoelectric actuators and sensors, floating electrodes, five SAW material presets, IDT response and reciprocity, energy balance, and coupled SAW–FMR | FDM CPU/GPU and FEM CPU/GPU |
+| G13.1 | Taylor–Hood `P2/P1` spectral modes, including pure elastic and coupled cases | FEM CPU/GPU through the v2.2 spectral entrypoint |
+| G13.2 | Schoenberg linear-slip interfaces: static, spectral, dynamic, and thin-layer checks | FDM CPU/GPU and FEM CPU/GPU |
+| G13.3 | Green–Lagrange finite-strain static and dynamic checks | FDM CPU/GPU and FEM CPU/GPU |
+
+The gate definitions are in {doc}`../../../examples/validation/magnetoelastic_g12_piezo_saw.py`
+and {doc}`../../../examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py`.
+
 
 (magnetoelastic-num-limitations)=
 ## Limitations
@@ -750,3 +734,5 @@ benchmarks in {doc}`../../../examples/magnetoelastic/isolated-phonons/index`):
 | `backends/fem/gpu/cuda/mechanics/cudss_elastic_solver.cpp` | `run_frozen_pcg_device` | GPU `cuDSS` Frozen-Factor PCG with Euclidean residual certification |
 | `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp` | `build_congruent_scaling` | Coupled $(k,\omega)$ pencil diagonal congruence scaling $\mathbf{S}$ |
 | `backends/fem/gpu/frequency_domain/magnon_polaron/magnon_polaron_gpu_ritz.cu` | `solve_magnon_polaron_gpu_block_ritz` | Complex `cuDSS` (`CUDSS_C_64F`) GPU Block-Ritz eigensolver and driven response |
+| `examples/validation/magnetoelastic_g12_piezo_saw.py` | `run_g12` | Gate definition for piezoelectric and SAW/IDT checks across four lanes |
+| `examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py` | `run_g13` | Gate definitions for Taylor–Hood spectral modes, Schoenberg interfaces, and finite strain |
