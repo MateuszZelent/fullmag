@@ -150,6 +150,37 @@
         "fem-orbit-field",
         "native-floquet-abi"
       ]
+    },
+    {
+      "id": "floquet-suhl-pair",
+      "symbols": [
+        "suhl-generator",
+        "suhl-damping-1",
+        "suhl-damping-2",
+        "suhl-detuning",
+        "suhl-order",
+        "suhl-frequency-1",
+        "suhl-frequency-2",
+        "suhl-frequency-pump",
+        "suhl-action",
+        "suhl-coupling"
+      ],
+      "sources": [
+        "suhl-threshold"
+      ]
+    },
+    {
+      "id": "floquet-suhl-marginality",
+      "symbols": [
+        "suhl-damping-1",
+        "suhl-damping-2",
+        "suhl-detuning",
+        "suhl-action",
+        "suhl-coupling"
+      ],
+      "sources": [
+        "suhl-threshold"
+      ]
     }
   ],
   "symbols": [
@@ -392,6 +423,90 @@
       "latex": "$D_{\\mathbf Q}$",
       "meaning": "Ciągła kowariantna pochodna obwiedni $\\nabla-\\mathrm i\\mathbf Q$.",
       "si_unit": "$\\mathrm{m^{-1}}$"
+    },
+    {
+      "id": "suhl-generator",
+      "latex": "$\\mathsf B$",
+      "meaning": "Generator rezonansowej pary po odjęciu wspólnego obrotu.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "suhl-damping-1",
+      "latex": "$\\Gamma_1$",
+      "meaning": "Tłumienie amplitudy pierwszej wstęgi.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "suhl-damping-2",
+      "latex": "$\\Gamma_2$",
+      "meaning": "Tłumienie amplitudy drugiej wstęgi.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "suhl-detuning",
+      "latex": "$\\Delta_n(p)$",
+      "meaning": "Odstrojenie od harmonicznej pompy.",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "suhl-order",
+      "latex": "$n$",
+      "meaning": "Rząd procesu, 1 lub 2.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "suhl-frequency-1",
+      "latex": "$\\omega_1(p)$",
+      "meaning": "Częstość kątowa pierwszej wstęgi.",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "suhl-frequency-2",
+      "latex": "$\\omega_2(p)$",
+      "meaning": "Częstość kątowa drugiej wstęgi.",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "suhl-frequency-pump",
+      "latex": "$\\omega_p(p)$",
+      "meaning": "Częstość kątowa pompy.",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "suhl-amplitude",
+      "latex": "$A_{\\rm p}$",
+      "meaning": "Znormalizowana amplituda pompy.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "suhl-action",
+      "latex": "$p$",
+      "meaning": "Działanie w normalizacji amplitudy pompy.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "suhl-coupling",
+      "latex": "$g(p)$",
+      "meaning": "Zespolona częstość sprzężenia w generatorze.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "suhl-coupling-3",
+      "latex": "$V_3$",
+      "meaning": "Wierzchołek trójmagnonowy w normalizacji amplitudy.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "suhl-coupling-4",
+      "latex": "$W_4$",
+      "meaning": "Wierzchołek czteromagnonowy w normalizacji amplitudy.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "suhl-detuning-slope",
+      "latex": "$d$",
+      "meaning": "Pochodna odstrojenia względem działania.",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
     }
   ],
   "sources": [
@@ -466,6 +581,18 @@
       "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
       "symbol": "prepare_periodic_cell_bloch",
       "responsibility": "Waliduje signed Q względem translacji period-pair i składa dyskretne nodalne P1 C(Q)^H K C(Q) oraz C(Q)^H M C(Q)."
+    },
+    {
+      "id": "suhl-threshold",
+      "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
+      "symbol": "suhl_pair_threshold",
+      "responsibility": "Próg wzrostu rezonansowej pary przy dodatnich tłumieniach."
+    },
+    {
+      "id": "stability-crossings",
+      "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
+      "symbol": "floquet_stability_crossings",
+      "responsibility": "Przedziały przeciwnych znaków w podpisanych sektorach Q."
     }
   ],
   "public_api": {
@@ -529,6 +656,76 @@
         "meaning": "Tolerancja neutralnego mnożnika wyłącznie dla autonomicznej 2A przy Q=0. Wymuszona 2B nigdy nie żąda mnożnika Goldstone'a, także w Γ.",
         "backend_support": "FEM CPU P1 FP64",
         "problem_ir": "study.goldstone_multiplier_tol"
+      },
+      {
+        "python": "fullmag.analysis.suhl_pair_threshold.order",
+        "type": "int",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "1 albo 2.",
+        "meaning": "Rząd procesu.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.suhl_pair_threshold.damping_1_per_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{s^{-1}}$",
+        "validation": "Skończone i dodatnie.",
+        "meaning": "Tłumienie pierwszej wstęgi.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.suhl_pair_threshold.damping_2_per_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{s^{-1}}$",
+        "validation": "Skończone i dodatnie.",
+        "meaning": "Tłumienie drugiej wstęgi.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.suhl_pair_threshold.detuning_rad_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
+        "validation": "Skończone.",
+        "meaning": "Odstrojenie przy zerowym działaniu.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.suhl_pair_threshold.coupling_per_s",
+        "type": "complex",
+        "default": "required",
+        "si_unit": "$\\mathrm{s^{-1}}$",
+        "validation": "Skończony moduł.",
+        "meaning": "Wierzchołek normalizowanej pary.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.suhl_pair_threshold.detuning_slope_rad_s",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{rad\\,s^{-1}}$",
+        "validation": "Skończone, niezerowe wyłącznie dla rzędu 2.",
+        "meaning": "Nachylenie odstrojenia względem działania.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
+      },
+      {
+        "python": "fullmag.analysis.floquet_stability_crossings.artifact_folder",
+        "type": "str lub Path",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "Katalog zakończonego artefaktu v1 z kompletem sektorów.",
+        "meaning": "Zapis widm Floqueta.",
+        "backend_support": "Analiza wyniku w Pythonie",
+        "problem_ir": "Poza ProblemIR"
       }
     ]
   }

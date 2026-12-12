@@ -88,6 +88,47 @@ Dla komórki wymuszonej każda harmoniczna czasowa $h$ używa tego samego $\math
 
 Przemnożenie amplitudy przez $\exp(\mathrm i\ell\theta)$ zachowuje pole fizyczne wraz z przekształceniem $(Q,\mu)\mapsto(Q-\ell k_0,\mu-\mathrm i\ell\omega_p)$ dla całkowitego $\ell$. Przy ustalonym $Q$ i $k_0\ne0$ przesunięcie harmonicznej oznacza inną przestrzenną wstęgę boczną. Certyfikacja porównuje widma przy tym samym $Q$ i dwóch obcięciach, zachowując położenie wstęgi w surowym wykładniku. Warunek Goldstone'a dotyczy autonomicznej orbity przy $Q=0$.
 
+### Progi Suhla i przedziały utraty stabilności
+
+W przybliżeniu rezonansowej pary modów o dodatnich tłumieniach $\Gamma_1$
+i $\Gamma_2$ amplitudy jednej wstęgi i sprzężonej wstęgi przeciwnej
+spełniają układ o generatorze
+
+```{math}
+:label: floquet-suhl-pair
+\mathsf B =
+\begin{pmatrix}
+-\Gamma_1 + \mathrm{i}\Delta_n(p)/2 & g(p)\\
+g(p)^* & -\Gamma_2 - \mathrm{i}\Delta_n(p)/2
+\end{pmatrix},\qquad
+\Delta_n(p)=\omega_1(p)+\omega_2(p)-n\omega_p(p).
+```
+
+Dla rozpadu trójmagnonowego $n=1$, $g(p)=V_3 A_{\rm p}$ i $p=|A_{\rm p}|^2$.
+Dla rozpraszania czteromagnonowego $n=2$ i $g(p)=W_4 A_{\rm p}^2$.
+Współczynniki $V_3$ i $W_4$ zawierają symetryzację pary w konwencji
+amplitudy $A_{\rm p}$ znormalizowanej do wybranego działania odniesienia.
+Podstawienie czysto urojonej wartości własnej $\mathsf B$ do jego
+wielomianu charakterystycznego daje granicę wzrostu
+
+```{math}
+:label: floquet-suhl-marginality
+|g(p)|^2 =
+\Gamma_1\Gamma_2\left[1+
+\left(\frac{\Delta_n(p)}{\Gamma_1+\Gamma_2}\right)^2\right].
+```
+
+Wzrost jest dodatni po stronie większego $|g(p)|^2$. Dla stałej
+$\Delta_n$ próg działania wynosi odpowiednio prawą stronę
+{eq}`floquet-suhl-marginality` dzieloną przez $|V_3|^2$ oraz jej
+pierwiastek dzielony przez $|W_4|$. W drugim rzędzie przybliżenie
+$\Delta_2(p)=\Delta_2(0)+d p$ przyjmuje nachylenie uwzględniające
+przesunięcia własne pompy i przesunięcia krzyżowe wstęg. Równanie
+progowe jest wtedy kwadratowe. Za próg przyjmuje się pierwszą granicę
+otwartego przedziału wzrostu. Styczność w granicach rozdzielczości arytmetycznej oraz zerowe sprzężenie dają
+nieskończony próg w zakresie modelu pary. Dla pierwszego rzędu
+implementacja przyjmuje stałe odstrojenie.
+
 (symbols-and-si-units)=
 
 | Symbol | Znaczenie | Jednostka SI |
@@ -133,6 +174,20 @@ Przemnożenie amplitudy przez $\exp(\mathrm i\ell\theta)$ zachowuje pole fizyczn
 | $\Delta_\perp$ | Laplasjan na przekroju. | $\mathrm{m^{-2}}$ |
 | $\ell$ | Całkowity indeks przesunięcia reprezentacji. | $1$ |
 | $W^\mathsf T\dot W$ | Koneksja czasowa okresowego repera. | $\mathrm{s^{-1}}$ |
+| $\mathsf B$ | Generator rezonansowej pary po odjęciu wspólnego obrotu. | $\mathrm{s^{-1}}$ |
+| $\Gamma_1$ | Tłumienie amplitudy pierwszej wstęgi. | $\mathrm{s^{-1}}$ |
+| $\Gamma_2$ | Tłumienie amplitudy drugiej wstęgi. | $\mathrm{s^{-1}}$ |
+| $\Delta_n(p)$ | Odstrojenie od harmonicznej pompy. | $\mathrm{rad\,s^{-1}}$ |
+| $n$ | Rząd procesu, 1 lub 2. | $1$ |
+| $\omega_1(p)$ | Częstość kątowa pierwszej wstęgi. | $\mathrm{rad\,s^{-1}}$ |
+| $\omega_2(p)$ | Częstość kątowa drugiej wstęgi. | $\mathrm{rad\,s^{-1}}$ |
+| $\omega_p(p)$ | Częstość kątowa pompy. | $\mathrm{rad\,s^{-1}}$ |
+| $A_{\rm p}$ | Znormalizowana amplituda pompy. | $1$ |
+| $p$ | Działanie w normalizacji amplitudy pompy. | $1$ |
+| $g(p)$ | Zespolona częstość sprzężenia w generatorze. | $\mathrm{s^{-1}}$ |
+| $V_3$ | Wierzchołek trójmagnonowy w normalizacji amplitudy. | $\mathrm{s^{-1}}$ |
+| $W_4$ | Wierzchołek czteromagnonowy w normalizacji amplitudy. | $\mathrm{s^{-1}}$ |
+| $d$ | Pochodna odstrojenia względem działania. | $\mathrm{rad\,s^{-1}}$ |
 
 (assumptions-and-validity)=
 
@@ -174,6 +229,52 @@ study.stages.add_floquet_stability(
 )
 ```
 
+
+`fullmag.analysis.suhl_pair_threshold` przyjmuje wymagane parametry
+nazwane `order` (1 albo 2), `damping_1_per_s` i
+`damping_2_per_s` (dodatnie, skończone), `detuning_rad_s`
+(skończone) oraz `coupling_per_s` (skończone rzeczywiste lub zespolone).
+`detuning_slope_rad_s` jest skończone, domyślnie zero, a wartość niezerowa
+dotyczy drugiego rzędu. Wynikiem jest wymiarowo zgodne działanie $p$.
+Parametry pochodzą z danego modelu modów i zachowują jego normalizację.
+Warunek zakłada rozdzieloną parę i stałe tłumienia. W pobliżu wielu
+pokrywających się rezonansów analizuje się widmo Hilla.
+
+`fullmag.analysis.floquet_stability_crossings(artifact_folder)` czyta
+zakończony artefakt `fullmag.floquet_stability.v1`. W każdym podpisanym
+sektorze $\mathbf Q$ porównuje wiodący wzrost z rozdzielczością znaku
+podaną przez solver. Zwraca oba końce każdego przedziału o przeciwnych
+rozstrzygniętych znakach, wraz z indeksami i certyfikatami oryginalnych
+punktów. Nierozstrzygnięte punkty mogą znaleźć się wewnątrz przedziału.
+Kolejność kontynuacji stosuje indeks przyjętego punktu. Na zagięciu
+częstość może maleć. Przedziały opisują przejścia w opublikowanych
+widmach, a dokładny próg wymaga gęstszych punktów źródłowych. Rozpoznanie
+procesu Suhla wymaga dodatkowo identyfikacji rezonansowej pary i jej
+sprzężenia. Przy certyfikowanej neutralnej modzie Goldstone'a
+nierozstrzygnięty znak pozostaje nierozstrzygnięty. Obie funkcje
+czytają wyniki po zakończeniu symulacji i działają poza `ProblemIR`.
+
+| Parametr | Typ | Domyślnie | SI | Walidacja | Znaczenie | Realizacja | IR |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| fullmag.analysis.suhl_pair_threshold.order | int | required | $1$ | 1 albo 2. | Rząd procesu. | Analiza wyniku w Pythonie | Poza ProblemIR |
+| fullmag.analysis.suhl_pair_threshold.damping_1_per_s | float | required | $\mathrm{s^{-1}}$ | Skończone i dodatnie. | Tłumienie pierwszej wstęgi. | Analiza wyniku w Pythonie | Poza ProblemIR |
+| fullmag.analysis.suhl_pair_threshold.damping_2_per_s | float | required | $\mathrm{s^{-1}}$ | Skończone i dodatnie. | Tłumienie drugiej wstęgi. | Analiza wyniku w Pythonie | Poza ProblemIR |
+| fullmag.analysis.suhl_pair_threshold.detuning_rad_s | float | required | $\mathrm{rad\,s^{-1}}$ | Skończone. | Odstrojenie przy zerowym działaniu. | Analiza wyniku w Pythonie | Poza ProblemIR |
+| fullmag.analysis.suhl_pair_threshold.coupling_per_s | complex | required | $\mathrm{s^{-1}}$ | Skończony moduł. | Wierzchołek normalizowanej pary. | Analiza wyniku w Pythonie | Poza ProblemIR |
+| fullmag.analysis.suhl_pair_threshold.detuning_slope_rad_s | float | 0.0 | $\mathrm{rad\,s^{-1}}$ | Skończone, niezerowe wyłącznie dla rzędu 2. | Nachylenie odstrojenia względem działania. | Analiza wyniku w Pythonie | Poza ProblemIR |
+| fullmag.analysis.floquet_stability_crossings.artifact_folder | str lub Path | required | $1$ | Katalog zakończonego artefaktu v1 z kompletem sektorów. | Zapis widm Floqueta. | Analiza wyniku w Pythonie | Poza ProblemIR |
+
+```python
+# %% Próg znormalizowanej pary o stałych tłumieniach
+from fullmag.analysis import suhl_pair_threshold
+
+threshold = suhl_pair_threshold(
+    order=1, damping_1_per_s=2.0e6, damping_2_per_s=2.0e6,
+    detuning_rad_s=0.0, coupling_per_s=20.0e6,
+)
+assert abs(threshold - 0.01) < 1.0e-12
+```
+
 (problem-ir)=
 
 `StudyIR::FloquetStability` przechowuje wybór orbity i parametry spektralne. Plan wskazuje wykonanie na natywnym FEM CPU P1 FP64. Dla 2B plan przechowuje Q jako signed wektor kartezjański; źródłowy fingerprint i dokładny `MeshIR` wraz z `periodic_mesh_certificate_v6` muszą być zgodne z planem Floqueta. Orbitę wymuszoną przechowuje się jako pełne próbki [faza][węzeł][xyz], równe na klasach period-pair przy Q=0. Zapis wyniku przypina plan i punkt źródłowy.
@@ -206,12 +307,16 @@ odpowiednio na pierwszej, środkowej i końcowej gałęzi.
 
 Porównanie z analitycznym widmem skończonego stożka wymiany w falowodzie obejmuje sektory Γ oraz dodatni i ujemny Q. Skrypt [fem_floquet_waveguide_bloch_exchange.py](../../examples/validation/fem_floquet_waveguide_bloch_exchange.py) zapisuje widma do samodzielnej kontroli.
 
+
+Próg pary porównano z niezależnymi wartościami własnymi macierzy $2\times2$ dla obu rzędów, nierównych tłumień i różnych odstrojeń. Weryfikacja obejmuje okno wzrostu przy zmiennym odstrojeniu oraz styczność jego granicy. Na zapisanym wyniku okresowej 2B analiza przedziałów wskazała w sektorze Γ przejścia między punktami 32–320 i 320–460. W sektorach $Q=\pm\pi/(2L)$ wszystkie trzy próbki pozostały po tej samej stronie granicy.
+
 (limitations)=
 
 FEM CPU P1 FP64 obsługuje skończone domeny HBM przy $Q=0$ dla 2A i 2B oraz wymuszoną periodyczną orbitę 2B na tej samej P1-komórce źródła przy signed kartezjańskim Q w rozpiętości period-pair. Tor 2B dopuszcza przy $Q\ne0$ wymianę P1 i lokalne pola. Demagnetyzacja, DMI, wymiana międzywarstwowa i exchange bias przy $Q\ne0$ są jawnie odrzucane, dopóki nie powstanie bezpośrednio zweryfikowany operator Blocha. Wymuszona 2B nie wymaga Goldstone'a dla żadnego Q. Osiowe sektory Blocha należą też do konserwatywnego falowodu TW-Bloch-S2 2A z niezerową liczbą falową nośnej. Przestrzeń modulacji falowodu jest jednowymiarowa. Przy zerowej liczbie falowej nośnej przesunięcie harmonicznej dawałoby replikę czasową w tym samym sektorze. Dla wymuszonej 2B indeks harmonicznej czasowej nie przesuwa przestrzennego Q. Baza materiałowa i magnetostatyka dziedziczą ograniczenia właściwego operatora pola. Skończone obcięcie widma ogranicza wnioski do certyfikowanych wykładników. Gęsty solver dopuszcza do 512 zespolonych stopni swobody w obcięciu kontrolnym, do 128 próbek fazowych operatora i do 4096 próbek pola. FEM GPU, FDM CPU i FDM GPU wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 
 (scientific-bibliography)=
 
+- [Suhl, The theory of ferromagnetic resonance at high signal powers](https://doi.org/10.1016/0022-3697(57)90010-0).
 - [Körber i in., Finite-element dynamic-matrix approach for spin-wave dispersions in magnonic waveguides](https://arxiv.org/abs/2104.06943).
 - [Deconinck i Kutz, Computing spectra of linear operators using the Floquet–Fourier–Hill method](https://doi.org/10.1016/j.jcp.2006.03.020).
 
@@ -231,3 +336,5 @@ FEM CPU P1 FP64 obsługuje skończone domeny HBM przy $Q=0$ dla 2A i 2B oraz wym
 | `examples/fem_floquet_frc_stability.py` | `study` | Definiuje trzy punkty kwalifikacyjne na gałęziach FRC. |
 | `backends/fem/cpu/frequency_domain/nonlinear/waveguide_orbit_field.hpp` | `evaluate_bloch_linearized_batch` | Używa operatorów pola przekroju dla wstęg fali biegnącej. |
 | `examples/validation/fem_floquet_waveguide_bloch_exchange.py` | `study` | Porównuje wstęgi fali biegnącej z widmem analitycznym. |
+| `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `suhl_pair_threshold` | Oblicza próg z tłumienia, sprzężenia i odstrojenia pary. |
+| `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `floquet_stability_crossings` | Odczytuje przedziały zmiany znaku z certyfikowanego widma. |
