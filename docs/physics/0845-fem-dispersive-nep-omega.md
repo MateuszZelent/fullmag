@@ -456,6 +456,14 @@ pełnym operatorem z tłumieniem i wyborem demagnetyzacji. Dla równowagi
 z relaksacji CLI ustala wykonawcę etapu po przekazaniu pola $\mathbf u_0$.
 Znacznik oczekującej relaksacji w planie podglądu nie potwierdza równowagi.
 
+W przypadku przekazania stanu po relaksacji `static_source_sha256` obejmuje
+plan statyczny FEM wraz z raportem budowy siatki. Wpisy
+`effective_per_object_targets` są zapisywane w kolejności nazw obiektów.
+Skrót `u0_sha256` dotyczy całego pliku przemieszczeń, w tym identyfikatora
+przebiegu i wersji programu. Porównując dwa przebiegi, najpierw sprawdzamy
+oba skróty względem ich własnych plików i planów, a następnie porównujemy
+wartości pola na tych samych węzłach oraz dane fizyczne obu planów.
+
 (discrete-realization)=
 
 Pola statyczne i dynamiczne mają tę samą fizyczną `Gamma_out`, lecz odrębne przestrzenie potencjału. Istniejący `context_initialize_poisson` używa statycznej przestrzeni H1 P2 dla siatek bez piramid i redukcji tie; przy piramidach lub tie pozostaje przy P1. Dynamiczne $P_{\phi}(\mathbf k)$ NEP jest montowane w P1. Nie utożsamiamy więc macierzy ani projekcji statycznej i dynamicznej, a solver statyczny nie jest zmieniany. Statyczne $H_{\mathrm{demag},0}$ i podłużna poprawka hesjanu $A_{qq}$ są obliczane dla dostarczonej równowagi w sektorze $\mathbf k=\mathbf 0$. Dynamiczne zespolone bloki $P_{\phi}(\mathbf k)$, $A_{\phi q}(\mathbf k)$ i $A_{q\phi}(\mathbf k)$ używają tego samego operatora $\mathcal D_{\mathbf k}$ i quotientu węzłowego co magnetyzowanie i przemieszczenie. Jawny Dirichlet usuwa stopnie swobody tylko na oznaczonych zewnętrznych fasetach; atrybuty szwów są z nich wykluczone. Reprezentacja z pomocniczymi amplitudami potencjału i sprężystymi rozwiązuje rozszerzenie wymierne przy użyciu rzeczywistego SLEPc EPS w układzie real-split. Certyfikacja odtwarza oryginalny zespolony Schur i niezależnie sprawdza nieprzeskalowane równanie potencjału $P_{\phi}\delta\phi+A_{\phi q}\psi=0$.
@@ -580,6 +588,7 @@ przeznaczona do małych przypadków referencyjnych, nie do pełnej siatki FEM.
 | `crates/fullmag-ir/src/spectral_stability.rs` | `DispersiveNepParametersIR` | Waliduje kanoniczne żądanie NEP. |
 | `examples/fem_dispersive_nep_slab.py` | `study` | Definiuje tłumiony benchmark YIG/GGG. |
 | `crates/fullmag-plan/src/dispersive_nep.rs` | `plan_fem_dispersive_nep` | Weryfikuje fazę i wspólne szwy komórki magnetosprężystej. |
+| `crates/fullmag-ir/src/mesh_assets.rs` | `serialize_ordered_mesh_targets` | Zapisuje cele rozmiaru elementów w kolejności nazw obiektów, aby zachować powtarzalność skrótu źródła relaksacji. |
 | `crates/fullmag-runner/src/dispersive_nep.rs` | `checked_plan` | Wiąże parametry NEP z planem sprzężonego FEM CPU P1 FP64 przed wyborem wykonawcy i obliczeniem. |
 | `crates/fullmag-cli/src/orchestrator.rs` | `resolve_stage_runtime_selection` | Ustala wykonawcę etapu na podstawie planu z przekazanym stanem równowagi. |
 | `crates/fullmag-runner/src/dispatch.rs` | `dispersive_nep_session_uses_native_cpu_instead_of_the_modal_carrier` | Sprawdza wybór natywnego FEM i odrzucanie niekompletnego lub niespójnego planu. |

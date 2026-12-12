@@ -798,6 +798,12 @@
       "responsibility": "Weryfikuje fazę i wspólne szwy komórki magnetosprężystej."
     },
     {
+      "id": "nep-mesh-target-order",
+      "path": "crates/fullmag-ir/src/mesh_assets.rs",
+      "symbol": "serialize_ordered_mesh_targets",
+      "responsibility": "Zapisuje cele rozmiaru elementów w kolejności nazw obiektów, aby zachować powtarzalność skrótu źródła relaksacji."
+    },
+    {
       "id": "nep-carrier",
       "path": "crates/fullmag-runner/src/dispersive_nep.rs",
       "symbol": "checked_plan",
